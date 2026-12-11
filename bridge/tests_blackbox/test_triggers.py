@@ -47,7 +47,8 @@ def boite(bridge, fakes, agent="coach"):
     the reply is not copied into the outbox any more; here only the routines' runs reply)."""
     sessions = {t["session_id"] for t in turns(fakes)}
     rows = bridge.get("/v1/notifications", headers=AUTH).json()["notifications"]
-    return [r for r in rows if r["type"] == "reply" and (r.get("agent") == agent or r["session_id"] in sessions)]
+    # its reply, or (its main conversation still empty) the agent's message with it (review of 11/12)
+    return [r for r in rows if r["type"] in ("reply", "boite") and (r.get("agent") == agent or r["session_id"] in sessions)]
 
 
 def make(bridge, agent="coach", **body):
@@ -109,8 +110,13 @@ def test_a_new_email_starts_the_routine_through_idle_once(bridges, fakes):
     assert wait_until(lambda: boite(bridge, fakes), timeout=20)
     item = boite(bridge, fakes)[0]
     # told in the main conversation (its thread), from its own hidden run
-    assert item["preview"] == "Facture de 42 € rangée dans tes dépenses." and item["c"] == main_thread(bridge), item
-    assert not [i for i in boite_items(bridge) if i["title"] == "Factures"]
+    assert item["c"] == main_thread(bridge), item
+    # and the words themselves there (review of 11/12: a reply left in the hidden run was only pointed at)
+    page = lambda: bridge.get("/v1/threads/main/timeline", headers=AUTH, params={"agent": "coach"}).json()  # noqa: E731
+    assert wait_until(lambda: "Facture de 42 € rangée dans tes dépenses." in [i.get("text") for i in page()["items"]],
+                      timeout=10), page()["items"]
+    # told once: the agent's message in the main conversation (its run hidden), never twice
+    assert len([i for i in boite_items(bridge) if i["title"] == "Factures"]) <= 1
     # the IDLE was told, not polled: no SEARCH every few seconds while waiting
     searches = [c for c in fakes.imap.commands[commands_before:] if c.startswith("UID SEARCH")]
     assert len(searches) <= 3, searches
@@ -160,6 +166,25 @@ def test_a_burst_is_batched_into_one_turn(bridges, fakes):
     [turn] = turns(fakes)
     assert "3 new e-mails arrived" in turn["input"]
     assert all(f"Sujet {uid}" in turn["input"] for uid in (110, 111, 112))
+
+
+def test_a_routines_reply_is_in_the_main_conversation_even_when_it_is_still_empty(bridges, fakes):
+    """Review of 11/12 (#27): an agent made with its trigger, no conversation yet: the routine's reply shows in its main
+    conversation (a message of its with no session), never only in its hidden run."""
+    bridge = setup(bridges, fakes)
+    bridge.config["agents"]["vie"] = {"display_name": "Vie", "hermes_url": f"{fakes.hermes.url}/p/vie",
+                                      "hermes_key": "k" * 32}
+    bridge.start()
+    made = make(bridge, agent="vie", name="Courses", prompt="Ajoute ce que je dicte à la liste de courses.", kind="link")
+    fakes.hermes.run_output = "C'est noté : lait et pain."
+    assert bridge.post(made["link"]["path"], json={"texte": "lait, pain"}).status_code == 202
+    assert wait_until(lambda: turns(fakes), timeout=20)
+
+    def shown():
+        page = bridge.get("/v1/threads/main/timeline", headers=AUTH, params={"agent": "vie"}).json()
+        return [i.get("text") for i in page.get("items", []) if i.get("role") == "agent" or i.get("kind") == "boite"]
+
+    assert wait_until(lambda: "C'est noté : lait et pain." in shown(), timeout=20), shown()
 
 
 def test_a_link_starts_the_routine_with_its_body_as_data(bridges, fakes):

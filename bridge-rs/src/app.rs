@@ -1683,6 +1683,31 @@ async fn approve(State(state): State<AppState>, Json(body): Json<ApproveRequest>
         if let Err(err) = crate::approvals_log::record(&state.config(), &agent.name, &fields) {
             tracing::warn!(agent = %agent.name, error = %err, "approval decision not kept");
         }
+        // a background task's (its conversation hidden): kept where it reports too, whose « Accordé / Refusé » line the
+        // person reads (review of 11/12)
+        if let Some(s) = session.as_deref() {
+            let report = crate::card_place::report_of(&state, &agent, s).await;
+            let report = match report {
+                Some(r) => Some(r),
+                None => {
+                    let threads = crate::threads::threads_of(&state);
+                    match threads.thread_of(&agent, s).await {
+                        Some(t) if t.hidden && t.kind != "main" => match threads.main(&agent).await {
+                            Ok(main) => threads.line(&agent, &main).await.ok().and_then(|l| l.last().map(|x| x.session_id.clone())),
+                            Err(_) => None,
+                        },
+                        _ => None,
+                    }
+                }
+            };
+            if let Some(report) = report.filter(|r| r != s) {
+                let mut there = fields.clone();
+                there.insert("session_id".into(), json!(report));
+                if let Err(err) = crate::approvals_log::record(&state.config(), &agent.name, &there) {
+                    tracing::warn!(agent = %agent.name, error = %err, "approval decision not kept where it reports");
+                }
+            }
+        }
         state.hub.forget_approval(&agent.name, &run_id, request_id);
         // its notification read on every device: the badges count only what the Boîte shows (5/11)
         crate::notifications::read_card(&state, &agent.name, request_id.unwrap_or(&run_id), &run_id).await;
@@ -1719,7 +1744,9 @@ async fn approvals(State(state): State<AppState>, q: QueryMap) -> ApiResult<Resp
     if shared.is_none() {
         // each with the conversation it shows in (card_place.rs)
         let cards = crate::card_place::fold(&config, crate::card_place::bridge_cards(&state, &config, name.as_deref()));
-        items.extend(cards.into_iter().map(|c| crate::card_place::with_session(&config, c)));
+        for card in cards {
+            items.push(crate::card_place::with_session(&state, &config, card).await);
+        }
     }
     // the agents' questions waiting (a run's `clarify.request`, runs.rs `keep_question`): listed in the Boîte beside the
     // approvals, each opening its conversation, gone once answered, skipped or expired (13/11, Alex: a question was never

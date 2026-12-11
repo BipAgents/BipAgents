@@ -3,7 +3,8 @@
 //! `challenge.json` beside the browser's `busy` file (`{agent, site, kind, at}`) and its call waits for the person's
 //! hand; this loop turns each note into ONE Boîte line with a push, in the agent's language: « Une vérification
 //! anti-robots bloque decathlon.fr. Prends la main dans le Bureau de Quotidien pour la passer, puis rends-la :
-//! Quotidien reprendra. », at most once per agent and site in `KEEP_SECONDS`. The person takes the hand from the
+//! Quotidien reprendra. », at most once per browser and site in `KEEP_SECONDS` (again at once after the person
+//! passed it: `passed_by_hand`). The person takes the hand from the
 //! conversation's browser card or the Bureau (« Prendre la main »), the existing way; nothing new to answer.
 //!
 //! Only the agents' own browsers: a task's own browser stops at once (nobody takes it over), its report says it.
@@ -158,8 +159,9 @@ pub fn take_lines(config: &Config, seen: &mut HashMap<(String, String), f64>, no
         let Some(site) = note.get("site").and_then(Value::as_str).and_then(plain_site) else { continue };
         let stopped = note.get("stopped").and_then(Value::as_bool).unwrap_or(false);
         let phone = note.get("phone").and_then(Value::as_bool).unwrap_or(false);
-        // the stop has its own once-only key: it follows the first line of the same check
-        let key = (agent.name.clone(), if stopped { format!("{site} stopped") } else { site.clone() });
+        // the stop has its own once-only key: it follows the first line of the same check. Per browser (review of
+        // 11/12: a second task's check on the same site, its own browser, was never told)
+        let key = (browser.clone(), if stopped { format!("{site} stopped") } else { site.clone() });
         if seen.contains_key(&key) {
             continue;
         }
@@ -184,7 +186,30 @@ pub fn take_lines(config: &Config, seen: &mut HashMap<(String, String), f64>, no
             push: !stopped,
         });
     }
+    passed_by_hand(config, seen, now);
     out
+}
+
+/// A check whose wait for the hand ended before its time (the person passed it, its call ended): its browser and site
+/// may be told again at once, a next check is a new one (review of 11/12). One that nobody came for (its « stopped »
+/// line) keeps its `KEEP_SECONDS`: an agent trying the site again is never told again and again.
+fn passed_by_hand(config: &Config, seen: &mut HashMap<(String, String), f64>, now: f64) {
+    const WAITING: &str = " waiting";
+    let firsts: Vec<(String, String)> = seen
+        .keys()
+        .filter(|(_, site)| !site.ends_with(" stopped") && !site.ends_with(WAITING))
+        .cloned()
+        .collect();
+    for (browser, site) in firsts {
+        let waits = crate::browsers::folder(config, &browser).join(crate::browser_mcp::HAND_WAIT_FILE).exists();
+        let waiting = (browser.clone(), format!("{site}{WAITING}"));
+        if waits {
+            seen.insert(waiting, now);
+        } else if seen.contains_key(&waiting) && !seen.contains_key(&(browser.clone(), format!("{site} stopped"))) {
+            seen.remove(&waiting);
+            seen.remove(&(browser, site));
+        }
+    }
 }
 
 /// The notes looked at every `EVERY`, each posted with a push.
@@ -384,5 +409,47 @@ mod tests {
         std::os::unix::fs::symlink(&elsewhere, folder.join(crate::browser_mcp::CHECK_FILE)).unwrap();
         assert!(take(&config, &mut HashMap::new(), 1.0).is_empty());
         assert!(elsewhere.exists());
+    }
+
+    /// verif-c #25.3 (review of 11/12): a second task of the same agent blocked on the same site within half an hour is
+    /// told (its own browser).
+    #[test]
+    fn verif_c_25_a_second_tasks_check_on_the_same_site_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path(), "fr");
+        let mut seen = HashMap::new();
+        note(dir.path(), "vinted.fr");
+        assert_eq!(take(&config, &mut seen, 1000.0).len(), 1);
+        let folder = dir.path().join("browsers").join("daily--t000000000002");
+        std::fs::create_dir_all(&folder).unwrap();
+        let body = json!({"agent": "daily", "site": "vinted.fr", "kind": "Cloudflare challenge", "at": 2.0});
+        std::fs::write(folder.join(crate::browser_mcp::CHECK_FILE), body.to_string()).unwrap();
+        assert_eq!(take(&config, &mut seen, 1000.0 + 120.0).len(), 1, "another task's check, 2 min later: silent");
+    }
+
+    /// Review of 11/12: the person passed the check (the wait for the hand over before its time): the next check on
+    /// the same site is told; after a wait nobody came for, half an hour of silence still.
+    #[test]
+    fn a_check_passed_by_hand_lets_the_next_one_be_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path(), "fr");
+        let mut seen = HashMap::new();
+        let wait = dir.path().join("browsers").join("daily").join(crate::browser_mcp::HAND_WAIT_FILE);
+        note(dir.path(), "vinted.fr");
+        std::fs::write(&wait, "vinted.fr").unwrap();
+        assert_eq!(take(&config, &mut seen, 1000.0).len(), 1);
+        std::fs::remove_file(&wait).unwrap(); // passed by the person
+        assert!(take(&config, &mut seen, 1010.0).is_empty());
+        note(dir.path(), "vinted.fr");
+        std::fs::write(&wait, "vinted.fr").unwrap();
+        assert_eq!(take(&config, &mut seen, 1100.0).len(), 1, "a new check after the person passed one: silent");
+        // nobody came: its « stopped » line, then silence for the site
+        let stopped = dir.path().join("browsers").join("daily").join(crate::browser_mcp::CHECK_STOPPED_FILE);
+        let body = json!({"agent": "daily", "site": "vinted.fr", "kind": "Cloudflare challenge", "at": 3.0, "stopped": true});
+        std::fs::write(&stopped, body.to_string()).unwrap();
+        std::fs::remove_file(&wait).unwrap();
+        assert_eq!(take(&config, &mut seen, 1700.0).len(), 1);
+        note(dir.path(), "vinted.fr");
+        assert!(take(&config, &mut seen, 1800.0).is_empty(), "the agent trying again after nobody came: told again");
     }
 }

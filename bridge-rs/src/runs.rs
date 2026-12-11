@@ -801,6 +801,9 @@ pub struct SubscriptionState {
     pub read_page: bool,
     /// A background task's run (jobs.rs): the brake's higher limits (loop_brake.rs).
     pub background: bool,
+    /// A background task's words its run never took (Hermes' `pending_steer` at its end): its end reads them here
+    /// (jobs.rs `untaken_at_end`) when its status came first.
+    pub untaken: Option<String>,
     /// A resumed turn running in a hidden thread (e.g. a card or offer answered on an older routine session whose
     /// `last_session` was later superseded): keeps `Kind::Card` semantics, never a visible conversation for
     /// `jobs::caller_session`.
@@ -931,6 +934,7 @@ impl Default for SubscriptionState {
             read_page: false,
             background: false,
             hidden_thread: false,
+            untaken: None,
             unattended: false,
             turn: crate::loop_brake::TurnCount::default(),
             braked: false,
@@ -2306,6 +2310,7 @@ impl RunHub {
             }
             // a background task's run that never took the words passed on to it (jobs.rs `note_untaken`)
             if let (true, Some(pending), Some(shared)) = (st.background, as_str(event.data.get("pending_steer")), self.config.as_ref()) {
+                st.untaken = Some(pending.clone());
                 let (config, agent, run) = (shared.get(), sub.agent.name.clone(), sub.run_id.clone());
                 self.spawn(async move {
                     let _ = tokio::task::spawn_blocking(move || crate::jobs::note_untaken(&config, &agent, &run, &pending)).await;

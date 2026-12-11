@@ -858,8 +858,17 @@ impl Pipeline {
         let session = match threads.shown_session(&d.agent, &d.session).await {
             Some(s) => s,
             None => {
-                let main = threads.main(&d.agent).await.ok()?;
-                threads.line(&d.agent, &main).await.ok()?.last()?.session_id.clone()
+                // a main conversation with nothing in it yet (an agent made with its trigger, a conversation emptied):
+                // a Boîte message with no conversation, which the main one shows (`boite`), never left hidden
+                // (review of 11/12)
+                let main = threads.main(&d.agent).await.ok();
+                let line = match &main {
+                    Some(main) => threads.line(&d.agent, main).await.unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                // (a routine's run tagged with its own session: the main one shows those, `boite`)
+                let own = if thread.kind == "routine" { d.session.clone() } else { String::new() };
+                line.last().map(|s| s.session_id.clone()).unwrap_or(own)
             }
         };
         Some(Delivery { session, as_written: false, seen: false, ..d.clone() })
@@ -936,7 +945,7 @@ impl Pipeline {
             text: said,
             files: d.files.clone(),
             title: Some(d.title.clone()),
-            session_id: Some(d.session.clone()),
+            session_id: Some(d.session.clone()).filter(|s| !s.is_empty()),
             urgent: urgent && notify,
         };
         match outbox.ingest(agent, message, notify).await {

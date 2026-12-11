@@ -153,23 +153,20 @@ fn keep(config: &Config, run_id: &str, place: Place) -> std::io::Result<()> {
 /// The cards placed to report in one of `sessions` (a conversation hidden since: a trigger's, a watcher's, a task's,
 /// threads `hide_task_threads`) reported to `to` instead (None: the agent's main conversation), so they show again:
 /// a held approval, a « Panier prêt » (review of 10/12). How many moved.
-pub fn report_moved(config: &Config, agent: &str, sessions: &[String], to: Option<String>) -> usize {
+pub fn report_moved(config: &Config, agent: &str, sessions: &[String], to: Option<String>) -> anyhow::Result<usize> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = load(config);
     let mut moved = 0;
     for place in all.values_mut().filter(|p| p.agent == agent) {
-        if place.report.as_ref().is_some_and(|r| sessions.contains(r)) {
+        if place.report.as_ref().is_some_and(|r| sessions.contains(r)) && place.report != to {
             place.report = to.clone();
             moved += 1;
         }
     }
     if moved > 0 {
-        if let Err(err) = save(config, &all) {
-            tracing::warn!(agent, error = %err, "cards of a hidden conversation not moved");
-            return 0;
-        }
+        save(config, &all).inspect_err(|err| tracing::warn!(agent, error = %err, "cards of a hidden conversation not moved"))?;
     }
-    moved
+    Ok(moved)
 }
 
 /// The card `run_id`'s place changed by `change` (kept as it is when there is none). Its result, if any.
@@ -510,11 +507,25 @@ pub fn cards_in(state: &AppState, agent: &str, sessions: &HashSet<&str>, main: b
     fold(&config, shown)
 }
 
-/// A bridge card listed in the Boîte: the conversation it shows in, for the row to open.
-pub fn with_session(config: &Config, mut item: Dict) -> Dict {
-    if let Some(place) = of(config, &run_id_of(&item)) {
-        item.insert("session_id".into(), json!(place.report.or(place.session)));
-    }
+/// A bridge card listed in the Boîte: the conversation it shows in, for the row to open — the one it reports to, else
+/// its agent's main one (its tip), never the hidden one of a trigger's or a watcher's run that made it (review of
+/// 11/12).
+pub async fn with_session(state: &AppState, config: &Config, mut item: Dict) -> Dict {
+    let Some(place) = of(config, &run_id_of(&item)) else { return item };
+    let session = match place.report {
+        Some(report) => Some(report),
+        None => match config.agent(Some(&place.agent)) {
+            Some(agent) => {
+                let threads = crate::threads::threads_of(state);
+                match threads.main(agent).await {
+                    Ok(main) => threads.line(agent, &main).await.ok().and_then(|l| l.last().map(|s| s.session_id.clone())),
+                    Err(_) => None,
+                }
+            }
+            None => None,
+        },
+    };
+    item.insert("session_id".into(), json!(session));
     item
 }
 
@@ -1355,7 +1366,7 @@ mod tests {
         let place = |s: &str| Place { agent: "vie".into(), session: Some(s.into()), report: Some(s.into()), ..Place::default() };
         keep(&config, "bip-cart-1", place("trig_s")).unwrap();
         keep(&config, "bip-mail-2", place("person_s")).unwrap();
-        assert_eq!(report_moved(&config, "vie", &["trig_s".to_string()], None), 1);
+        assert_eq!(report_moved(&config, "vie", &["trig_s".to_string()], None).unwrap(), 1);
         let main: HashSet<&str> = ["main_s"].into_iter().collect();
         assert!(of(&config, "bip-cart-1").unwrap().shows_in(&main, true));
         assert_eq!(of(&config, "bip-mail-2").unwrap().report.as_deref(), Some("person_s"));
