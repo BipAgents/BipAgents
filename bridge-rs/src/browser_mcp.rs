@@ -4312,7 +4312,7 @@ impl Proxy {
             return Ok(false);
         }
         human_pause(HUMAN_CLICK_MIN_MS, HUMAN_CLICK_MAX_MS).await;
-        Ok(cdp
+        if cdp
             .call(
                 "Input.dispatchMouseEvent",
                 json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1}),
