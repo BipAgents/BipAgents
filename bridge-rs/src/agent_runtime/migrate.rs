@@ -327,7 +327,7 @@ pub fn merge_hermes_vault_copies(config: &Config) -> Result<(usize, usize, usize
 
     let mut dirs: Vec<(String, PathBuf)> = Vec::new();
     for agent in config.agents.values() {
-        let pdir = crate::agents_admin::profile_folder(config, agent);
+        let pdir = super::profile::resolve_profile_dir(config, agent).0;
         dirs.push((agent.name.clone(), pdir));
     }
     if hub_dir.join("vault").is_dir() {
