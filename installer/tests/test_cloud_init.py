@@ -355,9 +355,10 @@ def test_each_place_gets_a_soft_share_of_the_server_s_memory_and_cpu(tmp_path, m
     assert calls == [("systemctl", "set-property", "user-1000.slice", "MemoryHigh=2133M", "MemoryMax=2261M",
                       "MemorySwapMax=64M", "CPUWeight=100", "TasksMax=8192")]
     calls.clear()
-    # the guichet's share, as far as the place's hard part
+    # the guichet's share, as far as the place's hard part less its step over MemoryHigh (review 10/12: never
+    # MemoryHigh == MemoryMax)
     agent.ceiling(8000, {"memory_high_share": 0.5}, str(root), lambda *args: calls.append(args), swaps=swaps)
-    assert [c[3] for c in calls] == ["MemoryHigh=2325M", "MemoryHigh=2325M"]
+    assert [c[3] for c in calls] == ["MemoryHigh=2197M", "MemoryHigh=2197M"]
     assert agent.limits(8000, 1, {"memory_high_share": 0.5})["MemoryHigh"] == 4000
     # the shares: two places on a 4 GB server (zram and the 2 GB swap file), one alone, many on a small one (the
     # floor, MemoryMax never above the memory less the system's part)

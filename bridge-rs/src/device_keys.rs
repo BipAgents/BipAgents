@@ -2,12 +2,18 @@
 //! others keep working. A device the person approves from another (the guichet's accounts) gets its key from this other
 //! device, which asks the bridge for it and sends it sealed. Only their SHA-256 is kept here.
 //!
+//! Each key notes the device key that made it (`made_by`; none: made with the bridge key, or before 1.2.1). A key
+//! removed takes with it every key it made, and the ones those made in turn (Alex 04/12, choice (b): « Le pont note
+//! quel appareil a fait chaque clé. Quand un appareil est retiré, les clés qu'il a faites partent avec lui. »): a
+//! device taken off the account can't keep a key it made itself, under any name. A key of before, with no maker
+//! noted, stays as it is.
+//!
 //!     GET    /v1/device-keys        {devices: [{id, name, created, seen, me}]}
 //!     POST   /v1/device-keys        {name}  ->  {id, key}          a key for another device of the person (asked
 //!                                                                  by a paired device)
-//!     DELETE /v1/device-keys/{id}   that device can't come in any more
+//!     DELETE /v1/device-keys/{id}   that device can't come in any more, nor any key it made
 //!
-//!     data_dir/device-keys.json   [{id, name, hash, created, seen}]   (chmod 600)
+//!     data_dir/device-keys.json   [{id, name, hash, created, seen, made_by?}]   (chmod 600)
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -103,10 +109,17 @@ impl DeviceKeys {
         found.get("id").map(crate::py::py_str)
     }
 
-    /// A key for another device of the person: (its id, the key). Err (Python's `ValueError`): too many devices.
-    pub fn mint(&self, name: &str) -> anyhow::Result<(String, String)> {
+    /// A key for another device of the person: (its id, the key). `by`: the device key that asks for it (None: the
+    /// bridge key), noted as its maker. Err (Python's `ValueError`): too many devices; [MakerGone]: the key that asks
+    /// was removed meanwhile (what it would make would outlive it).
+    pub fn mint(&self, name: &str, by: Option<&str>) -> anyhow::Result<(String, String)> {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut rows = self.read();
+        if let Some(by) = by {
+            if !rows.iter().any(|r| r.get("id") == Some(&json!(by))) {
+                return Err(MakerGone.into());
+            }
+        }
         if rows.len() >= MAX_DEVICES {
             anyhow::bail!("too many devices: remove one first");
         }
@@ -118,22 +131,41 @@ impl DeviceKeys {
         row.insert("hash".into(), json!(hash(&key)));
         row.insert("created".into(), json!((self.clock)()));
         row.insert("seen".into(), Value::Null);
+        if let Some(by) = by {
+            row.insert("made_by".into(), json!(by));
+        }
         rows.push(row);
         self.write(&rows)?;
         Ok((device, key))
     }
 
-    pub fn remove(&self, device: &str) -> bool {
+    /// `device`'s key goes, and with it every key it made, and the ones those made in turn. The ids that went, that
+    /// device's first; empty: no such device.
+    pub fn remove(&self, device: &str) -> Vec<String> {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let rows = self.read();
-        let kept: Vec<Dict> = rows.iter().filter(|r| r.get("id") != Some(&json!(device))).cloned().collect();
-        if kept.len() == rows.len() {
-            return false;
+        let id_of = |r: &Dict| r.get("id").map(crate::py::py_str).unwrap_or_default();
+        if !rows.iter().any(|r| id_of(r) == device) {
+            return Vec::new();
         }
+        let mut gone = vec![device.to_string()];
+        loop {
+            let made: Vec<String> = rows
+                .iter()
+                .filter(|r| !gone.contains(&id_of(r)))
+                .filter(|r| r.get("made_by").and_then(Value::as_str).is_some_and(|by| gone.iter().any(|g| g == by)))
+                .map(id_of)
+                .collect();
+            if made.is_empty() {
+                break;
+            }
+            gone.extend(made);
+        }
+        let kept: Vec<Dict> = rows.into_iter().filter(|r| !gone.contains(&id_of(r))).collect();
         if let Err(exc) = self.write(&kept) {
             tracing::error!(exc = %exc, "device keys not written");
         }
-        true
+        gone
     }
 
     pub fn clear(&self) {
@@ -161,6 +193,18 @@ impl DeviceKeys {
     }
 }
 
+/// The device key that asked for a new one was removed while it asked.
+#[derive(Debug)]
+pub struct MakerGone;
+
+impl std::fmt::Display for MakerGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unauthorized")
+    }
+}
+
+impl std::error::Error for MakerGone {}
+
 /// `data_dir/device-keys.json`.
 pub fn of(config: &Config) -> DeviceKeys {
     DeviceKeys::new(PathBuf::from(config.data_dir()).join("device-keys.json"))
@@ -183,23 +227,35 @@ async fn listed(State(state): State<AppState>, caller: Caller) -> Response {
 }
 
 /// Only a paired device mints one: the bridge key or a device key are the only callers since the web console went
-/// (1.1; it was refused here, audit 11/11 BA-6).
-async fn mint(State(state): State<AppState>, Json(body): Json<NewDevice>) -> ApiResult<Response> {
+/// (1.1; it was refused here, audit 11/11 BA-6). A device key that mints is noted as the new key's maker.
+async fn mint(State(state): State<AppState>, caller: Caller, Json(body): Json<NewDevice>) -> ApiResult<Response> {
     let keys = of(&state.config());
-    match tokio::task::spawn_blocking(move || keys.mint(&body.name)).await.map_err(anyhow::Error::from)? {
+    let by = caller.device;
+    match tokio::task::spawn_blocking(move || keys.mint(&body.name, by.as_deref()))
+        .await
+        .map_err(anyhow::Error::from)?
+    {
         Ok((device, key)) => Ok(web::ok(json!({"id": device, "key": key}))),
+        Err(exc) if exc.is::<MakerGone>() => Err(HttpError::new(401, "unauthorized")),
         Err(exc) => Err(HttpError::new(409, exc.to_string())),
     }
 }
 
+/// That device's key goes, and every key it made with it (`DeviceKeys::remove`).
 async fn removed(State(state): State<AppState>, Path(device): Path<String>) -> ApiResult<Response> {
-    if !of(&state.config()).remove(&device) {
+    let gone = of(&state.config()).remove(&device);
+    if gone.is_empty() {
         return Err(HttpError::new(404, "no such device"));
     }
-    // what it was being sent of the person's archive stops at once (data_export.rs; review 27/11, R3)
-    crate::data_export::device_removed(&state.config(), &device);
-    // its phone's open tunnel too (phone_exit: the key it came in with is gone)
-    crate::phone_exit::close_tunnels(Some(&device));
+    if gone.len() > 1 {
+        tracing::info!(device = %device, made = gone.len() - 1, "device key removed with the keys it made");
+    }
+    for id in &gone {
+        // what it was being sent of the person's archive stops at once (data_export.rs; review 27/11, R3)
+        crate::data_export::device_removed(&state.config(), id);
+        // its phone's open tunnel too (phone_exit: the key it came in with is gone)
+        crate::phone_exit::close_tunnels(Some(id));
+    }
     Ok(web::ok(json!({"ok": true})))
 }
 
@@ -231,5 +287,50 @@ mod tests {
         assert_eq!(keys.match_key(None), None);
         let rows: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(rows[0]["seen"].as_f64().unwrap() > 0.0);
+    }
+
+    /// Alex 04/12, choice (b): a key removed takes every key it made, and the ones those made; a key made with the
+    /// bridge key (no maker) and one of before stay.
+    #[test]
+    fn a_key_removed_takes_the_keys_it_made_and_theirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device-keys.json");
+        // one of before 1.2.1: no maker noted
+        std::fs::write(
+            &path,
+            format!(
+                "[{{\"id\": \"old\", \"name\": \"iPad\", \"hash\": \"{}\", \"created\": 1, \"seen\": null}}]",
+                hash("o")
+            ),
+        )
+        .unwrap();
+        let keys = DeviceKeys::new(path.clone());
+        let (mac, _) = keys.mint("Mac de Camille [device-2]", None).unwrap();
+        let (spare, _) = keys.mint("iPhone", Some(&mac)).unwrap();
+        let (spare2, _) = keys.mint("iPad [device-3]", Some(&spare)).unwrap();
+        let (ipad, _) = keys.mint("iPad [device-3]", None).unwrap();
+        let (by_old, _) = keys.mint("Pixel", Some("old")).unwrap();
+        let rows: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(rows[1].get("made_by"), None, "made with the bridge key: no maker");
+        assert_eq!(rows[2]["made_by"], json!(mac));
+
+        assert_eq!(keys.remove(&mac), vec![mac.clone(), spare.clone(), spare2.clone()]);
+        let left: Vec<String> = keys.listed(None).iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
+        assert_eq!(left, vec!["old".to_string(), ipad.clone(), by_old.clone()]);
+        assert_eq!(keys.remove(&mac), Vec::<String>::new(), "gone already: no such device");
+        assert_eq!(keys.remove(&ipad), vec![ipad], "it made nothing: only itself");
+        assert_eq!(keys.remove("old"), vec!["old".to_string(), by_old], "one of before takes what it made since");
+        assert_eq!(keys.listed(None), Vec::<Dict>::new());
+    }
+
+    /// A key removed while it asks for one makes nothing: what it made would outlive it.
+    #[test]
+    fn a_key_removed_meanwhile_makes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = DeviceKeys::new(dir.path().join("device-keys.json"));
+        let (mac, _) = keys.mint("Mac", None).unwrap();
+        keys.remove(&mac);
+        assert!(keys.mint("iPhone", Some(&mac)).unwrap_err().is::<MakerGone>());
+        assert_eq!(keys.listed(None), Vec::<Dict>::new());
     }
 }

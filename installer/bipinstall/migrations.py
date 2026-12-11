@@ -53,6 +53,32 @@ def sandboxes_at_gateway_start(runner: hermes.Runner, home: Path) -> str:
     return "the gateway removes the agents' dead sandboxes before it starts (from its next start)"
 
 
+INSTALLS_OFF_DROPIN = "70-bipagents-hermes-installs-off.conf"
+INSTALLS_OFF_TEXT = """# BipAgents (installer/bipinstall/migrations.py): Hermes fetches and installs nothing by itself (its live catalog's
+# default plugins, packages on demand), from the gateway's very first start (10/12).
+[Service]
+Environment=HERMES_DISABLE_LAZY_INSTALLS=1
+"""
+
+
+def installs_off_at_gateway(runner: hermes.Runner, home: Path) -> str:
+    """Hermes' gateway starts with its installs off (hermes.py LAZY_OFF): a drop-in for each name its unit may have,
+    as sandboxes_at_gateway_start. Before the move to Hermes 0.23.6, whose first start read its live plugin catalog and
+    built the place a Python environment of its own for `hermes-mobile-app-connector` (1.2.1's battery, 9/12)."""
+    import sys
+    if sys.platform == "darwin":
+        return "macOS: our own gateway service carries it (stack.py hermes_service)"
+    units = home / ".config" / "systemd" / "user"
+    for unit in GATEWAY_UNITS:
+        path = units / (unit + ".d") / INSTALLS_OFF_DROPIN
+        runner.log.append(f"write {path}")
+        if not runner.dry:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(INSTALLS_OFF_TEXT, encoding="utf-8")
+    runner.run(["systemctl", "--user", "daemon-reload"], check=False)
+    return "Hermes' gateway installs nothing by itself (from its next start)"
+
+
 def push_relay_service(runner: hermes.Runner, home: Path) -> str:
     """The relay between bridges retired (2026-11-04): an install that sent its notifications through another
     person's bridge (`[push] relay_url`, `relay_key`: Chi through Alex's) sends them through the publisher's relay
@@ -415,6 +441,46 @@ def backup_start_timeout(runner: hermes.Runner, home: Path) -> str:
     return "backups: stopped after 3 hours if anything ever holds them up"
 
 
+def backup_slice(runner: hermes.Runner, home: Path) -> str:
+    """The backup and its look run in their own slice (backup.BACKUP_SLICE, 09/12): units written again. A place
+    without backups: nothing."""
+    if not (home / ".config" / "systemd" / "user" / "bipagents-backup.service").is_file():
+        return "no backups here"
+    from . import backup
+    from .__main__ import INSTALLER_PYTHON
+    backup.install_timer(runner, REPO, INSTALLER_PYTHON, home)
+    return "backups: in their own slice, beside the agents' memory"
+
+
+def bridge_door(runner: hermes.Runner, home: Path) -> str:
+    """The bridge runs in its own slice, out of the MemoryHigh its agents get (09/12: a place full of agents slowed its
+    bridge with it and the apps said « offline »; stack.DOOR_SLICE, seat-agent.py `door_settings`). From the bridge's
+    next start (an update restarts it). A Linux install without our bridge's service: nothing."""
+    from .stack import DOOR_MEMORY, DOOR_SLICE, DOOR_SLICE_UNIT
+    units = home / ".config" / "systemd" / "user"
+    path = units / "bipagents-bridge.service"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return "no bridge service here"
+    new = text
+    if not re.search(r"^Slice=", new, flags=re.M):
+        new = re.sub(r"^(?=ExecStart=)", lambda _: f"Slice={DOOR_SLICE}\n{DOOR_MEMORY}", new, count=1, flags=re.M)
+    slice_path = units / DOOR_SLICE
+    try:
+        slice_ok = slice_path.read_text(encoding="utf-8") == DOOR_SLICE_UNIT
+    except OSError:
+        slice_ok = False
+    if new == text and slice_ok:
+        return "the bridge already has its own slice"
+    for where, content in ((slice_path, DOOR_SLICE_UNIT), (path, new)):
+        runner.log.append(f"write {where}")
+        if not runner.dry:
+            where.write_text(content, encoding="utf-8")
+    runner.run(["systemctl", "--user", "daemon-reload"], check=False)
+    return "the bridge gets its own slice at its next start"
+
+
 def hermes_auto_update(runner: hermes.Runner, home: Path) -> str:
     """Hermes follows BipAgents (Alex 08/12, hermes_auto.py): on for the installs made before, unless chosen."""
     from . import hermes_auto
@@ -423,6 +489,8 @@ def hermes_auto_update(runner: hermes.Runner, home: Path) -> str:
 
 OFFER_CARDS_ON = "2026-11-18-offer-cards-on"
 HERMES_AUTO_UPDATE = "2026-12-08-hermes-auto-update"
+BRIDGE_DOOR = "2026-12-09-bridge-door"
+BACKUP_SLICE = "2026-12-09-backup-slice"
 BACKUP_START_TIMEOUT = "2026-12-01-backup-start-timeout"
 
 # In order; an id never changes once released. The ones from 2026-10-15 to 2026-11-02 left on 2026-11-04 (every
@@ -437,12 +505,15 @@ MIGRATIONS: List[Tuple[str, Callable[[hermes.Runner, Path], str]]] = [
     (BACKUP_START_TIMEOUT, backup_start_timeout),
     ("2026-12-01-podman-units", podman_units),
     (HERMES_AUTO_UPDATE, hermes_auto_update),
+    (BRIDGE_DOOR, bridge_door),
+    (BACKUP_SLICE, backup_slice),
+    ("2026-12-10-hermes-installs-off", installs_off_at_gateway),
 ]
 
 # BipAgents' own settings (bridge.toml, its backup units, its service), never the person's Hermes: applied on an
 # install over their own Hermes too.
 BRIDGE_ONLY = {"2026-11-04-push-relay-service", "2026-11-12-push-service-everywhere", "2026-11-18-offer-cards-on",
-               BACKUP_START_TIMEOUT, "2026-12-01-podman-units", HERMES_AUTO_UPDATE}
+               BACKUP_START_TIMEOUT, "2026-12-01-podman-units", HERMES_AUTO_UPDATE, BRIDGE_DOOR, BACKUP_SLICE}
 
 
 def done() -> List[str]:

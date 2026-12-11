@@ -157,7 +157,7 @@ pub fn reopen(state: &AppState, name: &str) -> anyhow::Result<String> {
     keys.clear();
     // an archive being sent to a device taken off stops at once (data_export.rs; review 27/11, R3)
     crate::data_export::forget_all(&config);
-    let (_, key) = keys.mint(name)?;
+    let (_, key) = keys.mint(name, None)?;
     rotate_bridge_key(state)?;
     // every phone's open tunnel goes with the keys (phone_exit): each comes back with its new key
     crate::phone_exit::close_tunnels(None);

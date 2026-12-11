@@ -93,21 +93,34 @@ def on_screen(bridge, agent: str = "wellness", thread: str = "main"):
     once the stream's first line came: the bridge counts the conversation on screen before it answers (a fixed half
     second was not always enough on a loaded machine, 15/11)."""
     opened, stop = threading.Event(), threading.Event()
+    clients = []
 
     def watch():
-        with httpx.Client(base_url=bridge.url, headers=AUTH, timeout=30) as client:
+        client = httpx.Client(base_url=bridge.url, headers=AUTH, timeout=30)
+        clients.append(client)
+        try:
             with client.stream("GET", "/v1/threads/events", params={"agent": agent, "thread": thread}) as resp:
                 for _ in resp.iter_lines():
                     opened.set()
                     if stop.is_set():
                         return
+        except Exception:  # noqa: BLE001 - closed under it once stopped (below): only a cut before that is an error
+            if not stop.is_set():
+                raise
+        finally:
+            client.close()
 
-    threading.Thread(target=watch, daemon=True).start()
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
     assert opened.wait(30), "the conversation's event stream never opened"
     try:
         yield
     finally:
+        # stopped and closed (10/12: a watcher left reading a stream the bridge then reset raised in its thread)
         stop.set()
+        for client in clients:
+            client.close()
+        watcher.join(10)
 
 
 def app_turn(bridge, fakes, text: str, session: str, agent: str = "wellness", hermes_agent: str = "") -> str:

@@ -503,3 +503,181 @@ async fn the_common_tools_are_the_same_bytes_for_every_agent_and_every_start() {
     assert_eq!((read("vie"), read("budget")), (vie_config, budget_config));
     assert_eq!(common("vie"), vie);
 }
+
+// -- the session's server stream (GET), mcp_sessions.rs ---------------------------------------------------------------
+
+/// An `initialize` then a `tools/list` in a new session for `token`: the session's id (it has listed its tools).
+async fn listed_session(app: &TestApp, token: &str) -> String {
+    let init = rpc(app, token, "initialize", json!({}), Some(1), "application/json").await;
+    assert_eq!(init.status, 200, "{}", init.text());
+    let id = init.header("mcp-session-id").expect("a session id");
+    let bearer = format!("Bearer {token}");
+    let body = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}});
+    let list = app
+        .send_json("POST", "/v1/agent-tools/mcp", &[("authorization", &bearer), ("accept", "application/json"), ("mcp-session-id", &id)], &body)
+        .await;
+    assert!(list.json()["result"]["tools"].is_array(), "{}", list.text());
+    id
+}
+
+/// The session's GET stream, open (its body read frame by frame).
+async fn open_stream(app: &TestApp, token: &str, session: &str) -> axum::body::Body {
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .method("GET")
+        .uri("/v1/agent-tools/mcp")
+        .header("authorization", format!("Bearer {token}"))
+        .header("accept", "text/event-stream")
+        .header("mcp-session-id", session)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let mut request = request;
+    request.extensions_mut().insert(axum::extract::ConnectInfo(app.peer));
+    let response = app.app.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(response.headers()["content-type"].to_str().unwrap().starts_with("text/event-stream"));
+    response.into_body()
+}
+
+/// What the stream does within `wait`: Err(()) nothing (still open), Ok(None) it ended, Ok(Some(text)) it sent.
+async fn next_on(body: &mut axum::body::Body, wait: std::time::Duration) -> Result<Option<String>, ()> {
+    use http_body_util::BodyExt;
+    match tokio::time::timeout(wait, body.frame()).await {
+        Err(_) => Err(()),
+        Ok(None) => Ok(None),
+        Ok(Some(frame)) => {
+            let frame = frame.expect("a frame");
+            Ok(Some(frame.into_data().map(|d| String::from_utf8_lossy(&d).into_owned()).unwrap_or_default()))
+        }
+    }
+}
+
+/// Lab 09/12: an offer place keeps 3 spare profiles, not in `[agents]` until taken. Their stream ended at once
+/// (`config.agent` knew no such agent), so each spare's Hermes opened it again about once a second, forever. A
+/// spare's stream stays open like an agent's, and still ends on DELETE or when a newer stream of the session opens.
+#[tokio::test]
+async fn a_spares_stream_stays_open_and_ends_on_delete_or_a_newer_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeBackend::start().await;
+    let config = config(dir.path(), &backend.urls());
+    let spare = bipbridge::agent_pool::new_id();
+    let token = "spare-token-for-the-stream-0123456789";
+    let mut tokens = IndexMap::new();
+    tokens.insert(spare.clone(), agent_tools::digest(token));
+    agent_tools::save_tokens(&config, &tokens).unwrap();
+    bipbridge::agent_pool::hold(&spare); // a spare being made: its Hermes is served already (agent_pool.rs)
+    let app = TestApp::new(config);
+    let session = listed_session(&app, token).await;
+
+    let mut first = open_stream(&app, token, &session).await;
+    assert_eq!(next_on(&mut first, std::time::Duration::from_millis(1500)).await, Err(()), "a spare's stream stays open");
+    // a newer stream of the session: the older one ends
+    let mut second = open_stream(&app, token, &session).await;
+    assert_eq!(next_on(&mut first, std::time::Duration::from_secs(7)).await, Ok(None), "the older stream ends");
+    assert_eq!(next_on(&mut second, std::time::Duration::from_millis(500)).await, Err(()), "the newer one is open");
+    // DELETE: the session ends, its stream with it
+    let bearer = format!("Bearer {token}");
+    let delete = app.request("DELETE", "/v1/agent-tools/mcp", &[("authorization", &bearer), ("mcp-session-id", &session)], None).await;
+    assert_eq!(delete.status, 200);
+    assert_eq!(next_on(&mut second, std::time::Duration::from_secs(7)).await, Ok(None), "DELETE ends it");
+    bipbridge::agent_pool::release(std::slice::from_ref(&spare));
+}
+
+/// Lab 09/12: an idle stream woke every 5 s and worked its agent's tool set out again (a quarter of a core at rest
+/// on 15 profiles). It now does nothing between pokes, and a poke reaches it at once.
+#[tokio::test]
+async fn an_idle_stream_works_nothing_out_until_a_poke_which_it_hears_at_once() {
+    use bipbridge::mcp_sessions::{worked_out, SESSIONS};
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeBackend::start().await;
+    let app = app_with_token(dir.path(), &backend).await;
+    let session = listed_session(&app, TOKEN).await;
+    let mut stream = open_stream(&app, TOKEN, &session).await;
+    // its first look (the body runs as it is read)
+    assert_eq!(next_on(&mut stream, std::time::Duration::from_millis(200)).await, Err(()));
+    // idle past the old 5 s tick: nothing sent, nothing worked out (but for the pokes of the file's other tests)
+    let (before, poked) = (worked_out("wellness"), SESSIONS.generation());
+    assert_eq!(next_on(&mut stream, std::time::Duration::from_millis(6000)).await, Err(()), "nothing to say");
+    let pokes = SESSIONS.generation() - poked;
+    assert!(worked_out("wellness") - before <= pokes, "idle: {} worked out for {pokes} pokes", worked_out("wellness") - before);
+    // its tools change (another agent of the person's: it may write to it), the configuration pokes: told at once
+    let wellness = app.app.state.config().agent(Some("wellness")).cloned().unwrap();
+    let old = agent_tools::version_of(&agent_tools::tools_for(&app.app.state.config(), &wellness));
+    app.app.state.config.update(|c| {
+        let other = AgentConfig { name: "coach".into(), display_name: "Coach".into(), ..Default::default() };
+        c.agents.insert("coach".into(), other);
+    });
+    assert_ne!(agent_tools::version_of(&agent_tools::tools_for(&app.app.state.config(), &wellness)), old, "a new tool set");
+    let told = next_on(&mut stream, std::time::Duration::from_millis(500)).await;
+    assert!(told.as_ref().is_ok_and(|t| t.as_deref().is_some_and(|t| t.contains("notifications/tools/list_changed"))), "{told:?}");
+}
+
+/// The process's CPU time so far (user + system), in seconds.
+fn cpu_seconds() -> f64 {
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+    let t = |v: libc::timeval| v.tv_sec as f64 + v.tv_usec as f64 / 1e6;
+    t(usage.ru_utime) + t(usage.ru_stime)
+}
+
+/// Bench (lab 09/12, idle CPU of a place): 16 agents × 5 idle sessions' streams, 30 s; the process's CPU time.
+/// `cargo test --release --test tools-knowledge_agent_tools idle_streams_bench -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn idle_streams_bench() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeBackend::start().await;
+    let config = config(dir.path(), &backend.urls());
+    let mut tokens = IndexMap::new();
+    let names: Vec<String> = (1..=16).map(|i| format!("bench{i:02}")).collect();
+    for name in &names {
+        tokens.insert(name.clone(), agent_tools::digest(&format!("bench-token-{name}-0123456789abcdef")));
+    }
+    agent_tools::save_tokens(&config, &tokens).unwrap();
+    let app = TestApp::new(config);
+    app.app.state.config.update(|c| {
+        for name in &names {
+            c.agents.insert(name.clone(), AgentConfig { name: name.clone(), display_name: name.clone(), ..Default::default() });
+        }
+    });
+    let mut streams = Vec::new();
+    for name in &names {
+        let token = format!("bench-token-{name}-0123456789abcdef");
+        for _ in 0..5 {
+            let session = listed_session(&app, &token).await;
+            let mut body = open_stream(&app, &token, &session).await;
+            streams.push(tokio::spawn(async move {
+                use http_body_util::BodyExt;
+                while let Some(Ok(_)) = body.frame().await {}
+            }));
+        }
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let (cpu, worked) = (cpu_seconds(), names.iter().map(|n| bipbridge::mcp_sessions::worked_out(n)).sum::<u64>());
+    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    let worked = names.iter().map(|n| bipbridge::mcp_sessions::worked_out(n)).sum::<u64>() - worked;
+    println!("BENCH {} idle streams, 30 s: CPU {:.3} s, tool sets worked out {worked}", streams.len(), cpu_seconds() - cpu);
+}
+
+
+/// Review 10/12: what a session lists is the agent's print from then on, never one kept up to SAFETY_SECONDS from
+/// before (each list was followed by a spurious list_changed when a clock- or file-driven tool had changed).
+#[tokio::test]
+async fn a_list_is_the_agents_print_from_then_on() {
+    use bipbridge::mcp_sessions::{fingerprint, listed_now};
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeBackend::start().await;
+    let app = app_with_token(dir.path(), &backend).await;
+    let config = app.app.state.config();
+    let wellness = config.agent(Some("wellness")).cloned().unwrap();
+    let kept = fingerprint(&config, &wellness);
+    let generation = bipbridge::mcp_sessions::SESSIONS.generation();
+    listed_now(&config, &wellness, "what-it-was-just-given", generation);
+    assert_eq!(fingerprint(&config, &wellness), "what-it-was-just-given");
+    assert_ne!(kept, "what-it-was-just-given");
+    // re-check 10/12: a poke between reading the generation and the list: the list is not kept as the new print
+    let before = bipbridge::mcp_sessions::SESSIONS.generation();
+    bipbridge::mcp_sessions::poke();
+    listed_now(&config, &wellness, "listed-before-the-poke", before);
+    assert_ne!(fingerprint(&config, &wellness), "listed-before-the-poke");
+}

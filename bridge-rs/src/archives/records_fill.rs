@@ -2096,7 +2096,7 @@ pub fn router() -> Router<AppState> {
 // -- the agent's tool ------------------------------------------------------------------------------------------------
 
 pub fn tool(config: &Config, agent: &str) -> Value {
-    let names: Vec<String> = of_agent(config, agent).iter().map(|a| format!("« {} »", a.name)).collect();
+    let names: Vec<String> = of_agent(config, agent).iter().map(|a| crate::names::own(&a.name)).collect();
     json!({
         "name": TOOL,
         "description": format!("Fill your person's Carnet records (purchases with their warranty, subscriptions, \
@@ -2122,7 +2122,7 @@ fn tool_archive(config: &Config, agent: &str, wanted: &str) -> Result<Archive, S
             0 => Err("No archive is connected to you.".into()),
             _ => Err(format!(
                 "Say which archive: {}.",
-                all.iter().map(|a| format!("« {} »", a.name)).collect::<Vec<_>>().join(", ")
+                all.iter().map(|a| crate::names::own(&a.name)).collect::<Vec<_>>().join(", ")
             )),
         };
     }

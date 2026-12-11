@@ -23,7 +23,7 @@ from . import bridgeconf, browser_refresh, checkout, hermes, models, rustbridge,
 from .detect import Machine, detect
 from .plan import make_plan
 from .ports import pick_block
-from .stack import PUSH_SERVICE_URL, AgentEntry, Install, bip_languages, zram_commands, bridge_service, bridge_toml, hermes_service, pocket_service, tailscale_commands
+from .stack import PUSH_SERVICE_URL, AgentEntry, Install, bip_languages, zram_commands, bridge_service, bridge_toml, door_slice, hermes_service, pocket_service, tailscale_commands
 
 REPO = Path(__file__).resolve().parents[2]
 # The installer's own environment (installer/requirements.txt): what its timers and the bridge run it with.
@@ -421,6 +421,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     from . import hermes_auto, migrations
     from .upgrade import install_command
     migrations.sandboxes_at_gateway_start(runner, Path.home())   # what that last migration sets, a fresh install too
+    migrations.installs_off_at_gateway(runner, Path.home())
     migrations.mark([mid for mid, _ in migrations.MIGRATIONS], runner)   # a fresh install has them all already
     hermes_auto.choose(follow, runner)
     install_command(runner)   # `bipagents update` later
@@ -507,6 +508,7 @@ def cloud_install(args, runner: hermes.Runner, machine: Machine) -> int:
     hermes.apply_patches(runner, REPO / "hermes" / "patches")
     hermes.setup_hub(runner, inst.ports.hermes, model, sandbox=sandbox)
     migrations.sandboxes_at_gateway_start(runner, Path.home())
+    migrations.installs_off_at_gateway(runner, Path.home())
     migrations.mark([mid for mid, _ in migrations.MIGRATIONS], runner)
     install_command(runner)
     gateway_service(inst, machine, runner)
@@ -593,6 +595,7 @@ def install_on_existing(args, runner: hermes.Runner, machine: Machine, existing)
     Only the local API and each shown agent's key are added (existing.py), and written down for `uninstall`."""
     from .existing import (RECORD, apply_changes, bridge_writes, clarify_plan, key_of, plan_changes, profile_label,
                            same_version)
+    runner.lazy_off = False   # their Hermes: its commands as they set them (hermes.py LAZY_OFF is for ours only)
 
     say(f"\nYou already have Hermes ({existing.version}): I'll plug into it without touching your settings, your model "
            f"({existing.model or 'not set'}), your tools or your agents.")
@@ -766,6 +769,8 @@ def finish(inst: Install, machine: Machine, runner: hermes.Runner, args, steps, 
     if not runner.dry:   # under the bridge's lock, written whole and checked (bridgeconf)
         bridgeconf.write(inst.bridge_config, bridge_toml(inst), removing=bridgeconf.ANY)
     label, path, content = bridge_service(inst, machine.system)
+    if machine.system == "linux":
+        write(*door_slice(inst), runner)   # the bridge's own slice, out of its agents' memory share
     write(path, content, runner)
     start_service(machine.system, label, path, runner)
 

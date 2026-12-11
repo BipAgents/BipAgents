@@ -40,11 +40,29 @@ class Model:
                                                                                    "CUSTOM_MODEL_API_KEY" if self.api_key else None)
 
 
+# Hermes' own switch for what it fetches and installs by itself (pm/install.py `lazy_installs_allowed`,
+# hermes_cli/default_plugins.py `fetch_policy`): its live plugin catalog's default plugins, packages on demand. Every
+# Hermes process BipAgents starts carries it from its very first start (10/12): every Hermes command but `update`
+# runs its boot step first (hermes_cli/main.py `maybe_run_boot_bootstrap`), which on a home without
+# `security.allow_lazy_installs: false` yet reads the live catalog and installs its defaults
+# (`hermes-mobile-app-connector` on 9/12), before any `hermes config set` could say no. Also in the gateway's units
+# (migrations.py `installs_off_at_gateway`), the shared launchers (shared_hermes.py `point`), the bridge's Hermes
+# commands (bridge-rs agents_admin.rs `hermes_env`) and, on the offer's servers, root's managed scope
+# (/etc/hermes/config.yaml, shared_hermes.py `managed_config`).
+LAZY_OFF = {"HERMES_DISABLE_LAZY_INSTALLS": "1"}
+
+
 @dataclass
 class Runner:
     dry: bool = False
     env: Dict[str, str] = field(default_factory=dict)
     log: List[str] = field(default_factory=list)
+    # LAZY_OFF on its commands: None = on a Hermes that came with BipAgents (ours_to_lock), False = the person's own
+    # (an install over their Hermes says so before its first command: __main__.py install_on_existing)
+    lazy_off: Optional[bool] = None
+
+    def locks(self) -> bool:
+        return ours_to_lock() if self.lazy_off is None else self.lazy_off
 
     def run(self, args: Sequence[str], *, input_text: Optional[str] = None, shell: bool = False, check: bool = True,
             cwd: Optional[Path] = None, timeout: Optional[float] = None) -> str:
@@ -56,13 +74,24 @@ class Runner:
             return ""
         try:
             result = subprocess.run(args, input=input_text, text=True, capture_output=True, shell=shell,
-                                    env={**os.environ, **self.env}, check=False, cwd=cwd, timeout=timeout)
+                                    env={**os.environ, **(LAZY_OFF if self.locks() else {}), **self.env}, check=False,
+                                    cwd=cwd, timeout=timeout)
         except subprocess.TimeoutExpired:
             raise RuntimeError(f"{shown} took more than {timeout:.0f} s: stopped")
         if result.returncode != 0 and check:
             said = result.stderr.strip() or result.stdout.strip()   # Hermes prints its errors on stdout
             raise RuntimeError(f"{shown} failed ({result.returncode}): {said[-600:]}")
         return result.stdout
+
+
+def ours_to_lock() -> bool:
+    """A Hermes BipAgents manages: not the person's own (its record, existing.py RECORD, says « preexisting »)."""
+    import json
+    try:
+        record = json.loads((Path.home() / ".config" / "bipagents" / "existing-hermes.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    return not (isinstance(record, dict) and record.get("preexisting"))
 
 
 def hermes_bin() -> str:

@@ -1,0 +1,77 @@
+//! A device taken off loses the keys it made itself (Alex 04/12, choice (b): « Le pont note quel appareil a fait chaque
+//! clé. Quand un appareil est retiré, les clés qu'il a faites partent avec lui. »). The Mac got its key at the home
+//! from the phone (the account's box); with it, it made one for itself under another name, and that one made another.
+//! The phone removes the Mac's key (`DELETE /v1/device-keys/{id}`, as each app does for a device taken off the
+//! account): the keys the Mac made go with it, the others stay, a key of before (no maker noted) too.
+//!
+//! Only HTTP and files here (no call into the new code): the same file runs against the bridge of before, where it
+//! fails (the spare keys stay valid).
+
+mod common;
+
+use common::{auth, config, TestApp, Urls};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+async fn mint(app: &TestApp, bearer: &str, name: &str) -> (String, String) {
+    let made = app.send_json("POST", "/v1/device-keys", &[("authorization", bearer)], &json!({"name": name})).await;
+    assert_eq!(made.status, 200, "{name}: {}", made.text());
+    let made = made.json();
+    (made["id"].as_str().unwrap().to_string(), format!("Bearer {}", made["key"].as_str().unwrap()))
+}
+
+async fn status(app: &TestApp, bearer: &str) -> u16 {
+    app.get("/v1/device-keys", &[("authorization", bearer)]).await.status.as_u16()
+}
+
+fn names(listed: &Value) -> Vec<&str> {
+    listed["devices"].as_array().unwrap().iter().filter_map(|d| d["name"].as_str()).collect()
+}
+
+#[tokio::test]
+async fn a_device_taken_off_loses_the_keys_it_made_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = std::path::PathBuf::from(config(dir.path(), &Urls::default()).data_dir());
+    // a key of before 1.2.1 (device-keys.json as the bridge of before wrote it: no maker)
+    let old_key = "a-key-made-before-the-cascade-0123456789abc";
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("device-keys.json"),
+        json!([{"id": "0a1b2c3d4e5f", "name": "Pixel de Léa", "hash": hex::encode(Sha256::digest(old_key)),
+                "created": 1.0, "seen": null}])
+        .to_string(),
+    )
+    .unwrap();
+    let app = TestApp::new(config(dir.path(), &Urls::default()));
+    let (k, v) = auth();
+    let phone = v.as_str();
+    let old = format!("Bearer {old_key}");
+
+    // the phone (the bridge key) makes the Mac's key and the iPad's; the Mac makes one for itself with its own, and
+    // that one another; the old key makes one too
+    let (mac_id, mac) = mint(&app, phone, "Mac de Camille [device-2]").await;
+    let (_, ipad) = mint(&app, phone, "iPad [device-3]").await;
+    let (_, spare) = mint(&app, &mac, "iPhone").await;
+    let (_, spare2) = mint(&app, &spare, "iPad [device-3]").await;
+    let (_, by_old) = mint(&app, &old, "Tablette").await;
+    for bearer in [&mac, &ipad, &spare, &spare2, &old, &by_old] {
+        assert_eq!(status(&app, bearer).await, 200);
+    }
+
+    // the Mac taken off the account: the phone removes its key
+    let removed = app.request("DELETE", &format!("/v1/device-keys/{mac_id}"), &[(k, phone)], None).await;
+    assert_eq!((removed.status.as_u16(), removed.json()), (200, json!({"ok": true})));
+    assert_eq!(status(&app, &mac).await, 401, "the Mac's own key stays");
+    assert_eq!(status(&app, &spare).await, 401, "the key the Mac made itself stays");
+    assert_eq!(status(&app, &spare2).await, 401, "the key made with the Mac's spare stays");
+    // the others keep working
+    for bearer in [phone, ipad.as_str(), old.as_str(), by_old.as_str()] {
+        assert_eq!(status(&app, bearer).await, 200);
+    }
+    let listed = app.get("/v1/device-keys", &[(k, phone)]).await.json();
+    assert_eq!(names(&listed), ["Pixel de Léa", "iPad [device-3]", "Tablette"]);
+    // removed already: the 404 of no such device
+    let again = app.request("DELETE", &format!("/v1/device-keys/{mac_id}"), &[(k, phone)], None).await;
+    assert_eq!(again.status, 404);
+    app.shutdown().await;
+}

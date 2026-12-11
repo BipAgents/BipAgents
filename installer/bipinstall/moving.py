@@ -974,7 +974,7 @@ def import_main(argv: List[str]) -> int:
     from .__main__ import compress_memory, gateway_service, start_service, venv, wait_for, write
     from .detect import detect
     from .ports import Ports, pick_block, port_free
-    from .stack import Install, bip_languages, bridge_service, pocket_service
+    from .stack import Install, bip_languages, bridge_service, door_slice, pocket_service
     from .update import agents_of, check_agents, report
 
     parser = argparse.ArgumentParser(prog="bipinstall import", description="Install here an install exported with "
@@ -1140,6 +1140,8 @@ def import_main(argv: List[str]) -> int:
 
     say(ui.step(next(steps), total, "The bridge"))
     label, path, content = bridge_service(inst, machine.system)
+    if machine.system == "linux":
+        write(*door_slice(inst), runner)   # the bridge's own slice, out of its agents' memory share
     write(path, content, runner)
     start_service(machine.system, label, path, runner)
     bridge = rustbridge.cli(home, REPO)

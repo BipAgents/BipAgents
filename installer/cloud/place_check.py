@@ -31,6 +31,8 @@ NOFOLLOW = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC"
 LOGIN_FILES = (".bash_profile", ".bash_login", ".profile", ".bashrc", ".bash_logout")
 # The user units BipAgents and Hermes write (installer/bipinstall, bridge-rs/src/browsers.rs, Hermes' gateway).
 UNIT = re.compile(r"(bipagents-[A-Za-z0-9@._-]+|hermes-gateway[A-Za-z0-9@._-]*)\.(service|timer|path|socket)$")
+# BipAgents' own user slices (since 1.2.1): the bridge's door and the backups, each out of the agents' memory share
+OUR_SLICES = ("bipagents_door.slice", "bipagents_backup.slice")
 WANTS = re.compile(r"[A-Za-z0-9@._-]+\.(wants|requires)$")
 # What a unit of ours starts (the program's name, never its arguments).
 EXEC_OK = {"python3", "python", "python3.12", "python3.13", "python3.14", "bipbridge", "hermes", "podman", "bash", "kill",
@@ -129,6 +131,8 @@ def our_drop_in(home_fd, home, unit, name, rel):
     text = (read(home_fd, rel) or b"").decode("utf-8", "replace")
     if name == "60-bipagents-sandboxes.conf":
         return unit in GATEWAY_UNITS and text == SANDBOXES_DROPIN
+    if name == "70-bipagents-hermes-installs-off.conf":
+        return unit in GATEWAY_UNITS and text == INSTALLS_OFF_DROPIN
     if name == "50-bipagents-space.conf":
         m = SPACE_DROPIN.fullmatch(text)
         return bool(m) and m.group(1).startswith(home.rstrip("/") + "/") and "/.." not in m.group(1)
@@ -252,6 +256,7 @@ def yaml_load(data):
 # place's (space.py drop_in), podman's short names (hermes.py podman_short_names) and its shared images (shared_images.py
 # storage_conf, both versions in service).
 SANDBOXES_DROPIN = '# BipAgents (installer/bipinstall/migrations.py): the agents\' sandboxes this gateway started die with it (their\n# fuse-overlayfs mounts live in its cgroup) and Hermes would keep the dead containers: every terminal and file tool then\n# fails (« transport endpoint is not connected », bench of 2026-10-31). Removed before it starts; Hermes makes them\n# again at their next use (the agents\' files are in their volumes, kept).\n[Service]\nExecStartPre=-/bin/sh -c \'podman ps -a --format "{{.Names}}" | grep "^hermes-" | xargs -r podman rm -f >/dev/null 2>&1; exit 0\'\n'
+INSTALLS_OFF_DROPIN = '# BipAgents (installer/bipinstall/migrations.py): Hermes fetches and installs nothing by itself (its live catalog\'s\n# default plugins, packages on demand), from the gateway\'s very first start (10/12).\n[Service]\nEnvironment=HERMES_DISABLE_LAZY_INSTALLS=1\n'
 GATEWAY_UNITS = ('hermes-gateway.service', 'bipagents-hermes.service')
 REGISTRIES = '# BipAgents: where Hermes\' sandbox images come from (podman won\'t guess in a service).\n[aliases]\n"nousresearch/hermes-sandbox" = "docker.io/nousresearch/hermes-sandbox"\n"nikolaik/python-nodejs" = "docker.io/nikolaik/python-nodejs"\n'
 SPACE_DROPIN = re.compile(r"# BipAgents: this service waits for the encrypted space to be open \(bipagents encrypt\)\.\n"
@@ -1092,10 +1097,11 @@ def pth_ok(data, home):
 def hermes_launcher(name, text, home):
     """~/.local/bin/<name> as Hermes 0.23.1 writes it (hermes_cli/_launchers.py `_write_shell`:
     `exec {shlex.join(command)} "$@"`, hermes-agent with `--run-module run_agent`) or as shared_hermes.py does
-    (`exec "<home>/.hermes/shared/hermes-agent/.hermes/bin/<name>" "$@"`, hermes and hermes-acp), on the place's own
+    (`exec "<home>/.hermes/shared/hermes-agent/.hermes/bin/<name>" "$@"`, hermes and hermes-acp; since 10/12 with
+    `HERMES_DISABLE_LAZY_INSTALLS=1 ` before `exec`), on the place's own
     checkout, the shared one or root's shared versions (/opt/bipagents/hermes/<version>). Exactly these."""
     import shlex
-    found = re.fullmatch(r'#!/bin/sh\nexec (.+) "\$@"\n', text, re.S)
+    found = re.fullmatch(r'#!/bin/sh\n(?:HERMES_DISABLE_LAZY_INSTALLS=1 )?exec (.+) "\$@"\n', text, re.S)
     if not found or "\n" in found.group(1):
         return False
     try:
@@ -1111,8 +1117,11 @@ def hermes_launcher(name, text, home):
     root = argv[0][:-len(f"/hermes-agent/.hermes/bin/{program}")]
     ours = root in (home.rstrip("/") + "/.hermes", home.rstrip("/") + "/.hermes/shared") or \
         re.fullmatch(r"/opt/bipagents/hermes/[A-Za-z0-9._-]+", root) is not None
+    shared = name in ("hermes", "hermes-acp") and not tail
     rendered = (f'#!/bin/sh\nexec {shlex.join(argv)} "$@"\n',
-                f'#!/bin/sh\nexec "{argv[0]}" "$@"\n' if name in ("hermes", "hermes-acp") and not tail else None)
+                f'#!/bin/sh\nexec "{argv[0]}" "$@"\n' if shared else None,
+                # shared_hermes.py since 10/12: Hermes installs nothing by itself (hermes.py LAZY_OFF)
+                f'#!/bin/sh\nHERMES_DISABLE_LAZY_INSTALLS=1 exec "{argv[0]}" "$@"\n' if shared else None)
     return ours and text in rendered
 
 
@@ -1239,7 +1248,7 @@ def place(user, uid, home, skel_prints, prints_seen):
                         if not our_drop_in(home_fd, home, name[:-2], extra, f"{rel}/{extra}"):
                             out.append(f"systemd complément {name}/{extra}")
                     continue
-                if not (k == "file" and UNIT.fullmatch(name)):
+                if not (k == "file" and (UNIT.fullmatch(name) or name in OUR_SLICES)):
                     out.append(f"systemd {name}" + ("" if k == "file" else f" ({k})"))
                     continue
                 if folder == ".config/systemd/user":
@@ -1257,7 +1266,7 @@ def place(user, uid, home, skel_prints, prints_seen):
         out.extend(owned_code(home_fd, home))
         # running units and scopes of its manager (cgroupfs, read as root)
         slice_ = p(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service")
-        for group in ("app.slice", "user.slice", ""):
+        for group in ("app.slice", "user.slice", *OUR_SLICES, ""):
             folder = os.path.join(slice_, group) if group else slice_
             for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
                 if re.search(r"\.(service|scope)$", name) and not unit_of_ours(name, uid, own_units):
