@@ -368,7 +368,75 @@ impl StateDb {
         let db = Self { path };
         let conn = db.conn()?;
         conn.execute_batch(SCHEMA_SQL)?;
+        Self::ensure_legacy_columns(&conn)?;
         Ok(db)
+    }
+
+    /// Upgrades older 1.2-era Hermes `state.db` files in-place by adding any missing Hermes 0.23.6 columns
+    /// (`hidden`, `archived`, `last_activity_at`, `active`, `api_content`, etc.) with safe defaults.
+    /// Caught live on real 1.2 -> 1.3 upgrade where `GET /v1/threads?agent=...` returned HTTP 503 when an
+    /// older `sessions` table lacked `hidden`/`archived`/`last_activity_at`.
+    fn ensure_legacy_columns(conn: &Connection) -> rusqlite::Result<()> {
+        let ensure = |table: &str, needed: &[(&str, &str)]| -> rusqlite::Result<()> {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            let existing: std::collections::HashSet<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .collect();
+            for (col, ddl) in needed {
+                if !existing.contains(*col) {
+                    conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {ddl}"), [])?;
+                }
+            }
+            Ok(())
+        };
+        ensure(
+            "sessions",
+            &[
+                ("created_source", "TEXT DEFAULT 'api_server'"),
+                ("title", "TEXT"),
+                ("title_source", "TEXT"),
+                ("profile_name", "TEXT"),
+                ("parent_session_id", "TEXT"),
+                ("ended_at", "REAL"),
+                ("end_reason", "TEXT"),
+                ("last_activity_at", "REAL"),
+                ("api_call_count", "INTEGER DEFAULT 0"),
+                ("archived", "INTEGER NOT NULL DEFAULT 0"),
+                ("auto_archived", "INTEGER NOT NULL DEFAULT 0"),
+                ("pinned", "INTEGER NOT NULL DEFAULT 0"),
+                ("hidden", "INTEGER NOT NULL DEFAULT 0"),
+                ("message_count", "INTEGER DEFAULT 0"),
+                ("tool_call_count", "INTEGER DEFAULT 0"),
+                ("input_tokens", "INTEGER DEFAULT 0"),
+                ("output_tokens", "INTEGER DEFAULT 0"),
+                ("cache_read_tokens", "INTEGER DEFAULT 0"),
+                ("cache_write_tokens", "INTEGER DEFAULT 0"),
+                ("reasoning_tokens", "INTEGER DEFAULT 0"),
+                ("model", "TEXT"),
+                ("model_config", "TEXT"),
+                ("system_prompt", "TEXT"),
+                ("system_prompt_hash", "TEXT"),
+            ],
+        )?;
+        ensure(
+            "messages",
+            &[
+                ("api_content", "TEXT"),
+                ("reasoning", "TEXT"),
+                ("reasoning_content", "TEXT"),
+                ("reasoning_details", "TEXT"),
+                ("active", "INTEGER NOT NULL DEFAULT 1"),
+                ("compacted", "INTEGER NOT NULL DEFAULT 0"),
+                ("_compressed_summary", "INTEGER NOT NULL DEFAULT 0"),
+                ("token_count", "INTEGER"),
+                ("finish_reason", "TEXT"),
+                ("tool_call_id", "TEXT"),
+                ("tool_calls", "TEXT"),
+                ("tool_name", "TEXT"),
+            ],
+        )?;
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {

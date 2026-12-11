@@ -2794,5 +2794,24 @@ async fn step3e_verify_post_switch_checks_conversations_vault_tools_and_fr_en_se
     assert_eq!(fin["ok"], json!(true));
     assert!(!backup_dir.exists(), "D5: temporary backup must be deleted after finalize");
 
+    // 10. Live 1.2 upgrade regression: an older 1.2 state.db lacking `hidden`/`archived`/`last_activity_at`/`active`
+    //     is upgraded in-place by StateDb::open so `list_sessions` and `GET /v1/threads?agent=...` never return 503!
+    let legacy_dir = tmp.path().join("legacy_profile");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    {
+        let c = rusqlite::Connection::open(legacy_dir.join("state.db")).unwrap();
+        c.execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL, title TEXT, started_at REAL NOT NULL, message_count INTEGER DEFAULT 0);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT, timestamp REAL NOT NULL);
+             INSERT INTO sessions VALUES ('old_s1', 'api', 'Ancienne conv', 1765400000.0, 1);
+             INSERT INTO messages (session_id, role, content, timestamp) VALUES ('old_s1', 'user', 'Salut', 1765400001.0);",
+        )
+        .unwrap();
+    }
+    let upgraded_db = StateDb::open(&legacy_dir).expect("legacy 1.2 state.db opens and upgrades");
+    let listed = upgraded_db.list_sessions(50, 0, None, false, false).expect("list_sessions succeeds on upgraded 1.2 db");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].get("id"), Some(&json!("old_s1")));
+
     srv.abort();
 }
