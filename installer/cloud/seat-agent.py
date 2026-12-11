@@ -250,6 +250,28 @@ def shared_on():
         return False
 
 
+SHARED_SEARCH_UNIT = "/etc/systemd/system/bipagents-search.service"
+
+
+def ensure_shared_search(repo=SHARED_REPO, runner=subprocess.run, unit_path=SHARED_SEARCH_UNIT):
+    """D1/B2: install the server-wide SearXNG service (`bipagents-search.service`) before any 1.3 pretest or wave."""
+    if os.path.isfile(unit_path):
+        return False
+    chosen = None
+    for cand in (repo, PRETEST_REPO, SHARED_REPO):
+        if cand and os.path.isfile(os.path.join(cand, "installer", "bipinstall", "search.py")):
+            chosen = cand
+            break
+    if not chosen:
+        return False
+    search_env = dict(os.environ, PYTHONPATH=os.path.join(chosen, "installer"), BIPAGENTS_OFFER_SERVER="1")
+    with open("/var/log/bipagents-search.log", "a") as out:
+        done = runner(["python3", "-m", "bipinstall.search", "ensure", "--system"], env=search_env, stdout=out,
+                      stderr=out, timeout=300, cwd=chosen)
+    log("shared search ensured: %s" % ("ready" if getattr(done, "returncode", 1) == 0 else "not ready"))
+    return getattr(done, "returncode", 1) == 0
+
+
 def prepare_pretest(commit, repo=None):
     """A pre-test place's version made ready without touching what the server's other places share: its shared
     Hermes (one per version, beside production's) built from a checkout of its own (PRETEST_REPO); root's checkout,
@@ -270,6 +292,10 @@ def prepare_pretest(commit, repo=None):
             done = subprocess.run(["python3", "-m", "bipinstall.shared_hermes", "build"], env=env, stdout=out,
                                   stderr=out, timeout=3600, cwd=PRETEST_REPO)
         log("pre-test's shared Hermes for %s: %s" % (commit[:12], "ready" if done.returncode == 0 else "not built"))
+    try:
+        ensure_shared_search(repo=PRETEST_REPO)
+    except Exception as exc:
+        log("pre-test's shared search not ensured: %s" % exc)
 
 
 def prepare_shared(commit, repo=None):
@@ -307,6 +333,10 @@ def prepare_shared(commit, repo=None):
                               stderr=out, timeout=3600, cwd=SHARED_REPO)
     # (that pull also brings this agent and its scripts to the version, never back: bipinstall/server_tools.py)
     log("shared images for %s: %s" % (commit[:12], "ready" if done.returncode == 0 else "not all pulled"))
+    try:
+        ensure_shared_search(repo=SHARED_REPO)
+    except Exception as exc:
+        log("shared search not ensured: %s" % exc)
 
 
 TOOLS = ("seat-agent.py", "add-seat.sh", "place-move.py", "place_check.py")
@@ -4028,6 +4058,10 @@ def main(argv=()):
         place_check_start()   # before the orders too: a new server's first look comes before its first wave
     except Exception as exc:   # never the round's loss
         log("place check not started: %s" % exc)
+    try:
+        ensure_shared_search()
+    except Exception as exc:
+        log("shared search round check failed: %s" % exc)
     done = read_done()
     with Beating(conf, disk):   # a long order (an update waiting for its turns...): the server still beats
         for order in orders:

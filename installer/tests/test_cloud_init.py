@@ -1494,3 +1494,44 @@ def test_seat_agent_hermes_beat_skips_health_and_rust_tolerates_transient_slow_h
     assert agent._bridge_engine_health(str(rust_home), 1003) == ("rust", True, 1700000200.0)
     monkeypatch.setattr(agent, "running", lambda uid, names: False)
     assert agent._bridge_engine_health(str(rust_home), 1003) == ("rust", False, None)
+
+
+def test_b2_ensure_shared_search_installs_before_pretest_and_wave(tmp_path, monkeypatch):
+    """B2 (11-12h): 1.2.2 seat-agent installs server-wide SearXNG once a 1.3 checkout carries bipinstall/search.py."""
+    agent = _seat_agent()
+    unit = tmp_path / "bipagents-search.service"
+    repo_12 = tmp_path / "repo12"
+    repo_13 = tmp_path / "repo13"
+    (repo_12 / "installer" / "bipinstall").mkdir(parents=True)
+    (repo_13 / "installer" / "bipinstall").mkdir(parents=True)
+    (repo_13 / "installer" / "bipinstall" / "search.py").write_text("# search\n", encoding="utf-8")
+
+    monkeypatch.setattr(agent, "PRETEST_REPO", str(repo_12))
+    monkeypatch.setattr(agent, "SHARED_REPO", str(repo_12))
+    calls = []
+
+    class FakeDone:
+        returncode = 0
+
+    def fake_run(cmd, **kw):
+        calls.append((cmd, kw.get("cwd")))
+        return FakeDone()
+
+    # 1.2 checkout without search.py -> safe no-op
+    assert agent.ensure_shared_search(repo=str(repo_12), runner=fake_run, unit_path=str(unit)) is False
+    assert calls == []
+
+    # 1.3 pretest/wave checkout with search.py -> runs bipinstall.search ensure --system
+    log_file = tmp_path / "search.log"
+    orig_open = open
+    monkeypatch.setattr(
+        "builtins.open",
+        lambda path, mode="r", *a, **kw: orig_open(log_file if path == "/var/log/bipagents-search.log" else path, mode, *a, **kw),
+    )
+    assert agent.ensure_shared_search(repo=str(repo_13), runner=fake_run, unit_path=str(unit)) is True
+    assert calls == [(["python3", "-m", "bipinstall.search", "ensure", "--system"], str(repo_13))]
+
+    # Once systemd unit exists -> fast no-op
+    unit.write_text("[Unit]\n", encoding="utf-8")
+    assert agent.ensure_shared_search(repo=str(repo_13), runner=fake_run, unit_path=str(unit)) is False
+    assert len(calls) == 1
