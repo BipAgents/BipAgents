@@ -35,7 +35,10 @@ use tokio::sync::{oneshot, Notify};
 use crate::config::{AgentConfig, Config, SharedConfig};
 use crate::hermes::{EventStream, HermesError, SSEEvent};
 
-use self::llm::{chat_with_resilience, generate_title, CallUsage};
+use self::llm::{
+    chat_with_resilience, chat_with_resilience_interruptible, generate_title, CallUsage, StreamInterrupt,
+    StreamInterruptHandle,
+};
 use self::mcp_bridge::McpBridge;
 use self::profile::{load_profile, resolve_profile_dir, LoadedProfile};
 use self::prompt::{
@@ -168,6 +171,8 @@ impl RunState {
 struct RunHandle {
     state: Mutex<RunState>,
     notify: Notify,
+    /// Wakes an active LLM SSE stream immediately on user Stop (D-n5) or mid-turn user addition (D-n4).
+    stream_wake: Arc<Notify>,
     cancelled: AtomicBool,
     /// Serializes interactive user prompts (`ask_approval` / `ask_clarify`) across concurrent tool calls
     /// so parallel tools can NEVER clobber each other's `pending_prompt` waiter!
@@ -188,19 +193,17 @@ impl RunHandle {
             st.error = error.clone();
             st.terminal = true;
             st.pending_prompt = None;
-            // Only carry late `pending_steer` on a normal completion (`completed`), NEVER on an explicit user Stop (`cancelled`).
-            let steer = if status == "completed" {
-                let parts: Vec<String> = st
-                    .steer_queue
-                    .drain(..)
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if parts.is_empty() { None } else { Some(parts.join("\n")) }
-            } else {
-                st.steer_queue.clear();
-                None
-            };
+            // B-n1: ALWAYS return unconsumed `steer_queue` as `pending_steer` for every terminal status
+            // (`completed`, `failed`, `cancelled`, `interrupted`) so failed turns (401/429/credit/network),
+            // loop-brake stops (`loop_rescue`), token/euro cap stops, and background tasks (`untaken`) NEVER lose
+            // user words. Explicit user Stop drops queued steer words in `runs.rs`/`msg_queue.rs` via `stopped_at`.
+            let parts: Vec<String> = st
+                .steer_queue
+                .drain(..)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let steer = if parts.is_empty() { None } else { Some(parts.join("\n")) };
             let ev_name = match status {
                 "completed" => "run.completed",
                 "cancelled" => "run.cancelled",
@@ -579,6 +582,7 @@ impl RustAgentRuntime {
                 todo_revision: 0,
             }),
             notify: Notify::new(),
+            stream_wake: Arc::new(Notify::new()),
             cancelled: AtomicBool::new(false),
             prompt_lock: tokio::sync::Mutex::new(()),
         });
@@ -786,16 +790,20 @@ impl RustAgentRuntime {
         }
     }
 
-    /// C2: if `agent`'s `state.db` is in read-only mode (unknown newer Hermes schema version), returns the localized
-    /// user-facing notice so `threads/send.rs` rejects cleanly before creating a thread or a `not_sent` row.
-    pub fn read_only_notice_for(&self, config: &Config, agent: &AgentConfig) -> Option<String> {
+    /// C2 / C-n3: if `agent`'s `state.db` is in read-only mode (unknown newer Hermes format), returns the localized
+    /// plain-language notice (zero technical jargon) so `threads/send.rs` rejects cleanly before creating a thread
+    /// or a `not_sent` row. When `user_text` is given, detects the person's language directly from it first.
+    pub fn read_only_notice_for(&self, config: &Config, agent: &AgentConfig, user_text: Option<&str>) -> Option<String> {
         let db = self.db_for(agent).ok()?;
         if !db.is_read_only() {
             return None;
         }
-        let lang = crate::handback::language_of(config, agent);
+        let lang = match user_text.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(t) => crate::handback::language_for_text(config, agent, t),
+            None => crate::handback::language_of(config, agent),
+        };
         Some(
-            db.read_only_notice(!lang.eq_ignore_ascii_case("en"))
+            db.read_only_notice_in(&lang)
                 .unwrap_or_else(|| "La base de ton Hermes a changé de format : BipAgents passe en lecture seule pour ne rien abîmer. Mets BipAgents à jour pour réécrire dedans.".into()),
         )
     }
@@ -804,9 +812,9 @@ impl RustAgentRuntime {
         let db = self.db_for(agent)?;
         let cfg = self.config.get();
         if db.is_read_only() {
-            let lang = crate::handback::language_of(&cfg, agent);
+            let lang = crate::handback::language_for_text(&cfg, agent, title);
             let notice = db
-                .read_only_notice(!lang.eq_ignore_ascii_case("en"))
+                .read_only_notice_in(&lang)
                 .unwrap_or_else(|| "La base de ton Hermes a changé de format : BipAgents passe en lecture seule pour ne rien abîmer. Mets BipAgents à jour pour réécrire dedans.".into());
             return Err(HermesError::http(423, notice));
         }
@@ -867,6 +875,7 @@ impl RustAgentRuntime {
                 }
             }
             h.notify.notify_waiters();
+            h.stream_wake.notify_waiters();
             Ok(())
         } else {
             Err(HermesError::http(404, "run not found"))
@@ -881,6 +890,8 @@ impl RustAgentRuntime {
             return Err(HermesError::http(409, "run already finished"));
         }
         st.steer_queue.push_back(text.to_string());
+        drop(st);
+        h.stream_wake.notify_waiters();
         Ok(())
     }
 
@@ -984,6 +995,7 @@ impl RustAgentRuntime {
                 todo_revision: 0,
             }),
             notify: Notify::new(),
+            stream_wake: Arc::new(Notify::new()),
             cancelled: AtomicBool::new(false),
             prompt_lock: tokio::sync::Mutex::new(()),
         });
@@ -1155,13 +1167,14 @@ impl RustAgentRuntime {
                 return;
             }
         };
-        // 1.3 Cohabitation Guardrail #2: on an unknown newer Hermes `state.db` schema version, stay strictly
-        // read-only and explain in one short sentence without writing anything to `state.db`.
+        // 1.3 Cohabitation Guardrail #2 (C-n3): on an unknown newer Hermes `state.db` format, stay strictly
+        // read-only and explain in plain words in the person's language without writing anything to `state.db`.
         if db.is_read_only() {
-            let lang = crate::handback::language_of(&cfg, &agent);
+            let (display_hint, _) = format_user_input(&input, &[]);
+            let lang = crate::handback::language_for_text(&cfg, &agent, &display_hint);
             let notice = db
-                .read_only_notice(!lang.eq_ignore_ascii_case("en"))
-                .unwrap_or_else(|| "Base Hermes en lecture seule : format plus récent non reconnu.".into());
+                .read_only_notice_in(&lang)
+                .unwrap_or_else(|| "La base de ton Hermes a changé de format : BipAgents passe en lecture seule pour ne rien abîmer. Mets BipAgents à jour pour réécrire dedans.".into());
             let mut d = Map::new();
             d.insert("delta".into(), json!(notice));
             handle.emit("message.delta", d);
@@ -1460,7 +1473,33 @@ impl RustAgentRuntime {
             let model_step = profile.model.model.clone();
 
             let dump_dir = profile.profile_dir.join("sessions");
-            let resp = match chat_with_resilience(
+            let can_fold_steer = _step + 1 < profile.model.max_turns;
+            let h_check = handle.clone();
+            let stream_interrupt = StreamInterruptHandle {
+                wake: handle.stream_wake.clone(),
+                check: Arc::new(move || {
+                    if h_check.cancelled.load(Ordering::SeqCst) {
+                        return StreamInterrupt::Cancelled;
+                    }
+                    if can_fold_steer {
+                        let st = h_check.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let parts: Vec<String> = st
+                            .steer_queue
+                            .iter()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if !parts.is_empty() {
+                            let wrapped = wrap_steer_message(&parts.join("\n"));
+                            if crate::threads::timeline::person_text(&wrapped).is_some() {
+                                return StreamInterrupt::UserSteer;
+                            }
+                        }
+                    }
+                    StreamInterrupt::None
+                }),
+            };
+            let resp = match chat_with_resilience_interruptible(
                 &self.http,
                 &profile.model,
                 &messages,
@@ -1470,6 +1509,7 @@ impl RustAgentRuntime {
                 true,
                 &toolset.all_names,
                 Some((dump_dir.as_path(), session_id.as_str())),
+                Some(stream_interrupt),
                 |delta| {
                     let mut d = Map::new();
                     d.insert("delta".into(), json!(delta));
@@ -1529,35 +1569,55 @@ impl RustAgentRuntime {
             }
 
             if resp.tool_calls.is_empty() {
-                // Real user Stop always wins, even after a mid-turn clarification.
+                // D-n5: on user Stop during final streaming, save whatever text was already displayed to `state.db`
+                // instead of losing it on reload!
                 if handle.cancelled.load(Ordering::SeqCst) {
+                    let partial = resp.content.trim().to_string();
+                    if !partial.is_empty() {
+                        let _ = db.append_message(
+                            &session_id,
+                            "assistant",
+                            Some(&partial),
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some("cancelled"),
+                            (!resp.reasoning.is_empty()).then_some(resp.reasoning.as_str()),
+                            None,
+                        );
+                        final_output = partial;
+                    }
                     settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::ZERO).await;
                     handle.set_terminal("cancelled", final_output, None, &usage_tracker.snapshot());
                     return;
                 }
                 final_output = resp.content.trim().to_string();
-                let _ = db.append_message(
-                    &session_id,
-                    "assistant",
-                    Some(&final_output),
-                    None,
-                    None,
-                    None,
-                    None,
-                    resp.finish_reason.as_deref(),
-                    (!resp.reasoning.is_empty()).then_some(resp.reasoning.as_str()),
-                    None,
-                );
-                // 1.3 (11-12g): if the user sent a clarification while this reply was streaming, fold it
-                // directly into the SAME turn for a single coherent answer instead of stopping/restarting.
+                if !final_output.is_empty() {
+                    let _ = db.append_message(
+                        &session_id,
+                        "assistant",
+                        Some(&final_output),
+                        None,
+                        None,
+                        None,
+                        None,
+                        if resp.interrupted_by_steer { Some("interrupted_by_steer") } else { resp.finish_reason.as_deref() },
+                        (!resp.reasoning.is_empty()).then_some(resp.reasoning.as_str()),
+                        None,
+                    );
+                }
+                // 1.3 (11-12g + D-n4): if the user sent a clarification while this reply was streaming,
+                // `chat_with_resilience_interruptible` cut the first reply stream immediately; now fold the
+                // clarification directly into the SAME turn for a coherent answer!
                 if _step + 1 < profile.model.max_turns {
                     if let Some(steer) = drain_user_clarification(&handle) {
                         if !final_output.is_empty() {
                             let mut sep = Map::new();
                             sep.insert("delta".into(), json!("\n\n"));
                             handle.emit("message.delta", sep);
+                            messages.push(json!({"role": "assistant", "content": final_output}));
                         }
-                        messages.push(json!({"role": "assistant", "content": final_output}));
                         let wrapped = wrap_steer_message(&steer);
                         let _ = db.append_message(
                             &session_id,

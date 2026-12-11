@@ -57,6 +57,8 @@ class Install:
     progress_file: Optional[Path] = None
     # 1.3 (Alex): brand-new personal installs run directly on BipAgents' standalone Rust engine without Hermes Python.
     rust_agent: bool = False
+    # 1.3 (B-n3): fresh installs alongside an existing Hermes run directly in cohabitation mode (never touching ~/.hermes).
+    coexist_hermes: bool = False
 
     @property
     def hub_port(self) -> int:
@@ -121,6 +123,8 @@ def bridge_toml(inst: Install) -> str:
         lines.append("isolated = true")
     if inst.rust_agent:
         lines.append("rust_agent = true")
+    if inst.coexist_hermes:
+        lines.append("coexist_hermes = true")
     if inst.browser:
         first, count = browser_ports(inst.ports.base)
         lines += ["", "[browser]", "enabled = true", f"first_port = {first}", f"ports = {count}"]

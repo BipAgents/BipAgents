@@ -695,7 +695,7 @@ def restore(runner: Runner, record: Path, notes: Optional[List[str]] = None) -> 
     said = put_back_code(runner, data, record.parent)
     if said and notes is not None:
         notes.append(said)
-    if data.get("preexisting"):
+    if data.get("preexisting") and not data.get("coexist"):
         clean_profiles(runner, hermes_home(), data, record.parent / SNAPSHOT)
     return data if data.get("preexisting") else None
 

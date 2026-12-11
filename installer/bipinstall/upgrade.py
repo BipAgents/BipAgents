@@ -398,7 +398,11 @@ def _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config)
 
     # 3. Settings a fresh install now makes.
     if config:
-        for line in migrations.run(runner, own_hermes=own_hermes() or args.apply_to_my_hermes):
+        from . import bridgeconf as _bc
+        coexist_on = _bc.coexist_hermes_enabled(config)
+        # B-n2: in cohabitation mode, NEVER apply Hermes-only migrations even with `--apply-to-my-hermes`.
+        apply_hermes = (own_hermes() or args.apply_to_my_hermes) and not coexist_on
+        for line in migrations.run(runner, own_hermes=apply_hermes):
             low = line.lower()
             is_warning = any(
                 marker in low

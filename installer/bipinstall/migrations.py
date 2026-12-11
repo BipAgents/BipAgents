@@ -245,6 +245,9 @@ def hub_runs(runner: hermes.Runner, home: Path) -> str:
     background tasks, the Live and the routines together. Written through Hermes' own `config set` (that one key: every
     other setting stays) where it is absent or lower; a cap turned off (0) or set higher is left. Hermes reads it when
     its gateway starts: the running gateways restart once, their turns ended first, only when a hub changed."""
+    # B-n2: in cohabitation mode (or on the person's own Hermes), NEVER touch ~/.hermes/config.yaml or restart Hermes!
+    if _is_coexist_mode(home) or _is_preexisting_hermes(home):
+        return "your own Hermes is kept untouched in side-by-side mode"
     key, value = hermes.HUB_RUNS
     changed, env = [], runner.env
     for root in _hub_roots(home):
@@ -286,6 +289,9 @@ def hub_key(runner: hermes.Runner, home: Path) -> str:
     16): its API server never started, so none of its agents was ever served (a claim answered 502 « the setup could
     not finish »). Such a key, or none, is replaced by a new random one in ~/.hermes/.env, then the gateway restarted
     to listen. Nothing else reads the hub's key (the agents have their own); a good key is left as it is."""
+    # B-n2: in cohabitation mode (or on the person's own Hermes), NEVER touch ~/.hermes/.env or restart Hermes!
+    if _is_coexist_mode(home) or _is_preexisting_hermes(home):
+        return "your own Hermes is kept untouched in side-by-side mode"
     env = home / ".hermes" / ".env"
     if not (home / ".hermes" / "config.yaml").is_file():
         return "no Hermes of its own here: nothing to do"
@@ -797,6 +803,76 @@ def _is_preexisting_hermes(home: Path) -> bool:
         return False
 
 
+def _is_coexist_mode(home: Path) -> bool:
+    """True when BipAgents runs side-by-side in 1.3 cohabitation mode (`coexist_hermes = true`, or Rust + preexisting Hermes)."""
+    from . import bridgeconf
+    cfg = home / ".config" / "bipagents" / "bridge.toml"
+    if bridgeconf.coexist_hermes_enabled(cfg):
+        return True
+    return bridgeconf.rust_agent_enabled(cfg) and _is_preexisting_hermes(home)
+
+
+def seed_coexist_memory_baseline(data_dir: Path, profile_dir: Path, agent_name: str) -> None:
+    """A-1: fingerprint every existing MEMORY.md and USER.md entry at cohabitation switch/init time so
+    everything already present (including what BipAgents 1.2 wrote through Hermes) is trusted, while only
+    entries added or modified by Hermes afterwards count as 'read outside'."""
+    import hashlib
+    safe = "".join(c if (c.isalnum() or c in "-_") else "_" for c in agent_name)
+    out_dir = data_dir / "coexist-authored"
+    target = out_dir / f"{safe}.json"
+    if target.is_file():
+        return
+    digests = []
+    seen = set()
+    for fname in ("MEMORY.md", "USER.md"):
+        p = profile_dir / "memories" / fname
+        if not p.is_file():
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for entry in text.split("\n§\n"):
+            cleaned = entry.strip()
+            if not cleaned:
+                continue
+            d = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
+            if d not in seen:
+                seen.add(d)
+                digests.append(d)
+    out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = target.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(digests), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, target)
+
+
+def seed_all_coexist_baselines(home: Path, config_path: Path) -> None:
+    """Seed A-1 memory trust baselines for every agent configured in `bridge.toml`."""
+    from . import bridgeconf
+    try:
+        doc = bridgeconf.tomllib.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    data_dir = Path(os.path.expanduser(str(doc.get("data_dir") or (home / ".local" / "share" / "bipagents"))))
+    h_cfg = doc.get("hermes") if isinstance(doc.get("hermes"), dict) else {}
+    hub_home = Path(os.path.expanduser(str(h_cfg.get("home") or (home / ".hermes"))))
+    hub_url = str(h_cfg.get("hub_url") or "").rstrip("/")
+    agents = doc.get("agents") if isinstance(doc.get("agents"), dict) else {}
+    for name, a_cfg in agents.items():
+        if not isinstance(a_cfg, dict):
+            continue
+        if a_cfg.get("host_home"):
+            pdir = Path(os.path.expanduser(str(a_cfg["host_home"])))
+        elif a_cfg.get("hermes_home"):
+            pdir = Path(os.path.expanduser(str(a_cfg["hermes_home"])))
+        elif name == "default" or (hub_url and str(a_cfg.get("hermes_url") or "").rstrip("/") == hub_url):
+            pdir = hub_home
+        else:
+            pdir = hub_home / "profiles" / name
+        seed_coexist_memory_baseline(data_dir, pdir, name)
+
+
 def _prefers_french(home: Path) -> bool:
     """Best-effort UI language detection (FR vs EN) from bridge.toml or locale env.
     Defaults to English when locale env is unset/empty (POSIX/C locale)."""
@@ -938,6 +1014,10 @@ def switch_rust_keep_hermes(
             except Exception as exc:
                 say(f"note: could not restore older 1.2 config entries ({exc}); leaving your Hermes files as they are")
 
+        # 2.5 (A-1): Capture memory trust baseline at the exact moment of switch into cohabitation so
+        # pre-existing entries (including what BipAgents 1.2 wrote) are trusted and only later Hermes edits taint.
+        seed_all_coexist_baselines(home, config)
+
         # 3. Flip bridge.toml to Rust + coexist_hermes (NEVER stopping their Hermes!) and verify live.
         drain.until_quiet(what="bridge")
         try:
@@ -963,10 +1043,12 @@ def switch_rust_keep_hermes(
         mark([RUST_AGENT], runner)
         return (
             "BipAgents tourne maintenant avec son moteur autonome à côté de ton Hermes : "
-            "ton Hermes n'a pas été arrêté et ses réglages ont été remis comme avant BipAgents."
+            "ton Hermes n'a pas été arrêté et ses fichiers sur disque ont été remis comme avant BipAgents "
+            "(sa passerelle les relira automatiquement à son prochain redémarrage)."
             if _prefers_french(home)
             else "BipAgents now runs its standalone engine side by side with your Hermes: "
-                 "your Hermes was never stopped and its settings were restored as before BipAgents."
+                 "your Hermes was never stopped and its files on disk were restored as before BipAgents "
+                 "(its gateway will pick them up automatically on its next restart)."
         )
 
 
@@ -1551,20 +1633,26 @@ def pending() -> List[str]:
 def run(runner: hermes.Runner, home: Optional[Path] = None, own_hermes: bool = True) -> List[str]:
     """The pending ones, applied (or, on the person's own Hermes, only described). Returns what each did."""
     home = home or Path.home()
+    coexist = _is_coexist_mode(home)
+    preexisting = _is_preexisting_hermes(home)
     said: List[str] = []
+    warned_hermes_only = False
     for mid, apply in MIGRATIONS:
         if mid not in pending():
             continue
-        if not own_hermes and mid not in BRIDGE_ONLY:
+        # B-n2 + C-n5: in cohabitation mode, NEVER propose or apply Hermes-only migrations (even if
+        # `--apply-to-my-hermes` was passed!) and NEVER print the repeated Hermes-only notice.
+        if coexist and mid not in BRIDGE_ONLY:
+            continue
+        if (not own_hermes or (preexisting and mid != RUST_AGENT)) and mid not in BRIDGE_ONLY:
             if mid == RUST_AGENT:
                 said.append(_coexist_notice(home))
-            else:
+            elif not warned_hermes_only:
+                warned_hermes_only = True
                 said.append(
-                    "Un réglage réservé à Hermes n'a pas été appliqué à ton propre Hermes "
-                    "(optionnel : `bipagents update --apply-to-my-hermes`)."
+                    "Un réglage réservé à Hermes n'a pas été appliqué à ton propre Hermes."
                     if _prefers_french(home)
-                    else "A Hermes-only setting was not applied to your own Hermes "
-                         "(optional: `bipagents update --apply-to-my-hermes`)."
+                    else "A Hermes-only setting was not applied to your own Hermes."
                 )
             continue
         try:

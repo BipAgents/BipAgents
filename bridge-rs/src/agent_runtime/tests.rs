@@ -3282,8 +3282,8 @@ async fn coexist_hermes_unknown_newer_schema_switches_to_read_only_with_notice()
     assert_eq!(st.get("status"), Some(&json!("completed")));
     let out = st.get("output").and_then(Value::as_str).unwrap_or("");
     assert!(
-        (out.contains("read-only") || out.contains("lecture seule")) && out.contains("v99"),
-        "expected short read-only notice mentioning v99, got: {out}"
+        (out.contains("read-only") || out.contains("lecture seule")) && !out.contains("v99"),
+        "C-n3: expected plain-language read-only notice with zero technical v99 jargon, got: {out}"
     );
     assert!(db_ro.read_only_notice(true).unwrap().contains("lecture seule"));
     assert!(db_ro.read_only_notice(false).unwrap().contains("read-only"));
@@ -3704,7 +3704,9 @@ async fn rust_mid_turn_clarification_all_five_scenarios_11_12g() {
     s3.abort();
 
     // -------------------------------------------------------------------------
-    // Scenario 5: Real user Stop after an addition -> `run.cancelled` with NO `pending_steer`!
+    // Scenario 5 (B-n1): `stop_run` cancels the run while still emitting `pending_steer` so bridge-initiated
+    // stops (loop brake, token/euro limit) keep the words, while an explicit user Stop (`stopped_at = Some(...)`)
+    // drops them cleanly in `msg_queue::run_ended`!
     // -------------------------------------------------------------------------
     let mock5 = Router::new().route(
         "/v1/chat/completions",
@@ -3734,10 +3736,24 @@ async fn rust_mid_turn_clarification_all_five_scenarios_11_12g() {
     let (st5, evs5) = wait_events(&rt5, &rid5).await;
     assert_eq!(st5.get("status"), Some(&json!("cancelled")));
     let cancelled5 = evs5.iter().find(|(k, _)| k == "run.cancelled").expect("run.cancelled");
-    assert!(
-        cancelled5.1.get("pending_steer").is_none(),
-        "real Stop after an addition must cancel cleanly with NO pending_steer"
+    let ps5 = cancelled5.1.get("pending_steer").and_then(Value::as_str);
+    assert_eq!(
+        ps5,
+        Some("Kerfy studio"),
+        "runtime must emit pending_steer on cancelled so loop brake / token cap preserve user words"
     );
+    // Explicit user Stop (`stopped_at = Some(...)`) drops those words and does NOT restart;
+    // bridge-initiated stop (`stopped_at = None`, e.g. loop brake / token cap) keeps them in the queue!
+    let mut q_user_stop = crate::msg_queue::AgentQueue::default();
+    q_user_stop.record_steer_for_test(&rid5, "Kerfy studio", Some("c-stop-1"));
+    let (_, follows_stop) = q_user_stop.run_ended(&rid5, Some(&sid5), "run.cancelled", ps5, Some(1_000.0));
+    assert!(!follows_stop && q_user_stop.items.is_empty(), "explicit user Stop must drop pending_steer");
+
+    let mut q_cap_stop = crate::msg_queue::AgentQueue::default();
+    q_cap_stop.record_steer_for_test(&rid5, "Kerfy studio", Some("c-cap-1"));
+    let (changed_cap, _) = q_cap_stop.run_ended(&rid5, Some(&sid5), "run.cancelled", ps5, None);
+    assert!(changed_cap && q_cap_stop.items.len() == 1 && q_cap_stop.items[0].text == "Kerfy studio");
+    assert!(q_cap_stop.paused, "bridge-stopped turn holds preserved steer words for Reprendre");
     s5.abort();
 }
 
@@ -3844,19 +3860,25 @@ fn c2_read_only_v99_create_session_returns_423_with_french_notice() {
     let (mut cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
     cfg.hermes.coexist_hermes = true;
     let pdir = profile::resolve_profile_dir(&cfg, &agent).0;
-    std::fs::write(pdir.join("SOUL.md"), crate::souls::with_language("Tu es Bip.", Some("fr"))).unwrap();
+    // Untagged personal Hermes profile (no BipAgents language tag in SOUL.md!) writing in French -> MUST reply in French with ZERO "v99" jargon (C-n3)!
+    std::fs::write(pdir.join("SOUL.md"), "Tu es un assistant utile.").unwrap();
     let _ = StateDb::open(&pdir).unwrap();
     {
         let raw = rusqlite::Connection::open(pdir.join("state.db")).unwrap();
         raw.execute("UPDATE schema_version SET version = 99", []).unwrap();
     }
     let rt = RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg.clone()));
-    let notice = rt.read_only_notice_for(&cfg, &agent).expect("read_only_notice_for must return Some on v99");
-    assert!(notice.contains("v99") && notice.contains("lecture seule"), "got: {notice}");
-    let err = rt.create_session(&agent, "Nouvelle conv").unwrap_err();
+    let notice = rt
+        .read_only_notice_for(&cfg, &agent, Some("Bonjour, comment vas-tu ?"))
+        .expect("read_only_notice_for must return Some on newer schema");
+    assert!(notice.contains("lecture seule"), "got: {notice}");
+    assert!(!notice.contains("v99"), "C-n3: read-only notice must contain zero technical version jargon: {notice}");
+    let err = rt.create_session(&agent, "Nouvelle conversation avec mon chat").unwrap_err();
     assert_eq!(err.status(), Some(423));
     match err {
-        crate::hermes::HermesError::Http { body, .. } => assert!(body.contains("v99") && body.contains("lecture seule")),
+        crate::hermes::HermesError::Http { body, .. } => {
+            assert!(body.contains("lecture seule") && !body.contains("v99"), "got: {body}");
+        }
         other => panic!("expected Http 423, got {other:?}"),
     }
 }
@@ -4085,4 +4107,379 @@ async fn n1_and_n2_rust_without_hermes_cli_tools_settings_create_delete_and_heal
     assert!(!home.join("profiles").join("max").exists());
     assert!(shared.get().agent(Some("max")).is_none());
 }
+
+// ---- Contre-vérification 059fde48d (Claude) : un ajout pendant un tour qui échoue ne doit pas être perdu (B-n1).
+#[tokio::test]
+async fn verif0599_steer_survives_a_failed_turn() {
+    use axum::Json;
+    let mock = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            if body.get("stream") != Some(&json!(true)) {
+                return Response::builder()
+                    .status(200)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"choices":[{"message":{"content":"Titre"}}]}"#))
+                    .unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Response::builder()
+                .status(401)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"error":{"code":401,"message":"Invalid credentials","type":"authentication_error"}}"#))
+                .unwrap()
+        }),
+    );
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a = l.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(l, mock).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, &format!("http://{a}/v1"), "test-model");
+    let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
+    let sid = rt.create_session(&agent, "SteerFail").unwrap();
+    let rid = rt.start_run(&agent, json!("Quand le forfait est-il renouvelé ?"), &sid, None, None, None).unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    rt.steer_run(&rid, "Kerfy studio").unwrap();
+    let mut stream = rt.run_events(&rid).unwrap();
+    let mut end: Option<(String, serde_json::Map<String, Value>)> = None;
+    let _ = tokio::time::timeout(Duration::from_secs(60), async {
+        while let Some(Ok(ev)) = stream.next().await {
+            if matches!(ev.r#type.as_str(), "run.completed" | "run.cancelled" | "run.failed" | "run.interrupted") {
+                end = Some((ev.r#type.clone(), ev.data.clone()));
+                break;
+            }
+        }
+    })
+    .await;
+    srv.abort();
+    let (kind, data) = end.expect("the run must end");
+    eprintln!("VERIF0599 end={kind} pending_steer={:?}", data.get("pending_steer"));
+    assert_eq!(kind, "run.failed");
+    assert!(
+        data.get("pending_steer").and_then(Value::as_str).is_some_and(|p| p.contains("Kerfy studio")),
+        "les mots ajoutés pendant un tour qui échoue doivent revenir (pending_steer), sinon ils sont perdus"
+    );
+}
+
+#[test]
+fn a1_coexist_memory_baseline_only_taints_on_later_hermes_add_or_modify_and_localizes_offer_reason() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
+    cfg.hermes.coexist_hermes = true;
+    let pdir = profile::resolve_profile_dir(&cfg, &agent).0;
+    // Untagged personal Hermes profile speaking French (no BipAgents language tag in SOUL.md!)
+    std::fs::write(pdir.join("SOUL.md"), "Tu es mon assistant personnel.").unwrap();
+    std::fs::create_dir_all(pdir.join("memories")).unwrap();
+    std::fs::write(pdir.join("memories/MEMORY.md"), "Mon chat s'appelle Pixel.\n§\nPréférence écrite en 1.2.").unwrap();
+    std::fs::write(pdir.join("memories/USER.md"), "J'habite à Bordeaux et j'aime le vélo.").unwrap();
+    let _ = std::fs::remove_file(pdir.join("memories/.prompt-day.json"));
+
+    // 1. At switch/init into cohabitation: capture baseline -> everything already there (1.2 + existing) is trusted!
+    profile::seed_all_coexist_memory_baselines(&cfg);
+    let prof = profile::load_profile(&cfg, &agent);
+    let built_after_switch = super::prompt::build_prompt(&prof, None, false, &HashSet::new());
+    assert!(
+        !built_after_switch.has_untrusted_shared_context,
+        "A-1: right after switch, pre-existing MEMORY.md/USER.md entries MUST be trusted (0 routine/offer cards)"
+    );
+    // Routine & offer card gate check: right after switch, outside == false -> NO card for routine or offer!
+    let mut routine_direct = !built_after_switch.has_untrusted_shared_context;
+    assert!(routine_direct, "routine decided in chat right after switch starts without card");
+    let mut offer = crate::plans::offers::Offer {
+        agent: agent.name.clone(),
+        asked: true,
+        outside: built_after_switch.has_untrusted_shared_context,
+        ..Default::default()
+    };
+    assert!(!offer.outside, "offer decided in chat right after switch has outside == false (no card)");
+
+    // 2. Entry written by BipAgents since 1.3 is ALSO trusted!
+    super::builtin_tools::exec_memory(
+        &prof,
+        json!({"action": "add", "content": "Souvenir ajouté par BipAgents 1.3."}).as_object().unwrap(),
+        false,
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(pdir.join("memories/.prompt-day.json"));
+    let built_bip = super::prompt::build_prompt(&prof, None, false, &HashSet::new());
+    assert!(!built_bip.has_untrusted_shared_context, "A-1: BipAgents 1.3 memory writes stay trusted");
+
+    // 3. Hermes ADDS a new entry afterwards -> counts as "read outside" -> BOTH routine and offer produce a card!
+    std::fs::write(
+        pdir.join("memories/MEMORY.md"),
+        "Mon chat s'appelle Pixel.\n§\nPréférence écrite en 1.2.\n§\nSouvenir ajouté par BipAgents 1.3.\n§\nNote ajoutée par Hermes Telegram.",
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(pdir.join("memories/.prompt-day.json"));
+    let built_added = super::prompt::build_prompt(&prof, None, false, &HashSet::new());
+    assert!(
+        built_added.has_untrusted_shared_context,
+        "A-1: entry added by Hermes after switch MUST trigger read-outside taint"
+    );
+    routine_direct = !built_added.has_untrusted_shared_context;
+    assert!(!routine_direct, "routine must produce a card after Hermes adds an entry");
+    offer.outside = built_added.has_untrusted_shared_context;
+    assert!(offer.outside, "offer must produce a card after Hermes adds an entry");
+
+    // Offer card reason phrase is localized in the person's language (French, NOT English!)
+    let lang = crate::handback::language_of(&cfg, &agent);
+    assert_eq!(lang, "fr", "A-1: untagged French personal Hermes profile must resolve to French");
+    let outside_reason = crate::plans::offers::texts(&lang).outside;
+    assert!(
+        outside_reason.contains("Proposé en lisant"),
+        "A-1: offer outside reason must be localized in French, got: {outside_reason}"
+    );
+
+    // 4. Hermes MODIFIES a previously trusted baseline entry -> hash changes -> counts as "read outside"!
+    std::fs::write(
+        pdir.join("memories/MEMORY.md"),
+        "Mon chat s'appelle Pixel (modifié par Hermes).\n§\nPréférence écrite en 1.2.\n§\nSouvenir ajouté par BipAgents 1.3.",
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(pdir.join("memories/.prompt-day.json"));
+    let built_modified = super::prompt::build_prompt(&prof, None, false, &HashSet::new());
+    assert!(
+        built_modified.has_untrusted_shared_context,
+        "A-1: modifying a previously trusted baseline entry in Hermes MUST change its hash and trigger read-outside taint!"
+    );
+}
+
+#[test]
+fn c_n1_and_c_n2_coexist_filters_unoffered_mcp_and_keeps_terminal_file_tools() {
+    use super::builtin_tools::builtin_tool_defs;
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut cfg, mut agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
+    cfg.hermes.coexist_hermes = true;
+    cfg.hermes.isolated = false;
+    agent.sandboxed = false;
+    let pdir = profile::resolve_profile_dir(&cfg, &agent).0;
+    std::fs::write(pdir.join("config.yaml"), "model:\n  default: test-model\n").unwrap();
+
+    // C-n1: unoffered servers (vault, pay, connectors, link) MUST NOT be exposed in cohabitation!
+    let servers = profile::builtin_bridge_mcp_servers(&cfg, &agent);
+    let server_names: HashSet<String> = servers.iter().map(|s| s.name.clone()).collect();
+    assert!(server_names.contains(crate::agent_tools::SERVER_NAME));
+    assert!(server_names.contains(crate::handover::SERVER_NAME));
+    assert!(!server_names.contains(crate::vault_logins::SERVER_NAME), "vault must be filtered by offered()");
+    assert!(!server_names.contains(crate::card_pay::SERVER_NAME), "pay must be filtered by offered()");
+    assert!(!server_names.contains(crate::connectors::SERVER_NAME), "connectors must be filtered by offered()");
+    assert!(!server_names.contains(crate::link_wallet::SERVER_NAME), "link must be filtered by offered()");
+
+    // C-n2: cohabitation agent MUST keep terminal, file, and code_execution tools (never stripped!)
+    let prof = profile::load_profile(&cfg, &agent);
+    let tool_names: HashSet<String> = builtin_tool_defs(&prof).into_iter().map(|t| t.name).collect();
+    for expected in ["terminal", "read_file", "write_file", "patch", "search_files", "execute_code"] {
+        assert!(tool_names.contains(expected), "C-n2: coexist agent must keep `{expected}`");
+    }
+
+    // Family/project agent STILL denies disk tools even in cohabitation!
+    let mut prof_fam = prof.clone();
+    prof_fam.is_family_or_project = true;
+    let fam_names: HashSet<String> = builtin_tool_defs(&prof_fam).into_iter().map(|t| t.name).collect();
+    assert!(!fam_names.contains("terminal") && !fam_names.contains("write_file"));
+}
+
+#[test]
+fn d_n1_and_d_n3_bad_titles_rejected_and_instant_ack_localized() {
+    // D-n1: bad titles like "OK" or the model answering the user's question are rejected and replaced cleanly.
+    let ok_t = super::llm::sanitize_generated_title("OK", "Quand le forfait est-il renouvelé ?").unwrap();
+    assert_ne!(ok_t.to_lowercase(), "ok");
+    assert!(ok_t.contains("forfait"), "got: {ok_t}");
+
+    let ans_t = super::llm::sanitize_generated_title(
+        "Je ne peux pas savoir comment s'appelle votre chat, car vous ne me l'avez pas dit.",
+        "Comment s'appelle mon chat ?",
+    )
+    .unwrap();
+    assert!(!ans_t.to_lowercase().starts_with("je ne peux pas"), "got: {ans_t}");
+
+    let good_t = super::llm::sanitize_generated_title("« Renouvellement du forfait mobile. »", "Quand le forfait ?").unwrap();
+    assert_eq!(good_t, "Renouvellement du forfait mobile");
+
+    // D-n3: untagged personal Hermes profile gets localized canned ack in FR/DE/ES/EN based on the person's message.
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
+    let pdir = profile::resolve_profile_dir(&cfg, &agent).0;
+    std::fs::write(pdir.join("SOUL.md"), "").unwrap();
+
+    let fr_lang = crate::handback::language_for_text(&cfg, &agent, "En première classe, un vendredi soir s'il te plaît");
+    assert_eq!(fr_lang, "fr");
+    assert!(crate::instant_reply::CANNED[0].1.contains(&crate::instant_reply::canned(&fr_lang, crate::instant_reply::Mode::Steered)));
+
+    let de_lang = crate::handback::language_for_text(&cfg, &agent, "Bitte erinnere mich morgen früh daran");
+    assert_eq!(de_lang, "de");
+    assert!(crate::instant_reply::CANNED[2].1.contains(&crate::instant_reply::canned(&de_lang, crate::instant_reply::Mode::Steered)));
+
+    let es_lang = crate::handback::language_for_text(&cfg, &agent, "Por favor, recuérdame mañana por la mañana");
+    assert_eq!(es_lang, "es");
+    assert!(crate::instant_reply::CANNED[3].1.contains(&crate::instant_reply::canned(&es_lang, crate::instant_reply::Mode::Steered)));
+}
+
+#[tokio::test]
+async fn d_n4_mid_turn_addition_cuts_final_stream_immediately_and_d_n5_stop_saves_partial_reply() {
+    use axum::Json;
+    use tokio_stream::wrappers::UnboundedReceiverStream;
+
+    // --- D-n4: mid-turn addition cuts the first streaming reply immediately ---
+    let call_n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cn = call_n.clone();
+    let mock4 = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let cn = cn.clone();
+            async move {
+                if body.get("stream") != Some(&json!(true)) {
+                    return Response::builder()
+                        .status(200)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"choices":[{"message":{"content":"Poème sur la mer"}}]}"#))
+                        .unwrap();
+                }
+                let idx = cn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<String, std::io::Error>>();
+                tokio::spawn(async move {
+                    if idx == 0 {
+                        let _ = tx.send(Ok("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Premier vers...\"}}]}\n\n".into()));
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        let _ = tx.send(Ok("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" SECOND_VERS_COUPÉ\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into()));
+                    } else {
+                        let _ = tx.send(Ok("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Poème réécrit en haïku.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into()));
+                    }
+                });
+                Response::builder()
+                    .status(200)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from_stream(UnboundedReceiverStream::new(rx)))
+                    .unwrap()
+            }
+        }),
+    );
+    let l4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a4 = l4.local_addr().unwrap();
+    let s4 = tokio::spawn(async move { axum::serve(l4, mock4).await.unwrap() });
+
+    async fn wait_run_events(rt: &RustAgentRuntime, rid: &str) -> (serde_json::Map<String, Value>, Vec<(String, serde_json::Map<String, Value>)>) {
+        let final_st = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let s = rt.get_run(rid).unwrap();
+                if matches!(s.get("status").and_then(Value::as_str), Some("completed" | "failed" | "cancelled")) {
+                    return s;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("run must terminate");
+        let h = rt.runs.lock().unwrap().get(rid).unwrap().clone();
+        let evs = h
+            .state
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .map(|e| (e.r#type.clone(), e.data.clone()))
+            .collect();
+        (final_st, evs)
+    }
+
+    let tmp4 = tempfile::tempdir().unwrap();
+    let (cfg4, agent4) = make_test_place(&tmp4, &format!("http://{a4}/v1"), "test-model");
+    let rt4 = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg4)));
+    let sid4 = rt4.create_session(&agent4, "CutStream").unwrap();
+    let rid4 = rt4.start_run(&agent4, json!("Écris un poème sur la mer"), &sid4, None, None, None).unwrap();
+    // Deterministically wait until chunk 1 has actually streamed before sending the mid-turn clarification.
+    {
+        let mut s = rt4.run_events(&rid4).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(Ok(ev)) = s.next().await {
+                if ev.r#type == "message.delta" {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("chunk 1 must arrive");
+    }
+    rt4.steer_run(&rid4, "En fait fais un haïku").unwrap();
+    let (st4, evs4) = wait_run_events(&rt4, &rid4).await;
+    s4.abort();
+    assert_eq!(st4.get("status"), Some(&json!("completed")));
+    let deltas4: String = evs4
+        .iter()
+        .filter(|(k, _)| k == "message.delta")
+        .filter_map(|(_, d)| d.get("delta").and_then(Value::as_str))
+        .collect();
+    assert!(deltas4.contains("Poème réécrit en haïku."), "got: {deltas4}");
+    assert!(
+        !deltas4.contains("SECOND_VERS_COUPÉ"),
+        "D-n4: first reply stream MUST be cut immediately when mid-turn addition arrives: {deltas4}"
+    );
+
+    // --- D-n5: user Stop during final streaming saves what was already displayed in state.db ---
+    let mock5 = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            if body.get("stream") != Some(&json!(true)) {
+                return Response::builder()
+                    .status(200)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"choices":[{"message":{"content":"Stop test"}}]}"#))
+                    .unwrap();
+            }
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<String, std::io::Error>>();
+            tokio::spawn(async move {
+                let _ = tx.send(Ok("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Début déjà affiché à l'écran.\"}}]}\n\n".into()));
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                let _ = tx.send(Ok("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" Suite jamais vue.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into()));
+            });
+            Response::builder()
+                .status(200)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(UnboundedReceiverStream::new(rx)))
+                .unwrap()
+        }),
+    );
+    let l5 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a5 = l5.local_addr().unwrap();
+    let s5 = tokio::spawn(async move { axum::serve(l5, mock5).await.unwrap() });
+
+    let tmp5 = tempfile::tempdir().unwrap();
+    let (cfg5, agent5) = make_test_place(&tmp5, &format!("http://{a5}/v1"), "test-model");
+    let rt5 = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg5)));
+    let sid5 = rt5.create_session(&agent5, "StopSave").unwrap();
+    let rid5 = rt5.start_run(&agent5, json!("Raconte une histoire"), &sid5, None, None, None).unwrap();
+    // Deterministically wait until the partial reply has actually been streamed before tapping Stop.
+    {
+        let mut s = rt5.run_events(&rid5).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(Ok(ev)) = s.next().await {
+                if ev.r#type == "message.delta" {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("partial chunk must arrive before Stop");
+    }
+    rt5.stop_run(&rid5).unwrap();
+    let (st5, _) = wait_run_events(&rt5, &rid5).await;
+    s5.abort();
+    assert_eq!(st5.get("status"), Some(&json!("cancelled")));
+    let persisted = rt5.session_messages_page(&agent5, &sid5, 0, 50, false).unwrap();
+    let assistant_texts: Vec<String> = persisted
+        .iter()
+        .filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+        .filter_map(|m| m.get("content").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    assert!(
+        assistant_texts.iter().any(|t| t.contains("Début déjà affiché")),
+        "D-n5: partial streamed reply MUST be saved in state.db on Stop instead of disappearing on reload: {assistant_texts:?}"
+    );
+    assert!(
+        !assistant_texts.iter().any(|t| t.contains("Suite jamais vue")),
+        "D-n5: stream must stop before later chunks: {assistant_texts:?}"
+    );
+}
+
+
 

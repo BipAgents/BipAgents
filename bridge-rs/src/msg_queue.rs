@@ -177,6 +177,17 @@ pub struct AgentQueue {
     steers: Vec<Steer>,
 }
 
+#[cfg(test)]
+impl AgentQueue {
+    pub(crate) fn record_steer_for_test(&mut self, run_id: &str, text: &str, client_id: Option<&str>) {
+        self.steers.push(Steer {
+            run_id: run_id.to_string(),
+            text: text.to_string(),
+            client_id: client_id.map(str::to_string),
+        });
+    }
+}
+
 impl AgentQueue {
     /// What the apps read.
     pub fn snapshot(&self, agent: &str) -> Value {
@@ -239,11 +250,17 @@ impl AgentQueue {
                 self.runs.remove(s);
             }
         }
-        // words steered through the bridge that the turn never took: first in line
+        // words steered through the bridge that the turn never took: first in line.
+        // B-n1: drop queued steer words ONLY on an explicit user Stop (`stopped_at.is_some()`); keep them on
+        // completed turns, failed turns (401/429/credit/network), loop-brake stops, and token/euro limit stops.
         let steered: Vec<Steer> = self.steers.iter().filter(|s| s.run_id == run_id).cloned().collect();
         self.steers.retain(|s| s.run_id != run_id);
         // a first message's line note steered beside the turn and never read is not the person's (instant_reply.rs)
-        let pending_steer = pending_steer.map(crate::instant_reply::without_first_note);
+        let pending_steer = if stopped_at.is_some() {
+            None
+        } else {
+            pending_steer.map(crate::instant_reply::without_first_note)
+        };
         if let (Some(s), Some(pending)) = (session.as_deref(), pending_steer.as_deref().map(str::trim).filter(|p| !p.is_empty())) {
             if let Some(first) = steered.iter().find(|t| pending.contains(t.text.trim())) {
                 // shown without the bridge's note to the agent (instant_reply.rs), which still goes with the words
@@ -1247,6 +1264,31 @@ mod tests {
         q.run_ended("r3", Some("s1"), "run.completed", Some(&steer), None);
         assert_eq!(q.items[0].text, "sans gluten");
         assert_eq!(q.items[0].input, Some(Value::String(steer)));
+    }
+
+    #[test]
+    fn b_n1_pending_steer_dropped_only_on_explicit_user_stop() {
+        // Explicit user Stop (`stopped_at = Some(...)`): drop pending_steer so nothing restarts or lingers.
+        let mut q = AgentQueue::default();
+        q.record_steer_for_test("r1", "Kerfy studio", Some("c-1"));
+        let (_, follows) = q.run_ended("r1", Some("s1"), "run.cancelled", Some("Kerfy studio"), Some(1_000.0));
+        assert!(!follows && q.items.is_empty(), "explicit user Stop must drop queued steer words");
+
+        // Failed turn (`run.failed`, `stopped_at = None`): preserve pending_steer first in line, paused for Reprendre.
+        let mut q = AgentQueue::default();
+        q.record_steer_for_test("r2", "Kerfy studio", Some("c-2"));
+        let (changed, follows) = q.run_ended("r2", Some("s1"), "run.failed", Some("Kerfy studio"), None);
+        assert!(changed && !follows && q.paused);
+        assert_eq!(q.items.len(), 1);
+        assert_eq!(q.items[0].text, "Kerfy studio");
+
+        // Bridge-initiated stop (loop brake or token/euro cap: `run.cancelled`, `stopped_at = None`): preserve words!
+        let mut q = AgentQueue::default();
+        q.record_steer_for_test("r3", "Kerfy studio", Some("c-3"));
+        let (changed, follows) = q.run_ended("r3", Some("s1"), "run.cancelled", Some("Kerfy studio"), None);
+        assert!(changed && !follows && q.paused);
+        assert_eq!(q.items.len(), 1);
+        assert_eq!(q.items[0].text, "Kerfy studio");
     }
 
     #[test]

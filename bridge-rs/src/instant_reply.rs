@@ -562,7 +562,7 @@ pub fn first(state: &AppState, agent: &AgentConfig, thread: &Thread, client_id: 
         let config = state.config();
         let asked = async {
             let call = line_call(&config, &agent)?;
-            let lang = crate::handback::language_of(&config, &agent);
+            let lang = crate::handback::language_for_text(&config, &agent, &words);
             // the person's own lines only (Relecture 2): the agent's replies quote web pages and mails, never read here
             let lines = last_lines(&state, &agent, &thread, &client_id, true).await;
             let shown = if agent.display_name.is_empty() { agent.name.clone() } else { agent.display_name.clone() };
@@ -937,7 +937,9 @@ pub fn answer(state: &AppState, agent: &AgentConfig, thread: &Thread, client_id:
     tokio::spawn(async move {
         let started = Instant::now();
         let config = state.config();
-        let lang = crate::handback::language_of(&config, &agent);
+        // D-n3: detect language from the person's message first so an untagged personal Hermes profile
+        // speaks the person's language (FR/EN/DE/ES/NL) even for canned fallback replies.
+        let lang = crate::handback::language_for_text(&config, &agent, &words);
         let asked = async {
             let model = crate::mail_scan::model_of(&config, &agent).ok()?;
             let call = Call { base_url: model["base_url"].clone(), key: model["key"].clone(), model: model["model"].clone() };

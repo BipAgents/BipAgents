@@ -673,8 +673,8 @@ impl HermesClient {
 
     /// C2: if `agent` uses the Rust engine and its `state.db` is read-only (unknown newer Hermes schema),
     /// returns the localized notice so `threads/send.rs` fails cleanly before inserting a `thread_sends` row.
-    pub fn read_only_notice(&self, config: &crate::config::Config, agent: &AgentConfig) -> Option<String> {
-        self.rust_for(agent)?.read_only_notice_for(config, agent)
+    pub fn read_only_notice(&self, config: &crate::config::Config, agent: &AgentConfig, user_text: Option<&str>) -> Option<String> {
+        self.rust_for(agent)?.read_only_notice_for(config, agent, user_text)
     }
 
     fn rust_for(&self, agent: &AgentConfig) -> Option<&std::sync::Arc<crate::agent_runtime::RustAgentRuntime>> {

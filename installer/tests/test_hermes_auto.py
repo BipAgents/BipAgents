@@ -362,10 +362,12 @@ def test_refused_fixes_are_respected(checkout, capsys):
     assert hermes_auto.follow(checkout.config, Runner()) is True and checkout.runs
 
 
-def test_the_installer_does_not_ask_after_fixes_were_refused():
+def test_the_installer_does_not_enable_hermes_auto_on_existing_hermes():
     import inspect
     from bipinstall import __main__ as cli
-    assert "follow = False if declined else hermes_follows(args)" in inspect.getsource(cli.install_on_existing)
+    src = inspect.getsource(cli.install_on_existing)
+    assert "hermes_follows" not in src
+    assert "hermes_auto.choose" not in src
 
 
 def test_an_update_cut_half_way_is_put_back_first(checkout, monkeypatch, capsys):

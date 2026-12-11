@@ -37,6 +37,51 @@ pub enum SandboxMode {
     ExpertUnsandboxed,
 }
 
+/// Detects an installed container runtime binary (`podman` preferred, then `docker`) on PATH or standard paths.
+pub fn detect_container_binary() -> Option<String> {
+    for candidate in ["podman", "docker"] {
+        if let Ok(path_env) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_env) {
+                let p = dir.join(candidate);
+                if p.is_file() {
+                    return Some(candidate.to_string());
+                }
+            }
+        }
+        for fixed in ["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"] {
+            if Path::new(fixed).join(candidate).is_file() {
+                return Some(format!("{fixed}/{candidate}"));
+            }
+        }
+    }
+    None
+}
+
+/// Checks whether a container sandbox runtime (`podman` or `docker`) is installed AND the configured sandbox image
+/// is available locally (C-n2: automatically sandbox existing 1.2/coexist profiles when Podman/Docker is present,
+/// or fall back cleanly to local execution with risk confirmation when absent).
+pub fn container_sandbox_available(binary: &str, image: &str) -> bool {
+    if binary.trim().is_empty() || image.trim().is_empty() {
+        return false;
+    }
+    let is_docker = Path::new(binary)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("docker"));
+    let args: &[&str] = if is_docker {
+        &["image", "inspect", image]
+    } else {
+        &["image", "exists", image]
+    };
+    std::process::Command::new(binary)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// Resolves the mandatory sandbox mode for this execution environment.
 /// Fails closed on any unknown `terminal.backend` (Claude Finding #2).
 /// On the all-included offer (`on_offer()`) or `config.cloud`, expert unsandboxed mode is NEVER permitted.
@@ -52,6 +97,24 @@ pub fn resolve_sandbox_mode(config: &Config, profile: &LoadedProfile) -> Result<
     }
     if cfg!(target_os = "macos") && !wants_container {
         return Ok(SandboxMode::MacSeatbelt);
+    }
+    // C-n2: For self-hosted personal agents that had terminal/file tools in 1.2 (cohabitation or `hermes-*`
+    // composite toolset) without an explicit container backend: put them in the container sandbox whenever
+    // Podman or Docker + the sandbox image are present; otherwise keep terminal/file tools locally as in 1.2
+    // (with `is_risky_command` approval confirmation). Never allowed on hosted/offer/isolated/family/project places!
+    let had_12_disk_tools = profile.coexist_hermes
+        || profile.enabled_toolsets.iter().any(|t| t.starts_with("hermes-"));
+    if !is_hosted
+        && !wants_container
+        && !profile.sandboxed
+        && !profile.isolated
+        && !profile.is_family_or_project
+        && had_12_disk_tools
+    {
+        if container_sandbox_available(&profile.terminal.docker_binary, &profile.terminal.docker_image) {
+            return Ok(SandboxMode::Podman);
+        }
+        return Ok(SandboxMode::ExpertUnsandboxed);
     }
     Ok(SandboxMode::Podman)
 }

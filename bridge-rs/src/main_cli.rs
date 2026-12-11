@@ -322,6 +322,7 @@ pub fn main(argv: Vec<String>) -> i32 {
     // browser` into their config). « Navigateur rapide » writes the browser's entries when they turn it on.
     if config.hermes.coexist_hermes {
         crate::profile_files::set_coexist_hermes(crate::profile_files::hands_off_home(&config));
+        crate::agent_runtime::profile::seed_all_coexist_memory_baselines(&config);
     } else {
         crate::profile_files::set_hands_off(crate::profile_files::hands_off_home(&config));
     }

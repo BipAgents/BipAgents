@@ -440,3 +440,156 @@ def test_hermes_bench_version_only_detects_rust_when_engine_is_rust():
     bench_src = (ROOT / "scripts" / "release-battery" / "hermes_bench.py").read_text(encoding="utf-8")
     assert 'bhealth.get("engine") == "rust"' in bench_src
     assert 'bhealth.get("engine_ready") is not None' not in bench_src
+
+
+def test_b_n2_c_n5_coexist_never_runs_or_proposes_hermes_migrations_or_restarts_gateway(tmp_path, monkeypatch):
+    """B-n2 + C-n5: in cohabitation mode, Hermes-only migrations (`hub_key`, `hub_runs`, etc.) are NEVER
+    proposed or applied (even with `own_hermes=True` / `--apply-to-my-hermes`), `~/.hermes/.env` and
+    `~/.hermes/config.yaml` stay byte-identical, the Hermes gateway is NEVER restarted, and the repeated
+    'Un réglage réservé à Hermes…' line never appears."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LANG", "fr_FR.UTF-8")
+    monkeypatch.setattr(migrations, "STATE", tmp_path / ".local" / "state" / "bipagents" / "migrations.json")
+
+    h_home = tmp_path / ".hermes"
+    h_home.mkdir(parents=True)
+    env_before = "OPENAI_API_KEY=sk-user-only\n"
+    cfg_before = "model:\n  default: glm-5.3-flash\n"
+    (h_home / ".env").write_text(env_before, encoding="utf-8")
+    (h_home / "config.yaml").write_text(cfg_before, encoding="utf-8")
+
+    cfg_dir = tmp_path / ".config" / "bipagents"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / existing.RECORD).write_text(json.dumps({"preexisting": True, "coexist": True, "home": str(h_home)}))
+    (cfg_dir / "bridge.toml").write_text(
+        f'bridge_key = "k"\n[hermes]\nhome = "{h_home}"\nrust_agent = true\ncoexist_hermes = true\n',
+        encoding="utf-8",
+    )
+
+    ran = []
+    runner = hermes.Runner()
+    runner.run = lambda cmd, **kw: ran.append(list(cmd) if isinstance(cmd, (list, tuple)) else [str(cmd)]) or ""
+
+    # Even with own_hermes=True (simulating `--apply-to-my-hermes`), nothing Hermes-only runs or prints!
+    other_bridge = [mid for mid, _ in migrations.MIGRATIONS if mid in migrations.BRIDGE_ONLY]
+    migrations.mark(other_bridge, runner)
+    said = migrations.run(runner, tmp_path, own_hermes=True)
+    assert said == [], f"expected zero Hermes-only lines in coexist mode, got: {said}"
+    assert not any("apply-to-my-hermes" in s or "réservé à Hermes" in s for s in said)
+
+    # Direct calls to hub_key / hub_runs also refuse to touch ~/.hermes or restart gateways!
+    migrations.hub_key(runner, tmp_path)
+    migrations.hub_runs(runner, tmp_path)
+    assert (h_home / ".env").read_text(encoding="utf-8") == env_before
+    assert (h_home / "config.yaml").read_text(encoding="utf-8") == cfg_before
+    assert ran == [], f"must never invoke systemctl/launchctl/hermes in coexist mode, got: {ran}"
+
+    # Pre-switch 1.2 existing Hermes: multiple pending Hermes-only migrations produce AT MOST 1 notice (never 4x),
+    # and never suggest `--apply-to-my-hermes`.
+    (cfg_dir / "bridge.toml").write_text(
+        f'bridge_key = "k"\n[hermes]\nhome = "{h_home}"\nrust_agent = false\n',
+        encoding="utf-8",
+    )
+    said_pre = migrations.run(runner, tmp_path, own_hermes=False)
+    hermes_only_lines = [s for s in said_pre if "réservé à Hermes" in s or "Hermes-only" in s]
+    assert len(hermes_only_lines) == 1, f"C-n5: must emit at most 1 notice, never 4x: {said_pre}"
+    assert all("--apply-to-my-hermes" not in s for s in said_pre), said_pre
+
+
+def test_b_n3_fresh_install_alongside_existing_hermes_goes_straight_to_cohabitation(tmp_path, monkeypatch):
+    """B-n3: fresh 1.3 install when choosing 'I already have Hermes' MUST install directly in cohabitation mode
+    (`rust_agent = true`, `coexist_hermes = true`), with ZERO writes to `~/.hermes`, ZERO gateway restarts,
+    NO `hermes_auto`, and A-1 memory baseline seeded."""
+    import hashlib
+    from bipinstall import __main__ as cli, hermes_auto, rustbridge
+    from bipinstall.detect import Machine
+    from bipinstall.ports import Ports
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(migrations, "STATE", tmp_path / ".local" / "state" / "bipagents" / "migrations.json")
+    monkeypatch.setattr(cli, "detect", lambda: Machine("linux", "x86_64", 8, 4, "box", "box.tail.ts.net", lan_addresses=[]))
+    monkeypatch.setattr(cli, "pick_block", lambda wanted=None: Ports(8640))
+    monkeypatch.setattr(cli.hermes, "sandbox_runtime", lambda: None)
+    monkeypatch.setattr(cli, "install_command", lambda runner: None, raising=False)
+    from bipinstall import upgrade as upgrade_mod
+    monkeypatch.setattr(upgrade_mod, "install_command", lambda runner: None)
+    monkeypatch.setattr(rustbridge, "asset", lambda *a, **k: "bipbridge-linux-x86_64.tar.gz")
+
+    # Build a realistic preexisting ~/.hermes with main + coach profiles and memory entries
+    h_home = tmp_path / ".hermes"
+    (h_home / "memories").mkdir(parents=True)
+    (h_home / "config.yaml").write_text("model:\n  default: glm-5.3-flash\n", encoding="utf-8")
+    (h_home / ".env").write_text("OPENAI_API_KEY=sk-existing\n", encoding="utf-8")
+    (h_home / "memories" / "MEMORY.md").write_text("Mon chat s'appelle Pixel.\n", encoding="utf-8")
+    (h_home / "memories" / "USER.md").write_text("Vit à Bordeaux.\n", encoding="utf-8")
+    coach = h_home / "profiles" / "coach"
+    (coach / "memories").mkdir(parents=True)
+    (coach / "config.yaml").write_text("model:\n  default: glm-5.3-flash\n", encoding="utf-8")
+
+    def snapshot_tree(root: Path):
+        out = {}
+        for p in sorted(root.rglob("*")):
+            rel = str(p.relative_to(root))
+            if p.is_file():
+                out[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+            elif p.is_dir():
+                out[rel + "/"] = "dir"
+        return out
+
+    before_hermes = snapshot_tree(h_home)
+
+    ex = existing.Existing(
+        home=h_home,
+        version="1.0.2",
+        commit="59e88db4b",
+        multiplex=True,
+        api_enabled=False,
+        api_host=None,
+        api_port=None,
+        profiles=[
+            existing.Profile(name="default", api_key=None, terminal="local", description="Main"),
+            existing.Profile(name="coach", api_key=None, terminal="local", description="Sport"),
+        ],
+        model="glm-5.3-flash",
+        gateway="service",
+    )
+
+    def _fake_finish(inst, machine, runner, args, steps, total, sandbox, bot_chat=False):
+        bridgeconf.write(inst.bridge_config, cli.bridge_toml(inst), removing=bridgeconf.ANY)
+        return 0
+
+    monkeypatch.setattr(cli, "finish", _fake_finish)
+    monkeypatch.setattr(cli, "gateway_service", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must never install/start Hermes gateway")))
+    monkeypatch.setattr(hermes_auto, "choose", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must never enable hermes_auto")))
+
+    ran = []
+    runner = hermes.Runner()
+    runner.run = lambda cmd, **kw: ran.append(list(cmd) if isinstance(cmd, (list, tuple)) else [str(cmd)]) or ""
+
+    import argparse
+    args = argparse.Namespace(ports=None, push_service=None, no_tailscale=True)
+    answers = iter(["1,2", "Hermes", "Coach", "y"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+
+    rc = cli.install_on_existing(args, runner, cli.detect(), ex)
+    assert rc == 0
+
+    # 1. bridge.toml is directly in 1.3 cohabitation mode!
+    cfg = tmp_path / ".config" / "bipagents" / "bridge.toml"
+    assert cfg.is_file()
+    assert bridgeconf.rust_agent_enabled(cfg) is True
+    assert bridgeconf.coexist_hermes_enabled(cfg) is True
+
+    # 2. ZERO files created, removed, or modified anywhere inside ~/.hermes!
+    assert snapshot_tree(h_home) == before_hermes, "B-n3: ~/.hermes must be 100% untouched byte-for-byte!"
+
+    # 3. ZERO gateway restart commands or hermes CLI calls!
+    assert ran == [], f"B-n3: must never run hermes/systemctl/launchctl: {ran}"
+
+    # 4. A-1 memory trust baseline was seeded for `default`!
+    baseline_path = tmp_path / ".local" / "share" / "bipagents" / "coexist-authored" / "default.json"
+    assert baseline_path.is_file()
+    digests = set(json.loads(baseline_path.read_text(encoding="utf-8")))
+    assert hashlib.sha256("Mon chat s'appelle Pixel.".encode("utf-8")).hexdigest() in digests
+    assert hashlib.sha256("Vit à Bordeaux.".encode("utf-8")).hexdigest() in digests
+

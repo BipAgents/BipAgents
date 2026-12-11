@@ -42,6 +42,54 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamInterrupt {
+    None,
+    Cancelled,
+    UserSteer,
+}
+
+#[derive(Clone)]
+pub struct StreamInterruptHandle {
+    pub wake: std::sync::Arc<tokio::sync::Notify>,
+    pub check: std::sync::Arc<dyn Fn() -> StreamInterrupt + Send + Sync>,
+}
+
+impl std::fmt::Debug for StreamInterruptHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StreamInterruptHandle(..)")
+    }
+}
+
+async fn next_chunk_or_interrupt<S>(
+    stream: &mut S,
+    interrupt: Option<&StreamInterruptHandle>,
+    allow_steer_cut: bool,
+) -> Result<Option<Result<bytes::Bytes, reqwest::Error>>, StreamInterrupt>
+where
+    S: futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin,
+{
+    let Some(h) = interrupt else {
+        return Ok(stream.next().await);
+    };
+    loop {
+        match (h.check)() {
+            StreamInterrupt::Cancelled => return Err(StreamInterrupt::Cancelled),
+            StreamInterrupt::UserSteer if allow_steer_cut => return Err(StreamInterrupt::UserSteer),
+            _ => {}
+        }
+        let notified = h.wake.notified();
+        tokio::pin!(notified);
+        tokio::select! {
+            biased;
+            _ = &mut notified => {
+                continue;
+            }
+            chunk = stream.next() => return Ok(chunk),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LlmResponse {
     pub content: String,
@@ -51,6 +99,8 @@ pub struct LlmResponse {
     pub usage: CallUsage,
     pub content_filtered: bool,
     pub call_markup_only: bool,
+    pub interrupted_by_steer: bool,
+    pub interrupted_by_cancel: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -62,6 +112,7 @@ pub struct CallOptions {
     pub extra_user_hint: Option<String>,
     pub dump_sessions_dir: Option<std::path::PathBuf>,
     pub dump_session_id: Option<String>,
+    pub stream_interrupt: Option<StreamInterruptHandle>,
 }
 
 /// True when the model's bare name starts with `glm` (patch 0011: GLM returns empty on reasoning disabled).
@@ -510,14 +561,32 @@ where
             usage,
             content_filtered: false,
             call_markup_only: false,
+            interrupted_by_steer: false,
+            interrupted_by_cancel: false,
         });
     }
 
     // Streaming OpenAI Responses SSE
     let mut fc_by_item: BTreeMap<String, (String, String, String)> = BTreeMap::new();
     let mut buf = String::new();
+    let mut interrupted_by_steer = false;
+    let mut interrupted_by_cancel = false;
     let mut byte_stream = resp.bytes_stream();
-    while let Some(chunk) = byte_stream.next().await {
+    loop {
+        let allow_steer_cut = fc_by_item.is_empty() && !content.is_empty();
+        let chunk = match next_chunk_or_interrupt(&mut byte_stream, opts.stream_interrupt.as_ref(), allow_steer_cut).await {
+            Ok(Some(c)) => c,
+            Ok(None) => break,
+            Err(StreamInterrupt::UserSteer) => {
+                interrupted_by_steer = true;
+                break;
+            }
+            Err(StreamInterrupt::Cancelled) => {
+                interrupted_by_cancel = true;
+                break;
+            }
+            Err(StreamInterrupt::None) => continue,
+        };
         let bytes = chunk.map_err(|e| format!("responses stream read error: {e}"))?;
         buf.push_str(&String::from_utf8_lossy(&bytes));
         while let Some(nl) = buf.find('\n') {
@@ -579,6 +648,8 @@ where
         usage,
         content_filtered: false,
         call_markup_only: false,
+        interrupted_by_steer,
+        interrupted_by_cancel,
     })
 }
 
@@ -757,14 +828,32 @@ where
             usage,
             content_filtered: false,
             call_markup_only: false,
+            interrupted_by_steer: false,
+            interrupted_by_cancel: false,
         });
     }
 
     // Streaming Anthropic SSE (`message_start`, `content_block_start`, `content_block_delta`, `message_delta`)
     let mut tc_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
     let mut buf = String::new();
+    let mut interrupted_by_steer = false;
+    let mut interrupted_by_cancel = false;
     let mut byte_stream = resp.bytes_stream();
-    while let Some(chunk) = byte_stream.next().await {
+    loop {
+        let allow_steer_cut = tc_acc.is_empty() && !content.is_empty();
+        let chunk = match next_chunk_or_interrupt(&mut byte_stream, opts.stream_interrupt.as_ref(), allow_steer_cut).await {
+            Ok(Some(c)) => c,
+            Ok(None) => break,
+            Err(StreamInterrupt::UserSteer) => {
+                interrupted_by_steer = true;
+                break;
+            }
+            Err(StreamInterrupt::Cancelled) => {
+                interrupted_by_cancel = true;
+                break;
+            }
+            Err(StreamInterrupt::None) => continue,
+        };
         let bytes = chunk.map_err(|e| format!("anthropic stream read error: {e}"))?;
         buf.push_str(&String::from_utf8_lossy(&bytes));
         while let Some(nl) = buf.find('\n') {
@@ -847,6 +936,8 @@ where
         usage,
         content_filtered: false,
         call_markup_only: false,
+        interrupted_by_steer,
+        interrupted_by_cancel,
     })
 }
 
@@ -932,6 +1023,8 @@ where
                 usage: CallUsage::default(),
                 content_filtered: true,
                 call_markup_only: false,
+                interrupted_by_steer: false,
+                interrupted_by_cancel: false,
             });
         }
         return Err(format!("model HTTP {status}: {snippet}"));
@@ -998,6 +1091,8 @@ where
             usage,
             content_filtered,
             call_markup_only,
+            interrupted_by_steer: false,
+            interrupted_by_cancel: false,
         });
     }
 
@@ -1011,9 +1106,25 @@ where
     let mut in_think_tag = false;
     let mut at_line_start = true;
     let mut pending_stream = String::new();
+    let mut interrupted_by_steer = false;
+    let mut interrupted_by_cancel = false;
 
     let mut byte_stream = resp.bytes_stream();
-    while let Some(chunk) = byte_stream.next().await {
+    loop {
+        let allow_steer_cut = tc_acc.is_empty() && !raw_content.is_empty();
+        let chunk = match next_chunk_or_interrupt(&mut byte_stream, opts.stream_interrupt.as_ref(), allow_steer_cut).await {
+            Ok(Some(c)) => c,
+            Ok(None) => break,
+            Err(StreamInterrupt::UserSteer) => {
+                interrupted_by_steer = true;
+                break;
+            }
+            Err(StreamInterrupt::Cancelled) => {
+                interrupted_by_cancel = true;
+                break;
+            }
+            Err(StreamInterrupt::None) => continue,
+        };
         let bytes = chunk.map_err(|e| format!("model stream read failed: {e}"))?;
         buf.push_str(&String::from_utf8_lossy(&bytes));
         while let Some(nl) = buf.find('\n') {
@@ -1139,15 +1250,15 @@ where
         usage,
         content_filtered,
         call_markup_only,
+        interrupted_by_steer,
+        interrupted_by_cancel,
     })
 }
 
-/// Calls the model with automatic empty-reply & swallowed-stream resilience (patch 0010):
-/// 1. If streamed call returned `output_tokens > 0` with empty content/reasoning/tools -> retries once non-streaming.
-/// 2. If still empty (or `call_markup_only`) -> up to 2 changed retries with thinking off (GLM floored to `low`),
-///    request-local hints, and full deferred-tool expansion when `call_markup_only`.
+/// Calls the model with automatic empty-reply & swallowed-stream resilience (patch 0010),
+/// with optional immediate stream cut on mid-turn user steer or explicit user Stop (D-n4, D-n5).
 #[allow(clippy::too_many_arguments)]
-pub async fn chat_with_resilience<F, U>(
+pub async fn chat_with_resilience_interruptible<F, U>(
     http: &reqwest::Client,
     endpoint: &ModelEndpoint,
     messages: &[Value],
@@ -1157,6 +1268,7 @@ pub async fn chat_with_resilience<F, U>(
     stream: bool,
     allowed_recovery_tools: &HashSet<String>,
     dump_ctx: Option<(&std::path::Path, &str)>,
+    stream_interrupt: Option<StreamInterruptHandle>,
     mut on_delta: F,
     mut on_usage: U,
 ) -> Result<LlmResponse, String>
@@ -1172,18 +1284,24 @@ where
         extra_user_hint: None,
         dump_sessions_dir: dump_ctx.map(|(d, _)| d.to_path_buf()),
         dump_session_id: dump_ctx.map(|(_, s)| s.to_string()),
+        stream_interrupt,
     };
     let mut resp = chat_once(http, endpoint, messages, direct_tools, &opts, allowed_recovery_tools, &mut on_delta).await?;
     on_usage(&resp.usage);
 
-    if resp.content_filtered || !resp.content.trim().is_empty() || !resp.tool_calls.is_empty() {
+    if resp.interrupted_by_cancel
+        || resp.interrupted_by_steer
+        || resp.content_filtered
+        || !resp.content.trim().is_empty()
+        || !resp.tool_calls.is_empty()
+    {
         return Ok(resp);
     }
 
     // Swallowed stream retry (patch 0010): completion_tokens > 0 with nothing visible -> retry non-streaming once.
     if stream && resp.usage.output_tokens > 0 && resp.reasoning.is_empty() {
         tracing::warn!(model = %endpoint.model, output_tokens = resp.usage.output_tokens, "swallowed stream reply, retrying non-streaming");
-        let ns_opts = CallOptions { stream: false, ..opts.clone() };
+        let ns_opts = CallOptions { stream: false, stream_interrupt: None, ..opts.clone() };
         resp = chat_once(http, endpoint, messages, direct_tools, &ns_opts, allowed_recovery_tools, &mut on_delta).await?;
         on_usage(&resp.usage);
         if resp.content_filtered || !resp.content.trim().is_empty() || !resp.tool_calls.is_empty() {
@@ -1211,6 +1329,7 @@ where
             extra_user_hint: Some(hint.to_string()),
             dump_sessions_dir: opts.dump_sessions_dir.clone(),
             dump_session_id: opts.dump_session_id.clone(),
+            stream_interrupt: None,
         };
         resp = chat_once(http, endpoint, messages, tools_for_try, &retry_opts, allowed_recovery_tools, &mut on_delta).await?;
         on_usage(&resp.usage);
@@ -1223,6 +1342,117 @@ where
     }
 
     Ok(resp)
+}
+
+/// Calls the model with automatic empty-reply & swallowed-stream resilience (patch 0010).
+#[allow(clippy::too_many_arguments)]
+pub async fn chat_with_resilience<F, U>(
+    http: &reqwest::Client,
+    endpoint: &ModelEndpoint,
+    messages: &[Value],
+    direct_tools: &[Value],
+    all_tools_expanded: &[Value],
+    base_reasoning: Option<Value>,
+    stream: bool,
+    allowed_recovery_tools: &HashSet<String>,
+    dump_ctx: Option<(&std::path::Path, &str)>,
+    on_delta: F,
+    on_usage: U,
+) -> Result<LlmResponse, String>
+where
+    F: FnMut(&str),
+    U: FnMut(&CallUsage),
+{
+    chat_with_resilience_interruptible(
+        http,
+        endpoint,
+        messages,
+        direct_tools,
+        all_tools_expanded,
+        base_reasoning,
+        stream,
+        allowed_recovery_tools,
+        dump_ctx,
+        None,
+        on_delta,
+        on_usage,
+    )
+    .await
+}
+
+/// Fallback deterministic short title from the person's first message when the title model returns a bad/trivial title.
+fn fallback_title_from_message(clean: &str) -> Option<String> {
+    let flat = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for (idx, word) in flat.split_whitespace().enumerate() {
+        if idx >= 6 {
+            break;
+        }
+        let next_len = out.chars().count() + usize::from(!out.is_empty()) + word.chars().count();
+        if next_len > 52 && !out.is_empty() {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    let trimmed = out
+        .trim_end_matches(['.', ',', ';', ':', '!', '?', '¿', '¡'])
+        .trim()
+        .to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// D-n1: sanitizes a model-generated conversation title, rejecting trivial acknowledgments ("OK", "Oui") or
+/// conversational answers/refusals ("Je ne peux pas savoir comment s'appelle votre chat…"), falling back to a
+/// clean snippet of the user's message.
+pub fn sanitize_generated_title(raw: &str, fallback_msg: &str) -> Option<String> {
+    let (without_think, _) = strip_inline_think(raw);
+    let first_line = without_think.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let mut cand = first_line
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '«' | '»' | '“' | '”' | '*' | '`') || c.is_whitespace())
+        .to_string();
+    for prefix in ["Titre :", "Titre:", "Title:", "Title :", "Sujet :", "Sujet:"] {
+        if let Some(rest) = cand.strip_prefix(prefix) {
+            cand = rest.trim().trim_matches(|c: char| matches!(c, '"' | '\'' | '«' | '»' | '“' | '”')).trim().to_string();
+        }
+    }
+    cand = cand.trim_end_matches('.').trim().to_string();
+
+    let low = cand.to_lowercase();
+    const TRIVIAL: &[&str] = &[
+        "ok", "okay", "oui", "yes", "non", "no", "merci", "thanks", "thank you", "bonjour", "salut",
+        "hello", "hi", "bien", "d'accord", "compris", "entendu", "noted", "sure", "parfait", "super",
+        "génial", "great", "done", "fait", "aucun", "none", "n/a", "-",
+    ];
+    const ANSWER_PREFIXES: &[&str] = &[
+        "je ne peux pas", "je ne sais pas", "je suis désolé", "je n'ai pas", "désolé", "bien sûr",
+        "voici ", "bonjour", "salut", "i cannot", "i can't", "i don't know", "i am sorry", "i'm sorry",
+        "sorry", "of course", "sure,", "here is", "here's", "ich kann nicht", "ich weiß nicht",
+        "es tut mir leid", "no puedo", "no sé", "lo siento",
+    ];
+    let word_count = cand.split_whitespace().count();
+    let is_bad = cand.is_empty()
+        || !cand.chars().any(char::is_alphabetic)
+        || TRIVIAL.contains(&low.as_str())
+        || ANSWER_PREFIXES.iter().any(|p| low.starts_with(p))
+        || cand.contains('?')
+        || cand.contains('¿')
+        || (cand.chars().count() > 65 && word_count > 10);
+
+    if is_bad {
+        fallback_title_from_message(fallback_msg)
+    } else {
+        Some(cand.chars().take(80).collect())
+    }
 }
 
 /// Generates a short conversation title (3–6 words) respecting GLM's `low` reasoning floor (patch 0011).
@@ -1241,9 +1471,12 @@ pub async fn generate_title(
     let msgs = vec![
         json!({
             "role": "system",
-            "content": "Give a very short conversation title (3 to 6 words, same language as the user, no quotes, no trailing period)."
+            "content": "Give a very short conversation title (3 to 6 words, same language as the message, no quotes, no trailing period). You are a title generator: never answer the message, never converse, never say OK or acknowledge."
         }),
-        json!({"role": "user", "content": snippet}),
+        json!({
+            "role": "user",
+            "content": format!("Write a short 3-to-6-word topic title for a conversation starting with the message below. Do NOT answer it:\n<message>\n{snippet}\n</message>")
+        }),
     ];
     let opts = CallOptions {
         reasoning: None,
@@ -1253,14 +1486,11 @@ pub async fn generate_title(
         extra_user_hint: None,
         dump_sessions_dir: None,
         dump_session_id: None,
+        stream_interrupt: None,
     };
     let empty_set = HashSet::new();
     match chat_once(http, endpoint, &msgs, &[], &opts, &empty_set, |_| {}).await {
-        Ok(resp) => {
-            let title = resp.content.trim().trim_matches('"').trim_matches('«').trim_matches('»').trim().to_string();
-            let title_opt = if title.is_empty() { None } else { Some(title.chars().take(80).collect()) };
-            (title_opt, Some(resp.usage))
-        }
-        Err(_) => (None, None),
+        Ok(resp) => (sanitize_generated_title(&resp.content, &clean), Some(resp.usage)),
+        Err(_) => (fallback_title_from_message(&clean), None),
     }
 }

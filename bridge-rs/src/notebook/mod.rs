@@ -467,10 +467,12 @@ pub fn known_language(config: &Config) -> Option<String> {
     (!config.browser.language.is_empty()).then(|| crate::souls::agent_language(Some(&config.browser.language)))
 }
 
-pub fn language(config: &Config) -> String {
+/// The explicitly configured language of this place (saved notebook state, another agent's SOUL language tag,
+/// or `[browser] language`), or `None` if nothing explicit was configured (e.g. a personal Hermes profile).
+pub fn explicit_language(config: &Config) -> Option<String> {
     let state = read_state(config);
     if let Some(lang) = state.get("language").and_then(Value::as_str).filter(|l| WORDS.iter().any(|w| w.lang == *l)) {
-        return lang.to_string();
+        return Some(lang.to_string());
     }
     for agent in config.agents.values() {
         if agent.host_home.as_deref().is_some_and(|h| !h.is_empty()) {
@@ -478,15 +480,17 @@ pub fn language(config: &Config) -> String {
         }
         let Ok(soul) = crate::agents_admin::read_soul(config, agent) else { continue };
         if let (_, Some(lang)) = crate::souls::split_language(&soul) {
-            return lang;
+            return Some(lang);
         }
     }
-    let browser = crate::souls::agent_language(Some(&config.browser.language));
-    if config.browser.language.is_empty() {
-        "en".into()
-    } else {
-        browser
+    if !config.browser.language.is_empty() {
+        return Some(crate::souls::agent_language(Some(&config.browser.language)));
     }
+    None
+}
+
+pub fn language(config: &Config) -> String {
+    explicit_language(config).unwrap_or_else(|| "en".into())
 }
 
 /// The language fixed at the first write (the folders keep their names).

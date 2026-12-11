@@ -937,7 +937,7 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
     // C2: If the Rust engine opened this agent's state.db in read-only mode (unknown newer Hermes schema),
     // reject cleanly BEFORE creating a thread, calling `tip_of`, or inserting a `thread_sends` row
     // (so NO `not_sent` ghost is left behind and NO raw English HTTP 502 is shown!).
-    if let Some(notice) = state.hermes.read_only_notice(&state.config(), agent) {
+    if let Some(notice) = state.hermes.read_only_notice(&state.config(), agent, Some(&body.text)) {
         return Err(HttpError::new(423, notice));
     }
     let thread = match thread {

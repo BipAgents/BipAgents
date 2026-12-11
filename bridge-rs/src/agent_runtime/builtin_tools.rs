@@ -43,7 +43,16 @@ pub fn is_toolset_allowed(profile: &LoadedProfile, toolset: &str) -> bool {
     if let Some(explicit) = &profile.explicit_toolsets {
         return explicit.contains(toolset);
     }
-    // Non-isolated, non-sandboxed installs keep disk tools closed by default unless explicitly enabled.
+    // C-n2: Never strip terminal/file/code_execution tools from a personal agent that had them in 1.2
+    // (cohabitation with the person's Hermes, or an existing 1.2 profile using a `hermes-*` composite toolset).
+    // Those profiles run in Podman/Docker sandbox when available (or Seatbelt on macOS), and locally with risk
+    // confirmation otherwise (`sandbox_exec::resolve_sandbox_mode`). Family/project agents stay denied above.
+    let had_12_disk_tools = profile.coexist_hermes
+        || profile.enabled_toolsets.iter().any(|t| t.starts_with("hermes-"));
+    if had_12_disk_tools && matches!(toolset, "terminal" | "file" | "code_execution") {
+        return true;
+    }
+    // Non-isolated, non-sandboxed fresh installs keep disk tools closed by default unless explicitly enabled.
     !(!profile.isolated && !profile.sandboxed && is_disk_tool)
 }
 
@@ -1590,6 +1599,7 @@ pub async fn exec_vision_analyze_with_config(
         extra_user_hint: None,
         dump_sessions_dir: None,
         dump_session_id: None,
+        stream_interrupt: None,
     };
     let empty_set = std::collections::HashSet::new();
     let resp = super::llm::chat_once(http, ep, &msgs, &[], &opts, &empty_set, |_| {}).await?;

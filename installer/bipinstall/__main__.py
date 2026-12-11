@@ -631,18 +631,18 @@ FIXES = ("the time with each message, the cost of each message, cheaper repeated
 
 
 def install_on_existing(args, runner: hermes.Runner, machine: Machine, existing) -> int:
-    """BipAgents on the person's own Hermes: their model, tools, platforms, agents and conversations stay as they are.
-    Only the local API and each shown agent's key are added (existing.py), and written down for `uninstall`."""
-    from .existing import (RECORD, apply_changes, bridge_writes, clarify_plan, key_of, plan_changes, profile_label,
-                           same_version)
-    runner.lazy_off = False   # their Hermes: its commands as they set them (hermes.py LAZY_OFF is for ours only)
+    """1.3 (B-n3): BipAgents side by side with the person's own Hermes in cohabitation mode.
+    Runs BipAgents' standalone Rust engine sharing the same agents, memory, and conversations while writing
+    ZERO files into `~/.hermes`, NEVER restarting their Hermes gateway, and NEVER enabling `hermes_auto`."""
+    from . import migrations
+    import json
+    from .existing import RECORD, profile_label
+    from .upgrade import install_command
+    runner.lazy_off = False   # their Hermes: never touch its env or config
 
-    say(f"\nYou already have Hermes ({existing.version}): I'll plug into it without touching your settings, your model "
-           f"({existing.model or 'not set'}), your tools or your agents.")
-    if not existing.multiplex:
-        say(ui.sad("This Hermes version doesn't serve several agents at the same address."))
-        say("Update it (hermes update), then run this installer again.")
-        return 1
+    say(f"\nYou already have Hermes ({existing.version}): BipAgents 1.3 will run its standalone Rust engine side by side "
+        f"with it — same agents, memory ({existing.model or 'your configured model'}) and conversations, without modifying "
+        "any file in ~/.hermes or restarting your Hermes.")
     if (Path.home() / ".config" / "bipagents" / "bridge.toml").exists():
         say(ui.sad("BipAgents is already installed on this account."))
         say("To do it again: bash ~/BipAgents/install.sh uninstall, then run this again.")
@@ -665,86 +665,74 @@ def install_on_existing(args, runner: hermes.Runner, machine: Machine, existing)
     sandbox = hermes.sandbox_runtime()
     if existing.protected:
         say(ui.note("All your agents' tools run in a sandbox: the password vault is available."))
+    elif sandbox:
+        say(ui.note(f"Your agents keep their terminal and file tools (sandboxed with {sandbox} when available). "
+                    "The password vault stays off because your Hermes profiles are not all sandboxed."))
     else:
         exposed = ", ".join(profile_label(p.name) for p in existing.profiles if not p.sandboxed)
-        say(ui.note(f"{exposed}: terminal on this machine, so access to your files and the bridge's keys. I won't change "
-                       "their tools,\n    but the bridge won't keep any passwords (no vault)."))
+        say(ui.note(f"{exposed}: terminal and file tools stay local with risk confirmation (no Podman/Docker detected). "
+                    "The password vault stays off."))
     browser = False
     if existing.protected and sandbox and machine.system == "linux":
         say("\nEach agent can have its own visible browser: a real Chrome on a desktop of its own, that you watch live\n"
-               "and take over from the app (Desktop). About 0.5 GB of memory per agent while it browses.")
-        browser = yes(ask("Give your agents a visible browser? (y/n)",
-                          "y"))
-    patch = False
-    declined: List[str] = []
-    if same_version(existing, hermes.HERMES_COMMIT):
-        patch = yes(ask(f"Apply the BipAgents fixes to your Hermes ({FIXES})?\n"
-                           "  Then update Hermes with `bipagents hermes-update`, not `hermes update`. (y/n)", "y"))
-        if not patch:   # refused: not offered again by updates (bipagents hermes-update --fixes-only still can)
-            declined = [p.name for p in hermes.set_patches(REPO / "hermes" / "patches")]
-    else:
-        say(ui.note(f"Your Hermes ({existing.commit or 'unknown version'}) isn't the tested version "
-                       f"({hermes.HERMES_COMMIT}): no BipAgents fixes. The app works (messages, approvals,\n"
-                       f"    the agent's questions), without these: {FIXES}."))
-        say(ui.note("Afterwards: bipagents hermes-update --fixes-only offers those that fit it, and "
-                    "bipagents hermes-update --to-bipagents updates it to the tested version with all of them."))
+            "and take over from the app (Desktop). About 0.5 GB of memory per agent while it browses.")
+        browser = yes(ask("Give your agents a visible browser? (y/n)", "y"))
 
-    follow = False if declined else hermes_follows(args)   # refused fixes: updating would put them all on
-    changes = plan_changes(existing, [p.name for p in shown], hub_port)
-    clarify = clarify_plan([p.name for p in shown])   # the agent's questions in the app (G1, test of 1/12)
-    say("\nWhat I change in your Hermes:")
-    for profile, key, value, _ in changes:
-        new_key = "<new key>"
-        say(ui.note(f"{profile_label(profile)}{': '}{key} = {new_key if key.endswith('KEY') else value}"))
-    if clarify:
-        say(ui.note(f"{', '.join(profile_label(p) for p in clarify)}: can ask you questions in the app"))
-    if not changes and not clarify:
-        say(ui.note("nothing (your local API and your agents' keys are already there)"))
-    if patch:
-        say(ui.note("the BipAgents fixes, in Hermes' code"))
-    later = bridge_writes([p.name for p in shown])
-    if later:
-        say(ui.note(later))
-    restart = bool(changes or patch or clarify)
-    if restart:
-        say(ui.note({"service": "your gateway will be restarted once",
-                     "manual": "your gateway runs by hand: you'll restart it at the end",
-                     "stopped": "your gateway isn't running: I'll install it as a service, which starts by itself"}
-                    [existing.gateway]))
-    say(ui.note("Uninstalling BipAgents undoes all of this: your files come back as they were."))
+    say("\nSide-by-side mode summary:")
+    say(ui.note("Nothing is written in ~/.hermes; your Hermes config, keys, MCP servers and updates remain untouched."))
+    say(ui.note("Your Hermes gateway is never stopped or restarted."))
     if not yes(ask("\nReady to go? (y/n)", "y")):
         return 1
 
     inst = Install(repo=REPO, home=Path.home(), ports=ports, tailnet_name=machine.tailnet_name,
                    lan_address=(machine.lan_addresses or [None])[0],
-                   push_service_url=args.push_service, isolated=existing.protected, browser=browser, hermes_port=hub_port)
+                   push_service_url=args.push_service, isolated=existing.protected, browser=browser,
+                   hermes_port=hub_port, rust_agent=True, coexist_hermes=True)
     total = 6 if browser else 5
     steps = iter(range(1, total + 1))
-    step(next(steps), total, "Your Hermes")
-    patched: List[str] = []
-    if patch:
-        skipped = hermes.apply_patches(runner, REPO / "hermes" / "patches", applied=patched)
-        if skipped:
-            say(ui.note(f"Fixes not applied: {', '.join(skipped)} (the app works, without these features)."))
-    apply_changes(runner, changes, inst.config_dir / RECORD, existing.gateway, patched, declined,
-                  profiles=[p.name for p in shown], clarify=clarify)
-    from . import hermes_auto
-    from .upgrade import install_command
-    hermes_auto.choose(follow, runner)
-    install_command(runner)   # `bipagents update`, `uninstall`, `hermes-update` (G2, test of 1/12)
+    step(next(steps), total, "Side-by-side setup (your Hermes stays untouched)")
+    record_path = inst.config_dir / RECORD
+    runner.log.append(f"write {record_path}")
+    if not runner.dry:
+        record_path.parent.mkdir(parents=True, exist_ok=True)
+        record_path.write_text(
+            json.dumps(
+                {
+                    "preexisting": True,
+                    "coexist": True,
+                    "home": str(existing.home),
+                    "gateway": existing.gateway,
+                    "profiles": [p.name for p in shown],
+                    "patched": [],
+                    "declined": [],
+                    "snapshot": {},
+                    "clarify": {},
+                    "restore": [],
+                },
+                indent=2,
+            ) + "\n",
+            encoding="utf-8",
+        )
+        record_path.chmod(0o600)
+    install_command(runner)
+    # Mark all migrations done (including RUST_AGENT) so `bipagents update` never runs Hermes-only migrations.
+    migrations.mark([mid for mid, _ in migrations.MIGRATIONS], runner)
     for profile in shown:
-        inst.agents.append(AgentEntry(profile.name, names[profile.name], key_of(existing, changes, profile.name) or "",
+        # Use existing key if present, else a local placeholder kept ONLY in bridge.toml (never written to ~/.hermes).
+        key = profile.api_key or hermes.new_key()
+        inst.agents.append(AgentEntry(profile.name, names[profile.name], key,
                                       root=profile.name == hermes.HUB_PROFILE))
-    if restart and existing.gateway == "service":
-        runner.run([hermes.hermes_bin(), "gateway", "restart"])
-    elif restart and existing.gateway == "stopped":
-        gateway_service(inst, machine, runner)
-    elif restart:
-        say(ui.note("Restart your gateway now (stop it, then hermes gateway run): it will pick up these settings."))
         if not runner.dry:
-            ask("Press Enter when it's done")
-    say(ui.done("Your Hermes is ready for the app."))
-    return finish(inst, machine, runner, args, steps, total, sandbox, bot_chat=False)
+            pdir = existing.home if profile.name == hermes.HUB_PROFILE else existing.home / "profiles" / profile.name
+            migrations.seed_coexist_memory_baseline(inst.data_dir, pdir, profile.name)
+    say(ui.done("BipAgents is configured side by side with your Hermes (nothing changed in ~/.hermes)."))
+    status = finish(inst, machine, runner, args, steps, total, sandbox, bot_chat=False)
+    if status == 0 and not runner.dry:
+        rel_key = migrations._release_cap_key()
+        migrations._write_rust_switch_state(
+            inst.home, "ok", backup_dir=None, attempts=0, bridge_release=rel_key, finalized=True
+        )
+    return status
 
 
 def own_voice_model(args, machine: Machine) -> List[str]:

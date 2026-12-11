@@ -2057,6 +2057,7 @@ pub fn create_app(config: Config, options: AppOptions) -> anyhow::Result<App> {
     // (and in 1.3 cohabitation mode, ZERO writes at all into their `~/.hermes/config.yaml`).
     if config.hermes.coexist_hermes {
         crate::profile_files::set_coexist_hermes(crate::profile_files::hands_off_home(&config));
+        crate::agent_runtime::profile::seed_all_coexist_memory_baselines(&config);
     } else {
         crate::profile_files::set_hands_off(crate::profile_files::hands_off_home(&config));
     }

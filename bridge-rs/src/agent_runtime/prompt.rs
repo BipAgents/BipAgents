@@ -355,16 +355,21 @@ pub fn build_prompt(
         load_or_refresh_daily_snapshot(&profile.profile_dir, &day, &live_memory, &live_user)
     };
 
-    // B5/C3: ONLY treat memory entries NOT authored by BipAgents (i.e. written externally by Hermes/Telegram/Discord)
-    // as untrusted outside content (« lu dehors ») — NEVER taint on BipAgents' own memory writes!
+    // A-1 / B5 / C3: Trust the cohabitation baseline (all entries present at switch/init time, including 1.2)
+    // plus entries authored by BipAgents since 1.3 (`coexist-authored/<agent>.json`).
+    // ONLY entries added OR modified by the person's Hermes afterwards have an unknown digest and count as « lu dehors »!
     if profile.coexist_hermes {
-        let authored = super::profile::load_bipagents_authored_memory(&profile.data_dir, &profile.agent_name);
+        let trusted = super::profile::ensure_coexist_memory_baseline(
+            &profile.data_dir,
+            &profile.profile_dir,
+            &profile.agent_name,
+        );
         let has_external_entry = live_memory
             .iter()
             .chain(live_user.iter())
             .chain(snap.memory.iter())
             .chain(snap.user.iter())
-            .any(|e| !authored.contains(&super::profile::memory_entry_digest(e)));
+            .any(|e| !trusted.contains(&super::profile::memory_entry_digest(e)));
         if has_external_entry {
             has_untrusted_shared_context = true;
         }

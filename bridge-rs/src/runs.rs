@@ -2318,8 +2318,11 @@ impl RunHub {
             if written.is_some() {
                 st.output = written.clone();
             }
-            // a background task's run that never took the words passed on to it (jobs.rs `note_untaken`)
-            if let (true, Some(pending), Some(shared)) = (st.background, as_str(event.data.get("pending_steer")), self.config.as_ref()) {
+            // a background task's run that never took the words passed on to it (jobs.rs `note_untaken`),
+            // except on an explicit user Stop (`st.stop_asked`).
+            if let (true, Some(pending), Some(shared)) =
+                (st.background && !st.stop_asked, as_str(event.data.get("pending_steer")), self.config.as_ref())
+            {
                 st.untaken = Some(pending.clone());
                 let (config, agent, run) = (shared.get(), sub.agent.name.clone(), sub.run_id.clone());
                 self.spawn(async move {
@@ -2360,10 +2363,10 @@ impl RunHub {
             crate::agent_restart::note_turn_end(&sub.agent.name);
             // the agent's message queue: what waits starts now, and while more follows here no « reply ready »
             let follows = self.queues.get().and_then(std::sync::Weak::upgrade).is_some_and(|queues| {
-                let pending = as_str(event.data.get("pending_steer"));
                 // a continuation the bridge stopped (the person wrote while it started): not their Stop, nothing paused
                 let kind = if st.dropped { "run.completed" } else { kind };
                 let stopped_at = st.stop_asked_at.filter(|_| !st.dropped);
+                let pending = if stopped_at.is_some() { None } else { as_str(event.data.get("pending_steer")) };
                 let session = st.session_id.as_deref();
                 queues.run_ended(&sub.agent.name, &sub.run_id, session, kind, pending.as_deref(), stopped_at)
             });

@@ -412,18 +412,23 @@ impl StateDb {
         self.unknown_schema_version
     }
 
-    /// Short user-facing explanation when `state.db` switched to read-only mode due to a newer Hermes schema.
+    /// Short user-facing explanation in the person's language (zero technical jargon / no version number — C-n3)
+    /// when `state.db` switched to read-only mode due to a newer Hermes format.
+    pub fn read_only_notice_in(&self, lang: &str) -> Option<String> {
+        let _ = self.unknown_schema_version?;
+        let text = match lang.trim().to_ascii_lowercase().as_str() {
+            "fr" => "La base de ton Hermes a changé de format : BipAgents passe en lecture seule pour ne rien abîmer. Mets BipAgents à jour pour réécrire dedans.",
+            "de" => "Die Datenbank deines Hermes verwendet ein neueres Format: BipAgents bleibt im Lesemodus, um nichts zu beschädigen. Aktualisiere BipAgents, um wieder schreiben zu können.",
+            "es" => "La base de datos de tu Hermes usa un formato más reciente: BipAgents pasa a modo solo lectura para no dañarla. Actualiza BipAgents para volver a escribir.",
+            "nl" => "De database van je Hermes gebruikt een nieuwer formaat: BipAgents blijft in alleen-lezen modus om niets te beschadigen. Werk BipAgents bij om weer te kunnen schrijven.",
+            _ => "Your Hermes database uses a newer format: BipAgents switched to read-only mode to keep it safe. Update BipAgents to write again.",
+        };
+        Some(text.to_string())
+    }
+
+    /// Short user-facing explanation when `state.db` switched to read-only mode due to a newer Hermes format.
     pub fn read_only_notice(&self, french: bool) -> Option<String> {
-        let ver = self.unknown_schema_version?;
-        Some(if french {
-            format!(
-                "La base de ton Hermes a changé de format (v{ver}) : BipAgents passe en lecture seule pour ne rien abîmer. Mets BipAgents à jour pour réécrire dedans."
-            )
-        } else {
-            format!(
-                "Your Hermes database uses a newer format (v{ver}): BipAgents switched to read-only mode to keep it safe. Update BipAgents to write again."
-            )
-        })
+        self.read_only_notice_in(if french { "fr" } else { "en" })
     }
 
     /// Upgrades older 1.2-era Hermes `state.db` files in-place by adding any missing Hermes 0.23.6 columns

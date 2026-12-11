@@ -143,24 +143,27 @@ pub fn resolve_profile_dir(config: &Config, agent: &AgentConfig) -> (PathBuf, Pa
 /// Builds BipAgents' own internal MCP server specs (`bipagents`, `bipagents_files`, `bipagents_pay`, `bipagents_vault`,
 /// `bipagents_connectors`, `bipagents_checkout`, `bipagents_link`, plus `stealth` browser when configured) directly
 /// from the bridge's own config/runtime — NEVER read from the user's `~/.hermes/config.yaml`!
+/// C-n1: Every optional server (`pay`, `vault`, `connectors`, `checkout`, `link`) is filtered by its `offered()`
+/// so the model never sees tools it is not permitted to use.
 pub fn builtin_bridge_mcp_servers(config: &Config, agent: &AgentConfig) -> Vec<McpServerSpec> {
     let token = crate::agent_tools::runtime_token_for(&agent.name);
     let mut auth = BTreeMap::new();
     auth.insert("Authorization".to_string(), format!("Bearer {token}"));
 
-    let mut servers = vec![
-        McpServerSpec {
-            name: crate::agent_tools::SERVER_NAME.to_string(),
-            url: Some(crate::agent_tools::tools_url(config)),
-            headers: auth.clone(),
-            command: None,
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            timeout_secs: 1800,
-            call_context: true,
-            untrusted: false,
-        },
-        McpServerSpec {
+    let mut servers = vec![McpServerSpec {
+        name: crate::agent_tools::SERVER_NAME.to_string(),
+        url: Some(crate::agent_tools::tools_url(config)),
+        headers: auth.clone(),
+        command: None,
+        args: Vec::new(),
+        env: BTreeMap::new(),
+        timeout_secs: 1800,
+        call_context: true,
+        untrusted: false,
+    }];
+
+    if crate::card_pay::offered(config, agent) {
+        servers.push(McpServerSpec {
             name: crate::card_pay::SERVER_NAME.to_string(),
             url: Some(crate::card_pay::tools_url(config)),
             headers: auth.clone(),
@@ -170,8 +173,10 @@ pub fn builtin_bridge_mcp_servers(config: &Config, agent: &AgentConfig) -> Vec<M
             timeout_secs: 180,
             call_context: true,
             untrusted: false,
-        },
-        McpServerSpec {
+        });
+    }
+    if crate::vault_logins::offered(config, agent) {
+        servers.push(McpServerSpec {
             name: crate::vault_logins::SERVER_NAME.to_string(),
             url: Some(crate::vault_logins::tools_url(config)),
             headers: auth.clone(),
@@ -181,8 +186,10 @@ pub fn builtin_bridge_mcp_servers(config: &Config, agent: &AgentConfig) -> Vec<M
             timeout_secs: 180,
             call_context: false,
             untrusted: false,
-        },
-        McpServerSpec {
+        });
+    }
+    if crate::connectors::offered(config, agent) {
+        servers.push(McpServerSpec {
             name: crate::connectors::SERVER_NAME.to_string(),
             url: Some(crate::connectors::tools_url(config)),
             headers: auth.clone(),
@@ -192,8 +199,10 @@ pub fn builtin_bridge_mcp_servers(config: &Config, agent: &AgentConfig) -> Vec<M
             timeout_secs: 180,
             call_context: false,
             untrusted: false,
-        },
-        McpServerSpec {
+        });
+    }
+    if crate::handover::offered(config, agent) {
+        servers.push(McpServerSpec {
             name: crate::handover::SERVER_NAME.to_string(),
             url: Some(crate::handover::tools_url(config)),
             headers: auth.clone(),
@@ -203,8 +212,10 @@ pub fn builtin_bridge_mcp_servers(config: &Config, agent: &AgentConfig) -> Vec<M
             timeout_secs: 180,
             call_context: true,
             untrusted: false,
-        },
-        McpServerSpec {
+        });
+    }
+    if crate::link_wallet::offered(config, agent) {
+        servers.push(McpServerSpec {
             name: crate::link_wallet::SERVER_NAME.to_string(),
             url: Some(crate::link_wallet::tools_url(config)),
             headers: auth.clone(),
@@ -214,8 +225,8 @@ pub fn builtin_bridge_mcp_servers(config: &Config, agent: &AgentConfig) -> Vec<M
             timeout_secs: 180,
             call_context: false,
             untrusted: false,
-        },
-    ];
+        });
+    }
 
     if crate::sandbox::isolates(config, agent) {
         servers.push(McpServerSpec {
@@ -703,6 +714,7 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
         .get("HERMES_DOCKER_BINARY")
         .cloned()
         .or_else(|| std::env::var("HERMES_DOCKER_BINARY").ok())
+        .or_else(super::sandbox_exec::detect_container_binary)
         .unwrap_or_else(|| "podman".into());
     let docker_image = pick_str(&["terminal", "docker_image"])
         .unwrap_or_else(|| "localhost/bipagents-sandbox:latest".into());
@@ -1186,6 +1198,46 @@ pub fn load_bipagents_authored_memory(data_dir: &Path, agent_name: &str) -> Hash
         .unwrap_or_default()
 }
 
+/// A-1 (cohabitation trust baseline): ensures `coexist-authored/<agent>.json` exists by fingerprinting every
+/// existing entry in `MEMORY.md` and `USER.md` ONCE when entering cohabitation (including everything BipAgents
+/// 1.2 wrote through Hermes). Once the baseline file exists, it is NEVER re-baselined — so any entry added OR
+/// modified by the person's Hermes afterwards has an unknown digest and counts as « read outside ».
+pub fn ensure_coexist_memory_baseline(data_dir: &Path, profile_dir: &Path, agent_name: &str) -> HashSet<String> {
+    if data_dir.as_os_str().is_empty() {
+        return HashSet::new();
+    }
+    let path = authored_memory_index_path(data_dir, agent_name);
+    if path.is_file() {
+        return load_bipagents_authored_memory(data_dir, agent_name);
+    }
+    let mut baseline: HashSet<String> = HashSet::new();
+    for filename in ["MEMORY.md", "USER.md"] {
+        for entry in read_memory_entries(profile_dir, filename) {
+            baseline.insert(memory_entry_digest(&entry));
+        }
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let list: Vec<String> = baseline.iter().cloned().collect();
+    if let Ok(text) = serde_json::to_string(&list) {
+        let tmp = path.with_extension("json.tmp");
+        if crate::py::write_with_mode(&tmp.to_string_lossy(), text.as_bytes(), 0o600).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+    baseline
+}
+
+/// Seeds the A-1 cohabitation memory trust baseline for every configured agent on this bridge.
+pub fn seed_all_coexist_memory_baselines(config: &Config) {
+    let data_dir = PathBuf::from(config.data_dir());
+    for agent in config.agents.values() {
+        let (profile_dir, _) = resolve_profile_dir(config, agent);
+        let _ = ensure_coexist_memory_baseline(&data_dir, &profile_dir, &agent.name);
+    }
+}
+
 /// Records `entries` as authored by BipAgents so cohabitation mode never falsely treats BipAgents' own memory writes
 /// as untrusted external Hermes content.
 pub fn record_bipagents_authored_memory(data_dir: &Path, agent_name: &str, entries: &[String]) {
@@ -1197,7 +1249,7 @@ pub fn record_bipagents_authored_memory(data_dir: &Path, agent_name: &str, entri
         let _ = std::fs::create_dir_all(parent);
     }
     let mut known = load_bipagents_authored_memory(data_dir, agent_name);
-    let mut changed = false;
+    let mut changed = !path.is_file();
     for e in entries {
         let d = memory_entry_digest(e);
         if known.insert(d) {
@@ -1208,7 +1260,7 @@ pub fn record_bipagents_authored_memory(data_dir: &Path, agent_name: &str, entri
         let list: Vec<String> = known.into_iter().collect();
         if let Ok(text) = serde_json::to_string(&list) {
             let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, text).is_ok() {
+            if crate::py::write_with_mode(&tmp.to_string_lossy(), text.as_bytes(), 0o600).is_ok() {
                 let _ = std::fs::rename(&tmp, &path);
             }
         }

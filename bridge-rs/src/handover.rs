@@ -89,6 +89,11 @@ pub fn tools_url(config: &Config) -> String {
     format!("{base}{PATH}?v={}", crate::agent_tools::version_of(&tools()))
 }
 
+/// Whether `agent` is offered `hand_over_payment`: every open personal agent (not family/project/host-home).
+pub fn offered(config: &Config, agent: &AgentConfig) -> bool {
+    crate::agents_admin::open_agent(config, agent)
+}
+
 /// Every agent may shop for its person. Returns whether its profile changed.
 pub async fn register(config: &Config, agent: &AgentConfig, run: &Run) -> anyhow::Result<bool> {
     crate::card_pay::register_entry(config, agent, run, SERVER_NAME, &tools_url(config), TOOL_TIMEOUT).await

@@ -466,19 +466,20 @@ def test_an_existing_hermes_keeps_its_settings(monkeypatch, tmp_path, capsys):
     assert cli.main(["--dry-run"]) == 0
     out = capsys.readouterr().out
     assert "You already have Hermes" in out and "Where does the model" not in out
-    assert "config set API_SERVER_ENABLED true" in out and "config set API_SERVER_PORT 8642" in out
-    assert "/profiles/cuisine/.env: API_SERVER_KEY" in out and "config set API_SERVER_KEY" not in out
+    # 1.3 (B-n3): fresh install alongside an existing Hermes goes directly into cohabitation with ZERO writes to ~/.hermes!
+    assert "rust_agent = true" in out and "coexist_hermes = true" in out
+    assert "config set API_SERVER_ENABLED" not in out and "config set API_SERVER_PORT" not in out
+    assert "config set API_SERVER_KEY" not in out and "gateway restart" not in out
     assert "model." not in out and "terminal.backend" not in out and "tools disable" not in out
-    assert "profile create" not in out and "no vault" in out
-    assert "nous.guest" not in out and "tools.connectors" not in out   # Nous' services: their choice (8/12)
+    assert "profile create" not in out and "vault stays off" in out
+    assert "nous.guest" not in out and "tools.connectors" not in out
     assert '[agents.default]\ndisplay_name = "Marc"\nhermes_url = "http://127.0.0.1:8642"' in out
     assert 'hermes_url = "http://127.0.0.1:8642/p/cuisine"' in out and "isolated = true" not in out
 
 
 def test_an_existing_hermes_gets_the_agents_questions_and_the_bipagents_command(monkeypatch, tmp_path, capsys):
-    """Test of 1/12: the installer says the agent's questions work (G1), and its end names `bipagents update`,
-    `uninstall`, `hermes-update` (G2): clarify in each shown profile's API tools, and the command in ~/.local/bin
-    (`write …/.local/bin/bipagents`)."""
+    """1.3 (B-n3): installing alongside an existing Hermes installs the `bipagents` command (`write …/.local/bin/bipagents`)
+    and configures cohabitation directly without writing anything into `~/.hermes/config.yaml`."""
     from bipinstall import __main__ as cli
     from bipinstall import existing
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -492,9 +493,8 @@ def test_an_existing_hermes_gets_the_agents_questions_and_the_bipagents_command(
     monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
     assert cli.main(["--dry-run"]) == 0
     out = capsys.readouterr().out
-    assert "Hermes, Cuisine: can ask you questions in the app" in out
-    assert f"add clarify to the app's tools in {tmp_path}/.hermes/config.yaml" in out
-    assert f"add clarify to the app's tools in {tmp_path}/.hermes/profiles/cuisine/config.yaml" in out
+    assert "Nothing is written in ~/.hermes" in out
+    assert f"add clarify to the app's tools in {tmp_path}/.hermes/config.yaml" not in out
     assert f"write {tmp_path}/.local/bin/bipagents" in out
 
 
@@ -861,6 +861,9 @@ def test_card_payments_open_on_the_offers_places_only(tmp_path, monkeypatch):
 
 def test_bridge_settings_migrations_apply_over_the_persons_own_hermes(tmp_path, monkeypatch):
     from bipinstall import migrations
+    monkeypatch.setenv("LANG", "C")
+    monkeypatch.setenv("LC_ALL", "C")
+    monkeypatch.setenv("LC_MESSAGES", "C")
     monkeypatch.setattr(migrations, "STATE", tmp_path / "migrations.json")
     seen = []
     monkeypatch.setattr(migrations, "MIGRATIONS", [
