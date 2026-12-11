@@ -1535,3 +1535,141 @@ def test_b2_ensure_shared_search_installs_before_pretest_and_wave(tmp_path, monk
     unit.write_text("[Unit]\n", encoding="utf-8")
     assert agent.ensure_shared_search(repo=str(repo_13), runner=fake_run, unit_path=str(unit)) is False
     assert len(calls) == 1
+
+
+def test_s1_bis_last_rust_health_persists_across_oneshot_rounds(tmp_path, monkeypatch):
+    """S1-bis: last healthy engine_checked_at persists on disk across separate seat-agent rounds,
+    while a genuinely closed port (ConnectionRefused) or stopped bridge still reports down immediately."""
+    import http.server
+    import threading
+    import time
+
+    state = {"delay": 0.0}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            time.sleep(state["delay"])
+            body = json.dumps({"ok": True, "engine": "rust", "engine_ready": True,
+                               "engine_checked_at": 1700000200.0}).encode()
+            try:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except OSError:
+                pass
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        home = tmp_path / "bip1"
+        (home / ".config" / "bipagents").mkdir(parents=True)
+        (home / ".config" / "bipagents" / "bridge.toml").write_text(
+            f'host = "127.0.0.1"\nport = {srv.server_address[1]}\n[hermes]\nrust_agent = true\n',
+            encoding="utf-8",
+        )
+        cache_file = str(tmp_path / "rust-health.json")
+
+        # Round 1: healthy check writes disk cache.
+        r1 = _seat_agent()
+        monkeypatch.setattr(r1, "running", lambda uid, names: True)
+        monkeypatch.setattr(r1, "RUST_HEALTH_TIMEOUT", 0.3)
+        assert r1._bridge_engine_health(str(home), 1001, state_path=cache_file) == ("rust", True, 1700000200.0)
+
+        # Round 2 (fresh module = fresh oneshot process): /health times out while bridge runs -> uses disk cache!
+        state["delay"] = 0.6
+        r2 = _seat_agent()
+        monkeypatch.setattr(r2, "running", lambda uid, names: True)
+        monkeypatch.setattr(r2, "RUST_HEALTH_TIMEOUT", 0.2)
+        assert r2._bridge_engine_health(str(home), 1001, state_path=cache_file) == ("rust", True, 1700000200.0)
+    finally:
+        port = srv.server_address[1]
+        srv.shutdown()
+        srv.server_close()
+
+    # Round 3: port actually closed (ConnectionRefused) -> MUST report down immediately & clear cache!
+    r3 = _seat_agent()
+    monkeypatch.setattr(r3, "running", lambda uid, names: True)
+    assert r3._bridge_engine_health(str(home), 1001, state_path=cache_file) == ("rust", False, None)
+
+
+def test_b2_backoff_and_d3_ignore_leftover_pretest_repo(tmp_path, monkeypatch):
+    """B2/D1 backoff (1 h on periodic failure; force=True always retries) + D3 (never fall back to PRETEST_REPO)."""
+    agent = _seat_agent()
+    shared = tmp_path / "repo"
+    pre = tmp_path / "repo-pretest"
+    (shared / "installer" / "bipinstall").mkdir(parents=True)
+    (pre / "installer" / "bipinstall").mkdir(parents=True)
+    (pre / "installer" / "bipinstall" / "search.py").write_text("# 1.3 pretest\n", encoding="utf-8")
+    monkeypatch.setattr(agent, "SHARED_REPO", str(shared))
+    monkeypatch.setattr(agent, "PRETEST_REPO", str(pre))
+
+    log_file = tmp_path / "search.log"
+    state_file = str(tmp_path / "search-state.json")
+    unit = str(tmp_path / "unit")
+    orig_open = open
+    monkeypatch.setattr(
+        "builtins.open",
+        lambda path, mode="r", *a, **kw: orig_open(log_file if path == "/var/log/bipagents-search.log" else path, mode, *a, **kw),
+    )
+
+    calls = []
+
+    class Failed:
+        returncode = 1
+
+    # D3: leftover 1.3 PRETEST_REPO MUST NOT trigger install when checking SHARED_REPO (1.2.2)
+    assert agent.ensure_shared_search(
+        repo=str(shared),
+        runner=lambda cmd, **k: (calls.append(k["cwd"]), Failed())[1],
+        unit_path=unit,
+        state_path=state_file,
+    ) is False
+    assert calls == []
+
+    # B2: when SHARED_REPO is 1.3 and install fails, periodic retries (force=False) back off for 1 hour;
+    # explicit wave/pretest orders (force=True) still retry immediately.
+    (shared / "installer" / "bipinstall" / "search.py").write_text("# 1.3\n", encoding="utf-8")
+    assert agent.ensure_shared_search(
+        repo=str(shared),
+        runner=lambda cmd, **k: (calls.append(k["cwd"]), Failed())[1],
+        unit_path=unit,
+        force=False,
+        state_path=state_file,
+        now=1000.0,
+    ) is False
+    assert len(calls) == 1
+    # 2 minutes later: skipped by 1-hour backoff!
+    assert agent.ensure_shared_search(
+        repo=str(shared),
+        runner=lambda cmd, **k: (calls.append(k["cwd"]), Failed())[1],
+        unit_path=unit,
+        force=False,
+        state_path=state_file,
+        now=1120.0,
+    ) is False
+    assert len(calls) == 1
+    # Explicit wave order (force=True): retries immediately despite backoff!
+    assert agent.ensure_shared_search(
+        repo=str(shared),
+        runner=lambda cmd, **k: (calls.append(k["cwd"]), Failed())[1],
+        unit_path=unit,
+        force=True,
+        state_path=state_file,
+        now=1120.0,
+    ) is False
+    assert len(calls) == 2
+    # After 1 hour (3601 s later): periodic retry runs again!
+    assert agent.ensure_shared_search(
+        repo=str(shared),
+        runner=lambda cmd, **k: (calls.append(k["cwd"]), Failed())[1],
+        unit_path=unit,
+        force=False,
+        state_path=state_file,
+        now=4721.0,
+    ) is False
+    assert len(calls) == 3
+
