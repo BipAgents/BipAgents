@@ -223,9 +223,17 @@ fn waiting_task(config: &Config, agent: &str, tasks: &[String]) -> Option<String
 }
 
 /// The browser the Bureau shows when nothing follows work in the background (desktop.rs `viewed_browser`): the agent's
-/// own, but a task's bot check waiting for the hand there (review of 11/12: the push says « Prends la main dans le
-/// Bureau », the top Bureau showed the agent's own browser and the task waited for nothing).
+/// own, unless a task's browser is already held by the person (D4) or a task's bot check waits for the hand there
+/// (review of 11/12: the push says « Prends la main dans le Bureau »). Never diverts to a task's ephemeral browser
+/// while the agent's own is held, paying, or waiting for « Je le taperai moi-même » / payment hand-over (B1).
 pub fn bureau_browser(config: &Config, agent: &str) -> String {
+    if hold_token(config, agent).is_some()
+        || crate::card_pay::holding(agent)
+        || crate::secrets::waiting_for_hand(agent)
+        || crate::handover::waiting_for_browser(agent)
+    {
+        return agent.to_string();
+    }
     let tasks: Vec<String> = std::fs::read_dir(&config.browser.root)
         .into_iter()
         .flatten()
@@ -233,6 +241,9 @@ pub fn bureau_browser(config: &Config, agent: &str) -> String {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|name| task_browser_agent(name) == Some(agent))
         .collect();
+    if let Some(held) = tasks.iter().find(|name| hold_token(config, name).is_some()) {
+        return held.clone();
+    }
     waiting_task(config, agent, &tasks).unwrap_or_else(|| agent.to_string())
 }
 

@@ -788,18 +788,23 @@ pub async fn deliver(pipeline: &Pipeline, request: &Request) -> Outcome {
     // what the person sent after the work started, read once the conversation is free (the turn that answers it
     // ended): only then does the note grow
     let mut newer = Newer::default();
-    let idle = match (request.since, request.budget) {
-        (_, Some(b)) if b < -OVERRUN_MAX => Err("budget spent".to_string()),
-        (Some(since), _) => match pipeline.wait_idle(&turn).await {
-            Ok(tip) => {
-                if let Ok(rows) = pipeline.hermes.session_messages(agent, &tip).await {
-                    newer = newer_than(&rows, since);
+    let idle = if request.session.is_empty() {
+        // A16 (#27.1): main conversation still empty (no Hermes session yet): deliver template directly via Boîte
+        Err("empty main conversation".to_string())
+    } else {
+        match (request.since, request.budget) {
+            (_, Some(b)) if b < -OVERRUN_MAX => Err("budget spent".to_string()),
+            (Some(since), _) => match pipeline.wait_idle(&turn).await {
+                Ok(tip) => {
+                    if let Ok(rows) = pipeline.hermes.session_messages(agent, &tip).await {
+                        newer = newer_than(&rows, since);
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-            Err(why) => Err(why.to_string()),
-        },
-        _ => Ok(()),
+                Err(why) => Err(why.to_string()),
+            },
+            _ => Ok(()),
+        }
     };
     if let Some(rule) = newer_rule(&newer) {
         turn.prompt = format!("{}\n{rule}", turn.prompt);
@@ -875,9 +880,10 @@ pub async fn deliver(pipeline: &Pipeline, request: &Request) -> Outcome {
                 let _ = briefs.keep_recap(&agent.name, &request.session, recap);
             }
             // where the person asked, unless that conversation is gone: then the work's own
-            let gone = why == NotRun::Gone.to_string()
-                || matches!(pipeline.hermes.session(agent, &request.session).await,
-                            Err(HermesError::Http { status: 404 | 410, .. }));
+            let gone = !request.session.is_empty()
+                && (why == NotRun::Gone.to_string()
+                    || matches!(pipeline.hermes.session(agent, &request.session).await,
+                                Err(HermesError::Http { status: 404 | 410, .. })));
             let session = match (&request.fallback_session, gone) {
                 (Some(other), true) => other.clone(),
                 _ => request.session.clone(),

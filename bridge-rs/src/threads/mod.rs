@@ -761,59 +761,76 @@ impl Threads {
     /// are looked at again at every start (review of 11/12). How many hidden now.
     pub async fn hide_task_threads(&self) -> anyhow::Result<usize> {
         let config = self.config.get();
-        let owned: std::collections::HashMap<(String, String), String> = crate::jobs::tasks(&config)
-            .into_iter()
-            .filter_map(|j| {
-                let s = |k: &str| j.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_string);
-                Some(((s("agent")?, s("session_id")?), s("id")?))
-            })
-            .collect();
-        let _guard = self.registry.lock().await;
+        let cfg_tasks = config.clone();
+        let owned: std::collections::HashMap<(String, String), String> = tokio::task::spawn_blocking(move || {
+            crate::jobs::tasks(&cfg_tasks)
+                .into_iter()
+                .filter_map(|j| {
+                    let s = |k: &str| j.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_string);
+                    Some(((s("agent")?, s("session_id")?), s("id")?))
+                })
+                .collect()
+        })
+        .await?;
         let rows = self
             .store
             .run("SELECT * FROM threads WHERE kind = 'side' OR (hidden = 1 AND kind IN ('task', 'routine'))", vec![])
             .await?;
-        let mut changed = 0;
+        // D4: prepare thread list and perform sync disk I/O (`jobs::load`, `card_place::report_moved`) outside
+        // `self.registry.lock().await` so startup never stalls other thread operations on disk I/O.
+        let mut to_hide: Vec<(String, &'static str, Value)> = Vec::new();
         for thread in rows.iter().map(Thread::of) {
             let segments = self.segments(&thread.id).await?;
             let sessions: Vec<String> = segments.iter().map(|g| g.session_id.clone()).collect();
             let job = segments.iter().find_map(|s| owned.get(&(thread.agent.clone(), s.session_id.clone())).cloned());
-            // where its cards show: a task's asker, else main
-            let to = job
-                .as_deref()
-                .and_then(|j| crate::jobs::load(&config, j))
-                .and_then(|j| j.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string));
-            if thread.kind != "side" {
-                // hidden already: a card still said to show there moved where it reports (a stop in the migration)
-                crate::card_place::report_moved(&config, &thread.agent, &sessions, to)?;
-                continue;
-            }
-            let marked = thread.title.as_deref().is_some_and(|t| t.starts_with(crate::jobs::TITLE_MARK.trim_end()));
-            // a trigger's or a watcher's own conversation shown before (« ⚡ … », « Veilleur : … »): hidden work too
-            let work = work_kind(thread.title.as_deref());
-            let (kind, origin) = match (job, marked, work) {
-                (Some(job), _, _) => ("task", json!({"kind": "task", "job": job})),
-                (None, true, _) => ("task", json!({"kind": "task", "job": null})),
-                (None, false, Some(work)) => ("routine", json!({"kind": work})),
-                (None, false, None) => continue,
+            let (kind_origin, is_hidden) = if thread.kind != "side" {
+                (None, true)
+            } else {
+                let marked = thread.title.as_deref().is_some_and(|t| t.starts_with(crate::jobs::TITLE_MARK.trim_end()));
+                let work = work_kind(thread.title.as_deref());
+                match (job.clone(), marked, work) {
+                    (Some(job), _, _) => (Some(("task", json!({"kind": "task", "job": job}))), false),
+                    (None, true, _) => (Some(("task", json!({"kind": "task", "job": null}))), false),
+                    (None, false, Some(work)) => (Some(("routine", json!({"kind": work}))), false),
+                    (None, false, None) => continue,
+                }
             };
-            // its cards (a held approval, a « Panier prêt ») show where it reports now; an error stops here, the
-            // thread still a `side` one for the next start
-            crate::card_place::report_moved(&config, &thread.agent, &sessions, to)?;
-            self.store
-                .run(
-                    "UPDATE notifications SET read_at = ? WHERE thread_id = ? AND read_at IS NULL AND type NOT IN \
-                     ('approval', 'site', 'login', 'connector', 'secret', 'mail_card', 'question')",
-                    vec![text(&iso(utcnow())), text(&thread.id)],
-                )
-                .await?;
-            self.store
-                .run(
-                    "UPDATE threads SET kind = ?, hidden = 1, origin = ?, updated_at = ? WHERE id = ?",
-                    vec![text(kind), text(&origin.to_string()), text(&iso(utcnow())), text(&thread.id)],
-                )
-                .await?;
-            changed += 1;
+            // where its cards show: a task's asker, else main; moved first so a stop in between retries cleanly
+            let (c, agent_name) = (config.clone(), thread.agent.clone());
+            tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                let to = job
+                    .as_deref()
+                    .and_then(|j| crate::jobs::load(&c, j))
+                    .and_then(|j| j.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string));
+                crate::card_place::report_moved(&c, &agent_name, &sessions, to)?;
+                Ok(())
+            })
+            .await??;
+            if !is_hidden {
+                if let Some((kind, origin)) = kind_origin {
+                    to_hide.push((thread.id, kind, origin));
+                }
+            }
+        }
+        let mut changed = 0;
+        if !to_hide.is_empty() {
+            let _guard = self.registry.lock().await;
+            for (thread_id, kind, origin) in to_hide {
+                self.store
+                    .run(
+                        "UPDATE notifications SET read_at = ? WHERE thread_id = ? AND read_at IS NULL AND type NOT IN \
+                         ('approval', 'site', 'login', 'connector', 'secret', 'mail_card', 'question')",
+                        vec![text(&iso(utcnow())), text(&thread_id)],
+                    )
+                    .await?;
+                self.store
+                    .run(
+                        "UPDATE threads SET kind = ?, hidden = 1, origin = ?, updated_at = ? WHERE id = ?",
+                        vec![text(kind), text(&origin.to_string()), text(&iso(utcnow())), text(&thread_id)],
+                    )
+                    .await?;
+                changed += 1;
+            }
         }
         if changed > 0 {
             tracing::info!(threads = changed, "background tasks', triggers' and watchers' conversations hidden (one conversation per agent)");
