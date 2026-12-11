@@ -426,8 +426,12 @@ pub struct RustAgentRuntime {
     /// Cached lightweight health check for public `GET /health` (`(monotonic_at, epoch_checked_at, ok)`, TTL 240 s).
     /// NEVER runs full-DB `PRAGMA quick_check` on public `/health` (cold 1 GB DB took 21.7 s in review B3!).
     probe_cache: Mutex<Option<(std::time::Instant, f64, bool)>>,
-    /// Real turn liveness tracked with zero extra tokens: `(epoch_secs, last_ok, consecutive_failures)`.
-    last_turn: Mutex<Option<(f64, bool, u32)>>,
+    /// Real turn liveness tracked with zero extra tokens (informational only: `(epoch_secs, last_ok)`).
+    /// Provider/LLM failures (upstream 4xx/5xx, 429, credit stopped, network) update this WITHOUT tripping `engine_ready` (N12).
+    last_turn: Mutex<Option<(f64, bool)>>,
+    /// Consecutive engine-internal failures ONLY (`state.db` open/IO error, panic inside the turn loop).
+    /// Resets to 0 on any successful turn; flips `engine_ready = false` at >= 3 (N12).
+    engine_failures: Mutex<u32>,
 }
 
 impl RustAgentRuntime {
@@ -442,21 +446,35 @@ impl RustAgentRuntime {
             title_attempted: Mutex::new(HashSet::new()),
             probe_cache: Mutex::new(None),
             last_turn: Mutex::new(None),
+            engine_failures: Mutex::new(0),
         }
     }
 
-    fn record_real_turn(&self, ok: bool) {
+    /// Records a completed turn: clears any consecutive engine-internal failure counter.
+    fn record_real_turn_ok(&self) {
         let now = now_unix();
-        let mut lt = self.last_turn.lock().unwrap_or_else(|e| e.into_inner());
-        let fails = match *lt {
-            Some((_, _, prev)) if !ok => prev.saturating_add(1),
-            _ => if ok { 0 } else { 1 },
-        };
-        *lt = Some((now, ok, fails));
+        *self.last_turn.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, true));
+        *self.engine_failures.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+    }
+
+    /// Records a model/provider error (upstream HTTP 4xx/5xx, 429, exhausted credit, network timeout):
+    /// informational in `last_turn_ok` ONLY — never trips `engine_ready` (N12).
+    fn record_model_error(&self) {
+        let now = now_unix();
+        *self.last_turn.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, false));
+    }
+
+    /// Records an engine-internal failure (`state.db` open/IO error or panic in the turn loop):
+    /// 3+ consecutive engine failures flip `engine_ready = false` so Guichet pauses/rolls back the wave (N12).
+    fn record_engine_failure(&self) {
+        let now = now_unix();
+        *self.last_turn.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, false));
+        let mut ef = self.engine_failures.lock().unwrap_or_else(|e| e.into_inner());
+        *ef = ef.saturating_add(1);
     }
 
     pub fn last_turn_status(&self) -> Option<(f64, bool)> {
-        self.last_turn.lock().unwrap_or_else(|e| e.into_inner()).map(|(at, ok, _)| (at, ok))
+        *self.last_turn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Attaches the in-process Axum router hosting the 7 bridge MCP servers (used in unit tests).
@@ -643,16 +661,15 @@ impl RustAgentRuntime {
     ///   Guichet's `ENGINE_FRESH = 600 s`).
     /// - NEVER runs full-DB `PRAGMA quick_check` on public `/health` (a cold 1 GB DB took 21.7 s!); only runs
     ///   a tiny `SELECT 1` inside `spawn_blocking` + verifies live tool registries in memory.
-    /// - Reflects real turn health (`last_turn_at`, `last_turn_ok`, zero extra tokens): marks `engine_ready = false`
-    ///   if 3+ consecutive real turns failed without a subsequent success.
+    /// - Reflects engine-internal failures (`engine_failures >= 3`): marks `engine_ready = false` ONLY on repeated
+    ///   engine-internal errors (`state.db` failures, panics), NEVER on upstream model/provider outages or exhausted credit (N12).
     pub async fn health_lightweight(&self) -> (bool, f64, Option<(f64, bool)>) {
-        let last_turn = *self.last_turn.lock().unwrap_or_else(|e| e.into_inner());
-        let turn_broken = last_turn.is_some_and(|(_, ok, fails)| !ok && fails >= 3);
-        let lt_public = last_turn.map(|(at, ok, _)| (at, ok));
+        let lt_public = *self.last_turn.lock().unwrap_or_else(|e| e.into_inner());
+        let engine_broken = *self.engine_failures.lock().unwrap_or_else(|e| e.into_inner()) >= 3;
         if let Some((at, checked_at, ok)) = *self.probe_cache.lock().unwrap_or_else(|e| e.into_inner()) {
             if at.elapsed() < Duration::from_secs(240) {
                 let fresh_at = lt_public.map_or(checked_at, |(t, _)| checked_at.max(t));
-                return (ok && !turn_broken, fresh_at, lt_public);
+                return (ok && !engine_broken, fresh_at, lt_public);
             }
         }
         let cfg = self.config.get();
@@ -693,7 +710,7 @@ impl RustAgentRuntime {
         *self.probe_cache.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((std::time::Instant::now(), checked_at, ok));
         let fresh_at = lt_public.map_or(checked_at, |(t, _)| checked_at.max(t));
-        (ok && !turn_broken, fresh_at, lt_public)
+        (ok && !engine_broken, fresh_at, lt_public)
     }
 
     pub async fn probe_ready_cached(&self) -> bool {
@@ -919,8 +936,21 @@ impl RustAgentRuntime {
         let rid = run_id.clone();
 
         tokio::spawn(async move {
+            struct PanicGuard {
+                rt: Arc<RustAgentRuntime>,
+                armed: bool,
+            }
+            impl Drop for PanicGuard {
+                fn drop(&mut self) {
+                    if self.armed {
+                        self.rt.record_engine_failure();
+                    }
+                }
+            }
             let _lease = lease; // held until execute_run finishes or panics
+            let mut panic_guard = PanicGuard { rt: Arc::clone(&rt), armed: true };
             rt.clone().execute_run(handle, agent_cloned, input, sid, inst, model_options, guest_allow).await;
+            panic_guard.armed = false;
             rt.prune_finished(rid);
         });
 
@@ -1054,7 +1084,7 @@ impl RustAgentRuntime {
         let db = match StateDb::open(&profile.profile_dir) {
             Ok(db) => db,
             Err(e) => {
-                self.record_real_turn(false);
+                self.record_engine_failure();
                 handle.set_terminal("failed", String::new(), Some(format!("state.db error: {e}")), &CallUsage::default());
                 return;
             }
@@ -1063,7 +1093,14 @@ impl RustAgentRuntime {
 
         // Load active conversation history and extract previously-seen turn notes + directly-called tools (patch 0035).
         // Medium #16: compact old history BEFORE appending the new user message so the current turn is NEVER duplicated!
-        let history = db.load_active_messages(&session_id).unwrap_or_default();
+        let history = match db.load_active_messages(&session_id) {
+            Ok(h) => h,
+            Err(e) => {
+                self.record_engine_failure();
+                handle.set_terminal("failed", String::new(), Some(format!("state.db load error: {e}")), &CallUsage::default());
+                return;
+            }
+        };
         let history = compact_history_if_needed(&db, &session_id, history, 200_000);
         let mut seen_notes = HashSet::new();
         let mut history_called_tools = HashSet::new();
@@ -1124,7 +1161,10 @@ impl RustAgentRuntime {
         let mut messages: Vec<Value> = Vec::with_capacity(history.len() + 2);
         messages.push(json!({"role": "system", "content": built.system_prompt}));
         for m in &history {
-            messages.push(stored_to_api_message(m));
+            // N10 defense-in-depth: never send Hermes metadata rows (`session_meta`, etc.) to the LLM router.
+            if matches!(m.role.as_str(), "user" | "assistant" | "tool") {
+                messages.push(stored_to_api_message(m));
+            }
         }
         messages.push(json!({"role": "user", "content": api_user_content}));
 
@@ -1235,7 +1275,8 @@ impl RustAgentRuntime {
             {
                 Ok(r) => r,
                 Err(e) => {
-                    self.record_real_turn(false);
+                    // N12: upstream provider / rate-limit / credit / network errors must NOT mark the local engine broken.
+                    self.record_model_error();
                     settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::ZERO).await;
                     handle.set_terminal("failed", final_output, Some(e), &usage_tracker.snapshot());
                     return;
@@ -1267,7 +1308,7 @@ impl RustAgentRuntime {
                     None,
                     Some("content_refused"),
                 );
-                self.record_real_turn(true);
+                self.record_real_turn_ok();
                 settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::from_secs(2)).await;
                 handle.set_terminal("completed", refusal.into(), None, &usage_tracker.snapshot());
                 return;
@@ -1289,7 +1330,7 @@ impl RustAgentRuntime {
                 );
                 // Title ran concurrently with the LLM turn; wait briefly only if still finishing so its usage is
                 // recorded BEFORE `run.completed`!
-                self.record_real_turn(true);
+                self.record_real_turn_ok();
                 settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::from_secs(6)).await;
                 handle.set_terminal("completed", final_output, None, &usage_tracker.snapshot());
                 return;
@@ -1537,7 +1578,7 @@ impl RustAgentRuntime {
             }
         }
 
-        self.record_real_turn(true);
+        self.record_real_turn_ok();
         settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::from_secs(2)).await;
         handle.set_terminal(
             "completed",

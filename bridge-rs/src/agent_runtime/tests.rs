@@ -2815,3 +2815,151 @@ async fn step3e_verify_post_switch_checks_conversations_vault_tools_and_fr_en_se
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn n10_hermes_session_meta_rows_never_sent_to_llm() {
+    // Regression N10: Hermes 0.23.x inserts `role = 'session_meta'` rows into `state.db`'s `messages` table.
+    // Continuing that conversation after switching to Rust MUST filter out non-chat roles so the LLM router
+    // never rejects the request with HTTP 400 `invalid_union`.
+    let tmp = tempfile::tempdir().unwrap();
+    let seen_roles: Arc<std::sync::Mutex<Vec<Vec<String>>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_clone = seen_roles.clone();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let seen = seen_clone.clone();
+            async move {
+                let msgs = body.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
+                let roles: Vec<String> = msgs
+                    .iter()
+                    .filter_map(|m| m.get("role").and_then(Value::as_str).map(str::to_string))
+                    .collect();
+                seen.lock().unwrap().push(roles.clone());
+                // Reject any unknown role just like OpenAI / EUrouter does!
+                if roles.iter().any(|r| !matches!(r.as_str(), "system" | "user" | "assistant" | "tool")) {
+                    return Response::builder()
+                        .status(400)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"error":{"code":"invalid_union","message":"invalid role"}}"#))
+                        .unwrap();
+                }
+                let sse = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Reprise ok pour Testville.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                Response::builder()
+                    .status(200)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(sse))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (cfg, agent) = make_test_place(&tmp, &format!("http://{addr}/v1"), "test-model");
+    let prof_dir = tmp.path().join("hermes").join("profiles").join("bip");
+    let db = StateDb::open(&prof_dir).unwrap();
+    let sid = "hermes_pre_switch_conv";
+    db.ensure_session(sid, "bip", Some("test-model")).unwrap();
+    // Insert Hermes 0.23.6 `session_meta` rows alongside real user/assistant turns!
+    db.append_message(sid, "session_meta", Some(r#"{"system_prompt":"old hermes prompt"}"#), None, None, None, None, None, None, None).unwrap();
+    db.append_message(sid, "user", Some("Je prépare un voyage à Testville."), None, None, None, None, None, None, None).unwrap();
+    db.append_message(sid, "assistant", Some("Noté pour Testville !"), None, None, None, None, None, None, None).unwrap();
+    db.append_message(sid, "session_meta", Some(r#"{"compaction":false}"#), None, None, None, None, None, None, None).unwrap();
+
+    // 1. Direct DB query filters out `session_meta`.
+    let active = db.load_active_messages(sid).unwrap();
+    assert_eq!(active.len(), 2);
+    assert!(active.iter().all(|m| matches!(m.role.as_str(), "user" | "assistant" | "tool")));
+
+    // 2. Live follow-up turn through RustAgentRuntime succeeds with zero `session_meta` in the LLM payload.
+    let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
+    let run_id = rt.start_run(&agent, json!("Quelle ville ?"), sid, None, None, None).unwrap();
+    let final_state = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let st = rt.get_run(&run_id).unwrap();
+            if matches!(st.get("status").and_then(Value::as_str), Some("completed" | "failed" | "cancelled")) {
+                return st;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(final_state.get("status"), Some(&json!("completed")), "run failed: {final_state:?}");
+    assert!(final_state.get("output").and_then(Value::as_str).unwrap_or("").contains("Testville"));
+    let all_requests = seen_roles.lock().unwrap().clone();
+    assert!(
+        all_requests.iter().any(|r| r == &vec!["system", "user", "assistant", "user"]),
+        "expected chat turn with history roles, saw: {all_requests:?}"
+    );
+    assert!(
+        all_requests.iter().flatten().all(|r| r != "session_meta"),
+        "session_meta must never be sent to LLM: {all_requests:?}"
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn n12_provider_outages_never_mark_engine_unready_while_engine_failures_do() {
+    // Regression N12: upstream provider outages (503/429), exhausted credit, or network timeouts must NEVER flip
+    // `engine_ready = false` (otherwise Guichet pauses/rolls back healthy Rust waves). Only engine-internal
+    // failures (state.db / panics, >= 3 consecutive) trip `engine_ready = false`.
+    let tmp = tempfile::tempdir().unwrap();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            Response::builder()
+                .status(503)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"error":{"message":"upstream unavailable"}}"#))
+                .unwrap()
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (cfg, agent) = make_test_place(&tmp, &format!("http://{addr}/v1"), "test-model");
+    let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
+
+    // Run 4 consecutive failed turns caused by upstream HTTP 503.
+    for i in 0..4 {
+        let sid = format!("provider_outage_{i}");
+        let run_id = rt.start_run(&agent, json!("Bonjour"), &sid, None, None, None).unwrap();
+        let st = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let s = rt.get_run(&run_id).unwrap();
+                if matches!(s.get("status").and_then(Value::as_str), Some("completed" | "failed" | "cancelled")) {
+                    return s;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(st.get("status"), Some(&json!("failed")));
+    }
+
+    // Engine MUST still report `engine_ready = true`, while `last_turn_ok` informs diagnostics!
+    let (ready, _, lt) = rt.health_lightweight().await;
+    assert!(ready, "N12: upstream 503 outages must NOT flip engine_ready to false");
+    assert!(lt.is_some_and(|(_, ok)| !ok), "last_turn_ok stays informational false");
+
+    // Engine-internal failures (3 consecutive) DO flip `engine_ready = false`.
+    rt.record_engine_failure();
+    rt.record_engine_failure();
+    assert!(rt.health_lightweight().await.0, "2 engine failures do not trip yet");
+    rt.record_engine_failure();
+    assert!(!rt.health_lightweight().await.0, "3 consecutive engine failures MUST flip engine_ready to false");
+
+    // A subsequent healthy turn clears `engine_failures` and restores `engine_ready = true`.
+    rt.record_real_turn_ok();
+    assert!(rt.health_lightweight().await.0, "a real healthy turn restores engine_ready = true");
+
+    srv.abort();
+}

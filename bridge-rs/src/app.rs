@@ -1846,18 +1846,22 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<
     let rust_on = crate::agent_runtime::all_agents_enabled(&cfg);
     let (engine_ready, engine_checked_at, last_turn) = if rust_on {
         match state.hermes.rust_runtime() {
-            Some(rt) => rt.health_lightweight().await,
-            None => (false, crate::py::time_time(), None),
+            Some(rt) => {
+                let (ok, checked_at, lt) = rt.health_lightweight().await;
+                (ok, Some(checked_at), lt)
+            }
+            None => (false, Some(crate::py::time_time()), None),
         }
     } else {
-        (true, crate::py::time_time(), None)
+        // N11: omit `engine_checked_at` on Hermes seats so `/health` stays byte-deterministic
+        // (verified by `tests/app_floor.rs` and unused by seat-agent on Hermes seats).
+        (true, None, None)
     };
     // « voice_server »: the person's own voice model (null: none; false: set up, down for now).
     let mut body = json!({
         "ok": true, "version": VERSION, "pocket": pocket_ok,
         "engine": if rust_on { "rust" } else { "hermes" },
         "engine_ready": engine_ready,
-        "engine_checked_at": engine_checked_at,
         "voice_server": server_ok,
         "apns": state.apns.is_some(), "push": state.push_mode,
         // The app registers with the publisher's relay and sends the relay token (environment « relay »).
@@ -1868,6 +1872,9 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<
         // What this bridge offers that the Python one doesn't (the apps hide the rest).
         "features": ["agent_groups", "files_kept", "calendar", "health_categories", "contacts", "time_zone", "message_search", "agent_templates", "agent_create_bip", "agent_catalogue", "agent_notify", "agent_queue", "threads", "notifications", "push_seal"],
     });
+    if let Some(checked_at) = engine_checked_at {
+        body["engine_checked_at"] = json!(checked_at);
+    }
     if let Some((at, ok)) = last_turn {
         body["last_turn_at"] = json!(at);
         body["last_turn_ok"] = json!(ok);

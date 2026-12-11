@@ -912,7 +912,10 @@ impl StateDb {
             "SELECT id, session_id, role, content, api_content, tool_call_id, tool_calls, tool_name,
                     timestamp, finish_reason, reasoning, active, compacted, display_kind, message_uid
              FROM messages
-             WHERE session_id = ?1 AND active = 1 AND compacted = 0
+             WHERE session_id = ?1
+               AND active = 1
+               AND compacted = 0
+               AND role IN ('user', 'assistant', 'tool')
              ORDER BY COALESCE(display_order, id) ASC, id ASC",
         )?;
         let rows = stmt

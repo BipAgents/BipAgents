@@ -590,12 +590,26 @@ def _clean_switch_error(phase: str, exc: BaseException) -> str:
 
 
 def _read_rust_switch_state(home: Path) -> Dict[str, object]:
+    """Read rust-switch.json and migrations.json fallback (N5), returning whichever has the newer `at` timestamp."""
     path = home / RUST_SWITCH_STATE
+    primary: Dict[str, object] = {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
+        if isinstance(data, dict):
+            primary = data
     except (OSError, ValueError):
-        return {}
+        pass
+    doc = _read_state_doc()
+    fb = doc.get("_rust_switch_fallback") if isinstance(doc, dict) else None
+    if not isinstance(fb, dict):
+        fb = {}
+    if primary and fb:
+        p_at = primary.get("at")
+        f_at = fb.get("at")
+        p_num = float(p_at) if isinstance(p_at, (int, float)) else 0.0
+        f_num = float(f_at) if isinstance(f_at, (int, float)) else 0.0
+        return fb if f_num > p_num else primary
+    return primary or fb
 
 
 def _write_rust_switch_state(
@@ -613,7 +627,7 @@ def _write_rust_switch_state(
     """Record the outcome of the automatic Rust switch (mode 0600, short path-free error for seat-agent/Kerfy).
 
     N5: if writing `rust-switch.json` fails (e.g. unwritable `.tmp` or full state dir), log clearly to stderr and
-    record a fallback note inside `migrations.json` so `seat-agent.py` still alerts Kerfy!
+    atomically record a fallback note inside `migrations.json` so `seat-agent.py` still alerts Kerfy!
     """
     path = home / RUST_SWITCH_STATE
     payload: Dict[str, object] = {"state": state, "at": int(time.time())}
@@ -638,30 +652,28 @@ def _write_rust_switch_state(
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(payload, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
     except OSError as exc:
         print(f"bipinstall: could not write {path} ({exc}); state={state} error={payload.get('error')}", file=sys.stderr)
-        # N5 fallback: persist short status into migrations.json so seat-agent/Kerfy still sees the failure
+        # N5 fallback: persist short status atomically into migrations.json so seat-agent/Kerfy still sees the failure
         try:
-            st_file = STATE
-            cur = json.loads(st_file.read_text(encoding="utf-8")) if st_file.exists() else {}
-            if not isinstance(cur, dict):
-                cur = {}
+            cur = _read_state_doc()
             cur["_rust_switch_fallback"] = payload
-            st_file.parent.mkdir(parents=True, exist_ok=True)
-            st_file.write_text(json.dumps(cur, indent=2) + "\n", encoding="utf-8")
+            _write_state_doc(cur)
         except OSError:
             pass
     else:
         # Clear any stale N5 fallback in migrations.json now that rust-switch.json succeeded
         try:
             if STATE.is_file():
-                cur = json.loads(STATE.read_text(encoding="utf-8"))
-                if isinstance(cur, dict) and "_rust_switch_fallback" in cur:
+                cur = _read_state_doc()
+                if "_rust_switch_fallback" in cur:
                     cur.pop("_rust_switch_fallback", None)
-                    STATE.write_text(json.dumps(cur, indent=2) + "\n", encoding="utf-8")
-        except (OSError, ValueError):
+                    _write_state_doc(cur)
+        except OSError:
             pass
 
 
@@ -887,6 +899,7 @@ def switch_to_rust_agent(runner: hermes.Runner, home: Path) -> str:
                     phase="verify" if rb_ok else "rollback",
                     error=clean,
                     rolled_back=rb_ok,
+                    backup_dir=backup_dir,
                     attempts=prev_attempts + 1,
                     bridge_release=rel_key,
                 )
@@ -927,15 +940,17 @@ def _stop_hermes_gateways(runner: hermes.Runner, home: Path, system: str, uid: i
 
 
 def rollback_rust_agent(runner: hermes.Runner, home: Path) -> str:
-    """Real, non-destructive, unbreakable rollback from Rust agent runtime back to Hermes Gateway (B2):
-    NEVER raises an exception even under disk-full (`ENOSPC`) — every step runs inside its own `try/except`,
-    and Hermes gateways are re-enabled & started FIRST so the place is never left without an engine!
-    1. Re-enables and starts ALL Hermes 0.23.6 gateways FIRST (both `hermes-gateway.service` AND
-       `bipagents-hermes.service` if present, plus spaces / macOS `.disabled-for-rust` LaunchAgents),
-    2. Flips `rust_agent = false` in-place (`bipbridge rust-migrate --rollback`, fallback `set_rust_agent(False)`),
-    3. Unmarks `RUST_AGENT` in `migrations.json`,
+    """Real, non-destructive, unbreakable rollback from Rust agent runtime back to Hermes Gateway (B2 + N3 + N15):
+    NEVER raises an exception even under disk-full (`ENOSPC`) — every step runs inside its own `try/except`:
+    1. Flips `rust_agent = false` FIRST atomically (`bipbridge rust-migrate --rollback`, falling back to
+       `bridgeconf.set_rust_agent(False)` whenever `rust_agent` is still True on disk) so TWO engines NEVER run
+       side-by-side on `state.db`!
+    2. Unmarks `RUST_AGENT` in `migrations.json`,
+    3. ONLY once `rust_agent` is confirmed False on disk: re-enables and starts ALL Hermes 0.23.6 gateways
+       (`hermes-gateway.service`, `bipagents-hermes.service`, spaces / macOS `.disabled-for-rust` LaunchAgents);
+       if flipping failed (e.g. ENOSPC), keeps Hermes gateways stopped until `retry_stuck_rust_rollback` succeeds,
     4. Configures Hermes to use local SearXNG with zero keyless fallback,
-    5. Restarts `bipbridge`."""
+    5. Restarts `bipbridge` (only once flipped)."""
     import platform
     from . import bridgeconf, rustbridge, search as local_search
 
@@ -949,15 +964,19 @@ def rollback_rust_agent(runner: hermes.Runner, home: Path) -> str:
     #    still says `rust_agent = true`, otherwise TWO engines run and write `state.db` simultaneously!).
     flipped_to_hermes = True
     if not runner.dry:
-        rolled = False
         try:
             cli = rustbridge.cli(home)
             if cli:
                 runner.run(cli + ["rust-migrate", "--rollback", "--config", str(config)], check=True)
-                rolled = True
         except Exception:
-            rolled = False
-        if not rolled:
+            pass
+        # Always check on disk — if CLI failed OR exited 0 without flipping `bridge.toml`, run Python fallback (N15).
+        try:
+            still_rust = bridgeconf.rust_agent_enabled(config)
+        except Exception as exc:
+            still_rust = True
+            warnings.append(f"read bridge.toml: {exc}")
+        if still_rust:
             try:
                 bridgeconf.set_rust_agent(config, False)
             except Exception as exc:
@@ -1044,6 +1063,37 @@ def rollback_rust_agent(runner: hermes.Runner, home: Path) -> str:
     return "rolled back to Hermes Gateway (rust_agent = false, local SearXNG configured, Hermes gateways re-enabled)"
 
 
+def retry_stuck_rust_rollback(runner: hermes.Runner, home: Path) -> str:
+    """N15: finish a rollback that previously failed to flip `bridge.toml` (e.g. ENOSPC during wave).
+    Called automatically by `seat-agent.py` on subsequent heartbeat rounds so a place is never left
+    stuck on a failed Rust engine until the next wave."""
+    from . import bridgeconf
+
+    config = home / ".config" / "bipagents" / "bridge.toml"
+    if not config.is_file() or not bridgeconf.rust_agent_enabled(config):
+        return "no stuck rollback"
+    prev = _read_rust_switch_state(home)
+    if prev.get("state") != "failed" or prev.get("phase") != "rollback" or prev.get("rolled_back") is True:
+        return "no stuck rollback"
+    with update_lock(home):
+        if not bridgeconf.rust_agent_enabled(config):
+            return "no stuck rollback"
+        msg = rollback_rust_agent(runner, home)
+        if not bridgeconf.rust_agent_enabled(config):
+            _write_rust_switch_state(
+                home,
+                "failed",
+                phase="verify",
+                error=str(prev.get("error") or "verify: rolled back on retry"),
+                rolled_back=True,
+                backup_dir=prev.get("backup_dir") if isinstance(prev.get("backup_dir"), str) else None,
+                attempts=int(prev.get("attempts") or 1),
+                bridge_release=str(prev.get("bridge_release") or ""),
+            )
+            return f"recovered stuck rollback: {msg}"
+        return f"rollback still blocked: {msg}"
+
+
 OFFER_CARDS_ON = "2026-11-18-offer-cards-on"
 HERMES_AUTO_UPDATE = "2026-12-08-hermes-auto-update"
 BRIDGE_DOOR = "2026-12-09-bridge-door"
@@ -1083,6 +1133,25 @@ def _read_state_doc() -> Dict[str, object]:
         return {}
 
 
+def _write_state_doc(doc: Dict[str, object]) -> None:
+    """Atomically write `migrations.json` (tmp + fsync + replace) so ENOSPC never truncates `done` (N5)."""
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE.with_name(f".{STATE.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(doc, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, STATE)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def done() -> List[str]:
     return list(_read_state_doc().get("done", []))
 
@@ -1091,10 +1160,9 @@ def mark(ids: List[str], runner: hermes.Runner) -> None:
     runner.log.append(f"write {STATE}")
     if runner.dry:
         return
-    STATE.parent.mkdir(parents=True, exist_ok=True)
     doc = _read_state_doc()
     doc["done"] = sorted(set(doc.get("done", [])) | set(ids))
-    STATE.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    _write_state_doc(doc)
 
 
 def unmark(ids: List[str]) -> None:
@@ -1103,7 +1171,7 @@ def unmark(ids: List[str]) -> None:
         return
     doc = _read_state_doc()
     doc["done"] = sorted(set(doc.get("done", [])) - set(ids))
-    STATE.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    _write_state_doc(doc)
 
 
 def pending() -> List[str]:
@@ -1135,3 +1203,8 @@ def run(runner: hermes.Runner, home: Optional[Path] = None, own_hermes: bool = T
         except Exception:
             pass
     return said
+
+
+if __name__ == "__main__":
+    if "--retry-rust-rollback" in sys.argv[1:]:
+        print(retry_stuck_rust_rollback(hermes.Runner(), Path.home()))

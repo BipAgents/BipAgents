@@ -677,3 +677,141 @@ def test_n3_n4_n5_n7_n9_regressions(tmp_path: Path, monkeypatch) -> None:
 
     monkeypatch.setattr(migrations, "update_lock", _busy_lock)
     assert upgrade.main([]) == 75
+
+
+def test_n13_n5_n15_switching_grace_newest_fallback_and_stuck_rollback_recovery(tmp_path, monkeypatch):
+    """Regression N13 + N5 + N15:
+    - N13: recent `switching` (<= 300 s) or held `update.lock` is NOT reported as failed.
+    - N5: newer `_rust_switch_fallback` in migrations.json wins over stale rust-switch.json.
+    - N15: rollback that failed to flip bridge.toml (ENOSPC) preserves `backup_dir`, runs Python fallback
+      even if CLI exited 0 without flipping, and is automatically retried by `seat-agent.py` on the next round."""
+    import fcntl
+    import importlib.util
+    import platform
+    import time
+    import types
+    from bipinstall import drain, rustbridge, search as local_search
+
+    repo_root = Path(__file__).resolve().parents[2]
+    spec = importlib.util.spec_from_file_location("seat_agent_n15", repo_root / "installer" / "cloud" / "seat-agent.py")
+    agent = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(agent)
+
+    # 1. N13: recent switching (< 300s) and held update.lock are not failures
+    now = time.time()
+    sw = tmp_path / agent.RUST_SWITCH_STATE
+    sw.parent.mkdir(parents=True)
+    sw.write_text(json.dumps({"state": "switching", "phase": "switching", "at": now - 30}))
+    assert agent.rust_switch_beat_fields(str(tmp_path), now=now) == {}
+
+    sw.write_text(json.dumps({"state": "switching", "phase": "switching", "at": now - 600}))
+    lock = tmp_path / agent.RUST_SWITCH_LOCK
+    lock.write_text("")
+    with open(lock, "r+") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            assert agent.rust_switch_beat_fields(str(tmp_path), now=now) == {}
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    assert agent.rust_switch_beat_fields(str(tmp_path), now=now).get("rust_switch_failed") == (
+        "switching: interrupted before verification"
+    )
+
+    # 2. N5: newer fallback overrides stale rust-switch.json
+    sw.write_text(json.dumps({"state": "ok", "at": 100}))
+    mig_path = tmp_path / agent.MIGRATIONS_STATE
+    mig_path.parent.mkdir(parents=True, exist_ok=True)
+    mig_path.write_text(json.dumps({
+        "done": [],
+        "_rust_switch_fallback": {"state": "failed", "error": "verify: boom", "at": 200, "rolled_back": True},
+    }))
+    fb = agent.rust_switch_beat_fields(str(tmp_path), now=now)
+    assert fb["rust_switch_failed"] == "verify: boom"
+    assert fb["rust_switch_at"] == 200.0
+    assert fb["rust_rolled_back"] is True
+
+    # 3. N15: ENOSPC during rollback -> backup_dir preserved -> seat-agent retries & recovers once space returns!
+    seat_home = tmp_path / "seat1"
+    cfg_dir = seat_home / ".config" / "bipagents"
+    cfg_dir.mkdir(parents=True)
+    cfg = cfg_dir / "bridge.toml"
+    cfg.write_text('bridge_key = "k"\n[hermes]\nrust_agent = false\n', encoding="utf-8")
+    (seat_home / ".config" / "systemd" / "user").mkdir(parents=True)
+    (seat_home / ".config" / "systemd" / "user" / "hermes-gateway.service").write_text("[Unit]\n", encoding="utf-8")
+
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.setattr(migrations, "STATE", seat_home / ".local" / "share" / "bipagents" / "migrations.json")
+    monkeypatch.setattr(drain, "until_quiet", lambda **kw: None)
+    monkeypatch.setattr(drain, "done", lambda: None)
+    monkeypatch.setattr(local_search, "ensure_local_search", lambda *a, **k: {"status": "ok", "message": "ok"})
+    monkeypatch.setattr(local_search, "configure_hermes_local_search", lambda *a, **k: None)
+    monkeypatch.setattr(rustbridge, "restart", lambda _h: None)
+    monkeypatch.setattr(rustbridge, "key", lambda _r: "rel-n15")
+    # CLI exits 0 on --rollback WITHOUT flipping bridge.toml (tests N15 CLI-noop fallback too!)
+    monkeypatch.setattr(
+        rustbridge,
+        "cli",
+        lambda _h: [
+            "/bin/sh",
+            "-c",
+            '[ "$1" = rust-verify ] && { echo "engine dead" >&2; exit 1; }; '
+            'echo \'{"backup_dir": "/x/backups/pre-rust-agent-n15"}\'; exit 0',
+            "bipbridge",
+        ],
+    )
+    systemctl_calls = []
+    real_run = hermes.Runner.run
+
+    def fake_run(self, cmd, **kw):
+        if cmd and cmd[0] == "systemctl":
+            systemctl_calls.append(" ".join(cmd))
+            return ""
+        return real_run(self, cmd, **kw)
+
+    monkeypatch.setattr(hermes.Runner, "run", fake_run)
+    migrations.mark([m for m, _ in migrations.MIGRATIONS if m != migrations.RUST_AGENT], hermes.Runner())
+
+    disk_full = {"on": True}
+    real_set = bridgeconf.set_rust_agent
+
+    def guarded_set(path, on):
+        if not on and disk_full["on"]:
+            raise OSError(28, "No space left on device")
+        return real_set(path, on)
+
+    monkeypatch.setattr(bridgeconf, "set_rust_agent", guarded_set)
+    migrations.run(hermes.Runner(), seat_home)
+
+    # Stuck in phase="rollback" with rust_agent=true, backup_dir preserved, Hermes gateways NOT started!
+    assert bridgeconf.rust_agent_enabled(cfg) is True
+    assert not any("enable --now hermes-gateway" in c for c in systemctl_calls)
+    st_stuck = json.loads((seat_home / migrations.RUST_SWITCH_STATE).read_text(encoding="utf-8"))
+    assert st_stuck["state"] == "failed" and st_stuck["phase"] == "rollback"
+    assert st_stuck.get("backup_dir") == "/x/backups/pre-rust-agent-n15"
+
+    # Seat-agent detects stuck rollback on next round and triggers retry_stuck_rust_rollback!
+    disk_full["on"] = False
+    monkeypatch.setattr(
+        agent.pwd,
+        "getpwnam",
+        lambda u: types.SimpleNamespace(pw_dir=str(seat_home), pw_uid=1001, pw_gid=1001)
+        if u == "bip"
+        else (_ for _ in ()).throw(KeyError(u)),
+    )
+    ran_cmds = []
+
+    def fake_seat_run(cmd, **kw):
+        ran_cmds.append(cmd)
+        assert "--retry-rust-rollback" in cmd
+        migrations.retry_stuck_rust_rollback(hermes.Runner(), seat_home)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    retried = agent.retry_stuck_rust_rollbacks(runner=fake_seat_run, repo=str(repo_root))
+    assert retried == [(1, 0)]
+    assert len(ran_cmds) == 1
+    # Now flipped back to Hermes, gateways restarted, rolled_back=True!
+    assert bridgeconf.rust_agent_enabled(cfg) is False
+    assert any("enable --now hermes-gateway.service" in c for c in systemctl_calls)
+    st_fixed = json.loads((seat_home / migrations.RUST_SWITCH_STATE).read_text(encoding="utf-8"))
+    assert st_fixed["state"] == "failed" and st_fixed["phase"] == "verify" and st_fixed["rolled_back"] is True
+    assert st_fixed.get("backup_dir") == "/x/backups/pre-rust-agent-n15"

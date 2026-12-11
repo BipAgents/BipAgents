@@ -390,10 +390,15 @@ def update(number, commit, repo=None, pretest=False):
     forget_cards_seen(pwd.getpwnam(user).pw_dir)   # the card payments switch: said again by the bridge that starts
     where = ["BIPAGENTS_TO_REPO=" + repo] if repo in KNOWN_REPOS else []
     with open("/var/log/bipagents-update%d.log" % number, "a") as out:
-        subprocess.run(["sudo", "-iu", user, "env", "XDG_RUNTIME_DIR=/run/user/%d" % uid,
-                        "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%d/bus" % uid, "BIPAGENTS_TO=" + commit]
-                       + where + ["bash", "BipAgents/install.sh", "update", "--auto"], stdout=out, stderr=out,
-                       timeout=3600)
+        done = subprocess.run(["sudo", "-iu", user, "env", "XDG_RUNTIME_DIR=/run/user/%d" % uid,
+                               "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%d/bus" % uid, "BIPAGENTS_TO=" + commit]
+                              + where + ["bash", "BipAgents/install.sh", "update", "--auto"], stdout=out, stderr=out,
+                              timeout=3600)
+    rc = getattr(done, "returncode", 0)
+    if rc == 75:
+        log("place %d (%s): update busy (exit 75, another update holds the lock)" % (number, user))
+    elif rc != 0:
+        log("place %d (%s): update exited %d (see /var/log/bipagents-update%d.log)" % (number, user, rc, number))
     shared_gc()
 
 
@@ -1507,26 +1512,62 @@ def vault_failed(home):
 
 
 RUST_SWITCH_STATE = ".local/state/bipagents/rust-switch.json"
+RUST_SWITCH_LOCK = ".local/state/bipagents/update.lock"
 MIGRATIONS_STATE = ".local/share/bipagents/migrations.json"
+# Grace window (seconds) while state == "switching" before declaring an interrupted switch (> 120 s rust-verify).
+RUST_SWITCH_GRACE = 300
+
+
+def _rust_switch_lock_held(home):
+    """True when the place's update.lock is currently held by a live updater process (symlink-safe)."""
+    try:
+        import fcntl
+        fd, _ = home_open(home, RUST_SWITCH_LOCK)
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return False
+    finally:
+        os.close(fd)
 
 
 def _rust_switch_record(home):
-    """Read rust-switch.json (or N5 fallback stored in migrations.json when rust-switch.json could not be written)."""
-    state = home_json(home, RUST_SWITCH_STATE)
-    if state:
-        return state
+    """Read rust-switch.json and migrations.json fallback (N5), returning whichever has the newer `at` timestamp."""
+    primary = home_json(home, RUST_SWITCH_STATE)
     mig = home_json(home, MIGRATIONS_STATE)
     fb = mig.get("_rust_switch_fallback") if isinstance(mig, dict) else None
-    return fb if isinstance(fb, dict) else {}
+    if not isinstance(fb, dict):
+        fb = {}
+    if primary and fb:
+        p_at = primary.get("at")
+        f_at = fb.get("at")
+        p_num = float(p_at) if isinstance(p_at, (int, float)) else 0.0
+        f_num = float(f_at) if isinstance(f_at, (int, float)) else 0.0
+        return fb if f_num > p_num else primary
+    return primary or fb
 
 
-def rust_switch_failed(home):
-    """Why the place's last switch to Rust failed or stayed interrupted, short, else None (B3 + N5)."""
+def rust_switch_failed(home, now=None):
+    """Why the place's last switch to Rust failed or stayed interrupted, short, else None (B3 + N5 + N13)."""
     state = _rust_switch_record(home)
     st = state.get("state")
     if st == "ok":
         return None
     if st == "switching":
+        at = state.get("at")
+        now_s = time.time() if now is None else float(now)
+        if isinstance(at, (int, float)) and at > 0 and (now_s - float(at)) <= RUST_SWITCH_GRACE:
+            return None
+        if _rust_switch_lock_held(home):
+            return None
         return "switching: interrupted before verification"
     if st == "failed":
         err = str(state.get("error") or "failed")
@@ -1536,9 +1577,9 @@ def rust_switch_failed(home):
     return None
 
 
-def rust_switch_beat_fields(home):
+def rust_switch_beat_fields(home, now=None):
     """Guichet SeatHealth fields for the 1.3 Rust switch: rust_switch_failed, rust_switch_at, rust_rolled_back."""
-    err = rust_switch_failed(home)
+    err = rust_switch_failed(home, now=now)
     if not err:
         return {}
     state = _rust_switch_record(home)
@@ -1549,6 +1590,39 @@ def rust_switch_beat_fields(home):
     if "rolled_back" in state:
         out["rust_rolled_back"] = bool(state.get("rolled_back"))
     return out
+
+
+def retry_stuck_rust_rollbacks(runner=subprocess.run, repo=SHARED_REPO):
+    """N15: if a place's rollback to Hermes could not flip bridge.toml (e.g. ENOSPC during wave), retry it on
+    subsequent rounds once space returns instead of leaving the place stuck on the failed Rust engine."""
+    retried = []
+    for number in range(1, MAX_SEATS + 1):
+        user = account(number)
+        try:
+            entry = pwd.getpwnam(user)
+        except KeyError:
+            continue
+        home = entry.pw_dir
+        if not _rust_agent_enabled(home):
+            continue
+        rec = _rust_switch_record(home)
+        if rec.get("state") != "failed" or rec.get("phase") != "rollback" or rec.get("rolled_back") is True:
+            continue
+        if _rust_switch_lock_held(home):
+            continue
+        inst_path = os.path.join(repo, "installer")
+        if not os.path.isdir(inst_path):
+            inst_path = os.path.join(home, "BipAgents", "installer")
+        uid = entry.pw_uid
+        log("place %d (%s): retrying stuck Rust rollback to Hermes" % (number, user))
+        res = runner(
+            ["sudo", "-iu", user, "env", "XDG_RUNTIME_DIR=/run/user/%d" % uid,
+             "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%d/bus" % uid,
+             "PYTHONPATH=" + inst_path, "python3", "-m", "bipinstall.migrations", "--retry-rust-rollback"],
+            capture_output=True, text=True, timeout=180,
+        )
+        retried.append((number, getattr(res, "returncode", 0)))
+    return retried
 
 
 # -- memory and CPU: each place's soft share, compressed swap, and what each place holds -------------------------------
@@ -3947,6 +4021,10 @@ def main(argv=()):
         backup_lock()
     except OSError as exc:
         log("backup lock not made: %s" % exc)
+    try:
+        retry_stuck_rust_rollbacks()
+    except Exception as exc:   # never the round's loss
+        log("stuck rust rollbacks not checked: %s" % exc)
     server = vitals()
     memory_settled(server)
     disk = disk_settled()
