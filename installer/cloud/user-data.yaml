@@ -58,6 +58,12 @@ packages:
   - sudo
   - dbus-user-session
   - needrestart
+  # A planned move between servers (place-move.py; the seat agent adds them to older servers: `move_tools`). rsync
+  # was missing until 11/12: the first real repair failed on it.
+  - rsync
+  - openssh-client
+  - openssl
+  - procps
 
 write_files:
   - path: /etc/bipagents/cloud.json

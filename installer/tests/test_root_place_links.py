@@ -354,6 +354,7 @@ def _move_out(tmp_path, monkeypatch, plan_of):
     monkeypatch.setattr(pm, "place", lambda n: entry)
     monkeypatch.setattr(pm, "Channel", _Channel)
     monkeypatch.setattr(pm, "made_stopped", lambda *a, **k: None)
+    monkeypatch.setattr(pm, "missing", lambda names, **k: [])   # a server with all a move runs
     monkeypatch.setattr(pm, "bridge", lambda *a, **k: {})
 
     def as_user(e, args, timeout=0):
@@ -536,6 +537,7 @@ def two_servers(tmp_path, monkeypatch):
             return [sys.executable, str(fake)]
     monkeypatch.setattr(pm, "Channel", Channel)
     monkeypatch.setattr(pm, "VIEW", _view_prefix(), raising=False)
+    monkeypatch.setattr(pm, "missing", lambda names, **k: [])
     monkeypatch.setattr(pm, "place", lambda n: _entry(source))
     monkeypatch.setattr(pm, "made_stopped", lambda *a, **k: None)
     monkeypatch.setattr(pm, "bridge", lambda *a, **k: {})

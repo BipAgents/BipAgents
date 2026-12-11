@@ -3000,14 +3000,45 @@ def _place_move():
     return module
 
 
-def move(body, moves=MOVES, lib=LIB, run=subprocess.run):
+# What a move runs that a server's image may lack (program: package). rsync wasn't in user-data.yaml until 11/12: the
+# first real repair failed on it (`rsync: not found`); the October moves ran on servers that had it. Servers made
+# since have them all (user-data.yaml `packages`); older ones get them at their next round and before a move.
+MOVE_PACKAGES = (("rsync", "rsync"), ("ssh", "openssh-client"), ("openssl", "openssl"), ("pkill", "procps"),
+                 ("findmnt", "util-linux"))
+SBIN_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def move_tools(runner=quietly, which=shutil.which):
+    """The programs a move runs (MOVE_PACKAGES) installed where one is missing: nothing done when all are there (each
+    round looks), the package index fetched again once when it is stale. True when all are there."""
+    lacking = [package for program, package in MOVE_PACKAGES if not which(program, path=SBIN_PATH)]
+    if not lacking:
+        return True
+    if not which("apt-get", path=SBIN_PATH):
+        log("moves: missing %s (no apt-get here)" % ", ".join(lacking))
+        return False
+    install = ["apt-get", "install", "-y", "-q", "--no-install-recommends"] + lacking
+    if runner(*install) != 0:
+        runner("apt-get", "update", "-q")
+        runner(*install)
+    still = [package for program, package in MOVE_PACKAGES if not which(program, path=SBIN_PATH)]
+    log("moves: %s installed" % ", ".join(lacking) if not still else "moves: %s not installed yet" % ", ".join(still))
+    return not still
+
+
+def move(body, moves=MOVES, lib=LIB, run=subprocess.run, tools=move_tools):
     """The order to place-move.py: the target's listener at once, the source's move in a unit of its own (it lasts
-    from minutes to hours), a cancel either side."""
+    from minutes to hours), a cancel either side. What it runs installed first if missing (`move_tools`: else its
+    own look fails it at once, saying what is missing)."""
     move_id = body["move"]["id"]
     script = os.path.join(lib, "place-move.py")
     if body["action"] == "move_cancel":
         run(["/usr/bin/python3", script, "cancel", move_id])
         return
+    try:
+        tools()
+    except (OSError, subprocess.SubprocessError) as exc:
+        log("moves: tools not looked at: %s" % exc)
     folder = os.path.join(moves, move_id)
     os.makedirs(folder, mode=0o700, exist_ok=True)
     path = os.path.join(folder, "order.json")
@@ -3871,6 +3902,10 @@ def main(argv=()):
     except Exception as exc:   # never the round's loss
         log("place check not started: %s" % exc)
     zram()   # last: installing it may take a minute, once
+    try:
+        move_tools()   # servers made before 11/12 had no rsync: what a move runs added (once; a move's order too)
+    except Exception as exc:   # never the round's loss
+        log("moves: tools not looked at: %s" % exc)
     if round_again(argv, started):
         log("the guichet rang during the round: once more")
         return main(tuple(argv) + ("--again",))
