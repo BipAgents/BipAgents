@@ -27,6 +27,7 @@ def _load(name, file):
 
 
 pm = _load("place_move", "place-move.py")
+_missing = pm.missing   # the real one (_a_move_out fakes a server with everything)
 
 
 def test_the_root_scripts_are_ascii():
@@ -103,7 +104,7 @@ def test_the_plan_s_folders_are_followed_within_the_real_home_only(tmp_path):
     stage = str(home / pm.STAGE)
     plan = pm.checked_plan({"home": "/", "stage": stage, "roots": {"hermes": str(home / ".hermes")},
                             "rules": {"hermes": ["- /cache"]}}, str(home))
-    assert plan == {"roots": {"hermes": ".hermes"}, "rules": {"hermes": ["- /cache"]}}   # the plan's « home » unused
+    assert plan == {"roots": {"hermes": ".hermes"}, "rules": {"hermes": ["- /cache"]}, "volumes": 0}   # « home » unused
     for roots in ({"x": "/srv/data"}, {"x": str(home)}, {"x": str(home / ".." / "bip3")}, {"../x": str(home / "a")},
                   {"a": str(home / "a"), "b": str(home / "a" / "b")}):
         with pytest.raises(pm.MoveError):
@@ -186,11 +187,13 @@ def test_the_seat_agent_checks_move_orders_and_hands_them_to_place_move(tmp_path
     assert agent.move_valid(into)
     assert agent.move_valid({"action": "move_cancel", "move": {"id": "m-0123456"}})
     calls = []
-    agent.move(out, moves=str(tmp_path), lib="/lib", run=lambda args, **k: calls.append(args))
+    agent.move(out, moves=str(tmp_path), lib="/lib", run=lambda args, **k: calls.append(args),
+               tools=lambda: calls.append(["tools"]))
     assert calls[-1][:4] == ["systemd-run", "--unit", "bipagents-move-m-0123456", "--collect"]
     assert calls[-1][-3:] == ["/lib/place-move.py", "out", str(tmp_path / "m-0123456" / "order.json")]
     assert oct((tmp_path / "m-0123456" / "order.json").stat().st_mode & 0o777) == "0o600"
-    agent.move(into, moves=str(tmp_path), lib="/lib", run=lambda args, **k: calls.append(args))
+    agent.move(into, moves=str(tmp_path), lib="/lib", run=lambda args, **k: calls.append(args),
+               tools=lambda: calls.append(["tools"]))
     assert calls[-1] == ["/usr/bin/python3", "/lib/place-move.py", "in", str(tmp_path / "m-0123456" / "order.json")]
 
 
@@ -432,6 +435,7 @@ def _a_move_out(tmp_path, monkeypatch, drain=True):
     entry = type("E", (), {"pw_dir": str(home), "pw_name": "bip2", "pw_uid": 4242, "pw_gid": 4242})
     monkeypatch.setattr(pm, "place", lambda n: entry)
     monkeypatch.setattr(pm, "Channel", _Channel)
+    monkeypatch.setattr(pm, "missing", lambda names, **k: [])   # a server with everything a move runs
     steps = []
 
     def as_user(e, args, timeout=0):
@@ -609,3 +613,190 @@ def test_an_update_waits_while_the_place_moves_and_never_starts_a_moved_copy(tmp
     pm.save("m-0123456", moves, phase="done")
     (home / agent.MOVED_AWAY).write_text(json.dumps({"move": "m-0123456"}))
     assert agent.update_order(2, commit, moves, str(home), updater) and done == [2, 2]   # dropped, never started
+
+
+# -- the first real repair (2026-12-11): no rsync, and a place stuck at its memory ceiling -------------------------------
+
+def test_a_server_without_rsync_fails_the_move_at_once_the_place_untouched(tmp_path, monkeypatch):
+    order, root, home, steps = _a_move_out(tmp_path, monkeypatch, drain=False)
+    monkeypatch.setattr(pm, "missing", lambda names, **k: ["rsync"] if "rsync" in names else [])
+    _Channel.asked = []
+    assert pm.out(order, root) == 1
+    state = pm.states(root)[0]
+    assert (state["phase"], state["result"], state["error"]) == ("failed", "not moved", "missing on the source: rsync")
+    assert steps == [] and _Channel.asked == []                 # nothing asked of the place nor of the target
+    assert _missing(["sh", "no-such-program-here"]) == ["no-such-program-here"]
+    assert {"rsync", "ssh", "unshare", "findmnt", "pkill"} <= set(pm.NEEDED_OUT)
+    assert {"rsync", "sshd", "ufw", "visudo", "useradd"} <= set(pm.NEEDED_IN)
+
+
+def test_a_target_without_rsync_says_so_and_the_source_stops_asking(tmp_path, monkeypatch, capsys):
+    root = str(tmp_path / "moves")
+    pm.save("m-0123456", root, role="in", seat=3, phase="failed", missing=["rsync"],
+            error="missing on the target: rsync")
+    monkeypatch.setattr(pm, "place", lambda n: type("E", (), {"pw_dir": str(tmp_path)}))
+    assert pm.serve("m-0123456", "info", root) == 1
+    assert json.loads(capsys.readouterr().out) == {"error": "missing on the target: rsync"}
+    # the source: no hour of retries, the place untouched
+    order, moves, home, steps = _a_move_out(tmp_path / "src", monkeypatch)
+
+    class Refusing(_Channel):
+        def ask(self, *words, timeout=900):
+            type(self).asked.append(words[0])
+            raise pm.MoveError("target: missing on the target: rsync")
+    monkeypatch.setattr(pm, "Channel", Refusing)
+    monkeypatch.setattr(pm.time, "sleep", lambda s: (_ for _ in ()).throw(AssertionError("waited")))
+    assert pm.out(order, moves) == 1
+    state = pm.states(moves)[0]
+    assert (state["phase"], state["error"]) == ("failed", "target: missing on the target: rsync")
+    assert Refusing.asked == ["info"] and steps == []
+
+
+def _cgroups(tmp_path, uid, pocket=False):
+    """A place's slice as systemd makes it (its manager, its services, a sandbox), and a neighbour's."""
+    root = tmp_path / "user.slice"
+    mine = root / f"user-{uid}.slice" / f"user@{uid}.service"
+    leaves = [mine / "init.scope", mine / "app.slice" / "bipagents-bridge.service",
+              mine / "app.slice" / "hermes-gateway.service", mine / "user.slice" / "libpod-abc.scope",
+              root / f"user-{uid + 1}.slice" / f"user@{uid + 1}.service" / "app.slice" / "bipagents-bridge.service"]
+    if pocket:
+        leaves.append(mine / "app.slice" / "bipagents-pocket.service")
+    for leaf in leaves:
+        leaf.mkdir(parents=True)
+        for here in [leaf] + list(leaf.parents)[:list(leaf.parents).index(root)]:
+            (here / "cgroup.kill").touch()
+    return root
+
+
+def _killed(root):
+    return sorted(str(p.parent.relative_to(root)) for p in root.rglob("cgroup.kill") if p.read_text() == "1")
+
+
+def test_a_firm_stop_kills_the_place_but_never_the_shared_pocket_nor_a_neighbour(tmp_path):
+    root = _cgroups(tmp_path, 4242, pocket=True)
+    killed = pm.firm_kill(4242, str(root))
+    assert _killed(root) == [
+        "user-4242.slice/user@4242.service/app.slice/bipagents-bridge.service",
+        "user-4242.slice/user@4242.service/app.slice/hermes-gateway.service",
+        "user-4242.slice/user@4242.service/user.slice"]          # the sandboxes, whole
+    assert len(killed) == 3 and pm.runs_pocket(4242, str(root)) and not pm.runs_pocket(4243, str(root))
+    assert pm.firm_kill(999, str(root)) == []                     # no such slice: nothing
+
+
+def test_a_hanging_stop_as_the_place_times_out_and_its_leftovers_are_killed(tmp_path, monkeypatch):
+    """The 06:55 failure: `move-out stop` as the place never answered. A real command hanging past its timeout is a
+    MoveError saying so (not a TimeoutExpired), and what sudo left running as the place in our own unit is killed."""
+    real = subprocess.run
+    entry = type("E", (), {"pw_dir": str(tmp_path), "pw_name": "bip2", "pw_uid": os.getuid(), "pw_gid": 0})
+    left = []
+    monkeypatch.setattr(pm, "kill_leftovers", lambda uid: left.append(uid))
+    monkeypatch.setattr(pm.subprocess, "run", lambda command, **kw: real(["sleep", "30"], **kw))
+    with pytest.raises(pm.MoveError, match=r"^move-out stop took more than 1 s$"):
+        pm.as_user(entry, ["move-out", "stop"], timeout=1)
+    assert left == [os.getuid()]
+    # kill_leftovers itself: only our cgroup's processes of that account
+    monkeypatch.undo()
+    sleeper = subprocess.Popen(["sleep", "30"])
+    proc, cgroups = tmp_path / "proc", tmp_path / "cg"
+    (proc / "self").mkdir(parents=True)
+    (proc / "self" / "cgroup").write_text("0::/system.slice/bipagents-move-m-1.service\n")
+    (proc / str(sleeper.pid)).mkdir()
+    unit = cgroups / "system.slice" / "bipagents-move-m-1.service"
+    unit.mkdir(parents=True)
+    (unit / "cgroup.procs").write_text("%d\n%d\n" % (os.getpid(), sleeper.pid))
+    try:
+        assert pm.kill_leftovers(os.getuid() + 1, str(proc), str(cgroups)) == 0   # another account's: never
+        assert sleeper.poll() is None
+        assert pm.kill_leftovers(os.getuid(), str(proc), str(cgroups)) == 1      # never this process itself
+        assert sleeper.wait(timeout=5) == -9
+    finally:
+        sleeper.kill()
+    (proc / "self" / "cgroup").write_text("0::/\n")
+    assert pm.kill_leftovers(os.getuid(), str(proc), str(cgroups)) == 0
+
+
+def test_a_stuck_place_is_stopped_firmly_then_by_its_own_stop(tmp_path, monkeypatch):
+    root = _cgroups(tmp_path, 4242, pocket=True)
+    moves = str(tmp_path / "moves")
+    pm.save("m-0123456", moves, role="out", seat=2, phase="stopping")
+    entry = type("E", (), {"pw_dir": str(tmp_path), "pw_name": "bip2", "pw_uid": 4242})
+    tries = []
+
+    def stopper():   # hangs while the place is held at its ceiling, answers once its programs are gone
+        tries.append(_killed(root))
+        if not tries[-1]:
+            raise pm.MoveError("move-out stop took more than 300 s")
+    never = lambda *a, **k: (_ for _ in ()).throw(AssertionError("its manager is never stopped"))
+    assert pm.stop_place("m-0123456", moves, entry, run=never, cgroups=str(root), stopper=stopper) == "firm"
+    assert len(tries) == 2 and "bipagents-pocket" not in " ".join(tries[1])
+    state = json.loads((tmp_path / "moves" / "m-0123456" / "state.json").read_text())
+    assert state["firm_stop"] == "move-out stop took more than 300 s" and state["killed"] == 3
+    assert pm.stop_place("m-0123456", moves, entry, run=never, cgroups=str(root), stopper=lambda: None) == "stopped"
+
+
+def test_a_place_that_never_answers_has_its_manager_stopped_unless_it_runs_pocket_or_has_volumes(tmp_path,
+                                                                                                   monkeypatch):
+    slept = []
+    monkeypatch.setattr(pm.time, "sleep", slept.append)   # its manager's cgroup stays here: waited for, bounded
+    moves = str(tmp_path / "moves")
+    pm.save("m-0123456", moves, role="out", seat=2, phase="stopping")
+    entry = type("E", (), {"pw_dir": str(tmp_path), "pw_name": "bip2", "pw_uid": 4242})
+
+    def hanging():
+        raise pm.MoveError("move-out stop took more than 300 s")
+    ran = []
+    root = _cgroups(tmp_path / "a", 4242)
+    assert pm.stop_place("m-0123456", moves, entry, run=lambda a, **k: ran.append(a), cgroups=str(root),
+                         stopper=hanging) == "manager off"
+    assert ["loginctl", "disable-linger", "bip2"] in ran
+    assert ["systemctl", "stop", "--no-block", "user@4242.service"] in ran
+    assert ["systemctl", "kill", "--signal=SIGKILL", "user@4242.service"] in ran
+    assert all("4243" not in " ".join(a) for a in ran)          # never a neighbour's
+    assert len(slept) == 30 and _killed(root) and not any("4243" in k for k in _killed(root))
+    assert json.loads((tmp_path / "moves" / "m-0123456" / "state.json").read_text())["manager_off"] is True
+    with pytest.raises(pm.MoveError, match="voice server"):
+        pm.stop_place("m-0123456", moves, entry, run=lambda a, **k: ran.append(a),
+                      cgroups=str(_cgroups(tmp_path / "b", 4242, pocket=True)), stopper=hanging)
+    with pytest.raises(pm.MoveError, match="volumes were not exported"):
+        pm.stop_place("m-0123456", moves, entry, volumes=1, run=lambda a, **k: ran.append(a),
+                      cgroups=str(_cgroups(tmp_path / "c", 4242)), stopper=hanging)
+
+
+def test_a_stuck_stopped_place_moves_and_a_failed_one_gets_its_manager_back(tmp_path, monkeypatch):
+    """`"drain": false` on a place whose own stop never answers: stopped firmly, copied as it is, moved. When the
+    switch then fails, its manager is turned on again before it resumes."""
+    order, root, home, steps = _a_move_out(tmp_path, monkeypatch, drain=False)
+    plan_of = pm.as_user
+
+    def as_user(e, args, timeout=0):
+        if args == ["move-out", "stop"]:
+            steps.append("move-out stop")
+            raise pm.MoveError("move-out stop took more than 300 s")
+        return plan_of(e, args, timeout)
+    monkeypatch.setattr(pm, "as_user", as_user)
+    monkeypatch.setattr(pm, "firm_kill", lambda uid, root=None: [])
+    monkeypatch.setattr(pm, "runs_pocket", lambda uid, root=None: False)
+    turned = []
+    monkeypatch.setattr(pm, "manager_off", lambda entry, run=None, root=None: turned.append("off"))
+    monkeypatch.setattr(pm, "manager_on", lambda entry, run=None: turned.append("on"))
+    monkeypatch.setattr(pm, "made_stopped", lambda *a, **k: None)
+    assert pm.out(order, root) == 0
+    state = pm.states(root)[0]
+    assert state["phase"] == "done" and turned == ["off"]
+    assert steps == ["move-out plan", "move-out stop", "move-out stop"]
+    assert _Channel.asked == ["info", "prepare", "finish"]
+
+    class Failing(_Channel):
+        def ask(self, *words, timeout=900):
+            if words[0] == "finish":
+                type(self).asked.append("finish")
+                raise pm.MoveError("target: the bridge did not start")
+            return super().ask(*words, timeout=timeout)
+    monkeypatch.setattr(pm, "Channel", Failing)
+    turned.clear()
+    order2 = tmp_path / "order2.json"
+    order2.write_text(Path(order).read_text().replace("m-0123456", "m-0123457"))
+    assert pm.out(str(order2), root) == 1
+    failed = [s for s in pm.states(root) if s["id"] == "m-0123457"][0]
+    assert (failed["phase"], failed["result"]) == ("failed", "rolled back")
+    assert turned == ["off", "on"] and steps[-1] == "resume"

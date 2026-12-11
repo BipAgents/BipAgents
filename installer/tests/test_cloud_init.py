@@ -27,6 +27,7 @@ def test_the_user_data_the_apps_send_sets_up_the_server_and_runs_the_cloud_insta
     data = yaml.safe_load(text)
     assert data["users"][1] == {"name": "bip", "shell": "/bin/bash", "lock_passwd": True}   # no sudo
     assert {"podman", "catatonit", "uidmap", "ufw", "unattended-upgrades"} <= set(data["packages"])
+    assert {"rsync", "openssh-client", "openssl", "procps"} <= set(data["packages"])   # a move's (11/12: no rsync)
     files = {f["path"]: f for f in data["write_files"]}
     setup = files["/etc/bipagents/cloud.json"]
     assert setup["permissions"] == "0600"
@@ -1243,3 +1244,29 @@ def test_the_hardening_installs_the_swap_s_encryption_unit_where_the_distro_spli
         packages = lines[-1].split()
         assert {"gocryptfs", "fuse3", "cryptsetup-bin"} <= set(packages)
         assert ("systemd-cryptsetup" in packages) == has_it
+
+
+def test_the_seat_agent_adds_what_a_move_runs_to_older_servers(tmp_path):
+    """11/12: the first real repair failed on `rsync: not found` (user-data.yaml never listed it). Each round looks;
+    nothing is run when all is there; a stale package index is fetched again once."""
+    agent = _seat_agent()
+    have = {"apt-get", "ssh", "openssl", "pkill", "findmnt"}
+    ran = []
+
+    def runner(*args):
+        ran.append(list(args))
+        if args[:2] == ("apt-get", "update"):
+            have.add("fresh")
+        if args[:2] == ("apt-get", "install") and "fresh" in have:
+            have.add("rsync")
+            return 0
+        return 100
+    which = lambda name, path=None: "/usr/bin/" + name if name in have else None
+    assert agent.move_tools(runner, which) and [a[:2] for a in ran] == [["apt-get", "install"], ["apt-get", "update"],
+                                                                        ["apt-get", "install"]]
+    assert ran[0][-1] == "rsync" and "openssh-client" not in ran[0]
+    ran.clear()
+    assert agent.move_tools(runner, which) and ran == []                         # all there: nothing run
+    have.discard("apt-get")
+    have.discard("rsync")
+    assert not agent.move_tools(runner, which) and ran == []                     # no apt-get: said, nothing run

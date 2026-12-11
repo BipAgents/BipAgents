@@ -96,6 +96,23 @@ class MoveError(Exception):
     """Safe to report (no key, nothing of the person)."""
 
 
+# -- what each side runs, looked for before anything is touched ----------------------------------------------------------
+#
+# The first real repair (2026-12-11) stopped at its first copy: no rsync on the servers (user-data.yaml never listed it;
+# the October tests ran on servers that had it). Each side now looks for every program it calls first and fails at
+# once, the place untouched, naming what is missing. user-data.yaml installs them and the seat agent adds them to
+# servers made before (seat-agent.py `move_tools`).
+NEEDED_OUT = ("rsync", "ssh", "openssl", "unshare", "mount", "findmnt", "sh", "grep", "tr", "pkill", "sudo",
+              "systemctl", "systemd-run", "loginctl")
+NEEDED_IN = ("rsync", "sshd", "openssl", "ufw", "visudo", "useradd", "sudo", "systemctl", "systemd-run", "python3")
+ROOT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def missing(names, path=ROOT_PATH, which=shutil.which):
+    """The programs of `names` this server lacks (a unit's PATH may lack /usr/sbin: root's own is looked in)."""
+    return [name for name in names if not which(name, path=path)]
+
+
 # -- the one-time key and what both sides derive from it ----------------------------------------------------------------
 
 def secret_of(key):
@@ -317,7 +334,9 @@ def checked_plan(plan, home):
         if not isinstance(given, list) or not all(isinstance(rule, str) and rule.startswith("- ") and len(rule) < 1024
                                                   and rule.isprintable() for rule in given):
             raise MoveError("a rule of the place's plan is not an exclusion")
-    return {"roots": roots, "rules": {name: list(given) for name, given in rules.items()}}
+    volumes = plan.get("volumes")
+    return {"roots": roots, "rules": {name: list(given) for name, given in rules.items()},
+            "volumes": len(volumes) if isinstance(volumes, list) else 0}
 
 
 def checked_roots(roots):
@@ -385,7 +404,12 @@ def as_user(entry, args, timeout=900):
                "PATH=%s/.local/bin:/usr/local/bin:/usr/bin:/bin" % home,
                "PYTHONPATH=%s/BipAgents/installer" % home,
                "%s/BipAgents/installer/.venv/bin/python" % home, "-m", "bipinstall"] + list(args)
-    done = subprocess.run(command, capture_output=True, text=True, timeout=timeout, cwd=home)
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=timeout, cwd=home)
+    except subprocess.TimeoutExpired:
+        # subprocess killed sudo only: what it started as the place may run on (a stop half done, an export)
+        kill_leftovers(entry.pw_uid)
+        raise MoveError("%s took more than %d s" % (" ".join(args), timeout))
     for line in reversed(done.stdout.strip().splitlines()):
         if line.startswith("{"):
             try:
@@ -396,6 +420,143 @@ def as_user(entry, args, timeout=900):
                 raise MoveError("%s: %s" % (" ".join(args), str(result.get("error"))[:200]))
             return result
     raise MoveError("%s gave no answer (%d): %s" % (" ".join(args), done.returncode, done.stderr.strip()[-200:]))
+
+
+CGROUPS = "/sys/fs/cgroup"
+CGROUP_USERS = CGROUPS + "/user.slice"
+# Never killed by a firm stop: the server's shared Pocket voice server (the first place's account runs it for every
+# place: seat-agent.py PROTECTED_UNITS) and the place's systemd user manager itself.
+KEEP_RUNNING = ("bipagents-pocket.service", "init.scope")
+STOP_WAIT = 300   # seconds `move-out stop` gets as the place (its volumes exported: they can be big)
+PREPARE_WAIT = 300   # the target's `move-in prepare`; the source's ask waits a minute more (ssh, sudo)
+ABORT_WAIT = 360     # the source's `abort` ask; the target's own stop inside gets a minute less
+
+
+def kill_leftovers(uid, proc="/proc", cgroups=CGROUPS):
+    """What a command of ours left running as the place's account once it timed out (sudo killed, not its child):
+    the processes of this move's own cgroup (its unit) that run as that account. Never another's: nothing outside
+    our own cgroup, nothing of another account."""
+    try:
+        with open(os.path.join(proc, "self", "cgroup")) as fh:
+            ours = [line.split("::", 1)[1].strip() for line in fh if line.startswith("0::")][0]
+        if ours in ("", "/"):
+            return 0
+        with open(os.path.join(cgroups, ours.lstrip("/"), "cgroup.procs")) as fh:
+            pids = [int(word) for word in fh.read().split()]
+    except (OSError, IndexError, ValueError):
+        return 0
+    killed = 0
+    for pid in pids:
+        try:
+            if pid != os.getpid() and os.stat(os.path.join(proc, str(pid))).st_uid == uid:
+                os.kill(pid, 9)
+                killed += 1
+        except OSError:
+            continue
+    return killed
+
+
+def _holds_kept(path):
+    return any(name in KEEP_RUNNING for _, names, _ in os.walk(path) for name in names)
+
+
+def firm_kill(uid, root=CGROUP_USERS):
+    """Every program of the place killed through its cgroups (cgroup.kill), as root: nothing asked of its user
+    manager, which a place held at its memory ceiling can't answer (2026-12-11: `move-out stop` timed out on a server
+    at load 16). Spared: KEEP_RUNNING, and so the cgroups that hold one are gone into, never killed whole. Returns
+    the cgroups killed (relative to the place's slice)."""
+    top = os.path.join(root, "user-%d.slice" % uid)
+    killed = []
+
+    def walk(here):
+        try:
+            names = sorted(n for n in os.listdir(here) if os.path.isdir(os.path.join(here, n)))
+        except OSError:
+            return
+        for name in names:
+            path = os.path.join(here, name)
+            if name in KEEP_RUNNING:
+                continue
+            if _holds_kept(path):
+                walk(path)
+                continue
+            try:
+                with open(os.path.join(path, "cgroup.kill"), "w") as fh:
+                    fh.write("1")
+                killed.append(os.path.relpath(path, top))
+            except OSError:
+                continue
+    walk(top)
+    return killed
+
+
+def runs_pocket(uid, root=CGROUP_USERS):
+    """The place's account runs the server's shared Pocket voice server (seat-agent.py `runs_pocket`)."""
+    service = os.path.join(root, "user-%d.slice" % uid, "user@%d.service" % uid)
+    return any(os.path.isdir(os.path.join(service, where, "bipagents-pocket.service")) for where in ("app.slice", ""))
+
+
+def _bounded(run, args, timeout):
+    try:
+        return run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def manager_off(entry, run=subprocess.run, sleep=None, wait=30, root=CGROUP_USERS):
+    """The place's systemd user manager stopped as root, and kept from starting again (no lingering: nothing starts
+    it at boot), each step bounded: what it ran can't come back (its services are still enabled). Only for a place
+    whose account doesn't run the shared Pocket (`runs_pocket`). `manager_on` undoes it."""
+    sleep = sleep or time.sleep
+    service = service_of(entry)
+    _bounded(run, ["loginctl", "disable-linger", entry.pw_name], 30)
+    _bounded(run, ["systemctl", "stop", "--no-block", service], 30)
+    waited = 0
+    while waited < wait and os.path.isdir(os.path.join(root, "user-%d.slice" % entry.pw_uid, service)):
+        sleep(1)
+        waited += 1
+    _bounded(run, ["systemctl", "kill", "--signal=SIGKILL", service], 30)
+    firm_kill(entry.pw_uid, root)   # whatever else of the account's slice is left
+
+
+def manager_on(entry, run=subprocess.run):
+    """`manager_off` undone: lingering again, its manager started (and so the services it still has enabled)."""
+    _bounded(run, ["loginctl", "enable-linger", entry.pw_name], 30)
+    _bounded(run, ["systemctl", "start", service_of(entry)], 120)
+
+
+def service_of(entry):
+    return "user@%d.service" % entry.pw_uid
+
+
+def stop_place(move_id, root, entry, volumes=0, run=subprocess.run, cgroups=CGROUP_USERS, stopper=None):
+    """The place stopped for its last copy. Its own `move-out stop` first (its services disabled, its volumes
+    exported). When that fails or times out (a place held at its memory ceiling: its user manager doesn't answer), a
+    firm stop: its programs killed by their cgroups (`firm_kill`: never the shared Pocket, nor another place's), then
+    its own stop asked again, its manager answering now. Still not: its manager stopped and kept off (`manager_off`),
+    its files copied as they are, as for a place whose bridge is down; unless it has volumes only its own stop can
+    export, or runs the shared Pocket (MoveError). Returns how: "stopped", "firm" or "manager off"."""
+    stopper = stopper or (lambda: as_user(entry, ["move-out", "stop"], timeout=STOP_WAIT))
+    try:
+        stopper()
+        return "stopped"
+    except (MoveError, subprocess.SubprocessError) as exc:
+        first = reason(exc)
+    log("move %s: the place's own stop failed (%s): firm stop" % (move_id, first))
+    killed = firm_kill(entry.pw_uid, cgroups)
+    save(move_id, root, firm_stop=first[:200], killed=len(killed))
+    try:
+        stopper()
+        return "firm"
+    except (MoveError, subprocess.SubprocessError) as exc:
+        log("move %s: its own stop failed again (%s)" % (move_id, reason(exc)))
+    if volumes:
+        raise MoveError("the place did not stop (%s) and its volumes were not exported" % first)
+    if runs_pocket(entry.pw_uid, cgroups):
+        raise MoveError("the place did not stop (%s) and runs the server's voice server" % first)
+    save(move_id, root, manager_off=True)
+    manager_off(entry, run, root=cgroups)
+    return "manager off"
 
 
 def bridge_settings(home):
@@ -702,10 +863,14 @@ def listen(order_path, root=MOVES, script=None, run=subprocess.run):
     os.replace(keys + ".tmp", keys)
     write_private(os.path.join(base, "sshd_config"), sshd_config(base, port, KEYS, move_id))
     os.makedirs("/run/sshd", mode=0o755, exist_ok=True)
-    save(move_id, root, role="in", seat=seat, phase="listening", started=int(time.time()), source=source, port=port,
-         expires=int(move.get("expires") or time.time() + 6 * 3600))
-    run(["ufw", "allow", "from", source, "to", "any", "port", str(port), "proto", "tcp"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # What it lacks is said to the source's first question (`serve` info), which then fails at once, untouched
+    lacking = missing(NEEDED_IN)
+    save(move_id, root, role="in", seat=seat, phase="failed" if lacking else "listening", started=int(time.time()),
+         source=source, port=port, expires=int(move.get("expires") or time.time() + 6 * 3600), missing=lacking,
+         error="missing on the target: %s" % ", ".join(lacking) if lacking else None)
+    if "ufw" not in lacking:
+        run(["ufw", "allow", "from", source, "to", "any", "port", str(port), "proto", "tcp"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     run(["systemd-run", "--unit", "bipagents-move-%s-sshd" % move_id, "--collect", "/usr/sbin/sshd", "-D", "-e",
          "-f", os.path.join(base, "sshd_config")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     log("move %s: listening on %d for %s (place %d)" % (move_id, port, source, seat))
@@ -717,8 +882,11 @@ def close(move_id, root=MOVES, run=subprocess.run):
     state = read_json(os.path.join(base, "state.json"))
     run(["systemctl", "stop", "bipagents-move-%s-sshd" % move_id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if state.get("source") and state.get("port"):
-        run(["ufw", "delete", "allow", "from", str(state["source"]), "to", "any", "port", str(state["port"]), "proto",
-             "tcp"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            run(["ufw", "delete", "allow", "from", str(state["source"]), "to", "any", "port", str(state["port"]),
+                 "proto", "tcp"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:   # no ufw on this server: no rule was made
+            pass
     for path in (os.path.join(base, "host_key"), os.path.join(base, "order.json"), os.path.join(KEYS, move_id)):
         try:
             os.unlink(path)
@@ -754,6 +922,9 @@ def serve(move_id, command=None, root=MOVES):
     if state.get("role") != "in" or state.get("phase") in ("closed", "cancelled"):
         print(json.dumps({"error": "no move here"}))
         return 1
+    if state.get("missing"):
+        print(json.dumps({"error": "missing on the target: %s" % ", ".join(state["missing"])}))
+        return 1
     entry = place(int(state["seat"]))
     words = shlex.split(command)
     if not words:
@@ -780,7 +951,7 @@ def serve(move_id, command=None, root=MOVES):
             if state.get("roots") not in (None, roots):
                 raise MoveError("the move's folders changed")
             save(move_id, root, phase="receiving", roots=roots)
-            out = as_user(entry, ["move-in", "prepare"], timeout=300)
+            out = as_user(entry, ["move-in", "prepare"], timeout=PREPARE_WAIT)
             set_aside(entry.pw_dir, roots)   # after the place's own look at its fresh files
         elif words[0] == "finish" and len(words) == 2:
             asked = json.loads(base64.b64decode(words[1]).decode())
@@ -834,8 +1005,8 @@ def finish(move_id, entry, asked, root=MOVES):
 def abort(move_id, entry, root=MOVES):
     """The move failed or was called off: the target's copy stopped (its account is reset by the guichet later)."""
     try:
-        as_user(entry, ["move-out", "stop"], timeout=300)
-    except MoveError:
+        as_user(entry, ["move-out", "stop"], timeout=ABORT_WAIT - 60)
+    except (MoveError, subprocess.SubprocessError):
         pass
     save(move_id, root, phase="cancelled", result="aborted")
     later_close(move_id)
@@ -975,6 +1146,9 @@ def drained(home, timeout=DRAIN_WAIT, now=time.time, sleep=time.sleep):
 def move_out(order_path, root=MOVES):
     order, move = order_of(order_path)
     move_id = move["id"]
+    lacking = missing(NEEDED_OUT)
+    if lacking:   # before anything: the place untouched, the target never asked
+        raise MoveError("missing on the source: %s" % ", ".join(lacking))
     base = folder(move_id, root)
     seat = int(order["seat"])
     entry = place(seat)
@@ -994,6 +1168,8 @@ def move_out(order_path, root=MOVES):
             info = channel.ask("info", timeout=60)
             break
         except (MoveError, subprocess.SubprocessError, ValueError) as exc:
+            if str(exc).startswith("target: missing"):   # it said so at once: no point waiting
+                raise
             if time.time() > deadline:
                 raise MoveError("the target never answered: %s" % str(exc)[:200])
             save(move_id, root, error="target not answering yet: %s" % str(exc)[:200])
@@ -1001,7 +1177,8 @@ def move_out(order_path, root=MOVES):
     save(move_id, root, error=None)
     # the place's plan, from its own account: followed only within its real home, by paths there (review 26/11, E1)
     plan = checked_plan(as_user(entry, ["move-out", "plan"], timeout=300), home)
-    channel.ask("prepare", base64.b64encode(json.dumps({"roots": plan["roots"]}).encode()).decode(), timeout=300)
+    channel.ask("prepare", base64.b64encode(json.dumps({"roots": plan["roots"]}).encode()).decode(),
+                timeout=PREPARE_WAIT + 60)
     if move.get("drain") is False:
         return stopped_out(move_id, root, base, entry, channel, plan, info, back_in)
     save(move_id, root, phase="copying")
@@ -1048,14 +1225,15 @@ def switch(move_id, root, channel, entry, plan, info, routines, back_in, stopped
     start it. Any failure rolls back (the target's copy stopped, the source as it was) and is raised again."""
     try:
         if not stopped:
-            as_user(entry, ["move-out", "stop"], timeout=300)
-            stopped = True
+            stopped = True   # from here a failure resumes it (its own stop may have disabled some of its services)
+            if stop_place(move_id, root, entry, plan.get("volumes", 0)) != "stopped":
+                made_stopped(entry)
         copy_round(channel, plan, entry.pw_dir, checksum=True, with_stage=True)
         source = {"uid": entry.pw_uid, "gid": entry.pw_gid, "sub_uid": subids(entry.pw_name),
                   "sub_gid": subids(entry.pw_name, "/etc/subgid")}
         asked = base64.b64encode(json.dumps({"source": source, "routines": routines,
                                              "back_in": back_in}).encode()).decode()
-        return channel.ask("finish", asked, timeout=1200)
+        return channel.ask("finish", asked, timeout=1500)   # the target's finish: 900 s as the place, then checks
     except Exception as exc:
         given_up(move_id, root, channel, entry, exc, stopped, drained_first)
         raise
@@ -1133,8 +1311,8 @@ def stopped_out(move_id, root, base, entry, channel, plan, info, back_in, proc="
     save(move_id, root, phase="stopping")
     stopped = False
     try:
-        as_user(entry, ["move-out", "stop"], timeout=300)
-        stopped = True
+        stopped = True   # from here a failure resumes it (its own stop may have disabled some of its services)
+        stop_place(move_id, root, entry, plan.get("volumes", 0))
         made_stopped(entry, proc, run)
         save(move_id, root, phase="copying")
         sent, files = copy_round(channel, plan, entry.pw_dir)
@@ -1158,16 +1336,20 @@ def reason(exc):
 
 def given_up(move_id, root, channel, entry, exc, stopped, drained_first=True):
     """The move failed once the place was touched: rolled back, then said `failed`."""
-    rollback(channel, entry, stopped, drained_first)
-    save(move_id, root, phase="failed", error=reason(exc), result="rolled back")
+    off = read_json(os.path.join(folder(move_id, root), "state.json")).get("manager_off") is True
+    rollback(channel, entry, stopped, drained_first, manager=off)
+    save(move_id, root, phase="failed", error=reason(exc), result="rolled back", manager_off=False)
 
 
-def rollback(channel, entry, stopped, drained_first=True):
-    """The switch failed: the target's copy stopped, the source as it was (its services, its tasks, its routines)."""
+def rollback(channel, entry, stopped, drained_first=True, manager=False):
+    """The switch failed: the target's copy stopped, the source as it was (its services, its tasks, its routines;
+    its user manager first when a firm stop turned it off)."""
     try:
-        channel.ask("abort", timeout=300)
+        channel.ask("abort", timeout=ABORT_WAIT)
     except Exception:
         pass
+    if manager:
+        manager_on(entry)
     if stopped:
         try:
             as_user(entry, ["resume"], timeout=300)
@@ -1213,6 +1395,9 @@ def cancel(move_id, root=MOVES):
     if state.get("role") == "out" and state.get("phase") not in ("done", "failed"):
         entry = place(int(state["seat"]))
         stopped_here = state.get("drain") is False and state.get("phase") in ("stopping", "copying")
+        if state.get("manager_off") is True:
+            manager_on(entry)
+            save(move_id, root, manager_off=False)
         if state.get("phase") in ("draining", "switching") or stopped_here:
             try:
                 as_user(entry, ["resume"], timeout=300)
