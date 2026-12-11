@@ -1766,7 +1766,8 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
         root: opt_s(hermes_t, "root").map(|p| expand(&p)).unwrap_or_default(),
         isolated: b(hermes_t, "isolated", false),
         rust_agent: b(hermes_t, "rust_agent", false),
-        coexist_hermes: b(hermes_t, "coexist_hermes", false),
+        // C4: never enable cohabitation mode on an offer place (`cloud = true`).
+        coexist_hermes: !b(data, "cloud", false) && b(hermes_t, "coexist_hermes", false),
         expert_unsandboxed: b(hermes_t, "expert_unsandboxed", false),
     };
     if !hermes.home.is_empty() && hermes.python.is_empty() {

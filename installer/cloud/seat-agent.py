@@ -250,6 +250,29 @@ def shared_on():
         return False
 
 
+SHARED_SEARCH_UNIT = "/etc/systemd/system/bipagents-search.service"
+
+
+def ensure_shared_search(repo=SHARED_REPO, runner=subprocess.run, unit_path=SHARED_SEARCH_UNIT):
+    """D1/B2: install the server-wide SearXNG service (`bipagents-search.service`) outside any single place's update
+    order - called at the start of every seat-agent cycle (and in prepare_shared / prepare_pretest) whenever missing."""
+    if os.path.isfile(unit_path):
+        return False
+    chosen = None
+    for cand in (repo, PRETEST_REPO, SHARED_REPO):
+        if cand and os.path.isfile(os.path.join(cand, "installer", "bipinstall", "search.py")):
+            chosen = cand
+            break
+    if not chosen:
+        return False
+    search_env = dict(os.environ, PYTHONPATH=os.path.join(chosen, "installer"), BIPAGENTS_OFFER_SERVER="1")
+    with open("/var/log/bipagents-search.log", "a") as out:
+        done = runner(["python3", "-m", "bipinstall.search", "ensure", "--system"], env=search_env, stdout=out,
+                      stderr=out, timeout=300, cwd=chosen)
+    log("shared search ensured: %s" % ("ready" if getattr(done, "returncode", 1) == 0 else "not ready"))
+    return getattr(done, "returncode", 1) == 0
+
+
 def prepare_pretest(commit, repo=None):
     """A pre-test place's version made ready without touching what the server's other places share: its shared
     Hermes (one per version, beside production's) built from a checkout of its own (PRETEST_REPO); root's checkout,
@@ -1616,8 +1639,6 @@ def retry_stuck_rust_rollbacks(runner=subprocess.run, repo=SHARED_REPO, now=None
         except KeyError:
             continue
         home = entry.pw_dir
-        if not _rust_agent_enabled(home):
-            continue
         rec = _rust_switch_record(home)
         if rec.get("state") != "failed" or rec.get("phase") != "rollback" or rec.get("rolled_back") is True:
             continue
@@ -4079,6 +4100,10 @@ def main(argv=()):
         place_check_start()   # before the orders too: a new server's first look comes before its first wave
     except Exception as exc:   # never the round's loss
         log("place check not started: %s" % exc)
+    try:
+        ensure_shared_search()   # D1/B2: server-wide SearXNG ready before any 1.3 pretest/wave update runs
+    except Exception as exc:   # never the round's loss
+        log("shared search not ensured: %s" % exc)
     done = read_done()
     with Beating(conf, disk):   # a long order (an update waiting for its turns...): the server still beats
         for order in orders:

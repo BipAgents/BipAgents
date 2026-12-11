@@ -782,7 +782,8 @@ def _is_preexisting_hermes(home: Path) -> bool:
 
 
 def _prefers_french(home: Path) -> bool:
-    """Best-effort UI language detection (FR vs EN) from bridge.toml or locale env."""
+    """Best-effort UI language detection (FR vs EN) from bridge.toml or locale env.
+    Defaults to English when locale env is unset/empty (POSIX/C locale)."""
     cfg = home / ".config" / "bipagents" / "bridge.toml"
     try:
         text = cfg.read_text(encoding="utf-8")
@@ -792,23 +793,60 @@ def _prefers_french(home: Path) -> bool:
             return True
     except OSError:
         pass
-    lang = (os.environ.get("LC_ALL") or os.environ.get("LANG") or "").lower()
-    return lang.startswith("fr") or not lang
+    lang = (os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG") or "").lower()
+    return lang.startswith("fr")
+
+
+def is_offer_place(home: Path) -> bool:
+    """True for any place of the all-included offer — unclaimed (`setup.json` present) OR claimed (`cloud = true` in
+    `bridge.toml`, after pairing removes `setup.json`)."""
+    from . import search as local_search
+    return is_place(home) or local_search.is_offer_place(home)
 
 
 def _coexist_notice(home: Path) -> str:
     """Clear localized notice on 1.3 update when the person brought their own Hermes (never forces a switch)."""
     fr = (
-        "BipAgents 1.3 inclut le nouveau moteur Rust autonome. Comme tu utilises ton propre Hermes, rien n'a été "
-        "basculé automatiquement. Pour faire tourner BipAgents sur Rust à côté de ton Hermes (même mémoire, mêmes "
-        "agents, ton Hermes jamais arrêté ni modifié), lance : `bipagents switch-rust --keep-hermes`"
+        "BipAgents 1.3 inclut le nouveau moteur autonome. Comme tu utilises ton propre Hermes, rien n'a été "
+        "basculé automatiquement. Pour faire tourner BipAgents à côté de ton Hermes (même mémoire, mêmes "
+        "agents, ton Hermes jamais arrêté et ses réglages remis comme avant BipAgents), lance : "
+        "`bipagents switch-rust --keep-hermes`"
     )
     en = (
-        "BipAgents 1.3 includes the standalone Rust engine. Since you brought your own Hermes, nothing was switched "
-        "automatically. To run BipAgents on Rust side-by-side with your Hermes (shared memory & agents, your Hermes "
-        "never stopped or modified), run: `bipagents switch-rust --keep-hermes`"
+        "BipAgents 1.3 includes the standalone engine. Since you brought your own Hermes, nothing was switched "
+        "automatically. To run BipAgents side by side with your Hermes (shared memory and agents, your Hermes "
+        "never stopped and its settings restored as before BipAgents), run: "
+        "`bipagents switch-rust --keep-hermes`"
     )
     return fr if _prefers_french(home) else f"{en}\n  (FR) {fr}"
+
+
+def _cleanup_empty_default_profile(hermes_home: Path) -> None:
+    """B3: remove a ghost empty `~/.hermes/profiles/default` folder if created by an earlier build."""
+    import shutil
+    import sqlite3
+
+    ghost = hermes_home / "profiles" / "default"
+    if not ghost.is_dir() or (ghost / "config.yaml").is_file():
+        return
+    db_path = ghost / "state.db"
+    if db_path.is_file():
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            try:
+                count = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+            finally:
+                conn.close()
+            if count > 0:
+                return
+        except Exception:
+            return
+    # Only remove if no user files remain (allow empty memories/.prompt-day.json or empty state.db)
+    allowed_names = {"state.db", "state.db-wal", "state.db-shm", "memories", ".prompt-day.json", "workspace"}
+    for child in ghost.rglob("*"):
+        if child.is_file() and child.name not in allowed_names:
+            return
+    shutil.rmtree(ghost, ignore_errors=True)
 
 
 def switch_rust_keep_hermes(
@@ -818,6 +856,7 @@ def switch_rust_keep_hermes(
     say=print,
 ) -> str:
     """Explicit opt-in cohabitation switch (`bipagents switch-rust --keep-hermes`, 1.3):
+    0. Guardrail C4: refuse on offer places (`cloud = true` / `setup.json`) AND when no preexisting Hermes exists.
     1. Backs up `bridge.toml` + Hermes state FIRST (fail-closed if backup fails).
     2. Ensures local SearXNG is ready.
     3. Cleans BipAgents 1.2's `mcp_servers.bipagents*` additions from `~/.hermes/config.yaml` via
@@ -833,13 +872,31 @@ def switch_rust_keep_hermes(
     if not config.is_file():
         return "no bridge config"
 
+    # C4: refuse cohabitation on offer places OR accounts without a preexisting personal Hermes (including --dry-run!).
+    if is_offer_place(home):
+        raise NotYet(
+            "La cohabitation avec un Hermes personnel n'est pas autorisée sur une place de l'offre."
+            if _prefers_french(home)
+            else "Side-by-side mode (--keep-hermes) is not allowed on an offer place."
+        )
+    if not _is_preexisting_hermes(home):
+        raise NotYet(
+            "Aucun Hermes personnel préexistant n'a été trouvé sur ce compte : `--keep-hermes` s'utilise uniquement à côté de ton propre Hermes."
+            if _prefers_french(home)
+            else "No preexisting personal Hermes found on this account: --keep-hermes is only for installs added alongside your own Hermes."
+        )
+
     if runner.dry:
         local_search.ensure_local_search(home, system_service=False, dry=True, runner=runner, say=lambda _: None)
         runner.log.append(f"bipbridge rust-migrate --config {config}")
-        runner.log.append("clean BipAgents 1.2 entries from ~/.hermes/config.yaml (keeping your Hermes untouched)")
+        runner.log.append("restore ~/.hermes/config.yaml as before BipAgents (keeping your Hermes running)")
         runner.log.append(f"write {config} (rust_agent = true, coexist_hermes = true)")
         runner.log.append(f"bipbridge rust-verify --config {config}")
-        return "would enable BipAgents Rust side-by-side with your own Hermes (your Hermes stays running untouched)"
+        return (
+            "Activerait le moteur autonome BipAgents à côté de ton Hermes (ton Hermes reste allumé, ses réglages remis comme avant BipAgents)."
+            if _prefers_french(home)
+            else "would enable BipAgents standalone engine side by side with your own Hermes (your Hermes stays running, settings restored as before BipAgents)"
+        )
 
     with update_lock(home):
         search_res = local_search.ensure_local_search(
@@ -861,8 +918,9 @@ def switch_rust_keep_hermes(
                 h_home = Path(rec_data.get("home") or (home / ".hermes"))
                 snaps = home / ".config" / "bipagents" / existing.SNAPSHOT
                 existing.clean_profiles(runner, h_home, rec_data, snaps if snaps.is_dir() else None)
+                _cleanup_empty_default_profile(h_home)
             except Exception as exc:
-                say(f"note: could not clean older 1.2 config entries ({exc}); leaving ~/.hermes/config.yaml untouched")
+                say(f"note: could not restore older 1.2 config entries ({exc}); leaving your Hermes files as they are")
 
         # 3. Flip bridge.toml to Rust + coexist_hermes (NEVER stopping their Hermes!) and verify live.
         drain.until_quiet(what="bridge")
@@ -888,11 +946,11 @@ def switch_rust_keep_hermes(
         _run_finalize(runner, home, config, cli, backup_dir, rel_key)
         mark([RUST_AGENT], runner)
         return (
-            "BipAgents Rust activé en cohabitation avec ton Hermes (`coexist_hermes = true`) : "
-            "ton Hermes n'a pas été arrêté ni modifié."
+            "BipAgents tourne maintenant avec son moteur autonome à côté de ton Hermes : "
+            "ton Hermes n'a pas été arrêté et ses réglages ont été remis comme avant BipAgents."
             if _prefers_french(home)
-            else "BipAgents Rust enabled side-by-side with your Hermes (`coexist_hermes = true`): "
-                 "your Hermes was never stopped or modified."
+            else "BipAgents now runs its standalone engine side by side with your Hermes: "
+                 "your Hermes was never stopped and its settings were restored as before BipAgents."
         )
 
 
@@ -963,8 +1021,11 @@ def switch_to_rust_agent(runner: hermes.Runner, home: Path) -> str:
         search_res = local_search.ensure_local_search(
             home, system_service=False, dry=False, runner=runner, say=lambda _: None
         )
-        # D1: on an offer place, never start switching to Rust if the server-wide SearXNG is missing/unhealthy.
-        if is_place(home) and search_res.get("status") in ("failed", "shared_system_unhealthy") and not already:
+        offer_place = is_offer_place(home)
+        # D1: on an offer place (claimed OR unclaimed), NEVER switch to Rust unless the shared server-wide SearXNG
+        # actually responds (fail closed with NotYet instead of switching with `--skip-search`!).
+        search_unhealthy = search_res.get("status") in ("failed", "shared_system_unhealthy", "skipped", "port_in_use")
+        if offer_place and search_unhealthy and not already:
             clean = _clean_switch_error("search", RuntimeError(str(search_res.get("message") or "server search missing")))
             _write_rust_switch_state(
                 home, "failed", phase="search", error=clean, attempts=prev_attempts + 1, bridge_release=rel_key
@@ -1028,7 +1089,8 @@ def switch_to_rust_agent(runner: hermes.Runner, home: Path) -> str:
                 _stop_hermes_gateways(runner, home, platform.system(), os.getuid())
                 rustbridge.restart(home)
                 # Search is now available everywhere (Podman on Linux, direct Python venv on Mac & Linux without Podman).
-                check_search = is_place(home) or search_res.get("status") not in ("skipped", "failed")
+                # D1: an offer place (claimed or unclaimed) ALWAYS verifies search — NEVER `--skip-search`!
+                check_search = offer_place or search_res.get("status") not in ("skipped", "failed", "shared_system_unhealthy")
                 verify_rust_switch(runner, home, config, check_search=check_search, backup_dir=backup_dir)
             except Exception as exc:
                 clean = _clean_switch_error("verify", exc)
@@ -1060,8 +1122,27 @@ def switch_to_rust_agent(runner: hermes.Runner, home: Path) -> str:
             home, "ok", backup_dir=backup_dir, attempts=0, bridge_release=rel_key, finalized=False
         )
         _run_finalize(runner, home, config, cli, backup_dir, rel_key)
+        _clean_hermes_leftovers_after_rust(home)
         search_note = f"; {search_res['message']}" if search_res.get("message") else ""
         return f"switched to single-binary Rust agent runtime (backup saved, verified, Hermes gateways disabled){search_note}"
+
+
+def _clean_hermes_leftovers_after_rust(home: Path) -> None:
+    """Safely remove managed Hermes plugin/env leftovers (`~/.hermes/installs/*/environments`,
+    `plugins/hermes-mobile-app-connector`) once on Rust so a future rollback starts clean.
+    Never touches a preexisting personal Hermes."""
+    if _is_preexisting_hermes(home):
+        return
+    import shutil
+    h_home = home / ".hermes"
+    if not h_home.is_dir():
+        return
+    for env_dir in h_home.glob("installs/*/environments"):
+        shutil.rmtree(env_dir, ignore_errors=True)
+    for prof in [h_home, *list(h_home.glob("profiles/*"))]:
+        conn_dir = prof / "plugins" / "hermes-mobile-app-connector"
+        if conn_dir.is_dir():
+            shutil.rmtree(conn_dir, ignore_errors=True)
 
 
 def _stop_hermes_gateways(runner: hermes.Runner, home: Path, system: str, uid: int) -> None:
@@ -1213,13 +1294,14 @@ def rollback_rust_agent(runner: hermes.Runner, home: Path) -> str:
 
 
 def retry_stuck_rust_rollback(runner: hermes.Runner, home: Path, *, now: Optional[float] = None) -> str:
-    """N15: finish a rollback that previously failed to flip `bridge.toml` (e.g. ENOSPC during wave).
+    """N15: finish a rollback that previously failed to flip `bridge.toml` (e.g. ENOSPC during wave) OR was killed
+    mid-rollback after flipping `rust_agent = false` but before re-enabling Hermes gateways and restarting the bridge.
     Capped at `RUST_ROLLBACK_RETRY_MAX` retries per `RUST_ROLLBACK_RETRY_COOLDOWN` window so a permanently
     unwritable disk never loops endlessly every heartbeat round."""
     from . import bridgeconf
 
     config = home / ".config" / "bipagents" / "bridge.toml"
-    if not config.is_file() or not bridgeconf.rust_agent_enabled(config):
+    if not config.is_file():
         return "no stuck rollback"
     prev = _read_rust_switch_state(home)
     if prev.get("state") != "failed" or prev.get("phase") != "rollback" or prev.get("rolled_back") is True:
@@ -1231,7 +1313,8 @@ def retry_stuck_rust_rollback(runner: hermes.Runner, home: Path, *, now: Optiona
         return f"rollback retry paused after {prev_retries} attempts (cooldown {RUST_ROLLBACK_RETRY_COOLDOWN}s)"
     next_retries = 1 if (prev_retries >= RUST_ROLLBACK_RETRY_MAX and (now_ts - prev_retry_at) >= RUST_ROLLBACK_RETRY_COOLDOWN) else prev_retries + 1
     with update_lock(home):
-        if not bridgeconf.rust_agent_enabled(config):
+        cur = _read_rust_switch_state(home)
+        if cur.get("state") != "failed" or cur.get("phase") != "rollback" or cur.get("rolled_back") is True:
             return "no stuck rollback"
         msg = rollback_rust_agent(runner, home)
         if not bridgeconf.rust_agent_enabled(config):
@@ -1461,9 +1544,11 @@ def run(runner: hermes.Runner, home: Optional[Path] = None, own_hermes: bool = T
                 said.append(_coexist_notice(home))
             else:
                 said.append(
-                    f"{mid}: non appliqué à ton propre Hermes (optionnel : `install.sh update --apply-to-my-hermes`)"
+                    "Un réglage réservé à Hermes n'a pas été appliqué à ton propre Hermes "
+                    "(optionnel : `bipagents update --apply-to-my-hermes`)."
                     if _prefers_french(home)
-                    else f"{mid}: not applied to your own Hermes (optional: `install.sh update --apply-to-my-hermes`)"
+                    else "A Hermes-only setting was not applied to your own Hermes "
+                         "(optional: `bipagents update --apply-to-my-hermes`)."
                 )
             continue
         try:

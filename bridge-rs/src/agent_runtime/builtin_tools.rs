@@ -1349,6 +1349,8 @@ pub fn exec_memory(profile: &LoadedProfile, args: &Map<String, Value>, guest_tur
     };
 
     // Hold exclusive `flock` across the ENTIRE read-modify-write cycle (Claude Step 3 #16)!
+    let written_by_us = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let written_clone = written_by_us.clone();
     let (entries, applied) = update_memory_entries_locked(&profile.profile_dir, file, limit, move |entries| {
         let mut applied = 0usize;
         for op in &ops {
@@ -1365,6 +1367,7 @@ pub fn exec_memory(profile: &LoadedProfile, args: &Map<String, Value>, guest_tur
                     if !entries.iter().any(|e| e == content) {
                         entries.push(content.to_string());
                     }
+                    written_clone.lock().unwrap_or_else(|e| e.into_inner()).push(content.to_string());
                     applied += 1;
                 }
                 "patch" => {
@@ -1392,6 +1395,7 @@ pub fn exec_memory(profile: &LoadedProfile, args: &Map<String, Value>, guest_tur
                         return Err("memory patch: `old_text` must occur once in the target entry".into());
                     }
                     entries[idx] = entries[idx].replacen(old, content, 1);
+                    written_clone.lock().unwrap_or_else(|e| e.into_inner()).push(entries[idx].clone());
                     applied += 1;
                 }
                 "replace" => {
@@ -1405,6 +1409,7 @@ pub fn exec_memory(profile: &LoadedProfile, args: &Map<String, Value>, guest_tur
                     scan_untrusted_memory_or_skill(content)?;
                     let pos = entries.iter().position(|e| e.contains(old)).ok_or("memory replace: entry not found")?;
                     entries[pos] = content.to_string();
+                    written_clone.lock().unwrap_or_else(|e| e.into_inner()).push(content.to_string());
                     applied += 1;
                 }
                 "remove" => {
@@ -1425,6 +1430,8 @@ pub fn exec_memory(profile: &LoadedProfile, args: &Map<String, Value>, guest_tur
         }
         Ok(applied)
     })?;
+    let authored_now = written_by_us.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    super::profile::record_bipagents_authored_memory(&profile.data_dir, &profile.agent_name, &authored_now);
     let used_chars: usize = entries.join("\n§\n").chars().count();
     Ok(format!(
         "Updated {file} ({applied} op(s) applied, {} entries, {used_chars}/{limit} chars).",

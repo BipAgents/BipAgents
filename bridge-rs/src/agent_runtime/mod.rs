@@ -169,8 +169,6 @@ struct RunHandle {
     state: Mutex<RunState>,
     notify: Notify,
     cancelled: AtomicBool,
-    /// True in 1.3 Hermes cohabitation mode when shared Hermes memory/skills/history were loaded (« lu dehors »).
-    coexist_tainted: AtomicBool,
     /// Serializes interactive user prompts (`ask_approval` / `ask_clarify`) across concurrent tool calls
     /// so parallel tools can NEVER clobber each other's `pending_prompt` waiter!
     prompt_lock: tokio::sync::Mutex<()>,
@@ -439,11 +437,15 @@ pub struct RustAgentRuntime {
     /// Real turn liveness tracked with zero extra tokens (informational only: `(epoch_secs, last_ok)`).
     /// Provider/LLM failures (upstream 4xx/5xx, 429, credit stopped, network) update this WITHOUT tripping `engine_ready` (N12).
     last_turn: Mutex<Option<(f64, bool)>>,
-    /// Consecutive engine-internal failures PER AGENT (`state.db` open/IO error, panic, or HTTP 400/404/422 malformed
-    /// request rejected by the router — N12-bis). Per-agent so a healthy sibling agent never resets a broken agent's
-    /// counter; any agent at >= 3 flips `engine_ready = false`.
-    engine_failures: Mutex<HashMap<String, u32>>,
+    /// Consecutive engine-internal failures PER AGENT (`state.db` open/IO error, panic, or HTTP 400/422 malformed
+    /// request rejected by the router — N12-bis), paired with the unix timestamp of the last failure.
+    /// Per-agent so a healthy sibling agent never resets a broken agent's counter; expires after 1 hour (`3600s`)
+    /// so a quiet agent never pins `engine_ready = false` forever.
+    engine_failures: Mutex<HashMap<String, (u32, f64)>>,
 }
+
+/// Expiry window (1 hour) for per-agent engine failure counters (N12-bis).
+pub(crate) const ENGINE_FAILURE_TTL_SECS: f64 = 3600.0;
 
 impl RustAgentRuntime {
     pub fn new(http: reqwest::Client, config: SharedConfig) -> Self {
@@ -475,14 +477,30 @@ impl RustAgentRuntime {
         *self.last_turn.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, false));
     }
 
-    /// Records an engine-internal failure for `agent_name` (`state.db` error, panic, or HTTP 400/404/422 malformed
-    /// request — N12-bis): 3+ consecutive engine failures on ANY agent flip `engine_ready = false`.
+    /// Records an engine-internal failure for `agent_name` (`state.db` error, panic, or HTTP 400/422 malformed
+    /// request — N12-bis): 3+ consecutive engine failures on ANY agent within `ENGINE_FAILURE_TTL_SECS` flip
+    /// `engine_ready = false`.
     fn record_engine_failure(&self, agent_name: &str) {
-        let now = now_unix();
+        self.record_engine_failure_at(agent_name, now_unix());
+    }
+
+    pub(crate) fn record_engine_failure_at(&self, agent_name: &str, now: f64) {
         *self.last_turn.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, false));
         let mut map = self.engine_failures.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.entry(agent_name.to_string()).or_insert(0);
-        *entry = entry.saturating_add(1);
+        let entry = map.entry(agent_name.to_string()).or_insert((0, now));
+        if now - entry.1 >= ENGINE_FAILURE_TTL_SECS {
+            *entry = (1, now);
+        } else {
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = now;
+        }
+    }
+
+    /// Returns true if any agent currently has >= 3 engine failures recorded within the last hour (pruning expired entries).
+    pub(crate) fn has_active_engine_failure_at(&self, now: f64) -> bool {
+        let mut map = self.engine_failures.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, &mut (_, ts)| now - ts < ENGINE_FAILURE_TTL_SECS);
+        map.values().any(|&(n, _)| n >= 3)
     }
 
     pub fn last_turn_status(&self) -> Option<(f64, bool)> {
@@ -562,7 +580,6 @@ impl RustAgentRuntime {
             }),
             notify: Notify::new(),
             cancelled: AtomicBool::new(false),
-            coexist_tainted: AtomicBool::new(false),
             prompt_lock: tokio::sync::Mutex::new(()),
         });
         {
@@ -678,12 +695,7 @@ impl RustAgentRuntime {
     ///   engine-internal errors (`state.db` failures, panics), NEVER on upstream model/provider outages or exhausted credit (N12).
     pub async fn health_lightweight(&self) -> (bool, f64, Option<(f64, bool)>) {
         let lt_public = *self.last_turn.lock().unwrap_or_else(|e| e.into_inner());
-        let engine_broken = self
-            .engine_failures
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .any(|&n| n >= 3);
+        let engine_broken = self.has_active_engine_failure_at(now_unix());
         if let Some((at, checked_at, ok)) = *self.probe_cache.lock().unwrap_or_else(|e| e.into_inner()) {
             if at.elapsed() < Duration::from_secs(240) {
                 let fresh_at = lt_public.map_or(checked_at, |(t, _)| checked_at.max(t));
@@ -768,11 +780,32 @@ impl RustAgentRuntime {
         }
     }
 
+    /// C2: if `agent`'s `state.db` is in read-only mode (unknown newer Hermes schema version), returns the localized
+    /// user-facing notice so `threads/send.rs` rejects cleanly before creating a thread or a `not_sent` row.
+    pub fn read_only_notice_for(&self, config: &Config, agent: &AgentConfig) -> Option<String> {
+        let db = self.db_for(agent).ok()?;
+        if !db.is_read_only() {
+            return None;
+        }
+        let lang = crate::handback::language_of(config, agent);
+        Some(
+            db.read_only_notice(!lang.eq_ignore_ascii_case("en"))
+                .unwrap_or_else(|| "La base de ton Hermes a changé de format : BipAgents passe en lecture seule pour ne rien abîmer. Mets BipAgents à jour pour réécrire dedans.".into()),
+        )
+    }
+
     pub fn create_session(&self, agent: &AgentConfig, title: &str) -> Result<String, HermesError> {
         let db = self.db_for(agent)?;
         let cfg = self.config.get();
+        if db.is_read_only() {
+            let lang = crate::handback::language_of(&cfg, agent);
+            let notice = db
+                .read_only_notice(!lang.eq_ignore_ascii_case("en"))
+                .unwrap_or_else(|| "La base de ton Hermes a changé de format : BipAgents passe en lecture seule pour ne rien abîmer. Mets BipAgents à jour pour réécrire dedans.".into());
+            return Err(HermesError::http(423, notice));
+        }
         let prof = load_profile(&cfg, agent);
-        db.create_session(title, &agent.name, Some(&prof.model.model))
+        db.create_session_for(title, &prof.hermes_profile_name, Some(&prof.model.model), prof.coexist_hermes)
             .map_err(|e| HermesError::http(400, e))
     }
 
@@ -942,7 +975,6 @@ impl RustAgentRuntime {
             }),
             notify: Notify::new(),
             cancelled: AtomicBool::new(false),
-            coexist_tainted: AtomicBool::new(false),
             prompt_lock: tokio::sync::Mutex::new(()),
         });
 
@@ -1126,15 +1158,20 @@ impl RustAgentRuntime {
             handle.set_terminal("completed", notice, None, &CallUsage::default());
             return;
         }
-        // 1.3 Cohabitation Guardrail #4: same-conversation concurrency guard via Hermes's `session_turn_leases`.
+        // 1.3 Cohabitation Guardrail #4 + C5: same-conversation concurrency guard via Hermes's `session_turn_leases`
+        // (keyed by lineage root and renewed periodically every 60s while the turn runs).
         struct TurnLeaseGuard {
             db: StateDb,
             session_id: String,
             holder: String,
             active: bool,
+            renew_task: Option<tokio::task::JoinHandle<()>>,
         }
         impl Drop for TurnLeaseGuard {
             fn drop(&mut self) {
+                if let Some(t) = self.renew_task.take() {
+                    t.abort();
+                }
                 if self.active {
                     self.db.release_turn_lease(&self.session_id, &self.holder);
                 }
@@ -1146,11 +1183,23 @@ impl RustAgentRuntime {
             session_id: session_id.clone(),
             holder: lease_holder.clone(),
             active: false,
+            renew_task: None,
         };
         if profile.coexist_hermes {
             match db.acquire_turn_lease(&session_id, &lease_holder, 180.0) {
                 Ok(true) => {
                     _db_turn_lease.active = true;
+                    let renew_db = db.clone();
+                    let renew_sid = session_id.clone();
+                    let renew_holder = lease_holder.clone();
+                    _db_turn_lease.renew_task = Some(tokio::spawn(async move {
+                        let mut tick = tokio::time::interval(Duration::from_secs(60));
+                        tick.tick().await; // first tick fires immediately
+                        loop {
+                            tick.tick().await;
+                            let _ = renew_db.renew_turn_lease(&renew_sid, &renew_holder, 180.0);
+                        }
+                    }));
                 }
                 Ok(false) => {
                     let lang = crate::handback::language_of(&cfg, &agent);
@@ -1168,7 +1217,12 @@ impl RustAgentRuntime {
                 Err(_) => {}
             }
         }
-        let _ = db.ensure_session(&session_id, &agent.name, Some(&profile.model.model));
+        let _ = db.ensure_session_for(
+            &session_id,
+            &profile.hermes_profile_name,
+            Some(&profile.model.model),
+            profile.coexist_hermes,
+        );
 
         // Load active conversation history and extract previously-seen turn notes + directly-called tools (patch 0035).
         // Medium #16: compact old history BEFORE appending the new user message so the current turn is NEVER duplicated!
@@ -1215,12 +1269,13 @@ impl RustAgentRuntime {
         // Build cache-stable tiered system prompt + deduplicated turn notes (patches 0015, 0018, 0023, 0037).
         let built = build_prompt(&profile, instructions.as_deref(), guest_turn, &seen_notes);
 
-        // 1.3 Cohabitation Guardrail #3: shared Hermes memory/skills/Hermes-written conversations count as
-        // untrusted external content (« lu dehors ») so payment & external-write gates ALWAYS require a card!
-        if profile.coexist_hermes
-            && (built.has_untrusted_shared_context || db.has_external_hermes_rows(&session_id))
-        {
-            handle.coexist_tainted.store(true, Ordering::SeqCst);
+        // 1.3 Cohabitation Guardrail #3 (B5 + C3 — strict 10/12 card rule):
+        // ONLY when genuine external Hermes-written memory entries or external Hermes conversations (Telegram,
+        // Discord, etc.) are loaded, emit `context.untrusted` so `RunHub` marks the turn as « lu dehors » (`mark_read`)
+        // for the 5 real card rules (pay, send as person, publish, delete, give contact details to new site).
+        // NEVER emit on bundled skills or BipAgents' own memory writes, and NEVER add extra cards on files/scripts/terminal!
+        let external_hermes_session = profile.coexist_hermes && db.has_external_hermes_rows(&session_id);
+        if profile.coexist_hermes && (built.has_untrusted_shared_context || external_hermes_session) {
             let mut ut = Map::new();
             ut.insert("source".into(), json!("shared_hermes"));
             handle.emit("context.untrusted", ut);
@@ -1270,7 +1325,11 @@ impl RustAgentRuntime {
         // zero multi-turn races on fast conversations, and 100% billed to `sessions.api_call_count` before completion!).
         type TitleTask = tokio::task::JoinHandle<(Option<String>, Option<CallUsage>, String)>;
         let mut title_task: Option<TitleTask> = None;
-        if !guest_turn && !display_user_text.is_empty() && db.needs_llm_title(&session_id) {
+        if !guest_turn
+            && !display_user_text.is_empty()
+            && !external_hermes_session
+            && db.needs_llm_title(&session_id)
+        {
             let tkey = Self::session_key(&agent.name, &session_id);
             let should_start = {
                 let mut set = self.title_attempted.lock().unwrap_or_else(|e| e.into_inner());
@@ -1890,27 +1949,6 @@ impl RustAgentRuntime {
             return (format!("Tool `{effective_name}` is not available for this turn."), true, None);
         };
 
-        // 1.3 Cohabitation Guardrail #3: when this turn loaded shared Hermes memory/skills/conversations (« lu dehors »),
-        // any sensitive external-impact action (mail send, payment, vault fill, file send, shell/code/file write)
-        // MUST ask for explicit user approval via card — a hidden instruction in `MEMORY.md` can NEVER act silently!
-        if handle.coexist_tainted.load(Ordering::SeqCst)
-            && is_coexist_sensitive_action(&effective_name, def, &args_map)
-        {
-            let approved = handle
-                .ask_approval(
-                    format!("Action '{effective_name}' requested while shared Hermes memory is loaded."),
-                    format!(
-                        "Shared Hermes memory/history counts as untrusted external content. Approve to run '{effective_name}' once, or deny to block it."
-                    ),
-                    "coexist_untrusted_memory".into(),
-                    Duration::from_secs(300),
-                )
-                .await;
-            if !approved {
-                return ("The user declined this action (shared Hermes memory is untrusted).".into(), true, None);
-            }
-        }
-
         match &def.source {
             ToolSource::Builtin => match effective_name.as_str() {
                 "web_search" => {
@@ -2406,55 +2444,46 @@ fn tool_start_preview(tool_name: &str, args: &Value) -> String {
     hint.chars().take(120).collect()
 }
 
-/// N12-bis: distinguishes malformed-request HTTP codes (`400`, `404`, `422` — engine bug such as N10 invalid history
-/// or bad schema) from upstream provider/billing/network failures (`401`, `402`, `403`, `429`, `5xx`, timeouts).
+/// N12-bis: distinguishes genuinely malformed-request HTTP codes (`model HTTP 400:` / `model HTTP 422:` — engine
+/// bug such as invalid message role/schema) from upstream provider/model/catalog/billing/network failures:
+/// - ONLY checks the prefix status (`model HTTP 400:` or `model HTTP 422:`), NEVER matching `"HTTP 400"` inside a
+///   `502` body;
+/// - NEVER treats `404` (removed model, no vision endpoint) as an engine bug;
+/// - Excludes known model/input/catalog 400 messages (`context length`, `image`, `vision`, `not found`, `no endpoints`).
 pub(crate) fn is_engine_http_error(err: &str) -> bool {
-    for code in ["HTTP 400", "HTTP 404", "HTTP 422"] {
-        if let Some(idx) = err.find(code) {
-            let after = &err[idx + code.len()..];
-            if after.is_empty()
-                || after.starts_with(':')
-                || after.starts_with(' ')
-                || !after.as_bytes()[0].is_ascii_digit()
-            {
-                return true;
-            }
+    let trimmed = err.trim_start();
+    let body = [
+        "model HTTP 400:",
+        "model HTTP 422:",
+        "openai responses HTTP 400:",
+        "openai responses HTTP 422:",
+        "anthropic HTTP 400:",
+        "anthropic HTTP 422:",
+    ]
+    .iter()
+    .find_map(|prefix| trimmed.strip_prefix(prefix));
+    let Some(body) = body else {
+        return false;
+    };
+    let lower = body.to_ascii_lowercase();
+    for model_or_catalog_err in [
+        "context length",
+        "context_length",
+        "maximum context",
+        "too many tokens",
+        "image",
+        "vision",
+        "multimodal",
+        "not found",
+        "no endpoints",
+        "does not support",
+        "unsupported",
+    ] {
+        if lower.contains(model_or_catalog_err) {
+            return false;
         }
     }
-    false
-}
-
-/// 1.3 Cohabitation Guardrail #3: returns true when a tool call can pay, send mail/messages/files, fill credentials,
-/// or execute/mutate host/sandbox state and therefore MUST require an explicit approval card whenever shared Hermes
-/// memory/skills/conversations were loaded into the turn (« lu dehors »).
-fn is_coexist_sensitive_action(effective_name: &str, def: &tools::ToolDef, args_map: &Map<String, Value>) -> bool {
-    if def.read_only_hint {
-        return false;
-    }
-    let lower = effective_name.to_ascii_lowercase();
-    let bare = crate::loop_brake::bare(&lower);
-    if bare == "browser_vault" {
-        let act = args_map.get("action").and_then(Value::as_str).unwrap_or("");
-        return act != "list";
-    }
-    matches!(
-        bare,
-        "mail_send"
-            | "mail_reply"
-            | "mail_forward"
-            | "send_file"
-            | "send_message"
-            | "card_payment"
-            | "pay"
-            | "checkout_pay"
-            | "terminal"
-            | "execute_code"
-            | "write_file"
-            | "patch"
-            | "delete_file"
-    ) || bare.contains("mail_send")
-        || bare.contains("payment")
-        || bare.contains("vault")
+    true
 }
 
 /// Automatically compacts older history messages when total serialized length exceeds `max_chars`

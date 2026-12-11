@@ -467,6 +467,100 @@ def create_agent(runner: Runner, name: str, *, description: str, soul: str, mode
     return key
 
 
+def _rust_profile_doc(model: Model, *, sandbox: Optional[str], timezone: Optional[str], description: Optional[str] = None) -> dict:
+    """Build a Hermes-compatible `config.yaml` dict for a fresh 1.3 Rust-native install (no Hermes CLI needed)."""
+    model_doc: dict = {
+        "provider": model.provider,
+        "default": model.name,
+        "supports_vision": bool(model.vision),
+    }
+    if model.base_url:
+        model_doc["base_url"] = model.base_url
+    if model.provider == "custom" and model.api_key:
+        model_doc["key_env"] = model.key_env or CUSTOM_KEY_ENV
+    elif model.api_key and model.key_env:
+        model_doc["key_env"] = model.key_env
+
+    doc: dict = {
+        "model": model_doc,
+        "gateway": {"strict": True},
+        "approvals": {"mode": "manual"},
+        "agent": {"clarify_timeout": 3600},
+        "clarify": {"timeout": 3600},
+        "tools": {"connectors": {"enabled": False}},
+        "nous": {"guest": False},
+        "model_catalog": {"enabled": False},
+        "web": {"keyless_fallback": False, "keyless_rescue": False},
+    }
+    if description:
+        doc["description"] = description
+    if sandbox:
+        doc["terminal"] = {"backend": "docker"}
+    else:
+        doc["platform_toolsets"] = {"api_server": ["memory", "clarify", "todo", "web_search", "web_extract"]}
+    if model.base_url and is_local(model.base_url):
+        doc["compression"] = {"threshold_tokens": LOCAL_COMPRESSION_TOKENS}
+    if timezone and timezone != "UTC":
+        doc["timezone"] = timezone
+    return doc
+
+
+def setup_rust_hub(runner: Runner, model: Model, *, sandbox: Optional[str] = None) -> None:
+    """1.3 fresh install without Hermes Python: write `~/.hermes/config.yaml` and `.env` directly in Python."""
+    from .detect import local_timezone
+
+    hub = hermes_home()
+    cfg_path = hub / "config.yaml"
+    tz = local_timezone()
+    doc = _rust_profile_doc(model, sandbox=sandbox, timezone=tz)
+    runner.log.append(f"write {cfg_path} (BipAgents Rust engine, no Hermes Python)")
+    if not runner.dry:
+        hub.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+        if model.provider == "custom" and routing.pins(model.base_url or ""):
+            routing.write(cfg_path, routing.DEFAULT_ORDER)
+    if sandbox:
+        write_env(runner, HUB_PROFILE, "HERMES_DOCKER_BINARY", sandbox)
+        if Path(sandbox).name == "podman":
+            podman_short_names(runner)
+    if model.api_key and model.key_env:
+        write_env(runner, HUB_PROFILE, model.key_env, model.api_key)
+
+
+def create_rust_agent(
+    runner: Runner,
+    name: str,
+    *,
+    description: str,
+    soul: str,
+    model: Model,
+    sandbox: Optional[str] = None,
+) -> str:
+    """1.3 fresh install without Hermes Python: create `~/.hermes/profiles/<name>/` directly for the Rust engine."""
+    from .detect import local_timezone
+
+    folder = profile_dir(name)
+    cfg_path = folder / "config.yaml"
+    tz = local_timezone()
+    doc = _rust_profile_doc(model, sandbox=sandbox, timezone=tz, description=description)
+    runner.log.append(f"create Rust agent profile {name} ({folder})")
+    if not runner.dry:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "uploads").mkdir(parents=True, exist_ok=True)
+        (folder / "memories").mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+        if model.provider == "custom" and routing.pins(model.base_url or ""):
+            routing.write(cfg_path, routing.DEFAULT_ORDER)
+        (folder / "SOUL.md").write_text(soul, encoding="utf-8")
+    key = new_key()
+    write_env(runner, name, "API_SERVER_KEY", key)
+    if sandbox:
+        write_env(runner, name, "HERMES_DOCKER_BINARY", sandbox)
+    if model.api_key and model.key_env:
+        write_env(runner, name, model.key_env, model.api_key)
+    return key
+
+
 def install_service(runner: Runner) -> None:
     """launchd (macOS) or a systemd user unit (Linux), written by Hermes itself; started now and at login."""
     runner.run([hermes_bin(), "gateway", "install", "--start-now", "--start-on-login"])

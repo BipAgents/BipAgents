@@ -586,6 +586,12 @@ def main(argv: List[str]) -> int:
             say("server tools refreshed: " + ", ".join(replaced))
     except OSError as exc:
         say("server tools not refreshed: %s" % exc)
+    # D1/B2: ensure server-wide SearXNG exists whenever root pulls shared images (runs nightly & before waves).
+    try:
+        from bipinstall import search as local_search
+        local_search.ensure_local_search(Path.home(), system_service=True, say=say)
+    except Exception as exc:
+        say("shared search not ensured: %s" % exc)
     return pull()
 
 

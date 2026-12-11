@@ -11,6 +11,9 @@
 # One's agents (or a Hermes alone) sent to a place of the all-included offer: `… | bash -s -- send <address> <code>`.
 set -euo pipefail
 
+# Wrap entire script in a function so bash parses it completely BEFORE `git checkout` / `git pull`
+# can overwrite `install.sh` on disk, and always `exec` Python at the end so its exit code propagates verbatim.
+_bipagents_install_main() {
 REPO_URL="${BIPAGENTS_REPO:-https://github.com/BipAgents/BipAgents.git}"
 DIR="${BIPAGENTS_DIR:-$HOME/BipAgents}"
 # Every public repository an install may follow or be moved to (installer/bipinstall/public_repo.py: KNOWN), newest last.
@@ -235,7 +238,10 @@ case "${1:-}" in
     ;;
 esac
 if [ ! -t 0 ] && (exec </dev/tty) 2>/dev/null; then
-  run "$@" </dev/tty
+  exec env PYTHONPATH="$DIR/installer" "$VENV/bin/python" -m bipinstall "$@" </dev/tty
 else
-  run "$@"
+  exec env PYTHONPATH="$DIR/installer" "$VENV/bin/python" -m bipinstall "$@"
 fi
+}
+
+_bipagents_install_main "$@"

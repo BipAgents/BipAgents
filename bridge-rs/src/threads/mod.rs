@@ -139,12 +139,27 @@ fn titled_main(session: &Session) -> bool {
     session.title.as_deref().map(str::trim).is_some_and(|t| t.eq_ignore_ascii_case(LEGACY_MAIN_TITLE))
 }
 
-/// A routine's run: `cron_<job>_<date>_<time>`, or a `local-<sha256>` session on v0.22.5 that is not a peer's own
-/// « Bot Chat » (patch 0021 makes those `local-…` too).
+/// C1: Upstream Hermes CLI/TUI/GUI/Desktop interactive conversations carry `local-…` ids with `hidden = false`
+/// and interactive sources (`cli`, `tui`, `gui`, `desktop`, `local`, `oneshot`). They are normal visible conversations,
+/// NEVER hidden routines!
+fn is_hermes_interactive_local(session: &Session) -> bool {
+    session.id.starts_with("local-")
+        && !session.hidden
+        && matches!(
+            session.source.as_deref(),
+            Some("cli" | "tui" | "gui" | "desktop" | "local" | "oneshot") | None
+        )
+}
+
+/// A routine's run: `cron_<job>_<date>_<time>`, `source == "cron"`, or a hidden `local-<sha256>` session on v0.22.5
+/// that is not a peer's own « Bot Chat » (patch 0021 makes those hidden `local-…` too).
 fn routine_session(session: &Session) -> bool {
+    if is_hermes_interactive_local(session) {
+        return false;
+    }
     session.id.starts_with("cron_")
         || session.source.as_deref() == Some("cron")
-        || (session.id.starts_with("local-") && !titled_main(session))
+        || (session.id.starts_with("local-") && !titled_main(session) && session.hidden)
 }
 
 /// The background task (its id) whose own conversation `session` is: a task's file names it, or Hermes' title carries
@@ -587,7 +602,7 @@ impl Threads {
             ("task", true) // a background task's own conversation: never one of the person's (design 09/12)
         } else if routine_session(root) || work_kind(root.title.as_deref()).is_some() {
             ("routine", true) // a routine's run, a trigger's or a watcher's own conversation: hidden work
-        } else if root.id.starts_with("local-") || (titled_main(root) && root.hidden) {
+        } else if (root.id.starts_with("local-") && root.hidden) || (titled_main(root) && root.hidden) {
             ("pair", true) // the agents' own conversation (Bot Mode's peers)
         } else {
             ("side", root.hidden)
@@ -2534,6 +2549,31 @@ mod title_tests {
         assert_eq!(threads.get(&made.id).await.unwrap().unwrap().title.as_deref(), Some("Vestes"));
         let made = threads.create("vie", "routine", Some("⚡ Factures · 2/11"), Value::Null, true).await.unwrap();
         assert_eq!(made.title.as_deref(), Some("⚡ Factures · 2/11"));
+    }
+
+    #[test]
+    fn c1_hermes_interactive_local_sessions_are_not_hidden_routines() {
+        let mk = |id: &str, source: Option<&str>, hidden: bool, title: Option<&str>| Session {
+            id: id.into(),
+            parent: None,
+            title: title.map(str::to_string),
+            source: source.map(str::to_string),
+            model_config: None,
+            end_reason: None,
+            has_end_reason: false,
+            started_at: 1.0,
+            last_active: 2.0,
+            hidden,
+        };
+        // Upstream Hermes CLI/local/gui interactive sessions MUST NOT be classified as hidden routines!
+        assert!(!routine_session(&mk("local-abc123", Some("cli"), false, Some("Discussion"))));
+        assert!(!routine_session(&mk("local-def456", Some("local"), false, Some("Chat"))));
+        assert!(!routine_session(&mk("local-ghi789", Some("gui"), false, Some("Desktop"))));
+        assert!(!routine_session(&mk("local-jkl012", None, false, Some("Hermes"))));
+        // Real routines and hidden v0.22.5 local sessions remain routines!
+        assert!(routine_session(&mk("cron_morning_20261211", Some("cron"), false, Some("Matin"))));
+        assert!(routine_session(&mk("sess_1", Some("cron"), false, None)));
+        assert!(routine_session(&mk("local-hidden-routine", Some("api_server"), true, Some("Work"))));
     }
 }
 

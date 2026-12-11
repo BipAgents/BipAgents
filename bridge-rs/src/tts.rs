@@ -1457,10 +1457,7 @@ fn passive_loopback_listen(port: u16) -> Option<bool> {
     {
         let tcp = std::fs::read_to_string("/proc/net/tcp").unwrap_or_default();
         let tcp6 = std::fs::read_to_string("/proc/net/tcp6").unwrap_or_default();
-        if !tcp.is_empty() || !tcp6.is_empty() {
-            return Some(proc_net_tcp_listening(&tcp, &tcp6, port));
-        }
-        return None;
+        (!tcp.is_empty() || !tcp6.is_empty()).then(|| proc_net_tcp_listening(&tcp, &tcp6, port))
     }
     #[cfg(target_os = "macos")]
     {

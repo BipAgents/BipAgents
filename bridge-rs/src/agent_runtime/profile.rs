@@ -66,6 +66,11 @@ pub struct LoadedProfile {
     pub agent_name: String,
     pub profile_dir: PathBuf,
     pub hub_dir: PathBuf,
+    /// Bridge data directory (`config.data_dir`), used for BipAgents-side metadata (e.g. cohabitation authored memory index)
+    /// without cluttering the user's `~/.hermes` directory.
+    pub data_dir: PathBuf,
+    /// Hermes profile owner name matching upstream `store_owner_name(profile_dir) or 'default'`.
+    pub hermes_profile_name: String,
     pub env: HashMap<String, String>,
     pub model: ModelEndpoint,
     pub vision_model: Option<ModelEndpoint>,
@@ -123,8 +128,137 @@ pub fn resolve_profile_dir(config: &Config, agent: &AgentConfig) -> (PathBuf, Pa
             return (p, hub_home);
         }
     }
+    // B3: Hermes's primary/root profile ("default", or any agent whose `hermes_url` points directly
+    // at `hub_url` without `/p/<name>`) lives directly in `~/.hermes` (`hub_home`), NOT `~/.hermes/profiles/default`!
+    let is_root_profile = agent.name == "default"
+        || (!config.hermes.hub_url.is_empty()
+            && agent.hermes_url.trim_end_matches('/') == config.hermes.hub_url.trim_end_matches('/'));
+    if is_root_profile {
+        return (hub_home.clone(), hub_home);
+    }
     let profile = hub_home.join("profiles").join(&agent.name);
     (profile, hub_home)
+}
+
+/// Builds BipAgents' own internal MCP server specs (`bipagents`, `bipagents_files`, `bipagents_pay`, `bipagents_vault`,
+/// `bipagents_connectors`, `bipagents_checkout`, `bipagents_link`, plus `stealth` browser when configured) directly
+/// from the bridge's own config/runtime — NEVER read from the user's `~/.hermes/config.yaml`!
+pub fn builtin_bridge_mcp_servers(config: &Config, agent: &AgentConfig) -> Vec<McpServerSpec> {
+    let token = crate::agent_tools::runtime_token_for(&agent.name);
+    let mut auth = BTreeMap::new();
+    auth.insert("Authorization".to_string(), format!("Bearer {token}"));
+
+    let mut servers = vec![
+        McpServerSpec {
+            name: crate::agent_tools::SERVER_NAME.to_string(),
+            url: Some(crate::agent_tools::tools_url(config)),
+            headers: auth.clone(),
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            timeout_secs: 1800,
+            call_context: true,
+            untrusted: false,
+        },
+        McpServerSpec {
+            name: crate::card_pay::SERVER_NAME.to_string(),
+            url: Some(crate::card_pay::tools_url(config)),
+            headers: auth.clone(),
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            timeout_secs: 180,
+            call_context: true,
+            untrusted: false,
+        },
+        McpServerSpec {
+            name: crate::vault_logins::SERVER_NAME.to_string(),
+            url: Some(crate::vault_logins::tools_url(config)),
+            headers: auth.clone(),
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            timeout_secs: 180,
+            call_context: false,
+            untrusted: false,
+        },
+        McpServerSpec {
+            name: crate::connectors::SERVER_NAME.to_string(),
+            url: Some(crate::connectors::tools_url(config)),
+            headers: auth.clone(),
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            timeout_secs: 180,
+            call_context: false,
+            untrusted: false,
+        },
+        McpServerSpec {
+            name: crate::handover::SERVER_NAME.to_string(),
+            url: Some(crate::handover::tools_url(config)),
+            headers: auth.clone(),
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            timeout_secs: 180,
+            call_context: true,
+            untrusted: false,
+        },
+        McpServerSpec {
+            name: crate::link_wallet::SERVER_NAME.to_string(),
+            url: Some(crate::link_wallet::tools_url(config)),
+            headers: auth.clone(),
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            timeout_secs: 180,
+            call_context: false,
+            untrusted: false,
+        },
+    ];
+
+    if crate::sandbox::isolates(config, agent) {
+        servers.push(McpServerSpec {
+            name: crate::sandbox::SERVER_NAME.to_string(),
+            url: Some(crate::sandbox::tools_url(config)),
+            headers: auth,
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            timeout_secs: 180,
+            call_context: false,
+            untrusted: true,
+        });
+    }
+
+    // Stealth browser MCP (from bridge's own browser proxy dir, NOT from `~/.hermes/config.yaml`).
+    let proxy_path = crate::browsers::folder(config, &agent.name).join("proxy.json");
+    if config.browser.enabled && proxy_path.is_file() {
+        let engine = std::env::var("HERMES_DOCKER_BINARY").unwrap_or_else(|_| "podman".into());
+        let spec_val = crate::browsers::mcp_server(&engine, &agent.name, Some(&proxy_path));
+        if let Some(cmd) = spec_val.get("command").and_then(Value::as_str) {
+            let args = spec_val
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            let timeout_secs = spec_val.get("timeout").and_then(Value::as_u64).unwrap_or(180);
+            let call_context = spec_val.get("call_context").and_then(Value::as_bool).unwrap_or(true);
+            servers.push(McpServerSpec {
+                name: crate::tool_diet::BROWSER_SERVER.to_string(),
+                url: None,
+                headers: BTreeMap::new(),
+                command: Some(cmd.to_string()),
+                args,
+                env: BTreeMap::new(),
+                timeout_secs,
+                call_context,
+                untrusted: true,
+            });
+        }
+    }
+
+    servers
 }
 
 /// Parses a `.env` file (`KEY=VALUE`, ignoring comments/blank lines, unquoting single/double quotes).
@@ -489,10 +623,16 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
         .unwrap_or(4);
 
     // Parse mcp_servers from profile config.yaml.
-    // 1.3 Cohabitation Guardrail #1 (NO expert toggle): when `coexist_hermes = true`, external MCP servers &
-    // plugins configured in the person's Hermes stay STRICTLY on the Hermes side so BipAgents' card rules hold.
+    // 1.3 Cohabitation Guardrail #1 (NO expert toggle) + B2:
+    // - When `coexist_hermes = true`: external user MCP servers & plugins configured in `~/.hermes/config.yaml` stay
+    //   STRICTLY on the Hermes side, while BipAgents' own built-in bridge MCP tools (`bipagents`, `bipagents_*`,
+    //   `stealth` browser) are ALWAYS registered from bridge runtime state (never read from or written to `config.yaml`)!
+    // - When `coexist_hermes = false`: load `mcp_servers` from `config.yaml` and also ensure BipAgents' built-in
+    //   `bipagents` server is present (for fresh Rust installs without Hermes).
     let mut mcp_servers = Vec::new();
-    if !coexist_hermes {
+    if coexist_hermes {
+        mcp_servers.extend(builtin_bridge_mcp_servers(config, agent));
+    } else {
         if let Some(map) = cfg.get("mcp_servers").and_then(Value::as_object) {
             for (name, val) in map {
                 let Some(obj) = val.as_object() else { continue };
@@ -536,6 +676,15 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
                     call_context,
                     untrusted,
                 });
+            }
+        }
+        // Fresh Rust installs (without Hermes) may not have `mcp_servers.bipagents` written in `config.yaml`:
+        // ensure BipAgents' built-in bridge MCP server is always available in-process!
+        if !mcp_servers.iter().any(|s| s.name == crate::agent_tools::SERVER_NAME) {
+            for built in builtin_bridge_mcp_servers(config, agent) {
+                if !mcp_servers.iter().any(|s| s.name == built.name) {
+                    mcp_servers.push(built);
+                }
             }
         }
     }
@@ -614,10 +763,23 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
     let is_family_or_project =
         crate::family_agent::is_family(config, &agent.name) || crate::project_agent::is_project(config, &agent.name);
 
+    let hermes_profile_name = if profile_dir == hub_dir {
+        "default".to_string()
+    } else {
+        profile_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&agent.name)
+            .to_string()
+    };
+
     LoadedProfile {
         agent_name: agent.name.clone(),
         profile_dir,
         hub_dir,
+        data_dir: PathBuf::from(config.data_dir()),
+        hermes_profile_name,
         env,
         model,
         vision_model,
@@ -958,7 +1120,8 @@ where
     let base_entries = read_memory_entries(profile_dir, filename);
     let mut entries = base_entries.clone();
     let out = mutate(&mut entries)?;
-    // Re-read disk before writing in case Hermes (which does not take our `.lock` file) added entries concurrently.
+    // Re-read disk before writing in case another process updated the file (both Rust and Hermes take
+    // `<filename>.lock` via `flock`, and the 3-way `§` merge also protects against any uncoordinated writer).
     let latest_disk = read_memory_entries(profile_dir, filename);
     let entries = merge_memory_entries(&base_entries, &entries, &latest_disk);
     let joined = entries.join("\n§\n");
@@ -993,4 +1156,61 @@ pub fn write_memory_entries(profile_dir: &Path, filename: &str, entries: &[Strin
         Ok(())
     })?;
     Ok(())
+}
+
+/// SHA-256 digest of a normalized memory entry, used to distinguish BipAgents' own memory writes from external
+/// Hermes-written entries without modifying `~/.hermes/memories/{MEMORY,USER}.md`.
+pub fn memory_entry_digest(entry: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(entry.trim().as_bytes());
+    hex::encode(h.finalize())
+}
+
+fn authored_memory_index_path(data_dir: &Path, agent_name: &str) -> PathBuf {
+    let safe: String = agent_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    data_dir.join("coexist-authored").join(format!("{safe}.json"))
+}
+
+/// Loads the set of SHA-256 digests of memory entries authored by BipAgents for `agent_name`.
+pub fn load_bipagents_authored_memory(data_dir: &Path, agent_name: &str) -> HashSet<String> {
+    let path = authored_memory_index_path(data_dir, agent_name);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return HashSet::new();
+    };
+    serde_json::from_str::<Vec<String>>(&raw)
+        .map(|v| v.into_iter().collect())
+        .unwrap_or_default()
+}
+
+/// Records `entries` as authored by BipAgents so cohabitation mode never falsely treats BipAgents' own memory writes
+/// as untrusted external Hermes content.
+pub fn record_bipagents_authored_memory(data_dir: &Path, agent_name: &str, entries: &[String]) {
+    if data_dir.as_os_str().is_empty() || entries.is_empty() {
+        return;
+    }
+    let path = authored_memory_index_path(data_dir, agent_name);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut known = load_bipagents_authored_memory(data_dir, agent_name);
+    let mut changed = false;
+    for e in entries {
+        let d = memory_entry_digest(e);
+        if known.insert(d) {
+            changed = true;
+        }
+    }
+    if changed {
+        let list: Vec<String> = known.into_iter().collect();
+        if let Ok(text) = serde_json::to_string(&list) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, text).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
 }

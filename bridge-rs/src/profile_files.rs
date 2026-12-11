@@ -71,8 +71,10 @@ pub fn lock(folder: &Path) -> std::io::Result<ProfileLock> {
 /// Every other write asked of a file under it is dropped here, the one writer of the profile files, so no caller
 /// needs to know (set at start by app::create_app).
 static HANDS_OFF: std::sync::RwLock<Vec<PathBuf>> = std::sync::RwLock::new(Vec::new());
-/// Homes running in 1.3 cohabitation mode (`coexist_hermes = true`): Rust uses in-process MCP directly, so the
-/// bridge NEVER writes even a single `mcp_servers.*` entry into the person's existing `~/.hermes/config.yaml`.
+/// Homes running in 1.3 cohabitation mode (`coexist_hermes = true`): Rust synthesizes BipAgents' own internal MCP
+/// servers (`bipagents`, `bipagents_*`, `stealth`) directly from bridge runtime state rather than reading or writing
+/// `~/.hermes/config.yaml`, so the bridge NEVER writes even a single `mcp_servers.*` entry into the person's existing
+/// `~/.hermes/config.yaml`.
 static COEXIST_HOMES: std::sync::RwLock<Vec<PathBuf>> = std::sync::RwLock::new(Vec::new());
 
 /// The MCP servers the bridge may write in a hands-off profile: the one that gives it its tools.

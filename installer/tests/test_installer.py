@@ -318,7 +318,9 @@ def test_whole_dry_run(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
     assert cli.main(["--dry-run"]) == 0
     out = capsys.readouterr().out
-    assert "profile create lea" in out and "profile create fougere" in out
+    assert "create Rust agent profile lea" in out and "create Rust agent profile fougere" in out
+    assert "rust_agent = true" in out
+    assert "hermes-agent.nousresearch.com/install.sh" not in out
     assert "[agents.fougere]" in out and 'display_name = "Fougère"' in out
     assert ".env: API_SERVER_KEY" in out and "config set API_SERVER_KEY" not in out   # never on a command line
     assert "[kyutai]" not in out
@@ -339,18 +341,18 @@ def test_the_agents_get_their_language_from_the_app(monkeypatch, tmp_path, capsy
     monkeypatch.setattr(cli, "pocket_running", lambda: True)
     monkeypatch.setattr(cli, "voice_engine_answers", lambda url: False)
     souls_written = {}
-    create_agent = cli.hermes.create_agent
+    create_rust_agent = cli.hermes.create_rust_agent
 
     def remembering(runner, name, **kw):   # the dry run writes no SOUL.md: keep what would be written
         souls_written[name] = kw["soul"]
-        return create_agent(runner, name, **kw)
+        return create_rust_agent(runner, name, **kw)
 
-    monkeypatch.setattr(cli.hermes, "create_agent", remembering)
+    monkeypatch.setattr(cli.hermes, "create_rust_agent", remembering)
     answers = iter(["1", "1", "", "1,9", "Lea", "Fern", "watches my plants", "", "", "4", "y"])
     monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
     assert cli.main(["--dry-run"]) == 0
     out = capsys.readouterr().out
-    assert "Hello" in out and "Where does the model" in out and "Hermes, the agents' brain" in out
+    assert "Hello" in out and "Where does the model" in out and "BipAgents Rust engine" in out
     assert "The Bips' voices" in out and "Dry run: here is what would have been done." in out
     assert "language" not in out.lower().split("the bips' voices")[0]   # nothing asked about it
     assert ".env: API_SERVER_KEY" in out and "Où tourne" not in out
@@ -403,7 +405,7 @@ def test_linux_with_podman_offers_the_visible_browser(monkeypatch, tmp_path, cap
     assert "/bipbridge browser add --all --config" in out and "systemctl --user restart bipagents-bridge" in out
     assert "fetch the bridge " in out and "bridge/.venv" not in out and "bridge/requirements" not in out
     assert "[browser]\nenabled = true" in out and "isolated = true" in out
-    assert "config set HERMES_DOCKER_BINARY /usr/bin/podman" in out   # not a root docker found first
+    assert ".env: HERMES_DOCKER_BINARY" in out and "rust_agent = true" in out   # not a root docker found first
     assert "registries.conf.d/50-bipagents.conf" in out                # its sandbox image by its full name
     assert "bot_desktop.auto_start" not in out
 

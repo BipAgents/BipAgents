@@ -606,8 +606,31 @@ pub fn save_tokens(config: &Config, tokens: &IndexMap<String, String>) -> std::i
     std::fs::rename(&tmp, &path)
 }
 
-/// The agent a token belongs to (its digest in the store).
+static IN_PROCESS_TOKENS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+static IN_PROCESS_BY_AGENT: std::sync::LazyLock<Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// Stable per-process bearer token for in-process Rust MCP calls (`coexist_hermes = true` or fresh Rust installs
+/// where `~/.hermes/config.yaml` has no `mcp_servers.bipagents` entry). Never touches disk or `config.yaml`.
+pub fn runtime_token_for(agent_name: &str) -> String {
+    let mut by_agent = IN_PROCESS_BY_AGENT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(tok) = by_agent.get(agent_name) {
+        return tok.clone();
+    }
+    let tok = py::token_urlsafe(32);
+    by_agent.insert(agent_name.to_string(), tok.clone());
+    IN_PROCESS_TOKENS.lock().unwrap_or_else(|e| e.into_inner()).insert(tok.clone(), agent_name.to_string());
+    tok
+}
+
+/// The agent a token belongs to (its digest in the store, or an in-process Rust runtime token).
 pub fn agent_for(config: &Config, token: &str) -> Option<AgentConfig> {
+    if let Some(name) = IN_PROCESS_TOKENS.lock().unwrap_or_else(|e| e.into_inner()).get(token).cloned() {
+        if let Some(agent) = agent_named(config, &name) {
+            return Some(agent);
+        }
+    }
     let wanted = digest(token);
     for (name, known) in load_tokens(config) {
         if crate::auth::constant_time_eq(known.as_bytes(), wanted.as_bytes()) {

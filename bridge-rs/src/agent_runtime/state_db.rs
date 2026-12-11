@@ -526,10 +526,40 @@ impl StateDb {
         self.conn()
     }
 
-    /// 1.3 cohabitation guardrail #4: acquires Hermes's own `session_turn_leases` row for `session_id` if no other
-    /// live holder (e.g. the person's Hermes gateway/CLI) currently owns the conversation.
+    /// C5: walks `parent_session_id` up to the lineage root (matching upstream Hermes `_session_turn_lease_key_on_conn`)
+    /// so `session_turn_leases` is always keyed by the conversation's lineage root across compressions.
+    pub fn lease_root_id(&self, session_id: &str) -> String {
+        let Ok(conn) = self.read_conn() else {
+            return session_id.to_string();
+        };
+        let mut cur = session_id.to_string();
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(cur.clone());
+        for _ in 0..64 {
+            let parent: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT parent_session_id FROM sessions WHERE id = ?1",
+                    params![&cur],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            let Some(Some(p)) = parent else { break };
+            let p_trim = p.trim();
+            if p_trim.is_empty() || !seen.insert(p_trim.to_string()) {
+                break;
+            }
+            cur = p_trim.to_string();
+        }
+        cur
+    }
+
+    /// 1.3 cohabitation guardrail #4 + C5: acquires Hermes's own `session_turn_leases` row keyed by the lineage root
+    /// of `session_id` if no other live holder (e.g. the person's Hermes gateway/CLI) currently owns the conversation.
     /// Returns `Ok(true)` if acquired, `Ok(false)` if another live holder holds the conversation right now.
     pub fn acquire_turn_lease(&self, session_id: &str, holder: &str, ttl_secs: f64) -> rusqlite::Result<bool> {
+        let lease_key = self.lease_root_id(session_id);
         let conn = self.conn()?;
         let now = now_unix();
         let expires = now + ttl_secs.max(15.0);
@@ -537,7 +567,7 @@ impl StateDb {
         let active_other: Option<String> = tx
             .query_row(
                 "SELECT holder FROM session_turn_leases WHERE conversation_id = ?1 AND expires_at > ?2 AND holder != ?3",
-                params![session_id, now, holder],
+                params![lease_key, now, holder],
                 |r| r.get(0),
             )
             .optional()?;
@@ -549,10 +579,26 @@ impl StateDb {
             "INSERT INTO session_turn_leases (conversation_id, holder, acquired_at, expires_at)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(conversation_id) DO UPDATE SET holder = excluded.holder, acquired_at = excluded.acquired_at, expires_at = excluded.expires_at",
-            params![session_id, holder, now, expires],
+            params![lease_key, holder, now, expires],
         )?;
         tx.commit()?;
         Ok(true)
+    }
+
+    /// C5: renews an active `session_turn_leases` entry owned by `holder` so turns lasting >180s keep their lease alive.
+    pub fn renew_turn_lease(&self, session_id: &str, holder: &str, ttl_secs: f64) -> rusqlite::Result<bool> {
+        if self.read_only {
+            return Ok(false);
+        }
+        let lease_key = self.lease_root_id(session_id);
+        let conn = self.conn()?;
+        let now = now_unix();
+        let expires = now + ttl_secs.max(15.0);
+        let updated = conn.execute(
+            "UPDATE session_turn_leases SET expires_at = ?1 WHERE conversation_id = ?2 AND holder = ?3",
+            params![expires, lease_key, holder],
+        )?;
+        Ok(updated > 0)
     }
 
     /// Releases a previously acquired `session_turn_leases` entry owned by `holder`.
@@ -560,16 +606,17 @@ impl StateDb {
         if self.read_only {
             return;
         }
+        let lease_key = self.lease_root_id(session_id);
         if let Ok(conn) = self.conn() {
             let _ = conn.execute(
                 "DELETE FROM session_turn_leases WHERE conversation_id = ?1 AND holder = ?2",
-                params![session_id, holder],
+                params![lease_key, holder],
             );
         }
     }
 
     /// Returns true if the session was created or written by an external Hermes channel (CLI, Telegram, Discord, etc.)
-    /// rather than strictly by BipAgents API turns — used in cohabitation mode to taint the turn as « lu dehors ».
+    /// rather than strictly by BipAgents turns — used in cohabitation mode to taint the turn as « lu dehors ».
     pub fn has_external_hermes_rows(&self, session_id: &str) -> bool {
         let Ok(conn) = self.read_conn() else { return false };
         let src: Option<(Option<String>, Option<String>)> = conn
@@ -582,8 +629,23 @@ impl StateDb {
             .ok()
             .flatten();
         if let Some((s, cs)) = src {
+            let s_str = s.as_deref().unwrap_or("");
+            let cs_str = cs.as_deref().unwrap_or("");
+            // BipAgents-created sessions carry `created_source = 'bipagents'` (with `source = 'gui'` for Hermes
+            // resumability, B4) or `'api_server'`. Only treat them as external if Hermes subsequently wrote a message
+            // row into them (BipAgents' own messages always carry `message_uid LIKE 'msg_%'`).
+            if cs_str == "bipagents" || cs_str == "api_server" {
+                let external_msg: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND role IN ('user', 'assistant') AND (message_uid IS NULL OR message_uid NOT LIKE 'msg_%')",
+                        params![session_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                return external_msg > 0;
+            }
             let is_bip = |v: &str| v.is_empty() || v == "api_server" || v == "bipagents";
-            if !is_bip(s.as_deref().unwrap_or("")) || !is_bip(cs.as_deref().unwrap_or("")) {
+            if !is_bip(s_str) || !is_bip(cs_str) {
                 return true;
             }
         }
@@ -593,6 +655,19 @@ impl StateDb {
     /// Creates a new API session (`POST /api/sessions`). Never hijacks `"Bot Chat"` (patch 0021).
     /// Enforces unique non-empty titles among non-archived sessions to match Hermes' contract (`create_numbered_session`).
     pub fn create_session(&self, title: &str, profile_name: &str, model: Option<&str>) -> Result<String, String> {
+        self.create_session_for(title, profile_name, model, false)
+    }
+
+    /// Creates a new session. In cohabitation mode (`coexist_hermes = true`, B4), writes `source = 'gui'` (in upstream
+    /// Hermes's `LEGACY_LOCAL_SOURCES`) and `created_source = 'bipagents'` with `session_key`/`chat_id`/`user_id` NULL
+    /// so upstream Hermes (`hermes --resume`) adopts it as a writable conversation instead of `session_read_only`.
+    pub fn create_session_for(
+        &self,
+        title: &str,
+        profile_name: &str,
+        model: Option<&str>,
+        coexist_hermes: bool,
+    ) -> Result<String, String> {
         let conn = self.conn().map_err(|e| e.to_string())?;
         let trimmed = title.trim();
         if !trimmed.is_empty() && trimmed != crate::threads::LEGACY_MAIN_TITLE {
@@ -610,11 +685,14 @@ impl StateDb {
         }
         let id = format!("sess_{}", uuid::Uuid::new_v4().simple());
         let now = now_unix();
+        let (source, created_source) = if coexist_hermes { ("gui", "bipagents") } else { ("api_server", "api_server") };
         conn.execute(
             "INSERT INTO sessions (id, source, created_source, title, title_source, model, profile_name, started_at, last_activity_at)
-             VALUES (?1, 'api_server', 'api_server', ?2, ?3, ?4, ?5, ?6, ?6)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
             params![
                 id,
+                source,
+                created_source,
                 if trimmed.is_empty() { None } else { Some(trimmed) },
                 if trimmed.is_empty() { None } else { Some("api") },
                 model,
@@ -627,12 +705,23 @@ impl StateDb {
     }
 
     pub fn ensure_session(&self, session_id: &str, profile_name: &str, model: Option<&str>) -> rusqlite::Result<()> {
+        self.ensure_session_for(session_id, profile_name, model, false)
+    }
+
+    pub fn ensure_session_for(
+        &self,
+        session_id: &str,
+        profile_name: &str,
+        model: Option<&str>,
+        coexist_hermes: bool,
+    ) -> rusqlite::Result<()> {
         let conn = self.conn()?;
         let now = now_unix();
+        let (source, created_source) = if coexist_hermes { ("gui", "bipagents") } else { ("api_server", "api_server") };
         conn.execute(
             "INSERT OR IGNORE INTO sessions (id, source, created_source, profile_name, model, started_at, last_activity_at)
-             VALUES (?1, 'api_server', 'api_server', ?2, ?3, ?4, ?4)",
-            params![session_id, profile_name, model, now],
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            params![session_id, source, created_source, profile_name, model, now],
         )?;
         Ok(())
     }
@@ -743,12 +832,13 @@ impl StateDb {
         Ok(())
     }
 
-    /// Sets an LLM-generated conversation title (`title_source = 'llm'`), leaving user-renamed titles untouched.
+    /// Sets an LLM-generated conversation title (`title_source = 'llm'`), leaving user-renamed and pre-existing
+    /// Hermes titles untouched (C10).
     pub fn set_llm_title(&self, session_id: &str, title: &str) -> rusqlite::Result<()> {
         let conn = self.conn()?;
         conn.execute(
             "UPDATE sessions SET title = ?1, title_source = 'llm'
-             WHERE id = ?2 AND COALESCE(title_source, '') NOT IN ('user', 'llm')",
+             WHERE id = ?2 AND (title IS NULL OR TRIM(title) = '' OR title_source = 'api')",
             params![title.trim(), session_id],
         )?;
         Ok(())
@@ -1184,9 +1274,11 @@ impl StateDb {
         Ok(rows)
     }
 
-    /// Returns whether a session still needs an automatic LLM-generated title (Claude Re-measurement #8).
+    /// Returns whether a session still needs an automatic LLM-generated title (Claude Re-measurement #8 + C10).
     /// Sessions created by `threads/send.rs` carry a temporary placeholder title with `title_source = 'api'`
-    /// (or empty title), so they MUST still trigger `generate_title()` once until `title_source` is `'llm'` or `'user'`.
+    /// (or empty title), so they trigger `generate_title()` once until `title_source` is `'llm'` or `'user'`.
+    /// Pre-existing Hermes sessions that already have a non-empty title (with `title_source` NULL/empty/other) are
+    /// NEVER overwritten (C10)!
     pub fn needs_llm_title(&self, session_id: &str) -> bool {
         let Ok(conn) = self.read_conn() else { return false };
         let row: Option<(Option<String>, Option<String>)> = conn
@@ -1205,7 +1297,7 @@ impl StateDb {
                     return false;
                 }
                 let t = title.as_deref().unwrap_or("").trim();
-                t.is_empty() || src_s == "api" || src_s.is_empty()
+                t.is_empty() || src_s == "api"
             }
             None => false,
         }

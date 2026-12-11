@@ -447,48 +447,37 @@ def main(argv: Optional[List[str]] = None) -> int:
         browser = yes(ask("Give your agents a visible browser? (y/n)",
                           "y"))
     chosen = pick_agents()
-    follow = hermes_follows(args)
     if not yes(ask("\nReady to go? (y/n)", "y")):
         return 1
 
+    # 1.3 (Alex): a brand-new personal install runs directly on BipAgents' standalone Rust engine
+    # (`rust_agent = true`) + local SearXNG — NO Hermes Python download, venv, or gateway!
     inst = Install(repo=REPO, home=Path.home(), ports=ports, tailnet_name=machine.tailnet_name,
                    lan_address=(machine.lan_addresses or [None])[0], model=model,
                    push_service_url=args.push_service,
-                   isolated=bool(sandbox), browser=browser)
+                   isolated=bool(sandbox), browser=browser, rust_agent=True)
     steps = iter(range(1, 7 if browser else 6))
     total = 6 if browser else 5
-    step(next(steps), total, "Hermes, the agents' brain")
-    hermes.install(runner, browser=plan.browser != "none")
-    skipped = hermes.apply_patches(runner, REPO / "hermes" / "patches")
-    if skipped:
-        say(f"  Patches not applied to this Hermes version: {', '.join(skipped)} (the app works, without these features).")
-    hub_key = hermes.setup_hub(runner, ports.hermes, model, sandbox=sandbox)
-    from . import hermes_auto, migrations
+    step(next(steps), total, "Your agents (BipAgents Rust engine)")
+    hermes.setup_rust_hub(runner, model, sandbox=sandbox)
+    from . import migrations
     from .upgrade import install_command
-    migrations.sandboxes_at_gateway_start(runner, Path.home())   # what that last migration sets, a fresh install too
-    migrations.installs_off_at_gateway(runner, Path.home())
-    migrations.mark([mid for mid, _ in migrations.MIGRATIONS if mid != migrations.RUST_AGENT], runner)   # fresh install switches to Rust after checks
-    hermes_auto.choose(follow, runner)
+    migrations.mark([mid for mid, _ in migrations.MIGRATIONS], runner)
     install_command(runner)   # `bipagents update` later
-    if plan.browser != "none" and not browser:   # the visible browser brings its own desktop
-        if hermes.desktop_ready() or sandbox:
-            hermes.setup_desktop(runner, plan.browser)
-        elif machine.system == "linux":
-            say("  Agents' desktop: TigerVNC and Xfce are missing. For the app to show their browser live,\n"
-                   "  run once (with sudo): hermes computer-use screen install, then run this installer again.")
     for display_name, template in chosen:
         profile = souls.profile_name(display_name, (a.name for a in inst.agents))
         soul = template["soul"].replace("{name}", display_name)
-        key = hermes.create_agent(runner, profile, description=template["description"], soul=soul, model=model)
+        key = hermes.create_rust_agent(runner, profile, description=template["description"], soul=soul, model=model,
+                                       sandbox=sandbox)
         inst.agents.append(AgentEntry(profile, display_name, key))
-    gateway_service(inst, machine, runner)
 
-    say(ui.done("Hermes and your agents are set up."))
-    status = finish(inst, machine, runner, args, steps, total, sandbox, desk=plan.browser == "permanent")
+    say(ui.done("Your agents are set up (standalone Rust engine)."))
+    status = finish(inst, machine, runner, args, steps, total, sandbox, desk=False)
     if status == 0 and not runner.dry:
-        (hermes.hermes_home() / hermes.UNFINISHED).unlink(missing_ok=True)   # from now on, theirs
-        for line in migrations.run(runner, inst.home, own_hermes=True):
-            say(ui.done(line))
+        rel_key = rustbridge.key(REPO) or ""
+        migrations._write_rust_switch_state(
+            inst.home, "ok", backup_dir=None, attempts=0, bridge_release=rel_key, finalized=True
+        )
     return status
 
 
@@ -885,16 +874,22 @@ def publish_on_tailnet(inst: Install, machine: Machine, runner: hermes.Runner, a
 def checks_and_end(inst: Install, runner: hermes.Runner, args, steps, total: int, bot_chat: bool) -> int:
     step(next(steps), total, "Checks")
     if not runner.dry:
-        hub = f"http://127.0.0.1:{inst.hub_port}"
-        for agent in inst.agents:
-            url = hub if agent.root else f"{hub}/p/{agent.name}"
-            answers = wait_for(f"{url}/v1/capabilities", {"Authorization": f"Bearer {agent.key}"})
-            state = "answers" if answers else "isn't answering yet"
-            say((ui.done if answers else ui.fail)(f"{agent.display_name} {state}."))
-            if answers and bot_chat:
-                httpx.post(f"{url}/api/sessions", json={"title": "Bot Chat"},
-                           headers={"Authorization": f"Bearer {agent.key}"}, timeout=10)
-        wait_for(f"http://127.0.0.1:{inst.ports.bridge}/health")
+        if inst.rust_agent:
+            bridge_ok = wait_for(f"http://127.0.0.1:{inst.ports.bridge}/health")
+            for agent in inst.agents:
+                state = "is ready" if bridge_ok else "isn't answering yet"
+                say((ui.done if bridge_ok else ui.fail)(f"{agent.display_name} {state}."))
+        else:
+            hub = f"http://127.0.0.1:{inst.hub_port}"
+            for agent in inst.agents:
+                url = hub if agent.root else f"{hub}/p/{agent.name}"
+                answers = wait_for(f"{url}/v1/capabilities", {"Authorization": f"Bearer {agent.key}"})
+                state = "answers" if answers else "isn't answering yet"
+                say((ui.done if answers else ui.fail)(f"{agent.display_name} {state}."))
+                if answers and bot_chat:
+                    httpx.post(f"{url}/api/sessions", json={"title": "Bot Chat"},
+                               headers={"Authorization": f"Bearer {agent.key}"}, timeout=10)
+            wait_for(f"http://127.0.0.1:{inst.ports.bridge}/health")
     if inst.cloud:
         tidy(runner)
     if args.dry_run:

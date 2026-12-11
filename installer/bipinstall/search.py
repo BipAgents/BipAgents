@@ -24,6 +24,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import secrets
 import shutil
 import socket
@@ -1050,6 +1051,19 @@ def ensure_searxng_direct(
         raise
 
 
+def is_offer_place(home: Path) -> bool:
+    """Return True if `home` is an offer place — either unclaimed (`setup.json` present) or claimed (`cloud = true` in `bridge.toml`)."""
+    if (home / ".config" / "bipagents" / "setup.json").is_file():
+        return True
+    cfg_file = home / ".config" / "bipagents" / "bridge.toml"
+    try:
+        if cfg_file.is_file() and re.search(r"(?m)^\s*cloud\s*=\s*true\b", cfg_file.read_text(encoding="utf-8")):
+            return True
+    except OSError:
+        pass
+    return False
+
+
 def ensure_local_search(
     home: Path,
     *,
@@ -1103,15 +1117,7 @@ def ensure_local_search(
     # stop/remove any leftover place-owned user unit (e.g. from an earlier pre-test or manual run) so it never squats
     # on 127.0.0.1:8888 or competes with the server-wide service.
     def _is_offer_place() -> bool:
-        if (home / ".config" / "bipagents" / "setup.json").is_file():
-            return True
-        cfg_file = home / ".config" / "bipagents" / "bridge.toml"
-        try:
-            if cfg_file.is_file() and re.search(r"(?m)^\s*cloud\s*=\s*true\b", cfg_file.read_text(encoding="utf-8")):
-                return True
-        except OSError:
-            pass
-        return False
+        return is_offer_place(home)
 
     def _cleanup_leftover_user_unit() -> bool:
         if os_name != "Linux" or not user_unit.exists():

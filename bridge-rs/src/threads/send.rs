@@ -633,6 +633,13 @@ fn not_made(exc: &crate::hermes::HermesError) -> HttpError {
         Some(_) if exc.title_taken() => {
             HttpError::new(502, "your agent could not start this conversation: its title is taken, try other words")
         }
+        Some(423) => {
+            let detail = match exc {
+                crate::hermes::HermesError::Http { body, .. } if !body.trim().is_empty() => body.trim().to_string(),
+                _ => "La base de ton Hermes a changé de format : BipAgents reste en lecture seule pour ne rien abîmer. Mets BipAgents à jour pour réécrire dedans.".to_string(),
+            };
+            HttpError::new(423, detail)
+        }
         Some(status) => HttpError::new(502, format!("your agent could not start this conversation (Hermes answered {status})")),
     }
 }
@@ -926,6 +933,12 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
             Some(notes) => format!("{LONG_TEXT_NOTE}\n{notes}"),
             None => LONG_TEXT_NOTE.to_string(),
         });
+    }
+    // C2: If the Rust engine opened this agent's state.db in read-only mode (unknown newer Hermes schema),
+    // reject cleanly BEFORE creating a thread, calling `tip_of`, or inserting a `thread_sends` row
+    // (so NO `not_sent` ghost is left behind and NO raw English HTTP 502 is shown!).
+    if let Some(notice) = state.hermes.read_only_notice(&state.config(), agent) {
+        return Err(HttpError::new(423, notice));
     }
     let thread = match thread {
         Some(t) => t,

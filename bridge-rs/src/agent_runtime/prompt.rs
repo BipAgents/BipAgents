@@ -332,11 +332,9 @@ pub fn build_prompt(
     }
 
     // Tier 2: compact/`[optional]` skills index (patches 0009, 0037).
+    // B5/C3: NEVER treat bundled Hermes skills (`~/.hermes/skills`) as untrusted external reads!
     if !guest_turn {
         let skills = load_skills(profile);
-        if !skills.is_empty() && profile.coexist_hermes {
-            has_untrusted_shared_context = true;
-        }
         if let Some(idx) = render_skills_index(&skills, &profile.compact_skill_categories) {
             sections.push(idx);
         }
@@ -357,10 +355,19 @@ pub fn build_prompt(
         load_or_refresh_daily_snapshot(&profile.profile_dir, &day, &live_memory, &live_user)
     };
 
-    if profile.coexist_hermes
-        && (!live_memory.is_empty() || !live_user.is_empty() || !snap.memory.is_empty() || !snap.user.is_empty())
-    {
-        has_untrusted_shared_context = true;
+    // B5/C3: ONLY treat memory entries NOT authored by BipAgents (i.e. written externally by Hermes/Telegram/Discord)
+    // as untrusted outside content (« lu dehors ») — NEVER taint on BipAgents' own memory writes!
+    if profile.coexist_hermes {
+        let authored = super::profile::load_bipagents_authored_memory(&profile.data_dir, &profile.agent_name);
+        let has_external_entry = live_memory
+            .iter()
+            .chain(live_user.iter())
+            .chain(snap.memory.iter())
+            .chain(snap.user.iter())
+            .any(|e| !authored.contains(&super::profile::memory_entry_digest(e)));
+        if has_external_entry {
+            has_untrusted_shared_context = true;
+        }
     }
 
     if !snap.memory.is_empty() {
