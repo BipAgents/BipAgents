@@ -78,8 +78,11 @@ pub const SPACE_REASON: &str = "space";
 pub const MEMORY_REASON: &str = "memory";
 /// A task the person stopped with its conversation (`stop_launched`): over, nothing told.
 pub const STOPPED_REASON: &str = "stopped";
-/// What a task waits for, paused, before it goes on by itself (`resume_after_space`, `_memory`, `_credit`, a move).
-pub const WAITS: [&str; 4] = [SPACE_REASON, MEMORY_REASON, crate::credit::REASON, "moving"];
+/// A task whose launch was interrupted by a bridge restart before it got a run id (`resume_following`, D3 / N6).
+pub const RESTART_REASON: &str = "restarting";
+/// What a task waits for, paused, before it goes on by itself (`resume_after_space`, `_memory`, `_credit`, a move, or
+/// a restart recovery).
+pub const WAITS: [&str; 5] = [SPACE_REASON, MEMORY_REASON, crate::credit::REASON, "moving", RESTART_REASON];
 /// Why a task ends when its agent was deleted (while it ran, or while it waited its turn).
 pub const AGENT_GONE: &str = "this agent isn't on this install any more";
 
@@ -1055,7 +1058,9 @@ impl Jobs {
     /// (heavy_work.rs `task_gate`; checked each minute).
     pub async fn resume_after_space(self: &Arc<Self>, config: &crate::config::Config) {
         for job in tasks(config) {
-            if state_of(&job) == "paused" && job.get("reason") == Some(&json!(SPACE_REASON)) {
+            if state_of(&job) == "paused"
+                && matches!(job.get("reason").and_then(Value::as_str), Some(SPACE_REASON | RESTART_REASON))
+            {
                 if self.ended_without_agent(&job) {
                     continue;
                 }
@@ -1518,7 +1523,7 @@ impl Jobs {
                             latest.insert("state".into(), json!("paused"));
                             let reason = tk::str_or_empty(latest.get("reason"));
                             if !WAITS.contains(&reason.as_str()) {
-                                latest.insert("reason".into(), json!(SPACE_REASON));
+                                latest.insert("reason".into(), json!(RESTART_REASON));
                             }
                             save(&config, &latest).is_ok()
                         } else {
@@ -4620,5 +4625,33 @@ mod tests {
         let jobs = Arc::new(Jobs::new(SharedConfig::new(config), HermesClient::new(reqwest::Client::new()), None, None, None));
         let recovered = jobs.resume_following().await;
         assert!(recovered >= 1, "resume_following ignored a task stuck in state=new after crash (count={recovered})");
+    }
+
+    /// N6: when `resume_following` recovers a `state == "new"` task after a crash and immediate restart fails
+    /// (Hermes unreachable), it must use a distinct pause reason (not `SPACE_REASON`, which falsely blames room).
+    #[tokio::test]
+    async fn c3_n6_resume_following_uses_distinct_reason_not_space_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        config.agents.insert(
+            "quotidien".into(),
+            AgentConfig { name: "quotidien".into(), hermes_url: "http://127.0.0.1:1".into(), ..Default::default() },
+        );
+        let crashed = a_task(
+            "t0000000000d6",
+            "quotidien",
+            "new",
+            json!({"session_id": "s1", "queued_text": "Continue avec la 2e option."}),
+        );
+        save(&config, &crashed).unwrap();
+        let jobs = Arc::new(Jobs::new(SharedConfig::new(config.clone()), HermesClient::new(reqwest::Client::new()), None, None, None));
+        let recovered = jobs.resume_following().await;
+        assert!(recovered >= 1);
+        let saved = load(&config, "t0000000000d6").unwrap();
+        assert_eq!(state_of(&saved), "paused");
+        let reason = tk::str_or_empty(saved.get("reason"));
+        assert_ne!(reason, SPACE_REASON, "N6: recovered crash task must not be marked paused for SPACE_REASON");
+        assert_eq!(reason, RESTART_REASON);
     }
 }

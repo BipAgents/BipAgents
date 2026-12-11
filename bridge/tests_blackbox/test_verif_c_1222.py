@@ -5,6 +5,8 @@ import json
 import threading
 import time
 
+from starlette.responses import JSONResponse
+
 from bbkit.common import AUTH, tasks
 from bbkit.fakes import sse
 from bbkit.mcp import call, give_token, text_of
@@ -309,7 +311,7 @@ def test_c2_a17_tell_task_restarts_immediately_when_run_just_finished_before_pol
 
     async def fail_steer_on_finished(seen):
         if seen.method == "POST" and seen.path.rstrip("/").endswith(f"/runs/{run_id}/steer"):
-            return (409, {"detail": "run already completed"})
+            return JSONResponse({"detail": "run already completed"}, status_code=409)
         return await orig_handle(seen)
 
     fakes.hermes.handle = fail_steer_on_finished
@@ -343,7 +345,7 @@ def test_c2_a17_second_run_fallback_is_not_dropped_by_outbox_dedupe(bridges, fak
         if seen.method == "POST" and seen.path.rstrip("/").endswith("/runs"):
             body = json.loads(seen.body or b"{}")
             if body.get("session_id") == "api_main" and "<!--bip:task" in body.get("input", ""):
-                return (500, {"detail": "main busy"})
+                return JSONResponse({"detail": "main busy"}, status_code=500)
         return await orig_handle(seen)
 
     fakes.hermes.handle = fail_main_handback

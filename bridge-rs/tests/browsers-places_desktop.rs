@@ -181,3 +181,78 @@ async fn c2_b1_own_takeover_never_opens_a_waiting_tasks_browser_and_wakes_secret
         "B1 regression: handing back from own-browser ticket never woke secrets::hand_given_back!"
     );
 }
+
+/// N4 + D4: a hold taken from the conversation (`follow=1`) NEVER hijacks the top Bureau (`/desktop/state` without
+/// `follow` keeps showing the agent's own browser with `you_hold: false`), while a hold taken from the top Bureau
+/// (`follow=false` while `hand.wait` is active) stays on the task browser even after `hand.wait` clears, until handed back.
+#[tokio::test]
+async fn c3_n4_bureau_hold_kept_after_captcha_while_follow_hold_stays_out_of_bureau() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("browsers");
+    let fake_rt = dir.path().join("fake-podman");
+    std::fs::write(&fake_rt, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&fake_rt, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut data = common::config_dict(dir.path(), &Urls::default());
+    data["browser"] = serde_json::json!({"enabled": true, "runtime": "podman", "idle_minutes": 0,
+                                         "root": root.to_string_lossy()});
+    data["agents"]["Wellness"]["desktop_vnc"] = serde_json::json!("tcp://127.0.0.1:1");
+    let mut config = bipbridge::config::parse_config(&data, None).unwrap();
+    config.browser.runtime = fake_rt.to_string_lossy().into_owned();
+    let task = "wellness--t0000000000c3";
+    for (name, cdp) in [("wellness", 47021), (task, 47023)] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+        std::fs::write(root.join(name).join("ports.json"), format!("{{\"cdp\": {cdp}, \"vnc\": {}}}\n", cdp + 1)).unwrap();
+    }
+    std::fs::write(root.join(task).join("busy"), "").unwrap();
+    let app = TestApp::new(config);
+    let (name, key) = auth();
+    let h = [(name, key.as_str())];
+    let ticket_of = |v: &serde_json::Value| {
+        v["page_path"].as_str().unwrap().trim_start_matches("desktop/").trim_end_matches("/page/").to_string()
+    };
+
+    // 1. Follow hold from conversation: top Bureau MUST still show agent's own (`task: false, you_hold: false`)
+    let follow = app.send_json("POST", "/v1/agents/wellness/desktop", &h, &serde_json::json!({"follow": true})).await.json();
+    assert_eq!(follow["task"], true, "{follow}");
+    let follow_ticket = ticket_of(&follow);
+    assert_eq!(
+        app.send_json("POST", "/v1/agents/wellness/desktop/control", &h, &serde_json::json!({"take": true, "ticket": follow_ticket}))
+            .await
+            .json()["you_hold"],
+        true
+    );
+    assert_eq!(app.get("/v1/agents/wellness/desktop/state?follow=1", &h).await.json()["you_hold"], true);
+    let top_while_follow_held = app.get("/v1/agents/wellness/desktop/state", &h).await.json();
+    assert_eq!(top_while_follow_held["task"], false, "follow hold hijacked top Bureau: {top_while_follow_held}");
+    assert_eq!(top_while_follow_held["you_hold"], false, "follow hold hijacked top Bureau: {top_while_follow_held}");
+    app.send_json("POST", "/v1/agents/wellness/desktop/control", &h, &serde_json::json!({"take": false, "ticket": follow_ticket})).await;
+
+    // 2. Top Bureau opens task on CAPTCHA (`hand.wait`), takes over, then CAPTCHA clears (`hand.wait` removed):
+    // top Bureau MUST keep returning that held task browser until handed back!
+    std::fs::write(root.join(task).join(bipbridge::browser_mcp::HAND_WAIT_FILE), "vinted.fr").unwrap();
+    let bureau = app.send_json("POST", "/v1/agents/wellness/desktop", &h, &serde_json::json!({"follow": false})).await.json();
+    assert_eq!(bureau["task"], true, "{bureau}");
+    let bureau_ticket = ticket_of(&bureau);
+    assert_eq!(
+        app.send_json("POST", "/v1/agents/wellness/desktop/control", &h, &serde_json::json!({"take": true, "ticket": bureau_ticket}))
+            .await
+            .json()["you_hold"],
+        true
+    );
+    std::fs::remove_file(root.join(task).join(bipbridge::browser_mcp::HAND_WAIT_FILE)).unwrap();
+    let top_after_captcha = app.get("/v1/agents/wellness/desktop/state", &h).await.json();
+    assert_eq!(top_after_captcha["task"], true, "top Bureau dropped held task after CAPTCHA cleared: {top_after_captcha}");
+    assert_eq!(top_after_captcha["you_hold"], true, "top Bureau dropped hold after CAPTCHA cleared: {top_after_captcha}");
+
+    // Hand back: top Bureau returns to agent's own browser
+    assert_eq!(
+        app.send_json("POST", "/v1/agents/wellness/desktop/control", &h, &serde_json::json!({"take": false, "ticket": bureau_ticket}))
+            .await
+            .json()["you_hold"],
+        false
+    );
+    let top_after_handback = app.get("/v1/agents/wellness/desktop/state", &h).await.json();
+    assert_eq!(top_after_handback["task"], false, "{top_after_handback}");
+    assert_eq!(top_after_handback["you_hold"], false, "{top_after_handback}");
+}

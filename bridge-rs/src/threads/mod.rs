@@ -816,6 +816,15 @@ impl Threads {
         if !to_hide.is_empty() {
             let _guard = self.registry.lock().await;
             for (thread_id, kind, origin) in to_hide {
+                // D4 detail: re-check under lock + guard the UPDATE with `AND kind = 'side'` so a concurrent kind
+                // change between the initial SELECT (outside the lock) and now can never be overwritten.
+                let still_side = self
+                    .store
+                    .run("SELECT 1 FROM threads WHERE id = ? AND kind = 'side'", vec![text(&thread_id)])
+                    .await?;
+                if still_side.is_empty() {
+                    continue;
+                }
                 self.store
                     .run(
                         "UPDATE notifications SET read_at = ? WHERE thread_id = ? AND read_at IS NULL AND type NOT IN \
@@ -825,7 +834,7 @@ impl Threads {
                     .await?;
                 self.store
                     .run(
-                        "UPDATE threads SET kind = ?, hidden = 1, origin = ?, updated_at = ? WHERE id = ?",
+                        "UPDATE threads SET kind = ?, hidden = 1, origin = ?, updated_at = ? WHERE id = ? AND kind = 'side'",
                         vec![text(kind), text(&origin.to_string()), text(&iso(utcnow())), text(&thread_id)],
                     )
                     .await?;
@@ -2551,6 +2560,39 @@ mod title_tests {
         assert_eq!(threads.get(&made.id).await.unwrap().unwrap().title.as_deref(), Some("Vestes"));
         let made = threads.create("vie", "routine", Some("⚡ Factures · 2/11"), Value::Null, true).await.unwrap();
         assert_eq!(made.title.as_deref(), Some("⚡ Factures · 2/11"));
+    }
+
+    /// D4 detail: if a `side` thread's `kind` changes while `hide_task_threads` is doing disk I/O outside
+    /// `self.registry.lock()`, the locked `UPDATE` must check `kind = 'side'` so it never overwrites the new kind.
+    #[tokio::test]
+    async fn c3_d4_hide_task_threads_never_overwrites_a_thread_whose_kind_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::with_key("k");
+        cfg.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        let config = SharedConfig::new(cfg);
+        let threads = Arc::new(Threads::new(
+            config,
+            Store::open(":memory:").unwrap(),
+            HermesClient::new(reqwest::Client::new()),
+        ));
+        let side = threads.create("vie", "side", Some("🧩 Comparer les mutuelles"), Value::Null, false).await.unwrap();
+        // Hold `registry` lock while `hide_task_threads` runs its initial SELECT and disk I/O outside the lock
+        let guard = threads.registry.lock().await;
+        let t = threads.clone();
+        let hiding = tokio::spawn(async move { t.hide_task_threads().await });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Simulate a concurrent kind change before `hide_task_threads` enters the lock
+        threads
+            .store
+            .run("UPDATE threads SET kind = 'main' WHERE id = ?", vec![text(&side.id)])
+            .await
+            .unwrap();
+        drop(guard);
+        let changed = hiding.await.unwrap().unwrap();
+        let after = threads.get(&side.id).await.unwrap().unwrap();
+        assert_eq!(changed, 0, "changed count should be 0 when thread is no longer side");
+        assert_eq!(after.kind, "main", "hide_task_threads overwrote a thread whose kind changed from side to main!");
+        assert!(!after.hidden, "hide_task_threads hid a thread whose kind changed from side to main!");
     }
 }
 
