@@ -108,6 +108,11 @@ def uninstall(runner: Runner, *, everything: bool, home: Optional[Path] = None, 
             runner.run(["systemctl", "--user", "disable", "--now", "bipagents-refresh-browser.timer"], check=False)
             for name in ("bipagents-refresh-browser.timer", "bipagents-refresh-browser.service"):
                 remove(units / name, runner)
+        if (units / "bipagents-search.service").exists():   # user-level SearXNG (never touch a system-wide unit)
+            runner.run(["systemctl", "--user", "disable", "--now", "bipagents-search.service"], check=False)
+            remove(units / "bipagents-search.service", runner)
+            remove(home / ".local" / "share" / "bipagents" / "search", runner)
+            runner.run(["systemctl", "--user", "daemon-reload"], check=False)
         engine = shutil.which("podman") or shutil.which("docker")
         if browsers and engine:
             runner.run([engine, "image", "rm", "-f", "bipagents-browser"], check=False)

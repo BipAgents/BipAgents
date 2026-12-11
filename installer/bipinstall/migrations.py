@@ -500,13 +500,14 @@ def switch_to_rust_agent(runner: hermes.Runner, home: Path) -> str:
     6. Restarts `bipagents-bridge.service`."""
     import os
     import platform
-    from . import bridgeconf, drain, rustbridge
+    from . import bridgeconf, drain, rustbridge, search as local_search
     config = home / ".config" / "bipagents" / "bridge.toml"
     if not config.is_file():
         return "no bridge config"
     if os.environ.get("BIPAGENTS_KEEP_HERMES") == "1":
         return "kept on Hermes (BIPAGENTS_KEEP_HERMES=1)"
     already = bridgeconf.rust_agent_enabled(config)
+    search_res: dict = {}
     if not runner.dry:
         drain.until_quiet(what="gateways")
         drain.until_quiet(what="bridge")
@@ -523,12 +524,17 @@ def switch_to_rust_agent(runner: hermes.Runner, home: Path) -> str:
             _stop_hermes_gateways(runner, home, platform.system(), os.getuid())
         finally:
             drain.done()
+        if platform.system() == "Linux":
+            search_res = local_search.ensure_local_search(home, system_service=False, dry=False, runner=runner, say=lambda _: None)
         rustbridge.restart(home)
     else:
         runner.log.append(f"bipbridge rust-migrate --config {config}")
         runner.log.append(f"write {config} (rust_agent = true)")
         _stop_hermes_gateways(runner, home, platform.system(), os.getuid())
-    return "switched to single-binary Rust agent runtime (backup saved, Hermes gateways disabled)"
+        if platform.system() == "Linux":
+            search_res = local_search.ensure_local_search(home, system_service=False, dry=True, runner=runner, say=lambda _: None)
+    search_note = f"; {search_res['message']}" if search_res.get("message") else ""
+    return f"switched to single-binary Rust agent runtime (backup saved, Hermes gateways disabled){search_note}"
 
 
 def _stop_hermes_gateways(runner: hermes.Runner, home: Path, system: str, uid: int) -> None:

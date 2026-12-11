@@ -282,6 +282,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if argv and argv[0] == "shared-images":   # shared_images.py: the agents' images once for the server's places
         from . import shared_images
         return shared_images.main(argv[1:])
+    if argv and argv[0] == "search":   # search.py: local 1-process SearXNG web search (1 per server or local)
+        from . import search
+        return search.main(argv[1:])
     if argv and argv[0] == "backup":   # backup.py: this place to the guichet, now
         from .backup import main as backup_main
         return backup_main(argv[1:])
@@ -775,6 +778,20 @@ def finish(inst: Install, machine: Machine, runner: hermes.Runner, args, steps, 
     start_service(machine.system, label, path, runner)
 
     say(ui.done("Bridge started."))
+    if machine.system == "linux":
+        from . import search as local_search
+        local_search.ensure_local_search(
+            inst.home,
+            system_service=False,
+            dry=runner.dry,
+            runner=runner,
+            system_os="Linux",
+            say=lambda m: say(
+                ui.done(m)
+                if any(k in m.lower() for k in ("ready", "using server", "already up to date", "already running"))
+                else ui.note(m)
+            ),
+        )
     if inst.browser:
         step(next(steps), total, "Your agents' visible browser")
         say(ui.note("Preparing its image: Chrome, its desktop and the server that drives it (stealth-browser-mcp, fetched "

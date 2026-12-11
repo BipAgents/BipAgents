@@ -414,10 +414,22 @@ def main(argv: List[str]) -> int:
         elif not args.auto and hermes_auto.behind_pin():
             say(ui.note("Hermes isn't on BipAgents' tested version and isn't updated with it (bipagents "
                         "hermes-auto-update on, or once: bipagents hermes-update --to-bipagents)."))
-    if rust_on:
+    has_user_search = platform.system() == "Linux" and (
+        Path.home() / ".config" / "systemd" / "user" / "bipagents-search.service"
+    ).exists()
+    if rust_on or has_user_search:
         if not runner.dry and platform.system() == "Linux":
             from . import search as local_search
-            local_search.follow_pinned_searxng(Path.home(), say=lambda m: say(ui.done(m)))
+            local_search.follow_pinned_searxng(
+                Path.home(),
+                say=lambda m: say(
+                    ui.done(m)
+                    if any(k in m.lower() for k in ("ready", "using server", "already up to date", "already running"))
+                    else ui.note(m)
+                ),
+            )
+    if rust_on:
+        pass
     elif shared or followed:
         pass   # the move already put every Hermes fix on
     elif (touched("hermes/patches/") or lost) and config:

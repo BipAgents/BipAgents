@@ -288,7 +288,7 @@ runcmd:
   # guichet-rs/src/bootstrap.rs, SHARED_AT): the shared Hermes is then the version the places look for, which each
   # place would otherwise install for itself. If it fails, root's BipAgents stays where it is: time lost only.
   - git -C /usr/local/lib/bipagents/repo -c advice.detachedHead=false checkout --quiet --force origin/HEAD
-  - cd /usr/local/lib/bipagents/repo && { PYTHONPATH=installer python3 -m bipinstall.shared_hermes enable > /var/log/bipagents-shared-hermes.log 2>&1 & PYTHONPATH=installer python3 -m bipinstall.shared_images pull --timer > /var/log/bipagents-images.log 2>&1 & wait; }; cd /
+  - cd /usr/local/lib/bipagents/repo && { PYTHONPATH=installer python3 -m bipinstall.shared_hermes enable > /var/log/bipagents-shared-hermes.log 2>&1 & { PYTHONPATH=installer python3 -m bipinstall.shared_images pull --timer > /var/log/bipagents-images.log 2>&1; PYTHONPATH=installer python3 -m bipinstall.search ensure --system > /var/log/bipagents-search.log 2>&1 || true; } & wait; }; cd /
   - echo "$(date -u +%FT%TZ) shared done, install start" >> /var/log/bipagents-timeline.log
   - sudo -iu bip bash -c 'curl -fsSL https://raw.githubusercontent.com/BipAgents/BipAgents/stable/install.sh | bash -s -- --cloud /etc/bipagents/cloud.json' > /var/log/bipagents-install.log 2>&1
   - echo "$(date -u +%FT%TZ) install done" >> /var/log/bipagents-timeline.log

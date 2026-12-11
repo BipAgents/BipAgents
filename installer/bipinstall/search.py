@@ -20,27 +20,31 @@ Auto-update & rollback:
 """
 from __future__ import annotations
 
+import argparse
 import json
 import os
+import platform
 import secrets
 import shutil
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 PIN_FILE = Path(__file__).resolve().with_name("searxng-pin.json")
 SEARXNG_LICENSE = "AGPL-3.0"
 DEFAULT_REPOSITORY = "docker.io/searxng/searxng"
 
-# 5 lean engines: 4 general web engines verified on Hetzner + Wikipedia (FR & EN).
+# 5 lean engines: 4 general web engines + Wikipedia (FR & EN).
+# Never `google_cse` (which borrows a third-party site's public CSE ID, e.g. blackle.com).
 SEARXNG_ENGINES = (
+    ("google", "google", "go"),
     ("yahoo", "yahoo", "yh"),
-    ("google cse", "google_cse", "goc"),
     ("bing", "bing", "bi"),
     ("duckduckgo", "duckduckgo", "ddg"),
     ("wikipedia", "wikipedia", "wp"),
@@ -57,11 +61,15 @@ DEFAULT_PORT = 8888
 DEFAULT_MEMORY_MAX = "160M"
 SERVICE_NAME = "bipagents-search.service"
 CONTAINER_NAME = "bipagents-searxng"
+SYSTEM_INSTALL_DIR = Path("/etc/bipagents/search")
+SYSTEM_UNIT_PATH = Path("/etc/systemd/system") / SERVICE_NAME
 
 # Embedded 1-process Flask/Werkzeug runner (replaces Granian master + resource tracker + worker):
 # blocks every non-JSON / visual UI route with HTTP 404 and silences access logs completely.
 SINGLE_PROCESS_RUNNER = (
-    "import logging\n"
+    "import logging, sys\n"
+    "if '/usr/local/searxng' not in sys.path:\n"
+    "    sys.path.insert(0, '/usr/local/searxng')\n"
     "logging.getLogger('werkzeug').setLevel(logging.ERROR)\n"
     "logging.getLogger('searx.botdetection').setLevel(logging.CRITICAL)\n"
     "from flask import abort, request\n"
@@ -345,14 +353,20 @@ def write_searxng_layout(
     default_lang: str = "fr-FR",
     pin: Optional[Dict[str, str]] = None,
 ) -> Tuple[Path, Path]:
-    """Write `<install_dir>/settings.yml` (mode 0600) and `<install_dir>/run_json_only.py` (mode 0644)."""
+    """Write `<install_dir>/settings.yml` and `<install_dir>/run_json_only.py`.
+
+    The parent directory is `0700` (private to root / the owning user on multi-seat servers), while
+    both bind-mounted files are `0644` so the unprivileged `searxng` user (UID 977) inside both
+    rootful and rootless Podman containers can read them.
+    """
     install_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(install_dir, 0o700)
     settings_path = install_dir / "settings.yml"
     settings_path.write_text(
         render_searxng_settings(secret_key=secret_key, default_lang=default_lang, pin=pin),
         encoding="utf-8",
     )
-    os.chmod(settings_path, 0o600)
+    os.chmod(settings_path, 0o644)
     runner_path = install_dir / "run_json_only.py"
     runner_path.write_text(SINGLE_PROCESS_RUNNER, encoding="utf-8")
     os.chmod(runner_path, 0o644)
@@ -477,11 +491,18 @@ def ensure_searxng_service(
     prev_runner = (install_dir / "run_json_only.py").read_text(encoding="utf-8") if (install_dir / "run_json_only.py").exists() else None
 
     if prev_unit and target_image in prev_unit and "run_json_only.py" in prev_unit:
-        try:
-            verify(base_url)
-            return {"status": "unchanged", "image": target_image, "version": pin["version"]}
-        except Exception:
-            pass  # unhealthy: proceed to refresh/restart
+        # Also ensure settings.yml has no removed engines (e.g. legacy `google_cse`) and runner is current
+        if (
+            prev_settings
+            and "google_cse" not in prev_settings
+            and "google cse" not in prev_settings
+            and prev_runner == SINGLE_PROCESS_RUNNER
+        ):
+            try:
+                verify(base_url)
+                return {"status": "unchanged", "image": target_image, "version": pin["version"]}
+            except Exception:
+                pass  # unhealthy: proceed to refresh/restart
 
     exec_cmd([rt, "pull", target_image])
     settings_path, runner_path = write_searxng_layout(install_dir, pin=pin)
@@ -518,28 +539,240 @@ def ensure_searxng_service(
             exec_cmd(ctl + ["daemon-reload"])
             exec_cmd(ctl + ["restart", SERVICE_NAME])
             return {"status": "rolled_back", "image": target_image, "error": str(exc)}
+        # Fresh install failed: do not leave a crash-looping unit behind.
+        try:
+            exec_cmd(ctl + ["disable", "--now", SERVICE_NAME])
+        except Exception:
+            pass
+        try:
+            unit_path.unlink(missing_ok=True)
+            exec_cmd(ctl + ["daemon-reload"])
+        except Exception:
+            pass
         raise
 
 
-def follow_pinned_searxng(home: Path, say: Callable[[str], None] = print) -> Optional[str]:
-    """Called by normal place updates (`upgrade.py`) when `rust_agent` is active: keeps SearXNG on the pinned digest."""
-    unit_path = home / ".config" / "systemd" / "user" / SERVICE_NAME
-    if not unit_path.exists():
-        return None
-    if not shutil.which("podman"):
-        return None
-    install_dir = home / ".local" / "share" / "bipagents" / "search"
-    res = ensure_searxng_service(install_dir=install_dir, unit_path=unit_path, system_service=False)
+def _endpoint_healthy(base_url: str, timeout: float = 2.0) -> bool:
+    try:
+        with urllib.request.urlopen(f"{base_url.rstrip('/')}/healthz", timeout=timeout) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def probe_runtime(
+    runtime: Optional[str] = None,
+    *,
+    system_service: bool = False,
+    run_cmd: Optional[Callable[[List[str]], subprocess.CompletedProcess]] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Verify Podman and systemd are available and usable for this user/root.
+
+    Returns `(runtime_path, None)` on success, or `(None, reason)` on clean degradation.
+    """
+    rt = runtime or shutil.which("podman")
+    if not rt or not Path(rt).exists():
+        return None, "Podman is not installed"
+
+    def _run(argv: List[str]) -> subprocess.CompletedProcess:
+        if run_cmd is not None:
+            return run_cmd(argv)
+        return subprocess.run(argv, check=False, capture_output=True, text=True, timeout=10)
+
+    try:
+        info = _run([rt, "info", "--format", "{{.Host.OCIRuntime.Name}}"])
+        if info.returncode != 0:
+            err = (info.stderr or info.stdout or f"exit {info.returncode}").strip().splitlines()
+            detail = err[-1][:160] if err else f"exit {info.returncode}"
+            return None, f"Podman cannot run here ({detail})"
+    except Exception as exc:
+        return None, f"Podman check failed ({exc})"
+
+    ctl = ["systemctl", "is-system-running"] if system_service else ["systemctl", "--user", "show-environment"]
+    try:
+        sc = _run(ctl)
+        # `systemctl is-system-running` exits 1 for "degraded" which is still usable; only fail if unreachable.
+        if not system_service and sc.returncode != 0:
+            err = (sc.stderr or sc.stdout or f"exit {sc.returncode}").strip().splitlines()
+            detail = err[-1][:160] if err else f"exit {sc.returncode}"
+            return None, f"systemd user session is unavailable ({detail})"
+        if system_service and sc.returncode != 0 and (sc.stdout or "").strip() not in ("running", "degraded", "starting"):
+            detail = (sc.stderr or sc.stdout or f"exit {sc.returncode}").strip()[:160]
+            return None, f"systemd is unavailable ({detail})"
+    except FileNotFoundError:
+        return None, "systemctl is not installed"
+    except Exception as exc:
+        return None, f"systemd check failed ({exc})"
+
+    return rt, None
+
+
+def ensure_local_search(
+    home: Path,
+    *,
+    system_service: Optional[bool] = None,
+    dry: bool = False,
+    runner: Any = None,
+    say: Callable[[str], None] = print,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    memory_max: str = DEFAULT_MEMORY_MAX,
+    system_unit: Path = SYSTEM_UNIT_PATH,
+    system_install_dir: Path = SYSTEM_INSTALL_DIR,
+    pin_path: Path = PIN_FILE,
+    runtime: Optional[str] = None,
+    run_cmd: Optional[Callable[[List[str]], subprocess.CompletedProcess]] = None,
+    verifier: Optional[Callable[[str], Dict[str, object]]] = None,
+    health_check: Optional[Callable[[str], bool]] = None,
+    probe: Optional[Callable[..., Tuple[Optional[str], Optional[str]]]] = None,
+    system_os: Optional[str] = None,
+) -> Dict[str, object]:
+    """Install or update local SearXNG search cleanly across all 3 cases:
+
+    1. Offer server (root / `--system`): one system-wide `bipagents-search.service` shared by all places;
+    2. Self-hosted or place without a system service: one user-level `bipagents-search.service` via rootless Podman;
+    3. Home install without Podman / broken rootless Podman / non-Linux: degrades gracefully with a clear message.
+    """
+    os_name = system_os or platform.system()
+    if os_name != "Linux":
+        msg = (
+            "Local web search (SearXNG) runs on Linux with Podman; on this OS, configure a search API key "
+            "(BRAVE_API_KEY, TAVILY_API_KEY, etc.) in your agent profile if you use web_search."
+        )
+        say(msg)
+        return {"status": "skipped", "reason": "non_linux", "message": msg}
+
+    is_system = (os.geteuid() == 0) if system_service is None else system_service
+    base_url = f"http://{host}:{int(port)}"
+    check_health = health_check or _endpoint_healthy
+    user_unit = home / ".config" / "systemd" / "user" / SERVICE_NAME
+
+    # Multi-seat offer server: if root already installed the shared server-wide service, places reuse it!
+    if not is_system:
+        if system_unit.exists():
+            if check_health(base_url):
+                msg = f"Using server-wide local search (SearXNG at {base_url})."
+                say(msg)
+                return {"status": "shared_system", "url": base_url, "message": msg}
+            msg = (
+                f"Server-wide local search unit ({system_unit}) is installed but not answering at {base_url} yet; "
+                "leaving it to the server administrator (run `sudo bipagents search ensure --system`)."
+            )
+            say(msg)
+            return {"status": "shared_system_unhealthy", "url": base_url, "message": msg}
+        if not user_unit.exists() and check_health(base_url):
+            msg = f"Local search already running at {base_url}; keeping existing service."
+            say(msg)
+            return {"status": "external_ready", "url": base_url, "message": msg}
+
+    is_dry = dry or bool(getattr(runner, "dry", False))
+    install_dir = system_install_dir if is_system else (home / ".local" / "share" / "bipagents" / "search")
+    unit_path = system_unit if is_system else user_unit
+
+    if is_dry:
+        pin = load_searxng_pin(pin_path)
+        rt = runtime or shutil.which("podman") or "/usr/bin/podman"
+        ctl = "systemctl" if is_system else "systemctl --user"
+        if runner is not None and hasattr(runner, "log"):
+            runner.log.append(f"{rt} pull {pin['image']}")
+            runner.log.append(f"write {install_dir / 'settings.yml'} (5 engines, JSON-only)")
+            runner.log.append(f"write {unit_path}")
+            runner.log.append(f"{ctl} enable --now {SERVICE_NAME}")
+        msg = f"Would install local search (SearXNG {pin['version'] or pin['digest'][:19]}) at {base_url}."
+        say(msg)
+        return {"status": "dry_run", "image": pin["image"], "unit": str(unit_path), "message": msg}
+
+    probe_fn = probe or probe_runtime
+    rt, reason = probe_fn(runtime, system_service=is_system, run_cmd=run_cmd)
+    if not rt:
+        msg = (
+            f"Local web search (SearXNG) was not started: {reason}. "
+            "Install and enable Podman (with subuid/subgid for rootless use) and run `bipagents search ensure`, "
+            "or set a search API key (BRAVE_API_KEY, TAVILY_API_KEY, etc.) in your agent profile."
+        )
+        say(msg)
+        return {"status": "skipped", "reason": "podman_unavailable", "detail": reason or "", "message": msg}
+
+    try:
+        res = ensure_searxng_service(
+            install_dir=install_dir,
+            unit_path=unit_path,
+            host=host,
+            port=port,
+            memory_max=memory_max,
+            system_service=is_system,
+            pin_path=pin_path,
+            runtime=rt,
+            run_cmd=run_cmd,
+            verifier=verifier,
+        )
+    except Exception as exc:
+        detail = str(exc)
+        if isinstance(exc, subprocess.CalledProcessError):
+            stderr_lines = (exc.stderr or "").strip().splitlines()
+            if stderr_lines:
+                detail = f"{detail} ({stderr_lines[-1][:160]})"
+        msg = (
+            f"Local web search (SearXNG) could not start ({detail}). "
+            "Agents still work; fix Podman/network and run `bipagents search ensure`, "
+            "or configure a search API key in your agent profile."
+        )
+        say(msg)
+        return {"status": "failed", "error": detail, "message": msg}
+
     status = res.get("status")
     if status == "updated":
-        msg = f"Local search (SearXNG {res.get('version') or res.get('image')}) updated and verified (FR/EN)."
+        scope = "server-wide" if is_system else "local"
+        msg = f"Local search ({scope} SearXNG {res.get('version') or res.get('image')}) ready and verified (FR/EN)."
         say(msg)
-        return msg
-    if status == "rolled_back":
+        res["message"] = msg
+    elif status == "rolled_back":
         msg = f"Local search update failed verification ({res.get('error')}): kept previous working version."
         say(msg)
-        return msg
+        res["message"] = msg
+    elif status == "unchanged":
+        res["message"] = f"Local search (SearXNG {res.get('version') or res.get('image')}) already up to date."
+    return res
+
+
+def follow_pinned_searxng(home: Path, say: Callable[[str], None] = print) -> Optional[str]:
+    """Called by normal place updates (`upgrade.py`) when `rust_agent` is active: installs or updates SearXNG."""
+    res = ensure_local_search(home, system_service=False, say=say)
+    if res.get("status") in ("updated", "rolled_back", "skipped", "failed"):
+        return str(res.get("message") or "")
     return None
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """CLI entry point: `python3 -m bipinstall.search ensure [--system] [--dry-run] [--strict]`."""
+    parser = argparse.ArgumentParser(prog="bipagents search", description="Manage local SearXNG web search.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_ens = sub.add_parser("ensure", help="Install or update local SearXNG (1-process JSON-only, pinned digest).")
+    p_ens.add_argument("--system", action="store_true", help="Install/update the server-wide systemd unit (root).")
+    p_ens.add_argument("--user", action="store_true", help="Install/update the current user's systemd unit.")
+    p_ens.add_argument("--dry-run", action="store_true", help="Print what would be done without changing anything.")
+    p_ens.add_argument("--strict", action="store_true", help="Return non-zero if SearXNG is skipped or fails.")
+    p_ens.add_argument("--host", default=DEFAULT_HOST)
+    p_ens.add_argument("--port", type=int, default=DEFAULT_PORT)
+    args = parser.parse_args(argv)
+
+    if args.cmd == "ensure":
+        sys_svc: Optional[bool] = True if args.system else (False if args.user else None)
+        res = ensure_local_search(
+            Path.home(),
+            system_service=sys_svc,
+            dry=args.dry_run,
+            host=args.host,
+            port=args.port,
+        )
+        if args.strict and res.get("status") in ("failed", "skipped", "shared_system_unhealthy"):
+            return 1
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
 
 
 # --- Optional websurfx helpers (kept for residential self-hosted installs if desired) ---

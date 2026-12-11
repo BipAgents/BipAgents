@@ -307,6 +307,11 @@ def prepare_shared(commit, repo=None):
                               stderr=out, timeout=3600, cwd=SHARED_REPO)
     # (that pull also brings this agent and its scripts to the version, never back: bipinstall/server_tools.py)
     log("shared images for %s: %s" % (commit[:12], "ready" if done.returncode == 0 else "not all pulled"))
+    # One local SearXNG per offer server (bipinstall/search.py): installed once and kept on the pinned digest.
+    with open("/var/log/bipagents-search.log", "a") as out:
+        done = subprocess.run(["python3", "-m", "bipinstall.search", "ensure", "--system"], env=env, stdout=out,
+                              stderr=out, timeout=300, cwd=SHARED_REPO)
+    log("shared search for %s: %s" % (commit[:12], "ready" if done.returncode == 0 else "not ready"))
 
 
 TOOLS = ("seat-agent.py", "add-seat.sh", "place-move.py", "place_check.py")
