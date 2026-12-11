@@ -71,14 +71,22 @@ impl DeviceKeys {
         }
     }
 
+    /// The whole file, on the disk when it returns Ok: the temporary file synced before it takes the file's place,
+    /// the folder after (a power cut just after a 200 DELETE must not bring a removed key back). Kept here, not in
+    /// `py::write_with_mode`, which many writes share that need no sync.
     fn write(&self, rows: &[Dict]) -> std::io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let parent = self.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+        std::fs::create_dir_all(parent)?;
         let tmp = self.path.with_extension("tmp");
         let text = crate::py::dumps(&Value::Array(rows.iter().cloned().map(Value::Object).collect()));
-        crate::py::write_with_mode(&tmp.to_string_lossy(), text.as_bytes(), 0o600)?;
-        std::fs::rename(&tmp, &self.path)
+        let mut fh = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        fh.write_all(text.as_bytes())?;
+        fh.sync_all()?;
+        drop(fh);
+        std::fs::rename(&tmp, &self.path)?;
+        std::fs::File::open(parent)?.sync_all()
     }
 
     /// The device whose key this is (its id), else None. Every key compared, in constant time.
@@ -140,13 +148,13 @@ impl DeviceKeys {
     }
 
     /// `device`'s key goes, and with it every key it made, and the ones those made in turn. The ids that went, that
-    /// device's first; empty: no such device.
-    pub fn remove(&self, device: &str) -> Vec<String> {
+    /// device's first; empty: no such device. Err: the file not written, every key still valid (nothing went).
+    pub fn remove(&self, device: &str) -> std::io::Result<Vec<String>> {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let rows = self.read();
         let id_of = |r: &Dict| r.get("id").map(crate::py::py_str).unwrap_or_default();
         if !rows.iter().any(|r| id_of(r) == device) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut gone = vec![device.to_string()];
         loop {
@@ -162,17 +170,14 @@ impl DeviceKeys {
             gone.extend(made);
         }
         let kept: Vec<Dict> = rows.into_iter().filter(|r| !gone.contains(&id_of(r))).collect();
-        if let Err(exc) = self.write(&kept) {
-            tracing::error!(exc = %exc, "device keys not written");
-        }
-        gone
+        self.write(&kept)?;
+        Ok(gone)
     }
 
-    pub fn clear(&self) {
+    /// Every key goes. Err: the file not written, every key still valid.
+    pub fn clear(&self) -> std::io::Result<()> {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(exc) = self.write(&[]) {
-            tracing::error!(exc = %exc, "device keys not written");
-        }
+        self.write(&[])
     }
 
     pub fn listed(&self, me: Option<&str>) -> Vec<Dict> {
@@ -229,21 +234,30 @@ async fn listed(State(state): State<AppState>, caller: Caller) -> Response {
 /// Only a paired device mints one: the bridge key or a device key are the only callers since the web console went
 /// (1.1; it was refused here, audit 11/11 BA-6). A device key that mints is noted as the new key's maker.
 async fn mint(State(state): State<AppState>, caller: Caller, Json(body): Json<NewDevice>) -> ApiResult<Response> {
-    let keys = of(&state.config());
-    let by = caller.device;
-    match tokio::task::spawn_blocking(move || keys.mint(&body.name, by.as_deref()))
-        .await
-        .map_err(anyhow::Error::from)?
-    {
+    minted(of(&state.config()), body.name, caller.device).await
+}
+
+/// The answer to a mint: 401 for a maker removed meanwhile, 500 for a file not written (no key made), 409 for too
+/// many devices.
+async fn minted(keys: DeviceKeys, name: String, by: Option<String>) -> ApiResult<Response> {
+    match tokio::task::spawn_blocking(move || keys.mint(&name, by.as_deref())).await.map_err(anyhow::Error::from)? {
         Ok((device, key)) => Ok(web::ok(json!({"id": device, "key": key}))),
         Err(exc) if exc.is::<MakerGone>() => Err(HttpError::new(401, "unauthorized")),
+        Err(exc) if exc.is::<std::io::Error>() => {
+            tracing::error!(exc = %exc, "device keys not written");
+            Err(HttpError::new(500, "the key can't be made right now (this computer's disk?)"))
+        }
         Err(exc) => Err(HttpError::new(409, exc.to_string())),
     }
 }
 
-/// That device's key goes, and every key it made with it (`DeviceKeys::remove`).
+/// That device's key goes, and every key it made with it (`DeviceKeys::remove`). Its tunnels and archive downloads
+/// stop only once the file is written: a 500 otherwise, every key still valid, the app tries again.
 async fn removed(State(state): State<AppState>, Path(device): Path<String>) -> ApiResult<Response> {
-    let gone = of(&state.config()).remove(&device);
+    let gone = of(&state.config()).remove(&device).map_err(|exc| {
+        tracing::error!(exc = %exc, device = %device, "device keys not written");
+        HttpError::new(500, "the device can't be removed right now (this computer's disk?)")
+    })?;
     if gone.is_empty() {
         return Err(HttpError::new(404, "no such device"));
     }
@@ -314,12 +328,16 @@ mod tests {
         assert_eq!(rows[1].get("made_by"), None, "made with the bridge key: no maker");
         assert_eq!(rows[2]["made_by"], json!(mac));
 
-        assert_eq!(keys.remove(&mac), vec![mac.clone(), spare.clone(), spare2.clone()]);
+        assert_eq!(keys.remove(&mac).unwrap(), vec![mac.clone(), spare.clone(), spare2.clone()]);
         let left: Vec<String> = keys.listed(None).iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
         assert_eq!(left, vec!["old".to_string(), ipad.clone(), by_old.clone()]);
-        assert_eq!(keys.remove(&mac), Vec::<String>::new(), "gone already: no such device");
-        assert_eq!(keys.remove(&ipad), vec![ipad], "it made nothing: only itself");
-        assert_eq!(keys.remove("old"), vec!["old".to_string(), by_old], "one of before takes what it made since");
+        assert_eq!(keys.remove(&mac).unwrap(), Vec::<String>::new(), "gone already: no such device");
+        assert_eq!(keys.remove(&ipad).unwrap(), vec![ipad], "it made nothing: only itself");
+        assert_eq!(
+            keys.remove("old").unwrap(),
+            vec!["old".to_string(), by_old],
+            "one of before takes what it made since"
+        );
         assert_eq!(keys.listed(None), Vec::<Dict>::new());
     }
 
@@ -329,8 +347,54 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let keys = DeviceKeys::new(dir.path().join("device-keys.json"));
         let (mac, _) = keys.mint("Mac", None).unwrap();
-        keys.remove(&mac);
+        keys.remove(&mac).unwrap();
         assert!(keys.mint("iPhone", Some(&mac)).unwrap_err().is::<MakerGone>());
         assert_eq!(keys.listed(None), Vec::<Dict>::new());
+    }
+
+    /// The same as an HTTP answer: 401, not the 409 of too many devices. Through the route's own answer (`minted`):
+    /// over the real server the key would have to go between the auth's read and the mint's, which nothing can order.
+    #[tokio::test]
+    async fn a_key_removed_meanwhile_is_answered_401() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device-keys.json");
+        let keys = DeviceKeys::new(path.clone());
+        let (mac, _) = keys.mint("Mac", None).unwrap();
+        keys.remove(&mac).unwrap();
+        let refused = minted(DeviceKeys::new(path.clone()), "iPhone".into(), Some(mac)).await.unwrap_err();
+        assert_eq!(refused.status.as_u16(), 401);
+        assert_eq!(keys.listed(None), Vec::<Dict>::new());
+    }
+
+    /// The file can't be written (here: a folder where its temporary file goes; a full disk, a read-only one): nothing
+    /// is said to have gone, every key stays valid, a mint is a 500 (not the 409 of too many devices).
+    #[tokio::test]
+    async fn a_file_not_written_is_never_a_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device-keys.json");
+        let keys = DeviceKeys::new(path.clone());
+        let (mac, mac_key) = keys.mint("Mac", None).unwrap();
+        let (spare, spare_key) = keys.mint("iPhone", Some(&mac)).unwrap();
+        std::fs::create_dir(path.with_extension("tmp")).unwrap();
+        assert!(keys.remove(&mac).is_err());
+        assert!(keys.clear().is_err());
+        assert_eq!(keys.match_key(Some(&mac_key)), Some(mac.clone()));
+        assert_eq!(keys.match_key(Some(&spare_key)), Some(spare));
+        assert!(keys.mint("iPad", None).unwrap_err().is::<std::io::Error>());
+        let refused = minted(DeviceKeys::new(path.clone()), "iPad".into(), None).await.unwrap_err();
+        assert_eq!(refused.status.as_u16(), 500);
+        assert_eq!(keys.listed(None).len(), 2);
+    }
+
+    /// Written: nothing left of the temporary file, the file chmod 600.
+    #[test]
+    fn a_write_leaves_only_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub").join("device-keys.json");
+        let keys = DeviceKeys::new(path.clone());
+        keys.mint("Mac", None).unwrap();
+        assert!(!path.with_extension("tmp").exists());
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     }
 }

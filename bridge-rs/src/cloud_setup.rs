@@ -154,7 +154,8 @@ pub fn start_restore(config: &Config, key: &str) -> std::io::Result<()> {
 pub fn reopen(state: &AppState, name: &str) -> anyhow::Result<String> {
     let config = state.config();
     let keys = crate::device_keys::of(&config);
-    keys.clear();
+    // not written: every device key still valid, so no success
+    keys.clear()?;
     // an archive being sent to a device taken off stops at once (data_export.rs; review 27/11, R3)
     crate::data_export::forget_all(&config);
     let (_, key) = keys.mint(name, None)?;
