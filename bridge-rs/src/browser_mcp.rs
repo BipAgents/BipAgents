@@ -4045,18 +4045,14 @@ impl Proxy {
             return Ok(false);
         }
         human_pause(HUMAN_CLICK_MIN_MS, HUMAN_CLICK_MAX_MS).await;
-        if cdp
+        Ok(cdp
             .call(
                 "Input.dispatchMouseEvent",
                 json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1}),
                 Some(session),
             )
             .await
-            .is_err()
-        {
-            return Ok(false);
-        }
-        Ok(true)
+            .is_ok())
     }
 
     /// Direct CDP execution for `type_text` (single field OR batch `fields` array), running every password/card/terms
