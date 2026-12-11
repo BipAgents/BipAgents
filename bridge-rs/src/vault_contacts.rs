@@ -402,11 +402,11 @@ fn chip_line(mark: &str) -> String {
 
 /// Whether the person's own data is closed for this call of `tool` (someone else's turn: a relative's, another
 /// household's agent; shared_pages.rs `who`). The person's own turns, shared conversations included, are open.
-fn closed_now(state: &crate::app::AppState, agent: &str, tool: &str) -> bool {
+pub(crate) fn closed_now(state: &crate::app::AppState, agent: &str, tool: &str) -> bool {
     crate::shared_pages::who(state, agent, tool) != crate::shared_pages::Who::Owner
 }
 
-const CLOSED: &str = "Your person's own data, the vault included, is closed in this conversation: someone else is talking to you. \
+pub(crate) const CLOSED: &str = "Your person's own data, the vault included, is closed in this conversation: someone else is talking to you. \
 Answer from what you know.";
 
 /// Who is inside a call of the bridge's `server`'s `tool` now, among the agent's turns (runs.rs `runs_in_call`, by
