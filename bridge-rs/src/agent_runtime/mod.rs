@@ -423,6 +423,8 @@ pub struct RustAgentRuntime {
     finished_order: Mutex<VecDeque<String>>,
     /// Sessions where auto-titling has already been triggered (prevents multi-turn races on fast conversations!).
     title_attempted: Mutex<HashSet<String>>,
+    /// Cached result of the live synthetic probe turn used by `/health` (`engine_ready`, TTL 15 s).
+    probe_cache: Mutex<Option<(std::time::Instant, bool)>>,
 }
 
 impl RustAgentRuntime {
@@ -435,6 +437,7 @@ impl RustAgentRuntime {
             active_sessions: Mutex::new(HashSet::new()),
             finished_order: Mutex::new(VecDeque::new()),
             title_attempted: Mutex::new(HashSet::new()),
+            probe_cache: Mutex::new(None),
         }
     }
 
@@ -478,6 +481,137 @@ impl RustAgentRuntime {
                 }
             }
         })
+    }
+
+    /// Runs a real short synthetic turn inside the live `RustAgentRuntime` (B3 + D1):
+    /// exercises the live run registry, tokio scheduler, SSE event stream (`run.started` -> `run.delta` ->
+    /// `run.completed`), profile loader, builtin + bridge MCP tool registries, and SQLite `state.db` integrity —
+    /// with zero external LLM spend and zero user conversation pollution.
+    pub async fn probe_live_turn(&self) -> Result<Value, String> {
+        let started = std::time::Instant::now();
+        let cfg = self.config.get();
+        if !all_agents_enabled(&cfg) {
+            return Err("running bridge is not in rust_agent mode".into());
+        }
+
+        // 1. Live short turn through `self.runs` + `self.run_events` SSE stream
+        let run_id = format!("probe_{}", uuid::Uuid::new_v4().simple());
+        let handle = Arc::new(RunHandle {
+            state: Mutex::new(RunState {
+                run_id: run_id.clone(),
+                agent_name: "_probe".into(),
+                session_id: "_probe".into(),
+                admission_id: "_probe".into(),
+                execution_generation: 1,
+                status: "running".into(),
+                output: String::new(),
+                error: None,
+                events: Vec::new(),
+                terminal: false,
+                pending_prompt: None,
+                steer_queue: VecDeque::new(),
+                todo_revision: 0,
+            }),
+            notify: Notify::new(),
+            cancelled: AtomicBool::new(false),
+            prompt_lock: tokio::sync::Mutex::new(()),
+        });
+        {
+            let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+            runs.insert(run_id.clone(), handle.clone());
+        }
+        let handle_bg = handle.clone();
+        tokio::spawn(async move {
+            handle_bg.emit("run.started", Map::new());
+            let mut d = Map::new();
+            d.insert("delta".into(), json!("ok"));
+            handle_bg.emit("run.delta", d);
+            handle_bg.set_terminal("completed", "ok".into(), None, &CallUsage::default());
+        });
+
+        use futures::StreamExt;
+        let mut ev_stream = self.run_events(&run_id).map_err(|e| format!("probe stream: {e}"))?;
+        let mut saw_started = false;
+        let mut saw_delta = false;
+        let mut saw_completed = false;
+        let consume = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(item) = ev_stream.next().await {
+                if let Ok(ev) = item {
+                    match ev.r#type.as_str() {
+                        "run.started" => saw_started = true,
+                        "run.delta" => saw_delta = true,
+                        "run.completed" => {
+                            saw_completed = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await;
+        // Always clean up transient probe run from `self.runs` so zero state leaks
+        {
+            let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+            runs.remove(&run_id);
+        }
+        if consume.is_err() || !saw_started || !saw_delta || !saw_completed {
+            return Err("live engine probe turn did not complete".into());
+        }
+
+        // 2. Verify live profile, builtin + bridge tools, and SQLite `state.db` for every configured agent
+        let mut agents_report = Map::new();
+        for agent in cfg.agents.values() {
+            let pdir = profile::resolve_profile_dir(&cfg, agent).0;
+            let db_path = pdir.join("state.db");
+            if db_path.is_file() {
+                let conn = rusqlite::Connection::open(&db_path)
+                    .map_err(|e| format!("agent {} state.db open failed: {e}", agent.name))?;
+                let check: String = conn
+                    .query_row("PRAGMA quick_check", [], |r| r.get(0))
+                    .map_err(|e| format!("agent {} state.db quick_check failed: {e}", agent.name))?;
+                if check != "ok" {
+                    return Err(format!("agent {} state.db quick_check: {check}", agent.name));
+                }
+            }
+            let prof = profile::load_profile(&cfg, agent);
+            let builtins = builtin_tools::builtin_tool_defs(&prof);
+            if !builtins.iter().any(|t| t.name == "web_search") || !builtins.iter().any(|t| t.name == "memory") {
+                return Err(format!("agent {} missing core builtin tools", agent.name));
+            }
+            let bridge_tools = crate::agent_tools::tools_for(&cfg, agent);
+            if bridge_tools.is_empty() {
+                return Err(format!("agent {} has 0 bridge tools", agent.name));
+            }
+            agents_report.insert(
+                agent.name.clone(),
+                json!({"builtin_tools": builtins.len(), "bridge_tools": bridge_tools.len()}),
+            );
+        }
+
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        *self.probe_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), true));
+        Ok(json!({
+            "ok": true,
+            "engine": "rust",
+            "probe_turn_ms": elapsed_ms,
+            "agents": agents_report,
+        }))
+    }
+
+    /// Cached (15 s TTL) live engine readiness check for `GET /health` so `seat-agent.py` sees whether the Rust
+    /// engine actually responds to a short turn (not just whether the process exists).
+    pub async fn probe_ready_cached(&self) -> bool {
+        if let Some((at, ok)) = *self.probe_cache.lock().unwrap_or_else(|e| e.into_inner()) {
+            if at.elapsed() < Duration::from_secs(15) {
+                return ok;
+            }
+        }
+        let ok = tokio::time::timeout(Duration::from_secs(3), self.probe_live_turn())
+            .await
+            .is_ok_and(|r| r.is_ok());
+        *self.probe_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), ok));
+        ok
     }
 
     fn active_run_count(&self) -> usize {

@@ -87,7 +87,7 @@ def test_switch_backup_failure_keeps_hermes_and_notifies_kerfy(tmp_path: Path, m
     monkeypatch.setattr(search, "ensure_local_search", lambda *a, **k: {"status": "shared_system"})
 
     runner = hermes.Runner(dry=False)
-    with pytest.raises(migrations.NotYet, match="backup failed"):
+    with pytest.raises(migrations.NotYet, match="backup: exit code 2"):
         migrations.switch_to_rust_agent(runner, tmp_path)
     assert not bridgeconf.rust_agent_enabled(cfg), "must NOT enable rust_agent when backup failed"
     assert stopped == [], "must NOT stop Hermes gateways when backup failed"
@@ -103,7 +103,7 @@ def test_switch_backup_failure_keeps_hermes_and_notifies_kerfy(tmp_path: Path, m
     # seat-agent.py reports rust_switch_failed to Kerfy
     seat_mod = _load_seat_agent()
     err = seat_mod.rust_switch_failed(str(tmp_path))
-    assert err is not None and "backup failed" in err
+    assert err is not None and "backup: exit code 2" in err
 
 
 def test_switch_post_verify_failure_rolls_back_to_hermes_with_local_searxng(tmp_path: Path, monkeypatch) -> None:
@@ -178,10 +178,225 @@ def test_switch_post_verify_failure_rolls_back_to_hermes_with_local_searxng(tmp_
         assert doc["web"]["keyless_rescue"] is False
         assert "SEARXNG_URL=http://127.0.0.1:8888" in (d / ".env").read_text(encoding="utf-8")
 
-    # Kerfy notified via seat-agent.py
+    # Kerfy notified via seat-agent.py with clean short path-free cause (D4)
     seat_mod = _load_seat_agent()
     err = seat_mod.rust_switch_failed(str(tmp_path))
-    assert err is not None and "rust-verify" in err
+    assert err is not None and "web_search (fr-FR) failed" in err and str(tmp_path) not in err
+
+
+def test_b1_crash_after_flip_still_verifies_and_rolls_back_on_next_update(tmp_path: Path, monkeypatch) -> None:
+    """B1 fix: if update dies (SIGKILL / KeyboardInterrupt) right after flipping rust_agent=true,
+    the next update MUST run rust-verify and roll back on failure — NEVER mark done without verifying!"""
+    import json
+    import pytest
+    from bipinstall import drain, rustbridge, search
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("BIPAGENTS_RUST_AGENT", raising=False)
+    monkeypatch.delenv("BIPAGENTS_KEEP_HERMES", raising=False)
+    monkeypatch.setattr(migrations, "STATE", tmp_path / "migrations.json")
+    cfg_dir = tmp_path / ".config" / "bipagents"
+    cfg_dir.mkdir(parents=True)
+    hd = tmp_path / ".hermes"
+    (hd / "profiles" / "a").mkdir(parents=True)
+    (hd / "config.yaml").write_text("model:\n  default: glm\n", encoding="utf-8")
+    cfg = cfg_dir / "bridge.toml"
+    cfg.write_text(f'bridge_key = "k"\n[hermes]\nhome = "{hd}"\n[agents.a]\nhermes_url = "http://127.0.0.1:8642/p/a"\n')
+    monkeypatch.setattr(drain, "until_quiet", lambda **k: "")
+    monkeypatch.setattr(drain, "done", lambda *a, **k: None)
+    monkeypatch.setattr(search, "ensure_local_search", lambda *a, **k: {"status": "shared_system"})
+    monkeypatch.setattr(migrations, "_stop_hermes_gateways", lambda *a, **k: None)
+    migrations.mark([m for m, _ in migrations.MIGRATIONS if m != migrations.RUST_AGENT], hermes.Runner())
+
+    calls_log = tmp_path / "calls"
+    monkeypatch.setattr(
+        rustbridge,
+        "cli",
+        lambda home: [
+            "/bin/sh",
+            "-c",
+            f'echo "$1" >> {calls_log}; [ "$1" = rust-verify ] && {{ echo "engine probe failed" >&2; exit 1; }}; exit 0',
+            "bipbridge",
+        ],
+    )
+    monkeypatch.setattr(rustbridge, "restart", lambda home: (_ for _ in ()).throw(KeyboardInterrupt("killed")))
+    with pytest.raises(KeyboardInterrupt):
+        migrations.switch_to_rust_agent(hermes.Runner(), tmp_path)
+    assert bridgeconf.rust_agent_enabled(cfg)
+    st_mid = json.loads((tmp_path / ".local/state/bipagents/rust-switch.json").read_text())
+    assert st_mid["state"] == "switching"
+
+    # Next update recovers: runs rust-verify, sees failure, rolls back cleanly, does NOT mark done!
+    monkeypatch.setattr(rustbridge, "restart", lambda home: None)
+    orig_rb = migrations.rollback_rust_agent
+    monkeypatch.setattr(
+        migrations,
+        "rollback_rust_agent",
+        lambda r, h: (bridgeconf.set_rust_agent(cfg, False), "rolled back")[1],
+    )
+    assert orig_rb is not None
+    migrations.run(hermes.Runner(), tmp_path)
+    calls = calls_log.read_text().split()
+    assert "rust-verify" in calls, "B1: next update MUST run rust-verify after crash!"
+    assert migrations.RUST_AGENT not in migrations.done(), "B1: must NOT mark done when verify failed"
+    assert not bridgeconf.rust_agent_enabled(cfg), "B1: must roll back to Hermes"
+    st = json.loads((tmp_path / ".local/state/bipagents/rust-switch.json").read_text())
+    assert st["state"] == "failed" and "engine probe failed" in st["error"]
+
+
+def test_b2_disk_full_during_rollback_never_escapes_and_restarts_both_gateways(tmp_path: Path, monkeypatch) -> None:
+    """B2 fix: even if ENOSPC hits `configure_hermes_local_search` during rollback, `rollback_rust_agent` never
+    raises, BOTH `hermes-gateway.service` and `bipagents-hermes.service` are re-enabled FIRST, and `migrations.run`
+    completes cleanly without aborting `upgrade.main` or `cloud_install`."""
+    from bipinstall import drain, rustbridge, search
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("BIPAGENTS_RUST_AGENT", raising=False)
+    monkeypatch.delenv("BIPAGENTS_KEEP_HERMES", raising=False)
+    monkeypatch.setattr(migrations, "STATE", tmp_path / "migrations.json")
+    cfg_dir = tmp_path / ".config" / "bipagents"
+    cfg_dir.mkdir(parents=True)
+    units_dir = tmp_path / ".config" / "systemd" / "user"
+    units_dir.mkdir(parents=True)
+    (units_dir / "hermes-gateway.service").write_text("[Unit]\n", encoding="utf-8")
+    (units_dir / "bipagents-hermes.service").write_text("[Unit]\n", encoding="utf-8")
+    cfg = cfg_dir / "bridge.toml"
+    cfg.write_text('bridge_key = "k"\n[hermes]\nhome = "/tmp/h"\n[agents.a]\nhermes_url = "http://127.0.0.1:8642/p/a"\n')
+    monkeypatch.setattr(drain, "until_quiet", lambda **k: "")
+    monkeypatch.setattr(drain, "done", lambda *a, **k: None)
+    monkeypatch.setattr(search, "ensure_local_search", lambda *a, **k: {"status": "shared_system"})
+    monkeypatch.setattr(migrations, "_stop_hermes_gateways", lambda *a, **k: None)
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    migrations.mark([m for m, _ in migrations.MIGRATIONS if m != migrations.RUST_AGENT], hermes.Runner())
+
+    started_units = []
+    orig_run = hermes.Runner.run
+
+    def fake_run(self, args, **kw):
+        if isinstance(args, list) and args and args[0] == "systemctl":
+            if "enable" in args:
+                started_units.append(args[-1])
+            return ""
+        return orig_run(self, args, **kw)
+
+    monkeypatch.setattr(hermes.Runner, "run", fake_run)
+    monkeypatch.setattr(
+        rustbridge,
+        "cli",
+        lambda home: [
+            "/bin/sh",
+            "-c",
+            '[ "$1" = rust-verify ] && { echo "vault unreachable" >&2; exit 1; }; [ "$2" = --rollback ] && exit 1; exit 0',
+            "bipbridge",
+        ],
+    )
+    monkeypatch.setattr(rustbridge, "restart", lambda home: None)
+    monkeypatch.setattr(
+        search,
+        "configure_hermes_local_search",
+        lambda *a, **k: (_ for _ in ()).throw(OSError("No space left on device")),
+    )
+
+    # MUST NOT raise OSError!
+    said = migrations.run(hermes.Runner(), tmp_path)
+    assert any("rolled back" in line for line in said)
+    assert not bridgeconf.rust_agent_enabled(cfg), "rust_agent must be back to false"
+    assert "hermes-gateway.service" in started_units and "bipagents-hermes.service" in started_units
+    assert migrations.RUST_AGENT not in migrations.done()
+
+
+def test_d4_error_sent_to_kerfy_has_cause_and_zero_paths(tmp_path: Path, monkeypatch) -> None:
+    """D4 fix: `rust-switch.json` error contains ONLY the short phase + root cause, NEVER home or binary paths."""
+    import json
+    import pytest
+    from bipinstall import drain, rustbridge, search
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("BIPAGENTS_RUST_AGENT", raising=False)
+    monkeypatch.delenv("BIPAGENTS_KEEP_HERMES", raising=False)
+    monkeypatch.setattr(migrations, "STATE", tmp_path / "migrations.json")
+    cfg_dir = tmp_path / ".config" / "bipagents"
+    cfg_dir.mkdir(parents=True)
+    cfg = cfg_dir / "bridge.toml"
+    cfg.write_text('bridge_key = "k"\n[hermes]\nhome = "/tmp/h"\n[agents.a]\nhermes_url = "http://127.0.0.1:8642/p/a"\n')
+    p = tmp_path / ".local/share/bipagents/bridge/0123456789ab/bipbridge"
+    p.parent.mkdir(parents=True)
+    p.write_text('#!/bin/sh\n[ "$1" = rust-verify ] && { echo "agent a lost conversations: 3 < pre-switch 5" >&2; exit 1; }\nexit 0\n')
+    p.chmod(0o755)
+    monkeypatch.setattr(drain, "until_quiet", lambda **k: "")
+    monkeypatch.setattr(drain, "done", lambda *a, **k: None)
+    monkeypatch.setattr(search, "ensure_local_search", lambda *a, **k: {"status": "shared_system"})
+    monkeypatch.setattr(migrations, "_stop_hermes_gateways", lambda *a, **k: None)
+    monkeypatch.setattr(rustbridge, "cli", lambda home: [str(p)])
+    monkeypatch.setattr(rustbridge, "restart", lambda home: None)
+    monkeypatch.setattr(migrations, "rollback_rust_agent", lambda r, h: (bridgeconf.set_rust_agent(cfg, False), "rolled back")[1])
+
+    with pytest.raises(migrations.NotYet):
+        migrations.switch_to_rust_agent(hermes.Runner(), tmp_path)
+    st = json.loads((tmp_path / ".local/state/bipagents/rust-switch.json").read_text())
+    assert "lost conversations: 3 < pre-switch 5" in st["error"], st["error"]
+    assert str(tmp_path) not in st["error"], st["error"]
+    assert st["error"].startswith("verify: ")
+
+
+def test_d7_update_lock_blocks_second_process_and_allows_reentrant_same_process(tmp_path: Path) -> None:
+    """D7 fix: update_lock is reentrant in-process and blocks a concurrent process cleanly."""
+    import subprocess
+    import sys
+
+    with migrations.update_lock(tmp_path):
+        # Reentrant inside same process must succeed
+        with migrations.update_lock(tmp_path):
+            # Another process trying to acquire the same lock must get NotYet!
+            code = (
+                "import pathlib, sys\n"
+                "from bipinstall import migrations\n"
+                f"h = pathlib.Path({str(tmp_path)!r})\n"
+                "try:\n"
+                "  with migrations.update_lock(h): sys.exit(99)\n"
+                "except migrations.NotYet: sys.exit(0)\n"
+            )
+            res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+            assert res.returncode == 0, res.stderr
+
+
+def test_b3_seat_agent_rust_engine_ready_checks_health_endpoint(tmp_path: Path, monkeypatch) -> None:
+    """B3 fix: `_rust_engine_ready` verifies `/health` declares `engine == 'rust'` and `engine_ready == True`."""
+    import http.server
+    import json
+    import threading
+
+    mod = _load_seat_agent()
+    payload = {"ok": True, "engine": "rust", "engine_ready": True}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            body = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        cfg_dir = tmp_path / ".config" / "bipagents"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "bridge.toml").write_text(f"port = {port}\n[hermes]\nrust_agent = true\n", encoding="utf-8")
+        monkeypatch.setattr(mod, "running", lambda uid, names: True)
+        assert mod._rust_engine_ready(str(tmp_path), 1000) is True
+        payload["engine_ready"] = False
+        assert mod._rust_engine_ready(str(tmp_path), 1000) is False
+        payload["engine"] = "hermes"
+        payload["engine_ready"] = True
+        assert mod._rust_engine_ready(str(tmp_path), 1000) is False
+    finally:
+        srv.shutdown()
 
 
 def test_configure_hermes_local_search_keeps_user_keys_and_disables_keyless(tmp_path: Path) -> None:

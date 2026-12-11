@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 import subprocess
 
 import pytest
@@ -230,59 +232,125 @@ def test_ensure_local_search_upgrade_from_12_and_switch_to_rust_installs_missing
     assert "Local search ready" in msg
 
 
-def test_ensure_local_search_degrades_gracefully_without_podman_or_rootless_failure(tmp_path):
-    """Case 3: home install without Podman or with broken rootless Podman degrades cleanly with a clear message."""
+def test_ensure_local_search_direct_fallback_on_no_podman_broken_rootless_and_macos(tmp_path):
+    """Alex 11/12 decision: macOS and Linux without Podman (or broken rootless Podman) run container-free direct
+    Python-venv SearXNG (1 process, 5 engines, JSON-only, loopback-only, zero logs, FR/EN verify + rollback)."""
     home = tmp_path / "home" / "alex"
     home.mkdir(parents=True)
     no_sys = tmp_path / "no-such-unit.service"
 
-    # 3a. Podman missing
-    notes_a = []
-    r_missing = search.ensure_local_search(
+    def fake_direct_installer(release_dir: Path, pin: dict):
+        src = release_dir / "src"
+        py = release_dir / "venv" / "bin" / "python"
+        src.mkdir(parents=True, exist_ok=True)
+        py.parent.mkdir(parents=True, exist_ok=True)
+        py.write_text("#!/bin/sh\n", encoding="utf-8")
+        return src, py
+
+    cmds = []
+
+    def ok_run(argv):
+        cmds.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+
+    # 1. Linux WITHOUT Podman -> automatically installs direct Python-venv SearXNG (systemd user unit)
+    r_nopodman = search.ensure_local_search(
         home,
         system_service=False,
         system_unit=no_sys,
         health_check=lambda _u: False,
         probe=lambda rt, **kw: (None, "Podman is not installed"),
+        run_cmd=ok_run,
+        direct_installer=fake_direct_installer,
+        verifier=lambda _u: {"ok": True, "checks": [{"lang": "fr-FR", "hits": 5}, {"lang": "en-US", "hits": 5}]},
         system_os="Linux",
-        say=notes_a.append,
+        say=lambda _: None,
     )
-    assert r_missing["status"] == "skipped"
-    assert r_missing["reason"] == "podman_unavailable"
-    assert "Podman" in r_missing["message"] and "API key" in r_missing["message"]
-    assert not (home / ".config" / "systemd" / "user" / search.SERVICE_NAME).exists()
+    assert r_nopodman["status"] == "updated"
+    assert r_nopodman["mode"] == "direct"
+    unit = home / ".config" / "systemd" / "user" / search.SERVICE_NAME
+    assert unit.is_file()
+    unit_text = unit.read_text(encoding="utf-8")
+    assert "run_direct.py" in unit_text and "podman" not in unit_text.lower()
+    assert "StandardOutput=null" in unit_text
+    assert "MemoryMax=160M" in unit_text
+    runner_text = (home / ".local" / "share" / "bipagents" / "search" / "run_direct.py").read_text(encoding="utf-8")
+    assert "make_server('127.0.0.1', 8888" in runner_text and "abort(404)" in runner_text
 
-    # 3b. Rootless podman fails `podman info` (e.g. missing subuid/subgid)
-    def broken_podman(argv):
-        return subprocess.CompletedProcess(argv, 125, "", "Error: cannot set up namespace using /usr/bin/newuidmap")
-
-    fake_podman = tmp_path / "podman"
-    fake_podman.write_text("#!/bin/sh\n", encoding="utf-8")
-    notes_b = []
-    r_rootless = search.ensure_local_search(
+    # 2. Direct update failure -> automatic rollback to previous working direct release!
+    new_pin = tmp_path / "new-pin.json"
+    old_pin = search.load_searxng_pin()
+    new_pin.write_text(
+        json.dumps({**old_pin, "git_commit": "b" * 40, "version": "2026.12.99+bad"}),
+        encoding="utf-8",
+    )
+    r_rb = search.ensure_local_search(
         home,
         system_service=False,
         system_unit=no_sys,
         health_check=lambda _u: False,
-        runtime=str(fake_podman),
-        run_cmd=broken_podman,
+        probe=lambda rt, **kw: (None, "Podman is not installed"),
+        pin_path=new_pin,
+        run_cmd=ok_run,
+        direct_installer=fake_direct_installer,
+        verifier=lambda _u: (_ for _ in ()).throw(RuntimeError("FR 0 hits")),
         system_os="Linux",
-        say=notes_b.append,
+        say=lambda _: None,
     )
-    assert r_rootless["status"] == "skipped"
-    assert "newuidmap" in r_rootless["message"]
-    assert "subuid" in r_rootless["message"]
+    assert r_rb["status"] == "rolled_back"
+    assert r_rb["mode"] == "direct"
+    cur_target = Path(os.readlink(home / ".local" / "share" / "bipagents" / "search" / "current"))
+    assert cur_target.name == old_pin["git_commit"][:12], "must roll back symlink to previous working release"
 
-    # 3c. Fresh install fails verify -> cleans up newly created unit and does not crash installer
-    cmds_c = []
-    notes_c = []
+    # 3. Linux with BROKEN rootless Podman (newuidmap fails) -> falls back to direct SearXNG
+    home_rl = tmp_path / "home" / "rootless"
+    home_rl.mkdir(parents=True)
 
-    def ok_run(argv):
-        cmds_c.append(argv)
+    def broken_podman_ok_systemd(argv):
+        if "podman" in str(argv[0]):
+            return subprocess.CompletedProcess(argv, 125, "", "Error: cannot set up namespace using /usr/bin/newuidmap")
         return subprocess.CompletedProcess(argv, 0, "ok\n", "")
 
+    fake_podman = tmp_path / "podman"
+    fake_podman.write_text("#!/bin/sh\n", encoding="utf-8")
+    r_rl = search.ensure_local_search(
+        home_rl,
+        system_service=False,
+        system_unit=no_sys,
+        health_check=lambda _u: False,
+        runtime=str(fake_podman),
+        run_cmd=broken_podman_ok_systemd,
+        direct_installer=fake_direct_installer,
+        verifier=lambda _u: {"ok": True},
+        system_os="Linux",
+        say=lambda _: None,
+    )
+    assert r_rl["status"] == "updated" and r_rl["mode"] == "direct"
+
+    # 4. macOS (`Darwin`) -> installs LaunchAgent plist directly (no container!)
+    home_mac = tmp_path / "home" / "mac"
+    home_mac.mkdir(parents=True)
+    mac_cmds = []
+    r_mac = search.ensure_local_search(
+        home_mac,
+        system_service=False,
+        run_cmd=lambda argv: (mac_cmds.append(argv), subprocess.CompletedProcess(argv, 0, "ok\n", ""))[1],
+        direct_installer=fake_direct_installer,
+        verifier=lambda _u: {"ok": True},
+        system_os="Darwin",
+        say=lambda _: None,
+    )
+    assert r_mac["status"] == "updated" and r_mac["mode"] == "direct"
+    plist = home_mac / "Library" / "LaunchAgents" / f"{search.MACOS_LAUNCHD_LABEL}.plist"
+    assert plist.is_file()
+    plist_text = plist.read_text(encoding="utf-8")
+    assert search.MACOS_LAUNCHD_LABEL in plist_text and "/dev/null" in plist_text and "run_direct.py" in plist_text
+
+    # 5. Fresh install failing verification -> cleans up newly created unit cleanly
+    home_fail = tmp_path / "home" / "fail"
+    home_fail.mkdir(parents=True)
     r_fail = search.ensure_local_search(
-        home,
+        home_fail,
         system_service=False,
         system_unit=no_sys,
         health_check=lambda _u: False,
@@ -290,11 +358,11 @@ def test_ensure_local_search_degrades_gracefully_without_podman_or_rootless_fail
         run_cmd=ok_run,
         verifier=lambda _u: (_ for _ in ()).throw(RuntimeError("FR 0 hits")),
         system_os="Linux",
-        say=notes_c.append,
+        say=lambda _: None,
     )
     assert r_fail["status"] == "failed"
-    assert not (home / ".config" / "systemd" / "user" / search.SERVICE_NAME).exists()
-    assert any(c == ["systemctl", "--user", "disable", "--now", search.SERVICE_NAME] for c in cmds_c)
+    assert not (home_fail / ".config" / "systemd" / "user" / search.SERVICE_NAME).exists()
+    assert any(c == ["systemctl", "--user", "disable", "--now", search.SERVICE_NAME] for c in cmds)
 
 
 def test_legacy_google_cse_settings_forces_refresh_even_with_same_digest(tmp_path):

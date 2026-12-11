@@ -17,6 +17,7 @@ restarted.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import platform
@@ -306,6 +307,17 @@ def main(argv: List[str]) -> int:
     ask = (lambda question: False) if args.auto else confirm
     commands: List[str] = []
 
+    # D7: serialize concurrent updates (timer + manual `bipagents update`) under update.lock
+    lock_cm = contextlib.nullcontext() if (args.check or runner.dry) else migrations.update_lock(Path.home())
+    try:
+        with lock_cm:
+            return _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config)
+    except migrations.NotYet as exc:
+        say(ui.note(str(exc)))
+        return 0
+
+
+def _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config) -> int:
     # 1. The repository.
     if os.environ.get("BIPAGENTS_PULL_FAILED"):
         say(ui.fail("The update could not be downloaded:"))
@@ -414,11 +426,12 @@ def main(argv: List[str]) -> int:
         elif not args.auto and hermes_auto.behind_pin():
             say(ui.note("Hermes isn't on BipAgents' tested version and isn't updated with it (bipagents "
                         "hermes-auto-update on, or once: bipagents hermes-update --to-bipagents)."))
-    has_user_search = platform.system() == "Linux" and (
-        Path.home() / ".config" / "systemd" / "user" / "bipagents-search.service"
-    ).exists()
-    if rust_on or has_user_search or (config and own_hermes()):
-        if not runner.dry and platform.system() == "Linux":
+    has_local_search = (
+        (Path.home() / ".config" / "systemd" / "user" / "bipagents-search.service").exists()
+        or (Path.home() / "Library" / "LaunchAgents" / "io.github.bipagents.search.plist").exists()
+    )
+    if rust_on or has_local_search or (config and own_hermes()):
+        if not runner.dry and platform.system() in ("Linux", "Darwin"):
             from . import search as local_search
             local_search.follow_pinned_searxng(
                 Path.home(),

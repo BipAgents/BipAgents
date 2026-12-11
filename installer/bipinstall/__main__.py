@@ -520,8 +520,6 @@ def cloud_install(args, runner: hermes.Runner, machine: Machine) -> int:
     status = finish(inst, machine, runner, args, steps, total, sandbox)
     if status == 0 and not runner.dry:
         (hermes.hermes_home() / hermes.UNFINISHED).unlink(missing_ok=True)
-        for line in migrations.run(runner, inst.home, own_hermes=True):
-            say(ui.done(line))
     if status == 0 and setup.keys:   # encrypted from the start: nothing of anyone is here yet (space.py)
         from . import space
         runner.log.append(f"write {Path.home() / space.KEYS}")
@@ -531,6 +529,10 @@ def cloud_install(args, runner: hermes.Runner, machine: Machine) -> int:
     if status == 0 and setup.vault_keys and not runner.dry:   # vault_keys.py: sealed once; a failure is noted, not fatal
         from . import vault_keys
         vault_keys.enable(setup.vault_keys, say=say)
+    # B2: switch to Rust ONLY AFTER space encryption and vault sealing so a switch issue can never leave a place unencrypted.
+    if status == 0 and not runner.dry:
+        for line in migrations.run(runner, inst.home, own_hermes=True):
+            say(ui.done(line))
     return status
 
 
@@ -782,14 +784,14 @@ def finish(inst: Install, machine: Machine, runner: hermes.Runner, args, steps, 
     start_service(machine.system, label, path, runner)
 
     say(ui.done("Bridge started."))
-    if machine.system == "linux":
+    if machine.system in ("linux", "macos"):
         from . import search as local_search
         local_search.ensure_local_search(
             inst.home,
             system_service=False,
             dry=runner.dry,
             runner=runner,
-            system_os="Linux",
+            system_os="Darwin" if machine.system == "macos" else "Linux",
             say=lambda m: say(
                 ui.done(m)
                 if any(k in m.lower() for k in ("ready", "using server", "already up to date", "already running"))

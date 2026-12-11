@@ -93,8 +93,11 @@ fn extract_secret_strings(val: &Value, out: &mut Vec<String>) {
 pub fn read_hermes_vault_items(vault_dir: &Path) -> Result<Vec<Value>, String> {
     let key_path = vault_dir.join("vault.key");
     let enc_path = vault_dir.join("vault.json.enc");
-    if !key_path.is_file() || !enc_path.is_file() {
+    if !enc_path.is_file() {
         return Ok(Vec::new());
+    }
+    if !key_path.is_file() {
+        return Err("vault.json.enc present without readable vault.key".into());
     }
     let key_str = std::fs::read_to_string(&key_path).map_err(|e| e.to_string())?.trim().to_string();
     let enc_str = std::fs::read_to_string(&enc_path).map_err(|e| e.to_string())?.trim().to_string();

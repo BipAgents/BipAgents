@@ -39,6 +39,9 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 PIN_FILE = Path(__file__).resolve().with_name("searxng-pin.json")
 SEARXNG_LICENSE = "AGPL-3.0"
 DEFAULT_REPOSITORY = "docker.io/searxng/searxng"
+DEFAULT_GIT_REPO = "https://github.com/searxng/searxng.git"
+DEFAULT_GIT_COMMIT = "41017942909eb759cf3f0ed820d7b8001582ef0a"
+MACOS_LAUNCHD_LABEL = "io.github.bipagents.search"
 
 # 5 lean engines: 4 general web engines + Wikipedia (FR & EN).
 # Never `google_cse` (which borrows a third-party site's public CSE ID, e.g. blackle.com).
@@ -70,18 +73,23 @@ SINGLE_PROCESS_RUNNER = (
     "import logging, sys\n"
     "if '/usr/local/searxng' not in sys.path:\n"
     "    sys.path.insert(0, '/usr/local/searxng')\n"
-    "logging.getLogger('werkzeug').setLevel(logging.ERROR)\n"
+    "logging.getLogger('werkzeug').setLevel(logging.CRITICAL)\n"
+    "logging.getLogger('searx').setLevel(logging.CRITICAL)\n"
+    "logging.getLogger('searx.engines').setLevel(logging.CRITICAL)\n"
     "logging.getLogger('searx.botdetection').setLevel(logging.CRITICAL)\n"
     "from flask import abort, request\n"
-    "from werkzeug.serving import make_server\n"
+    "from werkzeug.serving import WSGIRequestHandler, make_server\n"
     "from searx.webapp import app\n"
+    "class _QuietHandler(WSGIRequestHandler):\n"
+    "    def log(self, type, message, *args): pass\n"
+    "    def log_request(self, code='-', size='-'): pass\n"
     "@app.before_request\n"
     "def _json_api_only():\n"
     "    if request.path == '/healthz':\n"
     "        return None\n"
     "    if request.path != '/search' or request.args.get('format') != 'json':\n"
     "        abort(404)\n"
-    "make_server('0.0.0.0', 8080, app, threaded=True).serve_forever()\n"
+    "make_server('0.0.0.0', 8080, app, threaded=True, request_handler=_QuietHandler).serve_forever()\n"
 )
 
 # Optional websurfx constants kept for residential self-hosted users if desired.
@@ -96,18 +104,22 @@ ALL_KNOWN_ENGINES = (
 
 
 def load_searxng_pin(pin_path: Path = PIN_FILE) -> Dict[str, str]:
-    """Load the pinned SearXNG image metadata from `searxng-pin.json`."""
+    """Load the pinned SearXNG image & git commit metadata from `searxng-pin.json`."""
     data = json.loads(pin_path.read_text(encoding="utf-8"))
     digest = str(data.get("digest", "")).strip()
     if not digest.startswith("sha256:") or len(digest) != 71:
         raise ValueError(f"invalid searxng digest in {pin_path}: {digest!r}")
     repo = str(data.get("repository", DEFAULT_REPOSITORY)).strip() or DEFAULT_REPOSITORY
+    git_repo = str(data.get("git_repo", DEFAULT_GIT_REPO)).strip() or DEFAULT_GIT_REPO
+    git_commit = str(data.get("git_commit", DEFAULT_GIT_COMMIT)).strip() or DEFAULT_GIT_COMMIT
     return {
         "repository": repo,
         "tag": str(data.get("tag", "latest")).strip() or "latest",
         "digest": digest,
         "image": f"{repo}@{digest}",
         "version": str(data.get("version", "")).strip(),
+        "git_repo": git_repo,
+        "git_commit": git_commit,
         "license": str(data.get("license", SEARXNG_LICENSE)).strip() or SEARXNG_LICENSE,
         "updated_at": str(data.get("updated_at", "")).strip(),
     }
@@ -119,9 +131,11 @@ def save_searxng_pin(
     version: str = "",
     repository: str = DEFAULT_REPOSITORY,
     tag: str = "latest",
+    git_repo: str = DEFAULT_GIT_REPO,
+    git_commit: str = DEFAULT_GIT_COMMIT,
     pin_path: Path = PIN_FILE,
 ) -> Dict[str, str]:
-    """Atomically write the verified SearXNG digest pin."""
+    """Atomically write the verified SearXNG digest & git commit pin."""
     if not digest.startswith("sha256:") or len(digest) != 71:
         raise ValueError(f"refused invalid sha256 digest: {digest!r}")
     payload = {
@@ -129,6 +143,8 @@ def save_searxng_pin(
         "tag": tag,
         "digest": digest,
         "version": version,
+        "git_repo": git_repo or DEFAULT_GIT_REPO,
+        "git_commit": git_commit or DEFAULT_GIT_COMMIT,
         "license": SEARXNG_LICENSE,
         "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
@@ -607,6 +623,387 @@ def probe_runtime(
     return rt, None
 
 
+def render_direct_runner(src_dir: Path, *, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> str:
+    """Render the 1-process JSON-only Flask/Werkzeug runner for container-free direct SearXNG (Mac & no-Podman Linux).
+
+    Enforces loopback-only bind (`127.0.0.1`), blocks all non-JSON / visual UI routes with HTTP 404, and silences
+    all query & access logs.
+    """
+    _check_loopback_and_port(host, port)
+    return (
+        "import logging, sys\n"
+        f"SRC = {str(src_dir)!r}\n"
+        "if SRC not in sys.path:\n"
+        "    sys.path.insert(0, SRC)\n"
+        "logging.getLogger('werkzeug').setLevel(logging.CRITICAL)\n"
+        "logging.getLogger('searx').setLevel(logging.CRITICAL)\n"
+        "logging.getLogger('searx.engines').setLevel(logging.CRITICAL)\n"
+        "logging.getLogger('searx.botdetection').setLevel(logging.CRITICAL)\n"
+        "from flask import abort, request\n"
+        "from werkzeug.serving import WSGIRequestHandler, make_server\n"
+        "from searx.webapp import app\n"
+        "class _QuietHandler(WSGIRequestHandler):\n"
+        "    def log(self, type, message, *args): pass\n"
+        "    def log_request(self, code='-', size='-'): pass\n"
+        "@app.before_request\n"
+        "def _json_api_only():\n"
+        "    if request.path == '/healthz':\n"
+        "        return None\n"
+        "    if request.path != '/search' or request.args.get('format') != 'json':\n"
+        "        abort(404)\n"
+        f"make_server({host!r}, {int(port)}, app, threaded=True, request_handler=_QuietHandler).serve_forever()\n"
+    )
+
+
+def render_searxng_direct_systemd_unit(
+    *,
+    python_bin: Path,
+    runner_path: Path,
+    settings_path: Path,
+    src_dir: Path,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    memory_max: str = DEFAULT_MEMORY_MAX,
+    version: str = "",
+) -> str:
+    """Render a hardened user systemd unit running direct Python-venv SearXNG (1 process, loopback-only, zero logs)."""
+    _check_loopback_and_port(host, port)
+    lines = [
+        "[Unit]",
+        f"Description=BipAgents local web search (SearXNG {version or 'direct'}, 1-process JSON, direct Python)",
+        "After=network-online.target",
+        "Wants=network-online.target",
+        "",
+        "[Service]",
+        "Type=simple",
+        f"WorkingDirectory={src_dir}",
+        f"Environment=SEARXNG_SETTINGS_PATH={settings_path}",
+        "Environment=PYTHONOPTIMIZE=2",
+        "Environment=PYTHONDONTWRITEBYTECODE=1",
+        "Environment=MALLOC_ARENA_MAX=2",
+        "Environment=MALLOC_TRIM_THRESHOLD_=65536",
+        f"ExecStart={python_bin} {runner_path}",
+        "Restart=on-failure",
+        "RestartSec=5",
+        f"MemoryMax={memory_max}",
+        "NoNewPrivileges=true",
+        "StandardOutput=null",
+        "StandardError=journal",
+        "",
+        "[Install]",
+        "WantedBy=default.target",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def render_searxng_launchd_plist(
+    *,
+    python_bin: Path,
+    runner_path: Path,
+    settings_path: Path,
+    src_dir: Path,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    label: str = MACOS_LAUNCHD_LABEL,
+) -> str:
+    """Render a macOS LaunchAgent plist running direct Python-venv SearXNG (1 process, loopback-only, zero logs)."""
+    import xml.sax.saxutils as sx
+    _check_loopback_and_port(host, port)
+    err_log = settings_path.with_name("stderr.log")
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+        '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+        '<plist version="1.0">\n'
+        "<dict>\n"
+        f"  <key>Label</key><string>{sx.escape(label)}</string>\n"
+        "  <key>ProgramArguments</key>\n"
+        "  <array>\n"
+        f"    <string>{sx.escape(str(python_bin))}</string>\n"
+        f"    <string>{sx.escape(str(runner_path))}</string>\n"
+        "  </array>\n"
+        f"  <key>WorkingDirectory</key><string>{sx.escape(str(src_dir))}</string>\n"
+        "  <key>EnvironmentVariables</key>\n"
+        "  <dict>\n"
+        f"    <key>SEARXNG_SETTINGS_PATH</key><string>{sx.escape(str(settings_path))}</string>\n"
+        "    <key>PYTHONOPTIMIZE</key><string>2</string>\n"
+        "    <key>PYTHONDONTWRITEBYTECODE</key><string>1</string>\n"
+        "  </dict>\n"
+        "  <key>RunAtLoad</key><true/>\n"
+        "  <key>KeepAlive</key><true/>\n"
+        "  <key>StandardOutPath</key><string>/dev/null</string>\n"
+        f"  <key>StandardErrorPath</key><string>{sx.escape(str(err_log))}</string>\n"
+        "</dict>\n"
+        "</plist>\n"
+    )
+
+
+def _find_python_for_direct() -> Optional[str]:
+    """Locate a Python 3.10+ interpreter suitable for SearXNG's isolated venv."""
+    for cand in (sys.executable, shutil.which("python3.12"), shutil.which("python3.11"), shutil.which("python3")):
+        if not cand or not Path(cand).exists():
+            continue
+        try:
+            out = subprocess.run(
+                [cand, "-c", "import sys; print(sys.version_info >= (3, 10))"],
+                capture_output=True, text=True, timeout=5, check=False,
+            ).stdout.strip()
+            if out == "True":
+                return cand
+        except Exception:
+            continue
+    return None
+
+
+def _install_direct_release(
+    release_dir: Path,
+    pin: Dict[str, str],
+    exec_cmd: Callable[[List[str]], subprocess.CompletedProcess],
+) -> Tuple[Path, Path]:
+    """Fetch pinned SearXNG commit into `release_dir/src` and build isolated `release_dir/venv`."""
+    commit = pin["git_commit"]
+    repo = pin["git_repo"]
+    src_dir = release_dir / "src"
+    venv_dir = release_dir / "venv"
+    venv_python = venv_dir / "bin" / "python"
+
+    if src_dir.is_dir() and venv_python.exists():
+        # Verify already-installed release matches exact pinned commit
+        try:
+            head = subprocess.run(
+                ["git", "-C", str(src_dir), "rev-parse", "HEAD"],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip()
+            if head == commit:
+                return src_dir, venv_python
+        except Exception:
+            pass
+
+    if release_dir.exists():
+        shutil.rmtree(release_dir, ignore_errors=True)
+    src_dir.mkdir(parents=True, exist_ok=True)
+    exec_cmd(["git", "init", "-q", str(src_dir)])
+    exec_cmd(["git", "-C", str(src_dir), "remote", "add", "origin", repo])
+    exec_cmd(["git", "-C", str(src_dir), "fetch", "--depth", "1", "origin", commit])
+    exec_cmd(["git", "-C", str(src_dir), "checkout", "-q", "FETCH_HEAD"])
+
+    head = exec_cmd(["git", "-C", str(src_dir), "rev-parse", "HEAD"]).stdout.strip()
+    if head and head != commit:
+        raise RuntimeError(f"SearXNG checkout mismatch: got {head}, expected pinned {commit}")
+
+    req_file = src_dir / "requirements.txt"
+    uv_bin = shutil.which("uv") or (
+        str(Path.home() / ".local" / "bin" / "uv") if (Path.home() / ".local" / "bin" / "uv").exists() else None
+    )
+    py_bin = _find_python_for_direct()
+    if uv_bin:
+        venv_args = [uv_bin, "venv", str(venv_dir)]
+        if py_bin:
+            venv_args += ["--python", py_bin]
+        exec_cmd(venv_args)
+        exec_cmd([uv_bin, "pip", "install", "--quiet", "--python", str(venv_python), "-r", str(req_file)])
+    else:
+        if not py_bin:
+            raise RuntimeError("Python 3.10+ is required for direct SearXNG")
+        exec_cmd([py_bin, "-m", "venv", str(venv_dir)])
+        exec_cmd([str(venv_python), "-m", "pip", "install", "--quiet", "-r", str(req_file)])
+    return src_dir, venv_python
+
+
+def _set_current_symlink(install_dir: Path, target: Path) -> None:
+    link = install_dir / "current"
+    tmp = install_dir / f".current.{os.getpid()}.tmp"
+    tmp.unlink(missing_ok=True)
+    os.symlink(target, tmp)
+    os.replace(tmp, link)
+
+
+def _prune_direct_releases(install_dir: Path, keep_names: Iterable[str], keep_max: int = 2) -> None:
+    rel_root = install_dir / "releases"
+    if not rel_root.is_dir():
+        return
+    keep = set(keep_names)
+    others = sorted(
+        (p for p in rel_root.iterdir() if p.is_dir() and p.name not in keep),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for old in others[max(0, keep_max - len(keep)):]:
+        shutil.rmtree(old, ignore_errors=True)
+
+
+def _launchctl_reload(
+    exec_cmd: Callable[[List[str]], subprocess.CompletedProcess],
+    uid: int,
+    label: str,
+    unit_path: Path,
+) -> None:
+    """Reload a macOS LaunchAgent reliably (launchd bootout is async, so retry bootstrap briefly on EIO)."""
+    try:
+        exec_cmd(["launchctl", "bootout", f"gui/{uid}/{label}"])
+    except Exception:
+        pass
+    last_exc: Optional[Exception] = None
+    for attempt in range(5):
+        try:
+            exec_cmd(["launchctl", "bootstrap", f"gui/{uid}", str(unit_path)])
+            last_exc = None
+            break
+        except Exception as exc:
+            last_exc = exc
+            if attempt < 4:
+                time.sleep(0.3)
+    if last_exc is not None:
+        raise last_exc
+    try:
+        exec_cmd(["launchctl", "kickstart", "-k", f"gui/{uid}/{label}"])
+    except Exception:
+        pass
+
+
+def ensure_searxng_direct(
+    *,
+    install_dir: Path,
+    unit_path: Path,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    memory_max: str = DEFAULT_MEMORY_MAX,
+    pin_path: Path = PIN_FILE,
+    system_os: Optional[str] = None,
+    launchd_label: str = MACOS_LAUNCHD_LABEL,
+    run_cmd: Optional[Callable[[List[str]], subprocess.CompletedProcess]] = None,
+    installer: Optional[Callable[[Path, Dict[str, str]], Tuple[Path, Path]]] = None,
+    verifier: Optional[Callable[[str], Dict[str, object]]] = None,
+) -> Dict[str, object]:
+    """Install or update container-free direct Python-venv SearXNG (macOS LaunchAgent or Linux systemd user unit),
+    with pinned git commit, 5 engines, JSON-only, UI 404, 1 process, loopback-only, zero logs, FR/EN verification,
+    and automatic rollback to the previous working release on verification failure (Alex 11/12)."""
+    _check_loopback_and_port(host, port)
+    os_name = system_os or platform.system()
+    exec_cmd = run_cmd or (lambda argv: subprocess.run(argv, check=True, capture_output=True, text=True))
+    verify = verifier or verify_searxng_endpoint
+    pin = load_searxng_pin(pin_path)
+    commit = pin["git_commit"]
+    base_url = f"http://{host}:{int(port)}"
+
+    install_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(install_dir, 0o700)
+    current_link = install_dir / "current"
+    prev_release = Path(os.readlink(current_link)) if current_link.is_symlink() else None
+    prev_unit = unit_path.read_text(encoding="utf-8") if unit_path.exists() else None
+    prev_settings = (install_dir / "settings.yml").read_text(encoding="utf-8") if (install_dir / "settings.yml").exists() else None
+    prev_runner = (install_dir / "run_direct.py").read_text(encoding="utf-8") if (install_dir / "run_direct.py").exists() else None
+
+    rel_name = commit[:12]
+    release_dir = install_dir / "releases" / rel_name
+    expected_runner = render_direct_runner(install_dir / "current" / "src", host=host, port=port)
+
+    if (
+        prev_unit
+        and prev_release is not None
+        and prev_release.name == rel_name
+        and prev_runner == expected_runner
+        and prev_settings
+        and "google_cse" not in prev_settings
+        and "google cse" not in prev_settings
+    ):
+        try:
+            verify(base_url)
+            return {"status": "unchanged", "mode": "direct", "commit": commit, "version": pin["version"]}
+        except Exception:
+            pass  # unhealthy: proceed to refresh/restart
+
+    if installer is not None:
+        _src_dir, _venv_py = installer(release_dir, pin)
+    else:
+        _src_dir, _venv_py = _install_direct_release(release_dir, pin, exec_cmd)
+
+    _set_current_symlink(install_dir, release_dir)
+    cur_src = install_dir / "current" / "src"
+    cur_py = install_dir / "current" / "venv" / "bin" / "python"
+
+    settings_path = install_dir / "settings.yml"
+    settings_path.write_text(render_searxng_settings(pin=pin), encoding="utf-8")
+    os.chmod(settings_path, 0o600)
+    runner_path = install_dir / "run_direct.py"
+    runner_path.write_text(expected_runner, encoding="utf-8")
+    os.chmod(runner_path, 0o600)
+
+    unit_path.parent.mkdir(parents=True, exist_ok=True)
+    if os_name == "Darwin":
+        unit_text = render_searxng_launchd_plist(
+            python_bin=cur_py,
+            runner_path=runner_path,
+            settings_path=settings_path,
+            src_dir=cur_src,
+            host=host,
+            port=port,
+            label=launchd_label,
+        )
+        unit_path.write_text(unit_text, encoding="utf-8")
+        _launchctl_reload(exec_cmd, os.getuid(), launchd_label, unit_path)
+    else:
+        unit_text = render_searxng_direct_systemd_unit(
+            python_bin=cur_py,
+            runner_path=runner_path,
+            settings_path=settings_path,
+            src_dir=cur_src,
+            host=host,
+            port=port,
+            memory_max=memory_max,
+            version=pin["version"] or rel_name,
+        )
+        unit_path.write_text(unit_text, encoding="utf-8")
+        exec_cmd(["systemctl", "--user", "daemon-reload"])
+        exec_cmd(["systemctl", "--user", "enable", "--now", SERVICE_NAME])
+        exec_cmd(["systemctl", "--user", "restart", SERVICE_NAME])
+
+    try:
+        if verifier is None:
+            wait_searxng_ready(base_url, deadline_seconds=30.0)
+        result = verify(base_url)
+        _prune_direct_releases(install_dir, keep_names=[rel_name], keep_max=2)
+        return {"status": "updated", "mode": "direct", "commit": commit, "version": pin["version"], "verify": result}
+    except Exception as exc:
+        # Automatic rollback to previous working direct release!
+        if prev_unit is not None and prev_release is not None and prev_release.exists():
+            _set_current_symlink(install_dir, prev_release)
+            unit_path.write_text(prev_unit, encoding="utf-8")
+            if prev_settings is not None:
+                settings_path.write_text(prev_settings, encoding="utf-8")
+            if prev_runner is not None:
+                runner_path.write_text(prev_runner, encoding="utf-8")
+            if os_name == "Darwin":
+                try:
+                    _launchctl_reload(exec_cmd, os.getuid(), launchd_label, unit_path)
+                except Exception:
+                    pass
+            else:
+                exec_cmd(["systemctl", "--user", "daemon-reload"])
+                exec_cmd(["systemctl", "--user", "restart", SERVICE_NAME])
+            if prev_release != release_dir:
+                shutil.rmtree(release_dir, ignore_errors=True)
+            return {"status": "rolled_back", "mode": "direct", "commit": commit, "error": str(exc)}
+        # Fresh direct install failed: clean up service unit so nothing crash-loops
+        try:
+            if os_name == "Darwin":
+                exec_cmd(["launchctl", "bootout", f"gui/{os.getuid()}/{launchd_label}"])
+            else:
+                exec_cmd(["systemctl", "--user", "disable", "--now", SERVICE_NAME])
+        except Exception:
+            pass
+        try:
+            unit_path.unlink(missing_ok=True)
+            if os_name != "Darwin":
+                exec_cmd(["systemctl", "--user", "daemon-reload"])
+        except Exception:
+            pass
+        if release_dir.exists():
+            shutil.rmtree(release_dir, ignore_errors=True)
+        raise
+
+
 def ensure_local_search(
     home: Path,
     *,
@@ -625,30 +1022,39 @@ def ensure_local_search(
     verifier: Optional[Callable[[str], Dict[str, object]]] = None,
     health_check: Optional[Callable[[str], bool]] = None,
     probe: Optional[Callable[..., Tuple[Optional[str], Optional[str]]]] = None,
+    direct_installer: Optional[Callable[[Path, Dict[str, str]], Tuple[Path, Path]]] = None,
     system_os: Optional[str] = None,
+    prefer_direct: bool = False,
 ) -> Dict[str, object]:
-    """Install or update local SearXNG search cleanly across all 3 cases:
+    """Install or update local SearXNG search cleanly across EVERY platform & case (Alex 11/12):
 
-    1. Offer server (root / `--system`): one system-wide `bipagents-search.service` shared by all places;
-    2. Self-hosted or place without a system service: one user-level `bipagents-search.service` via rootless Podman;
-    3. Home install without Podman / broken rootless Podman / non-Linux: degrades gracefully with a clear message.
+    1. Offer server (Linux root / `--system`): one system-wide Podman `bipagents-search.service` shared by all places;
+    2. Offer place (non-root on offer server): reuses the shared server-wide service without duplicating;
+    3. Self-hosted Linux with working rootless Podman: user-level Podman `bipagents-search.service`;
+    4. macOS OR Linux without Podman / broken rootless Podman: container-free direct Python-venv SearXNG
+       (pinned commit, 5 engines, JSON-only, UI 404, 1 process, loopback-only, zero logs, FR/EN verified & rollback);
+    5. Clean degradation with a clear message if even direct SearXNG cannot start (e.g. no systemd user bus).
     """
     os_name = system_os or platform.system()
-    if os_name != "Linux":
+    if os_name not in ("Linux", "Darwin"):
         msg = (
-            "Local web search (SearXNG) runs on Linux with Podman; on this OS, configure a search API key "
+            "Local web search (SearXNG) runs on Linux and macOS; on this OS, configure a search API key "
             "(BRAVE_API_KEY, TAVILY_API_KEY, etc.) in your agent profile if you use web_search."
         )
         say(msg)
-        return {"status": "skipped", "reason": "non_linux", "message": msg}
+        return {"status": "skipped", "reason": "unsupported_os", "message": msg}
 
-    is_system = (os.geteuid() == 0) if system_service is None else system_service
+    is_system = (os_name == "Linux") and ((os.geteuid() == 0) if system_service is None else system_service)
     base_url = f"http://{host}:{int(port)}"
     check_health = health_check or _endpoint_healthy
-    user_unit = home / ".config" / "systemd" / "user" / SERVICE_NAME
+    user_unit = (
+        home / "Library" / "LaunchAgents" / f"{MACOS_LAUNCHD_LABEL}.plist"
+        if os_name == "Darwin"
+        else home / ".config" / "systemd" / "user" / SERVICE_NAME
+    )
 
     # Multi-seat offer server: if root already installed the shared server-wide service, places reuse it!
-    if not is_system:
+    if os_name == "Linux" and not is_system:
         if system_unit.exists():
             if check_health(base_url):
                 msg = f"Using server-wide local search (SearXNG at {base_url})."
@@ -671,24 +1077,90 @@ def ensure_local_search(
 
     if is_dry:
         pin = load_searxng_pin(pin_path)
-        rt = runtime or shutil.which("podman") or "/usr/bin/podman"
-        ctl = "systemctl" if is_system else "systemctl --user"
-        if runner is not None and hasattr(runner, "log"):
-            runner.log.append(f"{rt} pull {pin['image']}")
-            runner.log.append(f"write {install_dir / 'settings.yml'} (5 engines, JSON-only)")
-            runner.log.append(f"write {unit_path}")
-            runner.log.append(f"{ctl} enable --now {SERVICE_NAME}")
-        msg = f"Would install local search (SearXNG {pin['version'] or pin['digest'][:19]}) at {base_url}."
+        use_direct_dry = (os_name == "Darwin") or prefer_direct or (not is_system and not (runtime or shutil.which("podman")))
+        if use_direct_dry:
+            if runner is not None and hasattr(runner, "log"):
+                runner.log.append(f"install direct SearXNG {pin['git_commit'][:12]} in {install_dir}")
+                runner.log.append(f"write {install_dir / 'settings.yml'} (5 engines, JSON-only)")
+                runner.log.append(f"write {unit_path}")
+            msg = f"Would install direct local search (SearXNG {pin['version'] or pin['git_commit'][:12]}, no container) at {base_url}."
+        else:
+            rt = runtime or shutil.which("podman") or "/usr/bin/podman"
+            ctl = "systemctl" if is_system else "systemctl --user"
+            if runner is not None and hasattr(runner, "log"):
+                runner.log.append(f"{rt} pull {pin['image']}")
+                runner.log.append(f"write {install_dir / 'settings.yml'} (5 engines, JSON-only)")
+                runner.log.append(f"write {unit_path}")
+                runner.log.append(f"{ctl} enable --now {SERVICE_NAME}")
+            msg = f"Would install local search (SearXNG {pin['version'] or pin['digest'][:19]}) at {base_url}."
         say(msg)
         return {"status": "dry_run", "image": pin["image"], "unit": str(unit_path), "message": msg}
 
+    def _run_direct(fallback_note: str = "") -> Dict[str, object]:
+        # On Linux, verify systemd user session is reachable before trying to install a user unit
+        if os_name == "Linux" and run_cmd is None:
+            sc = subprocess.run(["systemctl", "--user", "show-environment"], check=False, capture_output=True, text=True, timeout=10)
+            if sc.returncode != 0:
+                detail = ((sc.stderr or sc.stdout or "").strip().splitlines() or ["unavailable"])[-1][:160]
+                msg = (
+                    f"Local web search (SearXNG) was not started: systemd user session is unavailable ({detail}). "
+                    "Enable linger (`loginctl enable-linger`) and run `bipagents search ensure`."
+                )
+                say(msg)
+                return {"status": "skipped", "reason": "systemd_unavailable", "detail": detail, "message": msg}
+        try:
+            res = ensure_searxng_direct(
+                install_dir=install_dir,
+                unit_path=unit_path,
+                host=host,
+                port=port,
+                memory_max=memory_max,
+                pin_path=pin_path,
+                system_os=os_name,
+                run_cmd=run_cmd,
+                installer=direct_installer,
+                verifier=verifier,
+            )
+        except Exception as exc:
+            detail = str(exc)
+            if isinstance(exc, subprocess.CalledProcessError):
+                stderr_lines = (exc.stderr or "").strip().splitlines()
+                if stderr_lines:
+                    detail = f"{detail} ({stderr_lines[-1][:160]})"
+            msg = (
+                f"Direct local web search (SearXNG) could not start ({detail}). "
+                "Agents still work; check Python/git/network and run `bipagents search ensure`, "
+                "or configure a search API key in your agent profile."
+            )
+            say(msg)
+            return {"status": "failed", "mode": "direct", "error": detail, "message": msg}
+        status = res.get("status")
+        if status == "updated":
+            via = f"direct Python ({fallback_note})" if fallback_note else "direct Python"
+            msg = f"Local search ({via}, SearXNG {res.get('version') or res.get('commit', '')[:12]}) ready and verified (FR/EN)."
+            say(msg)
+            res["message"] = msg
+        elif status == "rolled_back":
+            msg = f"Direct local search update failed verification ({res.get('error')}): kept previous working version."
+            say(msg)
+            res["message"] = msg
+        elif status == "unchanged":
+            res["message"] = f"Local search (direct SearXNG {res.get('version') or res.get('commit', '')[:12]}) already up to date."
+        return res
+
+    # macOS or explicit direct mode -> direct container-free SearXNG!
+    if os_name == "Darwin" or (prefer_direct and not is_system):
+        return _run_direct()
+
+    # Linux: try Podman first; if Podman is absent or broken for a non-root user, fall back automatically to direct SearXNG!
     probe_fn = probe or probe_runtime
     rt, reason = probe_fn(runtime, system_service=is_system, run_cmd=run_cmd)
     if not rt:
+        if not is_system and reason and "systemd" not in reason.lower():
+            return _run_direct(fallback_note="no container")
         msg = (
             f"Local web search (SearXNG) was not started: {reason}. "
-            "Install and enable Podman (with subuid/subgid for rootless use) and run `bipagents search ensure`, "
-            "or set a search API key (BRAVE_API_KEY, TAVILY_API_KEY, etc.) in your agent profile."
+            "Install and enable Podman or Python 3.10+ and run `bipagents search ensure`."
         )
         say(msg)
         return {"status": "skipped", "reason": "podman_unavailable", "detail": reason or "", "message": msg}
@@ -707,6 +1179,9 @@ def ensure_local_search(
             verifier=verifier,
         )
     except Exception as exc:
+        # Broken rootless Podman (e.g. missing subuid/subgid failing on `podman pull`) -> automatic direct SearXNG!
+        if not is_system and isinstance(exc, subprocess.CalledProcessError) and exc.cmd and "podman" in str(exc.cmd[0]):
+            return _run_direct(fallback_note="rootless podman unavailable")
         detail = str(exc)
         if isinstance(exc, subprocess.CalledProcessError):
             stderr_lines = (exc.stderr or "").strip().splitlines()
@@ -925,7 +1400,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_ens = sub.add_parser("ensure", help="Install or update local SearXNG (1-process JSON-only, pinned digest).")
     p_ens.add_argument("--system", action="store_true", help="Install/update the server-wide systemd unit (root).")
-    p_ens.add_argument("--user", action="store_true", help="Install/update the current user's systemd unit.")
+    p_ens.add_argument("--user", action="store_true", help="Install/update the current user's systemd/launchd unit.")
+    p_ens.add_argument("--direct", action="store_true", help="Run container-free Python-venv SearXNG directly.")
     p_ens.add_argument("--dry-run", action="store_true", help="Print what would be done without changing anything.")
     p_ens.add_argument("--strict", action="store_true", help="Return non-zero if SearXNG is skipped or fails.")
     p_ens.add_argument("--host", default=DEFAULT_HOST)
@@ -940,6 +1416,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             dry=args.dry_run,
             host=args.host,
             port=args.port,
+            prefer_direct=args.direct,
         )
         if args.strict and res.get("status") in ("failed", "skipped", "shared_system_unhealthy"):
             return 1

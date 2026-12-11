@@ -729,6 +729,37 @@ def _rust_agent_enabled(home):
         return False
 
 
+def _bridge_port(home):
+    """Local HTTP port of this place's bridge from bridge.toml (default 8765), read symlink-safely."""
+    raw = home_read(home, ".config/bipagents/bridge.toml")
+    if not raw:
+        return 8765
+    try:
+        import tomllib
+        doc = tomllib.loads(raw.decode("utf-8"))
+        port = doc.get("port")
+        if isinstance(port, int) and 1024 <= port <= 65535:
+            return port
+    except Exception:
+        pass
+    return 8765
+
+
+def _rust_engine_ready(home, uid):
+    """True when this Rust place's engine actually answers its live short-turn probe (B3), not just process alive."""
+    if not running(uid, ("bipbridge",)):
+        return False
+    port = _bridge_port(home)
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/health" % port, timeout=3) as resp:
+            if resp.status != 200:
+                return False
+            data = json.loads(resp.read(16384).decode("utf-8"))
+        return isinstance(data, dict) and data.get("engine") == "rust" and data.get("engine_ready") is True
+    except Exception:
+        return False
+
+
 def health():
     """Each place of this server: its door answers, its agent runtime runs, its version, its last backup."""
     seats = {}
@@ -738,7 +769,7 @@ def health():
             entry = pwd.getpwnam(user)
         except KeyError:
             continue
-        agent_up = (running(entry.pw_uid, ("bipbridge",)) if _rust_agent_enabled(entry.pw_dir)
+        agent_up = (_rust_engine_ready(entry.pw_dir, entry.pw_uid) if _rust_agent_enabled(entry.pw_dir)
                     else running(entry.pw_uid, ("hermes", "gateway")))
         seats[str(number)] = {"up": door_open(442 + number), "hermes": agent_up,
                               "asleep": home_stat(entry.pw_dir, ASLEEP) is not None,

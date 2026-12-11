@@ -97,6 +97,13 @@ def uninstall(runner: Runner, *, everything: bool, home: Optional[Path] = None, 
         runner.run(["systemctl", "--user", "daemon-reload"], check=False)
         runner.run(["systemctl", "--user", "reset-failed"] + SERVICES["linux"], check=False)
 
+    if system == "macos":
+        search_plist = home / "Library" / "LaunchAgents" / "io.github.bipagents.search.plist"
+        if search_plist.exists():
+            runner.run(["launchctl", "bootout", f"gui/{os.getuid()}/io.github.bipagents.search"], check=False)
+            remove(search_plist, runner)
+            remove(home / ".local" / "share" / "bipagents" / "search", runner)
+
     # The agents' visible browsers: their containers, then their image.
     if system == "linux":
         units = home / ".config" / "systemd" / "user"

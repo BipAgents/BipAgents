@@ -1842,9 +1842,21 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<
         },
     };
     let tts = &state.tts;
+    let cfg = state.config();
+    let rust_on = crate::agent_runtime::all_agents_enabled(&cfg);
+    let engine_ready = if rust_on {
+        match state.hermes.rust_runtime() {
+            Some(rt) => rt.probe_ready_cached().await,
+            None => false,
+        }
+    } else {
+        true
+    };
     // « voice_server »: the person's own voice model (null: none; false: set up, down for now).
     let mut body = json!({
         "ok": true, "version": VERSION, "pocket": pocket_ok,
+        "engine": if rust_on { "rust" } else { "hermes" },
+        "engine_ready": engine_ready,
         "voice_server": server_ok,
         "apns": state.apns.is_some(), "push": state.push_mode,
         // The app registers with the publisher's relay and sends the relay token (environment « relay »).
@@ -1872,6 +1884,51 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<
         body["app_floor"] = floor;
     }
     Ok(crate::app_floor::vary(web::ok(body)))
+}
+
+/// Live in-process engine probe (`GET /v1/engine/probe`, authenticated with `bridge_key`):
+/// executes a fresh short turn inside the running Rust agent engine, verifies live vault access and tool
+/// registries, and returns HTTP 503 if the running bridge is still on Hermes or fails the probe (B3 + D1).
+async fn engine_probe(State(state): State<AppState>) -> ApiResult<Response> {
+    let cfg = state.config();
+    if !crate::agent_runtime::all_agents_enabled(&cfg) {
+        return Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(json!({"ok": false, "engine": "hermes", "error": "running bridge is not in rust_agent mode"})),
+        )
+            .into_response());
+    }
+    let Some(rt) = state.hermes.rust_runtime() else {
+        return Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(json!({"ok": false, "engine": "rust", "error": "rust runtime not initialized"})),
+        )
+            .into_response());
+    };
+    let mut report = match rt.probe_live_turn().await {
+        Ok(v) => v,
+        Err(err) => {
+            return Ok((
+                StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(json!({"ok": false, "engine": "rust", "error": err})),
+            )
+                .into_response());
+        }
+    };
+    let vault_non_card = match state.vault.try_items() {
+        Ok(items) => items.iter().filter(|it| it.kind != "payment").count() as u64,
+        Err(err) => {
+            return Ok((
+                StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(json!({"ok": false, "engine": "rust", "error": format!("live vault unreadable: {err}")})),
+            )
+                .into_response());
+        }
+    };
+    if let Value::Object(map) = &mut report {
+        map.insert("vault_non_card".into(), json!(vault_non_card));
+    }
+    Ok(web::ok(report))
 }
 
 /// A request that only asks whether a route matches its path (see `redirect_slashes`): answered before any handler.
@@ -2170,7 +2227,7 @@ fn assemble(state: &AppState) -> Router {
 
     let mut app = Router::new()
         .route("/health", get(health))
-        .merge(Router::new().nest("/v1", authed.route_layer(auth())));
+        .merge(Router::new().nest("/v1", authed.route("/engine/probe", get(engine_probe)).route_layer(auth())));
     app = app
         .merge(Router::new().nest("/v1", open))
         // The agents' Hermes through the bridge: on the LAN door, and for agents in their own space (their gateway

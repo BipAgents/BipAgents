@@ -657,6 +657,11 @@ impl HermesClient {
         }
     }
 
+    /// Returns the attached in-process Rust agent runtime, when compiled and initialized.
+    pub fn rust_runtime(&self) -> Option<&std::sync::Arc<crate::agent_runtime::RustAgentRuntime>> {
+        self.rust_runtime.as_ref()
+    }
+
     /// True when `agent` is routed to the in-process Rust agent runtime via the hidden switch.
     pub fn is_rust_agent(&self, agent: &AgentConfig) -> bool {
         if self.rust_runtime.is_none() {

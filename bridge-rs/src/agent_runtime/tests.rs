@@ -1077,15 +1077,20 @@ fn migration_merges_vault_skipping_cards_and_personal_import_is_strictly_readonl
     assert!(after_rb.contains("rust_agent = false"), "rollback must flip rust_agent = false");
     assert!(after_rb.contains("[agents.new_agent]"), "rollback must NOT erase agents created since switch");
 
-    // Merge vault copies -> login merged, legacy card skipped + PHYSICALLY PURGED from Hermes vault copy, master vault secret collected for scrubbing!
+    // Merge vault copies -> login merged, legacy card skipped; per D6 legacy card stays intact in Hermes copy
+    // until `finalize_after_verify` runs AFTER post-switch verification succeeds!
     let mut cfg_with_agent = cfg.clone();
     cfg_with_agent.agents.insert(agent.name.clone(), agent);
     let (merged, skipped, scanned) = merge_hermes_vault_copies(&cfg_with_agent).unwrap();
     assert_eq!(scanned, 1);
     assert_eq!(merged, 1, "login must merge into master vault");
     assert_eq!(skipped, 1, "legacy payment card must be skipped");
+    let before_finalize = super::browser_vault::read_hermes_vault_items(&vdir).unwrap();
+    assert_eq!(before_finalize.len(), 2, "D6: legacy card must remain untouched before verify/finalize");
+    let fin = super::migrate::finalize_after_verify(&cfg_with_agent, None).unwrap();
+    assert_eq!(fin["purged_legacy_cards"], json!(1));
     let after_purge = super::browser_vault::read_hermes_vault_items(&vdir).unwrap();
-    assert_eq!(after_purge.len(), 1, "legacy payment card must be physically erased from Hermes vault copy");
+    assert_eq!(after_purge.len(), 1, "legacy payment card must be physically erased after finalize");
     assert_eq!(after_purge[0]["kind"], json!("login"));
     let all_sec = super::browser_vault::collect_all_vault_secrets(&cfg_with_agent, &prof);
     assert!(all_sec.contains(&"TrainPass!42".to_string()));
@@ -2595,7 +2600,7 @@ fn parity_122_tool_started_preview_triggers_runs_page_read_for_batched_tool_call
 
 #[tokio::test]
 async fn step3e_verify_post_switch_checks_conversations_vault_tools_and_fr_en_search() {
-    use super::migrate::{backup_place_before_switch, verify_post_switch};
+    use super::migrate::{backup_place_before_switch, finalize_after_verify, merge_hermes_vault_copies, verify_post_switch};
     use super::state_db::StateDb;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -2603,33 +2608,41 @@ async fn step3e_verify_post_switch_checks_conversations_vault_tools_and_fr_en_se
     let hub_dir = tmp.path().join("hermes");
     let prof_dir = hub_dir.join("profiles").join("vie");
     std::fs::create_dir_all(&prof_dir).unwrap();
-    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(data_dir.join("vault")).unwrap();
     std::fs::write(prof_dir.join("config.yaml"), "model:\n  default: glm-5.3-flash\n").unwrap();
+    // D5: put a plaintext vault.key in master vault -> must NEVER be copied into backups!
+    std::fs::write(data_dir.join("vault").join("vault.key"), "secret-plaintext-key").unwrap();
 
-    // Seed 2 conversations in SQLite state.db
+    // Seed 2 REAL conversations (with messages) + 1 empty GHOST session (D3)
     let db = StateDb::open(&prof_dir).unwrap();
-    let _s1 = db.create_session("Conv 1", "vie", Some("glm-5.3-flash")).unwrap();
+    let s1 = db.create_session("Conv 1", "vie", Some("glm-5.3-flash")).unwrap();
     let s2 = db.create_session("Conv 2", "vie", Some("glm-5.3-flash")).unwrap();
+    let s_ghost = db.create_session("Ghost Empty", "vie", Some("glm-5.3-flash")).unwrap();
+    db.append_message(&s1, "user", Some("Bonjour"), None, None, None, None, None, None, None).unwrap();
+    db.append_message(&s2, "user", Some("Salut"), None, None, None, None, None, None, None).unwrap();
     drop(db);
 
-    // Mock local SearXNG HTTP server returning real FR/EN JSON results
+    // Mock local SearXNG HTTP server (/healthz 200, / 404, /search?engines=wikipedia JSON)
     let fail_search = Arc::new(AtomicUsize::new(0));
     let fail_flag = fail_search.clone();
-    let searx_app = axum::Router::new().route(
-        "/search",
-        axum::routing::get(move |axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>| {
-            let fail = fail_flag.clone();
-            async move {
-                if fail.load(Ordering::SeqCst) > 0 {
-                    return axum::Json(json!({"results": []}));
+    let searx_app = axum::Router::new()
+        .route("/healthz", axum::routing::get(|| async { "OK" }))
+        .route("/", axum::routing::get(|| async { axum::http::StatusCode::NOT_FOUND }))
+        .route(
+            "/search",
+            axum::routing::get(move |axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>| {
+                let fail = fail_flag.clone();
+                async move {
+                    if fail.load(Ordering::SeqCst) > 0 {
+                        return axum::Json(json!({"results": []}));
+                    }
+                    let q = params.get("q").cloned().unwrap_or_default();
+                    axum::Json(json!({
+                        "results": [{"title": format!("Hit for {q}"), "url": "https://fr.wikipedia.org/wiki/Test", "content": "ok"}]
+                    }))
                 }
-                let q = params.get("q").cloned().unwrap_or_default();
-                axum::Json(json!({
-                    "results": [{"title": format!("Hit for {q}"), "url": "https://example.test/hit", "content": "ok"}]
-                }))
-            }
-        }),
-    );
+            }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let srv = tokio::spawn(async move {
@@ -2654,34 +2667,103 @@ async fn step3e_verify_post_switch_checks_conversations_vault_tools_and_fr_en_se
         },
     );
 
-    // 1. Pre-switch backup captures session_counts = {"vie": 2}
+    // 1. Pre-switch backup captures ONLY non-ghost sessions (2, NOT 3!) and NEVER copies plaintext vault.key (D5)
     let backup_dir = backup_place_before_switch(&cfg, None).unwrap();
+    assert!(!backup_dir.join("vault").join("vault.key").exists(), "D5: plaintext vault.key must NEVER be backed up");
     let manifest: Value =
         serde_json::from_str(&std::fs::read_to_string(backup_dir.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest["session_counts"]["vie"], json!(2));
 
-    // 2. Fails when rust_agent = false
-    assert!(verify_post_switch(&cfg, true, false).await.is_err());
-
-    // 3. Passes all checks when rust_agent = true and FR/EN search works
+    // 2. D2: missing manifest must fail (never silently disable comparisons!)
     cfg.hermes.rust_agent = true;
-    let ok = verify_post_switch(&cfg, true, false).await.expect("must pass");
+    let empty_dir = tmp.path().join("no-manifest");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    assert!(verify_post_switch(&cfg, true, false, Some(&empty_dir)).await.is_err());
+
+    // 3. D3: deleting the empty ghost session (like live_brief sweep_ghosts 20s after boot) MUST STILL PASS!
+    let conn = rusqlite::Connection::open(prof_dir.join("state.db")).unwrap();
+    conn.execute("DELETE FROM sessions WHERE id = ?1", [&s_ghost]).unwrap();
+    drop(conn);
+    let ok = verify_post_switch(&cfg, true, false, Some(&backup_dir)).await.expect("must pass after ghost sweep");
     assert_eq!(ok["ok"], json!(true));
     assert_eq!(ok["conversations"]["vie"], json!(2));
     assert_eq!(ok["search"]["ok"], json!(true));
 
-    // 4. Fails if FR/EN search returns 0 results (triggers auto-rollback in installer)
+    // 4. D1: live HTTP bridge declaring engine="hermes" OR failing /v1/engine/probe MUST fail!
+    let fake_mode = Arc::new(AtomicUsize::new(0)); // 0 = old hermes bridge, 1 = probe 500, 2 = healthy rust
+    let fm = fake_mode.clone();
+    let fake_bridge = axum::Router::new()
+        .route(
+            "/health",
+            axum::routing::get({
+                let fm = fm.clone();
+                move || {
+                    let m = fm.load(Ordering::SeqCst);
+                    async move {
+                        if m == 0 {
+                            axum::Json(json!({"ok": true, "engine": "hermes", "engine_ready": true}))
+                        } else {
+                            axum::Json(json!({"ok": true, "engine": "rust", "engine_ready": true}))
+                        }
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/engine/probe",
+            axum::routing::get({
+                let fm = fm.clone();
+                move || {
+                    let m = fm.load(Ordering::SeqCst);
+                    async move {
+                        if m == 2 {
+                            (axum::http::StatusCode::OK, axum::Json(json!({"ok": true, "engine": "rust"})))
+                        } else {
+                            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"ok": false})))
+                        }
+                    }
+                }
+            }),
+        )
+        .route("/v1/agents", axum::routing::get(|| async { axum::Json(json!({"agents": []})) }))
+        .route("/v1/threads", axum::routing::get(|| async { axum::Json(json!({"threads": []})) }))
+        .route("/v1/vault", axum::routing::get(|| async { axum::Json(json!({"items": []})) }));
+    let b_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    cfg.port = b_listener.local_addr().unwrap().port();
+    let b_srv = tokio::spawn(async move {
+        let _ = axum::serve(b_listener, fake_bridge).await;
+    });
+    // D1b: /v1/engine/probe 500 -> fails immediately!
+    fake_mode.store(1, Ordering::SeqCst);
+    let err_probe = verify_post_switch(&cfg, true, true, Some(&backup_dir)).await.unwrap_err();
+    assert!(err_probe.contains("engine probe failed"), "{err_probe}");
+    // D1c: healthy rust live bridge -> passes!
+    fake_mode.store(2, Ordering::SeqCst);
+    let ok_live = verify_post_switch(&cfg, true, true, Some(&backup_dir)).await.expect("live rust bridge passes");
+    assert_eq!(ok_live["live_probe"]["engine"], json!("rust"));
+    b_srv.abort();
+
+    // 5. Fails if FR/EN search returns 0 results
     fail_search.store(1, Ordering::SeqCst);
-    let err_search = verify_post_switch(&cfg, true, false).await.unwrap_err();
+    let err_search = verify_post_switch(&cfg, true, false, Some(&backup_dir)).await.unwrap_err();
     assert!(err_search.contains("0 usable results"), "{err_search}");
     fail_search.store(0, Ordering::SeqCst);
 
-    // 5. Fails if a conversation is lost after backup
-    let conn = rusqlite::Connection::open(prof_dir.join("state.db")).unwrap();
-    conn.execute("DELETE FROM sessions WHERE id = ?1", [&s2]).unwrap();
-    drop(conn);
-    let err_conv = verify_post_switch(&cfg, true, false).await.unwrap_err();
-    assert!(err_conv.contains("lost conversations"), "{err_conv}");
+    // 6. Fails if a real conversation is lost
+    StateDb::open(&prof_dir).unwrap().delete_session(&s2).unwrap();
+    let err_conv = verify_post_switch(&cfg, true, false, Some(&backup_dir)).await.unwrap_err();
+    assert!(err_conv.contains("lost"), "{err_conv}");
+
+    // 7. D6: unreadable Hermes vault copy MUST fail merge_hermes_vault_copies (never silently skipped!)
+    std::fs::create_dir_all(prof_dir.join("vault")).unwrap();
+    std::fs::write(prof_dir.join("vault").join("vault.json.enc"), "corrupt-ciphertext").unwrap();
+    let err_vault = merge_hermes_vault_copies(&cfg).unwrap_err();
+    assert!(err_vault.contains("unreadable Hermes vault copy"), "{err_vault}");
+
+    // 8. D5: finalize_after_verify removes temporary backup folder completely
+    let fin = finalize_after_verify(&cfg, Some(&backup_dir)).unwrap();
+    assert_eq!(fin["ok"], json!(true));
+    assert!(!backup_dir.exists(), "D5: temporary backup must be deleted after finalize");
 
     srv.abort();
 }

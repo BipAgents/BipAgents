@@ -41,8 +41,8 @@ pub struct PersonalImportReport {
 }
 
 fn timestamp_slug() -> String {
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    format!("{secs}")
+    let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    format!("{}-{:09}-{}", dur.as_secs(), dur.subsec_nanos(), std::process::id())
 }
 
 fn copy_file_private(src: &Path, dst: &Path) -> Result<(), String> {
@@ -130,9 +130,8 @@ pub fn backup_place_before_switch(config: &Config, bridge_toml: Option<&Path>) -
     }
     let master_vault = PathBuf::from(config.data_dir()).join("vault");
     if master_vault.is_dir() {
-        // Backup vault data without duplicating unsealed raw key files unnecessarily? Keep full encrypted/sealed
-        // snapshot strictly under 0700/0600 so restore always succeeds, pruning >5 old snapshots below.
-        copy_dir_recursive_readonly_src(&master_vault, &backup_root.join("vault"), false)?;
+        // D5: copy encrypted vault data & sealed metadata ONLY — NEVER duplicate plaintext `vault.key`!
+        copy_vault_without_clear_keys(&master_vault, &backup_root.join("vault"))?;
     }
 
     let hub_dir = PathBuf::from(crate::agents_admin::install_home(config));
@@ -140,23 +139,26 @@ pub fn backup_place_before_switch(config: &Config, bridge_toml: Option<&Path>) -
         copy_file_private(&hub_dir.join("config.yaml"), &backup_root.join("hub-config.yaml"))?;
     }
     // Back up each configured profile's `config.yaml`, `SOUL.md`, and `memories/` (High #9)
-    // and capture pre-switch conversation counts for post-switch verification.
+    // and capture pre-switch non-ghost conversation IDs (D2 fail-closed, D3 excludes empty ghosts/scratch!).
     let mut backed_profiles = Vec::new();
     let mut session_counts = serde_json::Map::new();
+    let mut session_ids = serde_json::Map::new();
     for agent in config.agents.values() {
         let pdir = super::profile::resolve_profile_dir(config, agent).0;
         if !pdir.is_dir() {
             continue;
         }
         let dst = backup_root.join("profiles").join(&agent.name);
-        let _ = copy_file_private(&pdir.join("config.yaml"), &dst.join("config.yaml"));
-        let _ = copy_file_private(&pdir.join("SOUL.md"), &dst.join("SOUL.md"));
+        copy_file_private(&pdir.join("config.yaml"), &dst.join("config.yaml"))?;
+        copy_file_private(&pdir.join("SOUL.md"), &dst.join("SOUL.md"))?;
         if pdir.join("memories").is_dir() {
-            let _ = copy_dir_recursive_readonly_src(&pdir.join("memories"), &dst.join("memories"), true);
+            copy_dir_recursive_readonly_src(&pdir.join("memories"), &dst.join("memories"), true)?;
         }
         let db_path = pdir.join("state.db");
-        let count = count_sqlite_sessions(&db_path).unwrap_or(0);
-        session_counts.insert(agent.name.clone(), json!(count));
+        // D2: NEVER swallow SQLite read/lock errors with unwrap_or(0) — fail backup cleanly!
+        let ids = non_ghost_session_ids(&db_path)?;
+        session_counts.insert(agent.name.clone(), json!(ids.len()));
+        session_ids.insert(agent.name.clone(), json!(ids));
         backed_profiles.push(agent.name.clone());
     }
     let vault_non_card_count = count_master_vault_non_cards(config);
@@ -167,15 +169,45 @@ pub fn backup_place_before_switch(config: &Config, bridge_toml: Option<&Path>) -
         "data_dir": config.data_dir(),
         "profiles": backed_profiles,
         "session_counts": session_counts,
+        "session_ids": session_ids,
         "vault_non_card_count": vault_non_card_count,
     });
     let mpath = backup_root.join("manifest.json");
     crate::py::write_with_mode(&mpath.to_string_lossy(), manifest.to_string().as_bytes(), 0o600)
         .map_err(|e| e.to_string())?;
 
-    // Prune older `pre-rust-agent-*` backups, keeping the 5 most recent (Low finding).
-    prune_old_backups(&backups_parent, 5);
+    // Prune older `pre-rust-agent-*` backups (>7 days or >3 temporary snapshots).
+    prune_old_backups(&backups_parent, 3);
     Ok(backup_root)
+}
+
+fn copy_vault_without_clear_keys(src: &Path, dst: &Path) -> Result<usize, String> {
+    if !src.is_dir() {
+        return Ok(0);
+    }
+    std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    let mut count = 0usize;
+    for entry in std::fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
+        let p = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        // D5: never copy plaintext key files (`vault.key`, `*.key`) into backups!
+        if name_str == "vault.key" || name_str.ends_with(".key") {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let target = dst.join(&name);
+        if meta.is_dir() {
+            count += copy_vault_without_clear_keys(&p, &target)?;
+        } else if meta.is_file() {
+            copy_file_private(&p, &target)?;
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 fn prune_old_backups(backups_dir: &Path, keep: usize) {
@@ -200,22 +232,25 @@ fn prune_old_backups(backups_dir: &Path, keep: usize) {
 }
 
 /// Flips `[hermes] rust_agent = false` IN-PLACE in `bridge.toml` without overwriting agents or settings added
-/// since the switch (High #9), and verifies a pre-switch backup exists.
+/// since the switch (High #9). Works even after temporary pre-switch backups have been purged (D5).
 pub fn rollback_latest_backup(config: &Config, bridge_toml: &Path) -> Result<PathBuf, String> {
     let backups_dir = PathBuf::from(config.data_dir()).join("backups");
-    let mut candidates: Vec<PathBuf> = std::fs::read_dir(&backups_dir)
-        .map_err(|e| format!("no backups found in {}: {e}", backups_dir.display()))?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_dir()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("pre-rust-agent-"))
-        })
-        .collect();
-    candidates.sort();
-    let latest = candidates.pop().ok_or("no pre-rust-agent backup found")?;
+    let latest = std::fs::read_dir(&backups_dir)
+        .ok()
+        .and_then(|rd| {
+            let mut candidates: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("pre-rust-agent-"))
+                })
+                .collect();
+            candidates.sort();
+            candidates.pop()
+        });
 
     // Non-destructive in-place edit: preserve ALL agents & changes made after the switch!
     if bridge_toml.is_file() {
@@ -223,13 +258,14 @@ pub fn rollback_latest_backup(config: &Config, bridge_toml: &Path) -> Result<Pat
         let updated = set_rust_agent_in_toml(&raw, false);
         crate::py::write_with_mode(&bridge_toml.to_string_lossy(), updated.as_bytes(), 0o600)
             .map_err(|e| e.to_string())?;
-    } else {
-        let saved_toml = latest.join("bridge.toml");
-        if !saved_toml.is_file() {
-            return Err(format!("backup {} is missing bridge.toml", latest.display()));
-        }
-        copy_file_private(&saved_toml, bridge_toml)?;
+        return Ok(latest.unwrap_or_else(|| bridge_toml.to_path_buf()));
     }
+    let latest = latest.ok_or("no pre-rust-agent backup found and bridge.toml missing")?;
+    let saved_toml = latest.join("bridge.toml");
+    if !saved_toml.is_file() {
+        return Err(format!("backup {} is missing bridge.toml", latest.display()));
+    }
+    copy_file_private(&saved_toml, bridge_toml)?;
     Ok(latest)
 }
 
@@ -301,18 +337,74 @@ pub fn merge_hermes_vault_copies(config: &Config) -> Result<(usize, usize, usize
             continue;
         }
         scanned += 1;
-        if let Ok(items) = read_hermes_vault_items(&vdir) {
-            let (m, s) = master
-                .import_hermes_items(config, &agent_name, &items)
-                .map_err(|e| format!("vault merge for {agent_name}: {e}"))?;
-            // Alex 17/11 rule (Claude Step 3 re-measurement #4): physically erase legacy Hermes `payment` cards
-            // from the on-disk copy after recording the one-time `card_not_kept` notice in master vault!
-            let _ = super::browser_vault::purge_payment_cards_from_hermes_vault(&vdir);
-            merged += m;
-            skipped += s;
-        }
+        // D6: NEVER silently skip an unreadable Hermes vault copy (e.g. sealed key service unreachable)!
+        let items = read_hermes_vault_items(&vdir)
+            .map_err(|e| format!("unreadable Hermes vault copy for {agent_name}: {e}"))?;
+        let (m, s) = master
+            .import_hermes_items(config, &agent_name, &items)
+            .map_err(|e| format!("vault merge for {agent_name}: {e}"))?;
+        // D6: do NOT purge legacy Hermes payment cards yet! Purge only in `finalize_after_verify` once
+        // `rust-verify` passes so a failed backup or rollback leaves Hermes copies untouched.
+        merged += m;
+        skipped += s;
     }
     Ok((merged, skipped, scanned))
+}
+
+/// Runs ONLY after `rust-verify` has succeeded (D5 + D6):
+/// 1. Physically purges legacy `payment` cards from Hermes agent vault copies (Alex 17/11 rule, now deferred until
+///    verification passes so a rollback never loses cards);
+/// 2. Removes temporary `pre-rust-agent-*` backup directories so deleted items / config secrets never linger on disk.
+pub fn finalize_after_verify(config: &Config, backup_dir: Option<&Path>) -> Result<serde_json::Value, String> {
+    let hub_dir = PathBuf::from(crate::agents_admin::install_home(config));
+    let mut dirs: Vec<PathBuf> = config
+        .agents
+        .values()
+        .map(|a| super::profile::resolve_profile_dir(config, a).0)
+        .collect();
+    if hub_dir.join("vault").is_dir() {
+        dirs.push(hub_dir);
+    }
+    let mut purged_cards = 0usize;
+    for dir in dirs {
+        let vdir = dir.join("vault");
+        if vdir.join("vault.json.enc").is_file() {
+            if let Ok(n) = super::browser_vault::purge_payment_cards_from_hermes_vault(&vdir) {
+                purged_cards += n;
+            }
+        }
+    }
+    let mut removed_backups = 0usize;
+    if let Some(bd) = backup_dir {
+        if bd.is_dir()
+            && bd
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("pre-rust-agent-"))
+            && std::fs::remove_dir_all(bd).is_ok()
+        {
+            removed_backups += 1;
+        }
+    }
+    let backups_parent = PathBuf::from(config.data_dir()).join("backups");
+    if let Ok(rd) = std::fs::read_dir(&backups_parent) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("pre-rust-agent-"))
+                && std::fs::remove_dir_all(&p).is_ok()
+            {
+                removed_backups += 1;
+            }
+        }
+    }
+    Ok(json!({
+        "ok": true,
+        "purged_legacy_cards": purged_cards,
+        "removed_backups": removed_backups,
+    }))
 }
 
 /// Strips Nous Portal / online plugin catalog entries from a copied `config.yaml` during personal Hermes import.
@@ -421,17 +513,23 @@ pub fn import_personal_hermes(source_hermes_home: &Path, target_hub: &Path) -> R
     })
 }
 
-/// CLI entrypoint for `bipbridge rust-migrate [--config <path>] [--backup-only | --rollback]`
+/// CLI entrypoint for `bipbridge rust-migrate [--config <path>] [--backup-only | --rollback | --finalize [--backup-dir <dir>]]`
 /// and `bipbridge rust-import-hermes --from <dir> [--config <path>]`.
 pub fn cli(args: &[String]) -> i32 {
     let mut cfg_arg: Option<String> = None;
+    let mut backup_dir_arg: Option<String> = None;
     let mut rollback = false;
     let mut backup_only = false;
+    let mut finalize = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--config" if i + 1 < args.len() => {
                 cfg_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--backup-dir" if i + 1 < args.len() => {
+                backup_dir_arg = Some(args[i + 1].clone());
                 i += 2;
             }
             "--rollback" => {
@@ -440,6 +538,10 @@ pub fn cli(args: &[String]) -> i32 {
             }
             "--backup-only" => {
                 backup_only = true;
+                i += 1;
+            }
+            "--finalize" => {
+                finalize = true;
                 i += 1;
             }
             _ => i += 1,
@@ -453,6 +555,18 @@ pub fn cli(args: &[String]) -> i32 {
             return 1;
         }
     };
+    if finalize {
+        return match finalize_after_verify(&cfg, backup_dir_arg.as_deref().map(Path::new)) {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string(&rep).unwrap_or_default());
+                0
+            }
+            Err(e) => {
+                eprintln!("rust-migrate --finalize failed: {e}");
+                1
+            }
+        };
+    }
     if rollback {
         return match rollback_latest_backup(&cfg, &path) {
             Ok(dir) => {
@@ -584,27 +698,56 @@ pub fn register_imported_agents_in_toml(bridge_toml: &Path, cfg: &Config, agents
     Ok(added)
 }
 
-fn count_sqlite_sessions(db_path: &Path) -> Result<u64, String> {
+/// Returns sorted IDs of all real (non-ghost, non-empty) conversations in `state.db` (D2 + D3):
+/// excludes empty ghost rows (which `live_brief.rs::sweep_ghosts` deletes 20s after bridge start) so
+/// ghost sweeping never causes a false rollback, while propagating any SQLite open/lock error!
+fn non_ghost_session_ids(db_path: &Path) -> Result<Vec<String>, String> {
     if !db_path.is_file() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
-    // Normal open (not READ_ONLY) so SQLite WAL databases without an existing -shm file open cleanly.
     let conn = rusqlite::Connection::open(db_path)
-        .map_err(|e| format!("open {}: {e}", db_path.display()))?;
-    let has_table: i64 = conn
+        .map_err(|e| format!("open state.db: {e}"))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
+    let has_sessions: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sessions'",
             [],
             |r| r.get(0),
         )
-        .unwrap_or(0);
-    if has_table == 0 {
-        return Ok(0);
+        .map_err(|e| format!("inspect state.db: {e}"))?;
+    if has_sessions == 0 {
+        return Ok(Vec::new());
     }
-    let count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
-        .map_err(|e| format!("count sessions {}: {e}", db_path.display()))?;
-    Ok(count.max(0) as u64)
+    let has_messages: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='messages'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let mut ids = Vec::new();
+    if has_messages > 0 {
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT s.id FROM sessions s INNER JOIN messages m ON m.session_id = s.id ORDER BY s.id")
+            .map_err(|e| format!("query non-ghost sessions: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("read non-ghost sessions: {e}"))?;
+        for row in rows {
+            ids.push(row.map_err(|e| format!("row: {e}"))?);
+        }
+    } else {
+        let mut stmt = conn
+            .prepare("SELECT id FROM sessions WHERE COALESCE(message_count, 0) > 0 ORDER BY id")
+            .map_err(|e| format!("query sessions: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("read sessions: {e}"))?;
+        for row in rows {
+            ids.push(row.map_err(|e| format!("row: {e}"))?);
+        }
+    }
+    Ok(ids)
 }
 
 fn count_master_vault_non_cards(config: &Config) -> Option<u64> {
@@ -615,23 +758,35 @@ fn count_master_vault_non_cards(config: &Config) -> Option<u64> {
     Some(n as u64)
 }
 
-fn load_latest_backup_manifest(config: &Config) -> Option<serde_json::Value> {
-    let backups_dir = PathBuf::from(config.data_dir()).join("backups");
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&backups_dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_dir()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("pre-rust-agent-"))
-        })
-        .collect();
-    dirs.sort();
-    let latest = dirs.pop()?;
-    let raw = std::fs::read_to_string(latest.join("manifest.json")).ok()?;
-    serde_json::from_str(&raw).ok()
+fn load_backup_manifest(config: &Config, explicit_dir: Option<&Path>) -> Result<serde_json::Value, String> {
+    let target_dir = if let Some(dir) = explicit_dir {
+        dir.to_path_buf()
+    } else {
+        let backups_dir = PathBuf::from(config.data_dir()).join("backups");
+        let mut dirs: Vec<PathBuf> = std::fs::read_dir(&backups_dir)
+            .map_err(|e| format!("missing backup directory: {e}"))?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("pre-rust-agent-"))
+            })
+            .collect();
+        dirs.sort();
+        dirs.pop().ok_or_else(|| "no pre-rust-agent backup manifest found".to_string())?
+    };
+    let mpath = target_dir.join("manifest.json");
+    let raw = std::fs::read_to_string(&mpath)
+        .map_err(|e| format!("backup manifest missing/unreadable: {e}"))?;
+    serde_json::from_str(&raw).map_err(|e| format!("backup manifest invalid JSON: {e}"))
+}
+
+fn has_user_search_api_key(profile: &super::profile::LoadedProfile) -> bool {
+    crate::no_nous::USER_SEARCH_KEY_ENVS
+        .iter()
+        .any(|k| profile.env.get(*k).is_some_and(|v| !v.trim().is_empty()))
 }
 
 fn search_result_has_hits(raw_json: &str) -> bool {
@@ -650,52 +805,88 @@ fn search_result_has_hits(raw_json: &str) -> bool {
     false
 }
 
-/// Post-switch verification checks (Alex 11/12 / `retours-mesures-etape3e.md`):
-/// verifies (1) conversations intact in SQLite (+ live `/v1/threads`), (2) vault readable & intact
-/// via live `/v1/vault` (or direct `Vault::list` when `check_bridge_http` is false), (3) tools
-/// initialized for every agent (builtin + bridge MCP tools), and (4) live FR & EN web search.
+/// Post-switch verification checks (Alex 11/12 + relecture B3/D1/D2/D3):
+/// 1. Requires valid pre-switch `manifest.json` from `backup_dir` (D2 — never silently skips baseline!).
+/// 2. Live bridge HTTP (D1 + B3): `/health` must report `engine == "rust"` and `engine_ready == true`,
+///    `/v1/engine/probe` must execute a real short turn inside the running Rust engine, `/v1/agents`,
+///    `/v1/threads` and `/v1/vault` must answer HTTP 200 with vault count >= baseline.
+/// 3. Conversations (D2 + D3): every pre-switch non-ghost conversation ID must still be present in `state.db`
+///    (and `PRAGMA quick_check == "ok"`), immune to empty ghost sweeping 20 s after start.
+/// 4. Search (D3): for local SearXNG, verifies `/healthz` == 200, `/` == 404, and FR/EN Wikipedia JSON queries
+///    (avoiding datacenter Google/Bing/DDG CAPTCHA storms when a wave updates multiple places simultaneously);
+///    for a user's own search API key, verifies via their configured provider.
 pub async fn verify_post_switch(
     cfg: &Config,
     check_search: bool,
     check_bridge_http: bool,
+    backup_dir: Option<&Path>,
 ) -> Result<serde_json::Value, String> {
     if !cfg.hermes.rust_agent {
         return Err("rust_agent is not enabled in bridge.toml".into());
     }
-    let manifest = load_latest_backup_manifest(cfg);
-    let baseline_sessions = manifest
-        .as_ref()
-        .and_then(|m| m.get("session_counts"))
-        .and_then(|v| v.as_object());
-    let baseline_vault = manifest
-        .as_ref()
-        .and_then(|m| m.get("vault_non_card_count"))
-        .and_then(|v| v.as_u64());
+    let manifest = load_backup_manifest(cfg, backup_dir)?;
+    let baseline_session_ids = manifest.get("session_ids").and_then(|v| v.as_object());
+    let baseline_sessions = manifest.get("session_counts").and_then(|v| v.as_object());
+    let baseline_vault = manifest.get("vault_non_card_count").and_then(|v| v.as_u64());
 
     let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|e| format!("http client: {e}"))?;
 
-    // 1. Live bridge HTTP: /health, /v1/agents, /v1/threads, /v1/vault
-    let (vault_checked, vault_count) = if check_bridge_http {
+    // 1. Live bridge HTTP: /health (must declare engine == "rust" & engine_ready == true!),
+    //    /v1/engine/probe (real live short turn inside running bridge!), /v1/agents, /v1/threads, /v1/vault
+    let (vault_checked, vault_count, live_probe) = if check_bridge_http {
         let base = format!("http://127.0.0.1:{}", cfg.port);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        let mut healthy = false;
+        let mut last_health_err = String::from("not reachable");
+        let mut rust_ready = false;
         while std::time::Instant::now() < deadline {
             if let Ok(r) = http.get(format!("{base}/health")).send().await {
                 if r.status().is_success() {
-                    healthy = true;
-                    break;
+                    if let Ok(hbody) = r.json::<serde_json::Value>().await {
+                        let eng = hbody.get("engine").and_then(|v| v.as_str()).unwrap_or("");
+                        let ready = hbody.get("engine_ready").and_then(|v| v.as_bool()).unwrap_or(false);
+                        if eng == "rust" && ready {
+                            rust_ready = true;
+                            break;
+                        }
+                        last_health_err = format!("engine={eng:?} engine_ready={ready}");
+                    } else {
+                        last_health_err = "invalid /health JSON".into();
+                    }
+                } else {
+                    last_health_err = format!("HTTP {}", r.status());
                 }
             }
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }
-        if !healthy {
-            return Err(format!("bridge not healthy at {base}/health within 20s"));
+        if !rust_ready {
+            return Err(format!("bridge not ready in rust mode within 20s ({last_health_err})"));
         }
 
         let auth = format!("Bearer {}", cfg.bridge_key);
+        let probe_resp = http
+            .get(format!("{base}/v1/engine/probe"))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .map_err(|e| format!("GET /v1/engine/probe failed: {e}"))?;
+        if !probe_resp.status().is_success() {
+            let status = probe_resp.status();
+            let detail = probe_resp.text().await.unwrap_or_default();
+            return Err(format!("engine probe failed (HTTP {status}): {}", detail.chars().take(120).collect::<String>()));
+        }
+        let probe_body: serde_json::Value = probe_resp
+            .json()
+            .await
+            .map_err(|e| format!("GET /v1/engine/probe invalid JSON: {e}"))?;
+        if probe_body.get("ok").and_then(|v| v.as_bool()) != Some(true)
+            || probe_body.get("engine").and_then(|v| v.as_str()) != Some("rust")
+        {
+            return Err(format!("engine probe did not confirm rust ok: {probe_body}"));
+        }
+
         let agents_resp = http
             .get(format!("{base}/v1/agents"))
             .header("Authorization", &auth)
@@ -715,6 +906,10 @@ pub async fn verify_post_switch(
         if !threads_resp.status().is_success() {
             return Err(format!("GET /v1/threads returned HTTP {}", threads_resp.status()));
         }
+        let _threads_json: serde_json::Value = threads_resp
+            .json()
+            .await
+            .map_err(|e| format!("GET /v1/threads invalid JSON: {e}"))?;
 
         let vault_resp = http
             .get(format!("{base}/v1/vault"))
@@ -737,9 +932,9 @@ pub async fn verify_post_switch(
             .iter()
             .filter(|it| it.get("kind").and_then(|v| v.as_str()) != Some("payment"))
             .count() as u64;
-        (true, count)
+        (true, count, Some(probe_body))
     } else if let Some(n) = count_master_vault_non_cards(cfg) {
-        (true, n)
+        (true, n, None)
     } else {
         return Err("master vault could not be opened".into());
     };
@@ -752,7 +947,7 @@ pub async fn verify_post_switch(
         }
     }
 
-    // 2. Conversations + 3. Tools for every configured agent
+    // 2. Conversations (non-ghost IDs) + 3. Tools for every configured agent
     let mut conv_report = serde_json::Map::new();
     let mut tools_report = serde_json::Map::new();
     let mut first_profile = None;
@@ -769,19 +964,37 @@ pub async fn verify_post_switch(
                 return Err(format!("agent {} state.db integrity failed: {integrity}", agent.name));
             }
         }
-        let count = count_sqlite_sessions(&db_path)?;
-        if let Some(min_count) = baseline_sessions
+        let current_ids = non_ghost_session_ids(&db_path)?;
+        let current_set: std::collections::HashSet<&str> = current_ids.iter().map(String::as_str).collect();
+        if let Some(expected_arr) = baseline_session_ids
+            .and_then(|m| m.get(&agent.name))
+            .and_then(|v| v.as_array())
+        {
+            let missing: Vec<&str> = expected_arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .filter(|id| !current_set.contains(id))
+                .collect();
+            if !missing.is_empty() {
+                return Err(format!(
+                    "agent {} lost {} conversation(s) after switch",
+                    agent.name,
+                    missing.len()
+                ));
+            }
+        } else if let Some(min_count) = baseline_sessions
             .and_then(|m| m.get(&agent.name))
             .and_then(|v| v.as_u64())
         {
-            if count < min_count {
+            if (current_ids.len() as u64) < min_count {
                 return Err(format!(
-                    "agent {} lost conversations: {count} < pre-switch {min_count}",
-                    agent.name
+                    "agent {} lost conversations: {} < pre-switch {min_count}",
+                    agent.name,
+                    current_ids.len()
                 ));
             }
         }
-        conv_report.insert(agent.name.clone(), json!(count));
+        conv_report.insert(agent.name.clone(), json!(current_ids.len()));
 
         let profile = super::profile::load_profile(cfg, agent);
         let builtins = super::builtin_tools::builtin_tool_defs(&profile);
@@ -806,7 +1019,10 @@ pub async fn verify_post_switch(
         }
     }
 
-    // 4. FR + EN web search through the Rust runtime path
+    // 4. Wave-safe FR + EN search check (D3):
+    //    - Local SearXNG: /healthz == 200, / == 404 (UI blocked), and FR+EN queries via `engines=wikipedia`
+    //      (avoids triggering Google/Yahoo/Bing/DDG datacenter CAPTCHA storms during multi-place waves!)
+    //    - User's own API key: verifies via their configured provider.
     let mut search_report = json!({"skipped": true});
     if check_search {
         let profile = match first_profile {
@@ -816,28 +1032,72 @@ pub async fn verify_post_switch(
                 super::profile::load_profile(cfg, &dummy)
             }
         };
-        let mut checks = Vec::new();
-        for (lang, q) in [
-            ("fr-FR", "Tour Eiffel histoire Paris"),
-            ("en-US", "Python asyncio documentation"),
-        ] {
-            let mut args = serde_json::Map::new();
-            args.insert("query".into(), json!(q));
-            args.insert("limit".into(), json!(5));
-            let raw = super::builtin_tools::exec_web_search_with_config(&http, cfg, &profile, &args)
-                .await
-                .map_err(|e| format!("web_search ({lang}) failed: {e}"))?;
-            if !search_result_has_hits(&raw) {
-                return Err(format!("web_search ({lang}) returned 0 usable results"));
+        if has_user_search_api_key(&profile) {
+            let mut checks = Vec::new();
+            for (lang, q) in [("fr-FR", "Tour Eiffel Paris"), ("en-US", "Python asyncio")] {
+                let mut args = serde_json::Map::new();
+                args.insert("query".into(), json!(q));
+                args.insert("limit".into(), json!(3));
+                let raw = super::builtin_tools::exec_web_search_with_config(&http, cfg, &profile, &args)
+                    .await
+                    .map_err(|e| format!("web_search ({lang}) failed: {e}"))?;
+                if !search_result_has_hits(&raw) {
+                    return Err(format!("web_search ({lang}) returned 0 usable results"));
+                }
+                checks.push(json!({"lang": lang, "ok": true}));
             }
-            checks.push(json!({"lang": lang, "ok": true}));
+            search_report = json!({"ok": true, "mode": "user_key", "checks": checks});
+        } else {
+            let base = cfg.search.url.trim().trim_end_matches('/');
+            if base.is_empty() || cfg.search.backend.eq_ignore_ascii_case("off") {
+                return Err("local search is disabled or unconfigured".into());
+            }
+            let hz = http
+                .get(format!("{base}/healthz"))
+                .send()
+                .await
+                .map_err(|e| format!("local SearXNG /healthz unreachable: {e}"))?;
+            if !hz.status().is_success() {
+                return Err(format!("local SearXNG /healthz returned HTTP {}", hz.status()));
+            }
+            let ui = http
+                .get(format!("{base}/"))
+                .send()
+                .await
+                .map_err(|e| format!("local SearXNG UI check failed: {e}"))?;
+            if ui.status().is_success() {
+                return Err(format!("local SearXNG visual UI unexpectedly returned HTTP {}", ui.status()));
+            }
+            let mut checks = Vec::new();
+            for (lang, q) in [("fr-FR", "Tour Eiffel"), ("en-US", "Python programming language")] {
+                let resp = http
+                    .get(format!("{base}/search"))
+                    .query(&[
+                        ("q", q),
+                        ("format", "json"),
+                        ("language", lang),
+                        ("engines", "wikipedia"),
+                    ])
+                    .send()
+                    .await
+                    .map_err(|e| format!("local SearXNG ({lang}) failed: {e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!("local SearXNG ({lang}) returned HTTP {}", resp.status()));
+                }
+                let raw = resp.text().await.map_err(|e| format!("local SearXNG read: {e}"))?;
+                if !search_result_has_hits(&raw) {
+                    return Err(format!("local SearXNG ({lang}) returned 0 usable results"));
+                }
+                checks.push(json!({"lang": lang, "ok": true}));
+            }
+            search_report = json!({"ok": true, "mode": "local_searxng", "checks": checks});
         }
-        search_report = json!({"ok": true, "checks": checks});
     }
 
     Ok(json!({
         "ok": true,
         "bridge_http": check_bridge_http,
+        "live_probe": live_probe,
         "vault": {"checked": vault_checked, "non_card_items": vault_count},
         "conversations": conv_report,
         "tools": tools_report,
@@ -845,9 +1105,10 @@ pub async fn verify_post_switch(
     }))
 }
 
-/// CLI entrypoint for `bipbridge rust-verify [--config <path>] [--check-search | --skip-search] [--skip-bridge-http]`.
+/// CLI entrypoint for `bipbridge rust-verify [--config <path>] [--backup-dir <dir>] [--check-search | --skip-search] [--skip-bridge-http]`.
 pub fn cli_verify(args: &[String]) -> i32 {
     let mut cfg_arg: Option<String> = None;
+    let mut backup_dir_arg: Option<String> = None;
     let mut check_search = true;
     let mut check_bridge_http = true;
     let mut i = 0;
@@ -855,6 +1116,10 @@ pub fn cli_verify(args: &[String]) -> i32 {
         match args[i].as_str() {
             "--config" if i + 1 < args.len() => {
                 cfg_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--backup-dir" if i + 1 < args.len() => {
+                backup_dir_arg = Some(args[i + 1].clone());
                 i += 2;
             }
             "--check-search" => {
@@ -887,7 +1152,12 @@ pub fn cli_verify(args: &[String]) -> i32 {
             return 1;
         }
     };
-    match rt.block_on(verify_post_switch(&cfg, check_search, check_bridge_http)) {
+    match rt.block_on(verify_post_switch(
+        &cfg,
+        check_search,
+        check_bridge_http,
+        backup_dir_arg.as_deref().map(Path::new),
+    )) {
         Ok(report) => {
             println!("{}", serde_json::to_string(&report).unwrap_or_default());
             0
