@@ -813,16 +813,14 @@ def finish(inst: Install, machine: Machine, runner: hermes.Runner, args, steps, 
             dry=runner.dry,
             runner=runner,
             system_os="Darwin" if machine.system == "macos" else "Linux",
-            say=lambda m: say(
-                ui.done(m)
-                if any(k in m.lower() for k in ("ready", "using server", "already up to date", "already running"))
-                else ui.note(m)
-            ),
+            say=lambda _: None,
         )
-        if not runner.dry and search_res.get("status") in ("failed", "shared_system_unhealthy", "port_in_use"):
-            search_ok = False
-            search_error = str(search_res.get("message") or f"local web search failed ({search_res.get('status')})")
-            say(ui.fail(search_error))
+        search_ok, search_error, search_line = format_install_search_step(search_res, dry=runner.dry)
+        if search_line:
+            say(search_line)
+        if not runner.dry and search_res.get("config_changed"):
+            # Per-account port changed after initial bridge.toml write: restart bridge so it uses the new port.
+            start_service(machine.system, label, path, runner)
     if inst.browser:
         step(next(steps), total, "Your agents' visible browser")
         say(ui.note("Preparing its image: Chrome, its desktop and the server that drives it (stealth-browser-mcp, fetched "
@@ -863,6 +861,22 @@ def publish_on_tailnet(inst: Install, machine: Machine, runner: hermes.Runner, a
         say("  Publishing was refused: ask the machine's administrator to run:")
         for command in commands:
             say(f"    sudo {command}")
+
+
+def format_install_search_step(res: dict, *, dry: bool = False) -> Tuple[bool, Optional[str], Optional[str]]:
+    """N2-bis: classify `ensure_local_search` result by its structured `status` (never substring matching
+    `'ready'`). Returns `(search_ok, search_error, line_to_print_now)`. Hard failures return `line_to_print_now=None`
+    because `checks_and_end` prints the failure once at the end."""
+    from . import search as local_search
+    status = str(res.get("status") or "")
+    msg = str(res.get("message") or "").strip()
+    if dry and status == "dry_run":
+        return True, None, (ui.done(msg) if msg else None)
+    if status in local_search.SEARCH_OK_STATUSES:
+        return True, None, (ui.done(msg) if (msg and status != "unchanged") else None)
+    if not dry and status in ("failed", "shared_system_unhealthy", "port_in_use"):
+        return False, (msg or f"local web search failed ({status})"), None
+    return True, None, (ui.note(msg) if msg else None)
 
 
 def _probe_rust_engine(port: int, bridge_key: str, *, timeout: float = 15.0) -> Tuple[bool, str]:
@@ -911,8 +925,12 @@ def checks_and_end(
                 probe_ok, probe_err = _probe_rust_engine(inst.ports.bridge, inst.bridge_key)
             engine_ok = bridge_ok and probe_ok
             for agent in inst.agents:
-                state = "is ready" if engine_ok else f"failed engine check ({probe_err})"
-                say((ui.done if engine_ok else ui.fail)(f"{agent.display_name} {state}."))
+                if engine_ok and search_ok:
+                    say(ui.done(f"{agent.display_name} is ready."))
+                elif engine_ok:
+                    say(ui.note(f"{agent.display_name} answered the engine check, but local web search is not ready."))
+                else:
+                    say(ui.fail(f"{agent.display_name} failed engine check ({probe_err})."))
             if not engine_ok:
                 failed = True
             if not search_ok:

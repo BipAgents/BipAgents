@@ -1088,7 +1088,11 @@ pub async fn from_spare(
     let _ = std::fs::remove_file(folder.join(MAKING_MARK)); // a spare made before its mark was taken off at the pool
     let agent = spare.agent(&config, &planned.name);
     let files = started.elapsed();
-    wait_served(http, &agent, true).await?;
+    if crate::agent_runtime::is_enabled(Some(&config), &agent.name) {
+        ensure_rust_served(&config, &agent, true)?;
+    } else {
+        wait_served(http, &agent, true).await?;
+    }
     let served = started.elapsed();
     let entry = crate::agent_prepare::Entry {
         id: agent.name.clone(),
@@ -1176,7 +1180,7 @@ pub async fn make_spares(
         let cfg = config.clone();
         async move {
             ready?;
-            if cfg.hermes.rust_agent {
+            if crate::agent_runtime::is_enabled(Some(&cfg), &agent.name) {
                 ensure_rust_served(&cfg, agent, false)
             } else {
                 wait_served(http, agent, false).await
@@ -1193,7 +1197,7 @@ pub async fn make_spares(
             let agent = mount_uploads(shared, &agent, run, false).await?;
             give_tools(&config, &agent, run).await?;
             // its tools listed now, not at the gateway's next tick (hermes_control.rs): no restart for them
-            if !config.hermes.rust_agent {
+            if !crate::agent_runtime::is_enabled(Some(&config), &agent.name) {
                 crate::agent_pool::yield_to_takes().await;
                 crate::hermes_control::reload_mcp(&config, &agent).await;
             }
@@ -1209,7 +1213,9 @@ pub async fn make_spares(
     }
     // Their tools listed before anyone takes them: one wait for the batch, one restart at most (all agents idle).
     let sessions = &crate::mcp_sessions::SESSIONS;
-    if made.first().is_some_and(|first| sessions.others_listed(&first.name)) {
+    if !crate::agent_runtime::all_agents_enabled(&config)
+        && made.first().is_some_and(|first| sessions.others_listed(&first.name))
+    {
         let waited = std::time::Instant::now();
         while made.iter().any(|a| !sessions.has_listed(&a.name)) && waited.elapsed().as_secs_f64() < TOOLS_LISTED_SECONDS
         {
@@ -1243,7 +1249,7 @@ pub async fn make_profile(
     let started = std::time::Instant::now();
     prepare_profile(shared, planned, &agent, run, resume).await?;
     let prepared = started.elapsed();
-    let rust_mode = shared.get().hermes.rust_agent;
+    let rust_mode = crate::agent_runtime::is_enabled(Some(&shared.get()), &agent.name);
     if rust_mode {
         ensure_rust_served(&shared.get(), &agent, true)?;
     } else {
@@ -1285,13 +1291,14 @@ pub async fn make_profiles(
     }
     let prepared: Vec<anyhow::Result<()>> =
         futures::stream::iter(preparing).buffered(PREPARED_TOGETHER).collect().await;
-    let rust_mode = shared.get().hermes.rust_agent;
+    let rust_mode = crate::agent_runtime::all_agents_enabled(&shared.get());
     let mut serving: Vec<BoxFuture<'_, anyhow::Result<()>>> = Vec::new();
     for ((_, agent), ready) in items.iter().zip(prepared) {
         serving.push(Box::pin(async move {
             ready?;
-            if rust_mode {
-                ensure_rust_served(&shared.get(), agent, true)
+            let cfg = shared.get();
+            if crate::agent_runtime::is_enabled(Some(&cfg), &agent.name) {
+                ensure_rust_served(&cfg, agent, true)
             } else {
                 wait_served(http, agent, true).await
             }
@@ -1331,14 +1338,18 @@ async fn prepare_profile(
     let folder = PathBuf::from(install_home(&config)).join("profiles").join(&profile);
     let made = resume && folder.join("config.yaml").is_file();
     let started = std::time::Instant::now();
+    let family =
+        crate::family_agent::is_family(&config, &profile) || crate::project_agent::is_project(&config, &profile);
+    let strip_disk = !install.isolated || family;
     // The hub's (default profile's) model and settings, never another agent's: cloning the active profile would copy
     // its MCP servers and peer keys. Its own key, its personality.
     if !made {
-        if install.rust_agent {
-            crate::profile_files::create_profile_native(
+        if crate::agent_runtime::is_enabled(Some(&config), &profile) {
+            crate::profile_files::create_profile_native_for(
                 Path::new(&install_home(&config)),
                 &profile,
                 &planned.description,
+                strip_disk,
             )?;
         } else {
             // `--description=…` in one argument: a role typed « -budget » (or « --help ») is never read as an option
@@ -1362,11 +1373,9 @@ async fn prepare_profile(
     // The family's agent (family_agent.rs): never anything that reads the place's disk or drives a browser with
     // someone's logins, sandboxed or not.
     // A project agent (project_agent.rs) the same: shown to friends, it reaches nobody's files.
-    let family =
-        crate::family_agent::is_family(&config, &profile) || crate::project_agent::is_project(&config, &profile);
-    if (!install.isolated || family) && !disk_tools_off(&folder) {
-        if install.rust_agent {
-            crate::profile_files::set_toolsets(&folder, &[], &strings(&DISK_TOOLS))?;
+    if strip_disk && (!disk_tools_off(&folder) || crate::profile_files::hands_off(&folder)) {
+        if crate::agent_runtime::is_enabled(Some(&config), &profile) {
+            crate::profile_files::set_toolsets_for(&config, &profile, &folder, &[], &strings(&DISK_TOOLS))?;
         } else {
             // Same account as this bridge and no sandbox: nothing that reads the disk until the person turns it on (a
             // clone of a hub that has them off already has them off: no `hermes` command, 0.6 s measured 26/11)
@@ -1450,6 +1459,9 @@ pub const TOOLS_LISTED_SECONDS: f64 = 20.0;
 /// Only where other agents have listed them already: proof this bridge's Hermes connect at once (a Hermes that
 /// lists lazily, or the first agent of an install, is never waited for).
 pub(crate) async fn tools_loaded(shared: &SharedConfig, agents: &[AgentConfig], http: &reqwest::Client, run: &Run) {
+    let config = shared.get();
+    let agents: Vec<AgentConfig> =
+        agents.iter().filter(|a| !crate::agent_runtime::is_enabled(Some(&config), &a.name)).cloned().collect();
     let sessions = &crate::mcp_sessions::SESSIONS;
     let Some(first) = agents.first() else { return };
     if !sessions.others_listed(&first.name) {
@@ -1531,6 +1543,9 @@ async fn restart_hub_when_calm(
     let sessions = &crate::mcp_sessions::SESSIONS;
     let config = shared.get();
     let Some(first) = agents.first() else { return false };
+    if agents.iter().all(|a| crate::agent_runtime::is_enabled(Some(&config), &a.name)) {
+        return true;
+    }
     let Some(names) = crate::agent_restart::group_calm(&config, first).await else { return false };
     let new: Vec<&str> = agents.iter().map(|a| a.name.as_str()).collect();
     tracing::info!(target: "bipbridge::agents", agents = %new.join(","), "new agents without their tools: the hub's gateway restarted, all calm");
@@ -1582,7 +1597,7 @@ pub fn public_agent_url(config: &Config, profile: &str) -> Option<String> {
 
 /// Native Rust equivalent of [`wait_served`]: initializes the profile's `state.db` and, when `bot_chat` is
 /// requested, ensures its permanent « Bot Chat » session exists — without polling a Hermes HTTP gateway.
-fn ensure_rust_served(config: &Config, agent: &AgentConfig, bot_chat: bool) -> anyhow::Result<()> {
+pub(crate) fn ensure_rust_served(config: &Config, agent: &AgentConfig, bot_chat: bool) -> anyhow::Result<()> {
     let (pdir, _) = crate::agent_runtime::profile::resolve_profile_dir(config, agent);
     let db = crate::agent_runtime::state_db::StateDb::open(&pdir)
         .map_err(|e| anyhow::anyhow!("state.db init failed for {}: {e}", agent.name))?;
@@ -1746,7 +1761,11 @@ pub async fn claim_profile(
         public_url: public_agent_url(&config, name),
         ..AgentConfig::default()
     };
-    wait_served(http, &agent, true).await?;
+    if crate::agent_runtime::is_enabled(Some(&config), &agent.name) {
+        ensure_rust_served(&config, &agent, true)?;
+    } else {
+        wait_served(http, &agent, true).await?;
+    }
     agent = with_browser(&config, agent, run).await;
     agent = mount_uploads(shared, &agent, run, false).await?;
     if let Some(path) = config.source_path.as_deref() {
@@ -1946,7 +1965,7 @@ pub async fn mount_uploads(
 /// one, else Hermes' own command in its HERMES_HOME), or the hub's (cloud_setup's `restart_command`). The hub's
 /// gateway serves all its agents: they all restart.
 pub async fn restart_gateway(config: &Config, agent: &AgentConfig, run: &Run) -> anyhow::Result<()> {
-    if config.hermes.rust_agent {
+    if crate::agent_runtime::is_enabled(Some(config), &agent.name) {
         return Ok(());
     }
     // a message that finds it down in the next moments waits in line (threads/send.rs), never « isn't answering »
@@ -2543,30 +2562,39 @@ pub fn record_floored_none(folder: &Path) -> anyhow::Result<()> {
 }
 
 /// Native Rust replacement for `GET <agent.hermes_url>/v1/toolsets` in `read_settings` when `rust_agent = true`.
-/// Evaluates every built-in toolset against the profile's `is_toolset_allowed` gate (plus bridge routines for `cronjob`)
-/// without contacting a Hermes HTTP gateway.
+/// Exposes ONLY toolsets that the Rust runtime actually implements (D2/D-b: no unimplemented `tts` tile,
+/// canonical `image_gen` name matching Hermes & `tool_asks.rs`, and accurate `configured` flags so the app never
+/// shows an inert switch).
 fn rust_toolsets_view(config: &Config, agent: &AgentConfig) -> Vec<Value> {
     let prof = crate::agent_runtime::profile::load_profile(config, agent);
-    let defs: &[(&str, &str, &str)] = &[
-        ("web", "Web", "Search the public web and read pages"),
-        ("memory", "Memory", "Remember facts across conversations"),
-        ("clarify", "Clarify", "Ask clarifying questions"),
-        ("todo", "Todo", "Track multi-step tasks"),
-        ("terminal", "Terminal", "Run commands in the agent sandbox"),
-        ("file", "Files", "Read and edit files in the sandbox"),
-        ("code_execution", "Code execution", "Run code in the sandbox"),
-        ("browser", "Browser", "Browse websites"),
-        ("skills", "Skills", "Read and manage agent skills"),
-        ("vision", "Vision", "Analyze images"),
-        ("image_generation", "Image generation", "Generate images"),
-        ("tts", "Text-to-Speech", "Speak text aloud"),
-        ("delegation", "Delegation", "Delegate sub-tasks"),
-        ("cronjob", "Routines", "Scheduled routines"),
+    let has_browser = config.browser.enabled
+        || prof.browser_vault_only
+        || agent.desktop_vnc.as_deref().is_some_and(|s| !s.is_empty());
+    let has_vision = prof.model.supports_vision || prof.vision_model.is_some();
+    let has_image = prof.image_endpoint.is_some();
+    let defs: &[(&str, &str, &str, bool)] = &[
+        ("web", "Web", "Search the public web and read pages", true),
+        ("memory", "Memory", "Remember facts across conversations", true),
+        ("session_search", "Past conversations", "Search past conversations", true),
+        ("clarify", "Clarify", "Ask clarifying questions", true),
+        ("todo", "Todo", "Track multi-step tasks", true),
+        ("terminal", "Terminal", "Run commands in the agent sandbox", true),
+        ("file", "Files", "Read and edit files in the sandbox", true),
+        ("code_execution", "Code execution", "Run code in the sandbox", true),
+        ("browser", "Browser", "Browse websites", has_browser),
+        ("skills", "Skills", "Read and manage agent skills", true),
+        ("vision", "Vision", "Analyze images", has_vision),
+        ("image_gen", "Image generation", "Generate images", has_image),
+        ("delegation", "Delegation", "Delegate sub-tasks", true),
+        ("cronjob", "Routines", "Scheduled routines", true),
     ];
     defs.iter()
-        .map(|(name, label, desc)| {
+        .map(|(name, label, desc, configured)| {
             let enabled = if *name == crate::tool_diet::CRON_TOOLSET {
                 crate::routines::enabled(config, &agent.name)
+            } else if *name == "image_gen" {
+                crate::agent_runtime::builtin_tools::is_toolset_allowed(&prof, "image_gen")
+                    || crate::agent_runtime::builtin_tools::is_toolset_allowed(&prof, "image_generation")
             } else {
                 crate::agent_runtime::builtin_tools::is_toolset_allowed(&prof, name)
             };
@@ -2575,7 +2603,7 @@ fn rust_toolsets_view(config: &Config, agent: &AgentConfig) -> Vec<Value> {
                 "label": label,
                 "description": desc,
                 "enabled": enabled,
-                "configured": true,
+                "configured": configured,
             })
         })
         .collect()
@@ -2595,7 +2623,7 @@ pub async fn read_settings(config: &Config, agent: &AgentConfig, http: &reqwest:
                          "answer_style": crate::answer_style::view(agent),
                          "protected": true, "services": []})));
     }
-    let toolsets: Vec<Value> = if config.hermes.rust_agent {
+    let toolsets: Vec<Value> = if crate::agent_runtime::is_enabled(Some(config), &agent.name) {
         rust_toolsets_view(config, agent)
     } else {
         let resp = http
@@ -2804,9 +2832,15 @@ pub async fn write_settings(
             disables = names;
         }
     }
-    if config.hermes.rust_agent {
+    if crate::agent_runtime::is_enabled(Some(&config), &agent.name) {
         if !enables.is_empty() || !disables.is_empty() {
-            crate::profile_files::set_toolsets(&profile_folder(&config, agent), &enables, &disables)?;
+            crate::profile_files::set_toolsets_for(
+                &config,
+                &agent.name,
+                &profile_folder(&config, agent),
+                &enables,
+                &disables,
+            )?;
         }
     } else {
         let env = env_of(&[("HERMES_HOME", &home_root(&config, agent))]);
@@ -3626,5 +3660,204 @@ mod tests {
         assert_eq!(line_key("  voice = \"x\""), "voice");
         assert_eq!(line_key("# a = b"), "");
         assert_eq!(q("a\"b\\c"), "\"a\\\"b\\\\c\"");
+    }
+
+    fn failing_run() -> Run {
+        std::sync::Arc::new(|args, _env| {
+            Box::pin(async move {
+                panic!("B1 violation: Rust mode must NEVER invoke external hermes/gateway command: {args:?}");
+            })
+        })
+    }
+
+    fn rust_place_config(dir: &Path) -> (Config, SharedConfig) {
+        let home = dir.join("hermes");
+        std::fs::create_dir_all(home.join("profiles")).unwrap();
+        std::fs::write(home.join("config.yaml"), "model:\n  default: test-model\n  provider: openrouter\n").unwrap();
+        std::fs::write(home.join(".env"), "OPENROUTER_API_KEY=sk-test\n").unwrap();
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let cfg_path = dir.join("bridge.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "[bridge]\nport = 18789\n\n[hermes]\nhome = \"{}\"\nhub_url = \"http://127.0.0.1:1\"\nrust_agent = true\n",
+                home.display()
+            ),
+        )
+        .unwrap();
+        let mut config = Config::with_key("test-key");
+        config.cloud = true;
+        config.source_path = Some(cfg_path.to_string_lossy().into_owned());
+        config.outbox.db_path = data.join("bridge.db").to_string_lossy().into_owned();
+        config.hermes.home = home.to_string_lossy().into_owned();
+        config.hermes.hub_url = "http://127.0.0.1:1".into(); // unreachable: any wait_served HTTP call fails/hangs
+        config.hermes.rust_agent = true;
+        config.spaces.root = dir.join("spaces").to_string_lossy().into_owned();
+        config.spaces.sandbox = "none".into();
+        let shared = SharedConfig::new(config.clone());
+        (config, shared)
+    }
+
+    /// B1: in Rust mode, `from_spare`, `claim_profile`, `rekey_model`, `tools_loaded`, `restart_gateway`,
+    /// `Spaces::move_agent_keeping_hub`, and `Spaces::copy_back` MUST NEVER invoke `hermes`/`hermes-gateway`
+    /// or wait on the Hermes HTTP gateway.
+    #[tokio::test]
+    async fn b1_rust_mode_never_waits_for_or_restarts_hermes_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, shared) = rust_place_config(dir.path());
+        let http = reqwest::Client::new();
+        let run = failing_run();
+
+        // 1. Pre-create a spare profile on disk and take it via `from_spare`.
+        let spare_id = "agent_a1b2c3d4";
+        let spare_dir = PathBuf::from(&config.hermes.home).join("profiles").join(spare_id);
+        std::fs::create_dir_all(&spare_dir).unwrap();
+        std::fs::write(spare_dir.join("config.yaml"), "model:\n  default: test-model\n").unwrap();
+        std::fs::write(spare_dir.join(".env"), "API_SERVER_KEY=spare-key\n").unwrap();
+        std::fs::write(spare_dir.join("profile.yaml"), "name: agent_a1b2c3d4\n").unwrap();
+        let spare = crate::agent_pool::Spare {
+            id: spare_id.into(),
+            key: "spare-key".into(),
+            ..Default::default()
+        };
+        let planned = PlannedAgent {
+            profile: spare_id.into(),
+            name: "Max".into(),
+            soul: "You are Max.".into(),
+            description: "Finance".into(),
+        };
+        let t0 = std::time::Instant::now();
+        let taken = from_spare(&shared, &planned, spare, &http, &run).await.expect("from_spare must succeed in Rust mode");
+        assert!(t0.elapsed() < Duration::from_secs(2), "from_spare took too long: {:?}", t0.elapsed());
+        assert_eq!(taken.name, spare_id);
+        assert!(spare_dir.join("state.db").is_file(), "ensure_rust_served must init state.db");
+
+        // 2. `claim_profile` on an unclaimed profile on disk: zero gateway wait, zero CLI.
+        let unclaimed_dir = PathBuf::from(&config.hermes.home).join("profiles").join("coach");
+        std::fs::create_dir_all(&unclaimed_dir).unwrap();
+        std::fs::write(unclaimed_dir.join("config.yaml"), "model:\n  default: test-model\n").unwrap();
+        std::fs::write(unclaimed_dir.join("profile.yaml"), "description: Coach\n").unwrap();
+        let t1 = std::time::Instant::now();
+        let claimed = claim_profile(&shared, "coach", Some("Coach"), &http, &run)
+            .await
+            .expect("claim_profile must succeed in Rust mode");
+        assert!(t1.elapsed() < Duration::from_secs(2), "claim_profile took too long: {:?}", t1.elapsed());
+        assert_eq!(claimed.name, "coach");
+        assert!(unclaimed_dir.join("state.db").is_file());
+
+        // 3. `rekey_model`: rewrites files, NEVER restarts hermes-gateway.
+        let choice = crate::cloud_setup::ModelChoice {
+            provider: "openrouter".into(),
+            name: "test-model-2".into(),
+            key: "sk-rekeyed".into(),
+            base_url: None,
+            vision: false,
+        };
+        crate::cloud_setup::rekey_model(&shared, &choice, run.clone())
+            .await
+            .expect("rekey_model must succeed without restarting gateway in Rust mode");
+
+        // 4. `restart_gateway` and `tools_loaded` and `agent_restart::enabled`: all no-ops in Rust mode.
+        restart_gateway(&shared.get(), &claimed, &run).await.unwrap();
+        tools_loaded(&shared, std::slice::from_ref(&claimed), &http, &run).await;
+        assert!(!crate::agent_restart::enabled(&shared.get()));
+        assert!(!crate::hermes_control::reload_mcp(&shared.get(), &claimed).await);
+
+        // 5. `Spaces::move_agent_keeping_hub` & `copy_back`: zero Hermes gateway unit/plist, zero 120s HTTP wait.
+        let spaces = crate::spaces::Spaces::new(run.clone());
+        let t2 = std::time::Instant::now();
+        let moved = spaces
+            .move_agent_keeping_hub(&shared.get(), &claimed, &http)
+            .await
+            .expect("move_agent_keeping_hub must succeed in Rust mode without Hermes gateway");
+        assert!(t2.elapsed() < Duration::from_secs(2), "move_agent_keeping_hub took too long: {:?}", t2.elapsed());
+        assert!(moved.isolated);
+        assert!(moved.space.is_some());
+        let t3 = std::time::Instant::now();
+        let back = spaces
+            .copy_back(&shared.get(), &moved, &http)
+            .await
+            .expect("copy_back must succeed in Rust mode without wait_served");
+        assert!(t3.elapsed() < Duration::from_secs(2), "copy_back took too long: {:?}", t3.elapsed());
+        assert!(!back.isolated);
+        spaces.remove(&shared.get(), &moved).await.expect("space remove must not call systemctl/launchctl in Rust mode");
+    }
+
+    /// Point 6 + D-b (D2) + D-c:
+    /// - `create_profile_native_for(..., strip_disk_tools=true)` writes `profile.yaml` (D-c) AND strips unsandboxed
+    ///   `DISK_TOOLS` (`terminal`, `file`, `code_execution`, `browser`) inherited from `~/.hermes/config.yaml`;
+    /// - `set_toolsets_for` on a `hands_off` profile leaves `~/.hermes/.../config.yaml` completely untouched while
+    ///   persisting overrides in `<data_dir>/rust-toolsets/<agent>.json` that `load_profile` honors;
+    /// - `rust_toolsets_view` omits unimplemented `tts`, uses canonical `image_gen` (never `image_generation`), and
+    ///   reports `configured: false` for `image_gen` when no image endpoint is configured.
+    #[test]
+    fn point6_db_dc_toolsets_hands_off_profile_yaml_and_rust_tiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut config, _shared) = rust_place_config(dir.path());
+        config.cloud = false;
+        config.hermes.isolated = false;
+        config.hermes.coexist_hermes = true;
+
+        let hub = PathBuf::from(&config.hermes.home);
+        // Simulate a person's `~/.hermes/config.yaml` with unsandboxed terminal/file/image_gen enabled.
+        std::fs::write(
+            hub.join("config.yaml"),
+            "model:\n  default: test-model\n  provider: openrouter\nplatform_toolsets:\n  api_server:\n    - web\n    - memory\n    - terminal\n    - file\n    - code_execution\n    - browser\n    - image_gen\n",
+        )
+        .unwrap();
+
+        // 1. D-c + Point 6: newly created profile strips DISK_TOOLS and writes profile.yaml with description.
+        let new_folder = crate::profile_files::create_profile_native_for(&hub, "nouveau", "Mon coach", true).unwrap();
+        let prof_yaml = std::fs::read_to_string(new_folder.join("profile.yaml")).unwrap();
+        assert!(prof_yaml.contains("Mon coach"), "D-c: profile.yaml must carry description: {prof_yaml}");
+        let new_cfg = std::fs::read_to_string(new_folder.join("config.yaml")).unwrap();
+        for disk in DISK_TOOLS {
+            assert!(!new_cfg.contains(disk), "Point 6: new non-isolated agent must not inherit {disk}: {new_cfg}");
+        }
+
+        // 2. D-b (D2): rust_toolsets_view omits `tts`, uses `image_gen` (enabled from profile), and marks
+        //    `image_gen` configured=false when no image endpoint is set.
+        let agent = AgentConfig {
+            name: "nouveau".into(),
+            hermes_home: Some(new_folder.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let tiles = rust_toolsets_view(&config, &agent);
+        assert!(tiles.iter().all(|t| t["name"] != "tts"), "D2: tts must not appear in Rust tool tiles");
+        assert!(tiles.iter().all(|t| t["name"] != "image_generation"), "D2: canonical name is image_gen");
+        let img = tiles.iter().find(|t| t["name"] == "image_gen").expect("image_gen tile present");
+        assert_eq!(img["enabled"], json!(true), "image_gen must reflect profile's image_gen");
+        assert_eq!(img["configured"], json!(false), "image_gen must be configured=false without image_endpoint");
+
+        // 3. Point 6: `set_toolsets_for` on a `hands_off` profile leaves `~/.hermes/.../config.yaml` untouched
+        //    AND persists overrides in `<data_dir>/rust-toolsets/<agent>.json` that `load_profile` honors!
+        let personal_dir = hub.join("profiles").join("perso");
+        std::fs::create_dir_all(&personal_dir).unwrap();
+        let orig_yaml = "model:\n  default: test-model\nplatform_toolsets:\n  api_server:\n    - web\n    - memory\n    - terminal\n";
+        std::fs::write(personal_dir.join("config.yaml"), orig_yaml).unwrap();
+        crate::profile_files::set_hands_off(Some(hub.clone()));
+        assert!(crate::profile_files::hands_off(&personal_dir));
+
+        let changed = crate::profile_files::set_toolsets_for(
+            &config,
+            "perso",
+            &personal_dir,
+            &["skills".into()],
+            &["terminal".into()],
+        )
+        .unwrap();
+        assert!(changed);
+        // `~/.hermes/profiles/perso/config.yaml` MUST be untouched!
+        assert_eq!(std::fs::read_to_string(personal_dir.join("config.yaml")).unwrap(), orig_yaml);
+
+        let perso = AgentConfig {
+            name: "perso".into(),
+            hermes_home: Some(personal_dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let loaded = crate::agent_runtime::profile::load_profile(&config, &perso);
+        assert!(crate::agent_runtime::builtin_tools::is_toolset_allowed(&loaded, "skills"));
+        assert!(!crate::agent_runtime::builtin_tools::is_toolset_allowed(&loaded, "terminal"));
     }
 }

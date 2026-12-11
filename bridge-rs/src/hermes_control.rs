@@ -75,7 +75,7 @@ pub const SERVED_WAIT: Duration = Duration::from_secs(15);
 /// bridge's tools listed by a new agent's Hermes in a moment, not at the gateway's next tick. Whether it was done (an
 /// older Hermes, or none listening: the bridge's own wait and restart follow, as before).
 pub async fn reload_mcp(config: &Config, agent: &AgentConfig) -> bool {
-    if !config.hermes.enabled() {
+    if !config.hermes.enabled() || crate::agent_runtime::is_enabled(Some(config), &agent.name) {
         return false;
     }
     let home = gateway_home(config, agent);

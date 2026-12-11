@@ -147,6 +147,8 @@ def bridge_toml(inst: Install) -> str:
         lines += ["", "[payments]", "offer_cards = true"]
     if inst.cloud and inst.setup_file and inst.progress_file:
         lines += ["", "[setup]", f"file = {_q(str(inst.setup_file))}", f"progress = {_q(str(inst.progress_file))}"]
+    if not inst.cloud:
+        lines += ["", "[search]", f"url = {_q(f'http://127.0.0.1:{inst.ports.search}')}"]
     for agent in inst.agents:
         uploads = profile_dir(agent.name) / "uploads"
         local = hub_local if agent.root else agent_url(hub_local, agent.name)

@@ -534,6 +534,30 @@ impl Spaces {
     }
 
     async fn service(&self, config: &Config, agent: &str, home: &str, start: bool) -> anyhow::Result<()> {
+        if crate::agent_runtime::is_enabled(Some(config), agent) {
+            if start {
+                // Native Rust runtime serves isolated spaces directly from their folder without a Hermes gateway.
+                return Ok(());
+            }
+            // Stopping a space in Rust mode: only clean up if a legacy Hermes space unit/plist actually exists.
+            let legacy_exists = if cfg!(target_os = "macos") {
+                PathBuf::from(home_dir())
+                    .join("Library")
+                    .join("LaunchAgents")
+                    .join(format!("io.github.bipagents.space.{agent}.plist"))
+                    .exists()
+            } else {
+                PathBuf::from(home_dir())
+                    .join(".config")
+                    .join("systemd")
+                    .join("user")
+                    .join(format!("{}.service", unit_name(agent)))
+                    .exists()
+            };
+            if !legacy_exists {
+                return Ok(());
+            }
+        }
         let spaces = &config.spaces;
         let quoted = shlex_quote(home);
         if let Some(command) = spaces.start.as_deref().filter(|c| !c.is_empty() && start) {
@@ -751,7 +775,7 @@ impl Spaces {
             )?;
             if !has_start && sandbox_available(config) {
                 // Terminal, files, code and the browser's desktop in a container; nothing of the host mounted.
-                if config.hermes.rust_agent {
+                if crate::agent_runtime::is_enabled(Some(config), &agent.name) {
                     crate::profile_files::set_terminal_soon(
                         &root.join("profiles").join(&agent.name),
                         "backend",
@@ -783,22 +807,26 @@ impl Spaces {
                 config.spaces.container_home.clone()
             };
             moved.upload_dir_container = Some(format!("{seen}/profiles/{}/uploads", agent.name));
-            let mut started = false;
-            for _ in 0..120 {
-                let answer = http
-                    .get(format!("{}/v1/capabilities", moved.hermes_url))
-                    .bearer_auth(&agent.hermes_key)
-                    .timeout(Duration::from_secs(3))
-                    .send()
-                    .await;
-                if matches!(&answer, Ok(resp) if resp.status().as_u16() == 200) {
-                    started = true;
-                    break;
+            if crate::agent_runtime::is_enabled(Some(config), &agent.name) {
+                crate::agents_admin::ensure_rust_served(config, &moved, false)?;
+            } else {
+                let mut started = false;
+                for _ in 0..120 {
+                    let answer = http
+                        .get(format!("{}/v1/capabilities", moved.hermes_url))
+                        .bearer_auth(&agent.hermes_key)
+                        .timeout(Duration::from_secs(3))
+                        .send()
+                        .await;
+                    if matches!(&answer, Ok(resp) if resp.status().as_u16() == 200) {
+                        started = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                 }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-            if !started {
-                return Err(SpaceError("the new space did not start".into()).into());
+                if !started {
+                    return Err(SpaceError("the new space did not start".into()).into());
+                }
             }
             Ok((moved, sandboxed))
         }
@@ -819,7 +847,7 @@ impl Spaces {
 
     /// Served by its own gateway now: the hub forgets it.
     pub async fn forget_in_hub(&self, config: &Config, agent: &str) -> anyhow::Result<()> {
-        if config.hermes.rust_agent {
+        if crate::agent_runtime::is_enabled(Some(config), agent) {
             let hub = crate::agents_admin::install_home(config);
             crate::profile_files::delete_profile_native(Path::new(&hub), agent)?;
             return Ok(());
@@ -888,7 +916,12 @@ impl Spaces {
         let _ = std::fs::remove_file(tombstone(config, &agent.name));
         std::fs::rename(&staging, &target)?;
         let back = in_hub_again(config, agent);
-        if let Err(exc) = crate::agents_admin::wait_served_within(http, &back, false, config.spaces.served_within).await {
+        let served = if crate::agent_runtime::is_enabled(Some(config), &agent.name) {
+            crate::agents_admin::ensure_rust_served(config, &back, false)
+        } else {
+            crate::agents_admin::wait_served_within(http, &back, false, config.spaces.served_within).await
+        };
+        if let Err(exc) = served {
             tracing::warn!(agent = %agent.name, error = %exc, "the hub did not serve the agent back: its copy deleted, it stays in its space");
             // Never a delete that waits (`forget_later`): the next try deletes it under the agent's lock
             // (`clear_hub_copy`), or the bridge's next start (own_space_back.rs `settle_journal`), the journal keeping

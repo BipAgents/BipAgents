@@ -2009,8 +2009,14 @@ pub async fn setup_with(
     // The vault's tools ride with Hermes' browser toolset; they act on this Chrome through its DevTools port. Of that
     // toolset the agent keeps only them (`browser.vault_only`, hermes/patches 0007): it browses with its `stealth`
     // tools, in the browser the person watches, never with Hermes' own.
-    if config.hermes.rust_agent {
-        crate::profile_files::set_toolsets(&Path::new(home).join("profiles").join(name), &["browser".into()], &[])?;
+    if crate::agent_runtime::is_enabled(Some(config), name) {
+        crate::profile_files::set_toolsets_for(
+            config,
+            name,
+            &Path::new(home).join("profiles").join(name),
+            &["browser".into()],
+            &[],
+        )?;
     } else {
         run(args(&[hermes, "-p", name, "tools", "enable", "browser", "--platform", "api_server"]), env.clone()).await?;
     }
@@ -2275,8 +2281,14 @@ pub async fn switch_with(
             return setup_with(host, config, agent, run, home).await;
         }
         mark(home, name, true)?;
-        if config.hermes.rust_agent {
-            crate::profile_files::set_toolsets(&Path::new(home).join("profiles").join(name), &["browser".into()], &[])?;
+        if crate::agent_runtime::is_enabled(Some(config), name) {
+            crate::profile_files::set_toolsets_for(
+                config,
+                name,
+                &Path::new(home).join("profiles").join(name),
+                &["browser".into()],
+                &[],
+            )?;
         } else {
             run(args(&[hermes, "-p", name, "tools", "enable", "browser", "--platform", "api_server"]), env).await?;
         }
@@ -2286,8 +2298,14 @@ pub async fn switch_with(
     if state(home, name).is_some() {
         mark(home, name, false)?;
     }
-    if config.hermes.rust_agent {
-        crate::profile_files::set_toolsets(&Path::new(home).join("profiles").join(name), &[], &["browser".into()])?;
+    if crate::agent_runtime::is_enabled(Some(config), name) {
+        crate::profile_files::set_toolsets_for(
+            config,
+            name,
+            &Path::new(home).join("profiles").join(name),
+            &[],
+            &["browser".into()],
+        )?;
     } else {
         run(args(&[hermes, "-p", name, "tools", "disable", "browser", "--platform", "api_server"]), env).await?;
     }

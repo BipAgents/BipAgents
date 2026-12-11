@@ -294,6 +294,25 @@ def restart_bridge(runner: hermes.Runner, config: Optional[Path], rust: Optional
         runner.run(bridge_restart(), check=False)
 
 
+def format_migration_step(status: str, message: str) -> str:
+    """N2-bis: render a migration step from its structured status (`'ok'` / `'skipped'` / `'failed'`), never
+    by fragile substring matching."""
+    return ui.done(message) if status == "ok" else ui.note(message)
+
+
+def format_search_result(res: dict) -> Optional[str]:
+    """N2-bis: render a local search result from its structured `status` field (never substring matching
+    `'ready'`, which falsely matched `'already'` in `'Another service is already listening...'`)."""
+    from . import search as local_search
+    status = str(res.get("status") or "")
+    msg = str(res.get("message") or "").strip()
+    if not msg or status == "unchanged":
+        return None
+    if status in local_search.SEARCH_OK_STATUSES:
+        return ui.done(msg)
+    return ui.note(msg)
+
+
 def main(argv: List[str]) -> int:
     import argparse
     from .__main__ import venv
@@ -402,22 +421,8 @@ def _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config)
         coexist_on = _bc.coexist_hermes_enabled(config)
         # B-n2: in cohabitation mode, NEVER apply Hermes-only migrations even with `--apply-to-my-hermes`.
         apply_hermes = (own_hermes() or args.apply_to_my_hermes) and not coexist_on
-        for line in migrations.run(runner, own_hermes=apply_hermes):
-            low = line.lower()
-            is_warning = any(
-                marker in low
-                for marker in (
-                    "could not start",
-                    "failed",
-                    "not answering",
-                    "rolled back",
-                    "with warnings",
-                    "unavailable",
-                    "port 8888",
-                    "skipped",
-                )
-            )
-            say(ui.note(line) if is_warning else ui.done(line))
+        for step_status, line in migrations.run_steps(runner, own_hermes=apply_hermes):
+            say(format_migration_step(step_status, line))
     else:
         say(ui.note("No BipAgents install of its own in this account."))
 
@@ -456,20 +461,22 @@ def _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config)
         (Path.home() / ".config" / "systemd" / "user" / "bipagents-search.service").exists()
         or (Path.home() / "Library" / "LaunchAgents" / "io.github.bipagents.search.plist").exists()
     )
+    search_res: Optional[dict] = None
     if rust_on or has_local_search or (config and own_hermes()):
         if not runner.dry and platform.system() in ("Linux", "Darwin"):
             from . import search as local_search
-            local_search.follow_pinned_searxng(
-                Path.home(),
-                say=lambda m: say(
-                    ui.done(m)
-                    if any(k in m.lower() for k in ("ready", "using server", "already up to date", "already running"))
-                    else ui.note(m)
-                ),
-            )
+            search_res = local_search.follow_pinned_searxng_result(Path.home(), say=lambda _: None)
+            formatted = format_search_result(search_res)
+            if formatted:
+                say(formatted)
+            if search_res.get("config_changed") and config:
+                restart_bridge(runner, config, None)
     if config and not rust_on and own_hermes() and not runner.dry:
         from . import search as local_search
-        local_search.configure_hermes_local_search(Path.home(), dry=False, runner=runner)
+        # N5: only write SEARXNG_URL when our local search actually succeeded/responds!
+        if search_res is not None and search_res.get("status") in local_search.SEARCH_OK_STATUSES:
+            search_port = search_res.get("port") if isinstance(search_res.get("port"), int) else None
+            local_search.configure_hermes_local_search(Path.home(), port=search_port, dry=False, runner=runner)
     if rust_on:
         pass
     elif shared or followed:

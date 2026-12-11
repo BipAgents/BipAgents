@@ -509,7 +509,12 @@ def ensure_searxng_service(
     prev_settings = (install_dir / "settings.yml").read_text(encoding="utf-8") if (install_dir / "settings.yml").exists() else None
     prev_runner = (install_dir / "run_json_only.py").read_text(encoding="utf-8") if (install_dir / "run_json_only.py").exists() else None
 
-    if prev_unit and target_image in prev_unit and "run_json_only.py" in prev_unit:
+    if (
+        prev_unit
+        and target_image in prev_unit
+        and "run_json_only.py" in prev_unit
+        and f"{host}:{int(port)}:8080" in prev_unit
+    ):
         # Also ensure settings.yml has no removed engines (e.g. legacy `google_cse`) and runner is current
         if (
             prev_settings
@@ -519,7 +524,7 @@ def ensure_searxng_service(
         ):
             try:
                 verify(base_url)
-                return {"status": "unchanged", "image": target_image, "version": pin["version"]}
+                return {"status": "unchanged", "image": target_image, "version": pin["version"], "url": base_url, "port": int(port)}
             except Exception:
                 pass  # unhealthy: proceed to refresh/restart
 
@@ -546,7 +551,7 @@ def ensure_searxng_service(
         if verifier is None:
             wait_searxng_ready(base_url, deadline_seconds=25.0)
         result = verify(base_url)
-        return {"status": "updated", "image": target_image, "version": pin["version"], "verify": result}
+        return {"status": "updated", "image": target_image, "version": pin["version"], "verify": result, "url": base_url, "port": int(port)}
     except Exception as exc:
         # Automatic rollback to previous working unit & settings!
         if prev_unit is not None:
@@ -975,7 +980,7 @@ def ensure_searxng_direct(
     ):
         try:
             verify(base_url)
-            return {"status": "unchanged", "mode": "direct", "commit": commit, "version": pin["version"]}
+            return {"status": "unchanged", "mode": "direct", "commit": commit, "version": pin["version"], "url": base_url, "port": int(port)}
         except Exception:
             pass  # unhealthy: proceed to refresh/restart
 
@@ -1045,16 +1050,43 @@ def ensure_searxng_direct(
                     raise RuntimeError(f"LaunchAgent {launchd_label} has no live PID after startup")
         result = verify(base_url)
         _prune_direct_releases(install_dir, keep_names=[rel_name], keep_max=2)
-        return {"status": "updated", "mode": "direct", "commit": commit, "version": pin["version"], "verify": result}
+        return {"status": "updated", "mode": "direct", "commit": commit, "version": pin["version"], "verify": result, "url": base_url, "port": int(port)}
     except Exception as exc:
         # Automatic rollback to previous working direct release!
         if prev_unit is not None and prev_release is not None and prev_release.exists():
             _set_current_symlink(install_dir, prev_release)
-            unit_path.write_text(prev_unit, encoding="utf-8")
+            # D-d: never regress TMPDIR back to shared /tmp if the previous unit/runner predated TMPDIR isolation.
+            rb_unit = prev_unit
+            if "TMPDIR" not in rb_unit:
+                if os_name == "Darwin":
+                    rb_unit = render_searxng_launchd_plist(
+                        python_bin=cur_py,
+                        runner_path=runner_path,
+                        settings_path=settings_path,
+                        src_dir=cur_src,
+                        host=host,
+                        port=port,
+                        label=launchd_label,
+                        tmp_dir=tmp_dir,
+                    )
+                else:
+                    rb_unit = render_searxng_direct_systemd_unit(
+                        python_bin=cur_py,
+                        runner_path=runner_path,
+                        settings_path=settings_path,
+                        src_dir=cur_src,
+                        host=host,
+                        port=port,
+                        memory_max=memory_max,
+                        version=prev_release.name,
+                        tmp_dir=tmp_dir,
+                    )
+            unit_path.write_text(rb_unit, encoding="utf-8")
             if prev_settings is not None:
                 settings_path.write_text(prev_settings, encoding="utf-8")
             if prev_runner is not None:
-                runner_path.write_text(prev_runner, encoding="utf-8")
+                rb_runner = prev_runner if "TMPDIR" in prev_runner else expected_runner
+                runner_path.write_text(rb_runner, encoding="utf-8")
             if os_name == "Darwin":
                 try:
                     _launchctl_reload(exec_cmd, os.getuid(), launchd_label, unit_path)
@@ -1098,6 +1130,86 @@ def is_offer_place(home: Path) -> bool:
     return False
 
 
+SEARCH_OK_STATUSES: Tuple[str, ...] = ("updated", "unchanged", "shared_system", "external_ready")
+
+
+def _parse_loopback_port(url: str) -> Optional[int]:
+    parsed = urllib.parse.urlparse((url or "").strip())
+    if parsed.scheme in ("http", "https") and parsed.hostname in ("127.0.0.1", "localhost", "::1") and parsed.port:
+        if 1024 <= parsed.port <= 65535:
+            return int(parsed.port)
+    return None
+
+
+def account_search_port(home: Path, *, default: int = DEFAULT_PORT) -> int:
+    """Resolve the dedicated loopback SearXNG port for `home` (B2: one port per account, never shared across
+    non-system Linux accounts):
+    1. Explicit `[search] url` loopback port in `bridge.toml` if configured;
+    2. Offer place (`cloud = true` or `setup.json`): shared server-wide `DEFAULT_PORT` (8888);
+    3. Account's own 10-port block from `[bridge] port` (`base + 6`, i.e. `bridge_port + 3`, e.g. 8646 / 9206);
+    4. Persisted `<home>/.local/share/bipagents/search/port` file;
+    5. Fallback `default` (8888).
+    """
+    cfg_file = home / ".config" / "bipagents" / "bridge.toml"
+    if cfg_file.is_file():
+        try:
+            import tomllib
+            doc = tomllib.loads(cfg_file.read_text(encoding="utf-8"))
+            search_tbl = doc.get("search")
+            if isinstance(search_tbl, dict):
+                p = _parse_loopback_port(str(search_tbl.get("url") or ""))
+                if p is not None:
+                    return p
+            if doc.get("cloud") is True:
+                return int(default)
+            bridge_port = doc.get("port")
+            if isinstance(bridge_port, int) and 1024 <= bridge_port <= 65500:
+                return int(bridge_port) + 3  # Ports.bridge = base+3 -> Ports.search = base+6
+        except Exception:
+            pass
+    if is_offer_place(home):
+        return int(default)
+    port_file = home / ".local" / "share" / "bipagents" / "search" / "port"
+    try:
+        raw = port_file.read_text(encoding="utf-8").strip()
+        p = int(raw)
+        if 1024 <= p <= 65535:
+            return p
+    except (OSError, ValueError):
+        pass
+    return int(default)
+
+
+def _pick_free_account_port(host: str, start: int, *, limit: int = 200) -> Optional[int]:
+    """Find the first free loopback port starting at `start` (for per-account SearXNG isolation)."""
+    for candidate in range(max(1024, int(start)), min(65535, int(start) + limit)):
+        if not _port_in_use(host, candidate):
+            return candidate
+    return None
+
+
+def _persist_account_search_port(home: Path, install_dir: Path, host: str, port: int, *, dry: bool = False) -> bool:
+    """Persist the account's own SearXNG port in `<install_dir>/port` and `[search] url` in `bridge.toml`.
+    Returns True if `bridge.toml` was updated."""
+    if dry:
+        return False
+    try:
+        install_dir.mkdir(parents=True, exist_ok=True)
+        port_file = install_dir / "port"
+        port_file.write_text(f"{int(port)}\n", encoding="utf-8")
+        os.chmod(port_file, 0o600)
+    except OSError:
+        pass
+    cfg_file = home / ".config" / "bipagents" / "bridge.toml"
+    if cfg_file.is_file() and not is_offer_place(home):
+        try:
+            from . import bridgeconf
+            return bridgeconf.set_search_url(cfg_file, f"http://{host}:{int(port)}")
+        except Exception:
+            pass
+    return False
+
+
 def ensure_local_search(
     home: Path,
     *,
@@ -1106,7 +1218,7 @@ def ensure_local_search(
     runner: Any = None,
     say: Callable[[str], None] = print,
     host: str = DEFAULT_HOST,
-    port: int = DEFAULT_PORT,
+    port: Optional[int] = None,
     memory_max: str = DEFAULT_MEMORY_MAX,
     system_unit: Path = SYSTEM_UNIT_PATH,
     system_install_dir: Path = SYSTEM_INSTALL_DIR,
@@ -1124,8 +1236,8 @@ def ensure_local_search(
 
     1. Offer server (Linux root / `--system`): one system-wide Podman `bipagents-search.service` shared by all places;
     2. Offer place (non-root on offer server): reuses the shared server-wide service without duplicating;
-    3. Self-hosted Linux with working rootless Podman: user-level Podman `bipagents-search.service`;
-    4. macOS OR Linux without Podman / broken rootless Podman: container-free direct Python-venv SearXNG
+    3. Self-hosted Linux with working rootless Podman: per-account user-level Podman `bipagents-search.service`;
+    4. macOS OR Linux without Podman / broken rootless Podman: per-account container-free direct Python-venv SearXNG
        (pinned commit, 5 engines, JSON-only, UI 404, 1 process, loopback-only, zero logs, FR/EN verified & rollback);
     5. Clean degradation with a clear message if even direct SearXNG cannot start (e.g. no systemd user bus).
     """
@@ -1139,7 +1251,7 @@ def ensure_local_search(
         return {"status": "skipped", "reason": "unsupported_os", "message": msg}
 
     is_system = (os_name == "Linux") and ((os.geteuid() == 0) if system_service is None else system_service)
-    base_url = f"http://{host}:{int(port)}"
+    explicit_port = port is not None
     check_health = health_check or _endpoint_healthy
     user_unit = (
         home / "Library" / "LaunchAgents" / f"{MACOS_LAUNCHD_LABEL}.plist"
@@ -1175,52 +1287,85 @@ def ensure_local_search(
             runner.log.append(f"rm {user_unit}")
         return True
 
+    shared_port = int(port) if explicit_port else DEFAULT_PORT
+    shared_url = f"http://{host}:{shared_port}"
     if os_name == "Linux" and not is_system:
         if system_unit.exists():
             cleaned = _cleanup_leftover_user_unit()
-            if check_health(base_url):
+            if check_health(shared_url):
                 note = " (removed leftover user search unit)" if cleaned else ""
-                msg = f"Using server-wide local search (SearXNG at {base_url}){note}."
+                msg = f"Using server-wide local search (SearXNG at {shared_url}){note}."
                 say(msg)
-                return {"status": "shared_system", "url": base_url, "cleaned_user_unit": cleaned, "message": msg}
+                return {"status": "shared_system", "url": shared_url, "port": shared_port, "cleaned_user_unit": cleaned, "message": msg}
             msg = (
-                f"Server-wide local search unit ({system_unit}) is installed but not answering at {base_url} yet; "
+                f"Server-wide local search unit ({system_unit}) is installed but not answering at {shared_url} yet; "
                 "leaving it to the server administrator (run `sudo bipagents search ensure --system`)."
             )
             say(msg)
-            return {"status": "shared_system_unhealthy", "url": base_url, "cleaned_user_unit": cleaned, "message": msg}
+            return {"status": "shared_system_unhealthy", "url": shared_url, "port": shared_port, "cleaned_user_unit": cleaned, "message": msg}
         if _is_offer_place():
             # D1: an offer place must NEVER install its own SearXNG; the server-wide service must be installed by root
             # (seat-agent.py `prepare_shared` / `prepare_pretest`).
-            if check_health(base_url):
-                msg = f"Using server-wide local search (SearXNG at {base_url})."
+            if check_health(shared_url):
+                msg = f"Using server-wide local search (SearXNG at {shared_url})."
                 say(msg)
-                return {"status": "external_ready", "url": base_url, "message": msg}
+                return {"status": "external_ready", "url": shared_url, "port": shared_port, "message": msg}
             msg = (
                 f"Server-wide local search unit ({system_unit}) is missing on this offer server; "
                 "an offer place must not start its own SearXNG (run `sudo bipagents search ensure --system`)."
             )
             say(msg)
-            return {"status": "failed", "reason": "shared_system_missing", "url": base_url, "message": msg}
+            return {"status": "failed", "reason": "shared_system_missing", "url": shared_url, "port": shared_port, "message": msg}
 
-    # N2 (Linux AND macOS): never install a competing unit/LaunchAgent over a service already listening on `(host, port)`!
+    # B2: per-account loopback port for self-hosted / family installs (NEVER share port 8888 across accounts).
+    resolved_port = int(port) if explicit_port else (DEFAULT_PORT if is_system else account_search_port(home))
+    base_url = f"http://{host}:{resolved_port}"
+
+    # N2 & B2 (Linux AND macOS):
+    # - When a specific port is explicitly requested, never overwrite a service already listening on that port.
+    # - For automatic per-account port assignment (`not explicit_port`), NEVER adopt another account's SearXNG:
+    #   if another account's SearXNG is already listening on `resolved_port`, pick a distinct free port for THIS account!
+    #   If a non-SearXNG program (e.g. Jupyter) occupies `resolved_port`, refuse with `port_in_use`.
     if not is_system and not user_unit.exists():
-        if health_check is not None:
-            if check_health(base_url):
-                msg = f"Local search already running at {base_url}; keeping existing service."
+        if explicit_port:
+            if health_check is not None:
+                if check_health(base_url):
+                    msg = f"Local search already running at {base_url}; keeping existing service."
+                    say(msg)
+                    return {"status": "external_ready", "url": base_url, "port": resolved_port, "message": msg}
+            elif _port_in_use(host, resolved_port):
+                if _endpoint_healthy(base_url):
+                    msg = f"Local search already running at {base_url}; keeping existing service."
+                    say(msg)
+                    return {"status": "external_ready", "url": base_url, "port": resolved_port, "message": msg}
+                msg = (
+                    f"Another service is already listening on {host}:{resolved_port}; "
+                    "not installing a competing local search service."
+                )
                 say(msg)
-                return {"status": "external_ready", "url": base_url, "message": msg}
-        elif _port_in_use(host, port):
-            if _endpoint_healthy(base_url):
-                msg = f"Local search already running at {base_url}; keeping existing service."
-                say(msg)
-                return {"status": "external_ready", "url": base_url, "message": msg}
-            msg = (
-                f"Another service is already listening on {host}:{int(port)}; "
-                "not installing a competing local search service."
+                return {"status": "port_in_use", "url": base_url, "port": resolved_port, "message": msg}
+        else:
+            other_searxng = (health_check is not None and check_health(base_url)) or (
+                health_check is None and _port_in_use(host, resolved_port) and _endpoint_healthy(base_url)
             )
-            say(msg)
-            return {"status": "port_in_use", "url": base_url, "message": msg}
+            if other_searxng:
+                # B2: another account's SearXNG owns `resolved_port` — allocate a fresh port for THIS account!
+                alt = _pick_free_account_port(host, resolved_port + 1)
+                if alt is None:
+                    msg = f"No free loopback port available for this account's local search (starting at {resolved_port + 1})."
+                    say(msg)
+                    return {"status": "port_in_use", "url": base_url, "port": resolved_port, "message": msg}
+                resolved_port = alt
+                base_url = f"http://{host}:{resolved_port}"
+            elif health_check is None and _port_in_use(host, resolved_port):
+                msg = (
+                    f"Another service is already listening on {host}:{resolved_port}; "
+                    "not installing a competing local search service."
+                )
+                say(msg)
+                return {"status": "port_in_use", "url": base_url, "port": resolved_port, "message": msg}
+
+    port = resolved_port
 
     is_dry = dry or bool(getattr(runner, "dry", False))
     install_dir = system_install_dir if is_system else (home / ".local" / "share" / "bipagents" / "search")
@@ -1286,6 +1431,10 @@ def ensure_local_search(
             say(msg)
             return {"status": "failed", "mode": "direct", "error": detail, "message": msg}
         status = res.get("status")
+        if status in ("updated", "unchanged") and not is_system:
+            res["config_changed"] = _persist_account_search_port(home, install_dir, host, port, dry=is_dry)
+        res.setdefault("url", base_url)
+        res.setdefault("port", int(port))
         if status == "updated":
             via = f"direct Python ({fallback_note})" if fallback_note else "direct Python"
             msg = f"Local search ({via}, SearXNG {res.get('version') or res.get('commit', '')[:12]}) ready and verified (FR/EN)."
@@ -1347,6 +1496,10 @@ def ensure_local_search(
         return {"status": "failed", "error": detail, "message": msg}
 
     status = res.get("status")
+    if status in ("updated", "unchanged") and not is_system:
+        res["config_changed"] = _persist_account_search_port(home, install_dir, host, port, dry=is_dry)
+    res.setdefault("url", base_url)
+    res.setdefault("port", int(port))
     if status == "updated":
         scope = "server-wide" if is_system else "local"
         msg = f"Local search ({scope} SearXNG {res.get('version') or res.get('image')}) ready and verified (FR/EN)."
@@ -1426,9 +1579,11 @@ def configure_hermes_local_search(
     home: Path,
     *,
     host: str = DEFAULT_HOST,
-    port: int = DEFAULT_PORT,
+    port: Optional[int] = None,
     dry: bool = False,
     runner: Any = None,
+    require_healthy: bool = False,
+    health_check: Optional[Callable[[str], bool]] = None,
 ) -> int:
     """Configure every managed Hermes profile to use local SearXNG with zero keyless fallback.
 
@@ -1436,16 +1591,27 @@ def configure_hermes_local_search(
       back to anonymous third-party services (`_KEYLESS_RING` / `keyless_mcp`: Exa, Parallel, Firecrawl, Keenable).
     - Sets `SEARXNG_URL=http://<host>:<port>` in `.env` ONLY when the profile has no user search API key
       (`USER_SEARCH_KEY_ENVS`), no custom `SEARXNG_URL`, and no explicit `web.backend` / `web.search_backend`.
-    - If a user added their own search key (e.g. `BRAVE_SEARCH_API_KEY`) alongside our default loopback `SEARXNG_URL`,
+    - When `require_healthy=True` (N5), verifies the local SearXNG endpoint actually responds before writing
+      `SEARXNG_URL` so a failed/unstarted SearXNG never breaks existing 1.2 search.
+    - If a user added their own search key (e.g. `BRAVE_SEARCH_API_KEY`) alongside our loopback `SEARXNG_URL`,
       removes the auto-written loopback `SEARXNG_URL` so the person's own choice wins.
     - Never touches a preexisting personal Hermes (`hermes.json` `preexisting: true`).
     """
-    _check_loopback_and_port(host, port)
+    resolved_port = (
+        int(port)
+        if port is not None
+        else (DEFAULT_PORT if (SYSTEM_UNIT_PATH.exists() or is_offer_place(home)) else account_search_port(home))
+    )
+    _check_loopback_and_port(host, resolved_port)
     if _is_preexisting_hermes(home):
         return 0
+    target_url = f"http://{host}:{resolved_port}"
+    if require_healthy and not dry:
+        check_fn = health_check or _endpoint_healthy
+        if not check_fn(target_url):
+            return 0
     import yaml
 
-    target_url = f"http://{host}:{int(port)}"
     default_loopback = f"http://{DEFAULT_HOST}:{DEFAULT_PORT}"
     updated = 0
 
@@ -1502,7 +1668,10 @@ def configure_hermes_local_search(
             elif key == "SEARXNG_URL":
                 existing_searxng = val
 
-        is_auto_loopback = existing_searxng.rstrip("/") in (default_loopback, target_url.rstrip("/"))
+        is_auto_loopback = (
+            existing_searxng.rstrip("/") in (default_loopback, target_url.rstrip("/"))
+            or _parse_loopback_port(existing_searxng) is not None
+        )
         new_env: Optional[str] = None
         if has_user_key or explicit_backend:
             if is_auto_loopback:
@@ -1511,7 +1680,7 @@ def configure_hermes_local_search(
                     if not (ln.strip()[7:].strip() if ln.strip().startswith("export ") else ln.strip()).startswith("SEARXNG_URL=")
                 ]
                 new_env = ("\n".join(kept) + "\n") if kept else ""
-        elif not existing_searxng:
+        elif not existing_searxng or (is_auto_loopback and existing_searxng.rstrip("/") != target_url.rstrip("/")):
             kept = [
                 ln for ln in raw_env.splitlines()
                 if not (ln.strip()[7:].strip() if ln.strip().startswith("export ") else ln.strip()).startswith("SEARXNG_URL=")
@@ -1537,10 +1706,15 @@ def configure_hermes_local_search(
     return updated
 
 
+def follow_pinned_searxng_result(home: Path, say: Callable[[str], None] = lambda _: None) -> Dict[str, object]:
+    """Called by normal place updates (`upgrade.py`): installs or updates SearXNG and returns its structured result."""
+    return ensure_local_search(home, system_service=False, say=say)
+
+
 def follow_pinned_searxng(home: Path, say: Callable[[str], None] = print) -> Optional[str]:
     """Called by normal place updates (`upgrade.py`): installs or updates SearXNG and keeps Hermes aligned."""
-    res = ensure_local_search(home, system_service=False, say=say)
-    if res.get("status") in ("updated", "rolled_back", "skipped", "failed"):
+    res = follow_pinned_searxng_result(home, say=say)
+    if res.get("status") in ("updated", "rolled_back", "skipped", "failed", "port_in_use", "shared_system_unhealthy"):
         return str(res.get("message") or "")
     return None
 
@@ -1556,7 +1730,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_ens.add_argument("--dry-run", action="store_true", help="Print what would be done without changing anything.")
     p_ens.add_argument("--strict", action="store_true", help="Return non-zero if SearXNG is skipped or fails.")
     p_ens.add_argument("--host", default=DEFAULT_HOST)
-    p_ens.add_argument("--port", type=int, default=DEFAULT_PORT)
+    p_ens.add_argument("--port", type=int, default=None)
     args = parser.parse_args(argv)
 
     if args.cmd == "ensure":

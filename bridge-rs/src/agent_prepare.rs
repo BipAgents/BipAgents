@@ -462,9 +462,15 @@ async fn prepare_taken(shared: &SharedConfig, http: &reqwest::Client, run: &Run,
         if let Err(exc) = crate::agents_admin::give_tools(&config, agent, run).await {
             tracing::warn!(target: "bipbridge::agents", agent = %agent.name, error = %crate::agents_admin::tail(&format!("{exc:#}"), 200), "new agent's tools not given");
         }
-        crate::hermes_control::reload_mcp(&config, agent).await;
+        if !crate::agent_runtime::is_enabled(Some(&config), &agent.name) {
+            crate::hermes_control::reload_mcp(&config, agent).await;
+        }
     }
-    crate::agents_admin::tools_loaded(shared, &agents, http, run).await;
+    let hermes_agents: Vec<AgentConfig> =
+        agents.iter().filter(|a| !crate::agent_runtime::is_enabled(Some(&config), &a.name)).cloned().collect();
+    if !hermes_agents.is_empty() {
+        crate::agents_admin::tools_loaded(shared, &hermes_agents, http, run).await;
+    }
     for entry in &taken {
         release(&shared.get(), &entry.id).await;
     }

@@ -43,6 +43,9 @@ pub fn is_toolset_allowed(profile: &LoadedProfile, toolset: &str) -> bool {
     if let Some(explicit) = &profile.explicit_toolsets {
         return explicit.contains(toolset);
     }
+    if profile.override_enabled_toolsets.contains(toolset) {
+        return true;
+    }
     // C-n2: Never strip terminal/file/code_execution tools from a personal agent that had them in 1.2
     // (cohabitation with the person's Hermes, or an existing 1.2 profile using a `hermes-*` composite toolset).
     // Those profiles run in Podman/Docker sandbox when available (or Seatbelt on macOS), and locally with risk

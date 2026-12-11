@@ -92,6 +92,8 @@ pub struct LoadedProfile {
     pub explicit_toolsets: Option<HashSet<String>>,
     pub enabled_toolsets: HashSet<String>,
     pub disabled_toolsets: HashSet<String>,
+    /// Toolsets explicitly turned ON via bridge-side overrides (`<data_dir>/rust-toolsets/<agent>.json`, Point 6).
+    pub override_enabled_toolsets: HashSet<String>,
     pub mcp_servers: Vec<McpServerSpec>,
     pub terminal: TerminalSpec,
     /// Read-only directories accessible for reading (e.g. `upload_dir_host`), NEVER writable by file tools!
@@ -591,11 +593,11 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
     let compact_skill_categories: HashSet<String> =
         string_list_at(&cfg, &["skills", "compact_categories"]).into_iter().collect();
     let disabled_skills: HashSet<String> = string_list_at(&cfg, &["skills", "disabled"]).into_iter().collect();
-    let enabled_toolsets: HashSet<String> =
+    let mut enabled_toolsets: HashSet<String> =
         string_list_at(&cfg, &["platform_toolsets", "api_server"]).into_iter().collect();
     // Claude Finding #1: treat explicit `platform_toolsets.api_server` arrays (not containing a `hermes-*` composite)
     // as a strict fail-closed allowlist (matching Hermes & `tool_asks.rs::profile_toolsets`).
-    let explicit_toolsets: Option<HashSet<String>> =
+    let mut explicit_toolsets: Option<HashSet<String>> =
         match cfg.get("platform_toolsets").and_then(|p| p.get("api_server")) {
         Some(Value::Array(items)) => {
             let names: Vec<String> = items.iter().filter_map(Value::as_str).map(str::to_string).collect();
@@ -607,8 +609,29 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
         }
         _ => None,
     };
-    let disabled_toolsets: HashSet<String> =
+    let mut disabled_toolsets: HashSet<String> =
         string_list_at(&cfg, &["agent", "disabled_toolsets"]).into_iter().collect();
+
+    // Point 6: apply bridge-side Rust toolset overrides (`<data_dir>/rust-toolsets/<agent>.json`) so app
+    // toggles and disk-tool restrictions take full effect even when `~/.hermes` is `hands_off` (cohabitation).
+    let data_dir_path = PathBuf::from(config.data_dir());
+    let overrides = crate::profile_files::load_rust_toolset_overrides(&data_dir_path, &agent.name);
+    let mut override_enabled_toolsets: HashSet<String> = HashSet::new();
+    for d in overrides.disable {
+        enabled_toolsets.remove(&d);
+        if let Some(exp) = explicit_toolsets.as_mut() {
+            exp.remove(&d);
+        }
+        disabled_toolsets.insert(d);
+    }
+    for e in overrides.enable {
+        disabled_toolsets.remove(&e);
+        enabled_toolsets.insert(e.clone());
+        if let Some(exp) = explicit_toolsets.as_mut() {
+            exp.insert(e.clone());
+        }
+        override_enabled_toolsets.insert(e);
+    }
 
     let coexist_hermes = config.hermes.coexist_hermes;
 
@@ -812,6 +835,7 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
         explicit_toolsets,
         enabled_toolsets,
         disabled_toolsets,
+        override_enabled_toolsets,
         mcp_servers,
         terminal,
         read_only_paths,

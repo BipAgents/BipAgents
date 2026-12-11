@@ -641,7 +641,12 @@ impl RustAgentRuntime {
             }
             let prof = profile::load_profile(&cfg, agent);
             let builtins = builtin_tools::builtin_tool_defs(&prof);
-            if !builtins.iter().any(|t| t.name == "web_search") || !builtins.iter().any(|t| t.name == "memory") {
+            // Point 6: in cohabitation / hands-off mode an adopted personal Hermes profile may intentionally
+            // omit `web` or `memory` in its own config.yaml; only enforce the core socle on managed profiles.
+            let personal_hands_off = prof.coexist_hermes || crate::profile_files::hands_off(&prof.profile_dir);
+            if !personal_hands_off
+                && (!builtins.iter().any(|t| t.name == "web_search") || !builtins.iter().any(|t| t.name == "memory"))
+            {
                 return Err(format!("agent {} missing core builtin tools", agent.name));
             }
             let bridge_tools = crate::agent_tools::tools_for(&cfg, agent);
@@ -717,7 +722,11 @@ impl RustAgentRuntime {
                 }
                 let prof = profile::load_profile(&cfg, agent);
                 let builtins = builtin_tools::builtin_tool_defs(&prof);
-                if !builtins.iter().any(|t| t.name == "web_search") || !builtins.iter().any(|t| t.name == "memory") {
+                let personal_hands_off = prof.coexist_hermes || crate::profile_files::hands_off(&prof.profile_dir);
+                if !personal_hands_off
+                    && (!builtins.iter().any(|t| t.name == "web_search")
+                        || !builtins.iter().any(|t| t.name == "memory"))
+                {
                     ok = false;
                     break;
                 }
@@ -2536,6 +2545,9 @@ pub(crate) fn is_engine_http_error(err: &str) -> bool {
         return false;
     };
     let lower = body.to_ascii_lowercase();
+    if lower.contains("model") && lower.contains("does not exist") {
+        return false;
+    }
     for model_or_catalog_err in [
         "context length",
         "context_length",
@@ -2548,16 +2560,15 @@ pub(crate) fn is_engine_http_error(err: &str) -> bool {
         "no endpoints",
         "does not support",
         "unsupported",
-        // D2: upstream provider/policy/model/auth/billing 400s are NOT Rust engine bugs
+        // D2 / D-a: specific upstream provider/policy/model/auth/billing 400s are NOT Rust engine bugs,
+        // while engine bugs like `tool_call_id ... does not exist` or invalid parameter names stay counted!
         "provider returned error",
         "content filter",
         "content_filter",
         "content policy",
         "content_policy",
-        "safety",
         "moderation",
         "policy violation",
-        "does not exist",
         "unknown model",
         "invalid model",
         "model_not_found",
@@ -2565,20 +2576,19 @@ pub(crate) fn is_engine_http_error(err: &str) -> bool {
         "invalid api key",
         "invalid_api_key",
         "incorrect api key",
-        "api key",
-        "authentication",
+        "authentication error",
         "unauthorized",
-        "permission",
-        "insufficient",
-        "quota",
-        "credit",
-        "balance",
+        "insufficient_quota",
+        "insufficient quota",
+        "insufficient credit",
+        "insufficient balance",
+        "insufficient funds",
+        "quota exceeded",
         "billing",
         "rate limit",
         "rate_limit",
         "overloaded",
         "temporarily unavailable",
-        "upstream",
     ] {
         if lower.contains(model_or_catalog_err) {
             return false;

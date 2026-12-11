@@ -142,42 +142,264 @@ def test_n2_checks_and_end_fails_on_probe_or_search_error(monkeypatch, tmp_path,
     assert "Léa is ready" not in out
     assert "missing core builtin tools" in out
 
-    # Case B: `/v1/engine/probe` succeeds, but local search failed to start -> exit 1!
+    # Case B: `/v1/engine/probe` succeeds, but local search failed to start -> exit 1 AND NEVER prints "Léa is ready."!
     monkeypatch.setattr(main_mod, "_probe_rust_engine", lambda *a, **kw: (True, ""))
     rc2 = main_mod.checks_and_end(
-        inst, runner, args, iter(range(1, 5)), 5, False, search_ok=False, search_error="SearXNG could not start"
+        inst, runner, args, iter(range(1, 5)), 5, False, search_ok=False, search_error="Another service is already listening on 127.0.0.1:8888"
     )
     out2 = capsys.readouterr().out
     assert rc2 == 1
-    assert "SearXNG could not start" in out2
+    assert "Léa is ready" not in out2, f"N2-bis violation: must not print 'Léa is ready' when install fails: {out2!r}"
+    assert "✓" not in out2, f"N2-bis violation: no checkmark on failed install checks: {out2!r}"
+    assert out2.count("Another service is already listening") == 1, f"error must be shown once: {out2!r}"
 
 
-def test_n2_upgrade_does_not_show_checkmark_on_failed_migration_line(monkeypatch, tmp_path, capsys):
-    from bipinstall import hermes, migrations, ui, upgrade
+def test_n2_bis_upgrade_and_install_use_structured_status_never_ready_in_already():
+    """N2-bis regression: calls the REAL `upgrade.format_search_result`, `upgrade.format_migration_step`, and
+    `__main__.format_install_search_step` functions with `'Another service is already listening...'` (which
+    contains the substring `'ready'` inside `'already'`). Fails on old substring code; passes with structured status."""
+    from bipinstall import __main__ as main_mod
+    from bipinstall import upgrade
 
-    # Verify the exact warning classifier used in upgrade.py lines 401-416.
-    fail_line = "switched to single-binary Rust agent runtime; Direct local web search (SearXNG) could not start"
-    ok_line = "switched to single-binary Rust agent runtime; Local web search (SearXNG) ready"
+    port_taken = {
+        "status": "port_in_use",
+        "url": "http://127.0.0.1:8888",
+        "message": "Another service is already listening on 127.0.0.1:8888; not installing a competing local search service.",
+    }
+    # 1. upgrade.py search formatting: NEVER a checkmark on port_in_use / failed / skipped
+    rendered = upgrade.format_search_result(port_taken)
+    assert rendered is not None
+    assert "✓" not in rendered, f"N2-bis: 'already' must never trigger checkmark: {rendered!r}"
+    assert "already listening" in rendered
 
-    def render_line(line: str) -> str:
-        low = line.lower()
-        is_warning = any(
-            m in low
-            for m in (
-                "could not start",
-                "failed",
-                "not answering",
-                "rolled back",
-                "with warnings",
-                "unavailable",
-                "port 8888",
-                "skipped",
-            )
+    # 2. upgrade.py migration step formatting uses structured status ('ok' / 'failed' / 'skipped')
+    assert "✓" not in upgrade.format_migration_step("failed", "2026-12-10-rust-agent: service already listening")
+    assert "✓" not in upgrade.format_migration_step("skipped", "Already handled elsewhere")
+    assert "✓" in upgrade.format_migration_step("ok", "switched to single-binary Rust agent runtime")
+
+    # 3. __main__.py install search formatting: port_in_use -> search_ok=False, no premature checkmark/duplicate line
+    ok, err, line = main_mod.format_install_search_step(port_taken, dry=False)
+    assert ok is False
+    assert err and "already listening" in err
+    assert line is None, f"N2-bis: failure must not be printed twice (once at bridge step, once at checks): {line!r}"
+
+    # 4. Success status renders a single checkmark
+    ok_res = {"status": "updated", "url": "http://127.0.0.1:8646", "message": "Local search ready and verified (FR/EN)."}
+    assert "✓" in (upgrade.format_search_result(ok_res) or "")
+    ok2, err2, line2 = main_mod.format_install_search_step(ok_res, dry=False)
+    assert ok2 is True and err2 is None and line2 and "✓" in line2
+
+
+def test_b2_two_accounts_get_distinct_searxng_ports_and_stopping_one_keeps_second_working(tmp_path):
+    """B2 regression: two accounts on the same Linux host MUST get two distinct loopback SearXNG ports
+    (never sharing 8888 and never adopting another account's SearXNG), persisted to their own `bridge.toml`
+    and units, so stopping account 1 leaves account 2's search completely unaffected."""
+    import http.server
+    import threading
+    from bipinstall import search
+
+    no_sys = tmp_path / "no-system-unit.service"
+
+    def fake_direct_installer(release_dir: Path, pin: dict):
+        src = release_dir / "src"
+        py = release_dir / "venv" / "bin" / "python"
+        src.mkdir(parents=True, exist_ok=True)
+        py.parent.mkdir(parents=True, exist_ok=True)
+        py.write_text("#!/bin/sh\n", encoding="utf-8")
+        return src, py
+
+    ok_run = lambda argv: subprocess.CompletedProcess(argv, 0, "ok\n", "")
+
+    # Case 1: Two accounts with their own BipAgents 10-port blocks (8640 and 9200) -> 8646 and 9206!
+    acct1 = tmp_path / "acct1"
+    acct2 = tmp_path / "acct2"
+    for acct, bridge_port in ((acct1, 8643), (acct2, 9203)):
+        (acct / ".config" / "bipagents").mkdir(parents=True)
+        (acct / ".config" / "bipagents" / "bridge.toml").write_text(
+            f'bridge_key = "k"\nport = {bridge_port}\n[hermes]\nhome = "{acct}/.hermes"\n[agents.lea]\nhermes_url = "http://127.0.0.1:{bridge_port - 1}/p/lea"\n',
+            encoding="utf-8",
         )
-        return ui.note(line) if is_warning else ui.done(line)
 
-    assert "✓" not in render_line(fail_line)
-    assert "✓" in render_line(ok_line)
+    r1 = search.ensure_local_search(
+        acct1,
+        system_service=False,
+        system_unit=no_sys,
+        probe=lambda rt, **kw: (None, "no podman"),
+        run_cmd=ok_run,
+        direct_installer=fake_direct_installer,
+        verifier=lambda _u: {"ok": True},
+        system_os="Linux",
+        say=lambda _: None,
+    )
+    r2 = search.ensure_local_search(
+        acct2,
+        system_service=False,
+        system_unit=no_sys,
+        probe=lambda rt, **kw: (None, "no podman"),
+        run_cmd=ok_run,
+        direct_installer=fake_direct_installer,
+        verifier=lambda _u: {"ok": True},
+        system_os="Linux",
+        say=lambda _: None,
+    )
+    assert r1["status"] == "updated" and r2["status"] == "updated"
+    assert r1["port"] == 8646 and r2["port"] == 9206
+    assert r1["port"] != r2["port"]
+    assert 'url = "http://127.0.0.1:8646"' in (acct1 / ".config" / "bipagents" / "bridge.toml").read_text(encoding="utf-8")
+    assert 'url = "http://127.0.0.1:9206"' in (acct2 / ".config" / "bipagents" / "bridge.toml").read_text(encoding="utf-8")
+    assert "make_server('127.0.0.1', 8646" in (acct1 / ".local" / "share" / "bipagents" / "search" / "run_direct.py").read_text(encoding="utf-8")
+    assert "make_server('127.0.0.1', 9206" in (acct2 / ".local" / "share" / "bipagents" / "search" / "run_direct.py").read_text(encoding="utf-8")
+
+    # Case 2: Live multi-account test with real HTTP stub SearXNG instances:
+    # Account A is already serving healthy SearXNG on a port; Account B (with the SAME preferred port and no
+    # bridge.toml) MUST NOT adopt Account A's SearXNG — it allocates its OWN free port, and stopping Account A
+    # leaves Account B answering 200!
+    class _HealthHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+    srv1 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HealthHandler)
+    p1 = srv1.server_address[1]
+    t1 = threading.Thread(target=srv1.serve_forever, daemon=True)
+    t1.start()
+    srv2 = None
+    try:
+        acct_b = tmp_path / "acct_b"
+        (acct_b / ".local" / "share" / "bipagents" / "search").mkdir(parents=True)
+        # Seed acct_b's preferred port to p1 (same as running Account A!) to prove B NEVER adopts A.
+        (acct_b / ".local" / "share" / "bipagents" / "search" / "port").write_text(f"{p1}\n", encoding="utf-8")
+        rb = search.ensure_local_search(
+            acct_b,
+            system_service=False,
+            system_unit=no_sys,
+            probe=lambda rt, **kw: (None, "no podman"),
+            run_cmd=ok_run,
+            direct_installer=fake_direct_installer,
+            verifier=lambda _u: {"ok": True},
+            system_os="Linux",
+            say=lambda _: None,
+        )
+        assert rb["status"] == "updated", f"account B must install its own instance, not adopt A: {rb}"
+        p2 = rb["port"]
+        assert isinstance(p2, int) and p2 != p1, f"account B must get a distinct port from {p1}, got {p2}"
+
+        # Start Account B's stub on p2, then stop Account A -> Account B keeps answering!
+        srv2 = http.server.ThreadingHTTPServer(("127.0.0.1", p2), _HealthHandler)
+        t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+        t2.start()
+        srv1.shutdown()
+        srv1.server_close()
+        assert not search._endpoint_healthy(f"http://127.0.0.1:{p1}")
+        assert search._endpoint_healthy(f"http://127.0.0.1:{p2}")
+    finally:
+        try:
+            srv1.shutdown()
+            srv1.server_close()
+        except Exception:
+            pass
+        if srv2 is not None:
+            srv2.shutdown()
+            srv2.server_close()
+
+
+def test_n5_never_writes_searxng_url_when_local_search_does_not_respond(tmp_path, monkeypatch):
+    """N5 regression: on a 1.2 install whose search port is taken by another program (e.g. Jupyter),
+    if local search fails (`port_in_use`) or does not respond, `SEARXNG_URL` MUST NOT be written into `.env`."""
+    import socket
+    from bipinstall import drain, hermes, migrations, rustbridge, search
+
+    home = tmp_path / "home12c"
+    cfg_dir = home / ".config" / "bipagents"
+    cfg_dir.mkdir(parents=True)
+    hermes_dir = home / ".hermes"
+    prof_dir = hermes_dir / "profiles" / "lea"
+    prof_dir.mkdir(parents=True)
+    (hermes_dir / "config.yaml").write_text("model:\n  default: glm\n", encoding="utf-8")
+    (prof_dir / "config.yaml").write_text("model:\n  default: glm\n", encoding="utf-8")
+    (hermes_dir / ".env").write_text("OPENROUTER_API_KEY=sk-test\n", encoding="utf-8")
+    (prof_dir / ".env").write_text("OPENROUTER_API_KEY=sk-test\n", encoding="utf-8")
+
+    # Bind a non-SearXNG listener on a free port and configure the account to use that port.
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(1)
+    busy_port = sock.getsockname()[1]
+    try:
+        (cfg_dir / "bridge.toml").write_text(
+            f'bridge_key = "k"\n[hermes]\nhome = "{hermes_dir}"\n[search]\nurl = "http://127.0.0.1:{busy_port}"\n'
+            '[agents.lea]\nhermes_url = "http://127.0.0.1:8642/p/lea"\n',
+            encoding="utf-8",
+        )
+        # 1. Direct `configure_hermes_local_search(..., require_healthy=True)` writes NOTHING when port isn't SearXNG.
+        n = search.configure_hermes_local_search(home, port=busy_port, require_healthy=True)
+        assert n == 0
+        assert "SEARXNG_URL" not in (hermes_dir / ".env").read_text(encoding="utf-8")
+        assert "SEARXNG_URL" not in (prof_dir / ".env").read_text(encoding="utf-8")
+
+        # 2. Failed switch rolling back because SearXNG returned 404/port_in_use MUST NOT write SEARXNG_URL!
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.delenv("BIPAGENTS_KEEP_HERMES", raising=False)
+        monkeypatch.setattr(migrations, "STATE", tmp_path / "migrations.json")
+        monkeypatch.setattr(drain, "until_quiet", lambda **k: "")
+        monkeypatch.setattr(drain, "done", lambda *a, **k: None)
+        monkeypatch.setattr(rustbridge, "restart", lambda h: None)
+        monkeypatch.setattr(
+            rustbridge,
+            "cli",
+            lambda h: ["/bin/sh", "-c", '[ "$1" = rust-verify ] && { echo "local SearXNG /healthz returned HTTP 404" >&2; exit 1; }; exit 0', "bipbridge"],
+        )
+        monkeypatch.setattr(migrations, "_stop_hermes_gateways", lambda *a, **k: [])
+        monkeypatch.setattr(
+            search,
+            "ensure_local_search",
+            lambda *a, **k: {"status": "port_in_use", "port": busy_port, "message": f"Another service is already listening on 127.0.0.1:{busy_port}"},
+        )
+        with pytest.raises(migrations.NotYet, match="rolled back"):
+            migrations.switch_to_rust_agent(hermes.Runner(dry=False), home)
+        assert "SEARXNG_URL" not in (hermes_dir / ".env").read_text(encoding="utf-8")
+        assert "SEARXNG_URL" not in (prof_dir / ".env").read_text(encoding="utf-8")
+    finally:
+        sock.close()
+
+
+def test_dd_direct_searxng_rollback_preserves_tmpdir(tmp_path):
+    """D-d regression: if migrating an older unit (without TMPDIR) fails verification and rolls back,
+    the rolled-back unit and runner MUST still isolate TMPDIR inside the account's search folder."""
+    import json
+    from bipinstall import search
+
+    install_dir = tmp_path / "search"
+    old_rel = install_dir / "releases" / "111111111111"
+    (old_rel / "src").mkdir(parents=True)
+    (old_rel / "venv" / "bin").mkdir(parents=True)
+    (old_rel / "venv" / "bin" / "python").write_text("#!/bin/sh\n", encoding="utf-8")
+    os.symlink(old_rel, install_dir / "current")
+    (install_dir / "settings.yml").write_text("general:\n  instance_name: old\n", encoding="utf-8")
+    (install_dir / "run_direct.py").write_text("# old runner without tmpdir\n", encoding="utf-8")
+    unit_path = tmp_path / search.SERVICE_NAME
+    unit_path.write_text("[Unit]\nDescription=old\n[Service]\nExecStart=/old/py\n", encoding="utf-8")
+
+    pin = {**search.load_searxng_pin(), "git_commit": "2" * 40, "version": "2026.12.99+bad"}
+    pin_path = tmp_path / "pin.json"
+    pin_path.write_text(json.dumps(pin), encoding="utf-8")
+
+    res = search.ensure_searxng_direct(
+        install_dir=install_dir,
+        unit_path=unit_path,
+        port=18992,
+        pin_path=pin_path,
+        system_os="Linux",
+        run_cmd=lambda argv: subprocess.CompletedProcess(argv, 0, "", ""),
+        installer=lambda rel, _p: (rel / "src", rel / "venv" / "bin" / "python"),
+        verifier=lambda _u: (_ for _ in ()).throw(RuntimeError("FR 0 hits")),
+    )
+    assert res["status"] == "rolled_back"
+    assert f"Environment=TMPDIR={install_dir / 'tmp'}" in unit_path.read_text(encoding="utf-8")
+    assert "TMPDIR" in (install_dir / "run_direct.py").read_text(encoding="utf-8")
 
 
 def test_d4_rust_switch_attempt_cap_enforced_without_git(monkeypatch, tmp_path):

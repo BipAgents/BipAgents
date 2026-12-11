@@ -36,6 +36,10 @@ class Ports:
         return self.base + 5
 
     @property
+    def search(self) -> int:     # per-account loopback local web search (SearXNG)
+        return self.base + 6
+
+    @property
     def tailnet(self) -> Iterable[int]:
         """What is published on the tailnet (`tailscale serve`); the LAN door stays on the local network."""
         return (self.hermes, self.bridge, self.desk)
@@ -74,6 +78,6 @@ def pick_block(is_free: Callable[[int], bool] = port_free, wanted: Optional[int]
     bases = [wanted] if wanted else candidate_bases()
     for base in bases:
         ports = Ports(base)
-        if all(is_free(p) for p in (ports.hermes, ports.bridge, ports.lan, ports.desk)):
+        if all(is_free(p) for p in (ports.hermes, ports.bridge, ports.lan, ports.desk, ports.search)):
             return ports
     raise RuntimeError(f"no free port block{f' at {wanted}' if wanted else ''}")

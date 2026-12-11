@@ -175,6 +175,9 @@ pub fn existing_hermes(config: &Config) -> bool {
 }
 
 pub fn enabled(config: &Config) -> bool {
+    if crate::agent_runtime::all_agents_enabled(config) {
+        return false;
+    }
     config.agent_restart.enabled.unwrap_or_else(|| !existing_hermes(config))
 }
 

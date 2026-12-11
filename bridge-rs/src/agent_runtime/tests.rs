@@ -3954,12 +3954,21 @@ fn d2_provider_policy_model_auth_400_not_counted_as_engine_failure() {
             "D2: upstream 400 must NOT count as engine bug: {non_engine}"
         );
     }
-    // Genuine malformed engine request schema MUST still count as engine bug.
+    // Genuine malformed engine request schema MUST still count as engine bug (D-a: tightened patterns!).
     assert!(is_engine_http_error(
         "model HTTP 400: messages[1].role: invalid value 'tool_result', expected 'tool'"
     ));
     assert!(is_engine_http_error(
         "model HTTP 422: unprocessable entity: missing required field 'tool_call_id'"
+    ));
+    assert!(is_engine_http_error(
+        "model HTTP 400: tool_call_id call_123 does not exist in previous assistant message"
+    ));
+    assert!(is_engine_http_error(
+        "model HTTP 400: invalid parameter 'safety_mode' in request body"
+    ));
+    assert!(is_engine_http_error(
+        "model HTTP 400: unknown field 'upstream_id' in tool schema"
     ));
 }
 

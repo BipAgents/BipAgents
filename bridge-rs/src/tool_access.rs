@@ -208,9 +208,9 @@ pub async fn at_start(config: &Config, run: &Run) -> bool {
         if missing.is_empty() {
             continue;
         }
-        if config.hermes.rust_agent {
+        if crate::agent_runtime::is_enabled(Some(config), &agent.name) {
             let folder = crate::agents_admin::profile_folder(config, agent);
-            match crate::profile_files::set_toolsets(&folder, &missing, &[]) {
+            match crate::profile_files::set_toolsets_for(config, &agent.name, &folder, &missing, &[]) {
                 Ok(_) => turned += 1,
                 Err(exc) => {
                     tracing::warn!(agent = %agent.name, error = %crate::agents_admin::tail(&exc.to_string(), 200),

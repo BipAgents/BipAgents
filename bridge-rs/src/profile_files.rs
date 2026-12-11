@@ -770,6 +770,7 @@ pub fn set_server(data: &mut Yaml, name: &str, entry: Option<&[(&str, Yaml)]>) {
 pub const DEFAULT_API_TOOLSETS: &[&str] = &[
     "web",
     "memory",
+    "session_search",
     "clarify",
     "todo",
     "terminal",
@@ -778,10 +779,80 @@ pub const DEFAULT_API_TOOLSETS: &[&str] = &[
     "browser",
     "skills",
     "vision",
-    "image_generation",
-    "tts",
+    "image_gen",
     "delegation",
 ];
+
+/// Bridge-side Rust toolset overrides (`<data_dir>/rust-toolsets/<agent>.json`), used when `~/.hermes`
+/// is `hands_off` (cohabitation with the person's own Hermes) so toggling tools from the app or stripping
+/// disk tools on newly created BipAgents agents takes full effect WITHOUT ever writing `~/.hermes/config.yaml`.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct RustToolsetOverrides {
+    #[serde(default)]
+    pub enable: Vec<String>,
+    #[serde(default)]
+    pub disable: Vec<String>,
+}
+
+pub fn rust_toolset_overrides_path(data_dir: &Path, agent_name: &str) -> PathBuf {
+    data_dir.join("rust-toolsets").join(format!("{agent_name}.json"))
+}
+
+pub fn load_rust_toolset_overrides(data_dir: &Path, agent_name: &str) -> RustToolsetOverrides {
+    let path = rust_toolset_overrides_path(data_dir, agent_name);
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<RustToolsetOverrides>(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Native Rust equivalent of `hermes -p <agent> tools enable|disable ... --platform api_server`.
+/// When `folder` is `hands_off` (cohabitation with the person's own Hermes), stores overrides in
+/// `<config.data_dir()>/rust-toolsets/<agent_name>.json` so app changes take real effect while keeping
+/// `~/.hermes/config.yaml` strictly untouched.
+pub fn set_toolsets_for(
+    config: &crate::config::Config,
+    agent_name: &str,
+    folder: &Path,
+    enable: &[String],
+    disable: &[String],
+) -> anyhow::Result<bool> {
+    if enable.is_empty() && disable.is_empty() {
+        return Ok(false);
+    }
+    if hands_off(folder) {
+        let data_dir = PathBuf::from(config.data_dir());
+        let path = rust_toolset_overrides_path(&data_dir, agent_name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut cur = load_rust_toolset_overrides(&data_dir, agent_name);
+        let before = (cur.enable.clone(), cur.disable.clone());
+        for d in disable {
+            cur.enable.retain(|x| x != d);
+            if !cur.disable.iter().any(|x| x == d) {
+                cur.disable.push(d.clone());
+            }
+        }
+        for e in enable {
+            cur.disable.retain(|x| x != e);
+            if !cur.enable.iter().any(|x| x == e) {
+                cur.enable.push(e.clone());
+            }
+        }
+        cur.enable.sort();
+        cur.disable.sort();
+        if (cur.enable.clone(), cur.disable.clone()) == before {
+            return Ok(false);
+        }
+        let bytes = serde_json::to_vec_pretty(&cur)?;
+        let tmp = path.with_extension("json.bip-tmp");
+        crate::py::write_with_mode(&tmp.to_string_lossy(), &bytes, 0o600)?;
+        std::fs::rename(&tmp, &path)?;
+        return Ok(true);
+    }
+    set_toolsets(folder, enable, disable)
+}
 
 /// Native Rust equivalent of `hermes -p <agent> tools enable|disable ... --platform api_server`.
 /// Updates `platform_toolsets.api_server` atomically under the profile's lock without spawning `hermes`.
@@ -852,9 +923,22 @@ const CLONED_PROFILE_KEYS: &[&str] = &[
 ];
 
 /// Native Rust equivalent of `hermes profile create <profile> --clone-from default --no-alias --description=...`.
-/// Creates `<hub>/profiles/<profile>/` with `config.yaml`, `.env` (model keys inherited, `API_SERVER_KEY` omitted),
-/// `uploads/`, and `memories/`, without spawning `hermes`.
+/// Creates `<hub>/profiles/<profile>/` with `config.yaml`, `profile.yaml` (D-c), `.env` (model keys inherited,
+/// `API_SERVER_KEY` omitted), `uploads/`, and `memories/`, without spawning `hermes`.
 pub fn create_profile_native(hub_home: &Path, profile: &str, description: &str) -> anyhow::Result<PathBuf> {
+    create_profile_native_for(hub_home, profile, description, false)
+}
+
+/// Same as [`create_profile_native`], with `strip_disk_tools` removing `agents_admin::DISK_TOOLS`
+/// (`terminal`, `file`, `code_execution`, `browser`) from the newly created profile's `platform_toolsets.api_server`
+/// BEFORE writing `config.yaml` (Point 6: prevents newly created BipAgents agents in cohabitation from
+/// inheriting unsandboxed host terminal/file tools from the person's `~/.hermes/config.yaml`).
+pub fn create_profile_native_for(
+    hub_home: &Path,
+    profile: &str,
+    description: &str,
+    strip_disk_tools: bool,
+) -> anyhow::Result<PathBuf> {
     if profile.is_empty()
         || profile == "default"
         || profile.contains('/')
@@ -884,11 +968,47 @@ pub fn create_profile_native(hub_home: &Path, profile: &str, description: &str) 
             }
         }
     }
+    if strip_disk_tools {
+        let base_list: Vec<String> = match doc
+            .get("platform_toolsets")
+            .and_then(|p| p.get(crate::tool_diet::API_PLATFORM))
+        {
+            Some(Yaml::Seq(items)) => {
+                let names: Vec<String> = items
+                    .iter()
+                    .filter_map(|v| match v {
+                        Yaml::Str(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                if names.len() == items.len() && !names.iter().any(|n| n.starts_with("hermes-")) {
+                    names
+                } else {
+                    DEFAULT_API_TOOLSETS.iter().map(|s| s.to_string()).collect()
+                }
+            }
+            _ => DEFAULT_API_TOOLSETS.iter().map(|s| s.to_string()).collect(),
+        };
+        let filtered: Vec<Yaml> = base_list
+            .into_iter()
+            .filter(|name| !crate::agents_admin::DISK_TOOLS.contains(&name.as_str()))
+            .map(Yaml::Str)
+            .collect();
+        set_key(&mut doc, &format!("platform_toolsets.{}", crate::tool_diet::API_PLATFORM), Yaml::Seq(filtered));
+    }
     if !description.is_empty() {
         doc.insert("description", Yaml::str(description));
     }
     let cfg_path = folder.join("config.yaml");
     write_atomic(&cfg_path, pyyaml::dump(&doc).as_bytes())?;
+
+    // D-c: write `profile.yaml` (what `hermes profile create --description` writes and `guide.rs` reads).
+    let mut prof_meta = Yaml::map();
+    prof_meta.insert("name", Yaml::str(profile));
+    if !description.is_empty() {
+        prof_meta.insert("description", Yaml::str(description));
+    }
+    write_atomic(&folder.join("profile.yaml"), pyyaml::dump(&prof_meta).as_bytes())?;
 
     // Inherit model/sandbox env vars from hub `.env` (excluding `API_SERVER_KEY`, which each agent gets fresh).
     let hub_env = hub_home.join(".env");

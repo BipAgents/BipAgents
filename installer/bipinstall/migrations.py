@@ -1120,9 +1120,11 @@ def switch_to_rust_agent(runner: hermes.Runner, home: Path) -> str:
             home, system_service=False, dry=False, runner=runner, say=lambda _: None
         )
         offer_place = is_offer_place(home)
+        search_ok = search_res.get("status") in local_search.SEARCH_OK_STATUSES
+        search_port = search_res.get("port") if isinstance(search_res.get("port"), int) else None
         # D1: on an offer place (claimed OR unclaimed), NEVER switch to Rust unless the shared server-wide SearXNG
         # actually responds (fail closed with NotYet instead of switching with `--skip-search`!).
-        search_unhealthy = search_res.get("status") in ("failed", "shared_system_unhealthy", "skipped", "port_in_use")
+        search_unhealthy = not search_ok
         if offer_place and search_unhealthy and not already:
             clean = _clean_switch_error("search", RuntimeError(str(search_res.get("message") or "server search missing")))
             _write_rust_switch_state(
@@ -1141,10 +1143,11 @@ def switch_to_rust_agent(runner: hermes.Runner, home: Path) -> str:
         cli = rustbridge.cli(home)
         if not cli:
             clean = _clean_switch_error("backup", RuntimeError("bipbridge CLI not found"))
-            try:
-                local_search.configure_hermes_local_search(home, dry=False, runner=runner)
-            except Exception:
-                pass
+            if search_ok:
+                try:
+                    local_search.configure_hermes_local_search(home, port=search_port, dry=False, runner=runner)
+                except Exception:
+                    pass
             _write_rust_switch_state(
                 home, "failed", phase="backup", error=clean, attempts=prev_attempts + 1, bridge_release=rel_key
             )
@@ -1162,10 +1165,11 @@ def switch_to_rust_agent(runner: hermes.Runner, home: Path) -> str:
                     backup_dir = _parse_backup_dir(mig_out)
                 except Exception as exc:
                     clean = _clean_switch_error("backup", exc)
-                    try:
-                        local_search.configure_hermes_local_search(home, dry=False, runner=runner)
-                    except Exception:
-                        pass
+                    if search_ok:
+                        try:
+                            local_search.configure_hermes_local_search(home, port=search_port, dry=False, runner=runner)
+                        except Exception:
+                            pass
                     _write_rust_switch_state(
                         home, "failed", phase="backup", error=clean, attempts=prev_attempts + 1, bridge_release=rel_key
                     )
@@ -1194,7 +1198,13 @@ def switch_to_rust_agent(runner: hermes.Runner, home: Path) -> str:
                 clean = _clean_switch_error("verify", exc)
                 rb_ok = True
                 if switched_or_stopped:
-                    rollback_rust_agent(runner, home)
+                    # N5: NEVER write SEARXNG_URL on rollback if local SearXNG was not healthy or failed verify!
+                    searx_usable = search_ok and ("searxng" not in str(exc).lower())
+                    import inspect
+                    if "configure_search" in inspect.signature(rollback_rust_agent).parameters:
+                        rollback_rust_agent(runner, home, configure_search=searx_usable, search_port=search_port)
+                    else:
+                        rollback_rust_agent(runner, home)
                     try:
                         rb_ok = not bridgeconf.rust_agent_enabled(config)
                     except OSError:
@@ -1267,7 +1277,13 @@ def _stop_hermes_gateways(runner: hermes.Runner, home: Path, system: str, uid: i
         runner.run(["systemctl", "--user", "daemon-reload"], check=False)
 
 
-def rollback_rust_agent(runner: hermes.Runner, home: Path) -> str:
+def rollback_rust_agent(
+    runner: hermes.Runner,
+    home: Path,
+    *,
+    configure_search: Optional[bool] = None,
+    search_port: Optional[int] = None,
+) -> str:
     """Real, non-destructive, unbreakable rollback from Rust agent runtime back to Hermes Gateway (B2 + N3 + N15):
     NEVER raises an exception even under disk-full (`ENOSPC`) — every step runs inside its own `try/except`:
     1. Flips `rust_agent = false` FIRST atomically (`bipbridge rust-migrate --rollback`, falling back to
@@ -1370,11 +1386,18 @@ def rollback_rust_agent(runner: hermes.Runner, home: Path) -> str:
         except Exception as exc:
             warnings.append(f"stop gateways: {exc}")
 
-    # 4. Align Hermes to local SearXNG with zero keyless fallback (never aborts rollback on ENOSPC!)
-    try:
-        local_search.configure_hermes_local_search(home, dry=runner.dry, runner=runner)
-    except Exception as exc:
-        warnings.append(f"hermes search config: {exc}")
+    # 4. Align Hermes to local SearXNG with zero keyless fallback ONLY when our local SearXNG actually responds (N5).
+    if configure_search is not False:
+        try:
+            local_search.configure_hermes_local_search(
+                home,
+                port=search_port,
+                dry=runner.dry,
+                runner=runner,
+                require_healthy=(configure_search is None),
+            )
+        except Exception as exc:
+            warnings.append(f"hermes search config: {exc}")
 
     # 5. Restart bridge so it talks to Hermes again (only when flip succeeded or dry)
     if not runner.dry and flipped_to_hermes:
@@ -1630,12 +1653,15 @@ def pending() -> List[str]:
     return [mid for mid, _ in MIGRATIONS if mid not in finished]
 
 
-def run(runner: hermes.Runner, home: Optional[Path] = None, own_hermes: bool = True) -> List[str]:
-    """The pending ones, applied (or, on the person's own Hermes, only described). Returns what each did."""
+def run_steps(
+    runner: hermes.Runner, home: Optional[Path] = None, own_hermes: bool = True
+) -> List[Tuple[str, str]]:
+    """The pending migrations, applied (or, on the person's own Hermes, only described).
+    Returns a list of `(status, message)` tuples where `status` is `'ok'`, `'skipped'`, or `'failed'`."""
     home = home or Path.home()
     coexist = _is_coexist_mode(home)
     preexisting = _is_preexisting_hermes(home)
-    said: List[str] = []
+    steps: List[Tuple[str, str]] = []
     warned_hermes_only = False
     for mid, apply in MIGRATIONS:
         if mid not in pending():
@@ -1646,28 +1672,35 @@ def run(runner: hermes.Runner, home: Optional[Path] = None, own_hermes: bool = T
             continue
         if (not own_hermes or (preexisting and mid != RUST_AGENT)) and mid not in BRIDGE_ONLY:
             if mid == RUST_AGENT:
-                said.append(_coexist_notice(home))
+                steps.append(("skipped", _coexist_notice(home)))
             elif not warned_hermes_only:
                 warned_hermes_only = True
-                said.append(
+                steps.append((
+                    "skipped",
                     "Un réglage réservé à Hermes n'a pas été appliqué à ton propre Hermes."
                     if _prefers_french(home)
-                    else "A Hermes-only setting was not applied to your own Hermes."
-                )
+                    else "A Hermes-only setting was not applied to your own Hermes.",
+                ))
             continue
         try:
-            said.append(apply(runner, home))
+            text = apply(runner, home)
         except NotYet as exc:
-            said.append(f"{mid}: {exc}")
+            steps.append(("failed", f"{mid}: {exc}"))
             continue
         mark([mid], runner)
+        steps.append(("ok", text))
     # N4: even when RUST_AGENT is already marked done, retry `--finalize` on every update until it succeeds!
     if not runner.dry and RUST_AGENT in done():
         try:
             retry_pending_finalize(runner, home)
         except Exception:
             pass
-    return said
+    return steps
+
+
+def run(runner: hermes.Runner, home: Optional[Path] = None, own_hermes: bool = True) -> List[str]:
+    """The pending ones, applied (or, on the person's own Hermes, only described). Returns what each did."""
+    return [text for _status, text in run_steps(runner, home=home, own_hermes=own_hermes)]
 
 
 if __name__ == "__main__":

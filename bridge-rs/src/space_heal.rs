@@ -78,6 +78,9 @@ pub async fn heal(http: &reqwest::Client, agent: &AgentConfig) -> bool {
         return false;
     }
     let Some(config) = CONFIG.get() else { return false };
+    if crate::agent_runtime::is_enabled(Some(&config.get()), &agent.name) {
+        return false;
+    }
     let slot = LAST.lock().unwrap_or_else(|e| e.into_inner()).entry(agent.name.clone()).or_default().clone();
     let mut last = slot.lock().await;
     match step(*last, Instant::now()) {

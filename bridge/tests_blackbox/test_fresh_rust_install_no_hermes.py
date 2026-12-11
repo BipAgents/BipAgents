@@ -31,6 +31,30 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "installer"))
 
 
+def _free_ports_block(stack_mod):
+    """Pick a 10-port block whose entire range (`base..base+9`) is free (never collides with stub servers)."""
+    for _ in range(50):
+        p = _free_port()
+        base = p - (p % 10)
+        if base < 10000 or base > 60000:
+            continue
+        socks = []
+        ok = True
+        try:
+            for offset in range(10):
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.bind(("127.0.0.1", base + offset))
+                socks.append(s)
+        except OSError:
+            ok = False
+        finally:
+            for s in socks:
+                s.close()
+        if ok:
+            return stack_mod.Ports(base)
+    raise RuntimeError("could not find free 10-port block")
+
+
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -190,11 +214,8 @@ def test_fresh_rust_install_without_hermes_end_to_end(tmp_path, monkeypatch):
             sandbox=None,
         )
 
-        # Find a free 10-port block for `stack.Ports` (bridge = base+3, hub = base+2, lan = base+4).
-        port_base = _free_port()
-        while port_base > 60000:
-            port_base = _free_port()
-        ports = stack.Ports(port_base - (port_base % 10))
+        # Find a free 10-port block for `stack.Ports` (bridge = base+3, hub = base+2, lan = base+4, search = base+6).
+        ports = _free_ports_block(stack)
         inst = stack.Install(
             repo=ROOT,
             home=home,
@@ -210,8 +231,11 @@ def test_fresh_rust_install_without_hermes_end_to_end(tmp_path, monkeypatch):
         )
         cfg_path = home / ".config" / "bipagents" / "bridge.toml"
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        toml = stack.bridge_toml(inst) + f'\n[search]\nurl = "{searx.url}"\nbackend = "searxng"\n'
+        from bipinstall import bridgeconf
+        toml = stack.bridge_toml(inst)
+        assert f'url = "http://127.0.0.1:{ports.search}"' in toml
         cfg_path.write_text(toml, encoding="utf-8")
+        bridgeconf.set_search_url(cfg_path, searx.url)
         assert "bin =" not in toml
         assert not (home / ".local" / "bin" / "hermes").exists()
 
@@ -315,6 +339,138 @@ def test_fresh_rust_install_without_hermes_end_to_end(tmp_path, monkeypatch):
         deleted = httpx.delete(f"{base_url}/v1/agents/{new_id}", headers=auth, timeout=15.0)
         assert deleted.status_code in (200, 204), deleted.text
         assert not (home / ".hermes" / "profiles" / new_id).exists()
+    finally:
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        llm.stop()
+        searx.stop()
+
+
+def test_b1_offer_place_create_agent_from_spare_in_rust_mode(tmp_path, monkeypatch):
+    """B1 regression: an offer place (`cloud = true` with spare-agents.json) switched to Rust mode
+    MUST create an agent from a spare via `POST /v1/agents` in < 2s with ZERO Hermes gateway running.
+    """
+    from bipinstall import hermes as inst_hermes
+    from bipinstall import stack
+
+    searx = _StubSearXNG().start()
+    llm = _StubLLM().start()
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        home = tmp_path / "offer_home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.delenv("HERMES_HOME", raising=False)
+
+        model = inst_hermes.Model(
+            provider="custom",
+            name="test-model",
+            base_url=llm.url,
+            api_key="test-key",
+        )
+        runner = inst_hermes.Runner(dry=False)
+        inst_hermes.setup_rust_hub(runner, model, sandbox=None)
+        lea_key = inst_hermes.create_rust_agent(
+            runner,
+            "lea",
+            description="Assistante",
+            soul="Tu es Léa.",
+            model=model,
+            sandbox=None,
+        )
+        # Pre-seed a spare profile (identical to an offer place switched from 1.2 to 1.3 Rust).
+        spare_id = "agent_b1cafe01"
+        spare_key = inst_hermes.create_rust_agent(
+            runner,
+            spare_id,
+            description="",
+            soul="Spare",
+            model=model,
+            sandbox=None,
+        )
+        spare_dir = home / ".hermes" / "profiles" / spare_id
+        (spare_dir / "profile.yaml").write_text(f"name: {spare_id}\n", encoding="utf-8")
+
+        ports = _free_ports_block(stack)
+        inst = stack.Install(
+            repo=ROOT,
+            home=home,
+            ports=ports,
+            tailnet_name=None,
+            lan_address=None,
+            model=model,
+            push_service_url=None,
+            isolated=False,
+            browser=False,
+            cloud=True,
+            rust_agent=True,
+            agents=[stack.AgentEntry("lea", "Léa", lea_key)],
+        )
+        cfg_dir = home / ".config" / "bipagents"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        cfg_path = cfg_dir / "bridge.toml"
+        toml = (
+            stack.bridge_toml(inst)
+            + f'\n[place]\nspare_agents = 1\n\n[search]\nurl = "{searx.url}"\nbackend = "searxng"\n'
+        )
+        cfg_path.write_text(toml, encoding="utf-8")
+        # Write `spare-agents.json` beside `bridge.toml` (where `agent_pool.rs` reads spares).
+        (cfg_dir / "spare-agents.json").write_text(
+            json.dumps([{"id": spare_id, "key": spare_key, "sandboxed": False}]),
+            encoding="utf-8",
+        )
+
+        env = {
+            **os.environ,
+            "HOME": str(home),
+            "PATH": "/usr/bin:/bin",
+            "SEARXNG_URL": searx.url,
+            "BIPAGENTS_SEARXNG_URL": searx.url,
+        }
+        proc = subprocess.Popen(
+            _bridge_argv() + ["--config", str(cfg_path)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        base_url = f"http://127.0.0.1:{ports.bridge}"
+        auth = {"Authorization": f"Bearer {inst.bridge_key}"}
+
+        deadline = time.time() + 20.0
+        while time.time() < deadline:
+            assert proc.poll() is None, f"bridge exited early: {(proc.stdout.read() if proc.stdout else b'').decode('utf-8', 'replace')}"
+            try:
+                if httpx.get(f"{base_url}/health", timeout=2.0).status_code == 200:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.2)
+
+        # Create agent from spare: MUST return 201 quickly (< 5s, never 202 + 90s gateway timeout!).
+        t0 = time.monotonic()
+        created = httpx.post(
+            f"{base_url}/v1/agents",
+            headers=auth,
+            json={"name": "Max", "kind": "finance", "lang": "fr"},
+            timeout=10.0,
+        )
+        elapsed = time.monotonic() - t0
+        assert created.status_code in (200, 201), f"expected 200/201, got {created.status_code}: {created.text}"
+        assert elapsed < 5.0, f"from_spare took {elapsed:.2f}s (should be instant in Rust mode)"
+        body = created.json()
+        new_id = body.get("id") or body.get("agent", {}).get("id")
+        assert new_id == spare_id, f"expected spare {spare_id} to be taken, got {body}"
+
+        # Agent MUST immediately appear in `/v1/agents` and have an initialized `state.db`.
+        listed = httpx.get(f"{base_url}/v1/agents", headers=auth, timeout=5.0)
+        assert listed.status_code == 200, listed.text
+        ids = [a.get("id") or a.get("name") for a in (listed.json().get("agents") or listed.json())]
+        assert spare_id in ids, f"created agent {spare_id} missing from /v1/agents: {listed.json()}"
+        assert (spare_dir / "state.db").is_file()
     finally:
         if proc is not None:
             proc.terminate()

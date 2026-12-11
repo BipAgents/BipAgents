@@ -684,7 +684,7 @@ pub async fn claim_server(
         // in the hub's config, which every agent is cloned from
         let hub = PathBuf::from(crate::agents_admin::install_home(&snapshot));
         write_model_files(&hub, &request.model, &snapshot.model_provider_order)?;
-        if !snapshot.hermes.rust_agent {
+        if !crate::agent_runtime::all_agents_enabled(&snapshot) {
             run(vec![snapshot.hermes.bin.clone(), "gateway".into(), "restart".into()], env.clone()).await?;
         }
         let base_url = request
@@ -1214,8 +1214,14 @@ async fn claim_prepared(
 /// (internal/notes/instant-agents.md; before 2026-10-30 a restart here cost ≈ 6.7 s before the agent answered).
 async fn after_claim(config: SharedConfig, http: reqwest::Client, run: Run, prepared: String) {
     let started = crate::py::monotonic();
-    if let Some(agent) = config.get().agents.get(&prepared) {
-        match crate::agents_admin::wait_served(&http, agent, false).await {
+    let snap = config.get();
+    if let Some(agent) = snap.agents.get(&prepared) {
+        let served = if crate::agent_runtime::is_enabled(Some(&snap), &agent.name) {
+            crate::agents_admin::ensure_rust_served(&snap, agent, false)
+        } else {
+            crate::agents_admin::wait_served(&http, agent, false).await
+        };
+        match served {
             Ok(()) => {
                 tracing::info!(agent = %prepared, seconds = format!("{:.1}", crate::py::monotonic() - started), "agent ready after the claim")
             }
@@ -1241,12 +1247,14 @@ pub async fn rekey_model(config: &SharedConfig, model: &ModelChoice, run: Run) -
     }
     let base_url = model_base_url(model).unwrap_or_else(|| "https://openrouter.ai/api/v1".into());
     write_model_health(config, &base_url, &model.key)?;
-    let mut env = BTreeMap::new();
-    if !snapshot.hermes.home.is_empty() {
-        env.insert("HERMES_HOME".to_string(), snapshot.hermes.home.clone());
+    if !crate::agent_runtime::all_agents_enabled(&snapshot) {
+        let mut env = BTreeMap::new();
+        if !snapshot.hermes.home.is_empty() {
+            env.insert("HERMES_HOME".to_string(), snapshot.hermes.home.clone());
+        }
+        let units = pyx::home().join(".config").join("systemd").join("user");
+        run(restart_command(&snapshot, &units), env).await?;
     }
-    let units = pyx::home().join(".config").join("systemd").join("user");
-    run(restart_command(&snapshot, &units), env).await?;
     Ok(())
 }
 

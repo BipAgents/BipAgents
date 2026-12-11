@@ -262,3 +262,27 @@ def set_pocket_on_demand(path: Path, enabled: bool = True) -> bool:
         return old[:start] + sec2 + old[end:]
 
     return update(path, _change)
+
+
+def set_search_url(path: Path, url: str) -> bool:
+    """Sets `url = "<url>"` inside `[search]` of `bridge.toml` under flock, keeping all agents intact."""
+    import json
+    import re
+    quoted = json.dumps(url, ensure_ascii=False)
+
+    def _change(old: str) -> str:
+        m = re.search(r"(?m)^\[search\]\s*$", old)
+        if not m:
+            sep = "\n" if old.endswith("\n") or not old else "\n\n"
+            return f"{old}{sep}[search]\nurl = {quoted}\n"
+        start = m.end()
+        nxt = re.search(r"(?m)^\[", old[start:])
+        end = start + nxt.start() if nxt else len(old)
+        sec = old[start:end]
+        if re.search(r"(?m)^url\s*=", sec):
+            sec2 = re.sub(r"(?m)^url\s*=.*$", f"url = {quoted}", sec, count=1)
+        else:
+            sec2 = f"\nurl = {quoted}" + sec
+        return old[:start] + sec2 + old[end:]
+
+    return update(path, _change)
