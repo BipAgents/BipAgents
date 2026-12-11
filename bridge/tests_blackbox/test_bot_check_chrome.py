@@ -10,6 +10,7 @@ page it only reads is said, never handed over; the person's hand passes it; one 
 answered widget and reCAPTCHA v3's badge trigger nothing."""
 import json
 import shutil
+import sys
 import threading
 import time
 from pathlib import Path
@@ -150,3 +151,22 @@ def test_the_person_takes_over_answers_the_box_and_hands_back_the_agent_goes_on(
     assert time.time() - started < 20
     # the site open again
     assert "bot check" not in b.tool("navigate", url=f"{b.base}/ordinary.html")
+
+
+def test_a_bot_check_before_a_chained_click_waits_for_the_person_past_the_calls_time_limit(browser):
+    """Google review #12: navigate with then_click on a page whose bot check stays: the click not done, the check handed
+    to the person and waited for like any page's (outside the call's time limit, here 2 s): never cut by it (« Not
+    done in time »), the wait's marks gone once it ended, the next call not answered « busy »."""
+    # through Chrome's DevTools as in production (test_form_check_chrome.py `DEVTOOLS`): cdp_navigate's then_click
+    b = Session(settings={"agent": "vie", "challenge_clear_seconds": 0, "hand_wait_seconds": 8, "call_seconds": 4,
+                          "exec": [sys.executable, "-c", "import sys; sys.exit(1)", "exec"]})
+    try:
+        for page in HERE.iterdir():
+            shutil.copy(page, b.dir / "site" / page.name)
+        said = b.tool("navigate", url=f"{b.base}/interstitial.html", then_click="Continuer")
+        assert "Not done in time" not in said, said
+        assert STOP in said and "then_click « Continuer » was not done" in said, said
+        assert not (b.dir / "hand.wait").exists()
+        assert "busy" not in b.tool("navigate", url=f"{b.base}/ordinary.html").lower()
+    finally:
+        b.close()

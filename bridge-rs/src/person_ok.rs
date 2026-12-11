@@ -50,6 +50,9 @@ use crate::app::AppState;
 use crate::config::{AgentConfig, Config};
 use crate::{py, Dict};
 
+/// The kinds whose `bip_detail` is a sentence, not code: the apps show it as plain text (`bip_detail_plain`).
+pub const PLAIN_DETAIL: &[&str] = &[crate::contact_sites::KIND];
+
 /// The run id of a card (the apps show it as any card of the bridge's).
 pub const RUN_PREFIX: &str = "bip-ok-";
 /// The tools whose call waits for the person's answer on this card (turn_status.rs `HOLDING`). Not `calendar_add` /
@@ -63,6 +66,8 @@ pub const HOLDS_THE_CALL: &[&str] = &[
     crate::drives_write::TOOL,
     // Outlook's tidying (outlook_mail.rs) waits on its card; an IMAP box's returns at once (its card is mail_tidy.rs')
     "mail_bulk",
+    // the person's details to a new site waits on its card (contact_sites.rs, Google review #30)
+    crate::contact_sites::TOOL,
 ];
 /// An event deleted from the person's calendar.
 pub const CALENDAR_DELETE: &str = "calendar_delete";
@@ -170,6 +175,10 @@ pub fn pending_items(config: &Config, agent: Option<&str>) -> Vec<Dict> {
                 "bip_detail": a.card.detail, "choices": ["once", "deny"], "created_at": a.at, "session_id": null,
                 "bip_ok": {"kind": a.card.kind},
             });
+            let mut item = item;
+            if PLAIN_DETAIL.contains(&a.card.kind) {
+                item["bip_detail_plain"] = json!(true); // a sentence, shown as text, never as code (Google review #34)
+            }
             // (1.2, Alex 29/11: « Toujours autoriser » no longer offered on a card; those given before still apply)
             item.as_object().cloned().map(|d| (a.at, d))
         })

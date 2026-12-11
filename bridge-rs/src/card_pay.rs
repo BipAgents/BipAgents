@@ -1504,6 +1504,17 @@ async fn pay(state: &AppState, agent: &AgentConfig, arguments: &Dict, asker: &As
     if let Some(handed) = read_before_asking(state, agent, &entry, &mut page).await {
         return Ok(handed);
     }
+    // the sites of this purchase (the paid one, a hosted payment's shop, the pages the tab came through): the person's
+    // details its browser gave them are said on this card, never another site's (contact_sites.rs, Google review #15)
+    let mut linked = match page.history().await {
+        Ok((entries, current)) => crate::contact_sites::purchase_sites(&entries, current),
+        Err(_) => Vec::new(),
+    };
+    for site in [crate::contact_sites::site_of(&host), crate::contact_sites::site_of(&shown)] {
+        if !linked.contains(&site) {
+            linked.push(site);
+        }
+    }
     drop(page);
     if let Some(refused) = browser_cannot_pay(&config, &agent.name).await {
         return Ok(refused);
@@ -1529,7 +1540,7 @@ async fn pay(state: &AppState, agent: &AgentConfig, arguments: &Dict, asker: &As
     };
     // the person's own details its browser typed inside this purchase, with no card of their own (owner 10/12,
     // contact_sites.rs): one short line on this card, at its very end (` Details given to <site>: email, address.`)
-    let (given, given_sites) = crate::contact_sites::payment_note(&config, &agent.name, py::time_time());
+    let (given, given_sites) = crate::contact_sites::payment_note(&config, &agent.name, &linked, py::time_time());
     let message = format!("{message}{given}");
     let about = About {
         message: message.clone(),

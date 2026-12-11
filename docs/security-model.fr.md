@@ -277,13 +277,19 @@ comptent sont donc celles du code.
   `vault_give_contact_details` : une carte « Donner tes coordonnées à <site> ? » ; « Oui » retient le site. Les
   coordonnées d'autres personnes que tu lui demandes de taper ne demandent jamais. Les empreintes sont écrites au
   démarrage du bridge et à chaque changement du coffre : des coordonnées que l'agent connaît autrement (sa mémoire, une
-  signature) sont vues aussi. Pendant un achat déjà en cours sur ce site (le navigateur de l'agent y a cliqué un bouton
-  de panier ou d'achat depuis moins de deux heures : « Ajouter au panier », « Acheter », « Réserver »… ; jamais les mots
-  de l'adresse de la page) pas de deuxième carte : la carte de paiement dit en une ligne courte ce qui est parti au
-  site, et le site ne compte comme donné qu'une fois cette carte acceptée. Le « Oui » à une offre intelligente ne lance
-  la routine montrée que si elle a exactement les mots de la carte. Ce qu'on perd : des coordonnées tapées touche par
-  touche ou posées par un script de la page ne sont pas vues ; un achat commencé sans un tel bouton demande la carte en
-  plus de celle du paiement.
+  signature) sont vues aussi. Le site vérifié est celui qui les reçoit : celui du formulaire quand il envoie ailleurs,
+  pas seulement celui de la page ; une adresse que l'agent ouvre avec elles dans son chemin ou sa requête demande
+  aussi ; l'adresse de la page illisible : refusé, à réessayer. La carte ne cite que ce qui allait être tapé, et seuls
+  tes propres tours peuvent la demander. Pendant un achat déjà en cours (le navigateur de l'agent a vraiment cliqué un
+  bouton de panier ou d'achat sur ce site depuis moins de deux heures : « Ajouter au panier », « Acheter »,
+  « Réserver »…, `then_click` compris ; et les pages atteintes depuis lui, comme son service de paiement sur un autre
+  site ; jamais les mots de l'adresse de la page) pas de deuxième carte : la carte de paiement dit en une ligne
+  courte ce qui est parti aux sites de cet achat, et un site ne compte comme donné qu'une fois une carte de paiement
+  qui le nomme acceptée (une carte refusée laisse la ligne pour la suivante). Le « Oui » à une offre intelligente ne
+  lance la routine montrée que si elle a exactement les mots de la carte. Ce qu'on perd : des coordonnées tapées touche
+  par touche ou posées par un script de la page ne sont pas vues ; un achat commencé sans un tel bouton demande la
+  carte en plus de celle du paiement ; des coordonnées données hors du navigateur (un terminal, une lecture web, l'outil
+  d'un service extérieur) ne sont pas vues.
 - **Un frein aux boucles** (`loop_brake.rs`) : un tour qui répète trop souvent le même outil ou le même appel, ou qui
   fait trop d'appels, est arrêté par le bridge, quoi que dise le modèle.
 - **Adresses dangereuses refusées dans le navigateur** : `file:`, `chrome:`, `devtools:`, `view-source:` et pages

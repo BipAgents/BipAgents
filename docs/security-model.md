@@ -279,12 +279,18 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
   registrable domain) that never had them, the typing is refused and the agent asks `vault_give_contact_details`: a card
   « Donner tes coordonnées à <site> ? »; « Oui » remembers the site. Other people's details the person asked it to
   type never ask. The digests are written at the bridge's start and at each change of the vault, so details the agent
-  knows otherwise (its memory, a signature) are caught too. Inside a purchase already under way on that site (the
-  agent's browser clicked a cart or buy button there within two hours: « Ajouter au panier », « Acheter »,
-  « Réserver »…; never words in the page's address) no second card: the payment card says in one short line which
-  details went to the site, and the site counts as given only once that card is answered yes. A smart offer's « Oui »
-  starts the routine its card showed only with exactly the words the card showed. Given up: details typed key by key or
-  set by a page script are not seen; a purchase started with no such button asks the card beside the payment's.
+  knows otherwise (its memory, a signature) are caught too. The site checked is the one that receives them: the
+  form's when the field is in a form that sends elsewhere, not only the page's; an address the agent opens with them
+  in its path or query asks too; the page's address unreadable: refused, to try again. The card names only what was
+  about to be typed, and only the person's own turns may ask it. Inside a purchase already under way (the agent's
+  browser clicked, really, a cart or buy button on that site within two hours: « Ajouter au panier », « Acheter »,
+  « Réserver »…, a `then_click` included; and the pages reached from it, such as its payment service on another
+  site; never words in the page's address) no second card: the payment card says in one short line which details
+  went to this purchase's sites, and a site counts as given only once a payment card naming it is answered yes (a
+  refused one leaves the line for the next). A smart offer's « Oui » starts the routine its card showed only with
+  exactly the words the card showed. Given up: details typed key by key or set by a page script are not seen; a
+  purchase started with no such button asks the card beside the payment's; details given outside the browser (a
+  terminal, a web fetch, an outside service's tool) are not seen.
 - **A brake on loops** (`loop_brake.rs`): a turn that repeats the same tool or call too often, or makes too many calls,
   is stopped by the bridge, whatever the model says.
 - **Unsafe browser addresses refused**: `file:`, `chrome:`, `devtools:`, `view-source:` and similar pages are refused

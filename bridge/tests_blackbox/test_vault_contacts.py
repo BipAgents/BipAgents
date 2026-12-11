@@ -444,7 +444,7 @@ def test_the_persons_details_to_a_new_site_ask_one_card_and_only_once(bridges, f
         asked = pool.submit(tool, bridge, VIE, "vault_give_contact_details", {"site": "https://www.boutique.example/compte"})
         assert wait_until(cards, timeout=20), bridge.log_tail()
         [card] = cards()
-        assert card["bip_ok"]["kind"] == "contact_site", card
+        assert card["bip_ok"]["kind"] == "contact_site" and card["bip_detail_plain"] is True, card   # text, not code
         assert card["bip_summary"] in ("Donner tes coordonnées à boutique.example ?",
                                        "Give your contact details to boutique.example?"), card
         yes = bridge.post("/v1/approve", headers=AUTH, json={"agent": "vie", "run_id": card["run_id"], "choice": "once"})

@@ -10,16 +10,25 @@
 //!   (`FILE`, beside its `busy`, 0600), never the details themselves; written at the bridge's start, at each change of the
 //!   vault and at each read of them (`refresh_all`, `write_for`). Details of other people the person asked the
 //!   agent to type match none of them: never a card for those.
-//! - **A purchase keeps its one card, the payment** (owner 09/12): inside a purchase already under way on that site, no
-//!   card here. Under way: the agent's browser clicked a cart or buy button there (« Ajouter au panier », « Acheter »,
-//!   « Réserver », « Commander », « Checkout »…, `cart_action`) within `CART_SECONDS` (`CART_FILE`, written by the browser
-//!   proxy, its tasks' browsers too) — never words in the page's address (second review: `evil.example/checkout` got the
-//!   details with no card, Shopify's `/checkouts/` a second card). The browser notes the site and what went to it
-//!   (`GIVEN_NOTE`); the payment card (card_pay.rs) says it in one short line (` Details given to <site>: email,
-//!   address.`, after « Approve in the BipAgents app… »: an older app reads nothing of it); the site is remembered as
-//!   given only once that payment card is answered yes.
-//! - Given up: details typed key by key (`press_key`) or set by a page script are not seen here; a purchase started with
-//!   no button of `cart_action` (a timetable's « Choisir ») asks the card beside the payment's.
+//! - **Where they go** (Google's review of 1.2.2 and our verifier): the site that receives them, the form's when the
+//!   field is in one that sends elsewhere (never the page's alone), else the page's; in an address the agent opens too
+//!   (`navigate`, `new_tab`: its path and query); the page's address unreadable: refused, to try again, never let
+//!   through blind. The card names only what was about to be typed (`ASKED_NOTE`); only the agent's person's own turns
+//!   may ask it (a relative's turn on a shared agent: closed).
+//! - **A purchase keeps its one card, the payment** (owner 09/12): inside a purchase already under way, no card here.
+//!   Under way: the agent's browser clicked a cart or buy button on that site (« Ajouter au panier », « Acheter »,
+//!   « Réserver », « Commander », « Checkout »…, `cart_action`) within `CART_SECONDS` — once the click went through, by
+//!   the words of the element really clicked, `then_click` included (review #1, #16) — and the pages reached from such
+//!   a site (its checkout or payment service on another site, by `document.referrer`), which are kept under way too
+//!   (`CART_FILE`, written by the browser proxy, its tasks' browsers too); never words in the page's address. The
+//!   browser notes the site and what went to it (`GIVEN_NOTE`); the payment card (card_pay.rs) says it in one short
+//!   line (` Details given to <site>: email, address.`, after « Approve in the BipAgents app… »), for this purchase's
+//!   sites only (`purchase_sites`, the paid site, a hosted payment's shop), kept until a card is answered yes: that
+//!   yes gives the site (review #15).
+//! - Given up: details typed key by key (`press_key`) or set by a page script are not seen here, nor what a page's own
+//!   script sends; a purchase started with no button of `cart_action` (a timetable's « Choisir ») asks the card beside
+//!   the payment's; details given outside the browser (a terminal, a web fetch, an outside service's tool) are not
+//!   seen (a question for the owner).
 //!
 //! Not a Python module.
 
@@ -143,7 +152,19 @@ pub fn own_kinds(file: &Value, typed: &str) -> Vec<&'static str> {
     if EMAILS_IN.find_iter(typed).filter_map(|m| email_key(m.as_str())).any(|e| has(EMAIL, &e)) {
         kinds.push(EMAIL);
     }
-    if DIGITS_IN.find_iter(typed).filter_map(|m| phone_key(m.as_str())).any(|p| has(PHONE, &p)) {
+    // each run of digits, every 9 in a row of it (a phone followed by a postal code or another number, Google review
+    // #17), and a shorter run whole
+    let phone_in = |run: &str| {
+        let digits: Vec<char> = run.chars().filter(char::is_ascii_digit).collect();
+        if digits.len() < 6 {
+            return false;
+        }
+        if digits.len() <= 9 {
+            return phone_key(run).is_some_and(|p| has(PHONE, &p));
+        }
+        (0..=digits.len() - 9).any(|i| has(PHONE, &digits[i..i + 9].iter().collect::<String>()))
+    };
+    if DIGITS_IN.find_iter(typed).any(|m| phone_in(m.as_str())) {
         kinds.push(PHONE);
     }
     // the address line anywhere in what is typed (« 12 rue des Exemples, 75011 Paris »): every run of 2 to 12 words
@@ -207,6 +228,33 @@ fn read_rows(path: &Path, now: f64, keep: f64) -> Vec<Value> {
         .into_iter()
         .filter(|r| r.get("t").and_then(Value::as_f64).is_some_and(|t| t <= now && now - t < keep))
         .collect()
+}
+
+/// The refusal when the page's address can't be read while the person's own details are about to be typed (Google
+/// review #31: never let through blind).
+pub fn unread_refusal(kinds: &[&str]) -> String {
+    format!(
+        "{REFUSED_START} ({}), and the page's address can't be read right now: nothing typed. Try again in a moment.",
+        kinds.join(", ")
+    )
+}
+
+/// Beside the agent's browser's `busy` (its own folder): `[{s: site, k: [kinds], t: when}]`, what the refusals for a
+/// site held within `NOTE_SECONDS` (written as `GIVEN_NOTE` is, `note_given`), so its card names only that (Google
+/// review #34).
+pub const ASKED_NOTE: &str = "contact-asked.json";
+
+/// What the latest refusal for `site` held (`ASKED_NOTE`), in `EMAIL, PHONE, ADDRESS` order; none noted: all three.
+pub fn asked_kinds(config: &Config, agent: &str, site: &str, now: f64) -> Vec<&'static str> {
+    let rows = read_rows(&folder(config, agent).join(ASKED_NOTE), now, NOTE_SECONDS);
+    let noted: Vec<String> = rows
+        .iter()
+        .filter(|r| r.get("s").and_then(Value::as_str) == Some(site))
+        .flat_map(|r| r.get("k").and_then(Value::as_array).cloned().unwrap_or_default())
+        .filter_map(|k| k.as_str().map(str::to_string))
+        .collect();
+    let kinds: Vec<&'static str> = [EMAIL, PHONE, ADDRESS].into_iter().filter(|k| noted.iter().any(|n| n == k)).collect();
+    if kinds.is_empty() { vec![EMAIL, PHONE, ADDRESS] } else { kinds }
 }
 
 /// The refusal the agent reads (the browser's), naming the site and what it held.
@@ -326,40 +374,68 @@ pub fn note_given(path: &Path, site: &str, kinds: &[&str], now: f64) {
     write_private(path, &Value::Array(rows.to_vec()));
 }
 
-/// The payment card's line(s) for `agent` (card_pay.rs): each site its browser gave the person's details to inside a
-/// purchase within the hour, ` Details given to <site>: email, address.`, and those sites: remembered as given only
-/// once that card is answered yes (`give_all`, second review). Empty: none.
-pub fn payment_note(config: &Config, agent: &str, now: f64) -> (String, Vec<String>) {
-    let path = folder(config, agent).join(GIVEN_NOTE);
-    let rows: Vec<Value> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok())
-        .unwrap_or_default();
+/// The sites of the purchase a payment ends, from the paying tab's history (card_fill.rs `Page::history`): back from
+/// the payment page over the pages the pages themselves led to (a link, a form sent: « link », « form_submit »), to
+/// the first one the agent opened itself (included). Another shop left earlier in the tab is not one of them (Google
+/// review #15).
+pub fn purchase_sites(entries: &[crate::card_fill::Visit], current: usize) -> Vec<String> {
+    let mut sites = Vec::new();
+    let mut at = current.min(entries.len().saturating_sub(1));
+    for _ in 0..30 {
+        let Some(entry) = entries.get(at) else { break };
+        if let Some(host) = url::Url::parse(&entry.url).ok().and_then(|u| u.host_str().map(str::to_string)) {
+            let site = site_of(&host);
+            if !sites.contains(&site) {
+                sites.push(site);
+            }
+        }
+        if !matches!(entry.transition.as_str(), "link" | "form_submit") || at == 0 {
+            break;
+        }
+        at -= 1;
+    }
+    sites
+}
+
+/// The payment card's line(s) for `agent` (card_pay.rs): each site of this purchase (`linked`: the paid site, the shop
+/// of a hosted payment, `purchase_sites`) its browser gave the person's details to within the hour, ` Details given to
+/// <site>: email, address.`, and those sites. Kept until that card is answered yes (`give_all`): a refusal and a new
+/// payment card say it again (Google review #15). Empty: none.
+pub fn payment_note(config: &Config, agent: &str, linked: &[String], now: f64) -> (String, Vec<String>) {
+    let rows = read_rows(&folder(config, agent).join(GIVEN_NOTE), now, NOTE_SECONDS);
     let (mut out, mut sites) = (String::new(), Vec::new());
-    for row in rows.iter().filter(|r| r.get("t").and_then(Value::as_f64).is_some_and(|t| t <= now && now - t < NOTE_SECONDS)) {
+    for row in &rows {
         let site = row.get("s").and_then(Value::as_str).unwrap_or("");
         let kinds: Vec<&str> = row
             .get("k")
             .and_then(Value::as_array)
             .map(|k| k.iter().filter_map(Value::as_str).filter(|k| [EMAIL, PHONE, ADDRESS].contains(k)).collect())
             .unwrap_or_default();
-        if site.is_empty() || kinds.is_empty() || !site.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c)) {
+        let plain = !site.is_empty() && site.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c));
+        if !plain || kinds.is_empty() || !linked.iter().any(|l| l == site) || sites.iter().any(|s| s == site) {
             continue;
         }
         out.push_str(&format!(" Details given to {site}: {}.", kinds.join(", ")));
         sites.push(site.to_string());
     }
-    if !out.is_empty() {
-        write_private(&path, &json!([])); // said once, on this payment's card
-    }
     (out, sites)
 }
 
-/// The sites a payment card named (`payment_note`), answered yes: remembered as given.
+/// The sites a payment card named (`payment_note`), answered yes: remembered as given, their notes said and gone.
 pub fn give_all(config: &Config, agent: &str, sites: &[String]) {
+    if sites.is_empty() {
+        return;
+    }
     for site in sites {
         give(config, agent, site);
     }
+    let path = folder(config, agent).join(GIVEN_NOTE);
+    let now = py::time_time();
+    let kept: Vec<Value> = read_rows(&path, now, NOTE_SECONDS)
+        .into_iter()
+        .filter(|r| r.get("s").and_then(Value::as_str).is_none_or(|s| !sites.iter().any(|g| g == s)))
+        .collect();
+    write_private(&path, &Value::Array(kept));
 }
 
 // --- the agent's tool (on `bipagents_vault`, vault_logins.rs) -------------------------------------------------------
@@ -379,16 +455,40 @@ pub fn tool() -> Value {
 }
 
 /// The card's words, in `lang`: (its question, its detail).
-pub fn card_words(lang: &str, who: &str, site: &str) -> (String, String) {
-    match crate::names::names(lang).lang {
-        "fr" => (format!("Donner tes coordonnées à {site} ?"), format!("{who} veut y saisir ton e-mail, ton téléphone ou ton adresse.")),
-        "de" => (format!("Deine Kontaktdaten an {site} geben?"), format!("{who} möchte dort deine E-Mail, Telefonnummer oder Adresse eingeben.")),
-        "es" => (format!("¿Dar tus datos de contacto a {site}?"), format!("{who} quiere escribir allí tu correo, tu teléfono o tu dirección.")),
-        _ => (format!("Give your contact details to {site}?"), format!("{who} wants to type your e-mail, phone or address there.")),
+/// The card's words, in `lang`: (its question, its detail naming only what is about to be typed, `kinds`: Google
+/// review #34).
+pub fn card_words(lang: &str, who: &str, site: &str, kinds: &[&str]) -> (String, String) {
+    let lang = crate::names::names(lang).lang;
+    let (words, and): ([&str; 3], &str) = match lang {
+        "fr" => (["ton e-mail", "ton téléphone", "ton adresse"], " et "),
+        "de" => (["deine E-Mail", "deine Telefonnummer", "deine Adresse"], " und "),
+        "es" => (["tu correo", "tu teléfono", "tu dirección"], " y "),
+        _ => (["your e-mail", "your phone number", "your address"], " and "),
+    };
+    let named: Vec<&str> = [EMAIL, PHONE, ADDRESS]
+        .iter()
+        .zip(words)
+        .filter(|(k, _)| kinds.contains(k))
+        .map(|(_, w)| w)
+        .collect();
+    let what = match named.as_slice() {
+        [] => words.join(", "),
+        [one] => one.to_string(),
+        [rest @ .., last] => format!("{}{and}{last}", rest.join(", ")),
+    };
+    match lang {
+        "fr" => (format!("Donner tes coordonnées à {site} ?"), format!("{who} veut y saisir {what}.")),
+        "de" => (format!("Deine Kontaktdaten an {site} geben?"), format!("{who} möchte dort {what} eingeben.")),
+        "es" => (format!("¿Dar tus datos de contacto a {site}?"), format!("{who} quiere escribir allí {what}.")),
+        _ => (format!("Give your contact details to {site}?"), format!("{who} wants to type {what} there.")),
     }
 }
 
 pub async fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> Dict {
+    // a relative's turn on a shared agent: the person's own data is closed (Google review #18): no sites told, no card
+    if crate::vault_contacts::closed_now(state, &agent.name, TOOL) {
+        return tool_text(crate::vault_contacts::CLOSED, true);
+    }
     let config = state.config();
     let raw = arguments.get("site").map(py::py_str).unwrap_or_default();
     let host = url::Url::parse(raw.trim())
@@ -406,7 +506,8 @@ pub async fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> Di
     }
     let lang = crate::names::person_lang(&config, Some(&agent.name));
     let who = config.agent(Some(&agent.name)).map(|a| a.display_name.clone()).filter(|n| !n.is_empty()).unwrap_or(agent.name.clone());
-    let (summary, detail) = card_words(lang, &who, &site);
+    let kinds = asked_kinds(&config, &agent.name, &site, py::time_time());
+    let (summary, detail) = card_words(lang, &who, &site, &kinds);
     let card = crate::person_ok::Card { kind: KIND, tool: TOOL, command: format!("{TOOL} {site}"), summary, detail };
     match crate::person_ok::ask(state, agent, card).await {
         crate::person_ok::Answer::Once => {
@@ -512,15 +613,103 @@ mod tests {
         note_given(&note, "old.example", &[PHONE], now - 2.0 * NOTE_SECONDS);
         note_given(&note, "boutique.example", &[EMAIL], now - 10.0);
         note_given(&note, "boutique.example", &[ADDRESS, EMAIL], now - 5.0);
-        let (line, sites) = payment_note(&config, "vie", now);
+        let linked = vec!["boutique.example".to_string()];
+        let (line, sites) = payment_note(&config, "vie", &linked, now);
         assert_eq!(line, " Details given to boutique.example: email, address.");
         assert!(!given_sites(&config, "vie").contains(&"boutique.example".to_string()), "not before the payment's yes");
-        assert_eq!(payment_note(&config, "vie", now).0, "", "said once");
         give_all(&config, "vie", &sites);
         assert!(given_sites(&config, "vie").contains(&"boutique.example".to_string()));
+        assert_eq!(payment_note(&config, "vie", &linked, now).0, "", "said, given, gone");
         assert_eq!((site_of("www.Shop.example."), site_of("pay.shop.fr"), site_of("127.0.0.1")),
                    ("shop.example".into(), "shop.fr".into(), "127.0.0.1".into()));
         let said = refusal("shop.example", &[EMAIL, ADDRESS]);
         assert!(said.starts_with(REFUSED_START) && said.contains("(email, address)") && said.contains(TOOL), "{said}");
+    }
+
+    fn config_in(dir: &tempfile::TempDir) -> Config {
+        let mut config = Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        config.browser.root = dir.path().join("browsers").to_string_lossy().into_owned();
+        config
+    }
+
+    /// Google review #17: a phone followed by another number (a postal code, a second phone) is still found.
+    #[test]
+    fn a_phone_followed_by_another_number_is_found() {
+        let file = own_digests(&[entry(json!({"phones": ["+33 6 12 34 56 78"]}))]);
+        for typed in ["06 12 34 56 78 - 75011 Paris", "06 12 34 56 78 / 01 23 45 67 89", "Tél. 0612345678 poste 12",
+                      "+33 6 12 34 56 78"] {
+            assert_eq!(own_kinds(&file, typed), [PHONE], "{typed}");
+        }
+        assert!(own_kinds(&file, "01 23 45 67 89 - 75011").is_empty());
+    }
+
+    /// Google review #15: the payment card names only this purchase's sites (another site's note stays out, never
+    /// given by this yes), and a refused card leaves the note for the next one.
+    #[test]
+    fn the_payment_card_names_only_its_purchase_and_keeps_the_note_until_its_yes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(&dir);
+        let now = py::time_time();
+        let note = folder(&config, "vie").join(GIVEN_NOTE);
+        note_given(&note, "site-a.example", &[EMAIL], now - 20.0);
+        note_given(&note, "shop.example", &[EMAIL, ADDRESS], now - 10.0);
+        let linked = vec!["shop.example".to_string(), "pay.example".to_string()];
+        let (line, sites) = payment_note(&config, "vie", &linked, now);
+        assert_eq!((line.as_str(), sites.clone()), (" Details given to shop.example: email, address.", vec!["shop.example".to_string()]));
+        // refused: nothing given, the next card says it again
+        assert_eq!(payment_note(&config, "vie", &linked, now).0, line, "kept after a refusal");
+        give_all(&config, "vie", &sites);
+        assert_eq!(given_sites(&config, "vie"), ["shop.example"], "site-a never given by shop.example's yes");
+        assert_eq!(payment_note(&config, "vie", &["site-a.example".to_string()], now).1, ["site-a.example"]);
+    }
+
+    /// The sites of a purchase, from the paying tab's history: back over what the pages led to, to the first page the
+    /// agent opened itself; a shop left before it is not one of them.
+    #[test]
+    fn a_purchase_is_the_pages_the_tab_came_through_since_the_agent_opened_one() {
+        let visit = |url: &str, transition: &str| crate::card_fill::Visit { url: url.into(), transition: transition.into() };
+        let entries = [visit("https://site-a.example/panier", "typed"), visit("https://shop.example/velo", "typed"),
+                       visit("https://shop.example/panier", "link"), visit("https://checkout.stripe.com/c/pay", "form_submit")];
+        assert_eq!(purchase_sites(&entries, 3), ["stripe.com", "shop.example"]);
+        assert_eq!(purchase_sites(&entries, 0), ["site-a.example"]);
+        assert!(purchase_sites(&[], 0).is_empty());
+    }
+
+    /// Google review #34: the card names only what the browser was about to type; nothing noted: all three.
+    #[test]
+    fn the_card_names_only_the_details_about_to_be_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(&dir);
+        let now = py::time_time();
+        note_given(&folder(&config, "vie").join(ASKED_NOTE), "shop.example", &[ADDRESS], now - 5.0);
+        note_given(&folder(&config, "vie").join(ASKED_NOTE), "shop.example", &[EMAIL], now);
+        let kinds = asked_kinds(&config, "vie", "shop.example", now);
+        assert_eq!(kinds, [EMAIL, ADDRESS]);
+        assert_eq!(card_words("fr", "Vie", "shop.example", &kinds).1, "Vie veut y saisir ton e-mail et ton adresse.");
+        assert_eq!(card_words("en", "Vie", "shop.example", &[PHONE]).1, "Vie wants to type your phone number there.");
+        assert_eq!(asked_kinds(&config, "vie", "other.example", now), [EMAIL, PHONE, ADDRESS]);
+        assert_eq!(card_words("de", "Vie", "x.example", &[EMAIL, PHONE, ADDRESS]).1,
+                   "Vie möchte dort deine E-Mail, deine Telefonnummer und deine Adresse eingeben.");
+        // the card holds the call: the conversation says it waits for the person (review #30)
+        assert!(crate::person_ok::HOLDS_THE_CALL.contains(&TOOL) && crate::person_ok::PLAIN_DETAIL.contains(&KIND));
+    }
+
+    /// Google review #18: in a relative's turn on a shared agent, the tool tells nothing and asks no card.
+    #[tokio::test]
+    async fn a_relatives_turn_learns_nothing_and_asks_no_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_in(&dir);
+        config.agents.insert("vie".into(), crate::config::AgentConfig { name: "vie".into(), ..Default::default() });
+        give(&config, "vie", "banque.example");
+        std::fs::create_dir_all(config.data_dir()).unwrap();
+        std::fs::write(crate::agent_shares::owner_path(&config), json!({"conversations": {"c1": {
+            "agent": "vie", "household": "lea", "run": {"id": "run_lea", "started": py::time_time()}}}}).to_string()).unwrap();
+        let state = crate::app::AppState(std::sync::Arc::new(crate::app::Services::new(config.clone()).unwrap()));
+        let vie = config.agent(Some("vie")).cloned().unwrap();
+        let said = call(&state, &vie, json!({"site": "banque.example"}).as_object().unwrap()).await;
+        let text = said["content"][0]["text"].as_str().unwrap_or_default().to_string();
+        assert!(text.contains("closed in this conversation") && !text.contains("banque.example"), "{text}");
+        assert!(crate::person_ok::pending_items(&config, Some("vie")).is_empty());
     }
 }

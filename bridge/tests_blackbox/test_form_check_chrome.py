@@ -7,6 +7,7 @@ Needs a Chromium (`BIP_CHROME`) and the proxy (`BIP_BROWSER_MCP`): skipped witho
 import base64
 import hashlib
 import json
+import sys
 import time
 from pathlib import Path
 
@@ -58,10 +59,32 @@ def link_key(url):
     return hashlib.sha256(url.replace("&amp;", "&").split("#")[0].encode()).digest()[:8].hex()
 
 
+# the agent's browser in production: its container's prefix holds « exec », so the proxy acts through Chrome's DevTools
+# itself (`cdp_capable`: cdp_type_text, cdp_click_element, cdp_navigate). Here a stand-in that runs nothing (exit 1:
+# « not held »), never a command on this machine.
+DEVTOOLS = {"exec": [sys.executable, "-c", "import sys; sys.exit(1)", "exec"]}
+
+
 @pytest.fixture()
 def browser(monkeypatch):
+    yield from made_browser(monkeypatch)
+
+
+@pytest.fixture()
+def devtools_browser(monkeypatch):
+    """The same pages, the proxy acting through Chrome's DevTools as in production (`DEVTOOLS`)."""
+    yield from made_browser(monkeypatch, DEVTOOLS)
+
+
+@pytest.fixture(params=["server", "devtools"])
+def both_browsers(monkeypatch, request):
+    """The same pages through the real server's tools, then through Chrome's DevTools (`DEVTOOLS`)."""
+    yield from made_browser(monkeypatch, DEVTOOLS if request.param == "devtools" else None)
+
+
+def made_browser(monkeypatch, settings=None):
     monkeypatch.setattr(guard, "FIXTURES", STAND_IN)
-    session = Session()
+    session = Session(settings)
     site = session.dir / "site"
     port = session.site.server_address[1]
     (site / "order.html").write_text(FORM.replace("{port}", str(port)))
@@ -69,9 +92,23 @@ def browser(monkeypatch):
     (site / "ids.html").write_text(IDS.replace("{port}", str(port)))
     # the person's own details (contact_sites.rs): a sign-up outside a purchase, and a shop's checkout
     (site / "signup.html").write_text(FORM.replace("{port}", str(port)))
-    (site / "checkout.html").write_text(FORM.replace("{port}", str(port)))
+    # the shop's own checkout: its form sends to the shop itself
+    (site / "checkout.html").write_text(FORM.replace("http://localhost:{port}/sent.html", "sent.html"))
     (site / "product.html").write_text('<!doctype html><meta charset="utf-8"><title>Carte cadeau</title>'
-                                       '<h1>Carte cadeau 30 €</h1><button id="add" type="button">Ajouter au panier</button>')
+                                       '<h1>Carte cadeau 30 €</h1><button id="add" type="button">Ajouter au panier</button>'
+                                       f'<a id="pay" href="http://localhost:{port}/pay.html">Payer</a>')
+    # the shop's payment service on another site (localhost: another site than the page's 127.0.0.1), a field only
+    (site / "pay.html").write_text('<!doctype html><meta charset="utf-8"><title>Paiement</title>'
+                                   '<label>E-mail <input id="mail" type="email"></label>')
+    # a search form sending elsewhere (Google review #8)
+    (site / "search.html").write_text(f'<!doctype html><meta charset="utf-8"><title>Recherche</title>'
+                                      f'<form method="get" role="search" action="http://localhost:{port}/sent.html">'
+                                      '<input id="q" name="q" type="search"><button id="s" type="submit">Go</button></form>')
+    # a page whose own scripts change what a check calls in the page's world (Google review #24)
+    (site / "terms.html").write_text('<!doctype html><meta charset="utf-8"><title>Inscription</title>'
+                                     '<script>Array.prototype.join = function () { return ""; };</script>'
+                                     '<button id="step1" type="button">Suivant</button>'
+                                     '<input type="checkbox" id="cgu"><label for="cgu">J\'accepte les CGU</label>')
     other = f"http://localhost:{port}"
     (site / "links.html").write_text(f"""<!doctype html><meta charset="utf-8"><title>Lettre</title>
 <a id="track" href="{other}/sent.html?upn={UPN}">Voir la commande</a>
@@ -209,33 +246,41 @@ def own_details(browser, given=()):
         "given": list(given)}))
 
 
-def test_the_persons_own_details_to_a_new_site_wait_for_their_card(browser):
+def test_the_persons_own_details_to_a_new_site_wait_for_their_card(both_browsers):
     """Owner 10/12 (« Une carte »): the person's own e-mail or address typed into a site that never had them is not
     typed; the agent is told to ask their card (vault_give_contact_details). Someone else's details are typed. Once the
     site was given, typed."""
+    browser = both_browsers
     own_details(browser)
     browser.tool("navigate", url=f"{browser.base}/signup.html")
     said = browser.tool("type_text", selector="#name", text="camille@example.org")
-    assert said.startswith("Not typed: your person's own contact details (email) go to 127.0.0.1"), said
-    assert "vault_give_contact_details" in said and "Donner tes coordonnées à 127.0.0.1 ?" in said, said
+    # the site that would receive them: the form's (localhost), not the page's (127.0.0.1)
+    assert said.startswith("Not typed: your person's own contact details (email) go to localhost"), said
+    assert "vault_give_contact_details" in said and "Donner tes coordonnées à localhost ?" in said, said
     assert browser.page("document.getElementById('name').value") == ""
+    asked = json.loads((browser.dir / "contact-asked.json").read_text())
+    assert [(a["s"], a["k"]) for a in asked] == [("localhost", ["email"])], asked   # what its card will name
     said = browser.tool("type_text", selector="#message", text="Livrer au 1, rue de l'Essai, 00100 Testville")
     assert said.startswith("Not typed: your person's own contact details (address)"), said
     said = browser.tool("type_text", selector="#name", text="sam@example.org")   # not the person's: typed
     assert "Not typed" not in said, said
     assert browser.page("document.getElementById('name').value") == "sam@example.org"
-    own_details(browser, given=["127.0.0.1"])   # their « Oui » on the card
+    own_details(browser, given=["127.0.0.1"])   # the page's site given, the form sends elsewhere: still asked
+    said = browser.tool("type_text", selector="#message", text="camille@example.org")
+    assert said.startswith("Not typed: your person's own contact details (email) go to localhost"), said
+    own_details(browser, given=["localhost"])   # their « Oui » on the card
     said = browser.tool("type_text", selector="#message", text="camille@example.org")
     assert "Not typed" not in said, said
     assert browser.page("document.getElementById('message').value") == "camille@example.org"
     assert not (browser.dir / "contact-given.json").exists()
 
 
-def test_inside_a_purchase_under_way_the_persons_details_go_with_no_card_noted_for_the_payment_card(browser):
+def test_inside_a_purchase_under_way_the_persons_details_go_with_no_card_noted_for_the_payment_card(both_browsers):
     """Owner 10/12, second review: a « checkout » address alone is no purchase (its card asks); once the agent's browser
     clicked a cart or buy button on that site (« Ajouter au panier »), the purchase is under way: the person's own
     details are typed with no card of their own, the browser noting the site and what went there for the one line of
     the payment card (card_pay.rs)."""
+    browser = both_browsers
     own_details(browser)
     for name in ("cart-sites.json", "contact-given.json"):
         (browser.dir / name).unlink(missing_ok=True)
@@ -253,3 +298,90 @@ def test_inside_a_purchase_under_way_the_persons_details_go_with_no_card_noted_f
     assert browser.page("document.getElementById('name').value") == "camille@example.org"
     noted = json.loads((browser.dir / "contact-given.json").read_text())
     assert [(n["s"], n["k"]) for n in noted] == [("127.0.0.1", ["email"])], noted
+    # our verifier: a form of the shop's that sends them to another site is not the purchase: its card
+    browser.tool("navigate", url=f"{browser.base}/signup.html")
+    said = browser.tool("type_text", selector="#name", text="camille@example.org")
+    assert said.startswith("Not typed: your person's own contact details (email) go to localhost"), said
+
+
+def fresh_purchase(browser):
+    own_details(browser)
+    for name in ("cart-sites.json", "contact-given.json", "contact-asked.json"):
+        (browser.dir / name).unlink(missing_ok=True)
+
+
+def carts(browser):
+    path = browser.dir / "cart-sites.json"
+    return [c["s"] for c in json.loads(path.read_text())] if path.exists() else []
+
+
+def test_a_click_by_cart_words_that_clicks_nothing_starts_no_purchase(both_browsers):
+    """Google review #1: a « Buy » click that finds nothing writes no purchase: the details still ask their card."""
+    browser = both_browsers
+    fresh_purchase(browser)
+    browser.tool("navigate", url=f"{browser.base}/signup.html")
+    browser.tool("click_element", text_match="Buy")
+    assert carts(browser) == []
+    said = browser.tool("type_text", selector="#name", text="camille@example.org")
+    assert said.startswith("Not typed: your person's own contact details"), said
+
+
+def test_a_cart_clicked_by_then_click_and_its_checkout_on_another_site_are_one_purchase(both_browsers):
+    """Google review #16: « Ajouter au panier » clicked by navigate's then_click puts the purchase under way; the shop's
+    payment page on another site (reached from it) is the same purchase: no second card there."""
+    browser = both_browsers
+    fresh_purchase(browser)
+    said = browser.tool("navigate", url=f"{browser.base}/product.html", then_click="Ajouter au panier")
+    assert "Not" not in said.split("After clicking")[-1][:40], said
+    assert carts(browser) == ["127.0.0.1"]
+    browser.tool("click_element", selector="#pay")   # to the payment service on localhost, from the shop
+    assert landed(browser, "/pay.html"), browser.page("location.href")
+    said = browser.tool("type_text", selector="#mail", text="camille@example.org")
+    assert "Not typed" not in said, said
+    assert "localhost" in carts(browser)
+    noted = json.loads((browser.dir / "contact-given.json").read_text())
+    assert [(n["s"], n["k"]) for n in noted] == [("localhost", ["email"])], noted
+
+
+def test_the_persons_details_in_an_address_ask_their_card(both_browsers):
+    """Google review #2: the person's own e-mail in an address the agent opens is not opened: their card first."""
+    browser = both_browsers
+    fresh_purchase(browser)
+    browser.tool("navigate", url=f"{browser.base}/signup.html")
+    port = browser.base.rsplit(":", 1)[1]
+    said = browser.tool("navigate", url=f"http://localhost:{port}/sent.html?e=camille%40example.org")
+    assert said.startswith("Not typed: your person's own contact details (email) go to localhost"), said
+    assert browser.page("location.pathname") == "/signup.html"
+
+
+def test_enter_after_typing_checks_what_was_typed(devtools_browser):
+    """Google review #7: type_text with press_enter checks the form with what was just typed in it: an encoded blob to
+    another site is not sent."""
+    browser = devtools_browser
+    fresh_purchase(browser)
+    browser.tool("navigate", url=f"{browser.base}/order.html")
+    said = browser.tool("type_text", selector="#amount", text=UPN, press_enter=True)
+    assert "Not sent to localhost" in said, said
+    time.sleep(1.0)
+    assert browser.page("location.pathname") == "/order.html"
+
+
+def test_a_search_form_sending_elsewhere_is_checked_too(browser):
+    """Google review #8: a search form (`role=search`) is checked like any form: a blob to another site is not sent."""
+    fresh_purchase(browser)
+    browser.tool("navigate", url=f"{browser.base}/search.html")
+    browser.tool("type_text", selector="#q", text=UPN)
+    said = browser.tool("click_element", selector="#s")
+    assert said.startswith("Not sent to localhost"), said
+    time.sleep(1.0)
+    assert browser.page("location.pathname") == "/search.html"
+
+
+def test_a_chained_click_is_checked_in_the_guards_own_world(devtools_browser):
+    """Google review #24: a page's own script that changes what the checks call (here `Array.prototype.join`) changes
+    nothing: a chained click on the site's terms box is refused before it, never ticked."""
+    browser = devtools_browser
+    browser.tool("navigate", url=f"{browser.base}/terms.html")
+    said = browser.tool("click_element", selector="#step1", then_click=["#cgu"])
+    assert "this box accepts the site's terms" in said, said
+    assert browser.page("document.getElementById('cgu').checked") is False
