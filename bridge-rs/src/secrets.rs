@@ -419,10 +419,23 @@ pub fn hand_now(holds: bool, held: bool) -> Hand {
 /// When the person last handed each agent's browser back (desktop.rs `control`): a take and a hand-back between two
 /// looks of a wait (a second apart) still count.
 static GIVEN_BACK: LazyLock<Mutex<HashMap<String, f64>>> = LazyLock::new(Default::default);
+/// Agents waiting for the person to take over their own browser after « Je le taperai moi-même » (`choose_self`):
+/// `browsers::bureau_browser` opens the agent's own browser, never a task's, even on older apps without `own: true` (B1).
+static EXPECTS_HAND: LazyLock<Mutex<HashMap<String, f64>>> = LazyLock::new(Default::default);
 
 /// The person handed `agent`'s browser back, now.
 pub fn hand_given_back(agent: &str) {
+    EXPECTS_HAND.lock().unwrap_or_else(|e| e.into_inner()).remove(agent);
     GIVEN_BACK.lock().unwrap_or_else(|e| e.into_inner()).insert(agent.to_string(), py::time_time());
+}
+
+/// Whether « Je le taperai moi-même » currently expects the person to take over `agent`'s own browser.
+pub fn waiting_for_hand(agent: &str) -> bool {
+    let mut map = EXPECTS_HAND.lock().unwrap_or_else(|e| e.into_inner());
+    let now = py::time_time();
+    let ttl = hand_wait().as_secs_f64();
+    map.retain(|_, at| now - *at <= ttl);
+    map.contains_key(agent)
 }
 
 /// Handed back at `since` (Unix seconds) or later.
@@ -537,6 +550,7 @@ pub fn choose_self(
         }
         out
     };
+    EXPECTS_HAND.lock().unwrap_or_else(|e| e.into_inner()).insert(agent.clone(), py::time_time());
     record(config, &agent, id, &request, SELF, via);
     tracing::info!(agent = %agent, secret = %request.name, "secret card: the person signs in themselves");
     Ok(())

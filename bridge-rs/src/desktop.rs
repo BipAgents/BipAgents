@@ -608,6 +608,8 @@ pub const TICKET_MAX_SECONDS: f64 = 12.0 * 3600.0;
 #[derive(Default)]
 pub struct Tickets {
     pub items: Mutex<HashMap<String, (String, f64, f64)>>,
+    /// Tickets issued by the top Bureau (`follow=false, own=false`) on a task browser (N4 / D4).
+    bureau: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Tickets {
@@ -618,12 +620,27 @@ impl Tickets {
     /// Python's `Tickets.new(agent)`: a ticket for the agent's desktop. (Expired ones are kept until their cap, so a
     /// page coming back finds its issue time: `keep` never starts one again.)
     pub fn issue(&self, agent: &str) -> String {
+        self.issue_for(agent, false)
+    }
+
+    /// Like [`Self::issue`], recording whether this ticket came from the top Bureau (`from_bureau`) on a task browser.
+    pub fn issue_for(&self, agent: &str, from_bureau: bool) -> String {
         let now = crate::py::time_time();
         let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
         items.retain(|_, v| now < v.2 + TICKET_MAX_SECONDS);
         let ticket = crate::py::token_urlsafe(24);
         items.insert(ticket.clone(), (agent.to_string(), now + TICKET_SECONDS, now));
+        let mut bureau = self.bureau.lock().unwrap_or_else(|e| e.into_inner());
+        bureau.retain(|k| items.contains_key(k));
+        if from_bureau {
+            bureau.insert(ticket.clone());
+        }
         ticket
+    }
+
+    /// Whether `ticket` was issued for the top Bureau (`follow=false, own=false`) on a task browser.
+    pub fn is_bureau(&self, ticket: &str) -> bool {
+        self.bureau.lock().unwrap_or_else(|e| e.into_inner()).contains(ticket)
     }
 
     pub fn agent(&self, ticket: &str) -> Option<String> {
@@ -702,7 +719,15 @@ fn has_vnc(agent: &AgentConfig) -> bool {
 /// neither waits nor is held (`bureau_browser`, review of 11/12: the push sends the person to the Bureau). A task's
 /// browser never logs in nor pays (20/11).
 pub fn viewed_browser(config: &Config, agent: &str, follow: bool) -> String {
-    if follow {
+    viewed_browser_for(config, agent, follow, false)
+}
+
+/// Like `viewed_browser`, with explicit `own: true` for card take-overs (« Je le taperai moi-même », payment,
+/// main-turn hand-over): always returns the agent's own browser, never a background task's ephemeral browser (B1).
+pub fn viewed_browser_for(config: &Config, agent: &str, follow: bool, own: bool) -> String {
+    if own {
+        agent.to_string()
+    } else if follow {
         crate::browsers::shown_browser(config, agent)
     } else {
         crate::browsers::bureau_browser(config, agent)
@@ -740,6 +765,8 @@ pub fn forget_gone(state: &AppState, config: &Config) {
 struct OpenAsk {
     #[serde(default)]
     follow: bool,
+    #[serde(default)]
+    own: bool,
 }
 
 async fn page(State(state): State<AppState>, UrlPath(ticket): UrlPath<String>) -> ApiResult<Response> {
@@ -924,8 +951,9 @@ async fn open_desktop(
     if has_vnc(&agent) {
         // One browser for the whole view (its desktop, its page, its hold: review of 09/12), named by its ticket
         // (`control` holds the ticket's browser): the agent's own, or with `follow` a background task's own.
-        let shown = viewed_browser(&config, &agent.name, ask.follow);
-        let ticket = state.desktop_tickets.issue(&shown);
+        let shown = viewed_browser_for(&config, &agent.name, ask.follow, ask.own);
+        let from_bureau = !ask.follow && !ask.own && shown != agent.name;
+        let ticket = state.desktop_tickets.issue_for(&shown, from_bureau);
         let page_ticket = ticket.clone();
         // Its browser stopped while unused: started now, while the app opens the viewer.
         let (c, n) = (config.clone(), shown.clone());
@@ -995,6 +1023,7 @@ async fn control(
             },
         };
         let own = shown == agent.name;
+        let from_bureau = !own && asked.is_some_and(|t| state.desktop_tickets.is_bureau(t));
         if take && !own && !crate::browsers::folder(&config, &shown).is_dir() {
             // its task ended meanwhile: nothing to take
             return Err(HttpError::json(409, json!({"code": "browser_gone"})));
@@ -1046,6 +1075,11 @@ async fn control(
                 409,
                 json!({"code": "payment_in_progress", "text": busy_text(&crate::notebook::language(&config))}),
             ));
+        }
+        if !take {
+            crate::browsers::unmark_bureau_hold(&config, &shown);
+        } else if from_bureau && held == crate::browsers::Hold::Done {
+            crate::browsers::mark_bureau_hold(&config, &shown);
         }
         let holder = if take { "human" } else { "agent" };
         tracing::info!(agent = %agent.name, browser = %shown, holder = holder, "desktop control");
@@ -1228,6 +1262,38 @@ mod tests {
         assert_eq!(viewed_browser(&config, "daily", false), "daily--job1", "the top Bureau shows the agent's own browser");
         // the agent's own waits too: its own first
         std::fs::write(crate::browsers::folder(&config, "daily").join(crate::browser_mcp::HAND_WAIT_FILE), "x.fr").unwrap();
+        assert_eq!(viewed_browser(&config, "daily", false), "daily");
+    }
+
+    /// D4 + N4: if the person already holds a task browser opened via the top Bureau (`HOLD_TOKEN` + `BUREAU_HOLD`)
+    /// and solves the CAPTCHA (removing `hand.wait` while still holding), `bureau_browser` keeps returning that held
+    /// task browser; a hold taken from the conversation (`follow=1`, `HOLD_TOKEN` alone) NEVER hijacks the top Bureau
+    /// (09/12 decision).
+    #[test]
+    fn c2_d4_bureau_keeps_a_held_task_browser_after_its_check_is_passed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k");
+        config.browser.root = dir.path().to_string_lossy().into_owned();
+        for name in ["daily", "daily--job1"] {
+            std::fs::create_dir_all(crate::browsers::folder(&config, name)).unwrap();
+        }
+        // Hold taken from conversation (`follow=1`, no `hold.bureau`): top Bureau MUST still show agent's own browser
+        std::fs::write(crate::browsers::folder(&config, "daily--job1").join(crate::browsers::HOLD_TOKEN), "tok123").unwrap();
+        assert_eq!(
+            viewed_browser(&config, "daily", false),
+            "daily",
+            "N4 regression: follow=1 hold on a task browser hijacked the top Bureau"
+        );
+        assert_eq!(viewed_browser(&config, "daily", true), "daily--job1");
+        // Hold taken from top Bureau (`hold.bureau` marker): top Bureau keeps returning the held task after CAPTCHA clears
+        crate::browsers::mark_bureau_hold(&config, "daily--job1");
+        assert_eq!(
+            viewed_browser(&config, "daily", false),
+            "daily--job1",
+            "bureau_browser dropped a top-Bureau held task browser after hand.wait cleared"
+        );
+        // Once handed back (`unmark_bureau_hold` / token removed): back to agent's own
+        crate::browsers::unmark_bureau_hold(&config, "daily--job1");
         assert_eq!(viewed_browser(&config, "daily", false), "daily");
     }
 }

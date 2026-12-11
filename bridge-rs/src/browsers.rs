@@ -223,9 +223,18 @@ fn waiting_task(config: &Config, agent: &str, tasks: &[String]) -> Option<String
 }
 
 /// The browser the Bureau shows when nothing follows work in the background (desktop.rs `viewed_browser`): the agent's
-/// own, but a task's bot check waiting for the hand there (review of 11/12: the push says « Prends la main dans le
-/// Bureau », the top Bureau showed the agent's own browser and the task waited for nothing).
+/// own, unless a task's browser is already held from the top Bureau (D4, `bureau_held` — never a hold taken from the
+/// conversation's `follow=1`, 09/12 decision) or a task's bot check waits for the hand there (review of 11/12: the
+/// push says « Prends la main dans le Bureau »). Never diverts to a task's ephemeral browser while the agent's own is
+/// held, paying, or waiting for « Je le taperai moi-même » / payment hand-over (B1).
 pub fn bureau_browser(config: &Config, agent: &str) -> String {
+    if hold_token(config, agent).is_some()
+        || crate::card_pay::holding(agent)
+        || crate::secrets::waiting_for_hand(agent)
+        || crate::handover::waiting_for_browser(agent)
+    {
+        return agent.to_string();
+    }
     let tasks: Vec<String> = std::fs::read_dir(&config.browser.root)
         .into_iter()
         .flatten()
@@ -233,6 +242,9 @@ pub fn bureau_browser(config: &Config, agent: &str) -> String {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|name| task_browser_agent(name) == Some(agent))
         .collect();
+    if let Some(held) = tasks.iter().find(|name| bureau_held(config, name)) {
+        return held.clone();
+    }
     waiting_task(config, agent, &tasks).unwrap_or_else(|| agent.to_string())
 }
 
@@ -1158,6 +1170,7 @@ pub async fn hold_with(host: &Host, config: &Config, agent: &str, on: bool) -> H
     // The person's hold carries a token of its own: the bridge's connections showing it (`X-Bip-Hold`) still reach
     // Chrome's DevTools (devtools_relay.py), to show the page on the phone and pass on the person's taps and keys.
     let token_file = folder(config, agent).join(HOLD_TOKEN);
+    let bureau_file = folder(config, agent).join(BUREAU_HOLD);
     let token = crate::py::token_hex(16);
     let command = if on {
         if crate::py::write_with_mode(&token_file.to_string_lossy(), token.as_bytes(), 0o600).is_err() {
@@ -1166,11 +1179,13 @@ pub async fn hold_with(host: &Host, config: &Config, agent: &str, on: bool) -> H
         human_hold_command(&token)
     } else {
         let _ = std::fs::remove_file(&token_file);
+        let _ = std::fs::remove_file(&bureau_file);
         human_release_command()
     };
     let code = (host.exec)(vec![engine.clone(), "exec".into(), container(agent), "sh".into(), "-c".into(), command]).await;
     if on && code == 3 {
         let _ = std::fs::remove_file(&token_file);
+        let _ = std::fs::remove_file(&bureau_file);
         tracing::info!(agent = %agent, "browser not taken over: a payment holds it");
         return Hold::Payment;
     }
@@ -1180,6 +1195,7 @@ pub async fn hold_with(host: &Host, config: &Config, agent: &str, on: bool) -> H
     // the page a script of the agent's ran on, reloaded before the person's hand; not taken when it can't be
     if on && !fresh_for_person(config, agent, &token).await {
         let _ = std::fs::remove_file(&token_file);
+        let _ = std::fs::remove_file(&bureau_file);
         let release = human_release_command();
         (host.exec)(vec![engine, "exec".into(), container(agent), "sh".into(), "-c".into(), release]).await;
         tracing::warn!(agent = %agent, "browser not taken over: the page a script ran on could not be reloaded");
@@ -1230,6 +1246,10 @@ fn alnum(token: &str) -> bool {
 
 /// Where the person's hold keeps its token (`<browser root>/<agent>/hold.token`, the bridge's alone).
 pub const HOLD_TOKEN: &str = "hold.token";
+/// Beside `hold.token` on a task browser when the person took it over from the top Bureau (`follow=false`), so
+/// `bureau_browser` keeps showing it once `hand.wait` clears (D4) without letting a `follow=1` hold hijack the top
+/// Bureau (09/12 decision / N4).
+pub const BUREAU_HOLD: &str = "hold.bureau";
 /// Beside it while a payment's (or a vault fill's) hold is set: its token. The proxy's direct DevTools path reads it
 /// (browser_mcp.rs `host_held`) and leaves the browser to the real server, whose gate waits.
 pub const CARD_HOLD: &str = "card.hold";
@@ -1254,6 +1274,24 @@ pub fn hold_token(config: &Config, agent: &str) -> Option<String> {
     let text = std::fs::read_to_string(folder(config, agent).join(HOLD_TOKEN)).ok()?;
     let token = text.trim();
     (!token.is_empty() && token.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| token.to_string())
+}
+
+/// Whether `name` (a task browser) is currently held via a top-Bureau take-over (`HOLD_TOKEN` + `BUREAU_HOLD`).
+pub fn bureau_held(config: &Config, name: &str) -> bool {
+    hold_token(config, name).is_some() && folder(config, name).join(BUREAU_HOLD).is_file()
+}
+
+/// Marks a task browser's active hold as originating from the top Bureau (`follow=false`).
+pub fn mark_bureau_hold(config: &Config, name: &str) {
+    let path = folder(config, name).join(BUREAU_HOLD);
+    if crate::py::write_with_mode(&path.to_string_lossy(), b"1", 0o600).is_err() {
+        tracing::warn!(browser = %name, "bureau hold marker not kept");
+    }
+}
+
+/// Clears the top-Bureau hold marker (when handed back).
+pub fn unmark_bureau_hold(config: &Config, name: &str) {
+    let _ = std::fs::remove_file(folder(config, name).join(BUREAU_HOLD));
 }
 
 /// The person's « Ouvrir le navigateur »: its container woken, then Chrome started on its screen with its profile

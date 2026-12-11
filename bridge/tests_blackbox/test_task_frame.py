@@ -22,7 +22,11 @@ from test_approval_level import auto_lines, level, with_device
 from test_connectors import TOKEN as VIE
 
 DAY = 86400.0
-#: The base's answers to an app 1.0 (recorded on int-1.1c 938d65f23 with TASK_FRAME_RECORD=1).
+#: The base's answers to an app 1.0 (recorded on int-1.1c 938d65f23 with TASK_FRAME_RECORD=1; updated in 1.2.2 C3 for
+#: N2: `routine_trigger`'s card is now placed via `card_place::place_new` (A16 #27.4) so `GET /v1/approvals` populates
+#: its `session_id` with main's tip just like `routine_schedule`'s card beside it; verified on iOS `AgentsView.swift` /
+#: `ConversationModel+Timeline.swift` and Android `Bridge.kt` / `ChatTimeline.kt` that a non-null main `session_id`
+#: resolves directly to the main conversation and never shows « conversation introuvable »).
 RECORDED = Path(__file__).parent / "fixtures" / "task_frame_app_1_0.json"
 #: What this branch adds to them (contracts/task-frame `app_1_0.ignores`).
 ADDED = {"owner", "ends", "deliver_to", "approx", "bip_fix", "bip_choices", "until", "once", "default_end",

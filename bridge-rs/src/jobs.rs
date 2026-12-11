@@ -78,8 +78,11 @@ pub const SPACE_REASON: &str = "space";
 pub const MEMORY_REASON: &str = "memory";
 /// A task the person stopped with its conversation (`stop_launched`): over, nothing told.
 pub const STOPPED_REASON: &str = "stopped";
-/// What a task waits for, paused, before it goes on by itself (`resume_after_space`, `_memory`, `_credit`, a move).
-pub const WAITS: [&str; 4] = [SPACE_REASON, MEMORY_REASON, crate::credit::REASON, "moving"];
+/// A task whose launch was interrupted by a bridge restart before it got a run id (`resume_following`, D3 / N6).
+pub const RESTART_REASON: &str = "restarting";
+/// What a task waits for, paused, before it goes on by itself (`resume_after_space`, `_memory`, `_credit`, a move, or
+/// a restart recovery).
+pub const WAITS: [&str; 5] = [SPACE_REASON, MEMORY_REASON, crate::credit::REASON, "moving", RESTART_REASON];
 /// Why a task ends when its agent was deleted (while it ran, or while it waited its turn).
 pub const AGENT_GONE: &str = "this agent isn't on this install any more";
 
@@ -1055,7 +1058,9 @@ impl Jobs {
     /// (heavy_work.rs `task_gate`; checked each minute).
     pub async fn resume_after_space(self: &Arc<Self>, config: &crate::config::Config) {
         for job in tasks(config) {
-            if state_of(&job) == "paused" && job.get("reason") == Some(&json!(SPACE_REASON)) {
+            if state_of(&job) == "paused"
+                && matches!(job.get("reason").and_then(Value::as_str), Some(SPACE_REASON | RESTART_REASON))
+            {
                 if self.ended_without_agent(&job) {
                     continue;
                 }
@@ -1415,6 +1420,7 @@ impl Jobs {
         ] {
             job.insert(key.into(), value);
         }
+        job.remove("queued_text");
         let id = tk::str_or_empty(job.get("id"));
         // the person stopped it while Hermes took the run (« Je m'en occupe », then stop at once): the run stopped,
         // over, nothing told; its own browser goes with `unstarted`
@@ -1502,6 +1508,36 @@ impl Jobs {
                 let this = self.clone();
                 tokio::spawn(async move { this.tell_end_again(job).await });
                 count += 1;
+                continue;
+            }
+            if state == "new" && !crate::archives::records_fill::is_extract(&job) {
+                let id = tk::str_or_empty(job.get("id"));
+                let run_id = tk::str_or_empty(job.get("run_id"));
+                let has_work = job.get("queued_text").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+                    || !tk::str_or_empty(job.get("session_id")).is_empty();
+                if run_id.is_empty() && has_work && !stopped_on_disk(&job) && config.agent(Some(&agent_of(&job))).is_some() {
+                    // D3 (#26.3): a crash during `claimed_launch` left state=="new" with no run_id: put back as paused and resume
+                    let recovered = {
+                        let _held = writes();
+                        if let Some(mut latest) = load(&config, &id).filter(|j| state_of(j) == "new" && !stopped_on_disk(j)) {
+                            latest.insert("state".into(), json!("paused"));
+                            let reason = tk::str_or_empty(latest.get("reason"));
+                            if !WAITS.contains(&reason.as_str()) {
+                                latest.insert("reason".into(), json!(RESTART_REASON));
+                            }
+                            save(&config, &latest).is_ok()
+                        } else {
+                            false
+                        }
+                    };
+                    if recovered {
+                        let this = self.clone();
+                        tokio::spawn(async move {
+                            let _ = this.resume(&id).await;
+                        });
+                        count += 1;
+                    }
+                }
                 continue;
             }
             if !(state == "running" || state == "stopping") || crate::archives::records_fill::is_extract(&job) {
@@ -1660,6 +1696,8 @@ impl Jobs {
             }
             // the person's stop came first (`stop_launched`): it stands, never turned into a wait or a limit
             let reason = if latest.as_ref().is_some_and(stopped_on_disk) { STOPPED_REASON } else { reason };
+            // A13 (#11): preserve passed_on, passed_at, told, and untaken written while caller held an older copy
+            keep_told(latest.as_ref(), job);
             job.insert("state".into(), json!("stopping"));
             job.insert("stopping".into(), json!(reason));
             job.insert("stop_asked".into(), json!(py::time_time()));
@@ -1693,8 +1731,15 @@ impl Jobs {
         count(job, &session, usage.as_ref());
         set_eur(&self.config.get(), job);
         // read then written at once: the person's stop that came meanwhile (`stop_launched`) is the reason
+        let run_id = tk::str_or_empty(job.get("run_id"));
         let held = writes();
         let latest = load(&self.config.get(), &tk::str_or_empty(job.get("id")));
+        if latest.as_ref().is_some_and(|l| {
+            !["running", "stopping"].contains(&state_of(l).as_str())
+                || (!run_id.is_empty() && tk::str_or_empty(l.get("run_id")) != run_id)
+        }) {
+            return; // already settled or restarted meanwhile (A17)
+        }
         if latest.as_ref().is_some_and(stopped_on_disk) {
             job.insert("stopping".into(), json!(STOPPED_REASON));
         }
@@ -1706,7 +1751,6 @@ impl Jobs {
         let mut full = String::new();
         // the hub stopped it before a call past its limit, before this watch did (a run that still ended with its
         // answer is done)
-        let run_id = tk::str_or_empty(job.get("run_id"));
         let capped = (status != "completed" && self.capped(agent, &run_id)).then(|| json!(LIMIT_REASON));
         // the brake stopped it (the same tool again and again): « loop », and what it found told (never silence)
         let braked = (status != "completed").then(|| self.braked(agent, &run_id)).flatten();
@@ -1729,6 +1773,13 @@ impl Jobs {
             job.insert("reason".into(), json!(reason));
             job.insert("finished".into(), json!(now));
             full = found_so_far(job, &output);
+            // D2: keep partial findings on disk so a restart before `hand_back` still tells them
+            if reason != STOPPED_REASON {
+                let report = tk::head(&full, REPORT_CHARS).to_string();
+                if !report.is_empty() {
+                    job.insert("report".into(), json!(report));
+                }
+            }
         } else if status == "completed" {
             // its words, never its hidden spoken version (spoken.rs): the report, its page and its note are read
             full = tk::strip(&crate::spoken::strip(&output)).to_string();
@@ -1745,6 +1796,11 @@ impl Jobs {
             // said in one plain line with what it found, never silent (review of 11/12: hidden since 09/12, a
             // failed task left nothing in the person's conversation)
             full = found_so_far(job, &output);
+            // D2: keep partial output on disk so a restart before `hand_back` preserves it
+            let report = tk::head(&full, REPORT_CHARS).to_string();
+            if !report.is_empty() {
+                job.insert("report".into(), json!(report));
+            }
         }
         // its last run, whose made files (made_files.rs: a page, an audio) its message hands over (`hand_back`)
         if !run_id.is_empty() {
@@ -1816,14 +1872,10 @@ impl Jobs {
     async fn tell_end(&self, agent: &AgentConfig, job: &mut Dict, full: &str, why: Option<&str>) {
         let Some(handback) = self.handback.clone() else { return };
         // where it reports: the conversation that asked, else the agent's main one (Alex 28/11: the result as a
-        // normal message of the agent, with its notification)
-        let from = job.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-        let Some(from) = (match from {
-            Some(from) => Some(from),
-            None => self.main_session(agent).await,
-        }) else {
-            tracing::warn!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), "a task's end with no conversation to tell");
-            return;
+        // normal message of the agent, with its notification); if main is still empty (A16), `""` delivers via Boîte
+        let from = match job.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            Some(from) => from.to_string(),
+            None => self.main_session(agent).await.unwrap_or_default(),
         };
         // words passed on that its run never took: its result says so, never as if they were in it (review of 10/12)
         let untaken = load(&self.config.get(), &tk::str_or_empty(job.get("id")))
@@ -1925,12 +1977,22 @@ tell them in one plain sentence that {} finished it and has its result for them;
             )
         };
         let lang = hb::language_of(&config, &asker);
-        let mut request = hb::Request::new(&asker, &session, format!("back-{id}"), &title, note);
-        request.fallback = match lang.as_str() {
-            "fr" => format!("{shown} a fini ce que je lui avais demandé."),
-            "de" => format!("{shown} hat erledigt, worum ich gebeten hatte."),
-            "es" => format!("{shown} terminó lo que le pedí."),
-            _ => format!("{shown} finished what I asked."),
+        let runs = int_of(job.get("runs"));
+        let back_key = if runs > 1 { format!("back-{id}:{runs}") } else { format!("back-{id}") };
+        let mut request = hb::Request::new(&asker, &session, back_key, &title, note);
+        request.fallback = match (lang.as_str(), why) {
+            ("fr", Some("failed")) => format!("{shown} n'a pas pu finir ce que je lui avais demandé."),
+            ("fr", Some(_)) => format!("{shown} s'est arrêté avant la fin de ce que je lui avais demandé."),
+            ("fr", None) => format!("{shown} a fini ce que je lui avais demandé."),
+            ("de", Some("failed")) => format!("{shown} konnte nicht fertig machen, worum ich gebeten hatte."),
+            ("de", Some(_)) => format!("{shown} hat vor dem Ende aufgehört, worum ich gebeten hatte."),
+            ("de", None) => format!("{shown} hat erledigt, worum ich gebeten hatte."),
+            ("es", Some("failed")) => format!("{shown} no pudo terminar lo que le pedí."),
+            ("es", Some(_)) => format!("{shown} se detuvo antes de terminar lo que le pedí."),
+            ("es", None) => format!("{shown} terminó lo que le pedí."),
+            (_, Some("failed")) => format!("{shown} couldn't finish what I asked."),
+            (_, Some(_)) => format!("{shown} stopped before finishing what I asked."),
+            (_, None) => format!("{shown} finished what I asked."),
         };
         request.since = job.get("created").and_then(Value::as_f64);
         request.chain = chain_of(job);
@@ -2041,16 +2103,20 @@ tell them in one plain sentence that {} finished it and has its result for them;
         }
         let today = hb::today(&config);
         let points = hb::key_points(report, hb::POINTS_MAX, &lang, today);
+        // A17 (#26): distinct Outbox key per run so a 2nd run's fallback/brief is never dropped against run 1
+        let my_runs = int_of(job.get("runs"));
+        let my_last_run = tk::str_or_empty(job.get("last_run_id"));
+        let req_key = if my_runs > 1 { format!("{id}:{my_runs}") } else { id.clone() };
         let mut request = match why {
             None => {
-                let mut request = hb::Request::new(agent, from, id.clone(), &title, hb::note("task", &title, report, &links));
+                let mut request = hb::Request::new(agent, from, req_key, &title, hb::note("task", &title, report, &links));
                 request.fallback = hb::template(&lang, &title, &hb::report_body(report, &title, &lang, today), &links);
                 request.recap = Some(hb::recap(&title, report));
                 request
             }
             Some(why) => {
                 let mut request =
-                    hb::Request::new(agent, from, id.clone(), &title, hb::stopped_note(&title, why, report, &links));
+                    hb::Request::new(agent, from, req_key, &title, hb::stopped_note(&title, why, report, &links));
                 request.fallback = hb::stopped_template(&lang, &title, why, points.first().map(String::as_str), &links);
                 request
             }
@@ -2065,20 +2131,26 @@ tell them in one plain sentence that {} finished it and has its result for them;
         // the conversation's agent passed on to it (tell_task, `passed_at`) it did get
         request.since = seen_until(job);
         // never fully silent: one line with its subject and files, should the agent's turn have nothing to add
+        // A12 (#9): a failed/stopped task's brief must say it stopped/couldn't finish, never « C'est fait »
         let mut brief_links = links.clone();
         brief_links.extend(report_page.clone());
-        request.brief = Some(hb::template(&lang, &title, "", &brief_links));
+        request.brief = Some(match why {
+            None => hb::template(&lang, &title, "", &brief_links),
+            Some(why) => hb::stopped_template(&lang, &title, why, None, &brief_links),
+        });
         // the turn carries the task's chain on: a task started again from it counts there (agent_hops.rs)
         request.chain = chain_of(job);
         let outcome = hb::deliver(handback, &request).await;
-        // the turn is part of the task's cost; told only while it is still over (`tell_task` may have started it again
-        // meanwhile: its new end is told then; review of 11/12)
+        // the turn is part of the task's cost; told only while it is still over for THIS run (`tell_task` may have
+        // started a newer run meanwhile, which might already be over too: check `runs`/`last_run_id`, D3)
         let _held = writes();
         let mut latest = load(&config, &id).unwrap_or_else(|| job.clone());
         if count_turn(&mut latest, outcome.tokens, outcome.split) {
             set_eur(&config, &mut latest);
         }
-        if !["done", "failed"].contains(&state_of(&latest).as_str()) {
+        let same_run = int_of(latest.get("runs")) == my_runs
+            && (my_last_run.is_empty() || tk::str_or_empty(latest.get("last_run_id")) == my_last_run);
+        if !["done", "failed"].contains(&state_of(&latest).as_str()) || !same_run {
             let _ = save(&config, &latest);
             *job = latest;
             return;
@@ -2214,8 +2286,9 @@ tell them in one plain sentence that {} finished it and has its result for them;
                 return Err(job_error("nothing to resume"));
             };
             let before = job.clone();
-            let text = match job.remove("queued_text") {
-                Some(Value::String(text)) if !text.is_empty() => text,
+            // D3: keep `queued_text` on disk until `launch` saves "running" so a crash during launch recovers its prompt
+            let text = match job.get("queued_text") {
+                Some(Value::String(text)) if !text.is_empty() => text.clone(),
                 _ => CONTINUE.to_string(),
             };
             job.insert("state".into(), json!("new"));
@@ -2365,7 +2438,9 @@ pub fn at_work_now(job: &Dict, now: f64) -> bool {
         return true;
     }
     let finished = job.get("finished").and_then(Value::as_f64).unwrap_or(0.0);
-    state_of(job) == "done"
+    // D1 (#9): a failed task waiting to be handed back stays on the working line until `handed_back` is written
+    (state_of(job) == "done"
+        || (state_of(job) == "failed" && job.get("hand_back_due") == Some(&json!(true))))
         && tk::str_or_empty(job.get("reason")) != STOPPED_REASON
         && job.get("handed_back").is_none_or(Value::is_null)
         && now - finished < LINE_HANDBACK_MAX
@@ -2990,9 +3065,44 @@ finishing, its result will say they came too late and you will be told). Tell yo
                 }
                 Err(err) => {
                     tracing::info!(agent = %agent.name, job = %id, error = %err, "a running task took no words");
-                    // it ended meanwhile: started again with the words, as any task over (review of 11/12)
-                    let ended = load(&jobs.config.get(), &id)
+                    // A17 (#26): Hermes may have finished the run before `watch`'s next 10s poll tick.
+                    // Check disk first; if still "running", ask Hermes status directly and settle so we can restart now.
+                    let config = jobs.config.get();
+                    let mut ended = load(&config, &id)
                         .is_some_and(|j| ["done", "failed"].contains(&state_of(&j).as_str()) && !stopped_on_disk(&j));
+                    if !ended {
+                        let session_id = tk::str_or_empty(job.get("session_id"));
+                        if let Some(end) = jobs.pipeline().status(agent, &run, &session_id).await {
+                            let settled = {
+                                let _held = writes();
+                                if let Some(mut latest) = load(&config, &id).filter(|j| {
+                                    state_of(j) == "running"
+                                        && tk::str_or_empty(j.get("run_id")) == run
+                                        && !stopped_on_disk(j)
+                                }) {
+                                    let st = if end.status == "completed" { "done" } else { "failed" };
+                                    latest.insert("state".into(), json!(st));
+                                    latest.insert("last_run_id".into(), json!(run));
+                                    latest.insert("run_id".into(), Value::Null);
+                                    latest.insert("finished".into(), json!(py::time_time()));
+                                    save(&config, &latest).is_ok()
+                                } else {
+                                    false
+                                }
+                            };
+                            if settled {
+                                // Stop the old sleeping watcher so `launch` spawns a fresh one for the new run
+                                if let Some(old) = jobs.followers().remove(&id) {
+                                    old.abort();
+                                }
+                                ended = true;
+                            } else {
+                                ended = load(&config, &id).is_some_and(|j| {
+                                    ["done", "failed"].contains(&state_of(&j).as_str()) && !stopped_on_disk(&j)
+                                });
+                            }
+                        }
+                    }
                     if ended {
                         return Box::pin(tell_task_call(Some(jobs), agent, arguments)).await;
                     }
@@ -3040,6 +3150,7 @@ a new one with start_task, with the change.", true);
                 }
                 let before = latest.clone();
                 latest.insert("state".into(), json!("new"));
+                latest.insert("queued_text".into(), json!(format!("{CONTINUE}\n\n{words}")));
                 latest.insert("passed_at".into(), json!(py::time_time()));
                 latest.remove("handed_back");
                 latest.remove("report");
@@ -4415,5 +4526,132 @@ mod tests {
             .scope(Some("routine_hidden_s1".into()), async { caller_session(Some(&hub), &config, "quotidien", Some("r_card")) })
             .await;
         assert_eq!(got, None);
+    }
+
+    /// A13 (#11): `Jobs::stop()` must preserve `passed_on`, `passed_at`, `told`, and `untaken` written on disk
+    /// while the caller held an older in-memory copy of `job`.
+    #[tokio::test]
+    async fn c2_a13_stop_keeps_passed_on_and_told_written_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        config.agents.insert(
+            "quotidien".into(),
+            AgentConfig { name: "quotidien".into(), hermes_url: "http://127.0.0.1:1".into(), ..Default::default() },
+        );
+        let mut stale = a_task("t000000000a13", "quotidien", "running", json!({"run_id": "r1"}));
+        save(&config, &stale).unwrap();
+        // Concurrent `tell_task` + `tell_person` writes `passed_on` and `told` on disk
+        let mut on_disk = load(&config, "t000000000a13").unwrap();
+        on_disk.insert("passed_on".into(), json!([{"text": "Ajoute le chocolat", "at": 100.0}]));
+        on_disk.insert("passed_at".into(), json!(100.0));
+        on_disk.insert("told".into(), json!([{"text": "Trouvé à 12 €", "at": 101.0, "state": "held"}]));
+        on_disk.insert("untaken".into(), json!("Reste en attente"));
+        save(&config, &on_disk).unwrap();
+
+        let jobs = Jobs::new(SharedConfig::new(config.clone()), HermesClient::new(reqwest::Client::new()), None, None, None);
+        let agent = config.agent(Some("quotidien")).unwrap().clone();
+        jobs.stop(&agent, &mut stale, LIMIT_REASON).await;
+
+        let after = load(&config, "t000000000a13").unwrap();
+        assert_eq!(state_of(&after), "stopping");
+        assert!(after.get("passed_on").is_some(), "Jobs::stop() erased passed_on on disk!");
+        assert!(after.get("passed_at").is_some(), "Jobs::stop() erased passed_at on disk!");
+        assert!(after.get("told").is_some(), "Jobs::stop() erased told on disk!");
+        assert!(after.get("untaken").is_some(), "Jobs::stop() erased untaken on disk!");
+    }
+
+    /// D1 (#9): a failed task with `hand_back_due: true` stays `at_work_now` until `handed_back` is written.
+    #[test]
+    fn c2_d1_failed_task_with_hand_back_due_stays_at_work_until_handed_back() {
+        let failed = a_task(
+            "t0000000000d1",
+            "quotidien",
+            "failed",
+            json!({"finished": 300.0, "hand_back_due": true}),
+        );
+        assert!(at_work_now(&failed, 400.0), "failed task waiting for hand_back disappeared from working line");
+        let mut told = failed.clone();
+        told.insert("handed_back".into(), json!({"by_agent": true, "at": 405.0}));
+        assert!(!at_work_now(&told, 410.0), "failed task already handed back should not stay at work");
+    }
+
+    /// D2 (#9/#10): partial `output` of a failed or interrupted task is saved into `job["report"]` so a restart
+    /// before `hand_back` preserves it, and `report_back` fallback wording reflects failure (never « a fini »).
+    #[tokio::test]
+    async fn c2_d2_failed_task_saves_partial_output_in_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        config.agents.insert(
+            "quotidien".into(),
+            AgentConfig { name: "quotidien".into(), hermes_url: "http://127.0.0.1:1".into(), ..Default::default() },
+        );
+        let mut job = a_task("t0000000000d2", "quotidien", "running", json!({"run_id": "r1", "session_id": "s1"}));
+        save(&config, &job).unwrap();
+        let jobs = Jobs::new(SharedConfig::new(config.clone()), HermesClient::new(reqwest::Client::new()), None, None, None);
+        let agent = config.agent(Some("quotidien")).unwrap().clone();
+        jobs.ended(
+            &agent,
+            &mut job,
+            End { status: "failed".into(), output: "Début de comparaison : offre A à 120 €.".into(), usage: None, error: "500".into() },
+        )
+        .await;
+        let saved = load(&config, "t0000000000d2").unwrap();
+        assert_eq!(state_of(&saved), "failed");
+        assert!(
+            tk::str_or_empty(saved.get("report")).contains("offre A à 120 €"),
+            "partial output of failed task was not saved in job[report]: {saved:?}"
+        );
+    }
+
+    /// D3 (#26.3): a crash during `claimed_launch` leaves `state == "new"` on disk; `resume_following` must recover it.
+    #[tokio::test]
+    async fn c2_d3_resume_following_recovers_new_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        config.agents.insert(
+            "quotidien".into(),
+            AgentConfig { name: "quotidien".into(), hermes_url: "http://127.0.0.1:1".into(), ..Default::default() },
+        );
+        let crashed = a_task(
+            "t0000000000d3",
+            "quotidien",
+            "new",
+            json!({"session_id": "s1", "queued_text": "Continue avec la 2e option."}),
+        );
+        save(&config, &crashed).unwrap();
+        let jobs = Arc::new(Jobs::new(SharedConfig::new(config), HermesClient::new(reqwest::Client::new()), None, None, None));
+        let recovered = jobs.resume_following().await;
+        assert!(recovered >= 1, "resume_following ignored a task stuck in state=new after crash (count={recovered})");
+    }
+
+    /// N6: when `resume_following` recovers a `state == "new"` task after a crash and immediate restart fails
+    /// (Hermes unreachable), it must use a distinct pause reason (not `SPACE_REASON`, which falsely blames room).
+    #[tokio::test]
+    async fn c3_n6_resume_following_uses_distinct_reason_not_space_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        config.agents.insert(
+            "quotidien".into(),
+            AgentConfig { name: "quotidien".into(), hermes_url: "http://127.0.0.1:1".into(), ..Default::default() },
+        );
+        let crashed = a_task(
+            "t0000000000d6",
+            "quotidien",
+            "new",
+            json!({"session_id": "s1", "queued_text": "Continue avec la 2e option."}),
+        );
+        save(&config, &crashed).unwrap();
+        let jobs = Arc::new(Jobs::new(SharedConfig::new(config.clone()), HermesClient::new(reqwest::Client::new()), None, None, None));
+        let recovered = jobs.resume_following().await;
+        assert!(recovered >= 1);
+        let saved = load(&config, "t0000000000d6").unwrap();
+        assert_eq!(state_of(&saved), "paused");
+        let reason = tk::str_or_empty(saved.get("reason"));
+        assert_ne!(reason, SPACE_REASON, "N6: recovered crash task must not be marked paused for SPACE_REASON");
+        assert_eq!(reason, RESTART_REASON);
     }
 }

@@ -507,25 +507,44 @@ pub fn cards_in(state: &AppState, agent: &str, sessions: &HashSet<&str>, main: b
     fold(&config, shown)
 }
 
-/// A bridge card listed in the Boîte: the conversation it shows in, for the row to open — the one it reports to, else
-/// its agent's main one (its tip), never the hidden one of a trigger's or a watcher's run that made it (review of
-/// 11/12).
+/// The tip session of `agent`'s main conversation, when it has one.
+async fn main_tip(state: &AppState, config: &Config, agent_name: &str) -> Option<String> {
+    let agent = config.agent(Some(agent_name))?;
+    let threads = crate::threads::threads_of(state);
+    match threads.main(agent).await {
+        Ok(main) => threads.line(agent, &main).await.ok().and_then(|l| l.last().map(|s| s.session_id.clone())),
+        Err(_) => None,
+    }
+}
+
+/// A card or question listed in the Boîte (`GET /v1/approvals`): the conversation it shows in, for the row to open —
+/// the one it reports to, else its agent's main one (its tip), never the hidden session of a task, trigger, routine,
+/// or watcher (review of 11/12, A15).
 pub async fn with_session(state: &AppState, config: &Config, mut item: Dict) -> Dict {
-    let Some(place) = of(config, &run_id_of(&item)) else { return item };
-    let session = match place.report {
-        Some(report) => Some(report),
-        None => match config.agent(Some(&place.agent)) {
-            Some(agent) => {
-                let threads = crate::threads::threads_of(state);
-                match threads.main(agent).await {
-                    Ok(main) => threads.line(agent, &main).await.ok().and_then(|l| l.last().map(|s| s.session_id.clone())),
-                    Err(_) => None,
-                }
-            }
-            None => None,
-        },
+    if let Some(place) = of(config, &run_id_of(&item)) {
+        let session = match place.report {
+            Some(report) => Some(report),
+            None => main_tip(state, config, &place.agent).await,
+        };
+        item.insert("session_id".into(), json!(session));
+        return item;
+    }
+    // Hermes approval or question (not in card-places.json): rewrite any hidden session to where it reports
+    let Some(agent_name) = item.get("agent").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string) else {
+        return item;
     };
-    item.insert("session_id".into(), json!(session));
+    let Some(session) = item.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string) else {
+        return item;
+    };
+    let Some(agent) = config.agent(Some(&agent_name)) else { return item };
+    let report = report_of(state, agent, &session).await;
+    if report.as_deref() != Some(session.as_str()) {
+        let shown = match report {
+            Some(r) => Some(r),
+            None => main_tip(state, config, &agent_name).await,
+        };
+        item.insert("session_id".into(), json!(shown));
+    }
     item
 }
 
@@ -553,8 +572,9 @@ pub async fn answered_via(
     let id = run_id.strip_prefix("bip-").and_then(|r| r.split_once('-')).map(|(_, id)| id).unwrap_or(run_id);
     let place = of(&config, run_id).unwrap_or_default();
     let threads = crate::threads::threads_of(state);
-    // the decision as an item of the conversation it showed in (approvals_log.rs merges it with what was kept)
-    let shown = match place.report.clone().or_else(|| place.session.clone()) {
+    // the decision as an item of the conversation it showed in (approvals_log.rs merges it with what was kept);
+    // A14: `place.report == None` means main, never fall back to a hidden `place.session`!
+    let shown = match place.report.clone() {
         Some(s) => Some(s),
         None => match threads.main(agent).await {
             Ok(main) => threads.line(agent, &main).await.ok().and_then(|l| l.last().map(|s| s.session_id.clone())),
@@ -1504,5 +1524,80 @@ mod tests {
         assert!(!told_by("bip-exit-x", true, &page, 1, 5.0, &decision(5.0, 1)), "no call since the answer");
         let asked_again = recent(&["mcp_stealth_navigate", "mcp_bipagents_ask_phone_exit"]);
         assert!(told_by("bip-exit-x", false, &asked_again, 2, 5.0, &decision(5.0, 1)));
+    }
+
+    /// A14 (#27.3/#28.2) & D13: `answered_via` for a bridge card placed from a hidden session (`report: None`,
+    /// `session: Some("trig_s")`) must record the decision under `main`'s tip session, never under `"trig_s"`,
+    /// and `with_session` must map it to `main`'s tip too.
+    #[tokio::test]
+    async fn c2_a14_and_d13_answered_via_and_with_session_use_main_tip_never_hidden_session() {
+        use axum::{routing::get, Json, Router};
+        let hermes_router = Router::new()
+            .route("/api/sessions", get(|| async { Json(json!({"sessions": [{"id": "api_main", "title": "Bot Chat"}]})) }))
+            .route("/api/sessions/{id}", get(|| async { Json(json!({"id": "api_main", "messages": []})) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { let _ = axum::serve(listener, hermes_router).await; });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::parse_config(
+            &json!({
+                "bridge_key": "k".repeat(32),
+                "data_dir": dir.path().join("data").to_string_lossy(),
+                "outbox": {"db_path": dir.path().join("data/bridge.db").to_string_lossy()},
+                "agents": {"vie": {"display_name": "Vie", "hermes_url": format!("http://127.0.0.1:{port}"), "hermes_key": "h".repeat(32)}}
+            }),
+            None,
+        )
+        .unwrap();
+        config.outbox.db_path = dir.path().join("data/bridge.db").to_string_lossy().into_owned();
+        let app = crate::app::create_app(config.clone(), crate::app::AppOptions::default()).unwrap();
+        let state = app.state.clone();
+        let agent = config.agent(Some("vie")).unwrap().clone();
+        state
+            .store
+            .run(
+                "INSERT INTO threads (id, agent, kind, created_at, updated_at) VALUES ('t_main', 'vie', 'main', 'x', 'x')",
+                vec![],
+            )
+            .await
+            .unwrap();
+        state
+            .store
+            .run(
+                "INSERT INTO thread_segments (agent, session_id, thread_id, position, linked, added_at) VALUES ('vie', 'api_main', 't_main', 0, 'root', 'x')",
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        let place = Place {
+            agent: "vie".into(),
+            session: Some("trig_s".into()),
+            report: None,
+            summary: "Créer le déclencheur".into(),
+            ..Place::default()
+        };
+        keep(&config, "bip-trig-abc", place).unwrap();
+
+        // D13: with_session maps hidden bridge card to main's tip
+        let mut item = Dict::new();
+        item.insert("run_id".into(), json!("bip-trig-abc"));
+        item.insert("agent".into(), json!("vie"));
+        let mapped = with_session(&state, &config, item).await;
+        assert_eq!(mapped.get("session_id").and_then(Value::as_str), Some("api_main"));
+
+        // A14: answered_via logs under api_main, never under hidden trig_s
+        answered_via(&state, &agent, "bip-trig-abc", "once", None, None).await;
+        let in_main = crate::approvals_log::list(&config, "vie", Some("api_main"));
+        let in_hidden = crate::approvals_log::list(&config, "vie", Some("trig_s"));
+        assert!(
+            in_main.iter().any(|e| e.get("run_id").and_then(Value::as_str) == Some("bip-trig-abc")),
+            "A14: decision missing from main's approvals_log! main={in_main:?} hidden={in_hidden:?}"
+        );
+        assert!(
+            in_hidden.is_empty(),
+            "A14: decision leaked into hidden trig_s approvals_log! {in_hidden:?}"
+        );
     }
 }

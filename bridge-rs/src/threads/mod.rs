@@ -761,59 +761,85 @@ impl Threads {
     /// are looked at again at every start (review of 11/12). How many hidden now.
     pub async fn hide_task_threads(&self) -> anyhow::Result<usize> {
         let config = self.config.get();
-        let owned: std::collections::HashMap<(String, String), String> = crate::jobs::tasks(&config)
-            .into_iter()
-            .filter_map(|j| {
-                let s = |k: &str| j.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_string);
-                Some(((s("agent")?, s("session_id")?), s("id")?))
-            })
-            .collect();
-        let _guard = self.registry.lock().await;
+        let cfg_tasks = config.clone();
+        let owned: std::collections::HashMap<(String, String), String> = tokio::task::spawn_blocking(move || {
+            crate::jobs::tasks(&cfg_tasks)
+                .into_iter()
+                .filter_map(|j| {
+                    let s = |k: &str| j.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_string);
+                    Some(((s("agent")?, s("session_id")?), s("id")?))
+                })
+                .collect()
+        })
+        .await?;
         let rows = self
             .store
             .run("SELECT * FROM threads WHERE kind = 'side' OR (hidden = 1 AND kind IN ('task', 'routine'))", vec![])
             .await?;
-        let mut changed = 0;
+        // D4: prepare thread list and perform sync disk I/O (`jobs::load`, `card_place::report_moved`) outside
+        // `self.registry.lock().await` so startup never stalls other thread operations on disk I/O.
+        let mut to_hide: Vec<(String, &'static str, Value)> = Vec::new();
         for thread in rows.iter().map(Thread::of) {
             let segments = self.segments(&thread.id).await?;
             let sessions: Vec<String> = segments.iter().map(|g| g.session_id.clone()).collect();
             let job = segments.iter().find_map(|s| owned.get(&(thread.agent.clone(), s.session_id.clone())).cloned());
-            // where its cards show: a task's asker, else main
-            let to = job
-                .as_deref()
-                .and_then(|j| crate::jobs::load(&config, j))
-                .and_then(|j| j.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string));
-            if thread.kind != "side" {
-                // hidden already: a card still said to show there moved where it reports (a stop in the migration)
-                crate::card_place::report_moved(&config, &thread.agent, &sessions, to)?;
-                continue;
-            }
-            let marked = thread.title.as_deref().is_some_and(|t| t.starts_with(crate::jobs::TITLE_MARK.trim_end()));
-            // a trigger's or a watcher's own conversation shown before (« ⚡ … », « Veilleur : … »): hidden work too
-            let work = work_kind(thread.title.as_deref());
-            let (kind, origin) = match (job, marked, work) {
-                (Some(job), _, _) => ("task", json!({"kind": "task", "job": job})),
-                (None, true, _) => ("task", json!({"kind": "task", "job": null})),
-                (None, false, Some(work)) => ("routine", json!({"kind": work})),
-                (None, false, None) => continue,
+            let (kind_origin, is_hidden) = if thread.kind != "side" {
+                (None, true)
+            } else {
+                let marked = thread.title.as_deref().is_some_and(|t| t.starts_with(crate::jobs::TITLE_MARK.trim_end()));
+                let work = work_kind(thread.title.as_deref());
+                match (job.clone(), marked, work) {
+                    (Some(job), _, _) => (Some(("task", json!({"kind": "task", "job": job}))), false),
+                    (None, true, _) => (Some(("task", json!({"kind": "task", "job": null}))), false),
+                    (None, false, Some(work)) => (Some(("routine", json!({"kind": work}))), false),
+                    (None, false, None) => continue,
+                }
             };
-            // its cards (a held approval, a « Panier prêt ») show where it reports now; an error stops here, the
-            // thread still a `side` one for the next start
-            crate::card_place::report_moved(&config, &thread.agent, &sessions, to)?;
-            self.store
-                .run(
-                    "UPDATE notifications SET read_at = ? WHERE thread_id = ? AND read_at IS NULL AND type NOT IN \
-                     ('approval', 'site', 'login', 'connector', 'secret', 'mail_card', 'question')",
-                    vec![text(&iso(utcnow())), text(&thread.id)],
-                )
-                .await?;
-            self.store
-                .run(
-                    "UPDATE threads SET kind = ?, hidden = 1, origin = ?, updated_at = ? WHERE id = ?",
-                    vec![text(kind), text(&origin.to_string()), text(&iso(utcnow())), text(&thread.id)],
-                )
-                .await?;
-            changed += 1;
+            // where its cards show: a task's asker, else main; moved first so a stop in between retries cleanly
+            let (c, agent_name) = (config.clone(), thread.agent.clone());
+            tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                let to = job
+                    .as_deref()
+                    .and_then(|j| crate::jobs::load(&c, j))
+                    .and_then(|j| j.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string));
+                crate::card_place::report_moved(&c, &agent_name, &sessions, to)?;
+                Ok(())
+            })
+            .await??;
+            if !is_hidden {
+                if let Some((kind, origin)) = kind_origin {
+                    to_hide.push((thread.id, kind, origin));
+                }
+            }
+        }
+        let mut changed = 0;
+        if !to_hide.is_empty() {
+            let _guard = self.registry.lock().await;
+            for (thread_id, kind, origin) in to_hide {
+                // D4 detail: re-check under lock + guard the UPDATE with `AND kind = 'side'` so a concurrent kind
+                // change between the initial SELECT (outside the lock) and now can never be overwritten.
+                let still_side = self
+                    .store
+                    .run("SELECT 1 FROM threads WHERE id = ? AND kind = 'side'", vec![text(&thread_id)])
+                    .await?;
+                if still_side.is_empty() {
+                    continue;
+                }
+                self.store
+                    .run(
+                        "UPDATE notifications SET read_at = ? WHERE thread_id = ? AND read_at IS NULL AND type NOT IN \
+                         ('approval', 'site', 'login', 'connector', 'secret', 'mail_card', 'question')",
+                        vec![text(&iso(utcnow())), text(&thread_id)],
+                    )
+                    .await?;
+                self.store
+                    .run(
+                        "UPDATE threads SET kind = ?, hidden = 1, origin = ?, updated_at = ? WHERE id = ? AND kind = 'side'",
+                        vec![text(kind), text(&origin.to_string()), text(&iso(utcnow())), text(&thread_id)],
+                    )
+                    .await?;
+                changed += 1;
+            }
         }
         if changed > 0 {
             tracing::info!(threads = changed, "background tasks', triggers' and watchers' conversations hidden (one conversation per agent)");
@@ -2534,6 +2560,39 @@ mod title_tests {
         assert_eq!(threads.get(&made.id).await.unwrap().unwrap().title.as_deref(), Some("Vestes"));
         let made = threads.create("vie", "routine", Some("⚡ Factures · 2/11"), Value::Null, true).await.unwrap();
         assert_eq!(made.title.as_deref(), Some("⚡ Factures · 2/11"));
+    }
+
+    /// D4 detail: if a `side` thread's `kind` changes while `hide_task_threads` is doing disk I/O outside
+    /// `self.registry.lock()`, the locked `UPDATE` must check `kind = 'side'` so it never overwrites the new kind.
+    #[tokio::test]
+    async fn c3_d4_hide_task_threads_never_overwrites_a_thread_whose_kind_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::with_key("k");
+        cfg.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        let config = SharedConfig::new(cfg);
+        let threads = Arc::new(Threads::new(
+            config,
+            Store::open(":memory:").unwrap(),
+            HermesClient::new(reqwest::Client::new()),
+        ));
+        let side = threads.create("vie", "side", Some("🧩 Comparer les mutuelles"), Value::Null, false).await.unwrap();
+        // Hold `registry` lock while `hide_task_threads` runs its initial SELECT and disk I/O outside the lock
+        let guard = threads.registry.lock().await;
+        let t = threads.clone();
+        let hiding = tokio::spawn(async move { t.hide_task_threads().await });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Simulate a concurrent kind change before `hide_task_threads` enters the lock
+        threads
+            .store
+            .run("UPDATE threads SET kind = 'main' WHERE id = ?", vec![text(&side.id)])
+            .await
+            .unwrap();
+        drop(guard);
+        let changed = hiding.await.unwrap().unwrap();
+        let after = threads.get(&side.id).await.unwrap().unwrap();
+        assert_eq!(changed, 0, "changed count should be 0 when thread is no longer side");
+        assert_eq!(after.kind, "main", "hide_task_threads overwrote a thread whose kind changed from side to main!");
+        assert!(!after.hidden, "hide_task_threads hid a thread whose kind changed from side to main!");
     }
 }
 

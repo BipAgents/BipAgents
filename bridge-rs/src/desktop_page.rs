@@ -240,6 +240,8 @@ async fn browser_state(config: &Config, agent: &str, port: u16) -> (&'static str
 pub struct Follow {
     #[serde(default)]
     pub follow: Option<u8>,
+    #[serde(default)]
+    pub own: Option<u8>,
 }
 
 /// `GET /v1/agents/{id}/desktop/state`.
@@ -253,8 +255,8 @@ pub async fn state_route(
         return Err(HttpError::new(404, "unknown agent"));
     };
     crate::desktop::forget_gone(&state, &config);
-    // the agent's own browser; asked with `follow`, a background task's own while it browses (Alex 09/12)
-    let shown = crate::desktop::viewed_browser(&config, &agent.name, follow.follow == Some(1));
+    // the agent's own browser (`own=1` for cards); with `follow=1`, a background task's own while it browses (Alex 09/12)
+    let shown = crate::desktop::viewed_browser_for(&config, &agent.name, follow.follow == Some(1), follow.own == Some(1));
     if let Some(port) = cdp_port(&config, &shown).filter(|_| has_vnc(&agent)) {
         let (now, browser, tab) = browser_state(&config, &shown, port).await;
         // Chrome answers through its relay, which does not know this page view: an image to rebuild.
