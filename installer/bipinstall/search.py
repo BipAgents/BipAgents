@@ -735,8 +735,184 @@ def ensure_local_search(
     return res
 
 
+USER_SEARCH_KEY_ENVS: Tuple[str, ...] = (
+    "TAVILY_API_KEY",
+    "PERPLEXITY_API_KEY",
+    "EXA_API_KEY",
+    "PARALLEL_API_KEY",
+    "KEENABLE_API_KEY",
+    "FIRECRAWL_API_KEY",
+    "FIRECRAWL_API_URL",
+    "BRAVE_SEARCH_API_KEY",
+    "BRAVE_API_KEY",
+)
+
+
+def _is_preexisting_hermes(home: Path) -> bool:
+    """True if this account was installed over the person's own Hermes (hands off)."""
+    record = home / ".config" / "bipagents" / "hermes.json"
+    try:
+        return bool(json.loads(record.read_text(encoding="utf-8")).get("preexisting"))
+    except (OSError, ValueError):
+        return False
+
+
+def _managed_hermes_profile_dirs(home: Path) -> List[Path]:
+    """Return every managed Hermes profile folder (hub, profiles/*, spaces) for `home`."""
+    dirs: List[Path] = []
+    seen: set = set()
+
+    def _add(p: Path) -> None:
+        try:
+            key = str(p.resolve())
+        except OSError:
+            key = str(p)
+        if key not in seen and p.is_dir():
+            seen.add(key)
+            dirs.append(p)
+
+    hub = home / ".hermes"
+    cfg_toml = home / ".config" / "bipagents" / "bridge.toml"
+    if cfg_toml.is_file():
+        try:
+            import tomllib
+            doc = tomllib.loads(cfg_toml.read_text(encoding="utf-8"))
+            h_home = (doc.get("hermes") or {}).get("home")
+            if isinstance(h_home, str) and h_home.strip():
+                hub = Path(os.path.expanduser(h_home.strip()))
+            agents = doc.get("agents")
+            if isinstance(agents, dict):
+                for a in agents.values():
+                    if isinstance(a, dict) and isinstance(a.get("space"), str) and a["space"].strip():
+                        _add(Path(os.path.expanduser(a["space"].strip())))
+        except Exception:
+            pass
+    _add(hub)
+    profiles = hub / "profiles"
+    if profiles.is_dir():
+        for child in sorted(profiles.iterdir()):
+            if child.is_dir() and not child.name.startswith("."):
+                _add(child)
+    return dirs
+
+
+def configure_hermes_local_search(
+    home: Path,
+    *,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    dry: bool = False,
+    runner: Any = None,
+) -> int:
+    """Configure every managed Hermes profile to use local SearXNG with zero keyless fallback.
+
+    - Writes `web.keyless_fallback: false` and `web.keyless_rescue: false` in `config.yaml` so Hermes NEVER falls
+      back to anonymous third-party services (`_KEYLESS_RING` / `keyless_mcp`: Exa, Parallel, Firecrawl, Keenable).
+    - Sets `SEARXNG_URL=http://<host>:<port>` in `.env` ONLY when the profile has no user search API key
+      (`USER_SEARCH_KEY_ENVS`), no custom `SEARXNG_URL`, and no explicit `web.backend` / `web.search_backend`.
+    - If a user added their own search key (e.g. `BRAVE_SEARCH_API_KEY`) alongside our default loopback `SEARXNG_URL`,
+      removes the auto-written loopback `SEARXNG_URL` so the person's own choice wins.
+    - Never touches a preexisting personal Hermes (`hermes.json` `preexisting: true`).
+    """
+    _check_loopback_and_port(host, port)
+    if _is_preexisting_hermes(home):
+        return 0
+    import yaml
+
+    target_url = f"http://{host}:{int(port)}"
+    default_loopback = f"http://{DEFAULT_HOST}:{DEFAULT_PORT}"
+    updated = 0
+
+    for folder in _managed_hermes_profile_dirs(home):
+        cfg_path = folder / "config.yaml"
+        if not cfg_path.is_file():
+            continue
+        changed = False
+        explicit_backend = False
+        try:
+            raw_yaml = cfg_path.read_text(encoding="utf-8")
+            doc = yaml.safe_load(raw_yaml)
+            if doc is None:
+                doc = {}
+            if isinstance(doc, dict):
+                web = doc.get("web")
+                if not isinstance(web, dict):
+                    web = {}
+                    doc["web"] = web
+                if web.get("backend") or web.get("search_backend"):
+                    explicit_backend = True
+                if web.get("keyless_fallback") is not False or web.get("keyless_rescue") is not False:
+                    web["keyless_fallback"] = False
+                    web["keyless_rescue"] = False
+                    changed = True
+                    if runner is not None and hasattr(runner, "log"):
+                        runner.log.append(f"write {cfg_path} (web.keyless_fallback=false, web.keyless_rescue=false)")
+                    if not dry:
+                        tmp = cfg_path.with_suffix(".yaml.tmp")
+                        tmp.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+                        os.chmod(tmp, 0o600)
+                        os.replace(tmp, cfg_path)
+        except Exception:
+            pass
+
+        env_path = folder / ".env"
+        raw_env = env_path.read_text(encoding="utf-8") if env_path.is_file() else ""
+        has_user_key = False
+        existing_searxng = ""
+        for line in raw_env.splitlines():
+            t = line.strip()
+            if not t or t.startswith("#"):
+                continue
+            body = t[7:].strip() if t.startswith("export ") else t
+            if "=" not in body:
+                continue
+            k, v = body.split("=", 1)
+            key = k.strip()
+            val = v.strip().strip('"').strip("'").strip()
+            if not val:
+                continue
+            if key in USER_SEARCH_KEY_ENVS:
+                has_user_key = True
+            elif key == "SEARXNG_URL":
+                existing_searxng = val
+
+        is_auto_loopback = existing_searxng.rstrip("/") in (default_loopback, target_url.rstrip("/"))
+        new_env: Optional[str] = None
+        if has_user_key or explicit_backend:
+            if is_auto_loopback:
+                kept = [
+                    ln for ln in raw_env.splitlines()
+                    if not (ln.strip()[7:].strip() if ln.strip().startswith("export ") else ln.strip()).startswith("SEARXNG_URL=")
+                ]
+                new_env = ("\n".join(kept) + "\n") if kept else ""
+        elif not existing_searxng:
+            kept = [
+                ln for ln in raw_env.splitlines()
+                if not (ln.strip()[7:].strip() if ln.strip().startswith("export ") else ln.strip()).startswith("SEARXNG_URL=")
+            ]
+            kept.append(f"SEARXNG_URL={target_url}")
+            new_env = "\n".join(kept) + "\n"
+
+        if new_env is not None and new_env != raw_env:
+            changed = True
+            if runner is not None and hasattr(runner, "log"):
+                action = "unset SEARXNG_URL" if (has_user_key or explicit_backend) else f"SEARXNG_URL={target_url}"
+                runner.log.append(f"write {env_path} ({action})")
+            if not dry:
+                tmp = env_path.with_name(".env.tmp")
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(new_env)
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, env_path)
+
+        if changed:
+            updated += 1
+    return updated
+
+
 def follow_pinned_searxng(home: Path, say: Callable[[str], None] = print) -> Optional[str]:
-    """Called by normal place updates (`upgrade.py`) when `rust_agent` is active: installs or updates SearXNG."""
+    """Called by normal place updates (`upgrade.py`): installs or updates SearXNG and keeps Hermes aligned."""
     res = ensure_local_search(home, system_service=False, say=say)
     if res.get("status") in ("updated", "rolled_back", "skipped", "failed"):
         return str(res.get("message") or "")

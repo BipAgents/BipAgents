@@ -38,40 +38,190 @@ def test_gateway_units_empty_when_rust_agent_enabled(tmp_path: Path, monkeypatch
     assert update.gateway_units() == []
 
 
-def test_rust_agent_is_not_in_automatic_migrations() -> None:
-    """Blocker #1: Rust switch stays strictly opt-in / manual and NEVER auto-runs on `bipagents update`."""
-    assert migrations.RUST_AGENT not in [m for m, _ in migrations.MIGRATIONS]
+def test_rust_agent_is_in_automatic_migrations() -> None:
+    """Alex 11/12 (`retours-mesures-etape3e.md`): Rust switch is part of the normal 1.3 update for every offer place
+    and standard home install, while respecting preexisting personal Hermes (`BRIDGE_ONLY`)."""
+    assert migrations.RUST_AGENT in [m for m, _ in migrations.MIGRATIONS]
+    assert migrations.RUST_AGENT not in migrations.BRIDGE_ONLY
 
 
-def test_switch_aborts_cleanly_when_rust_migrate_fails(tmp_path: Path, monkeypatch) -> None:
-    """Blocker #2: if `bipbridge rust-migrate` fails (e.g. old binary exit 2), nothing is changed."""
-    import subprocess
+def _load_seat_agent():
+    seat_path = Path(__file__).resolve().parents[1] / "cloud" / "seat-agent.py"
+    spec = importlib.util.spec_from_file_location("seat_agent_mod", seat_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_switch_backup_failure_keeps_hermes_and_notifies_kerfy(tmp_path: Path, monkeypatch) -> None:
+    """If pre-switch backup fails: nothing is touched, place stays on Hermes with local SearXNG, Kerfy is notified."""
     import pytest
-    from bipinstall import drain, rustbridge
+    import yaml
+    from bipinstall import drain, rustbridge, search
 
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("BIPAGENTS_RUST_AGENT", raising=False)
     monkeypatch.delenv("BIPAGENTS_KEEP_HERMES", raising=False)
+    monkeypatch.setattr(migrations, "STATE", tmp_path / "migrations.json")
     cfg_dir = tmp_path / ".config" / "bipagents"
     cfg_dir.mkdir(parents=True)
     cfg = cfg_dir / "bridge.toml"
-    cfg.write_text('bridge_key = "k"\n[hermes]\nhome = "/tmp/h"\n[agents.a]\nhermes_url = "http://127.0.0.1:8642/p/a"\n',
-                   encoding="utf-8")
+    hermes_dir = tmp_path / ".hermes"
+    hermes_dir.mkdir()
+    (hermes_dir / "config.yaml").write_text("model:\n  default: glm\n", encoding="utf-8")
+    cfg.write_text(
+        f'bridge_key = "k"\n[hermes]\nhome = "{hermes_dir}"\n[agents.a]\nhermes_url = "http://127.0.0.1:8642/p/a"\n',
+        encoding="utf-8",
+    )
     shared = tmp_path / "opt-shared"
     shared.mkdir()
-    (tmp_path / ".hermes").mkdir()
-    (tmp_path / ".hermes" / "shared").symlink_to(shared)
+    (hermes_dir / "shared").symlink_to(shared)
 
+    stopped = []
     monkeypatch.setattr(drain, "until_quiet", lambda **k: "")
     monkeypatch.setattr(drain, "done", lambda *a, **k: None)
     monkeypatch.setattr(rustbridge, "restart", lambda home: None)
     monkeypatch.setattr(rustbridge, "cli", lambda home: ["/bin/sh", "-c", "exit 2", "bipbridge"])
+    monkeypatch.setattr(migrations, "_stop_hermes_gateways", lambda *a, **k: stopped.append(True))
+    monkeypatch.setattr(search, "ensure_local_search", lambda *a, **k: {"status": "shared_system"})
 
     runner = hermes.Runner(dry=False)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(migrations.NotYet, match="backup failed"):
         migrations.switch_to_rust_agent(runner, tmp_path)
-    assert not bridgeconf.rust_agent_enabled(cfg), "must NOT enable rust_agent when backup/migrate failed"
-    assert (tmp_path / ".hermes" / "shared").is_symlink(), "must NEVER unlink ~/.hermes/shared"
+    assert not bridgeconf.rust_agent_enabled(cfg), "must NOT enable rust_agent when backup failed"
+    assert stopped == [], "must NOT stop Hermes gateways when backup failed"
+    assert (hermes_dir / "shared").is_symlink(), "must NEVER unlink ~/.hermes/shared"
+    assert migrations.RUST_AGENT not in migrations.done(), "must NOT mark migration done"
+
+    # Hermes configured for local SearXNG with zero keyless fallback
+    hcfg = yaml.safe_load((hermes_dir / "config.yaml").read_text(encoding="utf-8"))
+    assert hcfg["web"]["keyless_fallback"] is False
+    assert hcfg["web"]["keyless_rescue"] is False
+    assert "SEARXNG_URL=http://127.0.0.1:8888" in (hermes_dir / ".env").read_text(encoding="utf-8")
+
+    # seat-agent.py reports rust_switch_failed to Kerfy
+    seat_mod = _load_seat_agent()
+    err = seat_mod.rust_switch_failed(str(tmp_path))
+    assert err is not None and "backup failed" in err
+
+
+def test_switch_post_verify_failure_rolls_back_to_hermes_with_local_searxng(tmp_path: Path, monkeypatch) -> None:
+    """If post-switch verification fails (conversations/vault/tools/search), automatic rollback restores Hermes 0.23.6
+    with rust_agent = false, configures local SearXNG without keyless fallback, and notifies Kerfy."""
+    import pytest
+    import yaml
+    from bipinstall import drain, rustbridge, search
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("BIPAGENTS_RUST_AGENT", raising=False)
+    monkeypatch.delenv("BIPAGENTS_KEEP_HERMES", raising=False)
+    monkeypatch.setattr(migrations, "STATE", tmp_path / "migrations.json")
+    cfg_dir = tmp_path / ".config" / "bipagents"
+    cfg_dir.mkdir(parents=True)
+    hermes_dir = tmp_path / ".hermes"
+    prof_dir = hermes_dir / "profiles" / "a"
+    prof_dir.mkdir(parents=True)
+    (hermes_dir / "config.yaml").write_text("model:\n  default: glm\n", encoding="utf-8")
+    (prof_dir / "config.yaml").write_text("model:\n  default: glm\n", encoding="utf-8")
+    cfg = cfg_dir / "bridge.toml"
+    cfg.write_text(
+        f'bridge_key = "k"\n[hermes]\nhome = "{hermes_dir}"\n[agents.a]\nhermes_url = "http://127.0.0.1:8642/p/a"\n',
+        encoding="utf-8",
+    )
+
+    restarts = []
+    rolled_back = []
+    monkeypatch.setattr(drain, "until_quiet", lambda **k: "")
+    monkeypatch.setattr(drain, "done", lambda *a, **k: None)
+    monkeypatch.setattr(rustbridge, "restart", lambda home: restarts.append(home))
+    # Fake bipbridge: rust-migrate succeeds, rust-verify fails (simulating failed search/vault/tools check)
+    monkeypatch.setattr(
+        rustbridge,
+        "cli",
+        lambda home: [
+            "/bin/sh",
+            "-c",
+            'if [ "$1" = "rust-verify" ]; then echo "web_search (fr-FR) failed" >&2; exit 1; fi; exit 0',
+            "bipbridge",
+        ],
+    )
+    monkeypatch.setattr(migrations, "_stop_hermes_gateways", lambda *a, **k: None)
+    monkeypatch.setattr(search, "ensure_local_search", lambda *a, **k: {"status": "shared_system"})
+    orig_rb = migrations.rollback_rust_agent
+
+    def spy_rb(runner, home):
+        rolled_back.append(home)
+        # Avoid calling real systemctl on macOS/test hosts during rollback unit test
+        monkeypatch.setattr(runner, "run", lambda args, **kw: "" if args and args[0] == "systemctl" else "")
+        bridgeconf.set_rust_agent(cfg, False)
+        search.configure_hermes_local_search(home, dry=False, runner=runner)
+        rustbridge.restart(home)
+        return "rolled back"
+
+    monkeypatch.setattr(migrations, "rollback_rust_agent", spy_rb)
+    assert orig_rb is not None
+
+    runner = hermes.Runner(dry=False)
+    with pytest.raises(migrations.NotYet, match="rolled back to Hermes"):
+        migrations.switch_to_rust_agent(runner, tmp_path)
+
+    assert len(rolled_back) == 1, "must automatically roll back when post-switch verify fails"
+    assert not bridgeconf.rust_agent_enabled(cfg), "must be back on rust_agent = false"
+    assert len(restarts) == 2, "restarted after switch AND after rollback"
+    assert migrations.RUST_AGENT not in migrations.done()
+
+    # Both hub and agent profile configured for local SearXNG with keyless_fallback/rescue disabled
+    for d in (hermes_dir, prof_dir):
+        doc = yaml.safe_load((d / "config.yaml").read_text(encoding="utf-8"))
+        assert doc["web"]["keyless_fallback"] is False
+        assert doc["web"]["keyless_rescue"] is False
+        assert "SEARXNG_URL=http://127.0.0.1:8888" in (d / ".env").read_text(encoding="utf-8")
+
+    # Kerfy notified via seat-agent.py
+    seat_mod = _load_seat_agent()
+    err = seat_mod.rust_switch_failed(str(tmp_path))
+    assert err is not None and "rust-verify" in err
+
+
+def test_configure_hermes_local_search_keeps_user_keys_and_disables_keyless(tmp_path: Path) -> None:
+    """User's own search API key (Brave, Tavily, custom SEARXNG_URL) is preserved while keyless fallback is off."""
+    import yaml
+    from bipinstall import search
+
+    home = tmp_path / "home"
+    hub = home / ".hermes"
+    p_default = hub / "profiles" / "default_agent"
+    p_brave = hub / "profiles" / "brave_agent"
+    p_custom = hub / "profiles" / "custom_searx"
+    for d in (hub, p_default, p_brave, p_custom):
+        d.mkdir(parents=True)
+        (d / "config.yaml").write_text("model:\n  default: glm\n", encoding="utf-8")
+
+    (p_brave / ".env").write_text(
+        "SEARXNG_URL=http://127.0.0.1:8888\nBRAVE_SEARCH_API_KEY=brv_user_secret\n",
+        encoding="utf-8",
+    )
+    (p_custom / ".env").write_text("SEARXNG_URL=https://searx.myhome.example\n", encoding="utf-8")
+
+    n = search.configure_hermes_local_search(home)
+    assert n >= 3
+
+    # Default agent: loopback SEARXNG_URL set + keyless off
+    assert "SEARXNG_URL=http://127.0.0.1:8888" in (p_default / ".env").read_text(encoding="utf-8")
+    assert yaml.safe_load((p_default / "config.yaml").read_text())["web"] == {
+        "keyless_fallback": False,
+        "keyless_rescue": False,
+    }
+
+    # Brave agent: user key kept, auto loopback SEARXNG_URL removed so Brave wins in Hermes _autodetect_backend
+    brave_env = (p_brave / ".env").read_text(encoding="utf-8")
+    assert "BRAVE_SEARCH_API_KEY=brv_user_secret" in brave_env
+    assert "SEARXNG_URL=" not in brave_env
+    assert yaml.safe_load((p_brave / "config.yaml").read_text())["web"]["keyless_fallback"] is False
+
+    # Custom SearXNG agent: custom URL preserved
+    assert "SEARXNG_URL=https://searx.myhome.example" in (p_custom / ".env").read_text(encoding="utf-8")
 
 
 def test_switch_to_rust_agent_disables_never_masks_and_keeps_shared(tmp_path: Path, monkeypatch) -> None:
@@ -95,6 +245,7 @@ def test_switch_to_rust_agent_disables_never_masks_and_keeps_shared(tmp_path: Pa
     runner = hermes.Runner(dry=True)
     msg = migrations.switch_to_rust_agent(runner, tmp_path)
     assert "Rust agent runtime" in msg
+    assert any("rust-verify" in entry for entry in runner.log)
     # Never uses `mask` (which would fail place_check.py with /dev/null symlink!)
     assert not any("mask" in entry for entry in runner.log)
     # Blocker #3: NEVER unlinks ~/.hermes/shared!
@@ -108,12 +259,8 @@ def test_switch_to_rust_agent_disables_never_masks_and_keeps_shared(tmp_path: Pa
     assert any("rust_agent = false" in entry for entry in rb_runner.log)
 
 
-def test_seat_agent_detects_rust_agent_in_bridge_toml(tmp_path: Path) -> None:
-    seat_path = Path(__file__).resolve().parents[1] / "cloud" / "seat-agent.py"
-    spec = importlib.util.spec_from_file_location("seat_agent_mod", seat_path)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+def test_seat_agent_detects_rust_agent_and_switch_failure(tmp_path: Path) -> None:
+    mod = _load_seat_agent()
 
     cfg_dir = tmp_path / ".config" / "bipagents"
     cfg_dir.mkdir(parents=True)
@@ -123,3 +270,9 @@ def test_seat_agent_detects_rust_agent_in_bridge_toml(tmp_path: Path) -> None:
 
     cfg.write_text("[hermes]\nrust_agent = true\n", encoding="utf-8")
     assert mod._rust_agent_enabled(str(tmp_path))
+
+    assert mod.rust_switch_failed(str(tmp_path)) is None
+    migrations._write_rust_switch_state(tmp_path, "failed", phase="verify", error="vault check failed", rolled_back=True)
+    assert mod.rust_switch_failed(str(tmp_path)) == "vault check failed"
+    migrations._write_rust_switch_state(tmp_path, "ok")
+    assert mod.rust_switch_failed(str(tmp_path)) is None

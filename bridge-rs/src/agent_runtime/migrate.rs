@@ -139,10 +139,12 @@ pub fn backup_place_before_switch(config: &Config, bridge_toml: Option<&Path>) -
     if hub_dir.join("config.yaml").is_file() {
         copy_file_private(&hub_dir.join("config.yaml"), &backup_root.join("hub-config.yaml"))?;
     }
-    // Back up each configured profile's `config.yaml`, `SOUL.md`, and `memories/` (High #9).
+    // Back up each configured profile's `config.yaml`, `SOUL.md`, and `memories/` (High #9)
+    // and capture pre-switch conversation counts for post-switch verification.
     let mut backed_profiles = Vec::new();
+    let mut session_counts = serde_json::Map::new();
     for agent in config.agents.values() {
-        let pdir = crate::agents_admin::profile_folder(config, agent);
+        let pdir = super::profile::resolve_profile_dir(config, agent).0;
         if !pdir.is_dir() {
             continue;
         }
@@ -152,14 +154,20 @@ pub fn backup_place_before_switch(config: &Config, bridge_toml: Option<&Path>) -
         if pdir.join("memories").is_dir() {
             let _ = copy_dir_recursive_readonly_src(&pdir.join("memories"), &dst.join("memories"), true);
         }
+        let db_path = pdir.join("state.db");
+        let count = count_sqlite_sessions(&db_path).unwrap_or(0);
+        session_counts.insert(agent.name.clone(), json!(count));
         backed_profiles.push(agent.name.clone());
     }
+    let vault_non_card_count = count_master_vault_non_cards(config);
     let manifest = json!({
         "created_at": timestamp_slug(),
         "bridge_toml": bridge_toml.map(|p| p.display().to_string()),
         "hub_dir": hub_dir.display().to_string(),
         "data_dir": config.data_dir(),
         "profiles": backed_profiles,
+        "session_counts": session_counts,
+        "vault_non_card_count": vault_non_card_count,
     });
     let mpath = backup_root.join("manifest.json");
     crate::py::write_with_mode(&mpath.to_string_lossy(), manifest.to_string().as_bytes(), 0o600)
@@ -475,6 +483,18 @@ pub fn cli(args: &[String]) -> i32 {
             return 1;
         }
     };
+    // Update manifest with post-merge non-card vault count so `rust-verify` checks no item was lost.
+    if let Some(after_vault) = count_master_vault_non_cards(&cfg) {
+        let mpath = backup_dir.join("manifest.json");
+        if let Ok(raw) = std::fs::read_to_string(&mpath) {
+            if let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(obj) = doc.as_object_mut() {
+                    obj.insert("vault_non_card_count".into(), json!(after_vault));
+                    let _ = crate::py::write_with_mode(&mpath.to_string_lossy(), doc.to_string().as_bytes(), 0o600);
+                }
+            }
+        }
+    }
     let report = MigrationReport {
         backup_dir: backup_dir.display().to_string(),
         vault_merged: merged,
@@ -562,4 +582,319 @@ pub fn register_imported_agents_in_toml(bridge_toml: &Path, cfg: &Config, agents
             .map_err(|e| e.to_string())?;
     }
     Ok(added)
+}
+
+fn count_sqlite_sessions(db_path: &Path) -> Result<u64, String> {
+    if !db_path.is_file() {
+        return Ok(0);
+    }
+    // Normal open (not READ_ONLY) so SQLite WAL databases without an existing -shm file open cleanly.
+    let conn = rusqlite::Connection::open(db_path)
+        .map_err(|e| format!("open {}: {e}", db_path.display()))?;
+    let has_table: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sessions'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if has_table == 0 {
+        return Ok(0);
+    }
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+        .map_err(|e| format!("count sessions {}: {e}", db_path.display()))?;
+    Ok(count.max(0) as u64)
+}
+
+fn count_master_vault_non_cards(config: &Config) -> Option<u64> {
+    let master_dir = PathBuf::from(config.data_dir()).join("vault");
+    let master = Vault::new(&master_dir.to_string_lossy());
+    let items = master.try_items().ok()?;
+    let n = items.iter().filter(|it| it.kind != "payment").count();
+    Some(n as u64)
+}
+
+fn load_latest_backup_manifest(config: &Config) -> Option<serde_json::Value> {
+    let backups_dir = PathBuf::from(config.data_dir()).join("backups");
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&backups_dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("pre-rust-agent-"))
+        })
+        .collect();
+    dirs.sort();
+    let latest = dirs.pop()?;
+    let raw = std::fs::read_to_string(latest.join("manifest.json")).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn search_result_has_hits(raw_json: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return false;
+    };
+    if let Some(arr) = v.get("results").and_then(|r| r.as_array()) {
+        return !arr.is_empty();
+    }
+    if let Some(arr) = v.get("web").and_then(|w| w.get("results")).and_then(|r| r.as_array()) {
+        return !arr.is_empty();
+    }
+    if let Some(arr) = v.get("data").and_then(|d| d.get("web")).and_then(|r| r.as_array()) {
+        return !arr.is_empty();
+    }
+    false
+}
+
+/// Post-switch verification checks (Alex 11/12 / `retours-mesures-etape3e.md`):
+/// verifies (1) conversations intact in SQLite (+ live `/v1/threads`), (2) vault readable & intact
+/// via live `/v1/vault` (or direct `Vault::list` when `check_bridge_http` is false), (3) tools
+/// initialized for every agent (builtin + bridge MCP tools), and (4) live FR & EN web search.
+pub async fn verify_post_switch(
+    cfg: &Config,
+    check_search: bool,
+    check_bridge_http: bool,
+) -> Result<serde_json::Value, String> {
+    if !cfg.hermes.rust_agent {
+        return Err("rust_agent is not enabled in bridge.toml".into());
+    }
+    let manifest = load_latest_backup_manifest(cfg);
+    let baseline_sessions = manifest
+        .as_ref()
+        .and_then(|m| m.get("session_counts"))
+        .and_then(|v| v.as_object());
+    let baseline_vault = manifest
+        .as_ref()
+        .and_then(|m| m.get("vault_non_card_count"))
+        .and_then(|v| v.as_u64());
+
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
+
+    // 1. Live bridge HTTP: /health, /v1/agents, /v1/threads, /v1/vault
+    let (vault_checked, vault_count) = if check_bridge_http {
+        let base = format!("http://127.0.0.1:{}", cfg.port);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut healthy = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(r) = http.get(format!("{base}/health")).send().await {
+                if r.status().is_success() {
+                    healthy = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+        if !healthy {
+            return Err(format!("bridge not healthy at {base}/health within 20s"));
+        }
+
+        let auth = format!("Bearer {}", cfg.bridge_key);
+        let agents_resp = http
+            .get(format!("{base}/v1/agents"))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .map_err(|e| format!("GET /v1/agents failed: {e}"))?;
+        if !agents_resp.status().is_success() {
+            return Err(format!("GET /v1/agents returned HTTP {}", agents_resp.status()));
+        }
+
+        let threads_resp = http
+            .get(format!("{base}/v1/threads"))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .map_err(|e| format!("GET /v1/threads failed: {e}"))?;
+        if !threads_resp.status().is_success() {
+            return Err(format!("GET /v1/threads returned HTTP {}", threads_resp.status()));
+        }
+
+        let vault_resp = http
+            .get(format!("{base}/v1/vault"))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .map_err(|e| format!("GET /v1/vault failed: {e}"))?;
+        if !vault_resp.status().is_success() {
+            return Err(format!("GET /v1/vault returned HTTP {}", vault_resp.status()));
+        }
+        let vault_body: serde_json::Value = vault_resp
+            .json()
+            .await
+            .map_err(|e| format!("GET /v1/vault invalid JSON: {e}"))?;
+        let items = vault_body
+            .get("items")
+            .and_then(|v| v.as_array())
+            .ok_or("GET /v1/vault response missing items array")?;
+        let count = items
+            .iter()
+            .filter(|it| it.get("kind").and_then(|v| v.as_str()) != Some("payment"))
+            .count() as u64;
+        (true, count)
+    } else if let Some(n) = count_master_vault_non_cards(cfg) {
+        (true, n)
+    } else {
+        return Err("master vault could not be opened".into());
+    };
+
+    if let Some(min_vault) = baseline_vault {
+        if vault_count < min_vault {
+            return Err(format!(
+                "vault item count regressed: {vault_count} < pre-switch {min_vault}"
+            ));
+        }
+    }
+
+    // 2. Conversations + 3. Tools for every configured agent
+    let mut conv_report = serde_json::Map::new();
+    let mut tools_report = serde_json::Map::new();
+    let mut first_profile = None;
+    for agent in cfg.agents.values() {
+        let pdir = super::profile::resolve_profile_dir(cfg, agent).0;
+        let db_path = pdir.join("state.db");
+        if db_path.is_file() {
+            let conn = rusqlite::Connection::open(&db_path)
+                .map_err(|e| format!("agent {} state.db open failed: {e}", agent.name))?;
+            let integrity: String = conn
+                .query_row("PRAGMA quick_check", [], |r| r.get(0))
+                .map_err(|e| format!("agent {} state.db quick_check failed: {e}", agent.name))?;
+            if integrity != "ok" {
+                return Err(format!("agent {} state.db integrity failed: {integrity}", agent.name));
+            }
+        }
+        let count = count_sqlite_sessions(&db_path)?;
+        if let Some(min_count) = baseline_sessions
+            .and_then(|m| m.get(&agent.name))
+            .and_then(|v| v.as_u64())
+        {
+            if count < min_count {
+                return Err(format!(
+                    "agent {} lost conversations: {count} < pre-switch {min_count}",
+                    agent.name
+                ));
+            }
+        }
+        conv_report.insert(agent.name.clone(), json!(count));
+
+        let profile = super::profile::load_profile(cfg, agent);
+        let builtins = super::builtin_tools::builtin_tool_defs(&profile);
+        let has_web = builtins.iter().any(|t| t.name == "web_search");
+        let has_mem = builtins.iter().any(|t| t.name == "memory");
+        if !has_web || !has_mem {
+            return Err(format!(
+                "agent {} missing core builtin tools (web_search={has_web}, memory={has_mem})",
+                agent.name
+            ));
+        }
+        let bridge_tools = crate::agent_tools::tools_for(cfg, agent);
+        if bridge_tools.is_empty() {
+            return Err(format!("agent {} has 0 bridge tools", agent.name));
+        }
+        tools_report.insert(
+            agent.name.clone(),
+            json!({"builtin": builtins.len(), "bridge": bridge_tools.len()}),
+        );
+        if first_profile.is_none() {
+            first_profile = Some(profile);
+        }
+    }
+
+    // 4. FR + EN web search through the Rust runtime path
+    let mut search_report = json!({"skipped": true});
+    if check_search {
+        let profile = match first_profile {
+            Some(p) => p,
+            None => {
+                let dummy = crate::config::AgentConfig::default();
+                super::profile::load_profile(cfg, &dummy)
+            }
+        };
+        let mut checks = Vec::new();
+        for (lang, q) in [
+            ("fr-FR", "Tour Eiffel histoire Paris"),
+            ("en-US", "Python asyncio documentation"),
+        ] {
+            let mut args = serde_json::Map::new();
+            args.insert("query".into(), json!(q));
+            args.insert("limit".into(), json!(5));
+            let raw = super::builtin_tools::exec_web_search_with_config(&http, cfg, &profile, &args)
+                .await
+                .map_err(|e| format!("web_search ({lang}) failed: {e}"))?;
+            if !search_result_has_hits(&raw) {
+                return Err(format!("web_search ({lang}) returned 0 usable results"));
+            }
+            checks.push(json!({"lang": lang, "ok": true}));
+        }
+        search_report = json!({"ok": true, "checks": checks});
+    }
+
+    Ok(json!({
+        "ok": true,
+        "bridge_http": check_bridge_http,
+        "vault": {"checked": vault_checked, "non_card_items": vault_count},
+        "conversations": conv_report,
+        "tools": tools_report,
+        "search": search_report,
+    }))
+}
+
+/// CLI entrypoint for `bipbridge rust-verify [--config <path>] [--check-search | --skip-search] [--skip-bridge-http]`.
+pub fn cli_verify(args: &[String]) -> i32 {
+    let mut cfg_arg: Option<String> = None;
+    let mut check_search = true;
+    let mut check_bridge_http = true;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" if i + 1 < args.len() => {
+                cfg_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--check-search" => {
+                check_search = true;
+                i += 1;
+            }
+            "--skip-search" => {
+                check_search = false;
+                i += 1;
+            }
+            "--skip-bridge-http" => {
+                check_bridge_http = false;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let path = cfg_arg.unwrap_or_else(config_path);
+    let cfg = match load_config(Some(&path)) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("rust-verify: failed to load config: {e}");
+            return 1;
+        }
+    };
+    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("rust-verify: runtime init failed: {e}");
+            return 1;
+        }
+    };
+    match rt.block_on(verify_post_switch(&cfg, check_search, check_bridge_http)) {
+        Ok(report) => {
+            println!("{}", serde_json::to_string(&report).unwrap_or_default());
+            0
+        }
+        Err(e) => {
+            eprintln!("rust-verify failed: {e}");
+            1
+        }
+    }
 }

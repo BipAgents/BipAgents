@@ -47,10 +47,28 @@
 //! from it), each space's and the spare agents' made before. Never in the Hermes a person brought (« mains propres »): profile_files.rs drops every
 //! write under it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::agents_admin::pyyaml::Yaml;
 use crate::config::Config;
+
+/// Default local SearXNG loopback URL written to managed Hermes profiles when the person has not configured
+/// their own search API key or explicit `web.backend` / `web.search_backend`.
+pub const DEFAULT_LOCAL_SEARXNG_URL: &str = "http://127.0.0.1:8888";
+
+/// User search API keys that take precedence over BipAgents' default local SearXNG: when any of these is set
+/// non-empty in a profile's `.env`, the person's choice is kept untouched.
+pub const USER_SEARCH_KEY_ENVS: &[&str] = &[
+    "TAVILY_API_KEY",
+    "PERPLEXITY_API_KEY",
+    "EXA_API_KEY",
+    "PARALLEL_API_KEY",
+    "KEENABLE_API_KEY",
+    "FIRECRAWL_API_KEY",
+    "FIRECRAWL_API_URL",
+    "BRAVE_SEARCH_API_KEY",
+    "BRAVE_API_KEY",
+];
 
 /// Hermes' toolset of `manage_connections` (toolsets.py `connections`): never offered, never turned on from the apps.
 pub const CONNECTIONS_TOOLSET: &str = "connections";
@@ -143,12 +161,132 @@ pub fn with_nous_off(data: &mut Yaml) {
     }
 }
 
+/// Disables Hermes' anonymous keyless search fallback (`_KEYLESS_RING` / `keyless_mcp` — Exa, Parallel, Firecrawl,
+/// Keenable) and one-shot keyless rescue so a Hermes place (including after a rollback from Rust) never sends search
+/// queries to third-party keyless services.
+pub fn with_keyless_search_off(data: &mut Yaml) {
+    let Some(web) = data.section("web") else { return };
+    web.insert("keyless_fallback", Yaml::Bool(false));
+    web.insert("keyless_rescue", Yaml::Bool(false));
+}
+
 /// What every Hermes config this bridge manages gets ([`homes_off`], profile_files.rs `reconcile`): Nous' hosted
-/// services off, Hermes' own installs off ([`with_installs_off`]), and Hermes' skills that connect Google, Microsoft or a mailbox their own way (skills_off.rs).
+/// services off, Hermes' own installs off ([`with_installs_off`]), Hermes' anonymous keyless search ring off
+/// ([`with_keyless_search_off`]), and Hermes' skills that connect Google, Microsoft or a mailbox their own way (skills_off.rs).
 pub fn with_managed_off(data: &mut Yaml) {
     with_nous_off(data);
     with_installs_off(data);
+    with_keyless_search_off(data);
     crate::skills_off::with_skills_off(data);
+}
+
+/// Ensures a managed Hermes profile folder routes `web_search` to the local SearXNG loopback instance unless the
+/// person has configured their own search API key (`USER_SEARCH_KEY_ENVS`), a custom `SEARXNG_URL`, or an explicit
+/// `web.backend` / `web.search_backend` in `config.yaml`.
+///
+/// If the person added their own search key (e.g. `BRAVE_SEARCH_API_KEY`, which Hermes ranks below `SEARXNG_URL` in
+/// `_autodetect_backend`) while an auto-written loopback `SEARXNG_URL` is present, removes the auto-written
+/// `SEARXNG_URL` so the person's own key wins.
+pub fn sync_local_search_env(folder: &Path, config: &Config) -> bool {
+    let cfg_path = folder.join("config.yaml");
+    if crate::profile_files::hands_off(&cfg_path) || !folder.is_dir() {
+        return false;
+    }
+    if config.search.backend.eq_ignore_ascii_case("off") {
+        return false;
+    }
+    let target_url = {
+        let u = config.search.url.trim();
+        if u.is_empty() {
+            DEFAULT_LOCAL_SEARXNG_URL.to_string()
+        } else {
+            u.trim_end_matches('/').to_string()
+        }
+    };
+    let explicit_backend = std::fs::read_to_string(&cfg_path)
+        .ok()
+        .and_then(|raw| crate::agents_admin::pyyaml::load(&raw).ok())
+        .and_then(|doc| {
+            let web = doc.get("web")?;
+            let b = web.get("search_backend").and_then(Yaml::as_str).unwrap_or("").trim();
+            let s = web.get("backend").and_then(Yaml::as_str).unwrap_or("").trim();
+            Some(!b.is_empty() || !s.is_empty())
+        })
+        .unwrap_or(false);
+
+    let env_path = folder.join(".env");
+    let raw = std::fs::read_to_string(&env_path).unwrap_or_default();
+    let mut has_user_key = false;
+    let mut existing_searxng: Option<String> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+        let Some((k, v)) = body.split_once('=') else { continue };
+        let key = k.trim();
+        let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+        if val.is_empty() {
+            continue;
+        }
+        if USER_SEARCH_KEY_ENVS.contains(&key) {
+            has_user_key = true;
+        } else if key == "SEARXNG_URL" {
+            existing_searxng = Some(val.to_string());
+        }
+    }
+
+    let is_auto_loopback = existing_searxng.as_deref().is_some_and(|u| {
+        let u = u.trim_end_matches('/');
+        u == DEFAULT_LOCAL_SEARXNG_URL || u == target_url.trim_end_matches('/')
+    });
+
+    if has_user_key || explicit_backend {
+        if !is_auto_loopback {
+            return false;
+        }
+        // Drop only the auto-written loopback SEARXNG_URL so user keys (e.g. BRAVE_SEARCH_API_KEY) win.
+        let kept: Vec<&str> = raw
+            .lines()
+            .filter(|line| {
+                let t = line.trim();
+                let b = t.strip_prefix("export ").unwrap_or(t).trim();
+                !b.starts_with("SEARXNG_URL=")
+            })
+            .collect();
+        let mut out = kept.join("\n");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        if out == raw {
+            return false;
+        }
+        return crate::py::write_with_mode(&env_path.to_string_lossy(), out.as_bytes(), 0o600).is_ok();
+    }
+
+    if let Some(ref cur) = existing_searxng {
+        if !cur.is_empty() {
+            return false; // custom or already-set SEARXNG_URL preserved
+        }
+    }
+
+    let mut lines: Vec<String> = raw
+        .lines()
+        .filter(|line| {
+            let t = line.trim();
+            let b = t.strip_prefix("export ").unwrap_or(t).trim();
+            !b.starts_with("SEARXNG_URL=")
+        })
+        .map(str::to_string)
+        .collect();
+    lines.push(format!("SEARXNG_URL={target_url}"));
+    let out = format!("{}\n", lines.join("\n"));
+    if out == raw {
+        return false;
+    }
+    crate::py::write_with_mode(&env_path.to_string_lossy(), out.as_bytes(), 0o600).is_ok()
 }
 
 /// The Hermes homes whose own `config.yaml` this bridge keeps Nous off in: the hub's, and each space's.
@@ -195,6 +333,9 @@ pub fn homes_off(config: &Config) -> bool {
             Err(exc) => {
                 tracing::warn!(target: "bipbridge::agents", home = %home.display(), error = %format!("{exc:#}"), "Nous' services and own sign-in skills not off");
             }
+        }
+        if sync_local_search_env(&home, config) {
+            changed = true;
         }
     }
     changed
@@ -277,5 +418,41 @@ mod tests {
         let bare = json(&bare);
         assert_eq!(bare["security"]["allow_lazy_installs"], serde_json::json!(false));
         assert_eq!(bare["plugins"]["disabled"], serde_json::json!(["hermes-mobile-app-connector"]));
+    }
+
+    #[test]
+    fn managed_off_disables_hermes_keyless_search_and_sync_respects_user_keys() {
+        let mut data = pyyaml::load("model:\n  default: glm\n").unwrap();
+        with_managed_off(&mut data);
+        let j = json(&data);
+        assert_eq!(j["web"]["keyless_fallback"], serde_json::json!(false));
+        assert_eq!(j["web"]["keyless_rescue"], serde_json::json!(false));
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.yaml"), "model:\n  default: glm\n").unwrap();
+        let cfg = Config::with_key("test-key");
+
+        // 1. Default profile with no search key gets loopback SEARXNG_URL
+        assert!(sync_local_search_env(dir.path(), &cfg));
+        let env1 = std::fs::read_to_string(dir.path().join(".env")).unwrap();
+        assert!(env1.contains("SEARXNG_URL=http://127.0.0.1:8888"), "{env1}");
+        assert!(!sync_local_search_env(dir.path(), &cfg), "idempotent");
+
+        // 2. User adds BRAVE_SEARCH_API_KEY -> auto loopback SEARXNG_URL is removed so Brave wins
+        std::fs::write(
+            dir.path().join(".env"),
+            "SEARXNG_URL=http://127.0.0.1:8888\nBRAVE_SEARCH_API_KEY=brv_test_123\n",
+        )
+        .unwrap();
+        assert!(sync_local_search_env(dir.path(), &cfg));
+        let env2 = std::fs::read_to_string(dir.path().join(".env")).unwrap();
+        assert!(env2.contains("BRAVE_SEARCH_API_KEY=brv_test_123"), "{env2}");
+        assert!(!env2.contains("SEARXNG_URL="), "{env2}");
+
+        // 3. User with custom SEARXNG_URL keeps it untouched
+        std::fs::write(dir.path().join(".env"), "SEARXNG_URL=https://search.example.org\n").unwrap();
+        assert!(!sync_local_search_env(dir.path(), &cfg));
+        let env3 = std::fs::read_to_string(dir.path().join(".env")).unwrap();
+        assert!(env3.contains("SEARXNG_URL=https://search.example.org"), "{env3}");
     }
 }

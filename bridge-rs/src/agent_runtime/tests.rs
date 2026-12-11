@@ -2592,3 +2592,96 @@ fn parity_122_tool_started_preview_triggers_runs_page_read_for_batched_tool_call
         "execute_code with urllib/https must trigger runs::page_read: {code_preview}"
     );
 }
+
+#[tokio::test]
+async fn step3e_verify_post_switch_checks_conversations_vault_tools_and_fr_en_search() {
+    use super::migrate::{backup_place_before_switch, verify_post_switch};
+    use super::state_db::StateDb;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let hub_dir = tmp.path().join("hermes");
+    let prof_dir = hub_dir.join("profiles").join("vie");
+    std::fs::create_dir_all(&prof_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::write(prof_dir.join("config.yaml"), "model:\n  default: glm-5.3-flash\n").unwrap();
+
+    // Seed 2 conversations in SQLite state.db
+    let db = StateDb::open(&prof_dir).unwrap();
+    let _s1 = db.create_session("Conv 1", "vie", Some("glm-5.3-flash")).unwrap();
+    let s2 = db.create_session("Conv 2", "vie", Some("glm-5.3-flash")).unwrap();
+    drop(db);
+
+    // Mock local SearXNG HTTP server returning real FR/EN JSON results
+    let fail_search = Arc::new(AtomicUsize::new(0));
+    let fail_flag = fail_search.clone();
+    let searx_app = axum::Router::new().route(
+        "/search",
+        axum::routing::get(move |axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>| {
+            let fail = fail_flag.clone();
+            async move {
+                if fail.load(Ordering::SeqCst) > 0 {
+                    return axum::Json(json!({"results": []}));
+                }
+                let q = params.get("q").cloned().unwrap_or_default();
+                axum::Json(json!({
+                    "results": [{"title": format!("Hit for {q}"), "url": "https://example.test/hit", "content": "ok"}]
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, searx_app).await;
+    });
+
+    let mut cfg = Config::with_key("test-bridge-key");
+    cfg.outbox.db_path = data_dir.join("outbox.db").to_string_lossy().into_owned();
+    cfg.hermes.home = hub_dir.to_string_lossy().into_owned();
+    cfg.hermes.hub_url = "http://127.0.0.1:8642".into();
+    cfg.hermes.rust_agent = false;
+    cfg.search.url = format!("http://{addr}");
+    cfg.search.backend = "searxng".into();
+    cfg.agents.insert(
+        "vie".into(),
+        crate::config::AgentConfig {
+            name: "vie".into(),
+            display_name: "Vie".into(),
+            hermes_url: "http://127.0.0.1:8642/p/vie".into(),
+            hermes_key: "hk".into(),
+            ..Default::default()
+        },
+    );
+
+    // 1. Pre-switch backup captures session_counts = {"vie": 2}
+    let backup_dir = backup_place_before_switch(&cfg, None).unwrap();
+    let manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(backup_dir.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["session_counts"]["vie"], json!(2));
+
+    // 2. Fails when rust_agent = false
+    assert!(verify_post_switch(&cfg, true, false).await.is_err());
+
+    // 3. Passes all checks when rust_agent = true and FR/EN search works
+    cfg.hermes.rust_agent = true;
+    let ok = verify_post_switch(&cfg, true, false).await.expect("must pass");
+    assert_eq!(ok["ok"], json!(true));
+    assert_eq!(ok["conversations"]["vie"], json!(2));
+    assert_eq!(ok["search"]["ok"], json!(true));
+
+    // 4. Fails if FR/EN search returns 0 results (triggers auto-rollback in installer)
+    fail_search.store(1, Ordering::SeqCst);
+    let err_search = verify_post_switch(&cfg, true, false).await.unwrap_err();
+    assert!(err_search.contains("0 usable results"), "{err_search}");
+    fail_search.store(0, Ordering::SeqCst);
+
+    // 5. Fails if a conversation is lost after backup
+    let conn = rusqlite::Connection::open(prof_dir.join("state.db")).unwrap();
+    conn.execute("DELETE FROM sessions WHERE id = ?1", [&s2]).unwrap();
+    drop(conn);
+    let err_conv = verify_post_switch(&cfg, true, false).await.unwrap_err();
+    assert!(err_conv.contains("lost conversations"), "{err_conv}");
+
+    srv.abort();
+}

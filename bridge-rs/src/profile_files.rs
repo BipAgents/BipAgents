@@ -897,6 +897,9 @@ pub fn reconcile(config: &Config, agent: &AgentConfig) -> anyhow::Result<bool> {
             crate::no_nous::with_managed_off(data);
         }
     })?;
+    if managed {
+        crate::no_nous::sync_local_search_env(&folder, config);
+    }
     if floored {
         crate::agents_admin::record_floored_none(&folder)?; // the person's « none » of an earlier bridge, kept
     }

@@ -236,6 +236,10 @@ pub fn main(argv: Vec<String>) -> i32 {
     if argv.first().map(String::as_str) == Some("rust-migrate") {
         return crate::agent_runtime::migrate::cli(&argv[1..]);
     }
+    // `bipbridge rust-verify …`: post-switch integrity checks (conversations, vault, tools, FR/EN search).
+    if argv.first().map(String::as_str) == Some("rust-verify") {
+        return crate::agent_runtime::migrate::cli_verify(&argv[1..]);
+    }
     // `bipbridge rust-import-hermes --from <dir>`: strictly read-only one-shot personal Hermes transfer.
     if argv.first().map(String::as_str) == Some("rust-import-hermes") {
         return crate::agent_runtime::migrate::cli_import_hermes(&argv[1..]);

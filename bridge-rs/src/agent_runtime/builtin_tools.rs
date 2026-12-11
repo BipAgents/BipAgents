@@ -44,10 +44,7 @@ pub fn is_toolset_allowed(profile: &LoadedProfile, toolset: &str) -> bool {
         return explicit.contains(toolset);
     }
     // Non-isolated, non-sandboxed installs keep disk tools closed by default unless explicitly enabled.
-    if !profile.isolated && !profile.sandboxed && is_disk_tool {
-        return false;
-    }
-    true
+    !(!profile.isolated && !profile.sandboxed && is_disk_tool)
 }
 
 /// Returns the core built-in tool definitions enabled for `profile` behind the single fail-closed gate.

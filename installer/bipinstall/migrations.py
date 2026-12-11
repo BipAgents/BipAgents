@@ -6,7 +6,9 @@ we would change, the person decides.
 from __future__ import annotations
 
 import json
+import os
 import re
+import time
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
@@ -487,54 +489,157 @@ def hermes_auto_update(runner: hermes.Runner, home: Path) -> str:
     return hermes_auto.migrate(runner, home)
 
 
+RUST_SWITCH_STATE = Path(".local") / "state" / "bipagents" / "rust-switch.json"
+
+
+def _write_rust_switch_state(
+    home: Path,
+    state: str,
+    *,
+    phase: Optional[str] = None,
+    error: Optional[str] = None,
+    rolled_back: bool = False,
+) -> None:
+    """Record the outcome of the automatic Rust switch (mode 0600, short privacy-safe error for seat-agent/Kerfy)."""
+    path = home / RUST_SWITCH_STATE
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"state": state, "at": int(time.time())}
+        if phase:
+            payload["phase"] = phase
+        if error:
+            # Short, single-line, no secrets or full home paths
+            clean = " ".join(str(error).split())[:120]
+            payload["error"] = clean
+        if rolled_back:
+            payload["rolled_back"] = True
+        tmp = path.with_suffix(".json.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def verify_rust_switch(
+    runner: hermes.Runner,
+    home: Path,
+    config: Path,
+    *,
+    check_search: bool = True,
+) -> str:
+    """Post-switch verification (Alex 11/12): checks conversations, vault, tools, and FR/EN search via `bipbridge rust-verify`."""
+    from . import rustbridge
+    cli = rustbridge.cli(home)
+    if not cli:
+        raise RuntimeError("bipbridge CLI not found for post-switch verification")
+    args = cli + ["rust-verify", "--config", str(config), "--check-search" if check_search else "--skip-search"]
+    return runner.run(args, check=True, timeout=60)
+
+
 def switch_to_rust_agent(runner: hermes.Runner, home: Path) -> str:
-    """Manual, opt-in, zero-loss switch from Hermes Gateway to BipAgents' single-binary Rust agent runtime.
-    NEVER runs automatically via `MIGRATIONS` (Claude Step 3 Blocker #1).
-    1. Drains active turns,
-    2. Saves a pre-switch backup and merges Hermes vault copies (`bipbridge rust-migrate`, check=True -> aborts
-       without touching `bridge.toml` or gateways if the binary is too old or backup fails, Blocker #2),
-    3. Enables `[hermes] rust_agent = true` in `bridge.toml` (keeping `hermes_url` intact for rollback),
-    4. Stops & disables Hermes gateway services cleanly (never `mask`; on macOS moves plists to `.disabled-for-rust`
-       so Hermes does not respawn on login),
-    5. Keeps `~/.hermes/shared` intact so bridge admin/vault helpers and rollback keep working (Blocker #3),
-    6. Restarts `bipagents-bridge.service`."""
-    import os
+    """Zero-loss, fail-closed automatic switch from Hermes Gateway to BipAgents' single-binary Rust agent runtime
+    (Alex 11/12: part of the normal 1.3 update for every offer place and standard home install).
+
+    Guarantees (never leaves a place half-migrated):
+    1. Backup FIRST (`bipbridge rust-migrate`, check=True): if backup/vault merge fails, `bridge.toml` and Hermes
+       gateways are untouched, Hermes is aligned to local SearXNG (zero keyless fallback), failure is recorded in
+       `rust-switch.json` for Kerfy, and `NotYet` is raised so the migration is not marked done.
+    2. Switches `[hermes] rust_agent = true` (keeping `hermes_url` intact for rollback), stops & disables Hermes
+       gateways cleanly (never `mask`), keeps `~/.hermes/shared` intact, restarts `bipbridge`.
+    3. Post-switch verification (`verify_rust_switch`): checks conversations, vault, tools, and FR/EN search.
+       If ANY step after backup fails, automatically rolls back to Hermes 0.23.6 (`rust_agent = false`, Hermes
+       re-enabled with local SearXNG and zero keyless fallback, bridge restarted), records the failure for Kerfy,
+       and raises `NotYet` so the place stays 100% on Hermes."""
     import platform
     from . import bridgeconf, drain, rustbridge, search as local_search
+
     config = home / ".config" / "bipagents" / "bridge.toml"
     if not config.is_file():
         return "no bridge config"
     if os.environ.get("BIPAGENTS_KEEP_HERMES") == "1":
-        return "kept on Hermes (BIPAGENTS_KEEP_HERMES=1)"
+        raise NotYet("kept on Hermes (BIPAGENTS_KEEP_HERMES=1)")
+
     already = bridgeconf.rust_agent_enabled(config)
     search_res: dict = {}
-    if not runner.dry:
-        drain.until_quiet(what="gateways")
-        drain.until_quiet(what="bridge")
-        try:
-            if not already:
-                cli = rustbridge.cli(home)
-                if not cli:
-                    raise RuntimeError("bipbridge CLI not found; refusing to switch without backup")
-                # Blocker #2: MUST fail closed if backup or vault merge fails!
-                runner.run(cli + ["rust-migrate", "--config", str(config)], check=True)
-                bridgeconf.set_rust_agent(config, True)
-            # Even if a previous interrupted switch already set `rust_agent = true`, finish disabling Hermes
-            # gateways so two engines can never run simultaneously (High #9).
-            _stop_hermes_gateways(runner, home, platform.system(), os.getuid())
-        finally:
-            drain.done()
+
+    if runner.dry:
         if platform.system() == "Linux":
-            search_res = local_search.ensure_local_search(home, system_service=False, dry=False, runner=runner, say=lambda _: None)
-        rustbridge.restart(home)
-    else:
+            search_res = local_search.ensure_local_search(
+                home, system_service=False, dry=True, runner=runner, say=lambda _: None
+            )
         runner.log.append(f"bipbridge rust-migrate --config {config}")
         runner.log.append(f"write {config} (rust_agent = true)")
         _stop_hermes_gateways(runner, home, platform.system(), os.getuid())
-        if platform.system() == "Linux":
-            search_res = local_search.ensure_local_search(home, system_service=False, dry=True, runner=runner, say=lambda _: None)
+        runner.log.append(f"bipbridge rust-verify --config {config} --check-search")
+        search_note = f"; {search_res['message']}" if search_res.get("message") else ""
+        return f"switched to single-binary Rust agent runtime (backup saved, Hermes gateways disabled){search_note}"
+
+    # 1. Ensure local SearXNG on Linux BEFORE switching (never modifies bridge.toml or Hermes).
+    if platform.system() == "Linux":
+        search_res = local_search.ensure_local_search(
+            home, system_service=False, dry=False, runner=runner, say=lambda _: None
+        )
+
+    if already:
+        # Finish disabling any leftover Hermes gateways so two engines can never run simultaneously.
+        _stop_hermes_gateways(runner, home, platform.system(), os.getuid())
+        _write_rust_switch_state(home, "ok")
+        search_note = f"; {search_res['message']}" if search_res.get("message") else ""
+        return f"already on single-binary Rust agent runtime{search_note}"
+
+    cli = rustbridge.cli(home)
+    if not cli:
+        reason = "bipbridge CLI not found; kept on Hermes"
+        local_search.configure_hermes_local_search(home, dry=False, runner=runner)
+        _write_rust_switch_state(home, "failed", phase="backup", error=reason)
+        raise NotYet(reason)
+
+    # 2. Drain active turns, then BACKUP FIRST (fail-closed: nothing touched if backup fails!).
+    drain.until_quiet(what="gateways")
+    drain.until_quiet(what="bridge")
+    switched_or_stopped = False
+    try:
+        try:
+            runner.run(cli + ["rust-migrate", "--config", str(config)], check=True)
+        except Exception as exc:
+            reason = f"backup failed: {exc}"
+            local_search.configure_hermes_local_search(home, dry=False, runner=runner)
+            _write_rust_switch_state(home, "failed", phase="backup", error=reason)
+            raise NotYet(f"backup failed, kept on Hermes ({exc})") from exc
+
+        # 3. Flip config, stop Hermes gateways, restart bridge, and verify!
+        # Any error here triggers a full automatic rollback back to Hermes 0.23.6.
+        try:
+            switched_or_stopped = True
+            bridgeconf.set_rust_agent(config, True)
+            _stop_hermes_gateways(runner, home, platform.system(), os.getuid())
+            rustbridge.restart(home)
+            # On every offer place and on Linux with SearXNG available, FR/EN search is mandatory.
+            # On non-Linux or a home install without Podman, skip live search only when SearXNG was skipped.
+            check_search = is_place(home) or (
+                platform.system() == "Linux" and search_res.get("status") != "skipped"
+            )
+            verify_rust_switch(runner, home, config, check_search=check_search)
+        except Exception as exc:
+            if switched_or_stopped:
+                try:
+                    rollback_rust_agent(runner, home)
+                except Exception as rb_exc:
+                    _write_rust_switch_state(
+                        home, "failed", phase="rollback", error=f"verify: {exc}; rollback: {rb_exc}", rolled_back=False
+                    )
+                    raise
+            _write_rust_switch_state(home, "failed", phase="verify", error=str(exc), rolled_back=True)
+            raise NotYet(f"post-switch verification failed, rolled back to Hermes ({exc})") from exc
+    finally:
+        drain.done()
+
+    _write_rust_switch_state(home, "ok")
     search_note = f"; {search_res['message']}" if search_res.get("message") else ""
-    return f"switched to single-binary Rust agent runtime (backup saved, Hermes gateways disabled){search_note}"
+    return f"switched to single-binary Rust agent runtime (backup saved, verified, Hermes gateways disabled){search_note}"
 
 
 def _stop_hermes_gateways(runner: hermes.Runner, home: Path, system: str, uid: int) -> None:
@@ -559,26 +664,33 @@ def _stop_hermes_gateways(runner: hermes.Runner, home: Path, system: str, uid: i
 
 
 def rollback_rust_agent(runner: hermes.Runner, home: Path) -> str:
-    """Real, non-destructive rollback from Rust agent runtime back to Hermes Gateway (High #9):
+    """Real, non-destructive rollback from Rust agent runtime back to Hermes Gateway:
     1. Flips `rust_agent = false` in-place via `bipbridge rust-migrate --rollback` (keeps agents created since!),
-    2. Re-enables and starts Hermes gateways (and restores macOS `.disabled-for-rust` LaunchAgents),
-    3. Unmarks `RUST_AGENT` in `migrations.json` if present,
-    4. Restarts `bipbridge`."""
-    import os
+    2. Configures Hermes to use local SearXNG with zero keyless fallback (never Exa/Parallel/Firecrawl/Keenable),
+    3. Re-enables and starts Hermes 0.23.6 gateways (and restores macOS `.disabled-for-rust` LaunchAgents),
+    4. Unmarks `RUST_AGENT` in `migrations.json` if present,
+    5. Restarts `bipbridge`."""
     import platform
-    from . import bridgeconf, rustbridge
+    from . import bridgeconf, rustbridge, search as local_search
     config = home / ".config" / "bipagents" / "bridge.toml"
     if not config.is_file():
         return "no bridge config"
     if not runner.dry:
         cli = rustbridge.cli(home)
+        rolled = False
         if cli:
-            runner.run(cli + ["rust-migrate", "--rollback", "--config", str(config)], check=True)
-        else:
+            try:
+                runner.run(cli + ["rust-migrate", "--rollback", "--config", str(config)], check=True)
+                rolled = True
+            except Exception:
+                rolled = False
+        if not rolled:
             bridgeconf.set_rust_agent(config, False)
         unmark([RUST_AGENT])
     else:
         runner.log.append(f"write {config} (rust_agent = false)")
+    # A place rolled back to Hermes must also use local SearXNG and disable Hermes' keyless ring!
+    local_search.configure_hermes_local_search(home, dry=runner.dry, runner=runner)
     if platform.system() == "Darwin":
         agents_dir = home / "Library" / "LaunchAgents"
         for disabled in sorted(agents_dir.glob("io.github.bipagents.*.plist.disabled-for-rust")):
@@ -601,7 +713,7 @@ def rollback_rust_agent(runner: hermes.Runner, home: Path) -> str:
             runner.run(["systemctl", "--user", "enable", "--now", u], check=False)
     if not runner.dry:
         rustbridge.restart(home)
-    return "rolled back to Hermes Gateway (rust_agent = false, Hermes gateways re-enabled)"
+    return "rolled back to Hermes Gateway (rust_agent = false, local SearXNG configured, Hermes gateways re-enabled)"
 
 
 OFFER_CARDS_ON = "2026-11-18-offer-cards-on"
@@ -626,6 +738,7 @@ MIGRATIONS: List[Tuple[str, Callable[[hermes.Runner, Path], str]]] = [
     (BRIDGE_DOOR, bridge_door),
     (BACKUP_SLICE, backup_slice),
     ("2026-12-10-hermes-installs-off", installs_off_at_gateway),
+    (RUST_AGENT, switch_to_rust_agent),
 ]
 
 # BipAgents' own settings (bridge.toml, its backup units, its service), never the person's Hermes: applied on an

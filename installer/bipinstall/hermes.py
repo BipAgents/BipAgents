@@ -364,7 +364,13 @@ HUB_RUNS = ("gateway.api_server.max_concurrent_runs", "16")
 # tokens kept there) and the free Nous identity their first use creates by itself, and the model picker's list fetched
 # from Nous every 20 minutes. Every agent is cloned from the hub; the bridge writes the same in every profile it
 # manages, at each start (bridge-rs/src/no_nous.rs). Never on a Hermes the person brought (install_on_existing).
-NOUS_OFF = (("tools.connectors.enabled", "false"), ("nous.guest", "false"), ("model_catalog.enabled", "false"))
+NOUS_OFF = (
+    ("tools.connectors.enabled", "false"),
+    ("nous.guest", "false"),
+    ("model_catalog.enabled", "false"),
+    ("web.keyless_fallback", "false"),
+    ("web.keyless_rescue", "false"),
+)
 DISK_TOOLS = ("terminal", "file", "code_execution", "browser")   # the local browser opens file:// pages
 
 DESKTOP_BINARIES = ("Xvnc", "xfwm4", "xfce4-panel", "xfdesktop", "xfsettingsd", "dbus-run-session", "xauth", "xdpyinfo")

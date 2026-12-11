@@ -425,7 +425,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     from .upgrade import install_command
     migrations.sandboxes_at_gateway_start(runner, Path.home())   # what that last migration sets, a fresh install too
     migrations.installs_off_at_gateway(runner, Path.home())
-    migrations.mark([mid for mid, _ in migrations.MIGRATIONS], runner)   # a fresh install has them all already
+    migrations.mark([mid for mid, _ in migrations.MIGRATIONS if mid != migrations.RUST_AGENT], runner)   # fresh install switches to Rust after checks
     hermes_auto.choose(follow, runner)
     install_command(runner)   # `bipagents update` later
     if plan.browser != "none" and not browser:   # the visible browser brings its own desktop
@@ -445,6 +445,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     status = finish(inst, machine, runner, args, steps, total, sandbox, desk=plan.browser == "permanent")
     if status == 0 and not runner.dry:
         (hermes.hermes_home() / hermes.UNFINISHED).unlink(missing_ok=True)   # from now on, theirs
+        for line in migrations.run(runner, inst.home, own_hermes=True):
+            say(ui.done(line))
     return status
 
 
@@ -512,12 +514,14 @@ def cloud_install(args, runner: hermes.Runner, machine: Machine) -> int:
     hermes.setup_hub(runner, inst.ports.hermes, model, sandbox=sandbox)
     migrations.sandboxes_at_gateway_start(runner, Path.home())
     migrations.installs_off_at_gateway(runner, Path.home())
-    migrations.mark([mid for mid, _ in migrations.MIGRATIONS], runner)
+    migrations.mark([mid for mid, _ in migrations.MIGRATIONS if mid != migrations.RUST_AGENT], runner)
     install_command(runner)
     gateway_service(inst, machine, runner)
     status = finish(inst, machine, runner, args, steps, total, sandbox)
     if status == 0 and not runner.dry:
         (hermes.hermes_home() / hermes.UNFINISHED).unlink(missing_ok=True)
+        for line in migrations.run(runner, inst.home, own_hermes=True):
+            say(ui.done(line))
     if status == 0 and setup.keys:   # encrypted from the start: nothing of anyone is here yet (space.py)
         from . import space
         runner.log.append(f"write {Path.home() / space.KEYS}")

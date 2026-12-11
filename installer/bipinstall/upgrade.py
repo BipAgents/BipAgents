@@ -417,7 +417,7 @@ def main(argv: List[str]) -> int:
     has_user_search = platform.system() == "Linux" and (
         Path.home() / ".config" / "systemd" / "user" / "bipagents-search.service"
     ).exists()
-    if rust_on or has_user_search:
+    if rust_on or has_user_search or (config and own_hermes()):
         if not runner.dry and platform.system() == "Linux":
             from . import search as local_search
             local_search.follow_pinned_searxng(
@@ -428,6 +428,9 @@ def main(argv: List[str]) -> int:
                     else ui.note(m)
                 ),
             )
+    if config and not rust_on and own_hermes() and not runner.dry:
+        from . import search as local_search
+        local_search.configure_hermes_local_search(Path.home(), dry=False, runner=runner)
     if rust_on:
         pass
     elif shared or followed:

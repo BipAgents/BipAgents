@@ -759,6 +759,9 @@ def health():
         failed = vault_failed(entry.pw_dir)
         if failed:
             seats[str(number)]["vault_failed"] = failed
+        rust_err = rust_switch_failed(entry.pw_dir)
+        if rust_err:
+            seats[str(number)]["rust_switch_failed"] = rust_err
         held = vault_key_service(entry.pw_dir)
         if held:
             seats[str(number)]["vault_key_service"] = held
@@ -1445,6 +1448,19 @@ def vault_failed(home):
     notes = read_json(_agent_notes_path())
     note = notes.get(home) if isinstance(notes, dict) else None
     return str(note.get("error"))[:120] if isinstance(note, dict) and note.get("error") else None
+
+
+RUST_SWITCH_STATE = ".local/state/bipagents/rust-switch.json"
+
+
+def rust_switch_failed(home):
+    """Why the place's last switch to Rust failed (stayed on / rolled back to Hermes), short, else None."""
+    state = home_json(home, RUST_SWITCH_STATE)
+    if state.get("state") == "ok":
+        return None
+    if state.get("state") == "failed":
+        return str(state.get("error") or "failed")[:120]
+    return None
 
 
 # -- memory and CPU: each place's soft share, compressed swap, and what each place holds -------------------------------
