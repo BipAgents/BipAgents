@@ -298,9 +298,9 @@ def test_the_seat_agent_s_heartbeat_says_only_states_a_version_a_time_and_number
     (tmp_path / "bip2" / ".local" / "share" / "bipagents" / "space").mkdir(parents=True)
     (tmp_path / "bip2" / ".local" / "share" / "bipagents" / "space" / "locked.json").write_text(
         '{"since": 1790000000, "reason": "key service unreachable", "tries": 3}')
-    assert agent.health() == {"1": {"up": True, "hermes": True, "engine": "hermes", "asleep": False, "version": "0123456789ab",
+    assert agent.health() == {"1": {"up": True, "hermes": True, "asleep": False, "version": "0123456789ab",
                                     "backup": 1790000000.5, "locked": None},
-                              "2": {"up": False, "hermes": False, "engine": "hermes", "asleep": True, "version": None, "backup": None,
+                              "2": {"up": False, "hermes": False, "asleep": True, "version": None, "backup": None,
                                     "locked": "key service unreachable", "used": 1789990000}}
     monkeypatch.undo()
     assert agent.door_open(port) is True
@@ -1345,7 +1345,7 @@ def test_the_seat_agent_reports_rust_engine_health_for_1_3_waves(tmp_path, monke
         assert seats["1"]["engine_ok"] is True
         assert seats["1"]["hermes"] is True
         assert seats["1"]["engine_checked_at"] == 1700000123.0
-        assert seats["2"]["engine"] == "hermes"
+        assert "engine" not in seats["2"]
         assert seats["2"]["hermes"] is True
         assert "engine_ok" not in seats["2"]
 
@@ -1408,3 +1408,89 @@ def test_the_seat_agent_ignores_recent_switching_and_picks_newer_fallback(tmp_pa
     # Newer primary rust-switch.json overrides older fallback
     state.write_text(json.dumps({"state": "ok", "at": 30}))
     assert agent.rust_switch_beat_fields(str(tmp_path), now=now) == {}
+
+    # N5 tie-break: same integer second between switching and fallback picks fallback
+    state.write_text(json.dumps({"state": "switching", "phase": "switching", "at": 20}))
+    fb_tie = agent.rust_switch_beat_fields(str(tmp_path), now=now)
+    assert fb_tie["rust_switch_failed"] == "verify: engine dead"
+
+
+def test_seat_agent_hermes_beat_skips_health_and_rust_tolerates_transient_slow_health(tmp_path, monkeypatch):
+    """S1 + Hermes untouched + S2:
+    1. A Hermes seat (rust_agent=false or unreadable bridge.toml) never calls /health and keeps the 1.2.2 beat shape.
+    2. A Rust seat whose /health fails transiently on the first try succeeds on retry.
+    3. A Rust seat whose /health times out on a beat after a healthy beat keeps its cached healthy checked_at
+       instead of flapping down immediately (Guichet enforces ENGINE_FRESH=600s); explicit engine_ready=false
+       or stopped bipbridge still reports down immediately."""
+    import io
+    import json
+
+    agent = _seat_agent()
+    hermes_home = tmp_path / "bip_hermes"
+    (hermes_home / ".config" / "bipagents").mkdir(parents=True)
+    (hermes_home / ".config" / "bipagents" / "bridge.toml").write_text("port = 8643\n[hermes]\nrust_agent = false\n")
+
+    unreadable_home = tmp_path / "bip_unreadable"
+    (unreadable_home / ".config" / "bipagents").mkdir(parents=True)
+    # No bridge.toml at all (S2: must never fall back to 127.0.0.1:8643)
+
+    rust_home = tmp_path / "bip_rust"
+    (rust_home / ".config" / "bipagents").mkdir(parents=True)
+    (rust_home / ".config" / "bipagents" / "bridge.toml").write_text("host = \"127.0.0.1\"\nport = 8777\n[hermes]\nrust_agent = true\n")
+
+    calls = []
+    mode = {"state": "ok"}
+
+    class FakeResp:
+        status = 200
+        def __init__(self, body):
+            self._buf = io.BytesIO(json.dumps(body).encode("utf-8"))
+        def read(self, n=-1):
+            return self._buf.read(n)
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(url, timeout=0):
+        calls.append((url, timeout))
+        if mode["state"] == "flaky_once":
+            mode["state"] = "ok"
+            raise TimeoutError("slow /health")
+        if mode["state"] == "timeout":
+            raise TimeoutError("slow /health")
+        if mode["state"] == "unhealthy":
+            return FakeResp({"ok": True, "engine": "rust", "engine_ready": False, "engine_checked_at": 1700000500.0})
+        return FakeResp({"ok": True, "engine": "rust", "engine_ready": True, "engine_checked_at": 1700000200.0})
+
+    monkeypatch.setattr(agent.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(agent, "running", lambda uid, names: True)
+    monkeypatch.setattr(agent.time, "sleep", lambda s: None)
+
+    # 1. Hermes seat & unreadable bridge.toml: ZERO /health calls
+    assert agent._bridge_engine_health(str(hermes_home), 1001) == ("hermes", None, None)
+    assert agent._bridge_engine_health(str(unreadable_home), 1002) == ("hermes", None, None)
+    assert calls == [], f"unexpected /health calls for Hermes seats: {calls}"
+
+    # 2. Rust seat: healthy beat populates cache, timeout >= 6s
+    assert agent._bridge_engine_health(str(rust_home), 1003) == ("rust", True, 1700000200.0)
+    assert calls[-1][0] == "http://127.0.0.1:8777/health"
+    assert calls[-1][1] >= 6
+
+    # 3. Single transient timeout retries and succeeds
+    mode["state"] = "flaky_once"
+    assert agent._bridge_engine_health(str(rust_home), 1003) == ("rust", True, 1700000200.0)
+
+    # 4. Both attempts time out while bipbridge still runs -> returns cached healthy checked_at (S1)
+    mode["state"] = "timeout"
+    assert agent._bridge_engine_health(str(rust_home), 1003) == ("rust", True, 1700000200.0)
+
+    # 5. Explicit engine_ready=false clears cache and reports down immediately
+    mode["state"] = "unhealthy"
+    assert agent._bridge_engine_health(str(rust_home), 1003) == ("rust", False, 1700000500.0)
+
+    # 6. Stopped bipbridge reports down immediately
+    mode["state"] = "ok"
+    assert agent._bridge_engine_health(str(rust_home), 1003) == ("rust", True, 1700000200.0)
+    monkeypatch.setattr(agent, "running", lambda uid, names: False)
+    assert agent._bridge_engine_health(str(rust_home), 1003) == ("rust", False, None)

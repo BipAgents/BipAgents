@@ -710,57 +710,84 @@ def vitals(meminfo="/proc/meminfo", root="/", uptime_path="/proc/uptime", harden
             "reboot_held": reboot_held_nights()}
 
 
+_LAST_RUST_HEALTH = {}   # home -> last healthy engine_checked_at (S1: avoid flapping on a single slow /health)
+RUST_HEALTH_TIMEOUT = 6
+RUST_HEALTH_ATTEMPTS = 2
+
+
+def _bridge_conf_rust(home):
+    """Read (rust_enabled, host, port) from this place's bridge.toml, symlink-safely (S2)."""
+    try:
+        doc = home_toml(home, BRIDGE_TOML)
+    except (OSError, ValueError, TypeError, ImportError, AttributeError):
+        return (False, None, None)
+    if not isinstance(doc, dict):
+        return (False, None, None)
+    hermes = doc.get("hermes")
+    rust_cfg = isinstance(hermes, dict) and bool(hermes.get("rust_agent", False))
+    try:
+        port = int(doc.get("port", 8643))
+    except (TypeError, ValueError):
+        return (rust_cfg, None, None)
+    if not (1024 <= port <= 65535):
+        return (rust_cfg, None, None)
+    host = str(doc.get("host") or "127.0.0.1")
+    if host in ("0.0.0.0", "::", ""):
+        host = "127.0.0.1"
+    return (rust_cfg, host, port)
+
+
 def _rust_agent_enabled(home):
     """True when this place's bridge.toml runs BipAgents' single-binary Rust agent runtime (`[hermes] rust_agent = true`)."""
-    try:
-        doc = home_toml(home, ".config/bipagents/bridge.toml")
-        hermes = doc.get("hermes")
-        return isinstance(hermes, dict) and bool(hermes.get("rust_agent", False))
-    except (OSError, ValueError):
-        return False
-
-
-def _bridge_port(home):
-    """Local HTTP port of this place's bridge from bridge.toml (default 8643, config.rs), read symlink-safely."""
-    try:
-        doc = home_toml(home, ".config/bipagents/bridge.toml")
-        port = doc.get("port")
-        if isinstance(port, int) and 1024 <= port <= 65535:
-            return port
-    except (OSError, ValueError):
-        pass
-    return 8643
+    return _bridge_conf_rust(home)[0]
 
 
 def _bridge_engine_health(home, uid):
-    """Read lightweight engine health from the running bridge's /health (1.3 Rust-aware):
+    """Read lightweight engine health from a Rust place's /health (1.3 Rust-aware):
     returns (engine, engine_ok, engine_checked_at) for Guichet's SeatHealth.
+    Hermes places never call /health and keep the 1.2.2 heartbeat unchanged.
     """
-    rust_cfg = _rust_agent_enabled(home)
-    if not running(uid, ("bipbridge",)):
-        return ("rust" if rust_cfg else "hermes", False if rust_cfg else None, None)
-    port = _bridge_port(home)
-    try:
-        with urllib.request.urlopen("http://127.0.0.1:%d/health" % port, timeout=3) as resp:
-            if resp.status != 200:
-                return ("rust" if rust_cfg else "hermes", False if rust_cfg else None, None)
-            data = json.loads(resp.read(16384).decode("utf-8"))
-        if not isinstance(data, dict):
-            return ("rust" if rust_cfg else "hermes", False if rust_cfg else None, None)
-        eng = data.get("engine")
-        if eng not in ("rust", "hermes"):
-            eng = "rust" if rust_cfg else "hermes"
-        if eng == "rust":
-            ready = data.get("engine_ready") is True
-            checked = data.get("engine_checked_at")
-            if isinstance(checked, (int, float)) and checked > 0:
-                checked_at = float(checked)
-            else:
-                checked_at = time.time() if ready else None
-            return ("rust", ready, checked_at)
+    rust_cfg, host, port = _bridge_conf_rust(home)
+    if not rust_cfg:
+        _LAST_RUST_HEALTH.pop(home, None)
         return ("hermes", None, None)
-    except Exception:
-        return ("rust" if rust_cfg else "hermes", False if rust_cfg else None, None)
+    if not running(uid, ("bipbridge",)):
+        _LAST_RUST_HEALTH.pop(home, None)
+        return ("rust", False, None)
+    if not host or not port:
+        return ("rust", False, None)
+    url = "http://%s:%d/health" % (host, port)
+    last_err = None
+    for attempt in range(RUST_HEALTH_ATTEMPTS):
+        try:
+            with urllib.request.urlopen(url, timeout=RUST_HEALTH_TIMEOUT) as resp:
+                if resp.status != 200:
+                    last_err = resp.status
+                else:
+                    data = json.loads(resp.read(16384).decode("utf-8"))
+                    if isinstance(data, dict):
+                        ready = data.get("engine_ready") is True
+                        checked = data.get("engine_checked_at")
+                        if isinstance(checked, (int, float)) and checked > 0:
+                            checked_at = float(checked)
+                        else:
+                            checked_at = time.time() if ready else None
+                        if ready:
+                            _LAST_RUST_HEALTH[home] = checked_at
+                        else:
+                            _LAST_RUST_HEALTH.pop(home, None)
+                        return ("rust", ready, checked_at)
+                    last_err = "bad_json"
+        except Exception as exc:
+            last_err = exc
+        if attempt + 1 < RUST_HEALTH_ATTEMPTS:
+            time.sleep(0.5)
+    # S1: transient slow/missed /health while bipbridge is still running: keep the last healthy check
+    # and let Guichet's ENGINE_FRESH (600 s) decide if it stays stale.
+    cached = _LAST_RUST_HEALTH.get(home)
+    if cached is not None and last_err is not None:
+        return ("rust", True, cached)
+    return ("rust", False, None)
 
 
 def health():
@@ -775,11 +802,11 @@ def health():
         engine, engine_ok, engine_checked_at = _bridge_engine_health(entry.pw_dir, entry.pw_uid)
         agent_up = (engine_ok is True) if engine == "rust" else running(entry.pw_uid, ("hermes", "gateway"))
         seats[str(number)] = {"up": door_open(442 + number), "hermes": agent_up,
-                              "engine": engine,
                               "asleep": home_stat(entry.pw_dir, ASLEEP) is not None,
                               "version": version(entry.pw_dir), "backup": last_backup(user),
                               "locked": locked(entry.pw_dir)}
         if engine == "rust":
+            seats[str(number)]["engine"] = "rust"
             seats[str(number)]["engine_ok"] = bool(engine_ok)
             if engine_checked_at is not None:
                 seats[str(number)]["engine_checked_at"] = engine_checked_at
@@ -1495,15 +1522,27 @@ RUST_SWITCH_GRACE = 300
 
 
 def _rust_switch_lock_held(home):
-    """True when the place's update.lock is currently held by a live updater process (symlink-safe)."""
+    """True when the place's update.lock is currently held by a live updater process (symlink-safe, S3: no LOCK_EX)."""
     try:
-        import fcntl
-        fd, _ = home_open(home, RUST_SWITCH_LOCK)
+        fd, st = home_open(home, RUST_SWITCH_LOCK)
     except OSError:
         return False
     try:
+        # On Linux, inspect /proc/locks without acquiring any lock (avoids racing update_lock's non-blocking LOCK_EX).
+        if os.path.exists("/proc/locks"):
+            target = "%02x:%02x:%d" % (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino)
+            try:
+                with open("/proc/locks", "r", encoding="ascii", errors="replace") as fh:
+                    for line in fh:
+                        parts = line.split()
+                        if len(parts) >= 6 and parts[5] == target:
+                            return True
+                return False
+            except OSError:
+                pass
+        import fcntl
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except OSError:
             return True
         try:
@@ -1527,7 +1566,7 @@ def _rust_switch_record(home):
         f_at = fb.get("at")
         p_num = float(p_at) if isinstance(p_at, (int, float)) else 0.0
         f_num = float(f_at) if isinstance(f_at, (int, float)) else 0.0
-        return fb if f_num > p_num else primary
+        return fb if f_num >= p_num else primary
     return primary or fb
 
 
