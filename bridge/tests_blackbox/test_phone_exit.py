@@ -547,9 +547,14 @@ def test_the_kill_switches_the_journal_and_the_boite(bridges):
     settings = bridge.put("/v1/exit/settings", headers=AUTH, json={"allowed": True, "wifi_only": True}).json()["settings"]
     assert settings == {"allowed": True, "wifi_only": True, "minimal_route": True}
     assert bridge.put("/v1/exit/settings", headers=AUTH, json={"wifi_only": "yes"}).status_code == 422
-    # one Boîte line per session (silent), in the agent's language
-    lines = wait_for(lambda: [i for i in boite_items(bridge) if "phone.example" in i["text"]
-                              or "second.example" in i["text"]], 10)
+    # one Boîte line per session (silent), in the agent's language. Waited for all three: `wait_for` returns at the
+    # first non-empty answer, and the lines are stored one after the other (11/12, 1.2.1 public CI: read between the
+    # second and the third, 3 ms apart, all three stored)
+    def exit_lines():
+        found = [i for i in boite_items(bridge) if "phone.example" in i["text"] or "second.example" in i["text"]]
+        return found if len(found) >= 3 else []
+
+    lines = wait_for(exit_lines, 10)
     assert len(lines) >= 3, boite_items(bridge)
     carried = [i for i in lines if " · " in i["text"] and "phone.example" in i["text"]][0]["text"]
     assert ("Mo" in carried or "MB" in carried) and "min" in carried

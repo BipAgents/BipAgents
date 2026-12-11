@@ -1668,6 +1668,20 @@ pub async fn work(config: Arc<Config>, job_id: String, tell: Tell) {
     // read already », while this one still told its end (15/11, test_archive_records' cap test under load).
     drop(lock);
     drop(done);
+    // The nightly pass on before the job reads « done »: switched on after, an app (or a test) reading the archive
+    // right after « done » saw it off (11/12, 1.2.1 public CI, test_archive_records on a slow runner).
+    if tally.stopped.is_none() {
+        let path = store_path(&config, &archive);
+        let _ = tokio::task::spawn_blocking(move || {
+            Store::open(&path).map(|s| {
+                // Preserve an explicit `"0"` chosen before 1.2 (never re-enable nightly after a manual pass).
+                if s.meta("nightly").as_deref() != Some("0") {
+                    let _ = s.set_meta("nightly", "1");
+                }
+            })
+        })
+        .await;
+    }
     let state = {
         let _guard = job_lock();
         let Some(mut job) = crate::jobs::load(&config, &job_id) else { return };
@@ -1735,18 +1749,6 @@ pub async fn work(config: Arc<Config>, job_id: String, tell: Tell) {
     };
     tracing::info!(target: "bipbridge::archives", agent = %archive.agent, archive = %archive.id, job = %job_id,
         state = %state, sent = tally.sent, eur = tally.eur, added = Tally::total(&tally.added), "records pass");
-    if state == "done" {
-        let path = store_path(&config, &archive);
-        let _ = tokio::task::spawn_blocking(move || {
-            Store::open(&path).map(|s| {
-                // Preserve an explicit `"0"` chosen before 1.2 (never re-enable nightly after a manual pass).
-                if s.meta("nightly").as_deref() != Some("0") {
-                    let _ = s.set_meta("nightly", "1");
-                }
-            })
-        })
-        .await;
-    }
     let Some(job) = crate::jobs::load(&config, &job_id) else { return };
     if let Some(tell) = tell {
         if state == "done" || job.get("reason") == Some(&json!("budget")) {
