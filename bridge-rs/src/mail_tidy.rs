@@ -364,6 +364,13 @@ const TRASH_NAMES: [&str; 9] = [
     "inbox.trash",
     "papierkorb",
 ];
+/// More names people's mail servers give the trash (review 1.2.2 #20), folded (`folded`: no case, no accents): a move
+/// to one of them is the trash's card, even on a server that doesn't flag its `\Trash`.
+const TRASH_MORE: [&str; 21] = [
+    "bin", "deleted", "deleted mail", "papelera", "cestino", "prullenbak", "verwijderde items", "lixeira", "lixo",
+    "itens excluidos", "kosz", "elements supprimes", "messages supprimes", "supprimes", "geloschte elemente", "elementos eliminados", "eliminados", "posta eliminata", "papirkurv", "papperskorg",
+    "roskakori",
+];
 
 /// A folder name as a person says it: any case, Latin accents or not (« traite » for « Traité »). Only a letter whose
 /// decomposition starts with an ASCII letter loses its marks: an Indic vowel sign or a Japanese dakuten makes another
@@ -587,9 +594,11 @@ Propose one of those."
         let lower = folder.trim().to_lowercase();
         // its last level too (« INBOX/Trash », « Mail.Deleted Items »: review of fix-cards-rule-1012)
         let last = lower.rsplit(['/', '.']).next().unwrap_or(&lower);
-        self.trash().is_some_and(|t| t.to_lowercase() == lower)
-            || TRASH_NAMES.contains(&lower.as_str())
-            || TRASH_NAMES.contains(&last)
+        let named = |name: &str| {
+            let name = folded(name);
+            TRASH_NAMES.contains(&name.as_str()) || TRASH_MORE.contains(&name.as_str())
+        };
+        self.trash().is_some_and(|t| t.to_lowercase() == lower) || named(&lower) || named(last)
     }
 
     /// Where archived mail goes, and whether it has to be made.
@@ -2167,6 +2176,18 @@ mod tests {
             let filed = make_card("vie", &account, &scan, &folders, Action::Move("Factures".into()), &everything, &own).unwrap();
             assert_eq!((filed.action.clone(), kind(&filed)), (Some(Action::Move("Factures".into())), "mail_move"));
         }
+    }
+
+    /// Review 1.2.2 #20: a trash the server doesn't flag, by a name of another language or with accents (« Papelera »,
+    /// « Éléments supprimés », « INBOX.Cestino »), is the trash too. Red before: each was a plain move.
+    #[test]
+    fn a_trash_in_another_language_without_its_flag_is_the_trash() {
+        let folders = Folders(vec![("\\HasNoChildren".into(), "Factures".into())]);
+        for name in ["Papelera", "Éléments supprimés", "ELEMENTS SUPPRIMES", "INBOX.Cestino", "Gelöschte Elemente",
+                     "Prullenbak", "Lixeira"] {
+            assert!(folders.is_trash(name), "{name}");
+        }
+        assert!(!folders.is_trash("Factures") && !folders.is_trash("Supprimer plus tard"));
     }
 
     #[test]

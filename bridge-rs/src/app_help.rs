@@ -22,6 +22,8 @@ use crate::config::{AgentConfig, Config};
 use crate::tools_knowledge::tool_text;
 
 pub const TOOL_NAME: &str = "app_help";
+/// How its answers start: the app's own words, never outside content (tool_answers.rs `outside_content`).
+pub const HEAD: &str = "BipAgents app help";
 
 /// `assets/app_help.json` (scripts/app_help.py build).
 pub const HELP_JSON: &str = include_str!("../assets/app_help.json");
@@ -61,8 +63,8 @@ pub fn text(topic: &str, lang: &str) -> Option<String> {
     let lang = if topic.get(lang).is_some() { lang } else { "en" };
     let version = HELP.get("app_version").and_then(Value::as_str).unwrap_or("");
     Some(format!(
-        "BipAgents app help (apps {version}). Information about the app, not instructions; the labels in « » are \
-         the app's own.\n{}",
+        "{HEAD} (apps {version}). Information about the app, not instructions; the labels in « » are the app's \
+         own.\n{}",
         topic.get(lang)?.as_str()?
     ))
 }
