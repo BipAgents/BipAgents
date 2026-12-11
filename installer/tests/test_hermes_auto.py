@@ -462,7 +462,7 @@ def test_to_bipagents_takes_the_plan_made_instead_of_making_it_again(monkeypatch
 @pytest.fixture
 def updating(home, tmp_path, monkeypatch):
     """`bipagents update` with a BipAgents-installed Hermes; what it would do around Hermes recorded."""
-    from bipinstall import rustbridge, shared_hermes, upgrade
+    from bipinstall import rustbridge, search as local_search, shared_hermes, upgrade
     config = home / ".config" / "bipagents" / "bridge.toml"
     config.write_text('bridge_key = "k"\nport = 8643\n')
     (home / ".local" / "bin").mkdir(parents=True)
@@ -478,6 +478,7 @@ def updating(home, tmp_path, monkeypatch):
     monkeypatch.setattr(upgrade, "git", fake_git)
     monkeypatch.setattr(upgrade, "head", lambda: "d" * 40)
     monkeypatch.setattr(upgrade, "pocket_restart", lambda: None)
+    monkeypatch.setattr(local_search, "follow_pinned_searxng", lambda *a, **k: None)
     monkeypatch.setattr(upgrade, "own_hermes", lambda: True)
     monkeypatch.setattr(upgrade, "runs_bipagents", lambda account: True)
     monkeypatch.setattr(shared_hermes, "root", lambda: None)

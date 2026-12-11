@@ -513,7 +513,7 @@ def test_the_wave_s_update_gives_a_place_s_backup_units_the_start_timeout(tmp_pa
     runs as each place's account) never did, so no place of today would get TimeoutStartSec, and the look stuck since
     30/11 22:27 on place 6 of server 2 would not be stopped. The migration writes them again and reloads the daemon
     (systemd 257 then stops at once a look started longer ago than the timeout, checked by the review)."""
-    from bipinstall import hermes, migrations, rustbridge, shared_hermes, upgrade
+    from bipinstall import hermes, migrations, rustbridge, search as local_search, shared_hermes, upgrade
     home = tmp_path / "bip"
     units = home / ".config" / "systemd" / "user"
     units.mkdir(parents=True)
@@ -543,13 +543,17 @@ def test_the_wave_s_update_gives_a_place_s_backup_units_the_start_timeout(tmp_pa
     monkeypatch.setattr(upgrade, "git", git)
     monkeypatch.setattr(upgrade, "head", lambda: "d" * 40)
     monkeypatch.setattr(upgrade, "pocket_restart", lambda: None)
+    monkeypatch.setattr(local_search, "follow_pinned_searxng", lambda *a, **k: None)
     monkeypatch.setattr(upgrade, "own_hermes", lambda: True)
     monkeypatch.setattr(shared_hermes, "root", lambda: None)
     monkeypatch.setattr(upgrade, "install_command", lambda runner, home=None: None)
     monkeypatch.setattr(rustbridge, "missed", lambda *a, **k: False)
     monkeypatch.setattr(hermes, "Runner", Recording)
     monkeypatch.setattr(migrations, "STATE", tmp_path / "migrations.json")
-    (tmp_path / "migrations.json").write_text(json.dumps({"done": DONE_BEFORE_THE_TIMEOUT}))
+    done_before = list(DONE_BEFORE_THE_TIMEOUT) + [
+        mid for mid, _ in migrations.MIGRATIONS if mid not in DONE_BEFORE_THE_TIMEOUT and mid != migrations.BACKUP_START_TIMEOUT
+    ]
+    (tmp_path / "migrations.json").write_text(json.dumps({"done": done_before}))
     assert upgrade.main(["--auto"]) == 0
     for name in (f"{backup.UNIT}.service", f"{backup.CHECK_UNIT}.service"):
         assert "TimeoutStartSec=3h\n" in (units / name).read_text(), f"{name} not written again by the update"

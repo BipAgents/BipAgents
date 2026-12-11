@@ -3579,7 +3579,7 @@ async fn rust_mid_turn_clarification_all_five_scenarios_11_12g() {
     assert_eq!(st1.get("status"), Some(&json!("completed")), "must complete cleanly without not_processed");
     assert!(evs1.iter().any(|(k, _)| k == "run.completed"));
     assert!(!evs1.iter().any(|(k, _)| k == "run.cancelled" || k == "run.interrupted"));
-    let second_call_msgs = &seen_msgs_1.lock().unwrap()[1];
+    let second_call_msgs = seen_msgs_1.lock().unwrap()[1].clone();
     let oob_msgs: Vec<&Value> = second_call_msgs
         .iter()
         .filter(|m| m.get("role") == Some(&json!("user")) && m.get("content").and_then(Value::as_str).unwrap_or("").contains("OUT-OF-BAND"))
@@ -3807,14 +3807,15 @@ fn b4_coexist_sessions_use_upstream_hermes_resumable_source_and_columns() {
     let sid = db.create_session_for("Plan vacances", "coach", Some("glm-5.3-flash"), true).unwrap();
     // Verify exact SQLite columns required by upstream Hermes `session_history_mount.py` & `validate_legacy_row`:
     let conn = rusqlite::Connection::open(tmp.path().join("state.db")).unwrap();
-    let (source, created_source, profile_name, user_id, session_key, chat_id): (
+    type CoexistSessionRow = (
         Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
-    ) = conn
+    );
+    let (source, created_source, profile_name, user_id, session_key, chat_id): CoexistSessionRow = conn
         .query_row(
             "SELECT source, created_source, profile_name, user_id, session_key, chat_id FROM sessions WHERE id = ?1",
             rusqlite::params![sid],
