@@ -96,6 +96,8 @@ pub const FILES_MAX: usize = 20_000;
 pub const NOTE_MAX_BYTES: u64 = 2 * 1024 * 1024;
 /// What an agent writes at once, at most (a new note, added text, each side of a change): the card shows all of it.
 pub const WRITE_MAX_CHARS: usize = 4_000;
+/// How far back a note's first copy counts for `emptied` (a turn's changes, and an hour's: review 1.2.2 #21).
+pub const EMPTIED_WINDOW_SECONDS: u64 = 3600;
 /// The backups' folder, at most (the oldest days go first; today's never).
 pub const BACKUPS_MAX_BYTES: u64 = 200 * 1024 * 1024;
 pub const BACKUP_DAYS: i64 = 30;
@@ -827,12 +829,74 @@ pub fn appended(current: &str, text: &str, heading: &str) -> Result<String, Stri
     Ok(joined)
 }
 
-/// A change that removes most of a note (what is left, in characters that show, under half of what was there): a
-/// delete, asked on a card (review of fix-cards-rule-1012), never an ordinary change.
+/// A change that removes most of a note: a delete, asked on a card (review of fix-cards-rule-1012), never an ordinary
+/// change. Under half of what showed is left, or under half of the note's own text is kept (review 1.2.2 #21: its words
+/// and signs, wherever they went; filler in their place keeps nothing).
 pub fn emptied(before: &str, after: &str) -> bool {
     let shown = |t: &str| t.chars().filter(|c| !c.is_whitespace()).count();
     let (was, left) = (shown(before), shown(after));
-    was > 0 && left * 2 < was
+    was > 0 && (left * 2 < was || kept(before, after) * 2 < was)
+}
+
+/// Characters that show of `before` still in `after`: the same start and end, and between them the same words and
+/// signs (each counted as often as `before` has it).
+fn kept(before: &str, after: &str) -> usize {
+    let (b, a): (Vec<char>, Vec<char>) = (before.chars().collect(), after.chars().collect());
+    let start = b.iter().zip(&a).take_while(|(x, y)| x == y).count();
+    let end = b[start..].iter().rev().zip(a[start..].iter().rev()).take_while(|(x, y)| x == y).count();
+    let shown = |cs: &[char]| cs.iter().filter(|c| !c.is_whitespace()).count();
+    let tokens = |cs: &[char]| {
+        let mut out: HashMap<String, usize> = HashMap::new();
+        let mut word = String::new();
+        for c in cs.iter().chain(std::iter::once(&' ')) {
+            if c.is_alphanumeric() {
+                word.push(*c);
+                continue;
+            }
+            if !word.is_empty() {
+                *out.entry(std::mem::take(&mut word)).or_default() += 1;
+            }
+            if !c.is_whitespace() {
+                *out.entry(c.to_string()).or_default() += 1;
+            }
+        }
+        out
+    };
+    let (gone, put) = (tokens(&b[start..b.len() - end]), tokens(&a[start..a.len() - end]));
+    let middle: usize = gone.iter().map(|(t, n)| t.chars().count() * (*n).min(put.get(t).copied().unwrap_or(0))).sum();
+    shown(&b[..start]) + shown(&b[b.len() - end..]) + middle
+}
+
+/// The oldest copy of note `relative` kept within `seconds` (`back_up`): what it was before this turn's changes, so
+/// several small cuts that together empty it ask their card (review 1.2.2 #21).
+pub fn first_copy_within(config: &Config, relative: &str, seconds: u64) -> Option<String> {
+    // `back_up`'s stamp: « 142501.123 », « 142501.123-2 »
+    static STAMP: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"^\d{6}\.\d{3}(-\d+)?$").expect("valid regex"));
+    let rel = Path::new(relative);
+    let name = rel.file_name()?.to_string_lossy().into_owned();
+    let now = std::time::SystemTime::now();
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for days_ago in [0, 1] {
+        let day = (chrono::Local::now() - chrono::Duration::days(days_ago)).format("%Y-%m-%d").to_string();
+        let mut dir = base(config).join("backups").join(day);
+        if let Some(parent) = rel.parent() {
+            dir = dir.join(parent);
+        }
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let file = entry.file_name().to_string_lossy().into_owned();
+            let Some(stamp) = file.strip_prefix(&name).and_then(|r| r.strip_prefix('.')) else { continue };
+            if !STAMP.is_match(stamp) {
+                continue;
+            }
+            let Ok(at) = entry.metadata().and_then(|m| m.modified()) else { continue };
+            let recent = now.duration_since(at).map_or(true, |d| d.as_secs() <= seconds);
+            if recent && best.as_ref().is_none_or(|(b, _)| at < *b) {
+                best = Some((at, entry.path()));
+            }
+        }
+    }
+    std::fs::read_to_string(best?.1).ok()
 }
 
 /// `find` replaced by `replace`, when it is there exactly once.
@@ -1103,7 +1167,10 @@ replaced and written): change a smaller passage at a time."), true);
         "obsidian_append" => "obsidian_append",
         _ => "obsidian_edit",
     };
-    let emptied = what == Write::Edit && emptied(&current, &new_text);
+    // against the note as it was before this turn's changes too (its oldest copy of the hour): several cuts, one delete
+    let emptied = what == Write::Edit
+        && (emptied(&current, &new_text)
+            || first_copy_within(&config, &relative, EMPTIED_WINDOW_SECONDS).is_some_and(|first| emptied(&first, &new_text)));
     if let Some(refused) = approved(state, agent, tool, what, &relative, &new_text, emptied, summary, detail).await {
         return refused;
     }

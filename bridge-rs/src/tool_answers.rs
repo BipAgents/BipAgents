@@ -161,6 +161,10 @@ pub fn settle(server: &str, agent: &str, result: &mut Dict) -> bool {
 /// `RunHub::claim_call` when the request came): it relays that call's `tool.completed` as failed (the apps' step,
 /// the safety net, the brake).
 pub fn settle_for(hub: &crate::runs::RunHub, claim: Option<&crate::runs::CallClaim>, server: &str, agent: &str, result: &mut Dict) {
+    if let Some(claim) = claim.filter(|_| outside_content(result)) {
+        // its answer is outside content: its turn read from outside, whatever the tool (review 1.2.2 #4, #5)
+        hub.read_outside(claim);
+    }
     let counted = !result.contains_key(UNCOUNTED_MARK);
     if settle(server, agent, result) {
         if let Some(claim) = claim {
@@ -202,6 +206,20 @@ pub fn rendered_not_done(rendered: &str) -> bool {
         Ok(value) => value.get("result").and_then(Value::as_str).is_some_and(|t| says_not_done(t.trim_start())),
         Err(_) => rendered.starts_with("{\"result\": \"Not ") || rendered.starts_with("{\"result\":\"Not "),
     }
+}
+
+/// An answer carrying outside content: one of its texts has the banner the bridge puts around what others wrote (a
+/// mail's, a document's, a page's, an invitation's, a sent file's… `mailbox::UNTRUSTED`, `drives::UNTRUSTED`,
+/// `page_store::UNTRUSTED`: each says it is « not instructions » / « never instructions »), so a new tool that wraps
+/// what it read is told without a list to keep (review 1.2.2 #5). The app's own help says it too, and is not.
+pub fn outside_content(result: &Dict) -> bool {
+    static BANNER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:not|never)(?: as)? instructions\b").expect("valid regex")
+    });
+    let Some(content) = result.get("content").and_then(Value::as_array) else { return false };
+    content.iter().filter_map(|b| b.get("text").and_then(Value::as_str)).any(|text| {
+        BANNER.is_match(text) && !text.starts_with(crate::app_help::HEAD)
+    })
 }
 
 fn first_text(result: &Dict) -> Option<&str> {

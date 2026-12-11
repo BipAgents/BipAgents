@@ -2753,7 +2753,9 @@ async fn mcp_call(
         let cards_before = crate::card_place::waiting(&state, &agent.name);
         // made in a turn that reads a message from outside (an e-mail's or a link's routine): said on its card
         let session = turn_run.as_deref().and_then(|r| state.hub.subscription(&agent.name, r)).and_then(|s| s.session_id());
-        let outside = session.is_some_and(|s| crate::triggers::outside_session(&state.config(), &agent.name, &s));
+        // or a page, a mail, a document read earlier in this turn (review 1.2.2 #22)
+        let outside = session.is_some_and(|s| crate::triggers::outside_session(&state.config(), &agent.name, &s))
+            || turn_run.as_deref().is_some_and(|r| state.hub.read_a_page(&agent.name, r));
         let called =
             crate::plans::offers::call(&state, &agent, &arguments, asked, turn_run.as_deref(), outside).await;
         let mut result = called.result;

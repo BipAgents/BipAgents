@@ -365,19 +365,33 @@ static BINNED: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Arguments that replace a page's whole content (`replace_content`) or remove a part of it with nothing in its place
 /// (`replace_content_range` with no `new_str`, an empty `replace_content`), at any depth (Notion's server wraps them in
-/// `data`): most of the page may go, so asked.
+/// `data`): most of the page may go, so asked. Review 1.2.2 #6, also a delete: any `new_str` (or `replace_content`)
+/// with no word in it (empty, « . », filler), an `old_str` replaced by less than half of it, a property set to
+/// `null` (a column removed), an emptied `rich_text` or `title` (a block or a title wiped), a `DROP COLUMN`.
 fn erases(args: &Value) -> bool {
+    static DROPS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\b(drop|delete)\s+(column|table|property)\b").expect("valid regex"));
     match args {
         Value::Object(map) => {
             let text = |k: &str| map.get(k).map(|v| v.as_str().map(str::trim).unwrap_or_default().to_string());
             let command = map.get("command").and_then(Value::as_str).unwrap_or("").to_lowercase();
-            let empty_new = text("new_str").is_none_or(|t| t.is_empty());
+            let new = text("new_str");
+            let empty_new = new.as_ref().is_none_or(|t| t.is_empty());
+            let wordless = |t: &String| !t.chars().any(char::is_alphanumeric);
+            let shrunk = text("old_str").zip(new.clone()).is_some_and(|(old, new)| new.chars().count() * 2 < old.chars().count());
+            let nulled = map.get("properties").and_then(Value::as_object).is_some_and(|p| p.values().any(Value::is_null));
+            let wiped = ["rich_text", "title"].iter().any(|k| map.get(*k).and_then(Value::as_array).is_some_and(Vec::is_empty));
             command == "replace_content"
                 || (command == "replace_content_range" && empty_new)
-                || text("replace_content").is_some_and(|t| t.is_empty())
+                || new.as_ref().is_some_and(wordless)
+                || shrunk
+                || text("replace_content").is_some_and(|t| wordless(&t))
+                || nulled
+                || wiped
                 || map.values().any(erases)
         }
         Value::Array(items) => items.iter().any(erases),
+        Value::String(text) => DROPS.is_match(text),
         _ => false,
     }
 }
@@ -1987,6 +2001,20 @@ mod tests {
                      r#"{"page_id": "p1", "command": "replace_content_range", "selection_with_ellipsis": "a...z", "new_str": "b"}"#] {
             assert_eq!(with_args("notion-update-page", args), "service_write", "{args}");
         }
+        // review 1.2.2 #6 (red before: each went through as a plain write)
+        for (tool, args) in [
+            ("notion-update-page", r#"{"page_id": "p1", "command": "update_content", "content_updates": [{"old_str": "tout le texte", "new_str": ""}]}"#),
+            ("notion-update-page", r#"{"page_id": "p1", "command": "update_content", "content_updates": [{"old_str": "un long paragraphe entier", "new_str": "court"}]}"#),
+            ("notion-update-page", r#"{"page_id": "p1", "command": "replace_content_range", "selection_with_ellipsis": "a...z", "new_str": " . "}"#),
+            ("notion-update-data-source", r#"{"data_source_id": "d1", "properties": {"Budget": null}}"#),
+            ("notion-update-data-source", r#"{"data_source_id": "d1", "statements": "ALTER TABLE t DROP COLUMN \"Budget\""}"#),
+            ("API-update-a-block", r#"{"block_id": "b1", "paragraph": {"rich_text": []}}"#),
+            ("API-patch-page", r#"{"page_id": "p1", "properties": {"Name": {"title": []}}}"#),
+        ] {
+            assert_eq!(with_args(tool, args), "service_send", "{tool} {args}");
+        }
+        assert_eq!(with_args("notion-update-page", r#"{"page_id": "p1", "command": "update_content", "content_updates": [{"old_str": "lait", "new_str": "lait d'avoine"}]}"#),
+                   "service_write");
         for tool in ["notion-move-pages", "notion-duplicate-page", "move_page"] {
             assert_eq!(with_args(tool, r#"{"page_or_database_ids": ["p1"], "new_parent": {"page_id": "p2"}}"#), "service_send", "{tool}");
         }

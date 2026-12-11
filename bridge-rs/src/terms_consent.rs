@@ -51,14 +51,16 @@ pub fn tool() -> Value {
 /// fourth: a `<label>` tied to nothing right after it), or its parent's when that holds this box only, or a web
 /// component's text (the box in its open shadow root: fifth), and its aria-label; among several, the one shown (a
 /// form's hidden mobile copy left out). With `apply`, ticks it if it is a terms or consent box (a cookie banner's choice is not,
-/// unless it also names the terms). Run in an isolated world: it reads no value, and its click is the page's own `click`.
+/// unless it also names the terms; one of advertising, a newsletter, offers or partners never: review 1.2.2 #23). Run in an isolated world: it reads no value, and its click is the page's own `click`.
 pub fn box_script(wanted: &str, apply: bool) -> String {
     let wanted = serde_json::to_string(wanted).unwrap_or_else(|_| "\"\"".into());
+    // the bridge's words (browser_mcp.rs `TERMS_WORDS`), on the label folded (no accents, lower case)
+    let (terms, strong, marketing) =
+        (crate::browser_mcp::TERMS_WORDS, crate::browser_mcp::STRONG_WORDS, crate::browser_mcp::MARKETING_WORDS);
     format!(
         "(() => {{ \
 const norm = (t) => (t || '').toLowerCase().normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ').trim(); \
-const TERMS = /\\b(cgu|cgv|agb|rgpd|gdpr)\\b|terms|conditions|consent|privacy|confidentialit|datenschutz|terminos|condiciones|politique de/; \
-const STRONG = /\\b(cgu|cgv|agb)\\b|conditions|terms|terminos|condiciones|nutzungsbedingungen/; \
+const TERMS = /{terms}/; const STRONG = /{strong}/; const MARKETING = /{marketing}/; \
 const want = norm({wanted}); \
 const label = (e) => {{ const root = e.getRootNode(); const own = [...(e.labels || [])].map((l) => l.innerText).join(' ').trim(); \
 const by = ((e.getAttribute && e.getAttribute('aria-labelledby')) || '').split(/\\s+/).filter(Boolean).map((i) => ((((root.getElementById ? root : document).getElementById(i)) || {{}}).innerText || '')).join(' '); \
@@ -74,7 +76,7 @@ let found = roots.flatMap((r) => [...r.querySelectorAll('input[type=checkbox]')]
 if (found.length > 1) {{ const shownOnes = found.filter(seen); if (shownOnes.length >= 1) found = shownOnes; }} \
 if (found.length !== 1) return JSON.stringify({{count: found.length}}); \
 const box = found[0]; const shown = label(box).slice(0, 300); const all = norm(shown + ' ' + (box.name || '') + ' ' + (box.id || '')); \
-const terms = TERMS.test(all) && (!/cookie/.test(all) || STRONG.test(all)); \
+const terms = TERMS.test(all) && (!/cookie/.test(all) || STRONG.test(all)) && !MARKETING.test(all); \
 if (!{apply} || !terms) return JSON.stringify({{count: 1, label: shown, terms: terms}}); \
 box.scrollIntoView({{block: 'center'}}); box.click(); \
 if (!box.checked) {{ box.checked = true; box.dispatchEvent(new Event('input', {{bubbles: true}})); box.dispatchEvent(new Event('change', {{bubbles: true}})); }} \
@@ -167,6 +169,15 @@ async fn page_on(port: u16, origin: &str) -> Result<Page, String> {
     Ok(page)
 }
 
+/// The browser (its folder's name, browsers.rs `folder`) of the current call: a background task's own when the call
+/// comes from one (browsers.rs `task_of_call`, its `<agent>--<task>` folder), else the agent's.
+fn browser_of_call(config: &Config, agent: &str) -> String {
+    crate::browsers::task_of_call(config, agent)
+        .and_then(|settings| settings.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()))
+        .filter(|name| crate::browsers::task_browser_agent(name) == Some(agent))
+        .unwrap_or_else(|| agent.to_string())
+}
+
 pub async fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> Dict {
     if crate::shared_pages::who(state, &agent.name, TOOL) != crate::shared_pages::Who::Owner {
         return refusal(CLOSED);
@@ -181,13 +192,15 @@ pub async fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> Di
     if wanted.is_empty() {
         return refusal("Give the box's label (box), as the page shows it.");
     }
-    let Some(port) = crate::browsers::ports_of(&config, &agent.name).and_then(|p| p.get("cdp").copied()) else {
+    // the browser this call's turn uses: a background task's own, else the agent's (review 1.2.2 #23)
+    let browser = browser_of_call(&config, &agent.name);
+    let Some(port) = crate::browsers::ports_of(&config, &browser).and_then(|p| p.get("cdp").copied()) else {
         return refusal(NO_BROWSER);
     };
-    if crate::browsers::hold_token(&config, &agent.name).is_some() {
+    if crate::browsers::hold_token(&config, &browser).is_some() {
         return refusal(WAIT);
     }
-    crate::browsers::busy(&config, &agent.name);
+    crate::browsers::busy(&config, &browser);
     let found = match page_on(port, &origin).await {
         Ok(mut page) => match find_box(&mut page, &origin, &wanted, false).await {
             Ok(found) => found,
@@ -204,13 +217,13 @@ pub async fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> Di
         _ => return refusal("Several boxes not ticked have that label: give the box's whole label."),
     }
     let label = found.get("label").and_then(Value::as_str).unwrap_or(&wanted).to_string();
-    if found.get("terms").and_then(Value::as_bool) != Some(true) {
+    if found.get("terms").and_then(Value::as_bool) != Some(true) || !crate::browser_mcp::tickable_terms(&label) {
         return refusal(&format!(
             "« {label} » is not the site's terms nor a consent: no card for it. Tick it yourself only if your person \
              asked for it (a newsletter, « remember me »)."
         ));
     }
-    if crate::browsers::hold_token(&config, &agent.name).is_some() {
+    if crate::browsers::hold_token(&config, &browser).is_some() {
         return refusal(WAIT);
     }
     let ticked = match page_on(port, &origin).await {
@@ -277,5 +290,60 @@ mod tests {
         assert_eq!((made.kind.as_str(), made.run_id.as_deref()), (KIND, Some("run_1")));
         assert!(made.summary.contains("shop.example") && made.summary.contains("J'accepte les CGV"), "{}", made.summary);
         assert!(!crate::approval_level::rule_of(KIND).critical, "a known kind, not critical");
+    }
+
+    /// Review 1.2.2 #23 (1): the bridge refused a German or Spanish consent box (« Einwilligung », « privacidad »,
+    /// « protección de datos ») and sent the agent here, whose own words didn't have them: a dead end. One list now.
+    #[test]
+    fn the_browser_and_accept_terms_share_their_words() {
+        let fold = |t: &str| -> String {
+            use unicode_normalization::UnicodeNormalization;
+            let plain: String = t.to_lowercase().nfd().filter(|c| !('\u{300}'..='\u{36f}').contains(c)).collect();
+            plain.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' }).collect::<String>()
+        };
+        let script = box_script("x", true);
+        assert!(script.contains(crate::browser_mcp::TERMS_WORDS) && script.contains(crate::browser_mcp::MARKETING_WORDS));
+        assert!(crate::browser_mcp::LABEL_JS.contains(crate::browser_mcp::TERMS_WORDS));
+        let terms = regex::Regex::new(crate::browser_mcp::TERMS_WORDS).unwrap();
+        for label in ["Einwilligung zur Datenverarbeitung", "Acepto la política de privacidad",
+                      "Acepto la protección de datos", "J'accepte les CGV", "Ich akzeptiere die AGB"] {
+            assert!(crate::browser_mcp::terms_box(label), "the browser refuses it: {label}");
+            assert!(terms.is_match(&fold(label)), "accept_terms finds it: {label}");
+            assert!(crate::browser_mcp::tickable_terms(label), "{label}");
+        }
+    }
+
+    /// Review 1.2.2 #23 (3): « consent » ticked a newsletter's box. Never advertising, a newsletter, offers or partners:
+    /// alone, the agent's own (ticked only when its person asked); mixed with the terms, the person's.
+    #[test]
+    fn a_marketing_box_is_never_ticked_by_the_bridge() {
+        for label in ["I consent to receive newsletters", "J'accepte de recevoir les offres de nos partenaires",
+                      "Ich willige in Werbung per E-Mail ein (Einwilligung)", "Acepto recibir el boletín y ofertas",
+                      "J'accepte les CGU et de recevoir la newsletter"] {
+            assert!(!crate::browser_mcp::tickable_terms(label), "{label}");
+        }
+        assert!(!crate::browser_mcp::terms_box("I consent to receive newsletters"), "the agent's own");
+        assert!(crate::browser_mcp::terms_box("J'accepte les CGU et de recevoir la newsletter"), "mixed: guarded");
+        assert!(box_script("x", true).contains("&& !MARKETING.test(all)"));
+        assert!(crate::browser_mcp::LABEL_JS.contains("(STRONG.test(t) || !MARKETING.test(t))"));
+    }
+
+    /// Review 1.2.2 #23 (2): a background task's call ticks in the task's own browser, not the agent's.
+    #[tokio::test]
+    async fn a_task_s_call_uses_the_task_s_browser() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k");
+        config.browser.root = root.path().to_string_lossy().into_owned();
+        let task = root.path().join("vie--job7");
+        std::fs::create_dir_all(&task).unwrap();
+        std::fs::create_dir_all(root.path().join("vie")).unwrap();
+        std::fs::write(task.join("mcp.json"), "{}").unwrap();
+        let map = json!({"api_task": task.join("mcp.json").to_string_lossy()});
+        std::fs::write(root.path().join("vie").join(crate::browsers::SESSIONS_FILE), map.to_string()).unwrap();
+        assert_eq!(browser_of_call(&config, "vie"), "vie", "no call session: the agent's");
+        let seen = crate::runs::CALL_SESSION.scope(Some("api_task".into()), async { browser_of_call(&config, "vie") }).await;
+        assert_eq!(seen, "vie--job7");
+        let other = crate::runs::CALL_SESSION.scope(Some("api_chat".into()), async { browser_of_call(&config, "vie") }).await;
+        assert_eq!(other, "vie");
     }
 }

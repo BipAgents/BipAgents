@@ -1584,12 +1584,33 @@ static VALUE_ACCESS: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("valid regex")
 });
-static TERMS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b(cgu|cgv|agb|rgpd|gdpr)\b|terms|conditions|consent|privacy|confidentialit|datenschutz|einwilligung|privacidad|protecci[óo]n de datos|t[ée]rminos|condiciones|politique de",
-    )
-    .expect("valid regex")
-});
+/// The words of a terms or consent box, one list for the bridge (`terms_box`), the page's scripts (`LABEL_JS`) and
+/// accept_terms' own (terms_consent.rs `box_script`): with two lists, a box one refused and the other didn't take was
+/// a dead end (review 1.2.2 #23: « Einwilligung », « privacidad »).
+macro_rules! terms_words {
+    () => {
+        r"\b(cgu|cgv|agb|rgpd|gdpr)\b|terms|conditions|consent|privacy|confidentialit|datenschutz|einwilligung|privacidad|protecci[óo]n de datos|t[ée]rminos|condiciones|politique de"
+    };
+}
+/// The words that name the terms themselves (a cookie banner's choice naming them is a terms box).
+macro_rules! strong_words {
+    () => {
+        r"\b(cgu|cgv|agb)\b|conditions|terms|t[ée]rminos|condiciones|nutzungsbedingungen"
+    };
+}
+/// A box for advertising, a newsletter, offers or partners (« I consent to receive newsletters »): never ticked by the
+/// bridge (review 1.2.2 #23); the agent's own, ticked only when its person asked.
+macro_rules! marketing_words {
+    () => {
+        r"newsletter|infolettre|bolet[íi]n|marketing|promotion|publicit|advertis|werbung|werbe|angebote|offres|offers|ofertas|bons plans|partenaire|partner|socios|prospection|sollicitation"
+    };
+}
+pub const TERMS_WORDS: &str = terms_words!();
+pub const STRONG_WORDS: &str = strong_words!();
+pub const MARKETING_WORDS: &str = marketing_words!();
+
+static TERMS: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!("(?i)", terms_words!())).expect("valid regex"));
+static MARKETING: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!("(?i)", marketing_words!())).expect("valid regex"));
 
 /// A script that writes or reads a password field: it names one (by its id, name or type) and touches a field's value;
 /// its `args` read with it (execute_script runs `(function() { script })(args)`). Writes it misses are undone after it
@@ -1598,14 +1619,21 @@ pub fn script_touches_password(script: &str) -> bool {
     PASSWORD_TARGET.is_match(script) && VALUE_ACCESS.is_match(script)
 }
 
-static STRONG_TERMS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(cgu|cgv|agb)\b|conditions|terms|t[ée]rminos|condiciones|nutzungsbedingungen").expect("valid regex")
-});
+static STRONG_TERMS: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!("(?i)", strong_words!())).expect("valid regex"));
 
-/// A box whose label (or name, id) is the site's terms or a consent. A cookie banner's choice is not, unless it also
-/// names the terms (second review 13/11: « …j'accepte les conditions générales… et la politique de cookies »).
+/// A box whose label (or name, id) is the site's terms or a consent: the browser leaves it to accept_terms. A cookie
+/// banner's choice is not, unless it also names the terms (second review 13/11: « …j'accepte les conditions
+/// générales… et la politique de cookies »); nor a consent to advertising that names no terms (« I consent to receive
+/// newsletters »: the agent's own, review 1.2.2 #23).
 pub fn terms_box(label: &str) -> bool {
-    TERMS.is_match(label) && (!label.to_lowercase().contains("cookie") || STRONG_TERMS.is_match(label))
+    let strong = STRONG_TERMS.is_match(label);
+    TERMS.is_match(label) && (!label.to_lowercase().contains("cookie") || strong) && (strong || !MARKETING.is_match(label))
+}
+
+/// A box accept_terms ticks: a terms box with nothing of advertising, a newsletter, offers or partners in it (one that
+/// mixes both is the person's to tick: review 1.2.2 #23).
+pub fn tickable_terms(label: &str) -> bool {
+    terms_box(label) && !MARKETING.is_match(label)
 }
 
 static SENDS: LazyLock<Regex> = LazyLock::new(|| {
@@ -1848,8 +1876,8 @@ pub const GUARDED: [&str; 6] =
 /// What makes a box the site's terms in the page's scripts (as `terms_box`): its label, the text it is labelled by, the
 /// short text around a box without a label (a `<label>` tied to nothing right after it included: fourth review 13/11;
 /// a web component's text, the box in its shadow root: fifth), its aria-label, name and id.
-pub const LABEL_JS: &str = "const TERMS = /\\b(cgu|cgv|agb|rgpd|gdpr)\\b|terms|conditions|consent|privacy|confidentialit|datenschutz|einwilligung|privacidad|protecci[óo]n de datos|t[ée]rminos|condiciones|politique de/i; \
-const STRONG = /\\b(cgu|cgv|agb)\\b|conditions|terms|t[ée]rminos|condiciones|nutzungsbedingungen/i; \
+pub const LABEL_JS: &str = concat!("const TERMS = /", terms_words!(), "/i; const STRONG = /", strong_words!(), "/i; \
+const MARKETING = /", marketing_words!(), "/i; \
 const label = (e) => { const root = e.getRootNode(); const own = [...(e.labels || [])].map((l) => l.innerText).join(' ').trim(); \
 const by = (e.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean).map((i) => (((root.getElementById ? root : document).getElementById(i) || {}).innerText || '')).join(' '); \
 let around = ''; if (!own && !by.trim()) { for (let n = e.nextSibling; n && around.length < 300; n = n.nextSibling) { if (n.nodeType === 1 && n.matches('label') && !n.control) { around += ' ' + n.textContent; break; } \
@@ -1857,7 +1885,7 @@ if (n.nodeType === 1 && n.matches('input, select, textarea, button, br, label'))
 const p = e.parentElement; if (!around.trim() && p && p.innerText.length <= 300 && p.querySelectorAll('input').length === 1) around = p.innerText; \
 if (!around.trim() && root.host) around = (root.host.innerText || root.host.textContent || '').slice(0, 300); } \
 return [own, by, around, e.getAttribute('aria-label') || '', e.name || '', e.id || ''].join(' ').replace(/\\s+/g, ' ').trim(); }; \
-const isTerms = (t) => TERMS.test(t) && (!/cookie/i.test(t) || STRONG.test(t)); ";
+const isTerms = (t) => TERMS.test(t) && (!/cookie/i.test(t) || STRONG.test(t)) && (STRONG.test(t) || !MARKETING.test(t)); ");
 
 /// How the checks around a call find the inputs (the page's, its open shadow roots' and its own site's frames': fifth
 /// review 13/11, a web component's box, a sign-up form in a frame), name one (its id; else its tag, name and rank among

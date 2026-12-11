@@ -947,7 +947,7 @@ async fn bulk(state: &AppState, agent: &AgentConfig, account: AccountId, api: &A
     let lang = crate::mail_tidy::language(&config, &agent.name);
     let shown = crate::mail_tidy::shown_agent(&config, &agent.name);
     // a move to the Deleted Items is the trash, whatever its name (review R7): critical, as `trash`
-    let to_trash = matches!(action, Action::Move(_)) && known_folder(api, "deleteditems").await.is_ok_and(|f| f.id == dest);
+    let to_trash = matches!(action, Action::Move(_)) && moved_to_trash(&dest, known_folder(api, "deleteditems").await);
     let kind = if to_trash { "mail_trash" } else { kind_of(&action) };
     let summary = crate::mail_tidy::sentence(&lang, &shown, &planned.job);
     let address = outlook::address(&config, account);
@@ -1020,6 +1020,12 @@ they say yes; say so in your report and go on with the rest.", false)
         said.push_str(&crate::approval_level::told(&[summary]));
     }
     tool_text(&said, false)
+}
+
+/// A move to `dest` is the trash: the Deleted Items' id, or Graph not reached to tell (`deleted`'s error, review 1.2.2
+/// #19): asked as the trash, never let through on a guess.
+fn moved_to_trash(dest: &str, deleted: Result<MailFolder, Fault>) -> bool {
+    deleted.map_or(true, |f| f.id == dest)
 }
 
 /// Where `action` sends the mails of `folder`: Graph's folder id and its name (none for marking read). Err: the
@@ -1258,4 +1264,19 @@ pub async fn call(state: &AppState, agent: &AgentConfig, name: &str, arguments: 
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review 1.2.2 #19: Graph failing to say which folder is the Deleted Items, a move there went through with no
+    /// card (`is_ok_and` on the error: false). Asked as the trash now; another folder still passes.
+    #[test]
+    fn a_move_whose_trash_cannot_be_told_is_asked_as_the_trash() {
+        let folder = |id: &str| MailFolder { id: id.into(), name: "x".into(), total: 0, key: String::new() };
+        assert!(moved_to_trash("AAMk-del", Err(Fault::Unavailable)), "Graph not reached");
+        assert!(moved_to_trash("AAMk-del", Ok(folder("AAMk-del"))));
+        assert!(!moved_to_trash("AAMk-receipts", Ok(folder("AAMk-del"))));
+    }
 }

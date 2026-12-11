@@ -259,3 +259,37 @@ fn a_change_that_removes_most_of_a_note_is_a_delete() {
     assert!(!emptied("abcdefghij", "abcde"), "half left: a change");
     assert!(!emptied("", "nouveau"));
 }
+
+/// Review 1.2.2 #21: four cuts of 40 % each emptied a note with no card (each judged alone), and 1,000 characters
+/// replaced by 500 dots was « half left ». The note's own text kept is what counts, against its first copy of the hour.
+#[test]
+fn several_cuts_or_filler_that_empty_a_note_are_a_delete() {
+    let start = "Le budget de la maison pour l'année, poste par poste, avec les devis reçus et les relances à faire. ".repeat(10);
+    assert!(emptied(&start, &".".repeat(start.len() / 2)), "filler in place of the text");
+    assert!(emptied("x".repeat(1000).as_str(), &".".repeat(500)));
+    assert!(!emptied(&start, &format!("{start}\n- appeler le couvreur")), "an addition");
+    let moved = format!("## Fin\n{}", start.replacen("Le budget", "Budget", 1));
+    assert!(!emptied(&start, &moved), "the same words, moved");
+
+    let data = tempfile::tempdir().unwrap();
+    let mut config = Config::with_key("k");
+    config.outbox.db_path = data.path().join("bridge.db").to_string_lossy().into_owned();
+    let dir = vault();
+    let path = dir.path().join("Projets/Maison.md");
+    std::fs::write(&path, &start).unwrap();
+    assert!(first_copy_within(&config, "Projets/Maison.md", EMPTIED_WINDOW_SECONDS).is_none());
+    let mut note = start.clone();
+    let mut any = false;
+    for _ in 0..4 {
+        let next: String = note.chars().take(note.chars().count() * 6 / 10).collect();
+        assert!(!emptied(&note, &next), "one cut alone is a change");
+        let first = first_copy_within(&config, "Projets/Maison.md", EMPTIED_WINDOW_SECONDS);
+        any |= first.is_some_and(|f| emptied(&f, &next));
+        back_up(&config, "Projets/Maison.md", &path).unwrap();
+        std::fs::write(&path, &next).unwrap();
+        note = next;
+    }
+    assert!(any, "against the note's first copy of the hour, the cuts are a delete");
+    assert_eq!(first_copy_within(&config, "Projets/Maison.md", EMPTIED_WINDOW_SECONDS).as_deref(), Some(start.as_str()));
+    assert!(first_copy_within(&config, "Courses.md", EMPTIED_WINDOW_SECONDS).is_none(), "another note's copies");
+}
