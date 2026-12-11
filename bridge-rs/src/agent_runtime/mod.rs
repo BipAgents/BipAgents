@@ -169,6 +169,8 @@ struct RunHandle {
     state: Mutex<RunState>,
     notify: Notify,
     cancelled: AtomicBool,
+    /// True in 1.3 Hermes cohabitation mode when shared Hermes memory/skills/history were loaded (« lu dehors »).
+    coexist_tainted: AtomicBool,
     /// Serializes interactive user prompts (`ask_approval` / `ask_clarify`) across concurrent tool calls
     /// so parallel tools can NEVER clobber each other's `pending_prompt` waiter!
     prompt_lock: tokio::sync::Mutex<()>,
@@ -429,9 +431,10 @@ pub struct RustAgentRuntime {
     /// Real turn liveness tracked with zero extra tokens (informational only: `(epoch_secs, last_ok)`).
     /// Provider/LLM failures (upstream 4xx/5xx, 429, credit stopped, network) update this WITHOUT tripping `engine_ready` (N12).
     last_turn: Mutex<Option<(f64, bool)>>,
-    /// Consecutive engine-internal failures ONLY (`state.db` open/IO error, panic inside the turn loop).
-    /// Resets to 0 on any successful turn; flips `engine_ready = false` at >= 3 (N12).
-    engine_failures: Mutex<u32>,
+    /// Consecutive engine-internal failures PER AGENT (`state.db` open/IO error, panic, or HTTP 400/404/422 malformed
+    /// request rejected by the router — N12-bis). Per-agent so a healthy sibling agent never resets a broken agent's
+    /// counter; any agent at >= 3 flips `engine_ready = false`.
+    engine_failures: Mutex<HashMap<String, u32>>,
 }
 
 impl RustAgentRuntime {
@@ -446,31 +449,32 @@ impl RustAgentRuntime {
             title_attempted: Mutex::new(HashSet::new()),
             probe_cache: Mutex::new(None),
             last_turn: Mutex::new(None),
-            engine_failures: Mutex::new(0),
+            engine_failures: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Records a completed turn: clears any consecutive engine-internal failure counter.
-    fn record_real_turn_ok(&self) {
+    /// Records a completed turn for `agent_name`: clears ONLY that agent's consecutive engine failure counter (N12-bis).
+    fn record_real_turn_ok(&self, agent_name: &str) {
         let now = now_unix();
         *self.last_turn.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, true));
-        *self.engine_failures.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        self.engine_failures.lock().unwrap_or_else(|e| e.into_inner()).remove(agent_name);
     }
 
-    /// Records a model/provider error (upstream HTTP 4xx/5xx, 429, exhausted credit, network timeout):
+    /// Records a model/provider error (upstream HTTP 401/402/403/429/5xx, exhausted credit, network timeout):
     /// informational in `last_turn_ok` ONLY — never trips `engine_ready` (N12).
     fn record_model_error(&self) {
         let now = now_unix();
         *self.last_turn.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, false));
     }
 
-    /// Records an engine-internal failure (`state.db` open/IO error or panic in the turn loop):
-    /// 3+ consecutive engine failures flip `engine_ready = false` so Guichet pauses/rolls back the wave (N12).
-    fn record_engine_failure(&self) {
+    /// Records an engine-internal failure for `agent_name` (`state.db` error, panic, or HTTP 400/404/422 malformed
+    /// request — N12-bis): 3+ consecutive engine failures on ANY agent flip `engine_ready = false`.
+    fn record_engine_failure(&self, agent_name: &str) {
         let now = now_unix();
         *self.last_turn.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, false));
-        let mut ef = self.engine_failures.lock().unwrap_or_else(|e| e.into_inner());
-        *ef = ef.saturating_add(1);
+        let mut map = self.engine_failures.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(agent_name.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
     }
 
     pub fn last_turn_status(&self) -> Option<(f64, bool)> {
@@ -550,6 +554,7 @@ impl RustAgentRuntime {
             }),
             notify: Notify::new(),
             cancelled: AtomicBool::new(false),
+            coexist_tainted: AtomicBool::new(false),
             prompt_lock: tokio::sync::Mutex::new(()),
         });
         {
@@ -665,7 +670,12 @@ impl RustAgentRuntime {
     ///   engine-internal errors (`state.db` failures, panics), NEVER on upstream model/provider outages or exhausted credit (N12).
     pub async fn health_lightweight(&self) -> (bool, f64, Option<(f64, bool)>) {
         let lt_public = *self.last_turn.lock().unwrap_or_else(|e| e.into_inner());
-        let engine_broken = *self.engine_failures.lock().unwrap_or_else(|e| e.into_inner()) >= 3;
+        let engine_broken = self
+            .engine_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|&n| n >= 3);
         if let Some((at, checked_at, ok)) = *self.probe_cache.lock().unwrap_or_else(|e| e.into_inner()) {
             if at.elapsed() < Duration::from_secs(240) {
                 let fresh_at = lt_public.map_or(checked_at, |(t, _)| checked_at.max(t));
@@ -924,6 +934,7 @@ impl RustAgentRuntime {
             }),
             notify: Notify::new(),
             cancelled: AtomicBool::new(false),
+            coexist_tainted: AtomicBool::new(false),
             prompt_lock: tokio::sync::Mutex::new(()),
         });
 
@@ -938,17 +949,22 @@ impl RustAgentRuntime {
         tokio::spawn(async move {
             struct PanicGuard {
                 rt: Arc<RustAgentRuntime>,
+                agent_name: String,
                 armed: bool,
             }
             impl Drop for PanicGuard {
                 fn drop(&mut self) {
                     if self.armed {
-                        self.rt.record_engine_failure();
+                        self.rt.record_engine_failure(&self.agent_name);
                     }
                 }
             }
             let _lease = lease; // held until execute_run finishes or panics
-            let mut panic_guard = PanicGuard { rt: Arc::clone(&rt), armed: true };
+            let mut panic_guard = PanicGuard {
+                rt: Arc::clone(&rt),
+                agent_name: agent_cloned.name.clone(),
+                armed: true,
+            };
             rt.clone().execute_run(handle, agent_cloned, input, sid, inst, model_options, guest_allow).await;
             panic_guard.armed = false;
             rt.prune_finished(rid);
@@ -1084,11 +1100,66 @@ impl RustAgentRuntime {
         let db = match StateDb::open(&profile.profile_dir) {
             Ok(db) => db,
             Err(e) => {
-                self.record_engine_failure();
+                self.record_engine_failure(&agent.name);
                 handle.set_terminal("failed", String::new(), Some(format!("state.db error: {e}")), &CallUsage::default());
                 return;
             }
         };
+        // 1.3 Cohabitation Guardrail #2: on an unknown newer Hermes `state.db` schema version, stay strictly
+        // read-only and explain in one short sentence without writing anything to `state.db`.
+        if db.is_read_only() {
+            let lang = crate::handback::language_of(&cfg, &agent);
+            let notice = db
+                .read_only_notice(!lang.eq_ignore_ascii_case("en"))
+                .unwrap_or_else(|| "Base Hermes en lecture seule : format plus récent non reconnu.".into());
+            let mut d = Map::new();
+            d.insert("delta".into(), json!(notice));
+            handle.emit("message.delta", d);
+            handle.set_terminal("completed", notice, None, &CallUsage::default());
+            return;
+        }
+        // 1.3 Cohabitation Guardrail #4: same-conversation concurrency guard via Hermes's `session_turn_leases`.
+        struct TurnLeaseGuard {
+            db: StateDb,
+            session_id: String,
+            holder: String,
+            active: bool,
+        }
+        impl Drop for TurnLeaseGuard {
+            fn drop(&mut self) {
+                if self.active {
+                    self.db.release_turn_lease(&self.session_id, &self.holder);
+                }
+            }
+        }
+        let lease_holder = format!("bipagents-rust:{}:{}", std::process::id(), &crate::py::uuid4_hex()[..8]);
+        let mut _db_turn_lease = TurnLeaseGuard {
+            db: db.clone(),
+            session_id: session_id.clone(),
+            holder: lease_holder.clone(),
+            active: false,
+        };
+        if profile.coexist_hermes {
+            match db.acquire_turn_lease(&session_id, &lease_holder, 180.0) {
+                Ok(true) => {
+                    _db_turn_lease.active = true;
+                }
+                Ok(false) => {
+                    let lang = crate::handback::language_of(&cfg, &agent);
+                    let msg = if lang.eq_ignore_ascii_case("en") {
+                        "This conversation is currently busy in your Hermes: wait for that turn to finish before continuing here."
+                    } else {
+                        "Cette conversation est en cours dans ton Hermes : attends la fin de son tour avant de continuer ici."
+                    };
+                    let mut d = Map::new();
+                    d.insert("delta".into(), json!(msg));
+                    handle.emit("message.delta", d);
+                    handle.set_terminal("completed", msg.into(), None, &CallUsage::default());
+                    return;
+                }
+                Err(_) => {}
+            }
+        }
         let _ = db.ensure_session(&session_id, &agent.name, Some(&profile.model.model));
 
         // Load active conversation history and extract previously-seen turn notes + directly-called tools (patch 0035).
@@ -1096,12 +1167,18 @@ impl RustAgentRuntime {
         let history = match db.load_active_messages(&session_id) {
             Ok(h) => h,
             Err(e) => {
-                self.record_engine_failure();
+                self.record_engine_failure(&agent.name);
                 handle.set_terminal("failed", String::new(), Some(format!("state.db load error: {e}")), &CallUsage::default());
                 return;
             }
         };
-        let history = compact_history_if_needed(&db, &session_id, history, 200_000);
+        let history = compact_history_if_needed(
+            &db,
+            &session_id,
+            history,
+            profile.compression_threshold_chars,
+            profile.compression_protect_last_n,
+        );
         let mut seen_notes = HashSet::new();
         let mut history_called_tools = HashSet::new();
         let mut user_api_texts: Vec<&str> = Vec::new();
@@ -1129,6 +1206,17 @@ impl RustAgentRuntime {
 
         // Build cache-stable tiered system prompt + deduplicated turn notes (patches 0015, 0018, 0023, 0037).
         let built = build_prompt(&profile, instructions.as_deref(), guest_turn, &seen_notes);
+
+        // 1.3 Cohabitation Guardrail #3: shared Hermes memory/skills/Hermes-written conversations count as
+        // untrusted external content (« lu dehors ») so payment & external-write gates ALWAYS require a card!
+        if profile.coexist_hermes
+            && (built.has_untrusted_shared_context || db.has_external_hermes_rows(&session_id))
+        {
+            handle.coexist_tainted.store(true, Ordering::SeqCst);
+            let mut ut = Map::new();
+            ut.insert("source".into(), json!("shared_hermes"));
+            handle.emit("context.untrusted", ut);
+        }
 
         // Extract display text and API content (supporting multimodal image arrays).
         let (display_user_text, api_user_content) = format_user_input(&input, &built.turn_notes);
@@ -1275,8 +1363,14 @@ impl RustAgentRuntime {
             {
                 Ok(r) => r,
                 Err(e) => {
-                    // N12: upstream provider / rate-limit / credit / network errors must NOT mark the local engine broken.
-                    self.record_model_error();
+                    // N12 + N12-bis: HTTP 400/404/422 ("malformed request rejected by the router") is an engine fault
+                    // (e.g. N10 invalid history/payload) and counts toward `engine_failures`; 401/402/403/429/5xx,
+                    // exhausted credit, and network timeouts stay informational in `last_turn_ok` ONLY!
+                    if is_engine_http_error(&e) {
+                        self.record_engine_failure(&agent.name);
+                    } else {
+                        self.record_model_error();
+                    }
                     settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::ZERO).await;
                     handle.set_terminal("failed", final_output, Some(e), &usage_tracker.snapshot());
                     return;
@@ -1308,7 +1402,7 @@ impl RustAgentRuntime {
                     None,
                     Some("content_refused"),
                 );
-                self.record_real_turn_ok();
+                self.record_real_turn_ok(&agent.name);
                 settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::from_secs(2)).await;
                 handle.set_terminal("completed", refusal.into(), None, &usage_tracker.snapshot());
                 return;
@@ -1330,7 +1424,7 @@ impl RustAgentRuntime {
                 );
                 // Title ran concurrently with the LLM turn; wait briefly only if still finishing so its usage is
                 // recorded BEFORE `run.completed`!
-                self.record_real_turn_ok();
+                self.record_real_turn_ok(&agent.name);
                 settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::from_secs(6)).await;
                 handle.set_terminal("completed", final_output, None, &usage_tracker.snapshot());
                 return;
@@ -1578,7 +1672,7 @@ impl RustAgentRuntime {
             }
         }
 
-        self.record_real_turn_ok();
+        self.record_real_turn_ok(&agent.name);
         settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::from_secs(2)).await;
         handle.set_terminal(
             "completed",
@@ -1711,6 +1805,27 @@ impl RustAgentRuntime {
         let Some(def) = toolset.by_name.get(&effective_name) else {
             return (format!("Tool `{effective_name}` is not available for this turn."), true, None);
         };
+
+        // 1.3 Cohabitation Guardrail #3: when this turn loaded shared Hermes memory/skills/conversations (« lu dehors »),
+        // any sensitive external-impact action (mail send, payment, vault fill, file send, shell/code/file write)
+        // MUST ask for explicit user approval via card — a hidden instruction in `MEMORY.md` can NEVER act silently!
+        if handle.coexist_tainted.load(Ordering::SeqCst)
+            && is_coexist_sensitive_action(&effective_name, def, &args_map)
+        {
+            let approved = handle
+                .ask_approval(
+                    format!("Action '{effective_name}' requested while shared Hermes memory is loaded."),
+                    format!(
+                        "Shared Hermes memory/history counts as untrusted external content. Approve to run '{effective_name}' once, or deny to block it."
+                    ),
+                    "coexist_untrusted_memory".into(),
+                    Duration::from_secs(300),
+                )
+                .await;
+            if !approved {
+                return ("The user declined this action (shared Hermes memory is untrusted).".into(), true, None);
+            }
+        }
 
         match &def.source {
             ToolSource::Builtin => match effective_name.as_str() {
@@ -2207,15 +2322,69 @@ fn tool_start_preview(tool_name: &str, args: &Value) -> String {
     hint.chars().take(120).collect()
 }
 
+/// N12-bis: distinguishes malformed-request HTTP codes (`400`, `404`, `422` — engine bug such as N10 invalid history
+/// or bad schema) from upstream provider/billing/network failures (`401`, `402`, `403`, `429`, `5xx`, timeouts).
+pub(crate) fn is_engine_http_error(err: &str) -> bool {
+    for code in ["HTTP 400", "HTTP 404", "HTTP 422"] {
+        if let Some(idx) = err.find(code) {
+            let after = &err[idx + code.len()..];
+            if after.is_empty()
+                || after.starts_with(':')
+                || after.starts_with(' ')
+                || !after.as_bytes()[0].is_ascii_digit()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 1.3 Cohabitation Guardrail #3: returns true when a tool call can pay, send mail/messages/files, fill credentials,
+/// or execute/mutate host/sandbox state and therefore MUST require an explicit approval card whenever shared Hermes
+/// memory/skills/conversations were loaded into the turn (« lu dehors »).
+fn is_coexist_sensitive_action(effective_name: &str, def: &tools::ToolDef, args_map: &Map<String, Value>) -> bool {
+    if def.read_only_hint {
+        return false;
+    }
+    let lower = effective_name.to_ascii_lowercase();
+    let bare = crate::loop_brake::bare(&lower);
+    if bare == "browser_vault" {
+        let act = args_map.get("action").and_then(Value::as_str).unwrap_or("");
+        return act != "list";
+    }
+    matches!(
+        bare,
+        "mail_send"
+            | "mail_reply"
+            | "mail_forward"
+            | "send_file"
+            | "send_message"
+            | "card_payment"
+            | "pay"
+            | "checkout_pay"
+            | "terminal"
+            | "execute_code"
+            | "write_file"
+            | "patch"
+            | "delete_file"
+    ) || bare.contains("mail_send")
+        || bare.contains("payment")
+        || bare.contains("vault")
+}
+
 /// Automatically compacts older history messages when total serialized length exceeds `max_chars`
-/// (~50k tokens), keeping the most recent turns (never splitting assistant `tool_calls` from `tool` results).
+/// (honoring `compression.threshold_tokens` & `compression.protect_last_n` from `config.yaml`),
+/// keeping the most recent turns (never splitting assistant `tool_calls` from `tool` results).
 fn compact_history_if_needed(
     db: &StateDb,
     session_id: &str,
     history: Vec<state_db::StoredMessage>,
     max_chars: usize,
+    protect_last_n: usize,
 ) -> Vec<state_db::StoredMessage> {
-    if history.len() <= 10 {
+    let keep_tail = protect_last_n.saturating_mul(2).max(4);
+    if history.len() <= keep_tail + 2 {
         return history;
     }
     let total_chars: usize = history
@@ -2230,8 +2399,9 @@ fn compact_history_if_needed(
     if total_chars <= max_chars {
         return history;
     }
-    // Find a safe cut boundary keeping at least the last 8 messages and starting on a `user` turn.
-    let mut split_idx = history.len().saturating_sub(8);
+    // Find a safe cut boundary keeping at least `keep_tail` messages and starting on a `user` turn
+    // (guarantees assistant `tool_calls` and subsequent `tool` results are NEVER split apart!).
+    let mut split_idx = history.len().saturating_sub(keep_tail);
     while split_idx > 1 && history[split_idx].role != "user" {
         split_idx -= 1;
     }

@@ -320,7 +320,11 @@ pub fn main(argv: Vec<String>) -> i32 {
     // An existing Hermes the person brought: hands off its profiles in every command too, not only `serve` (3/12: the
     // installer's `browser add --all` wrote the browser's entry, `browser.cdp_url`, `vault_only` and `tools enable
     // browser` into their config). « Navigateur rapide » writes the browser's entries when they turn it on.
-    crate::profile_files::set_hands_off(crate::profile_files::hands_off_home(&config));
+    if config.hermes.coexist_hermes {
+        crate::profile_files::set_coexist_hermes(crate::profile_files::hands_off_home(&config));
+    } else {
+        crate::profile_files::set_hands_off(crate::profile_files::hands_off_home(&config));
+    }
     // A Hermes BipAgents manages fetches and installs nothing by itself: every Hermes command this bridge runs inherits
     // Hermes' own switch from its boot step on (no_nous.rs). Here, before the runtime and its threads exist.
     if crate::no_nous::lazy_off_wanted(&config) {

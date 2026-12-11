@@ -2054,7 +2054,12 @@ pub fn create_app(config: Config, options: AppOptions) -> anyhow::Result<App> {
     crate::threads::threads_of(&state); // the same: the hub and the push service point at the threads
     let config = state.config();
     // An existing Hermes the person brought: its profiles left as they are, but for the bridge's tools' entry
-    crate::profile_files::set_hands_off(crate::profile_files::hands_off_home(&config));
+    // (and in 1.3 cohabitation mode, ZERO writes at all into their `~/.hermes/config.yaml`).
+    if config.hermes.coexist_hermes {
+        crate::profile_files::set_coexist_hermes(crate::profile_files::hands_off_home(&config));
+    } else {
+        crate::profile_files::set_hands_off(crate::profile_files::hands_off_home(&config));
+    }
     crate::fast_browser::at_start(&config); // but for the browser's entry « Navigateur rapide » added (fast_browser.rs)
     // before anything reads the vault: the data folder held (no sealing meanwhile), the place key from memory if sealed
     crate::sealed_keys::at_start(&config)?;

@@ -204,6 +204,33 @@ def set_rust_agent(path: Path, enabled: bool = True) -> bool:
     return update(path, _change)
 
 
+def coexist_hermes_enabled(config_path: Optional[Path] = None) -> bool:
+    """True when BipAgents Rust runs side-by-side with the person's own Hermes (`[hermes] coexist_hermes = true`)."""
+    path = config_path or Path(os.environ.get("BRIDGE_CONFIG") or (Path.home() / ".config" / "bipagents" / "bridge.toml"))
+    try:
+        doc = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return False
+    hermes = doc.get("hermes")
+    return isinstance(hermes, dict) and bool(hermes.get("coexist_hermes", False))
+
+
+def set_coexist_hermes(path: Path, enabled: bool = True) -> bool:
+    """Sets `coexist_hermes = true|false` inside `[hermes]` of `bridge.toml` under flock, keeping all agents intact."""
+    import re
+    val = "true" if enabled else "false"
+
+    def _change(old: str) -> str:
+        if re.search(r"(?m)^coexist_hermes\s*=", old):
+            return re.sub(r"(?m)^coexist_hermes\s*=.*$", f"coexist_hermes = {val}", old, count=1)
+        if re.search(r"(?m)^\[hermes\]\s*$", old):
+            return re.sub(r"(?m)^(\[hermes\]\s*)$", rf"\1\ncoexist_hermes = {val}", old, count=1)
+        sep = "\n" if old.endswith("\n") or not old else "\n\n"
+        return f"{old}{sep}[hermes]\ncoexist_hermes = {val}\n"
+
+    return update(path, _change)
+
+
 def set_pocket_on_demand(path: Path, enabled: bool = True) -> bool:
     """Sets `on_demand = true|false` inside `[pocket]` of `bridge.toml` under flock when `[pocket]` uses loopback."""
     import re

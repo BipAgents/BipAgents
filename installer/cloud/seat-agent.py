@@ -270,6 +270,13 @@ def prepare_pretest(commit, repo=None):
             done = subprocess.run(["python3", "-m", "bipinstall.shared_hermes", "build"], env=env, stdout=out,
                                   stderr=out, timeout=3600, cwd=PRETEST_REPO)
         log("pre-test's shared Hermes for %s: %s" % (commit[:12], "ready" if done.returncode == 0 else "not built"))
+    # D1: pre-test servers must also have the server-wide SearXNG before any place switches to Rust (no place ever
+    # starts its own user-level SearXNG on an offer server).
+    search_env = dict(os.environ, PYTHONPATH=os.path.join(PRETEST_REPO, "installer"), BIPAGENTS_OFFER_SERVER="1")
+    with open("/var/log/bipagents-search.log", "a") as out:
+        done = subprocess.run(["python3", "-m", "bipinstall.search", "ensure", "--system"], env=search_env, stdout=out,
+                              stderr=out, timeout=300, cwd=PRETEST_REPO)
+    log("pre-test's shared search for %s: %s" % (commit[:12], "ready" if done.returncode == 0 else "not ready"))
 
 
 def prepare_shared(commit, repo=None):
@@ -1592,10 +1599,16 @@ def rust_switch_beat_fields(home, now=None):
     return out
 
 
-def retry_stuck_rust_rollbacks(runner=subprocess.run, repo=SHARED_REPO):
-    """N15: if a place's rollback to Hermes could not flip bridge.toml (e.g. ENOSPC during wave), retry it on
-    subsequent rounds once space returns instead of leaving the place stuck on the failed Rust engine."""
+RUST_ROLLBACK_RETRY_MAX = 3
+RUST_ROLLBACK_RETRY_COOLDOWN = 3600
+
+
+def retry_stuck_rust_rollbacks(runner=subprocess.run, repo=SHARED_REPO, now=None):
+    """N15: if a place's rollback to Hermes could not flip bridge.toml (e.g. ENOSPC during wave), retry it
+    after the heartbeat (capped at RUST_ROLLBACK_RETRY_MAX per cooldown window, isolated per seat so a timeout
+    never blocks the beat or skips subsequent seats)."""
     retried = []
+    now_ts = time.time() if now is None else float(now)
     for number in range(1, MAX_SEATS + 1):
         user = account(number)
         try:
@@ -1608,20 +1621,29 @@ def retry_stuck_rust_rollbacks(runner=subprocess.run, repo=SHARED_REPO):
         rec = _rust_switch_record(home)
         if rec.get("state") != "failed" or rec.get("phase") != "rollback" or rec.get("rolled_back") is True:
             continue
+        retries = int(rec.get("rollback_retries") or 0)
+        retry_at = float(rec.get("rollback_retry_at") or 0)
+        if retries >= RUST_ROLLBACK_RETRY_MAX and (now_ts - retry_at) < RUST_ROLLBACK_RETRY_COOLDOWN:
+            continue
         if _rust_switch_lock_held(home):
             continue
-        inst_path = os.path.join(repo, "installer")
+        # Prefer the place's own checkout installer before SHARED_REPO so each seat runs its own version's rollback.
+        inst_path = os.path.join(home, "BipAgents", "installer")
         if not os.path.isdir(inst_path):
-            inst_path = os.path.join(home, "BipAgents", "installer")
+            inst_path = os.path.join(repo, "installer")
         uid = entry.pw_uid
         log("place %d (%s): retrying stuck Rust rollback to Hermes" % (number, user))
-        res = runner(
-            ["sudo", "-iu", user, "env", "XDG_RUNTIME_DIR=/run/user/%d" % uid,
-             "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%d/bus" % uid,
-             "PYTHONPATH=" + inst_path, "python3", "-m", "bipinstall.migrations", "--retry-rust-rollback"],
-            capture_output=True, text=True, timeout=180,
-        )
-        retried.append((number, getattr(res, "returncode", 0)))
+        try:
+            res = runner(
+                ["sudo", "-iu", user, "env", "XDG_RUNTIME_DIR=/run/user/%d" % uid,
+                 "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%d/bus" % uid,
+                 "PYTHONPATH=" + inst_path, "python3", "-m", "bipinstall.migrations", "--retry-rust-rollback"],
+                capture_output=True, text=True, timeout=45,
+            )
+            retried.append((number, getattr(res, "returncode", 0)))
+        except (OSError, subprocess.SubprocessError) as exc:
+            log("place %d (%s): stuck Rust rollback retry failed: %s" % (number, user, exc))
+            retried.append((number, -1))
     return retried
 
 
@@ -4032,10 +4054,6 @@ def main(argv=()):
         backup_lock()
     except OSError as exc:
         log("backup lock not made: %s" % exc)
-    try:
-        retry_stuck_rust_rollbacks()
-    except Exception as exc:   # never the round's loss
-        log("stuck rust rollbacks not checked: %s" % exc)
     server = vitals()
     memory_settled(server)
     disk = disk_settled()
@@ -4107,6 +4125,11 @@ def main(argv=()):
                 call(conf, "POST", "/v1/server/orders/%d/done" % int(order["id"]), vault_outcome(order["id"]))
             except (OSError, ValueError) as exc:
                 log("done not told yet (next round): %s" % exc)
+        # N15: retry any stuck Rust rollback AFTER the heartbeat and orders, inside Beating() so beats stay live.
+        try:
+            retry_stuck_rust_rollbacks()
+        except Exception as exc:   # never the round's loss
+            log("stuck rust rollbacks not checked: %s" % exc)
     try:
         clean_imports_start(read_json(SETTINGS))
     except Exception as exc:   # never the round's loss

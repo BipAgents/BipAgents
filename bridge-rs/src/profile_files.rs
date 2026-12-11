@@ -71,6 +71,9 @@ pub fn lock(folder: &Path) -> std::io::Result<ProfileLock> {
 /// Every other write asked of a file under it is dropped here, the one writer of the profile files, so no caller
 /// needs to know (set at start by app::create_app).
 static HANDS_OFF: std::sync::RwLock<Vec<PathBuf>> = std::sync::RwLock::new(Vec::new());
+/// Homes running in 1.3 cohabitation mode (`coexist_hermes = true`): Rust uses in-process MCP directly, so the
+/// bridge NEVER writes even a single `mcp_servers.*` entry into the person's existing `~/.hermes/config.yaml`.
+static COEXIST_HOMES: std::sync::RwLock<Vec<PathBuf>> = std::sync::RwLock::new(Vec::new());
 
 /// The MCP servers the bridge may write in a hands-off profile: the one that gives it its tools.
 const HANDS_OFF_SERVERS: &[&str] = &[crate::agent_tools::SERVER_NAME];
@@ -97,6 +100,9 @@ pub fn owns_browser(folder: &Path) -> bool {
 /// The keys (`<section>.<name>`) the bridge may write in the hands-off config file at `path`: its tools' entry, and
 /// with « Navigateur rapide » the browser's entry and `browser.vault_only` (fast_browser.rs).
 pub fn hands_off_servers(path: &Path) -> Vec<String> {
+    if COEXIST_HOMES.read().unwrap_or_else(|e| e.into_inner()).iter().any(|home| path.starts_with(home)) {
+        return Vec::new();
+    }
     let mut keys: Vec<String> = HANDS_OFF_SERVERS.iter().map(|n| format!("mcp_servers.{n}")).collect();
     if owns_browser(&folder_of(path)) {
         keys.push(format!("mcp_servers.{}", crate::tool_diet::BROWSER_SERVER));
@@ -120,9 +126,21 @@ pub fn set_hands_off(home: Option<PathBuf>) {
     }
 }
 
+/// Registers a Hermes home in strict 1.3 cohabitation mode (`coexist_hermes = true`):
+/// also marks it hands-off AND forbids writing ANY key into its `config.yaml` (not even `mcp_servers.bipagents`).
+pub fn set_coexist_hermes(home: Option<PathBuf>) {
+    if let Some(home) = home {
+        set_hands_off(Some(home.clone()));
+        let mut homes = COEXIST_HOMES.write().unwrap_or_else(|e| e.into_inner());
+        if !homes.contains(&home) {
+            homes.push(home);
+        }
+    }
+}
+
 /// The hands-off home for this config: its Hermes home when the person brought their Hermes.
 pub fn hands_off_home(config: &Config) -> Option<PathBuf> {
-    if !crate::agent_restart::existing_hermes(config) {
+    if !config.hermes.coexist_hermes && !crate::agent_restart::existing_hermes(config) {
         return None;
     }
     let home = if config.hermes.home.is_empty() {

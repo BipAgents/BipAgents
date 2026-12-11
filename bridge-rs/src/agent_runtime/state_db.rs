@@ -97,6 +97,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     tool_names TEXT,
     transcript_revision INTEGER NOT NULL DEFAULT 0,
     prompt_cache_clock TEXT,
+    project_id TEXT,
     FOREIGN KEY (parent_session_id) REFERENCES sessions(id),
     FOREIGN KEY (system_prompt_hash) REFERENCES system_prompts(hash)
 );
@@ -356,20 +357,73 @@ pub struct StoredMessage {
     pub message_uid: Option<String>,
 }
 
+/// Highest Hermes `state.db` schema version (`schema_version.version` or `PRAGMA user_version`) this build
+/// knows how to write safely (Hermes v0.23.6 = 34, latest Hermes HEAD = 35 adding `sessions.project_id`).
+/// Any higher version (> 35) switches `StateDb` to strict read-only mode so a future Hermes self-update can
+/// NEVER be corrupted by an older BipAgents binary!
+pub const MAX_KNOWN_HERMES_SCHEMA_VERSION: i64 = 35;
+
 #[derive(Debug, Clone)]
 pub struct StateDb {
     path: PathBuf,
+    read_only: bool,
+    unknown_schema_version: Option<i64>,
 }
 
 impl StateDb {
     pub fn open(profile_dir: &Path) -> rusqlite::Result<Self> {
         let _ = std::fs::create_dir_all(profile_dir);
         let path = profile_dir.join("state.db");
-        let db = Self { path };
+        if path.is_file() {
+            if let Some(ver) = Self::detect_unknown_schema_version(&path) {
+                return Ok(Self { path, read_only: true, unknown_schema_version: Some(ver) });
+            }
+        }
+        let db = Self { path, read_only: false, unknown_schema_version: None };
         let conn = db.conn()?;
         conn.execute_batch(SCHEMA_SQL)?;
         Self::ensure_legacy_columns(&conn)?;
         Ok(db)
+    }
+
+    /// Inspects an existing `state.db` in strict SQLite read-only mode BEFORE any DDL/write runs.
+    /// Returns `Some(version)` if `schema_version.version` or `PRAGMA user_version` exceeds
+    /// `MAX_KNOWN_HERMES_SCHEMA_VERSION`.
+    fn detect_unknown_schema_version(path: &Path) -> Option<i64> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?;
+        let _ = conn.busy_timeout(Duration::from_secs(2));
+        let user_ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap_or(0);
+        let table_ver: i64 = conn
+            .query_row("SELECT COALESCE(MAX(version), 0) FROM schema_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        let highest = user_ver.max(table_ver);
+        (highest > MAX_KNOWN_HERMES_SCHEMA_VERSION).then_some(highest)
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn unknown_schema_version(&self) -> Option<i64> {
+        self.unknown_schema_version
+    }
+
+    /// Short user-facing explanation when `state.db` switched to read-only mode due to a newer Hermes schema.
+    pub fn read_only_notice(&self, french: bool) -> Option<String> {
+        let ver = self.unknown_schema_version?;
+        Some(if french {
+            format!(
+                "La base de ton Hermes a changé de format (v{ver}) : BipAgents passe en lecture seule pour ne rien abîmer. Mets BipAgents à jour pour réécrire dedans."
+            )
+        } else {
+            format!(
+                "Your Hermes database uses a newer format (v{ver}): BipAgents switched to read-only mode to keep it safe. Update BipAgents to write again."
+            )
+        })
     }
 
     /// Upgrades older 1.2-era Hermes `state.db` files in-place by adding any missing Hermes 0.23.6 columns
@@ -444,11 +498,96 @@ impl StateDb {
     }
 
     fn conn(&self) -> rusqlite::Result<Connection> {
+        if self.read_only {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY),
+                Some(format!(
+                    "state.db is read-only (unknown Hermes schema version {})",
+                    self.unknown_schema_version.unwrap_or(0)
+                )),
+            ));
+        }
         let conn = Connection::open(&self.path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         let _ = conn.pragma_update(None, "synchronous", "NORMAL");
         Ok(conn)
+    }
+
+    fn read_conn(&self) -> rusqlite::Result<Connection> {
+        if self.read_only {
+            let conn = Connection::open_with_flags(
+                &self.path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            conn.busy_timeout(Duration::from_secs(5))?;
+            return Ok(conn);
+        }
+        self.conn()
+    }
+
+    /// 1.3 cohabitation guardrail #4: acquires Hermes's own `session_turn_leases` row for `session_id` if no other
+    /// live holder (e.g. the person's Hermes gateway/CLI) currently owns the conversation.
+    /// Returns `Ok(true)` if acquired, `Ok(false)` if another live holder holds the conversation right now.
+    pub fn acquire_turn_lease(&self, session_id: &str, holder: &str, ttl_secs: f64) -> rusqlite::Result<bool> {
+        let conn = self.conn()?;
+        let now = now_unix();
+        let expires = now + ttl_secs.max(15.0);
+        let tx = conn.unchecked_transaction()?;
+        let active_other: Option<String> = tx
+            .query_row(
+                "SELECT holder FROM session_turn_leases WHERE conversation_id = ?1 AND expires_at > ?2 AND holder != ?3",
+                params![session_id, now, holder],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if active_other.is_some() {
+            tx.commit()?;
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO session_turn_leases (conversation_id, holder, acquired_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(conversation_id) DO UPDATE SET holder = excluded.holder, acquired_at = excluded.acquired_at, expires_at = excluded.expires_at",
+            params![session_id, holder, now, expires],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Releases a previously acquired `session_turn_leases` entry owned by `holder`.
+    pub fn release_turn_lease(&self, session_id: &str, holder: &str) {
+        if self.read_only {
+            return;
+        }
+        if let Ok(conn) = self.conn() {
+            let _ = conn.execute(
+                "DELETE FROM session_turn_leases WHERE conversation_id = ?1 AND holder = ?2",
+                params![session_id, holder],
+            );
+        }
+    }
+
+    /// Returns true if the session was created or written by an external Hermes channel (CLI, Telegram, Discord, etc.)
+    /// rather than strictly by BipAgents API turns — used in cohabitation mode to taint the turn as « lu dehors ».
+    pub fn has_external_hermes_rows(&self, session_id: &str) -> bool {
+        let Ok(conn) = self.read_conn() else { return false };
+        let src: Option<(Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT source, created_source FROM sessions WHERE id = ?1",
+                params![session_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some((s, cs)) = src {
+            let is_bip = |v: &str| v.is_empty() || v == "api_server" || v == "bipagents";
+            if !is_bip(s.as_deref().unwrap_or("")) || !is_bip(cs.as_deref().unwrap_or("")) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Creates a new API session (`POST /api/sessions`). Never hijacks `"Bot Chat"` (patch 0021).
@@ -499,7 +638,7 @@ impl StateDb {
     }
 
     pub fn get_session(&self, session_id: &str) -> rusqlite::Result<Option<Map<String, Value>>> {
-        let conn = self.conn()?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT id, title, source, parent_session_id, started_at, ended_at, hidden, archived,
                     message_count, tool_call_count, input_tokens, output_tokens, cache_read_tokens,
@@ -520,7 +659,7 @@ impl StateDb {
         include_children: bool,
         include_hidden: bool,
     ) -> rusqlite::Result<Vec<Map<String, Value>>> {
-        let conn = self.conn()?;
+        let conn = self.read_conn()?;
         let mut sql = String::from(
             "SELECT id, title, source, parent_session_id, started_at, ended_at, hidden, archived,
                     message_count, tool_call_count, input_tokens, output_tokens, cache_read_tokens,
@@ -787,25 +926,35 @@ impl StateDb {
     ) -> rusqlite::Result<usize> {
         let conn = self.conn()?;
         let tx = conn.unchecked_transaction()?;
+        let keep_order: i64 = tx
+            .query_row(
+                "SELECT COALESCE(display_order, id) FROM messages WHERE session_id = ?1 AND id = ?2",
+                params![session_id, keep_from_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(keep_from_id);
         let marked = tx.execute(
-            "UPDATE messages SET active = 0, compacted = 1 WHERE session_id = ?1 AND active = 1 AND compacted = 0 AND id < ?2",
-            params![session_id, keep_from_id],
+            "UPDATE messages SET active = 0, compacted = 1
+             WHERE session_id = ?1 AND active = 1 AND compacted = 0
+               AND (COALESCE(display_order, id) < ?2 OR (COALESCE(display_order, id) = ?2 AND id < ?3))",
+            params![session_id, keep_order, keep_from_id],
         )?;
         if marked > 0 {
             let now = now_unix();
             let uid = format!("msg_{}", uuid::Uuid::new_v4().simple());
-            // Insert summary right before the kept window (`display_order = 0` or earliest kept - 1).
-            let min_order: i64 = tx
-                .query_row(
-                    "SELECT COALESCE(MIN(display_order), 1) - 1 FROM messages WHERE session_id = ?1 AND id >= ?2",
-                    params![session_id, keep_from_id],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
+            // Insert summary right before the kept window (`keep_order - 1`).
+            let min_order = keep_order - 1;
             tx.execute(
                 "INSERT INTO messages (session_id, role, content, api_content, timestamp, _compressed_summary, active, compacted, display_order, message_uid)
                  VALUES (?1, 'user', ?2, ?2, ?3, 1, 1, 0, ?4, ?5)",
                 params![session_id, summary_text, now, min_order, uid],
+            )?;
+            // Update `sessions.message_count` to match the compacted active count (so `api/sessions` & probes detect compaction).
+            tx.execute(
+                "UPDATE sessions
+                 SET message_count = (SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND active = 1 AND compacted = 0)
+                 WHERE id = ?1",
+                params![session_id],
             )?;
         }
         tx.commit()?;
@@ -907,7 +1056,7 @@ impl StateDb {
     }
 
     pub fn load_active_messages(&self, session_id: &str) -> rusqlite::Result<Vec<StoredMessage>> {
-        let conn = self.conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, session_id, role, content, api_content, tool_call_id, tool_calls, tool_name,
                     timestamp, finish_reason, reasoning, active, compacted, display_kind, message_uid
@@ -931,7 +1080,7 @@ impl StateDb {
         limit: usize,
         include_compacted: bool,
     ) -> rusqlite::Result<Vec<Map<String, Value>>> {
-        let conn = self.conn()?;
+        let conn = self.read_conn()?;
         let filter = if include_compacted { "" } else { "AND compacted = 0" };
         let sql = format!(
             "SELECT id, session_id, role, content, api_content, tool_call_id, tool_calls, tool_name,
@@ -1006,7 +1155,7 @@ impl StateDb {
 
     /// Searches past messages across sessions (built-in `session_search` tool).
     pub fn search_messages(&self, query: &str, exclude_session: Option<&str>, limit: usize) -> rusqlite::Result<Vec<Value>> {
-        let conn = self.conn()?;
+        let conn = self.read_conn()?;
         let pattern = format!("%{}%", query.trim());
         let mut stmt = conn.prepare(
             "SELECT m.session_id, COALESCE(s.title, ''), m.role, m.content, m.timestamp
@@ -1039,7 +1188,7 @@ impl StateDb {
     /// Sessions created by `threads/send.rs` carry a temporary placeholder title with `title_source = 'api'`
     /// (or empty title), so they MUST still trigger `generate_title()` once until `title_source` is `'llm'` or `'user'`.
     pub fn needs_llm_title(&self, session_id: &str) -> bool {
-        let Ok(conn) = self.conn() else { return false };
+        let Ok(conn) = self.read_conn() else { return false };
         let row: Option<(Option<String>, Option<String>)> = conn
             .query_row(
                 "SELECT title, title_source FROM sessions WHERE id = ?1",

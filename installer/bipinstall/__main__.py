@@ -355,6 +355,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return archive_main(argv[1:])
     if argv and argv[0] == "approvals":   # what the agents asked, and the answers (the bridge's logs, read only)
         return approvals_main(argv[1:])
+    if argv and argv[0] == "switch-rust":   # 1.3: explicit Rust switch (with `--keep-hermes` cohabitation mode)
+        return switch_rust_main(argv[1:])
     parser =argparse.ArgumentParser(prog="bipinstall", description="Install BipAgents for this account "
                                      "(`bipinstall uninstall` removes it; `bipinstall family add <name>` prepares a "
                                      "family member's install on this server; `bipinstall update` brings it up to date; `bipinstall voice` connects your own voice "
@@ -1034,6 +1036,38 @@ def archive_main(argv: List[str]) -> int:
                             ("--price-out", args.price_out), ("--nightly", args.nightly)):
             command += [flag, value] * bool(value)
     return subprocess.run(command, cwd=REPO / "bridge", check=False).returncode
+
+
+def switch_rust_main(argv: List[str]) -> int:
+    """`bipagents switch-rust --keep-hermes [--dry-run]`: opt-in switch to BipAgents' single-binary Rust runtime
+    while keeping the person's own Hermes untouched side-by-side (`coexist_hermes = true`)."""
+    from . import migrations
+    parser = argparse.ArgumentParser(
+        prog="bipagents switch-rust",
+        description="Switch BipAgents to its standalone Rust engine (use --keep-hermes alongside your own Hermes)",
+    )
+    parser.add_argument(
+        "--keep-hermes",
+        action="store_true",
+        help="run BipAgents Rust side-by-side with your own Hermes on ~/.hermes (never stops or modifies your Hermes)",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="show every step without changing anything")
+    args = parser.parse_args(argv)
+    runner = hermes.Runner(dry=args.dry_run)
+    home = Path.home()
+    try:
+        if args.keep_hermes or migrations._is_preexisting_hermes(home):
+            msg = migrations.switch_rust_keep_hermes(runner, home, say=say)
+        else:
+            msg = migrations.switch_to_rust_agent(runner, home)
+    except migrations.NotYet as exc:
+        say(ui.fail(str(exc)))
+        return 1
+    if args.dry_run:
+        for line in runner.log:
+            say(f"  $ {line}")
+    say(ui.done(msg))
+    return 0
 
 
 def uninstall_main(argv: List[str]) -> int:

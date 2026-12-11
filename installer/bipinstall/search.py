@@ -1099,19 +1099,69 @@ def ensure_local_search(
         else home / ".config" / "systemd" / "user" / SERVICE_NAME
     )
 
-    # Multi-seat offer server: if root already installed the shared server-wide service, places reuse it!
+    # Multi-seat offer server (D1): if root already installed the shared server-wide service, places reuse it AND
+    # stop/remove any leftover place-owned user unit (e.g. from an earlier pre-test or manual run) so it never squats
+    # on 127.0.0.1:8888 or competes with the server-wide service.
+    def _is_offer_place() -> bool:
+        if (home / ".config" / "bipagents" / "setup.json").is_file():
+            return True
+        cfg_file = home / ".config" / "bipagents" / "bridge.toml"
+        try:
+            if cfg_file.is_file() and re.search(r"(?m)^\s*cloud\s*=\s*true\b", cfg_file.read_text(encoding="utf-8")):
+                return True
+        except OSError:
+            pass
+        return False
+
+    def _cleanup_leftover_user_unit() -> bool:
+        if os_name != "Linux" or not user_unit.exists():
+            return False
+        exec_u = run_cmd or (lambda argv: subprocess.run(argv, check=False, capture_output=True, text=True))
+        if not dry and not bool(getattr(runner, "dry", False)):
+            try:
+                exec_u(["systemctl", "--user", "disable", "--now", SERVICE_NAME])
+            except Exception:
+                pass
+            try:
+                user_unit.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                exec_u(["systemctl", "--user", "daemon-reload"])
+            except Exception:
+                pass
+        elif runner is not None and hasattr(runner, "log"):
+            runner.log.append(f"systemctl --user disable --now {SERVICE_NAME}")
+            runner.log.append(f"rm {user_unit}")
+        return True
+
     if os_name == "Linux" and not is_system:
         if system_unit.exists():
+            cleaned = _cleanup_leftover_user_unit()
             if check_health(base_url):
-                msg = f"Using server-wide local search (SearXNG at {base_url})."
+                note = " (removed leftover user search unit)" if cleaned else ""
+                msg = f"Using server-wide local search (SearXNG at {base_url}){note}."
                 say(msg)
-                return {"status": "shared_system", "url": base_url, "message": msg}
+                return {"status": "shared_system", "url": base_url, "cleaned_user_unit": cleaned, "message": msg}
             msg = (
                 f"Server-wide local search unit ({system_unit}) is installed but not answering at {base_url} yet; "
                 "leaving it to the server administrator (run `sudo bipagents search ensure --system`)."
             )
             say(msg)
-            return {"status": "shared_system_unhealthy", "url": base_url, "message": msg}
+            return {"status": "shared_system_unhealthy", "url": base_url, "cleaned_user_unit": cleaned, "message": msg}
+        if _is_offer_place():
+            # D1: an offer place must NEVER install its own SearXNG; the server-wide service must be installed by root
+            # (seat-agent.py `prepare_shared` / `prepare_pretest`).
+            if check_health(base_url):
+                msg = f"Using server-wide local search (SearXNG at {base_url})."
+                say(msg)
+                return {"status": "external_ready", "url": base_url, "message": msg}
+            msg = (
+                f"Server-wide local search unit ({system_unit}) is missing on this offer server; "
+                "an offer place must not start its own SearXNG (run `sudo bipagents search ensure --system`)."
+            )
+            say(msg)
+            return {"status": "failed", "reason": "shared_system_missing", "url": base_url, "message": msg}
 
     # N2 (Linux AND macOS): never install a competing unit/LaunchAgent over a service already listening on `(host, port)`!
     if not is_system and not user_unit.exists():

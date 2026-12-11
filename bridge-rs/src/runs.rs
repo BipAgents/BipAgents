@@ -2160,6 +2160,12 @@ impl RunHub {
     fn dispatch(&self, sub: &Arc<RunSubscription>, event: SSEEvent) {
         let mut inner = lock(&self.inner);
         let mut st = lock(&sub.state);
+        // 1.3 Hermes cohabitation guardrail #3: shared Hermes memory/skills/conversations loaded into a turn
+        // count as outside untrusted content (« lu dehors ») so payment/write gates always require a card!
+        if event.r#type == "context.untrusted" {
+            self.mark_read(&sub.agent.name, &mut st);
+            return;
+        }
         // the brake stopped it: Hermes' words after the stop (« Operation interrupted: waiting for model response
         // (0.0s elapsed). ») never reach the conversation, its stream nor its end (27/11, Alex's aibox)
         // and Hermes' own line closing a turn it stopped otherwise (a person's Stop, a new message): never the agent's

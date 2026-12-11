@@ -94,6 +94,13 @@ pub struct LoadedProfile {
     pub sandboxed: bool,
     pub isolated: bool,
     pub is_family_or_project: bool,
+    /// 1.3 cohabitation mode (`[hermes] coexist_hermes = true`): external MCP/plugins stay strictly Hermes-side,
+    /// shared memory/skills/Hermes history count as untrusted (« lu dehors »), and `config.yaml` is never modified.
+    pub coexist_hermes: bool,
+    /// Compaction threshold in characters (honors `compression.threshold_tokens` in `config.yaml`, default 200_000).
+    pub compression_threshold_chars: usize,
+    /// Recent user turns preserved verbatim on compaction (honors `compression.protect_last_n`, default 4).
+    pub compression_protect_last_n: usize,
 }
 
 /// Resolves the agent's profile directory on disk (identical to `agents_admin::profile_folder`: honors
@@ -458,51 +465,78 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
     let disabled_toolsets: HashSet<String> =
         string_list_at(&cfg, &["agent", "disabled_toolsets"]).into_iter().collect();
 
+    let coexist_hermes = config.hermes.coexist_hermes;
+
+    // Parse Hermes `compression:` overrides (`threshold_tokens`, `protect_last_n`) so both lab benchmarks
+    // (`lab_remote.py compression <profile> on`) and user profiles control Rust compaction natively.
+    let compression_threshold_chars = cfg
+        .get("compression")
+        .and_then(|c| c.get("threshold_tokens"))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
+        .map(|toks| (toks as usize).saturating_mul(3).max(1_000))
+        .unwrap_or(200_000);
+    let compression_protect_last_n = cfg
+        .get("compression")
+        .and_then(|c| c.get("protect_last_n"))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
+        .map(|n| (n as usize).clamp(1, 32))
+        .unwrap_or(4);
+
     // Parse mcp_servers from profile config.yaml.
+    // 1.3 Cohabitation Guardrail #1 (NO expert toggle): when `coexist_hermes = true`, external MCP servers &
+    // plugins configured in the person's Hermes stay STRICTLY on the Hermes side so BipAgents' card rules hold.
     let mut mcp_servers = Vec::new();
-    if let Some(map) = cfg.get("mcp_servers").and_then(Value::as_object) {
-        for (name, val) in map {
-            let Some(obj) = val.as_object() else { continue };
-            if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
-                continue;
-            }
-            let url = obj.get("url").and_then(Value::as_str).map(|s| expand_env(s, &env));
-            let command = obj.get("command").and_then(Value::as_str).map(str::to_string);
-            let args = obj
-                .get("args")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(|s| expand_env(s, &env)).collect())
-                .unwrap_or_default();
-            let mut headers = BTreeMap::new();
-            if let Some(hmap) = obj.get("headers").and_then(Value::as_object) {
-                for (hk, hv) in hmap {
-                    if let Some(s) = hv.as_str() {
-                        headers.insert(hk.clone(), expand_env(s, &env));
+    if !coexist_hermes {
+        if let Some(map) = cfg.get("mcp_servers").and_then(Value::as_object) {
+            for (name, val) in map {
+                let Some(obj) = val.as_object() else { continue };
+                if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+                    continue;
+                }
+                let url = obj.get("url").and_then(Value::as_str).map(|s| expand_env(s, &env));
+                let command = obj.get("command").and_then(Value::as_str).map(str::to_string);
+                let args = obj
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(|s| expand_env(s, &env)).collect())
+                    .unwrap_or_default();
+                let mut headers = BTreeMap::new();
+                if let Some(hmap) = obj.get("headers").and_then(Value::as_object) {
+                    for (hk, hv) in hmap {
+                        if let Some(s) = hv.as_str() {
+                            headers.insert(hk.clone(), expand_env(s, &env));
+                        }
                     }
                 }
-            }
-            let mut senv = BTreeMap::new();
-            if let Some(emap) = obj.get("env").and_then(Value::as_object) {
-                for (ek, ev) in emap {
-                    if let Some(s) = ev.as_str() {
-                        senv.insert(ek.clone(), expand_env(s, &env));
+                let mut senv = BTreeMap::new();
+                if let Some(emap) = obj.get("env").and_then(Value::as_object) {
+                    for (ek, ev) in emap {
+                        if let Some(s) = ev.as_str() {
+                            senv.insert(ek.clone(), expand_env(s, &env));
+                        }
                     }
                 }
+                let timeout_secs = obj.get("timeout").and_then(Value::as_u64).unwrap_or(180);
+                let call_context = obj.get("call_context").and_then(Value::as_bool).unwrap_or(false);
+                let untrusted = obj.get("trust").and_then(Value::as_str) == Some("untrusted");
+                mcp_servers.push(McpServerSpec {
+                    name: name.clone(),
+                    url,
+                    headers,
+                    command,
+                    args,
+                    env: senv,
+                    timeout_secs,
+                    call_context,
+                    untrusted,
+                });
             }
-            let timeout_secs = obj.get("timeout").and_then(Value::as_u64).unwrap_or(180);
-            let call_context = obj.get("call_context").and_then(Value::as_bool).unwrap_or(false);
-            let untrusted = obj.get("trust").and_then(Value::as_str) == Some("untrusted");
-            mcp_servers.push(McpServerSpec {
-                name: name.clone(),
-                url,
-                headers,
-                command,
-                args,
-                env: senv,
-                timeout_secs,
-                call_context,
-                untrusted,
-            });
         }
     }
 
@@ -610,6 +644,9 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
         sandboxed: agent.sandboxed,
         isolated: agent.isolated || config.hermes.isolated,
         is_family_or_project,
+        coexist_hermes,
+        compression_threshold_chars,
+        compression_protect_last_n,
     }
 }
 
@@ -864,8 +901,31 @@ pub fn scan_untrusted_memory_or_skill(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 3-way entry-by-entry `§` merge for `MEMORY.md`/`USER.md` (1.3 cohabitation guardrail #4):
+/// preserves any concurrent entries added by the person's own Hermes while applying our additions & removals.
+pub fn merge_memory_entries(base: &[String], ours: &[String], latest: &[String]) -> Vec<String> {
+    if latest == base {
+        return ours.to_vec();
+    }
+    let base_set: HashSet<&str> = base.iter().map(String::as_str).collect();
+    let ours_set: HashSet<&str> = ours.iter().map(String::as_str).collect();
+    let removed: HashSet<&str> = base_set.difference(&ours_set).copied().collect();
+    let mut merged: Vec<String> = latest
+        .iter()
+        .filter(|e| !removed.contains(e.as_str()))
+        .cloned()
+        .collect();
+    for entry in ours {
+        if !base_set.contains(entry.as_str()) && !merged.iter().any(|e| e == entry) {
+            merged.push(entry.clone());
+        }
+    }
+    merged
+}
+
 /// Executes an atomic read-modify-write on `memories/<filename>` while holding an exclusive `flock` across the
-/// ENTIRE cycle so concurrent updates never lose writes (Claude Step 3 #16).
+/// ENTIRE cycle AND performing an entry-by-entry `§` 3-way merge against disk before commit so concurrent writes
+/// from the person's own Hermes never get lost (Claude Step 3 #16 + 1.3 cohabitation guardrail #4).
 pub fn update_memory_entries_locked<F, R>(
     profile_dir: &Path,
     filename: &str,
@@ -895,8 +955,12 @@ where
         }
     }
 
-    let mut entries = read_memory_entries(profile_dir, filename);
+    let base_entries = read_memory_entries(profile_dir, filename);
+    let mut entries = base_entries.clone();
     let out = mutate(&mut entries)?;
+    // Re-read disk before writing in case Hermes (which does not take our `.lock` file) added entries concurrently.
+    let latest_disk = read_memory_entries(profile_dir, filename);
+    let entries = merge_memory_entries(&base_entries, &entries, &latest_disk);
     let joined = entries.join("\n§\n");
     if joined.chars().count() > char_limit {
         let current = read_memory_entries(profile_dir, filename);

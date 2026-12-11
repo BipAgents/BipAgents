@@ -263,6 +263,11 @@ pub struct HermesInstall {
     /// Hidden switch: run agents on the in-process Rust runtime (`agent_runtime`) instead of Hermes Gateway.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub rust_agent: bool,
+    /// Cohabitation mode (1.3): run BipAgents Rust side-by-side with the person's own Hermes on the shared `~/.hermes/`
+    /// folder — never stops/modifies their Hermes, keeps external MCP/plugins Hermes-side, treats shared memory as
+    /// untrusted external content, and goes read-only on an unknown newer `state.db` schema version.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub coexist_hermes: bool,
     /// Expert opt-in ONLY on self-hosted home installs (ignored on cloud/offer): run terminal without sandbox,
     /// requiring explicit user approval before every risky command.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -1761,6 +1766,7 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
         root: opt_s(hermes_t, "root").map(|p| expand(&p)).unwrap_or_default(),
         isolated: b(hermes_t, "isolated", false),
         rust_agent: b(hermes_t, "rust_agent", false),
+        coexist_hermes: b(hermes_t, "coexist_hermes", false),
         expert_unsandboxed: b(hermes_t, "expert_unsandboxed", false),
     };
     if !hermes.home.is_empty() && hermes.python.is_empty() {
