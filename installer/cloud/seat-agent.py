@@ -710,8 +710,61 @@ def vitals(meminfo="/proc/meminfo", root="/", uptime_path="/proc/uptime", harden
             "reboot_held": reboot_held_nights()}
 
 
+def _rust_agent_enabled(home):
+    """True when this place's bridge.toml runs BipAgents' single-binary Rust agent runtime (`[hermes] rust_agent = true`)."""
+    try:
+        doc = home_toml(home, ".config/bipagents/bridge.toml")
+        hermes = doc.get("hermes")
+        return isinstance(hermes, dict) and bool(hermes.get("rust_agent", False))
+    except (OSError, ValueError):
+        return False
+
+
+def _bridge_port(home):
+    """Local HTTP port of this place's bridge from bridge.toml (default 8643, config.rs), read symlink-safely."""
+    try:
+        doc = home_toml(home, ".config/bipagents/bridge.toml")
+        port = doc.get("port")
+        if isinstance(port, int) and 1024 <= port <= 65535:
+            return port
+    except (OSError, ValueError):
+        pass
+    return 8643
+
+
+def _bridge_engine_health(home, uid):
+    """Read lightweight engine health from the running bridge's /health (1.3 Rust-aware):
+    returns (engine, engine_ok, engine_checked_at) for Guichet's SeatHealth.
+    """
+    rust_cfg = _rust_agent_enabled(home)
+    if not running(uid, ("bipbridge",)):
+        return ("rust" if rust_cfg else "hermes", False if rust_cfg else None, None)
+    port = _bridge_port(home)
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/health" % port, timeout=3) as resp:
+            if resp.status != 200:
+                return ("rust" if rust_cfg else "hermes", False if rust_cfg else None, None)
+            data = json.loads(resp.read(16384).decode("utf-8"))
+        if not isinstance(data, dict):
+            return ("rust" if rust_cfg else "hermes", False if rust_cfg else None, None)
+        eng = data.get("engine")
+        if eng not in ("rust", "hermes"):
+            eng = "rust" if rust_cfg else "hermes"
+        if eng == "rust":
+            ready = data.get("engine_ready") is True
+            checked = data.get("engine_checked_at")
+            if isinstance(checked, (int, float)) and checked > 0:
+                checked_at = float(checked)
+            else:
+                checked_at = time.time() if ready else None
+            return ("rust", ready, checked_at)
+        return ("hermes", None, None)
+    except Exception:
+        return ("rust" if rust_cfg else "hermes", False if rust_cfg else None, None)
+
+
 def health():
-    """Each place of this server: its door answers, its Hermes runs, its version, its last backup."""
+    """Each place of this server: its door answers, its agent runtime runs, its version, its last backup."""
     seats = {}
     for number in range(1, MAX_SEATS + 1):
         user = account(number)
@@ -719,10 +772,17 @@ def health():
             entry = pwd.getpwnam(user)
         except KeyError:
             continue
-        seats[str(number)] = {"up": door_open(442 + number), "hermes": running(entry.pw_uid, ("hermes", "gateway")),
+        engine, engine_ok, engine_checked_at = _bridge_engine_health(entry.pw_dir, entry.pw_uid)
+        agent_up = (engine_ok is True) if engine == "rust" else running(entry.pw_uid, ("hermes", "gateway"))
+        seats[str(number)] = {"up": door_open(442 + number), "hermes": agent_up,
+                              "engine": engine,
                               "asleep": home_stat(entry.pw_dir, ASLEEP) is not None,
                               "version": version(entry.pw_dir), "backup": last_backup(user),
                               "locked": locked(entry.pw_dir)}
+        if engine == "rust":
+            seats[str(number)]["engine_ok"] = bool(engine_ok)
+            if engine_checked_at is not None:
+                seats[str(number)]["engine_checked_at"] = engine_checked_at
         last_used = used(entry.pw_dir)
         if last_used is not None:
             seats[str(number)]["used"] = last_used
@@ -738,6 +798,7 @@ def health():
         failed = vault_failed(entry.pw_dir)
         if failed:
             seats[str(number)]["vault_failed"] = failed
+        seats[str(number)].update(rust_switch_beat_fields(entry.pw_dir))
         held = vault_key_service(entry.pw_dir)
         if held:
             seats[str(number)]["vault_key_service"] = held
@@ -1424,6 +1485,87 @@ def vault_failed(home):
     notes = read_json(_agent_notes_path())
     note = notes.get(home) if isinstance(notes, dict) else None
     return str(note.get("error"))[:120] if isinstance(note, dict) and note.get("error") else None
+
+
+RUST_SWITCH_STATE = ".local/state/bipagents/rust-switch.json"
+RUST_SWITCH_LOCK = ".local/state/bipagents/update.lock"
+MIGRATIONS_STATE = ".local/share/bipagents/migrations.json"
+# Grace window (seconds) while state == "switching" before declaring an interrupted switch (> 120 s rust-verify).
+RUST_SWITCH_GRACE = 300
+
+
+def _rust_switch_lock_held(home):
+    """True when the place's update.lock is currently held by a live updater process (symlink-safe)."""
+    try:
+        import fcntl
+        fd, _ = home_open(home, RUST_SWITCH_LOCK)
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return False
+    finally:
+        os.close(fd)
+
+
+def _rust_switch_record(home):
+    """Read rust-switch.json and migrations.json fallback (N5), returning whichever has the newer `at` timestamp."""
+    primary = home_json(home, RUST_SWITCH_STATE)
+    mig = home_json(home, MIGRATIONS_STATE)
+    fb = mig.get("_rust_switch_fallback") if isinstance(mig, dict) else None
+    if not isinstance(fb, dict):
+        fb = {}
+    if primary and fb:
+        p_at = primary.get("at")
+        f_at = fb.get("at")
+        p_num = float(p_at) if isinstance(p_at, (int, float)) else 0.0
+        f_num = float(f_at) if isinstance(f_at, (int, float)) else 0.0
+        return fb if f_num > p_num else primary
+    return primary or fb
+
+
+def rust_switch_failed(home, now=None):
+    """Why the place's last switch to Rust failed or stayed interrupted, short, else None (N5 + N13)."""
+    state = _rust_switch_record(home)
+    st = state.get("state")
+    if st == "ok":
+        return None
+    if st == "switching":
+        at = state.get("at")
+        now_s = time.time() if now is None else float(now)
+        if isinstance(at, (int, float)) and at > 0 and (now_s - float(at)) <= RUST_SWITCH_GRACE:
+            return None
+        if _rust_switch_lock_held(home):
+            return None
+        return "switching: interrupted before verification"
+    if st == "failed":
+        err = str(state.get("error") or "failed")
+        if state.get("phase") == "rollback" and not err.lower().startswith("rollback:"):
+            err = "rollback: " + err
+        return err[:120]
+    return None
+
+
+def rust_switch_beat_fields(home, now=None):
+    """Guichet SeatHealth fields for the 1.3 Rust switch: rust_switch_failed, rust_switch_at, rust_rolled_back."""
+    err = rust_switch_failed(home, now=now)
+    if not err:
+        return {}
+    state = _rust_switch_record(home)
+    out = {"rust_switch_failed": err}
+    at = state.get("at")
+    if isinstance(at, (int, float)) and at > 0:
+        out["rust_switch_at"] = float(at)
+    if "rolled_back" in state:
+        out["rust_rolled_back"] = bool(state.get("rolled_back"))
+    return out
 
 
 # -- memory and CPU: each place's soft share, compressed swap, and what each place holds -------------------------------

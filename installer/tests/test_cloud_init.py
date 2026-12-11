@@ -298,9 +298,9 @@ def test_the_seat_agent_s_heartbeat_says_only_states_a_version_a_time_and_number
     (tmp_path / "bip2" / ".local" / "share" / "bipagents" / "space").mkdir(parents=True)
     (tmp_path / "bip2" / ".local" / "share" / "bipagents" / "space" / "locked.json").write_text(
         '{"since": 1790000000, "reason": "key service unreachable", "tries": 3}')
-    assert agent.health() == {"1": {"up": True, "hermes": True, "asleep": False, "version": "0123456789ab",
+    assert agent.health() == {"1": {"up": True, "hermes": True, "engine": "hermes", "asleep": False, "version": "0123456789ab",
                                     "backup": 1790000000.5, "locked": None},
-                              "2": {"up": False, "hermes": False, "asleep": True, "version": None, "backup": None,
+                              "2": {"up": False, "hermes": False, "engine": "hermes", "asleep": True, "version": None, "backup": None,
                                     "locked": "key service unreachable", "used": 1789990000}}
     monkeypatch.undo()
     assert agent.door_open(port) is True
@@ -1271,3 +1271,140 @@ def test_the_seat_agent_adds_what_a_move_runs_to_older_servers(tmp_path):
     have.discard("apt-get")
     have.discard("rsync")
     assert not agent.move_tools(runner, which) and ran == []                     # no apt-get: said, nothing run
+
+
+def test_the_seat_agent_reports_rust_engine_health_for_1_3_waves(tmp_path, monkeypatch):
+    """N14 (1.2.2 -> 1.3 first wave): the 1.2.2 seat agent already reads Rust places' `/health` so the guichet sees
+    `engine: "rust"`, `engine_ok`, `engine_checked_at`, and `hermes: True` while Hermes gateways are stopped."""
+    import http.server
+    import json
+    import threading
+    import types
+
+    agent = _seat_agent()
+    payload = {"ok": True, "engine": "rust", "engine_ready": True, "engine_checked_at": 1700000123.0}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        rust_home = tmp_path / "bip"
+        (rust_home / ".config" / "bipagents").mkdir(parents=True)
+        (rust_home / ".config" / "bipagents" / "bridge.toml").write_text(
+            f"port = {port}\n[hermes]\nrust_agent = true\n", encoding="utf-8"
+        )
+        hermes_home = tmp_path / "bip2"
+        (hermes_home / ".config" / "bipagents").mkdir(parents=True)
+        (hermes_home / ".config" / "bipagents" / "bridge.toml").write_text(
+            "port = 8643\n[hermes]\nrust_agent = false\n", encoding="utf-8"
+        )
+
+        entries = {
+            "bip": types.SimpleNamespace(pw_dir=str(rust_home), pw_uid=1001, pw_gid=1001),
+            "bip2": types.SimpleNamespace(pw_dir=str(hermes_home), pw_uid=1002, pw_gid=1002),
+        }
+
+        def fake_getpwnam(name):
+            if name not in entries:
+                raise KeyError(name)
+            return entries[name]
+
+        monkeypatch.setattr(agent.pwd, "getpwnam", fake_getpwnam)
+        monkeypatch.setattr(agent, "door_open", lambda p: True)
+        monkeypatch.setattr(agent, "version", lambda h: "0123456789ab")
+        monkeypatch.setattr(agent, "last_backup", lambda u: None)
+        monkeypatch.setattr(agent, "locked", lambda h: False)
+        monkeypatch.setattr(agent, "used", lambda h: None)
+        monkeypatch.setattr(agent, "cards_seen", lambda h, u: None)
+        monkeypatch.setattr(agent, "vault_done_of", lambda n: None)
+        monkeypatch.setattr(agent, "vault_state", lambda h: {})
+        monkeypatch.setattr(agent, "vault_failed", lambda h: None)
+        monkeypatch.setattr(agent, "vault_key_service", lambda h: None)
+        # Rust place has bipbridge running and NO hermes gateway; Hermes place has hermes gateway running.
+        monkeypatch.setattr(
+            agent,
+            "running",
+            lambda uid, names: (uid == 1001 and "bipbridge" in names) or (uid == 1002 and "hermes" in names),
+        )
+
+        seats = agent.health()
+        assert seats["1"]["engine"] == "rust"
+        assert seats["1"]["engine_ok"] is True
+        assert seats["1"]["hermes"] is True
+        assert seats["1"]["engine_checked_at"] == 1700000123.0
+        assert seats["2"]["engine"] == "hermes"
+        assert seats["2"]["hermes"] is True
+        assert "engine_ok" not in seats["2"]
+
+        payload["engine_ready"] = False
+        seats_down = agent.health()
+        assert seats_down["1"]["engine"] == "rust"
+        assert seats_down["1"]["engine_ok"] is False
+        assert seats_down["1"]["hermes"] is False
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_the_seat_agent_ignores_recent_switching_and_picks_newer_fallback(tmp_path):
+    """N13 + N5: a recent `switching` state (or held update.lock) is not reported as failed, and a newer
+    `_rust_switch_fallback` in migrations.json overrides a stale rust-switch.json."""
+    import fcntl
+    import json
+    import time
+
+    agent = _seat_agent()
+    now = time.time()
+    state = tmp_path / agent.RUST_SWITCH_STATE
+    state.parent.mkdir(parents=True)
+
+    # N13: recent `switching` (< 300 s) is an active switch, not a failure
+    state.write_text(json.dumps({"state": "switching", "phase": "switching", "at": now - 60}))
+    assert agent.rust_switch_beat_fields(str(tmp_path), now=now) == {}
+
+    # N13: stale `switching` (> 300 s) WITH held update.lock is still in progress
+    state.write_text(json.dumps({"state": "switching", "phase": "switching", "at": now - 600}))
+    lock = tmp_path / agent.RUST_SWITCH_LOCK
+    lock.write_text("")
+    with open(lock, "r+") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            assert agent.rust_switch_beat_fields(str(tmp_path), now=now) == {}
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    # N13: stale `switching` (> 300 s) and lock free IS reported as interrupted
+    fields = agent.rust_switch_beat_fields(str(tmp_path), now=now)
+    assert fields.get("rust_switch_failed") == "switching: interrupted before verification"
+
+    # N5: newer fallback in migrations.json overrides stale rust-switch.json
+    state.write_text(json.dumps({"state": "ok", "at": 10}))
+    mig = tmp_path / agent.MIGRATIONS_STATE
+    mig.parent.mkdir(parents=True, exist_ok=True)
+    mig.write_text(json.dumps({
+        "done": [],
+        "_rust_switch_fallback": {"state": "failed", "error": "verify: engine dead", "at": 20, "rolled_back": True},
+    }))
+    fb_fields = agent.rust_switch_beat_fields(str(tmp_path), now=now)
+    assert fb_fields == {
+        "rust_switch_failed": "verify: engine dead",
+        "rust_switch_at": 20.0,
+        "rust_rolled_back": True,
+    }
+
+    # Newer primary rust-switch.json overrides older fallback
+    state.write_text(json.dumps({"state": "ok", "at": 30}))
+    assert agent.rust_switch_beat_fields(str(tmp_path), now=now) == {}
