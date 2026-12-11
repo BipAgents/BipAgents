@@ -3445,3 +3445,260 @@ async fn coexist_hermes_concurrent_memory_merge_and_turn_lease() {
     assert!(db.acquire_turn_lease("sess_shared", "bipagents-rust:test", 60.0).unwrap());
     db.release_turn_lease("sess_shared", "bipagents-rust:test");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rust_mid_turn_clarification_all_five_scenarios_11_12g() {
+    use axum::Json;
+    use std::sync::atomic::AtomicUsize;
+
+    // Shared helper to await a RustAgentRuntime run and collect all emitted SSE events.
+    async fn wait_events(rt: &Arc<RustAgentRuntime>, rid: &str) -> (serde_json::Map<String, Value>, Vec<(String, serde_json::Map<String, Value>)>) {
+        let mut stream = rt.run_events(rid).unwrap();
+        let mut events = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(Ok(ev)) = stream.next().await {
+                let kind = ev.r#type.clone();
+                let data = ev.data.clone();
+                let term = matches!(kind.as_str(), "run.completed" | "run.cancelled" | "run.failed" | "run.interrupted");
+                events.push((kind, data));
+                if term {
+                    break;
+                }
+            }
+        })
+        .await;
+        let st = rt.get_run(rid).unwrap();
+        (st, events)
+    }
+
+    // -------------------------------------------------------------------------
+    // Scenario 1: Addition during a tool call -> folded into the SAME turn!
+    // Scenario 4: Three rapid additions in 2 s -> coalesced into ONE user row!
+    // -------------------------------------------------------------------------
+    let calls_1 = Arc::new(AtomicUsize::new(0));
+    let seen_msgs_1: Arc<std::sync::Mutex<Vec<Vec<Value>>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let c1 = calls_1.clone();
+    let sm1 = seen_msgs_1.clone();
+    let mock1 = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let c1 = c1.clone();
+            let sm1 = sm1.clone();
+            async move {
+                if body.get("stream") != Some(&json!(true)) {
+                    return Response::builder()
+                        .status(200)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"choices":[{"message":{"content":"Titre test"}}]}"#))
+                        .unwrap();
+                }
+                let n = c1.fetch_add(1, Ordering::SeqCst);
+                if let Some(arr) = body.get("messages").and_then(Value::as_array) {
+                    sm1.lock().unwrap().push(arr.clone());
+                }
+                if n == 0 {
+                    // Request a tool call (`memory` with action=list) and pause briefly so steer lands mid-tool
+                    let sse = concat!(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_steer_1\",\"type\":\"function\",\"function\":{\"name\":\"memory\",\"arguments\":\"{\\\"action\\\":\\\"list\\\",\\\"target\\\":\\\"memory\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    Response::builder()
+                        .status(200)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(sse))
+                        .unwrap()
+                } else {
+                    let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Renouvellement Kerfy Studio le 15 (pro + facture).\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    Response::builder()
+                        .status(200)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(sse))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a1 = l1.local_addr().unwrap();
+    let s1 = tokio::spawn(async move { axum::serve(l1, mock1).await.unwrap() });
+
+    let tmp1 = tempfile::tempdir().unwrap();
+    let (cfg1, agent1) = make_test_place(&tmp1, &format!("http://{a1}/v1"), "test-model");
+    let db1_path = profile::resolve_profile_dir(&cfg1, &agent1).0;
+    let rt1 = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg1)));
+    let sid1 = rt1.create_session(&agent1, "SteerTool").unwrap();
+    let rid1 = rt1
+        .start_run(&agent1, json!("Quand le forfait Claude Ultra est-il renouvelé ?"), &sid1, None, None, None)
+        .unwrap();
+    // Send 3 rapid clarifications while step 0 / tool is in flight
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    rt1.steer_run(&rid1, "Kerfy studio").unwrap();
+    rt1.steer_run(&rid1, "côté pro").unwrap();
+    rt1.steer_run(&rid1, "facture décembre").unwrap();
+
+    let (st1, evs1) = wait_events(&rt1, &rid1).await;
+    assert_eq!(st1.get("status"), Some(&json!("completed")), "must complete cleanly without not_processed");
+    assert!(evs1.iter().any(|(k, _)| k == "run.completed"));
+    assert!(!evs1.iter().any(|(k, _)| k == "run.cancelled" || k == "run.interrupted"));
+    let second_call_msgs = &seen_msgs_1.lock().unwrap()[1];
+    let oob_msgs: Vec<&Value> = second_call_msgs
+        .iter()
+        .filter(|m| m.get("role") == Some(&json!("user")) && m.get("content").and_then(Value::as_str).unwrap_or("").contains("OUT-OF-BAND"))
+        .collect();
+    assert_eq!(oob_msgs.len(), 1, "3 rapid clarifications must coalesce into ONE single user message");
+    let oob_text = oob_msgs[0]["content"].as_str().unwrap();
+    assert!(oob_text.contains("Kerfy studio") && oob_text.contains("côté pro") && oob_text.contains("facture décembre"));
+    // Verify SQLite stores the exact Hermes steer marker so `threads/timeline.rs` flags `added_during_run: true`
+    let db1 = StateDb::open(&db1_path).unwrap();
+    let stored1 = db1.load_active_messages(&sid1).unwrap();
+    let added_rows: Vec<_> = stored1
+        .iter()
+        .filter(|m| m.role == "user")
+        .filter_map(|m| m.content.as_deref().and_then(crate::threads::timeline::person_said))
+        .filter(|(_, added)| *added)
+        .collect();
+    assert_eq!(added_rows.len(), 1, "SQLite must hold ONE coalesced user clarification flagged added_during_run");
+    assert!(added_rows[0].0.contains("Kerfy studio") && added_rows[0].0.contains("facture décembre"));
+    s1.abort();
+
+    // -------------------------------------------------------------------------
+    // Scenario 2: Addition during a streaming reply (no tool calls) -> folded into SAME turn!
+    // -------------------------------------------------------------------------
+    let calls_2 = Arc::new(AtomicUsize::new(0));
+    let seen_msgs_2: Arc<std::sync::Mutex<Vec<Vec<Value>>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let c2 = calls_2.clone();
+    let sm2 = seen_msgs_2.clone();
+    let mock2 = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let c2 = c2.clone();
+            let sm2 = sm2.clone();
+            async move {
+                if body.get("stream") != Some(&json!(true)) {
+                    return Response::builder()
+                        .status(200)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"choices":[{"message":{"content":"Titre test"}}]}"#))
+                        .unwrap();
+                }
+                let n = c2.fetch_add(1, Ordering::SeqCst);
+                if let Some(arr) = body.get("messages").and_then(Value::as_array) {
+                    sm2.lock().unwrap().push(arr.clone());
+                }
+                if n == 0 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Je vais regarder.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    Response::builder()
+                        .status(200)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(sse))
+                        .unwrap()
+                } else {
+                    let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Côté Kerfy Studio : renouvellement le 15.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    Response::builder()
+                        .status(200)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(sse))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a2 = l2.local_addr().unwrap();
+    let s2 = tokio::spawn(async move { axum::serve(l2, mock2).await.unwrap() });
+
+    let tmp2 = tempfile::tempdir().unwrap();
+    let (cfg2, agent2) = make_test_place(&tmp2, &format!("http://{a2}/v1"), "test-model");
+    let rt2 = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg2)));
+    let sid2 = rt2.create_session(&agent2, "SteerStream").unwrap();
+    let rid2 = rt2.start_run(&agent2, json!("Forfait Claude ?"), &sid2, None, None, None).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    rt2.steer_run(&rid2, "Kerfy studio").unwrap();
+
+    let (st2, evs2) = wait_events(&rt2, &rid2).await;
+    assert_eq!(st2.get("status"), Some(&json!("completed")));
+    assert_eq!(calls_2.load(Ordering::SeqCst), 2, "mid-stream clarification must trigger 2nd LLM call in SAME turn");
+    assert_eq!(st2.get("output").and_then(Value::as_str), Some("Côté Kerfy Studio : renouvellement le 15."));
+    assert!(!evs2.iter().any(|(k, _)| k == "run.cancelled"));
+    s2.abort();
+
+    // -------------------------------------------------------------------------
+    // Scenario 3: Addition right at the end of the turn (max_turns=1) -> clean `pending_steer` on `run.completed`!
+    // -------------------------------------------------------------------------
+    let mock3 = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async move {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Première réponse.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            Response::builder()
+                .status(200)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from(sse))
+                .unwrap()
+        }),
+    );
+    let l3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a3 = l3.local_addr().unwrap();
+    let s3 = tokio::spawn(async move { axum::serve(l3, mock3).await.unwrap() });
+
+    let tmp3 = tempfile::tempdir().unwrap();
+    let (cfg3, agent3) = make_test_place(&tmp3, &format!("http://{a3}/v1"), "test-model");
+    // Cap max_turns to 1 so the turn cannot absorb the late steer in-turn and must hand it off via `pending_steer`.
+    let pdir3 = profile::resolve_profile_dir(&cfg3, &agent3).0;
+    let cy3 = std::fs::read_to_string(pdir3.join("config.yaml")).unwrap();
+    std::fs::write(pdir3.join("config.yaml"), format!("{cy3}\nagent:\n  max_turns: 1\n")).unwrap();
+    let rt3 = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg3)));
+    let sid3 = rt3.create_session(&agent3, "SteerEnd").unwrap();
+    let rid3 = rt3.start_run(&agent3, json!("Question"), &sid3, None, None, None).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    rt3.steer_run(&rid3, "Précision de dernière seconde").unwrap();
+
+    let (st3, evs3) = wait_events(&rt3, &rid3).await;
+    assert_eq!(st3.get("status"), Some(&json!("completed")));
+    let completed3 = evs3.iter().find(|(k, _)| k == "run.completed").expect("run.completed");
+    assert_eq!(
+        completed3.1.get("pending_steer").and_then(Value::as_str),
+        Some("Précision de dernière seconde"),
+        "late steer at turn end must be emitted in `pending_steer` so msg_queue launches next turn immediately"
+    );
+    s3.abort();
+
+    // -------------------------------------------------------------------------
+    // Scenario 5: Real user Stop after an addition -> `run.cancelled` with NO `pending_steer`!
+    // -------------------------------------------------------------------------
+    let mock5 = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async move {
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Trop tard\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            Response::builder()
+                .status(200)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from(sse))
+                .unwrap()
+        }),
+    );
+    let l5 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a5 = l5.local_addr().unwrap();
+    let s5 = tokio::spawn(async move { axum::serve(l5, mock5).await.unwrap() });
+
+    let tmp5 = tempfile::tempdir().unwrap();
+    let (cfg5, agent5) = make_test_place(&tmp5, &format!("http://{a5}/v1"), "test-model");
+    let rt5 = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg5)));
+    let sid5 = rt5.create_session(&agent5, "SteerStop").unwrap();
+    let rid5 = rt5.start_run(&agent5, json!("Question"), &sid5, None, None, None).unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    rt5.steer_run(&rid5, "Kerfy studio").unwrap();
+    rt5.stop_run(&rid5).unwrap();
+
+    let (st5, evs5) = wait_events(&rt5, &rid5).await;
+    assert_eq!(st5.get("status"), Some(&json!("cancelled")));
+    let cancelled5 = evs5.iter().find(|(k, _)| k == "run.cancelled").expect("run.cancelled");
+    assert!(
+        cancelled5.1.get("pending_steer").is_none(),
+        "real Stop after an addition must cancel cleanly with NO pending_steer"
+    );
+    s5.abort();
+}

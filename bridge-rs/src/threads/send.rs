@@ -1016,7 +1016,13 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
         .as_deref()
         .filter(|r| !body.after && !held && body.attachments.is_empty() && own_turn(r) && !restarting(r))
     {
-        if author.is_none() && state.hub.subscription(&agent.name, run).is_some_and(|sub| !sub.acted()) {
+        // 1.3 (Rust agent runtime, 11-12g): the Rust engine owns its turn loop and integrates mid-turn
+        // clarifications directly into the same turn (or cleanly hands off via `pending_steer` at turn end).
+        // Never cancel/restart a Rust turn (`interrupt` produced `not_processed` / « renvoie-la » notices).
+        if !config.hermes.rust_agent
+            && author.is_none()
+            && state.hub.subscription(&agent.name, run).is_some_and(|sub| !sub.acted())
+        {
             // the turn did nothing yet (it thinks, writes, reads): stopped and started again with these words too, for
             // one answer to both (turn_restart.rs); Hermes' steer would only reach it after a tool call
             waited = Some(crate::live_brief::message_notes(state, agent, tip, &words, &body.kinds).await);

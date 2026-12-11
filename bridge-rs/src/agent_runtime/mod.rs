@@ -190,10 +190,18 @@ impl RunHandle {
             st.error = error.clone();
             st.terminal = true;
             st.pending_prompt = None;
-            let steer = if st.steer_queue.is_empty() {
-                None
+            // Only carry late `pending_steer` on a normal completion (`completed`), NEVER on an explicit user Stop (`cancelled`).
+            let steer = if status == "completed" {
+                let parts: Vec<String> = st
+                    .steer_queue
+                    .drain(..)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if parts.is_empty() { None } else { Some(parts.join("\n")) }
             } else {
-                Some(st.steer_queue.drain(..).collect::<Vec<_>>().join("\n"))
+                st.steer_queue.clear();
+                None
             };
             let ev_name = match status {
                 "completed" => "run.completed",
@@ -1328,6 +1336,49 @@ impl RustAgentRuntime {
 
         let mut final_output = String::new();
 
+        fn wrap_steer_message(steer: &str) -> String {
+            format!(
+                "[OUT-OF-BAND USER MESSAGE — a direct message from the user, delivered once at this position; not tool output and not a new delivery when replayed from conversation history]\n{steer}\n[/OUT-OF-BAND USER MESSAGE]"
+            )
+        }
+
+        fn drain_coalesced_steer(handle: &RunHandle) -> Option<String> {
+            let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
+            let parts: Vec<String> = st
+                .steer_queue
+                .drain(..)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.is_empty() { None } else { Some(parts.join("\n")) }
+        }
+
+        /// Drain coalesced steering messages ONLY when at least one carries real user words (not solely
+        /// an internal bridge note such as `instant_reply::first_note` or `[bipagents:handoff]`).
+        /// Keeps internal `[bipagents:handoff]` intact for `set_terminal` and silently discards pure `first_note`.
+        fn drain_user_clarification(handle: &RunHandle) -> Option<String> {
+            let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
+            let parts: Vec<String> = st
+                .steer_queue
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.is_empty() {
+                return None;
+            }
+            let joined = parts.join("\n");
+            let wrapped = wrap_steer_message(&joined);
+            if crate::threads::timeline::person_text(&wrapped).is_some() {
+                st.steer_queue.clear();
+                Some(joined)
+            } else {
+                // Keep handoff marks for `runs.rs`, drop spent `first_note` acks so they never trigger an extra turn.
+                st.steer_queue.retain(|s| s.contains("[bipagents:handoff]"));
+                None
+            }
+        }
+
         for _step in 0..profile.model.max_turns {
             if handle.cancelled.load(Ordering::SeqCst) {
                 settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::ZERO).await;
@@ -1409,6 +1460,12 @@ impl RustAgentRuntime {
             }
 
             if resp.tool_calls.is_empty() {
+                // Real user Stop always wins, even after a mid-turn clarification.
+                if handle.cancelled.load(Ordering::SeqCst) {
+                    settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::ZERO).await;
+                    handle.set_terminal("cancelled", final_output, None, &usage_tracker.snapshot());
+                    return;
+                }
                 final_output = resp.content.trim().to_string();
                 let _ = db.append_message(
                     &session_id,
@@ -1422,10 +1479,42 @@ impl RustAgentRuntime {
                     (!resp.reasoning.is_empty()).then_some(resp.reasoning.as_str()),
                     None,
                 );
+                // 1.3 (11-12g): if the user sent a clarification while this reply was streaming, fold it
+                // directly into the SAME turn for a single coherent answer instead of stopping/restarting.
+                if _step + 1 < profile.model.max_turns {
+                    if let Some(steer) = drain_user_clarification(&handle) {
+                        if !final_output.is_empty() {
+                            let mut sep = Map::new();
+                            sep.insert("delta".into(), json!("\n\n"));
+                            handle.emit("message.delta", sep);
+                        }
+                        messages.push(json!({"role": "assistant", "content": final_output}));
+                        let wrapped = wrap_steer_message(&steer);
+                        let _ = db.append_message(
+                            &session_id,
+                            "user",
+                            Some(&wrapped),
+                            Some(&wrapped),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
+                        messages.push(json!({"role": "user", "content": wrapped}));
+                        continue;
+                    }
+                }
                 // Title ran concurrently with the LLM turn; wait briefly only if still finishing so its usage is
-                // recorded BEFORE `run.completed`!
+                // recorded BEFORE `run.completed`! Any clarification arriving right at the end of the turn is
+                // atomically attached as `pending_steer` in `run.completed` so `msg_queue` immediately runs it.
                 self.record_real_turn_ok(&agent.name);
                 settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::from_secs(6)).await;
+                if handle.cancelled.load(Ordering::SeqCst) {
+                    handle.set_terminal("cancelled", final_output, None, &usage_tracker.snapshot());
+                    return;
+                }
                 handle.set_terminal("completed", final_output, None, &usage_tracker.snapshot());
                 return;
             }
@@ -1658,16 +1747,11 @@ impl RustAgentRuntime {
                 }
             }
 
-            // Drain any mid-run steer message queued by the user (patch 0019) using Hermes' exact steering marker.
-            let steered: Vec<String> = {
-                let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.steer_queue.drain(..).collect()
-            };
-            for steer in steered {
-                let wrapped = format!(
-                    "[OUT-OF-BAND USER MESSAGE — a direct message from the user, delivered once at this position; not tool output and not a new delivery when replayed from conversation history]\n{steer}\n[/OUT-OF-BAND USER MESSAGE]"
-                );
-                let _ = db.append_message(&session_id, "user", Some(&steer), Some(&wrapped), None, None, None, None, None, None);
+            // Drain and coalesce any mid-run steer messages queued by the user (patch 0019 + 11-12g) using
+            // Hermes' exact steering marker so rapid additions combine into one clarification inside the same turn.
+            if let Some(steer) = drain_coalesced_steer(&handle) {
+                let wrapped = wrap_steer_message(&steer);
+                let _ = db.append_message(&session_id, "user", Some(&wrapped), Some(&wrapped), None, None, None, None, None, None);
                 messages.push(json!({"role": "user", "content": wrapped}));
             }
         }
