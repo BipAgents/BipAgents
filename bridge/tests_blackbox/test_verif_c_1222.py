@@ -305,23 +305,37 @@ def test_c2_a17_tell_task_restarts_immediately_when_run_just_finished_before_pol
     assert not made["isError"], text_of(made)
     [job] = tasks(bridge)
     run_id = job["run_id"]
-    # Hermes already finished this run, so steer returns 409, while disk still says "running" (poll is 30s!)
+    # Hermes already finished this run, while disk still says "running" (poll is 30s!).
+    # D2 (c4): a transient 500 on /steer must NOT trigger immediate restart; only a real 409 (run already finished)
+    # must detect the ended run immediately and restart the task.
     fakes.hermes.run_info[run_id] = {"status": "completed", "output": REPORT_DONE, "usage": fakes.hermes.run_usage}
     orig_handle = fakes.hermes.handle
+    steer_status = {"code": 500}
 
     async def fail_steer_on_finished(seen):
         if seen.method == "POST" and seen.path.rstrip("/").endswith(f"/runs/{run_id}/steer"):
-            return JSONResponse({"detail": "run already completed"}, status_code=409)
+            return JSONResponse({"detail": "steer failed"}, status_code=steer_status["code"])
         return await orig_handle(seen)
 
     fakes.hermes.handle = fail_steer_on_finished
-    t0 = time.monotonic()
-    told = call(bridge, "tell_task", {"id": job["id"], "text": "Ajoute aussi un message d'anniversaire."},
-                session="api_main")
-    elapsed = time.monotonic() - t0
-    fakes.hermes.handle = orig_handle
+    try:
+        # 1. Transient 500 must NOT be treated as a finished-run 409.
+        told_500 = call(bridge, "tell_task", {"id": job["id"], "text": "Ajoute un mot."}, session="api_main")
+        assert "Not passed on" in text_of(told_500), text_of(told_500)
+        assert "started again" not in text_of(told_500), text_of(told_500)
+        assert tasks(bridge)[0]["run_id"] == run_id, "500 on /steer must not settle or restart the running task"
+
+        # 2. Real 409 (run already completed) detects the ended run immediately and restarts.
+        steer_status["code"] = 409
+        t0 = time.monotonic()
+        told = call(bridge, "tell_task", {"id": job["id"], "text": "Ajoute aussi un message d'anniversaire."},
+                    session="api_main")
+        elapsed = time.monotonic() - t0
+    finally:
+        fakes.hermes.handle = orig_handle
     assert not told["isError"], text_of(told)
     assert "started again" in text_of(told), text_of(told)
+    assert tasks(bridge)[0]["run_id"] != run_id, "409 on /steer must restart on a new run"
     assert elapsed < 10.0, f"tell_task waited too long ({elapsed:.1f}s)"
 
 

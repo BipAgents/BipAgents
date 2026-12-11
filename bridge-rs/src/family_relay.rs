@@ -186,10 +186,14 @@ fn token_of(entry: &Dict) -> Option<&str> {
 /// Where this bridge calls a linked household: its address, or this bridge's loopback listener for a household that
 /// pulls, or one reached through Kerfy Studio's relay (family_rendezvous.rs).
 pub fn reach_url(entry: &Dict) -> String {
-    if let (Some(token), Some(port)) = (token_of(entry), PORT.get()) {
+    reach_url_with_port(entry, PORT.get().copied())
+}
+
+fn reach_url_with_port(entry: &Dict, port: Option<u16>) -> String {
+    if let (Some(token), Some(port)) = (token_of(entry), port) {
         return format!("http://127.0.0.1:{port}/{token}");
     }
-    if let (Some(route), Some(port)) = (crate::family_rendezvous::route_of(entry), PORT.get()) {
+    if let (Some(route), Some(port)) = (crate::family_rendezvous::route_of(entry), port) {
         return format!("http://127.0.0.1:{port}/{route}");
     }
     entry.get("url").map(crate::py::py_str).unwrap_or_default()
@@ -566,14 +570,15 @@ mod tests {
     fn a_relayed_household_is_reached_through_the_loopback_listener() {
         let mut entry = Dict::new();
         entry.insert("url".into(), json!("http://100.101.102.103:8642"));
-        assert_eq!(reach_url(&entry), "http://100.101.102.103:8642");
+        assert_eq!(reach_url_with_port(&entry, None), "http://100.101.102.103:8642");
+        assert_eq!(reach_url_with_port(&entry, Some(4321)), "http://100.101.102.103:8642");
         assert!(!relayed(&entry) && !pulls(&entry));
         entry.insert("relay".into(), json!("short"));
         assert!(!relayed(&entry));
         entry.insert("relay".into(), json!(new_token()));
         assert!(relayed(&entry));
-        let _ = PORT.set(4321);
-        assert!(reach_url(&entry).starts_with("http://127.0.0.1:4321/"));
+        assert_eq!(reach_url_with_port(&entry, None), "http://100.101.102.103:8642");
+        assert!(reach_url_with_port(&entry, Some(4321)).starts_with("http://127.0.0.1:4321/"));
         assert!(kept("authorization") && !kept("host") && !kept("x-bip-relay-status"));
     }
 

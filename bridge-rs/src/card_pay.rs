@@ -520,7 +520,9 @@ fn nobody_holds(state: &AppState, agent: &str) {
     person_holds(agent, false);
     state.desktop_control.lock().unwrap_or_else(|e| e.into_inner()).insert(agent.to_string(), false);
     // its token too (fix review 11/11, 4th check): never reused for the person's hold at this payment's end
-    let _ = std::fs::remove_file(crate::browsers::folder(&state.config(), agent).join(crate::browsers::HOLD_TOKEN));
+    let config = state.config();
+    let _ = std::fs::remove_file(crate::browsers::folder(&config, agent).join(crate::browsers::HOLD_TOKEN));
+    crate::browsers::unmark_bureau_hold(&config, agent);
 }
 
 /// The token the person's live view shows to reach the page while a payment holds the browser and they took it
@@ -3431,5 +3433,26 @@ mod tests {
     fn a_page_moves_on_when_its_address_does() {
         assert_eq!(page_of("https://a.example/pay#step2"), "https://a.example/pay");
         assert_ne!(page_of("https://a.example/done"), page_of("https://a.example/pay"));
+    }
+
+    #[test]
+    fn c4_nobody_holds_clears_bureau_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        config.browser.root = dir.path().join("browsers").to_string_lossy().into_owned();
+        let folder = crate::browsers::folder(&config, "vie");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(crate::browsers::HOLD_TOKEN), "abc123").unwrap();
+        crate::browsers::mark_bureau_hold(&config, "vie");
+        assert!(crate::browsers::bureau_held(&config, "vie"));
+
+        let state = crate::app::AppState(Arc::new(crate::app::Services::new(config.clone()).unwrap()));
+        nobody_holds(&state, "vie");
+        assert!(!folder.join(crate::browsers::HOLD_TOKEN).exists());
+        assert!(
+            !folder.join(crate::browsers::BUREAU_HOLD).exists(),
+            "nobody_holds must clear hold.bureau alongside hold.token"
+        );
     }
 }
