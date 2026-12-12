@@ -61,6 +61,28 @@ impl std::fmt::Debug for StreamInterruptHandle {
     }
 }
 
+/// A slow provider can take seconds even to send HTTP headers. Register the
+/// waiter before checking the flag so Stop cannot land in between.
+async fn send_or_stop(
+    request: reqwest::RequestBuilder,
+    interrupt: Option<&StreamInterruptHandle>,
+) -> Result<Option<reqwest::Response>, reqwest::Error> {
+    let Some(h) = interrupt else { return request.send().await.map(Some) };
+    let pending = request.send();
+    tokio::pin!(pending);
+    loop {
+        let notified = h.wake.notified();
+        if (h.check)() == StreamInterrupt::Cancelled {
+            return Ok(None);
+        }
+        tokio::select! {
+            biased;
+            _ = notified => continue,
+            response = &mut pending => return response.map(Some),
+        }
+    }
+}
+
 async fn next_chunk_or_interrupt<S>(
     stream: &mut S,
     interrupt: Option<&StreamInterruptHandle>,
@@ -73,12 +95,12 @@ where
         return Ok(stream.next().await);
     };
     loop {
+        let notified = h.wake.notified();
         match (h.check)() {
             StreamInterrupt::Cancelled => return Err(StreamInterrupt::Cancelled),
             StreamInterrupt::UserSteer if allow_steer_cut => return Err(StreamInterrupt::UserSteer),
             _ => {}
         }
-        let notified = h.wake.notified();
         tokio::pin!(notified);
         tokio::select! {
             biased;
@@ -90,7 +112,7 @@ where
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LlmResponse {
     pub content: String,
     pub reasoning: String,
@@ -507,7 +529,10 @@ where
     if !endpoint.api_key.is_empty() {
         req = req.header("Authorization", format!("Bearer {}", endpoint.api_key));
     }
-    let resp = req.send().await.map_err(|e| format!("openai responses request failed: {e}"))?;
+    let Some(resp) = send_or_stop(req, opts.stream_interrupt.as_ref()).await
+        .map_err(|e| format!("openai responses request failed: {e}"))? else {
+        return Ok(LlmResponse { interrupted_by_cancel: true, ..Default::default() });
+    };
     let status = resp.status();
     if !status.is_success() {
         let err = resp.text().await.unwrap_or_default();
@@ -770,7 +795,10 @@ where
             .header("anthropic-beta", "prompt-caching-2024-07-31");
     }
 
-    let resp = req.send().await.map_err(|e| format!("anthropic request failed: {e}"))?;
+    let Some(resp) = send_or_stop(req, opts.stream_interrupt.as_ref()).await
+        .map_err(|e| format!("anthropic request failed: {e}"))? else {
+        return Ok(LlmResponse { interrupted_by_cancel: true, ..Default::default() });
+    };
     let status = resp.status();
     if !status.is_success() {
         let err_text = resp.text().await.unwrap_or_default();
@@ -1000,7 +1028,10 @@ where
         req = req.header("Authorization", format!("Bearer {}", endpoint.api_key));
     }
 
-    let resp = req.send().await.map_err(|e| format!("model request failed: {e}"))?;
+    let Some(resp) = send_or_stop(req, opts.stream_interrupt.as_ref()).await
+        .map_err(|e| format!("model request failed: {e}"))? else {
+        return Ok(LlmResponse { interrupted_by_cancel: true, ..Default::default() });
+    };
     let status = resp.status().as_u16();
     if status != 200 {
         let body = resp.text().await.unwrap_or_default();
@@ -1382,7 +1413,7 @@ where
 
 /// Fallback deterministic short title from the person's first message when the title model returns a bad/trivial title.
 fn fallback_title_from_message(clean: &str) -> Option<String> {
-    let flat = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat = crate::threads::timeline::title_text(clean)?;
     if flat.is_empty() {
         return None;
     }
@@ -1442,6 +1473,9 @@ pub fn sanitize_generated_title(raw: &str, fallback_msg: &str) -> Option<String>
     let word_count = cand.split_whitespace().count();
     let is_bad = cand.is_empty()
         || !cand.chars().any(char::is_alphabetic)
+        || crate::threads::timeline::has_machinery(&cand)
+        || low.starts_with("bip tip")
+        || low.starts_with("bip:tip")
         || TRIVIAL.contains(&low.as_str())
         || ANSWER_PREFIXES.iter().any(|p| low.starts_with(p))
         || cand.contains('?')
@@ -1463,10 +1497,9 @@ pub async fn generate_title(
     endpoint: &ModelEndpoint,
     first_user_msg: &str,
 ) -> (Option<String>, Option<CallUsage>) {
-    let clean = super::state_db::strip_bip_now_prefix(first_user_msg);
-    if clean.is_empty() {
+    let Some(clean) = crate::threads::timeline::title_text(first_user_msg) else {
         return (None, None);
-    }
+    };
     let snippet: String = clean.chars().take(400).collect();
     let msgs = vec![
         json!({

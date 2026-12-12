@@ -41,10 +41,16 @@ pub fn lock(folder: &Path) -> std::io::Result<ProfileLock> {
     if !folder.is_dir() {
         return Ok(ProfileLock(None));
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let file = options.open(folder.join(LOCK_FILE))?;
+    let file = if COEXIST_HOMES.read().unwrap_or_else(|e| e.into_inner()).iter().any(|home| folder.starts_with(home)) {
+        // Keep the lock between bridge writers without adding a file to a
+        // profile that belongs to the person's own Hermes.
+        std::fs::File::open(folder)?
+    } else {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.open(folder.join(LOCK_FILE))?
+    };
     let deadline = Instant::now() + LOCK_WAIT;
     loop {
         match file.try_lock() {

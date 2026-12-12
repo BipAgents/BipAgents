@@ -934,6 +934,7 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
             None => LONG_TEXT_NOTE.to_string(),
         });
     }
+    crate::handback::note_person_language(&state.config(), agent, &body.text);
     // C2: If the Rust engine opened this agent's state.db in read-only mode (unknown newer Hermes schema),
     // reject cleanly BEFORE creating a thread, calling `tip_of`, or inserting a `thread_sends` row
     // (so NO `not_sent` ghost is left behind and NO raw English HTTP 502 is shown!).

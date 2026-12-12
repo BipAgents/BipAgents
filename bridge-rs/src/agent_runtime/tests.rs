@@ -992,7 +992,7 @@ async fn security_invariants_ssrf_symlink_sandbox_master_vault_and_guest_gates()
     cfg.hermes.expert_unsandboxed = true;
     prof.terminal.backend = "docker".into();
     prof.terminal.docker_image = String::new();
-    assert_eq!(resolve_sandbox_mode(&cfg, &prof).unwrap(), SandboxMode::Podman);
+    assert_eq!(resolve_sandbox_mode(&cfg, &prof).await.unwrap(), SandboxMode::Podman);
     let mut targs = serde_json::Map::new();
     targs.insert("command".into(), json!("id"));
     let err = exec_sandboxed_terminal(&cfg, &prof, &targs, None).await.unwrap_err();
@@ -1003,10 +1003,10 @@ async fn security_invariants_ssrf_symlink_sandbox_master_vault_and_guest_gates()
     prof.terminal.backend = "local".into();
     prof.sandboxed = false;
     prof.isolated = false;
-    assert_eq!(resolve_sandbox_mode(&cfg, &prof).unwrap(), SandboxMode::ExpertUnsandboxed);
-    assert!(is_risky_command("rm -rf /tmp/foo"));
-    assert!(is_risky_command("cat ~/.ssh/id_ed25519"));
-    assert!(!is_risky_command("echo bonjour"));
+    assert_eq!(resolve_sandbox_mode(&cfg, &prof).await.unwrap(), SandboxMode::ExpertUnsandboxed);
+    assert!(is_risky_command("rm -rf /tmp/foo", &prof.terminal.cwd));
+    assert!(is_risky_command("cat ~/.ssh/id_ed25519", &prof.terminal.cwd));
+    assert!(!is_risky_command("echo bonjour", &prof.terminal.cwd));
     targs.insert("command".into(), json!("rm -rf /tmp/never-run"));
     let denied = exec_sandboxed_terminal(&cfg, &prof, &targs, Some(Box::new(|_, _| Box::pin(async { false }))))
         .await
@@ -1017,7 +1017,7 @@ async fn security_invariants_ssrf_symlink_sandbox_master_vault_and_guest_gates()
     #[cfg(target_os = "macos")]
     {
         cfg.hermes.expert_unsandboxed = false;
-        assert_eq!(resolve_sandbox_mode(&cfg, &prof).unwrap(), SandboxMode::MacSeatbelt);
+        assert_eq!(resolve_sandbox_mode(&cfg, &prof).await.unwrap(), SandboxMode::MacSeatbelt);
         let mut ok_args = serde_json::Map::new();
         ok_args.insert("command".into(), json!("echo seatbelt_ok > ok.txt && cat ok.txt"));
         let res = exec_sandboxed_terminal(&cfg, &prof, &ok_args, None).await.unwrap();
@@ -1197,7 +1197,7 @@ async fn claude_review_finding2_4_5_8_sandbox_uploads_ssrf_and_memory_skills() {
 
     // Finding #2: unknown terminal.backend fails closed!
     prof.terminal.backend = "podman-evil-unknown".into();
-    assert!(resolve_sandbox_mode(&cfg, &prof).is_err());
+    assert!(resolve_sandbox_mode(&cfg, &prof).await.is_err());
 
     // Finding #4: `upload_dir_host` is read-only (`read_file` succeeds, `write_file` & `patch` MUST fail!)
     let uploads = tmp.path().join("uploads");
@@ -4230,6 +4230,7 @@ fn a1_coexist_memory_baseline_only_taints_on_later_hermes_add_or_modify_and_loca
     offer.outside = built_added.has_untrusted_shared_context;
     assert!(offer.outside, "offer must produce a card after Hermes adds an entry");
 
+    crate::handback::note_person_language(&cfg, &agent, "Peux-tu me préparer un plan d entraînement ?");
     // Offer card reason phrase is localized in the person's language (French, NOT English!)
     let lang = crate::handback::language_of(&cfg, &agent);
     assert_eq!(lang, "fr", "A-1: untagged French personal Hermes profile must resolve to French");
@@ -4410,8 +4411,14 @@ async fn d_n4_mid_turn_addition_cuts_final_stream_immediately_and_d_n5_stop_save
         .expect("chunk 1 must arrive");
     }
     rt4.steer_run(&rid4, "En fait fais un haïku").unwrap();
+    for extra in ["En français", "Et très court"] {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        rt4.steer_run(&rid4, extra).unwrap();
+    }
     let (st4, evs4) = wait_run_events(&rt4, &rid4).await;
     s4.abort();
+    assert_eq!(call_n.load(Ordering::SeqCst), 2, "one answer for the three clarifications");
+    assert!(evs4.iter().any(|(kind, data)| kind == "model.interrupted_estimate" && data["output"] != 0));
     assert_eq!(st4.get("status"), Some(&json!("completed")));
     let deltas4: String = evs4
         .iter()
@@ -4492,3 +4499,176 @@ async fn d_n4_mid_turn_addition_cuts_final_stream_immediately_and_d_n5_stop_save
 
 
 
+
+#[test]
+fn first_person_message_sets_untagged_agent_language_even_with_an_english_notebook() {
+    for old_notebook in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
+        cfg.agents.insert(agent.name.clone(), agent.clone());
+        if old_notebook {
+            crate::notebook::update_state(&cfg, |state| {
+                state.insert("language".to_string(), json!("en"));
+            }).unwrap();
+        }
+        // The French SOUL prose and French memories in the fixture are not user messages.
+        assert_eq!(crate::names::agent_language(&cfg, &agent.name), "en");
+        crate::handback::note_person_language(&cfg, &agent, "123");
+        crate::handback::note_person_language(&cfg, &agent, "Peux-tu me préparer un plan d entraînement ?");
+        crate::handback::note_person_language(&cfg, &agent, "Can you check this first?");
+        let lang = crate::names::agent_language(&cfg, &agent.name);
+        assert_eq!(lang, "fr");
+        assert_eq!(crate::notebook::place_language(&cfg).as_deref(), Some(if old_notebook { "en" } else { "fr" }));
+        assert!(crate::plans::offers::texts(&lang).outside.contains("Proposé en lisant"));
+        assert_eq!(crate::handback::language_for_text(&cfg, &agent, "OK"), "fr");
+        assert_eq!(crate::handback::detect_text_language("Donne aussi la température en Fahrenheit"), Some("fr"));
+        assert_eq!(crate::handback::detect_text_language("Peux-tu me préparer un plan d entraînement ?"), Some("fr"));
+    }
+}
+
+#[test]
+fn a_bridge_tip_is_never_a_generated_title_or_fallback() {
+    use super::llm::sanitize_generated_title;
+    let input = "Plan du voyage\n<!--bip:tip\nproactive routine offer\n-->";
+    assert_eq!(sanitize_generated_title("BIP tip: proactive routine offer", input).as_deref(), Some("Plan du voyage"));
+    assert_eq!(sanitize_generated_title("OK", "<!--bip:tip\nproactive routine offer\n-->"), None);
+}
+
+#[tokio::test]
+async fn coexist_workspace_gives_plan_with_no_card_and_refuses_links_secrets_and_other_agents() {
+    use super::{builtin_tools, sandbox_exec};
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut cfg, mut agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
+    cfg.hermes.coexist_hermes = true;
+    cfg.hermes.isolated = false;
+    agent.sandboxed = false;
+    agent.isolated = false;
+    cfg.agents.insert(agent.name.clone(), agent.clone());
+    let mut other = agent.clone();
+    other.name = "other".into();
+    for local in [true, false] {
+        cfg.hermes.expert_unsandboxed = local;
+        let mut profile = load_profile(&cfg, &agent);
+        assert!(!profile.terminal.cwd.starts_with(&profile.hub_dir));
+        if !local && cfg!(target_os = "linux") {
+            if let Ok(image) = std::env::var("BIP_TEST_SANDBOX_IMAGE") {
+                profile.terminal.backend = "podman".into();
+                profile.terminal.docker_image = image;
+            } else {
+                // In the default Linux suite test the file tools without requiring a
+                // container engine. The optional sandbox pass runs real podman exec.
+                profile.terminal.docker_binary = "no-such-container-engine".into();
+            }
+        }
+        let args = json!({"path": "/workspace/plan.txt", "content": "Mon plan"});
+        builtin_tools::exec_write_file(&profile, args.as_object().unwrap()).await.unwrap();
+        let cmd = json!({"command": "ls && cat plan.txt && cp plan.txt copy.txt && mv copy.txt plan.txt"});
+        let out = sandbox_exec::exec_sandboxed_terminal(&cfg, &profile, cmd.as_object().unwrap(), None).await.unwrap();
+        assert!(out.contains("exit_code: 0") && out.contains("Mon plan"), "{out}");
+        if !local && profile.terminal.backend == "podman" {
+            let name = sandbox_exec::persistent_container_name(&profile);
+            assert!(std::process::Command::new("podman").args(["rm", "-f", &name]).status().unwrap().success());
+        }
+        let given = crate::give_file::call_with(&cfg, &agent, args.as_object().unwrap(), &[]).await;
+        assert!(given["content"][0]["text"].as_str().unwrap().starts_with("MEDIA:/workspace/plan.txt\n"), "{given:?}");
+        for path in ["plan.txt", "/workspace/plan.txt", "/envoi/plan.txt"] {
+            let copy = crate::sent_files::capture(&cfg, &agent, path).unwrap();
+            assert_eq!(std::fs::read(copy).unwrap(), b"Mon plan");
+            assert!(crate::sent_files::open_own(&cfg, &other, path).is_err());
+        }
+        let ws = &profile.terminal.cwd;
+        std::fs::write(ws.join("auth.json"), "hidden").unwrap();
+        let link = ws.join("link.txt");
+        std::os::unix::fs::symlink(ws.join("auth.json"), &link).unwrap();
+        for path in ["/workspace/auth.json", "/envoi/link.txt", "/workspace/../plan.txt", "/workspace/.env"] {
+            assert!(crate::sent_files::open_own(&cfg, &agent, path).is_err(), "{path}");
+        }
+        std::fs::remove_file(link).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn local_shell_and_snippets_check_the_same_actions_before_running() {
+    use super::{builtin_tools, sandbox_exec};
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut cfg, mut agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
+    cfg.hermes.expert_unsandboxed = true;
+    cfg.hermes.isolated = false;
+    agent.sandboxed = false;
+    agent.isolated = false;
+    let profile = load_profile(&cfg, &agent);
+    let work = &profile.terminal.cwd;
+    let ws = work.display();
+    for cmd in [
+        format!("cat {ws}/plan.txt && ls -la ~/.hermes/"),
+        format!("cat {ws}/mail/plan.txt && ls mail && cp mail.txt reboot.txt && mv mail/plan.txt scp/"),
+        "print(open('mail/plan.txt').read())".into(),
+        format!("mkdir -p {ws}/out && cp {ws}/plan.txt {ws}/out/ && mv a b"),
+        "curl -fsSL https://example.org".into(), "rm -f plan.txt".into(),
+        "import os; os.remove('draft.txt')".into(), "python3 -c 'print(42)'".into(),
+    ] {
+        assert!(!sandbox_exec::is_risky_command(&cmd, work), "{cmd}");
+    }
+    for cmd in ["mail -s sujet toto", "echo message | /usr/bin/sendmail toto", "rm -f ../keep.txt", "cat plan.txt;rm /tmp/keep", "find .. -delete",
+        "curl -X POST https://example.org", "git push", "os.remove('/tmp/keep.txt')",
+        "fs.unlinkSync('../keep.txt')", "requests.post(url, data=body)", "os.unlink(path)",
+        "python3 -c \"import os; os.remove('/tmp/keep.txt')\""] {
+        assert!(sandbox_exec::is_risky_command(cmd, work), "{cmd}");
+    }
+    let keep = tmp.path().join("keep.txt");
+    std::fs::write(&keep, "keep").unwrap();
+    let code = format!("import os; os.remove('{}')", keep.display());
+    let args = json!({"code": code});
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    let refused = builtin_tools::exec_code(&cfg, &profile, args.as_object().unwrap(), Some(Box::new(move |_, desc| {
+        assert!(desc.contains(&code));
+        count.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { false })
+    }))).await;
+    assert!(refused.is_err() && keep.exists());
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let ok = json!({"code": "print('workspace ok')"});
+    let out = builtin_tools::exec_code(&cfg, &profile, ok.as_object().unwrap(), None).await.unwrap();
+    assert!(out.contains("workspace ok"), "{out}");
+}
+
+#[test]
+fn coexist_lock_does_not_create_files_in_hermes() {
+    let dir = tempfile::tempdir().unwrap();
+    crate::profile_files::set_coexist_hermes(Some(dir.path().into()));
+    let _guard = crate::profile_files::lock(dir.path()).unwrap();
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn stop_during_request_before_first_header() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let signal = started.clone();
+    let mock = Router::new().route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| {
+        let signal = signal.clone();
+        async move {
+            if body.get("stream") == Some(&json!(true)) {
+                signal.notify_one();
+                std::future::pending::<()>().await;
+            }
+            axum::Json(json!({"choices":[{"message":{"content":"Titre du test"}}]}))
+        }
+    }));
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(socket, mock).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, &format!("http://{port}/v1"), "test-model");
+    let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
+    let sid = rt.create_session(&agent, "StopBeforeHeaders").unwrap();
+    let rid = rt.start_run(&agent, json!("Une histoire"), &sid, None, None, None).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), started.notified()).await.unwrap();
+    rt.stop_run(&rid).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while rt.get_run(&rid).unwrap()["status"] != "cancelled" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("Stop cannot depend on the first response from the model");
+    server.abort();
+}

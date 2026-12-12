@@ -52,6 +52,8 @@ pub struct SkillMeta {
 pub struct TerminalSpec {
     pub backend: String,
     pub docker_binary: String,
+    /// One asynchronous image check per loaded turn, shared by concurrent tools.
+    pub(super) image_available: std::sync::Arc<tokio::sync::OnceCell<bool>>,
     pub docker_image: String,
     pub docker_volumes: Vec<String>,
     pub docker_extra_args: Vec<String>,
@@ -108,6 +110,29 @@ pub struct LoadedProfile {
     pub compression_threshold_chars: usize,
     /// Recent user turns preserved verbatim on compaction (honors `compression.protect_last_n`, default 4).
     pub compression_protect_last_n: usize,
+}
+
+/// A distinct, bridge-owned folder for each adopted agent. Encoding also keeps
+/// case-sensitive agent IDs distinct on a case-insensitive filesystem.
+pub(crate) fn coexist_workspace(data: &Path, agent: &str) -> PathBuf {
+    data.join("workspaces").join(hex::encode(agent))
+}
+
+impl LoadedProfile {
+    pub(crate) fn workspace(&self) -> std::io::Result<crate::beneath::Dir> {
+        if self.coexist_hermes {
+            // Refuse a symlink even in the workspace root itself.
+            let data = crate::beneath::Dir::open_or_make(&self.data_dir)?;
+            let relative = self.terminal.cwd.strip_prefix(&self.data_dir).map_err(std::io::Error::other)?;
+            return data.make_dirs(relative, Some(0o700));
+        }
+        crate::beneath::Dir::open_or_make(&self.terminal.cwd)
+    }
+
+    pub(crate) fn outbox_alias(&self) -> bool {
+        self.coexist_hermes && !self.terminal.docker_volumes.iter()
+            .any(|spec| spec.split(':').nth(1) == Some("/envoi"))
+    }
 }
 
 /// Resolves the agent's profile directory on disk (identical to `agents_admin::profile_folder`: honors
@@ -741,7 +766,11 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
         .unwrap_or_else(|| "podman".into());
     let docker_image = pick_str(&["terminal", "docker_image"])
         .unwrap_or_else(|| "localhost/bipagents-sandbox:latest".into());
-    let docker_volumes = string_list_at(&cfg, &["terminal", "docker_volumes"]);
+    let mut docker_volumes = string_list_at(&cfg, &["terminal", "docker_volumes"]);
+    if coexist_hermes {
+        // The container and file tools must point at the same bridge-owned workspace.
+        docker_volumes.retain(|v| v.split(':').nth(1) != Some("/workspace"));
+    }
     let docker_extra_args = string_list_at(&cfg, &["terminal", "docker_extra_args"]);
     let mut docker_env = BTreeMap::new();
     if let Some(emap) = cfg.get("terminal").and_then(|t| t.get("docker_env")).and_then(Value::as_object) {
@@ -776,8 +805,11 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
     let docker_memory = pick_str(&["terminal", "docker_memory"])
         .or_else(|| pick_str(&["terminal", "container_memory"]))
         .or_else(|| Some("512m".to_string()));
-    // Workspace is ALWAYS `<profile_dir>/workspace`; `upload_dir_host` is mounted read-only (never writable!).
-    let cwd = profile_dir.join("workspace");
+    let cwd = if coexist_hermes {
+        coexist_workspace(&data_dir_path, &agent.name)
+    } else {
+        profile_dir.join("workspace")
+    };
     let mut read_only_paths = Vec::new();
     if let Some(u) = agent.upload_dir_host.as_deref().filter(|s| !s.is_empty()) {
         read_only_paths.push(PathBuf::from(u));
@@ -786,6 +818,7 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
     let terminal = TerminalSpec {
         backend,
         docker_binary,
+        image_available: Default::default(),
         docker_image,
         docker_volumes,
         docker_extra_args,

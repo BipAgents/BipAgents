@@ -180,6 +180,23 @@ struct RunHandle {
 }
 
 impl RunHandle {
+    // After cutting the first stream, let a burst of corrections arrive before
+    // starting another answer. Stop always wins, and typing cannot defer forever.
+    async fn gather_additions(&self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let notified = self.stream_wake.notified();
+            if self.cancelled.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => return,
+                _ = tokio::time::sleep(Duration::from_millis(1100)) => return,
+                _ = notified => {}
+            }
+        }
+    }
+
     fn emit(&self, event: &str, data: Map<String, Value>) {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).push_event(event, data);
         self.notify.notify_waiters();
@@ -1470,6 +1487,7 @@ impl RustAgentRuntime {
             }
         }
 
+        let (mut estimated_input, mut estimated_output) = (0usize, 0usize);
         for _step in 0..profile.model.max_turns {
             if handle.cancelled.load(Ordering::SeqCst) {
                 settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::ZERO).await;
@@ -1546,6 +1564,22 @@ impl RustAgentRuntime {
                 }
             };
 
+            // A provider can omit its final usage chunk after a stream cut.
+            // Send a separate estimate for the cap only, never for billing or
+            // the stored provider counters. Totals keep stream replays idempotent.
+            if (resp.interrupted_by_cancel || resp.interrupted_by_steer) && resp.usage.total_tokens() == 0 {
+                let input = messages.iter().chain(&toolset.direct_schemas)
+                    .map(|m| m.to_string().len()).sum::<usize>();
+                let output = resp.content.len() + resp.reasoning.len();
+                estimated_input += input.div_ceil(3);
+                estimated_output += output.div_ceil(3);
+                let mut d = Map::new();
+                d.insert("input".into(), json!(estimated_input));
+                d.insert("output".into(), json!(estimated_output));
+                d.insert("last_input".into(), json!(input.div_ceil(3)));
+                handle.emit("model.interrupted_estimate", d);
+            }
+
             // Emit reasoning summary when present (parity with Hermes' `reasoning.delta`).
             if !resp.reasoning.is_empty() {
                 let mut rd = Map::new();
@@ -1619,6 +1653,14 @@ impl RustAgentRuntime {
                 // 1.3 (11-12g + D-n4): if the user sent a clarification while this reply was streaming,
                 // `chat_with_resilience_interruptible` cut the first reply stream immediately; now fold the
                 // clarification directly into the SAME turn for a coherent answer!
+                if resp.interrupted_by_steer {
+                    handle.gather_additions().await;
+                    if handle.cancelled.load(Ordering::SeqCst) {
+                        settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::ZERO).await;
+                        handle.set_terminal("cancelled", final_output, None, &usage_tracker.snapshot());
+                        return;
+                    }
+                }
                 if _step + 1 < profile.model.max_turns {
                     if let Some(steer) = drain_user_clarification(&handle) {
                         if !final_output.is_empty() {

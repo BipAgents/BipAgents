@@ -15,6 +15,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+import pytest
+
 from bbkit.common import AUTH
 from bbkit.mcp import TOKEN as MCP_TOKEN, give_token
 from bbkit.servers import wait_until
@@ -88,11 +90,14 @@ class MockOpenAI:
         self._srv.server_close()
 
 
-def _setup_rust_bridge(bridges, llm_url: str, search_url: str = "http://127.0.0.1:1"):
+def _setup_rust_bridge(bridges, llm_url: str, search_url: str = "http://127.0.0.1:1", *, coexist=False, local=False):
     def _cfg(cfg: dict[str, Any]) -> None:
         home = str(Path(cfg["hermes"]["root"]).parent / ".hermes")
         cfg.setdefault("hermes", {})["home"] = home
         cfg["hermes"]["rust_agent"] = True
+        if coexist:
+            cfg["hermes"].update(coexist_hermes=True, expert_unsandboxed=local, isolated=False)
+            cfg["agents"]["Wellness"].update(sandboxed=False, isolated=False)
         cfg["search"] = {"url": search_url, "backend": "searxng"}
 
     b = bridges.new(change=_cfg)
@@ -100,7 +105,8 @@ def _setup_rust_bridge(bridges, llm_url: str, search_url: str = "http://127.0.0.
     home = Path(b.config["hermes"]["home"])
     prof = home / "profiles" / "wellness"
     (prof / "memories").mkdir(parents=True, exist_ok=True)
-    (prof / "workspace").mkdir(parents=True, exist_ok=True)
+    if not coexist:
+        (prof / "workspace").mkdir(parents=True, exist_ok=True)
     (prof / "SOUL.md").write_text("Tu es un assistant concis.\n", encoding="utf-8")
     (prof / ".env").write_text("CUSTOM_MODEL_API_KEY=test-key\n", encoding="utf-8")
     (prof / "config.yaml").write_text(
@@ -327,6 +333,8 @@ def test_rust_agent_respects_122_one_rule_clean_routine_tainted_routine_and_hidd
         cards = _approvals()
         assert any("Routine depuis page" in json.dumps(c) or "routine" in json.dumps(c).lower() for c in cards), cards
 
+        assert "La démarrer ?" in json.dumps(cards, ensure_ascii=False), cards
+
         # 4. Tasks in one conversation (`start_task`):
         # - task runs in a hidden session, NEVER listed in `/v1/threads`;
         # - a routine created inside a background task MUST ask its approval card;
@@ -382,3 +390,49 @@ def test_rust_agent_respects_122_one_rule_clean_routine_tainted_routine_and_hidd
         llm.stop()
         sx.shutdown()
         sx.server_close()
+
+
+@pytest.mark.parametrize("local", [True, False])
+def test_coexist_plan_delivered_in_one_turn_without_a_card(bridges, local):
+    """The actual terminal cwd, give_file and the phone's media URL must agree."""
+    results = []
+
+    def reply(body):
+        tools = [m["content"] for m in body["messages"] if m["role"] == "tool"]
+        results[:] = tools
+        if not tools:
+            name = "terminal"
+            args = {"command": "mkdir -p mail && printf 'Ma liste' >mail/plan.txt && ls && cat mail/plan.txt "
+                               "&& cp mail/plan.txt copie.txt && mv copie.txt plan.txt"}
+        elif len(tools) == 1:
+            name = "mcp__bipagents__give_file"
+            args = {"path": "/workspace/plan.txt", "title": "Mon plan"}
+        else:
+            return {"content": "Voici ton plan.\nMEDIA:/workspace/plan.txt"}
+        return {"tool_calls": [{"index": 0, "id": f"tc_{name}", "type": "function",
+                                "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+    model = MockOpenAI(reply).start()
+    try:
+        bridge = _setup_rust_bridge(bridges, model.url, coexist=True, local=local)
+        agent = {"agent": "wellness"}
+        thread = bridge.get("/v1/threads/main", params=agent, headers=AUTH).json()["id"]
+        sent = bridge.post(f"/v1/threads/{thread}/messages", headers=AUTH,
+                           json={**agent, "client_id": "plan-001", "text": "Fais-moi plan.txt puis envoie-le-moi."})
+        assert sent.is_success, sent.text
+
+        def timeline():
+            return bridge.get("/v1/threads/main/timeline", params=agent, headers=AUTH).text
+
+        def cards():
+            data = bridge.get("/v1/approvals", params=agent, headers=AUTH).json()
+            return data.get("items") or data.get("approvals") or []
+
+        assert wait_until(lambda: cards() or "Voici ton plan." in timeline(), timeout=20), (timeline(), results)
+        assert not cards(), cards()
+        assert "Ma liste" in results[0] and "MEDIA:/workspace/plan.txt" in results[1], results
+        assert "/workspace/plan.txt" in timeline()
+        media = bridge.get("/v1/media", params={**agent, "path": "/workspace/plan.txt"}, headers=AUTH)
+        assert media.content == b"Ma liste", media
+    finally:
+        model.stop()

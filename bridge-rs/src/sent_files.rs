@@ -183,6 +183,27 @@ fn places_of(config: &Config, agent: &AgentConfig, everything: bool) -> Vec<(Str
     } else if agent.shares == "external" {
         out.push((OUTBOX.into(), vec![crate::agent_files::external_outbox(config, &agent.name)]));
     }
+    let native = crate::agent_runtime::is_enabled(Some(config), &agent.name);
+    if native {
+        let cwd = if config.hermes.coexist_hermes {
+            crate::agent_runtime::profile::coexist_workspace(Path::new(&config.data_dir()), &agent.name)
+        } else {
+            crate::agent_runtime::profile::resolve_profile_dir(config, agent).0.join("workspace")
+        };
+        // A per-agent root may itself have been swapped for a link. Do not
+        // follow it into the bridge data folder, another profile or the host.
+        let valid = cwd.symlink_metadata().is_ok_and(|m| m.is_dir())
+            && (!config.hermes.coexist_hermes || cwd.parent().is_some_and(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir())));
+        if valid {
+            out.push(("/workspace".into(), vec![cwd.clone()]));
+            if config.hermes.coexist_hermes && isolated.is_none() && agent.shares != "external" {
+                out.push((OUTBOX.into(), vec![cwd.clone()]));
+            }
+            if everything {
+                out.push((cwd.to_string_lossy().into_owned(), vec![cwd]));
+            }
+        }
+    }
     if let Some(profile) = crate::shares::profile_dir(config, agent) {
         // One folder per sandbox Hermes keyed (`profile:<name>`, `default`…): all of them this agent's.
         let tasks: Vec<PathBuf> = std::fs::read_dir(profile.join(SANDBOXES))

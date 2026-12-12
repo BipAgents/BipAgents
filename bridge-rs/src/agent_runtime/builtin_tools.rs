@@ -930,28 +930,17 @@ pub async fn exec_code(
     let lang = args.get("language").and_then(Value::as_str).unwrap_or("python").to_ascii_lowercase();
     let timeout = args.get("timeout").and_then(Value::as_u64).unwrap_or(60).clamp(1, 300);
 
-    let (ext, runner) = match lang.as_str() {
-        "python" | "py" | "python3" => ("py", "python3"),
-        "javascript" | "js" | "node" => ("js", "node"),
+    let runner = match lang.as_str() {
+        "python" | "py" | "python3" => "python3 -",
+        "javascript" | "js" | "node" => "node -",
         other => return Err(format!("execute_code: unsupported language `{other}`")),
     };
-    let ws = crate::beneath::Dir::open_or_make(&profile.terminal.cwd)
-        .map_err(|e| format!("execute_code workspace error: {e}"))?;
-    let fname = format!(".exec_{}.{ext}", &crate::py::uuid4_hex()[..10]);
-    ws.write_file(std::ffi::OsStr::new(&fname), 0o600, None, |f| {
-        use std::io::Write;
-        f.write_all(code.as_bytes())
-    })
-    .map_err(|e| format!("execute_code write failed: {e}"))?;
-
-    // Run inside the sandboxed workspace (Podman `-w /workspace` on Linux/aibox, Seatbelt on macOS), then remove temp script.
+    // stdin carries exactly the approved source. No mutable temporary script
+    // and no interpolating code into the command line.
     let mut term_args = Map::new();
-    let qname = shlex::try_quote(&fname).unwrap_or_else(|_| fname.clone().into());
-    term_args.insert("command".into(), json!(format!("{runner} {qname}")));
+    term_args.insert("command".into(), json!(runner));
     term_args.insert("timeout".into(), json!(timeout));
-    let res = super::sandbox_exec::exec_sandboxed_terminal(config, profile, &term_args, approve_risky).await;
-    let _ = ws.unlink(std::ffi::OsStr::new(&fname));
-    res
+    super::sandbox_exec::exec_local_or_sandboxed(config, profile, &term_args, Some(code), approve_risky).await
 }
 
 /// Lists or stops ONLY this agent's own `hermes-<8hex>` sandbox container (Low finding: never touches another agent's container!).
@@ -1037,13 +1026,22 @@ fn relative_within_root(root: &Path, raw: &str, accept_workspace_alias: bool) ->
     Some(clean)
 }
 
+fn workspace_relative(profile: &LoadedProfile, raw: &str) -> Option<PathBuf> {
+    if profile.outbox_alias() {
+        if let Some(rel) = raw.trim().strip_prefix("/envoi/") {
+            return relative_within_root(&profile.terminal.cwd, rel, false);
+        }
+    }
+    relative_within_root(&profile.terminal.cwd, raw, true)
+}
+
 /// Opens a regular file strictly beneath `profile.terminal.cwd`, any host-mounted volume from `docker_volumes`
 /// (e.g. `/partage`, `/envoi`, `/fichiers`, `/lecture`), or `profile.read_only_paths` via `crate::beneath::Dir`
 /// (zero TOCTOU symlink race!).
 fn open_readable_file_beneath(profile: &LoadedProfile, raw: &str) -> Result<std::fs::File, String> {
-    if let Some(rel) = relative_within_root(&profile.terminal.cwd, raw, true) {
+    if let Some(rel) = workspace_relative(profile, raw) {
         if !rel.as_os_str().is_empty() {
-            let dir = crate::beneath::Dir::open_or_make(&profile.terminal.cwd)
+            let dir = profile.workspace()
                 .map_err(|e| format!("workspace root invalid: {e}"))?;
             return dir.open_file(&rel).map_err(|e| format!("read_file refused/failed for `{raw}`: {e}"));
         }
@@ -1115,7 +1113,7 @@ pub async fn exec_read_file_with_config(
     // inside the agent's sandbox container — read them INSIDE the container (never on the host)!
     if is_container_volume_path(raw)
         && matches!(
-            super::sandbox_exec::resolve_sandbox_mode(config, profile),
+            super::sandbox_exec::resolve_sandbox_mode(config, profile).await,
             Ok(super::sandbox_exec::SandboxMode::Podman)
         )
         && open_readable_file_beneath(profile, raw).is_err()
@@ -1139,8 +1137,8 @@ pub async fn exec_read_file(profile: &LoadedProfile, args: &Map<String, Value>) 
     tokio::task::spawn_blocking(move || {
         use std::io::Read;
         // Support listing a workspace directory cleanly when `path` is a folder (matching Hermes `read_file`).
-        if let Some(rel) = relative_within_root(&prof.terminal.cwd, &raw, true) {
-            if let Ok(root) = crate::beneath::Dir::open_or_make(&prof.terminal.cwd) {
+        if let Some(rel) = workspace_relative(&prof, &raw) {
+            if let Ok(root) = prof.workspace() {
                 let target_dir = if rel.as_os_str().is_empty() {
                     Ok(root)
                 } else {
@@ -1195,10 +1193,10 @@ pub async fn exec_write_file(profile: &LoadedProfile, args: &Map<String, Value>)
     let prof = profile.clone();
     tokio::task::spawn_blocking(move || {
         use std::io::Write;
-        let rel = relative_within_root(&prof.terminal.cwd, &raw, true)
+        let rel = workspace_relative(&prof, &raw)
             .filter(|p| !p.as_os_str().is_empty())
             .ok_or_else(|| format!("path `{raw}` escapes the writable agent workspace"))?;
-        let root = crate::beneath::Dir::open_or_make(&prof.terminal.cwd)
+        let root = prof.workspace()
             .map_err(|e| format!("workspace root invalid: {e}"))?;
         let parent_dir = match rel.parent().filter(|p| !p.as_os_str().is_empty()) {
             Some(p) => root.make_dirs(p, Some(0o755)).map_err(|e| format!("write_file mkdir failed: {e}"))?,
@@ -1227,10 +1225,10 @@ pub async fn exec_patch_file(profile: &LoadedProfile, args: &Map<String, Value>)
     let prof = profile.clone();
     tokio::task::spawn_blocking(move || {
         use std::io::{Read, Write};
-        let rel = relative_within_root(&prof.terminal.cwd, &raw, true)
+        let rel = workspace_relative(&prof, &raw)
             .filter(|p| !p.as_os_str().is_empty())
             .ok_or_else(|| format!("path `{raw}` escapes the writable agent workspace"))?;
-        let root = crate::beneath::Dir::open_or_make(&prof.terminal.cwd)
+        let root = prof.workspace()
             .map_err(|e| format!("workspace root invalid: {e}"))?;
         let file = root.open_file(&rel).map_err(|e| format!("patch read failed: {e}"))?;
         let meta = file.metadata().map_err(|e| format!("patch stat failed: {e}"))?;
@@ -1262,8 +1260,8 @@ pub async fn exec_search_files(profile: &LoadedProfile, args: &Map<String, Value
     let sub = args.get("path").and_then(Value::as_str).unwrap_or(".").to_string();
     let prof = profile.clone();
     tokio::task::spawn_blocking(move || {
-        let start_dir = if let Some(rel) = relative_within_root(&prof.terminal.cwd, &sub, true) {
-            let root = crate::beneath::Dir::open_or_make(&prof.terminal.cwd)
+        let start_dir = if let Some(rel) = workspace_relative(&prof, &sub) {
+            let root = prof.workspace()
                 .map_err(|e| format!("workspace root invalid: {e}"))?;
             root.sub(&rel).map_err(|e| format!("search_files path error: {e}"))?
         } else {
@@ -1562,7 +1560,7 @@ pub async fn exec_vision_analyze_with_config(
         format!("data:{};base64,{}", mime_for(raw_image), base64::engine::general_purpose::STANDARD.encode(&bytes))
     } else if is_container_volume_path(raw_image)
         && matches!(
-            super::sandbox_exec::resolve_sandbox_mode(config, profile),
+            super::sandbox_exec::resolve_sandbox_mode(config, profile).await,
             Ok(super::sandbox_exec::SandboxMode::Podman)
         )
     {

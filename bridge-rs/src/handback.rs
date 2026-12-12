@@ -142,7 +142,7 @@ pub fn detect_text_language(text: &str) -> Option<&'static str> {
     if trimmed.is_empty() {
         return None;
     }
-    let low = trimmed.to_lowercase();
+    let low = trimmed.to_lowercase().replace('’', "'");
     let mut scores: [(&str, usize); 5] = [("fr", 0), ("en", 0), ("de", 0), ("es", 0), ("nl", 0)];
 
     // High-signal punctuation / contractions / diacritics
@@ -163,7 +163,7 @@ pub fn detect_text_language(text: &str) -> Option<&'static str> {
         "bonjour", "salut", "merci", "pour", "avec", "dans", "sur", "mon", "ton", "votre", "notre", "les", "des",
         "une", "est", "sont", "pas", "plus", "que", "qui", "quoi", "quand", "comment", "rappelle", "rappel",
         "écris", "ecris", "envoie", "cherche", "fais", "ajoute", "demain", "chaque", "semaine", "matin", "soir",
-        "moi", "toi", "tu", "vous", "je", "nous", "première", "premiere", "vendredi", "chat", "forfait", "aussi",
+        "moi", "toi", "tu", "vous", "je", "nous", "peux", "préparer", "donne", "température", "première", "premiere", "vendredi", "chat", "forfait", "aussi",
         "sans", "mais", "très", "tres", "tout", "tous", "cette", "cet", "aux", "du", "au", "être", "avoir",
     ];
     const EN: &[&str] = &[
@@ -212,67 +212,60 @@ pub fn detect_text_language(text: &str) -> Option<&'static str> {
     scores.sort_by_key(|a| std::cmp::Reverse(a.1));
     let (best_lang, best_score) = scores[0];
     let second_score = scores[1].1;
-    if best_score >= 2 && best_score > second_score {
+    let greeting = matches!(low.trim_matches(|c: char| !c.is_alphabetic()),
+        "bonjour" | "merci" | "salut" | "hello" | "thanks" | "danke" | "hola" | "gracias" | "bedankt");
+    if (best_score >= 2 || greeting) && best_score > second_score {
         Some(best_lang)
     } else {
         None
     }
 }
 
-/// Infers a personal Hermes profile's language from recent user messages in `state.db` or from
-/// `USER.md` / `MEMORY.md` / `SOUL.md` prose when no explicit BipAgents language tag is present.
-fn infer_profile_language(config: &Config, agent: &AgentConfig) -> Option<String> {
-    let (profile_dir, _) = crate::agent_runtime::profile::resolve_profile_dir(config, agent);
-    // 1. Recent user messages in `state.db` (read-only — never creates or modifies the DB!)
-    let db_path = profile_dir.join("state.db");
-    if db_path.is_file() {
-        if let Ok(conn) = rusqlite::Connection::open_with_flags(
-            &db_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
-            let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT content FROM messages WHERE role = 'user' AND content IS NOT NULL ORDER BY id DESC LIMIT 6",
-            ) {
-                let rows: Vec<String> = stmt
-                    .query_map([], |r| r.get::<_, String>(0))
-                    .ok()
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .map(|s| crate::agent_runtime::state_db::strip_bip_now_prefix(&s))
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if !rows.is_empty() {
-                    if let Some(lang) = detect_text_language(&rows.join("\n")) {
-                        return Some(lang.to_string());
-                    }
-                }
-            }
-        }
+/// Learn once, before the first turn can write a page or offer an action. Only the
+/// phone's message route calls this, never mail, stored memories, or generated notes.
+/// Keep the language per agent and separate from the notebook's existing folder names.
+pub(crate) fn note_person_language(config: &Config, agent: &AgentConfig, words: &str) {
+    use serde_json::{json, Value};
+    if !crate::agent_runtime::is_enabled(Some(config), &agent.name) || words.trim().is_empty() {
+        return;
     }
-    // 2. Shared USER.md / MEMORY.md / SOUL.md prose
-    let mut sample = String::new();
-    for rel in ["memories/USER.md", "memories/MEMORY.md", "SOUL.md"] {
-        if let Ok(text) = std::fs::read_to_string(profile_dir.join(rel)) {
-            if !text.trim().is_empty() {
-                sample.push_str(&text);
-                sample.push('\n');
-            }
-        }
+    let learned = |state: &serde_json::Map<String, Value>| {
+        state.get("conversation_languages").and_then(|langs| langs.get(&agent.name)).is_some()
+    };
+    if learned(&crate::notebook::read_state(config)) || tagged_language(config, agent).is_some() {
+        return;
     }
-    detect_text_language(&sample).map(str::to_string)
+    let Some(lang) = detect_text_language(words) else { return };
+    let _guard = crate::notebook::lock();
+    let mut state = crate::notebook::read_state(config);
+    if learned(&state) {
+        return;
+    }
+    let languages = state.entry("conversation_languages").or_insert_with(|| json!({}));
+    let Some(languages) = languages.as_object_mut() else { return };
+    languages.insert(agent.name.clone(), json!(lang));
+    if crate::notebook::known_language(config).is_none() {
+        state.insert("language".to_string(), json!(lang));
+    }
+    if let Err(error) = crate::notebook::write_state(config, &state) {
+        tracing::warn!(%error, "could not remember conversation language");
+    }
 }
 
-/// The language an agent writes in: « fr », « en », « de » or « es ».
+fn tagged_language(config: &Config, agent: &AgentConfig) -> Option<String> {
+    crate::agents_admin::read_soul(config, agent).ok().and_then(|s| crate::souls::split_language(&s).1)
+}
+
+/// An agent's explicit setting wins. An existing notebook may have been named
+/// in English before the person spoke, so use it only as a last resort.
 pub fn language_of(config: &Config, agent: &AgentConfig) -> String {
-    let lang = crate::agents_admin::read_soul(config, agent)
-        .ok()
-        .and_then(|s| crate::souls::split_language(&s).1)
-        .or_else(|| crate::notebook::explicit_language(config))
-        .or_else(|| infer_profile_language(config, agent))
-        .unwrap_or_else(|| "en".into());
-    crate::souls::agent_language(Some(&lang))
+    let lang = tagged_language(config, agent)
+        .or_else(|| {
+            crate::notebook::read_state(config).get("conversation_languages")?
+                .get(&agent.name)?.as_str().map(str::to_string)
+        })
+        .or_else(|| crate::notebook::known_language(config));
+    crate::souls::agent_language(lang.as_deref())
 }
 
 /// The language for an immediate reply or error to a specific user message: detects from `text` first

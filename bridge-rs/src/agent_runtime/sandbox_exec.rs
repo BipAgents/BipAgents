@@ -60,7 +60,7 @@ pub fn detect_container_binary() -> Option<String> {
 /// Checks whether a container sandbox runtime (`podman` or `docker`) is installed AND the configured sandbox image
 /// is available locally (C-n2: automatically sandbox existing 1.2/coexist profiles when Podman/Docker is present,
 /// or fall back cleanly to local execution with risk confirmation when absent).
-pub fn container_sandbox_available(binary: &str, image: &str) -> bool {
+async fn container_sandbox_available(binary: &str, image: &str) -> bool {
     if binary.trim().is_empty() || image.trim().is_empty() {
         return false;
     }
@@ -73,19 +73,18 @@ pub fn container_sandbox_available(binary: &str, image: &str) -> bool {
     } else {
         &["image", "exists", image]
     };
-    std::process::Command::new(binary)
-        .args(args)
+    let mut cmd = Command::new(binary);
+    cmd.kill_on_drop(true).args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        .stderr(std::process::Stdio::null());
+    matches!(tokio::time::timeout(Duration::from_secs(5), cmd.status()).await, Ok(Ok(s)) if s.success())
 }
 
 /// Resolves the mandatory sandbox mode for this execution environment.
 /// Fails closed on any unknown `terminal.backend` (Claude Finding #2).
 /// On the all-included offer (`on_offer()`) or `config.cloud`, expert unsandboxed mode is NEVER permitted.
-pub fn resolve_sandbox_mode(config: &Config, profile: &LoadedProfile) -> Result<SandboxMode, String> {
+pub async fn resolve_sandbox_mode(config: &Config, profile: &LoadedProfile) -> Result<SandboxMode, String> {
     let backend = profile.terminal.backend.trim().to_ascii_lowercase();
     if !matches!(backend.as_str(), "" | "local" | "docker" | "podman") {
         return Err(format!("terminal: unknown backend `{backend}` (refused fail-closed)"));
@@ -111,7 +110,9 @@ pub fn resolve_sandbox_mode(config: &Config, profile: &LoadedProfile) -> Result<
         && !profile.is_family_or_project
         && had_12_disk_tools
     {
-        if container_sandbox_available(&profile.terminal.docker_binary, &profile.terminal.docker_image) {
+        if *profile.terminal.image_available.get_or_init(|| {
+            container_sandbox_available(&profile.terminal.docker_binary, &profile.terminal.docker_image)
+        }).await {
             return Ok(SandboxMode::Podman);
         }
         return Ok(SandboxMode::ExpertUnsandboxed);
@@ -119,29 +120,86 @@ pub fn resolve_sandbox_mode(config: &Config, profile: &LoadedProfile) -> Result<
     Ok(SandboxMode::Podman)
 }
 
-/// Returns true when a shell command is potentially risky in expert unsandboxed mode and MUST ask
-/// the person for approval first (`approval.request`, `pattern_key: "terminal_unsandboxed"`).
-pub fn is_risky_command(command: &str) -> bool {
-    let low = command.to_ascii_lowercase();
-    let trimmed = low.trim();
-    if trimmed.is_empty() {
+/// Only resolve literal delete targets. A path through a symlink, an expansion,
+/// or a path whose working directory has been changed is not a workspace proof.
+fn in_workspace(workspace: &Path, target: &str) -> bool {
+    if target.is_empty() || target.starts_with('~') || target.contains(['$', '`', '*', '?', '[', '{', '\\']) {
         return false;
     }
-    const RISKY_PATTERNS: &[&str] = &[
-        "rm ", "rm\t", "rmdir ", "sudo ", "su ", "doas ",
-        "chmod ", "chown ", "chgrp ", "mkfs", "dd ", "diskutil ",
-        "kill ", "killall ", "pkill ", "shutdown", "reboot", "launchctl ", "systemctl ",
-        "curl ", "wget ", "nc ", "ncat ", "ssh ", "scp ", "rsync ", "sftp ",
-        "git push", "git reset", "git clean", "git rebase",
-        "mv ", "cp /", "ln -s",
-        "~/.ssh", "/.ssh", "~/.aws", "/.aws", "~/.gnupg", "/.gnupg",
-        "~/.hermes", "/.hermes", "bridge.toml", "vault.key", "vault.json", "auth.json",
-        "/etc/", "/usr/", "/system/", "/library/", "keychain", "security ",
-        "eval ", "exec ", "source ", "osascript", "python -c", "python3 -c", "perl -e", "ruby -e",
-        "| sh", "|sh", "| bash", "|bash", "| zsh", "|zsh",
-        "$(", "`", "> /", ">> /", "> ~", ">> ~", "../",
-    ];
-    RISKY_PATTERNS.iter().any(|p| low.contains(p))
+    let path = Path::new(target);
+    let rel = if path.is_absolute() {
+        let Ok(rel) = path.strip_prefix(workspace) else { return false };
+        rel
+    } else {
+        path
+    };
+    if rel.file_name().is_none() {
+        return false;
+    }
+    let mut at = workspace.to_path_buf();
+    for component in rel.components() {
+        match component {
+            std::path::Component::Normal(name) => at.push(name),
+            std::path::Component::CurDir => continue,
+            _ => return false,
+        }
+        match at.symlink_metadata() {
+            Ok(meta) if meta.is_symlink() => return false,
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// The same action check for local shell, Python and JavaScript. The source of a
+/// snippet is checked, not the name of its interpreter. This check is an approval
+/// aid for local profiles, not an isolation boundary for arbitrary programs.
+pub fn is_risky_command(source: &str, workspace: &Path) -> bool {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"(?ix)(?:^|[\n;|&(`])\s*(?:(?:\w+=\S+|exec|command|env|then|do)\s+)*(?:/[^\s;|&]*/)?
+            (?:sudo|doas|mkfs|diskutil|shutdown|reboot|shred|sendmail|mailx?|scp|sftp)(?:\s|$|[;|&])
+        |(?:^|/)(?:\.ssh|\.aws|\.gnupg)/|\b(?:vault\.key|vault\.json|auth\.json|bridge\.toml)\b
+        |\bgit\s+(?:push|clean|reset\s+--hard)\b|\bfind\b[^;\n]*\s-delete\b
+        |\b(?:sendmail|send_message|sendMail|send_email|publish|charge|checkout|pay|delete|post|put|patch)\s*\(
+        |\b(?:fetch|urlopen|request)\s*\([^;]*(?:body|data|method)\s*[:=]
+        |\b(?:eval|exec|system|popen|execsync|execfile)\s*\(|\bsubprocess\."
+    ).expect("local sensitive actions"));
+    static DELETE: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"(?i)\b(?:remove|rmtree|removedirs|rmdir|rm|unlink|rmSync|unlinkSync|rmdirSync)\s*\(\s*"
+    ).expect("delete call"));
+    static LITERAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r#"^(?:'([^'\\]+)'|"([^"\\]+)")\s*[,)]"#
+    ).expect("literal argument"));
+    static SHELL_DELETE: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"(?:^|[\s;/|&(`])(?:rm|unlink|rmdir)\s+([^;|&\n)`]*)"
+    ).expect("delete command"));
+    static CHDIR: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"\b(?:cd|pushd|chdir)\b"
+    ).expect("changes cwd"));
+    static UPLOAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"\b(?:curl|wget)\b[^;|\n]*?\s(?:-[a-zA-Z]*[dFT]|--(?:data|form|upload-file|post|json)\b|(?:-X\s*|--(?:request|method)[=\s]+)(?i:POST|PUT|DELETE|PATCH))"
+    ).expect("sends data"));
+    if SENSITIVE.is_match(source) || UPLOAD.is_match(source) {
+        return true;
+    }
+    for call in DELETE.find_iter(source) {
+        let Some(arg) = LITERAL.captures(&source[call.end()..]) else { return true };
+        let Some(path) = arg.get(1).or_else(|| arg.get(2)) else { return true };
+        if CHDIR.is_match(source) || !in_workspace(workspace, path.as_str()) {
+            return true;
+        }
+    }
+    for deletion in SHELL_DELETE.captures_iter(source) {
+        let Some(args) = shlex::split(&deletion[1]) else { return true };
+        let mut targets = args.iter().skip_while(|arg| arg.starts_with('-')).peekable();
+        if CHDIR.is_match(source) || targets.peek().is_none() || targets.any(|t| !in_workspace(workspace, t)) {
+            return true;
+        }
+    }
+    false
 }
 
 fn sbpl_escape(path: &Path) -> String {
@@ -272,7 +330,9 @@ pub fn build_macos_seatbelt_profile(
 /// (`hermes-[0-9a-f]{8}`, Claude Re-measurement #7).
 pub fn persistent_container_name(profile: &LoadedProfile) -> String {
     use ring::digest::{digest, SHA256};
-    let key = format!("{}:{}", profile.agent_name, profile.profile_dir.to_string_lossy());
+    // A changed workspace needs a fresh mount after switching to cohabitation.
+    let root = if profile.coexist_hermes { &profile.terminal.cwd } else { &profile.profile_dir };
+    let key = format!("{}:{}", profile.agent_name, root.to_string_lossy());
     let h = digest(&SHA256, key.as_bytes());
     let hex: String = h.as_ref().iter().take(4).map(|b| format!("{b:02x}")).collect();
     format!("hermes-{hex}")
@@ -353,6 +413,9 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
     if !has_workspace_mount {
         start.args(["-v", &format!("{}:/workspace:rw", profile.terminal.cwd.display())]);
     }
+    if profile.outbox_alias() {
+        start.args(["-v", &format!("{}:/envoi:rw", profile.terminal.cwd.display())]);
+    }
     start.args(["-w", "/workspace"]);
     for vol in &profile.terminal.docker_volumes {
         start.args(["-v", vol]);
@@ -406,6 +469,16 @@ pub async fn exec_sandboxed_terminal(
     args: &Map<String, Value>,
     approve_risky: Option<ApprovalCallback>,
 ) -> Result<String, String> {
+    exec_local_or_sandboxed(config, profile, args, None, approve_risky).await
+}
+
+pub(super) async fn exec_local_or_sandboxed(
+    config: &Config,
+    profile: &LoadedProfile,
+    args: &Map<String, Value>,
+    code: Option<&str>,
+    approve_risky: Option<ApprovalCallback>,
+) -> Result<String, String> {
     let command = args.get("command").and_then(Value::as_str).ok_or("terminal: missing `command`")?;
     let timeout_secs = args.get("timeout").and_then(Value::as_u64).unwrap_or(60).clamp(1, 300);
     let started_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
@@ -413,7 +486,8 @@ pub async fn exec_sandboxed_terminal(
     let tz_quoted = shlex::try_quote(&profile.timezone).unwrap_or_else(|_| "UTC".into());
     let wrapped = format!("export TZ={tz_quoted}; {command}");
 
-    let mode = resolve_sandbox_mode(config, profile)?;
+    profile.workspace().map_err(|e| format!("terminal: workspace invalid: {e}"))?;
+    let mode = resolve_sandbox_mode(config, profile).await?;
     let mut podman_cname: Option<String> = None;
     let mut cmd = match mode {
         SandboxMode::Podman => {
@@ -425,8 +499,11 @@ pub async fn exec_sandboxed_terminal(
             podman_cname = Some(cname.clone());
             let mut c = Command::new(&profile.terminal.docker_binary);
             c.kill_on_drop(true);
+            c.arg("exec");
+            if code.is_some() {
+                c.arg("-i");
+            }
             c.args([
-                "exec",
                 "-w",
                 "/workspace",
                 "-e",
@@ -440,7 +517,12 @@ pub async fn exec_sandboxed_terminal(
         }
         SandboxMode::MacSeatbelt => {
             let _ = std::fs::create_dir_all(&profile.terminal.cwd);
-            let agent_tmp = profile.profile_dir.join("tmp");
+            let agent_tmp = if profile.coexist_hermes {
+                profile.workspace().and_then(|root| root.make_dirs(Path::new(".tmp"), Some(0o700)))
+                    .and_then(|dir| dir.real_path()).map_err(|e| format!("terminal: temp directory invalid: {e}"))?
+            } else {
+                profile.profile_dir.join("tmp")
+            };
             let _ = std::fs::create_dir_all(&agent_tmp);
             let shares = shared_folder_mounts(profile);
             let sbpl = build_macos_seatbelt_profile(&profile.terminal.cwd, &agent_tmp, &shares, false);
@@ -457,14 +539,15 @@ pub async fn exec_sandboxed_terminal(
             if config.cloud || crate::handover::on_offer() || profile.isolated || profile.sandboxed {
                 return Err("terminal: unsandboxed mode is forbidden on hosted or isolated places".into());
             }
-            if is_risky_command(command) {
+            let source = code.unwrap_or(command);
+            if is_risky_command(source, &profile.terminal.cwd) {
                 let approved = match approve_risky {
                     Some(cb) => {
                         let desc = format!(
                             "Commande système hors bac à sable (mode expert) :\n{}",
-                            command.chars().take(400).collect::<String>()
+                            source.chars().take(400).collect::<String>()
                         );
-                        cb(command.chars().take(120).collect(), desc).await
+                        cb(source.chars().take(120).collect(), desc).await
                     }
                     None => false,
                 };
@@ -483,11 +566,12 @@ pub async fn exec_sandboxed_terminal(
         }
     };
 
-    cmd.stdin(std::process::Stdio::null())
+    cmd.stdin(if code.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
     let mut child = cmd.spawn().map_err(|e| format!("failed to run command: {e}"))?;
+    let stdin_pipe = child.stdin.take();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
@@ -506,7 +590,15 @@ pub async fn exec_sandboxed_terminal(
                 None => Vec::new(),
             }
         };
-        let (out_bytes, err_bytes, status) = tokio::join!(out_fut, err_fut, child.wait());
+        let write_code = async move {
+            use tokio::io::AsyncWriteExt;
+            if let (Some(mut input), Some(source)) = (stdin_pipe, code) {
+                input.write_all(source.as_bytes()).await?;
+            }
+            Ok::<(), std::io::Error>(())
+        };
+        let (out_bytes, err_bytes, status, written) = tokio::join!(out_fut, err_fut, child.wait(), write_code);
+        written?;
         status.map(|st| (st, out_bytes, err_bytes))
     };
 

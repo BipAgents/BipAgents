@@ -868,6 +868,8 @@ pub struct SubscriptionState {
     pub last_wrapped: Vec<String>,
     /// The run's real tokens so far (`model.usage`): None from a Hermes without patch 0020.
     pub usage: Option<RunUsage>,
+    // Missing usage after an interrupted stream. Only used for a turn's limits.
+    pub interrupted_estimate: RunUsage,
     /// A room's turn (rooms.rs), a background task's run (jobs.rs): the tokens it may take. Once its real ones and its
     /// next call would pass them, the hub stops it as that call's tool step starts (`capped`).
     pub token_limit: Option<i64>,
@@ -965,6 +967,7 @@ impl Default for SubscriptionState {
             last_tool_at: 0.0,
             last_wrapped: Vec::new(),
             usage: None,
+            interrupted_estimate: RunUsage::default(),
             token_limit: None,
             cost_limit: None,
             capped: false,
@@ -2249,6 +2252,17 @@ impl RunHub {
         {
             self.handoff(sub, &mut st, &event);
         }
+        if kind == "model.interrupted_estimate" {
+            let number = |name| event.data.get(name).and_then(Value::as_i64).unwrap_or(0).max(0);
+            let estimate = RunUsage {
+                input: number("input"), output: number("output"),
+                last_input: number("last_input"), ..Default::default()
+            };
+            if estimate.total() > st.interrupted_estimate.total() {
+                st.interrupted_estimate = estimate;
+                self.cap(sub, &mut st);
+            }
+        }
         if kind == MODEL_USAGE {
             // the latest totals (a stream replayed after a reconnection repeats them)
             let usage = RunUsage::of(&event.data);
@@ -2439,7 +2453,13 @@ impl RunHub {
     /// limit. A call that answered asks for none: the turn ends on its own. In the bench of 2026-11-01 a DeepSeek turn reached 249k for
     /// a 200k cap, its calls reading 41k each after big file reads, on an estimate of 20k a call.
     fn cap(&self, sub: &RunSubscription, st: &mut SubscriptionState) {
-        let Some(usage) = st.usage else { return };
+        if st.usage.is_none() && st.interrupted_estimate.total() == 0 {
+            return;
+        }
+        let mut usage = st.usage.unwrap_or_default();
+        usage.input += st.interrupted_estimate.input;
+        usage.output += st.interrupted_estimate.output;
+        usage.last_input = usage.last_input.max(st.interrupted_estimate.last_input);
         let past_tokens = st.token_limit.is_some_and(|limit| usage.after_next_call() >= limit);
         let past_cost = st.cost_limit.is_some_and(|(p, euros)| p.of_usage(&usage) + p.next_call(&usage) >= euros);
         if st.capped || st.finished || !(past_tokens || past_cost) {
@@ -6214,6 +6234,16 @@ mod tests {
         hub.dispatch(&old, started());
         let progress = hub.run_progress("front", "run_old").unwrap();
         assert!(progress.usage.is_none() && !progress.capped);
+        // Missing final usage on an interrupted stream. Estimate the next
+        // call without charging the person, even on the first response.
+        let interrupted = |input| SSEEvent::new("model.interrupted_estimate",
+            json!({"input": input, "last_input": 60_000, "output": 200}).as_object().cloned().unwrap(), "{}");
+        hub.dispatch(&old, interrupted(60_000));
+        hub.dispatch(&old, interrupted(60_000)); // replay
+        assert!(!hub.run_progress("front", "run_old").unwrap().capped);
+        hub.dispatch(&old, interrupted(120_000));
+        let progress = hub.run_progress("front", "run_old").unwrap();
+        assert!(progress.usage.is_none() && progress.capped);
         assert_eq!(RunUsage::of(json!({"call": 1, "input_tokens": 5}).as_object().unwrap()), None, "no totals");
     }
 

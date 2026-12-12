@@ -352,7 +352,12 @@ pub fn build_prompt(
     let snap = if guest_turn {
         DailyPromptSnapshot { day, memory: live_memory.clone(), user: Vec::new() }
     } else {
-        load_or_refresh_daily_snapshot(&profile.profile_dir, &day, &live_memory, &live_user)
+        let snapshot_root = if profile.coexist_hermes {
+            profile.data_dir.join("prompt-cache").join(hex::encode(&profile.agent_name))
+        } else {
+            profile.profile_dir.clone()
+        };
+        load_or_refresh_daily_snapshot(&snapshot_root, &day, &live_memory, &live_user)
     };
 
     // A-1 / B5 / C3: Trust the cohabitation baseline (all entries present at switch/init time, including 1.2)
@@ -444,6 +449,10 @@ pub fn build_prompt(
         "# Runtime environment\nActive profile: `{}`\n{sandbox_line}",
         profile.agent_name
     ));
+
+    if profile.coexist_hermes {
+        sections.push("Use relative paths in the terminal and code. To send a finished document, write it with write_file and call give_file with the same /workspace/filename. Never copy it outside the workspace.".into());
+    }
 
     // Tier 5: run instructions (`instructions_as_note: true` keeps system prompt identical across conversations, patch 0023).
     if let Some(inst) = instructions.map(str::trim).filter(|s| !s.is_empty()) {
