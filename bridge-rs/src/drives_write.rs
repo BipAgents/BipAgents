@@ -1295,8 +1295,22 @@ pub async fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> Di
     let kind = if replacing { KIND_REPLACE } else { KIND_CREATE };
     // without a card only a document or a picture (review B1), a new file or a new version (owner 10/12); anything
     // else asks
-    let at_once = at_once_kind(&first.name, content.from_page) && crate::approval_level::auto_for(&config, &agent.name, kind);
-    if !at_once {
+    let deferred = crate::threads::lab::enabled()
+        .then(|| state.hub.turn_of(&agent.name, TOOL))
+        .flatten()
+        .map(|t| t.run_id)
+        .filter(|r| crate::held_approvals::deferred::resumed(r));
+    let at_once = deferred.is_none()
+        && at_once_kind(&first.name, content.from_page)
+        && crate::approval_level::auto_for(&config, &agent.name, kind);
+    let card_for = |plan: &Plan, command| crate::person_ok::Card {
+        kind,
+        tool: TOOL,
+        command,
+        summary: card_sentence(&lang, replacing, &shown_name, &plan.place),
+        detail: card_detail(&lang, replacing, label, &content),
+    };
+    if !at_once && deferred.is_none() {
         // a new version's card holds the revision it shows (review C4): a « Oui » given to a card held overnight
         // never lets a later call write over a change made since
         let (base, command) = card_command(first.provider, &first.target, &first.name, &content.bytes, replacing);
@@ -1314,13 +1328,7 @@ Read it again and ask again if it still needs a new version."
                 ));
             }
         }
-        let card = crate::person_ok::Card {
-            kind,
-            tool: TOOL,
-            command,
-            summary: card_sentence(&lang, replacing, &shown_name, &first.place),
-            detail: card_detail(&lang, replacing, label, &content),
-        };
+        let card = card_for(&first, command);
         match crate::person_ok::ask(state, agent, card).await {
             crate::person_ok::Answer::Once => {}
             crate::person_ok::Answer::Deny => {
@@ -1353,6 +1361,14 @@ say yes; say so in your report and go on with the rest.",
             "« {shown_name} » changed in {label} since your person saw the card: nothing was saved. Read it again first."
         ));
     }
+    if let Some(run) = &deferred {
+        // Consume only after the second provider check, just before writing.
+        let (_, command) = card_command(planned.provider, &planned.target, &planned.name, &content.bytes, replacing);
+        let data = crate::person_ok::data_of(&card_for(&planned, command));
+        if crate::held_approvals::deferred::take(state, agent, run, TOOL, &data).await.is_err() {
+            return refused("The held approval could not be verified. Nothing saved. Do not retry.");
+        }
+    }
     let made = match write(&planned, &content).await {
         Ok(made) => made,
         Err(fault) => {
@@ -1379,6 +1395,9 @@ another name, or add a new version of that file (`replace`) if your person wants
             return drives::told(planned.provider, &format!("« {shown_name} » not saved"), &fault);
         }
     };
+    if deferred.is_some() {
+        crate::held_approvals::deferred::drive_written(state, agent, planned.provider, &made).await;
+    }
     let reference = drives::reference(planned.provider, &made.id);
     tracing::info!(agent = %agent.name, service = planned.provider.id(), bytes = content.bytes.len(), replace = replacing,
                    "drives: a file written for the agent");

@@ -251,6 +251,9 @@ fn fold_key(item: &Dict) -> Option<String> {
         return Some(format!("{agent}\u{1f}mailrule\u{1f}{action}\u{1f}{mailbox}"));
     }
     if run.starts_with(crate::held_approvals::RUN_PREFIX) {
+        if crate::threads::lab::enabled() {
+            return None; // a later request of the same kind was not on this card
+        }
         // what a turn nobody followed asked, of the same kind (held_approvals.rs): one card; a critical kind never
         // (review R3, 18/11: one « Oui » must not delete an event, send a form and run a command at once)
         let kind = field("bip_held", "kind")?;
@@ -917,6 +920,9 @@ pub async fn answered_unplaced(state: &AppState, agent: &AgentConfig, run_id: &s
 /// The card `place` answered with `choice`: kept until the agent knows it (`settle`). A card never placed was asked
 /// in no conversation: nobody to tell.
 fn decide(state: &AppState, run_id: &str, place: &Place, choice: &str) {
+    if crate::threads::lab::enabled() && run_id.starts_with(crate::held_approvals::RUN_PREFIX) && !allowed(choice) {
+        return;
+    }
     if place.agent.is_empty() || run_id.starts_with(crate::plans::offers::RUN_PREFIX) || main_only(run_id) {
         // an offer's card never resumes its agent: its « Oui » does what it must itself (plans/offers.rs; review R1);
         // nor does one of the place's own (a space, a tip, the time zone: their route did it, no turn asked them)
@@ -1226,6 +1232,30 @@ fn resume(state: &AppState, card: &str, place: &Place, decision: &Decision) {
     if !claim(&config, card) {
         return;
     }
+    if let Some(id) = card
+        .strip_prefix(crate::held_approvals::RUN_PREFIX)
+        .filter(|id| crate::threads::lab::enabled() || id.starts_with("h13_"))
+    {
+        // Never mix two lab capabilities, nor take the action from the place/log.
+        let held = crate::held_approvals::get(&config, id).filter(|h| {
+            crate::threads::lab::enabled()
+                && state.hermes.is_rust_agent(&agent)
+                && h.agent == agent.name
+                && h.session == place.session
+                && place.run.as_deref() == Some(h.run.as_str())
+                && h.answered.as_ref().is_some_and(|(choice, at)| {
+                    choice == "once" && py::time_time() < at + crate::held_approvals::GRANT_SECONDS
+                })
+        });
+        let Some(session) = held.and_then(|h| h.session) else {
+            forget(&config, card);
+            return;
+        };
+        let state = state.clone();
+        let decisions = vec![(card.to_string(), String::new(), true)];
+        tokio::spawn(async move { resume_turn(&state, &agent, &session, &decisions).await });
+        return;
+    }
     let over = task_over(&config, card, place);
     let conversation = match &over {
         Some((asked_from, _)) => asked_from.clone(),
@@ -1294,7 +1324,12 @@ async fn resume_turn(state: &AppState, agent: &AgentConfig, conversation: &str, 
         }
         cards.iter().for_each(|card| forget(&config, card));
     };
-    match pipeline.run_then(&turn, started).await {
+    let held = cards
+        .first()
+        .and_then(|card| card.strip_prefix(crate::held_approvals::RUN_PREFIX))
+        .filter(|_| crate::threads::lab::enabled())
+        .map(|id| (state, id));
+    match pipeline.run_then_held(&turn, started, held).await {
         Ok(ran) if ran.answered() && !crate::background_turn::is_silent(&ran.text) && routine.is_some() => {
             if let Some(r) = &routine {
                 let sent = crate::routines::deliver_resumed(state, &pipeline, agent, r, &ran).await;

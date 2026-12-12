@@ -422,7 +422,20 @@ impl McpBridge {
             params["_meta"] = json!({ crate::agent_tools::CALL_SESSION_META: session_id_meta });
         }
         let call_req = json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": params});
-        let resp = Self::oneshot_json(router.clone(), path, spec, mcp_sid.as_deref(), &call_req, true).await?;
+        let dispatch = Self::oneshot_json(router.clone(), path, spec, mcp_sid.as_deref(), &call_req, true);
+        use crate::held_approvals::deferred::{Call, CALL};
+        let resp = if crate::threads::lab::enabled() && Call::supports(tool_name) {
+            let call = Call::new(
+                &profile.agent_name,
+                session_id_meta,
+                server_name,
+                tool_name,
+                &call_req["params"]["arguments"],
+            );
+            CALL.scope(call, dispatch).await?
+        } else {
+            dispatch.await?
+        };
 
         if resp.status() != StatusCode::OK {
             let bytes = resp.into_body().collect().await.map_err(|e| e.to_string())?.to_bytes();

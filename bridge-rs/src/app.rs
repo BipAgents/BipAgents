@@ -1541,6 +1541,19 @@ async fn bridge_card(
     }
     // what a turn nobody followed asked (held_approvals.rs): « Oui » lets the agent do exactly that once, as it goes on
     if let Some(id) = run_id.strip_prefix(crate::held_approvals::RUN_PREFIX) {
+        if crate::threads::lab::enabled() {
+            if body.request_id.as_deref().is_some_and(|request| request != id) || body.answer.is_some() {
+                return Err(HttpError::new(409, "Approval identity mismatch"));
+            }
+            let choice = body.choice.trim().to_lowercase();
+            let allow = matches!(choice.as_str(), "once" | "session" | "always");
+            if !allow && !crate::routines::refuses(&choice) {
+                return Err(HttpError::new(422, "choice: once or deny"));
+            }
+            let resume = crate::held_approvals::deferred::answer(state, agent, id, allow).await?;
+            return Ok(Some(web::ok(json!({"ok":true, "choice":if allow {"once"} else {"deny"},
+                "verification_required": allow && !resume}))));
+        }
         let allow = crate::card_place::allowed(&body.choice); // an unknown word: refused
         let (config, name, id) = (state.config(), agent.name.clone(), id.to_string());
         let answered = tokio::task::spawn_blocking(move || crate::held_approvals::answer(&config, &name, &id, allow))
@@ -1582,6 +1595,9 @@ pub(crate) async fn routine_card(state: &AppState, agent: &AgentConfig, id: &str
 /// A card of the bridge's own answered by the bridge itself, as `/v1/approve` would (approval_level.rs: a
 /// non-critical card, the one rule). True when it was answered.
 pub(crate) async fn answer_bridge_card(state: &AppState, agent: &AgentConfig, run_id: &str, choice: &str) -> bool {
+    if crate::threads::lab::enabled() && run_id.starts_with(crate::held_approvals::RUN_PREFIX) {
+        return false; // a deferred decision requires the authenticated owner
+    }
     let body = ApproveRequest {
         agent: agent.name.clone(),
         run_id: run_id.to_string(),
