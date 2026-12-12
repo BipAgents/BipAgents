@@ -1,12 +1,12 @@
 //! Mutation clocks are committed by SQLite with each source write. The two
 //! stores are independent, so validate the pair before publishing a checkpoint.
 //! lab_windows is only a bounded transport cache and never decides these clocks.
-use super::{lab, lab_history, Segment, Thread};
-use crate::{app::AppState, config::AgentConfig, store::Store, web::ApiResult};
+use super::{lab, lab_history, Threads};
+use crate::{config::AgentConfig, web::ApiResult};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
-use serde_json::{json, Value};
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 fn install(db: &Connection, tables: &[&str]) -> rusqlite::Result<()> {
     db.execute_batch(
@@ -110,12 +110,64 @@ pub(super) struct Stamp {
     bridge: i64,
     profile: i64,
     pub(super) proof: Option<lab_history::Proof>,
+    // Also bind the in-process reader to the current file permissions.
+    source: Option<SourceId>,
 }
 
-pub(super) async fn read(state: &AppState, agent: &AgentConfig) -> ApiResult<Stamp> {
-    let config = state.config();
+// A read-only connection has no live transaction between requests. Reopen on
+// replacement, even if the new database has the very same generation and tick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SourceId {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    permissions: (u32, u32, u32),
+}
+
+fn identity(path: &std::path::Path) -> std::io::Result<Option<SourceId>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = path.metadata()?;
+        Ok(Some(SourceId {
+            path: path.to_owned(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            permissions: (meta.uid(), meta.gid(), meta.mode()),
+        }))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(None)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Readers(Mutex<VecDeque<(SourceId, Connection)>>);
+
+impl Readers {
+    fn checkout(&self, id: &SourceId) -> Option<Connection> {
+        let mut readers = self.0.lock().ok()?;
+        let i = readers.iter().position(|(key, _)| key == id)?;
+        Some(readers.remove(i)?.1)
+    }
+
+    fn put(&self, id: SourceId, db: Connection) {
+        let mut readers = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        readers.retain(|(key, _)| key.path != id.path);
+        if readers.len() >= 32 {
+            readers.pop_front();
+        }
+        readers.push_back((id, db));
+    }
+}
+
+pub(super) async fn read(threads: &Threads, agent: &AgentConfig) -> ApiResult<Stamp> {
+    let config = threads.config.get();
+    let readers = Arc::clone(&threads.lab_readers);
     let owner = agent.clone();
-    let store = state.store.clone();
+    let store = threads.store.clone();
     let name = agent.name.clone();
     let account = store.path().to_owned();
     let (generation, bridge, schema) = store
@@ -130,20 +182,31 @@ pub(super) async fn read(state: &AppState, agent: &AgentConfig) -> ApiResult<Sta
             Ok((row.0, row.1, schema))
         })
         .await?;
-    let (profile, valid, proof) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+    let (profile, valid, source, proof) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let (root, _) = crate::agent_runtime::profile::resolve_profile_dir(&config, &owner);
         let path = root.join("state.db");
         if !path.try_exists()? {
-            return Ok((-1, generation == Some(0), None));
+            return Ok((-1, generation == Some(0), None, None));
         }
-        let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let db = conn.unchecked_transaction()?;
+        let source = identity(&path)?;
+        let mut conn = match source.as_ref().and_then(|id| readers.checkout(id)) {
+            Some(conn) => conn,
+            None => Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?,
+        };
+        let db = conn.transaction()?;
         let exists = |name: &str| {
             db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)", [name], |r| {
                 r.get::<_, bool>(0)
             })
         };
-        let tick = if exists("lab_clock")? {
+        let observed: bool = db.query_row(
+            "SELECT count(*)=6 FROM sqlite_master WHERE type='trigger' AND name IN (
+             'lab_tick_messages_INSERT','lab_tick_messages_UPDATE','lab_tick_messages_DELETE',
+             'lab_tick_sessions_INSERT','lab_tick_sessions_UPDATE','lab_tick_sessions_DELETE')",
+            [],
+            |r| r.get(0),
+        )?;
+        let tick = if observed && exists("lab_clock")? {
             db.query_row("SELECT tick FROM lab_clock WHERE singleton=1", [], |r| r.get(0))?
         } else {
             // No installed observer yet. Fully project this page on every request.
@@ -160,14 +223,27 @@ pub(super) async fn read(state: &AppState, agent: &AgentConfig) -> ApiResult<Sta
             generation == Some(0) && !exists("lab_repair_keys")?
         };
         let proof = lab_history::read(&db, &path, &account, &owner, &config, (schema, bridge), tick)?;
-        Ok((tick, valid, proof))
+        db.commit()?;
+        if let Some(id) = &source {
+            anyhow::ensure!(identity(&path)? == source, "profile replaced during clock read");
+            readers.put(id.clone(), conn);
+        }
+        Ok((tick, valid, source, proof))
     })
     .await
     .map_err(anyhow::Error::from)??;
-    Ok(Stamp { generation: generation.filter(|_| valid), bridge, profile, proof })
+    Ok(Stamp { generation: generation.filter(|_| valid), bridge, profile, source, proof })
 }
 
 impl Stamp {
+    pub(super) fn reusable(&self) -> bool {
+        self.source.is_some() && self.generation.is_some() && self.profile >= 0 && self.proof.is_some()
+    }
+
+    pub(super) fn bridge_tick(&self) -> i64 {
+        self.bridge
+    }
+
     pub(super) fn version(&self) -> i64 {
         self.bridge.saturating_add(self.profile.max(0))
     }
@@ -177,114 +253,4 @@ impl Stamp {
     pub(super) fn history(&self) -> String {
         format!("{:?}/{}/{}", self.generation, self.bridge, self.profile)
     }
-}
-
-// Cache only a no-change reply. The actual rows never go into the hot cache.
-// A bounded set of private threads can be active on different devices.
-struct Last {
-    scope: (String, String, String, String),
-    stamp: Stamp,
-    sessions: Vec<String>,
-    empty: Value,
-}
-const MAX_SCOPES: usize = 32;
-static LAST: Mutex<VecDeque<Last>> = Mutex::new(VecDeque::new());
-
-fn scope(store: &Store, thread: &Thread, tz: Option<&str>) -> (String, String, String, String) {
-    (store.path().to_string(), thread.agent.clone(), thread.id.clone(), tz.unwrap_or_default().into())
-}
-
-pub(super) async fn hit(
-    state: &AppState,
-    thread: &Thread,
-    stamp: &Stamp,
-    since: Option<&str>,
-    tz: Option<&str>,
-    compact: bool,
-) -> Option<Value> {
-    let since = since?;
-    let agent = &thread.agent;
-    if stamp.generation.is_none()
-        || stamp.proof.is_none()
-        || !state.hub.pending_approvals(Some(agent)).is_empty()
-        || !state.hub.pending_questions(agent).is_empty()
-    {
-        return None;
-    }
-    let (sessions, mut empty) = {
-        let guard = LAST.lock().ok()?;
-        let key = scope(&state.store, thread, tz);
-        let last = guard.iter().find(|entry| entry.scope == key)?;
-        if &last.stamp != stamp || last.empty["sync_cursor"] != since {
-            return None;
-        }
-        (last.sessions.clone(), last.empty.clone())
-    };
-    if sessions.last().is_some_and(|s| state.hub.session_run(agent, s).is_some()) {
-        return None;
-    }
-    let current = sessions.last().map(|s| crate::msg_queue::queues_of(state).get(agent).snapshot_of(agent, s));
-    if empty["pending"]["queue"] != json!(current) {
-        return None;
-    }
-    // A task can start outside either SQLite store. Conservatively take the full
-    // path whenever the job registry has a launch for this conversation.
-    let config = state.config();
-    let name = agent.clone();
-    if tokio::task::spawn_blocking(move || !crate::jobs::launched_all(&config, &name, &sessions, true).is_empty())
-        .await
-        .unwrap_or(true)
-    {
-        return None;
-    }
-    if compact {
-        empty["unchanged"] = json!(true);
-        empty.as_object_mut()?.remove("order");
-        empty.as_object_mut()?.remove("window");
-    }
-    Some(empty)
-}
-
-pub(super) fn remember(
-    store: &Store,
-    thread: &Thread,
-    segments: &[Segment],
-    stamp: Stamp,
-    tz: Option<&str>,
-    answer: &Value,
-) {
-    let sessions = segments.iter().map(|s| s.session_id.clone()).collect();
-    let p = &answer["pending"];
-    if stamp.generation.is_none()
-        || stamp.proof.is_none()
-        || answer["read_only"] != false
-        || !p["run"].is_null()
-        || p["tasks"] != 0
-        || !p["queue"]["running"].is_null()
-        || p["queue"]["paused"] == true
-        || p["queue"]["items"].as_array().is_some_and(|items| !items.is_empty())
-        || ["background", "approvals", "questions"].iter().any(|k| p[*k].as_array().is_none_or(|a| !a.is_empty()))
-    {
-        return;
-    }
-    let mut empty = Value::Object(
-        answer
-            .as_object()
-            .unwrap()
-            .iter()
-            .filter(|(k, _)| k.as_str() != "items")
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
-    );
-    for field in ["items", "deleted", "removed"] {
-        empty[field] = json!([]);
-    }
-    empty["reset"] = json!(false);
-    let scope = scope(store, thread, tz);
-    let mut cache = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    cache.retain(|entry| entry.scope != scope);
-    if cache.len() >= MAX_SCOPES {
-        cache.pop_front();
-    }
-    cache.push_back(Last { sessions, scope, stamp, empty });
 }

@@ -74,7 +74,11 @@ pub(crate) async fn writable(store: &Store) -> ApiResult<i64> {
 }
 
 pub(crate) async fn writable_profile(state: &AppState, agent: &AgentConfig) -> ApiResult<i64> {
-    lab_clock::read(state, agent).await.map_err(|_| locked())?.active().ok_or_else(locked)
+    lab_clock::read(&super::threads_of(state), agent)
+        .await
+        .map_err(|_| locked())?
+        .active()
+        .ok_or_else(locked)
 }
 
 fn digest(bytes: impl AsRef<[u8]>) -> String {
@@ -216,58 +220,95 @@ impl Snapshot {
     }
 }
 
+/// A canonical projection, never a response to a particular device. The
+/// checkpoint transaction still decides expiry, generation and tombstones.
+pub(super) struct Window {
+    meta: Value,
+    items: Vec<Value>,
+    order: Vec<String>,
+    rows: IndexMap<String, String>,
+    page: String,
+    pub(super) zone: String,
+}
+
+impl Window {
+    pub(super) fn project(mut meta: Value, zone: &str) -> anyhow::Result<Self> {
+        let Value::Array(items) = meta["items"].take() else {
+            anyhow::bail!("timeline missing items");
+        };
+        let mut order = Vec::new();
+        let mut rows = IndexMap::new();
+        let mut bytes = Vec::new();
+        for item in &items {
+            let id = item["id"].as_str().ok_or_else(|| anyhow::anyhow!("missing item id"))?.to_owned();
+            bytes.clear();
+            serde_json::to_writer(&mut bytes, item)?;
+            anyhow::ensure!(rows.insert(id.clone(), digest(&bytes)).is_none(), "duplicate item id");
+            order.push(id);
+        }
+        let page = digest(serde_json::to_vec(&(&meta, &order))?);
+        Ok(Self { meta, items, order, rows, page, zone: zone.to_owned() })
+    }
+
+    pub(super) fn pending(&self) -> &Value {
+        &self.meta["pending"]
+    }
+}
+
 pub(super) async fn changes(
     store: &Store,
     thread: &Thread,
-    answer: Value,
+    window: Arc<Window>,
     stamp: lab_clock::Stamp,
-    zone: &str,
     since: Option<&str>,
 ) -> ApiResult<Value> {
     let agent = thread.agent.clone();
     let thread = thread.id.clone();
     let since = since.map(str::to_owned);
-    let zone = zone.to_owned();
     store
-        .lab_transaction(move |tx| sync(tx, &agent, &thread, answer, stamp, &zone, since.as_deref()))
+        .lab_transaction(move |tx| sync(tx, &agent, &thread, &window, stamp, since.as_deref()))
         .await
-        .map_err(super::unavailable)
+        .map_err(super::unavailable)?
+        .ok_or_else(changed)
+}
+
+pub(super) fn compact(mut answer: Value, requested: bool, since: Option<&str>) -> Value {
+    if requested && answer["reset"] == false && since.is_some() && since == answer["sync_cursor"].as_str() {
+        answer["unchanged"] = json!(true);
+        let object = answer.as_object_mut().unwrap();
+        object.remove("order");
+        object.remove("window");
+    }
+    answer
+}
+
+pub(super) fn changed() -> HttpError {
+    let mut err = HttpError::new(503, "The snapshot changed while reading it.");
+    err.code = Some("lab_snapshot_changed");
+    err
 }
 
 fn sync(
     tx: &Transaction<'_>,
     agent: &str,
     thread: &str,
-    mut answer: Value,
+    window: &Window,
     stamp: lab_clock::Stamp,
-    zone: &str,
     since: Option<&str>,
-) -> anyhow::Result<Value> {
+) -> anyhow::Result<Option<Value>> {
     const KEEP: i64 = 32;
-    let active: Option<i64> = tx
-        .query_row(
-            "SELECT generation FROM lab_migration WHERE singleton=1 AND phase='active' AND generation>=0",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let active = active.filter(|g| Some(*g) == stamp.active());
-    let history = stamp.history();
-    // Hash each row only once. The page fingerprint covers metadata and order;
-    // row contents already participate in the comparison through Snapshot.rows.
-    let items = answer["items"].take();
-    let mut order = Vec::new();
-    let mut rows = IndexMap::new();
-    let mut bytes = Vec::new();
-    for item in items.as_array().ok_or_else(|| anyhow::anyhow!("timeline missing items"))? {
-        let id = item["id"].as_str().ok_or_else(|| anyhow::anyhow!("missing item id"))?.to_owned();
-        bytes.clear();
-        serde_json::to_writer(&mut bytes, item)?;
-        anyhow::ensure!(rows.insert(id.clone(), digest(&bytes)).is_none(), "duplicate item id");
-        order.push(id);
+    let (generation, tick) = tx.query_row(
+        "SELECT (SELECT generation FROM lab_migration WHERE singleton=1 AND phase='active' AND generation>=0),
+            COALESCE((SELECT tick FROM lab_agent_clock WHERE agent=?),0)",
+        [agent],
+        |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, i64>(1)?)),
+    )?;
+    if tick != stamp.bridge_tick() || (stamp.active().is_some() && generation != stamp.active()) {
+        return Ok(None);
     }
-    let page = digest(serde_json::to_vec(&(&answer, &order))?);
-    answer["items"] = items;
+    let active = stamp.active();
+    let Window { meta, items, order, rows, page, zone } = window;
+    let mut answer = meta.clone();
     let latest_deleted: i64 = tx.query_row(
         "SELECT COALESCE(MAX(version),0) FROM lab_deletions WHERE agent=? AND thread_id=?",
         params![agent, thread],
@@ -276,15 +317,16 @@ fn sync(
     let cursor = || uuid::Uuid::new_v4().simple().to_string();
     let mut snapshot = Snapshot {
         history_cursor: digest(cursor()),
-        proof: stamp.proof,
         rows: rows.clone(),
-        page,
-        history,
+        page: page.clone(),
+        history: stamp.history(),
+        proof: stamp.proof,
         zone: zone.to_owned(),
         deleted_through: latest_deleted,
     };
     let mut token = cursor();
     let mut old: Option<Snapshot> = None;
+    let mut exact = false;
     if let Some(generation) = active {
         let last:Option<(i64,String,String)>=tx.query_row("SELECT revision,sync_cursor,snapshot FROM lab_windows WHERE agent=? AND thread_id=? AND generation=? ORDER BY revision DESC LIMIT 1",params![agent,thread,generation],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         // A checkpoint is canonical across readers. A stale or foreign since
@@ -297,6 +339,7 @@ fn sync(
         let encoded = serde_json::to_string(&snapshot)?;
         if let Some((_, known, _)) = last.as_ref().filter(|(_, _, s)| s == &encoded) {
             token = known.clone();
+            exact = since == Some(known.as_str());
         } else {
             let version = last.map_or(1, |(n, _, _)| n + 1);
             tx.execute(
@@ -308,7 +351,7 @@ fn sync(
                 params![agent, thread, generation, version - KEEP],
             )?;
         }
-        if let Some(since) = since {
+        if let Some(since) = since.filter(|_| !exact) {
             let previous: Option<String> = tx
                 .query_row(
                     "SELECT snapshot FROM lab_windows WHERE agent=? AND thread_id=? AND generation=? AND sync_cursor=?",
@@ -317,7 +360,7 @@ fn sync(
                 )
                 .optional()?;
             old = previous.and_then(|s| serde_json::from_str::<Snapshot>(&s).ok()).filter(|s| {
-                s.zone == zone && !matches!((&s.proof, &snapshot.proof), (Some(a), Some(b)) if a.scope != b.scope)
+                &s.zone == zone && !matches!((&s.proof, &snapshot.proof), (Some(a), Some(b)) if a.scope != b.scope)
             });
         }
     }
@@ -340,21 +383,29 @@ fn sync(
             }
         }
         removed.sort_unstable(); // Preserve the previous BTreeMap enumeration on the wire.
-        answer["items"].as_array_mut().unwrap().retain(|i| {
-            let id = i["id"].as_str().unwrap();
-            rows.get(id) != previous.rows.get(id)
-        });
+        answer["items"] = Value::Array(
+            items
+                .iter()
+                .filter(|item| {
+                    let id = item["id"].as_str().unwrap();
+                    rows.get(id) != previous.rows.get(id)
+                })
+                .cloned()
+                .collect(),
+        );
+    } else {
+        answer["items"] = if exact { json!([]) } else { Value::Array(items.clone()) };
     }
     answer["read_only"] = json!(active.is_none());
     answer["thread"]["read_only"] = json!(active.is_none());
-    answer["reset"] = json!(old.is_none());
+    answer["reset"] = json!(!exact && old.is_none());
     answer["sync_cursor"] = json!(token);
     answer["history_cursor"] = json!(snapshot.history_cursor);
     answer["window"] = json!({"first":order.first(),"last":order.last()});
     answer["order"] = json!(order);
     answer["removed"] = json!(removed);
     answer["deleted"] = json!(deleted);
-    Ok(answer)
+    Ok(Some(answer))
 }
 
 /// A run reservation precedes any external call. If the bridge disappears after
