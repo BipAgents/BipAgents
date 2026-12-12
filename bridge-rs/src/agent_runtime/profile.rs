@@ -70,6 +70,7 @@ pub struct LoadedProfile {
     pub agent_name: String,
     pub profile_dir: PathBuf,
     pub hub_dir: PathBuf,
+    pub(super) other_profiles: Vec<PathBuf>,
     /// Bridge data directory (`config.data_dir`), used for BipAgents-side metadata (e.g. cohabitation authored memory index)
     /// without cluttering the user's `~/.hermes` directory.
     pub data_dir: PathBuf,
@@ -856,8 +857,17 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
             .to_string()
     };
 
+    // Also cover profiles outside the usual hub/profiles tree (host_home, spaces).
+    let other_profiles = config
+        .agents
+        .values()
+        .filter(|other| other.name != agent.name)
+        .map(|other| resolve_profile_dir(config, other).0)
+        .filter(|dir| dir != &profile_dir && dir != &hub_dir)
+        .collect();
     LoadedProfile {
         agent_name: agent.name.clone(),
+        other_profiles,
         profile_dir,
         hub_dir,
         data_dir: PathBuf::from(config.data_dir()),
@@ -903,8 +913,18 @@ pub fn load_skills(profile: &LoadedProfile) -> Vec<SkillMeta> {
     let mut out = Vec::new();
     let mut cache = profile.skill_cache.lock().unwrap_or_else(|e| e.into_inner());
     for home in [&profile.profile_dir, &profile.hub_dir] {
-        if let Ok(root) = super::skill_files::open_root(profile, home, false) {
-            collect_skills(&root, &home.join("skills"), Path::new(""), &profile.disabled_skills, &mut seen, &mut out, &mut cache);
+        match super::skill_files::ReadDir::root(profile, home) {
+            Ok(Some(root)) => collect_skills(
+                &root,
+                &home.join("skills"),
+                Path::new(""),
+                &profile.disabled_skills,
+                &mut seen,
+                &mut out,
+                &mut cache,
+            ),
+            Ok(None) => {}
+            Err(e) => super::skill_files::skipped(Path::new("skills"), &e),
         }
         if profile.profile_dir == profile.hub_dir {
             break;
@@ -915,7 +935,7 @@ pub fn load_skills(profile: &LoadedProfile) -> Vec<SkillMeta> {
 }
 
 fn collect_skills(
-    dir: &crate::beneath::Dir,
+    source: &super::skill_files::ReadDir<'_>,
     root: &Path,
     relative: &Path,
     disabled: &HashSet<String>,
@@ -924,14 +944,26 @@ fn collect_skills(
     cache: &mut SkillCache,
 ) {
     use crate::beneath::Kind;
-    let Ok(entries) = dir.entries() else { return };
+    let dir = &source.dir;
+    let entries = match dir.entries() {
+        Ok(entries) => entries,
+        Err(e) => {
+            super::skill_files::skipped(relative, &e);
+            return;
+        }
+    };
     let guide = std::ffi::OsStr::new("SKILL.md");
     if !relative.as_os_str().is_empty() && entries.contains_key(guide) {
         let path = root.join(relative).join(guide);
         let stat = entries[guide];
         if cache.get(&path).is_none_or(|(old, _)| old != &stat) {
-            let meta = super::skill_files::text(dir, Path::new(guide)).ok()
-                .and_then(|text| parse_skill_file(root, &path, &text));
+            let meta = match super::skill_files::text(dir, Path::new(guide)) {
+                Ok(text) => parse_skill_file(root, &path, &text),
+                Err(e) => {
+                    super::skill_files::skipped(&relative.join(guide), &e);
+                    return;
+                }
+            };
             cache.insert(path.clone(), (stat, meta));
         }
         if let Some((_, Some(meta))) = cache.get(&path) {
@@ -946,9 +978,11 @@ fn collect_skills(
         return;
     }
     for (name, stat) in entries {
-        if stat.kind == Kind::Dir && !name.as_encoded_bytes().starts_with(b".") {
-            if let Ok(child) = dir.sub_one(&name) {
-                collect_skills(&child, root, &relative.join(name), disabled, seen, out, cache);
+        if matches!(stat.kind, Kind::Dir | Kind::Link) && !name.as_encoded_bytes().starts_with(b".") {
+            let path = relative.join(&name);
+            match source.child(&name, stat.kind) {
+                Ok(child) => collect_skills(&child, root, &path, disabled, seen, out, cache),
+                Err(e) => super::skill_files::skipped(&path, &e),
             }
         }
     }

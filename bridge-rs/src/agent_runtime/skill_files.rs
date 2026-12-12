@@ -1,6 +1,7 @@
 //! The terminal, skill_view and skill_manage share one filtered catalog. Never
 //! mount a profile (or relabel a person's ~/.hermes) to give a script its files.
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -19,14 +20,113 @@ const SUPPORT: [&str; 4] = ["scripts", "references", "templates", "assets"];
 const MAX_TEXT: u64 = 1024 * 1024;
 static WRITES: Mutex<()> = Mutex::new(());
 
-pub(super) fn open_root(p: &LoadedProfile, home: &Path, create: bool) -> io::Result<Dir> {
-    let dir =
-        if let Ok(rel) = home.strip_prefix(&p.hub_dir) { Dir::open(&p.hub_dir)?.sub(rel)? } else { Dir::open(home)? };
-    if create {
-        dir.make_dirs(Path::new("skills"), None)
+fn profile_home(p: &LoadedProfile, home: &Path) -> io::Result<Dir> {
+    if let Ok(rel) = home.strip_prefix(&p.hub_dir) {
+        Dir::open(&p.hub_dir)?.sub(rel)
     } else {
-        dir.sub(Path::new("skills"))
+        Dir::open(home)
     }
+}
+
+fn protected(name: &OsStr) -> bool {
+    matches!(
+        name.to_string_lossy().to_ascii_lowercase().as_str(),
+        ".ssh" | ".gnupg" | ".env" | ".password-store" | ".vault" | "vault" | "vaults"
+    )
+}
+
+fn owned_by_user(home_uid: u32, target_uid: u32) -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    home_uid == uid && target_uid == uid
+}
+
+// A person can keep a skill in a separate checkout. The link only selects a
+// directory. Open the checked path again beneath HOME, without following any
+// link, and use that descriptor for the guide and all attachments.
+fn linked_directory(p: &LoadedProfile, target: &Path) -> io::Result<Dir> {
+    let deny = || io::Error::new(io::ErrorKind::PermissionDenied, "unsafe skill directory");
+    let home = PathBuf::from(std::env::var_os("HOME").ok_or_else(deny)?).canonicalize()?;
+    let relative = target.strip_prefix(&home).map_err(|_| deny())?;
+    let under = |path: &Path| target.starts_with(path.canonicalize().as_deref().unwrap_or(path));
+    let in_profiles = under(&p.hub_dir.join("profiles")) || under(&home.join(".hermes/profiles"));
+    if home.parent().is_none()
+        || relative.as_os_str().is_empty()
+        || relative.iter().any(protected)
+        || [
+            ".ssh",
+            ".gnupg",
+            ".password-store",
+            ".config/bipagents",
+            ".local/share/bipagents",
+            "Library/Application Support/BipAgents",
+        ]
+        .iter()
+        .any(|d| under(&home.join(d)))
+        || under(&p.data_dir)
+        || (in_profiles && (p.profile_dir == p.hub_dir || !under(&p.profile_dir)))
+        || p.other_profiles.iter().any(|d| under(d))
+    {
+        return Err(deny());
+    }
+    let base = Dir::open_exact(&home)?;
+    let dir = base.sub(relative)?;
+    if !owned_by_user(base.stat_self()?.uid, dir.stat_self()?.uid) {
+        return Err(deny());
+    }
+    Ok(dir)
+}
+
+pub(super) struct ReadDir<'a> {
+    pub(super) dir: Dir,
+    profile: &'a LoadedProfile,
+    linked: bool,
+}
+
+impl<'a> ReadDir<'a> {
+    pub(super) fn root(p: &'a LoadedProfile, home: &Path) -> io::Result<Option<Self>> {
+        let base = Self { dir: profile_home(p, home)?, profile: p, linked: false };
+        let name = OsStr::new("skills");
+        match base.dir.stat(name) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            stat => base.open(name, stat?.kind, true).map(Some),
+        }
+    }
+
+    fn open(&self, name: &OsStr, kind: Kind, root: bool) -> io::Result<Self> {
+        let linked = self.linked || kind == Kind::Link;
+        let dir = if linked {
+            let path = self.dir.real_path()?;
+            let target =
+                if kind == Kind::Link { path.join(self.dir.read_link(name)?).canonicalize()? } else { path.join(name) };
+            let checked = linked_directory(self.profile, &target)?;
+            // Only the skills root may link to a collection. A child link
+            // must end at one skill, never start another recursive walk.
+            if !root && kind == Kind::Link {
+                regular(&checked, Path::new(GUIDE))?;
+            }
+            checked
+        } else {
+            self.dir.sub_one(name)?
+        };
+        Ok(Self { dir, profile: self.profile, linked })
+    }
+
+    pub(super) fn child(&self, name: &OsStr, kind: Kind) -> io::Result<Self> {
+        self.open(name, kind, false)
+    }
+}
+
+fn source(p: &LoadedProfile, skill: &Skill<'_>) -> io::Result<Dir> {
+    let mut at = ReadDir::root(p, skill.home)?.ok_or(io::ErrorKind::NotFound)?;
+    for name in skill.relative.iter() {
+        at = at.child(name, at.dir.stat(name)?.kind)?;
+    }
+    Ok(at.dir)
+}
+
+pub(super) fn skipped(path: &Path, error: &io::Error) {
+    tracing::warn!(?path, %error, "skill directory skipped");
 }
 
 fn regular(dir: &Dir, path: &Path) -> io::Result<std::fs::File> {
@@ -86,6 +186,7 @@ fn support_path(path: &str) -> bool {
         && rest.split('/').all(|part| {
             !part.is_empty()
                 && !part.starts_with('.')
+                && !protected(OsStr::new(part))
                 && part != "__pycache__"
                 && !part.contains(['\\', '\0'])
                 && !part.chars().any(char::is_control)
@@ -107,18 +208,31 @@ fn target(args: &Map<String, Value>, allow_guide: bool) -> Result<&Path, String>
 // Only a guide and its attachments belong to the skill. Ignore hidden files,
 // other skills, links and special files rather than copying the whole skills tree.
 fn files(dir: &Dir, rel: &Path, visit: &mut impl FnMut(&Path, std::fs::File) -> io::Result<()>) -> io::Result<()> {
-    for (name, stat) in dir.entries()? {
+    let entries = match dir.entries() {
+        Ok(entries) => entries,
+        Err(e) => {
+            skipped(rel, &e);
+            return Ok(());
+        }
+    };
+    for (name, stat) in entries {
+        if stat.kind == Kind::Link || protected(&name) {
+            skipped(&rel.join(name), &io::Error::other("linked or private skill entry"));
+            continue;
+        }
         let Some(name) = name.to_str() else { continue };
         let path = rel.join(name);
         let Some(raw) = path.to_str() else { continue };
         let allowed = support_path(raw);
         match stat.kind {
-            Kind::Dir if allowed || SUPPORT.contains(&raw) => files(&dir.sub(Path::new(name))?, &path, visit)?,
-            Kind::File if allowed || matches!(raw, GUIDE | "defaults.json") => {
-                if let Ok(file) = regular(dir, Path::new(name)) {
-                    visit(&path, file)?;
-                }
-            }
+            Kind::Dir if allowed || SUPPORT.contains(&raw) => match dir.sub_one(OsStr::new(name)) {
+                Ok(child) => files(&child, &path, visit)?,
+                Err(e) => skipped(&path, &e),
+            },
+            Kind::File if allowed || matches!(raw, GUIDE | "defaults.json") => match regular(dir, Path::new(name)) {
+                Ok(file) => visit(&path, file)?,
+                Err(e) => skipped(&path, &e),
+            },
             _ => {}
         }
     }
@@ -128,7 +242,7 @@ fn files(dir: &Dir, rel: &Path, visit: &mut impl FnMut(&Path, std::fs::File) -> 
 pub(super) fn view(p: &LoadedProfile, args: &Map<String, Value>, mode: Option<SandboxMode>) -> Result<String, String> {
     let name = identifier(args)?;
     let skill = find(p, name).ok_or_else(|| format!("Skill `{name}` not found"))?;
-    let dir = open_root(p, skill.home, false).and_then(|root| root.sub(&skill.relative)).map_err(|e| e.to_string())?;
+    let dir = source(p, &skill).map_err(|e| e.to_string())?;
     let file = target(args, true)?;
     let mut content = text(&dir, file).map_err(|e| e.to_string())?;
     let root = match mode {
@@ -175,7 +289,11 @@ pub(super) fn manage(p: &LoadedProfile, args: &Map<String, Value>, guest: bool) 
         "create" => return Err("Skill already exists or invalid name.".into()),
         _ => found.ok_or_else(|| format!("Skill `{name}` not found in this profile"))?.relative,
     };
-    let root = open_root(p, &p.profile_dir, action == "create").map_err(|e| e.to_string())?;
+    // Modification always walks the original names without following links.
+    let home = profile_home(p, &p.profile_dir).map_err(|e| e.to_string())?;
+    let root =
+        if action == "create" { home.make_dirs(Path::new("skills"), None) } else { home.sub(Path::new("skills")) }
+            .map_err(|e| e.to_string())?;
     if action == "create" {
         // Do not turn a category into a skill whose deletion could erase its children.
         if root.sub(&relative).is_ok() {
@@ -188,6 +306,7 @@ pub(super) fn manage(p: &LoadedProfile, args: &Map<String, Value>, guest: bool) 
         }
     }
     if action == "delete" {
+        root.sub(&relative).map_err(|e| e.to_string())?;
         let (parent, leaf) = root.parent_of(&relative).map_err(|e| e.to_string())?;
         parent.remove(&leaf).map_err(|e| e.to_string())?;
         return Ok(format!("Deleted skill `{name}`."));
@@ -245,7 +364,13 @@ pub(super) fn refresh(p: &LoadedProfile) -> io::Result<(PathBuf, String)> {
     let mount = Dir::open_or_make(&p.data_dir)?.make_dirs(&relative, Some(0o700))?;
     let mut keep = HashSet::new();
     for skill in catalog(p) {
-        let src = open_root(p, skill.home, false)?.sub(&skill.relative)?;
+        let src = match source(p, &skill) {
+            Ok(dir) => dir,
+            Err(e) => {
+                skipped(&skill.relative, &e);
+                continue;
+            }
+        };
         files(&src, Path::new(""), &mut |path, mut file| {
             let dest = skill.relative.join(path);
             if !keep.insert(dest.clone()) {
@@ -302,3 +427,6 @@ pub(super) fn refresh(p: &LoadedProfile) -> io::Result<(PathBuf, String)> {
     let st = mount.stat_self()?;
     Ok((mount.real_path()?, format!("v1-{}-{}", st.dev, st.ino)))
 }
+
+#[cfg(test)]
+mod tests;
