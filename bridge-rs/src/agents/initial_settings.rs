@@ -100,8 +100,12 @@ fn checked_document(config: &Config, text: &str) -> ApiResult<toml::Table> {
     Ok(doc)
 }
 
-fn proof(config: &Config, agent: &AgentConfig, choices: &str) -> String {
-    tag(config, ("profile", &agent.name, &agent.hermes_key, profile_folder(config, agent), choices))
+fn proof(config: &Config, id: &str, agent: &AgentConfig, choices: &str) -> String {
+    tag(config, ("profile", id, &agent.name, &agent.hermes_key, profile_folder(config, agent), choices))
+}
+
+fn welcome_tag(config: &Config, id: &str, agent: &str, seal: &str, waiting: &crate::welcome::Waiting) -> String {
+    tag(config, ("welcome", id, agent, seal, waiting))
 }
 
 // An old client cannot turn a known manual id into another creation after cache expiry.
@@ -130,7 +134,7 @@ fn receipt(config: &Config, id: &str, expected: Option<&str>) -> ApiResult<Optio
     let choices = entry.get("choices").and_then(|v| v.as_str()).ok_or_else(conflict)?;
     let section = doc.get("agents").and_then(|v| v.get(name)).ok_or_else(conflict)?;
     let agent = config.agents.get(name).ok_or_else(conflict)?;
-    let seal = proof(config, agent, choices);
+    let seal = proof(config, id, agent, choices);
     if !enabled(config) || !crate::agent_runtime::is_enabled(Some(config), name)
         || expected.is_some_and(|want| want != choices)
         || entry.get("proof").and_then(|v| v.as_str()) != Some(seal.as_str())
@@ -155,7 +159,8 @@ fn resume(config: &Config, request: Option<(&str, bool)>) -> anyhow::Result<()> 
     let mut completed = None;
     crate::guide::edit_form(config, !matches!(request, Some((_, true))), |s| {
         let Some(pending) = s.lab_form.take() else { return Ok(false) };
-        anyhow::ensure!(pending.account == tag(config, "account"), "different account");
+        anyhow::ensure!(pending.signature == welcome_tag(config, &pending.id, &pending.agent, &pending.proof, &pending.waiting),
+            "invalid pending welcome");
         if let Some((id, committed)) = request {
             if pending.id != id {
                 anyhow::ensure!(committed, "another form is unfinished");
@@ -166,6 +171,9 @@ fn resume(config: &Config, request: Option<(&str, bool)>) -> anyhow::Result<()> 
         let Some((agent, seal)) = found else {
             // Stopped before config publication. No request or welcome for a future namesake.
             anyhow::ensure!(!config.agents.contains_key(&pending.agent), "agent replaced");
+            if Path::new(&install_home(config)).join("profiles").join(&pending.agent).join(MAKING_MARK).is_file() {
+                s.roleless.retain(|name| name != &pending.agent);
+            }
             return Ok(true);
         };
         anyhow::ensure!(agent.name == pending.agent && seal == pending.proof, "profile replaced");
@@ -189,7 +197,9 @@ pub(crate) fn at_start(config: &Config) {
 // A restored or replaced profile directory must not inherit an old receipt.
 fn intact(config: &Config, agent: &AgentConfig) -> bool {
     let dir = profile_folder(config, agent);
-    dir.join("config.yaml").is_file()
+    crate::agent_runtime::profile::resolve_profile_dir(config, agent).0 == dir
+        && dir.join("state.db").is_file()
+        && dir.join("config.yaml").is_file()
         && dir.join("SOUL.md").is_file()
         && profile_key(&dir).as_deref() == Some(agent.hermes_key.as_str())
 }
@@ -199,6 +209,11 @@ pub(super) fn answer(config: &Config, settings: &Settings, cached: &Value) -> Ap
     if cached["id"] != agent.name {
         return Err(conflict());
     }
+    // A cached result cannot acknowledge a still-pending or unreadable guide.
+    crate::guide::edit_form(config, false, |s| {
+        anyhow::ensure!(!s.lab_form.as_ref().is_some_and(|p| p.id == settings.client_id), "unfinished form");
+        Ok(false)
+    }).map_err(|_| unavailable())?;
     let mut answer = created(config, &agent);
     answer["category"] = json!(agent.category);
     answer["color"] = json!(agent.color);
@@ -253,9 +268,6 @@ impl Settings {
         crate::profile_files::reconcile(next, agent)?;
         apply(next, agent, &self.category)?;
         anyhow::ensure!(intact(next, agent), "incomplete profile");
-        if let Some(group) = &self.group {
-            crate::agent_groups::set_group(next, &agent.name, group)?;
-        }
         Ok(())
     }
 
@@ -271,22 +283,29 @@ impl Settings {
             kept.push(format!("color = {}", q(color)));
         }
         let path = source(&config)?;
-        let seal = proof(&config, agent, &self.choices);
+        let seal = proof(&config, &self.client_id, agent, &self.choices);
         crate::guide::edit_form(&config, true, |s| {
             anyhow::ensure!(s.lab_form.is_none(), "unfinished form");
             s.lab_form = Some(crate::guide::FormWelcome {
-                id: self.client_id.clone(), agent: id.clone(), account: tag(&config, "account"),
+                id: self.client_id.clone(), agent: id.clone(),
+                signature: welcome_tag(&config, &self.client_id, id, &seal, &self.waiting),
                 proof: seal.clone(), waiting: self.waiting.clone(),
             });
             Ok(true)
         })?;
         #[cfg(test)]
         interrupt("before");
+        let mut previous_group = None;
         let published = crate::config::update_source(path, |text| {
             let doc = checked_document(&config, text).map_err(|_| std::io::ErrorKind::InvalidData)?;
             if doc.get("agents").and_then(|v| v.get(id.as_str())).is_some()
                 || doc.get("lab_manual").and_then(|v| v.get(self.client_id.as_str())).is_some() {
                 return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            if let Some(group) = &self.group {
+                let old = crate::agent_groups::group_of(next, id);
+                crate::agent_groups::set_group(next, id, group)?;
+                previous_group = Some(old);
             }
             let mut out = with_agent(text, agent, &kept);
             out.push_str(&format!("\n[lab_manual.{}]\nagent = {}\nchoices = {}\nproof = {}\n",
@@ -295,6 +314,9 @@ impl Settings {
         });
         if let Err(error) = published {
             // Nothing published. Keep the original error even if cleanup has to wait for startup.
+            if let Some(old) = previous_group {
+                let _ = crate::agent_groups::set_group(next, id, &old);
+            }
             let _ = resume(&config, Some((&self.client_id, false)));
             return Err(error.into());
         }
@@ -471,6 +493,10 @@ mod tests {
         assert!(!state.config().agents.contains_key("iris"));
     }
 
+    fn cut_form() -> NewAgent {
+        NewAgent { group: Some("Atelier".into()), ..form() }
+    }
+
     fn reload(root: &Path) -> Config {
         crate::config::load_config(root.join("bridge.toml").to_str()).unwrap()
     }
@@ -486,7 +512,7 @@ mod tests {
     async fn manual_form_child() {
         let Some(root) = std::env::var_os("BIP_TEST_FORM_ROOT") else { return };
         let state = fixture(Path::new(&root));
-        let _ = post(&state, form()).await;
+        let _ = post(&state, cut_form()).await;
         panic!("creation did not reach the requested interruption");
     }
 
@@ -502,6 +528,7 @@ mod tests {
         assert!(guide.lab_form.is_some());
         assert!(guide.requested.is_empty() && guide.welcome.is_empty());
         assert_eq!(cfg.agents.contains_key("iris"), point == "after");
+        assert_eq!(crate::agent_groups::group_of(&cfg, "iris"), if point == "after" { "Atelier" } else { "" });
         assert!(root.join("hub/profiles/iris").join(MAKING_MARK).is_file());
         assert!(!std::fs::read_to_string(source(&cfg).unwrap()).unwrap().contains("atelier de gravure"));
         cfg
@@ -529,10 +556,10 @@ mod tests {
         assert_eq!(guide.welcome.len(), 1);
         assert_eq!(guide.welcome["iris"].role.as_deref(), Some("Mon atelier de gravure"));
         assert!(!profile.join(MAKING_MARK).exists());
-        assert_eq!(post(&state, form()).await.0, 201);
+        assert_eq!(post(&state, cut_form()).await.0, 201);
         crate::welcome::done(&cfg, "iris", Some("first-session"));
         let state = restart(root);
-        assert_eq!(post(&state, form()).await.0, 201);
+        assert_eq!(post(&state, cut_form()).await.0, 201);
         let again = crate::guide::load(&cfg);
         assert_eq!(again.requested, guide.requested);
         assert_eq!(again.welcome["iris"].session.as_deref(), Some("first-session"));
@@ -541,8 +568,8 @@ mod tests {
             s.requested.remove("iris");
         }).unwrap();
         let state = restart(root);
-        let settings = request(&cfg, &form()).unwrap().unwrap();
-        assert_eq!(form_agent(&state, &form(), Some(&settings)).await.unwrap().0, 201);
+        let settings = request(&cfg, &cut_form()).unwrap().unwrap();
+        assert_eq!(form_agent(&state, &cut_form(), Some(&settings)).await.unwrap().0, 201);
         let final_state = crate::guide::load(&cfg);
         assert!(final_state.welcome.is_empty() && final_state.requested.is_empty());
         assert_eq!(std::fs::read(profile.join("config.yaml")).unwrap(), unchanged);
@@ -568,7 +595,7 @@ mod tests {
         assert!(guide.lab_form.is_none() && guide.welcome.is_empty() && guide.requested.is_empty());
         discard_all_unfinished(state.config.clone(), default_run()).await;
         assert!(!before.path().join("hub/profiles/iris").exists());
-        assert_eq!(post(&state, form()).await.1["id"], "iris");
+        assert_eq!(post(&state, cut_form()).await.1["id"], "iris");
 
         let after = tempfile::tempdir().unwrap();
         let root = after.path();
@@ -580,7 +607,7 @@ mod tests {
         let profile = profile_folder(&cfg, &cfg.agents["iris"]);
         let env = profile.join(".env");
         let env_bytes = std::fs::read(&env).unwrap();
-        let key = &cfg.agents["iris"].hermes_key;
+        let key = cfg.agents["iris"].hermes_key.as_str();
         for change in ["account", "keys", "namesake"] {
             std::fs::write(path, &original).unwrap();
             std::fs::write(&env, &env_bytes).unwrap();
@@ -597,7 +624,7 @@ mod tests {
             }
             let unchanged = std::fs::read(path).unwrap();
             let state = restart(root);
-            refused(&state, form(), 409).await;
+            refused(&state, cut_form(), 409).await;
             assert_eq!(std::fs::read(&guide_path).unwrap(), pending);
             assert_eq!(std::fs::read(path).unwrap(), unchanged);
             assert!(profile.join(MAKING_MARK).exists());
@@ -615,12 +642,16 @@ mod tests {
         let blocked = path.with_extension("tmp");
         std::fs::create_dir(&blocked).unwrap();
         let state = restart(root);
-        refused(&state, form(), 503).await;
+        refused(&state, cut_form(), 503).await;
         assert_eq!(std::fs::read(&path).unwrap(), pending);
         std::fs::remove_dir(blocked).unwrap();
         std::fs::write(&path, b"{").unwrap();
-        refused(&state, form(), 503).await;
+        refused(&state, cut_form(), 503).await;
         assert_eq!(std::fs::read(&path).unwrap(), b"{");
+        let mut tampered: Value = serde_json::from_slice(&pending).unwrap();
+        tampered["lab_form"]["waiting"]["role"] = json!("Changed");
+        std::fs::write(&path, tampered.to_string()).unwrap();
+        refused(&state, cut_form(), 503).await;
         std::fs::write(&path, &pending).unwrap();
 
         // A second device has already changed the profile before the original phone retries.
@@ -631,7 +662,7 @@ mod tests {
         crate::agent_groups::set_group(&cfg, "iris", "Pro").unwrap();
         let yaml = profile_folder(&cfg, iris).join("config.yaml");
         let other_choices = std::fs::read(&yaml).unwrap();
-        let mut variants = vec![form(); 7];
+        let mut variants = vec![cut_form(); 7];
         variants[0].name = "Rose".into();
         variants[1].custom.as_mut().unwrap().role = "Other role".into();
         variants[2].initial_settings = Some(json!({"category":"creative","color":"#000000"}));
@@ -644,7 +675,7 @@ mod tests {
             refused(&state, other.clone(), 409).await;
         }
         assert_eq!(std::fs::read(&path).unwrap(), pending);
-        let (status, made) = post(&state, form()).await;
+        let (status, made) = post(&state, cut_form()).await;
         assert_eq!(status, 201);
         assert_eq!(made["category"], "home");
         assert!(made["color"].is_null());
@@ -656,11 +687,14 @@ mod tests {
         for other in variants {
             refused(&state, other, 409).await;
         }
-        let mut same = form();
+        let mut same = cut_form();
         same.initial_settings = Some(json!({"color":"#12AB34","category":"creative"}));
         assert_eq!(post(&state, same).await.1, made);
         assert_eq!(std::fs::read(yaml).unwrap(), other_choices);
         assert_eq!(reload(root).agents.len(), 1);
         assert_eq!(crate::guide::load(&cfg).requested, finished.requested);
+        std::fs::write(&path, b"{").unwrap();
+        refused(&state, cut_form(), 503).await;
+        assert_eq!(std::fs::read(path).unwrap(), b"{");
     }
 }

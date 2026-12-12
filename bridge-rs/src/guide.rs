@@ -134,7 +134,7 @@ const GENERIC_NAMES: [&str; 22] = [
 pub(crate) struct FormWelcome {
     pub id: String,
     pub agent: String,
-    pub account: String,
+    pub signature: String,
     pub proof: String,
     pub waiting: crate::welcome::Waiting,
 }
