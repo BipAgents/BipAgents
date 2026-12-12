@@ -5533,3 +5533,5 @@ async fn assert_unstored_delivery(place: &ReplyPlace, run: String, end: Value) {
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0]["message_id"], format!("o_{}", items[0]["id"].as_str().unwrap()));
 }
+
+include!("lab_delivery_tests.rs");
