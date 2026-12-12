@@ -196,6 +196,13 @@ impl Dir {
         self.fd.as_raw_fd()
     }
 
+    /// Serialize read-modify-rename across processes even when this folder is read-only.
+    /// The lock is released with the last copy of this open descriptor.
+    pub(crate) fn lock_exclusive(&self) -> io::Result<()> {
+        // SAFETY: this folder owns the descriptor.
+        cvt(unsafe { libc::flock(self.raw(), libc::LOCK_EX) }).map(|_| ())
+    }
+
     /// Another descriptor of the same folder.
     pub fn try_clone(&self) -> io::Result<Dir> {
         Ok(Dir { fd: self.fd.try_clone()? })
@@ -238,8 +245,16 @@ impl Dir {
 
     /// A regular file under this folder, opened for reading (never a link, a pipe or a device).
     pub fn open_file(&self, relative: &Path) -> io::Result<File> {
-        let fd = self.open_beneath(relative, libc::O_RDONLY | libc::O_NONBLOCK)?;
-        let file = File::from(fd);
+        self.open_regular(relative, libc::O_RDONLY)
+    }
+
+    /// No creation or truncation. The caller must check the opened inode before changing it.
+    pub(crate) fn open_for_update(&self, relative: &Path) -> io::Result<File> {
+        self.open_regular(relative, libc::O_RDWR)
+    }
+
+    fn open_regular(&self, relative: &Path, access: libc::c_int) -> io::Result<File> {
+        let file = File::from(self.open_beneath(relative, access | libc::O_NONBLOCK)?);
         if !file.metadata()?.is_file() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
         }
@@ -481,6 +496,17 @@ impl Dir {
         let (a, b) = (name_of(from)?, name_of(to)?);
         // SAFETY: valid folder descriptors and NUL-terminated plain names.
         cvt(unsafe { libc::renameat(self.raw(), a.as_ptr(), target.raw(), b.as_ptr()) }).map(|_| ())
+    }
+
+    /// Publish within this folder only if another writer hasn't created the name first.
+    pub(crate) fn rename_new(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        let (a, b) = (name_of(from)?, name_of(to)?);
+        // SAFETY: valid folder descriptor and NUL-terminated plain names.
+        #[cfg(target_os = "linux")]
+        let rc = unsafe { libc::renameat2(self.raw(), a.as_ptr(), self.raw(), b.as_ptr(), libc::RENAME_NOREPLACE) };
+        #[cfg(target_os = "macos")]
+        let rc = unsafe { libc::renameatx_np(self.raw(), a.as_ptr(), self.raw(), b.as_ptr(), libc::RENAME_EXCL) };
+        cvt(rc).map(|_| ())
     }
 
     /// `name` (a file or a link: the link itself) removed.
