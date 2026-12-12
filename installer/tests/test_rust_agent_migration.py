@@ -440,6 +440,48 @@ def test_configure_hermes_local_search_keeps_user_keys_and_disables_keyless(tmp_
     assert "SEARXNG_URL=https://searx.myhome.example" in (p_custom / ".env").read_text(encoding="utf-8")
 
 
+def test_home_can_restart_hermes_after_a_finalized_rust_switch(tmp_path, monkeypatch):
+    """Hermes 0.23 needs the original dependency lock, environment and plugins to restart."""
+    import platform
+    from bipinstall import drain, rustbridge, search
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("BIPAGENTS_RUST_AGENT", raising=False)
+    monkeypatch.delenv("BIPAGENTS_KEEP_HERMES", raising=False)
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.setattr(migrations, "STATE", tmp_path / "migrations.json")
+    monkeypatch.setattr(drain, "until_quiet", lambda **kw: "")
+    monkeypatch.setattr(drain, "done", lambda: None)
+    monkeypatch.setattr(rustbridge, "restart", lambda _: None)
+    monkeypatch.setattr(rustbridge, "cli", lambda _: ["bipbridge"])
+    monkeypatch.setattr(search, "ensure_local_search", lambda *a, **kw: {"status": "unchanged"})
+    home = tmp_path / ".hermes"
+    cfg = tmp_path / ".config/bipagents/bridge.toml"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(f'[hermes]\nhome = "{home}"\n[agents.lea]\nhermes_url = "http://127.0.0.1:8642/p/lea"\n')
+    service = tmp_path / ".config/systemd/user/hermes-gateway.service"
+    service.parent.mkdir(parents=True)
+    service.touch()
+    env = home / "installs/main/environments/current"
+    plugin = "plugins/hermes-mobile-app-connector/plugin.yaml"
+    files = [env / "venv/pyvenv.cfg", env / "requirements.lock", home / plugin, home / "profiles/lea" / plugin]
+    for path in files:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(str(path))
+
+    commands = []
+    runner = hermes.Runner()
+    monkeypatch.setattr(runner, "run", lambda args, **kw: commands.append(args) or "")
+    migrations.switch_to_rust_agent(runner, tmp_path)
+    assert bridgeconf.rust_agent_enabled(cfg)
+    assert migrations._read_rust_switch_state(tmp_path)["finalized"] is True
+    migrations.rollback_rust_agent(runner, tmp_path, configure_search=False)
+    assert not bridgeconf.rust_agent_enabled(cfg)
+    assert ["systemctl", "--user", "enable", "--now", service.name] in commands
+    for path in files:
+        assert path.read_text() == str(path)
+
+
 def test_switch_to_rust_agent_disables_never_masks_and_keeps_shared(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("BIPAGENTS_RUST_AGENT", raising=False)

@@ -1221,28 +1221,10 @@ def switch_to_rust_agent(runner: hermes.Runner, home: Path) -> str:
         _write_rust_switch_state(
             home, "ok", backup_dir=backup_dir, attempts=0, bridge_release=rel_key, finalized=False
         )
+        # A later rollback needs Hermes' original environments, dependency locks and plugins.
         _run_finalize(runner, home, config, cli, backup_dir, rel_key)
-        _clean_hermes_leftovers_after_rust(home)
         search_note = f"; {search_res['message']}" if search_res.get("message") else ""
         return f"switched to single-binary Rust agent runtime (backup saved, verified, Hermes gateways disabled){search_note}"
-
-
-def _clean_hermes_leftovers_after_rust(home: Path) -> None:
-    """Safely remove managed Hermes plugin/env leftovers (`~/.hermes/installs/*/environments`,
-    `plugins/hermes-mobile-app-connector`) once on Rust so a future rollback starts clean.
-    Never touches a preexisting personal Hermes."""
-    if _is_preexisting_hermes(home):
-        return
-    import shutil
-    h_home = home / ".hermes"
-    if not h_home.is_dir():
-        return
-    for env_dir in h_home.glob("installs/*/environments"):
-        shutil.rmtree(env_dir, ignore_errors=True)
-    for prof in [h_home, *list(h_home.glob("profiles/*"))]:
-        conn_dir = prof / "plugins" / "hermes-mobile-app-connector"
-        if conn_dir.is_dir():
-            shutil.rmtree(conn_dir, ignore_errors=True)
 
 
 def _stop_hermes_gateways(runner: hermes.Runner, home: Path, system: str, uid: int) -> None:
