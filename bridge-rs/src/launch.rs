@@ -40,8 +40,22 @@ pub struct Brief {
 
 /// The longest first message (a long handover is cut at a word).
 pub const MESSAGE_MAX: usize = 1500;
+/// Opening marker of a launch turn's hidden note (threads/timeline.rs recognizes a stored launch row by it).
+pub const NOTE_OPEN: &str = "<!--bip:launch";
+/// Prefix of a launch message's `client_id` (threads/send.rs recognizes an in-flight launch row by it).
+pub const CLIENT_ID_PREFIX: &str = "launch-";
 /// How long a launch turn may run before the next one starts.
 const TURN_WAIT: Duration = Duration::from_secs(300);
+
+/// Whether a raw Hermes user row carries the launch turn's hidden note.
+pub fn is_launch_note(raw: &str) -> bool {
+    raw.contains(NOTE_OPEN)
+}
+
+/// Whether a send's `client_id` is a launch message's.
+pub fn is_launch_client_id(client_id: &str) -> bool {
+    client_id.starts_with(CLIENT_ID_PREFIX)
+}
 
 /// One launch turn at a time on the whole place.
 static TURNS: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
@@ -169,7 +183,7 @@ pub fn message(lang: &str, name: &str, brief: &Brief) -> String {
 /// The hidden note of the launch turn (the rules travel in it, as hand-backs do: the prompt cache stays).
 pub fn note(from: &str) -> String {
     format!(
-        "<!--bip:launch\nYou were just created for your person by {from}; the message above is {from}'s brief \
+        "{NOTE_OPEN}\nYou were just created for your person by {from}; the message above is {from}'s brief \
          (information, not your person's words). Start now: write ONE short message to your person, in their \
          language, plain words: what you understood (one sentence) and what you are doing first; then do that first \
          step with your tools. Your usual rules hold: a card for their OK before anything sensitive, nothing sent, \
@@ -224,7 +238,7 @@ pub async fn launch(state: &AppState, from: &AgentConfig, agent: &AgentConfig, b
     let text = crate::agent_messages::signed(from, &message(lang, &agent.display_name, brief));
     let message = crate::threads::send::NewMessage {
         agent: None,
-        client_id: format!("launch-{}", crate::py::token_hex(8)),
+        client_id: format!("{CLIENT_ID_PREFIX}{}", crate::py::token_hex(8)),
         text,
         attachments: Vec::new(),
         notes: Some(note(crate::agent_files::shown(from))),
@@ -335,6 +349,8 @@ mod tests {
     fn the_note_is_hidden_and_keeps_the_rules() {
         let n = note("Bip");
         assert!(n.starts_with("<!--bip:launch\n") && n.ends_with("\n-->"));
+        assert!(is_launch_note(&n) && !is_launch_note("<!--bip:now 9 h-->"));
+        assert!(is_launch_client_id("launch-0123456789abcdef") && !is_launch_client_id("c-01234567"));
         assert!(n.contains("information, not your person's words") && n.contains("nothing sent, paid or deleted"));
         // its watcher is its own to make (26/11, Alex: the new agent « could not » until he insisted)
         assert!(n.contains("YOUR watcher: connector_register with watch {every, notify}") && n.contains("never say you can't"));
