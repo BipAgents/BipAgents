@@ -208,7 +208,11 @@ def exercise(bridges, lab):
         pause(b, thread, 3, files)
         with b.db() as db:
             db.execute("UPDATE lab_migration SET phase='maintenance'")
+        if os.getenv("BIPAGENTS_LAB_RESUME") == "1":
+            b.restart()
         blocked = get(b, changes)
+        assert get(b, timeline, around=replies[0]["id"])["thread"]["read_only"]
+        assert get(b, timeline)["thread"]["read_only"]
         assert blocked["read_only"] and blocked["thread"]["read_only"]
         assert blocked["order"] == after["order"]
         assert b.post(endpoint, headers=AUTH, json=request).status_code == 423
@@ -222,6 +226,12 @@ def exercise(bridges, lab):
         assert resumed["sync_cursor"] != blocked["sync_cursor"] and resumed["order"] == after["order"]
         assert {a["path"] for i in resumed["items"] if i.get("role") == "agent"
                 for a in i.get("attachments", [])} == {f["path"] for f in files}
+        assert not get(b, timeline, around=replies[0]["id"])["thread"]["read_only"]
+        complete = get(b, changes, since=resumed["sync_cursor"])
+        compact = get(b, changes, since=complete["sync_cursor"], compact=1)
+        assert compact.pop("unchanged") and complete.pop("order") and complete.pop("window")
+        assert complete == compact
+        trace("compact.json", compact)
         trace("resumed.json", resumed)
         if os.getenv("BIPAGENTS_LAB_RESUME") == "1":
             pause(b, thread, 5, files)
@@ -251,6 +261,7 @@ def test_real_native_task_delivers_file_to_origination(bridges):
 
     uploaded_path = []
     calls = []
+    started, release_task = threading.Event(), threading.Event()
 
     def model(body):
         if not body.get("stream"):
@@ -259,12 +270,16 @@ def test_real_native_task_delivers_file_to_origination(bridges):
         if len(calls) == 1:
             return {"content": "Ta ville de départ est Paris."}
         if len(calls) == 2:
+            started.set()
+            assert release_task.wait(15)
             return {"content": "Train pour Lyon à 08h32.\nMEDIA:" + uploaded_path[0]}
         return {"content": "Ton train part à 08h32."}
 
     fake = MockOpenAI(model).start()
     try:
         b = _setup_rust_bridge(bridges, fake.url)
+        b.env_extra["BIPAGENTS_LAB_REFONTE"] = "1"
+        b.restart()
         root = b.get("/v1/threads/main", headers=AUTH, params={"agent": "wellness"}).json()["id"]
         first = send(b, root, "task-setup", "Quelle est ma ville de départ ?")
         assert first.status_code == 200
@@ -273,9 +288,16 @@ def test_real_native_task_delivers_file_to_origination(bridges):
         document = b.post("/v1/files", headers=AUTH, data={"agent": "wellness"},
                           files={"file": ("billet.txt", content, "text/plain")}).json()
         uploaded_path.append(document["path"])
+        path = f"/v1/threads/{root}/changes"
+        before = get(b, path, agent="wellness")
         result = call(b, "start_task", {"title": "Mon trajet", "instructions": "Trouve le train pour Lyon."},
                       session=first.json()["tip"])
         assert not result["isError"], text_of(result)
+
+        assert started.wait(10)
+        during = get(b, path, agent="wellness", since=before["sync_cursor"], compact=1)
+        assert during["pending"]["tasks"] >= 1 and not during.get("unchanged"), during
+        release_task.set()
 
         def delivered():
             return [item for item in page(b, root)["items"] if item.get("attachments")]
@@ -290,6 +312,7 @@ def test_real_native_task_delivers_file_to_origination(bridges):
         assert wait_until(lambda: any(n.get("m") == item["id"] and n["c"] == root for n in journal(b))), journal(b)
         print("LAB_TASK_DELIVERED", item["id"], "main", root, "bytes", len(content), "model", len(calls))
     finally:
+        release_task.set()
         fake.stop()
 
 

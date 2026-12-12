@@ -120,6 +120,7 @@ impl Stamp {
 struct Last {
     scope: (String, String, String, String),
     stamp: Stamp,
+    sessions: Vec<String>,
     empty: Value,
 }
 static LAST: Mutex<Option<Last>> = Mutex::new(None);
@@ -128,13 +129,13 @@ fn scope(store: &Store, thread: &Thread, tz: Option<&str>) -> (String, String, S
     (store.path().to_string(), thread.agent.clone(), thread.id.clone(), tz.unwrap_or_default().into())
 }
 
-pub(super) fn hit(
+pub(super) async fn hit(
     state: &AppState,
     thread: &Thread,
-    segments: &[Segment],
     stamp: &Stamp,
     since: Option<&str>,
     tz: Option<&str>,
+    compact: bool,
 ) -> Option<Value> {
     let since = since?;
     let agent = &thread.agent;
@@ -144,36 +145,70 @@ pub(super) fn hit(
     {
         return None;
     }
-    if segments.last().is_some_and(|s| state.hub.session_run(agent, &s.session_id).is_some()) {
+    let (sessions, mut empty) = {
+        let guard = LAST.lock().ok()?;
+        let last = guard.as_ref()?;
+        if &last.stamp != stamp || last.scope != scope(&state.store, thread, tz) || last.empty["sync_cursor"] != since {
+            return None;
+        }
+        (last.sessions.clone(), last.empty.clone())
+    };
+    if sessions.last().is_some_and(|s| state.hub.session_run(agent, s).is_some()) {
         return None;
     }
-    let current =
-        segments.last().map(|s| crate::msg_queue::queues_of(state).get(agent).snapshot_of(agent, &s.session_id));
-    let guard = LAST.lock().ok()?;
-    let last = guard.as_ref()?;
-    if &last.stamp == stamp
-        && last.scope == scope(&state.store, thread, tz)
-        && last.empty["sync_cursor"] == since
-        && last.empty["pending"]["queue"] == json!(current)
-    {
-        return Some(last.empty.clone());
+    let current = sessions.last().map(|s| crate::msg_queue::queues_of(state).get(agent).snapshot_of(agent, s));
+    if empty["pending"]["queue"] != json!(current) {
+        return None;
     }
-    None
+    // A task can start outside either SQLite store. Conservatively take the full
+    // path whenever the job registry has a launch for this conversation.
+    let config = state.config();
+    let name = agent.clone();
+    if tokio::task::spawn_blocking(move || !crate::jobs::launched_all(&config, &name, &sessions, true).is_empty())
+        .await
+        .unwrap_or(true)
+    {
+        return None;
+    }
+    if compact {
+        empty["unchanged"] = json!(true);
+        empty.as_object_mut()?.remove("order");
+        empty.as_object_mut()?.remove("window");
+    }
+    Some(empty)
 }
 
-pub(super) fn remember(store: &Store, thread: &Thread, stamp: Stamp, tz: Option<&str>, answer: &Value) {
+pub(super) fn remember(
+    store: &Store,
+    thread: &Thread,
+    segments: &[Segment],
+    stamp: Stamp,
+    tz: Option<&str>,
+    answer: &Value,
+) {
+    let sessions = segments.iter().map(|s| s.session_id.clone()).collect();
     let p = &answer["pending"];
     if stamp.generation.is_none()
+        || answer["read_only"] != false
         || !p["run"].is_null()
         || p["tasks"] != 0
         || ["background", "approvals", "questions"].iter().any(|k| p[*k].as_array().is_none_or(|a| !a.is_empty()))
     {
         return;
     }
-    let mut empty = answer.clone();
+    let mut empty = Value::Object(
+        answer
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| k.as_str() != "items")
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    );
     for field in ["items", "deleted", "removed"] {
         empty[field] = json!([]);
     }
     empty["reset"] = json!(false);
-    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Last { scope: scope(store, thread, tz), stamp, empty });
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(Last { sessions, scope: scope(store, thread, tz), stamp, empty });
 }

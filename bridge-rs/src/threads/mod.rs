@@ -1654,7 +1654,7 @@ async fn changes_route(
     UrlPath(id): UrlPath<String>,
     q: QueryMap,
 ) -> ApiResult<Response> {
-    if q.pairs.iter().any(|(key, _)| !matches!(key.as_str(), "agent" | "since" | "tz")) {
+    if q.pairs.iter().any(|(key, _)| !matches!(key.as_str(), "agent" | "since" | "tz" | "compact")) {
         return Err(HttpError::new(422, "Not a paged timeline"));
     }
     if crate::rooms::of_thread(&id).is_some()
@@ -1692,13 +1692,14 @@ async fn local_page(state: AppState, id: String, q: QueryMap, sync: bool) -> Api
         want.limit = 80;
     }
     let stamp = if sync { Some(lab_clock::read(&state, &agent).await?) } else { None };
-    let segments = threads.line(&agent, &thread).await.map_err(unavailable)?;
-    let thread = threads.get(&thread.id).await?.unwrap_or(thread);
     if let Some(stamp) = &stamp {
-        if let Some(empty) = lab_clock::hit(&state, &thread, &segments, stamp, q.get("since"), q.get("tz")) {
+        let compact = q.get("compact") == Some("1");
+        if let Some(empty) = lab_clock::hit(&state, &thread, stamp, q.get("since"), q.get("tz"), compact).await {
             return Ok(web::ok(empty));
         }
     }
+    let segments = threads.line(&agent, &thread).await.map_err(unavailable)?;
+    let thread = threads.get(&thread.id).await?.unwrap_or(thread);
     let mut items = threads.items(&agent, &thread, &segments).await.map_err(unavailable)?;
     if thread.kind == "main" && crate::family_thread::is_common(&state.config(), &agent.name) {
         // who wrote each message of the family's conversation, the frames taken off (family_thread.rs)
@@ -1761,7 +1762,11 @@ async fn local_page(state: AppState, id: String, q: QueryMap, sync: bool) -> Api
         }
         answer["version"] = json!(stamp.version());
         answer = lab::changes(&state.store, &thread, answer, stamp.clone(), q.get("since")).await?;
-        lab_clock::remember(&state.store, &thread, stamp, q.get("tz"), &answer);
+        lab_clock::remember(&state.store, &thread, &segments, stamp, q.get("tz"), &answer);
+    } else if lab::scope(&state, &agent, &thread) {
+        let blocked = lab::writable_profile(&state, &agent).await.is_err();
+        answer["read_only"] = json!(blocked);
+        answer["thread"]["read_only"] = json!(blocked);
     }
     Ok(web::ok(answer))
 }
