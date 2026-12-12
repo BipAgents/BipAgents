@@ -5335,7 +5335,7 @@ async fn reply_uid_committed_while_title_is_blocked_survives_late_stop() {
     rt.stop_run(&id).unwrap();
     gate.notify_one();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while place.db.get_session("api_uid").unwrap().unwrap()["title"] != "Le rapport de test" {
+        while place.db.get_session("api_uid").unwrap().unwrap().get("title").and_then(Value::as_str) != Some("Le rapport de test") {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
