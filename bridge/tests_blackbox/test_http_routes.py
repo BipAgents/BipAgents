@@ -20,6 +20,8 @@ def test_health_is_public_and_reports_reachability(bridge):
                                                     "message_search", "agent_templates", "agent_create_bip", "agent_catalogue", "agent_notify", "agent_queue",
                                                     "threads", "notifications", "push_seal"])   # Rust
     assert body.pop("space", "off") == "off"   # Rust: the space's encryption (space.rs), off here
+    assert body.pop("engine") == "hermes"
+    assert body.pop("engine_ready") is True
     assert body == {"ok": True, "version": body["version"], "pocket": True, "voice_server": None,
                     "apns": True, "push": "apns", "push_relay": False, "fcm": False,
                     "tts_queue": 0}
