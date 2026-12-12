@@ -380,7 +380,7 @@ pub(crate) async fn start(
         None,
         state.hermes.turn_options(agent, options),
         None,
-        Some((format!("{RUN}{id}"), format!("msg_{}", uuid::Uuid::new_v4().simple()))),
+        Some(crate::agent_runtime::LabStart::Bound(format!("{RUN}{id}"))),
     )
     .map_err(|_| anyhow::anyhow!("suspended card"))
 }

@@ -648,8 +648,15 @@ impl Pipeline {
             let run = lab_delivery::bind(self, agent, key, &session).await
                 .map_err(|e| NotRun::Refused(HermesError::Decode(e.to_string())))?;
             let rt = self.hermes.rust_runtime().ok_or(NotRun::Gone)?;
-            rt.start_tagged(agent, Value::String(text), &session, None, self.hermes.turn_options(agent, turn.options.clone()),
-                None, Some((run, format!("msg_{}", py::uuid4_hex()))))
+            rt.start_tagged(
+                agent,
+                Value::String(text),
+                &session,
+                None,
+                self.hermes.turn_options(agent, turn.options.clone()),
+                None,
+                Some(crate::agent_runtime::LabStart::Bound(run)),
+            )
         } else {
             self.hermes.start_run_with(agent, &text, &session, None, turn.options.clone()).await
         };

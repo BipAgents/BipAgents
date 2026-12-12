@@ -1286,7 +1286,13 @@ impl HermesClient {
             // the spawned worker has committed its start.
             let (started, ready) = tokio::sync::oneshot::channel();
             let run = rt.start_tagged(
-                agent, input, session, instructions, self.turn_options(agent, options), None, Some((launch, started)),
+                agent,
+                input,
+                session,
+                instructions,
+                self.turn_options(agent, options),
+                None,
+                Some(crate::agent_runtime::LabStart::Request(Box::new(launch), started)),
             )?;
             ready.await.map_err(|_| HermesError::http(423, "Request did not start"))?;
             return Ok(run);

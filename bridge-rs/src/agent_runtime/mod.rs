@@ -478,6 +478,13 @@ pub struct RustAgentRuntime {
 /// Expiry window (1 hour) for per-agent engine failure counters (N12-bis).
 pub(crate) const ENGINE_FAILURE_TTL_SECS: f64 = 3600.0;
 
+pub(crate) enum LabStart {
+    // A user request still needs the worker to commit reserved -> started.
+    Request(Box<crate::threads::lab::dispatch::Launch>, oneshot::Sender<()>),
+    // A handback or held card has already bound this run in its own transaction.
+    Bound(String),
+}
+
 impl RustAgentRuntime {
     pub fn new(http: reqwest::Client, config: SharedConfig) -> Self {
         Self {
@@ -1044,7 +1051,7 @@ impl RustAgentRuntime {
         instructions: Option<&str>,
         model_options: Option<Value>,
         guest_turn_raw: Option<Value>,
-        request: Option<(crate::threads::lab::dispatch::Launch, oneshot::Sender<()>)>,
+        tag: Option<LabStart>,
     ) -> Result<String, HermesError> {
         // Patch 0018: fail-closed 400 validation of `guest_turn` before accepting run.
         let guest_allow = parse_guest_turn(guest_turn_raw.as_ref()).map_err(|e| HermesError::http(400, e))?;
@@ -1059,9 +1066,12 @@ impl RustAgentRuntime {
         }
         let lease = SessionLeaseGuard { runtime: Arc::clone(self), key: skey };
 
-        let (run_id, input_uid) = match &request {
-            Some((launch, _)) => (launch.run.clone(), Some(launch.uid.clone())),
-            None => (format!("run_{}", uuid::Uuid::new_v4().simple()), None),
+        let (run_id, input_uid, request) = match tag {
+            Some(LabStart::Request(launch, started)) => {
+                (launch.run.clone(), Some(launch.uid.clone()), Some((launch, started)))
+            }
+            Some(LabStart::Bound(run)) => (run, Some(format!("msg_{}", uuid::Uuid::new_v4().simple())), None),
+            None => (format!("run_{}", uuid::Uuid::new_v4().simple()), None, None),
         };
         let admission_id = format!("adm_{}", uuid::Uuid::new_v4().simple());
         let handle = Arc::new(RunHandle {
