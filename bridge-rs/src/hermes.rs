@@ -1037,7 +1037,11 @@ impl HermesClient {
         source: TitleSource,
     ) -> Result<String, HermesError> {
         if let Some(rt) = self.rust_for(agent) {
-            return rt.create_session_with_source(agent, title, source);
+            // Opening SQLite and loading this profile must not stall the bridge's single event loop.
+            let (rt, agent, title) = (rt.clone(), agent.clone(), title.to_owned());
+            return tokio::task::spawn_blocking(move || rt.create_session_with_source(&agent, &title, source))
+                .await
+                .map_err(|exc| HermesError::Decode(exc.to_string()))?;
         }
         let data =
             self.send(agent, reqwest::Method::POST, "/api/sessions", Some(json!({"title": title})), 15.0).await?;

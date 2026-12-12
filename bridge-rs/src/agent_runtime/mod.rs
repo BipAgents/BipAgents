@@ -1177,7 +1177,22 @@ impl RustAgentRuntime {
         guest_allow: Option<HashSet<String>>,
     ) {
         let cfg = self.config.get();
-        let mut profile = load_profile(&cfg, &agent);
+        // The bridge runs one event loop. Keep slow profile reads and SQLite startup off it,
+        // including a turn in an existing session (no create_session on that path).
+        let (config, owner) = (cfg.clone(), agent.clone());
+        let prepared = tokio::task::spawn_blocking(move || {
+            let profile = load_profile(&config, &owner);
+            StateDb::open(&profile.profile_dir).map(|db| (profile, db)).map_err(|e| e.to_string())
+        })
+        .await;
+        let (mut profile, db) = match prepared.map_err(|e| e.to_string()).and_then(|result| result) {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.record_engine_failure(&agent.name);
+                handle.set_terminal("failed", String::new(), Some(format!("state.db error: {e}")));
+                return;
+            }
+        };
         // Auto-refresh OAuth access tokens (OpenAI Codex, Anthropic, Gemini, xAI) if near expiry.
         profile.model.api_key = provider_auth::ensure_fresh_token(
             &self.http,
@@ -1191,14 +1206,6 @@ impl RustAgentRuntime {
         let closed_tools = ClosedTools::from_model_options(model_options.as_ref());
         let base_reasoning = model_options.as_ref().and_then(|o| o.get("reasoning")).cloned();
 
-        let db = match StateDb::open(&profile.profile_dir) {
-            Ok(db) => db,
-            Err(e) => {
-                self.record_engine_failure(&agent.name);
-                handle.set_terminal("failed", String::new(), Some(format!("state.db error: {e}")));
-                return;
-            }
-        };
         // 1.3 Cohabitation Guardrail #2 (C-n3): on an unknown newer Hermes `state.db` format, stay strictly
         // read-only and explain in plain words in the person's language without writing anything to `state.db`.
         if db.is_read_only() {
