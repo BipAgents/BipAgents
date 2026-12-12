@@ -183,7 +183,7 @@ fn unreadable_support_folder_is_pruned_without_breaking_other_skills() {
         fs::write(refs.join("facts"), "facts").unwrap();
         let mount = refresh(p).unwrap().0;
         assert!(mount.join("podcast/references/facts").exists());
-        fs::set_permissions(&refs, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&refs, fs::Permissions::from_mode(0o000)).unwrap();
         let mirrored = refresh(p);
         let guide = read(p, json!({"name":"podcast"}));
         fs::set_permissions(&refs, fs::Permissions::from_mode(0o700)).unwrap();
