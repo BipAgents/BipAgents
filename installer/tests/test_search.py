@@ -158,6 +158,8 @@ def test_ensure_local_search_offer_server_system_service_and_second_place_reuse(
 
     def fake_run(argv):
         cmds.append(argv)
+        if argv[:2] == ["systemctl", "show"]:
+            return subprocess.CompletedProcess(argv, 0, _loaded_search(sys_unit), "")
         return subprocess.CompletedProcess(argv, 0, "crun\n", "")
 
     # 1. Root installs the single server-wide SearXNG unit
@@ -471,3 +473,75 @@ def test_n6_conftest_blocks_real_launchctl_and_systemctl():
         subprocess.run(["launchctl", "list"], check=False)
     with pytest.raises(RuntimeError, match="N6 test isolation guard"):
         subprocess.run(["systemctl", "--user", "status"], check=False)
+
+
+def _loaded_search(unit, **properties):
+    command = next(line.split("=", 1)[1] for line in unit.read_text().splitlines() if line.startswith("ExecStart="))
+    props = dict(LoadState="loaded", ActiveState="active", SubState="running", NeedDaemonReload="no",
+                 Type="notify", NotifyAccess="all", InvocationID="a" * 32, FragmentPath=str(unit),
+                 ExecStart="{ path=/usr/bin/podman ; argv[]=" + command + " ; ignore_errors=no ; }")
+    props.update(properties)
+    return "".join(f"{key}={value}\n" for key, value in props.items())
+
+
+def test_only_system_container_waits_for_port_publication(tmp_path):
+    system, account = [search.render_searxng_systemd_unit(
+        settings_path=tmp_path / "settings.yml", system_service=s) for s in (True, False)]
+    assert "Type=notify\nNotifyAccess=all\n" in system
+    assert "--sdnotify=conmon" in system and "-p 127.0.0.1:8888:8080" in system
+    assert "Type=simple" in account and "--sdnotify" not in account and "NotifyAccess" not in account
+
+
+@pytest.mark.parametrize("reason,props", [
+    ("foreign listener with old file", {}), ("service restarting", {"ActiveState": "activating"}),
+    ("not running", {"SubState": "auto-restart"}), ("unloaded", {"LoadState": "not-found"}),
+    ("stale", {"NeedDaemonReload": "yes"}), ("different file", {"FragmentPath": "/usr/lib/unit"}),
+    ("old type", {"Type": "simple"}), ("no notification", {"NotifyAccess": "none"}),
+    ("wrong executable", {"ExecStart": "/usr/bin/other"}), ("no invocation", {"InvocationID": ""}),
+    ("restarted during check", {"InvocationID": "b" * 32}), ("unchanged", {}),
+])
+def test_offer_search_requires_same_active_published_service(tmp_path, reason, props):
+    cfg = tmp_path / ".config/bipagents/bridge.toml"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text('cloud = true\n[hermes]\nrust_agent = false\n')
+    unit = tmp_path / search.SERVICE_NAME
+    unit.write_text(search.render_searxng_systemd_unit(settings_path=tmp_path / "settings.yml"))
+    first = _loaded_search(unit)
+    later = _loaded_search(unit, **props)
+    if reason == "foreign listener with old file":
+        unit.write_text(unit.read_text().replace("Type=notify", "Type=simple"))
+    checks = []
+
+    def run(argv):
+        # A previous installer only tested is-active, which answers success in this race.
+        return subprocess.CompletedProcess(argv, 0, later if checks or reason != "restarted during check" else first, "")
+
+    answer = search.ensure_local_search(
+        tmp_path, system_unit=unit, system_service=False, system_os="Linux", run_cmd=run,
+        verifier=lambda url: checks.append(url) or {"ok": True}, say=lambda _: None)
+    if reason == "unchanged":
+        assert answer["status"] == "shared_system" and len(checks) == 1
+    else:
+        assert answer["status"] == "shared_system_unhealthy"
+        assert len(checks) == int(reason == "restarted during check")
+
+
+def test_system_ensure_does_not_log_success_for_foreign_unchanged_response(tmp_path):
+    unit, install = tmp_path / search.SERVICE_NAME, tmp_path / "search"
+    search.write_searxng_layout(install)
+    unit.write_text(search.render_searxng_systemd_unit(settings_path=install / "settings.yml"))
+    output, attempts = [], []
+
+    def run(argv):
+        attempts.append(argv)
+        if argv[0].endswith("podman") and argv[1] == "pull":
+            raise RuntimeError("offline")
+        return subprocess.CompletedProcess(argv, 0, _loaded_search(unit, SubState="auto-restart"), "")
+
+    result = search.ensure_local_search(
+        tmp_path, system_unit=unit, system_install_dir=install, system_service=True, system_os="Linux",
+        run_cmd=run, verifier=lambda _: {"ok": True}, probe=lambda *args, **kw: ("/usr/bin/podman", None),
+        say=output.append)
+    assert result["status"] == "failed"
+    assert not any("ready and verified" in line for line in output)
+    assert any("pull" in a for a in attempts)

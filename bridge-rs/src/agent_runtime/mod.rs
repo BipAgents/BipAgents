@@ -427,7 +427,7 @@ impl RunUsageTracker {
         let _ = self.db.add_usage_for_model(
             &self.session_id,
             model,
-            call_u.input_tokens,
+            call_u.uncached_input(),
             call_u.output_tokens,
             call_u.cache_read_tokens,
             call_u.cache_write_tokens,
