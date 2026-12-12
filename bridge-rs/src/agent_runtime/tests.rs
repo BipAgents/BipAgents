@@ -4547,6 +4547,44 @@ fn a_bridge_tip_is_never_a_generated_title_or_fallback() {
     assert_eq!(sanitize_generated_title("OK", "<!--bip:tip\nproactive routine offer\n-->"), None);
 }
 
+#[test]
+fn coexist_only_recommends_podman_if_the_sandbox_would_enable_terminal() {
+    use super::{builtin_tools, prompt};
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "glm-5.3-flash");
+    cfg.hermes.coexist_hermes = true;
+    for policy in ["ordinary", "family_or_project", "disabled", "explicit_without_terminal", "guest"] {
+        let mut profile = load_profile(&cfg, &agent);
+        profile.soul = crate::souls::CALC_RULE.into();
+        let guest = policy == "guest";
+        match policy {
+            "family_or_project" => profile.is_family_or_project = true,
+            "disabled" => {
+                profile.disabled_toolsets.insert("terminal".into());
+            }
+            "explicit_without_terminal" => profile.explicit_toolsets = Some(HashSet::from(["file".into()])),
+            _ => {}
+        }
+        let eligible = policy == "ordinary";
+        for lang in ["fr", "en", "de", "es", "nl"] {
+            let advice = prompt::terminal_advice(&profile, guest, lang);
+            assert_eq!(advice.contains("Podman"), eligible, "{policy} {lang}");
+            assert_eq!(advice.contains("bipagents update"), eligible, "{policy} {lang}");
+        }
+        profile.terminal.sandbox_available.set(true).unwrap();
+        let offered = !guest && builtin_tools::builtin_tool_defs(&profile).iter().any(|t| t.name == "terminal");
+        assert_eq!(offered, eligible, "{policy}");
+        if !eligible {
+            let prompt = build_prompt(&profile, None, guest, &HashSet::new()).system_prompt;
+            assert!(prompt.contains("Shell commands are unavailable"));
+            assert!(!prompt.contains("use terminal") && !prompt.contains("relative paths in the terminal"));
+            if guest || profile.is_family_or_project {
+                assert!(!prompt.contains("write it with write_file"));
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn coexist_without_sandbox_keeps_files_and_skills_but_never_runs_local_commands() {
     use super::{builtin_tools as tools, sandbox_exec as sandbox};

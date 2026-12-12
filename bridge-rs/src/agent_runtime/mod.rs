@@ -1323,7 +1323,7 @@ impl RustAgentRuntime {
             let (text, _) = format_user_input(&input, &[]);
             let lang = crate::handback::language_for_text(&cfg, &agent, &text);
             built.system_prompt.push_str("\n\n");
-            built.system_prompt.push_str(prompt::sandbox_needed(&lang));
+            built.system_prompt.push_str(prompt::terminal_advice(&profile, guest_turn, &lang));
         }
 
         // 1.3 Cohabitation Guardrail #3 (B5 + C3 — strict 10/12 card rule):
