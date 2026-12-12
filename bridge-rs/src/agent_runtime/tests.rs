@@ -4287,8 +4287,9 @@ fn c_n1_and_c_n2_coexist_filters_unoffered_mcp_and_keeps_terminal_file_tools() {
     assert!(!server_names.contains(crate::connectors::SERVER_NAME), "connectors must be filtered by offered()");
     assert!(!server_names.contains(crate::link_wallet::SERVER_NAME), "link must be filtered by offered()");
 
-    // C-n2: cohabitation agent MUST keep terminal, file, and code_execution tools (never stripped!)
+    // With a sandbox the agent keeps every 1.2 tool.
     let prof = profile::load_profile(&cfg, &agent);
+    prof.terminal.sandbox_available.set(true).unwrap();
     let tool_names: HashSet<String> = builtin_tool_defs(&prof).into_iter().map(|t| t.name).collect();
     for expected in ["terminal", "read_file", "write_file", "patch", "search_files", "execute_code"] {
         assert!(tool_names.contains(expected), "C-n2: coexist agent must keep `{expected}`");
@@ -4547,6 +4548,70 @@ fn a_bridge_tip_is_never_a_generated_title_or_fallback() {
 }
 
 #[tokio::test]
+async fn coexist_without_sandbox_keeps_files_and_skills_but_never_runs_local_commands() {
+    use super::{builtin_tools as tools, sandbox_exec as sandbox};
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "glm-5.3-flash");
+    cfg.hermes.coexist_hermes = true;
+    cfg.hermes.expert_unsandboxed = true;
+    cfg.hermes.isolated = false;
+    let engine = tmp.path().join("podman");
+    let load = || {
+        let mut p = load_profile(&cfg, &agent);
+        p.terminal.backend = if cfg!(target_os = "macos") { "podman" } else { "local" }.into();
+        p.terminal.docker_binary = engine.to_string_lossy().into_owned();
+        p.terminal.docker_volumes.push(format!("{}:/partage:ro", tmp.path().display()));
+        p.read_only_paths.push(tmp.path().to_owned());
+        p.soul = crate::souls::CALC_RULE.to_string();
+        p
+    };
+    let p = load();
+    let names = |p| tools::builtin_tool_defs(p).into_iter().map(|t| t.name).collect::<HashSet<_>>();
+    let missing = names(&p);
+    sandbox::prepare_coexist_sandbox(&p).await;
+    assert_eq!(names(&p), missing);
+    let command = json!({"command":"touch ran"});
+    let code = json!({"code":"open('ran','w').close()"});
+    let process = json!({"action":"list"});
+    let no_card = || -> sandbox::ApprovalCallback { Box::new(|_, _| panic!("unexpected approval")) };
+    assert!(sandbox::exec_sandboxed_terminal(&cfg, &p, command.as_object().unwrap(), Some(no_card())).await.is_err());
+    assert!(tools::exec_code(&cfg, &p, code.as_object().unwrap(), Some(no_card())).await.is_err());
+    assert!(tools::exec_process_manage(&p, process.as_object().unwrap()).await.is_err());
+    let guide = json!({"name":"visible-browser"});
+    assert!(tools::exec_skill_view(&cfg, &p, guide.as_object().unwrap()).await.unwrap().contains("Details here."));
+    std::fs::write(tmp.path().join("outside"), "private").unwrap();
+    for path in [tmp.path().join("outside"), "/partage/outside".into()] {
+        assert!(tools::exec_read_file(&p, json!({"path":path}).as_object().unwrap()).await.is_err());
+    }
+    let search = json!({"path":tmp.path(), "pattern":"private"});
+    assert!(tools::exec_search_files(&p, search.as_object().unwrap()).await.is_err());
+    let prompt = build_prompt(&p, None, false, &HashSet::new()).system_prompt;
+    assert!(!prompt.contains("execute_code") && !prompt.contains("use terminal"));
+    assert!(prompt.contains("prerequisite_checks") && prompt.contains("Current facts"));
+
+    // An installed engine with no image still cannot execute. A fresh turn sees the later image.
+    std::fs::write(&engine, "#!/bin/sh\n[ \"$1\" = image ] && [ -f \"$0.ready\" ]\n").unwrap();
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut no_image = load();
+    no_image.terminal.backend = "docker".into();
+    sandbox::prepare_coexist_sandbox(&no_image).await;
+    assert_eq!(names(&no_image), missing);
+    std::fs::write(engine.with_extension("ready"), "").unwrap();
+    let ready = load();
+    assert_eq!(sandbox::resolve_sandbox_mode(&cfg, &ready).await.unwrap(), sandbox::SandboxMode::Podman);
+    let mut expected = missing;
+    for name in ["terminal", "execute_code", "process_manage"] {
+        assert!(expected.insert(name.to_string()));
+    }
+    assert_eq!(names(&ready), expected);
+    // If the engine disappears mid-turn, the promised tool fails without a host fallback.
+    std::fs::remove_file(engine).unwrap();
+    assert!(sandbox::exec_sandboxed_terminal(&cfg, &ready, command.as_object().unwrap(), Some(no_card())).await.is_err());
+    assert!(!p.terminal.cwd.join("ran").exists());
+}
+
+#[tokio::test]
 async fn coexist_workspace_gives_plan_with_no_card_and_refuses_links_secrets_and_other_agents() {
     use super::{builtin_tools, sandbox_exec};
     let tmp = tempfile::tempdir().unwrap();
@@ -4562,7 +4627,10 @@ async fn coexist_workspace_gives_plan_with_no_card_and_refuses_links_secrets_and
         cfg.hermes.expert_unsandboxed = local;
         let mut profile = load_profile(&cfg, &agent);
         assert!(!profile.terminal.cwd.starts_with(&profile.hub_dir));
-        if !local && cfg!(target_os = "linux") {
+        if local {
+            profile.terminal.backend = "podman".into();
+            profile.terminal.docker_binary = "no-such-container-engine".into();
+        } else if cfg!(target_os = "linux") {
             if let Ok(image) = std::env::var("BIP_TEST_SANDBOX_IMAGE") {
                 profile.terminal.backend = "podman".into();
                 profile.terminal.docker_image = image;
@@ -4575,8 +4643,13 @@ async fn coexist_workspace_gives_plan_with_no_card_and_refuses_links_secrets_and
         let args = json!({"path": "/workspace/plan.txt", "content": "Mon plan"});
         builtin_tools::exec_write_file(&profile, args.as_object().unwrap()).await.unwrap();
         let cmd = json!({"command": "ls && cat plan.txt && cp plan.txt copy.txt && mv copy.txt plan.txt"});
-        let out = sandbox_exec::exec_sandboxed_terminal(&cfg, &profile, cmd.as_object().unwrap(), None).await.unwrap();
-        assert!(out.contains("exit_code: 0") && out.contains("Mon plan"), "{out}");
+        let result = sandbox_exec::exec_sandboxed_terminal(&cfg, &profile, cmd.as_object().unwrap(), None).await;
+        if local || (cfg!(target_os = "linux") && profile.terminal.backend != "podman") {
+            assert!(result.unwrap_err().contains("isolated workspace"));
+        } else {
+            let out = result.unwrap();
+            assert!(out.contains("exit_code: 0") && out.contains("Mon plan"), "{out}");
+        }
         if !local && profile.terminal.backend == "podman" {
             let name = sandbox_exec::persistent_container_name(&profile);
             assert!(std::process::Command::new("podman").args(["rm", "-f", &name]).status().unwrap().success());
@@ -4764,6 +4837,7 @@ async fn cohab_container_parallel_start_kill_recover_and_timeout() {
         std::fs::write(&fake, r#"#!/bin/sh
 state="$(dirname "$0")/state"
 case "$1" in
+image) [ "$2" = "exists" ] ;;
 container) cat "$state" ;;
 run) sleep 0.1; (set -C; echo 'running proof-id' > "$state") || exit 1; echo proof-id ;;
 exec) cat "$state" ;;

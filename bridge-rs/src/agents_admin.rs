@@ -2565,8 +2565,11 @@ pub fn record_floored_none(folder: &Path) -> anyhow::Result<()> {
 /// Exposes ONLY toolsets that the Rust runtime actually implements (D2/D-b: no unimplemented `tts` tile,
 /// canonical `image_gen` name matching Hermes & `tool_asks.rs`, and accurate `configured` flags so the app never
 /// shows an inert switch).
-fn rust_toolsets_view(config: &Config, agent: &AgentConfig) -> Vec<Value> {
+async fn rust_toolsets_view(config: &Config, agent: &AgentConfig) -> Vec<Value> {
     let prof = crate::agent_runtime::profile::load_profile(config, agent);
+    crate::agent_runtime::sandbox_exec::prepare_coexist_sandbox(&prof).await;
+    // Keep the user's enabled preference while the sandbox is temporarily unavailable.
+    let can_execute = !prof.coexist_without_sandbox();
     let has_browser = config.browser.enabled
         || prof.browser_vault_only
         || agent.desktop_vnc.as_deref().is_some_and(|s| !s.is_empty());
@@ -2578,9 +2581,9 @@ fn rust_toolsets_view(config: &Config, agent: &AgentConfig) -> Vec<Value> {
         ("session_search", "Past conversations", "Search past conversations", true),
         ("clarify", "Clarify", "Ask clarifying questions", true),
         ("todo", "Todo", "Track multi-step tasks", true),
-        ("terminal", "Terminal", "Run commands in the agent sandbox", true),
+        ("terminal", "Terminal", "Run commands in the agent sandbox", can_execute),
         ("file", "Files", "Read and edit files in the sandbox", true),
-        ("code_execution", "Code execution", "Run code in the sandbox", true),
+        ("code_execution", "Code execution", "Run code in the sandbox", can_execute),
         ("browser", "Browser", "Browse websites", has_browser),
         ("skills", "Skills", "Read and manage agent skills", true),
         ("vision", "Vision", "Analyze images", has_vision),
@@ -2624,7 +2627,7 @@ pub async fn read_settings(config: &Config, agent: &AgentConfig, http: &reqwest:
                          "protected": true, "services": []})));
     }
     let toolsets: Vec<Value> = if crate::agent_runtime::is_enabled(Some(config), &agent.name) {
-        rust_toolsets_view(config, agent)
+        rust_toolsets_view(config, agent).await
     } else {
         let resp = http
             .get(format!("{}/v1/toolsets", agent.hermes_url))
@@ -3791,8 +3794,8 @@ mod tests {
     ///   persisting overrides in `<data_dir>/rust-toolsets/<agent>.json` that `load_profile` honors;
     /// - `rust_toolsets_view` omits unimplemented `tts`, uses canonical `image_gen` (never `image_generation`), and
     ///   reports `configured: false` for `image_gen` when no image endpoint is configured.
-    #[test]
-    fn point6_db_dc_toolsets_hands_off_profile_yaml_and_rust_tiles() {
+    #[tokio::test]
+    async fn point6_db_dc_toolsets_hands_off_profile_yaml_and_rust_tiles() {
         let dir = tempfile::tempdir().unwrap();
         let (mut config, _shared) = rust_place_config(dir.path());
         config.cloud = false;
@@ -3823,7 +3826,7 @@ mod tests {
             hermes_home: Some(new_folder.to_string_lossy().into_owned()),
             ..Default::default()
         };
-        let tiles = rust_toolsets_view(&config, &agent);
+        let tiles = rust_toolsets_view(&config, &agent).await;
         assert!(tiles.iter().all(|t| t["name"] != "tts"), "D2: tts must not appear in Rust tool tiles");
         assert!(tiles.iter().all(|t| t["name"] != "image_generation"), "D2: canonical name is image_gen");
         let img = tiles.iter().find(|t| t["name"] == "image_gen").expect("image_gen tile present");
@@ -3839,6 +3842,17 @@ mod tests {
         crate::profile_files::set_hands_off(Some(hub.clone()));
         assert!(crate::profile_files::hands_off(&personal_dir));
 
+        let perso = AgentConfig {
+            name: "perso".into(),
+            hermes_home: Some(personal_dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        std::fs::write(personal_dir.join(".env"), "TERMINAL_ENV=podman\nHERMES_DOCKER_BINARY=no-such-runtime\n").unwrap();
+        let tools = rust_toolsets_view(&config, &perso).await;
+        let terminal = tools.iter().find(|t| t["name"] == "terminal").unwrap();
+        assert_eq!(terminal["enabled"], true, "missing sandbox must not erase a preference");
+        assert_eq!(terminal["configured"], false);
+
         let changed = crate::profile_files::set_toolsets_for(
             &config,
             "perso",
@@ -3851,11 +3865,6 @@ mod tests {
         // `~/.hermes/profiles/perso/config.yaml` MUST be untouched!
         assert_eq!(std::fs::read_to_string(personal_dir.join("config.yaml")).unwrap(), orig_yaml);
 
-        let perso = AgentConfig {
-            name: "perso".into(),
-            hermes_home: Some(personal_dir.to_string_lossy().into_owned()),
-            ..Default::default()
-        };
         let loaded = crate::agent_runtime::profile::load_profile(&config, &perso);
         assert!(crate::agent_runtime::builtin_tools::is_toolset_allowed(&loaded, "skills"));
         assert!(!crate::agent_runtime::builtin_tools::is_toolset_allowed(&loaded, "terminal"));

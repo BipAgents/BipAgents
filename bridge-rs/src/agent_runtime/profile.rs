@@ -54,8 +54,8 @@ type SkillCache = HashMap<PathBuf, (crate::beneath::Stat, Option<SkillMeta>)>;
 pub struct TerminalSpec {
     pub backend: String,
     pub docker_binary: String,
-    /// One asynchronous image check per loaded turn, shared by concurrent tools.
-    pub(super) image_available: std::sync::Arc<tokio::sync::OnceCell<bool>>,
+    /// One asynchronous sandbox check per turn, shared by concurrent tools.
+    pub(super) sandbox_available: std::sync::Arc<tokio::sync::OnceCell<bool>>,
     pub docker_image: String,
     pub docker_volumes: Vec<String>,
     pub docker_extra_args: Vec<String>,
@@ -124,6 +124,11 @@ pub(crate) fn coexist_workspace(data: &Path, agent: &str) -> PathBuf {
 }
 
 impl LoadedProfile {
+    /// Unprobed profiles must not advertise or grant host execution.
+    pub(crate) fn coexist_without_sandbox(&self) -> bool {
+        self.coexist_hermes && self.terminal.sandbox_available.get() != Some(&true)
+    }
+
     pub(crate) fn workspace(&self) -> std::io::Result<crate::beneath::Dir> {
         if self.coexist_hermes {
             // Refuse a symlink even in the workspace root itself.
@@ -827,7 +832,7 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
     let terminal = TerminalSpec {
         backend,
         docker_binary,
-        image_available: Default::default(),
+        sandbox_available: Default::default(),
         docker_image,
         docker_volumes,
         docker_extra_args,

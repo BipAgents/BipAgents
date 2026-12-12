@@ -1317,7 +1317,14 @@ impl RustAgentRuntime {
         }
 
         // Build cache-stable tiered system prompt + deduplicated turn notes (patches 0015, 0018, 0023, 0037).
-        let built = build_prompt(&profile, instructions.as_deref(), guest_turn, &seen_notes);
+        sandbox_exec::prepare_coexist_sandbox(&profile).await;
+        let mut built = build_prompt(&profile, instructions.as_deref(), guest_turn, &seen_notes);
+        if profile.coexist_without_sandbox() {
+            let (text, _) = format_user_input(&input, &[]);
+            let lang = crate::handback::language_for_text(&cfg, &agent, &text);
+            built.system_prompt.push_str("\n\n");
+            built.system_prompt.push_str(prompt::sandbox_needed(&lang));
+        }
 
         // 1.3 Cohabitation Guardrail #3 (B5 + C3 — strict 10/12 card rule):
         // ONLY when genuine external Hermes-written memory entries or external Hermes conversations (Telegram,

@@ -58,8 +58,7 @@ pub fn detect_container_binary() -> Option<String> {
 }
 
 /// Checks whether a container sandbox runtime (`podman` or `docker`) is installed AND the configured sandbox image
-/// is available locally (C-n2: automatically sandbox existing 1.2/coexist profiles when Podman/Docker is present,
-/// or fall back cleanly to local execution with risk confirmation when absent).
+/// is available locally. Never pull an image to answer a capability query.
 async fn container_sandbox_available(binary: &str, image: &str) -> bool {
     if binary.trim().is_empty() || image.trim().is_empty() {
         return false;
@@ -77,6 +76,24 @@ async fn container_sandbox_available(binary: &str, image: &str) -> bool {
     matches!(tokio::time::timeout(Duration::from_secs(5), cmd.status()).await, Ok(Ok(s)) if s.success())
 }
 
+/// Probe once on each new profile, including when a container backend is explicitly
+/// configured. A missing image must never enable local execution in cohabitation.
+pub(crate) async fn prepare_coexist_sandbox(profile: &LoadedProfile) {
+    if !profile.coexist_hermes {
+        return;
+    }
+    let spec = &profile.terminal;
+    spec.sandbox_available.get_or_init(|| async {
+        match spec.backend.trim().to_ascii_lowercase().as_str() {
+            "" | "local" if cfg!(target_os = "macos") => Path::new("/usr/bin/sandbox-exec").is_file(),
+            "" | "local" | "docker" | "podman" => {
+                container_sandbox_available(&spec.docker_binary, &spec.docker_image).await
+            }
+            _ => false,
+        }
+    }).await;
+}
+
 /// Resolves the mandatory sandbox mode for this execution environment.
 /// Fails closed on any unknown `terminal.backend` (Claude Finding #2).
 /// On the all-included offer (`on_offer()`) or `config.cloud`, expert unsandboxed mode is NEVER permitted.
@@ -87,18 +104,27 @@ pub async fn resolve_sandbox_mode(config: &Config, profile: &LoadedProfile) -> R
     }
     let is_hosted = config.cloud || crate::handover::on_offer();
     let wants_container = matches!(backend.as_str(), "docker" | "podman");
+    if profile.coexist_hermes {
+        prepare_coexist_sandbox(profile).await;
+        return if profile.coexist_without_sandbox() {
+            Err("terminal: an isolated workspace is required (install Podman and run bipagents update)".into())
+        } else if cfg!(target_os = "macos") && !wants_container {
+            Ok(SandboxMode::MacSeatbelt)
+        } else {
+            Ok(SandboxMode::Podman)
+        };
+    }
     if !is_hosted && config.hermes.expert_unsandboxed && !wants_container && !profile.sandboxed && !profile.isolated {
         return Ok(SandboxMode::ExpertUnsandboxed);
     }
     if cfg!(target_os = "macos") && !wants_container {
         return Ok(SandboxMode::MacSeatbelt);
     }
-    // C-n2: For self-hosted personal agents that had terminal/file tools in 1.2 (cohabitation or `hermes-*`
+    // C-n2: For self-hosted personal agents that had terminal/file tools in 1.2 (`hermes-*`
     // composite toolset) without an explicit container backend: put them in the container sandbox whenever
     // Podman or Docker + the sandbox image are present; otherwise keep terminal/file tools locally as in 1.2
     // (with `is_risky_command` approval confirmation). Never allowed on hosted/offer/isolated/family/project places!
-    let had_12_disk_tools = profile.coexist_hermes
-        || profile.enabled_toolsets.iter().any(|t| t.starts_with("hermes-"));
+    let had_12_disk_tools = profile.enabled_toolsets.iter().any(|t| t.starts_with("hermes-"));
     if !is_hosted
         && !wants_container
         && !profile.sandboxed
@@ -106,7 +132,7 @@ pub async fn resolve_sandbox_mode(config: &Config, profile: &LoadedProfile) -> R
         && !profile.is_family_or_project
         && had_12_disk_tools
     {
-        if *profile.terminal.image_available.get_or_init(|| {
+        if *profile.terminal.sandbox_available.get_or_init(|| {
             container_sandbox_available(&profile.terminal.docker_binary, &profile.terminal.docker_image)
         }).await {
             return Ok(SandboxMode::Podman);
@@ -821,8 +847,8 @@ pub(super) async fn exec_local_or_sandboxed(
         }
         SandboxMode::ExpertUnsandboxed => {
             // Double defense: NEVER allow on cloud/offer or isolated places even if reached somehow.
-            if config.cloud || crate::handover::on_offer() || profile.isolated || profile.sandboxed {
-                return Err("terminal: unsandboxed mode is forbidden on hosted or isolated places".into());
+            if profile.coexist_hermes || config.cloud || crate::handover::on_offer() || profile.isolated || profile.sandboxed {
+                return Err("terminal: unsandboxed mode is forbidden on hosted, isolated or coexisting places".into());
             }
             let source = code.unwrap_or(command);
             if is_risky_command(source, &profile.terminal.cwd) {

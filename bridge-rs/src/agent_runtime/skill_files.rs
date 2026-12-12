@@ -125,16 +125,16 @@ fn files(dir: &Dir, rel: &Path, visit: &mut impl FnMut(&Path, std::fs::File) -> 
     Ok(())
 }
 
-pub(super) fn view(p: &LoadedProfile, args: &Map<String, Value>, mode: SandboxMode) -> Result<String, String> {
+pub(super) fn view(p: &LoadedProfile, args: &Map<String, Value>, mode: Option<SandboxMode>) -> Result<String, String> {
     let name = identifier(args)?;
     let skill = find(p, name).ok_or_else(|| format!("Skill `{name}` not found"))?;
     let dir = open_root(p, skill.home, false).and_then(|root| root.sub(&skill.relative)).map_err(|e| e.to_string())?;
     let file = target(args, true)?;
     let mut content = text(&dir, file).map_err(|e| e.to_string())?;
     let root = match mode {
-        SandboxMode::Podman => PathBuf::from(MOUNT),
-        SandboxMode::MacSeatbelt => refresh(p).map_err(|e| e.to_string())?.0,
-        SandboxMode::ExpertUnsandboxed => skill.home.join("skills"),
+        Some(SandboxMode::Podman) | None => PathBuf::from(MOUNT),
+        Some(SandboxMode::MacSeatbelt) => refresh(p).map_err(|e| e.to_string())?.0,
+        Some(SandboxMode::ExpertUnsandboxed) => skill.home.join("skills"),
     };
     let skill_dir = root.join(&skill.relative);
     let mut linked: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();

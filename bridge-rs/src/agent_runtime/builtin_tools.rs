@@ -46,10 +46,7 @@ pub fn is_toolset_allowed(profile: &LoadedProfile, toolset: &str) -> bool {
     if profile.override_enabled_toolsets.contains(toolset) {
         return true;
     }
-    // C-n2: Never strip terminal/file/code_execution tools from a personal agent that had them in 1.2
-    // (cohabitation with the person's Hermes, or an existing 1.2 profile using a `hermes-*` composite toolset).
-    // Those profiles run in Podman/Docker sandbox when available (or Seatbelt on macOS), and locally with risk
-    // confirmation otherwise (`sandbox_exec::resolve_sandbox_mode`). Family/project agents stay denied above.
+    // Keep 1.2 disk preferences. Actual availability also depends on the sandbox at turn time.
     let had_12_disk_tools = profile.coexist_hermes
         || profile.enabled_toolsets.iter().any(|t| t.starts_with("hermes-"));
     if had_12_disk_tools && matches!(toolset, "terminal" | "file" | "code_execution") {
@@ -62,7 +59,10 @@ pub fn is_toolset_allowed(profile: &LoadedProfile, toolset: &str) -> bool {
 /// Returns the core built-in tool definitions enabled for `profile` behind the single fail-closed gate.
 pub fn builtin_tool_defs(profile: &LoadedProfile) -> Vec<ToolDef> {
     let mut tools = Vec::new();
-    let allowed = |ts: &str| is_toolset_allowed(profile, ts);
+    let allowed = |ts: &str| {
+        is_toolset_allowed(profile, ts)
+            && !(profile.coexist_without_sandbox() && matches!(ts, "terminal" | "code_execution"))
+    };
 
     if allowed("web") {
         tools.push(ToolDef {
@@ -954,6 +954,10 @@ pub async fn exec_code(
 
 /// Lists or stops ONLY this agent's own `hermes-<8hex>` sandbox container (Low finding: never touches another agent's container!).
 pub async fn exec_process_manage(profile: &LoadedProfile, args: &Map<String, Value>) -> Result<String, String> {
+    super::sandbox_exec::prepare_coexist_sandbox(profile).await;
+    if profile.coexist_without_sandbox() {
+        return Err("process_manage: no sandbox available".into());
+    }
     let action = args.get("action").and_then(Value::as_str).ok_or("process_manage: missing `action`")?;
     let bin = &profile.terminal.docker_binary;
     let own_cname = super::sandbox_exec::persistent_container_name(profile);
@@ -1045,6 +1049,9 @@ fn open_readable_file_beneath(profile: &LoadedProfile, raw: &str) -> Result<std:
                 .map_err(|e| format!("workspace root invalid: {e}"))?;
             return dir.open_file(&rel).map_err(|e| format!("read_file refused/failed for `{raw}`: {e}"));
         }
+    }
+    if profile.coexist_without_sandbox() {
+        return Err(format!("path `{raw}` escapes the agent workspace"));
     }
     // Check host bind-mounted sandbox volumes (`/partage`, `/envoi`, `/fichiers`, `/lecture/...`) via `beneath::Dir`.
     for spec in &profile.terminal.docker_volumes {
@@ -1264,6 +1271,8 @@ pub async fn exec_search_files(profile: &LoadedProfile, args: &Map<String, Value
             let root = prof.workspace()
                 .map_err(|e| format!("workspace root invalid: {e}"))?;
             root.sub(&rel).map_err(|e| format!("search_files path error: {e}"))?
+        } else if prof.coexist_without_sandbox() {
+            return Err(format!("path `{sub}` escapes the agent workspace"));
         } else {
             let mut found = None;
             for ro in &prof.read_only_paths {
@@ -1475,7 +1484,12 @@ pub async fn exec_skill_view(
     profile: &LoadedProfile,
     args: &Map<String, Value>,
 ) -> Result<String, String> {
-    let mode = super::sandbox_exec::resolve_sandbox_mode(config, profile).await?;
+    super::sandbox_exec::prepare_coexist_sandbox(profile).await;
+    let mode = if profile.coexist_without_sandbox() {
+        None
+    } else {
+        Some(super::sandbox_exec::resolve_sandbox_mode(config, profile).await?)
+    };
     super::skill_files::view(profile, args, mode)
 }
 
