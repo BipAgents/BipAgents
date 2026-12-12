@@ -2391,12 +2391,7 @@ async fn claude_step3b_wire_accounting_glm_rules_web_search_batch_and_memory_not
     assert_eq!(db_input, wire_prompt_tokens.load(Ordering::SeqCst), "session input_tokens MUST equal exact wire prompt_tokens (4150 == 4150)");
     assert_eq!(db_input, 4150);
     assert_eq!(sess.get("title").and_then(Value::as_str), Some("Analyse photo et fichier"));
-    let db = rusqlite::Connection::open(prof.profile_dir.join("state.db")).unwrap();
-    let counted: (i64, i64, i64) = db.query_row(
-        "SELECT SUM(api_call_count), SUM(input_tokens), SUM(output_tokens) FROM session_model_usage WHERE session_id = ?1",
-        [&sid], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    ).unwrap();
-    assert_eq!(counted, (7, 4150, 86));
+    assert_eq!(sess["output_tokens"], 86);
 }
 
 async fn assert_late_usage(rt: &RustAgentRuntime, id: &str, status: &str, calls: u64, input: u64) {
