@@ -78,6 +78,29 @@ def test_respects_offer_and_personal_choices(tmp_path, sandbox_podman, cfg):
     assert not sandbox_podman and config.read_text() == cfg
 
 
+@pytest.mark.parametrize("language", ["fr", "en"])
+def test_coexist_missing_image_preserves_workspace_and_retries_on_update(tmp_path, monkeypatch, sandbox_podman, language):
+    monkeypatch.setenv("LC_ALL", language)
+    real = rust_sandbox._run
+    with monkeypatch.context() as offline:
+        offline.setattr(rust_sandbox, "_run", lambda cmd, timeout: (125, "") if cmd[1] == "pull" else real(cmd, timeout))
+        said = []
+        # Installation and switch both prepare the image before writing coexist_hermes.
+        assert rust_sandbox.prepare(hermes.Runner(), tmp_path, ENGINE, say=said.append, coexist=True) is False
+        assert ("dossier de travail" if language == "fr" else "workspace") in said[-1]
+        assert "bipagents update" in said[-1] and "terminal" in said[-1]
+        assert "directly" not in said[-1] and "directement" not in said[-1]
+
+    # An existing expert flag cannot enable host execution in side-by-side mode.
+    config = tmp_path / ".config/bipagents/bridge.toml"
+    config.parent.mkdir(parents=True)
+    saved = "[hermes]\ncoexist_hermes = true\nexpert_unsandboxed = true\n"
+    config.write_text(saved)
+    assert rust_sandbox.prepare(hermes.Runner(), tmp_path, ENGINE) is True
+    assert config.read_text() == saved
+    assert any(cmd[1] == "tag" for cmd in sandbox_podman)
+
+
 def test_preview_docker_non_rootless_and_unclaimed_offer_leave_store_alone(tmp_path, sandbox_podman, monkeypatch):
     assert rust_sandbox.prepare(hermes.Runner(dry=True), tmp_path, ENGINE) is None
     for engine in (None, "/usr/bin/docker"):

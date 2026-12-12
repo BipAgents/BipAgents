@@ -64,7 +64,8 @@ def _provision(engine: str, home: Path) -> bool:
                 and _run([engine, "image", "exists", IMAGE], 30)[0] == 0)
 
 
-def prepare(runner: hermes.Runner, home: Path, engine: Optional[str], *, say=print, fresh=False) -> Optional[bool]:
+def prepare(runner: hermes.Runner, home: Path, engine: Optional[str], *, say=print, fresh=False,
+            coexist=False) -> Optional[bool]:
     """True for a verified Podman default, False on failure, None for a preview or other settings."""
     if not engine or Path(engine).name != "podman" or migrations.is_offer_place(home):
         return None
@@ -72,7 +73,11 @@ def prepare(runner: hermes.Runner, home: Path, engine: Optional[str], *, say=pri
     if cfg.is_file():
         try:
             doc = bridgeconf.tomllib.loads(cfg.read_text(encoding="utf-8"))
-            if doc.get("hermes", {}).get("expert_unsandboxed") or doc.get("sandbox", {}).get("isolate") == "off":
+            # At install/switch the side-by-side flag isn't on disk yet. Subsequent
+            # updates read it here. Expert host execution never applies in this mode.
+            settings = doc.get("hermes", {})
+            coexist = coexist or settings.get("coexist_hermes", False)
+            if (not coexist and settings.get("expert_unsandboxed")) or doc.get("sandbox", {}).get("isolate") == "off":
                 return None
         except (OSError, ValueError, AttributeError):
             return None
@@ -92,6 +97,11 @@ def prepare(runner: hermes.Runner, home: Path, engine: Optional[str], *, say=pri
     if ok:
         say("L’image par défaut du bac à sable fonctionne dans ce compte." if fr else
             "The default sandbox image works in this account.")
+    elif coexist:
+        say("Image indisponible. Sans espace isolé, tes agents gardent leur dossier de travail mais n’ont pas "
+            "de terminal. Relance `bipagents update` pour récupérer l’image." if fr else
+            "Image unavailable. Without an isolated space, your agents keep their workspace but have no terminal. "
+            "Run `bipagents update` to try downloading the image again.")
     elif fresh:
         say("Bac à sable indisponible. Les nouveaux agents démarrent sans terminal, fichiers ni coffre." if fr else
             "Sandbox unavailable. New agents start without terminal, file tools or vault.")

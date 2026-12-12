@@ -671,10 +671,13 @@ def install_on_existing(args, runner: hermes.Runner, machine: Machine, existing)
     if existing.protected:
         say(ui.note("Your agents require a sandbox. If their configured image is missing, their commands cannot run."))
     else:
-        say(ui.note("Your agents keep their terminal and file tools. On Linux, local profiles run on this machine "
-                    "unless Podman or Docker and the sandbox image (localhost/bipagents-sandbox:latest by default) "
-                    "are available. Setup checks the default image with Podman. On Mac, local profiles use the system "
-                    "sandbox. The password vault stays off."))
+        say(ui.note("Tes agents gardent leurs fichiers dans leur dossier de travail. Le terminal nécessite un "
+                    "espace isolé. Sous Linux, installe Podman puis lance `bipagents update` si nécessaire. "
+                    "Sur Mac, les profils locaux utilisent le bac à sable du système. Le coffre reste désactivé."
+                    if migrations._prefers_french(Path.home()) else
+                    "Your agents keep their files in their workspace. The terminal needs an isolated space. "
+                    "On Linux, install Podman and run `bipagents update` if needed. On Mac, local profiles use the "
+                    "system sandbox. The password vault stays off."))
     browser = False
     if existing.protected and sandbox and machine.system == "linux":
         say("\nEach agent can have its own visible browser: a real Chrome on a desktop of its own, that you watch live\n"
@@ -688,7 +691,7 @@ def install_on_existing(args, runner: hermes.Runner, machine: Machine, existing)
         return 1
 
     from . import rust_sandbox
-    rust_sandbox.prepare(runner, Path.home(), sandbox, say=say)
+    rust_sandbox.prepare(runner, Path.home(), sandbox, say=say, coexist=True)
     inst = Install(repo=REPO, home=Path.home(), ports=ports, tailnet_name=machine.tailnet_name,
                    lan_address=(machine.lan_addresses or [None])[0],
                    push_service_url=args.push_service, isolated=existing.protected, browser=browser,

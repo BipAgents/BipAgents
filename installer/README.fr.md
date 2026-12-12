@@ -112,10 +112,11 @@ des souvenirs à ces profils. BipAgents conserve les réglages et les clés de t
 ta passerelle et ne met pas ton Hermes à jour.
 
 Sous Linux, l’installation à côté d’Hermes, la bascule vers Rust et les mises à jour d’une installation Rust
-vérifient l’image Podman par défaut dans ton compte. Ce contrôle ne touche pas à `~/.hermes`. Un profil local
-peut exécuter des commandes directement sur ton compte si le moteur de conteneur ou l’image configurée manque.
-Un profil qui exige un conteneur garde cette exigence. Sur Mac, les profils locaux utilisent le bac à sable
-du système.
+vérifient l’image Podman par défaut dans ton compte. Ce contrôle ne touche pas à `~/.hermes`. En cohabitation,
+tes agents ont besoin d’un espace isolé pour exécuter des commandes ou du code. Sans cet espace, ils peuvent
+toujours créer, modifier et t’envoyer des fichiers depuis leur dossier de travail. Sous Linux, installe Podman
+puis lance `bipagents update` pour récupérer l’image par défaut. Dès que l’espace isolé est disponible,
+le terminal revient au tour suivant. Sur Mac, les profils locaux utilisent le bac à sable du système.
 
 ## Le Carnet
 

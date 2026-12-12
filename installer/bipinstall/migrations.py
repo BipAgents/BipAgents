@@ -982,7 +982,7 @@ def switch_rust_keep_hermes(
             raise NotYet("bipbridge CLI not found")
 
         from . import rust_sandbox
-        rust_sandbox.prepare(runner, home, hermes.sandbox_runtime(), say=say)
+        rust_sandbox.prepare(runner, home, hermes.sandbox_runtime(), say=say, coexist=True)
 
         # 1. Backup FIRST (fail-closed)
         mig_out = runner.run(cli + ["rust-migrate", "--config", str(config)], check=True)

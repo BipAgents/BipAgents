@@ -101,9 +101,10 @@ your main profile if you like. Both engines can add conversations and memories t
 leaves your Hermes configuration and keys in place and does not restart or update your gateway.
 
 On Linux, installing alongside Hermes, switching to Rust and updating an existing Rust installation all check
-the default Podman image in your own account. The check leaves `~/.hermes` alone. A local profile can run
-commands directly under your account if its container engine or configured image is missing. A profile that
-requires a container keeps that requirement. Local Mac profiles use the system sandbox.
+the default Podman image in your own account. The check leaves `~/.hermes` alone. In side-by-side mode,
+agents need a sandbox to run commands or code. Without one they can still create, edit and send files
+from their workspace. On Linux, install Podman and run `bipagents update` to get the default image.
+The terminal returns on the next turn once the sandbox is available. Local Mac profiles use the system sandbox.
 
 ## The Carnet
 

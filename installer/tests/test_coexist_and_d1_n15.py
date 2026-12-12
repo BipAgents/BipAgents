@@ -554,7 +554,7 @@ def test_b_n2_c_n5_coexist_never_runs_or_proposes_hermes_migrations_or_restarts_
 
 
 @pytest.mark.parametrize("podman", [False, True])
-def test_b_n3_fresh_install_alongside_existing_hermes_goes_straight_to_cohabitation(tmp_path, monkeypatch, request, podman):
+def test_b_n3_fresh_install_alongside_existing_hermes_goes_straight_to_cohabitation(tmp_path, monkeypatch, request, podman, capsys):
     """B-n3: fresh 1.3 install when choosing 'I already have Hermes' MUST install directly in cohabitation mode
     (`rust_agent = true`, `coexist_hermes = true`), with ZERO writes to `~/.hermes`, ZERO gateway restarts,
     NO `hermes_auto`, and A-1 memory baseline seeded."""
@@ -633,6 +633,9 @@ def test_b_n3_fresh_install_alongside_existing_hermes_goes_straight_to_cohabitat
     monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
 
     rc = cli.install_on_existing(args, runner, cli.detect(), ex)
+    output = capsys.readouterr().out
+    assert "bipagents update" in output and "Podman" in output
+    assert "local profiles run on this machine" not in output
     if podman:
         assert [c[1] for c in calls] == ["image", "pull", "run", "image", "tag", "image"]
     assert rc == 0
