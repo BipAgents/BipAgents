@@ -335,7 +335,7 @@ def test_b2_d1_claimed_offer_place_without_shared_search_stays_fail_closed(tmp_p
 
 
 def test_b2_seat_agent_ensure_shared_search_runs_outside_update_order(tmp_path, monkeypatch):
-    """B2: `seat-agent.py` `ensure_shared_search` installs server-wide SearXNG when missing and skips when present."""
+    """B2: `seat-agent.py` `ensure_shared_search` installs server-wide SearXNG and checks its unit."""
     agent = _seat_agent()
     repo = tmp_path / "repo"
     (repo / "installer" / "bipinstall").mkdir(parents=True)
@@ -344,19 +344,15 @@ def test_b2_seat_agent_ensure_shared_search_runs_outside_update_order(tmp_path, 
     ran = []
     monkeypatch.setattr(agent, "log", lambda *a: None)
     monkeypatch.setattr(agent, "open", lambda *a, **k: io.StringIO(), raising=False)
-    ok = agent.ensure_shared_search(
-        repo=str(repo),
-        runner=lambda argv, **kw: ran.append(argv) or subprocess.CompletedProcess(argv, 0, "", ""),
-        unit_path=str(unit),
-    )
-    assert ok is True
-    assert any("bipinstall.search" in " ".join(c) and "--system" in c for c in ran), ran
 
-    # Once the system unit file exists, ensure_shared_search is a fast no-op.
-    unit.write_text("[Service]\n")
-    ran.clear()
-    assert agent.ensure_shared_search(repo=str(repo), runner=lambda *a, **k: ran.append(a), unit_path=str(unit)) is False
-    assert ran == []
+    def run(argv, **kw):
+        ran.append(argv)
+        unit.write_text("[Service]\n")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    assert agent.ensure_shared_search(repo=str(repo), runner=run, unit_path=str(unit))
+    assert any("bipinstall.search" in " ".join(c) and "--system" in c for c in ran), ran
+    assert ran[-1] == ["systemctl", "is-active", "--quiet", "bipagents-search.service"]
 
 
 def test_n15_retry_killed_after_flag_flip_finishes_gateways_and_clears_rollback(tmp_path, monkeypatch):
@@ -674,3 +670,81 @@ def test_b_n3_fresh_install_alongside_existing_hermes_goes_straight_to_cohabitat
     assert hashlib.sha256("Mon chat s'appelle Pixel.".encode("utf-8")).hexdigest() in digests
     assert hashlib.sha256("Vit à Bordeaux.".encode("utf-8")).hexdigest() in digests
 
+
+
+@pytest.mark.parametrize("failure", ["no_unit", "inactive", "no_results"])
+def test_offer_search_cannot_switch_on_healthz_alone(tmp_path, monkeypatch, failure):
+    """Health can be green while SearXNG is down or returns no usable result."""
+    cfg = tmp_path / ".config/bipagents/bridge.toml"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text('cloud = true\n[hermes]\nrust_agent = false\n')
+    unit = tmp_path / search.SERVICE_NAME
+    if failure != "no_unit":
+        unit.touch()
+
+    def empty(url):
+        raise RuntimeError("no results")
+
+    original = search.ensure_local_search
+    monkeypatch.setattr(search, "ensure_local_search", lambda home, **kw: original(
+        home, **kw, system_os="Linux", system_unit=unit, health_check=lambda _: True,
+        run_cmd=lambda argv: subprocess.CompletedProcess(argv, int(failure == "inactive")),
+        verifier=empty if failure == "no_results" else lambda _: {"ok": True},
+    ))
+    from bipinstall import rustbridge
+    monkeypatch.setattr(rustbridge, "cli", lambda _: pytest.fail("tried switching before search was ready"))
+    with pytest.raises(migrations.NotYet):
+        migrations.switch_to_rust_agent(hermes.Runner(), tmp_path)
+    assert migrations._read_rust_switch_state(tmp_path)["phase"] == "search"
+    assert not bridgeconf.rust_agent_enabled(cfg)
+
+
+@pytest.mark.parametrize("status", ["failed", "skipped", "rolled_back"])
+def test_system_ensure_signals_failure_to_122_manager(monkeypatch, status):
+    monkeypatch.setattr(search, "ensure_local_search", lambda *a, **k: {"status": status})
+    assert search.main(["ensure", "--system"]) != 0
+
+
+def test_seat_search_interruption_partial_and_recovery(tmp_path, monkeypatch):
+    agent = _seat_agent()
+    repo = tmp_path / "shared"
+    module = repo / "installer/bipinstall/search.py"
+    module.parent.mkdir(parents=True)
+    module.touch()
+    unit = tmp_path / search.SERVICE_NAME
+    state = tmp_path / "state.json"
+    logs, commands = [], []
+    monkeypatch.setattr(agent, "log", logs.append)
+    real_open = open
+    monkeypatch.setattr(agent, "open", lambda name, *a, **kw: (
+        io.StringIO() if name == "/var/log/bipagents-search.log" else real_open(name, *a, **kw)), raising=False)
+
+    def run(argv, **kw):
+        if argv[0] == "systemctl":
+            return subprocess.CompletedProcess(argv, int(len(commands) < 4))
+        commands.append(argv)
+        if len(commands) == 1:
+            raise subprocess.TimeoutExpired(argv, 300)
+        if len(commands) > 2:
+            unit.touch()
+        return subprocess.CompletedProcess(argv, 0)
+
+    def attempt(now):
+        return agent.ensure_shared_search(str(repo), runner=run, unit_path=unit, state_path=state, now=now)
+
+    now = 1000
+    delay = 0
+    for incident in ("timeout", "missing unit", "inactive unit"):
+        assert not attempt(now), incident
+        saved = json.loads(state.read_text())
+        later = saved["retry_at"]
+        assert later - now > delay
+        delay = later - now
+        before = len(commands)
+        assert not attempt(later - 1) and len(commands) == before
+        now = later
+        assert "not ready" in logs[-1]
+    assert attempt(now)
+    assert all("--strict" in cmd for cmd in commands)
+    assert not json.loads(state.read_text()).get("retry_at")
+    assert len(commands) == 4 and logs[-1].endswith("ready")

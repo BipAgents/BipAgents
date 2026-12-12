@@ -286,12 +286,17 @@ def searxng_run_argv(
     runtime: str = "/usr/bin/podman",
     container_name: str = CONTAINER_NAME,
     detach: bool = False,
+    notify: bool = False,
 ) -> List[str]:
     """Build the hardened 1-process Podman command for stripped JSON-only SearXNG."""
     _check_loopback_and_port(host, port)
     img = image or load_searxng_pin()["image"]
     argv = [runtime, "run"]
     argv.append("-d" if detach else "--rm")
+    if notify:
+        # Podman publishes the loopback port before conmon reports readiness.
+        # With Type=simple the launcher is active even while a bind is failing.
+        argv.append("--sdnotify=conmon")
     argv.extend([
         "--name", container_name,
         "-p", f"{host}:{int(port)}:8080",
@@ -339,6 +344,7 @@ def render_searxng_systemd_unit(
             memory_max=memory_max,
             runtime=runtime,
             detach=False,
+            notify=system_service,
         )
     )
     lines = [
@@ -348,7 +354,7 @@ def render_searxng_systemd_unit(
         "Wants=network-online.target",
         "",
         "[Service]",
-        "Type=simple",
+        *(["Type=notify", "NotifyAccess=all"] if system_service else ["Type=simple"]),
         f"ExecStartPre=-{runtime} rm -f {CONTAINER_NAME}",
         f"ExecStart={exec_start}",
         f"ExecStop=-{runtime} stop -t 5 {CONTAINER_NAME}",
@@ -500,7 +506,12 @@ def ensure_searxng_service(
     """Install or update `bipagents-search.service` to the pinned digest, rolling back if FR+EN check fails."""
     rt = runtime or shutil.which("podman") or "/usr/bin/podman"
     exec_cmd = run_cmd or (lambda argv: subprocess.run(argv, check=True, capture_output=True, text=True))
-    verify = verifier or verify_searxng_endpoint
+    def verify(url):
+        check = verifier or verify_searxng_endpoint
+        if system_service:
+            return _verify_system_search(unit_path, url, check, run_cmd)
+        return check(url)
+
     pin = load_searxng_pin(pin_path)
     target_image = pin["image"]
     base_url = f"http://{host}:{int(port)}"
@@ -574,6 +585,37 @@ def ensure_searxng_service(
         except Exception:
             pass
         raise
+
+
+def _system_invocation(unit: Path, url: str, run_cmd=None) -> str:
+    """Identify the loaded Podman unit that successfully published this loopback address."""
+    expected = {"Type": "notify", "NotifyAccess": "all", "LoadState": "loaded",
+                "ActiveState": "active", "SubState": "running", "NeedDaemonReload": "no",
+                "FragmentPath": str(unit)}
+    fields = (*expected, "InvocationID", "ExecStart")
+    cmd = ["systemctl", "show", SERVICE_NAME, "--property=" + ",".join(fields)]
+    result = run_cmd(cmd) if run_cmd else subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=10)
+    props = dict(line.split("=", 1) for line in (result.stdout or "").splitlines() if "=" in line)
+    invocation = props.get("InvocationID", "")
+    if result.returncode or not expected.items() <= props.items() or not re.fullmatch(r"[a-f0-9]{32}", invocation):
+        raise RuntimeError("Server search is not running under its loaded notification service")
+    lines = unit.read_text(encoding="utf-8").splitlines()
+    command = next((line[10:] for line in lines if line.startswith("ExecStart=")), "")
+    bind = urllib.parse.urlsplit(url).netloc
+    if ("Type=notify" not in lines or "NotifyAccess=all" not in lines
+            or f"argv[]={command} ;" not in props.get("ExecStart", "")
+            or f"/podman run --rm --sdnotify=conmon --name {CONTAINER_NAME} -p {bind}:8080 " not in command):
+        raise RuntimeError("Server search service does not publish the expected address")
+    return invocation
+
+
+def _verify_system_search(unit: Path, url: str, verify, run_cmd=None):
+    """Both the host installer and each place require one live invocation throughout verification."""
+    before = _system_invocation(unit, url, run_cmd)
+    result = verify(url)
+    if not result.get("ok") or before != _system_invocation(unit, url, run_cmd):
+        raise RuntimeError("Server search failed verification or restarted during the check")
+    return result
 
 
 def _endpoint_healthy(base_url: str, timeout: float = 2.0) -> bool:
@@ -1300,7 +1342,17 @@ def ensure_local_search(
     if os_name == "Linux" and not is_system:
         if system_unit.exists():
             cleaned = _cleanup_leftover_user_unit()
-            if check_health(shared_url):
+            if _is_offer_place():
+                # No per-place server: both the actual unit and usable JSON results are required
+                # before changing its engine. A 200 on port 8888 alone could be another service.
+                try:
+                    _verify_system_search(system_unit, shared_url, verifier or verify_searxng_endpoint, run_cmd)
+                    healthy = True
+                except Exception:
+                    healthy = False
+            else:
+                healthy = check_health(shared_url)
+            if healthy:
                 note = " (removed leftover user search unit)" if cleaned else ""
                 msg = f"Using server-wide local search (SearXNG at {shared_url}){note}."
                 say(msg)
@@ -1314,10 +1366,6 @@ def ensure_local_search(
         if _is_offer_place():
             # D1: an offer place must NEVER install its own SearXNG; the server-wide service must be installed by root
             # (seat-agent.py `prepare_shared` / `prepare_pretest`).
-            if check_health(shared_url):
-                msg = f"Using server-wide local search (SearXNG at {shared_url})."
-                say(msg)
-                return {"status": "external_ready", "url": shared_url, "port": shared_port, "message": msg}
             msg = (
                 f"Server-wide local search unit ({system_unit}) is missing on this offer server; "
                 "an offer place must not start its own SearXNG (run `sudo bipagents search ensure --system`)."
@@ -1753,7 +1801,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             port=args.port,
             prefer_direct=args.direct,
         )
-        if args.strict and res.get("status") in ("failed", "skipped", "shared_system_unhealthy"):
+        # A 1.2.2 host invokes the new checkout without --strict. Both successful
+        # service outcomes already ran verify_searxng_endpoint (healthz, HTML blocked, FR+EN).
+        if args.system and not args.dry_run:
+            if res.get("status") not in ("updated", "unchanged"):
+                return 1
+        if args.strict and not args.dry_run and res.get("status") not in SEARCH_OK_STATUSES:
             return 1
         return 0
     return 1
