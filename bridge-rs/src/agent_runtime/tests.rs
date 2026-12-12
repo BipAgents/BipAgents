@@ -5538,6 +5538,8 @@ async fn assert_unstored_delivery(place: &ReplyPlace, run: String, end: Value) {
     assert_eq!(notes[0]["message_id"], format!("o_{}", items[0]["id"].as_str().unwrap()));
 }
 
+include!("lab_delivery_tests.rs");
+
 #[test]
 fn model_usage_keeps_session_and_model_totals_in_sync() {
     let tmp = tempfile::tempdir().unwrap();

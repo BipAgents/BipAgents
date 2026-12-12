@@ -60,6 +60,7 @@ use crate::app::AppState;
 use crate::config::{AgentConfig, SharedConfig};
 use crate::hermes::{HermesClient, HermesError};
 use crate::runs::RunHub;
+use crate::threads::lab::{self, dispatch};
 use crate::web::{self, ApiResult, FieldError, HttpError, Json, Validate};
 
 /// The steer's mark when the person pushes a message with files (the timeline hides `[bipagents:` steers).
@@ -317,7 +318,7 @@ impl AgentQueue {
     }
 }
 
-fn new_item(session_id: &str, text: &str, late: bool, sent: Sent) -> Item {
+pub(crate) fn new_item(session_id: &str, text: &str, late: bool, sent: Sent) -> Item {
     Item {
         id: format!("q{}", crate::py::token_urlsafe(9).replace(['-', '_'], "x")),
         session_id: session_id.to_string(),
@@ -391,6 +392,7 @@ pub struct Queues {
     /// One start per agent at a time. Never hold the map lock while preparing a session.
     advancing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     me: Weak<Queues>,
+    lab_state: std::sync::OnceLock<Weak<crate::app::Services>>,
 }
 
 impl Queues {
@@ -402,6 +404,7 @@ impl Queues {
             state: Mutex::new(HashMap::new()),
             advancing: Mutex::new(HashMap::new()),
             me: me.clone(),
+            lab_state: Default::default(),
         })
     }
 
@@ -733,7 +736,7 @@ impl Queues {
         let Some(run) = run_id.map(str::to_string).or_else(|| self.running_run(&agent.name, session_id)) else {
             return Ok(None);
         };
-        match self.hermes.steer_request(agent, &run, text, self.hub.store.as_ref().zip(client_id)).await {
+        match self.hermes.steer_run(agent, &run, text).await {
             Ok(()) => {
                 // kept quietly: nothing the apps show changed
                 self.update_quiet(&agent.name, |q| {
@@ -803,6 +806,35 @@ impl Queues {
         lock(&self.advancing).entry(agent.trim().to_lowercase()).or_default().clone()
     }
 
+    fn lab_app(&self) -> Option<AppState> {
+        self.lab_state.get()?.upgrade().map(AppState)
+    }
+
+    /// The caller holds lab::gate. Discard stale queue copies, including those
+    /// left between launching a reserved run and removing the item from disk.
+    pub(crate) async fn recover(&self, state: &AppState, agent: &AgentConfig) -> ApiResult<()> {
+        let pending = dispatch::pending(state, agent).await?;
+        let mut known = std::collections::HashSet::new();
+        for item in self.get(&agent.name).items {
+            if let Some(client) = item.client_id.filter(|_| !item.id.starts_with("lab_")) {
+                let rows = state.store.run("SELECT 1 FROM lab_requests WHERE agent=? AND client_id=?",
+                    vec![agent.name.clone().into(), client.clone().into()]).await?;
+                if !rows.is_empty() {
+                    known.insert(client);
+                }
+            }
+        }
+        self.update(&agent.name, |q| {
+            let before = q.items.clone();
+            q.items.retain(|i| !i.id.starts_with("lab_") && !i.client_id.as_ref().is_some_and(|c| known.contains(c)));
+            q.items.extend(pending);
+            let changed = before != q.items;
+            if changed { q.changed(); }
+            (changed, ())
+        });
+        Ok(())
+    }
+
     /// Starts the agent's next item when nothing holds it (paused, a turn going on in its conversation, or the
     /// queue's own turn still running).
     pub async fn advance(&self, agent_name: &str) {
@@ -812,6 +844,14 @@ impl Queues {
 
     async fn advance_locked(&self, agent_name: &str, _one: tokio::sync::OwnedMutexGuard<()>) {
         let Some(agent) = self.config.get().agent(Some(agent_name)).cloned() else { return };
+        let _gate = if let Some(state) = self.lab_app() {
+            let guard = lab::gate(&agent.name).await;
+            if let Err(error) = self.recover(&state, &agent).await {
+                tracing::warn!(agent=%agent.name, status=%error.status, "request recovery suspended");
+                return;
+            }
+            Some(guard)
+        } else { None };
         let queue = self.get(&agent.name);
         // a pushed message goes even paused (the person asked for it now)
         let Some(head) = queue.items.first().cloned().filter(|h| !queue.paused || h.pushed) else { return };
@@ -849,8 +889,16 @@ impl Queues {
         // its conversation moved on to another session since it was queued (a new one for a shared memory off, review
         // 2 B2-a; a migration): it starts there, and the others waiting for the old one follow it
         let mut item = item.clone();
+        let durable = item.id.starts_with("lab_");
+        let lab = if durable { Some(self.lab_app()?) } else { None };
         let tip = self.tip_for(&config, agent, &item.session_id).await?;
         if tip != item.session_id {
+            if let Some(state) = &lab {
+                // A different session needs a new, explicit binding before it may execute.
+                let generation = lab::writable_profile(state, agent).await.ok()?;
+                dispatch::end_pending(&state.store, &agent.name, item.id.strip_prefix("lab_")?, generation, "needs_review").await.ok()?;
+                return None;
+            }
             let old = std::mem::replace(&mut item.session_id, tip.clone());
             self.update(&agent.name, |q| {
                 for waiting in q.items.iter_mut().filter(|i| i.session_id == old) {
@@ -864,8 +912,27 @@ impl Queues {
         // a family agent's common conversation (family_thread.rs): its writer's frame (the input lost by a restart: the
         // words framed again) and a member's instructions
         let again = crate::family_thread::input_again(&config, &agent.name, item.by.as_ref(), &item.text);
-        let instructions = again.as_ref().and_then(|(_, i)| i.clone());
-        let input = item.input.clone().or_else(|| again.map(|(i, _)| i)).unwrap_or_else(|| Value::String(item.text.clone()));
+        let (input, instructions, launch) = if let Some(state) = &lab {
+            let (input, instructions) = match dispatch::load(state, agent, item).await {
+                Ok(data) => data,
+                Err(error) => {
+                    tracing::warn!(agent=%agent.name, status=%error.status, "cannot restore queued request");
+                    return None;
+                }
+            };
+            let launch = match dispatch::reserve(state, agent, &item.session_id, item.client_id.as_deref()?, None).await {
+                Ok(launch) => launch,
+                Err(error) => {
+                    tracing::warn!(agent=%agent.name, status=%error.status, "queued request was not reserved");
+                    return None;
+                }
+            };
+            (input, instructions, Some(launch))
+        } else {
+            let instructions = again.as_ref().and_then(|(_, i)| i.clone());
+            let input = item.input.clone().or_else(|| again.map(|(i, _)| i)).unwrap_or_else(|| Value::String(item.text.clone()));
+            (input, instructions, None)
+        };
         let options = crate::turn_thinking::turn_options(&config, agent, &item.text, item.thinking);
         let thinks = crate::turn_thinking::thought(options.as_ref());
         let started = self
@@ -876,7 +943,7 @@ impl Queues {
                 &item.session_id,
                 instructions.as_deref(),
                 options.clone(),
-                self.hub.store.as_ref().zip(item.client_id.as_deref()),
+                launch,
             )
             .await;
         let run_id = match started {
@@ -934,8 +1001,20 @@ impl Queues {
     pub async fn send_now(&self, agent: &AgentConfig, item_id: &str) -> Result<Value, HttpError> {
         // A second device must see that the first has already sent or steered this item.
         let _one = self.start_lock(&agent.name).lock_owned().await;
+        let _gate = if let Some(state) = self.lab_app() {
+            let guard = lab::gate(&agent.name).await;
+            self.recover(&state, agent).await?;
+            Some(guard)
+        } else { None };
         let queue = self.get(&agent.name);
         let item = queue.items.iter().find(|i| i.id == item_id).cloned().ok_or_else(HttpError::not_found)?;
+        if item.id.starts_with("lab_") {
+            if queue.items.first() != Some(&item) || self.busy(agent, &item.session_id).await {
+                return Err(HttpError::new(409, "This message must wait for the preceding request"));
+            }
+            let run = self.start(agent, &item).await.ok_or_else(|| HttpError::new(409, "Request did not start"))?;
+            return Ok(json!({"steered":false,"pushed":false,"run_id":run,"queue":self.get(&agent.name).snapshot(&agent.name)}));
+        }
         let steerable = item.input.as_ref().is_none_or(Value::is_string) && item.attachments.is_empty();
         if steerable {
             // answered at once « right after » when it was queued (instant_reply.rs): now in the turn, it says so too
@@ -1018,7 +1097,7 @@ impl Queues {
             }
         }
         loop {
-            let agents: Vec<String> = {
+            let mut agents: Vec<String> = {
                 let state = lock(&self.state);
                 state
                     .iter()
@@ -1026,6 +1105,16 @@ impl Queues {
                     .map(|(a, _)| a.clone())
                     .collect()
             };
+            if let Some(state) = self.lab_app() {
+                match dispatch::pending_agents(&state.store).await {
+                    Ok(pending) => {
+                        agents.extend(pending);
+                        agents.sort();
+                        agents.dedup();
+                    }
+                    Err(error) => tracing::warn!(%error, "cannot enumerate pending requests"),
+                }
+            }
             for agent in agents {
                 // A slow check must not delay the other queues or the next tick. Skip an
                 // already active check instead of accumulating retries behind it.
@@ -1052,6 +1141,9 @@ pub fn queues_of(state: &AppState) -> Arc<Queues> {
         .queues
         .get_or_init(|| {
             let queues = Queues::new(state.config.clone(), state.hermes.clone(), state.hub.clone());
+            if lab::enabled() {
+                let _ = queues.lab_state.set(Arc::downgrade(&state.0));
+            }
             let _ = state.hub.queues.set(Arc::downgrade(&queues));
             queues
         })
@@ -1084,7 +1176,11 @@ async fn order_items(
     Json(body): Json<Order>,
 ) -> ApiResult<Response> {
     let agent = agent_of(&state, &agent_id)?;
-    Ok(web::ok(queues_of(&state).reorder(&agent.name, &body.ids).snapshot(&agent.name)))
+    let queues = queues_of(&state);
+    if lab::enabled() && queues.get(&agent.name).items.iter().any(|i| i.id.starts_with("lab_")) {
+        return Err(HttpError::new(409, "Pending private requests keep their acceptance order"));
+    }
+    Ok(web::ok(queues.reorder(&agent.name, &body.ids).snapshot(&agent.name)))
 }
 
 async fn delete_item(
@@ -1092,7 +1188,19 @@ async fn delete_item(
     UrlPath((agent_id, item_id)): UrlPath<(String, String)>,
 ) -> ApiResult<Response> {
     let agent = agent_of(&state, &agent_id)?;
-    let queue = queues_of(&state).remove(&agent.name, &item_id).ok_or_else(HttpError::not_found)?;
+    let queues = queues_of(&state);
+    let _guard = if let Some(uid) = item_id.strip_prefix("lab_") {
+        if !lab::enabled() { return Err(HttpError::not_found()); }
+        let guard = lab::gate(&agent.name).await;
+        queues.recover(&state, &agent).await?;
+        if !queues.get(&agent.name).items.iter().any(|i| i.id == item_id) {
+            return Err(HttpError::not_found());
+        }
+        let generation = lab::writable_profile(&state, &agent).await?;
+        dispatch::end_pending(&state.store, &agent.name, uid, generation, "cancelled").await?;
+        Some(guard)
+    } else { None };
+    let queue = queues.remove(&agent.name, &item_id).ok_or_else(HttpError::not_found)?;
     tracing::info!(agent = %agent.name, "queue: message cancelled");
     Ok(web::ok(queue.snapshot(&agent.name)))
 }

@@ -1278,50 +1278,20 @@ impl HermesClient {
         session: &str,
         instructions: Option<&str>,
         options: Option<Value>,
-        request: Option<(&crate::store::Store, &str)>,
+        request: Option<crate::threads::lab::dispatch::Launch>,
     ) -> Result<String, HermesError> {
-        if crate::threads::lab::enabled() {
-            if let (Some(rt), Some((store, client))) = (self.rust_for(agent), request) {
-                let run = format!("run_{}", uuid::Uuid::new_v4().simple());
-                if let Some(uid) = crate::threads::lab::reserve(Some(store), agent, Some(client), &run).await? {
-                    let result = rt.start_tagged(
-                        agent,
-                        input,
-                        session,
-                        instructions,
-                        self.turn_options(agent, options),
-                        None,
-                        Some((run.clone(), uid.clone())),
-                    );
-                    if result.is_err() {
-                        crate::threads::lab::release(Some(store), &uid, &run).await;
-                    }
-                    return result;
-                }
-            }
+        if let Some(launch) = request {
+            let rt = self.rust_for(agent).ok_or_else(|| HermesError::http(423, "Rust request is read-only"))?;
+            // Do not publish a run to the hub or drop its queue entry until
+            // the spawned worker has committed its start.
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let run = rt.start_tagged(
+                agent, input, session, instructions, self.turn_options(agent, options), None, Some((launch, started)),
+            )?;
+            ready.await.map_err(|_| HermesError::http(423, "Request did not start"))?;
+            return Ok(run);
         }
         self.start_run_input(agent, input, session, instructions, options).await
-    }
-
-    pub(crate) async fn steer_request(
-        &self,
-        agent: &AgentConfig,
-        run: &str,
-        text: &str,
-        request: Option<(&crate::store::Store, &str)>,
-    ) -> Result<(), HermesError> {
-        if crate::threads::lab::enabled() {
-            if let (Some(rt), Some((store, client))) = (self.rust_for(agent), request) {
-                if let Some(uid) = crate::threads::lab::reserve(Some(store), agent, Some(client), run).await? {
-                    let result = rt.steer_tagged(run, text, Some(uid.clone()));
-                    if result.is_err() {
-                        crate::threads::lab::release(Some(store), &uid, run).await;
-                    }
-                    return result;
-                }
-            }
-        }
-        self.steer_run(agent, run, text).await
     }
 
     /// [`Self::start_run`] for a turn someone other than the agent's person writes (a relative, a member of the

@@ -976,13 +976,13 @@ impl StateDb {
     /// session so a restart can recover the exact committed row without changing Hermes'
     /// schema, consulting the model again or looking at a later answer. Intermediate
     /// messages (tool calls, interrupted fragments) keep independent random UIDs.
-    pub(super) fn reply_uid(agent: &str, session: &str, run: &str) -> String {
+    pub(crate) fn reply_uid(agent: &str, session: &str, run: &str) -> String {
         use sha2::{Digest, Sha256};
         let digest = Sha256::digest(json!([agent, session, run]).to_string());
         format!("msg_{}", hex::encode(&digest[..16]))
     }
 
-    pub(super) fn read_reply(profile: &Path, session: &str, uid: &str) -> rusqlite::Result<Option<String>> {
+    pub(crate) fn read_reply(profile: &Path, session: &str, uid: &str) -> rusqlite::Result<Option<String>> {
         let conn = Connection::open_with_flags(profile.join("state.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.query_row(

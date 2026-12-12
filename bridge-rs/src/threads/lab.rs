@@ -9,8 +9,11 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use super::{lab_clock, send, text, Thread};
 use crate::app::AppState;
 use crate::config::AgentConfig;
-use crate::store::{iso, utcnow, Store};
+use crate::store::Store;
 use crate::web::{ApiResult, HttpError};
+
+#[path = "lab_dispatch.rs"]
+pub(crate) mod dispatch;
 
 pub(crate) fn enabled() -> bool {
     std::env::var("BIPAGENTS_LAB_REFONTE").as_deref() == Ok("1")
@@ -27,6 +30,8 @@ pub(crate) fn init(conn: &Connection) -> anyhow::Result<()> {
         |r| r.get(0),
     )?;
     tx.execute_batch(include_str!("lab.sql"))?;
+    tx.execute_batch(include_str!("../lab_delivery.sql"))?;
+    tx.execute_batch(include_str!("lab_dispatch.sql"))?;
     lab_clock::bridge(&tx)?;
     if fresh {
         tx.execute("INSERT INTO lab_migration(singleton,phase,generation) VALUES(1,'active',0)", [])?;
@@ -43,6 +48,7 @@ pub(super) fn scope(state: &AppState, agent: &AgentConfig, thread: &Thread) -> b
         && state.hermes.is_rust_agent(agent)
         && !crate::family_thread::is_common(&state.config(), &agent.name)
         && crate::agent_shares::shared_with(&state.config(), &agent.name).is_empty()
+        && !crate::agent_shares::is_shared_with_me(&state.config(), &agent.name)
 }
 
 // One flight per private thread from *before* reading its rows until the checkpoint
@@ -80,7 +86,7 @@ pub(crate) async fn writable_profile(state: &AppState, agent: &AgentConfig) -> A
         .ok_or_else(locked)
 }
 
-fn digest(bytes: impl AsRef<[u8]>) -> String {
+pub(super) fn digest(bytes: impl AsRef<[u8]>) -> String {
     hex::encode(Sha256::digest(bytes.as_ref()))
 }
 
@@ -114,7 +120,8 @@ fn fingerprint(agent: &AgentConfig, files: &[send::Attachment]) -> Option<Vec<Va
 pub(super) struct Receipt {
     generation: i64,
     hash: String,
-    uid: String,
+    pub(super) uid: String,
+    pub(super) hashes: Vec<String>,
 }
 
 pub(super) async fn identify(
@@ -156,36 +163,20 @@ pub(super) async fn identify(
         if row["thread_id"] != thread.id || row["input_hash"] != hash {
             return Err(HttpError::new(409, "This message identifier already has a different request."));
         }
-        return Ok(Err(
-            json!({"state":"known","client_id":body.client_id,"thread":thread.id,"run_id":row["run_id"],"message_id":format!("m_{}",row["message_uid"].as_str().unwrap_or_default())}),
-        ));
+        let mut known = dispatch::status(state, agent, thread, &body.client_id).await?.ok_or_else(locked)?;
+        if known["dispatch_state"] == "queued" {
+            crate::msg_queue::queues_of(state).kick(&agent.name);
+        }
+        if known["dispatch_state"] == "read_only" {
+            return Err(locked());
+        }
+        if known["dispatch_state"] != "needs_review" {
+            known["state"] = json!("known");
+        }
+        return Ok(Err(known));
     }
-    Ok(Ok(Receipt { generation, hash, uid: format!("msg_{}", uuid::Uuid::new_v4().simple()) }))
-}
-
-impl Receipt {
-    pub(super) async fn keep(
-        self,
-        store: &Store,
-        agent: &str,
-        thread: &str,
-        body: &send::NewMessage,
-        words: &str,
-    ) -> ApiResult<String> {
-        let (agent, thread, id, words) =
-            (agent.to_owned(), thread.to_owned(), body.client_id.clone(), words.trim().to_owned());
-        let files = (!body.attachments.is_empty())
-            .then(|| serde_json::to_string(&body.attachments))
-            .transpose()
-            .map_err(anyhow::Error::from)?;
-        store.lab_transaction(move |tx| {
-            let inserted=tx.execute("INSERT INTO lab_requests(agent,thread_id,client_id,input_hash,message_uid) SELECT ?,?,?,?,? FROM lab_migration WHERE singleton=1 AND phase='active' AND generation=?",params![agent,thread,id,self.hash,self.uid,self.generation])?;
-            if inserted==0 { return Ok(None); }
-            tx.execute("INSERT INTO thread_sends(agent,thread_id,client_id,text,attachments,message_id,created_at) VALUES (?,?,?,?,?,?,?)",params![agent,thread,id,words,files,format!("m_{}",self.uid),iso(utcnow())])?;
-            tx.execute("UPDATE lab_migration SET dirty=1 WHERE singleton=1 AND dirty=0",[])?;
-            Ok(Some(self.uid))
-        }).await?.ok_or_else(locked)
-    }
+    let hashes = files.iter().filter_map(|f| f[3].as_str().map(str::to_owned)).collect();
+    Ok(Ok(Receipt { generation, hash, hashes, uid: format!("msg_{}", uuid::Uuid::new_v4().simple()) }))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -370,41 +361,6 @@ fn sync(
     answer["removed"] = json!(removed);
     answer["deleted"] = json!(deleted);
     Ok(Some(answer))
-}
-
-/// A run reservation precedes any external call. If the bridge disappears after
-/// the reservation, a later send can recover its identity, never repeat its effect.
-pub(crate) async fn reserve(
-    store: Option<&Store>,
-    agent: &AgentConfig,
-    client: Option<&str>,
-    run: &str,
-) -> Result<Option<String>, crate::hermes::HermesError> {
-    use crate::hermes::HermesError;
-    let (Some(store), Some(client)) = (store, client) else { return Ok(None) };
-    if !enabled() {
-        return Ok(None);
-    }
-    let (agent, client, run) = (agent.name.clone(), client.to_owned(), run.to_owned());
-    store.lab_transaction(move|tx|{
-        let uid:Option<String>=tx.query_row("SELECT message_uid FROM lab_requests WHERE agent=? AND client_id=?",params![agent,client],|row|row.get(0)).optional()?;
-        if uid.is_some() {
-            let n=tx.execute("UPDATE lab_requests SET run_id=? WHERE agent=? AND client_id=? AND run_id IS NULL AND (SELECT phase FROM lab_migration WHERE singleton=1)='active'",params![run,agent,client])?;
-            anyhow::ensure!(n==1,"request already attempted or read-only");
-        }
-        Ok(uid)
-    }).await.map_err(|_|HermesError::http(409,"Cannot reserve this attempt"))
-}
-
-pub(crate) async fn release(store: Option<&Store>, uid: &str, run: &str) {
-    if let Some(store) = store {
-        if let Err(e) = store
-            .run("UPDATE lab_requests SET run_id=NULL WHERE message_uid=? AND run_id=?", vec![text(uid), text(run)])
-            .await
-        {
-            tracing::warn!(error=%e,"failed to release an unstarted request");
-        }
-    }
 }
 
 pub(super) async fn deleted(store: &Store, thread: &Thread, ids: Vec<String>) -> ApiResult<()> {

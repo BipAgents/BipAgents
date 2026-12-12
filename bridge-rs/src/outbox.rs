@@ -86,17 +86,11 @@ impl OutboxService {
         crate::py::join(&self.config.get().outbox.audio_dir, &format!("{item_id}.mp3"))
     }
 
-    /// Stores a message and pushes it (`notify=false`: stored silently, still in the Boîte).
-    pub async fn ingest(
-        self: &Arc<Self>,
-        agent: &AgentConfig,
-        message: BoiteMessage,
-        notify: bool,
-    ) -> anyhow::Result<Option<Row>> {
+    pub(crate) fn prepare(&self, message: &BoiteMessage) -> Option<(String, Option<String>, Option<String>)> {
         let (text, said) = crate::spoken::split(pyx::strip(&message.text));
         let (spoken, media_paths) = extract_media(&text);
         if spoken.is_empty() && media_paths.is_empty() {
-            return Ok(None);
+            return None;
         }
         // The files the apps show are the message's attachments (2026-11-03: items, no `MEDIA:` line left in its
         // text; `offset` keeps a page's place in it), and those `files` the sender gives. Its own audio (a podcast,
@@ -113,7 +107,7 @@ impl OutboxService {
         let config = self.config.get();
         files.retain(|f| !f["path"].as_str().is_some_and(|p| crate::pages::missing(&config, p)));
         if text.is_empty() && files.is_empty() {
-            return Ok(None);
+            return None;
         }
         for file in files.iter_mut() {
             file.as_object_mut().map(|f| f.remove("id"));
@@ -122,11 +116,10 @@ impl OutboxService {
             text = "🎧".into();
         }
         let attachments = (!files.is_empty()).then(|| Value::Array(files).to_string());
-        let extra =
-            NewOutbox { title: message.title, ntfy_id: message.id, session_id: message.session_id, attachments };
-        let Some(item) = self.store.add_outbox(&agent.name, &text, extra).await? else {
-            return Ok(None); // duplicate (already ingested)
-        };
+        Some((text, attachments, said))
+    }
+
+    pub(crate) fn keep_spoken(&self, item: &Row, said: Option<String>) {
         if let Some(said) = said {
             let mut kept = self.spoken.lock().unwrap_or_else(|e| e.into_inner());
             if kept.len() >= 64 {
@@ -134,6 +127,22 @@ impl OutboxService {
             }
             kept.insert(crate::py::py_str(&item["id"]), said);
         }
+    }
+
+    /// Stores a message and pushes it (`notify=false`: stored silently, still in the Boîte).
+    pub async fn ingest(
+        self: &Arc<Self>,
+        agent: &AgentConfig,
+        message: BoiteMessage,
+        notify: bool,
+    ) -> anyhow::Result<Option<Row>> {
+        let Some((text, attachments, said)) = self.prepare(&message) else { return Ok(None) };
+        let extra =
+            NewOutbox { title: message.title, ntfy_id: message.id, session_id: message.session_id, attachments };
+        let Some(item) = self.store.add_outbox(&agent.name, &text, extra).await? else {
+            return Ok(None); // duplicate (already ingested)
+        };
+        self.keep_spoken(&item, said);
         tracing::info!(agent = %agent.name, id = %crate::py::py_str(&item["id"]), chars = pyx::len(&text), "outbox message stored");
         let (this, agent, delivered, urgent) = (self.clone(), agent.clone(), item.clone(), message.urgent);
         let handle = tokio::spawn(async move { this.deliver(&agent, &delivered, notify, urgent).await });

@@ -26,6 +26,9 @@
 //!
 //! No Python counterpart.
 
+#[path = "lab_delivery.rs"]
+pub(crate) mod lab_delivery;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -612,6 +615,10 @@ impl Pipeline {
 
     /// The turn started: its run id and session. The hub follows it from here (its end is not pushed: `deliver`).
     pub async fn start(&self, turn: &Turn) -> Result<(String, String), NotRun> {
+        self.start_reserved(turn, None).await
+    }
+
+    async fn start_reserved(&self, turn: &Turn, key: Option<&str>) -> Result<(String, String), NotRun> {
         if turn.kind.needs_credit() && self.credit_used() {
             return Err(NotRun::Credit);
         }
@@ -619,7 +626,16 @@ impl Pipeline {
         let session = self.wait_idle(turn).await?;
         let prompt = with_line_rule(turn.kind, &turn.prompt);
         let text = crate::dates::now::stamped(&self.config.get(), agent, &prompt);
-        let run_id = self.hermes.start_run_with(agent, &text, &session, None, turn.options.clone()).await.map_err(
+        let started = if let Some(key) = key {
+            let run = lab_delivery::bind(self, agent, key, &session).await
+                .map_err(|e| NotRun::Refused(HermesError::Decode(e.to_string())))?;
+            let rt = self.hermes.rust_runtime().ok_or(NotRun::Gone)?;
+            rt.start_tagged(agent, Value::String(text), &session, None, self.hermes.turn_options(agent, turn.options.clone()),
+                None, Some((run, format!("msg_{}", py::uuid4_hex()))))
+        } else {
+            self.hermes.start_run_with(agent, &text, &session, None, turn.options.clone()).await
+        };
+        let run_id = started.map_err(
             |e| match e {
                 HermesError::Http { status: 404 | 410, .. } => NotRun::Gone,
                 e => NotRun::Refused(e),
@@ -826,10 +842,14 @@ impl Pipeline {
 
     /// `run`, with `started` told the run's id as soon as Hermes took the turn (card_place.rs: an answer told once).
     pub async fn run_then(&self, turn: &Turn, started: impl FnOnce(&str)) -> Result<Ran, NotRun> {
+        self.run_reserved(turn, started, None).await
+    }
+
+    pub(crate) async fn run_reserved(&self, turn: &Turn, started: impl FnOnce(&str), key: Option<&str>) -> Result<Ran, NotRun> {
         let tip = self.tip(&turn.agent, &turn.thread).await;
         let counters = self.hermes.session(&turn.agent, &tip).await.ok();
         let before = counters.as_ref().map(|s| (tokens_of(s), TurnTokens::of_session(s))).unwrap_or_default();
-        let (run_id, session) = self.start(turn).await?;
+        let (run_id, session) = self.start_reserved(turn, key).await?;
         // a new session (`fresh`): nothing in it before
         let before = if session == tip { before } else { (0, TurnTokens::default()) };
         started(&run_id);
@@ -838,14 +858,14 @@ impl Pipeline {
 
     /// The result in its thread (see the module's doc). False when nothing could be put there.
     pub async fn deliver(&self, d: &Delivery) -> bool {
-        self.deliver_as(d, false).await
+        self.deliver_as(d, false, None).await
     }
 
     /// `deliver`, pushed at the system's urgent level (a watcher's URGENT message, later a plan's urgent moment):
     /// time-sensitive on the iPhone, Android's « Urgent » channel. Only a Boîte message (the bridge's words) is: the
     /// agent's own reply goes as `deliver`. No quiet hours of ours: the phone's Do Not Disturb and Focus decide.
     pub async fn deliver_urgent(&self, d: &Delivery) -> bool {
-        self.deliver_as(d, true).await
+        self.deliver_as(d, true, None).await
     }
 
     /// `d` moved to the conversation the person sees when its session is hidden work (None: it is not, or nothing
@@ -907,7 +927,12 @@ impl Pipeline {
         }
     }
 
-    async fn deliver_as(&self, d: &Delivery, urgent: bool) -> bool {
+    pub(crate) async fn deliver_routine(&self, d: &Delivery, source: &str) -> bool {
+        self.deliver_as(d, false, Some(source)).await
+    }
+
+    async fn deliver_as(&self, d: &Delivery, urgent: bool, source: Option<&str>) -> bool {
+        let original = d;
         // a hidden work conversation's (a trigger's, a watcher's, a task's): told in the conversation the person sees
         // instead (threads `shown_session`: the one a task was asked from, else the main one's tip), as the agent's own
         // message there, which that conversation's agent did not see (design 09/12: no sub-conversation)
@@ -924,6 +949,15 @@ impl Pipeline {
         let said = if code_word_in(&d.text) { without_code_word(&d.text) } else { d.text.clone() };
         // a report or a moment: a smart agent's next pass of the day may be due (offer_ideas.rs)
         crate::offer_ideas::noted(&self.config.get(), &agent.name, &d.key);
+        let source = source.or_else(|| (original.session != d.session).then_some(original.session.as_str()));
+        match lab_delivery::deliver(self, d, source).await {
+            Ok(Some(sent)) => return sent,
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(agent=%agent.name,error=%err,"delivery pending");
+                return false;
+            }
+        }
         // a watcher's or a trigger's same words just told in this conversation: there again, never pushed twice
         let repeat = reports_once(&d.key)
             && same_report(&self.config.get().data_dir(), &agent.name, &d.session, &d.text, py::time_time());

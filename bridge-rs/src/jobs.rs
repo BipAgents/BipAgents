@@ -1498,6 +1498,15 @@ impl Jobs {
     /// After a restart: the running tasks followed again.
     pub async fn resume_following(self: Arc<Self>) -> usize {
         let config = self.config.get();
+        if crate::threads::lab::enabled() {
+            if let Some(pipeline) = &self.handback {
+                for agent in config.agents.values() {
+                    if let Err(err) = crate::background_turn::lab_delivery::resume(pipeline, agent).await {
+                        tracing::warn!(agent=%agent.name,error=%err,"delivery recovery deferred");
+                    }
+                }
+            }
+        }
         sweep_task_browsers(&config).await;
         let mut count = 0;
         for job in tasks(&config) {
@@ -1871,6 +1880,41 @@ impl Jobs {
     /// « failed »), with what it never took and its key comments still held; then to the agent that asked, if any.
     async fn tell_end(&self, agent: &AgentConfig, job: &mut Dict, full: &str, why: Option<&str>) {
         let Some(handback) = self.handback.clone() else { return };
+        use crate::background_turn::lab_delivery;
+        // Hold only this task occurrence. Do not block the parent's sends or
+        // another task while its model writes. A durable receipt wins over
+        // the secondary JSON acknowledgement on disk.
+        let _delivery_guard = if crate::threads::lab::enabled() && handback.outbox.is_some()
+            && self.hermes.is_rust_agent(agent)
+        {
+            let id = tk::str_or_empty(job.get("id"));
+            let runs = int_of(job.get("runs"));
+            let key = format!("handback:{}", task_result_key(&id, runs));
+            let guard = crate::threads::lab::gate(&format!("delivery/{}/{key}", agent.name)).await;
+            match lab_delivery::replay(&handback, agent, &key).await {
+                Ok(true) => {
+                    let config = self.config.get();
+                    let _held = writes();
+                    if let Some(mut latest) = load(&config, &id) {
+                        if int_of(latest.get("runs")) == runs && latest.get("last_run_id") == job.get("last_run_id")
+                            && agent_of(&latest) == agent.name && hand_back_due(&latest, py::time_time())
+                        {
+                            latest.insert("handed_back".into(), json!({"at":py::time_time(),"receipt":key}));
+                            let _ = save(&config, &latest);
+                            *job = latest;
+                        }
+                    }
+                    return;
+                }
+                Ok(false) => Some(guard),
+                Err(err) => {
+                    tracing::warn!(agent=%agent.name,error=%err,"task delivery pending");
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         // where it reports: the conversation that asked, else the agent's main one (Alex 28/11: the result as a
         // normal message of the agent, with its notification); if main is still empty (A16), `""` delivers via Boîte
         let from = match job.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty()) {
@@ -2106,7 +2150,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
         // A17 (#26): distinct Outbox key per run so a 2nd run's fallback/brief is never dropped against run 1
         let my_runs = int_of(job.get("runs"));
         let my_last_run = tk::str_or_empty(job.get("last_run_id"));
-        let req_key = if my_runs > 1 { format!("{id}:{my_runs}") } else { id.clone() };
+        let req_key = task_result_key(&id, my_runs);
         let mut request = match why {
             None => {
                 let mut request = hb::Request::new(agent, from, req_key, &title, hb::note("task", &title, report, &links));
@@ -2140,7 +2184,29 @@ tell them in one plain sentence that {} finished it and has its result for them;
         });
         // the turn carries the task's chain on: a task started again from it counts there (agent_hops.rs)
         request.chain = chain_of(job);
-        let outcome = hb::deliver(handback, &request).await;
+        use crate::background_turn::lab_delivery;
+        let reserved = match lab_delivery::eligible(handback, agent, from).await {
+            Ok(false) => None,
+            Ok(true) => {
+                let source = tk::str_or_empty(job.get("session_id"));
+                match lab_delivery::reserve_task(handback, &request, &source).await {
+                    Ok(key) => Some(key),
+                    Err(err) => {
+                        tracing::warn!(agent=%agent.name,error=%err,"task reservation refused");
+                        return;
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(agent=%agent.name,error=%err,"task destination unavailable");
+                return;
+            }
+        };
+        let outcome = hb::deliver_reserved(handback, &request, reserved.as_deref()).await;
+        let published = match &reserved {
+            Some(key) => lab_delivery::published(handback, &agent.name, key).await.unwrap_or(false),
+            None => true,
+        };
         // the turn is part of the task's cost; told only while it is still over for THIS run (`tell_task` may have
         // started a newer run meanwhile, which might already be over too: check `runs`/`last_run_id`, D3)
         let _held = writes();
@@ -2150,7 +2216,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
         }
         let same_run = int_of(latest.get("runs")) == my_runs
             && (my_last_run.is_empty() || tk::str_or_empty(latest.get("last_run_id")) == my_last_run);
-        if !["done", "failed"].contains(&state_of(&latest).as_str()) || !same_run {
+        if !published || !["done", "failed"].contains(&state_of(&latest).as_str()) || !same_run {
             let _ = save(&config, &latest);
             *job = latest;
             return;
@@ -2857,6 +2923,22 @@ pub async fn tell_person_call(jobs: Option<&Arc<Jobs>>, agent: &AgentConfig, arg
         board.tell_key_comment(&owner, &id, &text, now).await;
     });
     tool_text(kc::TOLD, false)
+}
+
+fn task_result_key(id: &str, runs: i64) -> String {
+    if runs > 1 { format!("{id}:{runs}") } else { id.to_owned() }
+}
+
+/// Recheck the task file when publishing a delayed native delivery. A later
+/// run of the same task has its own work key and must keep its own result.
+pub(crate) fn current_result(p: &crate::background_turn::Pipeline, agent: &str, key: &str) -> bool {
+    let config = p.config.get();
+    let id = key.split_once(':').map_or(key, |(id, _)| id);
+    let Some(job) = load(&config, id) else { return false };
+    agent_of(&job) == agent
+        && task_result_key(id, int_of(job.get("runs"))) == key
+        && matches!(state_of(&job).as_str(), "done" | "failed")
+        && !task_stopped(p.hub.as_ref(), &config, &job)
 }
 
 /// How long after its end a task never told is still told after a restart (`resume_following`).

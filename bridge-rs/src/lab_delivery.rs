@@ -1,0 +1,708 @@
+//! Private native results. The bridge owns the delivery, the profile owns the
+//! answer. An interrupted handback is reconciled by its reserved native run,
+//! never by its text and never by asking the model for another answer.
+use super::{code_word_in, without_code_word, Delivery, Pipeline};
+use crate::agent_runtime::state_db::StateDb;
+use crate::config::AgentConfig;
+use crate::notifications::{self, BoiteFrom};
+use crate::outbox::BoiteMessage;
+use crate::push::notices::{Notice, Pointer};
+use crate::push::Event;
+use crate::store::{iso, utcnow, Store};
+use crate::threads::{self, lab, timeline};
+use anyhow::{ensure, Context, Result};
+use rusqlite::{params, params_from_iter, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+#[derive(Serialize, Deserialize)]
+struct Payload {
+    title: String,
+    text: String,
+    files: Vec<String>,
+    as_written: bool,
+    seen: bool,
+    notify: bool,
+}
+
+impl From<&Delivery> for Payload {
+    fn from(d: &Delivery) -> Self {
+        Self {
+            title: d.title.clone(),
+            text: if code_word_in(&d.text) { without_code_word(&d.text) } else { d.text.clone() },
+            files: d.files.clone(),
+            as_written: d.as_written,
+            seen: d.seen,
+            notify: d.notify,
+        }
+    }
+}
+
+struct Pending {
+    thread: String,
+    session: Option<String>,
+    source: Option<String>,
+    run: Option<String>,
+    generation: i64,
+    writing: bool,
+    payload: Payload,
+}
+
+fn private(p: &Pipeline, agent: &AgentConfig) -> bool {
+    let cfg = p.config.get();
+    cfg.agent(Some(&agent.name)) == Some(agent)
+        && p.hermes.is_rust_agent(agent)
+        && !crate::family_thread::is_common(&cfg, &agent.name)
+        && !crate::agent_shares::is_shared_with_me(&cfg, &agent.name)
+        && crate::agent_messages::others_read(&cfg, &agent.name, None).is_none()
+}
+
+fn store(p: &Pipeline) -> Result<&Store> {
+    Ok(&p.outbox.as_ref().context("missing outbox")?.store)
+}
+
+// A migrated profile and its bridge must belong to the same active
+// generation. The original, unmarked generation is only valid in a fresh lab.
+fn profile_active(p: &Pipeline, agent: &AgentConfig, generation: i64) -> Result<()> {
+    use rusqlite::{Connection, OpenFlags};
+    let (root, _) = crate::agent_runtime::profile::resolve_profile_dir(&p.config.get(), agent);
+    let path = root.join("state.db");
+    if !path.try_exists()? {
+        ensure!(generation == 0, "missing migrated profile");
+        return Ok(());
+    }
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let table = |name: &str| db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
+        [name], |r| r.get::<_, bool>(0),
+    );
+    if table("lab_migration")? {
+        ensure!(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM lab_migration WHERE singleton=1 AND phase='active' AND generation=?)",
+            [generation], |r| r.get::<_, bool>(0),
+        )?, "inactive profile");
+    } else {
+        ensure!(generation == 0 && !table("lab_repair_keys")?, "profile generation unknown");
+    }
+    Ok(())
+}
+
+fn reply_id(name: &str, session: &str, run: &str) -> String {
+    format!("m_{}", StateDb::reply_uid(name, session, run))
+}
+
+fn active(tx: &Transaction<'_>, generation: i64) -> Result<()> {
+    ensure!(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM lab_migration WHERE singleton=1 AND phase='active' AND generation=? AND generation>=0)",
+        [generation], |r| r.get::<_, bool>(0),
+    )?, "inactive account");
+    Ok(())
+}
+
+fn target(tx: &Transaction<'_>, agent: &str, thread: &str, session: Option<&str>) -> Result<()> {
+    ensure!(valid_target(tx, agent, thread, session)?, "delivery target changed");
+    Ok(())
+}
+
+fn valid_target(tx: &Transaction<'_>, agent: &str, thread: &str, session: Option<&str>) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM threads t WHERE t.id=?1 AND t.agent=?2 AND t.kind='main' AND t.hidden=0
+           AND (?3 IS NULL OR EXISTS(SELECT 1 FROM thread_segments s
+               WHERE s.agent=t.agent AND s.thread_id=t.id AND s.session_id=?3)))",
+        params![thread, agent, session], |r| r.get::<_, bool>(0),
+    )?)
+}
+
+// The caller owns a per-work gate across the optional writing turn. The DB
+// constraint also arbitrates independent connections and persists past restart.
+async fn stage(p: &Pipeline, d: &Delivery, source: Option<&str>, writing: bool) -> Result<()> {
+    let db = store(p)?;
+    let generation = lab::writable(db).await.map_err(|_| anyhow::anyhow!("inactive account"))?;
+    let threads = p.threads().context("missing conversations")?;
+    let main = threads.main(&d.agent).await?;
+    let session = (!d.session.is_empty()).then(|| d.session.clone());
+    let source = source.filter(|s| !s.is_empty()).map(str::to_owned);
+    let agent = d.agent.name.clone();
+    let key = d.key.clone();
+    let run = d.run_id.clone();
+    let expected = if d.as_written { run.as_ref().map(|r| reply_id(&agent, &d.session, r)) } else { None };
+    let owner = d.agent.clone();
+    let pipe = p.clone();
+    let payload = serde_json::to_string(&Payload::from(d))?;
+    db.lab_transaction(move |tx| {
+        active(tx, generation)?;
+        ensure!(private(&pipe, &owner), "delivery scope changed");
+        profile_active(&pipe, &owner, generation)?;
+        target(tx, &agent, &main.id, session.as_deref())?;
+        let hidden: Option<String> = tx.query_row(
+            "SELECT t.id FROM threads t JOIN thread_segments s ON s.thread_id=t.id AND s.agent=t.agent
+             WHERE t.agent=? AND s.session_id=? AND t.hidden=1 AND t.kind IN ('task','routine')",
+            params![agent, source], |r| r.get(0),
+        ).optional()?;
+        if source.is_some() && hidden.is_none() {
+            ensure!(!tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM thread_segments WHERE session_id=? AND agent<>?)",
+                params![source,agent], |r| r.get::<_, bool>(0),
+            )?, "source belongs to a different agent");
+        }
+        let phase = if writing { "writing" } else { "ready" };
+        let inserted = tx.execute(
+            "INSERT INTO lab_deliveries(agent,work_key,generation,source_session,source_thread,thread_id,session_id,run_id,phase,pending,reply_id)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(agent,work_key) DO NOTHING",
+            params![agent,key,generation,source,hidden,main.id,session,run,phase,payload,expected],
+        )?;
+        if inserted == 0 {
+            ensure!(!writing, "work already reserved");
+            // Only a reserved turn can replace its template. A late retry
+            // cannot change a selected destination, body or file list.
+            let changed = tx.execute(
+                "UPDATE lab_deliveries SET pending=?1,phase='ready',session_id=?2
+                 WHERE agent=?3 AND work_key=?4 AND phase='writing' AND generation=?5 AND thread_id=?6
+                   AND (?7 IS NULL OR run_id=?7)",
+                params![payload,session,agent,key,generation,main.id,run],
+            )?;
+            if changed == 0 {
+                ensure!(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM lab_deliveries WHERE agent=? AND work_key=?
+                       AND phase IN ('ready','published') AND thread_id=?)",
+                    params![agent,key,main.id], |r| r.get::<_, bool>(0),
+                )?, "conflicting delivery attempt");
+            }
+        }
+        tx.execute("UPDATE lab_migration SET dirty=1 WHERE singleton=1 AND dirty=0", [])?;
+        Ok(())
+    }).await
+}
+
+pub(crate) async fn reserve_task(p: &Pipeline, request: &crate::handback::Request, source: &str) -> Result<String> {
+    let mut fallback = Delivery {
+        agent: request.agent.clone(), session: request.session.clone(),
+        key: format!("handback:{}", request.key), title: request.title.clone(),
+        text: request.fallback.clone(), files: request.links.clone(), as_written: false,
+        seen: false, run_id: None, notify: true,
+    };
+    ensure!(private(p, &request.agent), "delivery scope changed");
+    if !fallback.session.is_empty()
+        && p.threads().context("missing conversations")?.resolve(&request.agent, &fallback.session).await?.is_none()
+    {
+        fallback.session.clear();
+    }
+    stage(p, &fallback, Some(source), true).await?;
+    Ok(fallback.key)
+}
+
+pub(super) async fn bind(p: &Pipeline, agent: &AgentConfig, key: &str, session: &str) -> Result<String> {
+    ensure!(private(p, agent), "delivery scope changed");
+    let (name, key, session) = (agent.name.clone(), key.to_owned(), session.to_owned());
+    let run = format!("run_{}", crate::py::uuid4_hex());
+    let owner = agent.clone();
+    let pipe = p.clone();
+    store(p)?.lab_transaction(move |tx| {
+        let (thread, generation): (String, i64) = tx.query_row(
+            "SELECT thread_id,generation FROM lab_deliveries WHERE agent=? AND work_key=? AND phase='writing' AND run_id IS NULL",
+            params![name,key], |r| Ok((r.get(0)?,r.get(1)?)),
+        )?;
+        active(tx, generation)?;
+        profile_active(&pipe, &owner, generation)?;
+        target(tx, &name, &thread, Some(&session))?;
+        let expected = reply_id(&name, &session, &run);
+        ensure!(tx.execute("UPDATE lab_deliveries SET session_id=?,run_id=?,reply_id=? WHERE agent=? AND work_key=?",
+            params![session,run,expected,name,key])? == 1, "attempt not bound");
+        Ok(run)
+    }).await
+}
+
+async fn read(db: &Store, name: &str, key: &str) -> Result<Option<Pending>> {
+    let (name, key) = (name.to_owned(), key.to_owned());
+    db.lab_transaction(move |tx| {
+        let mut stmt = tx.prepare(
+            "SELECT thread_id,session_id,source_thread,run_id,generation,phase,pending
+             FROM lab_deliveries WHERE agent=? AND work_key=?")?;
+        let mut rows = stmt.query(params![name,key])?;
+        let row = rows.next()?.context("missing delivery")?;
+        let phase: String = row.get(5)?;
+        if phase == "published" {
+            return Ok(None);
+        }
+        Ok(Some(Pending {
+            thread: row.get(0)?, session: row.get(1)?, source: row.get(2)?, run: row.get(3)?,
+            generation: row.get(4)?, writing: phase == "writing",
+            payload: serde_json::from_str(&row.get::<_, String>(6)?)?,
+        }))
+    }).await
+}
+
+fn bump(tx: &Transaction<'_>, name: &str, thread: &str) -> Result<i64> {
+    Ok(tx.query_row("UPDATE threads SET version=version+1,updated_at=? WHERE agent=? AND id=? RETURNING version",
+        params![iso(utcnow()),name,thread], |r| r.get(0))?)
+}
+
+// Use the native attachment merge, including files already handed over by
+// the turn. Retry the entire transaction so even RAISE(FAIL) leaves no trace.
+fn attach(tx: &Transaction<'_>, name: &str, thread: &str, message: &str, files: &[String]) -> Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let previous: Option<String> = tx.query_row(
+        "SELECT files FROM thread_files WHERE agent=? AND message_id=?",
+        params![name,message], |r| r.get(0),
+    ).optional()?;
+    let mut list: Vec<Value> = serde_json::from_str(previous.as_deref().unwrap_or("[]"))?;
+    for path in files {
+        if !list.iter().any(|file| file["path"] == path.as_str()) {
+            list.push(timeline::file_attachment(path, None));
+        }
+    }
+    ensure!(tx.execute(
+        "INSERT INTO thread_files(agent,message_id,thread_id,files,created_at) VALUES(?,?,?,?,?)
+         ON CONFLICT(agent,message_id) DO UPDATE SET files=excluded.files WHERE thread_files.thread_id=excluded.thread_id",
+        params![name,message,thread,serde_json::to_string(&list)?,iso(utcnow())],
+    )? == 1, "file target refused");
+    Ok(())
+}
+
+#[derive(Debug)]
+struct AttachmentFailure;
+impl std::fmt::Display for AttachmentFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("attachment refused") }
+}
+
+async fn publish(p: &Pipeline, agent: &AgentConfig, key: &str) -> Result<()> {
+    let db = store(p)?;
+    let Some(mut pending) = read(db, &agent.name, key).await? else { return Ok(()) };
+    ensure!(private(p, agent), "delivery scope changed");
+    let mut reply = None;
+    if let (Some(run), Some(session)) = (&pending.run, &pending.session) {
+        if pending.writing || pending.payload.as_written {
+            let rt = p.hermes.rust_runtime().context("missing native runtime")?;
+            let found = match rt.stored_reply(agent, session, run).await {
+                Err(_) => rt.stored_reply(agent, session, run).await.unwrap_or_else(|err| {
+                    tracing::warn!(agent=%agent.name,error=%err,"native reply unreadable, keeping result in outbox");
+                    None
+                }),
+                Ok(found) => found,
+            };
+            if let Some((uid, words)) = found {
+                if super::is_silent(&words) {
+                    // If the brief was lost before ready, keep just the subject
+                    // and files. Never show the fallback or the reason for silence.
+                    pending.payload.notify = false;
+                    pending.payload.text = pending.payload.title.clone();
+                } else {
+                    reply = Some(format!("m_{uid}"));
+                    if pending.writing {
+                        pending.payload.text = if code_word_in(&words) { without_code_word(&words) } else { words };
+                    }
+                }
+            }
+        }
+    }
+    let pending = std::sync::Arc::new(pending);
+    for attempt in 0..=2 {
+        let result = commit(p, agent, key, pending.clone(), reply.clone(), attempt == 2).await;
+        match result {
+            Err(err) if err.is::<AttachmentFailure>() && attempt < 2 => {
+                if attempt == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+            result => return result,
+        }
+    }
+    unreachable!()
+}
+
+async fn commit(
+    p: &Pipeline, agent: &AgentConfig, key: &str, work: std::sync::Arc<Pending>,
+    reply: Option<String>, files_only: bool,
+) -> Result<()> {
+    let outbox = p.outbox.clone().context("missing outbox")?;
+    let push = outbox.push.clone();
+    let threads = p.threads().context("missing conversations")?;
+    let (owner, key) = (agent.clone(), key.to_owned());
+    let pipe = p.clone();
+    let result = outbox.store.lab_transaction(move |tx| {
+        let name = &owner.name;
+        let done: bool = tx.query_row(
+            "SELECT phase='published' FROM lab_deliveries WHERE agent=? AND work_key=?",
+            params![name,key], |r| r.get(0),
+        )?;
+        if done { return Ok(None); }
+        let phase = if work.writing { "writing" } else { "ready" };
+        ensure!(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM lab_deliveries WHERE agent=? AND work_key=? AND generation=? AND phase=?
+             AND thread_id=? AND session_id IS ? AND run_id IS ? AND source_thread IS ?)",
+            params![name,key,work.generation,phase,work.thread,work.session,work.run,work.source],
+            |r| r.get::<_, bool>(0),
+        )?, "delivery changed before publication");
+        ensure!(private(&pipe, &owner), "delivery scope changed");
+        active(tx, work.generation)?;
+        profile_active(&pipe, &owner, work.generation)?;
+        let thread = &work.thread;
+        let session = &work.session;
+        target(tx, name, thread, session.as_deref())?;
+        let data = &work.payload;
+        let context = push.context(name);
+        let mut spoken = None;
+        let notice = if let Some(message) = reply.as_ref().filter(|_| !files_only) {
+            attach(tx, name, thread, message, &data.files).context(AttachmentFailure)?;
+            Notice::Reply {
+                run_id: work.run.clone().context("missing attempt")?,
+                text: crate::spoken::strip(&data.text), session_id: session.clone(),
+            }
+        } else {
+            let label = if data.title.trim().is_empty() || data.title == data.text { "📎" } else { &data.title };
+            let mut item = BoiteMessage {
+                text: if files_only || data.text.trim().is_empty() { label.to_owned() } else { data.text.clone() },
+                files: data.files.clone(), ..Default::default()
+            };
+            let service = pipe.outbox.as_ref().context("missing outbox")?;
+            let (text, attachments, said) = service.prepare(&item).or_else(|| {
+                item.text = label.to_owned();
+                service.prepare(&item)
+            }).context("empty delivery")?;
+            let id = crate::py::uuid4_hex();
+            let stamp = crate::store::outbox_stamp();
+            ensure!(tx.execute(
+                "INSERT INTO outbox(id,agent,ntfy_id,title,text,created_at,session_id,attachments) VALUES(?,?,?,?,?,?,?,?)",
+                params![id,name,key,data.title,text,stamp,session,attachments],
+            )? == 1, "outbox refused");
+            spoken = Some((id.clone(), said, stamp));
+            Notice::Message { outbox_id: id, text, session_id: session.clone(), urgent: false }
+        };
+        let mut event = notice.event(name, &context).context("missing notification")?;
+        event.wait = false;
+        event.quiet = !data.notify;
+        if let Some((_, _, stamp)) = &spoken {
+            event.at = Some(stamp.clone());
+            event.from = Some(if key.starts_with("handback:") { BoiteFrom::Task } else { BoiteFrom::Routine });
+        } else {
+            event.message = reply.clone();
+        }
+        let pointer = Pointer { n: threads::new_id("n_"), thread: Some(thread.clone()), ..Default::default() };
+        let prepared = push.prepare_notice(&event, &pointer);
+        let mut row = prepared.row(&event, &pointer);
+        row.push = Some(prepared.settled.unwrap_or("lab:ready"));
+        let values = notifications::values(&row);
+        ensure!(tx.execute(notifications::INSERT, params_from_iter(values))? == 1, "journal refused");
+        let version = bump(tx, name, thread)?;
+        if let Some(hidden) = &work.source {
+            if let Some(task) = key.strip_prefix("handback:") {
+                ensure!(crate::jobs::current_result(&pipe, name, task), "task stopped or superseded");
+            }
+            if let Some((id, _)) = key.strip_prefix("routine:").and_then(|k| k.split_once(':')) {
+                if let Some(routine) = crate::routines::get(&pipe.config.get(), id) {
+                    ensure!(routine.agent == *name && !routine.muted, "routine no longer authorized");
+                }
+            }
+            ensure!(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM thread_segments s JOIN threads t ON t.id=s.thread_id AND t.agent=s.agent
+                  JOIN lab_deliveries d ON d.agent=s.agent AND d.source_session=s.session_id
+                  WHERE d.agent=? AND d.work_key=? AND t.id=? AND t.hidden=1)",
+                params![name,key,hidden], |r| r.get::<_,bool>(0),
+            )?, "source changed");
+            bump(tx, name, hidden)?;
+        }
+        ensure!(tx.execute(
+            "UPDATE lab_deliveries SET phase='published',pending=NULL,message_id=?,notification_id=?
+             WHERE agent=? AND work_key=? AND phase<>'published'",
+            params![event.message,pointer.n,name,key],
+        )? == 1, "receipt refused");
+        let posted = spoken.is_some() && !files_only && !data.seen;
+        Ok(Some((event, pointer, prepared.settled, version, spoken, posted, work, key)))
+    }).await?;
+    if let Some((event, pointer, settled, version, spoken, posted, work, key)) = result {
+        if posted {
+            let data = &work.payload;
+            if let Err(err) = crate::posted::keep(&p.config.get().data_dir(), &agent.name, &work.thread,
+                &key, &data.title, &data.text, &data.files, crate::py::time_time()) {
+                tracing::warn!(agent=%agent.name,error=%err,"posted note not kept");
+            }
+        }
+        threads.publish(&agent.name, "thread",
+            json!({"thread":work.thread,"agent":agent.name,"version":version,"reason":"background"}));
+        if let Some((id, said, _)) = spoken {
+            if let Ok(Some(row)) = outbox.store.get_outbox(&id).await {
+                outbox.keep_spoken(&row, said);
+                drop(outbox.ensure_audio(&row, Some(agent)));
+            }
+        }
+        outbox.push.announce(&event, &pointer);
+        if settled.is_none() {
+            if let Err(err) = alert(p, agent, &pointer.n, Some(event)).await {
+                tracing::warn!(agent=%agent.name,error=%err,"delivery alert interrupted");
+            }
+        }
+    }
+    Ok(())
+}
+
+// The producer must still belong to this agent. A deleted definition never
+// inherits permission from the fact that its report used to be visible.
+fn alert_allowed(p: &Pipeline, agent: &AgentConfig, key: &str) -> bool {
+    if !private(p, agent) {
+        return false;
+    }
+    let cfg = p.config.get();
+    let name = &agent.name;
+    if let Some(task) = key.strip_prefix("handback:") {
+        return crate::jobs::current_result(p, name, task);
+    }
+    let Some((kind, rest)) = key.split_once(':') else { return false };
+    let Some((id, _)) = rest.split_once(':') else { return false };
+    match kind {
+        "routine" => crate::routines::get(&cfg, id).is_some_and(|r| r.agent == *name && r.enabled && !r.muted && !r.awaits_start),
+        "trigger" => crate::triggers::get(&cfg, id).is_some_and(|t| t.agent == *name && t.enabled),
+        _ => false,
+    }
+}
+
+// Read only identities from the journal. Both the publisher and recovery
+// cross the same durable boundary before calling any transport.
+fn claim_alert(
+    tx: &Transaction<'_>, pipe: &Pipeline, owner: &AgentConfig, id: String, live: Option<Event>,
+) -> Result<Option<(Event, Pointer, i64)>> {
+    let name = &owner.name;
+    let mut stmt = tx.prepare(
+        "SELECT d.generation,d.work_key,d.thread_id,d.session_id,d.message_id,n.ref_id,n.type,
+                n.hidden=0 AND n.read_at IS NULL AND n.state='open'
+                AND n.thread_id=d.thread_id AND n.message_id=d.message_id AND n.session_id IS d.session_id
+                AND NOT EXISTS(SELECT 1 FROM lab_deletions x WHERE x.agent=d.agent
+                    AND x.thread_id=d.thread_id AND x.item_id=d.message_id)
+                AND (d.source_thread IS NULL OR EXISTS(
+                    SELECT 1 FROM threads t JOIN thread_segments s ON s.agent=t.agent AND s.thread_id=t.id
+                    WHERE t.agent=d.agent AND t.id=d.source_thread AND t.hidden=1 AND t.kind IN ('task','routine')
+                      AND s.session_id=d.source_session))
+                AND ((n.type='reply' AND n.ref_id=d.run_id AND d.message_id=d.reply_id)
+                  OR (n.type='boite' AND EXISTS(
+                    SELECT 1 FROM outbox o WHERE o.agent=d.agent AND o.id=n.ref_id AND 'o_'||o.id=d.message_id
+                      AND o.ntfy_id=d.work_key AND o.session_id IS d.session_id))) AS valid,n.dedupe_key
+         FROM notifications n JOIN lab_deliveries d ON d.notification_id=n.id AND d.agent=n.agent
+         WHERE n.id=? AND n.agent=? AND n.push='lab:ready' AND d.phase='published'")?;
+    let mut rows = stmt.query(params![id,name])?;
+    let Some(row) = rows.next()? else { return Ok(None) };
+    let generation = row.get(0)?;
+    active(tx, generation)?;
+    profile_active(pipe, owner, generation)?;
+    let key: String = row.get(1)?;
+    let thread: String = row.get(2)?;
+    let session: Option<String> = row.get(3)?;
+    let message: String = row.get(4)?;
+    let reference: String = row.get::<_, Option<String>>(5)?.unwrap_or_default();
+    let kind: String = row.get(6)?;
+    let mut valid = row.get::<_, Option<bool>>(7)? == Some(true)
+        && !reference.is_empty()
+        && alert_allowed(pipe, owner, &key)
+        && valid_target(tx, name, &thread, session.as_deref())?;
+    let notice = if kind == "reply" {
+        if valid {
+            let (root, _) = crate::agent_runtime::profile::resolve_profile_dir(&pipe.config.get(), owner);
+            valid = match (&session, message.strip_prefix("m_")) {
+                (Some(s), Some(uid)) if message == reply_id(name, s, &reference) =>
+                    StateDb::read_reply(&root, s, uid)?.is_some_and(|body| !super::is_silent(&body)),
+                _ => false,
+            };
+        }
+        Notice::Reply { run_id: reference, text: String::new(), session_id: session }
+    } else {
+        Notice::Message { outbox_id: reference, text: String::new(), session_id: session, urgent: false }
+    };
+    let push = &pipe.outbox.as_ref().context("missing outbox")?.push;
+    let _threads = threads::upgrade(&push.threads).context("presence unavailable")?;
+    let mut event = notice.event(name, &push.context(name)).context("missing notification")?;
+    event.wait = false;
+    event.message = Some(message);
+    event.from = Some(if key.starts_with("handback:") { BoiteFrom::Task } else { BoiteFrom::Routine });
+    let pointer = Pointer { n: id, thread: Some(thread), ..Default::default() };
+    if let Some(original) = live {
+        valid = valid && original.agent == event.agent && original.kind == event.kind
+            && original.message == event.message && original.ref_id == event.ref_id && original.session == event.session;
+        event = original;
+    }
+    let dedupe: Option<String> = row.get(8)?;
+    let prepared = push.prepare_notice(&event, &pointer);
+    let status = if valid && dedupe.as_deref() == Some(prepared.row(&event, &pointer).dedupe) {
+        prepared.settled.unwrap_or("lab:attempted")
+    } else {
+        "skipped:invalid"
+    };
+    let read = (status == "skipped:on_screen").then(|| iso(utcnow()));
+    ensure!(tx.execute(
+        "UPDATE notifications SET push=?,read_at=COALESCE(read_at,?)
+         WHERE id=? AND agent=? AND push='lab:ready'",
+        params![status,read,pointer.n,name],
+    )? == 1, "alert reservation refused");
+    if status != "lab:attempted" {
+        return Ok(None);
+    }
+    tx.execute("UPDATE lab_migration SET dirty=1 WHERE singleton=1 AND dirty=0", [])?;
+    ensure!(tx.query_row("SELECT dirty FROM lab_migration WHERE singleton=1", [], |r| r.get::<_, bool>(0))?,
+        "alert reservation requires a write barrier");
+    Ok(Some((event, pointer, generation)))
+}
+
+async fn alert(p: &Pipeline, agent: &AgentConfig, id: &str, live: Option<Event>) -> Result<()> {
+    let outbox = p.outbox.as_ref().context("missing outbox")?;
+    let (pipe, owner, id) = (p.clone(), agent.clone(), id.to_owned());
+    let preview = live.is_some();
+    let claim = outbox.store.lab_transaction(move |tx| claim_alert(tx, &pipe, &owner, id, live)).await?;
+    let Some((event, pointer, generation)) = claim else { return Ok(()) };
+    // From here on even a crash before the socket write is ambiguous. Never
+    // release this reservation on timeout, partial fanout or lost acknowledgement.
+    let outcome = match outbox.push.transmit(&event, &pointer, preview).await {
+        None => "skipped:no_device".to_owned(),
+        Some(0) => return Ok(()),
+        Some(sent) => format!("sent:{sent}"),
+    };
+    outbox.store.lab_transaction(move |tx| {
+        active(tx, generation)?;
+        ensure!(tx.execute(
+            "UPDATE notifications SET push=? WHERE id=? AND agent=? AND push='lab:attempted'",
+            params![outcome,pointer.n,event.agent],
+        )? == 1, "alert acknowledgement refused");
+        Ok(())
+    }).await
+}
+
+pub(crate) async fn eligible(p: &Pipeline, agent: &AgentConfig, session: &str) -> Result<bool> {
+    if !lab::enabled() || p.outbox.is_none() || !p.hermes.is_rust_agent(agent) {
+        return Ok(false);
+    }
+    ensure!(p.config.get().agent(Some(&agent.name)) == Some(agent), "unknown delivery owner");
+    if !private(p, agent) {
+        return Ok(false);
+    }
+    let threads = p.threads().context("missing conversations")?;
+    if session.is_empty() {
+        return Ok(true);
+    }
+    let Some(thread) = threads.resolve(agent, session).await? else {
+        let foreign = store(p)?.run(
+            "SELECT 1 FROM thread_segments WHERE session_id=? AND agent<>? LIMIT 1",
+            vec![rusqlite::types::Value::Text(session.into()), rusqlite::types::Value::Text(agent.name.clone())],
+        ).await?;
+        ensure!(foreign.is_empty(), "session belongs to a different agent");
+        return Ok(true);
+    };
+    ensure!(thread.agent == agent.name, "wrong delivery owner");
+    Ok(!thread.hidden && thread.kind == "main")
+}
+
+pub(super) async fn deliver(p: &Pipeline, d: &Delivery, source: Option<&str>) -> Result<Option<bool>> {
+    if !lab::enabled() || p.outbox.is_none() || !p.hermes.is_rust_agent(&d.agent) {
+        return Ok(None);
+    }
+    let task = d.key.strip_prefix("handback:").is_some_and(|id| {
+        !id.is_empty() && !["after-call:", "back-", "card-", "handover-", "offer-", "subtask:"]
+            .iter().any(|prefix| id.starts_with(*prefix))
+    });
+    if !(task || d.key.starts_with("routine:") || d.key.starts_with("trigger:")) {
+        return Ok(None);
+    }
+    let known = exists(p, &d.agent.name, &d.key).await?;
+    if known && published(p, &d.agent.name, &d.key).await? {
+        return Ok(Some(true));
+    }
+    let mut visible = d.clone();
+    if d.key.starts_with("routine:") || d.key.starts_with("trigger:") {
+        if let Some(t) = p.threads().context("missing conversations")?.thread_of(&d.agent, &d.session).await {
+            if t.hidden && t.kind == "routine" {
+                visible.session.clear();
+                visible.as_written = false;
+            }
+        }
+    }
+    if !known && !eligible(p, &d.agent, &visible.session).await? {
+        return Ok(None);
+    }
+    ensure!(private(p, &d.agent), "delivery scope changed");
+    if d.key.starts_with("trigger:") {
+        if let Some(run) = &d.run_id {
+            for path in crate::made_files::MADE.in_run(&d.agent.name, run) {
+                if !visible.files.contains(&path) {
+                    visible.files.push(path);
+                }
+            }
+        }
+    }
+    if !d.session.is_empty() {
+        let threads = p.threads().context("missing conversations")?;
+        if threads.resolve(&d.agent, &d.session).await?.is_none() {
+            // A missing session can never authorize a cross-agent link.
+            visible.session.clear();
+            visible.as_written = false;
+        }
+    }
+    stage(p, &visible, source, false).await?;
+    publish(p, &d.agent, &d.key).await?;
+    Ok(Some(true))
+}
+
+async fn exists(p: &Pipeline, agent: &str, key: &str) -> Result<bool> {
+    let (agent, key) = (agent.to_owned(), key.to_owned());
+    store(p)?.lab_transaction(move |tx| {
+        Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM lab_deliveries WHERE agent=? AND work_key=?)",
+            params![agent,key], |r| r.get(0))?)
+    }).await
+}
+
+pub(crate) async fn published(p: &Pipeline, agent: &str, key: &str) -> Result<bool> {
+    Ok(read(store(p)?, agent, key).await?.is_none())
+}
+
+pub(crate) async fn replay(p: &Pipeline, agent: &AgentConfig, key: &str) -> Result<bool> {
+    if !exists(p, &agent.name, key).await? {
+        return Ok(false);
+    }
+    publish(p, agent, key).await?;
+    Ok(true)
+}
+
+// Called at startup, and again for ready results whose journal was offline.
+// The per-work gate prevents startup from treating a live writer as a crash.
+pub(crate) async fn resume(p: &Pipeline, agent: &AgentConfig) -> Result<()> {
+    if !lab::enabled() || p.outbox.is_none() || !p.hermes.is_rust_agent(agent) {
+        return Ok(());
+    }
+    let alerts = store(p)?.run(
+        "SELECT n.id FROM notifications n JOIN lab_deliveries d ON d.notification_id=n.id AND d.agent=n.agent
+         JOIN lab_migration m ON m.singleton=1 AND m.phase='active' AND m.generation=d.generation
+         WHERE n.agent=? AND n.push='lab:ready' AND d.phase='published'",
+        vec![rusqlite::types::Value::Text(agent.name.clone())],
+    ).await?;
+    for row in alerts {
+        let id = row["id"].as_str().context("invalid notification id")?;
+        if let Err(err) = alert(p, agent, id, None).await {
+            tracing::warn!(agent=%agent.name,error=%err,"delivery alert interrupted");
+        }
+    }
+    if !private(p, agent) {
+        return Ok(());
+    }
+    let rows = store(p)?.run(
+        "SELECT work_key FROM lab_deliveries WHERE agent=? AND phase<>'published'",
+        vec![rusqlite::types::Value::Text(agent.name.clone())],
+    ).await?;
+    for row in rows {
+        let key = row["work_key"].as_str().context("invalid delivery key")?;
+        let gate = format!("delivery/{}/{key}", agent.name);
+        let Ok(_guard) = tokio::time::timeout(std::time::Duration::from_millis(10), lab::gate(&gate)).await else {
+            continue;
+        };
+        if let Err(err) = publish(p, agent, key).await {
+            tracing::warn!(agent=%agent.name,error=%err,"delivery pending");
+        }
+    }
+    Ok(())
+}
+
+// The session watcher can discover the native row before handback, or long
+// after a files-only fallback. It must not publish that answer a second time.
+pub(crate) async fn owns(db: &Store, agent: &str, message: &str) -> Result<bool> {
+    use rusqlite::types::Value::Text;
+    let rows = db.run(
+        "SELECT 1 FROM lab_deliveries WHERE agent=? AND reply_id=?",
+        vec![Text(agent.into()), Text(message.into())],
+    ).await?;
+    Ok(!rows.is_empty())
+}
