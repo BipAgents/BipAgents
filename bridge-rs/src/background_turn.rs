@@ -470,6 +470,13 @@ pub struct Delivery {
     pub files: Vec<String>,
 }
 
+// A turn may own one durable reservation. A card cannot be started
+// through the handback path or fall back to an ordinary prompt.
+enum Reservation<'a> {
+    Delivery(&'a str),
+    Card(&'a crate::app::AppState, &'a str),
+}
+
 /// The services a turn goes through (the bridge's own; the tests give fewer).
 #[derive(Clone)]
 pub struct Pipeline {
@@ -618,15 +625,26 @@ impl Pipeline {
         self.start_reserved(turn, None).await
     }
 
-    async fn start_reserved(&self, turn: &Turn, key: Option<&str>) -> Result<(String, String), NotRun> {
+    async fn start_reserved(
+        &self,
+        turn: &Turn,
+        reservation: Option<Reservation<'_>>,
+    ) -> Result<(String, String), NotRun> {
         if turn.kind.needs_credit() && self.credit_used() {
             return Err(NotRun::Credit);
         }
         let agent = &turn.agent;
         let session = self.wait_idle(turn).await?;
+        if let Some(Reservation::Card(state, id)) = reservation {
+            let run = crate::held_approvals::deferred::start(state, agent, &session, id, turn.options.clone())
+                .await
+                .map_err(|_| NotRun::Gone)?;
+            self.follow(agent, turn.kind, &run, &session, turn.budget);
+            return Ok((run, session));
+        }
         let prompt = with_line_rule(turn.kind, &turn.prompt);
         let text = crate::dates::now::stamped(&self.config.get(), agent, &prompt);
-        let started = if let Some(key) = key {
+        let started = if let Some(Reservation::Delivery(key)) = reservation {
             let run = lab_delivery::bind(self, agent, key, &session).await
                 .map_err(|e| NotRun::Refused(HermesError::Decode(e.to_string())))?;
             let rt = self.hermes.rust_runtime().ok_or(NotRun::Gone)?;
@@ -842,14 +860,37 @@ impl Pipeline {
 
     /// `run`, with `started` told the run's id as soon as Hermes took the turn (card_place.rs: an answer told once).
     pub async fn run_then(&self, turn: &Turn, started: impl FnOnce(&str)) -> Result<Ran, NotRun> {
-        self.run_reserved(turn, started, None).await
+        self.run_with(turn, started, None).await
     }
 
-    pub(crate) async fn run_reserved(&self, turn: &Turn, started: impl FnOnce(&str), key: Option<&str>) -> Result<Ran, NotRun> {
+    pub(crate) async fn run_reserved(
+        &self,
+        turn: &Turn,
+        started: impl FnOnce(&str),
+        key: Option<&str>,
+    ) -> Result<Ran, NotRun> {
+        self.run_with(turn, started, key.map(Reservation::Delivery)).await
+    }
+
+    pub(crate) async fn run_then_held(
+        &self,
+        turn: &Turn,
+        started: impl FnOnce(&str),
+        held: Option<(&crate::app::AppState, &str)>,
+    ) -> Result<Ran, NotRun> {
+        self.run_with(turn, started, held.map(|(state, id)| Reservation::Card(state, id))).await
+    }
+
+    async fn run_with(
+        &self,
+        turn: &Turn,
+        started: impl FnOnce(&str),
+        reservation: Option<Reservation<'_>>,
+    ) -> Result<Ran, NotRun> {
         let tip = self.tip(&turn.agent, &turn.thread).await;
         let counters = self.hermes.session(&turn.agent, &tip).await.ok();
         let before = counters.as_ref().map(|s| (tokens_of(s), TurnTokens::of_session(s))).unwrap_or_default();
-        let (run_id, session) = self.start_reserved(turn, key).await?;
+        let (run_id, session) = self.start_reserved(turn, reservation).await?;
         // a new session (`fresh`): nothing in it before
         let before = if session == tip { before } else { (0, TurnTokens::default()) };
         started(&run_id);

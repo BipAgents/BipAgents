@@ -153,7 +153,7 @@ pub fn kind_of(item: &Dict) -> &'static str {
     }
 }
 
-fn data_of(card: &Card) -> Dict {
+pub(crate) fn data_of(card: &Card) -> Dict {
     json!({"command": card.command, "description": card.summary, "bip_summary": card.summary,
            "bip_detail": card.detail, "bip_kind": card.kind})
     .as_object()
@@ -267,22 +267,29 @@ impl Drop for PersonWaits {
 pub async fn ask(state: &AppState, agent: &AgentConfig, card: Card) -> Answer {
     let config = state.config();
     let data = data_of(&card);
-    let sha = crate::held_approvals::args_sha(&data);
-    let granted = {
+    if !crate::threads::lab::enabled() {
+        let sha = crate::held_approvals::args_sha(&data);
         let (c, name, command) = (config.clone(), agent.name.clone(), card.command.clone());
-        tokio::task::spawn_blocking(move || crate::held_approvals::take_grant(&c, &name, &command, &sha))
+        let grant = tokio::task::spawn_blocking(move || crate::held_approvals::take_grant(&c, &name, &command, &sha))
             .await
             .ok()
-            .flatten()
-    };
-    if granted.is_some() {
-        return Answer::Once; // the « Oui » the person gave to the card held for this very call
+            .flatten();
+        if grant.is_some() {
+            return Answer::Once;
+        }
     }
     let turn = state.hub.turn_of(&agent.name, card.tool).map(|t| t.run_id);
+    if let Some(run) =
+        turn.as_deref().filter(|r| crate::threads::lab::enabled() && crate::held_approvals::deferred::resumed(r))
+    {
+        return match crate::held_approvals::deferred::take(state, agent, run, card.tool, &data).await {
+            Ok(()) => Answer::Once,
+            Err(_) => Answer::Deny,
+        };
+    }
     let unattended = turn.as_deref().and_then(|run| state.hub.nobody_there_for(&agent.name, run).map(|s| (run, s)));
     if let Some((run, session)) = unattended {
-        hold(state, agent, run, session, data).await;
-        return Answer::Held;
+        return hold(state, agent, run, session, data, card.tool).await;
     }
     let (id, notify, new) = open_ask(&config.data_dir(), &agent.name, card.clone());
     let _gone = CardGone(id.clone());
@@ -341,8 +348,14 @@ fn open_ask(place: &str, agent: &str, card: Card) -> (String, Arc<Notify>, bool)
 }
 
 /// The card held for a turn nobody follows (held_approvals.rs), placed in that turn's conversation and pushed once.
-async fn hold(state: &AppState, agent: &AgentConfig, run: &str, session: Option<String>, data: Dict) {
-    let config = state.config();
+async fn hold(
+    state: &AppState,
+    agent: &AgentConfig,
+    run: &str,
+    session: Option<String>,
+    data: Dict,
+    tool: &str,
+) -> Answer {
     let routine = match session.as_deref() {
         Some(s) => crate::routines::of_session(state, agent, s).await,
         None => None,
@@ -353,13 +366,10 @@ async fn hold(state: &AppState, agent: &AgentConfig, run: &str, session: Option<
         .and_then(|r| r.next_run)
         .filter(|next| *next > now)
         .map_or(now + crate::held_approvals::KEEP_SECONDS, |next| next.min(now + crate::held_approvals::KEEP_SECONDS));
-    let (c, name, r, s, rid) = (config, agent.name.clone(), run.to_string(), session, routine.map(|r| r.id));
-    let Ok((card, joined)) = tokio::task::spawn_blocking(move || {
-        crate::held_approvals::hold(&c, &name, &r, s.as_deref(), &data, rid.as_deref(), until)
-    })
-    .await
+    let Some((card, joined)) =
+        crate::held_approvals::defer(state, agent, run, session, data, routine.map(|r| r.id), until, Some(tool)).await
     else {
-        return;
+        return Answer::Deny;
     };
     let card_run = format!("{}{}", crate::held_approvals::RUN_PREFIX, card.id);
     crate::card_place::place_for(state, agent, &card_run, Some(run)).await;
@@ -367,6 +377,7 @@ async fn hold(state: &AppState, agent: &AgentConfig, run: &str, session: Option<
         state.push.notify_bridge_card(&agent.name, &card.summary, "mail_request", &card_run).await;
     }
     tracing::info!(agent = %agent.name, card = %card.id, "card held for the person (nobody follows the turn)");
+    Answer::Held
 }
 
 /// One of four sentences by language (« fr », « de », « es », else English).

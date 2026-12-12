@@ -31,7 +31,11 @@
 //!
 //!     <data>/held-approvals.json (0600)   {held: [...], grants: [...]}
 //!
+//! In the private 1.3 lab, deferred.rs replaces this file and both generic
+//! grant lookups. Only a native call with its full arguments can consume.
 //! No Python counterpart.
+
+pub(crate) mod deferred;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -200,35 +204,16 @@ pub fn hold(
     routine: Option<&str>,
     until: f64,
 ) -> (Held, bool) {
+    if crate::threads::lab::enabled() {
+        // This legacy helper has no authenticated run context. No file write.
+        return (Held::default(), false);
+    }
     let now = py::time_time();
-    let command = text(data, "command");
-    let sha = args_sha(data);
-    let summary = Some(text(data, "bip_summary")).filter(|s| !s.is_empty()).unwrap_or_else(|| text(data, "description"));
-    let fresh = Held {
-        id: py::token_hex(6),
-        agent: agent.to_string(),
-        // the bridge's own cards say their kind (`bip_kind`: person_ok.rs, terms_consent.rs; review R3, 18/11)
-        kind: data
-            .get("bip_kind")
-            .and_then(Value::as_str)
-            .filter(|k| !k.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| crate::approval_level::classify_hermes(data).to_string()),
-        run: run.to_string(),
-        session: session.map(str::to_string),
-        command: command.clone(),
-        args_sha: sha.clone(),
-        description: text(data, "description"),
-        pattern_key: text(data, "pattern_key"),
-        summary,
-        detail: text(data, "bip_detail"),
-        routine: routine.map(str::to_string),
-        at: now,
-        until: until.max(now + 60.0),
-        answered: None,
-    };
+    let fresh = presentation(agent, run, session, data, routine, until.max(now + 60.0), now);
     let (held, joined) = change(config, |b| {
-        match b.held.iter_mut().find(|h| h.answered.is_none() && h.agent == agent && h.command == command && h.args_sha == sha) {
+        match b.held.iter_mut().find(|h| {
+            h.answered.is_none() && h.agent == agent && h.command == fresh.command && h.args_sha == fresh.args_sha
+        }) {
             Some(waiting) => {
                 // the same thing asked again (a later run): one card, where it was asked last
                 waiting.run = fresh.run.clone();
@@ -247,8 +232,71 @@ pub fn hold(
     (held, joined)
 }
 
+fn presentation(
+    agent: &str,
+    run: &str,
+    session: Option<&str>,
+    data: &Dict,
+    routine: Option<&str>,
+    until: f64,
+    now: f64,
+) -> Held {
+    let summary =
+        Some(text(data, "bip_summary")).filter(|s| !s.is_empty()).unwrap_or_else(|| text(data, "description"));
+    Held {
+        id: py::token_hex(6),
+        agent: agent.to_string(),
+        // the bridge's own cards say their kind (`bip_kind`: person_ok.rs, terms_consent.rs; review R3, 18/11)
+        kind: data
+            .get("bip_kind")
+            .and_then(Value::as_str)
+            .filter(|k| !k.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| crate::approval_level::classify_hermes(data).to_string()),
+        run: run.to_string(),
+        session: session.map(str::to_string),
+        command: text(data, "command"),
+        args_sha: args_sha(data),
+        description: text(data, "description"),
+        pattern_key: text(data, "pattern_key"),
+        summary,
+        detail: text(data, "bip_detail"),
+        routine: routine.map(str::to_string),
+        at: now,
+        until,
+        answered: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn defer(
+    state: &AppState,
+    agent: &AgentConfig,
+    run: &str,
+    session: Option<String>,
+    data: Dict,
+    routine: Option<String>,
+    until: f64,
+    tool: Option<&str>,
+) -> Option<(Held, bool)> {
+    if crate::threads::lab::enabled() {
+        let card =
+            presentation(&agent.name, run, session.as_deref(), &data, routine.as_deref(), until, py::time_time());
+        return deferred::hold(state, agent, card, &data, tool).await.ok().map(|h| (h, false));
+    }
+    let (config, name, run) = (state.config(), agent.name.clone(), run.to_string());
+    tokio::task::spawn_blocking(move || {
+        hold(&config, &name, &run, session.as_deref(), &data, routine.as_deref(), until)
+    })
+    .await
+    .ok()
+}
+
 /// The person's answer to card `id` (`allow`: a one-use grant for its command). None: no such card waiting.
 pub fn answer(config: &Config, agent: &str, id: &str, allow: bool) -> Option<Held> {
+    if crate::threads::lab::enabled() {
+        return None;
+    }
     let now = py::time_time();
     change(config, |b| {
         let held = b.held.iter_mut().find(|h| h.agent == agent && h.id == id && h.answered.is_none() && now < h.until)?;
@@ -271,7 +319,7 @@ pub fn answer(config: &Config, agent: &str, id: &str, allow: bool) -> Option<Hel
 /// A grant for exactly `command` of `agent` with those arguments (`args_sha` of the approval asked now), taken (used
 /// once). None: nothing approved for that call.
 pub fn take_grant(config: &Config, agent: &str, command: &str, args_sha: &str) -> Option<Grant> {
-    if command.is_empty() || args_sha.is_empty() || !path(config).exists() {
+    if crate::threads::lab::enabled() || command.is_empty() || args_sha.is_empty() || !path(config).exists() {
         return None;
     }
     let now = py::time_time();
@@ -288,7 +336,7 @@ pub fn take_grant(config: &Config, agent: &str, command: &str, args_sha: &str) -
 /// version asked again for another revision of its file, changed since the person's « Oui »), taken so that it is never
 /// used. True when there was one.
 pub fn take_stale_grant(config: &Config, agent: &str, prefix: &str, command: &str) -> bool {
-    if prefix.is_empty() || !path(config).exists() {
+    if crate::threads::lab::enabled() || prefix.is_empty() || !path(config).exists() {
         return false;
     }
     let now = py::time_time();
@@ -301,14 +349,21 @@ pub fn take_stale_grant(config: &Config, agent: &str, prefix: &str, command: &st
 
 /// A held card by its id (answered or not).
 pub fn get(config: &Config, id: &str) -> Option<Held> {
+    if crate::threads::lab::enabled() {
+        return deferred::read(config, None, Some(id)).ok()?.pop();
+    }
     load(config).held.into_iter().find(|h| h.id == id)
 }
 
 /// The cards waiting, oldest first, in Hermes' approvals' shape.
 pub fn pending_items(config: &Config, agent: Option<&str>) -> Vec<Dict> {
     let now = py::time_time();
-    let mut held: Vec<Held> = load(config)
-        .held
+    let cards = if crate::threads::lab::enabled() {
+        deferred::read(config, agent, None).unwrap_or_default()
+    } else {
+        load(config).held
+    };
+    let mut held: Vec<Held> = cards
         .into_iter()
         .filter(|h| h.answered.is_none() && now < h.until && agent.is_none_or(|a| a == h.agent))
         .collect();
@@ -438,11 +493,12 @@ async fn held(state: &AppState, agent: &AgentConfig, run_id: &str, session: Opti
         .and_then(|r| r.next_run)
         .filter(|next| *next > now)
         .map_or(now + KEEP_SECONDS, |next| next.min(now + KEEP_SECONDS));
-    let (c, name, run, s, it, r) =
-        (config.clone(), agent.name.clone(), run_id.to_string(), session.clone(), item.clone(), routine.map(|r| r.id));
-    let Ok((card, joined)) =
-        tokio::task::spawn_blocking(move || hold(&c, &name, &run, s.as_deref(), &it, r.as_deref(), until)).await
+    let Some((card, joined)) = defer(state, agent, run_id, session, item, routine.map(|r| r.id), until, None).await
     else {
+        if crate::threads::lab::enabled() {
+            let _ = state.hermes.answer_prompt(agent, run_id, "approval", "deny", request_id.as_deref()).await;
+            state.hub.forget_approval(&agent.name, run_id, request_id.as_deref());
+        }
         return;
     };
     // placed in the turn's conversation first (an answer from then on resumes the agent there)
