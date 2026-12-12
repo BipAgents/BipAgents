@@ -1724,11 +1724,7 @@ impl Rooms {
                     }
                 }
                 Err(HermesError::Http { status: 404 | 410, .. }) => {
-                    // Hermes restarted, or forgot the run: its last reply in the conversation
-                    let output = match self.hermes.session_messages(&agent, &session).await {
-                        Ok(messages) => crate::cronwatch::final_reply(&messages).unwrap_or_default(),
-                        Err(_) => String::new(),
-                    };
+                    let output = self.hermes.forgotten_reply(&agent, &session, &run_id).await.unwrap_or_default();
                     break ("gone".into(), output, None);
                 }
                 Err(_) => {} // Hermes restarting: asked again next round
