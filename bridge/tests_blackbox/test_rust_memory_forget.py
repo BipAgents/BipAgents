@@ -190,3 +190,66 @@ def test_daily_memory_cache_warns_once_per_failure_until_it_recovers(bridges):
         assert stages == ["write", "rename", "create"]
     finally:
         model.stop()
+
+
+@pytest.mark.parametrize("wrapper", ["direct", "single", "batch"])
+def test_memory_keeps_useful_calls_and_errors_until_revoked(bridges, wrapper):
+    """A refused add is still useful. Its capacity error also includes an automatic copy of memory."""
+    queue = []
+    calls = []
+
+    def answer(request):
+        if request.get("stream") and queue:
+            name, args = queue.pop(0)
+            function = {"name": name, "arguments": json.dumps(args)}
+            calls.append(function)
+            return {"tool_calls": [{"index": 0, "id": f"tc_{len(calls)}", "type": "function",
+                                    "function": function}]}
+        return {"content": "Bien reçu."}
+
+    model = MockOpenAI(answer).start()
+    try:
+        b = _setup_rust_bridge(bridges, model.url)
+        root = Path(b.config["hermes"]["home"]) / "profiles" / "wellness"
+        source = root / "memories" / "USER.md"
+        source.write_text("AutreSouvenir12")
+        thread = b.get("/v1/threads/main", headers=AUTH, params={"agent": "wellness"}).json()["id"]
+
+        def ask(key, op=None):
+            if op:
+                args = {"target": "user", "operations": [op]}
+                item = {"name": "memory", "arguments": args}
+                queue.append(("memory", args) if wrapper == "direct" else
+                             ("tool_call", item if wrapper == "single" else {"calls": [item]}))
+            before = len(model.calls)
+            assert send(b, thread, "retain-" + key, "Quel jour ?").status_code == 200
+            assert wait_until(lambda: len(model.calls) > before and page(b, thread)["pending"]["run"] is None,
+                              timeout=15)
+            return [x["messages"] for x in model.calls[before:] if x.get("stream")][-1]
+
+        def functions(messages):
+            return [item["function"] for m in messages for item in m.get("tool_calls", [])]
+
+        old, refused, new = "Ancienne714", "Refus823" + "z" * 2500, "Nouvelle291"
+        stored = ask("stored", {"action": "add", "content": old})
+        assert old in source.read_text()
+        full = ask("full", {"action": "add", "content": refused})
+        assert "exceeds character limit" in full[-1]["content"] and old in full[-1]["content"]
+        unchanged = ask("retry")
+        assert "AutreSouvenir12" in str(unchanged)
+        replaced = ask("replaced", {"action": "replace", "old_text": old, "content": new})
+        assert new in source.read_text() and old not in source.read_text()
+        b.restart()
+        final = ask("after")
+        checks = {
+            "accepted": functions(stored) == calls[:1],
+            "refused": functions(full) == calls[:2],
+            "prefix": unchanged[:len(full)] == full,
+            "kept_error": all("exceeds character limit" in str(m) and refused in str(m) for m in (replaced, final)),
+            "kept_new": all(new in str(functions(m)) for m in (replaced, final)),
+            "revoked": all(old not in str(m) for m in (replaced, final)),
+        }
+        print("SELECTIVE", wrapper, checks, flush=True)
+        assert all(checks.values())
+    finally:
+        model.stop()

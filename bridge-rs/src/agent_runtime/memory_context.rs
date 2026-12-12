@@ -1,16 +1,59 @@
 //! Projection for model requests only. Never edit the original conversation or a personal Hermes profile.
-use serde_json::{json, Value};
+use serde_json::Value;
+use std::collections::HashSet;
 
 use super::prompt::{DailyPromptSnapshot, INSTRUCTIONS_NOTE_PREFIX, MEMORY_NOTE_END, MEMORY_NOTE_PREFIX};
+
+/// References to retired memory are derived only for this model request. Never
+/// store a second list of the removed entries in the profile or the conversation.
+#[derive(Default)]
+pub(super) struct Removed([HashSet<String>; 2]);
+
+impl Removed {
+    fn observe(&mut self, live: &DailyPromptSnapshot, user: bool, value: &str, span: bool) {
+        let s = value.trim();
+        if !s.is_empty()
+            && !s.starts_with("[BLOCKED:")
+            && !live.entries(user).iter().any(|e| e == s || (span && e.contains(s)))
+        {
+            self.0[user as usize].insert(s.to_owned());
+        }
+    }
+
+    fn observe_note(&mut self, live: &DailyPromptSnapshot, note: &str) {
+        let mut current = None;
+        let mut entry = String::new();
+        for line in note.lines() {
+            if let Some((user, text)) = line
+                .strip_prefix("- MEMORY: ")
+                .map(|s| (false, s))
+                .or_else(|| line.strip_prefix("- USER PROFILE: ").map(|s| (true, s)))
+            {
+                if let Some(prev) = current {
+                    self.observe(live, prev, &entry, false);
+                }
+                current = Some(user);
+                entry = text.to_string();
+            } else if line == MEMORY_NOTE_END || line.starts_with("No longer in your memory (") {
+                if let Some(prev) = current.take() {
+                    self.observe(live, prev, &entry, false);
+                }
+            } else if current.is_some() {
+                entry.push('\n');
+                entry.push_str(line);
+            }
+        }
+    }
+}
 
 /// The only evidence of provenance is the extra material appended to the API copy.
 /// A marker in the displayed text, a legacy row without separate copies, an assistant
 /// answer or a summary is not evidence that the bridge added a memory.
-pub(super) fn project_user(content: &mut Value, original: &str, live: &DailyPromptSnapshot) {
+pub(super) fn project_user(content: &mut Value, original: &str, live: &DailyPromptSnapshot, removed: &mut Removed) {
     match content {
         Value::String(api) => {
             let Some(notes) = api.strip_prefix(original).and_then(|s| s.strip_prefix("\n\n")) else { return };
-            if let Some(clean) = without_obsolete_note(notes, live) {
+            if let Some(clean) = without_obsolete_note(notes, live, removed) {
                 api.truncate(original.len());
                 if !clean.is_empty() {
                     api.push_str("\n\n");
@@ -28,7 +71,7 @@ pub(super) fn project_user(content: &mut Value, original: &str, live: &DailyProm
             if display != original {
                 return;
             }
-            if let Some(clean) = without_obsolete_note(notes, live) {
+            if let Some(clean) = without_obsolete_note(notes, live, removed) {
                 if clean.is_empty() {
                     parts.pop();
                 } else {
@@ -40,7 +83,7 @@ pub(super) fn project_user(content: &mut Value, original: &str, live: &DailyProm
     }
 }
 
-fn without_obsolete_note(notes: &str, live: &DailyPromptSnapshot) -> Option<String> {
+fn without_obsolete_note(notes: &str, live: &DailyPromptSnapshot, removed: &mut Removed) -> Option<String> {
     // Rust appends memory before instructions. Hermes can append it after the other notes.
     let (before, note) = if notes.starts_with(MEMORY_NOTE_PREFIX) {
         ("", notes)
@@ -60,78 +103,216 @@ fn without_obsolete_note(notes: &str, live: &DailyPromptSnapshot) -> Option<Stri
     if live.current_note(memory) {
         return None;
     }
+    removed.observe_note(live, memory);
     Some([before, after].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n"))
 }
 
-/// Hermes stores previous entries even on success and echoes the search text
-/// in some failures. Rust's count-only response is plain text and can be replayed.
-pub(super) fn project_memory_result(content: &mut Value) {
-    let Some(text) = content.as_str() else { return };
-    if !text.trim_start().starts_with('{') {
-        return;
+/// Work on complete call/result pairs. Only a successful operation or an entry
+/// returned by the store proves that a value was a memory. A failed add alone
+/// is not such evidence: its content and the explanation are needed to retry.
+pub(super) fn project_tools(messages: &mut [Value], live: &DailyPromptSnapshot, revoked: &mut Removed) {
+    for (index, set) in revoked.0.iter_mut().enumerate() {
+        set.retain(|s| !live.entries(index == 1).contains(s));
     }
-    let mut result = serde_json::from_str::<Value>(text).unwrap_or_else(|_| json!({}));
-    if let Some(fields) = result.as_object_mut() {
-        fields.retain(|key, _| matches!(key.as_str(), "success" | "done" | "target" | "entry_count" | "staged"));
-        *content = Value::String(result.to_string());
-    }
-}
-
-/// The model needs call IDs, operations and outcomes, not a second copy of the memory.
-/// Project only the model copy, including delegated, single and batched calls. No string
-/// search on the content of any other tool or on the assistant's reply.
-pub(super) fn project_calls(mut calls: Value) -> Value {
-    for call in calls.as_array_mut().into_iter().flatten() {
-        let Some(f) = call.get_mut("function") else { continue };
-        let wrapped = match f["name"].as_str() {
-            Some("memory") => false,
-            Some("tool_call") => true,
-            _ => continue,
-        };
-        let encoded = f["arguments"].is_string();
-        let mut args = if let Some(raw) = f["arguments"].as_str() {
-            let Ok(value) = serde_json::from_str::<Value>(raw) else { continue };
-            value
-        } else {
-            f["arguments"].clone()
-        };
-        if !wrapped {
-            retain_operation(&mut args);
-        } else if let Some(inner) = args.get_mut("calls").and_then(Value::as_array_mut) {
-            let mut changed = false;
-            for item in inner {
-                if item["name"] == "memory" {
-                    retain_operation(&mut item["arguments"]);
-                    changed = true;
+    visit_memory(messages, |args, result| {
+        let user = args["target"] == "user";
+        let mut observe = |s: &str, span: bool| revoked.observe(live, user, s, span);
+        // Hermes returns entries in several structured fields, including on failure.
+        if let Some(fields) = result.as_object() {
+            for (name, value) in fields {
+                if !entry_field(name) {
+                    continue;
+                }
+                match value {
+                    Value::String(s) => observe(s, false),
+                    Value::Array(values) => {
+                        for s in values.iter().filter_map(Value::as_str) {
+                            // On ambiguous requests Hermes shows the first 80 characters and "...".
+                            if name == "matches"
+                                && s.chars().count() == 83
+                                && s.ends_with("...")
+                                && live.entries(user).iter().any(|e| e.starts_with(&s[..s.len() - 3]))
+                            {
+                                continue;
+                            }
+                            observe(s, false);
+                        }
+                    }
+                    Value::Object(map) => map.values().filter_map(Value::as_str).for_each(|s| observe(s, false)),
+                    _ => {}
                 }
             }
-            if !changed {
-                continue;
-            }
-        } else if args["name"] == "memory" {
-            retain_operation(&mut args["arguments"]);
-        } else {
-            continue;
         }
-        f["arguments"] = if encoded { Value::String(args.to_string()) } else { args };
+        // Native quota errors list the current entries, delimited like the memory file.
+        let text = result.as_str().unwrap_or("");
+        if let Some((_, body)) = quota_entries(text) {
+            for s in body.split("\n§\n") {
+                observe(s, false);
+            }
+        }
+        if (result["success"] == true && result["staged"] != true)
+            || (text.starts_with("Updated ") && text.contains(" op(s) applied,"))
+        {
+            let operations = args["operations"].as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(args));
+            for op in operations {
+                for key in ["old_text", "content", "new_text"] {
+                    if let Some(s) = op[key].as_str() {
+                        observe(s, key == "old_text" || op["action"] == "patch" || op["action"] == "remove");
+                    }
+                }
+            }
+        }
+    });
+    if revoked.0.iter().all(|v| v.is_empty()) {
+        return;
     }
-    calls
+    visit_memory(messages, |args, result| {
+        let removed = &revoked.0[(args["target"] == "user") as usize];
+        if removed.is_empty() {
+            return;
+        }
+        let keep = |v: &Value| v.as_str().is_none_or(|s| !removed.contains(s.trim()));
+        let prune = |op: &mut Value| {
+            if let Some(fields) = op.as_object_mut() {
+                fields.retain(|key, val| !matches!(key.as_str(), "old_text" | "content" | "new_text") || keep(val));
+            }
+        };
+        if let Some(ops) = args.get_mut("operations").and_then(Value::as_array_mut) {
+            ops.iter_mut().for_each(prune);
+        } else {
+            prune(args);
+        }
+        if let Some(fields) = result.as_object_mut() {
+            fields.retain(|key, val| {
+                if key == "error" || key == "message" {
+                    // A short entry such as "a" or "1" must not suppress a
+                    // capacity error, the retry instructions or an unrelated word.
+                    return val.as_str().is_none_or(|text| {
+                        !removed.iter().any(|secret| {
+                            text == secret
+                                || text == format!("No entry matched {secret}")
+                                || text.contains(&format!("'{secret}'"))
+                                || text.contains(&format!("\"{secret}\""))
+                        })
+                    });
+                }
+                if !entry_field(key) {
+                    return true;
+                }
+                match val {
+                    Value::Array(values) => {
+                        let was_empty = values.is_empty();
+                        values.retain(keep);
+                        was_empty || !values.is_empty()
+                    }
+                    Value::Object(map) => {
+                        let was_empty = map.is_empty();
+                        map.retain(|_, v| keep(v));
+                        was_empty || !map.is_empty()
+                    }
+                    _ => keep(val),
+                }
+            });
+        } else if let Some((header, body)) = result.as_str().and_then(quota_entries) {
+            let kept = body.split("\n§\n").filter(|s| !removed.contains(s.trim())).collect::<Vec<_>>();
+            *result = Value::String(format!("{header}{}", kept.join("\n§\n")));
+        }
+    });
 }
 
-fn retain_operation(args: &mut Value) {
-    let action = |op: &Value| json!({"action": op["action"]});
-    let target = args["target"].as_str().unwrap_or("memory");
-    *args = if let Some(ops) = args["operations"].as_array() {
-        json!({"target": target, "operations": ops.iter().map(action).collect::<Vec<_>>()})
-    } else {
-        json!({"target": target, "action": args["action"]})
-    };
+fn entry_field(name: &str) -> bool {
+    matches!(
+        name,
+        "removed_entry"
+            | "removed_entries"
+            | "replaced_entry"
+            | "replaced_entries"
+            | "patched_entry_before"
+            | "patched_entry_after"
+            | "patched_entries"
+            | "patched_entries_after"
+            | "closest_entries"
+            | "current_entries"
+            | "matched_entry"
+            | "matched_entries"
+            | "matches"
+    )
+}
+
+fn quota_entries(text: &str) -> Option<(&str, &str)> {
+    let (_, details) = text.split_once("\nCurrent entries in ")?;
+    let (_, entries) = details.split_once(":\n")?;
+    Some((&text[..text.len() - entries.len()], entries))
+}
+
+/// Resolve IDs within the current assistant round. A later turn can reuse a
+/// provider ID. Never parse unrelated tools as memory or re-encode unchanged JSON.
+fn visit_memory(messages: &mut [Value], mut visit: impl FnMut(&mut Value, &mut Value)) {
+    for index in 0..messages.len() {
+        let (before, after) = messages.split_at_mut(index + 1);
+        let Some(calls) = before[index].get_mut("tool_calls").and_then(Value::as_array_mut) else { continue };
+        for call in calls {
+            let Some(id) = call["id"].as_str() else { continue };
+            let Some(f) = call.get("function") else { continue };
+            let wrapped = match f["name"].as_str() {
+                Some("memory") => false,
+                Some("tool_call") => true,
+                _ => continue,
+            };
+            let mut args = decoded(&f["arguments"]);
+            if wrapped
+                && args["name"] != "memory"
+                && !args["calls"].as_array().is_some_and(|calls| calls.iter().any(|c| c["name"] == "memory"))
+            {
+                continue;
+            }
+            let mut matching = after.iter_mut().take_while(|r| r["role"] == "tool").filter(|r| r["tool_call_id"] == id);
+            let Some(row) = matching.next() else { continue };
+            if id.is_empty() || matching.next().is_some() || row["name"].as_str().is_some_and(|name| f["name"] != name)
+            {
+                continue;
+            }
+            let mut output = decoded(&row["content"]);
+            let prior = (args.clone(), output.clone());
+            if !wrapped {
+                visit(&mut args, &mut output);
+            } else if let Some(items) = args.get_mut("calls").and_then(Value::as_array_mut) {
+                for (i, item) in items.iter_mut().enumerate() {
+                    if item["name"] == "memory" && output[i]["name"] == "memory" && item.get("arguments").is_some() {
+                        let mut result = decoded(&output[i]["result"]);
+                        let original = result.clone();
+                        visit(&mut item["arguments"], &mut result);
+                        if original != result {
+                            assign(&mut output[i]["result"], result);
+                        }
+                    }
+                }
+            } else if args["name"] == "memory" && args.get("arguments").is_some() {
+                visit(&mut args["arguments"], &mut output);
+            }
+            if args != prior.0 {
+                assign(&mut call["function"]["arguments"], args);
+            }
+            if output != prior.1 {
+                assign(&mut row["content"], output);
+            }
+        }
+    }
+}
+
+fn decoded(value: &Value) -> Value {
+    value.as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_else(|| value.clone())
+}
+
+fn assign(dest: &mut Value, source: Value) {
+    *dest = if dest.is_string() && !source.is_string() { Value::String(source.to_string()) } else { source };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::agent_runtime::{format_user_input, prompt::INSTRUCTIONS_NOTE_END};
+    use serde_json::json;
 
     #[test]
     fn memory_forget_preserves_multimodal_user_text_instructions_and_false_markers() {
@@ -151,16 +332,16 @@ mod tests {
         ] {
             for notes in [vec![stale.clone(), instructions.clone()], vec![instructions.clone(), prior.clone()]] {
                 let (original, mut projection) = format_user_input(&input, &notes);
-                project_user(&mut projection, &original, &live);
+                project_user(&mut projection, &original, &live, &mut Removed::default());
                 assert_eq!(projection, format_user_input(&input, std::slice::from_ref(&instructions)).1);
             }
             let (original, mut projection) = format_user_input(&input, std::slice::from_ref(&stale));
-            project_user(&mut projection, &original, &live);
+            project_user(&mut projection, &original, &live, &mut Removed::default());
             assert_eq!(projection, input);
             for notes in [vec![], vec![valid.clone()]] {
                 let (original, mut projection) = format_user_input(&input, &notes);
                 let before = projection.clone();
-                project_user(&mut projection, &original, &live);
+                project_user(&mut projection, &original, &live, &mut Removed::default());
                 assert_eq!(projection, before);
             }
         }
@@ -181,7 +362,17 @@ mod tests {
             {"id":"c","function":{"name":"memory","arguments":{"action":"remove","old_text":"entrée"}}},
             {"id":"d","function":ordinary}
         ]);
-        let model = project_calls(calls.clone());
+        let live = serde_json::from_value(json!({"day":"x", "memory":[], "user":[]})).unwrap();
+        let success = "Updated USER.md (1 op(s) applied, 0 entries, 0/100 chars).";
+        let mut rows = vec![
+            json!({"role":"assistant", "tool_calls":calls}),
+            json!({"role":"tool","tool_call_id":"b","content":success}),
+            json!({"role":"tool","tool_call_id":"a","content":json!([{"name":"read_file","result":"entrée"},{"name":"memory","result":success}]).to_string()}),
+            json!({"role":"tool","tool_call_id":"c","content":success}),
+        ];
+        project_tools(&mut rows, &live, &mut Removed::default());
+        let model = &rows[0]["tool_calls"];
+        assert!(rows[2]["content"].as_str().unwrap().contains("entrée"));
         assert!(!model.to_string().contains("entrée"));
         let batch: Value = serde_json::from_str(model[0]["function"]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(batch["calls"][0], ordinary);
@@ -201,10 +392,93 @@ mod tests {
                 })
                 .to_string(),
             );
-            project_memory_result(&mut result);
+            let mut rows = vec![
+                json!({"role":"assistant", "tool_calls":[{"id":"x","function":{"name":"memory","arguments":{"target":"user"}}}]}),
+                json!({"role":"tool","tool_call_id":"x","content":result}),
+            ];
+            let live = serde_json::from_value(json!({"day":"x", "memory":[], "user":[]})).unwrap();
+            project_tools(&mut rows, &live, &mut Removed::default());
+            result = rows[1]["content"].clone();
             let kept: Value = serde_json::from_str(result.as_str().unwrap()).unwrap();
             assert_eq!(kept, json!({"success":success, "target":"user", "entry_count":1}));
         }
+    }
+
+    #[test]
+    fn memory_forget_keeps_failed_calls_and_existing_warnings_byte_for_byte() {
+        let live = serde_json::from_value(json!({"day":"x", "memory":[], "user":["Lilas"]})).unwrap();
+        for error in [
+            "No entry matched 'Lille'. Retry the remove with old_text copied verbatim.",
+            "Memory at 44/200 chars; adding this entry would exceed the limit by 37 chars.",
+            "Memory consolidation failed 6 times this turn. Stop retrying memory calls.",
+            "[BLOCKED: unsafe entry]",
+        ] {
+            let args = r#"{ "target": "user", "action": "add", "content": "Lille" }"#;
+            let response = json!({"success": false, "error": error, "entry_count":1, "usage":"22%", "current_entries":["Lilas","[BLOCKED: unsafe entry]"]});
+            let mut rows = vec![
+                json!({"role":"assistant", "tool_calls":[{"id":"id","function":{"name":"memory","arguments":args}}]}),
+                json!({"role":"tool","tool_call_id":"id","content":serde_json::to_string_pretty(&response).unwrap()}),
+            ];
+            let before = rows.clone();
+            project_tools(&mut rows, &live, &mut Removed::default());
+            assert_eq!(rows, before);
+        }
+    }
+
+    #[test]
+    fn memory_forget_old_automatic_note_marks_exact_values_without_damaging_neighbors() {
+        let live = serde_json::from_value(json!({"day":"x", "memory":["a"], "user":["Canada 10"]})).unwrap();
+        for old in ["a", "1", "retiré\nsuite"] {
+            let note = format!("{MEMORY_NOTE_PREFIX}\nNow in your memory too:\n- USER PROFILE: {old}\n- USER PROFILE: Canada 10\n{MEMORY_NOTE_END}");
+            let mut removed = Removed::default();
+            let mut user = json!(format!("Phrase.\n\n{note}"));
+            project_user(&mut user, "Phrase.", &live, &mut removed);
+            assert_eq!(user, "Phrase.");
+            let args = json!({"target":"user", "action":"remove","old_text":old});
+            let good = json!({"target":"memory", "action":"add","content":"a"});
+            let error =
+                json!({"success":false,"error":"Memory at 1/100 chars; cannot add.", "current_entries":["Canada 10"]});
+            let mut rows = vec![
+                json!({"role":"assistant","tool_calls":[{"id":"same","function":{"name":"memory","arguments":args}}]}),
+                json!({"role":"tool","tool_call_id":"same","content":error.to_string()}),
+                json!({"role":"assistant","tool_calls":[{"id":"same","function":{"name":"memory","arguments":good}}]}),
+                json!({"role":"tool","tool_call_id":"same","content":"Updated MEMORY.md (1 op(s) applied, 1 entries, 1/100 chars)."}),
+            ];
+            project_tools(&mut rows, &live, &mut removed);
+            assert!(rows[0]["tool_calls"][0]["function"]["arguments"].get("old_text").is_none());
+            assert_eq!(rows[1]["content"], error.to_string());
+            assert_eq!(rows[2]["tool_calls"][0]["function"]["arguments"], good);
+        }
+    }
+
+    #[test]
+    fn memory_forget_does_not_infer_a_write_from_staging_or_an_ambiguous_id() {
+        let live = serde_json::from_value(json!({"day":"x", "memory":[], "user":[]})).unwrap();
+        let pending = json!({"role":"assistant","tool_calls":[{"id":"id","function":{"name":"memory","arguments":{"action":"add","content":"Lille"}}}]});
+        let done = json!({"role":"tool","tool_call_id":"id","content":{"success":true,"current_entries":["Lille"]}});
+        for mut rows in [
+            vec![pending.clone(), json!({"role":"tool","tool_call_id":"id","content":{"success":true,"staged":true}})],
+            vec![pending.clone(), done.clone(), done.clone()],
+            vec![pending, json!({"role":"tool","name":"read_file","tool_call_id":"id","content":done["content"]})],
+        ] {
+            let before = rows.clone();
+            project_tools(&mut rows, &live, &mut Removed::default());
+            assert_eq!(rows, before);
+        }
+    }
+
+    #[test]
+    fn memory_forget_ambiguous_matches_keep_the_live_preview_and_the_error() {
+        let start = "é".repeat(80);
+        let live = serde_json::from_value(json!({"day":"x", "memory":[format!("{start} fin")], "user":[]})).unwrap();
+        let preview = format!("{start}...");
+        let error = "Multiple entries matched 'é'. Be more specific.";
+        let mut rows = vec![
+            json!({"role":"assistant","tool_calls":[{"id":"x","function":{"name":"memory","arguments":{"target":"memory","action":"remove","old_text":"é"}}}]}),
+            json!({"role":"tool","tool_call_id":"x","content":{"success":false,"error":error,"matches":[preview,"retiré"]}}),
+        ];
+        project_tools(&mut rows, &live, &mut Removed::default());
+        assert_eq!(rows[1]["content"], json!({"success": false, "error": error, "matches":[preview]}));
     }
 
     #[test]

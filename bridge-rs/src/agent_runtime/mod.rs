@@ -1372,7 +1372,7 @@ impl RustAgentRuntime {
         let toolset = resolve_toolset(&profile, all_tools, guest_allow.as_ref(), &history_called_tools);
 
         // Build OpenAI messages array from system prompt + active history + current user message.
-        let project_context = |built: &prompt::BuiltPrompt, user: Value| {
+        let project_context = |built: &prompt::BuiltPrompt, user: Value, removed: &mut memory_context::Removed| {
             let mut messages = Vec::with_capacity(history.len() + 2);
             messages.push(json!({"role": "system", "content": built.system_prompt}));
             for m in &history {
@@ -1383,7 +1383,7 @@ impl RustAgentRuntime {
                 let mut row = stored_to_api_message(m);
                 if m.role == "user" && m.api_content.is_some() {
                     if let Some(original) = m.content.as_deref() {
-                        memory_context::project_user(&mut row["content"], original, &built.live);
+                        memory_context::project_user(&mut row["content"], original, &built.live, removed);
                     }
                 }
                 messages.push(row);
@@ -1391,7 +1391,8 @@ impl RustAgentRuntime {
             messages.push(json!({"role": "user", "content": user}));
             messages
         };
-        let mut messages = project_context(&built, api_user_content);
+        let mut removed = memory_context::Removed::default();
+        let mut messages = project_context(&built, api_user_content, &mut removed);
         let prefix_len = messages.len();
 
         let usage_tracker = Arc::new(RunUsageTracker::new(handle.clone(), db.clone(), session_id.clone()));
@@ -1523,11 +1524,15 @@ impl RustAgentRuntime {
 
             // The previous step may have used memory directly or through tool_call.
             // Rebuild only the original context, preserving tool results and clarifications.
-            if built.live.lost_entries(&profile) {
+            let live = prompt::DailyPromptSnapshot::read(&profile, guest_turn);
+            if built.live.lost_entries(&live) {
                 built = build_context();
                 let (_, user) = format_user_input(&input, &built.turn_notes);
-                messages.splice(..prefix_len, project_context(&built, user));
+                messages.splice(..prefix_len, project_context(&built, user, &mut removed));
+            } else {
+                built.live = live;
             }
+            memory_context::project_tools(&mut messages, &built.live, &mut removed);
 
             let h_delta = handle.clone();
             let tracker_step = usage_tracker.clone();
@@ -1761,7 +1766,7 @@ impl RustAgentRuntime {
             messages.push(json!({
                 "role": "assistant",
                 "content": if resp.content.is_empty() { Value::Null } else { json!(resp.content) },
-                "tool_calls": memory_context::project_calls(tc_arr),
+                "tool_calls": tc_arr,
             }));
 
             // Emit `tool.started` for every call in the batch up front, then execute concurrently when 2+
@@ -2416,6 +2421,13 @@ impl RustAgentRuntime {
             }
             let dump_dir = profile.profile_dir.join("sessions");
             let tr_sub = usage_tracker.clone();
+            if msgs.len() > 2 {
+                memory_context::project_tools(
+                    &mut msgs,
+                    &prompt::DailyPromptSnapshot::read(profile, false),
+                    &mut memory_context::Removed::default(),
+                );
+            }
             let sub_model = profile.model.model.clone();
             let resp = match chat_with_resilience(
                 &self.http,
@@ -2454,7 +2466,7 @@ impl RustAgentRuntime {
                 .iter()
                 .map(|tc| json!({"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments}}))
                 .collect();
-            msgs.push(json!({"role": "assistant", "content": resp.content, "tool_calls": memory_context::project_calls(Value::Array(tc_json))}));
+            msgs.push(json!({"role": "assistant", "content": resp.content, "tool_calls": Value::Array(tc_json)}));
 
             for tc in &resp.tool_calls {
                 let (raw, _, _) = Box::pin(self.dispatch_tool(
@@ -2556,17 +2568,12 @@ fn stored_to_api_message(m: &state_db::StoredMessage) -> Value {
         obj.insert("content".into(), Value::Null);
     }
     if let Some(tc) = &m.tool_calls {
-        obj.insert("tool_calls".into(), memory_context::project_calls(tc.clone()));
+        obj.insert("tool_calls".into(), tc.clone());
     }
     if let Some(id) = &m.tool_call_id {
         obj.insert("tool_call_id".into(), json!(id));
     }
     if let Some(tn) = &m.tool_name {
-        if m.role == "tool" && tn == "memory" {
-            if let Some(content) = obj.get_mut("content") {
-                memory_context::project_memory_result(content);
-            }
-        }
         obj.insert("name".into(), json!(tn));
     }
     Value::Object(obj)

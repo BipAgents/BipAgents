@@ -169,17 +169,29 @@ fn local_day_string(tz_name: &str) -> String {
 }
 
 impl DailyPromptSnapshot {
-    /// The memory tool, a parallel turn or the person's Hermes may change the files
-    /// between two model calls in the same run. Additions do not invalidate a prefix.
-    pub(super) fn lost_entries(&self, profile: &LoadedProfile) -> bool {
-        let present = |name, entries: &[String]| {
-            if entries.is_empty() {
-                return true;
-            }
-            let live = read_memory_entries(&profile.profile_dir, name);
-            entries.iter().all(|e| live.contains(e))
-        };
-        !present("MEMORY.md", &self.memory) || !present("USER.md", &self.user)
+    pub(super) fn read(profile: &LoadedProfile, guest_turn: bool) -> Self {
+        Self {
+            day: local_day_string(&profile.timezone),
+            memory: read_memory_entries(&profile.profile_dir, "MEMORY.md"),
+            user: if profile.user_profile_enabled && !guest_turn {
+                read_memory_entries(&profile.profile_dir, "USER.md")
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    pub(super) fn entries(&self, user: bool) -> &[String] {
+        if user {
+            &self.user
+        } else {
+            &self.memory
+        }
+    }
+
+    /// The memory tool, another turn or Hermes can change the files between steps.
+    pub(super) fn lost_entries(&self, live: &Self) -> bool {
+        self.memory.iter().any(|e| !live.memory.contains(e)) || self.user.iter().any(|e| !live.user.contains(e))
     }
 
     /// Accept only complete additions still present in the corresponding store.
@@ -423,14 +435,8 @@ pub fn build_prompt(
     }
 
     // Tier 3: Daily-frozen memory snapshot (patch 0023); guest turns strip USER.md & diff notes (patch 0018).
-    let live_memory = read_memory_entries(&profile.profile_dir, "MEMORY.md");
-    let live_user = if profile.user_profile_enabled && !guest_turn {
-        read_memory_entries(&profile.profile_dir, "USER.md")
-    } else {
-        Vec::new()
-    };
-
-    let day = local_day_string(&profile.timezone);
+    let DailyPromptSnapshot { day, memory: live_memory, user: live_user } =
+        DailyPromptSnapshot::read(profile, guest_turn);
     let snap = if guest_turn {
         DailyPromptSnapshot { day: day.clone(), memory: live_memory.clone(), user: Vec::new() }
     } else {
