@@ -612,11 +612,26 @@ impl Pipeline {
 
     /// The turn started: its run id and session. The hub follows it from here (its end is not pushed: `deliver`).
     pub async fn start(&self, turn: &Turn) -> Result<(String, String), NotRun> {
+        self.start_with_card(turn, None).await
+    }
+
+    async fn start_with_card(
+        &self,
+        turn: &Turn,
+        held: Option<(&crate::app::AppState, &str)>,
+    ) -> Result<(String, String), NotRun> {
         if turn.kind.needs_credit() && self.credit_used() {
             return Err(NotRun::Credit);
         }
         let agent = &turn.agent;
         let session = self.wait_idle(turn).await?;
+        if let Some((state, id)) = held {
+            let run = crate::held_approvals::deferred::start(state, agent, &session, id, turn.options.clone())
+                .await
+                .map_err(|_| NotRun::Gone)?;
+            self.follow(agent, turn.kind, &run, &session, turn.budget);
+            return Ok((run, session));
+        }
         let prompt = with_line_rule(turn.kind, &turn.prompt);
         let text = crate::dates::now::stamped(&self.config.get(), agent, &prompt);
         let run_id = self.hermes.start_run_with(agent, &text, &session, None, turn.options.clone()).await.map_err(
@@ -826,10 +841,19 @@ impl Pipeline {
 
     /// `run`, with `started` told the run's id as soon as Hermes took the turn (card_place.rs: an answer told once).
     pub async fn run_then(&self, turn: &Turn, started: impl FnOnce(&str)) -> Result<Ran, NotRun> {
+        self.run_then_held(turn, started, None).await
+    }
+
+    pub(crate) async fn run_then_held(
+        &self,
+        turn: &Turn,
+        started: impl FnOnce(&str),
+        held: Option<(&crate::app::AppState, &str)>,
+    ) -> Result<Ran, NotRun> {
         let tip = self.tip(&turn.agent, &turn.thread).await;
         let counters = self.hermes.session(&turn.agent, &tip).await.ok();
         let before = counters.as_ref().map(|s| (tokens_of(s), TurnTokens::of_session(s))).unwrap_or_default();
-        let (run_id, session) = self.start(turn).await?;
+        let (run_id, session) = self.start_with_card(turn, held).await?;
         // a new session (`fresh`): nothing in it before
         let before = if session == tip { before } else { (0, TurnTokens::default()) };
         started(&run_id);
