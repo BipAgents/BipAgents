@@ -1061,21 +1061,54 @@ impl Threads {
 
     /// Files a background turn made (background_turn.rs), attached to the agent's message `message` whatever its words
     /// say: the timeline gives them as its attachments (`kind` from the path, as a `MEDIA:` line's).
-    pub async fn attach(&self, agent: &AgentConfig, thread: &str, message: &str, files: &[String]) {
+    pub async fn attach(&self, agent: &AgentConfig, thread: &str, message: &str, files: &[String]) -> bool {
         self.attach_with(agent, thread, message, files, &[]).await
     }
 
     /// [`Self::attach`], and the `MEDIA:` lines of `stale` files left out of the message's attachments (an older
     /// podcast's path the model wrote from memory, an earlier version of a file it made again: made_files.rs).
-    pub async fn attach_with(&self, agent: &AgentConfig, thread: &str, message: &str, files: &[String], stale: &[String]) {
+    pub async fn attach_with(
+        &self,
+        agent: &AgentConfig,
+        thread: &str,
+        message: &str,
+        files: &[String],
+        stale: &[String],
+    ) -> bool {
         let mut atts: Vec<Value> = files.iter().map(|p| timeline::file_attachment(p, None)).collect();
         atts.extend(stale.iter().map(|p| json!({"path": p, "stale": true})));
-        let sql = "INSERT INTO thread_files (agent, message_id, thread_id, files, created_at) VALUES (?, ?, ?, ?, ?) \
-                   ON CONFLICT (agent, message_id) DO UPDATE SET files = excluded.files";
+        // A direct handover and the later handback can each bring files. Merge by path
+        // inside SQLite so both orders (and a repeated delivery) keep one copy of each.
+        let sql = if self.hermes.is_rust_agent(agent) {
+            "INSERT INTO thread_files (agent, message_id, thread_id, files, created_at) VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT (agent, message_id) DO UPDATE SET files = ( \
+               SELECT json_group_array(json(value)) FROM ( \
+                 SELECT value FROM json_each(thread_files.files) \
+                 UNION ALL SELECT value FROM json_each(excluded.files) AS incoming \
+                 WHERE NOT EXISTS (SELECT 1 FROM json_each(thread_files.files) AS previous \
+                                   WHERE previous.value->>'path' = incoming.value->>'path') \
+               ) \
+             ) WHERE thread_files.thread_id = excluded.thread_id"
+        } else {
+            "INSERT INTO thread_files (agent, message_id, thread_id, files, created_at) VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT (agent, message_id) DO UPDATE SET files = excluded.files"
+        };
         let params = vec![text(&agent.name), text(message), text(thread), text(&Value::Array(atts).to_string()),
                           text(&iso(utcnow()))];
-        if let Err(exc) = self.store.run(sql, params).await {
-            tracing::warn!(agent = %agent.name, error = %format!("{exc:#}"), "files not attached to their message");
+        // Retry only the idempotent write, never the model or a tool call.
+        let result = match self.store.run_count(sql, params.clone()).await {
+            Err(_) if self.hermes.is_rust_agent(agent) => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                self.store.run_count(sql, params).await
+            }
+            result => result,
+        };
+        match result {
+            Ok(count) => count == 1,
+            Err(exc) => {
+                tracing::warn!(agent = %agent.name, error = %format!("{exc:#}"), "files not attached to their message");
+                false
+            }
         }
     }
 
@@ -1201,16 +1234,26 @@ impl Threads {
             .collect())
     }
 
-    /// The message a notification is about, once stored: the last agent message of the thread whose words are the
-    /// reply's (or start like them), else, without words, the last agent message. Waits `wait` seconds at most.
+    /// A native answer is committed before the terminal event. Check the original session
+    /// and profile even if the visible conversation has since acquired a newer segment.
+    /// Only a legacy Hermes run needs the polling and text fallback.
     pub async fn find_message(
         &self,
         agent: &AgentConfig,
         session: &str,
+        run: Option<&str>,
         words: Option<&str>,
         wait: f64,
     ) -> Option<(String, String)> {
         let thread = self.resolve(agent, session).await.ok().flatten()?;
+        if thread.agent != agent.name {
+            return None;
+        }
+        if self.hermes.is_rust_agent(agent) {
+            let rt = self.hermes.rust_runtime()?;
+            let (uid, _) = rt.stored_reply(agent, session, run?).await.ok()??;
+            return Some((thread.id, format!("m_{uid}")));
+        }
         let wanted = words.map(|w| timeline::visible(w, "x", 0).0).filter(|w| !w.is_empty());
         let head: Option<String> = wanted.as_ref().map(|w| w.chars().take(40).collect());
         let deadline = std::time::Instant::now() + Duration::from_secs_f64(wait.max(0.0));

@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS cron_jobs (
 CREATE TABLE IF NOT EXISTS watched_runs (
     agent TEXT NOT NULL,
     run_id TEXT NOT NULL,
+    reply_run TEXT,
     session_id TEXT,
     created_at TEXT NOT NULL,
     PRIMARY KEY (agent, run_id)
@@ -368,6 +369,11 @@ impl Store {
         if !has("outbox", "attachments")? {
             conn.execute_batch("ALTER TABLE outbox ADD COLUMN attachments TEXT")?;
         }
+        // A pre-upgrade watch may have been silent. Only explicitly opted-in
+        // foreground answers may be delivered after a restart.
+        if !has("watched_runs", "reply_run")? {
+            conn.execute_batch("ALTER TABLE watched_runs ADD COLUMN reply_run TEXT")?;
+        }
         // the legacy push payload a notification's row kept: never read
         if has("notifications", "legacy")? {
             conn.execute_batch("ALTER TABLE notifications DROP COLUMN legacy")?;
@@ -442,10 +448,30 @@ impl Store {
     // -- runs watched for push (survive a restart) ----------------------------------------------
 
     pub async fn remember_run(&self, agent: &str, run_id: &str, session_id: Option<&str>) -> anyhow::Result<()> {
+        self.remember_watch(agent, run_id, session_id, false).await
+    }
+
+    pub(crate) async fn remember_watch(
+        &self,
+        agent: &str,
+        run_id: &str,
+        session_id: Option<&str>,
+        recover_reply: bool,
+    ) -> anyhow::Result<()> {
         self.run(
-            "INSERT INTO watched_runs (agent, run_id, session_id, created_at) VALUES (?,?,?,?) \
-             ON CONFLICT(agent, run_id) DO UPDATE SET session_id=COALESCE(excluded.session_id, session_id)",
-            vec![text(agent), text(run_id), opt(session_id), text(&iso(utcnow()))],
+            "INSERT INTO watched_runs (agent, run_id, session_id, created_at, reply_run) VALUES (?,?,?,?,?) \
+             ON CONFLICT(agent, run_id) DO UPDATE SET session_id=COALESCE(excluded.session_id, session_id), \
+             reply_run=CASE WHEN excluded.reply_run IS NULL THEN NULL ELSE watched_runs.reply_run END",
+            vec![text(agent), text(run_id), opt(session_id), text(&iso(utcnow())), opt(recover_reply.then_some(run_id))],
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn follow_reply(&self, agent: &str, run: &str, next: &str) -> anyhow::Result<()> {
+        self.run(
+            "UPDATE watched_runs SET reply_run=? WHERE agent=? AND run_id=? AND reply_run IS NOT NULL",
+            vec![text(next), text(agent), text(run)],
         )
         .await?;
         Ok(())
@@ -490,6 +516,18 @@ impl Store {
     pub async fn purge_turn_times(&self, older_than_days: i64) -> anyhow::Result<usize> {
         let cutoff = crate::py::time_time() - older_than_days.max(0) as f64 * 86400.0;
         self.run_count("DELETE FROM turn_times WHERE ended < ?", vec![Param::Real(cutoff)]).await
+    }
+
+    /// A push reaching zero phones can still be a successful delivery (no
+    /// device, muted, or already seen). The journal is the acknowledgement.
+    pub(crate) async fn acknowledge_reply(&self, agent: &str, run_id: &str, message: &str) -> anyhow::Result<()> {
+        self.run(
+            "DELETE FROM watched_runs WHERE agent=?1 AND run_id=?2 AND EXISTS \
+             (SELECT 1 FROM notifications WHERE dedupe_key='reply:' || ?1 || ':' || ?3)",
+            vec![text(agent), text(run_id), text(message)],
+        )
+        .await?;
+        Ok(())
     }
 
     pub async fn forget_run(&self, agent: &str, run_id: &str) -> anyhow::Result<()> {

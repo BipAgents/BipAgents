@@ -751,6 +751,7 @@ pub struct SubscriptionState {
     pub session_id: Option<String>,
     /// The run's final text (run.completed), to recognise its reply.
     pub output: Option<String>,
+    pub message_uid: Option<String>,
     /// « reply ready » at its end (a background task tells its own end: jobs.py).
     pub end_push: bool,
     /// The replay backlog (`deque(maxlen=BACKLOG_EVENTS)`, consecutive deltas merged).
@@ -913,6 +914,7 @@ impl Default for SubscriptionState {
             terminal: None,
             session_id: None,
             output: None,
+            message_uid: None,
             end_push: true,
             backlog: VecDeque::new(),
             steps: None,
@@ -1270,7 +1272,7 @@ impl RunHub {
     ) -> Arc<RunSubscription> {
         let mut inner = lock(&self.inner);
         let sub = self.get_or_start(&mut inner, agent, run_id);
-        let (remember, session) = {
+        let (remember, session, recover) = {
             let mut st = lock(&sub.state);
             st.watched = true;
             if !end_push {
@@ -1281,13 +1283,13 @@ impl RunHub {
                     st.session_id = Some(s.to_string());
                 }
             }
-            (!st.finished, st.session_id.clone())
+            (!st.finished, st.session_id.clone(), st.end_push && self.hermes.is_rust_agent(agent))
         };
         drop(inner);
         if let (Some(store), true) = (self.store.clone(), remember) {
             let (name, run) = (agent.name.clone(), run_id.to_string());
             self.spawn(async move {
-                if let Err(exc) = store.remember_run(&name, &run, session.as_deref()).await {
+                if let Err(exc) = store.remember_watch(&name, &run, session.as_deref(), recover).await {
                     tracing::error!(target: "asyncio", exc = %format!("{exc:#}"), "Task exception was never retrieved");
                 }
             });
@@ -1363,6 +1365,34 @@ impl RunHub {
         sub
     }
 
+    /// Native registries are volatile. Replay only the notification for an
+    /// explicitly watched foreground answer, never the turn or its tools.
+    async fn recover_notification(
+        &self,
+        store: &Store,
+        agent: &AgentConfig,
+        run_id: &str,
+        row: &crate::store::Row,
+    ) -> anyhow::Result<()> {
+        let session = row.get("session_id").and_then(Value::as_str);
+        let attempt = row.get("reply_run").and_then(Value::as_str);
+        let runtime = self.hermes.rust_runtime().filter(|_| self.hermes.is_rust_agent(agent));
+        let (Some(rt), Some(push), Some(session), Some(attempt)) = (runtime, &self.push, session, attempt) else {
+            return store.forget_run(&agent.name, run_id).await;
+        };
+        let Some((uid, words)) = rt.stored_reply(agent, session, attempt).await? else {
+            return store.forget_run(&agent.name, run_id).await;
+        };
+        let Some(threads) = crate::threads::upgrade(&self.threads) else { return Ok(()) };
+        let Some(thread) = threads.thread_of(agent, session).await else { return Ok(()) };
+        if thread.agent != agent.name || (thread.hidden && thread.kind != "main") {
+            return store.forget_run(&agent.name, run_id).await;
+        }
+        let message = format!("m_{uid}");
+        push.notify_reply_at(&agent.name, run_id, &words, Some(session), Some(message.clone())).await;
+        store.acknowledge_reply(&agent.name, run_id, &message).await
+    }
+
     /// After a restart: watch again the runs that were watched, and rebuild what Hermes still waits for (an
     /// approval or a question asked before the restart is not replayed by its event stream, but kept in the run's
     /// status: hermes_prompts.rs `pending_requests`).
@@ -1379,9 +1409,9 @@ impl RunHub {
                 };
                 let run = match self.hermes.run(agent, &run_id).await {
                     Ok(run) => run,
-                    Err(HermesError::Http { status, .. }) => {
-                        if status == 404 || status == 410 {
-                            store.forget_run(&agent.name, &run_id).await?;
+                    Err(HermesError::Http { status: 404 | 410, .. }) => {
+                        if let Err(err) = self.recover_notification(&store, agent, &run_id, &row).await {
+                            tracing::warn!(agent = %agent.name, error = %err, "could not recover reply");
                         }
                         continue;
                     }
@@ -1419,6 +1449,17 @@ impl RunHub {
     /// A later turn the agent takes on its own (a background sub-task's result it now delivers) is *not* that
     /// reply, even within the window: it is recognised by text, the finished run's output, so it gets its push.
     pub fn followed_recently(&self, agent: &str, session_id: &str, reply: Option<&str>, within: f64) -> bool {
+        self.followed_reply(agent, session_id, reply, None, within)
+    }
+
+    pub(crate) fn followed_reply(
+        &self,
+        agent: &str,
+        session_id: &str,
+        reply: Option<&str>,
+        uid: Option<&str>,
+        within: f64,
+    ) -> bool {
         let now = crate::py::time_time();
         let squash = crate::push::pyx::squash;
         let inner = lock(&self.inner);
@@ -1435,6 +1476,15 @@ impl RunHub {
             }
             let finished_at = st.finished_at.filter(|t| *t != 0.0).unwrap_or(now);
             if finished_at <= now - within {
+                continue;
+            }
+            if let Some(uid) = uid {
+                if st.message_uid.as_deref() == Some(uid) {
+                    return true;
+                }
+                continue;
+            }
+            if self.hermes.is_rust_agent(&sub.agent) {
                 continue;
             }
             let (Some(reply), Some(output)) = (reply, st.output.as_deref()) else {
@@ -2374,6 +2424,7 @@ impl RunHub {
             let output = as_str(event.data.get("output"));
             if written.is_some() {
                 st.output = written.clone();
+                st.message_uid = as_str(event.data.get("message_uid"));
             }
             // a background task's run that never took the words passed on to it (jobs.rs `note_untaken`),
             // except on an explicit user Stop (`st.stop_asked`).
@@ -2404,14 +2455,6 @@ impl RunHub {
                     .await;
                 });
             }
-            if let Some(store) = self.store.clone() {
-                let (agent, run_id) = sub.key();
-                self.spawn(async move {
-                    if let Err(exc) = store.forget_run(&agent, &run_id).await {
-                        tracing::error!(target: "asyncio", exc = %format!("{exc:#}"), "Task exception was never retrieved");
-                    }
-                });
-            }
             if let Some(threads) = crate::threads::upgrade(&self.threads) {
                 let (agent, session) = (sub.agent.name.clone(), st.session_id.clone());
                 self.spawn(async move { threads.touch(&agent, session.as_deref(), "run").await });
@@ -2427,13 +2470,34 @@ impl RunHub {
                 let session = st.session_id.as_deref();
                 queues.run_ended(&sub.agent.name, &sub.run_id, session, kind, pending.as_deref(), stopped_at)
             });
+            let mut forget = self.store.clone();
             if let (true, Some(push)) = (st.watched && st.end_push && st.followers() == 0 && !follows, self.push.clone()) {
                 let (agent, run_id, session) = (sub.agent.name.clone(), sub.run_id.clone(), st.session_id.clone());
                 match written.filter(|o| kind == "run.completed" && !o.is_empty()) {
                     Some(output) => {
                         tracing::info!(agent = %agent, run_id = %run_id, "reply push");
+                        // A continuation or rescue can finish the original subscription.
+                        // Preserve the subscription's reference but point at the actual reply.
+                        let message = event.data.get("message_uid").and_then(Value::as_str)
+                            .filter(|_| self.hermes.is_rust_agent(&sub.agent)
+                                && event.data.get("session_id").and_then(Value::as_str) == session.as_deref())
+                            .map(|uid| format!("m_{uid}"));
+                        let store = forget.take();
+                        let attempt = as_str(event.data.get("run_id")).filter(|id| id != &run_id && message.is_some());
                         self.spawn(async move {
-                            push.notify_reply(&agent, &run_id, &output, session.as_deref()).await;
+                            if let (Some(store), Some(attempt)) = (&store, attempt) {
+                                let _ = store.follow_reply(&agent, &run_id, &attempt).await;
+                            }
+                            push.notify_reply_at(&agent, &run_id, &output, session.as_deref(), message.clone()).await;
+                            if let Some(store) = store {
+                                let ack = match message {
+                                    Some(id) => store.acknowledge_reply(&agent, &run_id, &id).await,
+                                    None => store.forget_run(&agent, &run_id).await,
+                                };
+                                if let Err(err) = ack {
+                                    tracing::warn!(error = %err, "could not acknowledge reply");
+                                }
+                            }
                         });
                     }
                     None => {
@@ -2445,6 +2509,14 @@ impl RunHub {
                         });
                     }
                 }
+            }
+            if let Some(store) = forget {
+                let (agent, run_id) = sub.key();
+                self.spawn(async move {
+                    if let Err(exc) = store.forget_run(&agent, &run_id).await {
+                        tracing::error!(error = %exc, "could not clear the run watch");
+                    }
+                });
             }
         }
     }
@@ -3518,7 +3590,8 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
             items.extend(added.iter().map(|p| crate::threads::timeline::file_attachment(p, None)));
             data.insert("attachments".into(), json!(items));
             data.insert("stale".into(), json!(stale));
-            self.attach_handed_over(sub, &written, added, stale).await;
+            let run = data.get("run_id").and_then(Value::as_str).unwrap_or(&sub.run_id);
+            self.attach_handed_over(sub, run, &written, added, stale).await;
         }
         let raw = crate::py::Dumps::new().unicode().dumps(&Value::Object(data.clone()));
         SSEEvent::new(event.r#type, data, raw)
@@ -3529,20 +3602,33 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
     /// the end comes, and a page catching up (`after=`) never gives again an item it gave, so a reply read before its
     /// files were kept stayed without them on that phone. A message Hermes has not stored yet is waited for
     /// `INLINE_WAIT` at most here, then in the background, the thread signalled once its files are kept.
-    async fn attach_handed_over(&self, sub: &Arc<RunSubscription>, written: &str, added: Vec<String>, stale: Vec<String>) {
+    async fn attach_handed_over(
+        &self,
+        sub: &Arc<RunSubscription>,
+        run: &str,
+        written: &str,
+        added: Vec<String>,
+        stale: Vec<String>,
+    ) {
         const INLINE_WAIT: f64 = 3.0;
         let (Some(threads), Some(session)) = (crate::threads::upgrade(&self.threads), lock(&sub.state).session_id.clone())
         else {
             return;
         };
         let (agent, wait) = (sub.agent.clone(), self.message_wait());
-        if let Some((thread, message)) = threads.find_message(&agent, &session, Some(written), wait.min(INLINE_WAIT)).await {
-            threads.attach_with(&agent, &thread, &message, &added, &stale).await;
+        if let Some((thread, message)) = threads.find_message(&agent, &session, Some(run), Some(written), wait.min(INLINE_WAIT)).await {
+            if !threads.attach_with(&agent, &thread, &message, &added, &stale).await && self.hermes.is_rust_agent(&agent) {
+                lock(&sub.state).end_push = false;
+            }
+            return;
+        }
+        if self.hermes.is_rust_agent(&agent) {
+            tracing::warn!(agent = %agent.name, session = %session, "no committed reply for handed-over files");
             return;
         }
         let written = written.to_string();
         self.spawn(async move {
-            match threads.find_message(&agent, &session, Some(&written), (wait - INLINE_WAIT).max(0.0)).await {
+            match threads.find_message(&agent, &session, None, Some(&written), (wait - INLINE_WAIT).max(0.0)).await {
                 Some((thread, message)) => {
                     threads.attach_with(&agent, &thread, &message, &added, &stale).await;
                     threads.touch(&agent.name, Some(&session), "files").await;

@@ -4433,6 +4433,9 @@ async fn d_n4_mid_turn_addition_cuts_final_stream_immediately_and_d_n5_stop_save
     assert_eq!(call_n.load(Ordering::SeqCst), 2, "one answer for the three clarifications");
     assert!(evs4.iter().any(|(kind, data)| kind == "model.interrupted_estimate" && data["output"] != 0));
     assert_eq!(st4.get("status"), Some(&json!("completed")));
+    let (uid, saved) = rt4.stored_reply(&agent4, &sid4, &rid4).await.unwrap().unwrap();
+    assert_eq!(st4.get("message_uid"), Some(&json!(uid)));
+    assert_eq!(saved, "Poème réécrit en haïku.");
     let deltas4: String = evs4
         .iter()
         .filter(|(k, _)| k == "message.delta")
@@ -4494,6 +4497,8 @@ async fn d_n4_mid_turn_addition_cuts_final_stream_immediately_and_d_n5_stop_save
     let (st5, _) = wait_run_events(&rt5, &rid5).await;
     s5.abort();
     assert_eq!(st5.get("status"), Some(&json!("cancelled")));
+    assert!(st5.get("message_uid").is_none());
+    assert!(rt5.stored_reply(&agent5, &sid5, &rid5).await.unwrap().is_none());
     let persisted = rt5.session_messages_page(&agent5, &sid5, 0, 50, false).unwrap();
     let assistant_texts: Vec<String> = persisted
         .iter()
@@ -4940,6 +4945,7 @@ struct ReplyPlace {
     agent: AgentConfig,
     db: StateDb,
     runtime: Arc<RustAgentRuntime>,
+    answer: Arc<Mutex<String>>,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -4951,17 +4957,34 @@ impl Drop for ReplyPlace {
 
 impl ReplyPlace {
     async fn new() -> Self {
+        Self::with_title(None).await
+    }
+
+    async fn with_title(gate: Option<Arc<tokio::sync::Notify>>) -> Self {
         let tmp = tempfile::tempdir().unwrap();
+        let answer = Arc::new(Mutex::new("Voici le résultat.".to_string()));
+        let written = answer.clone();
         let app = Router::new().route(
             "/v1/chat/completions",
-            post(|| async {
-                Response::builder()
-                    .header(header::CONTENT_TYPE, "text/event-stream")
-                    .body(Body::from(concat!(
-                        "data: {\"choices\":[{\"delta\":{\"content\":\"Voici le résultat.\"},\"finish_reason\":\"stop\"}]}\n\n",
-                        "data: [DONE]\n\n"
-                    )))
-                    .unwrap()
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let gate = gate.clone();
+                let text = written.lock().unwrap().clone();
+                async move {
+                    if body.get("stream") != Some(&json!(true)) {
+                        if let Some(gate) = gate {
+                            gate.notified().await;
+                        }
+                        return Response::builder()
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(r#"{"choices":[{"message":{"content":"Le rapport de test"}}]}"#))
+                            .unwrap();
+                    }
+                    let event = json!({"choices":[{"delta":{"content":text},"finish_reason":"stop"}]});
+                    Response::builder()
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(format!("data: {event}\n\ndata: [DONE]\n\n")))
+                        .unwrap()
+                }
             }),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4973,7 +4996,7 @@ impl ReplyPlace {
         db.ensure_session("api_uid", "bip", Some("test-model")).unwrap();
         let config = SharedConfig::new(cfg);
         let runtime = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), config.clone()));
-        Self { _tmp: tmp, config, agent, db, runtime, server }
+        Self { _tmp: tmp, config, agent, db, runtime, answer, server }
     }
 
     async fn turn(&self) -> (String, Value) {
@@ -5007,39 +5030,58 @@ impl ReplyPlace {
         let hermes = crate::hermes::HermesClient::of_place(reqwest::Client::new(), self.config.clone());
         crate::background_turn::Pipeline::new(self.config.clone(), hermes)
     }
+
+    async fn delivery(&self) -> (crate::background_turn::Pipeline, crate::store::Store, Arc<crate::threads::Threads>) {
+        use crate::{push::PushService, store::Store, threads::Threads};
+        let mut pipe = self.restarted();
+        let store = Store::open(&self.config.get().outbox.db_path).unwrap();
+        let threads = Arc::new(Threads::new(self.config.clone(), store.clone(), pipe.hermes.clone()));
+        let push = PushService::new(self.config.clone(), store.clone(), None, None, None);
+        let _ = push.threads.set(Arc::downgrade(&threads));
+        pipe.push = Some(Arc::new(push));
+        for sql in [
+            "INSERT INTO threads (id, agent, kind, created_at, updated_at) VALUES ('t_uid', 'bip', 'main', 'x', 'x')",
+            "INSERT INTO thread_segments (agent, session_id, thread_id, position, linked, added_at) \
+             VALUES ('bip', 'api_uid', 't_uid', 0, 'root', 'x')",
+        ] {
+            store.run(sql, vec![]).await.unwrap();
+        }
+        (pipe, store, threads)
+    }
 }
 
 #[tokio::test]
 async fn reply_uid_same_words_different_files_in_reverse_after_restart() {
-    use crate::{background_turn::Delivery, push::PushService, store::Store, threads::Threads};
+    reversed_replies(["Voici le résultat.", "Voici le résultat."]).await;
+}
+
+#[tokio::test]
+async fn reply_uid_common_prefix_never_steals_the_other_file() {
+    reversed_replies([
+        "Voici le résultat complet de votre demande de réservation pour mardi.",
+        "Voici le résultat complet de votre demande de réservation pour jeudi.",
+    ]).await;
+}
+
+async fn reversed_replies(answers: [&str; 2]) {
+    use crate::background_turn::Delivery;
     let place = ReplyPlace::new().await;
     let mut replies = Vec::new();
-    for file in ["first.txt", "second.txt"] {
+    for (file, answer) in ["first.txt", "second.txt"].into_iter().zip(answers) {
+        *place.answer.lock().unwrap() = answer.to_string();
         let (run, event) = place.turn().await;
         assert_eq!(event["status"], "completed", "{event}");
-        replies.push((run, file, format!("m_{}", place.uid())));
+        replies.push((run, file, format!("m_{}", place.uid()), answer));
     }
     assert_ne!(replies[0].2, replies[1].2);
-    let mut pipe = place.restarted();
-    let store = Store::open(&place.config.get().outbox.db_path).unwrap();
-    let threads = Arc::new(Threads::new(place.config.clone(), store.clone(), pipe.hermes.clone()));
-    let push = PushService::new(place.config.clone(), store.clone(), None, None, None);
-    let _ = push.threads.set(Arc::downgrade(&threads));
-    pipe.push = Some(Arc::new(push));
-    for sql in [
-        "INSERT INTO threads (id, agent, kind, created_at, updated_at) VALUES ('t_uid', 'bip', 'main', 'x', 'x')",
-        "INSERT INTO thread_segments (agent, session_id, thread_id, position, linked, added_at) \
-         VALUES ('bip', 'api_uid', 't_uid', 0, 'root', 'x')",
-    ] {
-        store.run(sql, vec![]).await.unwrap();
-    }
-    for (run, file, _) in replies.iter().rev().chain(replies.iter().take(1)) {
+    let (pipe, store, _threads) = place.delivery().await;
+    for (run, file, _, answer) in replies.iter().rev().chain(replies.iter().take(1)) {
         let delivery = Delivery {
             agent: place.agent.clone(),
             session: "api_uid".into(),
             key: format!("handback:{run}"),
             title: "Test".into(),
-            text: "Voici le résultat.".into(),
+            text: answer.to_string(),
             as_written: true,
             seen: true,
             run_id: Some(run.clone()),
@@ -5057,7 +5099,7 @@ async fn reply_uid_same_words_different_files_in_reverse_after_restart() {
         .await
         .unwrap();
     assert_eq!(rows.len(), 2, "{rows:?}");
-    for (_, file, message) in replies {
+    for (_, file, message, _) in replies {
         let row = rows.iter().find(|r| r["message_id"] == message).unwrap();
         assert_eq!(serde_json::from_str::<Value>(row["files"].as_str().unwrap()).unwrap()[0]["path"], file);
     }
@@ -5098,4 +5140,191 @@ async fn reply_uid_restart_never_borrows_a_later_answer() {
     let status = pipe.status(&place.agent, &run, "api_uid").await.unwrap();
     assert_eq!(status.output, "Voici le résultat.");
     assert!(pipe.status(&place.agent, "run_unknown", "api_uid").await.unwrap().output.is_empty());
+}
+
+#[tokio::test]
+async fn reply_uid_restart_replays_only_unacknowledged_direct_notifications() {
+    let place = ReplyPlace::new().await;
+    let (silent, _) = place.turn().await;
+    let (run, _) = place.turn().await;
+    let uid = place.uid();
+    let (pipe, store, threads) = place.delivery().await;
+    let hub = Arc::new(crate::runs::RunHub::new(pipe.hermes, pipe.push, 7200, Some(store.clone())));
+    let _ = hub.threads.set(Arc::downgrade(&threads));
+    // Losing the journal must not silently acknowledge a delivery.
+    store.run(
+        "CREATE TRIGGER reject_notice BEFORE INSERT ON notifications BEGIN SELECT RAISE(FAIL,'journal offline'); END",
+        vec![],
+    ).await.unwrap();
+    store.remember_watch("bip", "run_root", Some("api_uid"), true).await.unwrap();
+    store.follow_reply("bip", "run_root", &run).await.unwrap();
+    hub.clone().resume(place.config.get().agents.clone()).await;
+    assert_eq!(store.watched_runs(7200.0).await.unwrap().len(), 1);
+    store.run("DROP TRIGGER reject_notice", vec![]).await.unwrap();
+    // Restart twice: first before journalling, then between journalling and forgetting.
+    // The subscribed turn was completed by a continuation in the same conversation.
+    for _ in 0..2 {
+        store.remember_watch("bip", &silent, Some("api_uid"), false).await.unwrap();
+        store.remember_watch("bip", "run_root", Some("api_uid"), true).await.unwrap();
+        store.follow_reply("bip", "run_root", &run).await.unwrap();
+        hub.clone().resume(place.config.get().agents.clone()).await;
+        assert!(store.watched_runs(7200.0).await.unwrap().is_empty());
+        let rows = store.run("SELECT message_id, ref_id FROM notifications", vec![]).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["message_id"], format!("m_{uid}"));
+        assert_eq!(rows[0]["ref_id"], "run_root");
+    }
+}
+
+#[tokio::test]
+async fn reply_uid_survives_summary_and_session_change_without_crossing_threads() {
+    let place = ReplyPlace::new().await;
+    let (run, _) = place.turn().await;
+    let uid = place.uid();
+    let keep = place.db.append_message("api_uid", "user", Some("Suite"), None, None, None, None, None, None, None).unwrap();
+    place.db.compact_old_messages("api_uid", keep, "Résumé").unwrap();
+    place.db.ensure_session("api_new", "bip", None).unwrap();
+    let (pipe, store, threads) = place.delivery().await;
+    store.run(
+        "INSERT INTO thread_segments (agent,session_id,thread_id,position,linked,added_at) \
+         VALUES ('bip','api_new','t_uid',1,'moved','x')",
+        vec![],
+    ).await.unwrap();
+    let target = threads.find_message(&place.agent, "api_uid", Some(&run), None, 0.0).await.unwrap();
+    assert_eq!(target, ("t_uid".into(), format!("m_{uid}")));
+    assert!(threads.find_message(&place.agent, "api_new", Some(&run), None, 0.0).await.is_none());
+    assert!(pipe.status(&place.agent, &run, "api_new").await.unwrap().output.is_empty());
+    // Even a second profile configured to read the same physical store cannot claim this answer.
+    let mut other = place.agent.clone();
+    other.name = "other".into();
+    other.host_home = Some(place.db.path().parent().unwrap().to_string_lossy().into_owned());
+    assert!(place.runtime.stored_reply(&other, "api_uid", &run).await.unwrap().is_none());
+    threads.attach(&place.agent, "t_uid", &target.1, &["first.txt".into()]).await;
+    threads.attach(&place.agent, "t_uid", &target.1, &["second.txt".into()]).await;
+    threads.attach(&place.agent, "t_uid", &target.1, &["second.txt".into()]).await;
+    let rows = store.run("SELECT files FROM thread_files", vec![]).await.unwrap();
+    let files: Vec<Value> = serde_json::from_str(rows[0]["files"].as_str().unwrap()).unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0]["path"], "first.txt");
+    assert_eq!(files[1]["path"], "second.txt");
+}
+
+#[tokio::test]
+async fn reply_uid_committed_while_title_is_blocked_then_stopped() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let place = ReplyPlace::with_title(Some(gate.clone())).await;
+    let rt = &place.runtime;
+    let id = rt.start_run(&place.agent, json!("Mon rapport"), "api_uid", None, None, None).unwrap();
+    let mut events = rt.run_events(&id).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while rt.stored_reply(&place.agent, "api_uid", &id).await.unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("answer already committed while the title waits");
+    assert_eq!(rt.get_run(&id).unwrap()["status"], "running");
+    rt.stop_run(&id).unwrap();
+    gate.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(ev)) = events.next().await {
+            if ev.r#type == "run.cancelled" {
+                assert!(ev.data.get("message_uid").is_none());
+                return;
+            }
+        }
+        panic!("no stop event");
+    })
+    .await
+    .unwrap();
+    assert!(rt.stored_reply(&place.agent, "api_uid", &id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn reply_uid_refused_files_retry_only_the_delivery() {
+    let place = ReplyPlace::new().await;
+    let (run, _) = place.turn().await;
+    let (pipe, store, _threads) = place.delivery().await;
+    let delivery = crate::background_turn::Delivery {
+        agent: place.agent.clone(),
+        session: "api_uid".into(),
+        key: "handback:test".into(),
+        title: "Test".into(),
+        text: "Voici le résultat.".into(),
+        as_written: true,
+        seen: true,
+        run_id: Some(run),
+        notify: true,
+        files: vec!["plan.txt".into()],
+    };
+    store.run(
+        "CREATE TRIGGER reject_files BEFORE INSERT ON thread_files BEGIN SELECT RAISE(FAIL,'disk full'); END",
+        vec![],
+    ).await.unwrap();
+    assert!(!pipe.deliver(&delivery).await);
+    assert!(store.run("SELECT * FROM notifications", vec![]).await.unwrap().is_empty());
+    store.run("DROP TRIGGER reject_files", vec![]).await.unwrap();
+    place.server.abort();
+    assert!(pipe.deliver(&delivery).await);
+    assert!(pipe.deliver(&delivery).await);
+    let rows = store.run("SELECT * FROM notifications JOIN thread_files USING(message_id)", vec![]).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["message_id"], format!("m_{}", place.uid()));
+}
+
+#[tokio::test]
+async fn reply_uid_hidden_work_never_points_into_the_private_thread() {
+    let place = ReplyPlace::new().await;
+    let (run, _) = place.turn().await;
+    let (pipe, store, _threads) = place.delivery().await;
+    store.run(
+        "UPDATE threads SET hidden=1, kind='task' WHERE id='t_uid'",
+        vec![],
+    ).await.unwrap();
+    store.run(
+        "INSERT INTO threads (id,agent,kind,created_at,updated_at) VALUES ('t_main','bip','main','x','x')",
+        vec![],
+    ).await.unwrap();
+    let message = format!("m_{}", place.uid());
+    pipe.push.unwrap().notify_reply_at("bip", &run, "Test", Some("api_uid"), Some(message)).await;
+    let rows = store.run("SELECT message_id, thread_id FROM notifications", vec![]).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["thread_id"], "t_main");
+    assert!(rows[0]["message_id"].is_null());
+}
+
+#[tokio::test]
+async fn reply_uid_direct_stream_uses_the_attempt_that_made_each_page() {
+    let mut place = ReplyPlace::new().await;
+    let live = crate::hermes::HermesClient::of_place(reqwest::Client::new(), place.config.clone());
+    place.runtime = live.rust_runtime().unwrap().clone();
+    let (pipe, store, threads) = place.delivery().await;
+    let hub = Arc::new(crate::runs::RunHub::new(live, pipe.push, 7200, Some(store.clone())));
+    let _ = hub.threads.set(Arc::downgrade(&threads));
+    let mut replies = Vec::new();
+    for page in ["/bipagents/pages/bip/first.html", "/bipagents/pages/bip/second.html"] {
+        let (run, _) = place.turn().await;
+        crate::made_files::MADE.note("bip", page, Some(&run), crate::py::time_time());
+        replies.push((run, format!("m_{}", place.uid()), page));
+    }
+    place.server.abort();
+    for (run, id, page) in replies.iter().rev() {
+        hub.watch(&place.agent, run, Some("api_uid"), true);
+        let row = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let rows = store.run(
+                    "SELECT message_id,ref_id,files FROM notifications JOIN thread_files USING(agent,message_id,thread_id)",
+                    vec![],
+                ).await.unwrap();
+                if let Some(row) = rows.into_iter().find(|r| r["ref_id"] == run.as_str()) {
+                    return row;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(row["message_id"], id.as_str());
+        let attached: Vec<Value> = serde_json::from_str(row["files"].as_str().unwrap()).unwrap();
+        assert_eq!(attached.len(), 1);
+        assert_eq!(attached[0]["path"], *page);
+    }
 }

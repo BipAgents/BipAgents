@@ -684,6 +684,12 @@ impl Pipeline {
     pub async fn status(&self, agent: &AgentConfig, run_id: &str, session: &str) -> Option<End> {
         match self.hermes.run(agent, run_id).await {
             Ok(run) => {
+                if self.hermes.is_rust_agent(agent)
+                    && (run.get("session_id").and_then(Value::as_str) != Some(session)
+                        || run.get("agent").and_then(Value::as_str) != Some(agent.name.as_str()))
+                {
+                    return Some(End { status: "gone".into(), ..End::default() });
+                }
                 let status = tk::str_or_empty(run.get("status"));
                 let text = |k: &str| run.get(k).and_then(Value::as_str).unwrap_or("").to_string();
                 crate::jobs::TERMINAL.contains(&status.as_str()).then(|| End {
@@ -692,6 +698,13 @@ impl Pipeline {
                     usage: run.get("usage").cloned(),
                     status,
                 })
+            }
+            // On a restart the native registry is empty. A missing row is not a
+            // successful turn; a transient database error should be polled again.
+            Err(HermesError::Http { status: 404 | 410, .. }) if self.hermes.is_rust_agent(agent) => {
+                let stored = self.hermes.rust_runtime()?.stored_reply(agent, session, run_id).await.ok()?;
+                let output = stored.map(|(_, text)| text).unwrap_or_default();
+                Some(End { status: "gone".into(), output, ..End::default() })
             }
             // Hermes restarted, or forgot the run long after it ended: its conversation's last reply
             Err(HermesError::Http { status: 404 | 410, .. }) => {
@@ -929,17 +942,31 @@ impl Pipeline {
         }
         let notify = d.notify && !repeat;
         if d.as_written {
-            if let (Some(threads), false) = (self.threads(), d.files.is_empty()) {
+            let native = self.hermes.is_rust_agent(agent);
+            let mut stored = None;
+            if let Some(threads) = self.threads().filter(|_| native || !d.files.is_empty()) {
                 let wait = self.config.get().push_message_wait_seconds;
-                match threads.find_message(agent, &d.session, Some(&d.text), wait).await {
-                    Some((thread, message)) => threads.attach(agent, &thread, &message, &d.files).await,
-                    None => tracing::warn!(target: "bipbridge::background_turn", agent = %agent.name,
-                        session = %d.session, "the work's files not attached: its message not found"),
+                match threads.find_message(agent, &d.session, d.run_id.as_deref(), Some(&d.text), wait).await {
+                    Some((thread, message)) => {
+                        if !d.files.is_empty() && !threads.attach(agent, &thread, &message, &d.files).await && native {
+                            return false;
+                        }
+                        if native {
+                            stored = Some(message);
+                        }
+                    }
+                    None => {
+                        tracing::warn!(target: "bipbridge::background_turn", agent = %agent.name,
+                            session = %d.session, "work's message not found");
+                        if native {
+                            return false;
+                        }
+                    }
                 }
             }
             if let (true, Some(push)) = (notify, &self.push) {
                 let run = d.run_id.clone().unwrap_or_else(|| format!("session:{}", d.session));
-                push.notify_reply(&agent.name, &run, &said, Some(&d.session)).await;
+                push.notify_reply_at(&agent.name, &run, &said, Some(&d.session), stored).await;
             } else if let Some(threads) = self.threads() {
                 threads.touch(&agent.name, Some(&d.session), "run").await;
             }

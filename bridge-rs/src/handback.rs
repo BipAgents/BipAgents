@@ -956,7 +956,8 @@ pub async fn deliver(pipeline: &Pipeline, request: &Request) -> Outcome {
         Err(why) => Err(why),
         Ok(()) => pipeline.run_then(&turn, joined).await.map_err(|why| why.to_string()),
     };
-    let outcome = match ran {
+    let delivered;
+    let mut outcome = match ran {
         Ok(ran) if ran.answered() && crate::background_turn::is_silent(&ran.text) && request.brief.is_some() => {
             // never fully silent for a task: its one line, the result's subject and files, as the agent's message
             tracing::info!(agent = %agent.name, session = %request.session, "handback: superseded, its one line sent");
@@ -973,20 +974,20 @@ pub async fn deliver(pipeline: &Pipeline, request: &Request) -> Outcome {
                 notify: false,
                 files: request.links.clone(),
             };
-            pipeline.deliver(&delivery).await;
+            delivered = pipeline.deliver(&delivery).await;
             Outcome { by_agent: true, text, tokens: ran.tokens, split: ran.split, why: Some("superseded".into()), superseded: true }
         }
         Ok(ran) if ran.answered() && newer.messages > 0 && crate::background_turn::is_silent(&ran.text) => {
             // the agent's later answers covered it: nothing lands (the work's report stays in its own place)
             tracing::info!(agent = %agent.name, session = %request.session, "handback: superseded by newer messages");
-            Outcome {
+            return Outcome {
                 by_agent: true,
                 text: String::new(),
                 tokens: ran.tokens,
                 split: ran.split,
                 why: Some("superseded".into()),
                 superseded: true,
-            }
+            };
         }
         Ok(ran) if ran.answered() => {
             let delivery = Delivery {
@@ -1001,7 +1002,7 @@ pub async fn deliver(pipeline: &Pipeline, request: &Request) -> Outcome {
                 notify: true,
                 files: request.links.clone(),
             };
-            pipeline.deliver(&delivery).await;
+            delivered = pipeline.deliver(&delivery).await;
             Outcome { by_agent: true, text: ran.text, tokens: ran.tokens, split: ran.split, why: None, superseded: false }
         }
         ran => {
@@ -1042,12 +1043,17 @@ pub async fn deliver(pipeline: &Pipeline, request: &Request) -> Outcome {
                 notify: true,
                 files: request.links.clone(),
             };
-            pipeline.deliver(&delivery).await;
+            delivered = pipeline.deliver(&delivery).await;
             Outcome { by_agent: false, text, tokens, split, why: Some(why), superseded: false }
         }
     };
-    tracing::info!(agent = %agent.name, session = %request.session, by_agent = outcome.by_agent,
-        tokens = outcome.tokens, "handback delivered");
+    if delivered {
+        tracing::info!(agent = %agent.name, session = %request.session, by_agent = outcome.by_agent,
+            tokens = outcome.tokens, "handback delivered");
+    } else {
+        tracing::warn!(agent = %agent.name, session = %request.session, "handback delivery failed");
+        outcome.why.get_or_insert_with(|| "delivery failed".into());
+    }
     outcome
 }
 

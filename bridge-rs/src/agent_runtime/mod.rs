@@ -109,6 +109,7 @@ struct RunState {
     execution_generation: u64,
     status: String,
     output: String,
+    message_uid: Option<String>,
     error: Option<String>,
     events: Vec<SSEEvent>,
     terminal: bool,
@@ -135,6 +136,9 @@ impl RunState {
         m.insert("status".into(), json!(self.status));
         m.insert("session_id".into(), json!(self.session_id));
         m.insert("output".into(), json!(self.output));
+        if let Some(uid) = &self.message_uid {
+            m.insert("message_uid".into(), json!(uid));
+        }
         m.insert("admission_id".into(), json!(self.admission_id));
         m.insert("execution_generation".into(), json!(self.execution_generation));
         if let Some(err) = &self.error {
@@ -203,6 +207,21 @@ impl RunHandle {
         self.notify.notify_waiters();
     }
 
+    /// Keep a failed write's words in the run, but never announce a delivery or
+    /// start the model (and its tools) again to reconstruct them.
+    fn finish_reply(&self, stored: rusqlite::Result<Option<String>>, output: String, usage: &CallUsage) {
+        match stored {
+            Ok(uid) => {
+                self.state.lock().unwrap_or_else(|e| e.into_inner()).message_uid = uid;
+                self.set_terminal("completed", output, None, usage);
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "could not save the reply");
+                self.set_terminal("failed", output, Some("reply_storage_failed".into()), usage);
+            }
+        }
+    }
+
     fn set_terminal(&self, status: &str, output: String, error: Option<String>, usage: &CallUsage) {
         let pending_steer = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -230,6 +249,9 @@ impl RunHandle {
             };
             let mut d = Map::new();
             d.insert("output".into(), json!(output));
+            if let Some(uid) = &st.message_uid {
+                d.insert("message_uid".into(), json!(uid));
+            }
             d.insert("status".into(), json!(status));
             if let Some(err) = error {
                 d.insert("error".into(), json!(err));
@@ -592,6 +614,7 @@ impl RustAgentRuntime {
                 execution_generation: 1,
                 status: "running".into(),
                 output: String::new(),
+                message_uid: None,
                 error: None,
                 events: Vec::new(),
                 terminal: false,
@@ -793,6 +816,22 @@ impl RustAgentRuntime {
         let cfg = self.config.get();
         let (profile_dir, _) = resolve_profile_dir(&cfg, agent);
         StateDb::open(&profile_dir).map_err(|e| HermesError::Decode(format!("state.db open failed: {e}")))
+    }
+
+    /// Reconcile against the profile's actual message, even after losing the in-memory run registry.
+    pub(crate) async fn stored_reply(
+        &self,
+        agent: &AgentConfig,
+        session: &str,
+        run: &str,
+    ) -> anyhow::Result<Option<(String, String)>> {
+        let uid = StateDb::reply_uid(&agent.name, session, run);
+        let (profile, _) = resolve_profile_dir(&self.config.get(), agent);
+        let session = session.to_owned();
+        tokio::task::spawn_blocking(move || {
+            Ok(StateDb::read_reply(&profile, &session, &uid)?.map(|words| (uid, words)))
+        })
+        .await?
     }
 
     pub fn list_sessions(
@@ -1014,6 +1053,7 @@ impl RustAgentRuntime {
                 execution_generation: 1,
                 status: "running".into(),
                 output: String::new(),
+                message_uid: None,
                 error: None,
                 events: Vec::new(),
                 terminal: false,
@@ -1495,6 +1535,10 @@ impl RustAgentRuntime {
             }
         }
 
+        let reply_uid = || {
+            let st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
+            StateDb::reply_uid(&st.agent_name, &st.session_id, &st.run_id)
+        };
         let (mut estimated_input, mut estimated_output) = (0usize, 0usize);
         for _step in 0..profile.model.max_turns {
             if handle.cancelled.load(Ordering::SeqCst) {
@@ -1601,21 +1645,17 @@ impl RustAgentRuntime {
                     let _ = db.deactivate_from(&session_id, user_row_id);
                 }
                 let refusal = "Ce message a été refusé par le filtre de sécurité du modèle.";
-                let _ = db.append_message(
+                let stored = db.append_reply(
                     &session_id,
-                    "assistant",
-                    Some(refusal),
-                    None,
-                    None,
-                    None,
-                    None,
+                    reply_uid(),
+                    refusal,
                     Some("content_filter"),
                     None,
                     Some("content_refused"),
                 );
                 self.record_real_turn_ok(&agent.name);
                 settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::from_secs(2)).await;
-                handle.set_terminal("completed", refusal.into(), None, &usage_tracker.snapshot());
+                handle.finish_reply(stored.map(Some), refusal.into(), &usage_tracker.snapshot());
                 return;
             }
 
@@ -1644,24 +1684,20 @@ impl RustAgentRuntime {
                     return;
                 }
                 final_output = resp.content.trim().to_string();
-                if !final_output.is_empty() {
-                    let _ = db.append_message(
-                        &session_id,
-                        "assistant",
-                        Some(&final_output),
-                        None,
-                        None,
-                        None,
-                        None,
-                        if resp.interrupted_by_steer { Some("interrupted_by_steer") } else { resp.finish_reason.as_deref() },
-                        (!resp.reasoning.is_empty()).then_some(resp.reasoning.as_str()),
-                        None,
-                    );
-                }
+                let reasoning = (!resp.reasoning.is_empty()).then_some(resp.reasoning.as_str());
+                let fragment = |finish: &str| {
+                    if !final_output.is_empty() {
+                        let _ = db.append_message(
+                            &session_id, "assistant", Some(&final_output), None, None, None, None,
+                            Some(finish), reasoning, None,
+                        );
+                    }
+                };
                 // 1.3 (11-12g + D-n4): if the user sent a clarification while this reply was streaming,
                 // `chat_with_resilience_interruptible` cut the first reply stream immediately; now fold the
                 // clarification directly into the SAME turn for a coherent answer!
                 if resp.interrupted_by_steer {
+                    fragment("interrupted_by_steer");
                     handle.gather_additions().await;
                     if handle.cancelled.load(Ordering::SeqCst) {
                         settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::ZERO).await;
@@ -1671,6 +1707,9 @@ impl RustAgentRuntime {
                 }
                 if _step + 1 < profile.model.max_turns {
                     if let Some(steer) = drain_user_clarification(&handle) {
+                        if !resp.interrupted_by_steer {
+                            fragment("interrupted_by_steer");
+                        }
                         if !final_output.is_empty() {
                             let mut sep = Map::new();
                             sep.insert("delta".into(), json!("\n\n"));
@@ -1694,16 +1733,30 @@ impl RustAgentRuntime {
                         continue;
                     }
                 }
-                // Title ran concurrently with the LLM turn; wait briefly only if still finishing so its usage is
-                // recorded BEFORE `run.completed`! Any clarification arriving right at the end of the turn is
-                // atomically attached as `pending_steer` in `run.completed` so `msg_queue` immediately runs it.
+                // At the turn limit keep the unconsumed words as pending_steer.
+                // A cut stream is never the final answer.
+                if resp.interrupted_by_steer {
+                    settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::ZERO).await;
+                    handle.set_terminal("interrupted", final_output, None, &usage_tracker.snapshot());
+                    return;
+                }
+                // Persist before waiting for a slow title. A reload or restart during
+                // that wait must already see the answer and be able to recover it.
+                let stored = (!final_output.is_empty())
+                    .then(|| db.append_reply(&session_id, reply_uid(), &final_output, resp.finish_reason.as_deref(), reasoning, None))
+                    .transpose();
                 self.record_real_turn_ok(&agent.name);
                 settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::from_secs(6)).await;
                 if handle.cancelled.load(Ordering::SeqCst) {
+                    if let Ok(Some(uid)) = &stored {
+                        if let Err(err) = db.cancel_reply(&session_id, uid) {
+                            tracing::warn!(error = %err, "could not mark the saved reply stopped");
+                        }
+                    }
                     handle.set_terminal("cancelled", final_output, None, &usage_tracker.snapshot());
                     return;
                 }
-                handle.set_terminal("completed", final_output, None, &usage_tracker.snapshot());
+                handle.finish_reply(stored, final_output, &usage_tracker.snapshot());
                 return;
             }
 

@@ -325,7 +325,7 @@ impl PushService {
         if let (None, Some(threads), Some(agent)) = (&event.room, &threads, &agent) {
             if let (true, Some(session)) = (event.wait, &event.session) {
                 let wait = config.push_message_wait_seconds;
-                if let Some((t, m)) = threads.find_message(agent, session, event.text.as_deref(), wait).await {
+                if let Some((t, m)) = threads.find_message(agent, session, event.ref_id.as_deref(), event.text.as_deref(), wait).await {
                     resolved = Some(t);
                     found = Some(m);
                 }
@@ -400,6 +400,9 @@ impl PushService {
                         if let Ok(shown) = threads.shown_thread(agent, session).await {
                             resolved = Some(shown.id);
                             found = None;
+                            if event.kind == Kind::Reply {
+                                event.message = None;
+                            }
                         }
                     }
                 }
@@ -485,7 +488,12 @@ impl PushService {
                 tracing::info!(agent = %event.agent, kind = kind, key = %key, "notification already sent");
                 return 0;
             }
-            Err(exc) => tracing::error!(exc = %format!("{exc:#}"), "notification not journaled"),
+            Err(exc) => {
+                tracing::error!(exc = %format!("{exc:#}"), "notification not journaled");
+                if event.kind == Kind::Reply && event.message.is_some() {
+                    return 0; // leave the watch unacknowledged, never send a duplicate on resume
+                }
+            }
         }
         pointer.badge = crate::notifications::unread_total(&self.store).await.unwrap_or(0);
         let built = event.push(&pointer);
@@ -660,9 +668,24 @@ impl PushService {
     /// them is one notification (its message's id).
     /// Its words only, never a reply's hidden spoken version (spoken.rs), whoever sends it.
     pub async fn notify_reply(&self, agent: &str, run_id: &str, text: &str, session_id: Option<&str>) -> usize {
+        self.notify_reply_at(agent, run_id, text, session_id, None).await
+    }
+
+    /// The message id comes only from the committed answer in this conversation.
+    pub(crate) async fn notify_reply_at(
+        &self,
+        agent: &str,
+        run_id: &str,
+        text: &str,
+        session_id: Option<&str>,
+        message: Option<String>,
+    ) -> usize {
         let text = crate::spoken::strip(text);
-        self.notify(agent, Notice::Reply { run_id: run_id.into(), text, session_id: own(session_id) })
-            .await
+        let notice = Notice::Reply { run_id: run_id.into(), text, session_id: own(session_id) };
+        let Some(mut event) = notice.event(agent, &self.context(agent)) else { return 0 };
+        event.wait = message.is_none();
+        event.message = message;
+        self.emit(event).await
     }
 
     /// An agent answered in a group discussion (rooms.rs): « <agent> · <room> »; tapping opens the discussion on its

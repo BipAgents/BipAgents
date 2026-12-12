@@ -107,6 +107,10 @@ pub fn message_text(message: &Dict) -> String {
 /// podcast's synthesis takes minutes, so such a comment would otherwise look final). Hermes' « (empty) »
 /// placeholder of a reply without words is no answer (hermes_rows.rs): never pushed as one.
 pub fn final_reply(messages: &[Dict]) -> Option<String> {
+    final_answer(messages).map(|(text, _)| text)
+}
+
+fn final_answer(messages: &[Dict]) -> Option<(String, &Dict)> {
     for message in messages.iter().rev() {
         if lowered(message, "role") == "assistant" {
             if message.get("tool_calls").map(crate::py::truthy).unwrap_or(false) {
@@ -114,7 +118,7 @@ pub fn final_reply(messages: &[Dict]) -> Option<String> {
             }
             let text = message_text(message);
             if !crate::hermes_rows::empty_reply(&text) {
-                return Some(text);
+                return Some((text, message));
             }
             continue; // empty assistant message, or Hermes' placeholder
         }
@@ -397,16 +401,24 @@ impl CronWatcher {
     /// The Bot Chat's final reply, pushed once it stops changing (unless the app shows it).
     async fn bot_chat_reply(&self, agent: &AgentConfig, sid: &str, key: &str, first: bool, messages: &[Dict]) {
         self.check_report(agent, sid, messages, first).await;
-        let reply = final_reply(messages);
+        let Some((reply, row)) = final_answer(messages) else { return };
+        let uid = if self.hermes.is_rust_agent(agent) {
+            if matches!(row.get("finish_reason").and_then(Value::as_str), Some("cancelled" | "interrupted_by_steer")) {
+                return;
+            }
+            row.get("message_uid").and_then(Value::as_str)
+        } else {
+            None
+        };
         {
+            // Different answers can use exactly the same words.
+            let reply = uid.unwrap_or(&reply).to_owned();
             let mut st = lock(&self.state);
             let key = key.to_string();
-            let Some(reply) = reply.clone().filter(|_| !first) else {
-                if let Some(reply) = reply {
-                    st.bot_last.insert(key, reply); // baseline: what is already there was seen (or is old)
-                }
+            if first {
+                st.bot_last.insert(key, reply);
                 return;
-            };
+            }
             if st.bot_last.get(&key) == Some(&reply) {
                 st.bot_candidate.remove(&key);
                 return;
@@ -418,9 +430,8 @@ impl CronWatcher {
             st.bot_candidate.remove(&key);
             st.bot_last.insert(key, reply);
         }
-        let reply = reply.unwrap_or_default();
         if let Some(hub) = &self.hub {
-            if hub.followed_recently(&agent.name, sid, Some(&reply), 600.0) {
+            if hub.followed_reply(&agent.name, sid, Some(&reply), uid, 600.0) {
                 return; // the app followed this turn: shown live or pushed as « reply ready »
             }
         }
@@ -434,7 +445,8 @@ impl CronWatcher {
         }
         if let (Some(push), Some(reply)) = (&self.push, crate::background_turn::told(&reply)) {
             tracing::info!(agent = %agent.name, session = %sid, chars = pyx::len(&reply), "bot chat push");
-            push.notify_reply(&agent.name, &format!("session:{sid}"), &reply, Some(sid)).await;
+            let message = uid.map(|u| format!("m_{u}"));
+            push.notify_reply_at(&agent.name, &format!("session:{sid}"), &reply, Some(sid), message).await;
         }
     }
 

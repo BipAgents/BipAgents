@@ -954,6 +954,53 @@ impl StateDb {
         Ok(deleted_target)
     }
 
+    /// One final answer per attempt. Its random run nonce is scoped to the profile and
+    /// session so a restart can recover the exact committed row without changing Hermes'
+    /// schema, consulting the model again or looking at a later answer. Intermediate
+    /// messages (tool calls, interrupted fragments) keep independent random UIDs.
+    pub(super) fn reply_uid(agent: &str, session: &str, run: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(json!([agent, session, run]).to_string());
+        format!("msg_{}", hex::encode(&digest[..16]))
+    }
+
+    pub(super) fn read_reply(profile: &Path, session: &str, uid: &str) -> rusqlite::Result<Option<String>> {
+        let conn = Connection::open_with_flags(profile.join("state.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.query_row(
+            "SELECT content FROM messages WHERE session_id=?1 AND message_uid=?2 AND role='assistant'
+             AND (active=1 OR compacted=1) AND COALESCE(_compressed_summary,0)=0
+             AND tool_calls IS NULL AND content IS NOT NULL AND COALESCE(display_kind,'') != 'hidden'
+             AND COALESCE(finish_reason,'') NOT IN ('cancelled', 'interrupted_by_steer')
+             ORDER BY id DESC LIMIT 1",
+            params![session, uid],
+            |r| r.get(0),
+        )
+        .optional()
+    }
+
+    /// Keep a streamed answer visible, but never recover a user-stopped turn as a success.
+    pub(super) fn cancel_reply(&self, session: &str, uid: &str) -> rusqlite::Result<()> {
+        self.conn()?.execute(
+            "UPDATE messages SET finish_reason='cancelled' WHERE session_id=?1 AND message_uid=?2 AND role='assistant'",
+            params![session, uid],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn append_reply(
+        &self,
+        session: &str,
+        uid: String,
+        words: &str,
+        finish: Option<&str>,
+        reasoning: Option<&str>,
+        display: Option<&str>,
+    ) -> rusqlite::Result<String> {
+        self.insert_message(session, "assistant", Some(words), None, None, None, None, finish, reasoning, display, &uid)?;
+        Ok(uid)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn append_message(
         &self,
@@ -968,10 +1015,30 @@ impl StateDb {
         reasoning: Option<&str>,
         display_kind: Option<&str>,
     ) -> rusqlite::Result<i64> {
+        self.insert_message(
+            session_id, role, content, api_content, tool_call_id, tool_calls, tool_name, finish_reason, reasoning,
+            display_kind, &format!("msg_{}", uuid::Uuid::new_v4().simple()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_message(
+        &self,
+        session_id: &str,
+        role: &str,
+        content: Option<&str>,
+        api_content: Option<&str>,
+        tool_call_id: Option<&str>,
+        tool_calls: Option<&Value>,
+        tool_name: Option<&str>,
+        finish_reason: Option<&str>,
+        reasoning: Option<&str>,
+        display_kind: Option<&str>,
+        uid: &str,
+    ) -> rusqlite::Result<i64> {
         let conn = self.conn()?;
         let tx = conn.unchecked_transaction()?;
         let now = now_unix();
-        let uid = format!("msg_{}", uuid::Uuid::new_v4().simple());
         let tc_json = tool_calls.map(|v| serde_json::to_string(v).unwrap_or_default());
         let next_order: i64 = tx
             .query_row(
@@ -980,7 +1047,7 @@ impl StateDb {
                 |r| r.get(0),
             )
             .unwrap_or(1);
-        tx.execute(
+        let inserted = tx.execute(
             "INSERT INTO messages (session_id, role, content, api_content, tool_call_id, tool_calls, tool_name,
                                    timestamp, finish_reason, reasoning, active, compacted, display_kind, display_order, message_uid)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, 0, ?11, ?12, ?13)",
@@ -1000,6 +1067,9 @@ impl StateDb {
                 uid
             ],
         )?;
+        if inserted != 1 {
+            return Err(rusqlite::Error::StatementChangedRows(inserted));
+        }
         let row_id = tx.last_insert_rowid();
         let tc_inc: i64 = if role == "tool" { 1 } else { 0 };
         tx.execute(
