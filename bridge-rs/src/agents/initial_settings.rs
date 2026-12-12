@@ -6,6 +6,7 @@ pub(super) struct Settings {
     pub client_id: String,
     category: String,
     color: Option<String>,
+    group: Option<String>,
 }
 
 pub(super) fn request(config: &Config, body: &NewAgent) -> ApiResult<Option<Settings>> {
@@ -31,7 +32,10 @@ pub(super) fn request(config: &Config, body: &NewAgent) -> ApiResult<Option<Sett
         return Err(invalid());
     }
     let client_id = body.client_id.clone().ok_or_else(invalid)?;
-    Ok(Some(Settings { client_id, category: look.category, color: look.color.map(|c| c.to_ascii_uppercase()) }))
+    Ok(Some(Settings {
+        client_id, category: look.category, color: look.color.map(|c| c.to_ascii_uppercase()),
+        group: body.group.clone().filter(|g| !g.trim().is_empty()),
+    }))
 }
 
 fn conflict() -> HttpError {
@@ -113,71 +117,41 @@ fn apply(config: &Config, agent: &AgentConfig, category: &str) -> anyhow::Result
     Ok(())
 }
 
-/// Called under agents_admin::LOCK, after checking the persistent receipt.
-pub(super) async fn create(
-    shared: &SharedConfig,
-    body: &NewAgent,
-    settings: &Settings,
-    run: &Run,
-) -> anyhow::Result<AgentConfig> {
-    let config = shared.get();
-    check_room(&config)?;
-    let plan = plan_agent(&config, body)?;
-    let id = &plan.profile;
-    anyhow::ensure!(crate::agent_runtime::is_enabled(Some(&config), id), "native profile required");
-    let _making = Making::hold(std::slice::from_ref(id));
-    let mut agent = hub_agent(&config, id, &plan.name, &crate::py::token_urlsafe(32));
-    agent.category = Some(settings.category.clone());
-    agent.color = settings.color.clone();
-    let roleless = body.custom.as_ref().is_some_and(|c| c.role.trim().is_empty());
-    if roleless {
-        crate::guide::mark_roleless(&config, id)?;
+impl Settings {
+    pub(super) fn appearance(&self, agent: &mut AgentConfig) {
+        agent.category = Some(self.category.clone());
+        agent.color = self.color.clone();
     }
-    crate::notebook::news::start(&config, id, crate::py::time_time());
-    let result = async {
-        prepare_profile(shared, &plan, &agent, run, false).await?;
-        ensure_rust_served(&config, &agent, true)?;
-        let agent = with_browser(&config, agent, run).await;
-        let agent = mount_uploads(shared, &agent, run, false).await?;
-        // Only this snapshot sees the new agent until the profile is ready.
-        let mut next = Config::clone(&shared.get());
-        next.agents.insert(id.clone(), agent.clone());
-        crate::agent_tools::register(&next, &agent, run).await?;
-        crate::profile_files::reconcile(&next, &agent)?;
-        apply(&next, &agent, &settings.category)?;
-        anyhow::ensure!(intact(&next, &agent), "incomplete profile");
-        if let Some(group) = body.group.as_deref().filter(|g| !g.trim().is_empty()) {
-            crate::agent_groups::set_group(&next, id, group)?;
+
+    pub(super) fn apply_to(&self, next: &Config, agent: &AgentConfig) -> anyhow::Result<()> {
+        crate::profile_files::reconcile(next, agent)?;
+        apply(next, agent, &self.category)?;
+        anyhow::ensure!(intact(next, agent), "incomplete profile");
+        if let Some(group) = &self.group {
+            crate::agent_groups::set_group(next, &agent.name, group)?;
         }
+        Ok(())
+    }
+
+    pub(super) fn publish(&self, shared: &SharedConfig, agent: &AgentConfig) -> anyhow::Result<()> {
+        let config = shared.get();
+        let id = &agent.name;
+        anyhow::ensure!(!config.agents.contains_key(id), "profile already published");
         let mut kept = vec![
-            format!("category = {}", q(&settings.category)),
-            format!("lab_form_id = {}", q(&settings.client_id)),
+            format!("category = {}", q(&self.category)),
+            format!("lab_form_id = {}", q(&self.client_id)),
         ];
-        if let Some(color) = &settings.color {
+        if let Some(color) = &self.color {
             kept.push(format!("color = {}", q(color)));
         }
-        crate::config::update_source(source(&next)?, |text| {
-            let mut out = with_agent(text, &agent, &kept);
-            out.push_str(&format!("\n[lab_manual.{}]\nagent = {}\n", q(&settings.client_id), q(id)));
+        crate::config::update_source(source(&config)?, |text| {
+            let mut out = with_agent(text, agent, &kept);
+            out.push_str(&format!("\n[lab_manual.{}]\nagent = {}\n", q(&self.client_id), q(id)));
             Ok(out)
         })?;
         shared.put_agent(agent.clone());
-        Ok::<_, anyhow::Error>(agent)
+        Ok(())
     }
-    .await;
-    if result.is_err() {
-        if roleless {
-            crate::guide::forget(&config, id);
-        }
-        crate::notebook::news::forget(&config, id);
-        discard_unfinished(&shared.get(), id, run).await;
-    }
-    let agent = result?;
-    let _ = std::fs::remove_file(profile_folder(&config, &agent).join(MAKING_MARK));
-    crate::guide::refresh(&shared.get());
-    let before = crate::rules_live::offered_now(&config);
-    crate::rules_live::agents_changed(&shared.get(), run, &before).await;
-    Ok(agent)
 }
 
 #[cfg(test)]
