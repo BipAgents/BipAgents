@@ -4982,10 +4982,12 @@ fn model_usage_keeps_the_session_and_logs_a_broken_breakdown() {
     let path = tmp.path().join("usage.log");
     let log = tracing_subscriber::fmt().with_writer(Mutex::new(std::fs::File::create(&path).unwrap())).finish();
     tracing::subscriber::with_default(log, || {
-        db.add_usage_for_model(&session, "main", 800, 12, 0, 0, 0).unwrap();
+        for _ in 0..5 {
+            db.clone().add_usage_for_model(&session, "main", 800, 12, 0, 0, 0).unwrap();
+        }
     });
     let saved = db.get_session(&session).unwrap().unwrap();
-    assert_eq!(saved["api_call_count"], 1);
-    assert_eq!(saved["input_tokens"], 800);
-    assert!(std::fs::read_to_string(path).unwrap().contains("could not record per-model usage"));
+    assert_eq!(saved["api_call_count"], 5);
+    assert_eq!(saved["input_tokens"], 4000);
+    assert_eq!(std::fs::read_to_string(path).unwrap().matches("could not record per-model usage").count(), 1);
 }

@@ -11,7 +11,8 @@ use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -368,6 +369,7 @@ pub struct StateDb {
     path: PathBuf,
     read_only: bool,
     unknown_schema_version: Option<i64>,
+    warned_model_usage: Arc<AtomicBool>,
 }
 
 impl StateDb {
@@ -376,10 +378,10 @@ impl StateDb {
         let path = profile_dir.join("state.db");
         if path.is_file() {
             if let Some(ver) = Self::detect_unknown_schema_version(&path) {
-                return Ok(Self { path, read_only: true, unknown_schema_version: Some(ver) });
+                return Ok(Self { path, read_only: true, unknown_schema_version: Some(ver), warned_model_usage: Arc::default() });
             }
         }
-        let db = Self { path, read_only: false, unknown_schema_version: None };
+        let db = Self { path, read_only: false, unknown_schema_version: None, warned_model_usage: Arc::default() };
         let conn = db.conn()?;
         conn.execute_batch(SCHEMA_SQL)?;
         Self::ensure_legacy_columns(&conn)?;
@@ -1154,7 +1156,10 @@ impl StateDb {
                     now
                 ],
             ) {
-                tracing::warn!(%error, "could not record per-model usage");
+                // All model calls sharing this open database may fail for the same legacy schema.
+                if !self.warned_model_usage.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(%error, "could not record per-model usage");
+                }
             }
         }
         Ok(())
