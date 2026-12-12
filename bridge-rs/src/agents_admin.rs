@@ -11,6 +11,8 @@
 #[path = "agents/initial_settings.rs"]
 pub(crate) mod initial_settings;
 
+#[path = "agents/lab_profile.rs"]
+mod lab_profile;
 #[path = "agents/pyyaml.rs"]
 pub mod pyyaml;
 
@@ -834,7 +836,7 @@ async fn create_with_settings(
     Ok(agent)
 }
 
-/// A profile made now (a place without spares): the answer waits for it, and a failure leaves nothing.
+/// A profile made now. Keep an uncertain migrated registration for offline inspection.
 async fn make_now(
     shared: &SharedConfig,
     planned: &PlannedAgent,
@@ -848,7 +850,11 @@ async fn make_now(
         settings.appearance(&mut agent);
     }
     let _making = Making::hold(std::slice::from_ref(&planned.profile));
+    let protected = lab_profile::protected(&config, &planned.profile);
     let mut made = make_with_settings(shared, planned, agent.clone(), http, run, false, initial).await;
+    if made.is_err() && (protected || lab_profile::protected(&shared.get(), &planned.profile)) {
+        return made;
+    }
     if initial.is_none() && made.as_ref().is_err_and(retryable) {
         // once more, the profile kept: a command or the gateway's pick-up that failed once (a busy machine)
         tracing::warn!(target: "bipbridge::agents", agent = %planned.profile, error = %made.as_ref().err().map(|e| tail(&format!("{e:#}"), 200)).unwrap_or_default(), "agent creation failed once: tried again");
@@ -963,8 +969,13 @@ pub async fn create_agents(
         let items: Vec<(PlannedAgent, AgentConfig)> = batch.iter().map(|(_, p, a, _)| (p.clone(), a.clone())).collect();
         let ids: Vec<String> = items.iter().map(|(p, _)| p.profile.clone()).collect();
         let _making = Making::hold(&ids);
+        let protected: Vec<_> = ids.iter().map(|id| lab_profile::protected(&shared.get(), id)).collect();
         let made = make_profiles(shared, items, http, run).await;
-        for ((i, planned, agent, roleless), mut made) in batch.into_iter().zip(made) {
+        for (((i, planned, agent, roleless), mut made), guarded) in batch.into_iter().zip(made).zip(protected) {
+            if made.is_err() && (guarded || lab_profile::protected(&shared.get(), &planned.profile)) {
+                results.push((i, planned, roleless, made));
+                continue;
+            }
             if made.as_ref().is_err_and(retryable) {
                 tracing::warn!(target: "bipbridge::agents", agent = %planned.profile, error = %made.as_ref().err().map(|e| tail(&format!("{e:#}"), 200)).unwrap_or_default(), "agent creation failed once: tried again");
                 made = make_profile(shared, &planned, agent, http, run, true).await;
@@ -1049,7 +1060,7 @@ pub fn retryable(exc: &anyhow::Error) -> bool {
 /// unless the bridge's config lists it.
 pub async fn discard_unfinished(config: &Config, id: &str, run: &Run) {
     let folder = PathBuf::from(install_home(config)).join("profiles").join(id);
-    if config.agents.contains_key(id) || !folder.exists()
+    if config.agents.contains_key(id) || !folder.exists() || lab_profile::protected(config, id)
         || (crate::profile_files::hands_off(&folder) && !folder.join(MAKING_MARK).is_file())
     {
         return;
@@ -1299,17 +1310,20 @@ async fn make_with_settings(
     initial: Option<&initial_settings::Settings>,
 ) -> anyhow::Result<AgentConfig> {
     let started = std::time::Instant::now();
+    let creation = lab_profile::Creation::begin(&shared.get(), &agent, &planned.profile, resume)?;
     prepare_profile(shared, planned, &agent, run, resume).await?;
     let prepared = started.elapsed();
     let rust_mode = crate::agent_runtime::is_enabled(Some(&shared.get()), &agent.name);
     if rust_mode {
-        ensure_rust_served(&shared.get(), &agent, true)?;
+        if !creation.as_ref().is_some_and(lab_profile::Creation::migrated) {
+            ensure_rust_served(&shared.get(), &agent, true)?;
+        }
     } else {
         // `profile create` has the gateway serve it at once; its permanent « Bot Chat » is opened as soon as it answers.
         wait_served(http, &agent, true).await?;
     }
     let served = started.elapsed();
-    let agent = finish_profile(shared, planned, agent, run, initial).await?;
+    let agent = finish_profile(shared, planned, agent, run, creation, initial).await?;
     let finished = started.elapsed();
     if !rust_mode {
         // its MCP servers connected now, its entries all written (hermes_control.rs: else 60 to 120 s, or a restart)
@@ -1336,25 +1350,33 @@ pub async fn make_profiles(
     http: &reqwest::Client,
     run: &Run,
 ) -> Vec<anyhow::Result<AgentConfig>> {
-    // the `hermes` commands of a few profiles side by side (each its own folder; `--no-alias` writes no shared file)
-    let mut preparing: Vec<BoxFuture<'_, anyhow::Result<()>>> = Vec::new();
+    // Keep the exclusive reservation in memory until this particular team
+    // member is published. A retry or a pre-existing directory has no ticket.
+    type Prepared<'a> = BoxFuture<'a, anyhow::Result<Option<lab_profile::Creation>>>;
+    let mut preparing: Vec<Prepared<'_>> = Vec::new();
     for (planned, agent) in &items {
-        preparing.push(Box::pin(prepare_profile(shared, planned, agent, run, false)));
+        preparing.push(Box::pin(async move {
+            let creation = lab_profile::Creation::begin(&shared.get(), agent, &planned.profile, false)?;
+            prepare_profile(shared, planned, agent, run, false).await?;
+            Ok(creation)
+        }));
     }
-    let prepared: Vec<anyhow::Result<()>> =
-        futures::stream::iter(preparing).buffered(PREPARED_TOGETHER).collect().await;
+    let prepared = futures::stream::iter(preparing).buffered(PREPARED_TOGETHER).collect::<Vec<_>>().await;
     let config = shared.get();
     let native_batch = items.iter().all(|(_, a)| crate::agent_runtime::is_enabled(Some(&config), &a.name));
-    let mut serving: Vec<BoxFuture<'_, anyhow::Result<()>>> = Vec::new();
+    let mut serving: Vec<Prepared<'_>> = Vec::new();
     for ((_, agent), ready) in items.iter().zip(prepared) {
         serving.push(Box::pin(async move {
-            ready?;
+            let creation = ready?;
             let cfg = shared.get();
             if crate::agent_runtime::is_enabled(Some(&cfg), &agent.name) {
-                ensure_rust_served(&cfg, agent, true)
+                if !creation.as_ref().is_some_and(lab_profile::Creation::migrated) {
+                    ensure_rust_served(&cfg, agent, true)?;
+                }
             } else {
-                wait_served(http, agent, true).await
+                wait_served(http, agent, true).await?;
             }
+            Ok(creation)
         }));
     }
     let served = futures::future::join_all(serving).await;
@@ -1362,8 +1384,8 @@ pub async fn make_profiles(
     let mut out = Vec::new();
     for ((planned, agent), served) in items.into_iter().zip(served) {
         out.push(match served {
-            Ok(()) if native_batch => save_profile(shared, &planned, agent, run, &mut before, None).await,
-            Ok(()) => finish_profile(shared, &planned, agent, run, None).await,
+            Ok(creation) if native_batch => save_profile(shared, &planned, agent, run, &mut before, creation, None).await,
+            Ok(creation) => finish_profile(shared, &planned, agent, run, creation, None).await,
             Err(exc) => Err(exc),
         });
     }
@@ -1491,6 +1513,14 @@ fn disk_tools_off(folder: &Path) -> bool {
     }
 }
 
+fn publish_profile(shared: &SharedConfig, agent: &AgentConfig) -> anyhow::Result<()> {
+    if shared.get().agents.contains_key(&agent.name) {
+        save_agent(shared, agent)
+    } else {
+        reserve_agent(shared, agent)
+    }
+}
+
 /// Publish a served profile, including its browser and uploads.
 async fn save_profile(
     shared: &SharedConfig,
@@ -1498,6 +1528,7 @@ async fn save_profile(
     agent: AgentConfig,
     run: &Run,
     before: &mut Vec<(String, bool)>,
+    creation: Option<lab_profile::Creation>,
     initial: Option<&initial_settings::Settings>,
 ) -> anyhow::Result<AgentConfig> {
     let config = shared.get();
@@ -1510,7 +1541,7 @@ async fn save_profile(
     agent = mount_uploads(shared, &agent, run, false).await?;
     let native = crate::agent_runtime::is_enabled(Some(&config), &profile);
     anyhow::ensure!(initial.is_none() || native, "native profile required");
-    if native {
+    let prepared = if native {
         // register also guards outside models and renders the soul. It needs to
         // see this agent, but callers must not see it without its tools.
         let mut next = Config::clone(&shared.get());
@@ -1524,18 +1555,26 @@ async fn save_profile(
         }
         // A later team member may be this agent's first recipient.
         before.push((profile.clone(), crate::agent_messages::offered(&next, &profile)));
-        if let Some(settings) = initial {
+        initial.map(|settings| (settings, next))
+    } else {
+        None
+    };
+    // One config replacement, after the tracked session exists. No fallible
+    // cleanup or transaction commit after publication can turn it into a retry.
+    let publish = || {
+        if let Some((settings, next)) = prepared {
             settings.publish(shared, &next, &agent)?;
-        }
-    }
-    if initial.is_none() {
-        if shared.get().agents.contains_key(&profile) {
-            save_agent(shared, &agent)?;
         } else {
-            reserve_agent(shared, &agent)?;
+            publish_profile(shared, &agent)?;
         }
+        let _ = std::fs::remove_file(PathBuf::from(install_home(&config)).join("profiles").join(&profile).join(MAKING_MARK));
+        Ok(())
+    };
+    if let Some(creation) = creation {
+        creation.publish(shared, &agent, publish)?;
+    } else {
+        publish()?;
     }
-    let _ = std::fs::remove_file(PathBuf::from(install_home(&config)).join("profiles").join(&profile).join(MAKING_MARK));
     tracing::info!(target: "bipbridge::agents", agent = %agent.name, browser_ms = browser.as_millis() as u64,
                    rest_ms = (started.elapsed() - browser).as_millis() as u64, "agent profile saved");
     Ok(agent)
@@ -1556,11 +1595,12 @@ async fn finish_profile(
     planned: &PlannedAgent,
     agent: AgentConfig,
     run: &Run,
+    creation: Option<lab_profile::Creation>,
     initial: Option<&initial_settings::Settings>,
 ) -> anyhow::Result<AgentConfig> {
     let config = shared.get();
     let mut before = crate::rules_live::offered_now(&config);
-    let agent = save_profile(shared, planned, agent, run, &mut before, initial).await?;
+    let agent = save_profile(shared, planned, agent, run, &mut before, creation, initial).await?;
     if crate::agent_runtime::is_enabled(Some(&config), &agent.name) {
         sync_native(shared, run, &before).await;
     } else {
@@ -1729,17 +1769,16 @@ pub(crate) fn ensure_rust_served(config: &Config, agent: &AgentConfig, bot_chat:
     let db = crate::agent_runtime::state_db::StateDb::open(&pdir)
         .map_err(|e| anyhow::anyhow!("state.db init failed for {}: {e}", agent.name))?;
     if bot_chat {
-        let existing = db
-            .list_sessions(5, 0, Some(crate::threads::LEGACY_MAIN_TITLE), false, false)
-            .unwrap_or_default();
+        let existing = db.list_sessions(5, 0, Some(crate::threads::LEGACY_MAIN_TITLE), false, false)?;
         if existing.is_empty() {
             let prof = crate::agent_runtime::profile::load_profile(config, agent);
-            let _ = db.create_session_for(
+            db.create_session_for(
                 crate::threads::LEGACY_MAIN_TITLE,
                 &prof.hermes_profile_name,
                 Some(&prof.model.model),
                 prof.coexist_hermes,
-            );
+            )
+            .map_err(|e| anyhow::anyhow!("Bot Chat creation failed for {}: {e}", agent.name))?;
         }
     }
     Ok(())
