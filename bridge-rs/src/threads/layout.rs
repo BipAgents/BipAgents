@@ -103,7 +103,9 @@ fn lines(items: &[Item]) -> Vec<Line<'_>> {
                     }
                     let added = item.body.get("added_during_run").and_then(Value::as_bool) == Some(true);
                     let mut l = line(item.id.clone(), if added { Kind::Added } else { Kind::Prompt });
-                    if role == "peer" {
+                    // a new agent's launch brief from its creator (launch.rs): drawn as that agent's message, never an
+                    // exchange with another agent (its first turn, questions and reply stay in the main conversation)
+                    if role == "peer" && item.body.get("launch").and_then(Value::as_bool) != Some(true) {
                         let handle = item.body.get("from").and_then(Value::as_str).unwrap_or("agent");
                         l.peer = Some((handle, item.body.get("from_name").and_then(Value::as_str).unwrap_or(handle)));
                     }
@@ -699,5 +701,38 @@ mod tests {
         assert_eq!(field(&l, 5, "exchange"), None, "a scheduled report ends it");
         assert_eq!((field(&l, 7, "exchange"), field(&l, 7, "request")), (Some(&json!("m_4")), None));
         assert_eq!(field(&l, 1, "exchange"), None);
+    }
+
+    #[test]
+    fn a_launch_brief_and_its_first_turn_never_fold_into_a_peer_exchange() {
+        let brief = item(
+            "m_0",
+            json!({"kind": "message", "role": "peer", "text": "Bienvenue Forme !", "from": "bip", "from_name": "Bip", "launch": true}),
+        );
+        let peer_ask = item(
+            "m_2",
+            json!({"kind": "message", "role": "peer", "text": "Tu as le planning ?", "from": "bip", "from_name": "Bip"}),
+        );
+        let items = vec![
+            brief,
+            tool("m_0.t0", "clarify", r#"{"questions": [{"question": "Combien de sorties ?"}]}"#),
+            agent("m_1", "Super, trois sorties : je prépare ta première semaine."),
+            peer_ask,
+            tool("m_2.t0", "web_search", "{}"),
+            agent("m_3", "Oui, voilà."),
+        ];
+        let l = all(&items, false);
+        // the launch brief and its first turn stay in the main conversation: no exchange, no request, no answers
+        assert_eq!(field(&l, 0, "exchange"), None);
+        assert_eq!(field(&l, 0, "request"), None);
+        assert_eq!(field(&l, 1, "exchange"), None);
+        assert_eq!(field(&l, 1, "work"), Some(&json!(true)));
+        assert_eq!(field(&l, 2, "exchange"), None);
+        assert_eq!(field(&l, 2, "answers"), None);
+        assert_eq!(field(&l, 2, "turn_end"), Some(&json!(true)));
+        // a real message_agent exchange from the same creator later still folds as usual
+        assert_eq!((field(&l, 3, "exchange"), field(&l, 3, "request")), (Some(&json!("m_2")), Some(&json!(true))));
+        assert_eq!((field(&l, 4, "exchange"), field(&l, 5, "exchange")), (Some(&json!("m_2")), Some(&json!("m_2"))));
+        assert_eq!(field(&l, 5, "answers"), Some(&json!("Bip")));
     }
 }

@@ -1668,9 +1668,22 @@ pub async fn work(config: Arc<Config>, job_id: String, tell: Tell) {
     // read already », while this one still told its end (15/11, test_archive_records' cap test under load).
     drop(lock);
     drop(done);
+    if let Some(wait) = end_wait() {
+        tokio::time::sleep(wait).await;
+    }
     let state = {
         let _guard = job_lock();
-        let Some(mut job) = crate::jobs::load(&config, &job_id) else { return };
+        // gone (the task deleted meanwhile): its end told nowhere, its archive's nightly pass left as it was
+        let Some(mut job) = crate::jobs::load(&config, &job_id) else {
+            tracing::info!(target: "bipbridge::archives", archive = %archive.id, job = %job_id, "records pass: its task gone");
+            return;
+        };
+        // the person's stop after the last document (« stopping », `pause`): a stop, never « done » with the nightly
+        // pass on (it would spend their AI credit every night after they said stop)
+        let stopped = match tally.stopped.as_deref() {
+            None if tk::str_or_empty(job.get("state")) != "running" => Some("paused"),
+            other => other,
+        };
         job.insert("eur".into(), json!(before_eur + tally.eur));
         job.insert(
             "tokens".into(),
@@ -1710,13 +1723,10 @@ pub async fn work(config: Arc<Config>, job_id: String, tell: Tell) {
         job.insert("sent".into(), json!(whole.sent));
         job.insert("planned".into(), json!(whole.planned));
         job.insert("trips".into(), json!(whole.trips));
-        match tally.stopped.as_deref() {
+        match stopped {
             Some("budget") | Some("paused") => {
                 job.insert("state".into(), json!("paused"));
-                job.insert(
-                    "reason".into(),
-                    json!(if tally.stopped.as_deref() == Some("budget") { "budget" } else { "stopped" }),
-                );
+                job.insert("reason".into(), json!(if stopped == Some("budget") { "budget" } else { "stopped" }));
             }
             Some(_) => {
                 job.insert("state".into(), json!("failed"));
@@ -1724,6 +1734,14 @@ pub async fn work(config: Arc<Config>, job_id: String, tell: Tell) {
                 job.insert("finished".into(), json!(py::time_time()));
             }
             None => {
+                // The nightly pass on before the job reads « done », under the same lock as the person's stop: on
+                // after, an app reading the archive right after « done » saw it off (11/12, 1.2.1 public CI)
+                if let Ok(store) = Store::open(&store_path(&config, &archive)) {
+                    // Preserve an explicit `"0"` chosen before 1.2 (never re-enable nightly after a manual pass).
+                    if store.meta("nightly").as_deref() != Some("0") {
+                        let _ = store.set_meta("nightly", "1");
+                    }
+                }
                 job.insert("state".into(), json!("done"));
                 job.insert("reason".into(), Value::Null);
                 job.insert("finished".into(), json!(py::time_time()));
@@ -1735,18 +1753,6 @@ pub async fn work(config: Arc<Config>, job_id: String, tell: Tell) {
     };
     tracing::info!(target: "bipbridge::archives", agent = %archive.agent, archive = %archive.id, job = %job_id,
         state = %state, sent = tally.sent, eur = tally.eur, added = Tally::total(&tally.added), "records pass");
-    if state == "done" {
-        let path = store_path(&config, &archive);
-        let _ = tokio::task::spawn_blocking(move || {
-            Store::open(&path).map(|s| {
-                // Preserve an explicit `"0"` chosen before 1.2 (never re-enable nightly after a manual pass).
-                if s.meta("nightly").as_deref() != Some("0") {
-                    let _ = s.set_meta("nightly", "1");
-                }
-            })
-        })
-        .await;
-    }
     let Some(job) = crate::jobs::load(&config, &job_id) else { return };
     if let Some(tell) = tell {
         if state == "done" || job.get("reason") == Some(&json!("budget")) {
@@ -1757,6 +1763,18 @@ pub async fn work(config: Arc<Config>, job_id: String, tell: Tell) {
             tell(archive.agent.clone(), None, line, job_id.clone(), body.into()).await;
         }
     }
+}
+
+/// A wait between a full pass's last document and its end, only in the black-box tests
+/// (`BIP_TEST_RECORDS_END_WAIT_SECONDS`, up to 30, said in the log): the person's stop or the task's deletion there.
+fn end_wait() -> Option<Duration> {
+    let seconds = std::env::var("BIP_TEST_RECORDS_END_WAIT_SECONDS").ok()?.trim().parse::<f64>().ok()?;
+    let wait = Duration::from_secs_f64(seconds.clamp(0.0, 30.0));
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!(seconds = wait.as_secs_f64(), "records pass: its end waited for at a test interval")
+    });
+    Some(wait)
 }
 
 /// The job set running and its worker started (in this process).

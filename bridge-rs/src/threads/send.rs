@@ -353,12 +353,16 @@ impl Threads {
         for row in rows.iter().filter(|r| s(r, "message_id").is_empty()) {
             let (client_id, words, at) = (s(row, "client_id"), s(row, "text"), since(row));
             let words = words.trim();
-            let sought = sought(words);
+            // a launch brief is sent signed as another agent (launch.rs): Hermes stores it as `role: "peer"` with the
+            // sender's signature stripped, so match its words without that header against a stored peer row
+            let peer_words = super::timeline::peer_of(&shown_sending(words));
+            let expected_role = if peer_words.is_some() { "peer" } else { "person" };
+            let sought = sought(peer_words.as_ref().map_or(words, |(_, _, said)| said.as_str()));
             let holds = |i: &Item| squeezed(i.text()).contains(&sought);
             let sent_files = Files::sent(&s(row, "attachments"));
             let found = items.iter().enumerate().skip(from).find(|(_, i)| {
                 i.kind() == "message"
-                    && i.body.get("role") == Some(&json!("person"))
+                    && i.body.get("role").and_then(Value::as_str) == Some(expected_role)
                     && !claimed.contains_key(&i.id)
                     && (i.at == 0.0 || i.at >= at - CLOCK_SLACK) // a row without its time (an older store): order only
                     // files alone: a row with exactly these files (every person's row has the key, most an empty
@@ -410,6 +414,9 @@ impl Threads {
         for item in items.iter_mut() {
             if let Some(c) = claimed.get(&item.id) {
                 item.body.insert("client_id".into(), json!(c));
+                if item.body.get("role").and_then(Value::as_str) == Some("peer") && crate::launch::is_launch_client_id(c) {
+                    item.body.insert("launch".into(), json!(true));
+                }
                 if let Some(others) = joined.get(&item.id) {
                     // the other messages this row holds: their `s_` items are replaced by it too (`Page::replaced`)
                     item.body.insert("joined".into(), json!(others));
@@ -435,7 +442,8 @@ impl Threads {
             body.insert("kind".into(), json!("message"));
             body.insert("role".into(), json!("person"));
             // as its stored row will show: the notes for the agent never in an item's words
-            let words = shown_sending(&words);
+            let raw_words = words;
+            let words = shown_sending(&raw_words);
             body.insert("text".into(), json!(words));
             if let Some((from, name, said)) = super::timeline::peer_of(&words) {
                 // another agent's message on its way (a new agent's launch, launch.rs): drawn as that agent's at once
@@ -443,6 +451,9 @@ impl Threads {
                 body.insert("from".into(), json!(from));
                 body.insert("from_name".into(), json!(name));
                 body.insert("text".into(), json!(said));
+                if crate::launch::is_launch_client_id(&client_id) || crate::launch::is_launch_note(&raw_words) {
+                    body.insert("launch".into(), json!(true));
+                }
             }
             body.insert("client_id".into(), json!(client_id));
             body.insert("sending".into(), json!(true));

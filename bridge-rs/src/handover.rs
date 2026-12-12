@@ -143,6 +143,16 @@ type Ways = HashMap<String, (String, String, Instant)>;
 static WAYS: LazyLock<Mutex<Ways>> = LazyLock::new(Default::default);
 /// The hand-overs asked now: id -> agent.
 static ASKED: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+/// Agents waiting for the person to pay in their own browser (`way == "agent_browser"`): `browsers::bureau_browser`
+/// never diverts them to a task's ephemeral browser, even on older apps without `own: true` (B1).
+static EXPECTS_BROWSER: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
+
+/// Whether « Payer dans le navigateur de l'agent » expects the person in `agent`'s own browser right now.
+pub fn waiting_for_browser(agent: &str) -> bool {
+    let mut map = EXPECTS_BROWSER.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, at| at.elapsed() <= PAY_WAIT);
+    map.contains_key(agent)
+}
 
 fn ways() -> std::sync::MutexGuard<'static, Ways> {
     WAYS.lock().unwrap_or_else(|e| e.into_inner())
@@ -169,21 +179,23 @@ fn person_holds(state: &AppState, agent: &str) -> bool {
 async fn wait_for_payment(state: &AppState, agent: &str) -> &'static str {
     let started = Instant::now();
     let mut taken = false;
-    loop {
+    let res = loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
         let holds = person_holds(state, agent);
         if holds {
             taken = true;
         } else if taken {
-            return "handed_back";
+            break "handed_back";
         }
         if !taken && started.elapsed() > TAKE_WAIT {
-            return "not_taken";
+            break "not_taken";
         }
         if started.elapsed() > PAY_WAIT {
-            return "still_held";
+            break "still_held";
         }
-    }
+    };
+    EXPECTS_BROWSER.lock().unwrap_or_else(|e| e.into_inner()).remove(agent);
+    res
 }
 
 async fn current_page(config: &Config, agent: &str) -> Option<String> {
@@ -322,6 +334,14 @@ async fn choose(State(_state): State<AppState>, Path(id): Path<String>, body: By
     let mut table = ways();
     table.retain(|_, (_, _, at)| at.elapsed() < WAY_KEEP);
     table.insert(id.clone(), (agent.clone(), way.to_string(), Instant::now()));
+    {
+        let mut expecting = EXPECTS_BROWSER.lock().unwrap_or_else(|e| e.into_inner());
+        if way == "agent_browser" {
+            expecting.insert(agent.clone(), Instant::now());
+        } else {
+            expecting.remove(&agent);
+        }
+    }
     tracing::info!(agent = %agent, handover = %id, way = way, "payment hand-over: way chosen in the app");
     Ok(web::no_content())
 }

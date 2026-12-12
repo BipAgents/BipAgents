@@ -139,6 +139,9 @@ def pocket_step(runner: hermes.Runner, touched, venv) -> bool:
     if light and voices.refresh(Path.home(), runner, say):
         say(ui.done("The Bips' new voices are here."))
         restart = True
+    if unit is not None and not runner.dry:
+        if pocketunit.ensure_background_priority(unit, runner):
+            restart = True
     if unit is not None and not light and not runner.dry:
         engine = pocketunit.engine_of(unit)
         moved = pocketunit.serve_matching(unit, REPO, Path.home(), runner, say, engine)

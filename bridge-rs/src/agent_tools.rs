@@ -2664,6 +2664,7 @@ async fn mcp_call(
         return Ok(answer(result));
     }
     if name == crate::triggers::TOOL_NAME {
+        let cards_before = crate::card_place::waiting(&state, &agent.name);
         // owner 10/12: made in its person's own chat turn that read no page, on at once; anywhere else, its card
         let asked = set_up_in_chat(&state, &agent.name, &name, turn_run.as_deref(), member.is_some());
         let (c, agent_name, args) = (state.config(), agent.name.clone(), arguments.clone());
@@ -2671,6 +2672,10 @@ async fn mcp_call(
             .await
             .map_err(anyhow::Error::from)?;
         if let Some((line, id)) = card {
+            // A16 (#27.4): place the card in this turn's conversation and mark taken, matching routine_schedule
+            let run_id = format!("{}{id}", crate::triggers::RUN_PREFIX);
+            crate::card_place::place_new(&state, &agent, &cards_before, turn_run.as_deref()).await;
+            crate::card_place::taken(&state.config(), &run_id);
             state.push.notify_bridge_card(&agent.name, &line, "trigger_request", &id).await;
         }
         return Ok(answer(result));

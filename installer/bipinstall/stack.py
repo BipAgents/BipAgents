@@ -225,16 +225,20 @@ Description=BipAgents: the place's door (its bridge), out of its agents' memory 
 
 def systemd_unit(description: str, program: List[str], workdir: Path, env: Dict[str, str],
                  stop_seconds: Optional[int] = None, pre: Optional[str] = None, privileges: bool = True,
-                 door: bool = False) -> str:
+                 door: bool = False, nice: Optional[int] = None, cpu_weight: Optional[int] = None) -> str:
     """A user unit; `pre`: a line before ExecStart (PODMAN_NAMESPACE); `privileges` False: without NoNewPrivileges
     (our own service of Hermes' gateway, whose sandboxes are podman's, as Hermes' own service); `door`: in the door's
-    slice (DOOR_SLICE, the bridge)."""
+    slice (DOOR_SLICE, the bridge); `nice` / `cpu_weight`: background scheduling priority (e.g. Pocket)."""
     environment = "".join(f"Environment={k}={v}\n" for k, v in env.items())
     stop = f"TimeoutStopSec={stop_seconds}\n" if stop_seconds else ""
     before = f"{pre}\n" if pre else ""
     no_new = "NoNewPrivileges=true\n" if privileges else ""
     if door:
         no_new += f"Slice={DOOR_SLICE}\n{DOOR_MEMORY}"
+    if nice is not None:
+        no_new += f"Nice={nice}\n"
+    if cpu_weight is not None:
+        no_new += f"CPUWeight={cpu_weight}\n"
     return f"""[Unit]
 Description={description}
 After=network-online.target
@@ -312,6 +316,19 @@ def bip_languages(locale: Optional[str] = None) -> str:
     return ",".join([first] + [code for code in order if code != first] if first in order else order)
 
 
+# Background scheduling for Pocket TTS (11/12 podcast-offline): podcasts must never starve Hermes, the bridge or
+# the TLS door on a 2-vCPU server, and never hog extra threads on larger servers/home machines (`min(2, max(1, vcpus - 1))`).
+POCKET_NICE = 10
+POCKET_CPU_WEIGHT = 20
+
+
+def pocket_threads(cpus: Optional[int] = None) -> int:
+    """ONNX thread count for Pocket: leave one vCPU free for Hermes, the bridge and the door, capped at 2."""
+    import os
+    count = cpus if cpus is not None else (os.cpu_count() or 2)
+    return min(2, max(1, count - 1))
+
+
 POCKET_IDLE_EXIT = 300   # seconds idle before socket-activated Pocket exits cleanly (0 MB RAM at rest)
 
 
@@ -340,7 +357,8 @@ def pocket_service(inst: Install, system: str, languages: str, packages: Optiona
     idle_args = ["--idle-exit", str(POCKET_IDLE_EXIT)] if on_demand else []
     if packages is not None:
         program = [str(python), str(inst.repo / "pocket" / "pocket_server.py"), "--onnx", str(packages),
-                   "--keep", "none", "--idle-unload", "120", "--threads", "2", "--port", str(POCKET_PORT), *idle_args]
+                   "--keep", "none", "--idle-unload", "120", "--threads", str(pocket_threads()),
+                   "--port", str(POCKET_PORT), *idle_args]
     else:
         keep_args = ["--keep", "none"] if on_demand else []
         program = [str(python), str(inst.repo / "pocket" / "pocket_server.py"), "--voices", str(inst.repo / "voices"),
@@ -356,23 +374,31 @@ def pocket_service(inst: Install, system: str, languages: str, packages: Optiona
         )
     path = inst.home / ".config" / "systemd" / "user" / "bipagents-pocket.service"
     if on_demand:
-        unit = f"""[Unit]
+        return "bipagents-pocket", path, pocket_on_demand_unit(program, inst.repo / "pocket")
+    return "bipagents-pocket", path, systemd_unit(
+        "BipAgents voices (Pocket TTS)", program, inst.repo / "pocket", env,
+        nice=POCKET_NICE, cpu_weight=POCKET_CPU_WEIGHT)
+
+
+def pocket_on_demand_unit(program: List[str], workdir: Path) -> str:
+    """The same scheduling and socket activation for new and upgraded Linux installations."""
+    return f"""[Unit]
 Description=BipAgents voices (Pocket TTS, on-demand)
 Requires=bipagents-pocket.socket
 After=bipagents-pocket.socket network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory={inst.repo / "pocket"}
+WorkingDirectory={workdir}
 Environment=PYTHONUNBUFFERED=1
 ExecStart={" ".join(program)}
 Restart=on-failure
 RestartSec=5
 UMask=0027
 NoNewPrivileges=true
+Nice={POCKET_NICE}
+CPUWeight={POCKET_CPU_WEIGHT}
 """
-        return "bipagents-pocket", path, unit
-    return "bipagents-pocket", path, systemd_unit("BipAgents voices (Pocket TTS)", program, inst.repo / "pocket", env)
 
 
 def hermes_service(inst: Install, system: str, hermes: str, hermes_home: Path) -> tuple[str, Path, str]:

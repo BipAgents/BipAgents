@@ -342,7 +342,7 @@ def adopt(unit: Unit, repo: Path, home: Path, runner: hermes.Runner, venv, say: 
     """The hand-made Pocket service `unit` replaced by the installer's (bipagents-pocket, the pinned Pocket in
     pocket/.venv, same port, languages and voices): True once the new one answers with the pinned Pocket. Anything
     failing puts the old one back as it was (False)."""
-    from .stack import systemd_unit
+    from .stack import POCKET_CPU_WEIGHT, POCKET_NICE, systemd_unit
     pinned = voices.pinned_pocket(repo) or "?"
     python = repo / "pocket" / ".venv" / "bin" / "python"
     backup = unit.path.with_name(unit.path.name + ".disabled")
@@ -361,7 +361,9 @@ def adopt(unit: Unit, repo: Path, home: Path, runner: hermes.Runner, venv, say: 
         return False
     program = [str(python), str(repo / "pocket" / "pocket_server.py"), "--voices", str(voices_dir),
                "--languages", unit.languages, "--port", str(unit.port), *unit.extra_flags()]
-    content = systemd_unit("BipAgents voices (Pocket TTS)", program, repo / "pocket", {"PYTHONUNBUFFERED": "1"})
+    content = systemd_unit(
+        "BipAgents voices (Pocket TTS)", program, repo / "pocket", {"PYTHONUNBUFFERED": "1"},
+        nice=POCKET_NICE, cpu_weight=POCKET_CPU_WEIGHT)
     new = units_folder(home) / f"{STANDARD}.service"
     say(f"  Stopping {unit.path.name} (kept as {backup.name} to go back) and starting {new.name}…")
     _systemctl(runner, "stop", unit.name)
@@ -389,4 +391,29 @@ def adopt(unit: Unit, repo: Path, home: Path, runner: hermes.Runner, venv, say: 
     _systemctl(runner, "enable", unit.name)
     _systemctl(runner, "restart", unit.name)
     return False
+
+
+def ensure_background_priority(unit: Unit, runner: hermes.Runner) -> bool:
+    """Ensure an existing Linux bipagents-pocket.service runs in background priority (Nice=10, CPUWeight=20)
+    and leaves one vCPU free for Hermes, the bridge and the door (`--threads min(2, max(1, vcpus - 1))`).
+    Returns True when the unit file was updated and systemd reloaded."""
+    import re
+    from .stack import POCKET_CPU_WEIGHT, POCKET_NICE, pocket_threads
+    if unit.path.suffix != ".service" or not unit.path.is_file():
+        return False
+    text = unit.path.read_text(encoding="utf-8")
+    updated = text
+    want_threads = str(pocket_threads())
+    updated = re.sub(r"(--threads\s+)\d+", rf"\g<1>{want_threads}", updated)
+    if "Nice=" not in updated and "[Service]" in updated:
+        updated = updated.replace("[Service]\n", f"[Service]\nNice={POCKET_NICE}\n", 1)
+    if "CPUWeight=" not in updated and "[Service]" in updated:
+        updated = updated.replace("[Service]\n", f"[Service]\nCPUWeight={POCKET_CPU_WEIGHT}\n", 1)
+    if updated == text:
+        return False
+    runner.log.append(f"write {unit.path}")
+    if not runner.dry:
+        unit.path.write_text(updated, encoding="utf-8")
+    _systemctl(runner, "daemon-reload")
+    return True
 

@@ -1141,6 +1141,17 @@ async fn delete_page(State(state): State<AppState>, Path(page): Path<String>, q:
     Ok(web::ok(json!({"deleted": page})))
 }
 
+/// What `/v1/status` reports when an agent's `/v1/capabilities` probe times out after 5 s:
+/// if the agent has an active turn or tool call running (e.g. a long podcast on a 2-vCPU server),
+/// it is busy, NOT down (`ok: true, busy: true`) so apps never flash « Hors ligne ».
+fn hermes_timeout_status(busy: bool) -> Value {
+    if busy {
+        json!({"ok": true, "busy": true})
+    } else {
+        json!({"ok": false, "error": "TimeoutError"})
+    }
+}
+
 /// Is each agent's Hermes up, and does the model answer? Lets the app tell « server down » from « model
 /// down » (its machine off, an expired API key).
 /// `?agent=<name>`: that agent's Hermes only (the app refreshes one agent at a time).
@@ -1157,7 +1168,7 @@ async fn status(State(state): State<AppState>, headers: HeaderMap, q: QueryMap) 
             match tokio::time::timeout(Duration::from_secs(5), state.hermes.capabilities(&agent)).await {
                 Ok(Ok(_)) => json!({"ok": true}),
                 Ok(Err(exc)) => json!({"ok": false, "error": exc.type_name()}),
-                Err(_) => json!({"ok": false, "error": "TimeoutError"}),
+                Err(_) => hermes_timeout_status(state.hub.agent_running(&agent.name)),
             }
         }
     };
@@ -1671,6 +1682,13 @@ async fn approve(State(state): State<AppState>, Json(body): Json<ApproveRequest>
         // answered on one device: gone from the others' (the thread's `pending.questions`)
         let session = asked.and_then(|q| q.get("session_id").and_then(Value::as_str).map(str::to_string));
         crate::threads::threads_of(&state).touch(&agent.name, session.as_deref(), "answered").await;
+        // A15 (#33): a hidden task/routine question also showed where it reports (usually main): touch it too
+        if let Some(s) = session.as_deref() {
+            let report = crate::card_place::report_of(&state, &agent, s).await;
+            if report.as_deref() != Some(s) {
+                crate::threads::threads_of(&state).touch(&agent.name, report.as_deref(), "answered").await;
+            }
+        }
     } else if (200..300).contains(&status) {
         // kept for the conversation, with the request as it was shown (approvals_log.rs)
         let shown = state.hub.pending_approvals(Some(&agent.name)).into_iter().find(waiting);
@@ -1733,10 +1751,15 @@ async fn approvals(State(state): State<AppState>, q: QueryMap) -> ApiResult<Resp
         Some(a) => Some(agent_or_404(&config, Some(a))?.name),
         None => None,
     };
-    let mut items = if shared.is_some() { Vec::new() } else { state.hub.pending_approvals(name.as_deref()) };
+    let mut raw_items = if shared.is_some() { Vec::new() } else { state.hub.pending_approvals(name.as_deref()) };
     // a relative's turn with one of this person's agents: theirs to answer, not in this Boîte (agent_shares.rs)
-    items
+    raw_items
         .retain(|i| !crate::agent_shares::relative_run(&config, i.get("run_id").and_then(Value::as_str).unwrap_or("")));
+    // A15 (#28.2): Hermes approvals of hidden tasks/routines report to main/from_session, never exposing hidden session
+    let mut items = Vec::with_capacity(raw_items.len());
+    for item in raw_items {
+        items.push(crate::card_place::with_session(&state, &config, item).await);
+    }
     // the approvals of this person's own turns with agents relatives share with her
     if name.is_none() {
         items.extend(crate::agent_shares::pending_mine(shared.as_deref()));
@@ -1752,9 +1775,13 @@ async fn approvals(State(state): State<AppState>, q: QueryMap) -> ApiResult<Resp
     // the agents' questions waiting (a run's `clarify.request`, runs.rs `keep_question`): listed in the Boîte beside the
     // approvals, each opening its conversation, gone once answered, skipped or expired (13/11, Alex: a question was never
     // in the Boîte). A relative's turn's are theirs. Their own list: an app from before reads `items` as approvals.
-    let mut questions = if shared.is_some() { Vec::new() } else { state.hub.pending_questions_of(name.as_deref()) };
-    questions
+    let mut raw_questions = if shared.is_some() { Vec::new() } else { state.hub.pending_questions_of(name.as_deref()) };
+    raw_questions
         .retain(|i| !crate::agent_shares::relative_run(&config, i.get("run_id").and_then(Value::as_str).unwrap_or("")));
+    let mut questions = Vec::with_capacity(raw_questions.len());
+    for question in raw_questions {
+        questions.push(crate::card_place::with_session(&state, &config, question).await);
+    }
     // hers in the turns she asked with agents relatives share with her (the family conversation: hers to answer)
     if name.is_none() {
         questions.extend(crate::agent_shares::pending_questions_mine(shared.as_deref()));
@@ -2306,7 +2333,8 @@ fn internal_error(panic: Box<dyn std::any::Any + Send + 'static>) -> Response {
 
 #[cfg(test)]
 mod device_tests {
-    use super::previous_token;
+    use super::{hermes_timeout_status, previous_token};
+    use serde_json::json;
 
     #[test]
     fn a_previous_token_is_written_as_its_environment_keeps_tokens() {
@@ -2315,5 +2343,11 @@ mod device_tests {
         assert_eq!(previous_token(Some("r2.AbC"), "relay").as_deref(), Some("r2.AbC"));
         assert_eq!(previous_token(Some("  "), "fcm"), None);
         assert_eq!(previous_token(None, "fcm"), None);
+    }
+
+    #[test]
+    fn a_capabilities_timeout_during_an_active_run_reports_busy_not_offline() {
+        assert_eq!(hermes_timeout_status(true), json!({"ok": true, "busy": true}));
+        assert_eq!(hermes_timeout_status(false), json!({"ok": false, "error": "TimeoutError"}));
     }
 }

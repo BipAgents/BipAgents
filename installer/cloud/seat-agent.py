@@ -251,26 +251,89 @@ def shared_on():
 
 
 SHARED_SEARCH_UNIT = "/etc/systemd/system/bipagents-search.service"
+SHARED_SEARCH_STATE = "/var/lib/bipagents/shared-search-state.json"
+SHARED_SEARCH_BACKOFF = 3600   # B2: wait 1 h before retrying a failed periodic search install
 
 
-def ensure_shared_search(repo=SHARED_REPO, runner=subprocess.run, unit_path=SHARED_SEARCH_UNIT):
-    """D1/B2: install the server-wide SearXNG service (`bipagents-search.service`) outside any single place's update
-    order - called at the start of every seat-agent cycle (and in prepare_shared / prepare_pretest) whenever missing."""
+def _state_file(default_path):
+    """Use `default_path` under root (or when its parent is writable), else a uid-scoped fallback for non-root tests."""
+    parent = os.path.dirname(default_path)
+    if os.geteuid() == 0 or (parent and os.access(parent, os.W_OK)):
+        return default_path
+    return os.path.join(tempfile.gettempdir(), "bipagents-%d-%s" % (os.geteuid(), os.path.basename(default_path)))
+
+
+def _read_json_state(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _write_json_state(path, data):
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = "%s.%d.tmp" % (path, os.getpid())
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, json.dumps(data).encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _any_rust_place_or_switch():
+    """D3: True iff at least one seat runs Rust or currently has a Rust switch in progress."""
+    for number in range(1, MAX_SEATS + 1):
+        try:
+            entry = pwd.getpwnam(account(number))
+        except KeyError:
+            continue
+        if _rust_agent_enabled(entry.pw_dir):
+            return True
+        if _rust_switch_lock_held(entry.pw_dir):
+            return True
+        st = _rust_switch_record(entry.pw_dir)
+        if isinstance(st, dict) and st.get("state") == "switching":
+            return True
+    return False
+
+
+def ensure_shared_search(repo=SHARED_REPO, runner=subprocess.run, unit_path=SHARED_SEARCH_UNIT,
+                         force=False, state_path=None, now=None):
+    """D1/B2: install the server-wide SearXNG service (`bipagents-search.service`) before any 1.3 pretest or wave.
+    - Only checks the requested `repo` (never silently falls back to a leftover `PRETEST_REPO` checkout, D3).
+    - When `force` is False (periodic round check), respects a 1-hour backoff after a failed install (B2/D1).
+    - Explicit wave/pretest orders (`force=True`) always retry immediately."""
     if os.path.isfile(unit_path):
         return False
-    chosen = None
-    for cand in (repo, PRETEST_REPO, SHARED_REPO):
-        if cand and os.path.isfile(os.path.join(cand, "installer", "bipinstall", "search.py")):
-            chosen = cand
-            break
+    chosen = repo if (repo and os.path.isfile(os.path.join(repo, "installer", "bipinstall", "search.py"))) else None
     if not chosen:
         return False
+    st_file = state_path or _state_file(SHARED_SEARCH_STATE)
+    now_ts = time.time() if now is None else float(now)
+    if not force:
+        prev = _read_json_state(st_file)
+        failed_at = prev.get("failed_at")
+        if isinstance(failed_at, (int, float)) and (now_ts - float(failed_at)) < SHARED_SEARCH_BACKOFF:
+            return False
     search_env = dict(os.environ, PYTHONPATH=os.path.join(chosen, "installer"), BIPAGENTS_OFFER_SERVER="1")
     with open("/var/log/bipagents-search.log", "a") as out:
         done = runner(["python3", "-m", "bipinstall.search", "ensure", "--system"], env=search_env, stdout=out,
                       stderr=out, timeout=300, cwd=chosen)
-    log("shared search ensured: %s" % ("ready" if getattr(done, "returncode", 1) == 0 else "not ready"))
-    return getattr(done, "returncode", 1) == 0
+    ok = getattr(done, "returncode", 1) == 0
+    if ok:
+        _write_json_state(st_file, {})
+    else:
+        _write_json_state(st_file, {"failed_at": now_ts})
+    log("shared search ensured: %s" % ("ready" if ok else "not ready"))
+    return ok
 
 
 def prepare_pretest(commit, repo=None):
@@ -293,13 +356,10 @@ def prepare_pretest(commit, repo=None):
             done = subprocess.run(["python3", "-m", "bipinstall.shared_hermes", "build"], env=env, stdout=out,
                                   stderr=out, timeout=3600, cwd=PRETEST_REPO)
         log("pre-test's shared Hermes for %s: %s" % (commit[:12], "ready" if done.returncode == 0 else "not built"))
-    # D1: pre-test servers must also have the server-wide SearXNG before any place switches to Rust (no place ever
-    # starts its own user-level SearXNG on an offer server).
-    search_env = dict(os.environ, PYTHONPATH=os.path.join(PRETEST_REPO, "installer"), BIPAGENTS_OFFER_SERVER="1")
-    with open("/var/log/bipagents-search.log", "a") as out:
-        done = subprocess.run(["python3", "-m", "bipinstall.search", "ensure", "--system"], env=search_env, stdout=out,
-                              stderr=out, timeout=300, cwd=PRETEST_REPO)
-    log("pre-test's shared search for %s: %s" % (commit[:12], "ready" if done.returncode == 0 else "not ready"))
+    try:
+        ensure_shared_search(repo=PRETEST_REPO, force=True)
+    except Exception as exc:
+        log("pre-test's shared search not ensured: %s" % exc)
 
 
 def prepare_shared(commit, repo=None):
@@ -337,11 +397,10 @@ def prepare_shared(commit, repo=None):
                               stderr=out, timeout=3600, cwd=SHARED_REPO)
     # (that pull also brings this agent and its scripts to the version, never back: bipinstall/server_tools.py)
     log("shared images for %s: %s" % (commit[:12], "ready" if done.returncode == 0 else "not all pulled"))
-    # One local SearXNG per offer server (bipinstall/search.py): installed once and kept on the pinned digest.
-    with open("/var/log/bipagents-search.log", "a") as out:
-        done = subprocess.run(["python3", "-m", "bipinstall.search", "ensure", "--system"], env=env, stdout=out,
-                              stderr=out, timeout=300, cwd=SHARED_REPO)
-    log("shared search for %s: %s" % (commit[:12], "ready" if done.returncode == 0 else "not ready"))
+    try:
+        ensure_shared_search(repo=SHARED_REPO, force=True)
+    except Exception as exc:
+        log("shared search not ensured: %s" % exc)
 
 
 TOOLS = ("seat-agent.py", "add-seat.sh", "place-move.py", "place_check.py")
@@ -750,65 +809,129 @@ def vitals(meminfo="/proc/meminfo", root="/", uptime_path="/proc/uptime", harden
             "reboot_held": reboot_held_nights()}
 
 
+_LAST_RUST_HEALTH = {}   # home -> last healthy engine_checked_at (in-process cache)
+RUST_HEALTH_STATE = "/var/lib/bipagents/rust-health.json"   # S1-bis: persists last healthy check across oneshot rounds
+RUST_HEALTH_TIMEOUT = 6
+RUST_HEALTH_ATTEMPTS = 2
+
+
+def _get_last_rust_health(home, state_path=None):
+    cached = _LAST_RUST_HEALTH.get(home)
+    if cached is not None:
+        return cached
+    data = _read_json_state(state_path or _state_file(RUST_HEALTH_STATE))
+    val = data.get(home)
+    if isinstance(val, (int, float)) and val > 0:
+        _LAST_RUST_HEALTH[home] = float(val)
+        return float(val)
+    return None
+
+
+def _set_last_rust_health(home, checked_at, state_path=None):
+    st_file = state_path or _state_file(RUST_HEALTH_STATE)
+    data = _read_json_state(st_file)
+    if checked_at is None:
+        _LAST_RUST_HEALTH.pop(home, None)
+        if home in data:
+            data.pop(home, None)
+            _write_json_state(st_file, data)
+    else:
+        ts = float(checked_at)
+        _LAST_RUST_HEALTH[home] = ts
+        if data.get(home) != ts:
+            data[home] = ts
+            _write_json_state(st_file, data)
+
+
+def _is_connection_refused(exc):
+    if isinstance(exc, ConnectionRefusedError):
+        return True
+    reason = getattr(exc, "reason", None)
+    return isinstance(reason, ConnectionRefusedError)
+
+
+def _bridge_conf_rust(home):
+    """Read (rust_enabled, host, port) from this place's bridge.toml, symlink-safely (S2)."""
+    try:
+        doc = home_toml(home, BRIDGE_TOML)
+    except (OSError, ValueError, TypeError, ImportError, AttributeError):
+        return (False, None, None)
+    if not isinstance(doc, dict):
+        return (False, None, None)
+    hermes = doc.get("hermes")
+    rust_cfg = isinstance(hermes, dict) and bool(hermes.get("rust_agent", False))
+    try:
+        port = int(doc.get("port", 8643))
+    except (TypeError, ValueError):
+        return (rust_cfg, None, None)
+    if not (1024 <= port <= 65535):
+        return (rust_cfg, None, None)
+    host = str(doc.get("host") or "127.0.0.1")
+    if host in ("0.0.0.0", "::", ""):
+        host = "127.0.0.1"
+    return (rust_cfg, host, port)
+
+
 def _rust_agent_enabled(home):
     """True when this place's bridge.toml runs BipAgents' single-binary Rust agent runtime (`[hermes] rust_agent = true`)."""
-    raw = home_read(home, ".config/bipagents/bridge.toml")
-    if not raw:
-        return False
-    try:
-        import tomllib
-        doc = tomllib.loads(raw.decode("utf-8"))
-        hermes = doc.get("hermes")
-        return isinstance(hermes, dict) and bool(hermes.get("rust_agent", False))
-    except Exception:
-        return False
+    return _bridge_conf_rust(home)[0]
 
 
 def _bridge_port(home):
-    """Local HTTP port of this place's bridge from bridge.toml (default 8643, config.rs), read symlink-safely."""
-    raw = home_read(home, ".config/bipagents/bridge.toml")
-    if not raw:
-        return 8643
-    try:
-        import tomllib
-        doc = tomllib.loads(raw.decode("utf-8"))
-        port = doc.get("port")
-        if isinstance(port, int) and 1024 <= port <= 65535:
-            return port
-    except Exception:
-        pass
-    return 8643
+    """The configured port or the bridge default. Health checks require a readable configuration."""
+    return _bridge_conf_rust(home)[2] or 8643
 
 
-def _bridge_engine_health(home, uid):
-    """Read lightweight engine health from the running bridge's /health (B3):
+def _bridge_engine_health(home, uid, state_path=None):
+    """Read lightweight engine health from a Rust place's /health (1.3 Rust-aware):
     returns (engine, engine_ok, engine_checked_at) for Guichet's SeatHealth.
+    Hermes places never call /health and keep the 1.2.2 heartbeat unchanged.
     """
-    rust_cfg = _rust_agent_enabled(home)
-    if not running(uid, ("bipbridge",)):
-        return ("rust" if rust_cfg else "hermes", False if rust_cfg else None, None)
-    port = _bridge_port(home)
-    try:
-        with urllib.request.urlopen("http://127.0.0.1:%d/health" % port, timeout=3) as resp:
-            if resp.status != 200:
-                return ("rust" if rust_cfg else "hermes", False if rust_cfg else None, None)
-            data = json.loads(resp.read(16384).decode("utf-8"))
-        if not isinstance(data, dict):
-            return ("rust" if rust_cfg else "hermes", False if rust_cfg else None, None)
-        eng = data.get("engine")
-        if eng not in ("rust", "hermes"):
-            eng = "rust" if rust_cfg else "hermes"
-        if eng == "rust":
-            ready = data.get("engine_ready") is True
-            checked = data.get("engine_checked_at")
-            if isinstance(checked, (int, float)) and checked > 0:
-                checked_at = float(checked)
-            else:
-                checked_at = time.time() if ready else None
-            return ("rust", ready, checked_at)
+    rust_cfg, host, port = _bridge_conf_rust(home)
+    if not rust_cfg:
+        _set_last_rust_health(home, None, state_path=state_path)
         return ("hermes", None, None)
-    except Exception:
-        return ("rust" if rust_cfg else "hermes", False if rust_cfg else None, None)
+    if not running(uid, ("bipbridge",)):
+        _set_last_rust_health(home, None, state_path=state_path)
+        return ("rust", False, None)
+    if not host or not port:
+        return ("rust", False, None)
+    url = "http://%s:%d/health" % (host, port)
+    last_err = None
+    for attempt in range(RUST_HEALTH_ATTEMPTS):
+        try:
+            with urllib.request.urlopen(url, timeout=RUST_HEALTH_TIMEOUT) as resp:
+                if resp.status != 200:
+                    last_err = resp.status
+                else:
+                    data = json.loads(resp.read(16384).decode("utf-8"))
+                    if isinstance(data, dict):
+                        ready = data.get("engine") == "rust" and data.get("engine_ready") is True
+                        checked = data.get("engine_checked_at")
+                        if isinstance(checked, (int, float)) and checked > 0:
+                            checked_at = float(checked)
+                        else:
+                            checked_at = time.time() if ready else None
+                        if ready:
+                            _set_last_rust_health(home, checked_at, state_path=state_path)
+                        else:
+                            _set_last_rust_health(home, None, state_path=state_path)
+                        return ("rust", ready, checked_at)
+                    last_err = "bad_json"
+        except Exception as exc:
+            last_err = exc
+        if attempt + 1 < RUST_HEALTH_ATTEMPTS:
+            time.sleep(0.5)
+    # Closed port = bridge really down even if the previous round was healthy (never mask ConnectionRefused).
+    if _is_connection_refused(last_err):
+        _set_last_rust_health(home, None, state_path=state_path)
+        return ("rust", False, None)
+    # S1/S1-bis: transient slow/timed-out /health while bipbridge is still running: keep the last healthy check
+    # persisted across oneshot timer rounds and let Guichet's ENGINE_FRESH (600 s) decide if it stays stale.
+    cached = _get_last_rust_health(home, state_path=state_path)
+    if cached is not None and last_err is not None:
+        return ("rust", True, cached)
+    return ("rust", False, None)
 
 
 def _rust_engine_ready(home, uid):
@@ -829,11 +952,11 @@ def health():
         engine, engine_ok, engine_checked_at = _bridge_engine_health(entry.pw_dir, entry.pw_uid)
         agent_up = (engine_ok is True) if engine == "rust" else running(entry.pw_uid, ("hermes", "gateway"))
         seats[str(number)] = {"up": door_open(442 + number), "hermes": agent_up,
-                              "engine": engine,
                               "asleep": home_stat(entry.pw_dir, ASLEEP) is not None,
                               "version": version(entry.pw_dir), "backup": last_backup(user),
                               "locked": locked(entry.pw_dir)}
         if engine == "rust":
+            seats[str(number)]["engine"] = "rust"
             seats[str(number)]["engine_ok"] = bool(engine_ok)
             if engine_checked_at is not None:
                 seats[str(number)]["engine_checked_at"] = engine_checked_at
@@ -1549,15 +1672,27 @@ RUST_SWITCH_GRACE = 300
 
 
 def _rust_switch_lock_held(home):
-    """True when the place's update.lock is currently held by a live updater process (symlink-safe)."""
+    """True when the place's update.lock is currently held by a live updater process (symlink-safe, S3: no LOCK_EX)."""
     try:
-        import fcntl
-        fd, _ = home_open(home, RUST_SWITCH_LOCK)
+        fd, st = home_open(home, RUST_SWITCH_LOCK)
     except OSError:
         return False
     try:
+        # On Linux, inspect /proc/locks without acquiring any lock (avoids racing update_lock's non-blocking LOCK_EX).
+        if os.path.exists("/proc/locks"):
+            target = "%02x:%02x:%d" % (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino)
+            try:
+                with open("/proc/locks", "r", encoding="ascii", errors="replace") as fh:
+                    for line in fh:
+                        parts = line.split()
+                        if len(parts) >= 6 and parts[5] == target:
+                            return True
+                return False
+            except OSError:
+                pass
+        import fcntl
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except OSError:
             return True
         try:
@@ -1581,12 +1716,12 @@ def _rust_switch_record(home):
         f_at = fb.get("at")
         p_num = float(p_at) if isinstance(p_at, (int, float)) else 0.0
         f_num = float(f_at) if isinstance(f_at, (int, float)) else 0.0
-        return fb if f_num > p_num else primary
+        return fb if f_num >= p_num else primary
     return primary or fb
 
 
 def rust_switch_failed(home, now=None):
-    """Why the place's last switch to Rust failed or stayed interrupted, short, else None (B3 + N5 + N13)."""
+    """Why the place's last switch to Rust failed or stayed interrupted, short, else None (N5 + N13)."""
     state = _rust_switch_record(home)
     st = state.get("state")
     if st == "ok":
@@ -4100,10 +4235,6 @@ def main(argv=()):
         place_check_start()   # before the orders too: a new server's first look comes before its first wave
     except Exception as exc:   # never the round's loss
         log("place check not started: %s" % exc)
-    try:
-        ensure_shared_search()   # D1/B2: server-wide SearXNG ready before any 1.3 pretest/wave update runs
-    except Exception as exc:   # never the round's loss
-        log("shared search not ensured: %s" % exc)
     done = read_done()
     with Beating(conf, disk):   # a long order (an update waiting for its turns...): the server still beats
         for order in orders:
@@ -4163,6 +4294,12 @@ def main(argv=()):
         place_check_start()
     except Exception as exc:   # never the round's loss
         log("place check not started: %s" % exc)
+    try:
+        if _any_rust_place_or_switch():
+            with Beating(conf, disk):
+                ensure_shared_search(repo=SHARED_REPO, force=False)
+    except Exception as exc:
+        log("shared search round check failed: %s" % exc)
     zram()   # last: installing it may take a minute, once
     try:
         move_tools()   # servers made before 11/12 had no rsync: what a move runs added (once; a move's order too)

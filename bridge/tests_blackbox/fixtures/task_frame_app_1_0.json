@@ -19,7 +19,7 @@
    "description": "Vie voudrait une routine « Raccourci » qui se lance quand un autre service l'appelle par un lien.",
    "request_id": "<v>",
    "run_id": "<v>",
-   "session_id": null
+   "session_id": "<v>"
   },
   {
    "agent": "vie",

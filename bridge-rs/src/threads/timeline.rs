@@ -729,6 +729,11 @@ pub fn segment_items(
                     body["from"] = json!(from);
                     body["from_name"] = json!(name);
                     body["text"] = json!(words);
+                    // a new agent's launch brief from its creator (launch.rs): drawn as that agent's message at the
+                    // top of the conversation, never folded into a peer exchange (Alex 11/12)
+                    if crate::launch::is_launch_note(&raw) {
+                        body["launch"] = json!(true);
+                    }
                 }
                 if let Some(old) = carried_from {
                     body[REPLACES] = json!([old]);
@@ -1848,7 +1853,16 @@ mod tests {
         assert_eq!(got[0].text(), "Comment était la nuit ?\n\nBonne journée");
         let signed = items(&[row(1, "user", json!("Message from Pub & Acquisition (@pub-acq): Ok"))]);
         assert_eq!((signed[0].body["from"].as_str(), signed[0].body["from_name"].as_str()), (Some("pub-acq"), Some("Pub & Acquisition")));
+        assert_eq!(signed[0].body.get("launch"), None);
         assert_eq!(items(&[row(1, "user", json!("Un message from moi"))])[0].body["role"], "person");
+        // a new agent's launch brief from its creator (launch.rs): still role `peer`, marked `launch: true`
+        let launch_raw = format!("{}\nMessage from Bip (@bip): Bienvenue Forme !", crate::launch::note("Bip"));
+        let launched = items(&[row(1, "user", json!(launch_raw))]);
+        assert_eq!(launched[0].body["role"], "peer");
+        assert_eq!(launched[0].body["from"], "bip");
+        assert_eq!(launched[0].body["from_name"], "Bip");
+        assert_eq!(launched[0].body["launch"], true);
+        assert_eq!(launched[0].text(), "Bienvenue Forme !");
     }
 
     #[test]

@@ -875,16 +875,22 @@ impl Pipeline {
     }
 
     /// A Boîte message posted in a conversation under the agent's name: kept for the person's next message there
-    /// (posted.rs), by its thread (whichever of its sessions the message names, compressed since or not).
+    /// (posted.rs), by its visible thread (whichever of its sessions the message names, compressed since or not;
+    /// A16: on an empty main conversation, kept under `main`'s thread even when `d.session` is empty or hidden).
     async fn keep_posted(&self, d: &Delivery) {
-        if d.session.is_empty() {
-            return;
-        }
         let conversation = match self.threads() {
-            Some(threads) => match Self::conversation(&threads, &d.agent, &d.session).await {
-                Some(thread) => thread.id,
-                None => d.session.clone(),
+            Some(threads) if d.session.is_empty() => match threads.main(&d.agent).await {
+                Ok(main) => main.id,
+                Err(_) => return,
             },
+            Some(threads) => match threads.shown_thread(&d.agent, &d.session).await {
+                Ok(thread) => thread.id,
+                Err(_) => match Self::conversation(&threads, &d.agent, &d.session).await {
+                    Some(thread) => thread.id,
+                    None => d.session.clone(),
+                },
+            },
+            None if d.session.is_empty() => return,
             None => d.session.clone(),
         };
         let data = self.config.get().data_dir();

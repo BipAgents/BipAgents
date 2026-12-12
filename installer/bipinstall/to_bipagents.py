@@ -18,7 +18,7 @@ platforms, skills, profiles, memory and conversations stay as they are: only Her
    checkout, syncs the dependencies to its lockfile, builds, syncs the bundled skills and runs Hermes' own config
    migrations. Never a bare checkout that leaves the dependencies behind.
 5. Every BipAgents fix put on (hermes.apply_patches) and written in existing-hermes.json, so later updates keep them.
-6. The settings checked (`settings_problems`): each home's .env byte for byte, its model section byte for byte, and
+6. The settings checked (`settings_problems`): each home's .env byte for byte, all model and provider values, and
    every other setting it had still there with the same value (Hermes' migration may add settings, or drop an empty
    one); memory and the person's own files unchanged.
 7. The gateways started again; every agent of the bridge answers (update.check_agents); every home's conversations
@@ -60,7 +60,7 @@ DATA = "hermes-data.tar.gz"
 CODE_PARTS = ("installs", "tools", "pm-runtime")
 UNIT_GLOBS = ("hermes-gateway*.service", "bipagents-hermes.service", "bipagents-space-*.service")
 PLIST_GLOBS = ("ai.hermes.gateway*.plist", "io.github.bipagents.hermes.plist", "io.github.bipagents.space.*.plist")
-# config.yaml: what says which model answers and how it is reached, compared byte for byte.
+# config.yaml: what says which model answers and how it is reached, compared in full, including additions.
 MODEL_KEYS = ("model", "providers", "custom_providers", "fallback_model", "fallback_providers", "auxiliary",
               "delegation")
 # Hermes manages these itself (its migrations' schema version).
@@ -70,11 +70,13 @@ MANAGED_KEYS = {"_config_version"}
 # and the built-in browser_* tools left Hermes; found by the release bench's move, 11/11), v53 lowers an
 # `agent.clarify_timeout` still at 3600 to 90 (the legacy `clarify.timeout`, read first, keeps the hour: hermes.py
 # CLARIFY_WAIT, the bridge's tool_diet.rs).
-HERMES_RETIRED = ("browser.backend", "browser.extension_control")
-HERMES_REWRITTEN = {"agent.clarify_timeout": (3600, 90),
-                    # v54 (Hermes 0.23.5): a `prompt_caching.cache_ttl: "5m"` its config template wrote is removed
-                    # (the default became "auto"); None: the key is gone
-                    "prompt_caching.cache_ttl": ("5m", None)}
+MISSING = object()
+HERMES_RETIRED = {("browser", "backend"), ("browser", "extension_control")}
+HERMES_REWRITTEN = {
+    ("agent", "clarify_timeout"): (3600, 90),
+    # v54 (Hermes 0.23.5) drops the "5m" its template wrote when the default became "auto".
+    ("prompt_caching", "cache_ttl"): ("5m", MISSING),
+}
 # Per home, the person's own files that must not change (beside config.yaml and .env).
 KEPT_FILES = ("SOUL.md", "profile.yaml", "memories")
 SPARE_GB = 1.5   # beyond the copies: the target's own new tools (a Python, a Node: ~0.6 GB measured)
@@ -591,42 +593,44 @@ def put_fixes_on(p: Plan, patches_dir: Path, runner: hermes.Runner) -> List[str]
     return applied
 
 
-def _section(text: str, key: str) -> str:
-    """A top-level section of a YAML file, as written: its line and the indented ones under it (comments included)."""
-    lines = text.splitlines(keepends=True)
-    out: List[str] = []
-    inside = False
-    for line in lines:
-        if re.match(rf"^{re.escape(key)}\s*:", line):
-            inside = True
-            out.append(line)
+def _typed(value):
+    """YAML values, keeping mapping order irrelevant, list order significant and True distinct from 1."""
+    if isinstance(value, dict):
+        return {(type(k), k): _typed(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_typed(v) for v in value]
+    return type(value), value
+
+
+def _settings_changes(old: dict, new: dict, path: tuple = ()):
+    """Keep dotted keys distinct from nested ones. Compare model and provider sections in full."""
+    if not path:
+        for key in MODEL_KEYS:
+            if key not in old and key in new:
+                yield f"setting {key} added"
+    current = {(type(k), k): v for k, v in new.items()}
+    for key, value in old.items():
+        if not path and key in MANAGED_KEYS:
             continue
-        if inside:
-            if line.strip() and not line[0].isspace():
-                break   # the next section, or a comment between sections
-            out.append(line)
-    while out and not out[-1].strip():
-        out.pop()
-    return "".join(out)
-
-
-def _leaves(data, prefix: str = "") -> Dict[str, object]:
-    if isinstance(data, dict):
-        found: Dict[str, object] = {}
-        for key, value in data.items():
-            found.update(_leaves(value, f"{prefix}{key}."))
-        return found if found or not prefix else {prefix[:-1]: data}
-    return {prefix[:-1]: data}
-
-
-def _empty(value) -> bool:
-    return value is None or value == "" or value == [] or value == {}
+        at = path + (key,)
+        found = current.get((type(key), key), MISSING)
+        if found is MISSING and (value in (None, "", [], {}) or at in HERMES_RETIRED):
+            continue
+        if at in HERMES_REWRITTEN:
+            was, now = HERMES_REWRITTEN[at]
+            if _typed(value) == _typed(was) and _typed(found) == _typed(now):
+                continue
+        # An empty YAML parent left by a migration (e.g. "browser:") has no children.
+        section = isinstance(value, dict) and value and at[0] not in MODEL_KEYS
+        if section and (isinstance(found, dict) or found is None or found is MISSING):
+            yield from _settings_changes(value, found if isinstance(found, dict) else {}, at)
+        elif _typed(value) != _typed(found):
+            yield f"setting {'.'.join(map(str, at))} {'is gone' if found is MISSING else 'changed'}"
 
 
 def settings_problems(before: Dict[str, Dict[str, str]], after: Dict[str, Dict[str, str]]) -> List[str]:
-    """What changed that must not: a .env or the model's section not byte for byte the same, a setting lost or
-    changed, a file of the person's changed or gone. Hermes may add settings, drop empty ones, and retire or rewrite
-    the ones its migrations name (HERMES_RETIRED, HERMES_REWRITTEN)."""
+    """Files other than config.yaml must stay byte-for-byte identical. Hermes may reformat YAML, add
+    defaults outside the model sections, drop empty settings and run the migrations named above."""
     problems: List[str] = []
     for folder, files in before.items():
         now = after.get(folder, {})
@@ -642,26 +646,14 @@ def settings_problems(before: Dict[str, Dict[str, str]], after: Dict[str, Dict[s
         if new is None:
             problems.append(f"{where}: config.yaml is gone")
             continue
-        for key in MODEL_KEYS:
-            if _section(old, key) != _section(new, key):
-                problems.append(f"{where}: config.yaml's « {key} » changed")
         try:
-            old_data, new_data = yaml.safe_load(old) or {}, yaml.safe_load(new) or {}
-        except yaml.YAMLError:
+            old_data = yaml.safe_load(old) if old.strip() else {}
+            new_data = yaml.safe_load(new) if new.strip() else {}
+            if not isinstance(old_data, dict) or not isinstance(new_data, dict):
+                raise ValueError("not a settings mapping")
+            problems.extend(f"{where}: {change}" for change in _settings_changes(old_data, new_data))
+        except (yaml.YAMLError, ValueError, RecursionError):
             problems.append(f"{where}: config.yaml doesn't read anymore")
-            continue
-        old_leaves, new_leaves = _leaves(old_data), _leaves(new_data)
-        for key, value in old_leaves.items():
-            if key.split(".")[0] in MANAGED_KEYS or _empty(value):
-                continue
-            if any(key == r or key.startswith(r + ".") for r in HERMES_RETIRED) and key not in new_leaves:
-                continue
-            if key in HERMES_REWRITTEN and (value, new_leaves.get(key)) == HERMES_REWRITTEN[key]:
-                continue
-            if key not in new_leaves:
-                problems.append(f"{where}: setting {key} is gone")
-            elif new_leaves[key] != value:
-                problems.append(f"{where}: setting {key} changed")
     return problems
 
 
@@ -921,10 +913,13 @@ def _run(args, config: Optional[Path], agents: List[Dict[str, str]], applied: Li
         return report(agents, check_agents(agents, expect_clarify=expect_clarify)) if agents else True
 
     journal: Dict = {}
+    # Persist only a code for automatic failures. Exception text may include private data.
+    stage = "backup"
     try:
         say(ui.step(1, 5, "Backing up"))
         journal = back_up(p, config, record, runner)
         say(ui.done(f"Backed up in {folder}."))
+        stage = "stop"
         say(ui.step(2, 5, "Stopping your agents"))
         say(ui.note(drain_module.until_quiet(what="gateways")))
         journal["running"] = active_units(p.units, runner)
@@ -934,21 +929,26 @@ def _run(args, config: Optional[Path], agents: List[Dict[str, str]], applied: Li
         say(ui.step(3, 5, f"Updating Hermes to {p.target[:10]}"))
         journal["step"] = "moving"
         write_journal(folder, journal)
+        stage = "install"
         failing_at("install")
         move_code(p, runner)
         say(ui.done(f"Hermes {p.current[:9]} → {p.target[:10]} (dependencies and migrations by Hermes' installer)."))
+        stage = "fixes"
         failing_at("fixes")
         every = put_fixes_on(p, patches_dir, runner)
         say(ui.done(f"All {len(p.fixes)} BipAgents fixes on."))
         homes = [Path(path) for _, path in p.homes]
+        stage = "settings_changed"
         problems = settings_problems(journal["settings"], snapshot(homes))
         if problems:
             raise MoveFailed("your settings changed: " + "; ".join(problems[:5]))
         say(ui.done("Your model and settings are as they were."))
+        stage = "start"
         say(ui.step(4, 5, "Starting your agents"))
         start_units(journal["running"], runner)
         journal["step"] = "started"
         write_journal(folder, journal)
+        stage = "check"
         failing_at("check")
         say(ui.step(5, 5, "Checks"))
         if not journal["running"]:
@@ -964,6 +964,8 @@ def _run(args, config: Optional[Path], agents: List[Dict[str, str]], applied: Li
             raise MoveFailed("the vault of " + ", ".join(out_of_reach) + " is out of reach after the update")
         say(ui.done("Your agents' vault answers."))
     except (MoveFailed, RuntimeError, OSError, subprocess.SubprocessError, KeyboardInterrupt, Stopped) as exc:
+        if getattr(args, "auto", False):
+            args.failed_reason = "interrupted" if isinstance(exc, (KeyboardInterrupt, Stopped)) else stage
         reason = ("stopped by hand (Ctrl-C)" if isinstance(exc, KeyboardInterrupt)
                   else "stopped (the machine or the update was stopped)" if isinstance(exc, Stopped) else str(exc))
         with contextlib.suppress(ValueError):

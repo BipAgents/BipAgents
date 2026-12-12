@@ -25,6 +25,7 @@ from . import hermes, ui
 
 SETTINGS = Path(".config") / "bipagents" / "updates.json"
 KEY = "hermes_auto_update"
+HERMES_0236 = "a6d60eda2aa6d0bf59189a79647ca8e35600a141"
 PATCHES = Path(__file__).resolve().parents[2] / "hermes" / "patches"
 OFF_HINT = "bipagents hermes-auto-update off"
 ON_HINT = "bipagents hermes-auto-update on"
@@ -83,13 +84,13 @@ def ask_at_install(ask: Callable[[str, str], str], yes: Callable[[str], bool], i
 def migrate(runner: hermes.Runner, home: Path) -> str:
     """Installs made before 08/12: on (Alex's choice), unless someone already chose."""
     if is_set(home):
-        return f"Hermes updated with BipAgents: {'on' if enabled(home) else 'off'}, as chosen"
+        return f"Automatic Hermes updates with BipAgents: {'on' if enabled(home) else 'off'}, as chosen"
     if refused_fixes():
         choose(False, runner, home)
         return ("Hermes isn't updated by itself with BipAgents: you said no to BipAgents' fixes on it (to have it "
                 f"anyway: {ON_HINT})")
     choose(True, runner, home)
-    return f"Hermes is now updated with BipAgents, to its tested version (to turn it off: {OFF_HINT})"
+    return f"Automatic Hermes updates with BipAgents are now on (to turn them off: {OFF_HINT})"
 
 
 def main(argv: List[str]) -> int:
@@ -176,18 +177,27 @@ def failed_target() -> str:
     return str(_read(Path.home()).get("failed_target") or "")
 
 
-def remember_failed(target: str) -> None:
+def _save_failure_state(data: dict) -> None:
+    # Called under move_lock. A shutdown must not leave the settings file half-written.
     path = Path.home() / SETTINGS
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def remember_failed(target: str, reason: str = "update") -> None:
     data = _read(Path.home())
     data["failed_target"] = target
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    data["failed_reason"] = reason
+    _save_failure_state(data)
 
 
 def forget_failed() -> None:
     data = _read(Path.home())
     if data.pop("failed_target", None) is not None:
-        (Path.home() / SETTINGS).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        data.pop("failed_reason", None)
+        _save_failure_state(data)
 
 
 def skip(reason: str, say: Callable[[str], None]) -> bool:
@@ -215,7 +225,7 @@ def _follow(config: Path, runner: hermes.Runner, say: Callable[[str], None]) -> 
     if not runner.dry:
         cut = to_bipagents.finish_cut(hermes_update.agents_of(config), hermes_update.check_agents, say)
         if cut:
-            remember_failed(cut)
+            remember_failed(cut, "interrupted")
         drop_older_backups()
     target = behind_pin()
     if target is None:
@@ -224,7 +234,12 @@ def _follow(config: Path, runner: hermes.Runner, say: Callable[[str], None]) -> 
     if refused_fixes():
         return skip("Hermes isn't updated by itself: you said no to BipAgents' fixes on it (updating puts them all "
                     f"on). To have it anyway: {ON_HINT}", say)
-    if failed_target() == target:
+    # 1.2.1 stored no reason, including when a YAML reformat alone triggered rollback.
+    # Give this pin one more try with the value check, never a new failure or another pin.
+    state = _read(Path.home())
+    blocked = state.get("failed_target") == target
+    retry = blocked and target == HERMES_0236 and not state.get("failed_reason") and not state.get("retried_after_122")
+    if blocked and not retry:
         return skip(f"The last update of Hermes to {target[:10]} didn't go through (put back by itself): not tried "
                     f"again by itself until BipAgents' next Hermes version. {try_now}", say)
     mine = hermes_update.applied_now()
@@ -244,11 +259,18 @@ def _follow(config: Path, runner: hermes.Runner, say: Callable[[str], None]) -> 
         say(ui.note(f"Would update Hermes {p.current[:9]} → {p.target[:10]} (bipagents hermes-update --to-bipagents)."))
         return None
     say(ui.bip("busy", f"Updating Hermes with BipAgents: {p.current[:9]} → {p.target[:10]}."))
-    code = to_bipagents.run(SimpleNamespace(yes=True, auto=True), config, hermes_update.agents_of(config), mine,
+    if retry:
+        # Keep the block until success, even if killed before the move journal exists.
+        state["retried_after_122"] = True
+        _save_failure_state(state)
+    args = SimpleNamespace(yes=True, auto=True, failed_reason="update")
+    code = to_bipagents.run(args, config, hermes_update.agents_of(config), mine,
                             PATCHES, hermes_update.check_agents, hermes_update.remember_patches, plan_made=p)
     if code != 0:
-        remember_failed(p.target)
+        remember_failed(p.target, args.failed_reason)
         return False
+    if retry:
+        forget_failed()
     freed = drop_older_backups()
     if freed:
         say(ui.note(f"Backups of earlier Hermes updates removed ({freed / 1024 ** 3:.1f} GB): the new one is kept."))

@@ -70,11 +70,14 @@ def test_pocket_on_demand_migration_converts_linux_and_macos_and_updates_bridge_
     monkeypatch.setattr(platform, "system", lambda: "Linux")
     monkeypatch.setattr(hermes.Runner, "run", lambda self, cmd, **kw: (ran.append(cmd), "")[1])
 
+    monkeypatch.setattr("os.cpu_count", lambda: 2)
     note = migrations.pocket_on_demand(hermes.Runner(), tmp_path)
     assert "on_demand=true" in note and "systemd socket" in note
     assert "on_demand = true" in cfg.read_text()
     assert (units / "bipagents-pocket.socket").is_file()
     assert "--idle-exit 300" in svc.read_text() and "--onnx /home/bip/.local/share/bipagents/voices" in svc.read_text()
+    assert "Nice=10\n" in svc.read_text() and "CPUWeight=20\n" in svc.read_text()
+    assert "--threads 1 " in svc.read_text() and "--idle-unload 120" in svc.read_text()
     assert "WantedBy=default.target" not in svc.read_text()
     assert ["systemctl", "--user", "disable", "--now", "bipagents-pocket.service"] in ran
     assert ["systemctl", "--user", "enable", "--now", "bipagents-pocket.socket"] in ran

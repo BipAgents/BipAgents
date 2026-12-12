@@ -1534,7 +1534,7 @@ def pocket_on_demand(runner: hermes.Runner, home: Path) -> str:
     import plistlib
     import shlex
     from . import bridgeconf
-    from .stack import POCKET_IDLE_EXIT, POCKET_PORT, launchd_plist, pocket_socket
+    from .stack import POCKET_IDLE_EXIT, POCKET_PORT, launchd_plist, pocket_on_demand_unit, pocket_socket, pocket_threads
 
     config = home / ".config" / "bipagents" / "bridge.toml"
     notes: List[str] = []
@@ -1552,6 +1552,12 @@ def pocket_on_demand(runner: hermes.Runner, home: Path) -> str:
             idx = out.index("--port")
             if idx + 1 < len(out) and out[idx + 1].isdigit():
                 port = int(out[idx + 1])
+        if "--threads" in out:
+            idx = out.index("--threads")
+            if idx + 1 < len(out):
+                out[idx + 1] = str(pocket_threads())
+        elif "--onnx" in out:
+            out += ["--threads", str(pocket_threads())]
         if "--keep" not in out:
             out += ["--keep", "none"]
         if "--idle-exit" in out:
@@ -1595,21 +1601,7 @@ def pocket_on_demand(runner: hermes.Runner, home: Path) -> str:
             if "pocket_server.py" in exec_line:
                 new_prog, port = _with_on_demand_flags(shlex.split(exec_line))
                 sock_label, sock_path, sock_content = pocket_socket(home, port=port)
-                svc_content = (
-                    "[Unit]\n"
-                    "Description=BipAgents voices (Pocket TTS, on-demand)\n"
-                    "Requires=bipagents-pocket.socket\n"
-                    "After=bipagents-pocket.socket network-online.target\n\n"
-                    "[Service]\n"
-                    "Type=simple\n"
-                    f"WorkingDirectory={workdir_line}\n"
-                    "Environment=PYTHONUNBUFFERED=1\n"
-                    f"ExecStart={' '.join(new_prog)}\n"
-                    "Restart=on-failure\n"
-                    "RestartSec=5\n"
-                    "UMask=0027\n"
-                    "NoNewPrivileges=true\n"
-                )
+                svc_content = pocket_on_demand_unit(new_prog, Path(workdir_line))
                 runner.log.append(f"write {sock_path}")
                 runner.log.append(f"write {svc}")
                 if not runner.dry:
