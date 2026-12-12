@@ -470,4 +470,197 @@ mod tests {
         assert!(new_agent(State(state.clone()), Json(body)).await.is_err());
         assert!(!state.config().agents.contains_key("iris"));
     }
+
+    fn reload(root: &Path) -> Config {
+        crate::config::load_config(root.join("bridge.toml").to_str()).unwrap()
+    }
+
+    fn restart(root: &Path) -> AppState {
+        AppState(Arc::new(crate::app::Services::new(reload(root)).unwrap()))
+    }
+
+    // Only the child has a cut point. It exits from the real config publication
+    // path without unwinding the creation task or running any cleanup.
+    #[tokio::test]
+    #[ignore = "child of the isolated manual form tests"]
+    async fn manual_form_child() {
+        let Some(root) = std::env::var_os("BIP_TEST_FORM_ROOT") else { return };
+        let state = fixture(Path::new(&root));
+        let _ = post(&state, form()).await;
+        panic!("creation did not reach the requested interruption");
+    }
+
+    fn cut(root: &Path, point: &str) -> Config {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "agents_admin::initial_settings::tests::manual_form_child"])
+            .env("BIP_TEST_FORM_ROOT", root)
+            .env("BIP_TEST_FORM_CUT", point)
+            .status().unwrap();
+        assert_eq!(status.code(), Some(86));
+        let cfg = reload(root);
+        let guide = crate::guide::load(&cfg);
+        assert!(guide.lab_form.is_some());
+        assert!(guide.requested.is_empty() && guide.welcome.is_empty());
+        assert_eq!(cfg.agents.contains_key("iris"), point == "after");
+        assert!(root.join("hub/profiles/iris").join(MAKING_MARK).is_file());
+        assert!(!std::fs::read_to_string(source(&cfg).unwrap()).unwrap().contains("atelier de gravure"));
+        cfg
+    }
+
+    async fn refused(state: &AppState, body: NewAgent, status: u16) {
+        let err = new_agent(State(state.clone()), Json(body)).await.err().expect("expected refusal");
+        assert_eq!(err.status.as_u16(), status);
+        let detail = err.detail.to_string();
+        assert!(!detail.contains("atelier") && !detail.contains("guide.json") && !detail.contains("iris"));
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
+    async fn published_cut_finishes_once_before_listing_and_never_resurrects_a_welcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cfg = cut(root, "after");
+        let profile = profile_folder(&cfg, &cfg.agents["iris"]);
+        let unchanged = std::fs::read(profile.join("config.yaml")).unwrap();
+        let state = restart(root);
+        let guide = crate::guide::load(&cfg);
+        assert!(guide.lab_form.is_none());
+        assert_eq!(guide.requested.len(), 1);
+        assert_eq!(guide.welcome.len(), 1);
+        assert_eq!(guide.welcome["iris"].role.as_deref(), Some("Mon atelier de gravure"));
+        assert!(!profile.join(MAKING_MARK).exists());
+        assert_eq!(post(&state, form()).await.0, 201);
+        crate::welcome::done(&cfg, "iris", Some("first-session"));
+        let state = restart(root);
+        assert_eq!(post(&state, form()).await.0, 201);
+        let again = crate::guide::load(&cfg);
+        assert_eq!(again.requested, guide.requested);
+        assert_eq!(again.welcome["iris"].session.as_deref(), Some("first-session"));
+        crate::guide::change(&cfg, |s| {
+            s.welcome.remove("iris");
+            s.requested.remove("iris");
+        }).unwrap();
+        let state = restart(root);
+        let settings = request(&cfg, &form()).unwrap().unwrap();
+        assert_eq!(form_agent(&state, &form(), Some(&settings)).await.unwrap().0, 201);
+        let final_state = crate::guide::load(&cfg);
+        assert!(final_state.welcome.is_empty() && final_state.requested.is_empty());
+        assert_eq!(std::fs::read(profile.join("config.yaml")).unwrap(), unchanged);
+        assert_eq!(reload(root).agents.len(), 1);
+        let db = rusqlite::Connection::open_with_flags(profile.join("state.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        for (sql, count) in [
+            ("SELECT count(*) FROM sessions WHERE title='Bot Chat' AND archived=0", 1),
+            ("SELECT count(*) FROM messages", 0),
+        ] {
+            assert_eq!(db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap(), count);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
+    async fn cut_before_publication_and_foreign_or_replaced_profiles_never_finish() {
+        let before = tempfile::tempdir().unwrap();
+        let cfg = cut(before.path(), "before");
+        let state = restart(before.path());
+        assert!(document(&cfg).unwrap().get("lab_manual").is_none());
+        let guide = crate::guide::load(&cfg);
+        assert!(guide.lab_form.is_none() && guide.welcome.is_empty() && guide.requested.is_empty());
+        discard_all_unfinished(state.config.clone(), default_run()).await;
+        assert!(!before.path().join("hub/profiles/iris").exists());
+        assert_eq!(post(&state, form()).await.1["id"], "iris");
+
+        let after = tempfile::tempdir().unwrap();
+        let root = after.path();
+        let cfg = cut(root, "after");
+        let path = source(&cfg).unwrap();
+        let original = std::fs::read_to_string(path).unwrap();
+        let guide_path = root.join("data/guide.json");
+        let pending = std::fs::read(&guide_path).unwrap();
+        let profile = profile_folder(&cfg, &cfg.agents["iris"]);
+        let env = profile.join(".env");
+        let env_bytes = std::fs::read(&env).unwrap();
+        let key = &cfg.agents["iris"].hermes_key;
+        for change in ["account", "keys", "namesake"] {
+            std::fs::write(path, &original).unwrap();
+            std::fs::write(&env, &env_bytes).unwrap();
+            match change {
+                "account" => std::fs::write(path, original.replace(&cfg.bridge_key, &"y".repeat(40))).unwrap(),
+                "keys" => {
+                    std::fs::write(path, original.replace(key, "replacement")).unwrap();
+                    std::fs::write(&env, "API_SERVER_KEY=replacement\n").unwrap();
+                }
+                _ => {
+                    remove_agent_section(path, "iris").unwrap();
+                    append_agent(path, &cfg.agents["iris"], &[]).unwrap();
+                }
+            }
+            let unchanged = std::fs::read(path).unwrap();
+            let state = restart(root);
+            refused(&state, form(), 409).await;
+            assert_eq!(std::fs::read(&guide_path).unwrap(), pending);
+            assert_eq!(std::fs::read(path).unwrap(), unchanged);
+            assert!(profile.join(MAKING_MARK).exists());
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
+    async fn same_id_recovers_write_failure_but_rejects_changed_choices_cold_and_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cfg = cut(root, "after");
+        let path = root.join("data/guide.json");
+        let pending = std::fs::read(&path).unwrap();
+        let blocked = path.with_extension("tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        let state = restart(root);
+        refused(&state, form(), 503).await;
+        assert_eq!(std::fs::read(&path).unwrap(), pending);
+        std::fs::remove_dir(blocked).unwrap();
+        std::fs::write(&path, b"{").unwrap();
+        refused(&state, form(), 503).await;
+        assert_eq!(std::fs::read(&path).unwrap(), b"{");
+        std::fs::write(&path, &pending).unwrap();
+
+        // A second device has already changed the profile before the original phone retries.
+        let iris = &cfg.agents["iris"];
+        crate::voices::keep_appearance(&state, iris.clone(), "home", None, None, None).await.unwrap();
+        let patch = web::from_value::<AgentSettings>(json!({"toolsets":{"vision":false}})).unwrap();
+        write_settings(&state.config, &state.config().agents["iris"], &patch, &default_run()).await.unwrap();
+        crate::agent_groups::set_group(&cfg, "iris", "Pro").unwrap();
+        let yaml = profile_folder(&cfg, iris).join("config.yaml");
+        let other_choices = std::fs::read(&yaml).unwrap();
+        let mut variants = vec![form(); 7];
+        variants[0].name = "Rose".into();
+        variants[1].custom.as_mut().unwrap().role = "Other role".into();
+        variants[2].initial_settings = Some(json!({"category":"creative","color":"#000000"}));
+        variants[3].group = Some("Team".into());
+        variants[4].lang = Some("en".into());
+        variants[5].initial_settings = None;
+        variants[6].custom.as_mut().unwrap().category = "work".into();
+        variants[6].initial_settings = Some(json!({"category":"work","color":"#12ab34"}));
+        for other in &variants {
+            refused(&state, other.clone(), 409).await;
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), pending);
+        let (status, made) = post(&state, form()).await;
+        assert_eq!(status, 201);
+        assert_eq!(made["category"], "home");
+        assert!(made["color"].is_null());
+        assert_eq!(made["group"], "Pro");
+        let finished = crate::guide::load(&cfg);
+        assert!(finished.lab_form.is_none());
+        assert_eq!(finished.requested.len(), 1);
+        assert_eq!(finished.welcome.len(), 1);
+        for other in variants {
+            refused(&state, other, 409).await;
+        }
+        let mut same = form();
+        same.initial_settings = Some(json!({"color":"#12AB34","category":"creative"}));
+        assert_eq!(post(&state, same).await.1, made);
+        assert_eq!(std::fs::read(yaml).unwrap(), other_choices);
+        assert_eq!(reload(root).agents.len(), 1);
+        assert_eq!(crate::guide::load(&cfg).requested, finished.requested);
+    }
 }
