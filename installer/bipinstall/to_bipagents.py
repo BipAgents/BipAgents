@@ -913,10 +913,13 @@ def _run(args, config: Optional[Path], agents: List[Dict[str, str]], applied: Li
         return report(agents, check_agents(agents, expect_clarify=expect_clarify)) if agents else True
 
     journal: Dict = {}
+    # Persist only a code for automatic failures. Exception text may include private data.
+    stage = "backup"
     try:
         say(ui.step(1, 5, "Backing up"))
         journal = back_up(p, config, record, runner)
         say(ui.done(f"Backed up in {folder}."))
+        stage = "stop"
         say(ui.step(2, 5, "Stopping your agents"))
         say(ui.note(drain_module.until_quiet(what="gateways")))
         journal["running"] = active_units(p.units, runner)
@@ -926,21 +929,26 @@ def _run(args, config: Optional[Path], agents: List[Dict[str, str]], applied: Li
         say(ui.step(3, 5, f"Updating Hermes to {p.target[:10]}"))
         journal["step"] = "moving"
         write_journal(folder, journal)
+        stage = "install"
         failing_at("install")
         move_code(p, runner)
         say(ui.done(f"Hermes {p.current[:9]} → {p.target[:10]} (dependencies and migrations by Hermes' installer)."))
+        stage = "fixes"
         failing_at("fixes")
         every = put_fixes_on(p, patches_dir, runner)
         say(ui.done(f"All {len(p.fixes)} BipAgents fixes on."))
         homes = [Path(path) for _, path in p.homes]
+        stage = "settings_changed"
         problems = settings_problems(journal["settings"], snapshot(homes))
         if problems:
             raise MoveFailed("your settings changed: " + "; ".join(problems[:5]))
         say(ui.done("Your model and settings are as they were."))
+        stage = "start"
         say(ui.step(4, 5, "Starting your agents"))
         start_units(journal["running"], runner)
         journal["step"] = "started"
         write_journal(folder, journal)
+        stage = "check"
         failing_at("check")
         say(ui.step(5, 5, "Checks"))
         if not journal["running"]:
@@ -956,6 +964,8 @@ def _run(args, config: Optional[Path], agents: List[Dict[str, str]], applied: Li
             raise MoveFailed("the vault of " + ", ".join(out_of_reach) + " is out of reach after the update")
         say(ui.done("Your agents' vault answers."))
     except (MoveFailed, RuntimeError, OSError, subprocess.SubprocessError, KeyboardInterrupt, Stopped) as exc:
+        if getattr(args, "auto", False):
+            args.failed_reason = "interrupted" if isinstance(exc, (KeyboardInterrupt, Stopped)) else stage
         reason = ("stopped by hand (Ctrl-C)" if isinstance(exc, KeyboardInterrupt)
                   else "stopped (the machine or the update was stopped)" if isinstance(exc, Stopped) else str(exc))
         with contextlib.suppress(ValueError):

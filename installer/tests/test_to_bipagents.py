@@ -357,7 +357,7 @@ class FakeDrain:
         self.calls.append("done")
 
 
-def run_move(account, monkeypatch, *, move=None, fixes=None, answers=True):
+def run_move(account, monkeypatch, *, move=None, fixes=None, answers=True, args=None):
     hh, checkout, old, record = fake_install(account)
     p = plan_for(account, hh, checkout, old)
     monkeypatch.setattr(tb, "plan", lambda *a, **k: p)
@@ -369,7 +369,7 @@ def run_move(account, monkeypatch, *, move=None, fixes=None, answers=True):
     monkeypatch.setattr(update, "report", lambda agents, problems: not any(problems.values()))
     remembered = []
     drain = FakeDrain()
-    code = tb.run(SimpleNamespace(yes=True), None, [{"id": "vie", "name": "Vie"}], [Path("/r/0005-x.patch")],
+    code = tb.run(args or SimpleNamespace(yes=True), None, [{"id": "vie", "name": "Vie"}], [Path("/r/0005-x.patch")],
                   Path("/r/patches"), lambda agents, expect_clarify: {"vie": "" if answers else "isn't answering"},
                   remembered.append, drain_module=drain)
     return code, p, remembered, drain, hh, checkout, old
@@ -388,7 +388,9 @@ def test_a_move_that_goes_through_records_every_fix(account, monkeypatch):
 @pytest.mark.parametrize("where", ["install", "fixes", "check"])
 def test_a_failure_anywhere_rolls_back_by_itself(account, monkeypatch, where):
     monkeypatch.setenv("BIPAGENTS_MOVE_FAIL_AT", where)
-    code, p, remembered, drain, hh, checkout, old = run_move(account, monkeypatch)
+    args = SimpleNamespace(yes=True, auto=True)
+    code, p, remembered, drain, hh, checkout, old = run_move(account, monkeypatch, args=args)
+    assert args.failed_reason == where
     assert code == 1 and remembered == []
     assert git(checkout, "rev-parse", "HEAD") == old
     assert tb.read_journal(Path(p.backup))["step"] == "rolled-back"
@@ -399,7 +401,9 @@ def test_a_changed_model_rolls_back(account, monkeypatch):
     def bad_move(p, runner):
         cfg = Path(p.hermes_home) / "config.yaml"
         cfg.write_text(cfg.read_text().replace("qwen3-30b-local", "something-else"))
-    code, p, remembered, drain, hh, checkout, old = run_move(account, monkeypatch, move=bad_move)
+    args = SimpleNamespace(yes=True, auto=True)
+    code, p, remembered, drain, hh, checkout, old = run_move(account, monkeypatch, move=bad_move, args=args)
+    assert args.failed_reason == "settings_changed"
     assert code == 1 and remembered == []
     assert "qwen3-30b-local" in (hh / "config.yaml").read_text()
 

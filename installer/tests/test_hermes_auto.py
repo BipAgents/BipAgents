@@ -196,6 +196,60 @@ def test_a_failed_update_is_not_tried_again_each_night(checkout, monkeypatch, ca
     assert hermes_auto.follow(checkout.config, Runner()) is True and tries
 
 
+@pytest.fixture
+def legacy_failure(home, checkout, monkeypatch):
+    # 1.2.1 wrote just the target hash, even for the old YAML formatting false positive.
+    monkeypatch.setattr(hermes_auto, "HERMES_0236", checkout.target, raising=False)
+    path = home / hermes_auto.SETTINGS
+    path.write_text(json.dumps({"failed_target": checkout.target, "keep": 42}))
+    return path
+
+
+def test_legacy_retry_after_122_only_on_an_actual_attempt(checkout, legacy_failure, monkeypatch):
+    old = legacy_failure.read_bytes()
+    hermes_auto.follow(checkout.config, Runner(dry=True))
+    assert legacy_failure.read_bytes() == old and not checkout.runs
+    with monkeypatch.context() as m:
+        m.setattr(tb, "blockers", lambda p: ["not enough space"])
+        assert hermes_auto.follow(checkout.config, Runner()) is False
+    assert legacy_failure.read_bytes() == old and not checkout.runs
+    assert hermes_auto.follow(checkout.config, Runner()) is True
+    assert len(checkout.runs) == 1
+    assert json.loads(legacy_failure.read_text()) == {"keep": 42, "retried_after_122": True}
+
+
+def test_legacy_retry_after_122_rolls_back_once(checkout, legacy_failure, monkeypatch):
+    def fail(args, *a, **kw):
+        assert json.loads(legacy_failure.read_text())["retried_after_122"] is True
+        checkout.runs.append(args)
+        args.failed_reason = "settings_changed"
+        return 1
+
+    monkeypatch.setattr(tb, "run", fail)
+    assert hermes_auto.follow(checkout.config, Runner()) is False
+    assert len(checkout.runs) == 1
+    assert json.loads(legacy_failure.read_text()) == {"keep": 42, "retried_after_122": True,
+                                                     "failed_target": checkout.target, "failed_reason": "settings_changed"}
+    assert hermes_auto.follow(checkout.config, Runner()) is False and len(checkout.runs) == 1
+    hermes_auto.forget_failed()
+    assert json.loads(legacy_failure.read_text()) == {"keep": 42, "retried_after_122": True}
+
+
+@pytest.mark.parametrize("case", ["other-pin", "reason", "retried", "off"])
+def test_legacy_retry_after_122_keeps_other_blocks(checkout, legacy_failure, monkeypatch, case):
+    if case == "other-pin":
+        monkeypatch.setattr(hermes_auto, "HERMES_0236", "a" * 40)
+    elif case == "reason":
+        legacy_failure.write_text(json.dumps({"failed_target": checkout.target, "failed_reason": "install"}))
+    elif case == "retried":
+        legacy_failure.write_text(json.dumps({"failed_target": checkout.target, "retried_after_122": True}))
+    else:
+        hermes_auto.choose(False)
+    old = legacy_failure.read_bytes()
+    hermes_auto.follow(checkout.config, Runner())
+    assert legacy_failure.read_bytes() == old and not checkout.runs
+
+
 def test_a_run_by_hand_forgets_the_failed_target(home, monkeypatch):
     hermes_auto.remember_failed("a" * 40)
     monkeypatch.setattr(tb, "_run", lambda *a, **k: 0)
@@ -378,6 +432,7 @@ def test_an_update_cut_half_way_is_put_back_first(checkout, monkeypatch, capsys)
     assert hermes_auto.follow(checkout.config, Runner()) is False
     assert put_back == ["20261208-043000"] and not checkout.runs
     assert hermes_auto.failed_target() == checkout.target
+    assert json.loads((Path.home() / hermes_auto.SETTINGS).read_text())["failed_reason"] == "interrupted"
     assert "cut half-way" in capsys.readouterr().out
 
 
