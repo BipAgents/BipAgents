@@ -256,11 +256,8 @@ SHARED_SEARCH_BACKOFF = 3600   # B2: wait 1 h before retrying a failed periodic 
 
 
 def _state_file(default_path):
-    """Use `default_path` under root (or when its parent is writable), else a uid-scoped fallback for non-root tests."""
-    parent = os.path.dirname(default_path)
-    if os.geteuid() == 0 or (parent and os.access(parent, os.W_OK)):
-        return default_path
-    return os.path.join(tempfile.gettempdir(), "bipagents-%d-%s" % (os.geteuid(), os.path.basename(default_path)))
+    folder = os.environ.get("BIPAGENTS_STATE_DIR")
+    return os.path.join(folder, os.path.basename(default_path)) if folder else default_path
 
 
 def _read_json_state(path):
@@ -273,36 +270,50 @@ def _read_json_state(path):
 
 
 def _write_json_state(path, data):
+    tmp = None
     try:
-        parent = os.path.dirname(path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        tmp = "%s.%d.tmp" % (path, os.getpid())
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, json.dumps(data).encode("utf-8"))
-        finally:
-            os.close(fd)
+        parent = os.path.dirname(path) or "."
+        os.makedirs(parent, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=parent, delete=False) as fh:
+            tmp = fh.name
+            json.dump(data, fh)
         os.replace(tmp, path)
     except OSError:
-        pass
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
 
 
-def _any_rust_place_or_switch():
+def _any_rust_place_or_switch(commit=None):
     """D3: True iff at least one seat runs Rust or currently has a Rust switch in progress."""
     for number in range(1, MAX_SEATS + 1):
         try:
             entry = pwd.getpwnam(account(number))
         except KeyError:
             continue
-        if _rust_agent_enabled(entry.pw_dir):
-            return True
-        if _rust_switch_lock_held(entry.pw_dir):
-            return True
-        st = _rust_switch_record(entry.pw_dir)
-        if isinstance(st, dict) and st.get("state") == "switching":
+        home = entry.pw_dir
+        if commit is not None and version(home) != commit:
+            continue
+        if _rust_agent_enabled(home) or _rust_switch_active(home, _rust_switch_record(home)):
             return True
     return False
+
+
+def _has_search(repo):
+    return repo and os.path.isfile(os.path.join(repo, "installer", "bipinstall", "search.py"))
+
+
+def _shared_search_round_repo():
+    """Retry only from root's checkout. A pretest may be the only place running 1.3."""
+    if _has_search(SHARED_REPO):
+        return SHARED_REPO if _any_rust_place_or_switch() else None
+    if _has_search(PRETEST_REPO):
+        # prepare_pretest checks out a detached commit. Ignore leftover versions with no active place.
+        head = (home_read(PRETEST_REPO, ".git/HEAD", 4096) or b"").strip()
+        if len(head) == 40 and all(c in b"0123456789abcdef" for c in head):
+            if _any_rust_place_or_switch(head[:12].decode("ascii")):
+                return PRETEST_REPO
+    return None
 
 
 def ensure_shared_search(repo=SHARED_REPO, runner=subprocess.run, unit_path=SHARED_SEARCH_UNIT,
@@ -313,8 +324,7 @@ def ensure_shared_search(repo=SHARED_REPO, runner=subprocess.run, unit_path=SHAR
     - Explicit wave/pretest orders (`force=True`) always retry immediately."""
     if os.path.isfile(unit_path):
         return False
-    chosen = repo if (repo and os.path.isfile(os.path.join(repo, "installer", "bipinstall", "search.py"))) else None
-    if not chosen:
+    if not _has_search(repo):
         return False
     st_file = state_path or _state_file(SHARED_SEARCH_STATE)
     now_ts = time.time() if now is None else float(now)
@@ -323,10 +333,10 @@ def ensure_shared_search(repo=SHARED_REPO, runner=subprocess.run, unit_path=SHAR
         failed_at = prev.get("failed_at")
         if isinstance(failed_at, (int, float)) and (now_ts - float(failed_at)) < SHARED_SEARCH_BACKOFF:
             return False
-    search_env = dict(os.environ, PYTHONPATH=os.path.join(chosen, "installer"), BIPAGENTS_OFFER_SERVER="1")
+    search_env = dict(os.environ, PYTHONPATH=os.path.join(repo, "installer"), BIPAGENTS_OFFER_SERVER="1")
     with open("/var/log/bipagents-search.log", "a") as out:
         done = runner(["python3", "-m", "bipinstall.search", "ensure", "--system"], env=search_env, stdout=out,
-                      stderr=out, timeout=300, cwd=chosen)
+                      stderr=out, timeout=300, cwd=repo)
     ok = getattr(done, "returncode", 1) == 0
     if ok:
         _write_json_state(st_file, {})
@@ -810,37 +820,37 @@ def vitals(meminfo="/proc/meminfo", root="/", uptime_path="/proc/uptime", harden
 
 
 _LAST_RUST_HEALTH = {}   # home -> last healthy engine_checked_at (in-process cache)
+_RUST_HEALTH_LOCK = threading.Lock()   # Beating and the foreground round update the same file
 RUST_HEALTH_STATE = "/var/lib/bipagents/rust-health.json"   # S1-bis: persists last healthy check across oneshot rounds
 RUST_HEALTH_TIMEOUT = 6
 RUST_HEALTH_ATTEMPTS = 2
 
 
 def _get_last_rust_health(home, state_path=None):
-    cached = _LAST_RUST_HEALTH.get(home)
-    if cached is not None:
-        return cached
-    data = _read_json_state(state_path or _state_file(RUST_HEALTH_STATE))
-    val = data.get(home)
-    if isinstance(val, (int, float)) and val > 0:
-        _LAST_RUST_HEALTH[home] = float(val)
-        return float(val)
-    return None
+    with _RUST_HEALTH_LOCK:
+        if home not in _LAST_RUST_HEALTH:
+            val = _read_json_state(state_path or _state_file(RUST_HEALTH_STATE)).get(home)
+            if isinstance(val, (int, float)) and val > 0:
+                _LAST_RUST_HEALTH[home] = float(val)
+        return _LAST_RUST_HEALTH.get(home)
 
 
 def _set_last_rust_health(home, checked_at, state_path=None):
     st_file = state_path or _state_file(RUST_HEALTH_STATE)
-    data = _read_json_state(st_file)
-    if checked_at is None:
-        _LAST_RUST_HEALTH.pop(home, None)
-        if home in data:
-            data.pop(home, None)
-            _write_json_state(st_file, data)
-    else:
-        ts = float(checked_at)
-        _LAST_RUST_HEALTH[home] = ts
-        if data.get(home) != ts:
+    with _RUST_HEALTH_LOCK:
+        data = _read_json_state(st_file)
+        if checked_at is None:
+            _LAST_RUST_HEALTH.pop(home, None)
+            if home not in data:
+                return
+            del data[home]
+        else:
+            ts = float(checked_at)
+            _LAST_RUST_HEALTH[home] = ts
+            if data.get(home) == ts:
+                return
             data[home] = ts
-            _write_json_state(st_file, data)
+        _write_json_state(st_file, data)
 
 
 def _is_connection_refused(exc):
@@ -1720,6 +1730,15 @@ def _rust_switch_record(home):
     return primary or fb
 
 
+def _rust_switch_active(home, state, now=None):
+    if state.get("state") == "switching":
+        at = state.get("at")
+        now_s = time.time() if now is None else float(now)
+        if isinstance(at, (int, float)) and at > 0 and (now_s - float(at)) <= RUST_SWITCH_GRACE:
+            return True
+    return _rust_switch_lock_held(home)
+
+
 def rust_switch_failed(home, now=None):
     """Why the place's last switch to Rust failed or stayed interrupted, short, else None (N5 + N13)."""
     state = _rust_switch_record(home)
@@ -1727,11 +1746,7 @@ def rust_switch_failed(home, now=None):
     if st == "ok":
         return None
     if st == "switching":
-        at = state.get("at")
-        now_s = time.time() if now is None else float(now)
-        if isinstance(at, (int, float)) and at > 0 and (now_s - float(at)) <= RUST_SWITCH_GRACE:
-            return None
-        if _rust_switch_lock_held(home):
+        if _rust_switch_active(home, state, now):
             return None
         return "switching: interrupted before verification"
     if st == "failed":
@@ -4295,9 +4310,10 @@ def main(argv=()):
     except Exception as exc:   # never the round's loss
         log("place check not started: %s" % exc)
     try:
-        if _any_rust_place_or_switch():
+        search_repo = _shared_search_round_repo()
+        if search_repo:
             with Beating(conf, disk):
-                ensure_shared_search(repo=SHARED_REPO, force=False)
+                ensure_shared_search(repo=search_repo, force=False)
     except Exception as exc:
         log("shared search round check failed: %s" % exc)
     zram()   # last: installing it may take a minute, once

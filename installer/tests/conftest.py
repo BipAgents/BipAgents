@@ -13,9 +13,10 @@ _BLOCKED_HOST_SERVICES = frozenset({"launchctl", "systemctl"})
 
 
 @pytest.fixture(autouse=True)
-def _guard_against_real_host_services(monkeypatch):
+def _guard_against_real_host_services(monkeypatch, tmp_path):
     """N6 guard: installer tests must NEVER invoke real `launchctl`, `systemctl`, or real network SearXNG
     installs against the developer's Mac/Linux host (even if a test forgets to mock `search`)."""
+    monkeypatch.setenv("BIPAGENTS_STATE_DIR", str(tmp_path / "seat-state"))
     real_run = subprocess.run
     real_popen = subprocess.Popen
 

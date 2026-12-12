@@ -1616,6 +1616,7 @@ def test_shared_search_round_checks_every_seat_after_a_hermes_place(tmp_path, mo
 
     record = second / agent.RUST_SWITCH_STATE
     record.parent.mkdir(parents=True)
+    monkeypatch.setattr(agent.time, "time", lambda: 101)
     record.write_text(json.dumps({"state": "switching", "at": 100}))
     assert agent._any_rust_place_or_switch() is True
     # A newer fallback record supersedes the stale switch in progress.
@@ -1623,6 +1624,81 @@ def test_shared_search_round_checks_every_seat_after_a_hermes_place(tmp_path, mo
     migrations.parent.mkdir(parents=True)
     migrations.write_text(json.dumps({"_rust_switch_fallback": {"state": "failed", "at": 200}}))
     assert agent._any_rust_place_or_switch() is False
+
+
+def test_d4_retry_search_only_for_the_active_pretest_version(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    agent = _seat_agent()
+    shared, pre, home = (tmp_path / name for name in ("shared", "pretest", "seat"))
+    monkeypatch.setattr(agent, "SHARED_REPO", str(shared))
+    monkeypatch.setattr(agent, "PRETEST_REPO", str(pre))
+    monkeypatch.setattr(agent, "MAX_SEATS", 1)
+    monkeypatch.setattr(agent.pwd, "getpwnam", lambda user: SimpleNamespace(pw_dir=str(home)))
+    for root in (pre, shared):
+        (root / "installer/bipinstall").mkdir(parents=True)
+    (pre / "installer/bipinstall/search.py").touch()
+    (pre / ".git").mkdir()
+    (pre / ".git/HEAD").write_text("a" * 40 + "\n")
+    (home / "BipAgents/.git").mkdir(parents=True)
+    head = home / "BipAgents/.git/HEAD"
+    head.write_text("a" * 40 + "\n")
+    config = home / ".config/bipagents/bridge.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text("[hermes]\nrust_agent = false\n")
+    assert agent._shared_search_round_repo() is None
+    config.write_text("[hermes]\nrust_agent = true\n")
+    assert agent._shared_search_round_repo() == str(pre)
+    head.write_text("b" * 40 + "\n")
+    assert agent._shared_search_round_repo() is None  # leftover checkout
+    (shared / "installer/bipinstall/search.py").touch()
+    assert agent._shared_search_round_repo() == str(shared)
+
+
+def test_d5_state_files_are_local_to_each_test(tmp_path, monkeypatch):
+    agent = _seat_agent()
+    for state in (agent.SHARED_SEARCH_STATE, agent.RUST_HEALTH_STATE):
+        assert Path(agent._state_file(state)) == tmp_path / "seat-state" / Path(state).name
+    monkeypatch.delenv("BIPAGENTS_STATE_DIR")
+    assert agent._state_file(agent.RUST_HEALTH_STATE) == agent.RUST_HEALTH_STATE
+
+
+def test_d6_concurrent_health_checks_preserve_each_seat(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    agent = _seat_agent()
+    path = tmp_path / "rust-health.json"
+    temps = []
+    replace = agent.os.replace
+
+    def record(src, dst):
+        temps.append(src)
+        replace(src, dst)
+
+    monkeypatch.setattr(agent.os, "replace", record)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(lambda i: agent._set_last_rust_health(f"seat{i}", i, str(path)), range(1, 21)))
+    assert len(set(temps)) == 20
+    assert json.loads(path.read_text()) == {f"seat{i}": i for i in range(1, 21)}
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert all(not Path(temp).exists() for temp in temps)
+
+
+def test_d7_an_interrupted_switch_no_longer_needs_search(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    agent = _seat_agent()
+    monkeypatch.setattr(agent, "MAX_SEATS", 1)
+    monkeypatch.setattr(agent.pwd, "getpwnam", lambda user: SimpleNamespace(pw_dir=str(tmp_path)))
+    record = tmp_path / agent.RUST_SWITCH_STATE
+    record.parent.mkdir(parents=True)
+    record.write_text(json.dumps({"state": "switching", "at": 100}))
+    monkeypatch.setattr(agent.time, "time", lambda: 101 + agent.RUST_SWITCH_GRACE)
+    assert agent.rust_switch_failed(str(tmp_path)) == "switching: interrupted before verification"
+    assert not agent._any_rust_place_or_switch()
+    monkeypatch.setattr(agent, "_rust_switch_lock_held", lambda home: True)
+    assert agent._any_rust_place_or_switch()
+    assert not agent.rust_switch_failed(str(tmp_path))
 
 
 def test_b2_backoff_and_d3_ignore_leftover_pretest_repo(tmp_path, monkeypatch):
