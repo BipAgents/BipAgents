@@ -874,6 +874,184 @@ async fn openai_codex_responses_api_streams_text_and_usage() {
     assert_eq!(resp.usage.cache_read_tokens, 250);
 }
 
+#[test]
+fn memory_forget_replays_hermes_sqlite_without_changing_original_or_next_prefix() {
+    use super::{
+        llm::build_payload,
+        memory_context::{project_tools, project_user, Removed},
+        prompt::DailyPromptSnapshot,
+        stored_to_api_message,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "fixture");
+    let profile = load_profile(&cfg, &agent);
+    let db = StateDb::open(&profile.profile_dir).unwrap();
+    rusqlite::Connection::open(db.path())
+        .unwrap()
+        .execute_batch(include_str!("../../tests/golden/hermes_memory_history.sql"))
+        .unwrap();
+
+    for sid in ["tool", "bridge"] {
+        let live: DailyPromptSnapshot = serde_json::from_value(if sid == "bridge" {
+            json!({"day":"x","user":["Prénom : Testeur.","Sport SquashNoir18."],
+                   "memory":["Voiture BleuOcean90.","Aime les randonnées.","Banque LimeOr64."]})
+        } else {
+            json!({"day":"x","user":["Prénom : Testeur."],"memory":["Voiture BleuOcean90.","Aime les randonnées."]})
+        })
+        .unwrap();
+        let load = || StateDb::open(&profile.profile_dir).unwrap().load_active_messages(sid).unwrap();
+        let raw = || load().iter().map(stored_to_api_message).collect::<Vec<_>>();
+        let original = raw();
+        let project = || {
+            let mut removed = Removed::default();
+            let mut rows = vec![json!({"role":"system","content":"Stable"})];
+            for m in load() {
+                let mut row = stored_to_api_message(&m);
+                if m.role == "user" && m.api_content.is_some() {
+                    project_user(&mut row["content"], m.content.as_deref().unwrap(), &live, &mut removed);
+                }
+                rows.push(row);
+            }
+            project_tools(&mut rows, &live, &mut removed);
+            build_payload(&profile.model, &rows, &[], &Default::default())["messages"].clone()
+        };
+        let request = project();
+        let messages = request.as_array().unwrap();
+        assert_eq!(messages.len(), original.len() + 1);
+        let source = serde_json::to_string(&original).unwrap();
+        let sent = request.to_string();
+        for secret in ["ZebraViolet77", "KiwiNeuf33", "TangoCitron55", "PruneRouge12"] {
+            assert!(source.contains(secret));
+            assert!(!sent.contains(secret), "{sid}: {secret}");
+        }
+        let mut warnings = 0;
+        for (before, after) in original.iter().zip(&messages[1..]) {
+            if before["role"] != "tool" {
+                continue;
+            }
+            let raw = before["content"].as_str().unwrap();
+            let sent = after["content"].as_str().unwrap();
+            if let Some(i) = raw.find("\n\n[Tool loop warning: ") {
+                assert!(sent.ends_with(&raw[i..]));
+                warnings += 1;
+            }
+            if raw.contains("No entry matched") && !raw.contains("Inexistant99") {
+                assert!(sent.contains("No entry matched. Retry the"));
+            }
+            if raw.contains("Inexistant99") {
+                assert!(sent.contains("No entry matched 'Inexistant99'. Retry the remove"));
+            }
+        }
+        assert_eq!(warnings, if sid == "tool" { 2 } else { 1 });
+        assert_eq!(raw(), original);
+        // A separate conversation with the same failed pair has no evidence of deletion.
+        if sid == "bridge" {
+            let pos = original.iter().position(|m| m["tool_call_id"] == "c-b3").unwrap();
+            let pair = &original[pos - 1..=pos];
+            let mut other = pair.to_vec();
+            project_tools(&mut other, &live, &mut Removed::default());
+            assert_eq!(other.as_slice(), pair);
+        }
+        db.append_message(sid, "user", Some("Encore."), None, None, None, None, None, None, None).unwrap();
+        let next = project();
+        assert_eq!(
+            serde_json::to_vec(&next.as_array().unwrap()[..messages.len()]).unwrap(),
+            serde_json::to_vec(messages).unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn memory_forget_delegated_retry_keeps_evidence_across_child_steps() {
+    let parent_requests = Arc::new(Mutex::new(Vec::new()));
+    let parents = parent_requests.clone();
+    let child_requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = child_requests.clone();
+    let mock = Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let recorded = recorded.clone();
+            let parents = parents.clone();
+            async move {
+                let messages = body["messages"].as_array().unwrap();
+                if body["stream"] == true {
+                    parents.lock().unwrap().push(body["messages"].to_string());
+                    let event = if messages.last().unwrap()["role"] == "user" {
+                        json!({"delta":{"tool_calls":[{"index":0,"id":"sub","type":"function",
+                            "function":{"name":"delegate_task","arguments":r#"{"goal":"Vérifie la couleur."}"#}}]},
+                            "finish_reason":"tool_calls"})
+                    } else {
+                        json!({"delta":{"content":"OK."},"finish_reason":"stop"})
+                    };
+                    let frame = json!({"choices":[event]});
+                    return Response::builder()
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(format!("data: {frame}\n\ndata: [DONE]\n\n")))
+                        .unwrap();
+                }
+                let mut reply = json!({"role":"assistant","content":"Terminé."});
+                if messages[0]["content"].as_str().unwrap_or("").contains("focused sub-agent") {
+                    let mut seen = recorded.lock().unwrap();
+                    seen.push(messages.clone());
+                    if seen.len() <= 2 {
+                        let args = json!({"target":"user","operations":[{"action":"remove","old_text":"BleuLune88"}]});
+                        reply = json!({"role":"assistant","content":"","tool_calls":[{"id":format!("m{}",seen.len()),
+                            "type":"function","function":{"name":"memory","arguments":args.to_string()}}]});
+                    }
+                }
+                let finish = if reply.get("tool_calls").is_some() { "tool_calls" } else { "stop" };
+                let response = json!({"choices":[{"message":reply,"finish_reason":finish}]});
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(response.to_string()))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, &format!("http://{addr}/v1"), "fixture");
+    let profile = load_profile(&cfg, &agent);
+    write_memory_entries(&profile.profile_dir, "USER.md", &["Couleur BleuLune88.".into()], 1375).unwrap();
+    let db = StateDb::open(&profile.profile_dir).unwrap();
+    rusqlite::Connection::open(db.path())
+        .unwrap()
+        .execute_batch(include_str!("../../tests/golden/hermes_memory_history.sql"))
+        .unwrap();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let rt = Arc::new(RustAgentRuntime::new(http, SharedConfig::new(cfg)));
+    let run = rt.start_run(&agent, json!("Délègue la vérification."), "tool", None, None, None).unwrap();
+    let mut events = rt.run_events(&run).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(Ok(ev)) = events.next().await {
+            if ev.r#type == "run.completed" {
+                return;
+            }
+        }
+        panic!("run did not complete");
+    })
+    .await
+    .unwrap();
+    server.abort();
+    let parent = parent_requests.lock().unwrap();
+    assert_eq!(parent.len(), 2);
+    for messages in parent.iter() {
+        assert_eq!(messages.matches("[Tool loop warning: ").count(), 2);
+        assert!(messages.contains("Inexistant99"));
+        assert!(!messages.contains("ZebraViolet77") && !messages.contains("KiwiNeuf33"));
+    }
+    let seen = child_requests.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0].len(), 2);
+    assert!(seen[1][3]["content"].as_str().unwrap().starts_with("Updated USER.md"));
+    assert_eq!(seen[2][5]["content"], "memory remove: entry not found");
+    assert_eq!(&seen[2][..4], &seen[1][..]);
+    assert!(!serde_json::to_string(&*seen).unwrap().contains("BleuLune88"));
+}
+
 #[tokio::test]
 async fn delegate_task_emits_subagent_events_and_returns_summary() {
     let calls = Arc::new(AtomicUsize::new(0));
