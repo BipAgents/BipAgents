@@ -64,11 +64,7 @@ async fn container_sandbox_available(binary: &str, image: &str) -> bool {
     if binary.trim().is_empty() || image.trim().is_empty() {
         return false;
     }
-    let is_docker = Path::new(binary)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("docker"));
-    let args: &[&str] = if is_docker {
+    let args: &[&str] = if is_docker(binary) {
         &["image", "inspect", image]
     } else {
         &["image", "exists", image]
@@ -177,12 +173,15 @@ pub fn is_risky_command(source: &str, workspace: &Path) -> bool {
         r"(?:^|[\s;/|&(`])(?:rm|unlink|rmdir)\s+([^;|&\n)`]*)"
     ).expect("delete command"));
     static CHDIR: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-        r"\b(?:cd|pushd|chdir)\b"
+        r"(?:^|[\n;|&(])\s*(?:cd|pushd)\s|\bchdir\s*\("
     ).expect("changes cwd"));
     static UPLOAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(
         r"\b(?:curl|wget)\b[^;|\n]*?\s(?:-[a-zA-Z]*[dFT]|--(?:data|form|upload-file|post|json)\b|(?:-X\s*|--(?:request|method)[=\s]+)(?i:POST|PUT|DELETE|PATCH))"
     ).expect("sends data"));
     if SENSITIVE.is_match(source) || UPLOAD.is_match(source) {
+        return true;
+    }
+    if risks_host_changes(source, workspace, CHDIR.is_match(source)) {
         return true;
     }
     for call in DELETE.find_iter(source) {
@@ -196,6 +195,96 @@ pub fn is_risky_command(source: &str, workspace: &Path) -> bool {
         let Some(args) = shlex::split(&deletion[1]) else { return true };
         let mut targets = args.iter().skip_while(|arg| arg.starts_with('-')).peekable();
         if CHDIR.is_match(source) || targets.peek().is_none() || targets.any(|t| !in_workspace(workspace, t)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn risks_host_changes(source: &str, workspace: &Path, changes_dir: bool) -> bool {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    // Match an invocation, not the name of a directory or a word in a filename.
+    // In particular, reading a Hermes memory is not a request to modify Hermes.
+    static HOST_ACTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r#"(?ix)(?:^|[\n;|&(`]|\s-c\s+["'])\s*(?:(?:\w+=\S+|exec|command|env|then|do|nohup)\s+)*(?:/[^\s;|&]*/)?
+            (?:(?:kill|killall|pkill|killall5|fuser\s+-k|chmod|chown|chgrp|setfacl|chattr|wipefs|fdisk|parted|mount|umount|poweroff|halt|mkfs(?:\.\w+)?)
+            |(?:systemctl|service|launchctl|hermes)\s+[^;|&\n]*?\b(?:start|stop|restart|try-restart|reload|reload-or-restart|kill|disable|enable|mask|kickstart|bootout|unload|update|upgrade|uninstall|reset|setup|install|set|delete)
+            |(?:podman|docker)\s+[^;|&\n]*?\b(?:rm|rmi|stop|kill|restart|prune|pause|reset|update)
+            |xargs\s+[^;|&\n]*?\b(?:rm|unlink|rmdir|kill|pkill|sh|bash)
+            )(?:\s|$|[;|&)"'])
+        |\b(?:curl|wget)\b[^;\n]*\|\s*(?:/[^\s|]+/)?(?:ba|da|z|k)?sh\b
+        |\b(?:ba|da|z|k)?sh\s+[^;\n]*(?:[$<]\(|`)\s*(?:curl|wget)\b
+        |\b(?:kill|killpg|terminate|chmod|chown|fchmod|fchown|spawn|spawnSync|execFileSync|execv\w*)\s*\(
+        |\b(?:sqlite3|execute(?:script|many)?\s*\()[^\n]*\b(?:delete|insert|replace|update|drop|alter|vacuum|attach|create)\b"#
+    ).expect("process control, permissions, downloaded code and database changes"));
+    // Changes to a person's files need confirmation even if the command isn't
+    // called 'rm'. For copies, check the destination, not a read-only source.
+    static TRANSFER: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r#"(?:^|[\n;|&(`]|\s-c\s+["'])\s*(?:(?:\w+=\S+|exec|command|env|then|do)\s+)*(?:/[^\s;|&]*/)?(mv|cp|install|ln|mkdir|touch|mkfifo|tee|truncate|dd|sed|perl|curl|wget)\s+([^;|&\n`]*)"#
+    ).expect("file operations"));
+    static WRITE_TO: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r#"(?:>>?|\bof=)\s*(?:"([^"]+)"|'([^']+)'|([^\s;|&><()]+))"#
+    ).expect("redirections"));
+    static CODE_WRITE: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r#"(?ix)\b(?:writeFile(?:Sync)?|appendFile(?:Sync)?|createWriteStream|truncate(?:Sync)?|rename(?:Sync)?|replace|move|write_text|write_bytes|touch|mkdir(?:Sync)?|makedirs|(?:sym)?link(?:Sync)?|symlink_to|hardlink_to)\s*\(
+        |\bopen(?:Sync)?\s*\([^;\n]*?,\s*(?:mode\s*=\s*)?["'][rwaxbt+]*[wax+]
+        |\bos\.open\s*\([^\n]*\bO_(?:WRONLY|RDWR|CREAT|TRUNC|APPEND)\b"#
+    ).expect("Python and JavaScript writes"));
+    static PRIVATE_TARGET: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r#"(?ix)\.(?:hermes|bashrc|bash_profile|zshrc|zprofile|profile|config/bipagents)\b|\bHERMES_HOME\b|/(?:etc|dev|proc|sys)/"#
+    ).expect("Hermes and system files"));
+    static CODE_COPY: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"(?i)\bcopy(?:FileSync|File|2)?\s*\("
+    ).expect("Python and JavaScript copies"));
+    static COPY_DEST: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r#"^\s*(?:'[^'\\]+'|"[^"\\]+")\s*,\s*(?:'([^'\\]+)'|"([^"\\]+)")\s*[,)]"#
+    ).expect("literal copy destination"));
+    let external = |target: &str| {
+        let dir = Path::new(target);
+        target != "/dev/null"
+            && ((changes_dir && dir.is_relative())
+                || (dir != Path::new(".") && dir != workspace && !in_workspace(workspace, target)))
+    };
+    if HOST_ACTION.is_match(source) {
+        return true;
+    }
+    if changes_dir || PRIVATE_TARGET.is_match(source) {
+        if CODE_WRITE.is_match(source) {
+            return true;
+        }
+        for call in CODE_COPY.find_iter(source) {
+            let Some(dest) = COPY_DEST.captures(&source[call.end()..]) else { return true };
+            if dest.iter().skip(1).flatten().any(|path| external(path.as_str())) {
+                return true;
+            }
+        }
+    }
+    if WRITE_TO.captures_iter(source).any(|cap| {
+        cap.iter().skip(1).flatten().any(|target| external(target.as_str()))
+    }) {
+        return true;
+    }
+    for op in TRANSFER.captures_iter(source) {
+        let Some(args) = shlex::split(&op[2]) else { return true };
+        let paths = || args.iter().map(String::as_str).filter(|s| !s.starts_with('-') && !s.contains('>'));
+        let risky = match &op[1] {
+            "dd" => args.iter().any(|arg| arg.strip_prefix("of=").is_some_and(external)),
+            "sed" | "perl" => args.iter().any(|arg| arg.starts_with("-i") || arg.starts_with("--in-place"))
+                && paths().skip(1).any(external),
+            "curl" | "wget" => args.windows(2).any(|pair| matches!(pair[0].as_str(), "-o" | "-O" | "--output" | "--output-document") && external(&pair[1])),
+            "cp" | "install" | "mv" | "ln" => {
+                let target = args.iter().enumerate().find_map(|(i, arg)| match arg.as_str() {
+                    "-t" | "--target-directory" => args.get(i + 1).map(String::as_str),
+                    name => name.strip_prefix("--target-directory=").or_else(|| name.strip_prefix("-t")),
+                });
+                let implicit_dir = &op[1] == "ln" && paths().count() == 1;
+                target.or_else(|| if implicit_dir { Some(".") } else { paths().next_back() }).is_some_and(external)
+                    || (&op[1] == "mv" && paths().any(external))
+            }
+            _ => paths().any(external),
+        };
+        if risky {
             return true;
         }
     }
@@ -338,27 +427,81 @@ pub fn persistent_container_name(profile: &LoadedProfile) -> String {
     format!("hermes-{hex}")
 }
 
-async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedProfile, cname: &str) -> Result<(), String> {
+fn is_docker(binary: &str) -> bool {
+    Path::new(binary).file_name().is_some_and(|n| n.eq_ignore_ascii_case("docker"))
+}
+
+// Serialize only lifecycle operations, never the command itself. process_manage
+// must be able to interrupt a running command. Separate agents can start together.
+async fn lifecycle_lock(name: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex, Weak};
+    type Lock = tokio::sync::Mutex<()>;
+    static LOCKS: LazyLock<Mutex<HashMap<String, Weak<Lock>>>> = LazyLock::new(Mutex::default);
+    let lock = {
+        let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        locks.retain(|_, entry| entry.strong_count() > 0);
+        let entry = locks.entry(name.to_owned()).or_default();
+        entry.upgrade().unwrap_or_else(|| {
+            let lock = Arc::new(Lock::new(()));
+            *entry = Arc::downgrade(&lock);
+            lock
+        })
+    };
+    lock.lock_owned().await
+}
+
+// Use the immutable ID for exec and cleanup, so a late timeout or OOM from an
+// earlier command can never remove the replacement that now owns its name.
+async fn remove_locked(bin: &str, target: &str) -> Result<(), String> {
+    let mut cmd = Command::new(bin);
+    cmd.kill_on_drop(true).args(["rm", "-f"]);
+    if !is_docker(bin) {
+        // Podman otherwise waits 10s for old containers ignoring TERM. Docker
+        // sends KILL immediately with -f and doesn't accept the -t switch.
+        cmd.args(["-t", "0"]);
+    }
+    let out = tokio::time::timeout(Duration::from_secs(10), cmd.arg(target).output())
+        .await
+        .map_err(|_| "sandbox removal timed out".to_string())?
+        .map_err(|e| format!("sandbox removal failed: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+pub(super) async fn remove_container(profile: &LoadedProfile, instance: Option<&str>) -> Result<(), String> {
+    let name = persistent_container_name(profile);
+    let _guard = lifecycle_lock(&name).await;
+    remove_locked(&profile.terminal.docker_binary, instance.unwrap_or(&name)).await
+}
+
+async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedProfile, cname: &str) -> Result<String, String> {
+    let _guard = lifecycle_lock(cname).await;
     let bin = &profile.terminal.docker_binary;
-    // Fast path: check if this agent's persistent container is already running.
-    if let Ok(Ok(out)) = tokio::time::timeout(
+    let format = if is_docker(bin) { "{{.State.Status}} {{.Id}}" } else { "{{.State.Status}} {{.ID}}" };
+    let inspect = tokio::time::timeout(
         Duration::from_secs(5),
         Command::new(bin)
-            .args(["container", "inspect", "-f", "{{.State.Running}}", cname])
+            .kill_on_drop(true)
+            .args(["container", "inspect", "-f", format, cname])
             .output(),
     )
     .await
-    {
-        if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true" {
-            return Ok(());
+    .map_err(|_| "terminal: sandbox inspection timed out".to_string())?
+    .map_err(|e| format!("terminal: sandbox inspection failed: {e}"))?;
+    if inspect.status.success() {
+        let text = String::from_utf8_lossy(&inspect.stdout);
+        let (state, id) = text.trim().split_once(' ').ok_or("terminal: invalid sandbox status")?;
+        if state == "running" {
+            return Ok(id.to_owned());
         }
+        // A paused or stopping instance cannot accept exec, even on runtimes
+        // which still report State.Running=true while it is being stopped.
+        remove_locked(bin, id).await?;
     }
-    // Clean up any stopped leftover with the same name, then start detached with Hermes' exact hardening flags.
-    let _ = tokio::time::timeout(
-        Duration::from_secs(5),
-        Command::new(bin).args(["rm", "-f", cname]).output(),
-    )
-    .await;
 
     let _ = std::fs::create_dir_all(&profile.terminal.cwd);
     let mut start = Command::new(bin);
@@ -432,7 +575,8 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
         start.arg(extra);
     }
     start.arg(&profile.terminal.docker_image);
-    start.args(["sh", "-c", "trap 'exit 0' TERM INT; while :; do sleep 3600; done"]);
+    // --init forwards SIGTERM directly to sleep instead of a shell waiting on it.
+    start.args(["sleep", "2147483647"]);
 
     let out = tokio::time::timeout(Duration::from_secs(30), start.output())
         .await
@@ -442,7 +586,8 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(format!("terminal: failed to start sandbox container: {err}"));
     }
-    Ok(())
+    String::from_utf8_lossy(&out.stdout).split_whitespace().last().map(str::to_owned)
+        .ok_or_else(|| "terminal: missing sandbox container ID".into())
 }
 
 /// Reads at most `max_bytes` from an async pipe and drains/closes so runaway output NEVER OOMs `bipbridge` (#15).
@@ -492,15 +637,15 @@ pub(super) async fn exec_local_or_sandboxed(
 
     profile.workspace().map_err(|e| format!("terminal: workspace invalid: {e}"))?;
     let mode = resolve_sandbox_mode(config, profile).await?;
-    let mut podman_cname: Option<String> = None;
+    let mut podman_id: Option<String> = None;
     let mut cmd = match mode {
         SandboxMode::Podman => {
             if profile.terminal.docker_image.trim().is_empty() {
                 return Err("terminal: sandbox container image is not configured; host shell execution is forbidden".into());
             }
             let cname = persistent_container_name(profile);
-            ensure_persistent_podman_container(config, profile, &cname).await?;
-            podman_cname = Some(cname.clone());
+            let id = ensure_persistent_podman_container(config, profile, &cname).await?;
+            podman_id = Some(id.clone());
             let mut c = Command::new(&profile.terminal.docker_binary);
             c.kill_on_drop(true);
             c.arg("exec");
@@ -512,7 +657,7 @@ pub(super) async fn exec_local_or_sandboxed(
                 "/workspace",
                 "-e",
                 &format!("TZ={}", profile.timezone),
-                &cname,
+                &id,
                 "sh",
                 "-c",
                 &wrapped,
@@ -611,13 +756,8 @@ pub(super) async fn exec_local_or_sandboxed(
         Err(_) => {
             let _ = child.start_kill();
             // Ensure timed-out Podman container is forcibly removed immediately (Claude Finding #2).
-            if let Some(cname) = podman_cname {
-                let bin = profile.terminal.docker_binary.clone();
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    Command::new(&bin).args(["rm", "-f", &cname]).output(),
-                )
-                .await;
+            if let Some(id) = podman_id {
+                let _ = remove_container(profile, Some(&id)).await;
             }
             return Err(format!("command timed out after {timeout_secs}s"));
         }
@@ -641,13 +781,8 @@ pub(super) async fn exec_local_or_sandboxed(
     // Patch 0031: detect OOM kills via exit 137 or `/run/bipagents/stopped/<uid>.json`.
     if code == 137 || seat_stopped_since(started_at) {
         // Recycle container after an OOM kill so the next command starts cleanly.
-        if let Some(cname) = podman_cname {
-            let bin = profile.terminal.docker_binary.clone();
-            let _ = tokio::time::timeout(
-                Duration::from_secs(5),
-                Command::new(&bin).args(["rm", "-f", &cname]).output(),
-            )
-            .await;
+        if let Some(id) = podman_id {
+            let _ = remove_container(profile, Some(&id)).await;
         }
         clipped.push_str(MEMORY_STOPPED_NOTE);
     }

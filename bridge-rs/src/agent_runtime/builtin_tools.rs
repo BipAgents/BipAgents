@@ -978,18 +978,9 @@ pub async fn exec_process_manage(profile: &LoadedProfile, args: &Map<String, Val
                     profile.agent_name
                 ));
             }
-            let out = tokio::time::timeout(
-                Duration::from_secs(10),
-                tokio::process::Command::new(bin).args(["rm", "-f", &own_cname]).output(),
-            )
-            .await
-            .map_err(|_| "process_manage kill timed out".to_string())?
-            .map_err(|e| format!("process_manage kill failed: {e}"))?;
-            if out.status.success() {
-                Ok(format!("Stopped sandbox container `{own_cname}`."))
-            } else {
-                Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-            }
+            super::sandbox_exec::remove_container(profile, None).await
+                .map_err(|e| format!("process_manage kill failed: {e}"))?;
+            Ok(format!("Stopped sandbox container `{own_cname}`."))
         }
         other => Err(format!("process_manage: unknown action `{other}`")),
     }
