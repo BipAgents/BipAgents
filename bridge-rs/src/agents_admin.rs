@@ -1566,8 +1566,9 @@ async fn save_profile(
             settings.publish(shared, &next, &agent)?;
         } else {
             publish_profile(shared, &agent)?;
+            let folder = PathBuf::from(install_home(&config)).join("profiles").join(&profile);
+            let _ = std::fs::remove_file(folder.join(MAKING_MARK));
         }
-        let _ = std::fs::remove_file(PathBuf::from(install_home(&config)).join("profiles").join(&profile).join(MAKING_MARK));
         Ok(())
     };
     if let Some(creation) = creation {

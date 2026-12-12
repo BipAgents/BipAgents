@@ -156,7 +156,14 @@ pub(super) fn previous(config: &Config, settings: &Settings) -> ApiResult<Option
 /// At startup before serving, or under the creation lock. Only an unconsumed
 /// welcome is actionable. A missing welcome by itself is never evidence.
 fn resume(config: &Config, request: Option<(&str, bool)>) -> anyhow::Result<()> {
-    let mut completed = None;
+    resume_with(config, request, lab_profile::finish_published)
+}
+
+fn resume_with(
+    config: &Config,
+    request: Option<(&str, bool)>,
+    finish_profile: impl FnOnce(&Config, &AgentConfig) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     crate::guide::edit_form(config, !matches!(request, Some((_, true))), |s| {
         let Some(pending) = s.lab_form.take() else { return Ok(false) };
         anyhow::ensure!(pending.signature == welcome_tag(config, &pending.id, &pending.agent, &pending.proof, &pending.waiting),
@@ -177,15 +184,11 @@ fn resume(config: &Config, request: Option<(&str, bool)>) -> anyhow::Result<()> 
             return Ok(true);
         };
         anyhow::ensure!(agent.name == pending.agent && seal == pending.proof, "profile replaced");
-        completed = Some(profile_folder(config, &agent).join(MAKING_MARK));
+        finish_profile(config, &agent)?;
         crate::guide::record_request(s, &agent.name, crate::guide::now());
         s.welcome.entry(agent.name).or_insert(pending.waiting);
         Ok(true)
-    })?;
-    if let Some(mark) = completed {
-        let _ = std::fs::remove_file(mark);
-    }
-    Ok(())
+    })
 }
 
 pub(crate) fn at_start(config: &Config) {
@@ -324,7 +327,9 @@ impl Settings {
         interrupt("after");
         // The first turn can start the moment the live snapshot changes. Finish
         // the guide first. A failed write is checked again after sync_native.
-        if self.finish(next).is_err() {
+        // Creation::publish still holds the gates. Never reacquire them here.
+        let _ = std::fs::remove_file(profile_folder(next, agent).join(MAKING_MARK));
+        if resume_with(next, Some((&self.client_id, true)), |_, _| Ok(())).is_err() {
             tracing::warn!(target: "bipbridge::agents", "manual welcome still pending");
         }
         shared.put_agent(agent.clone());
@@ -512,13 +517,21 @@ mod tests {
     async fn manual_form_child() {
         let Some(root) = std::env::var_os("BIP_TEST_FORM_ROOT") else { return };
         let state = fixture(Path::new(&root));
+        if std::env::var("BIP_TEST_FORM_MIGRATED").as_deref() == Ok("1") {
+            lab_profile::migrate_form_fixture(&state.config());
+        }
         let _ = post(&state, cut_form()).await;
         panic!("creation did not reach the requested interruption");
     }
 
     fn cut(root: &Path, point: &str) -> Config {
+        cut_at(root, point, false)
+    }
+
+    fn cut_at(root: &Path, point: &str, migrated: bool) -> Config {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", "agents_admin::initial_settings::tests::manual_form_child"])
+            .env("BIP_TEST_FORM_MIGRATED", if migrated { "1" } else { "0" })
             .env("BIP_TEST_FORM_ROOT", root)
             .env("BIP_TEST_FORM_CUT", point)
             .status().unwrap();
@@ -539,6 +552,89 @@ mod tests {
         assert_eq!(err.status.as_u16(), status);
         let detail = err.detail.to_string();
         assert!(!detail.contains("atelier") && !detail.contains("guide.json") && !detail.contains("iris"));
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
+    async fn migrated_cut_keeps_registration_and_finishes_only_the_published_form() {
+        for point in ["before", "after"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let cfg = cut_at(root, point, true);
+            let folder = root.join("hub/profiles/iris");
+            let yaml = std::fs::read(folder.join("config.yaml")).unwrap();
+            let path = source(&cfg).unwrap();
+            let toml = std::fs::read(path).unwrap();
+            let bridge = rusqlite::Connection::open(&cfg.outbox.db_path).unwrap();
+            let db = rusqlite::Connection::open(folder.join("state.db")).unwrap();
+            let origin: String = bridge.query_row(
+                "SELECT origin FROM lab_native_profiles WHERE agent='iris' AND born=7", [], |r| r.get(0)).unwrap();
+            let proof = || {
+                assert_eq!(db.query_row("SELECT origin FROM lab_profile_origin WHERE agent='iris' AND born=7",
+                    [], |r| r.get::<_, String>(0)).unwrap(), origin);
+                assert_eq!(db.query_row("SELECT count(*) FROM sessions s JOIN lab_repair_keys k
+                    ON k.name='sessions' AND k.pk=json_array(s.id) WHERE title='Bot Chat'",
+                    [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+                assert_eq!(db.query_row("SELECT count(*) FROM messages", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+                assert_eq!(std::fs::read(folder.join("config.yaml")).unwrap(), yaml);
+                assert_eq!(std::fs::read(path).unwrap(), toml);
+            };
+            proof();
+            if point == "before" {
+                let state = restart(root);
+                discard_all_unfinished(state.config.clone(), default_run()).await;
+                assert!(!state.config().agents.contains_key("iris"));
+                assert!(folder.join(MAKING_MARK).is_file());
+                let guide = crate::guide::load(&cfg);
+                assert!(guide.lab_form.is_none() && guide.requested.is_empty() && guide.welcome.is_empty());
+                proof();
+                continue;
+            }
+
+            // The child exited after the TOML rename, before releasing either gate.
+            let guide_path = root.join("data/guide.json");
+            let pending = std::fs::read(&guide_path).unwrap();
+            for (connection, sql, undo) in [
+                (&bridge, "UPDATE lab_migration SET phase='maintenance'", "UPDATE lab_migration SET phase='active'"),
+                (&db, "UPDATE lab_migration SET phase='maintenance'", "UPDATE lab_migration SET phase='active'"),
+                (&db, "UPDATE lab_migration SET generation=8", "UPDATE lab_migration SET generation=7"),
+                (&db, "UPDATE lab_profile_origin SET origin='other'", ""),
+            ] {
+                connection.execute_batch(sql).unwrap();
+                let state = restart(root);
+                refused(&state, cut_form(), 503).await;
+                discard_all_unfinished(state.config.clone(), default_run()).await;
+                assert!(folder.join(MAKING_MARK).is_file());
+                assert_eq!(std::fs::read(&guide_path).unwrap(), pending);
+                if undo.is_empty() {
+                    db.execute("UPDATE lab_profile_origin SET origin=?", [&origin]).unwrap();
+                } else {
+                    connection.execute_batch(undo).unwrap();
+                }
+                proof();
+            }
+            let blocked = guide_path.with_extension("tmp");
+            std::fs::create_dir(&blocked).unwrap();
+            let state = restart(root);
+            refused(&state, cut_form(), 503).await;
+            discard_all_unfinished(state.config.clone(), default_run()).await;
+            assert_eq!(std::fs::read(&guide_path).unwrap(), pending);
+            proof();
+            std::fs::remove_dir(blocked).unwrap();
+            let (status, made) = post(&state, cut_form()).await;
+            assert_eq!(status, 201);
+            assert_eq!(made["initial_settings_state"], "applied");
+            assert_eq!(made["color"], "#12AB34");
+            let finished = crate::guide::load(&cfg);
+            assert!(finished.lab_form.is_none() && !folder.join(MAKING_MARK).exists());
+            assert_eq!(finished.requested.len(), 1);
+            assert_eq!(finished.welcome.len(), 1);
+            let state = restart(root);
+            assert_eq!(post(&state, cut_form()).await.1, made);
+            assert_eq!(crate::guide::load(&cfg).requested, finished.requested);
+            assert_eq!(reload(root).agents.len(), 1);
+            proof();
+        }
     }
 
     #[tokio::test]

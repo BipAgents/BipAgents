@@ -153,6 +153,51 @@ impl Creation {
     }
 }
 
+// A pending welcome may outlive both the creator and its SQLite locks.
+// Never initialize a database here. In particular, keep the mark and the
+// pending welcome during maintenance or if a different profile was restored.
+pub(super) fn finish_published(config: &Config, agent: &AgentConfig) -> Result<()> {
+    let dir = super::profile_folder(config, agent);
+    let path = dir.join("state.db");
+    let file = identity(&path, false)?;
+    let mut bridge = open(Path::new(&config.outbox.db_path))?;
+    let gate = bridge.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let generation = active(&gate)?;
+    let mut profile = open(&path)?;
+    let proof = profile.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if generation == 0 {
+        ensure!(
+            !proof.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name IN
+                 ('lab_migration','lab_profile_origin','lab_repair_keys'))",
+                [],
+                |r| r.get::<_, bool>(0)
+            )?,
+            "unexpected migrated profile"
+        );
+    } else {
+        ensure!(active(&proof)? == generation, "inactive profile");
+        let (origin, born): (String, i64) = proof.query_row(
+            "SELECT origin,born FROM lab_profile_origin WHERE singleton=1 AND agent=?",
+            [&agent.name],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        // Repair advances the active generation, never the generation of birth.
+        let known: bool = gate.query_row(
+            "SELECT EXISTS(SELECT 1 FROM lab_native_profiles p
+             JOIN lab_repair_keys k ON k.name='lab_native_profiles' AND k.pk=json_array(p.agent)
+             JOIN lab_migration m ON m.singleton=1 AND m.dirty=1 AND p.born BETWEEN 1 AND m.generation
+             WHERE p.agent=? AND p.origin=? AND p.born=?)",
+            params![agent.name, origin, born],
+            |r| r.get(0),
+        )?;
+        ensure!(known, "profile registration changed");
+    }
+    ensure!(identity(&path, false)? == file, "profile replaced");
+    let _ = fs::remove_file(dir.join(super::MAKING_MARK));
+    Ok(())
+}
+
 fn registered(db: &Connection, agent: &str, origin: &str, generation: i64) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM lab_native_profiles p JOIN lab_repair_keys k
@@ -246,6 +291,19 @@ fn track(db: &Connection, table: &str, generation: i64) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn migrate_form_fixture(config: &Config) {
+    let bridge = open(Path::new(&config.outbox.db_path)).unwrap();
+    bridge
+        .execute_batch(
+            "UPDATE lab_migration SET generation=7;
+         CREATE TABLE lab_import_gaps(name TEXT,pk TEXT,PRIMARY KEY(name,pk));
+         CREATE TABLE lab_repair_keys(name TEXT,pk TEXT,PRIMARY KEY(name,pk));",
+        )
+        .unwrap();
+    track(&bridge, "threads", 7).unwrap();
 }
 
 #[cfg(test)]
