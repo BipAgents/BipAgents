@@ -1017,7 +1017,7 @@ pub fn lost_lines(items: &[Item]) -> HashSet<String> {
 }
 
 /// How long a stored message names the `s_` item it replaces (`Page::replaced`): its send's two days, and a day more.
-const REPLACED_SECONDS: f64 = 3.0 * 86_400.0;
+pub(super) const REPLACED_SECONDS: f64 = 3.0 * 86_400.0;
 
 /// One page of a timeline.
 #[derive(Debug, Clone, Default, PartialEq)]

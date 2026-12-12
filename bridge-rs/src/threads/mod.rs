@@ -31,6 +31,7 @@
 pub mod follow;
 mod instant;
 pub(crate) mod lab;
+mod lab_cache;
 pub(crate) mod lab_clock;
 pub mod layout;
 pub mod long_texts;
@@ -192,6 +193,8 @@ pub struct Threads {
     store: Store,
     hermes: HermesClient,
     cache: Arc<ApiCache>,
+    lab_readers: Arc<lab_clock::Readers>,
+    lab_views: lab_cache::Cache,
     /// One adoption or resolution at a time (two requests never make two threads for one session).
     registry: tokio::sync::Mutex<()>,
     events: broadcast::Sender<(String, String, Value)>,
@@ -250,6 +253,8 @@ impl Threads {
             store,
             hermes,
             cache: Arc::default(),
+            lab_readers: Arc::default(),
+            lab_views: Default::default(),
             registry: tokio::sync::Mutex::new(()),
             events,
             checked: Default::default(),
@@ -291,16 +296,19 @@ impl Threads {
         let _ = self.events.send((agent.to_string(), kind.to_string(), data));
     }
 
+    fn private_native(&self, config: &crate::config::Config, agent: &AgentConfig) -> bool {
+        lab::enabled()
+            && self.hermes.is_rust_agent(agent)
+            && !crate::family_thread::is_common(config, &agent.name)
+            && crate::agent_shares::shared_with(config, &agent.name).is_empty()
+            && !crate::agent_shares::is_shared_with_me(config, &agent.name)
+    }
+
     pub fn source(&self, agent: &AgentConfig) -> Source {
         let config = self.config.get();
         // A lab-native reader must use the exact database that owns the mutation
         // clock. The API fallback otherwise retains old rows for up to 30 seconds.
-        if lab::enabled()
-            && self.hermes.is_rust_agent(agent)
-            && !crate::family_thread::is_common(&config, &agent.name)
-            && crate::agent_shares::shared_with(&config, &agent.name).is_empty()
-            && !crate::agent_shares::is_shared_with_me(&config, &agent.name)
-        {
+        if self.private_native(&config, agent) {
             let (root, _) = crate::agent_runtime::profile::resolve_profile_dir(&config, agent);
             let path = root.join("state.db");
             if path.is_file() {
@@ -933,7 +941,7 @@ impl Threads {
 
     /// Every item of the thread, in order: its segments' rows, the Boîte's messages among them.
     pub async fn items(&self, agent: &AgentConfig, thread: &Thread, segments: &[Segment]) -> anyhow::Result<Vec<Item>> {
-        self.items_and_tip(agent, thread, segments).await.map(|(items, _)| items)
+        self.items_and_tip(agent, thread, segments, false).await.map(|(items, _, _)| items)
     }
 
     /// Keep the last segment's rows until the page has also read its background
@@ -943,13 +951,21 @@ impl Threads {
         agent: &AgentConfig,
         thread: &Thread,
         segments: &[Segment],
-    ) -> anyhow::Result<(Vec<Item>, Option<Arc<Vec<source::Row>>>)> {
+        mut reusable: bool,
+    ) -> anyhow::Result<(Vec<Item>, Option<Arc<Vec<source::Row>>>, Option<String>)> {
         let source = self.source(agent);
         let mut items = Vec::new();
         let mut turn = String::new();
+        reusable = reusable && matches!(source, Source::Db(_));
         let mut previous: Option<Arc<Vec<source::Row>>> = None;
         for (i, segment) in segments.iter().enumerate() {
             let rows = source.rows(&segment.session_id, i + 1 == segments.len()).await?;
+            // Tool decorations, vault records and subagents have independent
+            // sources. They must go through the ordinary projection on every read.
+            reusable = reusable && rows.iter().all(|r| {
+                matches!(r.role.as_str(), "user" | "assistant")
+                    && r.tool_calls.as_ref().is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+            });
             let skip = match (&previous, segment.linked.as_str()) {
                 (Some(parent), "compression") => timeline::copied_tail(&agent.name, &segment.session_id, &rows, parent),
                 _ => HashSet::new(),
@@ -979,6 +995,7 @@ impl Threads {
         timeline::quiet(&mut items, thread.kind == "main");
         let mut extra = self.boite(agent, thread, segments).await?;
         extra.extend(self.kept(agent, segments).await?);
+        reusable = reusable && extra.is_empty();
         let mut items = timeline::merge(items, extra);
         // a family agent's common conversation shows the messages waiting there among its items too (each with who
         // wrote it), besides the queue (family_thread.rs)
@@ -986,14 +1003,21 @@ impl Threads {
         let queued: Vec<String> = self.queued.get().and_then(Weak::upgrade).filter(|_| !common).map_or_else(Vec::new, |q| {
             q.get(&agent.name).items.into_iter().filter_map(|i| i.client_id).collect()
         });
+        reusable = reusable && queued.is_empty();
         self.with_sends(agent, thread, &mut items, &queued).await?;
         self.with_instant(agent, thread, &mut items, &queued).await?;
         self.with_files(agent, thread, &mut items).await?;
         self.with_took(agent, &mut items).await?;
+        // Detect pages before filtering: a missing page can reappear with no SQL write.
+        reusable = reusable && !items.iter().any(|item| {
+            item.body.get("attachments").and_then(Value::as_array).into_iter().flatten().any(|a| {
+                a.get("path").and_then(Value::as_str).is_some_and(|p| p.starts_with(crate::pages::PREFIX))
+            })
+        });
         with_maps_once(self.config.get(), agent, &mut items).await;
         without_missing_pages(self.config.get(), &mut items).await;
         with_document_sizes(agent, &mut items).await;
-        Ok((items, previous))
+        Ok((items, previous, reusable.then_some(lang)))
     }
 
     /// Where a long turn's time went (turn_status.rs `took`, kept by the run hub): on its last reply, for the apps'
@@ -1346,7 +1370,20 @@ fn number(q: &QueryMap, key: &str, default: usize) -> ApiResult<usize> {
 
 /// The thread as served, with its tip, segments and last message.
 async fn served(threads: &Threads, agent: &AgentConfig, thread: &Thread, with_segments: bool) -> anyhow::Result<Value> {
-    let segments = threads.line(agent, thread).await?;
+    let cached = if thread.kind == "main"
+        && !thread.hidden
+        && thread.agent == agent.name
+        && threads.private_native(&threads.config.get(), agent)
+    {
+        let stamp = lab_clock::read(threads, agent).await.ok();
+        stamp.and_then(|s| threads.lab_views.find(threads, thread, &s))
+    } else {
+        None
+    };
+    let segments = match cached {
+        Some(view) => view.segments.clone(),
+        None => threads.line(agent, thread).await?,
+    };
     let mut out = thread.to_json();
     out["tip"] = json!(segments.last().map(|s| s.session_id.clone()));
     if with_segments {
@@ -1637,6 +1674,7 @@ async fn delete_thread(
         threads.store.run("DELETE FROM threads WHERE id = ?", vec![text(&thread.id)]).await?;
     }
     if let Some(ids) = deleted {
+        threads.lab_views.forget(&thread);
         lab::deleted(&state.store, &thread, ids).await?;
     }
     threads.publish(&agent.name, "thread", json!({"thread": thread.id, "agent": agent.name, "reason": "deleted"}));
@@ -1720,20 +1758,42 @@ async fn local_page(state: AppState, id: String, q: QueryMap, sync: bool) -> Api
     // the day dividers where the phone is (`tz`, its IANA zone), else where the person said they live
     let zone =
         q.get("tz").and_then(crate::dates::parse_zone).unwrap_or_else(|| crate::dates::load(&state.config()).zone());
-    let stamp = if sync { Some(lab_clock::read(&state, &agent).await?) } else { None };
+    let stamp = if sync {
+        Some(lab_clock::read(&threads, &agent).await?)
+    } else if lab::scope(&state, &agent, &thread) {
+        lab_clock::read(&threads, &agent).await.ok()
+    } else {
+        None
+    };
+    let since = q.get("since");
     let compact = q.get("compact") == Some("1");
-    if let Some(stamp) = &stamp {
-        if let Some(empty) = lab_clock::hit(&state, &thread, stamp, q.get("since"), Some(zone.name()), compact).await {
-            return Ok(web::ok(empty));
+    let mut cached = stamp.as_ref().and_then(|s| threads.lab_views.find(&threads, &thread, s));
+    if let Some(view) = &cached {
+        if !view.current(&state, &threads, &agent).await {
+            cached = None;
+        } else if sync {
+            if let Some(window) = view.for_zone(zone.name()) {
+                let stamp = stamp.as_ref().unwrap();
+                let answer = lab::changes(&state.store, &thread, window, stamp.clone(), since).await?;
+                return Ok(web::ok(lab::compact(answer, compact, since)));
+            }
         }
     }
-    let segments = threads.line(&agent, &thread).await.map_err(unavailable)?;
-    let thread = threads.get(&thread.id).await?.unwrap_or(thread);
-    let (mut items, tip_rows) = if sync {
-        threads.items_and_tip(&agent, &thread, &segments).await.map_err(unavailable)?
+    let (thread, segments, items, tip_rows, language) = if let Some(view) = &cached {
+        (thread, view.segments.clone(), view.items.clone(), None, Some(view.language.clone()))
     } else {
-        (threads.items(&agent, &thread, &segments).await.map_err(unavailable)?, None)
+        let segments = threads.line(&agent, &thread).await.map_err(unavailable)?;
+        let thread = threads.get(&thread.id).await?.unwrap_or(thread);
+        let (items, tip, language) = threads
+            .items_and_tip(&agent, &thread, &segments, stamp.is_some())
+            .await
+            .map_err(unavailable)?;
+        (thread, segments, items, if stamp.is_some() { tip } else { None }, language)
     };
+    let mut candidate = stamp.as_ref().filter(|_| sync || cached.is_none()).and_then(|s| {
+        lab_cache::View::candidate(&threads, &agent, &thread, s, &segments, &items, language)
+    });
+    let mut items = items;
     if thread.kind == "main" && crate::family_thread::is_common(&state.config(), &agent.name) {
         // who wrote each message of the family's conversation, the frames taken off (family_thread.rs)
         let former = crate::family_thread::Former::of(&state.config(), &agent.name);
@@ -1765,6 +1825,8 @@ async fn local_page(state: AppState, id: String, q: QueryMap, sync: bool) -> Api
     // (bg_work.rs): its tasks, and the sub-agents Hermes runs for it (read from the tip's rows the page just read)
     let now = crate::py::time_time();
     let subagents = match (tip.as_deref(), tip_rows) {
+        // Cached projections contain no tool rows, hence no dispatched subagents.
+        _ if cached.is_some() => Vec::new(),
         (Some(t), Some(rows)) if segments.last().is_some_and(|s| s.session_id == t) => {
             crate::bg_work::subagents(&rows, now)
         }
@@ -1789,30 +1851,37 @@ async fn local_page(state: AppState, id: String, q: QueryMap, sync: bool) -> Api
     if common {
         crate::family_thread::own_urls(&agent.name, &mut answer);
     }
-    if let Some(stamp) = stamp {
-        if lab_clock::read(&state, &agent).await? != stamp {
-            let mut err = HttpError::new(503, "The snapshot changed while reading it.");
-            err.code = Some("lab_snapshot_changed");
-            return Err(err);
+    if sync {
+        let stamp = stamp.unwrap();
+        if lab_clock::read(&threads, &agent).await? != stamp {
+            return Err(lab::changed());
         }
         answer["version"] = json!(stamp.version());
         if !lab::scope(&state, &agent, &thread) {
             return Err(HttpError::not_found());
         }
-        let since = q.get("since");
-        answer = lab::changes(&state.store, &thread, answer, stamp.clone(), zone.name(), since).await?;
-        lab_clock::remember(&state.store, &thread, &segments, stamp.clone(), Some(zone.name()), &answer);
-        // After a restart a persisted exact match can earn the same small reply.
-        // Validate live state just as for a warm entry, including pending work.
-        if compact && since.is_some() && since == answer["sync_cursor"].as_str() && answer["reset"] == false {
-            if let Some(empty) = lab_clock::hit(&state, &thread, &stamp, since, Some(zone.name()), true).await {
-                return Ok(web::ok(empty));
+        let observed = stamp.reusable();
+        let window = Arc::new(lab::Window::project(answer, zone.name()).map_err(unavailable)?);
+        answer = lab::changes(&state.store, &thread, window.clone(), stamp, since).await?;
+        if observed && lab_cache::idle(window.pending()) {
+            if let Some(view) = &mut candidate {
+                view.window = Some(window);
             }
+            answer = lab::compact(answer, compact, since);
+        } else {
+            candidate = None;
         }
     } else if lab::scope(&state, &agent, &thread) {
-        let blocked = lab::writable_profile(&state, &agent).await.is_err();
+        let current = lab_clock::read(&threads, &agent).await.ok();
+        let blocked = current.as_ref().and_then(lab_clock::Stamp::active).is_none();
+        if blocked || current != stamp || !lab_cache::idle(&answer["pending"]) {
+            candidate = None;
+        }
         answer["read_only"] = json!(blocked);
         answer["thread"]["read_only"] = json!(blocked);
+    }
+    if let Some(view) = candidate {
+        threads.lab_views.remember(view);
     }
     Ok(web::ok(answer))
 }
@@ -2037,6 +2106,15 @@ async fn all_items(state: &AppState, id: &str, q: &QueryMap) -> ApiResult<(Optio
     }
     let threads = threads_of(state);
     let (agent, thread) = threads.named(agent_param(state, q)?.as_ref(), id).await?;
+    if lab::scope(state, &agent, &thread) {
+        if let Ok(stamp) = lab_clock::read(&threads, &agent).await {
+            if let Some(view) = threads.lab_views.find(&threads, &thread, &stamp) {
+                if view.current(state, &threads, &agent).await {
+                    return Ok((Some(agent), thread.id, view.items.clone()));
+                }
+            }
+        }
+    }
     let segments = threads.line(&agent, &thread).await.map_err(unavailable)?;
     let items = threads.items(&agent, &thread, &segments).await.map_err(unavailable)?;
     Ok((Some(agent), thread.id, items))
@@ -2250,12 +2328,12 @@ fn own_page<'a>(attachment: &'a Value, prefix: &str) -> Option<&'a str> {
     attachment.get("path").and_then(Value::as_str).filter(|p| p.starts_with(prefix))
 }
 
-async fn with_document_sizes(agent: &AgentConfig, items: &mut [Item]) {
+fn document_paths(agent: &AgentConfig, items: &[Item]) -> Vec<(usize, usize, String)> {
     let (Some(host), Some(seen)) = (
         agent.upload_dir_host.clone().filter(|h| !h.is_empty()),
         agent.upload_dir_container.clone().filter(|c| !c.is_empty()),
     ) else {
-        return;
+        return Vec::new();
     };
     let root = format!("{}/", seen.trim_end_matches('/'));
     let mut wanted: Vec<(usize, usize, String)> = Vec::new();
@@ -2270,6 +2348,11 @@ async fn with_document_sizes(agent: &AgentConfig, items: &mut [Item]) {
             wanted.push((i, n, format!("{}/{rest}", host.trim_end_matches('/'))));
         }
     }
+    wanted
+}
+
+async fn with_document_sizes(agent: &AgentConfig, items: &mut [Item]) {
+    let wanted = document_paths(agent, items);
     if wanted.is_empty() {
         return;
     }
