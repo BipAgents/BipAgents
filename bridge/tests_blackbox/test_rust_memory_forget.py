@@ -359,3 +359,110 @@ def test_memory_keeps_useful_calls_and_errors_until_revoked(bridges, wrapper):
         assert all(checks.values())
     finally:
         model.stop()
+
+
+@pytest.mark.parametrize("remove", [True, False], ids=["withdraw", "keep"])
+def test_shared_user_cache_and_pending_news_after_restart(bridges, fakes, remove):
+    """Wellness edits USER.md. Budget has both a warm native prefix and an undelivered Carnet line."""
+    from bbkit.mcp import TOKEN, call, give_token
+    from conftest import managed_install
+    from test_notebook import in_french, notebook
+    from test_shared_memory_setting import edit_memory, memories, user_md
+
+    old, keep, independent = "Orbite ZQ741", "Fixture Nebula", "Festival QX82"
+    prior, reply = "Bonjour QX73", "Bien reçu QX74."
+    model = MockOpenAI(lambda _: {"content": reply}).start()
+    try:
+        b = _setup_rust_bridge(bridges, model.url)
+        b.stop()
+        home = managed_install(b, fakes, agents=("budget",), rust_agent=True)
+        b.config["agents"]["Wellness"]["hermes_url"] = fakes.hermes.url + "/p/wellness"
+        writer, reader = (memories(home, a) for a in ("wellness", "budget"))
+        reader.mkdir(parents=True)
+        (reader.parent / "workspace").mkdir()
+        token = "agent-token-for-budget-0123456789"
+        give_token(b, "budget", token)
+        for name in ("config.yaml", ".env", "SOUL.md"):
+            content = (writer.parent / name).read_text()
+            (reader.parent / name).write_text(content.replace(TOKEN, token))
+        b.start()
+        in_french(b)
+        thread = b.get("/v1/threads/main", headers=AUTH, params={"agent": "budget"}).json()["id"]
+        queue = notebook(b) / "news.json"
+        snapshot = reader / ".prompt-day.json"
+
+        def ask(key, text):
+            start = len(model.calls)
+            sent = send(b, thread, "shared-" + key, text, agent="budget")
+            assert sent.status_code == 200 and sent.json()["thread"] == thread
+            assert wait_until(lambda: any(c.get("stream") for c in model.calls[start:])
+                              and page(b, thread, agent="budget")["pending"]["run"] is None, timeout=15)
+            streams = [c["messages"] for c in model.calls[start:] if c.get("stream")]
+            assert len(streams) == 1 and text in str(streams[0][-1])
+            assert "Active profile: `budget`" in str(streams[0][0])
+            return streams[0]
+
+        def pending():
+            return json.loads(queue.read_bytes())["agents"].get("budget", [])
+
+        edit_memory(b, "wellness", [keep])
+        assert user_md(home, "budget") == [keep]
+        edit_memory(b, "wellness", [keep, old])
+        assert user_md(home, "budget") == [keep, old]
+        assert any(old in e["text"] and e["writer"] == "wellness" for e in pending())
+
+        # Simulate a delayed notification. A normal app send takes the queue before
+        # building the prompt. Park the real file intact while Rust warms Budget's cache.
+        held = queue.rename(queue.with_suffix(".held"))
+        try:
+            warm = ask("warm", prior)
+            assert old in str(warm[0]) and old not in str(warm[1:])
+            assert not queue.exists()
+        finally:
+            held.rename(queue)
+        original = snapshot.read_bytes()
+        cached = json.loads(original)
+        assert cached["user"] == [keep, old]
+        identity = snapshot.stat()
+        result = call(b, "notebook_write", {"page": "moi", "section": "other", "facts": [independent]})
+        assert result["isError"] is False
+        line, = pending()
+        assert line["path"] == "Toi.md" and old in line["text"] and independent in line["text"]
+        pieces = dict(zip(line["text"].split(" ; "), line["sources"]))
+        assert pieces[independent] == "Independent" and "Memory" in pieces[old]
+        toi, journal = notebook(b) / "carnet/Toi.md", notebook(b) / "history/log.jsonl"
+        before, history = toi.read_bytes(), journal.read_bytes()
+        assert old.encode() in before and independent.encode() in before and history
+
+        expected = [keep] if remove else [keep, old]
+        edit_memory(b, "wellness", expected)
+        assert all(user_md(home, a) == expected for a in ("wellness", "budget"))
+        assert snapshot.read_bytes() == original  # still stale until the next native prompt
+        line, = pending()
+        assert independent in line["text"] and (old in line["text"]) == (not remove)
+        b.stop()
+        start = len(model.calls)
+        b.start()
+        assert pending() == [line] and snapshot.read_bytes() == original
+        assert not model.calls[start:]
+        after = ask("resume", "Bonjour QX75")
+        assert after[1:len(warm)] == warm[1:] and keep in str(after[0])
+        note = after[-1]["content"].split("<!--bip:carnet\n", 1)[1].split("-->", 1)[0]
+        assert independent in note and (old in note) == (not remove)
+        assert not pending()
+        assert json.loads(snapshot.read_bytes()) == {**cached, "user": expected}
+        if remove:
+            assert old not in str(model.calls[start:])  # entire bodies, including auxiliary requests
+        else:
+            assert after[:len(warm)] == warm and snapshot.read_bytes() == original
+            assert snapshot.stat().st_ino == identity.st_ino and snapshot.stat().st_mtime_ns == identity.st_mtime_ns
+        again = ask("again", "Bonjour QX76")
+        assert again[0] == after[0] and "<!--bip:carnet" not in str(again[-1])
+        if remove:
+            assert old not in str(model.calls[start:]) and old.encode() not in snapshot.read_bytes()
+        assert all(user_md(home, a) == expected for a in ("wellness", "budget"))
+        assert toi.read_bytes() == before and journal.read_bytes() == history
+        words = [item.get("text") for item in page(b, thread, agent="budget")["items"]]
+        assert words.count(prior) == 1 and words.count(reply) == 3
+    finally:
+        model.stop()
