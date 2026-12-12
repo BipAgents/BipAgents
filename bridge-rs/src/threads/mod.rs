@@ -918,6 +918,17 @@ impl Threads {
 
     /// Every item of the thread, in order: its segments' rows, the Boîte's messages among them.
     pub async fn items(&self, agent: &AgentConfig, thread: &Thread, segments: &[Segment]) -> anyhow::Result<Vec<Item>> {
+        self.items_and_tip(agent, thread, segments).await.map(|(items, _)| items)
+    }
+
+    /// Keep the last segment's rows until the page has also read its background
+    /// activity. The rows and the activity then come from the same SQLite read.
+    async fn items_and_tip(
+        &self,
+        agent: &AgentConfig,
+        thread: &Thread,
+        segments: &[Segment],
+    ) -> anyhow::Result<(Vec<Item>, Option<Arc<Vec<source::Row>>>)> {
         let source = self.source(agent);
         let mut items = Vec::new();
         let mut turn = String::new();
@@ -967,7 +978,7 @@ impl Threads {
         with_maps_once(self.config.get(), agent, &mut items).await;
         without_missing_pages(self.config.get(), &mut items).await;
         with_document_sizes(agent, &mut items).await;
-        Ok(items)
+        Ok((items, previous))
     }
 
     /// Where a long turn's time went (turn_status.rs `took`, kept by the run hub): on its last reply, for the apps'
@@ -1691,24 +1702,28 @@ async fn local_page(state: AppState, id: String, q: QueryMap, sync: bool) -> Api
         want.chosen = false;
         want.limit = 80;
     }
+    // the day dividers where the phone is (`tz`, its IANA zone), else where the person said they live
+    let zone =
+        q.get("tz").and_then(crate::dates::parse_zone).unwrap_or_else(|| crate::dates::load(&state.config()).zone());
     let stamp = if sync { Some(lab_clock::read(&state, &agent).await?) } else { None };
     if let Some(stamp) = &stamp {
         let compact = q.get("compact") == Some("1");
-        if let Some(empty) = lab_clock::hit(&state, &thread, stamp, q.get("since"), q.get("tz"), compact).await {
+        if let Some(empty) = lab_clock::hit(&state, &thread, stamp, q.get("since"), Some(zone.name()), compact).await {
             return Ok(web::ok(empty));
         }
     }
     let segments = threads.line(&agent, &thread).await.map_err(unavailable)?;
     let thread = threads.get(&thread.id).await?.unwrap_or(thread);
-    let mut items = threads.items(&agent, &thread, &segments).await.map_err(unavailable)?;
+    let (mut items, tip_rows) = if sync {
+        threads.items_and_tip(&agent, &thread, &segments).await.map_err(unavailable)?
+    } else {
+        (threads.items(&agent, &thread, &segments).await.map_err(unavailable)?, None)
+    };
     if thread.kind == "main" && crate::family_thread::is_common(&state.config(), &agent.name) {
         // who wrote each message of the family's conversation, the frames taken off (family_thread.rs)
         let former = crate::family_thread::Former::of(&state.config(), &agent.name);
         crate::family_thread::with_by(&mut items, crate::family_thread::CREATOR, &state.households.name(), &former);
     }
-    // the day dividers where the phone is (`tz`, its IANA zone), else where the person said they live
-    let zone =
-        q.get("tz").and_then(crate::dates::parse_zone).unwrap_or_else(|| crate::dates::load(&state.config()).zone());
     let days = timeline::days(&items, zone);
     let Waiting { tip, approvals, questions, run } = waiting_here(&state, &agent, &thread, &segments, &items).await;
     let (page, open) = conversation_page(items, &want, &days, run.is_some());
@@ -1734,9 +1749,14 @@ async fn local_page(state: AppState, id: String, q: QueryMap, sync: bool) -> Api
     // the work going on in the background from here, during which the apps show the agent working as during a turn
     // (bg_work.rs): its tasks, and the sub-agents Hermes runs for it (read from the tip's rows the page just read)
     let now = crate::py::time_time();
-    let subagents = match tip.as_deref() {
-        Some(t) => threads.source(&agent).rows(t, true).await.map(|r| crate::bg_work::subagents(&r, now)).unwrap_or_default(),
-        None => Vec::new(),
+    let subagents = match (tip.as_deref(), tip_rows) {
+        (Some(t), Some(rows)) if segments.last().is_some_and(|s| s.session_id == t) => {
+            crate::bg_work::subagents(&rows, now)
+        }
+        (Some(t), _) => {
+            threads.source(&agent).rows(t, true).await.map(|r| crate::bg_work::subagents(&r, now)).unwrap_or_default()
+        }
+        (None, _) => Vec::new(),
     };
     crate::bg_work::saw(&agent.name, &thread.id, subagents.len(), now);
     let background = crate::bg_work::entries(&launched, &subagents, &agent.name, now);
@@ -1762,7 +1782,7 @@ async fn local_page(state: AppState, id: String, q: QueryMap, sync: bool) -> Api
         }
         answer["version"] = json!(stamp.version());
         answer = lab::changes(&state.store, &thread, answer, stamp.clone(), q.get("since")).await?;
-        lab_clock::remember(&state.store, &thread, &segments, stamp, q.get("tz"), &answer);
+        lab_clock::remember(&state.store, &thread, &segments, stamp, Some(zone.name()), &answer);
     } else if lab::scope(&state, &agent, &thread) {
         let blocked = lab::writable_profile(&state, &agent).await.is_err();
         answer["read_only"] = json!(blocked);

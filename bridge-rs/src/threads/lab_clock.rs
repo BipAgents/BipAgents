@@ -73,7 +73,7 @@ pub(super) async fn read(state: &AppState, agent: &AgentConfig) -> ApiResult<Sta
         let (root, _) = crate::agent_runtime::profile::resolve_profile_dir(&config, &owner);
         let path = root.join("state.db");
         if !path.try_exists()? {
-            return Ok((0, generation == Some(0)));
+            return Ok((-1, generation == Some(0)));
         }
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let exists = |name: &str| {
@@ -84,7 +84,8 @@ pub(super) async fn read(state: &AppState, agent: &AgentConfig) -> ApiResult<Sta
         let tick = if exists("lab_clock")? {
             db.query_row("SELECT tick FROM lab_clock WHERE singleton=1", [], |r| r.get(0))?
         } else {
-            0
+            // No installed observer yet. Fully project this page on every request.
+            -1
         };
         let valid = if exists("lab_migration")? {
             let other: Option<i64> = db
@@ -105,7 +106,7 @@ pub(super) async fn read(state: &AppState, agent: &AgentConfig) -> ApiResult<Sta
 
 impl Stamp {
     pub(super) fn version(&self) -> i64 {
-        self.bridge.saturating_add(self.profile)
+        self.bridge.saturating_add(self.profile.max(0))
     }
     pub(super) fn active(&self) -> Option<i64> {
         self.generation
@@ -140,6 +141,7 @@ pub(super) async fn hit(
     let since = since?;
     let agent = &thread.agent;
     if stamp.generation.is_none()
+        || stamp.profile < 0
         || !state.hub.pending_approvals(Some(agent)).is_empty()
         || !state.hub.pending_questions(agent).is_empty()
     {
@@ -189,6 +191,7 @@ pub(super) fn remember(
     let sessions = segments.iter().map(|s| s.session_id.clone()).collect();
     let p = &answer["pending"];
     if stamp.generation.is_none()
+        || stamp.profile < 0
         || answer["read_only"] != false
         || !p["run"].is_null()
         || p["tasks"] != 0

@@ -226,25 +226,28 @@ fn sync(
         .optional()?;
     let active = active.filter(|g| Some(*g) == stamp.active());
     let history = stamp.history();
-    let items = answer["items"].as_array().ok_or_else(|| anyhow::anyhow!("timeline missing items"))?;
+    // Hash each row only once. The page fingerprint covers metadata and order;
+    // row contents already participate in the comparison through Snapshot.rows.
+    let items = answer["items"].take();
     let mut order = Vec::new();
     let mut rows = BTreeMap::new();
-    for item in items {
+    let mut bytes = Vec::new();
+    for item in items.as_array().ok_or_else(|| anyhow::anyhow!("timeline missing items"))? {
         let id = item["id"].as_str().ok_or_else(|| anyhow::anyhow!("missing item id"))?.to_owned();
-        anyhow::ensure!(rows.insert(id.clone(), digest(item.to_string())).is_none(), "duplicate item id");
+        bytes.clear();
+        serde_json::to_writer(&mut bytes, item)?;
+        anyhow::ensure!(rows.insert(id.clone(), digest(&bytes)).is_none(), "duplicate item id");
         order.push(id);
     }
+    let page = digest(serde_json::to_vec(&(&answer, &order))?);
+    answer["items"] = items;
     let latest_deleted: i64 = tx.query_row(
         "SELECT COALESCE(MAX(version),0) FROM lab_deletions WHERE agent=? AND thread_id=?",
         params![agent, thread],
         |r| r.get(0),
     )?;
-    let snapshot = serde_json::to_string(&Snapshot {
-        rows: rows.clone(),
-        page: digest(answer.to_string()),
-        history,
-        deleted_through: latest_deleted,
-    })?;
+    let snapshot =
+        serde_json::to_string(&Snapshot { rows: rows.clone(), page, history, deleted_through: latest_deleted })?;
     let cursor = || uuid::Uuid::new_v4().simple().to_string();
     let mut token = cursor();
     let mut old: Option<Snapshot> = None;
