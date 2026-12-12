@@ -266,14 +266,14 @@ impl Settings {
 
     pub(super) fn apply_to(&self, next: &Config, agent: &AgentConfig) -> anyhow::Result<()> {
         crate::profile_files::reconcile(next, agent)?;
-        apply(next, agent, &self.category)?;
-        anyhow::ensure!(intact(next, agent), "incomplete profile");
-        Ok(())
+        apply(next, agent, &self.category)
     }
 
     pub(super) fn publish(&self, shared: &SharedConfig, next: &Config, agent: &AgentConfig) -> anyhow::Result<()> {
         let config = shared.get();
         let id = &agent.name;
+        // The migrated creator provisions state.db only at its publication gate.
+        anyhow::ensure!(intact(next, agent), "incomplete profile");
         anyhow::ensure!(!config.agents.contains_key(id), "profile already published");
         let mut kept = vec![
             format!("category = {}", q(&self.category)),
