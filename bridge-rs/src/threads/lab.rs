@@ -182,7 +182,22 @@ impl Receipt {
         store.lab_transaction(move |tx| {
             let inserted=tx.execute("INSERT INTO lab_requests(agent,thread_id,client_id,input_hash,message_uid) SELECT ?,?,?,?,? FROM lab_migration WHERE singleton=1 AND phase='active' AND generation=?",params![agent,thread,id,self.hash,self.uid,self.generation])?;
             if inserted==0 { return Ok(None); }
-            tx.execute("INSERT INTO thread_sends(agent,thread_id,client_id,text,attachments,message_id,created_at) VALUES (?,?,?,?,?,?,?)",params![agent,thread,id,words,files,format!("m_{}",self.uid),iso(utcnow())])?;
+            let message = format!("m_{}", self.uid);
+            let sent = tx.execute(
+                "INSERT INTO thread_sends(agent,thread_id,client_id,text,attachments,message_id,created_at)
+                 VALUES (?,?,?,?,?,?,?)",
+                params![agent, thread, id, words, files, message, iso(utcnow())],
+            )?;
+            anyhow::ensure!(sent == 1, "missing send");
+            if files.is_none() {
+                // Both plain INSERTs succeeded in this transaction. Never infer
+                // a receipt from the number of ticks observed at a later GET.
+                tx.execute(
+                    "UPDATE lab_agent_clock SET turn_start=tick-2,turn_writes=2,turn_bumps=0,turn_thread=?,
+                     turn_user=?,turn_run=NULL,turn_reply=NULL WHERE agent=?",
+                    params![thread, message, agent],
+                )?;
+            }
             tx.execute("UPDATE lab_migration SET dirty=1 WHERE singleton=1 AND dirty=0",[])?;
             Ok(Some(self.uid))
         }).await?.ok_or_else(locked)
@@ -211,6 +226,10 @@ impl Snapshot {
             return self.page == old.page && self.rows == old.rows && self.history == old.history;
         }
         let Some(n) = new.appended(prior, tip) else { return false };
+        self.joins(old, n)
+    }
+
+    fn joins(&self, old: &Self, n: usize) -> bool {
         // Require an exact join, including the layout of every surviving line.
         let Some(kept) = self.rows.len().checked_sub(n) else { return false };
         kept > 0
@@ -218,6 +237,44 @@ impl Snapshot {
             && self.rows.iter().take(kept).eq(old.rows.iter().skip(old.rows.len().saturating_sub(kept)))
             && self.rows.keys().skip(kept).all(|id| !old.rows.contains_key(id))
     }
+}
+
+// A user row can decorate a previous message through thread_sends. Only
+// credit this receipt if both of its actual targets are new rows, in order.
+fn completed_turn(
+    tx: &Transaction<'_>,
+    agent: &str,
+    thread: &str,
+    window: &Window,
+    snapshot: &Snapshot,
+    old: &Snapshot,
+) -> rusqlite::Result<bool> {
+    let (Some(new), Some(prior)) = (&snapshot.proof, &old.proof) else { return Ok(false) };
+    if snapshot.zone != old.zone
+        || snapshot.deleted_through != old.deleted_through
+        || !new.native_turn(prior, &window.meta["thread"]["tip"])
+        || !snapshot.joins(old, 2)
+    {
+        return Ok(false);
+    }
+    let [.., user, reply] = window.items.as_slice() else { return Ok(false) };
+    if user["role"] != "person"
+        || reply["role"] != "agent"
+        || !super::lab_cache::idle(window.pending())
+        || user.get("attachments").is_some()
+        || reply.get("attachments").is_some()
+    {
+        return Ok(false);
+    }
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM lab_agent_clock WHERE agent=? AND turn_thread=?
+           AND turn_start=? AND turn_start+turn_writes=tick AND tick=?
+           AND turn_bumps=2 AND turn_run IS NOT NULL AND turn_user=? AND turn_reply=?
+           AND (SELECT count(*) FROM pragma_table_info('threads'))=9
+           AND (SELECT count(*) FROM pragma_table_info('notifications'))=17)",
+        params![agent, thread, prior.bridge_tick(), new.bridge_tick(), user["id"].as_str(), reply["id"].as_str()],
+        |r| r.get(0),
+    )
 }
 
 /// A canonical projection, never a response to a particular device. The
@@ -332,7 +389,9 @@ fn sync(
         // A checkpoint is canonical across readers. A stale or foreign since
         // must never choose which history cursor the next reader will get.
         if let Some(previous) = last.as_ref().and_then(|(_, _, s)| serde_json::from_str::<Snapshot>(s).ok()) {
-            if snapshot.continues(&previous, &answer["thread"]["tip"]) {
+            if snapshot.continues(&previous, &answer["thread"]["tip"])
+                || completed_turn(tx, agent, thread, window, &snapshot, &previous)?
+            {
                 snapshot.history_cursor = previous.history_cursor;
             }
         }
@@ -427,6 +486,11 @@ pub(crate) async fn reserve(
         if uid.is_some() {
             let n=tx.execute("UPDATE lab_requests SET run_id=? WHERE agent=? AND client_id=? AND run_id IS NULL AND (SELECT phase FROM lab_migration WHERE singleton=1)='active'",params![run,agent,client])?;
             anyhow::ensure!(n==1,"request already attempted or read-only");
+            tx.execute(
+                "UPDATE lab_agent_clock SET turn_run=?,turn_writes=turn_writes+1
+                 WHERE agent=? AND turn_run IS NULL AND turn_user='m_'||?",
+                params![run, agent, uid],
+            )?;
         }
         Ok(uid)
     }).await.map_err(|_|HermesError::http(409,"Cannot reserve this attempt"))
@@ -604,5 +668,53 @@ mod history_tests {
         let mut unknown = window(1, 0);
         unknown.proof = None;
         assert!(!unknown.continues(&old, &tip));
+    }
+
+    #[test]
+    fn native_turn_needs_both_clocks_and_the_reserved_rows() -> anyhow::Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        let tx = db.transaction()?;
+        tx.execute_batch(crate::store::SCHEMA)?;
+        tx.execute_batch(include_str!("lab.sql"))?;
+        lab_clock::bridge(&tx)?;
+        tx.execute_batch(
+            "INSERT INTO lab_agent_clock(agent,tick,turn_start,turn_writes,turn_bumps,turn_thread,turn_user,turn_run,turn_reply)
+             VALUES('a',27,20,7,2,'t','81','run','82');",
+        )?;
+        let mut old = window(1, 0);
+        let mut next = window(3, 0);
+        let proof = json!({
+            "scope":"owner", "observer":[1,27,7], "appends":3, "counts":1, "tick":7,
+            "session":"s", "native":2, "usages":1
+        });
+        let items: Vec<_> = (3..=82)
+            .map(|n| json!({"id":n.to_string(),"role":if n % 2 == 1 { "person" } else { "agent" }}))
+            .collect();
+        let page = Window::project(
+            json!({
+                "items":items, "thread":{"tip":"s"},
+                "pending":{"tasks":0,"background":[],"approvals":[],"questions":[]}
+            }),
+            "UTC",
+        )?;
+        next.rows = page.rows.clone();
+        for (key, hash) in old.rows.iter_mut().skip(2) {
+            *hash = next.rows[key].clone();
+        }
+        next.proof = serde_json::from_value(proof.clone())?;
+        let check = |s: &Snapshot| completed_turn(&tx, "a", "t", &page, s, &old);
+        assert!(check(&next)?);
+        for field in ["native", "usages", "tick", "appends", "counts"] {
+            let mut changed = proof.clone();
+            changed[field] = json!(9);
+            next.proof = serde_json::from_value(changed)?;
+            assert!(!check(&next)?, "{field}");
+        }
+        next.proof = serde_json::from_value(proof)?;
+        tx.execute("UPDATE lab_agent_clock SET turn_user='1'", [])?;
+        assert!(!check(&next)?);
+        tx.execute("UPDATE lab_agent_clock SET turn_user='81',turn_writes=6", [])?;
+        assert!(!check(&next)?);
+        Ok(())
     }
 }

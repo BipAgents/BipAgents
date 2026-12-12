@@ -88,6 +88,13 @@ pub(super) fn bridge(db: &Connection) -> rusqlite::Result<()> {
             ))?;
         }
     }
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('lab_agent_clock') WHERE name='turn_start')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        db.execute_batch(include_str!("lab_turn.sql"))?;
+    }
     if old {
         db.execute_batch("DROP TABLE lab_clock;")?;
     }
