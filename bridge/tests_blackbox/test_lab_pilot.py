@@ -74,11 +74,11 @@ def uploaded(b, name, content):
     return dict(kind="document", name=name, mime="text/plain", path=up.json()["path"], size=len(content))
 
 
-def post_and_drop(b, target, request):
+def post_and_drop(b, target, request, auth=AUTH):
     raw = json.dumps(request).encode()
     with socket.create_connection(("127.0.0.1", b.port), timeout=5) as conn:
         conn.sendall((f"POST {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
-                      f"Authorization: {AUTH['Authorization']}\r\nContent-Type: application/json\r\n"
+                      f"Authorization: {auth['Authorization']}\r\nContent-Type: application/json\r\n"
                       f"Content-Length: {len(raw)}\r\nConnection: close\r\n\r\n").encode() + raw)
         assert wait_until(lambda: accepted(b, request["client_id"]))
         # No response consumed. The first call is still held by the model.
@@ -404,15 +404,24 @@ def test_concurrent_retry_after_effect_before_ack(bridges, tmp_path):
         root = b.get("/v1/threads/main", headers=AUTH, params={"agent": "wellness"}).json()["id"]
         request = dict(agent="wellness", client_id="concurrent-action", text="À quelle heure part le train pour Lyon ?")
         path = f"/v1/threads/{root}/messages"
+        devices = []
+        for name in ("Android", "iPhone"):
+            response = b.post("/v1/device-keys", headers=AUTH, json={"name": name})
+            assert response.status_code == 200
+            headers = {"Authorization": "Bearer " + response.json()["key"]}
+            listed = b.get("/v1/device-keys", headers=headers).json()["devices"]
+            assert [d["name"] for d in listed if d["me"]] == [name]
+            devices.append(headers)
+        assert devices[0] != devices[1]
         start = threading.Barrier(2)
 
         def drop():
             start.wait()
-            post_and_drop(b, path, request)
+            post_and_drop(b, path, request, devices[0])
 
         def resend():
             start.wait()
-            return b.post(path, headers=AUTH, json=request)
+            return b.post(path, headers=devices[1], json=request)
 
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
             lost = pool.submit(drop)
@@ -430,7 +439,7 @@ def test_concurrent_retry_after_effect_before_ack(bridges, tmp_path):
         b.restart()
         assert b.post(path, headers=AUTH, json=request).json()["state"] == "known"
         assert len(decisions) == len(ledger.read_text().splitlines()) == 1
-        print("LAB_CONCURRENT initial_decisions=1 real_search_requests=1 stream_calls=",
+        print("LAB_CONCURRENT device_keys=2 initial_decisions=1 real_search_requests=1 stream_calls=",
               sum(bool(c.get("stream")) for c in fake.calls))
     finally:
         release.set()
@@ -462,6 +471,8 @@ def test_clarification_keeps_its_identity_through_restart(bridges):
         extra = same("clarification-added")
         assert extra["state"] == "steered" and extra["run_id"] == original["run_id"], extra
         assert same("clarification-added")["state"] == "known"
+        live = get(b, root + "/changes", since=first["sync_cursor"], compact=1)
+        assert not live.get("unchanged") and live["pending"]["run"]["run_id"] == original["run_id"]
         release.set()
         assert wait_until(lambda: get(b, root + "/timeline")["pending"]["run"] is None, timeout=20)
         b.restart()
@@ -531,5 +542,61 @@ def test_versions_commit_with_writes_even_when_apps_do_not_read(bridges):
             snapshots = [s for s, in db.execute("SELECT snapshot FROM lab_windows WHERE thread_id=?", (root,))]
             assert len(snapshots) == 32
             assert all(ANSWER not in s and first not in s for s in snapshots)
+    finally:
+        fake.stop()
+
+
+def test_old_message_changed_outside_latest_window_invalidates_history(bridges):
+    import sqlite3
+    fake = MockOpenAI(lambda _: {"content": ANSWER}).start()
+    try:
+        b = pilot(bridges, fake)
+        root = get(b, "/v1/threads/main")["id"]
+        path = f"/v1/threads/{root}"
+        assert send(b, root, "history-start", "La réunion ?", agent=AGENT).status_code == 200
+        assert wait_until(lambda: get(b, path + "/timeline")["pending"]["run"] is None)
+        assert wait_until(lambda: len(journal(b)) == 1)
+        note = get(b, "/v1/notifications/" + journal(b)[0]["id"])
+        target = note["m"]
+        db_path = Path(b.config["hermes"]["home"]) / "profiles" / AGENT / "state.db"
+        # Append fixture traffic after the real native answer so it is outside the visible window.
+        with sqlite3.connect(db_path) as db:
+            sid, t0 = db.execute("SELECT session_id,MAX(timestamp) FROM messages").fetchone()
+            for n in range(3, 103):
+                db.execute("INSERT INTO messages(id,display_order,session_id,role,content,timestamp,message_uid)"
+                           " VALUES(?,?,?,?,?,?,?)", (n, n, sid, "assistant" if n % 2 == 0 else "user",
+                                                       f"Message {n}", t0 + n / 1000, f"msg_{n:032x}"))
+            db.execute("UPDATE sessions SET message_count=102 WHERE session_id=?", (sid,))
+
+        def around():
+            page = get(b, path + "/timeline", around=target)
+            return next(i for i in page["items"] if i["id"] == target)
+
+        before = get(b, path + "/changes")
+        assert len(before["order"]) == 80 and target not in before["order"]
+        assert around()["text"] == ANSWER and not around().get("attachments")
+        contents = b"Historique, jeudi 14 h"
+        file = uploaded(b, "agenda.txt", contents)
+        params = dict(agent=AGENT, run=note["ref"], session=sid, path=file["path"])
+        sent = b.post(path + "/lab-delivery", headers=AUTH, params=params)
+        assert sent.status_code == 200 and sent.json()["message_id"] == target, sent.text
+        delta = get(b, path + "/changes", since=before["sync_cursor"], compact=1)
+        assert not delta.get("unchanged") and not delta["reset"] and delta["order"] == before["order"]
+        assert not delta["items"] and not delta["removed"] and not delta["deleted"]
+        assert delta["history_cursor"] != before["history_cursor"]
+        after = around()
+        doc, = after["attachments"]
+        assert after["text"] == ANSWER and doc["path"] == file["path"]
+
+        def read_file():
+            return b.get(path + "/attachments/" + doc["id"], headers=AUTH,
+                         params={"agent": AGENT}, follow_redirects=True).content
+
+        assert read_file() == contents
+        b.restart()
+        cold = get(b, path + "/changes")
+        assert cold["order"] == delta["order"] and cold["items"] == before["items"]
+        assert around() == after and read_file() == contents
+        print("LAB_HISTORY target=2 total=102 visible=80 visible_change=0 history_invalidated=true cold_file_match=true")
     finally:
         fake.stop()
