@@ -383,6 +383,7 @@ impl StateDb {
         let conn = db.conn()?;
         conn.execute_batch(SCHEMA_SQL)?;
         Self::ensure_legacy_columns(&conn)?;
+        crate::threads::lab_clock::profile(&conn)?;
         Ok(db)
     }
 

@@ -31,6 +31,7 @@
 pub mod follow;
 mod instant;
 pub(crate) mod lab;
+pub(crate) mod lab_clock;
 pub mod layout;
 pub mod long_texts;
 pub mod send;
@@ -1537,7 +1538,7 @@ async fn delete_thread(
     }
     let _lab = if lab::scope(&state, &agent, &thread) {
         let guard = lab::gate(&agent.name).await;
-        lab::writable(&state.store).await?;
+        lab::writable_profile(&state, &agent).await?;
         Some(guard)
     } else {
         None
@@ -1661,12 +1662,22 @@ async fn changes_route(
     {
         return Err(HttpError::not_found());
     }
-    local_page(state, id, q, true).await
+    for _ in 0..3 {
+        match local_page(state.clone(), id.clone(), q.clone(), true).await {
+            Err(e) if e.code == Some("lab_snapshot_changed") => tokio::task::yield_now().await,
+            result => return result,
+        }
+    }
+    Err(HttpError::new(503, "The conversation is changing. Please retry."))
 }
 
 async fn local_page(state: AppState, id: String, q: QueryMap, sync: bool) -> ApiResult<Response> {
     let threads = threads_of(&state);
-    let (agent, thread) = threads.named(agent_param(&state, &q)?.as_ref(), &id).await?;
+    let (agent, thread) = if sync {
+        threads.named_exact(agent_param(&state, &q)?.as_ref(), &id).await?
+    } else {
+        threads.named(agent_param(&state, &q)?.as_ref(), &id).await?
+    };
     let _guard = if sync {
         if !lab::scope(&state, &agent, &thread) {
             return Err(HttpError::not_found());
@@ -1680,8 +1691,14 @@ async fn local_page(state: AppState, id: String, q: QueryMap, sync: bool) -> Api
         want.chosen = false;
         want.limit = 80;
     }
+    let stamp = if sync { Some(lab_clock::read(&state, &agent).await?) } else { None };
     let segments = threads.line(&agent, &thread).await.map_err(unavailable)?;
     let thread = threads.get(&thread.id).await?.unwrap_or(thread);
+    if let Some(stamp) = &stamp {
+        if let Some(empty) = lab_clock::hit(&state, &thread, &segments, stamp, q.get("since"), q.get("tz")) {
+            return Ok(web::ok(empty));
+        }
+    }
     let mut items = threads.items(&agent, &thread, &segments).await.map_err(unavailable)?;
     if thread.kind == "main" && crate::family_thread::is_common(&state.config(), &agent.name) {
         // who wrote each message of the family's conversation, the frames taken off (family_thread.rs)
@@ -1693,7 +1710,6 @@ async fn local_page(state: AppState, id: String, q: QueryMap, sync: bool) -> Api
         q.get("tz").and_then(crate::dates::parse_zone).unwrap_or_else(|| crate::dates::load(&state.config()).zone());
     let days = timeline::days(&items, zone);
     let Waiting { tip, approvals, questions, run } = waiting_here(&state, &agent, &thread, &segments, &items).await;
-    let history = sync.then(|| lab::history(&items, &thread.id));
     let (page, open) = conversation_page(items, &want, &days, run.is_some());
     let queue =
         tip.as_deref().map(|t| crate::msg_queue::queues_of(&state).get(&agent.name).snapshot_of(&agent.name, t));
@@ -1737,8 +1753,15 @@ async fn local_page(state: AppState, id: String, q: QueryMap, sync: bool) -> Api
     if common {
         crate::family_thread::own_urls(&agent.name, &mut answer);
     }
-    if let Some(history) = history {
-        answer = lab::changes(&state.store, &thread, answer, history, q.get("since")).await?;
+    if let Some(stamp) = stamp {
+        if lab_clock::read(&state, &agent).await? != stamp {
+            let mut err = HttpError::new(503, "The snapshot changed while reading it.");
+            err.code = Some("lab_snapshot_changed");
+            return Err(err);
+        }
+        answer["version"] = json!(stamp.version());
+        answer = lab::changes(&state.store, &thread, answer, stamp.clone(), q.get("since")).await?;
+        lab_clock::remember(&state.store, &thread, stamp, q.get("tz"), &answer);
     }
     Ok(web::ok(answer))
 }

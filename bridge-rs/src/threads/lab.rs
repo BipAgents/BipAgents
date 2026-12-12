@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
-use super::{send, text, timeline::Item, Thread};
+use super::{lab_clock, send, text, Thread};
 use crate::app::AppState;
 use crate::config::AgentConfig;
 use crate::store::{iso, utcnow, Store};
@@ -27,6 +27,7 @@ pub(crate) fn init(conn: &Connection) -> anyhow::Result<()> {
         |r| r.get(0),
     )?;
     tx.execute_batch(include_str!("lab.sql"))?;
+    lab_clock::bridge(&tx)?;
     if fresh {
         tx.execute("INSERT INTO lab_migration(singleton,phase,generation) VALUES(1,'active',0)", [])?;
     }
@@ -71,6 +72,10 @@ pub(crate) async fn writable(store: &Store) -> ApiResult<i64> {
     rows.first().and_then(|row| row.get("generation")).and_then(Value::as_i64).ok_or_else(locked)
 }
 
+pub(crate) async fn writable_profile(state: &AppState, agent: &AgentConfig) -> ApiResult<i64> {
+    lab_clock::read(state, agent).await.map_err(|_| locked())?.active().ok_or_else(locked)
+}
+
 fn digest(bytes: impl AsRef<[u8]>) -> String {
     hex::encode(Sha256::digest(bytes.as_ref()))
 }
@@ -109,12 +114,13 @@ pub(super) struct Receipt {
 }
 
 pub(super) async fn identify(
-    store: &Store,
+    state: &AppState,
     agent: &AgentConfig,
     thread: &Thread,
     body: &send::NewMessage,
 ) -> ApiResult<Result<Receipt, Value>> {
-    let generation = writable(store).await?;
+    let store = &state.store;
+    let generation = writable_profile(state, agent).await?;
     let a = agent.clone();
     let files = body.attachments.clone();
     let files = tokio::task::spawn_blocking(move || fingerprint(&a, &files))
@@ -178,14 +184,6 @@ impl Receipt {
     }
 }
 
-pub(super) fn history(items: &[Item], thread: &str) -> String {
-    let mut sha = Sha256::new();
-    for item in items {
-        sha.update(item.to_json(thread, false).to_string().as_bytes());
-    }
-    hex::encode(sha.finalize())
-}
-
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Snapshot {
     rows: BTreeMap<String, String>,
@@ -198,14 +196,14 @@ pub(super) async fn changes(
     store: &Store,
     thread: &Thread,
     answer: Value,
-    history: String,
+    stamp: lab_clock::Stamp,
     since: Option<&str>,
 ) -> ApiResult<Value> {
     let agent = thread.agent.clone();
     let thread = thread.id.clone();
     let since = since.map(str::to_owned);
     store
-        .lab_transaction(move |tx| sync(tx, &agent, &thread, answer, history, since.as_deref()))
+        .lab_transaction(move |tx| sync(tx, &agent, &thread, answer, stamp, since.as_deref()))
         .await
         .map_err(super::unavailable)
 }
@@ -215,7 +213,7 @@ fn sync(
     agent: &str,
     thread: &str,
     mut answer: Value,
-    history: String,
+    stamp: lab_clock::Stamp,
     since: Option<&str>,
 ) -> anyhow::Result<Value> {
     const KEEP: i64 = 32;
@@ -226,6 +224,8 @@ fn sync(
             |row| row.get(0),
         )
         .optional()?;
+    let active = active.filter(|g| Some(*g) == stamp.active());
+    let history = stamp.history();
     let items = answer["items"].as_array().ok_or_else(|| anyhow::anyhow!("timeline missing items"))?;
     let mut order = Vec::new();
     let mut rows = BTreeMap::new();
@@ -381,7 +381,7 @@ pub(super) async fn deliver(
         return Err(HttpError::not_found());
     }
     let _guard = gate(&agent.name).await;
-    writable(&state.store).await?;
+    writable_profile(&state, &agent).await?;
     let (run, session, path) = (get("run")?, get("session")?, get("path")?);
     let known=state.store.run("SELECT 1 FROM lab_requests r JOIN thread_segments s USING (agent,thread_id) WHERE agent=? AND thread_id=? AND run_id=? AND s.session_id=?",vec![text(&agent.name),text(&thread.id),text(run),text(session)]).await?;
     if known.is_empty() {

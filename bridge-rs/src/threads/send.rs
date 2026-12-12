@@ -897,7 +897,7 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
     let threads = threads_of(state);
     let (_guard, receipt) = if let Some(target) = thread.as_ref().filter(|t| super::lab::scope(state, agent, t)) {
         let guard = super::lab::gate(&agent.name).await;
-        match super::lab::identify(&state.store, agent, target, &body).await? {
+        match super::lab::identify(state, agent, target, &body).await? {
             Ok(receipt) => (Some(guard), Some(receipt)),
             Err(known) => return Ok(known),
         }

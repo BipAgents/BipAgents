@@ -216,6 +216,15 @@ def exercise(bridges, lab):
         pause(b, thread, 4, files)
         with b.db() as db:
             db.execute("UPDATE lab_migration SET phase='active'")
+        b.restart()
+        resumed = get(b, changes, since=blocked["sync_cursor"])
+        assert resumed["reset"] and not resumed["read_only"] and not resumed["thread"]["read_only"]
+        assert resumed["sync_cursor"] != blocked["sync_cursor"] and resumed["order"] == after["order"]
+        assert {a["path"] for i in resumed["items"] if i.get("role") == "agent"
+                for a in i.get("attachments", [])} == {f["path"] for f in files}
+        trace("resumed.json", resumed)
+        if os.getenv("BIPAGENTS_LAB_RESUME") == "1":
+            pause(b, thread, 5, files)
         removed = b.delete(root, params={"agent": AGENT}, headers=AUTH)
         assert removed.status_code == 204, removed.text
         gone = get(b, changes, since=after["sync_cursor"])
@@ -435,4 +444,61 @@ def test_clarification_keeps_its_identity_through_restart(bridges):
         assert rows == {i["client_id"]: i["id"] for i in person}
     finally:
         release.set()
+        fake.stop()
+
+
+def test_versions_commit_with_writes_even_when_apps_do_not_read(bridges):
+    import sqlite3
+    fake = MockOpenAI(lambda _: {"content": ANSWER}).start()
+    try:
+        b = pilot(bridges, fake)
+        root = get(b, "/v1/threads/main")["id"]
+        path = f"/v1/threads/{root}/changes"
+        original = get(b, path)
+        assert send(b, root, "clock-start", "La réunion ?", agent=AGENT).status_code == 200
+        assert wait_until(lambda: get(b, f"/v1/threads/{root}/timeline")["pending"]["run"] is None)
+        assert wait_until(lambda: len(journal(b)) == 1)
+        baseline = get(b, path, since=original["sync_cursor"])
+        person = next(i for i in baseline["items"] if i.get("role") == "person")
+        owner = Path(b.config["hermes"]["home"]) / "profiles" / AGENT
+        with sqlite3.connect(owner / "state.db") as db:
+            uid = person["id"].removeprefix("m_")
+            first = db.execute("SELECT content FROM messages WHERE message_uid=?", (uid,)).fetchone()[0]
+            before = db.execute("SELECT tick FROM lab_clock").fetchone()[0]
+            # Abort precisely when the message trigger must persist its version.
+            db.execute("CREATE TRIGGER reject_tick BEFORE UPDATE ON lab_clock "
+                       "BEGIN SELECT RAISE(ABORT,'tick unavailable'); END")
+            with pytest.raises(sqlite3.IntegrityError, match="tick unavailable"):
+                db.execute("UPDATE messages SET content='Must not escape' WHERE message_uid=?", (uid,))
+            assert db.execute("SELECT content FROM messages WHERE message_uid=?", (uid,)).fetchone()[0] == first
+            assert db.execute("SELECT tick FROM lab_clock").fetchone()[0] == before
+            db.execute("DROP TRIGGER reject_tick")
+            # Two real changes, ending at the original text. A digest at GET would miss both.
+            for content in ("Autre rendez-vous", first):
+                db.execute("UPDATE messages SET content=? WHERE message_uid=?", (content, uid))
+                db.commit()
+            assert db.execute("SELECT tick FROM lab_clock").fetchone()[0] == before + 2
+        b.stop()
+        b.start()
+        delta = get(b, path, since=baseline["sync_cursor"])
+        assert not delta["reset"] and delta["version"] >= baseline["version"] + 2
+        assert delta["history_cursor"] != baseline["history_cursor"]
+        assert delta["sync_cursor"] != baseline["sync_cursor"]
+        assert delta["order"] == baseline["order"]
+        print("LAB_ATOMIC missing_tick_rollback=true unread_mutations=2")
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            result = list(pool.map(lambda _: get(b, path, since=delta["sync_cursor"]), range(10)))
+        assert all(not d["items"] and d["sync_cursor"] == delta["sync_cursor"] for d in result), result
+        # The transport cache has a hard bound and no conversation content.
+        for n in range(34):
+            with b.db() as db:
+                db.execute("UPDATE threads SET version=version+1 WHERE id=?", (root,))
+            get(b, path)
+        expired = get(b, path, since=baseline["sync_cursor"])
+        assert expired["reset"] and expired["order"] == baseline["order"]
+        with b.db() as db:
+            snapshots = [s for s, in db.execute("SELECT snapshot FROM lab_windows WHERE thread_id=?", (root,))]
+            assert len(snapshots) == 32
+            assert all(ANSWER not in s and first not in s for s in snapshots)
+    finally:
         fake.stop()

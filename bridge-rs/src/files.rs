@@ -355,6 +355,7 @@ pub async fn handle_upload(state: AppState, request: Request) -> ApiResult<Value
     };
     let source = spooled.path.clone();
     let keyed = if lab::enabled() && state.hermes.is_rust_agent(&agent) {
+        lab::writable_profile(&state, &agent).await?;
         match last("upload_id") {
             Some(FormItem::Field(id)) => Some((id.clone(), lab::gate(&agent.name).await)),
             _ => None,
