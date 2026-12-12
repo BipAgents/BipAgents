@@ -14,6 +14,7 @@ pub mod profile;
 pub mod prompt;
 pub mod provider_auth;
 pub mod sandbox_exec;
+mod skill_files;
 pub mod state_db;
 pub mod tools;
 
@@ -2147,7 +2148,7 @@ impl RustAgentRuntime {
                     ("Todo list updated.".into(), false, Some(todos))
                 }
                 "skills_list" => (builtin_tools::exec_skills_list(profile), false, None),
-                "skill_view" => match builtin_tools::exec_skill_view(profile, &args_map) {
+                "skill_view" => match builtin_tools::exec_skill_view(&self.config.get(), profile, &args_map).await {
                     Ok(s) => (s, false, None),
                     Err(e) => (e, true, None),
                 },

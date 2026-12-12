@@ -310,10 +310,10 @@ SKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task pro
         });
         tools.push(ToolDef {
             name: "skill_view".into(),
-            description: "Read the full instructions of a skill by name.".into(),
+            description: "Read a skill, its terminal directory and linked files. Pass file_path to read a supporting file.".into(),
             input_schema: json!({
                 "type": "object",
-                "properties": {"name": {"type": "string"}},
+                "properties": {"name": {"type": "string"}, "file_path": {"type": "string"}},
                 "required": ["name"]
             }),
             source: ToolSource::Builtin,
@@ -322,13 +322,19 @@ SKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task pro
         });
         tools.push(ToolDef {
             name: "skill_manage".into(),
-            description: "Create, update, or delete a custom skill in the agent's profile.".into(),
+            description: "Create or edit SKILL.md with content. Use write_file with file_path and file_content, or patch with old_string and new_string (defaults to SKILL.md).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["create", "edit", "delete"]},
+                    "action": {"type": "string", "enum": ["create", "edit", "delete", "write_file", "patch"]},
                     "name": {"type": "string"},
-                    "content": {"type": "string"}
+                    "category": {"type": "string"},
+                    "content": {"type": "string"},
+                    "file_path": {"type": "string", "description": "Relative to the skill, under scripts/, references/, templates/ or assets/."},
+                    "file_content": {"type": "string"},
+                    "old_string": {"type": "string"},
+                    "new_string": {"type": "string"},
+                    "replace_all": {"type": "boolean"}
                 },
                 "required": ["action", "name"]
             }),
@@ -1464,11 +1470,13 @@ pub fn exec_skills_list(profile: &LoadedProfile) -> String {
     serde_json::to_string_pretty(&json!({"skills": arr})).unwrap_or_default()
 }
 
-pub fn exec_skill_view(profile: &LoadedProfile, args: &Map<String, Value>) -> Result<String, String> {
-    let name = args.get("name").and_then(Value::as_str).ok_or("skill_view: missing `name`")?;
-    let skills = load_skills(profile);
-    let found = skills.into_iter().find(|s| s.name == name).ok_or_else(|| format!("Skill `{name}` not found"))?;
-    std::fs::read_to_string(&found.path).map_err(|e| e.to_string())
+pub async fn exec_skill_view(
+    config: &crate::config::Config,
+    profile: &LoadedProfile,
+    args: &Map<String, Value>,
+) -> Result<String, String> {
+    let mode = super::sandbox_exec::resolve_sandbox_mode(config, profile).await?;
+    super::skill_files::view(profile, args, mode)
 }
 
 /// Strict skill name check: prevents `.` / `..` / path traversal from wiping `skills/` (Claude Finding #8b).
@@ -1484,32 +1492,7 @@ pub fn is_valid_skill_name(name: &str) -> bool {
 }
 
 pub fn exec_skill_manage(profile: &LoadedProfile, args: &Map<String, Value>, guest_turn: bool) -> Result<String, String> {
-    if guest_turn {
-        return Err("Skills cannot be modified during guest turns.".into());
-    }
-    let action = args.get("action").and_then(Value::as_str).ok_or("skill_manage: missing `action`")?;
-    let name = args.get("name").and_then(Value::as_str).ok_or("skill_manage: missing `name`")?;
-    if !is_valid_skill_name(name) {
-        return Err(format!("invalid skill name `{name}`: must match ^[a-zA-Z0-9][a-zA-Z0-9_-]{{0,63}}$"));
-    }
-    let skills_root = profile.profile_dir.join("skills");
-    let dir = skills_root.join(name);
-    match action {
-        "create" | "edit" => {
-            let content = args.get("content").and_then(Value::as_str).ok_or("skill_manage: missing `content`")?;
-            scan_untrusted_memory_or_skill(content)?;
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            std::fs::write(dir.join("SKILL.md"), content).map_err(|e| e.to_string())?;
-            Ok(format!("Saved skill `{name}`."))
-        }
-        "delete" => {
-            if dir.is_dir() && dir != skills_root {
-                std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
-            }
-            Ok(format!("Deleted skill `{name}`."))
-        }
-        other => Err(format!("skill_manage: unknown action `{other}`")),
-    }
+    super::skill_files::manage(profile, args, guest_turn)
 }
 
 pub async fn exec_vision_analyze_with_config(

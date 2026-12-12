@@ -48,6 +48,8 @@ pub struct SkillMeta {
     pub path: PathBuf,
 }
 
+type SkillCache = HashMap<PathBuf, (crate::beneath::Stat, Option<SkillMeta>)>;
+
 #[derive(Debug, Clone)]
 pub struct TerminalSpec {
     pub backend: String,
@@ -90,6 +92,9 @@ pub struct LoadedProfile {
     pub defer_rules: Vec<String>,
     pub compact_skill_categories: HashSet<String>,
     pub disabled_skills: HashSet<String>,
+    // Recheck descriptors on each use, but parse a guide's YAML only once
+    // per turn unless its inode, size, permissions or timestamps change.
+    skill_cache: std::sync::Arc<std::sync::Mutex<SkillCache>>,
     /// Explicit `platform_toolsets.api_server` allowlist when present and non-composite (`Some(empty)` = fail-closed: no toolsets).
     pub explicit_toolsets: Option<HashSet<String>>,
     pub enabled_toolsets: HashSet<String>,
@@ -865,6 +870,7 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
         defer_rules,
         compact_skill_categories,
         disabled_skills,
+        skill_cache: Default::default(),
         explicit_toolsets,
         enabled_toolsets,
         disabled_toolsets,
@@ -886,38 +892,54 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
 pub fn load_skills(profile: &LoadedProfile) -> Vec<SkillMeta> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    let roots = [profile.profile_dir.join("skills"), profile.hub_dir.join("skills")];
-    for root in roots {
-        if !root.is_dir() {
-            continue;
+    let mut cache = profile.skill_cache.lock().unwrap_or_else(|e| e.into_inner());
+    for home in [&profile.profile_dir, &profile.hub_dir] {
+        if let Ok(root) = super::skill_files::open_root(profile, home, false) {
+            collect_skills(&root, &home.join("skills"), Path::new(""), &profile.disabled_skills, &mut seen, &mut out, &mut cache);
         }
-        collect_skills(&root, &root, &profile.disabled_skills, &mut seen, &mut out);
+        if profile.profile_dir == profile.hub_dir {
+            break;
+        }
     }
     out.sort_by(|a, b| a.category.cmp(&b.category).then_with(|| a.name.cmp(&b.name)));
     out
 }
 
 fn collect_skills(
+    dir: &crate::beneath::Dir,
     root: &Path,
-    dir: &Path,
+    relative: &Path,
     disabled: &HashSet<String>,
     seen: &mut HashSet<String>,
     out: &mut Vec<SkillMeta>,
+    cache: &mut SkillCache,
 ) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        let fname = entry.file_name().to_string_lossy().to_string();
-        if fname.starts_with('.') {
-            continue;
+    use crate::beneath::Kind;
+    let Ok(entries) = dir.entries() else { return };
+    let guide = std::ffi::OsStr::new("SKILL.md");
+    if !relative.as_os_str().is_empty() && entries.contains_key(guide) {
+        let path = root.join(relative).join(guide);
+        let stat = entries[guide];
+        if cache.get(&path).is_none_or(|(old, _)| old != &stat) {
+            let meta = super::skill_files::text(dir, Path::new(guide)).ok()
+                .and_then(|text| parse_skill_file(root, &path, &text));
+            cache.insert(path.clone(), (stat, meta));
         }
-        if p.is_dir() {
-            collect_skills(root, &p, disabled, seen, out);
-        } else if fname == "SKILL.md" {
-            if let Some(meta) = parse_skill_file(root, &p) {
-                if !disabled.contains(&meta.name) && seen.insert(meta.name.clone()) {
-                    out.push(meta);
-                }
+        if let Some((_, Some(meta))) = cache.get(&path) {
+            if !disabled.contains(&meta.name) && seen.insert(meta.name.clone()) {
+                out.push(meta.clone());
+            }
+        }
+        // Supporting files are not independent skills, even if they contain examples of SKILL.md.
+        return;
+    }
+    if relative.components().count() >= crate::beneath::MAX_DEPTH {
+        return;
+    }
+    for (name, stat) in entries {
+        if stat.kind == Kind::Dir && !name.as_encoded_bytes().starts_with(b".") {
+            if let Ok(child) = dir.sub_one(&name) {
+                collect_skills(&child, root, &relative.join(name), disabled, seen, out, cache);
             }
         }
     }
@@ -1001,8 +1023,7 @@ fn current_os_aliases() -> &'static [&'static str] {
     }
 }
 
-fn parse_skill_file(root: &Path, path: &Path) -> Option<SkillMeta> {
-    let text = std::fs::read_to_string(path).ok()?;
+fn parse_skill_file(root: &Path, path: &Path, text: &str) -> Option<SkillMeta> {
     let rel = path.parent()?.strip_prefix(root).ok()?;
     let mut comps: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
     let folder_name = comps.pop().unwrap_or_else(|| "skill".into());

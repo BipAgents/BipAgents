@@ -478,15 +478,26 @@ pub(super) async fn remove_container(profile: &LoadedProfile, instance: Option<&
     remove_locked(&profile.terminal.docker_binary, instance.unwrap_or(&name)).await
 }
 
+async fn refresh_skills(profile: &LoadedProfile) -> Result<(PathBuf, String), String> {
+    let p = profile.clone();
+    tokio::task::spawn_blocking(move || super::skill_files::refresh(&p)).await
+        .map_err(|e| e.to_string())?.map_err(|e| format!("terminal: preparing skills failed: {e}"))
+}
+
 async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedProfile, cname: &str) -> Result<String, String> {
     let _guard = lifecycle_lock(cname).await;
     let bin = &profile.terminal.docker_binary;
-    let format = if is_docker(bin) { "{{.State.Status}} {{.Id}}" } else { "{{.State.Status}} {{.ID}}" };
+    let (skills, version) = refresh_skills(profile).await?;
+    // Replace a pre-migration container once, or one bound to a deleted and
+    // recreated directory. File edits keep this identity and the container.
+    let format = r#"{{if eq (index .Config.Labels "bipagents.skills") "VERSION"}}{{.State.Status}}{{else}}stale{{end}} {{.ID}}"#
+        .replace("VERSION", &version);
+    let format = if is_docker(bin) { format.replace(".ID", ".Id") } else { format };
     let inspect = tokio::time::timeout(
         Duration::from_secs(5),
         Command::new(bin)
             .kill_on_drop(true)
-            .args(["container", "inspect", "-f", format, cname])
+            .args(["container", "inspect", "-f", &format, cname])
             .output(),
     )
     .await
@@ -564,8 +575,13 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
         start.args(["-v", &format!("{}:/envoi:{workspace_access}", profile.terminal.cwd.display())]);
     }
     start.args(["-w", "/workspace"]);
+    let target = super::skill_files::MOUNT;
+    let access = if cfg!(target_os = "linux") { "ro,Z" } else { "ro" };
+    start.args(["--label", &format!("bipagents.skills={version}"), "-v", &format!("{}:{target}:{access}", skills.display())]);
     for vol in &profile.terminal.docker_volumes {
-        start.args(["-v", vol]);
+        if !vol.split(':').nth(1).is_some_and(|dest| Path::new(dest).starts_with(target)) {
+            start.args(["-v", vol]);
+        }
     }
     for (k, v) in &profile.terminal.docker_env {
         start.args(["-e", &format!("{k}={v}")]);
@@ -674,7 +690,9 @@ pub(super) async fn exec_local_or_sandboxed(
             };
             let _ = std::fs::create_dir_all(&agent_tmp);
             let shares = shared_folder_mounts(profile);
-            let sbpl = build_macos_seatbelt_profile(&profile.terminal.cwd, &agent_tmp, &shares, false);
+            let (skills, _) = refresh_skills(profile).await?;
+            let mut sbpl = build_macos_seatbelt_profile(&profile.terminal.cwd, &agent_tmp, &shares, false);
+            sbpl.push_str(&format!("(allow file-read* (subpath \"{}\"))\n", sbpl_escape(&skills)));
             let mut c = Command::new("/usr/bin/sandbox-exec");
             c.kill_on_drop(true);
             c.args(["-p", &sbpl, "/bin/sh", "-c", &wrapped])
