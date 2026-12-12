@@ -235,6 +235,14 @@ def exercise(bridges, lab):
         trace("resumed.json", resumed)
         if os.getenv("BIPAGENTS_LAB_RESUME") == "1":
             pause(b, thread, 5, files)
+            new = dict(request, text="Et pour vendredi ?", client_id="after-maintenance")
+            assert b.post(endpoint, headers=AUTH, json=new).status_code == 200
+            assert wait_until(idle, timeout=15)
+            final = get(b, changes, since=resumed["sync_cursor"], compact=1)
+            assert not final.get("unchanged") and not final["read_only"]
+            assert any(row.get("client_id") == "after-maintenance" for row in final["items"])
+            assert seen == {"model": 3}
+            print("LAB_AFTER_REPAIR accepted=1 completed=1", flush=True)
         removed = b.delete(root, params={"agent": AGENT}, headers=AUTH)
         assert removed.status_code == 204, removed.text
         gone = get(b, changes, since=after["sync_cursor"])
