@@ -673,6 +673,17 @@ impl StateDb {
         model: Option<&str>,
         coexist_hermes: bool,
     ) -> Result<String, String> {
+        self.create_session_with_source(title, profile_name, model, coexist_hermes, crate::hermes::TitleSource::Api)
+    }
+
+    pub(super) fn create_session_with_source(
+        &self,
+        title: &str,
+        profile_name: &str,
+        model: Option<&str>,
+        coexist_hermes: bool,
+        title_source: crate::hermes::TitleSource,
+    ) -> Result<String, String> {
         let conn = self.conn().map_err(|e| e.to_string())?;
         let trimmed = title.trim();
         if !trimmed.is_empty() && trimmed != crate::threads::LEGACY_MAIN_TITLE {
@@ -691,6 +702,10 @@ impl StateDb {
         let id = format!("sess_{}", uuid::Uuid::new_v4().simple());
         let now = now_unix();
         let (source, created_source) = if coexist_hermes { ("gui", "bipagents") } else { ("api_server", "api_server") };
+        let title_source = match title_source {
+            crate::hermes::TitleSource::Api => "api",
+            crate::hermes::TitleSource::Work => "work",
+        };
         conn.execute(
             "INSERT INTO sessions (id, source, created_source, title, title_source, model, profile_name, started_at, last_activity_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
@@ -699,7 +714,7 @@ impl StateDb {
                 source,
                 created_source,
                 if trimmed.is_empty() { None } else { Some(trimmed) },
-                if trimmed.is_empty() { None } else { Some("api") },
+                (!trimmed.is_empty()).then_some(title_source),
                 model,
                 profile_name,
                 now

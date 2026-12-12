@@ -675,3 +675,37 @@ def test_personal_file_directory_and_link_in_own_workspace_need_no_card(bridges)
                        "&& ls out && cat out/plan.txt && cp out/plan.txt copy && mv copy plan.txt"}
     _, result = _personal_action(bridges, "terminal", args, "Prépare le dossier et le lien du plan.", None)
     assert "exit_code: 0" in result and "plan.txt" in result, result
+
+
+@pytest.mark.parametrize("taken", [0, 1, 65])
+def test_a_named_task_costs_one_call_even_when_its_title_is_taken(bridges, taken):
+    """Through start_task, including the numbered name and the random fallback after 64 retries."""
+    import sqlite3
+    from test_jobs import started
+
+    model = MockOpenAI(lambda _body: {"content": "Le train part à huit heures."}).start()
+    try:
+        bridge = _setup_rust_bridge(bridges, model.url)
+        assert bridge.get("/v1/threads/main", params={"agent": "wellness"}, headers=AUTH).is_success
+        db = Path(bridge.config["hermes"]["home"]) / "profiles" / "wellness" / "state.db"
+        title = "🧩 Horaires des trains"
+        with sqlite3.connect(db) as conn:
+            conn.executemany("INSERT INTO sessions(id,title,title_source,started_at) VALUES(?,?,'user',1)",
+                             [(f"old-{i}", title if i == 1 else f"{title} ({i})") for i in range(1, taken + 1)])
+        job = started(bridge, {"title": "Horaires des trains", "instructions": "Compare les trains du matin."})
+        with sqlite3.connect(db) as conn:
+            def saved():
+                return conn.execute("SELECT title,title_source,api_call_count,input_tokens,output_tokens "
+                                    "FROM sessions WHERE id=?", (job["session_id"],)).fetchone()
+
+            assert wait_until(lambda: saved()[2] > 0)
+            name, source, calls, inputs, outputs = saved()
+            assert [request.get("stream", False) for request in model.calls] == [True]
+            assert (source, calls, inputs, outputs) == ("work", 1, 100, 10)
+            if taken == 65:
+                assert name.startswith(title + " · ") and len(name) == len(title) + 9
+            else:
+                assert name == (title if not taken else title + " (2)")
+            assert conn.execute("SELECT count(*) FROM sessions WHERE title_source='user'").fetchone()[0] == taken
+    finally:
+        model.stop()

@@ -596,7 +596,7 @@ impl Pipeline {
             return Ok(kept.to_string());
         }
         let named = |n: u32| if n == 1 { title.to_string() } else { format!("{title} ({n})") };
-        self.hermes.create_numbered_session(agent, title, named).await
+        self.hermes.create_numbered_session_with_source(agent, title, named, crate::hermes::TitleSource::Work).await
     }
 
     /// `work_session`, adopted at once as a hidden `routine` thread whose origin says what work it is (`work`: « trigger »,
