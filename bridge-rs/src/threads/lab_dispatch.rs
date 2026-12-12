@@ -73,10 +73,11 @@ impl Receipt {
                 if inserted != 1 {
                     return Ok(None);
                 }
+                let message = format!("m_{}", self.uid);
                 let sent = tx.execute(
                     "INSERT INTO thread_sends(agent,thread_id,client_id,text,attachments,message_id,created_at)
                  VALUES (?,?,?,?,?,?,?)",
-                    params![agent, thread, client, words, files, format!("m_{}", self.uid), iso(utcnow())],
+                    params![agent, thread, client, words, files, message, iso(utcnow())],
                 )?;
                 let queued = tx.execute(
                     "INSERT INTO lab_dispatch(agent,client_id,message_uid,generation,session_id,target_run,phase,plan)
@@ -84,6 +85,14 @@ impl Receipt {
                     params![agent, client, self.uid, self.generation, session, target, plan],
                 )?;
                 anyhow::ensure!(sent == 1 && queued == 1, "incomplete request");
+                if files.is_none() && target.is_none() {
+                    // The request, visible send and dispatch each advanced the owner's clock.
+                    tx.execute(
+                        "UPDATE lab_agent_clock SET turn_start=tick-3,turn_writes=3,turn_bumps=0,turn_thread=?,
+                         turn_user=?,turn_run=NULL,turn_reply=NULL WHERE agent=?",
+                        params![thread, message, agent],
+                    )?;
+                }
                 tx.execute("UPDATE lab_migration SET dirty=1 WHERE singleton=1 AND dirty=0", [])?;
                 Ok(Some(()))
             })
@@ -141,6 +150,12 @@ fn reserve_tx(
     anyhow::ensure!(
         tx.execute("UPDATE lab_dispatch SET phase='reserved' WHERE message_uid=? AND phase='accepted'", [&uid])? == 1
     );
+    // Reopening a reservation returned above, without either source write.
+    tx.execute(
+        "UPDATE lab_agent_clock SET turn_writes=turn_writes+2
+         WHERE agent=? AND turn_user='m_'||? AND turn_writes=3 AND tick=turn_start+5",
+        params![agent, uid],
+    )?;
     Ok((uid, run))
 }
 
@@ -175,7 +190,7 @@ fn begin_tx(
     run: &str,
     generation: i64,
 ) -> anyhow::Result<bool> {
-    Ok(tx.execute(
+    let started = tx.execute(
         "UPDATE lab_dispatch SET phase='started',plan=NULL
         WHERE agent=?1 AND client_id=?2 AND message_uid=?3 AND session_id=?4 AND generation=?5 AND phase='reserved'
         AND EXISTS(SELECT 1 FROM lab_migration WHERE singleton=1 AND phase='active' AND generation=?5)
@@ -184,7 +199,16 @@ fn begin_tx(
             WHERE r.agent=?1 AND r.client_id=?2 AND r.message_uid=?3 AND s.message_id='m_'||?3
             AND t.session_id=?4 AND r.run_id=?6 AND h.kind='main' AND h.hidden=0)",
         params![agent, client, uid, session, generation, run],
-    )? == 1)
+    )? == 1;
+    if started {
+        // Only the winning launch may enable credit for subsequent bumps and the reply.
+        tx.execute(
+            "UPDATE lab_agent_clock SET turn_run=?,turn_writes=turn_writes+1
+             WHERE agent=? AND turn_user='m_'||? AND turn_writes=5 AND tick=turn_start+6",
+            params![run, agent, uid],
+        )?;
+    }
+    Ok(started)
 }
 
 // Do not open or upgrade a profile just to inspect a pending request.
@@ -529,6 +553,7 @@ mod tests {
         db.execute_batch(crate::store::SCHEMA).unwrap();
         db.execute_batch(include_str!("lab.sql")).unwrap();
         db.execute_batch(include_str!("lab_dispatch.sql")).unwrap();
+        super::super::lab_clock::bridge(db).unwrap();
         db.execute_batch(
             "INSERT INTO lab_migration VALUES(1,'active',7,1);
             INSERT INTO threads(id,agent,kind,created_at,updated_at) VALUES('t','vie','main','a','a');

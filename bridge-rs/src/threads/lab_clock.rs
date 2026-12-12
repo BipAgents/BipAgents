@@ -1,7 +1,7 @@
 //! Mutation clocks are committed by SQLite with each source write. The two
 //! stores are independent, so validate the pair before publishing a checkpoint.
 //! lab_windows is only a bounded transport cache and never decides these clocks.
-use super::{lab, Threads};
+use super::{lab, lab_history, Threads};
 use crate::{config::AgentConfig, web::ApiResult};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::collections::VecDeque;
@@ -12,7 +12,7 @@ fn install(db: &Connection, tables: &[&str]) -> rusqlite::Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS lab_clock(
         singleton INTEGER PRIMARY KEY CHECK(singleton=1), tick INTEGER NOT NULL CHECK(tick>=0));
-        INSERT OR IGNORE INTO lab_clock VALUES(1,0);",
+        INSERT OR IGNORE INTO lab_clock(singleton,tick) VALUES(1,0);",
     )?;
     for table in tables {
         for event in ["INSERT", "UPDATE", "DELETE"] {
@@ -27,6 +27,20 @@ fn install(db: &Connection, tables: &[&str]) -> rusqlite::Result<()> {
     }
     Ok(())
 }
+
+const OWNER_TABLES: &[&str] = &[
+    "threads",
+    "thread_segments",
+    "thread_sends",
+    "thread_instant",
+    "thread_files",
+    "turn_times",
+    "notifications",
+    "outbox",
+    "lab_requests",
+    "lab_dispatch",
+    "lab_deletions",
+];
 
 pub(super) fn bridge(db: &Connection) -> rusqlite::Result<()> {
     // Called in the same transaction as the rest of the lab schema. A legacy
@@ -54,19 +68,7 @@ pub(super) fn bridge(db: &Connection) -> rusqlite::Result<()> {
              DELETE FROM lab_windows;",
         )?;
     }
-    for table in [
-        "threads",
-        "thread_segments",
-        "thread_sends",
-        "thread_instant",
-        "thread_files",
-        "turn_times",
-        "notifications",
-        "outbox",
-        "lab_requests",
-        "lab_dispatch",
-        "lab_deletions",
-    ] {
+    for table in OWNER_TABLES {
         for (event, owners, expected) in [
             ("INSERT", "SELECT NEW.agent AS owner", "1"),
             ("DELETE", "SELECT OLD.agent AS owner", "1"),
@@ -87,6 +89,13 @@ pub(super) fn bridge(db: &Connection) -> rusqlite::Result<()> {
             ))?;
         }
     }
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('lab_agent_clock') WHERE name='turn_start')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        db.execute_batch(include_str!("lab_turn.sql"))?;
+    }
     if old {
         db.execute_batch("DROP TABLE lab_clock;")?;
     }
@@ -97,6 +106,7 @@ pub(crate) fn profile(db: &Connection) -> rusqlite::Result<()> {
     if lab::enabled() {
         let tx = db.unchecked_transaction()?;
         install(&tx, &["messages", "sessions"])?;
+        lab_history::install(&tx)?;
         tx.commit()?;
     }
     Ok(())
@@ -107,7 +117,8 @@ pub(super) struct Stamp {
     generation: Option<i64>,
     bridge: i64,
     profile: i64,
-    // Local file identity never participates in the wire version or history cursor.
+    pub(super) proof: Option<lab_history::Proof>,
+    // Also bind the in-process reader to the current file permissions.
     source: Option<SourceId>,
 }
 
@@ -166,7 +177,8 @@ pub(super) async fn read(threads: &Threads, agent: &AgentConfig) -> ApiResult<St
     let owner = agent.clone();
     let store = threads.store.clone();
     let name = agent.name.clone();
-    let (generation, bridge) = store
+    let account = store.path().to_owned();
+    let (generation, bridge, schema) = store
         .lab_transaction(move |db| {
             let row = db.query_row(
                 "SELECT (SELECT generation FROM lab_migration WHERE singleton=1 AND phase='active' AND generation>=0),
@@ -174,14 +186,15 @@ pub(super) async fn read(threads: &Threads, agent: &AgentConfig) -> ApiResult<St
                 [name],
                 |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i64>(1)?)),
             )?;
-            Ok(row)
+            let schema = lab_history::bridge_schema(db, OWNER_TABLES)?;
+            Ok((row.0, row.1, schema))
         })
         .await?;
-    let (profile, valid, source) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+    let (profile, valid, source, proof) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let (root, _) = crate::agent_runtime::profile::resolve_profile_dir(&config, &owner);
         let path = root.join("state.db");
         if !path.try_exists()? {
-            return Ok((-1, generation == Some(0), None));
+            return Ok((-1, generation == Some(0), None, None));
         }
         let source = identity(&path)?;
         let mut conn = match source.as_ref().and_then(|id| readers.checkout(id)) {
@@ -217,21 +230,22 @@ pub(super) async fn read(threads: &Threads, agent: &AgentConfig) -> ApiResult<St
         } else {
             generation == Some(0) && !exists("lab_repair_keys")?
         };
+        let proof = lab_history::read(&db, &path, &account, &owner, &config, (schema, bridge), tick)?;
         db.commit()?;
         if let Some(id) = &source {
             anyhow::ensure!(identity(&path)? == source, "profile replaced during clock read");
             readers.put(id.clone(), conn);
         }
-        Ok((tick, valid, source))
+        Ok((tick, valid, source, proof))
     })
     .await
     .map_err(anyhow::Error::from)??;
-    Ok(Stamp { generation: generation.filter(|_| valid), bridge, profile, source })
+    Ok(Stamp { generation: generation.filter(|_| valid), bridge, profile, source, proof })
 }
 
 impl Stamp {
     pub(super) fn reusable(&self) -> bool {
-        self.source.is_some() && self.generation.is_some() && self.profile >= 0
+        self.source.is_some() && self.generation.is_some() && self.profile >= 0 && self.proof.is_some()
     }
 
     pub(super) fn bridge_tick(&self) -> i64 {

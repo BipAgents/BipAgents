@@ -1,12 +1,13 @@
 //! One private native conversation on a synthetic lab account. No new public API or
 //! storage on a normal bridge. The app always gets the server's canonical layout.
+use indexmap::IndexMap;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
-use super::{lab_clock, send, text, Thread};
+use super::{lab_clock, lab_history, send, text, Thread};
 use crate::app::AppState;
 use crate::config::AgentConfig;
 use crate::store::Store;
@@ -181,11 +182,75 @@ pub(super) async fn identify(
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Snapshot {
-    rows: BTreeMap<String, String>,
+    // Retain server order with the existing hashes, without storing keys twice.
+    rows: IndexMap<String, String>,
     page: String,
     history: String,
+    proof: Option<lab_history::Proof>,
+    history_cursor: String,
     zone: String,
     deleted_through: i64,
+}
+
+impl Snapshot {
+    fn continues(&self, old: &Self, tip: &Value) -> bool {
+        let (Some(new), Some(prior)) = (&self.proof, &old.proof) else { return false };
+        if self.zone != old.zone || self.deleted_through != old.deleted_through {
+            return false;
+        }
+        if new == prior {
+            return self.page == old.page && self.rows == old.rows && self.history == old.history;
+        }
+        let Some(n) = new.appended(prior, tip) else { return false };
+        self.joins(old, n)
+    }
+
+    fn joins(&self, old: &Self, n: usize) -> bool {
+        // Require an exact join, including the layout of every surviving line.
+        let Some(kept) = self.rows.len().checked_sub(n) else { return false };
+        kept > 0
+            && self.rows.len() == (old.rows.len() + n).min(80)
+            && self.rows.iter().take(kept).eq(old.rows.iter().skip(old.rows.len().saturating_sub(kept)))
+            && self.rows.keys().skip(kept).all(|id| !old.rows.contains_key(id))
+    }
+}
+
+// A user row can decorate a previous message through thread_sends. Only
+// credit this receipt if both of its actual targets are new rows, in order.
+fn completed_turn(
+    tx: &Transaction<'_>,
+    agent: &str,
+    thread: &str,
+    window: &Window,
+    snapshot: &Snapshot,
+    old: &Snapshot,
+) -> rusqlite::Result<bool> {
+    let (Some(new), Some(prior)) = (&snapshot.proof, &old.proof) else { return Ok(false) };
+    if snapshot.zone != old.zone
+        || snapshot.deleted_through != old.deleted_through
+        || !new.native_turn(prior, &window.meta["thread"]["tip"])
+        || !snapshot.joins(old, 2)
+    {
+        return Ok(false);
+    }
+    let [.., user, reply] = window.items.as_slice() else { return Ok(false) };
+    if user["role"] != "person"
+        || reply["role"] != "agent"
+        || !super::lab_cache::idle(window.pending())
+        || user.get("attachments").is_some()
+        || reply.get("attachments").is_some()
+    {
+        return Ok(false);
+    }
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM lab_agent_clock WHERE agent=? AND turn_thread=?
+           AND turn_start=? AND turn_start+turn_writes=tick AND tick=?
+           AND turn_bumps=2 AND turn_run IS NOT NULL AND turn_user=? AND turn_reply=?
+           AND (SELECT count(*) FROM pragma_table_info('threads'))=9
+           AND (SELECT count(*) FROM pragma_table_info('notifications'))=17)",
+        params![agent, thread, prior.bridge_tick(), new.bridge_tick(), user["id"].as_str(), reply["id"].as_str()],
+        |r| r.get(0),
+    )
 }
 
 /// A canonical projection, never a response to a particular device. The
@@ -194,7 +259,7 @@ pub(super) struct Window {
     meta: Value,
     items: Vec<Value>,
     order: Vec<String>,
-    rows: BTreeMap<String, String>,
+    rows: IndexMap<String, String>,
     page: String,
     pub(super) zone: String,
 }
@@ -205,7 +270,7 @@ impl Window {
             anyhow::bail!("timeline missing items");
         };
         let mut order = Vec::new();
-        let mut rows = BTreeMap::new();
+        let mut rows = IndexMap::new();
         let mut bytes = Vec::new();
         for item in &items {
             let id = item["id"].as_str().ok_or_else(|| anyhow::anyhow!("missing item id"))?.to_owned();
@@ -282,27 +347,39 @@ fn sync(
         params![agent, thread],
         |r| r.get(0),
     )?;
-    let snapshot = serde_json::to_string(&Snapshot {
+    let cursor = || uuid::Uuid::new_v4().simple().to_string();
+    let mut snapshot = Snapshot {
+        history_cursor: digest(cursor()),
         rows: rows.clone(),
         page: page.clone(),
         history: stamp.history(),
+        proof: stamp.proof,
         zone: zone.to_owned(),
         deleted_through: latest_deleted,
-    })?;
-    let cursor = || uuid::Uuid::new_v4().simple().to_string();
+    };
     let mut token = cursor();
     let mut old: Option<Snapshot> = None;
     let mut exact = false;
     if let Some(generation) = active {
         let last:Option<(i64,String,String)>=tx.query_row("SELECT revision,sync_cursor,snapshot FROM lab_windows WHERE agent=? AND thread_id=? AND generation=? ORDER BY revision DESC LIMIT 1",params![agent,thread,generation],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-        if let Some((_, known, _)) = last.as_ref().filter(|(_, _, s)| s == &snapshot) {
+        // A checkpoint is canonical across readers. A stale or foreign since
+        // must never choose which history cursor the next reader will get.
+        if let Some(previous) = last.as_ref().and_then(|(_, _, s)| serde_json::from_str::<Snapshot>(s).ok()) {
+            if snapshot.continues(&previous, &answer["thread"]["tip"])
+                || completed_turn(tx, agent, thread, window, &snapshot, &previous)?
+            {
+                snapshot.history_cursor = previous.history_cursor;
+            }
+        }
+        let encoded = serde_json::to_string(&snapshot)?;
+        if let Some((_, known, _)) = last.as_ref().filter(|(_, _, s)| s == &encoded) {
             token = known.clone();
             exact = since == Some(known.as_str());
         } else {
             let version = last.map_or(1, |(n, _, _)| n + 1);
             tx.execute(
                 "INSERT INTO lab_windows(agent,thread_id,generation,revision,sync_cursor,snapshot) VALUES(?,?,?,?,?,?)",
-                params![agent, thread, generation, version, token, snapshot],
+                params![agent, thread, generation, version, token, encoded],
             )?;
             tx.execute(
                 "DELETE FROM lab_windows WHERE agent=? AND thread_id=? AND (generation<>? OR revision<=?)",
@@ -317,7 +394,9 @@ fn sync(
                     |r| r.get(0),
                 )
                 .optional()?;
-            old = previous.and_then(|s| serde_json::from_str::<Snapshot>(&s).ok()).filter(|s| &s.zone == zone);
+            old = previous.and_then(|s| serde_json::from_str::<Snapshot>(&s).ok()).filter(|s| {
+                &s.zone == zone && !matches!((&s.proof, &snapshot.proof), (Some(a), Some(b)) if a.scope != b.scope)
+            });
         }
     }
     let mut deleted = Vec::new();
@@ -338,6 +417,7 @@ fn sync(
                 removed.push(id.clone());
             }
         }
+        removed.sort_unstable(); // Preserve the previous BTreeMap enumeration on the wire.
         answer["items"] = Value::Array(
             items
                 .iter()
@@ -355,7 +435,7 @@ fn sync(
     answer["thread"]["read_only"] = json!(active.is_none());
     answer["reset"] = json!(!exact && old.is_none());
     answer["sync_cursor"] = json!(token);
-    answer["history_cursor"] = json!(digest(format!("history:{token}")));
+    answer["history_cursor"] = json!(snapshot.history_cursor);
     answer["window"] = json!({"first":order.first(),"last":order.last()});
     answer["order"] = json!(order);
     answer["removed"] = json!(removed);
@@ -481,5 +561,97 @@ pub(crate) async fn finish_upload(store: &Store, owner: &str, id: &str, stored: 
         Ok(())
     } else {
         Err(locked())
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    fn window(first: i64, changes: i64) -> Snapshot {
+        let order: Vec<_> = (first..first + 80).map(|id| id.to_string()).collect();
+        Snapshot {
+            rows: order.iter().map(|id| (id.clone(), digest(id))).collect(),
+            page: first.to_string(),
+            history: changes.to_string(),
+            proof: serde_json::from_value(json!({
+                "scope":"owner", "observer":[1,20,7], "appends":first, "counts":first,
+                "tick":2*first+changes, "session":"s"
+            }))
+            .unwrap(),
+            history_cursor: "marker".into(),
+            zone: "UTC".into(),
+            deleted_through: 0,
+        }
+    }
+
+    #[test]
+    fn history_needs_both_a_join_and_a_write_proof() {
+        let old: Snapshot = serde_json::from_slice(&serde_json::to_vec(&window(1, 0)).unwrap()).unwrap();
+        let tip = json!("s");
+        assert!(window(1, 0).continues(&old, &tip));
+        assert!(window(2, 0).continues(&old, &tip));
+        assert!(window(4, 0).continues(&old, &tip));
+        assert!(!window(2, 1).continues(&old, &tip));
+        assert!(!window(2, 2).continues(&old, &tip));
+        assert!(!window(2, 0).continues(&old, &json!("another")));
+        let mut next = window(2, 0);
+        next.rows.swap_indices(0, 1);
+        assert!(!next.continues(&old, &tip));
+        next.rows.swap_indices(0, 1);
+        next.rows.insert("2".into(), "edited".into());
+        assert!(!next.continues(&old, &tip));
+        let mut unknown = window(1, 0);
+        unknown.proof = None;
+        assert!(!unknown.continues(&old, &tip));
+    }
+
+    #[test]
+    fn native_turn_needs_both_clocks_and_the_reserved_rows() -> anyhow::Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        let tx = db.transaction()?;
+        tx.execute_batch(crate::store::SCHEMA)?;
+        tx.execute_batch(include_str!("lab.sql"))?;
+        tx.execute_batch(include_str!("lab_dispatch.sql"))?;
+        lab_clock::bridge(&tx)?;
+        tx.execute_batch(
+            "INSERT INTO lab_agent_clock(agent,tick,turn_start,turn_writes,turn_bumps,turn_thread,turn_user,turn_run,turn_reply)
+             VALUES('a',30,20,10,2,'t','81','run','82');",
+        )?;
+        let mut old = window(1, 0);
+        let mut next = window(3, 0);
+        let proof = json!({
+            "scope":"owner", "observer":[1,30,7], "appends":3, "counts":1, "tick":7,
+            "session":"s", "native":2, "usages":1
+        });
+        let items: Vec<_> = (3..=82)
+            .map(|n| json!({"id":n.to_string(),"role":if n % 2 == 1 { "person" } else { "agent" }}))
+            .collect();
+        let page = Window::project(
+            json!({
+                "items":items, "thread":{"tip":"s"},
+                "pending":{"tasks":0,"background":[],"approvals":[],"questions":[]}
+            }),
+            "UTC",
+        )?;
+        next.rows = page.rows.clone();
+        for (key, hash) in old.rows.iter_mut().skip(2) {
+            *hash = next.rows[key].clone();
+        }
+        next.proof = serde_json::from_value(proof.clone())?;
+        let check = |s: &Snapshot| completed_turn(&tx, "a", "t", &page, s, &old);
+        assert!(check(&next)?);
+        for field in ["native", "usages", "tick", "appends", "counts"] {
+            let mut changed = proof.clone();
+            changed[field] = json!(9);
+            next.proof = serde_json::from_value(changed)?;
+            assert!(!check(&next)?, "{field}");
+        }
+        next.proof = serde_json::from_value(proof)?;
+        tx.execute("UPDATE lab_agent_clock SET turn_user='1'", [])?;
+        assert!(!check(&next)?);
+        tx.execute("UPDATE lab_agent_clock SET turn_user='81',turn_writes=9", [])?;
+        assert!(!check(&next)?);
+        Ok(())
     }
 }
