@@ -982,7 +982,21 @@ impl StateDb {
         format!("msg_{}", hex::encode(&digest[..16]))
     }
 
-    pub(crate) fn read_reply(profile: &Path, session: &str, uid: &str) -> rusqlite::Result<Option<String>> {
+    /// Alert recovery may only read the reply bound to the journal's exact run.
+    pub(crate) fn read_bound_reply(
+        profile: &Path,
+        agent: &str,
+        session: &str,
+        run: &str,
+        uid: &str,
+    ) -> rusqlite::Result<Option<String>> {
+        if Self::reply_uid(agent, session, run) != uid {
+            return Ok(None);
+        }
+        Self::read_reply(profile, session, uid)
+    }
+
+    pub(super) fn read_reply(profile: &Path, session: &str, uid: &str) -> rusqlite::Result<Option<String>> {
         let conn = Connection::open_with_flags(profile.join("state.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.query_row(

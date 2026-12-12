@@ -498,8 +498,8 @@ fn claim_alert(
         if valid {
             let (root, _) = crate::agent_runtime::profile::resolve_profile_dir(&pipe.config.get(), owner);
             valid = match (&session, message.strip_prefix("m_")) {
-                (Some(s), Some(uid)) if message == reply_id(name, s, &reference) =>
-                    StateDb::read_reply(&root, s, uid)?.is_some_and(|body| !super::is_silent(&body)),
+                (Some(s), Some(uid)) => StateDb::read_bound_reply(&root, name, s, &reference, uid)?
+                    .is_some_and(|body| !super::is_silent(&body)),
                 _ => false,
             };
         }
