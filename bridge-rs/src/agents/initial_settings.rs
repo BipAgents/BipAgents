@@ -53,7 +53,19 @@ pub(super) fn previous(config: &Config, id: &str) -> ApiResult<Option<AgentConfi
     if marker.and_then(|v| v.as_str()) != Some(id) {
         return Err(conflict());
     }
-    config.agents.get(name).cloned().map(Some).ok_or_else(conflict)
+    let agent = config.agents.get(name).ok_or_else(conflict)?;
+    if !intact(config, agent) {
+        return Err(conflict());
+    }
+    Ok(Some(agent.clone()))
+}
+
+// A restored or replaced profile directory must not inherit an old receipt.
+fn intact(config: &Config, agent: &AgentConfig) -> bool {
+    let dir = profile_folder(config, agent);
+    dir.join("config.yaml").is_file()
+        && dir.join("SOUL.md").is_file()
+        && profile_key(&dir).as_deref() == Some(agent.hermes_key.as_str())
 }
 
 pub(super) fn answer(config: &Config, id: &str, cached: &Value) -> ApiResult<Value> {
@@ -112,6 +124,7 @@ pub(super) async fn create(
     check_room(&config)?;
     let plan = plan_agent(&config, body)?;
     let id = &plan.profile;
+    anyhow::ensure!(crate::agent_runtime::is_enabled(Some(&config), id), "native profile required");
     let _making = Making::hold(std::slice::from_ref(id));
     let mut agent = hub_agent(&config, id, &plan.name, &crate::py::token_urlsafe(32));
     agent.category = Some(settings.category.clone());
@@ -132,6 +145,7 @@ pub(super) async fn create(
         crate::agent_tools::register(&next, &agent, run).await?;
         crate::profile_files::reconcile(&next, &agent)?;
         apply(&next, &agent, &settings.category)?;
+        anyhow::ensure!(intact(&next, &agent), "incomplete profile");
         if let Some(group) = body.group.as_deref().filter(|g| !g.trim().is_empty()) {
             crate::agent_groups::set_group(&next, id, group)?;
         }
@@ -272,6 +286,11 @@ mod tests {
         assert_eq!(cfg.agents.len(), 1);
         let loaded = crate::agent_runtime::profile::load_profile(&cfg, &cfg.agents["iris"]);
         assert!(!crate::agent_runtime::builtin_tools::is_toolset_allowed(&loaded, "vision"));
+        let env = profile_folder(&cfg, iris).join(".env");
+        let kept = std::fs::read(&env).unwrap();
+        std::fs::write(&env, "API_SERVER_KEY=replaced\n").unwrap();
+        assert!(answer(&cfg, &settings.client_id, &replay).is_err());
+        std::fs::write(&env, kept).unwrap();
         remove_agent_section(source(&cfg).unwrap(), "iris").unwrap();
         append_agent(source(&cfg).unwrap(), iris, &[]).unwrap();
         assert!(previous(&cfg, &settings.client_id).is_err());
