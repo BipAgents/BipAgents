@@ -2430,7 +2430,7 @@ pub fn at_work_now(job: &Dict, now: f64) -> bool {
         let reason = tk::str_or_empty(job.get("reason"));
         let since = job.get("waiting_since").and_then(Value::as_f64);
         return reason == "moving"
-            || ([MEMORY_REASON, SPACE_REASON].contains(&reason.as_str())
+            || ([MEMORY_REASON, SPACE_REASON, RESTART_REASON].contains(&reason.as_str())
                 && job.get("wait_told") != Some(&json!(true))
                 && since.is_none_or(|s| now - s < WAIT_TOLD_AFTER));
     }
@@ -3065,46 +3065,49 @@ finishing, its result will say they came too late and you will be told). Tell yo
                 }
                 Err(err) => {
                     tracing::info!(agent = %agent.name, job = %id, error = %err, "a running task took no words");
-                    // A17 (#26): Hermes may have finished the run before `watch`'s next 10s poll tick.
-                    // Check disk first; if still "running", ask Hermes status directly and settle so we can restart now.
-                    let config = jobs.config.get();
-                    let mut ended = load(&config, &id)
-                        .is_some_and(|j| ["done", "failed"].contains(&state_of(&j).as_str()) && !stopped_on_disk(&j));
-                    if !ended {
-                        let session_id = tk::str_or_empty(job.get("session_id"));
-                        if let Some(end) = jobs.pipeline().status(agent, &run, &session_id).await {
-                            let settled = {
-                                let _held = writes();
-                                if let Some(mut latest) = load(&config, &id).filter(|j| {
-                                    state_of(j) == "running"
-                                        && tk::str_or_empty(j.get("run_id")) == run
-                                        && !stopped_on_disk(j)
-                                }) {
-                                    let st = if end.status == "completed" { "done" } else { "failed" };
-                                    latest.insert("state".into(), json!(st));
-                                    latest.insert("last_run_id".into(), json!(run));
-                                    latest.insert("run_id".into(), Value::Null);
-                                    latest.insert("finished".into(), json!(py::time_time()));
-                                    save(&config, &latest).is_ok()
+                    // A17 (#26 / c4 D2): only when Hermes explicitly reports the run is gone/finished (409/404)
+                    // — NOT on a transient 500 — check disk/Hermes status and restart immediately without waiting
+                    // for `watch`'s next 10s poll tick.
+                    if matches!(err, crate::hermes::HermesError::Http { status: 409 | 404, .. }) {
+                        let config = jobs.config.get();
+                        let mut ended = load(&config, &id)
+                            .is_some_and(|j| ["done", "failed"].contains(&state_of(&j).as_str()) && !stopped_on_disk(&j));
+                        if !ended {
+                            let session_id = tk::str_or_empty(job.get("session_id"));
+                            if let Some(end) = jobs.pipeline().status(agent, &run, &session_id).await {
+                                let settled = {
+                                    let _held = writes();
+                                    if let Some(mut latest) = load(&config, &id).filter(|j| {
+                                        state_of(j) == "running"
+                                            && tk::str_or_empty(j.get("run_id")) == run
+                                            && !stopped_on_disk(j)
+                                    }) {
+                                        let st = if end.status == "completed" { "done" } else { "failed" };
+                                        latest.insert("state".into(), json!(st));
+                                        latest.insert("last_run_id".into(), json!(run));
+                                        latest.insert("run_id".into(), Value::Null);
+                                        latest.insert("finished".into(), json!(py::time_time()));
+                                        save(&config, &latest).is_ok()
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if settled {
+                                    // Stop the old sleeping watcher so `launch` spawns a fresh one for the new run
+                                    if let Some(old) = jobs.followers().remove(&id) {
+                                        old.abort();
+                                    }
+                                    ended = true;
                                 } else {
-                                    false
+                                    ended = load(&config, &id).is_some_and(|j| {
+                                        ["done", "failed"].contains(&state_of(&j).as_str()) && !stopped_on_disk(&j)
+                                    });
                                 }
-                            };
-                            if settled {
-                                // Stop the old sleeping watcher so `launch` spawns a fresh one for the new run
-                                if let Some(old) = jobs.followers().remove(&id) {
-                                    old.abort();
-                                }
-                                ended = true;
-                            } else {
-                                ended = load(&config, &id).is_some_and(|j| {
-                                    ["done", "failed"].contains(&state_of(&j).as_str()) && !stopped_on_disk(&j)
-                                });
                             }
                         }
-                    }
-                    if ended {
-                        return Box::pin(tell_task_call(Some(jobs), agent, arguments)).await;
+                        if ended {
+                            return Box::pin(tell_task_call(Some(jobs), agent, arguments)).await;
+                        }
                     }
                     tool_text("Not passed on: the task can't take words right now. Stop it (stop_task) and start it again \
 with the change if it matters, else tell your person it will be in its report.", true)
@@ -4653,5 +4656,22 @@ mod tests {
         let reason = tk::str_or_empty(saved.get("reason"));
         assert_ne!(reason, SPACE_REASON, "N6: recovered crash task must not be marked paused for SPACE_REASON");
         assert_eq!(reason, RESTART_REASON);
+    }
+
+    /// c4 D3: a task paused with `RESTART_REASON` (bridge restarted while Hermes wasn't ready yet) must remain
+    /// visible on the conversation's working line (`at_work_now`), just like `SPACE_REASON` did before c3.
+    #[test]
+    fn c4_paused_restarting_task_stays_on_working_line() {
+        let now = 1_700_000_000.0;
+        let job = a_task(
+            "t0000000000c4",
+            "quotidien",
+            "paused",
+            json!({"reason": RESTART_REASON, "waiting_since": now - 10.0}),
+        );
+        assert!(
+            at_work_now(&job, now),
+            "paused task with reason=restarting disappeared from working line"
+        );
     }
 }

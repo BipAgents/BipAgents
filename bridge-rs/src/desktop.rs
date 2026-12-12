@@ -1076,11 +1076,7 @@ async fn control(
                 json!({"code": "payment_in_progress", "text": busy_text(&crate::notebook::language(&config))}),
             ));
         }
-        if !take {
-            crate::browsers::unmark_bureau_hold(&config, &shown);
-        } else if from_bureau && held == crate::browsers::Hold::Done {
-            crate::browsers::mark_bureau_hold(&config, &shown);
-        }
+        sync_bureau_hold(&config, &shown, take, from_bureau && held == crate::browsers::Hold::Done);
         let holder = if take { "human" } else { "agent" };
         tracing::info!(agent = %agent.name, browser = %shown, holder = holder, "desktop control");
         return Ok(web::ok(json!({"holder": holder, "you_hold": take})));
@@ -1130,6 +1126,16 @@ pub fn static_files() -> Router<AppState> {
     let dir: &'static include_dir::Dir<'static> =
         crate::assets::STATIC.get_dir("novnc").expect("assets/static/novnc is embedded");
     crate::assets::static_router(dir)
+}
+
+/// Updates `hold.bureau` on take-over / hand-back (c4 D1): marks only on a confirmed top-Bureau take, and clears
+/// any stale marker on hand-back OR on any take from outside the top Bureau (`follow=1` / conversation).
+fn sync_bureau_hold(config: &Config, browser: &str, take: bool, from_bureau: bool) {
+    if take && from_bureau {
+        crate::browsers::mark_bureau_hold(config, browser);
+    } else {
+        crate::browsers::unmark_bureau_hold(config, browser);
+    }
 }
 
 #[cfg(test)]
@@ -1295,6 +1301,14 @@ mod tests {
         // Once handed back (`unmark_bureau_hold` / token removed): back to agent's own
         crate::browsers::unmark_bureau_hold(&config, "daily--job1");
         assert_eq!(viewed_browser(&config, "daily", false), "daily");
+
+        // c4 D1: a stale `hold.bureau` marker left on disk is cleared on any non-bureau take (`from_bureau = false`).
+        crate::browsers::mark_bureau_hold(&config, "daily--job1");
+        sync_bureau_hold(&config, "daily--job1", true, false);
+        assert!(
+            !crate::browsers::folder(&config, "daily--job1").join(crate::browsers::BUREAU_HOLD).exists(),
+            "non-bureau take must clear stale hold.bureau marker"
+        );
     }
 }
 
