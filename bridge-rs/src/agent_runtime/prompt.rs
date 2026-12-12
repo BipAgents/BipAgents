@@ -10,7 +10,8 @@
 //! - `instructions_as_note`: moves run `instructions` out of the system prompt into user `api_content` (patch 0023).
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use chrono::Utc;
 use chrono_tz::Tz;
@@ -239,12 +240,27 @@ fn load_or_refresh_daily_snapshot(
     } else {
         DailyPromptSnapshot { day: day.to_string(), memory: live_memory.to_vec(), user: live_user.to_vec() }
     };
-    let _ = std::fs::create_dir_all(profile_dir.join("memories"));
-    if let Ok(text) = serde_json::to_string_pretty(&fresh) {
-        let tmp = profile_dir.join("memories").join(".prompt-day.json.tmp");
-        if crate::py::write_with_mode(&tmp.to_string_lossy(), text.as_bytes(), 0o600).is_ok() {
-            let _ = std::fs::rename(&tmp, &snap_path);
+    // One warning per profile and outage, rearmed by a successful save.
+    // Log only a fixed stage name. Neither the path nor the I/O error is public.
+    static FAILED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+    let save = || {
+        let directory = profile_dir.join("memories");
+        std::fs::create_dir_all(&directory).map_err(|_| "create")?;
+        let text = serde_json::to_string_pretty(&fresh).map_err(|_| "encode")?;
+        let tmp = directory.join(".prompt-day.json.tmp");
+        crate::py::write_with_mode(&tmp.to_string_lossy(), text.as_bytes(), 0o600).map_err(|_| "write")?;
+        std::fs::rename(tmp, &snap_path).map_err(|_| "rename")
+    };
+    let result = save();
+    let mut failed = FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    match result {
+        Ok(()) => {
+            failed.remove(profile_dir);
         }
+        Err(stage) if failed.insert(profile_dir.to_owned()) => {
+            tracing::warn!(stage, "could not save daily memory cache");
+        }
+        Err(_) => {}
     }
     fresh
 }

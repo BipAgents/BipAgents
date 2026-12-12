@@ -138,3 +138,55 @@ def test_removed_memory_is_not_sent_again(bridges, kind, operation):
         assert [row.get("text") for row in page(b, thread)["items"]].count(deliberate) == 1
     finally:
         model.stop()
+
+
+def test_daily_memory_cache_warns_once_per_failure_until_it_recovers(bridges):
+    model = MockOpenAI(lambda _: {"content": "Bien reçu."}).start()
+    try:
+        b = _setup_rust_bridge(bridges, model.url)
+        root = Path(b.config["hermes"]["home"]) / "profiles" / "wellness"
+        folder = root / "memories"
+        source = folder / "USER.md"
+        snapshot = folder / ".prompt-day.json"
+        temporary = folder / ".prompt-day.json.tmp"
+        marker = "Fictif8127"
+        thread = b.get("/v1/threads/main", headers=AUTH, params={"agent": "wellness"}).json()["id"]
+
+        def ask(key):
+            before = len(model.calls)
+            assert send(b, thread, "warning-" + key, "Quel jour ?").status_code == 200
+            assert wait_until(lambda: len(model.calls) > before and page(b, thread)["pending"]["run"] is None,
+                              timeout=15)
+            return next(c for c in model.calls[before:] if c.get("stream"))
+
+        source.write_text(marker)
+        assert marker in str(ask("start"))
+        source.write_text("")
+        for stage, obstacle in (("write", temporary), ("rename", snapshot), ("create", folder)):
+            if stage == "rename":
+                snapshot.unlink()
+            if stage == "create":
+                # A regular file prevents creation of the cache directory.
+                snapshot.unlink()
+                folder.rename(root / "held-memories")
+                folder.touch()
+            else:
+                obstacle.mkdir()
+            for attempt in ("first", "repeat"):
+                assert marker not in str(ask(stage + attempt))
+            if stage == "create":
+                folder.unlink()
+            else:
+                obstacle.rmdir()
+            assert marker not in str(ask(stage + "recover"))
+            assert marker not in snapshot.read_text()
+
+        warnings = [line for line in b.log_path.read_text().splitlines() if "could not save daily memory cache" in line]
+        assert all(marker not in line and str(root) not in line and str(b.home) not in line for line in warnings)
+        events = [json.loads(line) for line in warnings]
+        assert all(event["level"] == "warning" for event in events)
+        stages = [event["stage"] for event in events]
+        print("CACHE_WARNING", stages, flush=True)
+        assert stages == ["write", "rename", "create"]
+    finally:
+        model.stop()
