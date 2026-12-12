@@ -8,6 +8,9 @@
 //!   → the new agent as `GET /v1/agents` lists it (id, name, tailnet url, key).
 //! - `PUT /v1/agents/{id}/language`: `{"lang"}` — the language it writes first in (its SOUL.md's language block).
 
+#[path = "agents/initial_settings.rs"]
+mod initial_settings;
+
 #[path = "agents/pyyaml.rs"]
 pub mod pyyaml;
 
@@ -289,6 +292,9 @@ pub struct NewAgent {
     /// a second agent (agent_making.rs).
     #[serde(default)]
     pub client_id: Option<String>,
+    /// Interpreted only by the local native form pilot. Else an unknown extension as before.
+    #[serde(default)]
+    pub initial_settings: Option<Value>,
 }
 
 impl Validate for NewAgent {
@@ -2568,6 +2574,11 @@ pub fn record_floored_none(folder: &Path) -> anyhow::Result<()> {
 async fn rust_toolsets_view(config: &Config, agent: &AgentConfig) -> Vec<Value> {
     let prof = crate::agent_runtime::profile::load_profile(config, agent);
     crate::agent_runtime::sandbox_exec::prepare_coexist_sandbox(&prof).await;
+    rust_tiles(config, agent, &prof)
+}
+
+// The form needs no sandbox probe. It cannot change any sandbox tool.
+fn rust_tiles(config: &Config, agent: &AgentConfig, prof: &crate::agent_runtime::profile::LoadedProfile) -> Vec<Value> {
     // Keep the user's enabled preference while the sandbox is temporarily unavailable.
     let can_execute = !prof.coexist_without_sandbox();
     let has_browser = config.browser.enabled
@@ -2596,10 +2607,10 @@ async fn rust_toolsets_view(config: &Config, agent: &AgentConfig) -> Vec<Value> 
             let enabled = if *name == crate::tool_diet::CRON_TOOLSET {
                 crate::routines::enabled(config, &agent.name)
             } else if *name == "image_gen" {
-                crate::agent_runtime::builtin_tools::is_toolset_allowed(&prof, "image_gen")
-                    || crate::agent_runtime::builtin_tools::is_toolset_allowed(&prof, "image_generation")
+                crate::agent_runtime::builtin_tools::is_toolset_allowed(prof, "image_gen")
+                    || crate::agent_runtime::builtin_tools::is_toolset_allowed(prof, "image_generation")
             } else {
-                crate::agent_runtime::builtin_tools::is_toolset_allowed(&prof, name)
+                crate::agent_runtime::builtin_tools::is_toolset_allowed(prof, name)
             };
             json!({
                 "name": name,
@@ -3122,21 +3133,43 @@ async fn new_agent(State(state): State<AppState>, Json(body): Json<NewAgent>) ->
     let key = format!("form:{}", body.client_id.clone().unwrap_or_else(|| crate::py::token_hex(8)));
     let name = body.name.trim().to_string();
     let wait = crate::agent_making::answer_wait(&state.config());
+    let shared = state.config.clone();
+    let initial = initial_settings::request(&state.config(), &body)?;
+    let receipt = initial.as_ref().map(|settings| settings.client_id.clone());
     let made = crate::agent_making::run_or_wait(&key, wait, move || async move {
-        form_agent(&state, &body).await
+        form_agent(&state, &body, initial.as_ref()).await
     })
     .await;
     match made {
-        Some(Ok((status, answer))) => Ok(web::json_response(status, &answer)),
+        Some(Ok((status, answer))) => {
+            // Even a cached response must describe the current generation and look.
+            if let Some(id) = receipt {
+                let current = initial_settings::answer(&shared.get(), &id, &answer)?;
+                return Ok(web::json_response(status, &current));
+            }
+            Ok(web::json_response(status, &answer))
+        }
         Some(Err(err)) => Err(err),
         None => Ok(web::json_response(202, &json!({"creating": true, "name": name}))),
     }
 }
 
 /// The form's agent, made (`new_agent`).
-async fn form_agent(state: &AppState, body: &NewAgent) -> crate::agent_making::Made {
+async fn form_agent(
+    state: &AppState,
+    body: &NewAgent,
+    initial: Option<&initial_settings::Settings>,
+) -> crate::agent_making::Made {
     let _guard = LOCK.lock().await;
-    let agent = match create_agent(&state.config, body, &state.http, &default_run()).await {
+    let made = if let Some(settings) = initial {
+        if let Some(agent) = initial_settings::previous(&state.config(), &settings.client_id)? {
+            return Ok((201, created(&state.config(), &agent)));
+        }
+        initial_settings::create(&state.config, body, settings, &default_run()).await
+    } else {
+        create_agent(&state.config, body, &state.http, &default_run()).await
+    };
+    let agent = match made {
         Ok(agent) => agent,
         Err(exc) => {
             if let Some(e) = exc.downcast_ref::<AgentError>() {
