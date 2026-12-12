@@ -484,14 +484,133 @@ async fn refresh_skills(profile: &LoadedProfile) -> Result<(PathBuf, String), St
         .map_err(|e| e.to_string())?.map_err(|e| format!("terminal: preparing skills failed: {e}"))
 }
 
+fn has_workspace_mount(profile: &LoadedProfile) -> bool {
+    profile.terminal.docker_volumes.iter().any(|v| super::profile::mounts_at(v, "/workspace"))
+}
+
+/// Only the exact private directory chosen by the bridge can be labelled for a
+/// single container. A hand-installed profile, a share or an explicit volume is
+/// not ours to relabel, even if its name happens to end with "workspace".
+fn private_workspace(config: &Config, profile: &LoadedProfile) -> Result<Option<String>, String> {
+    if !cfg!(target_os = "linux") || has_workspace_mount(profile) {
+        return Ok(None);
+    }
+    let cwd = &profile.terminal.cwd;
+    let expected = if profile.coexist_hermes {
+        super::profile::coexist_workspace(&profile.data_dir, &profile.agent_name)
+    } else {
+        let home = &profile.profile_dir;
+        if crate::agent_restart::existing_hermes(config)
+            || (home != &profile.hub_dir && home.parent() != Some(&profile.hub_dir.join("profiles")))
+        {
+            return Ok(None);
+        }
+        home.join("workspace")
+    };
+    if cwd != &expected || !cwd.is_absolute() || std::env::var_os("HOME").is_some_and(|h| Path::new(&h).starts_with(cwd)) {
+        return Ok(None);
+    }
+    // A symlink in any component could turn the automatic -v …:Z into a
+    // recursive relabel of HOME, ~/.hermes or someone else's files.
+    if cwd.to_str().is_none_or(|s| s.contains(':')) {
+        return Err("terminal: invalid workspace mount path".into());
+    }
+    let st = crate::beneath::Dir::open_exact(cwd).and_then(|d| d.stat_self())
+        .map_err(|e| format!("terminal: invalid private workspace: {e}"))?;
+    let overlaps = |path: &Path| {
+        let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        cwd.starts_with(&real) || real.starts_with(cwd)
+    };
+    if st.uid != unsafe { libc::geteuid() }
+        || shared_folder_mounts(profile).iter().any(|(path, _)| overlaps(path))
+        || profile.read_only_paths.iter().any(|path| overlaps(path))
+    {
+        return Ok(None);
+    }
+    Ok(Some(format!("Z-{}-{}", st.dev, st.ino)))
+}
+
+// A bind mount can have the same device as its parent. Check mountinfo
+// before walking any directories, matching the kernel's escaped path fields.
+fn workspace_contains_mount(workspace: &Path, mounts: &[u8]) -> bool {
+    let escaped = workspace.to_string_lossy().replace('\\', r"\134").replace(' ', r"\040")
+        .replace('\t', r"\011").replace('\n', r"\012");
+    mounts.split(|&b| b == b'\n').any(|line| {
+        line.split(|&b| b == b' ').nth(4).and_then(|path| path.strip_prefix(escaped.as_bytes()))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+    })
+}
+
+/// :Z changes inodes recursively. A file with an additional name outside this
+/// tree would change there too. Count just multiply linked files, allowing
+/// copies linked entirely inside the workspace. Never follow symbolic links.
+fn check_workspace_tree(workspace: &Path) -> std::io::Result<()> {
+    use crate::beneath::{Dir, Kind, MAX_DEPTH};
+    use std::{collections::HashMap, io};
+    fn visit(dir: &Dir, dev: u64, depth: usize, links: &mut HashMap<(u64, u64), u64>) -> io::Result<()> {
+        if depth > MAX_DEPTH {
+            return Err(io::Error::other("workspace nested too deep"));
+        }
+        for (name, st) in dir.entries()? {
+            if st.dev != dev {
+                return Err(io::Error::other("mount in workspace"));
+            }
+            if st.kind == Kind::Dir {
+                visit(&dir.sub_one(&name)?, dev, depth + 1, links)?;
+            } else if st.nlink > 1 {
+                let left = links.entry((st.dev, st.ino)).or_insert(st.nlink);
+                *left = left.checked_sub(1).ok_or_else(|| io::Error::other("workspace changed"))?;
+            }
+        }
+        Ok(())
+    }
+    let dir = Dir::open_exact(workspace)?;
+    if workspace_contains_mount(&dir.real_path()?, &std::fs::read("/proc/self/mountinfo")?) {
+        return Err(io::Error::other("mount in workspace"));
+    }
+    let mut links = HashMap::new();
+    visit(&dir, dir.stat_self()?.dev, 0, &mut links)?;
+    if links.values().any(|&left| left != 0) {
+        return Err(io::Error::other("hard link outside workspace"));
+    }
+    Ok(())
+}
+
+// Keep existing containers where the bind options did not change. Cohabitation
+// already used :Z on Linux. Only a managed, newly labelled mount needs a marker.
+fn workspace_mount(
+    config: &Config,
+    profile: &LoadedProfile,
+    selinux: bool,
+) -> Result<(&'static str, Option<String>), String> {
+    if !selinux {
+        let options = if cfg!(target_os = "linux") && profile.coexist_hermes { "rw,Z" } else { "rw" };
+        return Ok((options, None));
+    }
+    Ok(match private_workspace(config, profile)? {
+        None => ("rw", None),
+        Some(_) if profile.coexist_hermes => ("rw,Z", None),
+        Some(identity) => ("rw,Z", Some(identity)),
+    })
+}
+
 async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedProfile, cname: &str) -> Result<String, String> {
     let _guard = lifecycle_lock(cname).await;
     let bin = &profile.terminal.docker_binary;
     let (skills, version) = refresh_skills(profile).await?;
-    // Replace a pre-migration container once, or one bound to a deleted and
-    // recreated directory. File edits keep this identity and the container.
-    let format = r#"{{if eq (index .Config.Labels "bipagents.skills") "VERSION"}}{{.State.Status}}{{else}}stale{{end}} {{.ID}}"#
-        .replace("VERSION", &version);
+    // The SELinux control file exists in both enforcing and permissive modes.
+    let selinux = cfg!(target_os = "linux") && Path::new("/sys/fs/selinux/enforce").is_file();
+    let (workspace_access, workspace) = workspace_mount(config, profile, selinux)?;
+    let check = match &workspace {
+        Some(id) => format!(r#" (eq (index .Config.Labels "bipagents.workspace") "{id}")"#),
+        None if selinux => r#" (not (index .Config.Labels "bipagents.workspace"))"#.to_owned(),
+        None => String::new(),
+    };
+    // A legacy Docker container can have no label map at all.
+    let format = concat!(
+        r#"{{if and .Config.Labels (eq (index .Config.Labels "bipagents.skills") "VERSION")CHECK}}"#,
+        "{{.State.Status}}{{else}}stale{{end}} {{.ID}}"
+    ).replace("VERSION", &version).replace("CHECK", &check);
     let format = if is_docker(bin) { format.replace(".ID", ".Id") } else { format };
     let inspect = tokio::time::timeout(
         Duration::from_secs(5),
@@ -514,7 +633,6 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
         remove_locked(bin, id).await?;
     }
 
-    let _ = std::fs::create_dir_all(&profile.terminal.cwd);
     let mut start = Command::new(bin);
     start.kill_on_drop(true);
     start.args([
@@ -559,16 +677,16 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
     }
     // Blocker #5: always mount the agent's workspace at `/workspace` (unless already mounted by `docker_volumes`)
     // and set `-w /workspace` so terminal, file tools, and `execute_code` share the exact same workspace!
-    let has_workspace_mount = profile
-        .terminal
-        .docker_volumes
-        .iter()
-        .any(|v| v.split(':').nth(1).is_some_and(|dst| dst == "/workspace"));
-    // On SELinux the per-agent bind mount must carry this container's
-    // private label. Only relabel the bridge-owned workspace, never the
-    // person's Hermes profile or any volume mounted by hand.
-    let workspace_access = if cfg!(target_os = "linux") && profile.coexist_hermes { "rw,Z" } else { "rw" };
-    if !has_workspace_mount {
+    // Only at container creation, never on a regular exec.
+    if selinux && workspace_access == "rw,Z" {
+        let cwd = profile.terminal.cwd.clone();
+        tokio::task::spawn_blocking(move || check_workspace_tree(&cwd)).await
+            .map_err(|e| e.to_string())?.map_err(|e| format!("terminal: cannot label workspace: {e}"))?;
+    }
+    if let Some(identity) = workspace {
+        start.args(["--label", &format!("bipagents.workspace={identity}")]);
+    }
+    if !has_workspace_mount(profile) {
         start.args(["-v", &format!("{}:/workspace:{workspace_access}", profile.terminal.cwd.display())]);
     }
     if profile.outbox_alias() {
@@ -813,4 +931,94 @@ fn seat_stopped_since(started_at: f64) -> bool {
     let Ok(raw) = std::fs::read_to_string(path) else { return false };
     let Ok(v) = serde_json::from_str::<Value>(&raw) else { return false };
     v.get("at").and_then(Value::as_f64).is_some_and(|at| at >= started_at - 1.0)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn only_private_workspaces_get_the_container_label() {
+    use super::profile::load_profile;
+    use crate::config::AgentConfig;
+    use std::{fs, os::unix::fs::symlink};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let mut cfg = Config::with_key("test");
+    cfg.hermes.home = home.join(".hermes").to_string_lossy().into_owned();
+    cfg.outbox.db_path = home.join("bridge/data.db").to_string_lossy().into_owned();
+    let agent = AgentConfig { name: "bip".into(), ..Default::default() };
+    let p = load_profile(&cfg, &agent);
+    let cwd = &p.terminal.cwd;
+    fs::create_dir_all(cwd).unwrap();
+    assert!(private_workspace(&cfg, &p).unwrap().is_some());
+    assert_eq!(workspace_mount(&cfg, &p, false).unwrap(), ("rw", None));
+    let (access, marker) = workspace_mount(&cfg, &p, true).unwrap();
+    assert_eq!(access, "rw,Z");
+    assert!(marker.is_some());
+    let hub = load_profile(&cfg, &AgentConfig { name: "default".into(), ..Default::default() });
+    fs::create_dir_all(&hub.terminal.cwd).unwrap();
+    assert!(private_workspace(&cfg, &hub).unwrap().is_some());
+
+    let alias = home.join("alias");
+    symlink(cwd, &alias).unwrap();
+    for spec in [
+        "/other:/workspace/:rw".into(),
+        format!("{}:/partage:ro", alias.display()),
+        format!("{}:/envoi:rw", cwd.display()),
+        format!("{}:/lecture:ro", p.profile_dir.display()),
+        format!("{}/shared:/partage:ro", cwd.display()),
+    ] {
+        let mut other = p.clone();
+        other.terminal.docker_volumes.push(spec);
+        assert!(private_workspace(&cfg, &other).unwrap().is_none());
+    }
+    for path in [home, &p.hub_dir, &p.profile_dir, &home.join("private/workspace")] {
+        let mut other = p.clone();
+        other.terminal.cwd = path.to_owned();
+        assert!(private_workspace(&cfg, &other).unwrap().is_none());
+    }
+    let mut external = p.clone();
+    external.profile_dir = home.join("other");
+    external.terminal.cwd = external.profile_dir.join("workspace");
+    assert!(private_workspace(&cfg, &external).unwrap().is_none());
+
+    fs::remove_dir(cwd).unwrap();
+    symlink(home, cwd).unwrap();
+    assert!(private_workspace(&cfg, &p).is_err());
+    fs::remove_file(cwd).unwrap();
+    fs::remove_dir(&p.profile_dir).unwrap();
+    fs::create_dir(home.join("workspace")).unwrap();
+    symlink(home, &p.profile_dir).unwrap();
+    assert!(private_workspace(&cfg, &p).is_err());
+
+    cfg.source_path = Some(home.join("bridge.toml").to_string_lossy().into_owned());
+    fs::write(home.join("existing-hermes.json"), r#"{"preexisting":true}"#).unwrap();
+    assert!(private_workspace(&cfg, &hub).unwrap().is_none());
+    cfg.hermes.coexist_hermes = true;
+    let mut adopted = load_profile(&cfg, &agent);
+    adopted.workspace().unwrap();
+    assert!(private_workspace(&cfg, &adopted).unwrap().is_some());
+    assert!(adopted.outbox_alias());
+    assert_eq!(workspace_mount(&cfg, &adopted, false).unwrap(), ("rw,Z", None));
+    assert_eq!(workspace_mount(&cfg, &adopted, true).unwrap(), ("rw,Z", None));
+    adopted.terminal.docker_volumes.push("/shared:/envoi/:ro".into());
+    assert!(!adopted.outbox_alias());
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn selinux_does_not_cross_mounts_or_label_external_hard_links() {
+    use std::{fs, os::unix::fs::symlink};
+    let root = Path::new("/tmp/a b");
+    assert!(workspace_contains_mount(root, br"1 0 0:1 / /tmp/a\040b/foo rw"));
+    assert!(workspace_contains_mount(root, br"1 0 0:1 / /tmp/a\040b rw"));
+    assert!(!workspace_contains_mount(root, br"1 0 0:1 / /tmp/a\040before rw"));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("workspace");
+    fs::create_dir_all(dir.join("nested")).unwrap();
+    fs::write(dir.join("first"), "ok").unwrap();
+    fs::hard_link(dir.join("first"), dir.join("nested/second")).unwrap();
+    symlink(tmp.path(), dir.join("nested/ignored")).unwrap();
+    check_workspace_tree(&dir).unwrap();
+    fs::hard_link(dir.join("first"), tmp.path().join("outside")).unwrap();
+    assert!(check_workspace_tree(&dir).is_err());
 }

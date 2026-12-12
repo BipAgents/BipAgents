@@ -55,6 +55,7 @@ pub struct Stat {
     pub ctime: i64,
     pub dev: u64,
     pub ino: u64,
+    pub nlink: u64,
     /// The bytes it takes on the disk (`st_blocks` × 512): less than `size` for a sparse file.
     pub allocated: u64,
 }
@@ -82,6 +83,7 @@ impl Stat {
             ctime: st.st_ctime as i64,
             dev: st.st_dev as u64,
             ino: st.st_ino as u64,
+            nlink: st.st_nlink as u64,
             allocated: (st.st_blocks as u64).saturating_mul(512),
         }
     }

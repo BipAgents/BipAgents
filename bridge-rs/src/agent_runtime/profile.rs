@@ -135,9 +135,13 @@ impl LoadedProfile {
     }
 
     pub(crate) fn outbox_alias(&self) -> bool {
-        self.coexist_hermes && !self.terminal.docker_volumes.iter()
-            .any(|spec| spec.split(':').nth(1) == Some("/envoi"))
+        self.coexist_hermes && !self.terminal.docker_volumes.iter().any(|v| mounts_at(v, "/envoi"))
     }
+}
+
+// Container engines normalize repeated and trailing slashes in volume destinations.
+pub(super) fn mounts_at(spec: &str, target: &str) -> bool {
+    spec.split(':').nth(1).is_some_and(|dst| Path::new(dst) == Path::new(target))
 }
 
 /// Resolves the agent's profile directory on disk (identical to `agents_admin::profile_folder`: honors
@@ -774,7 +778,7 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
     let mut docker_volumes = string_list_at(&cfg, &["terminal", "docker_volumes"]);
     if coexist_hermes {
         // The container and file tools must point at the same bridge-owned workspace.
-        docker_volumes.retain(|v| v.split(':').nth(1) != Some("/workspace"));
+        docker_volumes.retain(|v| !mounts_at(v, "/workspace"));
     }
     let docker_extra_args = string_list_at(&cfg, &["terminal", "docker_extra_args"]);
     let mut docker_env = BTreeMap::new();
