@@ -20,7 +20,7 @@ def start(bridges, fake):
     b.env_extra["BIPAGENTS_LAB_REFONTE"] = "1"
     b.restart()
     root = b.get("/v1/threads/main", headers=AUTH, params={"agent": "wellness"}).json()["id"]
-    first = send(b, root, "setup", "Bonjour")
+    first = send(b, root, "setup-delivery", "Bonjour")
     assert first.status_code == 200
     idle(b, root)
     with b.db() as db:
