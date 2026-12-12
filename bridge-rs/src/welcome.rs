@@ -923,11 +923,15 @@ pub fn wait_for(config: &Config, agent: &AgentConfig, kind: &str, lang: &str) {
     wait_for_role(config, agent, kind, lang, None);
 }
 
+pub(crate) fn waiting_for_role(kind: &str, lang: &str, role: Option<&str>) -> Waiting {
+    let role = role.map(role_said).filter(|r| !r.is_empty());
+    Waiting { kind: kind.to_string(), lang: language(lang).to_string(), role, ..Default::default() }
+}
+
 /// [`wait_for`] for an agent made with what the person asked it for (`role`, the card's or the form's): its first words
 /// say it back.
 pub fn wait_for_role(config: &Config, agent: &AgentConfig, kind: &str, lang: &str, role: Option<&str>) {
-    let role = role.map(role_said).filter(|r| !r.is_empty());
-    let waiting = Waiting { kind: kind.to_string(), lang: language(lang).to_string(), role, ..Default::default() };
+    let waiting = waiting_for_role(kind, lang, role);
     let result = crate::guide::change(config, |s| {
         s.welcome.entry(agent.name.clone()).or_insert(waiting);
     });

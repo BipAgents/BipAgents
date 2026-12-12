@@ -1,23 +1,50 @@
-//! Manual form only. The profile is private until one config rewrite publishes
-//! its appearance and receipt. There is no work for a phone or a restart to replay.
+//! Manual form only. The profile and receipt share one config rewrite.
+//! Only the guide can need finishing. Never reapply settings on a retry.
 use super::*;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 
+#[derive(Clone)]
 pub(super) struct Settings {
-    pub client_id: String,
+    client_id: String,
     category: String,
     color: Option<String>,
     group: Option<String>,
+    choices: String,
+    waiting: crate::welcome::Waiting,
+}
+
+fn enabled(config: &Config) -> bool {
+    crate::threads::lab::enabled()
+        && config.host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        && !config.lan.enabled
+        && config.hermes.enabled()
+        && config.hermes.rust_agent
+        && crate::agent_runtime::is_enabled(Some(config), "")
+        && crate::profile_files::hands_off_home(config).is_none()
+}
+
+// Bind both the cache and the receipt to this place. Never keep a second
+// copy of the role, rules, tone, name or credentials in the receipt.
+fn tag(config: &Config, data: impl Serialize) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(config.bridge_key.as_bytes()).expect("HMAC takes any key");
+    let bytes = serde_json::to_vec(&("manual-v1", &config.outbox.db_path, &config.source_path, install_home(config), data))
+        .expect("form fields are strings");
+    mac.update(&bytes);
+    hex::encode(mac.finalize().into_bytes())
+}
+
+pub(super) fn key(config: &Config, id: &str) -> String {
+    if enabled(config) {
+        format!("form:{}:{id}", tag(config, "account"))
+    } else {
+        format!("form:{id}")
+    }
 }
 
 pub(super) fn request(config: &Config, body: &NewAgent) -> ApiResult<Option<Settings>> {
     let Some(value) = &body.initial_settings else { return Ok(None) };
-    if !crate::threads::lab::enabled()
-        || !config.host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
-        || config.lan.enabled
-        || !config.hermes.rust_agent
-        || !crate::agent_runtime::is_enabled(Some(config), "")
-        || crate::profile_files::hands_off_home(config).is_some()
-    {
+    if !enabled(config) {
         return Ok(None);
     }
     let invalid = || HttpError::new(400, "invalid initial settings");
@@ -32,9 +59,14 @@ pub(super) fn request(config: &Config, body: &NewAgent) -> ApiResult<Option<Sett
         return Err(invalid());
     }
     let client_id = body.client_id.clone().ok_or_else(invalid)?;
+    let color = look.color.map(|c| c.to_ascii_uppercase());
+    let choices = tag(config, ("choices", &client_id, body.name.trim(), &body.kind, &body.lang,
+        &body.custom, &body.role, &body.tone, &body.group, &look.category, &color));
+    let (kind, lang, role) = form_words(config, body);
     Ok(Some(Settings {
-        client_id, category: look.category, color: look.color.map(|c| c.to_ascii_uppercase()),
+        client_id, category: look.category, color, choices,
         group: body.group.clone().filter(|g| !g.trim().is_empty()),
+        waiting: crate::welcome::waiting_for_role(kind, &lang, role),
     }))
 }
 
@@ -46,22 +78,112 @@ fn source(config: &Config) -> anyhow::Result<&str> {
     config.source_path.as_deref().ok_or_else(|| anyhow::anyhow!("creation requires a persistent configuration"))
 }
 
-/// The index survives deletion. Its matching marker belongs to this agent section
-/// alone, so a recreated profile of the same name cannot inherit the receipt.
-pub(super) fn previous(config: &Config, id: &str) -> ApiResult<Option<AgentConfig>> {
-    let text = std::fs::read_to_string(source(config)?).map_err(anyhow::Error::from)?;
-    let doc = text.parse::<toml::Table>().map_err(|_| conflict())?;
-    let Some(entry) = doc.get("lab_manual").and_then(|v| v.get(id)) else { return Ok(None) };
+fn unavailable() -> HttpError {
+    HttpError::new(503, "creation could not be verified")
+}
+
+fn document(config: &Config) -> ApiResult<toml::Table> {
+    let text = std::fs::read_to_string(source(config).map_err(|_| unavailable())?).map_err(|_| unavailable())?;
+    checked_document(config, &text)
+}
+
+fn checked_document(config: &Config, text: &str) -> ApiResult<toml::Table> {
+    let doc = text.parse::<toml::Table>().map_err(|_| unavailable())?;
+    let disk = crate::config::parse_config(&crate::config::toml_to_json(toml::Value::Table(doc.clone())),
+        config.source_path.as_deref()).map_err(|_| unavailable())?;
+    if !enabled(&disk) || tag(&disk, "account") != tag(config, "account") {
+        return Err(conflict());
+    }
+    if doc.get("lab_manual").is_some_and(|v| !v.is_table()) {
+        return Err(unavailable());
+    }
+    Ok(doc)
+}
+
+fn proof(config: &Config, agent: &AgentConfig, choices: &str) -> String {
+    tag(config, ("profile", &agent.name, &agent.hermes_key, profile_folder(config, agent), choices))
+}
+
+// An old client cannot turn a known manual id into another creation after cache expiry.
+pub(super) fn check_legacy(config: &Config, id: Option<&str>) -> ApiResult<()> {
+    if let Some(id) = id.filter(|_| enabled(config) && config.source_path.is_some()) {
+        if document(config)?.get("lab_manual").and_then(|v| v.get(id)).is_some() {
+            return Err(conflict());
+        }
+    }
+    Ok(())
+}
+
+/// The index survives deletion. Check the original choices, the live agent,
+/// its section and the actual profile, including when both keys were replaced.
+fn receipt(config: &Config, id: &str, expected: Option<&str>) -> ApiResult<Option<(AgentConfig, String)>> {
+    let doc = document(config)?;
+    let Some(entry) = doc.get("lab_manual").and_then(|v| v.get(id)) else {
+        if doc.get("agents").and_then(|v| v.as_table()).is_some_and(|agents| {
+            agents.values().any(|a| a.get("lab_form_id").and_then(|v| v.as_str()) == Some(id))
+        }) {
+            return Err(conflict());
+        }
+        return Ok(None);
+    };
     let name = entry.get("agent").and_then(|v| v.as_str()).ok_or_else(conflict)?;
-    let marker = doc.get("agents").and_then(|v| v.get(name)).and_then(|v| v.get("lab_form_id"));
-    if marker.and_then(|v| v.as_str()) != Some(id) {
-        return Err(conflict());
-    }
+    let choices = entry.get("choices").and_then(|v| v.as_str()).ok_or_else(conflict)?;
+    let section = doc.get("agents").and_then(|v| v.get(name)).ok_or_else(conflict)?;
     let agent = config.agents.get(name).ok_or_else(conflict)?;
-    if !intact(config, agent) {
+    let seal = proof(config, agent, choices);
+    if !enabled(config) || !crate::agent_runtime::is_enabled(Some(config), name)
+        || expected.is_some_and(|want| want != choices)
+        || entry.get("proof").and_then(|v| v.as_str()) != Some(seal.as_str())
+        || section.get("lab_form_id").and_then(|v| v.as_str()) != Some(id)
+        || section.get("hermes_key").and_then(|v| v.as_str()) != Some(agent.hermes_key.as_str())
+        || !intact(config, agent)
+    {
         return Err(conflict());
     }
-    Ok(Some(agent.clone()))
+    Ok(Some((agent.clone(), seal)))
+}
+
+pub(super) fn previous(config: &Config, settings: &Settings) -> ApiResult<Option<AgentConfig>> {
+    let found = receipt(config, &settings.client_id, Some(&settings.choices))?;
+    resume(config, Some((&settings.client_id, found.is_some()))).map_err(|_| unavailable())?;
+    Ok(found.map(|(agent, _)| agent))
+}
+
+/// At startup before serving, or under the creation lock. Only an unconsumed
+/// welcome is actionable. A missing welcome by itself is never evidence.
+fn resume(config: &Config, request: Option<(&str, bool)>) -> anyhow::Result<()> {
+    let mut completed = None;
+    crate::guide::edit_form(config, !matches!(request, Some((_, true))), |s| {
+        let Some(pending) = s.lab_form.take() else { return Ok(false) };
+        anyhow::ensure!(pending.account == tag(config, "account"), "different account");
+        if let Some((id, committed)) = request {
+            if pending.id != id {
+                anyhow::ensure!(committed, "another form is unfinished");
+                return Ok(false);
+            }
+        }
+        let found = receipt(config, &pending.id, None).map_err(|_| anyhow::anyhow!("invalid receipt"))?;
+        let Some((agent, seal)) = found else {
+            // Stopped before config publication. No request or welcome for a future namesake.
+            anyhow::ensure!(!config.agents.contains_key(&pending.agent), "agent replaced");
+            return Ok(true);
+        };
+        anyhow::ensure!(agent.name == pending.agent && seal == pending.proof, "profile replaced");
+        completed = Some(profile_folder(config, &agent).join(MAKING_MARK));
+        crate::guide::record_request(s, &agent.name, crate::guide::now());
+        s.welcome.entry(agent.name).or_insert(pending.waiting);
+        Ok(true)
+    })?;
+    if let Some(mark) = completed {
+        let _ = std::fs::remove_file(mark);
+    }
+    Ok(())
+}
+
+pub(crate) fn at_start(config: &Config) {
+    if enabled(config) && resume(config, None).is_err() {
+        tracing::warn!(target: "bipbridge::agents", "manual creation could not be verified at startup");
+    }
 }
 
 // A restored or replaced profile directory must not inherit an old receipt.
@@ -72,8 +194,8 @@ fn intact(config: &Config, agent: &AgentConfig) -> bool {
         && profile_key(&dir).as_deref() == Some(agent.hermes_key.as_str())
 }
 
-pub(super) fn answer(config: &Config, id: &str, cached: &Value) -> ApiResult<Value> {
-    let agent = previous(config, id)?.ok_or_else(conflict)?;
+pub(super) fn answer(config: &Config, settings: &Settings, cached: &Value) -> ApiResult<Value> {
+    let (agent, _) = receipt(config, &settings.client_id, Some(&settings.choices))?.ok_or_else(conflict)?;
     if cached["id"] != agent.name {
         return Err(conflict());
     }
@@ -118,6 +240,10 @@ fn apply(config: &Config, agent: &AgentConfig, category: &str) -> anyhow::Result
 }
 
 impl Settings {
+    pub(super) fn finish(&self, config: &Config) -> ApiResult<()> {
+        resume(config, Some((&self.client_id, true))).map_err(|_| unavailable())
+    }
+
     pub(super) fn appearance(&self, agent: &mut AgentConfig) {
         agent.category = Some(self.category.clone());
         agent.color = self.color.clone();
@@ -133,7 +259,7 @@ impl Settings {
         Ok(())
     }
 
-    pub(super) fn publish(&self, shared: &SharedConfig, agent: &AgentConfig) -> anyhow::Result<()> {
+    pub(super) fn publish(&self, shared: &SharedConfig, next: &Config, agent: &AgentConfig) -> anyhow::Result<()> {
         let config = shared.get();
         let id = &agent.name;
         anyhow::ensure!(!config.agents.contains_key(id), "profile already published");
@@ -144,13 +270,50 @@ impl Settings {
         if let Some(color) = &self.color {
             kept.push(format!("color = {}", q(color)));
         }
-        crate::config::update_source(source(&config)?, |text| {
-            let mut out = with_agent(text, agent, &kept);
-            out.push_str(&format!("\n[lab_manual.{}]\nagent = {}\n", q(&self.client_id), q(id)));
-            Ok(out)
+        let path = source(&config)?;
+        let seal = proof(&config, agent, &self.choices);
+        crate::guide::edit_form(&config, true, |s| {
+            anyhow::ensure!(s.lab_form.is_none(), "unfinished form");
+            s.lab_form = Some(crate::guide::FormWelcome {
+                id: self.client_id.clone(), agent: id.clone(), account: tag(&config, "account"),
+                proof: seal.clone(), waiting: self.waiting.clone(),
+            });
+            Ok(true)
         })?;
+        #[cfg(test)]
+        interrupt("before");
+        let published = crate::config::update_source(path, |text| {
+            let doc = checked_document(&config, text).map_err(|_| std::io::ErrorKind::InvalidData)?;
+            if doc.get("agents").and_then(|v| v.get(id.as_str())).is_some()
+                || doc.get("lab_manual").and_then(|v| v.get(self.client_id.as_str())).is_some() {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            let mut out = with_agent(text, agent, &kept);
+            out.push_str(&format!("\n[lab_manual.{}]\nagent = {}\nchoices = {}\nproof = {}\n",
+                q(&self.client_id), q(id), q(&self.choices), q(&seal)));
+            Ok(out)
+        });
+        if let Err(error) = published {
+            // Nothing published. Keep the original error even if cleanup has to wait for startup.
+            let _ = resume(&config, Some((&self.client_id, false)));
+            return Err(error.into());
+        }
+        #[cfg(test)]
+        interrupt("after");
+        // The first turn can start the moment the live snapshot changes. Finish
+        // the guide first. A failed write is checked again after sync_native.
+        if self.finish(next).is_err() {
+            tracing::warn!(target: "bipbridge::agents", "manual welcome still pending");
+        }
         shared.put_agent(agent.clone());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+fn interrupt(point: &str) {
+    if std::env::var("BIP_TEST_FORM_CUT").as_deref() == Ok(point) {
+        std::process::exit(86);
     }
 }
 
@@ -219,7 +382,7 @@ mod tests {
         drop(lock);
         // No follow-up request while the original phone is gone.
         tokio::time::timeout(Duration::from_secs(10), async {
-            while crate::agent_making::running("form:manual-lab-iris") {
+            while crate::agent_making::running(&key(&state.config(), "manual-lab-iris")) {
                 tokio::task::yield_now().await;
             }
         }).await.unwrap();
@@ -256,18 +419,18 @@ mod tests {
         let restarted = AppState(Arc::new(crate::app::Services::new(saved).unwrap()));
         let (_, replay) = form_agent(&restarted, &body, Some(&settings)).await.unwrap();
         let cfg = restarted.config();
-        assert_eq!(answer(&cfg, &settings.client_id, &replay).unwrap(), cached);
+        assert_eq!(answer(&cfg, &settings, &replay).unwrap(), cached);
         assert_eq!(cfg.agents.len(), 1);
         let loaded = crate::agent_runtime::profile::load_profile(&cfg, &cfg.agents["iris"]);
         assert!(!crate::agent_runtime::builtin_tools::is_toolset_allowed(&loaded, "vision"));
         let env = profile_folder(&cfg, iris).join(".env");
         let kept = std::fs::read(&env).unwrap();
         std::fs::write(&env, "API_SERVER_KEY=replaced\n").unwrap();
-        assert!(answer(&cfg, &settings.client_id, &replay).is_err());
+        assert!(answer(&cfg, &settings, &replay).is_err());
         std::fs::write(&env, kept).unwrap();
         remove_agent_section(source(&cfg).unwrap(), "iris").unwrap();
         append_agent(source(&cfg).unwrap(), iris, &[]).unwrap();
-        assert!(previous(&cfg, &settings.client_id).is_err());
+        assert!(previous(&cfg, &settings).is_err());
     }
 
     #[tokio::test]

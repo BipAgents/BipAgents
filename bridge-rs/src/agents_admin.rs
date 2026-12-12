@@ -9,7 +9,7 @@
 //! - `PUT /v1/agents/{id}/language`: `{"lang"}` — the language it writes first in (its SOUL.md's language block).
 
 #[path = "agents/initial_settings.rs"]
-mod initial_settings;
+pub(crate) mod initial_settings;
 
 #[path = "agents/pyyaml.rs"]
 pub mod pyyaml;
@@ -249,7 +249,7 @@ fn check_pattern(errors: &mut Vec<FieldError>, field: &str, value: &str, pattern
 }
 
 /// « Autre »: the role, tone and rules the person wrote.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CustomAgent {
     /// Empty: the agent asks on its first open, then proposes one (guide.rs).
     #[serde(default)]
@@ -1508,7 +1508,9 @@ async fn save_profile(
     let mut agent = if family { agent } else { with_browser(&config, agent, run).await };
     let browser = started.elapsed();
     agent = mount_uploads(shared, &agent, run, false).await?;
-    if crate::agent_runtime::is_enabled(Some(&config), &profile) {
+    let native = crate::agent_runtime::is_enabled(Some(&config), &profile);
+    anyhow::ensure!(initial.is_none() || native, "native profile required");
+    if native {
         // register also guards outside models and renders the soul. It needs to
         // see this agent, but callers must not see it without its tools.
         let mut next = Config::clone(&shared.get());
@@ -1522,13 +1524,16 @@ async fn save_profile(
         }
         // A later team member may be this agent's first recipient.
         before.push((profile.clone(), crate::agent_messages::offered(&next, &profile)));
+        if let Some(settings) = initial {
+            settings.publish(shared, &next, &agent)?;
+        }
     }
-    if let Some(settings) = initial {
-        settings.publish(shared, &agent)?;
-    } else if shared.get().agents.contains_key(&profile) {
-        save_agent(shared, &agent)?;
-    } else {
-        reserve_agent(shared, &agent)?;
+    if initial.is_none() {
+        if shared.get().agents.contains_key(&profile) {
+            save_agent(shared, &agent)?;
+        } else {
+            reserve_agent(shared, &agent)?;
+        }
     }
     let _ = std::fs::remove_file(PathBuf::from(install_home(&config)).join("profiles").join(&profile).join(MAKING_MARK));
     tracing::info!(target: "bipbridge::agents", agent = %agent.name, browser_ms = browser.as_millis() as u64,
@@ -3246,12 +3251,13 @@ async fn new_agent(State(state): State<AppState>, Json(body): Json<NewAgent>) ->
         return Err(HttpError::new(409, "this install does not manage its agents (set up by hand)"));
     }
     // in a task of its own (agent_making.rs): never cut by the app giving up; past its wait « still being made »
-    let key = format!("form:{}", body.client_id.clone().unwrap_or_else(|| crate::py::token_hex(8)));
+    let id = body.client_id.clone();
+    let key = initial_settings::key(&state.config(), &id.clone().unwrap_or_else(|| crate::py::token_hex(8)));
     let name = body.name.trim().to_string();
     let wait = crate::agent_making::answer_wait(&state.config());
     let shared = state.config.clone();
     let initial = initial_settings::request(&state.config(), &body)?;
-    let receipt = initial.as_ref().map(|settings| settings.client_id.clone());
+    let receipt = initial.clone();
     let made = crate::agent_making::run_or_wait(&key, wait, move || async move {
         form_agent(&state, &body, initial.as_ref()).await
     })
@@ -3259,10 +3265,11 @@ async fn new_agent(State(state): State<AppState>, Json(body): Json<NewAgent>) ->
     match made {
         Some(Ok((status, answer))) => {
             // Even a cached response must describe the current generation and look.
-            if let Some(id) = receipt {
-                let current = initial_settings::answer(&shared.get(), &id, &answer)?;
+            if let Some(settings) = receipt {
+                let current = initial_settings::answer(&shared.get(), &settings, &answer)?;
                 return Ok(web::json_response(status, &current));
             }
+            initial_settings::check_legacy(&shared.get(), id.as_deref())?;
             Ok(web::json_response(status, &answer))
         }
         Some(Err(err)) => Err(err),
@@ -3278,9 +3285,11 @@ async fn form_agent(
 ) -> crate::agent_making::Made {
     let _guard = LOCK.lock().await;
     if let Some(settings) = initial {
-        if let Some(agent) = initial_settings::previous(&state.config(), &settings.client_id)? {
+        if let Some(agent) = initial_settings::previous(&state.config(), settings)? {
             return Ok((201, created(&state.config(), &agent)));
         }
+    } else {
+        initial_settings::check_legacy(&state.config(), body.client_id.as_deref())?;
     }
     let made = create_with_settings(&state.config, body, &state.http, &default_run(), initial).await;
     let agent = match made {
@@ -3289,6 +3298,10 @@ async fn form_agent(
             if let Some(e) = exc.downcast_ref::<AgentError>() {
                 return Err(HttpError::new(400, e.0.clone()));
             }
+            if initial.is_some() && !too_many(&exc) {
+                tracing::warn!(target: "bipbridge::agents", "manual creation failed");
+                return Err(HttpError::new(503, "the agent could not be created: try again in a moment"));
+            }
             if is_os_error(&exc) || too_many(&exc) {
                 return Err(exc.into());
             }
@@ -3296,15 +3309,23 @@ async fn form_agent(
             return Err(HttpError::new(502, "the agent could not be created: try again in a moment"));
         }
     };
-    // made on the person's request: on the home of each of their phones at once, this one's answer lost or not
-    crate::guide::note_requested(&state.config(), &agent.name);
-    // its first conversation opens with its welcome (welcome.rs): a kind's own, or the one of an agent with its role
-    // (the person's words, a kind's agent's too: bug 15/11)
-    let kind = if body.custom.is_some() { "custom" } else { body.kind.as_deref().unwrap_or("custom") };
-    let lang = body.lang.clone().filter(|l| !l.is_empty()).unwrap_or_else(|| crate::notebook::place_language(&state.config()).unwrap_or_else(|| "fr".into()));
-    let role = body.custom.as_ref().map(|c| c.role.as_str()).or(body.role.as_deref());
-    crate::welcome::wait_for_role(&state.config(), &agent, kind, &lang, role);
+    if let Some(settings) = initial {
+        // A failed guide write is retryable, never grounds for undoing a committed profile.
+        settings.finish(&state.config())?;
+    } else {
+        crate::guide::note_requested(&state.config(), &agent.name);
+        let (kind, lang, role) = form_words(&state.config(), body);
+        crate::welcome::wait_for_role(&state.config(), &agent, kind, &lang, role);
+    }
     Ok((201, created(&state.config(), &agent)))
+}
+
+fn form_words<'a>(config: &Config, body: &'a NewAgent) -> (&'a str, String, Option<&'a str>) {
+    let kind = if body.custom.is_some() { "custom" } else { body.kind.as_deref().unwrap_or("custom") };
+    let lang = body.lang.clone().filter(|l| !l.is_empty())
+        .unwrap_or_else(|| crate::notebook::place_language(config).unwrap_or_else(|| "fr".into()));
+    let role = body.custom.as_ref().map(|c| c.role.as_str()).or(body.role.as_deref());
+    (kind, lang, role)
 }
 
 /// A profile created on the server (listed under `unclaimed` by GET /v1/agents), served to the app.

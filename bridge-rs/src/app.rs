@@ -132,6 +132,8 @@ impl Services {
             reqwest::Client::builder().connect_timeout(Duration::from_secs(30)).pool_max_idle_per_host(20).build()?;
         let apns_http = reqwest::Client::builder().timeout(Duration::from_secs(15)).build()?;
         let store = Store::open(&config.outbox.db_path)?;
+        // Before the first listing or turn can consume the manual form's welcome.
+        agents_admin::initial_settings::at_start(&config);
         let tts = Arc::new(TtsService::new(
             http.clone(),
             &config.default_voice,

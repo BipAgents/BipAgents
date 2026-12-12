@@ -128,6 +128,17 @@ const GENERIC_NAMES: [&str; 22] = [
     "new agent",
 ];
 
+/// A single manual creation under agents_admin::LOCK. The sanitized welcome
+/// moves to its normal place in this same file, together with requested.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct FormWelcome {
+    pub id: String,
+    pub agent: String,
+    pub account: String,
+    pub proof: String,
+    pub waiting: crate::welcome::Waiting,
+}
+
 /// The state of this install's guide, its cards and what the person declined.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GuideState {
@@ -158,6 +169,8 @@ pub struct GuideState {
     /// (welcome.rs).
     #[serde(default)]
     pub welcome: BTreeMap<String, crate::welcome::Waiting>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) lab_form: Option<FormWelcome>,
     /// Agents made on the person's own request (a card accepted) → when: every app of theirs adds them to its home
     /// at once, in that order, instead of offering « Ajouter » (`requested` in GET /v1/agents).
     #[serde(default)]
@@ -199,18 +212,39 @@ pub fn change<T>(config: &Config, edit: impl FnOnce(&mut GuideState) -> T) -> an
     Ok(out)
 }
 
+/// The manual receipt must never turn an unreadable guide into a blank one.
+/// No rewrite on a completed retry, even after expiry or removal of the welcome.
+pub(crate) fn edit_form(
+    config: &Config,
+    allow_new: bool,
+    edit: impl FnOnce(&mut GuideState) -> anyhow::Result<bool>,
+) -> anyhow::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = match std::fs::read(path(config)) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(e) if allow_new && e.kind() == std::io::ErrorKind::NotFound => GuideState::default(),
+        Err(e) => return Err(e.into()),
+    };
+    if edit(&mut state)? {
+        save(config, &state)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn record_request(s: &mut GuideState, agent: &str, when: f64) {
+    s.requested.insert(agent.to_string(), when);
+    while s.requested.len() > REQUESTED_KEPT {
+        let Some(oldest) = s.requested.iter().min_by(|a, b| a.1.total_cmp(b.1)).map(|(k, _)| k.clone()) else {
+            break;
+        };
+        s.requested.remove(&oldest);
+    }
+}
+
 /// `agent` was made because the person accepted a card: their apps add it to their home by themselves.
 pub(crate) fn note_requested(config: &Config, agent: &str) {
     let when = now();
-    let result = change(config, |s| {
-        s.requested.insert(agent.to_string(), when);
-        while s.requested.len() > REQUESTED_KEPT {
-            let Some(oldest) = s.requested.iter().min_by(|a, b| a.1.total_cmp(b.1)).map(|(k, _)| k.clone()) else {
-                break;
-            };
-            s.requested.remove(&oldest);
-        }
-    });
+    let result = change(config, |s| record_request(s, agent, when));
     if let Err(err) = result {
         tracing::warn!(target: "bipbridge::guide", agent = %agent, error = %err, "requested agent not kept");
     }
@@ -663,6 +697,9 @@ pub fn forget(config: &Config, name: &str) {
         s.roleless.retain(|a| a != name);
         s.named.retain(|a| a != name);
         s.welcome.remove(name);
+        if s.lab_form.as_ref().is_some_and(|form| form.agent == name) {
+            s.lab_form = None;
+        }
         s.proposals.retain(|p| str_of(p, "agent") != name && str_of(p, "target") != name);
     });
     if let Err(err) = result {
