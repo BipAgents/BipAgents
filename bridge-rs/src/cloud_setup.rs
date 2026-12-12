@@ -1166,6 +1166,15 @@ async fn claim_prepared(
         };
         crate::agents_admin::check_room(&config.get())?;
         let planned = plan_agent(&config.get(), &body)?;
+        // As on an unprepared place, a native agent is ready at the claim's
+        // answer. Only old pending entries still need finish_pending on Rust.
+        if crate::agent_runtime::is_enabled(Some(&config.get()), &planned.profile) {
+            let agent = crate::agents_admin::create_agent_ready(config, &body, http, &run).await?;
+            crate::welcome::wait_for(&config.get(), &agent, &kind, &lang);
+            created.insert(index.to_string(), json!(agent.name));
+            remember(&config.get(), &[("created", Value::Object(created.clone()))])?;
+            continue;
+        }
         // a spare made ahead (agent_pool.rs): ready now, files only; made after as before if that fails
         if let Some(spare) = crate::agent_pool::take(&config.get()) {
             let mut taken = planned.clone();

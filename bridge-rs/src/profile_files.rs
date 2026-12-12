@@ -955,11 +955,16 @@ pub fn create_profile_native_for(
     }
     let profiles_root = hub_home.join("profiles");
     let tombstone = profiles_root.join(".deleted").join(profile);
-    if tombstone.exists() {
+    let folder = profiles_root.join(profile);
+    if hands_off(&folder) {
+        // In a personal Hermes, reserve this exact name exclusively. A profile
+        // created since planning and the person's deleted profiles stay theirs.
+        std::fs::create_dir_all(&profiles_root)?;
+        std::fs::create_dir(&folder)?;
+    } else if tombstone.exists() {
         let _ = std::fs::remove_dir_all(&tombstone);
         let _ = std::fs::remove_file(&tombstone);
     }
-    let folder = profiles_root.join(profile);
     std::fs::create_dir_all(folder.join("uploads"))?;
     std::fs::create_dir_all(folder.join("memories"))?;
 

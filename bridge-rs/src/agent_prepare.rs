@@ -89,14 +89,14 @@ pub enum After {
 }
 
 /// What `after` does, for the agent `id` (a task that reads the configuration when it runs).
-fn run_after(state: crate::app::AppState, id: String, after: After) -> Hook {
+fn run_after(state: crate::app::AppState, id: String, after: After, journalled: bool) -> Hook {
     Box::pin(async move {
         let config = state.config();
         let Some(agent) = config.agents.get(&id).cloned() else { return };
         // out of its entry once done: a bridge stopped while the hooks run does again only the one under way and those
         // not begun (review f1: all of them again, a 2nd brief and first turn, a handover kept twice). Never before it
         // runs: a team member's mission can take a while, and a stop then lost it (test_creation_instant, team stopped)
-        let (kept, shared, kept_id) = (after.clone(), state.config.clone(), id.clone());
+        let record = journalled.then(|| (after.clone(), state.config.clone(), id.clone()));
         match after {
             After::Card { kind, tools, handover, by, lang } => {
                 crate::guide_team::look_and_tools(&state, &agent, &kind, None, &tools).await;
@@ -131,7 +131,9 @@ fn run_after(state: crate::app::AppState, id: String, after: After) -> Hook {
                 });
             }
         }
-        done(&shared.get(), &kept_id, &kept);
+        if let Some((kept, shared, kept_id)) = record {
+            done(&shared.get(), &kept_id, &kept);
+        }
     })
 }
 
@@ -149,12 +151,10 @@ fn done(config: &Config, id: &str, after: &After) {
 /// [`then`] for what a card or a team leaves to do (`after`), kept in the agent's entry so that a bridge stopped
 /// before the agent is ready does it at its next start (review n1, 2/12: a team's missions and launches were lost).
 pub async fn then_kept(state: &crate::app::AppState, id: &str, after: After) {
-    let hook = run_after(state.clone(), id.to_string(), after.clone());
     {
         let mut hooks = HOOKS.lock().unwrap_or_else(|e| e.into_inner());
         if SESSIONS.preparing(id) {
-            hooks.entry(id.to_string()).or_default().push(hook);
-            drop(hooks);
+            hooks.entry(id.to_string()).or_default().push(run_after(state.clone(), id.to_string(), after.clone(), true));
             change(&state.config(), |entries| {
                 if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
                     entry.after.push(after);
@@ -163,7 +163,8 @@ pub async fn then_kept(state: &crate::app::AppState, id: &str, after: After) {
             return;
         }
     }
-    hook.await;
+    // Direct creation: no pending entry to rewrite or remove.
+    run_after(state.clone(), id.to_string(), after, false).await;
 }
 
 /// At start, before [`resume`]: what the entries left to do once made, set again (their creator's card or team).
@@ -172,7 +173,7 @@ pub fn resume_afters(state: &crate::app::AppState) {
     let mut hooks = HOOKS.lock().unwrap_or_else(|e| e.into_inner());
     for entry in read(&config).into_iter().filter(|e| config.agents.contains_key(&e.id)) {
         for after in entry.after {
-            hooks.entry(entry.id.clone()).or_default().push(run_after(state.clone(), entry.id.clone(), after));
+            hooks.entry(entry.id.clone()).or_default().push(run_after(state.clone(), entry.id.clone(), after, true));
         }
     }
 }
@@ -400,7 +401,7 @@ async fn work(key: (usize, Lane), shared: SharedConfig, http: reqwest::Client, r
             // a refill of the spares waits meanwhile (agent_pool.rs `yield_to_takes`)
             let _taking = crate::agent_pool::Taking::start();
             loop {
-                if key.1 == Lane::Made {
+                if key.1 == Lane::Made && !crate::agent_pool::inactive(&shared.get()) {
                     // the creations of a burst answered first, its profiles then made as one batch
                     quiet().await;
                 }

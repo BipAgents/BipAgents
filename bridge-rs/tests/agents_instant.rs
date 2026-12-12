@@ -432,3 +432,67 @@ async fn the_shared_folders_are_mounted_once_both_queues_of_a_burst_are_done() {
     let text = std::fs::read_to_string(&env).unwrap();
     assert!(text.contains(&format!("/lecture/{other}:ro")), "{other}'s folder not read by the spare: {text}");
 }
+
+/// An upgrade can leave both a listed spare and a half-made one. Neither belongs to
+/// the next native creation, even when the offer explicitly requested a pool.
+#[tokio::test]
+async fn native_creation_leaves_old_spares_and_returns_ready() {
+    use bipbridge::agent_pool;
+    let p = place(&["agent_8abc1234"], Duration::ZERO, Duration::ZERO).await;
+    p.shared.update(|c| {
+        c.cloud = true;
+        c.hermes.rust_agent = true;
+        c.place_spare_agents = Some(3);
+    });
+    let profiles = p.root.join(".hermes/profiles");
+    let orphan = profiles.join("agent_abcde789");
+    std::fs::create_dir(&orphan).unwrap();
+    std::fs::write(orphan.join(agents_admin::MAKING_MARK), "").unwrap();
+    std::fs::write(orphan.join("config.yaml"), "# keep").unwrap();
+    let pool = p.root.join(agent_pool::POOL_FILE);
+    let bytes = std::fs::read(&pool).unwrap();
+    let http = reqwest::Client::new();
+    agent_pool::clean_then_refill(p.shared.clone(), http.clone(), p.run.clone()).await;
+    assert!(orphan.join(agents_admin::MAKING_MARK).exists());
+    assert_eq!(agent_pool::wanted(&p.shared.get()), 0);
+    assert!(agent_pool::take(&p.shared.get()).is_none());
+    assert!(agent_pool::refill(&p.shared, &http, &p.run).await.is_empty());
+    let one = agents_admin::create_agent(&p.shared, &new("Lilas"), &http, &p.run).await.unwrap();
+    let team = agents_admin::create_agents(&p.shared, &[new("Iris"), new("Rose")], &http, &p.run).await;
+    for (a, id) in [one, team[0].as_ref().unwrap().clone(), team[1].as_ref().unwrap().clone()]
+        .iter().zip(["lilas", "iris", "rose"])
+    {
+        assert_eq!(a.name, id);
+        assert!(profiles.join(id).join("state.db").is_file());
+        assert!(std::fs::read_to_string(profiles.join(id).join(".env")).unwrap().contains(&a.hermes_key));
+        assert!(!SESSIONS.preparing(id));
+    }
+    assert!(agent_prepare::read(&p.shared.get()).is_empty());
+    assert_eq!(std::fs::read(pool).unwrap(), bytes);
+    assert!(p.commands.lock().unwrap().is_empty());
+    assert!(p.reloads.lock().unwrap().is_empty());
+    p.shared.update(|c| c.hermes.rust_agent = false);
+    assert_eq!(agent_pool::wanted(&p.shared.get()), 3);
+    assert_eq!(agent_pool::take(&p.shared.get()).unwrap().id, "agent_8abc1234");
+}
+
+/// An old, journalled creation is still a real agent, even after switching engines.
+#[tokio::test]
+async fn native_creation_resumes_previously_queued_profiles() {
+    let p = place(&[], Duration::ZERO, Duration::ZERO).await;
+    p.shared.update(|c| c.hermes.rust_agent = true);
+    let planned = agents_admin::plan_agent(&p.shared.get(), &new("Sureau")).unwrap();
+    let agent = agents_admin::hub_agent(&p.shared.get(), &planned.profile, &planned.name, "old-reserved-key");
+    agents_admin::reserve_agent(&p.shared, &agent).unwrap();
+    let id = agent.name;
+    let entry = agent_prepare::Entry { id: id.clone(), make: Some(planned), before: vec![], after: vec![], failed: 0 };
+    std::fs::write(p.root.join(agent_prepare::FILE), serde_json::to_vec(&vec![entry]).unwrap()).unwrap();
+    agent_prepare::resume(&p.shared, &reqwest::Client::new(), &p.run);
+    assert!(SESSIONS.preparing(&id));
+    until("resumed", Duration::from_secs(8), || agent_prepare::read(&p.shared.get()).is_empty()).await;
+    assert!(!SESSIONS.preparing(&id));
+    let folder = p.root.join(".hermes/profiles").join(id);
+    assert!(folder.join("state.db").is_file());
+    assert!(std::fs::read_to_string(folder.join(".env")).unwrap().contains("old-reserved-key"));
+    assert!(p.commands.lock().unwrap().is_empty());
+}

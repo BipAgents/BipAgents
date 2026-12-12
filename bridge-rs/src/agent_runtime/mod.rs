@@ -69,7 +69,7 @@ pub fn is_enabled(config: Option<&Config>, agent_name: &str) -> bool {
                 return false;
             }
             // Explicit comma-separated allowlist: agents not listed stay OFF (do not fall back to config!).
-            return trimmed.split(',').any(|s| s.trim() == agent_name);
+            return !agent_name.is_empty() && trimmed.split(',').any(|s| s.trim() == agent_name);
         }
     }
     config.is_some_and(|c| c.hermes.rust_agent)
