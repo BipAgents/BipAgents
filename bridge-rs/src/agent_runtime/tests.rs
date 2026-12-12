@@ -2205,9 +2205,12 @@ async fn claude_step3b_wire_accounting_glm_rules_web_search_batch_and_memory_not
     let tc = title_calls.clone();
     let ms = main_step.clone();
 
+    let release = Arc::new(tokio::sync::Notify::new());
+    let title_gate = release.clone();
     let mock = Router::new().route(
         "/v1/chat/completions",
         post(move |axum::Json(body): axum::Json<Value>| {
+            let title_gate = title_gate.clone();
             let wc = wc.clone();
             let wp = wp.clone();
             let tc = tc.clone();
@@ -2220,6 +2223,7 @@ async fn claude_step3b_wire_accounting_glm_rules_web_search_batch_and_memory_not
                 // (a) Title generation call
                 if !is_stream && body_s.contains("Give a very short conversation title") {
                     tc.fetch_add(1, Ordering::SeqCst);
+                    title_gate.notified().await;
                     wp.fetch_add(50, Ordering::SeqCst);
                     return Response::builder()
                         .status(200)
@@ -2344,27 +2348,40 @@ async fn claude_step3b_wire_accounting_glm_rules_web_search_batch_and_memory_not
     // Turn 1 with `closed_tools: ["web_search"]`
     let opts = json!({"closed_tools": ["web_search"]});
     let r1 = rt.start_run(&agent, Value::String("Analyse l'image et le fichier".into()), &sid, None, Some(opts), None).unwrap();
-    let mut ev1 = rt.run_events(&r1).unwrap();
-    let mut usage_events = 0usize;
-    while let Some(Ok(ev)) = ev1.next().await {
-        if ev.r#type == "model.usage" {
-            usage_events += 1;
+    // Keep the title blocked through both turns. A timeout guards a deadlock, it never releases the gate.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut ev1 = rt.run_events(&r1).unwrap();
+        let mut calls = 0;
+        while let Some(Ok(ev)) = ev1.next().await {
+            if ev.r#type == "model.usage" {
+                calls += 1;
+            }
+            if ev.r#type == "run.completed" {
+                assert_eq!(ev.data["usage"]["input_tokens"], 3100);
+                assert_eq!(ev.data["output"], "Tour 1 fini.");
+                break;
+            }
         }
-        if ev.r#type == "run.completed" {
-            break;
-        }
-    }
-    assert_eq!(usage_events, 6, "Turn 1 must emit model.usage for all 6 wire calls (empty+retry+vision+subagent+final+title)");
+        assert_eq!(calls, 5);
+        assert_eq!(rt.get_run(&r1).unwrap()["status"], "completed");
 
-    // Turn 2 immediately -> must NOT re-trigger `generate_title`!
-    let r2 = rt.start_run(&agent, Value::String("Merci !".into()), &sid, None, None, None).unwrap();
-    let mut ev2 = rt.run_events(&r2).unwrap();
-    while let Some(Ok(ev)) = ev2.next().await {
-        if ev.r#type == "run.completed" {
-            break;
+        let r2 = rt.start_run(&agent, Value::String("Merci !".into()), &sid, None, None, None).unwrap();
+        let mut ev2 = rt.run_events(&r2).unwrap();
+        let mut second = false;
+        while let Some(Ok(ev)) = ev2.next().await {
+            if ev.r#type == "run.completed" {
+                assert_eq!(ev.data["usage"]["input_tokens"], 1000);
+                assert_eq!(ev.data["output"], "Tour 2 fini.");
+                second = true;
+                break;
+            }
         }
-    }
+        assert!(second);
+        assert_eq!(rt.get_session(&agent, &sid).unwrap()["input_tokens"], 4100);
+    }).await.expect("both answers must finish before the title is released");
 
+    release.notify_one();
+    assert_late_usage(&rt, &r1, "completed", 6, 3150).await;
     assert_eq!(title_calls.load(Ordering::SeqCst), 1, "generate_title must fire AT MOST ONCE across turns");
     let sess = rt.get_session(&agent, &sid).unwrap();
     let db_calls = sess.get("api_call_count").and_then(Value::as_u64).unwrap() as usize;
@@ -2374,6 +2391,105 @@ async fn claude_step3b_wire_accounting_glm_rules_web_search_batch_and_memory_not
     assert_eq!(db_input, wire_prompt_tokens.load(Ordering::SeqCst), "session input_tokens MUST equal exact wire prompt_tokens (4150 == 4150)");
     assert_eq!(db_input, 4150);
     assert_eq!(sess.get("title").and_then(Value::as_str), Some("Analyse photo et fichier"));
+    let db = rusqlite::Connection::open(prof.profile_dir.join("state.db")).unwrap();
+    let counted: (i64, i64, i64) = db.query_row(
+        "SELECT SUM(api_call_count), SUM(input_tokens), SUM(output_tokens) FROM session_model_usage WHERE session_id = ?1",
+        [&sid], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).unwrap();
+    assert_eq!(counted, (7, 4150, 86));
+}
+
+async fn assert_late_usage(rt: &RustAgentRuntime, id: &str, status: &str, calls: u64, input: u64) {
+    let run = rt.runs.lock().unwrap().get(id).unwrap().clone();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let notified = run.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if run.state.lock().unwrap().model_calls >= calls {
+                break;
+            }
+            notified.await;
+        }
+    }).await.expect("the title must reach its original run");
+    let current = rt.get_run(id).unwrap();
+    assert_eq!(current["status"], status);
+    assert_eq!(current["usage"]["input_tokens"], input);
+    let mut replay = rt.run_events(id).unwrap();
+    let mut terminal = 0;
+    let mut seen = 0u64;
+    let mut sum = 0u64;
+    while let Some(event) = replay.next().await {
+        let event = event.unwrap();
+        if event.r#type == "run.completed" || event.r#type == "run.cancelled" {
+            terminal += 1;
+            assert_eq!(event.data["status"], status);
+            assert_eq!(seen, calls - 1);
+            assert_eq!(event.data["usage"]["input_tokens"], sum);
+        } else if event.r#type == "model.usage" {
+            seen += 1;
+            sum += event.data["input_tokens"].as_u64().unwrap();
+            assert_eq!(event.data["call"], seen);
+            assert_eq!(event.data["totals"]["input_tokens"], sum);
+            if seen == calls {
+                assert_eq!(terminal, 1);
+                assert_eq!(event.data["input_tokens"], 50);
+                assert_eq!(event.data["totals"], current["usage"]);
+            }
+        }
+    }
+    assert_eq!((terminal, seen, sum), (1, calls, input));
+}
+
+#[tokio::test]
+async fn late_title_keeps_the_rename_and_counts_once_after_stop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(tokio::sync::Barrier::new(3));
+    let title_gate = gate.clone();
+    let arrived = started.clone();
+    let mock = Router::new().route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| {
+        let arrived = arrived.clone();
+        let title_gate = title_gate.clone();
+        async move {
+            arrived.wait().await;
+            if body.to_string().contains("Give a very short conversation title") {
+                title_gate.notified().await;
+                axum::Json(json!({
+                    "choices": [{"message":{"role":"assistant","content":"Horaires de train"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":50,"completion_tokens":6}
+                }))
+            } else {
+                std::future::pending().await
+            }
+        }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let (cfg, agent) = make_test_place(&tmp, &format!("http://{addr}/v1"), "glm-5.3-flash");
+    let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
+    let sid = rt.create_session(&agent, "Nouvelle conversation").unwrap();
+    let id = rt.start_run(&agent, json!("Mon train de demain"), &sid, None, None, None).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        started.wait().await;
+        rt.update_session(&agent, &sid, json!({"title":"Trajet"}).as_object().unwrap()).unwrap();
+        rt.stop_run(&id).unwrap();
+        let mut events = rt.run_events(&id).unwrap();
+        while let Some(event) = events.next().await {
+            if event.unwrap().r#type == "run.cancelled" {
+                return;
+            }
+        }
+        panic!("missing cancellation");
+    }).await.expect("Stop must not wait for the title");
+    gate.notify_one();
+    assert_late_usage(&rt, &id, "cancelled", 2, 50).await;
+    let session = rt.get_session(&agent, &sid).unwrap();
+    assert_eq!(session["title"], "Trajet");
+    assert_eq!(session["input_tokens"], 50);
+    assert_eq!(session["output_tokens"], 6);
+    assert_eq!(session["api_call_count"], 2);
 }
 
 #[test]

@@ -115,9 +115,22 @@ struct RunState {
     pending_prompt: Option<PromptWaiter>,
     steer_queue: VecDeque<String>,
     todo_revision: u64,
+    model_calls: u64,
+    usage: CallUsage,
 }
 
 impl RunState {
+    fn usage_json(&self) -> Value {
+        json!({
+            "input_tokens": self.usage.input_tokens,
+            "output_tokens": self.usage.output_tokens,
+            "total_tokens": self.usage.total_tokens(),
+            "cache_read_tokens": self.usage.cache_read_tokens,
+            "cache_write_tokens": self.usage.cache_write_tokens,
+            "reasoning_tokens": self.usage.reasoning_tokens,
+        })
+    }
+
     fn push_event(&mut self, event_name: &str, mut data: Map<String, Value>) {
         data.entry("event").or_insert_with(|| json!(event_name));
         data.entry("run_id").or_insert_with(|| json!(self.run_id));
@@ -165,6 +178,9 @@ impl RunState {
             controls.push(Value::Object(c));
         }
         m.insert("pending_controls".into(), Value::Array(controls));
+        if self.model_calls > 0 {
+            m.insert("usage".into(), self.usage_json());
+        }
         m
     }
 }
@@ -203,7 +219,7 @@ impl RunHandle {
         self.notify.notify_waiters();
     }
 
-    fn set_terminal(&self, status: &str, output: String, error: Option<String>, usage: &CallUsage) {
+    fn set_terminal(&self, status: &str, output: String, error: Option<String>) {
         let pending_steer = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.status = status.to_string();
@@ -237,17 +253,8 @@ impl RunHandle {
             if let Some(ps) = &steer {
                 d.insert("pending_steer".into(), json!(ps));
             }
-            d.insert(
-                "usage".into(),
-                json!({
-                    "input_tokens": usage.input_tokens,
-                    "output_tokens": usage.output_tokens,
-                    "total_tokens": usage.total_tokens(),
-                    "cache_read_tokens": usage.cache_read_tokens,
-                    "cache_write_tokens": usage.cache_write_tokens,
-                    "reasoning_tokens": usage.reasoning_tokens,
-                }),
-            );
+            // The terminal event is a snapshot. Later title usage belongs to this same run.
+            d.insert("usage".into(), st.usage_json());
             st.push_event(ev_name, d);
             steer
         };
@@ -391,21 +398,14 @@ struct RunUsageTracker {
     handle: Arc<RunHandle>,
     db: StateDb,
     session_id: String,
-    state: Mutex<(u64, CallUsage)>,
 }
 
 impl RunUsageTracker {
     fn new(handle: Arc<RunHandle>, db: StateDb, session_id: String) -> Self {
-        Self { handle, db, session_id, state: Mutex::new((0, CallUsage::default())) }
+        Self { handle, db, session_id }
     }
 
     fn record(&self, model: &str, call_u: &CallUsage) {
-        let (call_num, totals) = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.0 += 1;
-            st.1.add(call_u);
-            (st.0, st.1.clone())
-        };
         let _ = self.db.add_usage_for_model(
             &self.session_id,
             model,
@@ -415,30 +415,22 @@ impl RunUsageTracker {
             call_u.cache_write_tokens,
             call_u.reasoning_tokens,
         );
-        // Patch 0020: emit `model.usage` immediately after EVERY model call!
+        // Publish the count and cumulative usage in the same order as the events, including concurrent
+        // tools and a title that can finish after the answer. Never hold the run lock across SQLite.
+        let mut st = self.handle.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.model_calls += 1;
+        st.usage.add(call_u);
         let mut d = Map::new();
-        d.insert("call".into(), json!(call_num));
+        d.insert("call".into(), json!(st.model_calls));
         d.insert("input_tokens".into(), json!(call_u.input_tokens));
         d.insert("output_tokens".into(), json!(call_u.output_tokens));
         d.insert("cache_read_tokens".into(), json!(call_u.cache_read_tokens));
         d.insert("cache_write_tokens".into(), json!(call_u.cache_write_tokens));
         d.insert("reasoning_tokens".into(), json!(call_u.reasoning_tokens));
-        d.insert(
-            "totals".into(),
-            json!({
-                "input_tokens": totals.input_tokens,
-                "output_tokens": totals.output_tokens,
-                "total_tokens": totals.total_tokens(),
-                "cache_read_tokens": totals.cache_read_tokens,
-                "cache_write_tokens": totals.cache_write_tokens,
-                "reasoning_tokens": totals.reasoning_tokens,
-            }),
-        );
-        self.handle.emit("model.usage", d);
-    }
-
-    fn snapshot(&self) -> CallUsage {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
+        d.insert("totals".into(), st.usage_json());
+        st.push_event("model.usage", d);
+        drop(st);
+        self.handle.notify.notify_waiters();
     }
 }
 
@@ -598,6 +590,8 @@ impl RustAgentRuntime {
                 pending_prompt: None,
                 steer_queue: VecDeque::new(),
                 todo_revision: 0,
+                model_calls: 0,
+                usage: CallUsage::default(),
             }),
             notify: Notify::new(),
             stream_wake: Arc::new(Notify::new()),
@@ -614,7 +608,7 @@ impl RustAgentRuntime {
             let mut d = Map::new();
             d.insert("delta".into(), json!("ok"));
             handle_bg.emit("run.delta", d);
-            handle_bg.set_terminal("completed", "ok".into(), None, &CallUsage::default());
+            handle_bg.set_terminal("completed", "ok".into(), None);
         });
 
         use futures::StreamExt;
@@ -1029,6 +1023,8 @@ impl RustAgentRuntime {
                 pending_prompt: None,
                 steer_queue: VecDeque::new(),
                 todo_revision: 0,
+                model_calls: 0,
+                usage: CallUsage::default(),
             }),
             notify: Notify::new(),
             stream_wake: Arc::new(Notify::new()),
@@ -1199,7 +1195,7 @@ impl RustAgentRuntime {
             Ok(db) => db,
             Err(e) => {
                 self.record_engine_failure(&agent.name);
-                handle.set_terminal("failed", String::new(), Some(format!("state.db error: {e}")), &CallUsage::default());
+                handle.set_terminal("failed", String::new(), Some(format!("state.db error: {e}")));
                 return;
             }
         };
@@ -1214,7 +1210,7 @@ impl RustAgentRuntime {
             let mut d = Map::new();
             d.insert("delta".into(), json!(notice));
             handle.emit("message.delta", d);
-            handle.set_terminal("completed", notice, None, &CallUsage::default());
+            handle.set_terminal("completed", notice, None);
             return;
         }
         // 1.3 Cohabitation Guardrail #4 + C5: same-conversation concurrency guard via Hermes's `session_turn_leases`
@@ -1270,7 +1266,7 @@ impl RustAgentRuntime {
                     let mut d = Map::new();
                     d.insert("delta".into(), json!(msg));
                     handle.emit("message.delta", d);
-                    handle.set_terminal("completed", msg.into(), None, &CallUsage::default());
+                    handle.set_terminal("completed", msg.into(), None);
                     return;
                 }
                 Err(_) => {}
@@ -1289,7 +1285,7 @@ impl RustAgentRuntime {
             Ok(h) => h,
             Err(e) => {
                 self.record_engine_failure(&agent.name);
-                handle.set_terminal("failed", String::new(), Some(format!("state.db load error: {e}")), &CallUsage::default());
+                handle.set_terminal("failed", String::new(), Some(format!("state.db load error: {e}")));
                 return;
             }
         };
@@ -1387,10 +1383,7 @@ impl RustAgentRuntime {
 
         let usage_tracker = Arc::new(RunUsageTracker::new(handle.clone(), db.clone(), session_id.clone()));
 
-        // Launch auto-titling ONCE per non-guest session concurrently with the first LLM turn (0 ms added latency,
-        // zero multi-turn races on fast conversations, and 100% billed to `sessions.api_call_count` before completion!).
-        type TitleTask = tokio::task::JoinHandle<(Option<String>, Option<CallUsage>, String)>;
-        let mut title_task: Option<TitleTask> = None;
+        // A title has its own lifetime. Its request never holds the session lease or delays Stop.
         if !guest_turn
             && !display_user_text.is_empty()
             && !external_hermes_session
@@ -1408,55 +1401,17 @@ impl RustAgentRuntime {
                 let http_t = self.http.clone();
                 let ep_t = profile.model.clone();
                 let msg_t = display_user_text.clone();
-                title_task = Some(tokio::spawn(async move {
-                    let model_name = ep_t.model.clone();
-                    let (title, usage) = generate_title(&http_t, &ep_t, &msg_t).await;
-                    (title, usage, model_name)
-                }));
-            }
-        }
-
-        // Helper to settle any in-flight title task and record its usage before terminal status.
-        async fn settle_title_task(
-            task: &mut Option<TitleTask>,
-            db: &StateDb,
-            session_id: &str,
-            tracker: &Arc<RunUsageTracker>,
-            wait: Duration,
-        ) {
-            let Some(jh) = task.take() else { return };
-            if wait.is_zero() && !jh.is_finished() {
-                let db_c = db.clone();
-                let sid_c = session_id.to_string();
-                let tr_c = tracker.clone();
+                let tracker = usage_tracker.clone();
                 tokio::spawn(async move {
-                    if let Ok((title, usage, model_name)) = jh.await {
-                        if let Some(u) = usage {
-                            tr_c.record(&model_name, &u);
-                        }
-                        if let Some(t) = title {
-                            let _ = db_c.set_llm_title(&sid_c, &t);
-                        }
+                    let (title, usage) = generate_title(&http_t, &ep_t, &msg_t).await;
+                    if let Some(title) = title {
+                        let _ = tracker.db.set_llm_title(&tracker.session_id, &title);
+                    }
+                    if let Some(usage) = usage {
+                        tracker.record(&ep_t.model, &usage);
                     }
                 });
-                return;
             }
-            let db_c = db.clone();
-            let sid_c = session_id.to_string();
-            let tr_c = tracker.clone();
-            let (tx, rx) = oneshot::channel();
-            tokio::spawn(async move {
-                if let Ok((title, usage, model_name)) = jh.await {
-                    if let Some(u) = usage {
-                        tr_c.record(&model_name, &u);
-                    }
-                    if let Some(t) = title {
-                        let _ = db_c.set_llm_title(&sid_c, &t);
-                    }
-                }
-                let _ = tx.send(());
-            });
-            let _ = tokio::time::timeout(wait, rx).await;
         }
 
         let mut final_output = String::new();
@@ -1507,8 +1462,7 @@ impl RustAgentRuntime {
         let (mut estimated_input, mut estimated_output) = (0usize, 0usize);
         for _step in 0..profile.model.max_turns {
             if handle.cancelled.load(Ordering::SeqCst) {
-                settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::ZERO).await;
-                handle.set_terminal("cancelled", final_output, None, &usage_tracker.snapshot());
+                handle.set_terminal("cancelled", final_output, None);
                 return;
             }
 
@@ -1575,8 +1529,7 @@ impl RustAgentRuntime {
                     } else {
                         self.record_model_error();
                     }
-                    settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::ZERO).await;
-                    handle.set_terminal("failed", final_output, Some(e), &usage_tracker.snapshot());
+                    handle.set_terminal("failed", final_output, Some(e));
                     return;
                 }
             };
@@ -1623,8 +1576,7 @@ impl RustAgentRuntime {
                     Some("content_refused"),
                 );
                 self.record_real_turn_ok(&agent.name);
-                settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::from_secs(2)).await;
-                handle.set_terminal("completed", refusal.into(), None, &usage_tracker.snapshot());
+                handle.set_terminal("completed", refusal.into(), None);
                 return;
             }
 
@@ -1648,8 +1600,7 @@ impl RustAgentRuntime {
                         );
                         final_output = partial;
                     }
-                    settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::ZERO).await;
-                    handle.set_terminal("cancelled", final_output, None, &usage_tracker.snapshot());
+                    handle.set_terminal("cancelled", final_output, None);
                     return;
                 }
                 final_output = resp.content.trim().to_string();
@@ -1673,8 +1624,7 @@ impl RustAgentRuntime {
                 if resp.interrupted_by_steer {
                     handle.gather_additions().await;
                     if handle.cancelled.load(Ordering::SeqCst) {
-                        settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::ZERO).await;
-                        handle.set_terminal("cancelled", final_output, None, &usage_tracker.snapshot());
+                        handle.set_terminal("cancelled", final_output, None);
                         return;
                     }
                 }
@@ -1703,16 +1653,14 @@ impl RustAgentRuntime {
                         continue;
                     }
                 }
-                // Title ran concurrently with the LLM turn; wait briefly only if still finishing so its usage is
-                // recorded BEFORE `run.completed`! Any clarification arriving right at the end of the turn is
+                // Any clarification arriving right at the end of the turn is
                 // atomically attached as `pending_steer` in `run.completed` so `msg_queue` immediately runs it.
                 self.record_real_turn_ok(&agent.name);
-                settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::from_secs(6)).await;
                 if handle.cancelled.load(Ordering::SeqCst) {
-                    handle.set_terminal("cancelled", final_output, None, &usage_tracker.snapshot());
+                    handle.set_terminal("cancelled", final_output, None);
                     return;
                 }
-                handle.set_terminal("completed", final_output, None, &usage_tracker.snapshot());
+                handle.set_terminal("completed", final_output, None);
                 return;
             }
 
@@ -1754,8 +1702,7 @@ impl RustAgentRuntime {
 
             if can_parallelize {
                 if handle.cancelled.load(Ordering::SeqCst) {
-                    settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::ZERO).await;
-                    handle.set_terminal("cancelled", final_output, None, &usage_tracker.snapshot());
+                    handle.set_terminal("cancelled", final_output, None);
                     return;
                 }
                 let live_cfg_pre = self.config.get();
@@ -1848,8 +1795,7 @@ impl RustAgentRuntime {
                 // Execute tool calls sequentially (single call, or batch containing interactive `clarify` / `todo_list`).
                 for tc in &resp.tool_calls {
                     if handle.cancelled.load(Ordering::SeqCst) {
-                        settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::ZERO).await;
-                        handle.set_terminal("cancelled", final_output, None, &usage_tracker.snapshot());
+                        handle.set_terminal("cancelled", final_output, None);
                         return;
                     }
 
@@ -1954,7 +1900,6 @@ impl RustAgentRuntime {
         }
 
         self.record_real_turn_ok(&agent.name);
-        settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::from_secs(2)).await;
         handle.set_terminal(
             "completed",
             if final_output.is_empty() {
@@ -1963,7 +1908,6 @@ impl RustAgentRuntime {
                 final_output
             },
             None,
-            &usage_tracker.snapshot(),
         );
     }
 
