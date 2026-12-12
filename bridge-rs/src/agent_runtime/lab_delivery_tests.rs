@@ -200,3 +200,35 @@ async fn lab_delivery_alert_rechecks_access_and_target() {
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "requires the isolated lab bridge"]
+async fn lab_delivery_alert_silent_handback_interrupted_before_ready() {
+    use crate::{background_turn::lab_delivery, outbox::OutboxService, tts::TtsService};
+    assert_eq!(std::env::var("BIPAGENTS_LAB_REFONTE").as_deref(), Ok("1"));
+    let place = ReplyPlace::new().await;
+    place.config.update(|cfg| cfg.outbox.audio_max_chars = 0);
+    let (mut pipe, store, _threads) = place.delivery().await;
+    let tts = TtsService::new(reqwest::Client::new(), "", Default::default());
+    pipe.outbox = Some(Arc::new(OutboxService::new(
+        place.config.clone(), store.clone(), Arc::new(tts), pipe.push.clone().unwrap(),
+    )));
+    let job = json!({"agent":"bip","id":"t123456789abc","runs":1,"state":"done"});
+    crate::jobs::save(&place.config.get(), job.as_object().unwrap()).unwrap();
+    let mut request = crate::handback::Request::new(&place.agent, "api_uid", "t123456789abc", "Train", String::new());
+    request.fallback = "Full private report".into();
+    request.links.push("train.txt".into());
+    let key = lab_delivery::reserve_task(&pipe, &request, "").await.unwrap();
+    let uid = StateDb::reply_uid("bip", "api_uid", "run_quiet");
+    place.db.append_reply("api_uid", uid.clone(), "[SILENT] private reason", None, None, None).unwrap();
+    store.run("UPDATE lab_deliveries SET run_id='run_quiet',reply_id=? WHERE work_key=?",
+        vec![format!("m_{uid}").into(), key.into()]).await.unwrap();
+    lab_delivery::resume(&pipe, &place.agent).await.unwrap();
+    lab_delivery::resume(&pipe, &place.agent).await.unwrap();
+    let rows = store.run("SELECT o.text,o.attachments,n.push FROM notifications n
+        JOIN outbox o ON n.message_id='o_'||o.id", vec![]).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["push"], "skipped:muted");
+    assert_eq!(rows[0]["text"], "Train");
+    assert!(rows[0]["attachments"].as_str().unwrap().contains("train.txt"));
+}

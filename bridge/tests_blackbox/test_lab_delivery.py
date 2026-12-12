@@ -212,6 +212,7 @@ def test_reconcile_native_answer_before_ready(bridges):
 def test_alert_restart_at_transport_boundary(bridges, fakes, cut):
     """Stop the first reservation, or lose the write after fake APNs received the push."""
     import base64
+    from test_lab_dispatch import crash
     from test_sealed_push import new_key
 
     calls = []
@@ -238,7 +239,7 @@ def test_alert_restart_at_transport_boundary(bridges, fakes, cut):
         n = note["id"]
 
         def pushes():
-            return [p for p in fakes.apns.payloads() if p.get("n") == n]
+            return [p for p in fakes.apns.payloads() if p.get("n") == n and p.get("t") == "boite"]
 
         assert len(pushes()) == int(cut == "after")
         assert note["push"] == ("lab:attempted" if cut == "after" else "lab:ready")
@@ -248,7 +249,11 @@ def test_alert_restart_at_transport_boundary(bridges, fakes, cut):
             assert b.delete(f"/v1/notifications/{n}", headers=AUTH).status_code == 204
         elif cut == "muted":
             assert b.patch(route, headers=AUTH, json={"muted": True}).status_code == 200
-        b.stop()
+        crash(b)
+        posted = b.state_dir / "posted" / "wellness" / f"{root}.json"
+        before = posted.read_bytes()
+        if cut == "before":
+            posted.unlink()  # a note already consumed must not come back with its alert
         with b.db() as db:
             db.execute("DROP TRIGGER interrupt")
             if cut == "legacy":
@@ -256,11 +261,16 @@ def test_alert_restart_at_transport_boundary(bridges, fakes, cut):
                 db.execute("DROP INDEX IF EXISTS lab_ready_alerts")
         b.start()
         if cut == "before":
-            assert wait_until(lambda: pushes(), timeout=20), b.log_tail(20)
+            assert wait_until(lambda: any(r["id"] == n and r["push"] == "sent:1" for r in journal(b)),
+                              timeout=20), b.log_tail(20)
         b.restart()
         time.sleep(12)  # let the independent cron scan run too
         with b.db() as db:
             row, = db.execute("SELECT id,thread_id,message_id,ref_id,push FROM notifications WHERE type='boite'")
+        if cut == "before":
+            assert not posted.exists()
+        else:
+            assert posted.read_bytes() == before
         assert row[:4] == (n, root, note["m"], note["ref"])
         if cut in ("before", "after"):
             push, = pushes()
