@@ -5328,3 +5328,44 @@ async fn reply_uid_direct_stream_uses_the_attempt_that_made_each_page() {
         assert_eq!(attached[0]["path"], *page);
     }
 }
+
+#[tokio::test]
+async fn reply_uid_unstored_completion_reaches_the_visible_outbox_once() {
+    use crate::{background_turn::Delivery, outbox::OutboxService, tts::TtsService};
+    let place = ReplyPlace::new().await;
+    place.config.update(|cfg| cfg.outbox.audio_max_chars = 0);
+    let (mut pipe, store, _threads) = place.delivery().await;
+    let tts = TtsService::new(reqwest::Client::new(), "", Default::default());
+    let push = pipe.push.clone().unwrap();
+    pipe.outbox = Some(Arc::new(OutboxService::new(place.config.clone(), store.clone(), Arc::new(tts), push)));
+    // A native turn can return completed with no stored reply (e.g. unknown schema).
+    let request = Delivery {
+        agent: place.agent.clone(),
+        session: "api_uid".into(),
+        key: "handback:read_only".into(),
+        title: "Compte rendu".into(),
+        text: "Lecture seule.".into(),
+        as_written: true,
+        seen: false,
+        run_id: Some("run_without_reply".into()),
+        notify: true,
+        files: vec!["plan.txt".into()],
+    };
+    assert!(pipe.deliver(&request).await);
+    assert!(pipe.deliver(&request).await);
+    let items = store.run("SELECT * FROM outbox", vec![]).await.unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["text"], request.text);
+    assert_eq!(items[0]["session_id"], "api_uid");
+    let files: Vec<Value> = serde_json::from_str(items[0]["attachments"].as_str().unwrap()).unwrap();
+    assert_eq!(files[0]["path"], "plan.txt");
+    let notes = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let rows = store.run("SELECT * FROM notifications", vec![]).await.unwrap();
+            if !rows.is_empty() { break rows; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["message_id"], format!("o_{}", items[0]["id"].as_str().unwrap()));
+}
