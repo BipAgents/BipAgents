@@ -206,3 +206,72 @@ def test_reconcile_native_answer_before_ready(bridges):
         assert len(calls) == 3
     finally:
         fake.stop()
+
+
+@pytest.mark.parametrize("cut", ["before", "after", "legacy", "read", "hidden", "muted"])
+def test_alert_restart_at_transport_boundary(bridges, fakes, cut):
+    """Stop the first reservation, or lose the write after fake APNs received the push."""
+    import base64
+    from test_sealed_push import new_key
+
+    calls = []
+
+    def model(body):
+        if not body.get("stream"):
+            return {"content": "Rapport"}
+        calls.append(1)
+        return {"content": "Bonjour." if len(calls) == 1 else "Rapport confidentiel."}
+
+    fake = MockOpenAI(model).start()
+    try:
+        b, root, _ = start(bridges, fake)
+        job = app_routine(b, "Matin", "Donne le rapport du matin.")
+        route = f"/v1/routines/{job['id']}"
+        with b.db() as db:
+            db.execute("UPDATE devices SET push_key=?", (base64.b64encode(new_key()[1]).decode(),))
+            condition = "NEW.push LIKE 'sent:%'" if cut == "after" else "1"
+            db.execute("CREATE TRIGGER interrupt BEFORE UPDATE OF push ON notifications "
+                       f"WHEN OLD.type='boite' AND {condition} BEGIN SELECT RAISE(ABORT,'interrupted'); END")
+        assert b.post(route + "/run", headers=AUTH).status_code == 200
+        assert wait_until(lambda: b.logged("routine ran"), timeout=35), b.log_tail(20)
+        note, = [n for n in journal(b) if n["type"] == "boite"]
+        n = note["id"]
+
+        def pushes():
+            return [p for p in fakes.apns.payloads() if p.get("n") == n]
+
+        assert len(pushes()) == int(cut == "after")
+        assert note["push"] == ("lab:attempted" if cut == "after" else "lab:ready")
+        if cut == "read":
+            assert b.post("/v1/notifications/read", headers=AUTH, json={"ids": [n]}).status_code == 200
+        elif cut == "hidden":
+            assert b.delete(f"/v1/notifications/{n}", headers=AUTH).status_code == 204
+        elif cut == "muted":
+            assert b.patch(route, headers=AUTH, json={"muted": True}).status_code == 200
+        b.stop()
+        with b.db() as db:
+            db.execute("DROP TRIGGER interrupt")
+            if cut == "legacy":
+                db.execute("UPDATE notifications SET push='pending' WHERE id=?", (n,))
+                db.execute("DROP INDEX IF EXISTS lab_ready_alerts")
+        b.start()
+        if cut == "before":
+            assert wait_until(lambda: pushes(), timeout=20), b.log_tail(20)
+        b.restart()
+        time.sleep(12)  # let the independent cron scan run too
+        with b.db() as db:
+            row, = db.execute("SELECT id,thread_id,message_id,ref_id,push FROM notifications WHERE type='boite'")
+        assert row[:4] == (n, root, note["m"], note["ref"])
+        if cut in ("before", "after"):
+            push, = pushes()
+            assert (push["c"], push["m"], push["r"]) == row[1:4]
+            assert "confidentiel" not in json.dumps(push)
+            assert ("enc" in push) == (cut == "after")
+            assert row[4] == ("lab:attempted" if cut == "after" else "sent:1")
+        else:
+            assert not pushes()
+            assert row[4] == ("pending" if cut == "legacy" else "skipped:invalid")
+        check_receipts(b, root, 1)
+        assert len(calls) == 2
+    finally:
+        fake.stop()

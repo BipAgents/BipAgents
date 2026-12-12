@@ -92,3 +92,111 @@ async fn lab_delivery_routine_atomic_journal_and_scope() {
     assert!(!pipe.deliver(&third).await);
     assert_eq!(store.run("SELECT * FROM outbox", vec![]).await.unwrap().len(), 2);
 }
+
+// Abort the first write AFTER publication, before either transport can start.
+// An audit trigger counts the winners even with no configured test phone.
+async fn interrupted_alert(
+    place: &ReplyPlace, native: bool, notify: bool,
+) -> (crate::background_turn::Pipeline, crate::store::Store, Arc<crate::threads::Threads>) {
+    use crate::{background_turn::Delivery, outbox::OutboxService, tts::TtsService};
+    assert_eq!(std::env::var("BIPAGENTS_LAB_REFONTE").as_deref(), Ok("1"));
+    place.config.update(|cfg| cfg.outbox.audio_max_chars = 0);
+    let run = if native { Some(place.turn().await.0) } else { None };
+    let (mut pipe, store, threads) = place.delivery().await;
+    let tts = TtsService::new(reqwest::Client::new(), "", Default::default());
+    pipe.outbox = Some(Arc::new(OutboxService::new(
+        place.config.clone(), store.clone(), Arc::new(tts), pipe.push.clone().unwrap(),
+    )));
+    let job = json!({"agent":"bip","id":"t123456789abc","runs":1,"state":"done"});
+    crate::jobs::save(&place.config.get(), job.as_object().unwrap()).unwrap();
+    let work = Delivery {
+        agent: place.agent.clone(), session: "api_uid".into(), key: "handback:t123456789abc".into(),
+        title: "Test".into(), text: "Voici le résultat.".into(), as_written: native,
+        seen: false, run_id: run, notify, files: vec![],
+    };
+    for sql in [
+        "CREATE TABLE attempts(n TEXT)",
+        "CREATE TRIGGER audit AFTER UPDATE OF push ON notifications WHEN NEW.push='lab:attempted'
+         BEGIN INSERT INTO attempts VALUES(NEW.id); END",
+        "CREATE TRIGGER interrupt BEFORE UPDATE OF push ON notifications
+         BEGIN SELECT RAISE(ABORT,'interrupted'); END",
+    ] {
+        store.run(sql, vec![]).await.unwrap();
+    }
+    assert!(pipe.deliver(&work).await);
+    store.run("DROP TRIGGER interrupt", vec![]).await.unwrap();
+    let row = store.run("SELECT d.message_id,n.push FROM lab_deliveries d JOIN notifications n
+        ON d.notification_id=n.id WHERE phase='published' AND pending IS NULL", vec![]).await.unwrap();
+    assert_eq!(row.len(), 1);
+    assert!(row[0]["message_id"].as_str().unwrap().starts_with(if native { "m_" } else { "o_" }));
+    assert_eq!(row[0]["push"], if notify { "lab:ready" } else { "skipped:muted" });
+    (pipe, store, threads)
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated lab bridge"]
+async fn lab_delivery_alert_two_resumers_one_claim() {
+    use crate::background_turn::lab_delivery::resume;
+    for native in [true, false] {
+        let place = ReplyPlace::new().await;
+        let (pipe, store, _threads) = interrupted_alert(&place, native, true).await;
+        let (a, b) = tokio::join!(resume(&pipe, &place.agent), resume(&pipe, &place.agent));
+        a.unwrap();
+        b.unwrap();
+        resume(&pipe, &place.agent).await.unwrap();
+        let rows = store.run("SELECT n.id,a.n,t.version FROM notifications n LEFT JOIN attempts a ON a.n=n.id
+            JOIN threads t ON t.id=n.thread_id", vec![]).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], rows[0]["n"]);
+        assert_eq!(rows[0]["version"], 1);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated lab bridge"]
+async fn lab_delivery_alert_rechecks_access_and_target() {
+    use crate::background_turn::lab_delivery::resume;
+    for change in ["family", "owner", "screen", "muted", "deleted", "box", "native", "segment", "generation", "repair"] {
+        let place = ReplyPlace::new().await;
+        let (pipe, store, threads) = interrupted_alert(&place, change == "native", change != "muted").await;
+        let screen = (change == "screen").then(|| threads.show("t_uid"));
+        match change {
+            "family" => {
+                let file = std::path::PathBuf::from(place.config.get().data_dir()).join("family-agent.json");
+                std::fs::write(file, r#"{"agent":"bip","agents":["bip"]}"#).unwrap();
+            }
+            "owner" => {
+                let job = json!({"agent":"other","id":"t123456789abc","runs":1,"state":"done"});
+                crate::jobs::save(&place.config.get(), job.as_object().unwrap()).unwrap();
+            }
+            "native" => place.db.cancel_reply("api_uid", &place.uid()).unwrap(),
+            "screen" | "muted" => {}
+            _ => {
+                let sql = match change {
+                    "deleted" => "INSERT INTO lab_deletions SELECT agent,thread_id,message_id,2 FROM notifications",
+                    "box" => "DELETE FROM outbox",
+                    "segment" => "DELETE FROM thread_segments",
+                    "generation" => "UPDATE lab_migration SET generation=1",
+                    "repair" => "UPDATE lab_migration SET phase='repair'",
+                    _ => unreachable!(),
+                };
+                store.run(sql, vec![]).await.unwrap();
+            }
+        }
+        resume(&pipe, &place.agent).await.unwrap();
+        drop(screen);
+        resume(&pipe, &place.agent).await.unwrap();
+        assert!(store.run("SELECT * FROM attempts", vec![]).await.unwrap().is_empty(), "{change}");
+        let rows = store.run("SELECT push,read_at FROM notifications", vec![]).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        match change {
+            "screen" => {
+                assert_eq!(rows[0]["push"], "skipped:on_screen");
+                assert!(rows[0]["read_at"].is_string());
+            }
+            "muted" => assert_eq!(rows[0]["push"], "skipped:muted"),
+            "repair" | "generation" => assert_eq!(rows[0]["push"], "lab:ready"),
+            _ => assert_eq!(rows[0]["push"], "skipped:invalid"),
+        }
+    }
+}
