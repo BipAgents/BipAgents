@@ -128,3 +128,80 @@ def test_a_restart_checks_other_queues_while_a_run_is_unreachable(bridges, fakes
         assert wait_until(lambda: len(checked) == 2, timeout=3), checked
     finally:
         release.set()
+
+
+@pytest.mark.parametrize("fresh", [False, True])
+def test_native_slow_profile_does_not_hold_another_agent(bridges, fakes, fresh):
+    """Hold only A's profile read, either preparing a new session or entering an existing one.
+    B must reach its model before the read is allowed to finish, on the production event loop."""
+    import os
+    from test_agent_create import idle
+    from test_rust_agent_122_parity import MockOpenAI
+
+    bridge = bridges.new()
+    home = bridge.home / ".hermes"
+    bridge.config["hermes"].update(home=str(home), rust_agent=True)
+    bridge.config["agents"]["coach"] = {"hermes_url": f"{fakes.hermes.url}/p/coach", "hermes_key": "k" * 32}
+    reached, calls = threading.Event(), []
+
+    def answer(body):
+        if body.get("stream"):
+            calls.append(body["model"])
+            if body["model"] == "test-wellness":
+                reached.set()
+        return {"content": "Le train part à huit heures."}
+
+    model = MockOpenAI(answer).start()
+    try:
+        for name in ("coach", "wellness"):
+            profile = home / "profiles" / name
+            (profile / "memories").mkdir(parents=True)
+            (profile / "workspace").mkdir()
+            (profile / ".env").write_text("CUSTOM_MODEL_API_KEY=test-key\n")
+            (profile / "config.yaml").write_text(
+                f"model:\n  provider: custom\n  default: test-{name}\n  base_url: {model.url}\n  key_env: CUSTOM_MODEL_API_KEY\n")
+        bridge.start()
+        sessions = {}
+        for name in ("coach", "wellness"):
+            reply = bridge.post("/v1/threads/main/messages", headers=AUTH,
+                                json={"agent": name, "text": "Indique la gare.", "client_id": uuid.uuid4().hex})
+            assert reply.status_code == 200 and reply.json()["state"] == "started", reply.text
+            sessions[name] = reply.json()["tip"]
+            idle(bridge, name)
+        bridge.stop()
+        calls.clear()
+        reached.clear()
+        for name, session in sessions.items():
+            waiting(bridge, name, session, ["Décris le trajet en train."])
+        bridge.start()
+        if fresh:
+            (bridge.state_dir / "agent_shared_memory.json").write_text('{"fresh":{"coach":"2099-01-01T00:00:00Z"}}')
+
+        # Open succeeds only once the bridge is reading A's profile. Restore the regular
+        # file immediately so only that read is held until we close the pipe.
+        path = home / "profiles" / "coach" / ".env"
+        original = path.rename(path.with_suffix(".original"))
+        os.mkfifo(path, 0o600)
+        assert bridge.post("/v1/agents/coach/queue/resume", headers=AUTH).is_success
+        writer = None
+
+        def reader_waiting():
+            nonlocal writer
+            writer = os.fdopen(os.open(path, os.O_WRONLY | os.O_NONBLOCK), "wb")
+            return True
+
+        assert wait_until(reader_waiting)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with writer:
+                original.replace(path)
+                writer.write(path.read_bytes())
+                assert not calls
+                other = pool.submit(bridge.post, "/v1/agents/wellness/queue/resume", headers=AUTH)
+                assert reached.wait(5), "B did not reach its model while A was still waiting"
+            assert other.result().is_success
+        assert wait_until(lambda: len(calls) == 2)
+        for name in sessions:
+            idle(bridge, name)
+        assert calls == ["test-wellness", "test-coach"] and not fakes.hermes.started
+    finally:
+        model.stop()
