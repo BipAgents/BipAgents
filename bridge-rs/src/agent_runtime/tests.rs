@@ -4933,3 +4933,59 @@ esac
     assert!(out.starts_with("exit_code: 0") && !out.contains("stopping"));
     kill().await.unwrap();
 }
+
+#[test]
+fn model_usage_keeps_session_and_model_totals_in_sync() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = StateDb::open(tmp.path()).unwrap();
+    let session = db.create_session("Lab", "bip", Some("main")).unwrap();
+    check_usage_rows(&db, tmp.path(), &session);
+}
+
+fn check_usage_rows(db: &StateDb, dir: &std::path::Path, session: &str) {
+    let conn = rusqlite::Connection::open(dir.join("state.db")).unwrap();
+    // Existing usage under the same model but a different provider and task must remain separate.
+    conn.execute(
+        "INSERT INTO session_model_usage (session_id, model, billing_provider, task, input_tokens) VALUES (?1, 'main', 'other', 'summary', 17)",
+        [session],
+    ).unwrap();
+    db.add_usage_for_model(session, "main", 800, 12, 3, 5, 7).unwrap();
+    db.add_usage_for_model(session, "vision", 300, 5, 0, 0, 0).unwrap();
+    db.add_usage_for_model(session, "main", 50, 6, 4, 6, 8).unwrap();
+    let saved = db.get_session(session).unwrap().unwrap();
+    assert_eq!(saved["api_call_count"], 3);
+    assert_eq!(saved["input_tokens"], 1150);
+    assert_eq!(saved["output_tokens"], 23);
+    let mut stmt = conn.prepare(
+        "SELECT model, billing_provider, task, api_call_count, input_tokens, output_tokens, cache_read_tokens,
+                cache_write_tokens, reasoning_tokens, first_seen IS NOT NULL AND last_seen >= first_seen
+         FROM session_model_usage WHERE session_id = ?1 ORDER BY model, billing_provider, task",
+    ).unwrap();
+    let rows = stmt.query_map([session], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+            [r.get::<_, i64>(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?]))
+    }).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(rows, vec![
+        ("main".into(), "".into(), "".into(), [2, 850, 18, 7, 11, 15, 1]),
+        ("main".into(), "other".into(), "summary".into(), [0, 17, 0, 0, 0, 0, 0]),
+        ("vision".into(), "".into(), "".into(), [1, 300, 5, 0, 0, 0, 1]),
+    ]);
+}
+
+#[test]
+fn model_usage_keeps_the_session_and_logs_a_broken_breakdown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = StateDb::open(tmp.path()).unwrap();
+    let session = db.create_session("Lab", "bip", Some("main")).unwrap();
+    let conn = rusqlite::Connection::open(tmp.path().join("state.db")).unwrap();
+    conn.execute("DROP TABLE session_model_usage", []).unwrap();
+    let path = tmp.path().join("usage.log");
+    let log = tracing_subscriber::fmt().with_writer(Mutex::new(std::fs::File::create(&path).unwrap())).finish();
+    tracing::subscriber::with_default(log, || {
+        db.add_usage_for_model(&session, "main", 800, 12, 0, 0, 0).unwrap();
+    });
+    let saved = db.get_session(&session).unwrap().unwrap();
+    assert_eq!(saved["api_call_count"], 1);
+    assert_eq!(saved["input_tokens"], 800);
+    assert!(std::fs::read_to_string(path).unwrap().contains("could not record per-model usage"));
+}

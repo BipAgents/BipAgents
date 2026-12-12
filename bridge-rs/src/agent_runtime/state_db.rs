@@ -1127,19 +1127,22 @@ impl StateDb {
             ],
         )?;
         if !model.is_empty() {
-            let _ = conn.execute(
+            // Hermes 0.23.6 keys a model by route and task too. These tokens are already included in the
+            // session totals above, so keep the default empty task (an auxiliary task is added separately).
+            if let Err(error) = conn.execute(
                 "INSERT INTO session_model_usage (
                     session_id, model, input_tokens, output_tokens, cache_read_tokens,
-                    cache_write_tokens, reasoning_tokens, api_call_count, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8)
-                 ON CONFLICT(session_id, model) DO UPDATE SET
+                    cache_write_tokens, reasoning_tokens, api_call_count, first_seen, last_seen
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?8)
+                 ON CONFLICT(session_id, model, billing_provider, billing_base_url, billing_mode, task) DO UPDATE SET
                     input_tokens = input_tokens + excluded.input_tokens,
                     output_tokens = output_tokens + excluded.output_tokens,
                     cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
                     cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
                     reasoning_tokens = reasoning_tokens + excluded.reasoning_tokens,
                     api_call_count = api_call_count + 1,
-                    updated_at = excluded.updated_at",
+                    first_seen = COALESCE(first_seen, excluded.first_seen),
+                    last_seen = excluded.last_seen",
                 params![
                     session_id,
                     model,
@@ -1150,7 +1153,9 @@ impl StateDb {
                     reasoning_tokens,
                     now
                 ],
-            );
+            ) {
+                tracing::warn!(%error, "could not record per-model usage");
+            }
         }
         Ok(())
     }
