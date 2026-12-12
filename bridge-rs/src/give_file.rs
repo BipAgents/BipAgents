@@ -117,6 +117,8 @@ fn find(config: &Config, agent: &AgentConfig, path: &str, for_drive: bool) -> Re
     let (at, file) = match crate::sent_files::open_own(config, agent, path) {
         Ok(found) => found,
         Err(here) if here == crate::sent_files::NEVER_SENT => return Err(NotFound::Never),
+        // A missing workspace file must not be replaced by an old copy of the same name.
+        Err(here) if here == crate::sent_files::WORKSPACE_MISSING => return Err(NotFound::Missing(here)),
         // outside its places: its sandbox gives no hidden or secret-looking file either (`from_sandbox`)
         Err(here) if here == crate::sent_files::NOT_IN_PLACES && crate::sent_files::never_from_sandbox(path) => {
             return Err(NotFound::Never)

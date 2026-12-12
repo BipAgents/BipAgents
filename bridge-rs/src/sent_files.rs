@@ -168,19 +168,48 @@ pub(crate) fn volume_mountpoint(volume: &str) -> Option<PathBuf> {
     (path.starts_with('/') && plain_relative(path).is_some()).then(|| PathBuf::from(path))
 }
 
-/// The agent's places: (prefix as it sees it, folders on this machine), the longest prefix first.
-fn places(config: &Config, agent: &AgentConfig) -> Vec<(String, Vec<PathBuf>)> {
-    places_of(config, agent, true)
+pub(crate) const WORKSPACE_MISSING: &str = "no such file in the agent's workspace or downloads";
+
+/// Prefer the agent's own workspace. An old Hermes folder or bind mount
+/// requires a working sandbox, even if it has a file of the same name.
+fn workspace_only(config: &Config, agent: &AgentConfig, path: &str) -> bool {
+    if !config.hermes.coexist_hermes || !crate::agent_runtime::is_enabled(Some(config), &agent.name) {
+        return false;
+    }
+    let path = Path::new(path);
+    let cwd = crate::agent_runtime::profile::coexist_workspace(Path::new(&config.data_dir()), &agent.name);
+    if path.starts_with(crate::browsers::DOWNLOADS) || path.starts_with(&cwd) {
+        return true;
+    }
+    let outbox_alias = path.starts_with(OUTBOX)
+        && agent.shares != "external"
+        && crate::sandbox::volumes_of(config, &agent.name).is_none();
+    if path.is_relative() || path.starts_with("/workspace") || outbox_alias {
+        let relative = path.strip_prefix("/workspace").or_else(|_| path.strip_prefix(OUTBOX)).unwrap_or(path);
+        if relative.as_os_str().is_empty() || open_beneath(&cwd, relative).is_ok() {
+            return true;
+        }
+    }
+    // Delivery runs in spawn_blocking. Use the same bounded probe as the turn,
+    // independent of the bridge's single-threaded executor or a CLI caller.
+    std::thread::scope(|scope| {
+        std::thread::Builder::new().spawn_scoped(scope, || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return true };
+            let profile = crate::agent_runtime::profile::load_profile(config, agent);
+            rt.block_on(crate::agent_runtime::sandbox_exec::prepare_coexist_sandbox(&profile));
+            profile.coexist_without_sandbox()
+        }).map_or(true, |worker| worker.join().unwrap_or(true))
+    })
 }
 
-/// `places`; without `everything`, only its own working folders (`/envoi`, `/workspace`, `/root`, its shared
+/// Without `everything`, only its own working folders (`/envoi`, `/workspace`, `/root`, its shared
 /// folder and the ones it may read, its received files): never its Hermes profile nor the folders mounted by hand.
-fn places_of(config: &Config, agent: &AgentConfig, everything: bool) -> Vec<(String, Vec<PathBuf>)> {
+fn places_of(config: &Config, agent: &AgentConfig, everything: bool, workspace_only: bool) -> Vec<(String, Vec<PathBuf>)> {
     let mut out: Vec<(String, Vec<PathBuf>)> = Vec::new();
-    let isolated = crate::sandbox::volumes_of(config, &agent.name);
+    let isolated = (!workspace_only).then(|| crate::sandbox::volumes_of(config, &agent.name)).flatten();
     if let Some((_, outbox)) = &isolated {
         out.push((OUTBOX.into(), vec![outbox.clone()]));
-    } else if agent.shares == "external" {
+    } else if !workspace_only && agent.shares == "external" {
         out.push((OUTBOX.into(), vec![crate::agent_files::external_outbox(config, &agent.name)]));
     }
     let native = crate::agent_runtime::is_enabled(Some(config), &agent.name);
@@ -196,7 +225,7 @@ fn places_of(config: &Config, agent: &AgentConfig, everything: bool) -> Vec<(Str
             && (!config.hermes.coexist_hermes || cwd.parent().is_some_and(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir())));
         if valid {
             out.push(("/workspace".into(), vec![cwd.clone()]));
-            if config.hermes.coexist_hermes && isolated.is_none() && agent.shares != "external" {
+            if config.hermes.coexist_hermes && isolated.is_none() && (workspace_only || agent.shares != "external") {
                 out.push((OUTBOX.into(), vec![cwd.clone()]));
             }
             if everything {
@@ -204,7 +233,7 @@ fn places_of(config: &Config, agent: &AgentConfig, everything: bool) -> Vec<(Str
             }
         }
     }
-    if let Some(profile) = crate::shares::profile_dir(config, agent) {
+    if let Some(profile) = crate::shares::profile_dir(config, agent).filter(|_| !workspace_only) {
         // One folder per sandbox Hermes keyed (`profile:<name>`, `default`…): all of them this agent's.
         let tasks: Vec<PathBuf> = std::fs::read_dir(profile.join(SANDBOXES))
             .map(|entries| entries.flatten().map(|e| e.path()).collect())
@@ -227,7 +256,7 @@ fn places_of(config: &Config, agent: &AgentConfig, everything: bool) -> Vec<(Str
             out.push((name.trim_end_matches('/').to_string(), vec![profile.clone()]));
         }
     }
-    if crate::shares::why_not(config, agent).is_none() {
+    if !workspace_only && crate::shares::why_not(config, agent).is_none() {
         // Its shared folder, and the ones it may read (a podman volume each, or a folder of this machine: shares.rs).
         out.push(("/partage".into(), vec![crate::shares::share_dir(config, &agent.name)]));
         for (_, source) in crate::shares::load(config).iter().filter(|(reader, _)| reader == &agent.name) {
@@ -265,7 +294,7 @@ fn places_of(config: &Config, agent: &AgentConfig, everything: bool) -> Vec<(Str
 /// 2026-10-27); the archives then open it only while it still leads there (beneath.rs `open_exact`).
 pub(crate) fn sandbox_folder(config: &Config, agent: &AgentConfig, path: &str) -> Option<PathBuf> {
     let path = path.trim().trim_end_matches('/');
-    for (prefix, folders) in places(config, agent) {
+    for (prefix, folders) in places_of(config, agent, true, workspace_only(config, agent, path)) {
         let relative = if path == prefix.trim_end_matches('/') {
             PathBuf::new()
         } else {
@@ -308,9 +337,9 @@ enum NotHere {
 }
 
 /// The agent's file behind `path`, opened (the newest when several sandboxes have one; the longest place first).
-fn open_source(config: &Config, agent: &AgentConfig, path: &str) -> Result<std::fs::File, NotHere> {
+fn open_source(config: &Config, agent: &AgentConfig, path: &str, restricted: bool) -> Result<std::fs::File, NotHere> {
     let mut why = NotHere::Missing(NOT_IN_PLACES);
-    for (prefix, folders) in places(config, agent) {
+    for (prefix, folders) in places_of(config, agent, true, restricted) {
         let Some(rest) = under(path, &prefix) else { continue };
         let Some(relative) = plain_relative(rest) else { return Err(NotHere::Refused("not a plain path")) };
         if secret_looking(&relative) {
@@ -337,7 +366,7 @@ pub(crate) fn cited_file(config: &Config, agent: &AgentConfig, path: &str) -> Op
 /// since it started) from the ones it only read (jobs.rs `hand_back`, cited_files.rs `of_work`).
 pub(crate) fn cited_file_meta(config: &Config, agent: &AgentConfig, path: &str) -> Option<std::fs::Metadata> {
     crate::media::content_type_of(path)?;
-    for (prefix, folders) in places_of(config, agent, false) {
+    for (prefix, folders) in places_of(config, agent, false, workspace_only(config, agent, path)) {
         let Some(rest) = under(path, &prefix) else { continue };
         let relative = plain_relative(rest)?;
         if secret_looking(&relative) {
@@ -364,14 +393,15 @@ fn meant(path: &str) -> Vec<String> {
 /// it is at, as the agent sees it, and the file opened (give_file.rs). Err(why): none there (its sandbox may have it).
 pub(crate) fn open_own(config: &Config, agent: &AgentConfig, path: &str) -> Result<(String, std::fs::File), String> {
     let mut why = "not a plain path";
+    let restricted = workspace_only(config, agent, path);
     for candidate in meant(path) {
-        match open_source(config, agent, &candidate) {
+        match open_source(config, agent, &candidate, restricted) {
             Ok(file) => return Ok((candidate, file)),
             Err(NotHere::Refused(reason)) => return Err(reason.into()),
             Err(NotHere::Missing(reason)) => why = reason,
         }
     }
-    Err(why.into())
+    Err(if restricted { WORKSPACE_MISSING } else { why }.into())
 }
 
 /// The agent's file behind `path` in its own working places only (`places_of` without its Hermes profile nor the
@@ -383,8 +413,9 @@ pub(crate) fn open_working(
     path: &str,
 ) -> Result<(String, std::fs::File), &'static str> {
     let mut why = "not in your files (/telechargements, /envoi, /workspace, /root, /partage, the files you were sent)";
+    let restricted = workspace_only(config, agent, path);
     for candidate in meant(path) {
-        for (prefix, folders) in places_of(config, agent, false) {
+        for (prefix, folders) in places_of(config, agent, false, restricted) {
             let Some(rest) = under(&candidate, &prefix) else { continue };
             let Some(relative) = plain_relative(rest) else { return Err("not a plain path") };
             if secret_looking(&relative) {
@@ -417,8 +448,9 @@ fn capture_with(config: &Config, agent: &AgentConfig, path: &str, fresh: bool) -
     let existing = std::fs::metadata(&target).ok().filter(|m| m.is_file());
     let mut why = "not a plain path";
     let mut source = None;
+    let restricted = workspace_only(config, agent, path);
     for candidate in meant(path) {
-        match open_source(config, agent, &candidate) {
+        match open_source(config, agent, &candidate, restricted) {
             Ok(file) => {
                 source = Some(file);
                 break;
@@ -430,6 +462,9 @@ fn capture_with(config: &Config, agent: &AgentConfig, path: &str, fresh: bool) -
     let Some(source) = source else {
         if existing.is_some() && !fresh {
             return Ok(target); // the sandbox reset since: the copy stays
+        }
+        if restricted {
+            return Err(WORKSPACE_MISSING.to_string());
         }
         let mut sandbox_why = String::from("not tried");
         for candidate in meant(path) {
@@ -809,6 +844,53 @@ mod tests {
         assert_eq!(purge(&config, 30, None), 0);
         assert_eq!(purge(&config, 30, Some(crate::py::time_time() + 31.0 * 86400.0)), 2);
         assert!(!copy.exists());
+    }
+
+    #[tokio::test]
+    async fn coexist_delivery_never_uses_an_old_hermes_file_without_a_sandbox() {
+        let (dir, mut config, mut agent) = setup();
+        config.hermes.rust_agent = true;
+        config.hermes.coexist_hermes = true;
+        config.hermes.home = dir.path().join(".hermes").to_string_lossy().into_owned();
+        config.hermes.bin = "/opt/hermes".into();
+        config.hermes.hub_url = "http://127.0.0.1:8642".into();
+        agent.hermes_url = format!("{}/p/{}", config.hermes.hub_url, agent.name);
+        config.agents.insert(agent.name.clone(), agent.clone());
+        let profile = crate::shares::profile_dir(&config, &agent).unwrap();
+        let old = profile.join(SANDBOXES).join("task/workspace");
+        let mount = dir.path().join("mounted");
+        let workspace = crate::agent_runtime::profile::coexist_workspace(Path::new(&config.data_dir()), &agent.name);
+        let downloads = crate::browsers::downloads_dir(&config, &agent.name);
+        for folder in [&old, &mount, &workspace, &downloads] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(profile.join("config.yaml"), format!(
+            "terminal:\n  backend: podman\n  docker_volumes:\n    - '{}:/mounted:ro'\n", mount.display()
+        )).unwrap();
+        let env = profile.join(".env");
+        std::fs::write(&env, "HERMES_DOCKER_BINARY=/usr/bin/false\n").unwrap();
+        std::fs::write(profile.join("note.txt"), "profile").unwrap();
+        std::fs::write(old.join("plan.txt"), "old").unwrap();
+        std::fs::write(mount.join("old.txt"), "mount").unwrap();
+        std::fs::write(downloads.join("receipt.pdf"), "receipt").unwrap();
+        let profile_note = profile.join("note.txt");
+        for path in ["plan.txt", "/workspace/plan.txt", "/mounted/old.txt", profile_note.to_str().unwrap()] {
+            let args = serde_json::json!({"path": path});
+            let reply = crate::give_file::call_with(&config, &agent, args.as_object().unwrap(), &[]).await;
+            assert_eq!(reply["isError"], true, "{path}: {reply:?}");
+            capture_reply(&config, &agent, &format!("MEDIA:{path}"));
+            assert!(!copy_path(&config, &agent.name, path).unwrap().exists(), "{path}");
+        }
+        std::fs::write(workspace.join("plan.txt"), "new").unwrap();
+        for path in ["plan.txt", "/workspace/plan.txt", "/envoi/plan.txt"] {
+            assert_eq!(std::fs::read(capture(&config, &agent, path).unwrap()).unwrap(), b"new");
+        }
+        assert!(open_working(&config, &agent, "/telechargements/receipt.pdf").is_ok());
+        // A successful engine image probe restores this agent's configured mount.
+        std::fs::write(env, "HERMES_DOCKER_BINARY=/usr/bin/true\n").unwrap();
+        assert!(open_own(&config, &agent, "/mounted/old.txt").is_ok());
+        std::fs::remove_file(workspace.join("plan.txt")).unwrap();
+        assert!(open_own(&config, &agent, "/workspace/plan.txt").is_ok());
     }
 
     #[test]
