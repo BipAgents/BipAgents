@@ -4,8 +4,8 @@
 //! - Tier 1 (shared across agents & sessions): concise core guidance + static `NOW_LINE_HINT` (patch 0015; never
 //!   puts volatile dates or terminal-for-time instructions in the system prompt).
 //! - Tier 2 (per agent, static): `SOUL.md` + compact/`[optional]` skills index (patches 0009, 0037).
-//! - Tier 3 (frozen per day in configured TZ): `memories/.prompt-day.json` snapshot of `MEMORY.md` and `USER.md`
-//!   (patch 0023); same-day changes are injected as deduplicated turn notes on user `api_content`.
+//! - Tier 3 (stable across additions until the next local day): `memories/.prompt-day.json` snapshot of `MEMORY.md` and `USER.md`
+//!   (patch 0023); additions use deduplicated notes, removals invalidate the snapshot before reuse.
 //! - `guest_turn`: strips `USER.md` and suppresses memory diff notes (patch 0018).
 //! - `instructions_as_note`: moves run `instructions` out of the system prompt into user `api_content` (patch 0023).
 
@@ -142,7 +142,7 @@ pub fn newest_note_in_history(texts: &[&str], prefix: &str, end: &str) -> Option
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct DailyPromptSnapshot {
+pub(super) struct DailyPromptSnapshot {
     day: String,
     memory: Vec<String>,
     user: Vec<String>,
@@ -150,6 +150,7 @@ struct DailyPromptSnapshot {
 
 #[derive(Debug, Clone)]
 pub struct BuiltPrompt {
+    pub(super) live: DailyPromptSnapshot,
     pub system_prompt: String,
     /// Optional note to prepend/append to the user's `api_content` for same-day memory changes or run instructions.
     pub turn_notes: Vec<String>,
@@ -166,6 +167,54 @@ fn local_day_string(tz_name: &str) -> String {
     now.format("%Y-%m-%d").to_string()
 }
 
+impl DailyPromptSnapshot {
+    /// The memory tool, a parallel turn or the person's Hermes may change the files
+    /// between two model calls in the same run. Additions do not invalidate a prefix.
+    pub(super) fn lost_entries(&self, profile: &LoadedProfile) -> bool {
+        let present = |name, entries: &[String]| {
+            if entries.is_empty() {
+                return true;
+            }
+            let live = read_memory_entries(&profile.profile_dir, name);
+            entries.iter().all(|e| live.contains(e))
+        };
+        !present("MEMORY.md", &self.memory) || !present("USER.md", &self.user)
+    }
+
+    /// Accept only complete additions still present in the corresponding store.
+    /// Entries can span multiple lines. A previous "disregard" note is never replayed.
+    pub(super) fn current_note(&self, note: &str) -> bool {
+        if note == accurate_note() {
+            return true;
+        }
+        let Some(mut lines) = note
+            .strip_prefix(MEMORY_NOTE_PREFIX)
+            .and_then(|n| n.strip_prefix("\nNow in your memory too:\n"))
+            .and_then(|n| n.strip_suffix(MEMORY_NOTE_END))
+        else {
+            return false;
+        };
+        while !lines.is_empty() {
+            let (entries, body) = if let Some(s) = lines.strip_prefix("- MEMORY: ") {
+                (&self.memory, s)
+            } else if let Some(s) = lines.strip_prefix("- USER PROFILE: ") {
+                (&self.user, s)
+            } else {
+                return false;
+            };
+            let Some(rest) = entries
+                .iter()
+                .filter_map(|e| body.strip_prefix(e.as_str())?.strip_prefix('\n'))
+                .min_by_key(|s| s.len())
+            else {
+                return false;
+            };
+            lines = rest;
+        }
+        true
+    }
+}
+
 fn load_or_refresh_daily_snapshot(
     profile_dir: &Path,
     day: &str,
@@ -173,17 +222,22 @@ fn load_or_refresh_daily_snapshot(
     live_user: &[String],
 ) -> DailyPromptSnapshot {
     let snap_path = profile_dir.join("memories").join(".prompt-day.json");
-    if let Ok(raw) = std::fs::read_to_string(&snap_path) {
-        if let Ok(snap) = serde_json::from_str::<DailyPromptSnapshot>(&raw) {
-            if snap.day == day {
-                return snap;
-            }
+    let cached = std::fs::read_to_string(&snap_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<DailyPromptSnapshot>(&raw).ok())
+        .filter(|snap| snap.day == day);
+    let fresh = if let Some(mut snap) = cached {
+        // Remove only revoked entries. Never promote unrelated additions into
+        // the cached prefix early, even when both edits happened together.
+        let prior = snap.memory.len() + snap.user.len();
+        snap.memory.retain(|e| live_memory.contains(e));
+        snap.user.retain(|e| live_user.contains(e));
+        if snap.memory.len() + snap.user.len() == prior {
+            return snap;
         }
-    }
-    let fresh = DailyPromptSnapshot {
-        day: day.to_string(),
-        memory: live_memory.to_vec(),
-        user: live_user.to_vec(),
+        snap
+    } else {
+        DailyPromptSnapshot { day: day.to_string(), memory: live_memory.to_vec(), user: live_user.to_vec() }
     };
     let _ = std::fs::create_dir_all(profile_dir.join("memories"));
     if let Ok(text) = serde_json::to_string_pretty(&fresh) {
@@ -243,7 +297,11 @@ fn render_skills_index(skills: &[SkillMeta], compact_categories: &HashSet<String
     Some(out)
 }
 
-/// Exact Hermes patch 0023 combined memory diff renderer (`MEMORY` + `USER PROFILE` in one calm note).
+fn accurate_note() -> String {
+    format!("{MEMORY_NOTE_PREFIX} The memory in your system prompt is accurate again; earlier memory notes are superseded. {MEMORY_NOTE_END}")
+}
+
+/// Additions use the shared Hermes format. Never reproduce a removed entry, even to say to ignore it.
 fn format_combined_memory_diff_note(
     snap_mem: &[String],
     live_mem: &[String],
@@ -252,39 +310,21 @@ fn format_combined_memory_diff_note(
     user_enabled: bool,
     last_told: Option<&str>,
 ) -> Option<String> {
-    let mut added: Vec<(&'static str, String)> = Vec::new();
-    let mut removed: Vec<(&'static str, String)> = Vec::new();
-
-    let diff_one = |label: &'static str,
-                    snap: &[String],
-                    live: &[String],
-                    added: &mut Vec<(&'static str, String)>,
-                    removed: &mut Vec<(&'static str, String)>| {
+    let mut added = Vec::new();
+    let mut diff_one = |label: &str, snap: &[String], live: &[String]| {
         let snap_set: HashSet<&str> = snap.iter().map(String::as_str).collect();
-        let live_set: HashSet<&str> = live.iter().map(String::as_str).collect();
         for e in live {
-            if !snap_set.contains(e.as_str())
-                && super::profile::scan_untrusted_memory_or_skill(e).is_ok()
-            {
-                added.push((label, e.clone()));
-            }
-        }
-        for e in snap {
-            if !live_set.contains(e.as_str()) && !e.starts_with("[BLOCKED:") {
-                removed.push((label, e.clone()));
+            if !snap_set.contains(e.as_str()) && super::profile::scan_untrusted_memory_or_skill(e).is_ok() {
+                added.push(format!("- {label}: {e}"));
             }
         }
     };
-
-    diff_one("MEMORY", snap_mem, live_mem, &mut added, &mut removed);
+    diff_one("MEMORY", snap_mem, live_mem);
     if user_enabled {
-        diff_one("USER PROFILE", snap_user, live_user, &mut added, &mut removed);
+        diff_one("USER PROFILE", snap_user, live_user);
     }
-
-    let accurate = format!(
-        "{MEMORY_NOTE_PREFIX} The memory in your system prompt is accurate again; earlier memory notes are superseded. {MEMORY_NOTE_END}"
-    );
-    if added.is_empty() && removed.is_empty() {
+    if added.is_empty() {
+        let accurate = accurate_note();
         return match last_told {
             None => None,
             Some(prev) if prev == accurate => None,
@@ -292,21 +332,7 @@ fn format_combined_memory_diff_note(
         };
     }
 
-    let mut lines = vec![MEMORY_NOTE_PREFIX.to_string()];
-    if !added.is_empty() {
-        lines.push("Now in your memory too:".to_string());
-        for (lbl, e) in added {
-            lines.push(format!("- {lbl}: {e}"));
-        }
-    }
-    if !removed.is_empty() {
-        lines.push("No longer in your memory (disregard these entries of the system prompt):".to_string());
-        for (lbl, e) in removed {
-            lines.push(format!("- {lbl}: {e}"));
-        }
-    }
-    lines.push(MEMORY_NOTE_END.to_string());
-    let note = lines.join("\n");
+    let note = format!("{MEMORY_NOTE_PREFIX}\nNow in your memory too:\n{}\n{MEMORY_NOTE_END}", added.join("\n"));
     if last_told == Some(note.as_str()) {
         None
     } else {
@@ -390,7 +416,7 @@ pub fn build_prompt(
 
     let day = local_day_string(&profile.timezone);
     let snap = if guest_turn {
-        DailyPromptSnapshot { day, memory: live_memory.clone(), user: Vec::new() }
+        DailyPromptSnapshot { day: day.clone(), memory: live_memory.clone(), user: Vec::new() }
     } else {
         let snapshot_root = if profile.coexist_hermes {
             profile.data_dir.join("prompt-cache").join(hex::encode(&profile.agent_name))
@@ -511,5 +537,6 @@ pub fn build_prompt(
         }
     }
 
-    BuiltPrompt { system_prompt: sections.join("\n\n"), turn_notes, has_untrusted_shared_context }
+    let live = DailyPromptSnapshot { day, memory: live_memory, user: live_user };
+    BuiltPrompt { live, system_prompt: sections.join("\n\n"), turn_notes, has_untrusted_shared_context }
 }
