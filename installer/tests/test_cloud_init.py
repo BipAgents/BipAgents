@@ -1514,7 +1514,11 @@ def test_b2_ensure_shared_search_installs_before_pretest_and_wave(tmp_path, monk
         returncode = 0
 
     def fake_run(cmd, **kw):
-        calls.append((cmd, kw.get("cwd")))
+        if cmd[0] == "systemctl":
+            assert cmd == ["systemctl", "is-active", "--quiet", "bipagents-search.service"]
+        else:
+            calls.append((cmd, kw.get("cwd")))
+            unit.write_text("[Unit]\n", encoding="utf-8")
         return FakeDone()
 
     # 1.2 checkout without search.py -> safe no-op
@@ -1529,9 +1533,9 @@ def test_b2_ensure_shared_search_installs_before_pretest_and_wave(tmp_path, monk
         lambda path, mode="r", *a, **kw: orig_open(log_file if path == "/var/log/bipagents-search.log" else path, mode, *a, **kw),
     )
     assert agent.ensure_shared_search(repo=str(repo_13), runner=fake_run, unit_path=str(unit)) is True
-    assert calls == [(["python3", "-m", "bipinstall.search", "ensure", "--system"], str(repo_13))]
+    assert calls == [(["python3", "-m", "bipinstall.search", "ensure", "--system", "--strict"], str(repo_13))]
 
-    # Once systemd unit exists -> fast no-op
+    # A recent check and an active systemd unit -> no new search
     unit.write_text("[Unit]\n", encoding="utf-8")
     assert agent.ensure_shared_search(repo=str(repo_13), runner=fake_run, unit_path=str(unit)) is False
     assert len(calls) == 1
@@ -1702,7 +1706,7 @@ def test_d7_an_interrupted_switch_no_longer_needs_search(tmp_path, monkeypatch):
 
 
 def test_b2_backoff_and_d3_ignore_leftover_pretest_repo(tmp_path, monkeypatch):
-    """B2/D1 backoff (1 h on periodic failure; force=True always retries) + D3 (never fall back to PRETEST_REPO)."""
+    """B2/D1 backoff (up to 1 h on periodic failure; force=True always retries) + D3 (never fall back to PRETEST_REPO)."""
     agent = _seat_agent()
     shared = tmp_path / "repo"
     pre = tmp_path / "repo-pretest"
@@ -1735,7 +1739,7 @@ def test_b2_backoff_and_d3_ignore_leftover_pretest_repo(tmp_path, monkeypatch):
     ) is False
     assert calls == []
 
-    # B2: when SHARED_REPO is 1.3 and install fails, periodic retries (force=False) back off for 1 hour;
+    # B2: when SHARED_REPO is 1.3 and install fails, periodic retries (force=False) back off;
     # explicit wave/pretest orders (force=True) still retry immediately.
     (shared / "installer" / "bipinstall" / "search.py").write_text("# 1.3\n", encoding="utf-8")
     assert agent.ensure_shared_search(
@@ -1747,7 +1751,7 @@ def test_b2_backoff_and_d3_ignore_leftover_pretest_repo(tmp_path, monkeypatch):
         now=1000.0,
     ) is False
     assert len(calls) == 1
-    # 2 minutes later: skipped by 1-hour backoff!
+    # 2 minutes later: skipped by initial backoff.
     assert agent.ensure_shared_search(
         repo=str(shared),
         runner=lambda cmd, **k: (calls.append(k["cwd"]), Failed())[1],
@@ -1777,3 +1781,51 @@ def test_b2_backoff_and_d3_ignore_leftover_pretest_repo(tmp_path, monkeypatch):
         now=4721.0,
     ) is False
     assert len(calls) == 3
+
+
+def test_interrupted_first_pretest_only_resumes_for_its_revision(tmp_path, monkeypatch):
+    """No Rust place yet. A matching pretest must recover, a stale checkout must never be used."""
+    from types import SimpleNamespace
+    import io
+    import pytest
+    import subprocess
+
+    agent = _seat_agent()
+    shared, pre, home = (tmp_path / name for name in ("shared", "pretest", "seat"))
+    monkeypatch.setattr(agent, "SHARED_REPO", str(shared))
+    monkeypatch.setattr(agent, "PRETEST_REPO", str(pre))
+    monkeypatch.setattr(agent, "MAX_SEATS", 1)
+    monkeypatch.setattr(agent.pwd, "getpwnam", lambda user: SimpleNamespace(pw_dir=str(home)))
+    orig_open = open
+    monkeypatch.setattr(agent, "open", lambda name, *a, **k: (
+        io.StringIO() if name == "/var/log/bipagents-search.log" else orig_open(name, *a, **k)), raising=False)
+    (pre / "installer/bipinstall").mkdir(parents=True)
+    (pre / "installer/bipinstall/search.py").touch()
+    (pre / ".git").mkdir()
+    (home / "BipAgents/.git").mkdir(parents=True)
+    seat_head = home / "BipAgents/.git/HEAD"
+    seat_head.write_text("a" * 40)
+    ref = pre / ".git/HEAD"
+    ref.write_text("a" * 40)
+    unit = tmp_path / "unit"
+
+    def interrupted(*a, **kw):
+        raise KeyboardInterrupt
+
+    assert not agent._any_rust_place_or_switch()
+    with pytest.raises(KeyboardInterrupt):
+        agent.ensure_shared_search(str(pre), runner=interrupted, unit_path=unit, force=True, now=1000)
+    assert agent._shared_search_round_repo() == str(pre)
+    seat_head.write_text("a" * 39 + "b")  # the 12-character display version is identical
+    assert agent._shared_search_round_repo() is None
+    ref.write_text("b" * 40)
+    assert agent._shared_search_round_repo() is None
+    ref.write_text("a" * 40)
+    seat_head.write_text("a" * 40)
+    assert not agent.ensure_shared_search(agent._shared_search_round_repo(), runner=interrupted, unit_path=unit, now=1001)
+
+    def done(argv, **kw):
+        unit.touch()
+        return subprocess.CompletedProcess(argv, 0)
+    assert agent.ensure_shared_search(agent._shared_search_round_repo(), runner=done, unit_path=unit, now=5000)
+    assert agent._shared_search_round_repo() is None

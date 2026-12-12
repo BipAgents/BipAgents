@@ -576,6 +576,17 @@ def ensure_searxng_service(
         raise
 
 
+def _system_running(unit: Path, run_cmd=None) -> bool:
+    if not unit.is_file():
+        return False
+    try:
+        cmd = ["systemctl", "is-active", "--quiet", SERVICE_NAME]
+        result = run_cmd(cmd) if run_cmd else subprocess.run(cmd, check=False, timeout=10)
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def _endpoint_healthy(base_url: str, timeout: float = 2.0) -> bool:
     try:
         with urllib.request.urlopen(f"{base_url.rstrip('/')}/healthz", timeout=timeout) as r:
@@ -1300,7 +1311,16 @@ def ensure_local_search(
     if os_name == "Linux" and not is_system:
         if system_unit.exists():
             cleaned = _cleanup_leftover_user_unit()
-            if check_health(shared_url):
+            if _is_offer_place():
+                # No per-place server: both the actual unit and usable JSON results are required
+                # before changing its engine. A 200 on port 8888 alone could be another service.
+                try:
+                    healthy = _system_running(system_unit, run_cmd) and (verifier or verify_searxng_endpoint)(shared_url).get("ok")
+                except Exception:
+                    healthy = False
+            else:
+                healthy = check_health(shared_url)
+            if healthy:
                 note = " (removed leftover user search unit)" if cleaned else ""
                 msg = f"Using server-wide local search (SearXNG at {shared_url}){note}."
                 say(msg)
@@ -1314,10 +1334,6 @@ def ensure_local_search(
         if _is_offer_place():
             # D1: an offer place must NEVER install its own SearXNG; the server-wide service must be installed by root
             # (seat-agent.py `prepare_shared` / `prepare_pretest`).
-            if check_health(shared_url):
-                msg = f"Using server-wide local search (SearXNG at {shared_url})."
-                say(msg)
-                return {"status": "external_ready", "url": shared_url, "port": shared_port, "message": msg}
             msg = (
                 f"Server-wide local search unit ({system_unit}) is missing on this offer server; "
                 "an offer place must not start its own SearXNG (run `sudo bipagents search ensure --system`)."
@@ -1753,7 +1769,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             port=args.port,
             prefer_direct=args.direct,
         )
-        if args.strict and res.get("status") in ("failed", "skipped", "shared_system_unhealthy"):
+        # A 1.2.2 host invokes the new checkout without --strict. Both successful
+        # service outcomes already ran verify_searxng_endpoint (healthz, HTML blocked, FR+EN).
+        if args.system and not args.dry_run:
+            if res.get("status") not in ("updated", "unchanged") or not _system_running(SYSTEM_UNIT_PATH):
+                return 1
+        if args.strict and not args.dry_run and res.get("status") not in SEARCH_OK_STATUSES:
             return 1
         return 0
     return 1
