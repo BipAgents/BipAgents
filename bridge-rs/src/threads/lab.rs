@@ -27,6 +27,7 @@ pub(crate) fn init(conn: &Connection) -> anyhow::Result<()> {
         |r| r.get(0),
     )?;
     tx.execute_batch(include_str!("lab.sql"))?;
+    tx.execute_batch(include_str!("../lab_delivery.sql"))?;
     lab_clock::bridge(&tx)?;
     if fresh {
         tx.execute("INSERT INTO lab_migration(singleton,phase,generation) VALUES(1,'active',0)", [])?;

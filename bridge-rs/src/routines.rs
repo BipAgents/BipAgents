@@ -2299,7 +2299,7 @@ async fn tell_ended(state: &AppState, pipeline: &Pipeline, agent: &AgentConfig, 
         notify: true,
         files: Vec::new(),
     };
-    pipeline.deliver(&delivery).await
+    pipeline.deliver_routine(&delivery, ran_in).await
 }
 
 /// Where a routine's reports land: the conversation it was made in (still there), else the main one, else `ran_in`
@@ -2343,7 +2343,7 @@ async fn deliver(state: &AppState, pipeline: &Pipeline, agent: &AgentConfig, r: 
         notify: true,
         files: crate::made_files::MADE.in_run(&agent.name, &ran.run_id),
     };
-    if !pipeline.deliver(&delivery).await {
+    if !pipeline.deliver_routine(&delivery, &ran.session).await {
         return "not delivered".into();
     }
     // a family agent's report lands in the family's conversation: every member told (family_thread.rs)

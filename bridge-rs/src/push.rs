@@ -165,6 +165,27 @@ impl Sender {
     }
 }
 
+pub(crate) struct PreparedNotice {
+    thread: Option<String>,
+    message: Option<String>,
+    title: String,
+    key: String,
+    pub(crate) settled: Option<&'static str>,
+    on_screen: bool,
+}
+
+impl PreparedNotice {
+    pub(crate) fn row<'a>(&'a self, event: &'a Event, pointer: &'a Pointer) -> crate::notifications::NewRow<'a> {
+        crate::notifications::NewRow {
+            id: &pointer.n, agent: &event.agent, kind: event.kind.as_str(),
+            thread: self.thread.as_deref(), message: self.message.as_deref(),
+            ref_id: event.ref_id.as_deref(), session: event.session.as_deref(),
+            title: &self.title, text: event.text.as_deref(), state: "open", dedupe: &self.key,
+            created_at: event.at.as_deref(), push: self.settled, read: self.on_screen,
+        }
+    }
+}
+
 pub struct PushService {
     pub config: SharedConfig,
     pub store: Store,
@@ -289,7 +310,7 @@ impl PushService {
     }
 
     /// What `notices` needs of the agent: its shown name and its language.
-    fn context(&self, agent: &str) -> Context {
+    pub(crate) fn context(&self, agent: &str) -> Context {
         Context { title: self.title(agent), lang: self.lang(agent).to_string() }
     }
 
@@ -441,14 +462,48 @@ impl PushService {
                 }
             }
         }
-        let mut pointer = Pointer { n: crate::threads::new_id("n_"), thread: resolved, message: found, badge: 0 };
-        let (thread, message) = event.target(&pointer);
+        let pointer = Pointer { n: crate::threads::new_id("n_"), thread: resolved, message: found, badge: 0 };
+        let prepared = self.prepare_notice(&event, &pointer);
+        if crate::threads::lab::enabled() && event.kind == Kind::Reply {
+            if let Some(id) = &prepared.message {
+                match crate::background_turn::lab_delivery::owns(&self.store, &event.agent, id).await {
+                    Ok(false) => {}
+                    Ok(true) => return 0,
+                    Err(err) => {
+                        tracing::warn!(agent=%event.agent,error=%err,"cannot verify native delivery");
+                        return 0;
+                    }
+                }
+            }
+        }
+        let kind = event.kind.as_str();
+        let key = &prepared.key;
+        let row = prepared.row(&event, &pointer);
+        match crate::notifications::insert(&self.store, &row).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::info!(agent = %event.agent, kind = kind, key = %key, "notification already sent");
+                return 0;
+            }
+            Err(exc) => {
+                tracing::error!(exc = %format!("{exc:#}"), "notification not journaled");
+                if event.kind == Kind::Reply && event.message.is_some() {
+                    return 0; // leave the watch unacknowledged, never send a duplicate on resume
+                }
+            }
+        }
+        self.dispatch(event, pointer, prepared.settled).await
+    }
+
+    pub(crate) fn prepare_notice(&self, event: &Event, pointer: &Pointer) -> PreparedNotice {
+        let config = self.config.get();
+        let threads = crate::threads::upgrade(&self.threads);
+        let (thread, message) = event.target(pointer);
         let kind = event.kind.as_str();
         let key = match (&message, event.kind) {
             (Some(m), Kind::Reply) => format!("{kind}:{}:{m}", event.agent),
             _ => format!("{kind}:{}:{}", event.agent, event.key),
         };
-        let id = pointer.n.clone();
         let context = self.context(&event.agent);
         let title = event.shown_title(&context);
         let quiet = event.kind.follows_switch(event.from) && !crate::agent_notify::notifies(&config, &event.agent);
@@ -466,35 +521,16 @@ impl PushService {
         } else {
             None
         };
-        let row = crate::notifications::NewRow {
-            id: &id,
-            agent: &event.agent,
-            kind,
-            thread: thread.as_deref(),
-            message: message.as_deref(),
-            ref_id: event.ref_id.as_deref(),
-            session: event.session.as_deref(),
-            title: &title,
-            text: event.text.as_deref(),
-            state: "open",
-            dedupe: &key,
-            created_at: event.at.as_deref(),
-            push: settled,
-            read: on_screen,
-        };
-        match crate::notifications::insert(&self.store, &row).await {
-            Ok(true) => {}
-            Ok(false) => {
-                tracing::info!(agent = %event.agent, kind = kind, key = %key, "notification already sent");
-                return 0;
-            }
-            Err(exc) => {
-                tracing::error!(exc = %format!("{exc:#}"), "notification not journaled");
-                if event.kind == Kind::Reply && event.message.is_some() {
-                    return 0; // leave the watch unacknowledged, never send a duplicate on resume
-                }
-            }
-        }
+        PreparedNotice { thread, message, title, key, settled, on_screen }
+    }
+
+    // Only the transaction that inserted the journal row may call this.
+    pub(crate) async fn dispatch(&self, event: Event, mut pointer: Pointer, settled: Option<&str>) -> usize {
+        let (thread, message) = event.target(&pointer);
+        let id = pointer.n.clone();
+        let context = self.context(&event.agent);
+        let kind = event.kind.as_str();
+        let threads = crate::threads::upgrade(&self.threads);
         pointer.badge = crate::notifications::unread_total(&self.store).await.unwrap_or(0);
         let built = event.push(&pointer);
         let payload = built.payload;

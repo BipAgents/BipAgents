@@ -259,7 +259,7 @@ struct Inner {
 /// An outbox message's `created_at`, a millisecond after the previous one when two land in the same millisecond.
 /// The apps page with `since=<last created_at>` (strictly after): Python, slower, practically never stores two in one
 /// millisecond; Rust does (two messages stored at once), and the second would never be fetched.
-fn outbox_stamp() -> String {
+pub(crate) fn outbox_stamp() -> String {
     static LAST: std::sync::Mutex<Option<DateTime<Utc>>> = std::sync::Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let mut now = utcnow();

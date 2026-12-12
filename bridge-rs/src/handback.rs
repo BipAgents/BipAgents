@@ -916,6 +916,10 @@ pub fn started_before(lang: &str) -> &'static str {
 /// The agent's turn in the conversation (background_turn.rs), else the template in the Boîte; the message pushed
 /// like any agent message (the journal's rules: not while its conversation is on screen).
 pub async fn deliver(pipeline: &Pipeline, request: &Request) -> Outcome {
+    deliver_reserved(pipeline, request, None).await
+}
+
+pub(crate) async fn deliver_reserved(pipeline: &Pipeline, request: &Request, key: Option<&str>) -> Outcome {
     let agent = &request.agent;
     let mut turn = Turn::new(agent, Kind::Handback, &request.session, request.note.clone());
     turn.max_seconds = request.turn_max;
@@ -954,7 +958,7 @@ pub async fn deliver(pipeline: &Pipeline, request: &Request) -> Outcome {
     };
     let ran = match idle {
         Err(why) => Err(why),
-        Ok(()) => pipeline.run_then(&turn, joined).await.map_err(|why| why.to_string()),
+        Ok(()) => pipeline.run_reserved(&turn, joined, key).await.map_err(|why| why.to_string()),
     };
     let delivered;
     let mut outcome = match ran {

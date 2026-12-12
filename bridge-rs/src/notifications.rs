@@ -178,34 +178,35 @@ pub struct NewRow<'a> {
     pub read: bool,
 }
 
-/// Inserts the row unless its dedupe key is taken: false then (the event was journaled already).
-pub async fn insert(store: &Store, row: &NewRow<'_>) -> anyhow::Result<bool> {
+pub(crate) const INSERT: &str = "INSERT OR IGNORE INTO notifications (id, agent, type, thread_id, message_id, ref_id, session_id, title, \
+             body_key, preview, state, created_at, read_at, push, dedupe_key) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
+
+pub(crate) fn values(row: &NewRow<'_>) -> Vec<Param> {
     // the words only: a reply's files are in its conversation, never its `MEDIA:` lines here (4/11)
     let cut: Option<String> =
         row.text.map(|t| crate::media::without_media_lines(t, |_| true).chars().take(TEXT_MAX).collect());
-    let n = store
-        .run_count(
-            "INSERT OR IGNORE INTO notifications (id, agent, type, thread_id, message_id, ref_id, session_id, title, \
-             body_key, preview, state, created_at, read_at, push, dedupe_key) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            vec![
-                text(row.id),
-                text(row.agent),
-                text(row.kind),
-                opt(row.thread),
-                opt(row.message),
-                opt(row.ref_id),
-                opt(row.session),
-                text(row.title),
-                text(&format!("notif.{}", row.kind)),
-                opt(cut.as_deref()),
-                text(row.state),
-                text(&row.created_at.map_or_else(|| iso(utcnow()), str::to_string)),
-                if row.read { text(&iso(utcnow())) } else { Param::Null },
-                text(row.push.unwrap_or("pending")),
-                text(row.dedupe),
-            ],
-        )
-        .await?;
+    vec![
+        text(row.id),
+        text(row.agent),
+        text(row.kind),
+        opt(row.thread),
+        opt(row.message),
+        opt(row.ref_id),
+        opt(row.session),
+        text(row.title),
+        text(&format!("notif.{}", row.kind)),
+        opt(cut.as_deref()),
+        text(row.state),
+        text(&row.created_at.map_or_else(|| iso(utcnow()), str::to_string)),
+        if row.read { text(&iso(utcnow())) } else { Param::Null },
+        text(row.push.unwrap_or("pending")),
+        text(row.dedupe),
+    ]
+}
+
+/// Inserts the row unless its dedupe key is taken: false then (the event was journaled already).
+pub async fn insert(store: &Store, row: &NewRow<'_>) -> anyhow::Result<bool> {
+    let n = store.run_count(INSERT, values(row)).await?;
     if n > 0 && rand::random::<u8>() == 0 {
         let cutoff = iso(utcnow() - chrono::Duration::days(KEEP_DAYS));
         let _ = store.run_count("DELETE FROM notifications WHERE created_at < ?", vec![text(&cutoff)]).await;
