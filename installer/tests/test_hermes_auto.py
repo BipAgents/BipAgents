@@ -100,6 +100,7 @@ def test_the_migration_turns_it_on_and_says_how_to_turn_it_off(home):
     said = hermes_auto.migrate(Runner(), home)
     assert hermes_auto.enabled() and hermes_auto.is_set()
     assert "bipagents hermes-auto-update off" in said
+    assert "Automatic Hermes updates" in said and "is now updated" not in said
 
 
 def test_the_migration_keeps_a_choice_already_made(home):

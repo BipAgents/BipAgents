@@ -80,13 +80,13 @@ def ask_at_install(ask: Callable[[str, str], str], yes: Callable[[str], bool], i
 def migrate(runner: hermes.Runner, home: Path) -> str:
     """Installs made before 08/12: on (Alex's choice), unless someone already chose."""
     if is_set(home):
-        return f"Hermes updated with BipAgents: {'on' if enabled(home) else 'off'}, as chosen"
+        return f"Automatic Hermes updates with BipAgents: {'on' if enabled(home) else 'off'}, as chosen"
     if refused_fixes():
         choose(False, runner, home)
         return ("Hermes isn't updated by itself with BipAgents: you said no to BipAgents' fixes on it (to have it "
                 f"anyway: {ON_HINT})")
     choose(True, runner, home)
-    return f"Hermes is now updated with BipAgents, to its tested version (to turn it off: {OFF_HINT})"
+    return f"Automatic Hermes updates with BipAgents are now on (to turn them off: {OFF_HINT})"
 
 
 def main(argv: List[str]) -> int:

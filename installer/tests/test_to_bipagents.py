@@ -46,6 +46,56 @@ def test_hermes_own_migration_is_no_change_of_settings():
     assert tb.settings_problems(snap(), snap(config=after)) == []
 
 
+def test_hermes_0236_drops_only_the_empty_providers_default():
+    """On a 1.2 home, Hermes v53 → v56 omits the empty mapping that was its default."""
+    before = CONFIG.replace("_config_version: 50", "_config_version: 53") + "providers: {}\n"
+    after = before.replace("_config_version: 53", "_config_version: 56").replace("providers: {}\n", "")
+    assert tb.settings_problems(snap(config=before), snap(config=after)) == []
+
+
+@pytest.mark.parametrize("entry", ["bipagents-route", "bipagents-thinking", "my-provider"])
+def test_a_provider_reindented_by_hermes_is_unchanged(entry):
+    before = CONFIG + f"""providers:
+  {entry}:
+    api: https://model.example/v1
+    extra_body:
+      provider:
+        order:
+        - entrim
+        - greenpt
+        allow_fallbacks: true
+        data_collection: deny
+        max_retention_days: 0
+"""
+    after = before.replace("        - ", "          - ").replace("deny", "'deny'")
+    assert tb.settings_problems(snap(config=before), snap(config=after)) == []
+    for changed in [after.replace("- entrim\n          - greenpt", "- greenpt\n          - entrim"),
+                    after.replace("true", "1"), after.replace("days: 0", "days: false"),
+                    after.replace("'deny'", "allow"), after.replace("model.example", "other.example"),
+                    after.replace(entry, "other"), after + "  added: {}\n", CONFIG]:
+        assert tb.settings_problems(snap(config=before), snap(config=changed))
+
+
+@pytest.mark.parametrize("old,new", [
+    ("model: {enabled: true}", "model: {enabled: 1}"),
+    ("{}", "providers: {new: {}}"),
+    ("providers: {}", "providers: null"),
+    ("providers: {mine: {}}", "providers: {}"),
+    ("providers: {}", "providers: {new: {}}"),
+    ("agents: [{active: true}]", "agents: [{active: 1}]"),
+    ("limit: 60", 'limit: "60"'),
+    ("limit: 60", "limit: 60.0"),
+    ("a.b: 1", "a: {b: 1}"),
+    ("items: [1, 2]", "items: [2, 1]"),
+    ("items: []", "items: [1]"),
+    ("items: []", "items: {a: 1}"),
+    ("agent: {true: 42}", "agent: {1: 42}"),
+    ("name: Lab", "[]"),
+])
+def test_changed_yaml_values_or_types_are_rejected(old, new):
+    assert tb.settings_problems(snap(config=old), snap(config=new))
+
+
 def test_settings_hermes_own_migrations_retire_are_no_problem():
     """Hermes v0.23.1's config v52 drops browser.backend / browser.extension_control, v53 lowers an
     agent.clarify_timeout of 3600 to 90 (release bench 11/11: the move rolled back on « extension_control.enabled
@@ -85,11 +135,12 @@ def test_a_changed_model_or_key_or_memory_is_a_problem():
     assert tb.settings_problems(snap(), snap(config=lost)) == [".hermes: setting agent.max_turns is gone"]
 
 
-def test_the_model_section_is_compared_as_written():
+def test_only_the_yaml_values_matter_even_for_the_model():
     reordered = CONFIG.replace("  default: qwen3-30b-local\n  base_url: http://192.168.50.10:8080/v1\n",
-                               "  base_url: http://192.168.50.10:8080/v1\n  default: qwen3-30b-local\n")
-    assert tb._section(CONFIG, "model").startswith("model:\n  provider: custom")
-    assert tb.settings_problems(snap(), snap(config=reordered)) == [".hermes: config.yaml's « model » changed"]
+                               '  base_url: http://192.168.50.10:8080/v1\n  default: "qwen3-30b-local"  # same model\n')
+    reordered = reordered.replace("  skin: default", "  skin: 'default'")
+    assert tb.settings_problems(snap(), snap(config=reordered)) == []
+    assert tb.settings_problems(snap(), snap(config=reordered.replace("provider: custom", "provider: other")))
 
 
 def test_lost_conversations_are_a_problem():
