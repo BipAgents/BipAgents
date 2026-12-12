@@ -21,6 +21,20 @@ def trace_writes(db, tables):
                        f"BEGIN INSERT INTO probe_writes VALUES('{table}.{event}'); END")
 
 
+def trace_dispatch(db):
+    db.execute("CREATE TABLE probe_dispatch(phase, uid, run, target, session, generation)")
+    for event, ref in [("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")]:
+        db.execute(f"""CREATE TRIGGER probe_phase_{event} AFTER {event} ON lab_dispatch BEGIN
+            INSERT INTO probe_dispatch VALUES({ref}.phase, {ref}.message_uid,
+                (SELECT run_id FROM lab_requests WHERE agent={ref}.agent AND client_id={ref}.client_id),
+                {ref}.target_run, {ref}.session_id, {ref}.generation);
+            END""")
+    db.execute("""CREATE TRIGGER probe_credit AFTER UPDATE ON lab_agent_clock BEGIN
+        INSERT INTO probe_writes VALUES(printf('clock %s tick=%d writes=%d run=%s',
+            NEW.agent,NEW.tick,NEW.turn_writes,NEW.turn_run));
+        END""")
+
+
 @pytest.mark.parametrize("edit", [False, True], ids=["append", "concurrent-old-edit"])
 def test_private_text_turn_on_paged_thread(bridges, edit):
     entered, release = threading.Event(), threading.Event()
@@ -69,12 +83,15 @@ def test_private_text_turn_on_paged_thread(bridges, edit):
             trace_writes(db, ["messages", "sessions"])
         with closing(b.db()) as db, db:
             trace_writes(db, ["lab_requests", "thread_sends", "thread_files", "threads", "thread_segments",
-                              "notifications", "turn_times", "thread_instant", "outbox", "lab_deletions"])
+                              "notifications", "turn_times", "thread_instant", "outbox", "lab_deletions", "lab_dispatch"])
+            trace_dispatch(db)
 
         def clocks():
             with closing(sqlite3.connect(profile)) as db, closing(b.db()) as store:
                 for source in (db, store):
                     print("writes", [op for op, in source.execute("SELECT op FROM probe_writes ORDER BY rowid")])
+                print("phase uid run target session generation",
+                      store.execute("SELECT * FROM probe_dispatch ORDER BY rowid").fetchall(), flush=True)
                 return (db.execute("SELECT * FROM lab_clock").fetchone(),
                         store.execute("SELECT * FROM lab_agent_clock WHERE agent="
                                       "(SELECT agent FROM threads WHERE id=?)", (thread,)).fetchone())
@@ -107,6 +124,16 @@ def test_private_text_turn_on_paged_thread(bridges, edit):
         assert wait_until(lambda: finished(run, initial["thread"]["version"] + 2), timeout=15)
         assert len(calls) == 2 and len(journal(b)) == 2
         print("after", clocks())
+        uid = sent.json()["message_id"].removeprefix("m_")
+        with closing(b.db()) as db:
+            assert db.execute("SELECT * FROM probe_dispatch ORDER BY rowid").fetchall() == [
+                ("accepted", uid, None, None, sid, 0),
+                ("reserved", uid, run, None, sid, 0),
+                ("started", uid, run, None, sid, 0),
+            ]
+            assert db.execute("SELECT turn_start+turn_writes=tick, turn_user, turn_run, turn_bumps "
+                              "FROM lab_agent_clock WHERE agent=?", (AGENT,)).fetchone() == (
+                                  1, sent.json()["message_id"], run, 2)
         delta = get(b, changes, since=initial["sync_cursor"], compact=1)
         assert not delta["reset"] and not delta.get("unchanged") and not delta["read_only"]
         assert delta["sync_cursor"] != initial["sync_cursor"] and delta["version"] > initial["version"]

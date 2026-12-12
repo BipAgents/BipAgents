@@ -591,6 +591,11 @@ mod tests {
         let db = Connection::open(&path).unwrap();
         fixture(&db);
         accept(&db, "first");
+        db.execute(
+            "UPDATE lab_agent_clock SET turn_start=tick-3,turn_writes=3,turn_thread='t',turn_user='m_msg_first'",
+            [],
+        )
+        .unwrap();
         drop(db);
         let mut db = Connection::open(&path).unwrap();
         let original = reserve_one(&mut db, "first").unwrap();
@@ -617,6 +622,14 @@ mod tests {
         let mut db = Connection::open(&path).unwrap();
         assert!(reserve_one(&mut db, "first").is_err());
         assert!(!start(&mut db, "first", &original));
+        let credited: bool = db
+            .query_row(
+                "SELECT turn_writes=6 AND tick=turn_start+6 AND turn_run=? FROM lab_agent_clock WHERE agent='vie'",
+                [&original.1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(credited);
     }
     #[test]
     fn order_generation_scope_cancellation_and_missing_marker() {
