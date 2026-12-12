@@ -537,6 +537,13 @@ impl HermesError {
     }
 }
 
+/// A chat's temporary name can be replaced. A named background turn already has its title.
+#[derive(Clone, Copy)]
+pub(crate) enum TitleSource {
+    Api,
+    Work,
+}
+
 /// Numbers tried past the last one known (`create_numbered_session`) before a random mark is used instead.
 const NUMBERED_TRIES: u32 = 64;
 
@@ -1020,8 +1027,17 @@ impl HermesClient {
 
     /// `POST /api/sessions`: the new session's id.
     pub async fn create_session(&self, agent: &AgentConfig, title: &str) -> Result<String, HermesError> {
+        self.create_session_with_source(agent, title, TitleSource::Api).await
+    }
+
+    async fn create_session_with_source(
+        &self,
+        agent: &AgentConfig,
+        title: &str,
+        source: TitleSource,
+    ) -> Result<String, HermesError> {
         if let Some(rt) = self.rust_for(agent) {
-            return rt.create_session(agent, title);
+            return rt.create_session_with_source(agent, title, source);
         }
         let data =
             self.send(agent, reqwest::Method::POST, "/api/sessions", Some(json!({"title": title})), 15.0).await?;
@@ -1047,11 +1063,21 @@ impl HermesClient {
         key: &str,
         named: impl Fn(u32) -> String,
     ) -> Result<String, HermesError> {
+        self.create_numbered_session_with_source(agent, key, named, TitleSource::Api).await
+    }
+
+    pub(crate) async fn create_numbered_session_with_source(
+        &self,
+        agent: &AgentConfig,
+        key: &str,
+        named: impl Fn(u32) -> String,
+        source: TitleSource,
+    ) -> Result<String, HermesError> {
         let slot = (agent.name.clone(), key.to_string());
         let from = numbered().lock().unwrap_or_else(|e| e.into_inner()).get(&slot).map_or(1, |n| n + 1);
         let mut refused = None;
         for n in (1..2).chain(from.max(2)..from.max(2) + NUMBERED_TRIES) {
-            match self.create_session(agent, &named(n)).await {
+            match self.create_session_with_source(agent, &named(n), source).await {
                 Ok(session) => {
                     if n > 1 {
                         numbered().lock().unwrap_or_else(|e| e.into_inner()).insert(slot, n);
@@ -1064,7 +1090,7 @@ impl HermesClient {
         }
         for _ in 0..3 {
             let mark = uuid::Uuid::new_v4().simple().to_string();
-            match self.create_session(agent, &format!("{} · {}", named(1), &mark[..6])).await {
+            match self.create_session_with_source(agent, &format!("{} · {}", named(1), &mark[..6]), source).await {
                 Err(exc) if exc.title_taken() => refused = Some(exc),
                 made => return made,
             }

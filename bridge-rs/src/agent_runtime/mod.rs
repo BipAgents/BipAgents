@@ -836,6 +836,15 @@ impl RustAgentRuntime {
     }
 
     pub fn create_session(&self, agent: &AgentConfig, title: &str) -> Result<String, HermesError> {
+        self.create_session_with_source(agent, title, crate::hermes::TitleSource::Api)
+    }
+
+    pub(crate) fn create_session_with_source(
+        &self,
+        agent: &AgentConfig,
+        title: &str,
+        source: crate::hermes::TitleSource,
+    ) -> Result<String, HermesError> {
         let db = self.db_for(agent)?;
         let cfg = self.config.get();
         if db.is_read_only() {
@@ -846,7 +855,7 @@ impl RustAgentRuntime {
             return Err(HermesError::http(423, notice));
         }
         let prof = load_profile(&cfg, agent);
-        db.create_session_for(title, &prof.hermes_profile_name, Some(&prof.model.model), prof.coexist_hermes)
+        db.create_session_with_source(title, &prof.hermes_profile_name, Some(&prof.model.model), prof.coexist_hermes, source)
             .map_err(|e| HermesError::http(400, e))
     }
 
