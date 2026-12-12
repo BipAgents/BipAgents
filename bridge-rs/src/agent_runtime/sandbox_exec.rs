@@ -410,11 +410,15 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
         .docker_volumes
         .iter()
         .any(|v| v.split(':').nth(1).is_some_and(|dst| dst == "/workspace"));
+    // On SELinux the per-agent bind mount must carry this container's
+    // private label. Only relabel the bridge-owned workspace, never the
+    // person's Hermes profile or any volume mounted by hand.
+    let workspace_access = if cfg!(target_os = "linux") && profile.coexist_hermes { "rw,Z" } else { "rw" };
     if !has_workspace_mount {
-        start.args(["-v", &format!("{}:/workspace:rw", profile.terminal.cwd.display())]);
+        start.args(["-v", &format!("{}:/workspace:{workspace_access}", profile.terminal.cwd.display())]);
     }
     if profile.outbox_alias() {
-        start.args(["-v", &format!("{}:/envoi:rw", profile.terminal.cwd.display())]);
+        start.args(["-v", &format!("{}:/envoi:{workspace_access}", profile.terminal.cwd.display())]);
     }
     start.args(["-w", "/workspace"]);
     for vol in &profile.terminal.docker_volumes {
