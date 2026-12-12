@@ -1271,3 +1271,434 @@ def test_the_seat_agent_adds_what_a_move_runs_to_older_servers(tmp_path):
     have.discard("apt-get")
     have.discard("rsync")
     assert not agent.move_tools(runner, which) and ran == []                     # no apt-get: said, nothing run
+
+
+def test_the_seat_agent_reports_rust_engine_health_for_1_3_waves(tmp_path, monkeypatch):
+    """N14 (1.2.2 -> 1.3 first wave): the 1.2.2 seat agent already reads Rust places' `/health` so the guichet sees
+    `engine: "rust"`, `engine_ok`, `engine_checked_at`, and `hermes: True` while Hermes gateways are stopped."""
+    import http.server
+    import json
+    import threading
+    import types
+
+    agent = _seat_agent()
+    payload = {"ok": True, "engine": "rust", "engine_ready": True, "engine_checked_at": 1700000123.0}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        rust_home = tmp_path / "bip"
+        (rust_home / ".config" / "bipagents").mkdir(parents=True)
+        (rust_home / ".config" / "bipagents" / "bridge.toml").write_text(
+            f"port = {port}\n[hermes]\nrust_agent = true\n", encoding="utf-8"
+        )
+        hermes_home = tmp_path / "bip2"
+        (hermes_home / ".config" / "bipagents").mkdir(parents=True)
+        (hermes_home / ".config" / "bipagents" / "bridge.toml").write_text(
+            "port = 8643\n[hermes]\nrust_agent = false\n", encoding="utf-8"
+        )
+
+        entries = {
+            "bip": types.SimpleNamespace(pw_dir=str(rust_home), pw_uid=1001, pw_gid=1001),
+            "bip2": types.SimpleNamespace(pw_dir=str(hermes_home), pw_uid=1002, pw_gid=1002),
+        }
+
+        def fake_getpwnam(name):
+            if name not in entries:
+                raise KeyError(name)
+            return entries[name]
+
+        monkeypatch.setattr(agent.pwd, "getpwnam", fake_getpwnam)
+        monkeypatch.setattr(agent, "door_open", lambda p: True)
+        monkeypatch.setattr(agent, "version", lambda h: "0123456789ab")
+        monkeypatch.setattr(agent, "last_backup", lambda u: None)
+        monkeypatch.setattr(agent, "locked", lambda h: False)
+        monkeypatch.setattr(agent, "used", lambda h: None)
+        monkeypatch.setattr(agent, "cards_seen", lambda h, u: None)
+        monkeypatch.setattr(agent, "vault_done_of", lambda n: None)
+        monkeypatch.setattr(agent, "vault_state", lambda h: {})
+        monkeypatch.setattr(agent, "vault_failed", lambda h: None)
+        monkeypatch.setattr(agent, "vault_key_service", lambda h: None)
+        # Rust place has bipbridge running and NO hermes gateway; Hermes place has hermes gateway running.
+        monkeypatch.setattr(
+            agent,
+            "running",
+            lambda uid, names: (uid == 1001 and "bipbridge" in names) or (uid == 1002 and "hermes" in names),
+        )
+
+        seats = agent.health()
+        assert seats["1"]["engine"] == "rust"
+        assert seats["1"]["engine_ok"] is True
+        assert seats["1"]["hermes"] is True
+        assert seats["1"]["engine_checked_at"] == 1700000123.0
+        assert "engine" not in seats["2"]
+        assert seats["2"]["hermes"] is True
+        assert "engine_ok" not in seats["2"]
+
+        payload["engine_ready"] = False
+        seats_down = agent.health()
+        assert seats_down["1"]["engine"] == "rust"
+        assert seats_down["1"]["engine_ok"] is False
+        assert seats_down["1"]["hermes"] is False
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_the_seat_agent_ignores_recent_switching_and_picks_newer_fallback(tmp_path):
+    """N13 + N5: a recent `switching` state (or held update.lock) is not reported as failed, and a newer
+    `_rust_switch_fallback` in migrations.json overrides a stale rust-switch.json."""
+    import fcntl
+    import json
+    import time
+
+    agent = _seat_agent()
+    now = time.time()
+    state = tmp_path / agent.RUST_SWITCH_STATE
+    state.parent.mkdir(parents=True)
+
+    # N13: recent `switching` (< 300 s) is an active switch, not a failure
+    state.write_text(json.dumps({"state": "switching", "phase": "switching", "at": now - 60}))
+    assert agent.rust_switch_beat_fields(str(tmp_path), now=now) == {}
+
+    # N13: stale `switching` (> 300 s) WITH held update.lock is still in progress
+    state.write_text(json.dumps({"state": "switching", "phase": "switching", "at": now - 600}))
+    lock = tmp_path / agent.RUST_SWITCH_LOCK
+    lock.write_text("")
+    with open(lock, "r+") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            assert agent.rust_switch_beat_fields(str(tmp_path), now=now) == {}
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    # N13: stale `switching` (> 300 s) and lock free IS reported as interrupted
+    fields = agent.rust_switch_beat_fields(str(tmp_path), now=now)
+    assert fields.get("rust_switch_failed") == "switching: interrupted before verification"
+
+    # N5: newer fallback in migrations.json overrides stale rust-switch.json
+    state.write_text(json.dumps({"state": "ok", "at": 10}))
+    mig = tmp_path / agent.MIGRATIONS_STATE
+    mig.parent.mkdir(parents=True, exist_ok=True)
+    mig.write_text(json.dumps({
+        "done": [],
+        "_rust_switch_fallback": {"state": "failed", "error": "verify: engine dead", "at": 20, "rolled_back": True},
+    }))
+    fb_fields = agent.rust_switch_beat_fields(str(tmp_path), now=now)
+    assert fb_fields == {
+        "rust_switch_failed": "verify: engine dead",
+        "rust_switch_at": 20.0,
+        "rust_rolled_back": True,
+    }
+
+    # Newer primary rust-switch.json overrides older fallback
+    state.write_text(json.dumps({"state": "ok", "at": 30}))
+    assert agent.rust_switch_beat_fields(str(tmp_path), now=now) == {}
+
+    # N5 tie-break: same integer second between switching and fallback picks fallback
+    state.write_text(json.dumps({"state": "switching", "phase": "switching", "at": 20}))
+    fb_tie = agent.rust_switch_beat_fields(str(tmp_path), now=now)
+    assert fb_tie["rust_switch_failed"] == "verify: engine dead"
+
+
+def test_seat_agent_hermes_beat_skips_health_and_rust_tolerates_transient_slow_health(tmp_path, monkeypatch):
+    """S1 + Hermes untouched + S2:
+    1. A Hermes seat (rust_agent=false or unreadable bridge.toml) never calls /health and keeps the 1.2.2 beat shape.
+    2. A Rust seat whose /health fails transiently on the first try succeeds on retry.
+    3. A Rust seat whose /health times out on a beat after a healthy beat keeps its cached healthy checked_at
+       instead of flapping down immediately (Guichet enforces ENGINE_FRESH=600s); explicit engine_ready=false
+       or stopped bipbridge still reports down immediately."""
+    import io
+    import json
+
+    agent = _seat_agent()
+    hermes_home = tmp_path / "bip_hermes"
+    (hermes_home / ".config" / "bipagents").mkdir(parents=True)
+    (hermes_home / ".config" / "bipagents" / "bridge.toml").write_text("port = 8643\n[hermes]\nrust_agent = false\n")
+
+    unreadable_home = tmp_path / "bip_unreadable"
+    (unreadable_home / ".config" / "bipagents").mkdir(parents=True)
+    # No bridge.toml at all (S2: must never fall back to 127.0.0.1:8643)
+
+    rust_home = tmp_path / "bip_rust"
+    (rust_home / ".config" / "bipagents").mkdir(parents=True)
+    (rust_home / ".config" / "bipagents" / "bridge.toml").write_text("host = \"127.0.0.1\"\nport = 8777\n[hermes]\nrust_agent = true\n")
+
+    calls = []
+    mode = {"state": "ok"}
+
+    class FakeResp:
+        status = 200
+        def __init__(self, body):
+            self._buf = io.BytesIO(json.dumps(body).encode("utf-8"))
+        def read(self, n=-1):
+            return self._buf.read(n)
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(url, timeout=0):
+        calls.append((url, timeout))
+        if mode["state"] == "flaky_once":
+            mode["state"] = "ok"
+            raise TimeoutError("slow /health")
+        if mode["state"] == "timeout":
+            raise TimeoutError("slow /health")
+        if mode["state"] == "unhealthy":
+            return FakeResp({"ok": True, "engine": "rust", "engine_ready": False, "engine_checked_at": 1700000500.0})
+        return FakeResp({"ok": True, "engine": "rust", "engine_ready": True, "engine_checked_at": 1700000200.0})
+
+    monkeypatch.setattr(agent.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(agent, "running", lambda uid, names: True)
+    monkeypatch.setattr(agent.time, "sleep", lambda s: None)
+
+    # 1. Hermes seat & unreadable bridge.toml: ZERO /health calls
+    assert agent._bridge_engine_health(str(hermes_home), 1001) == ("hermes", None, None)
+    assert agent._bridge_engine_health(str(unreadable_home), 1002) == ("hermes", None, None)
+    assert calls == [], f"unexpected /health calls for Hermes seats: {calls}"
+
+    # 2. Rust seat: healthy beat populates cache, timeout >= 6s
+    assert agent._bridge_engine_health(str(rust_home), 1003) == ("rust", True, 1700000200.0)
+    assert calls[-1][0] == "http://127.0.0.1:8777/health"
+    assert calls[-1][1] >= 6
+
+    # 3. Single transient timeout retries and succeeds
+    mode["state"] = "flaky_once"
+    assert agent._bridge_engine_health(str(rust_home), 1003) == ("rust", True, 1700000200.0)
+
+    # 4. Both attempts time out while bipbridge still runs -> returns cached healthy checked_at (S1)
+    mode["state"] = "timeout"
+    assert agent._bridge_engine_health(str(rust_home), 1003) == ("rust", True, 1700000200.0)
+
+    # 5. Explicit engine_ready=false clears cache and reports down immediately
+    mode["state"] = "unhealthy"
+    assert agent._bridge_engine_health(str(rust_home), 1003) == ("rust", False, 1700000500.0)
+
+    # 6. Stopped bipbridge reports down immediately
+    mode["state"] = "ok"
+    assert agent._bridge_engine_health(str(rust_home), 1003) == ("rust", True, 1700000200.0)
+    monkeypatch.setattr(agent, "running", lambda uid, names: False)
+    assert agent._bridge_engine_health(str(rust_home), 1003) == ("rust", False, None)
+
+
+def test_b2_ensure_shared_search_installs_before_pretest_and_wave(tmp_path, monkeypatch):
+    """B2 (11-12h): 1.2.2 seat-agent installs server-wide SearXNG once a 1.3 checkout carries bipinstall/search.py."""
+    agent = _seat_agent()
+    unit = tmp_path / "bipagents-search.service"
+    repo_12 = tmp_path / "repo12"
+    repo_13 = tmp_path / "repo13"
+    (repo_12 / "installer" / "bipinstall").mkdir(parents=True)
+    (repo_13 / "installer" / "bipinstall").mkdir(parents=True)
+    (repo_13 / "installer" / "bipinstall" / "search.py").write_text("# search\n", encoding="utf-8")
+
+    monkeypatch.setattr(agent, "PRETEST_REPO", str(repo_12))
+    monkeypatch.setattr(agent, "SHARED_REPO", str(repo_12))
+    calls = []
+
+    class FakeDone:
+        returncode = 0
+
+    def fake_run(cmd, **kw):
+        calls.append((cmd, kw.get("cwd")))
+        return FakeDone()
+
+    # 1.2 checkout without search.py -> safe no-op
+    assert agent.ensure_shared_search(repo=str(repo_12), runner=fake_run, unit_path=str(unit)) is False
+    assert calls == []
+
+    # 1.3 pretest/wave checkout with search.py -> runs bipinstall.search ensure --system
+    log_file = tmp_path / "search.log"
+    orig_open = open
+    monkeypatch.setattr(
+        "builtins.open",
+        lambda path, mode="r", *a, **kw: orig_open(log_file if path == "/var/log/bipagents-search.log" else path, mode, *a, **kw),
+    )
+    assert agent.ensure_shared_search(repo=str(repo_13), runner=fake_run, unit_path=str(unit)) is True
+    assert calls == [(["python3", "-m", "bipinstall.search", "ensure", "--system"], str(repo_13))]
+
+    # Once systemd unit exists -> fast no-op
+    unit.write_text("[Unit]\n", encoding="utf-8")
+    assert agent.ensure_shared_search(repo=str(repo_13), runner=fake_run, unit_path=str(unit)) is False
+    assert len(calls) == 1
+
+
+def test_s1_bis_last_rust_health_persists_across_oneshot_rounds(tmp_path, monkeypatch):
+    """S1-bis: last healthy engine_checked_at persists on disk across separate seat-agent rounds,
+    while a genuinely closed port (ConnectionRefused) or stopped bridge still reports down immediately."""
+    import http.server
+    import threading
+    import time
+
+    state = {"delay": 0.0}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            time.sleep(state["delay"])
+            body = json.dumps({"ok": True, "engine": "rust", "engine_ready": True,
+                               "engine_checked_at": 1700000200.0}).encode()
+            try:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except OSError:
+                pass
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        home = tmp_path / "bip1"
+        (home / ".config" / "bipagents").mkdir(parents=True)
+        (home / ".config" / "bipagents" / "bridge.toml").write_text(
+            f'host = "127.0.0.1"\nport = {srv.server_address[1]}\n[hermes]\nrust_agent = true\n',
+            encoding="utf-8",
+        )
+        cache_file = str(tmp_path / "rust-health.json")
+
+        # Round 1: healthy check writes disk cache.
+        r1 = _seat_agent()
+        monkeypatch.setattr(r1, "running", lambda uid, names: True)
+        monkeypatch.setattr(r1, "RUST_HEALTH_TIMEOUT", 0.3)
+        assert r1._bridge_engine_health(str(home), 1001, state_path=cache_file) == ("rust", True, 1700000200.0)
+
+        # Round 2 (fresh module = fresh oneshot process): /health times out while bridge runs -> uses disk cache!
+        state["delay"] = 0.6
+        r2 = _seat_agent()
+        monkeypatch.setattr(r2, "running", lambda uid, names: True)
+        monkeypatch.setattr(r2, "RUST_HEALTH_TIMEOUT", 0.2)
+        assert r2._bridge_engine_health(str(home), 1001, state_path=cache_file) == ("rust", True, 1700000200.0)
+    finally:
+        port = srv.server_address[1]
+        srv.shutdown()
+        srv.server_close()
+
+    # Round 3: port actually closed (ConnectionRefused) -> MUST report down immediately & clear cache!
+    r3 = _seat_agent()
+    monkeypatch.setattr(r3, "running", lambda uid, names: True)
+    assert r3._bridge_engine_health(str(home), 1001, state_path=cache_file) == ("rust", False, None)
+
+
+def test_shared_search_round_checks_every_seat_after_a_hermes_place(tmp_path, monkeypatch):
+    """The periodic search check sees a Rust place or a switch even when the first place runs Hermes."""
+    from types import SimpleNamespace
+
+    agent = _seat_agent()
+    homes = {agent.account(n): tmp_path / f"seat{n}" for n in (1, 2)}
+    monkeypatch.setattr(agent.pwd, "getpwnam", lambda user: SimpleNamespace(pw_dir=str(homes[user])))
+    for home in homes.values():
+        folder = home / ".config" / "bipagents"
+        folder.mkdir(parents=True)
+        (folder / "bridge.toml").write_text("[hermes]\nrust_agent = false\n")
+    second = homes[agent.account(2)]
+    config = second / ".config" / "bipagents" / "bridge.toml"
+    config.write_text("[hermes]\nrust_agent = true\n")
+    assert agent._any_rust_place_or_switch() is True
+    config.write_text("[hermes]\nrust_agent = false\n")
+    assert agent._any_rust_place_or_switch() is False
+
+    record = second / agent.RUST_SWITCH_STATE
+    record.parent.mkdir(parents=True)
+    record.write_text(json.dumps({"state": "switching", "at": 100}))
+    assert agent._any_rust_place_or_switch() is True
+    # A newer fallback record supersedes the stale switch in progress.
+    migrations = second / agent.MIGRATIONS_STATE
+    migrations.parent.mkdir(parents=True)
+    migrations.write_text(json.dumps({"_rust_switch_fallback": {"state": "failed", "at": 200}}))
+    assert agent._any_rust_place_or_switch() is False
+
+
+def test_b2_backoff_and_d3_ignore_leftover_pretest_repo(tmp_path, monkeypatch):
+    """B2/D1 backoff (1 h on periodic failure; force=True always retries) + D3 (never fall back to PRETEST_REPO)."""
+    agent = _seat_agent()
+    shared = tmp_path / "repo"
+    pre = tmp_path / "repo-pretest"
+    (shared / "installer" / "bipinstall").mkdir(parents=True)
+    (pre / "installer" / "bipinstall").mkdir(parents=True)
+    (pre / "installer" / "bipinstall" / "search.py").write_text("# 1.3 pretest\n", encoding="utf-8")
+    monkeypatch.setattr(agent, "SHARED_REPO", str(shared))
+    monkeypatch.setattr(agent, "PRETEST_REPO", str(pre))
+
+    log_file = tmp_path / "search.log"
+    state_file = str(tmp_path / "search-state.json")
+    unit = str(tmp_path / "unit")
+    orig_open = open
+    monkeypatch.setattr(
+        "builtins.open",
+        lambda path, mode="r", *a, **kw: orig_open(log_file if path == "/var/log/bipagents-search.log" else path, mode, *a, **kw),
+    )
+
+    calls = []
+
+    class Failed:
+        returncode = 1
+
+    # D3: leftover 1.3 PRETEST_REPO MUST NOT trigger install when checking SHARED_REPO (1.2.2)
+    assert agent.ensure_shared_search(
+        repo=str(shared),
+        runner=lambda cmd, **k: (calls.append(k["cwd"]), Failed())[1],
+        unit_path=unit,
+        state_path=state_file,
+    ) is False
+    assert calls == []
+
+    # B2: when SHARED_REPO is 1.3 and install fails, periodic retries (force=False) back off for 1 hour;
+    # explicit wave/pretest orders (force=True) still retry immediately.
+    (shared / "installer" / "bipinstall" / "search.py").write_text("# 1.3\n", encoding="utf-8")
+    assert agent.ensure_shared_search(
+        repo=str(shared),
+        runner=lambda cmd, **k: (calls.append(k["cwd"]), Failed())[1],
+        unit_path=unit,
+        force=False,
+        state_path=state_file,
+        now=1000.0,
+    ) is False
+    assert len(calls) == 1
+    # 2 minutes later: skipped by 1-hour backoff!
+    assert agent.ensure_shared_search(
+        repo=str(shared),
+        runner=lambda cmd, **k: (calls.append(k["cwd"]), Failed())[1],
+        unit_path=unit,
+        force=False,
+        state_path=state_file,
+        now=1120.0,
+    ) is False
+    assert len(calls) == 1
+    # Explicit wave order (force=True): retries immediately despite backoff!
+    assert agent.ensure_shared_search(
+        repo=str(shared),
+        runner=lambda cmd, **k: (calls.append(k["cwd"]), Failed())[1],
+        unit_path=unit,
+        force=True,
+        state_path=state_file,
+        now=1120.0,
+    ) is False
+    assert len(calls) == 2
+    # After 1 hour (3601 s later): periodic retry runs again!
+    assert agent.ensure_shared_search(
+        repo=str(shared),
+        runner=lambda cmd, **k: (calls.append(k["cwd"]), Failed())[1],
+        unit_path=unit,
+        force=False,
+        state_path=state_file,
+        now=4721.0,
+    ) is False
+    assert len(calls) == 3
+
