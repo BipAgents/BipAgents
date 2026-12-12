@@ -10,14 +10,14 @@
 //! - `instructions_as_note`: moves run `instructions` out of the system prompt into user `api_content` (patch 0023).
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
 
 use chrono::Utc;
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 
 use super::profile::{load_skills, read_memory_entries, LoadedProfile, SkillMeta};
+
+mod daily_cache;
 
 /// Constant date/time guidance (patch 0015): never puts today's date in the system prompt so the prefix stays
 /// byte-identical across days; the bridge prepends `<!--bip:now ...-->` to each user message.
@@ -228,55 +228,6 @@ impl DailyPromptSnapshot {
     }
 }
 
-fn load_or_refresh_daily_snapshot(
-    profile_dir: &Path,
-    day: &str,
-    live_memory: &[String],
-    live_user: &[String],
-) -> DailyPromptSnapshot {
-    let snap_path = profile_dir.join("memories").join(".prompt-day.json");
-    let cached = std::fs::read_to_string(&snap_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<DailyPromptSnapshot>(&raw).ok())
-        .filter(|snap| snap.day == day);
-    let fresh = if let Some(mut snap) = cached {
-        // Remove only revoked entries. Never promote unrelated additions into
-        // the cached prefix early, even when both edits happened together.
-        let prior = snap.memory.len() + snap.user.len();
-        snap.memory.retain(|e| live_memory.contains(e));
-        snap.user.retain(|e| live_user.contains(e));
-        if snap.memory.len() + snap.user.len() == prior {
-            return snap;
-        }
-        snap
-    } else {
-        DailyPromptSnapshot { day: day.to_string(), memory: live_memory.to_vec(), user: live_user.to_vec() }
-    };
-    // One warning per profile and outage, rearmed by a successful save.
-    // Log only a fixed stage name. Neither the path nor the I/O error is public.
-    static FAILED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
-    let save = || {
-        let directory = profile_dir.join("memories");
-        std::fs::create_dir_all(&directory).map_err(|_| "create")?;
-        let text = serde_json::to_string_pretty(&fresh).map_err(|_| "encode")?;
-        let tmp = directory.join(".prompt-day.json.tmp");
-        crate::py::write_with_mode(&tmp.to_string_lossy(), text.as_bytes(), 0o600).map_err(|_| "write")?;
-        std::fs::rename(tmp, &snap_path).map_err(|_| "rename")
-    };
-    let result = save();
-    let mut failed = FAILED.lock().unwrap_or_else(|e| e.into_inner());
-    match result {
-        Ok(()) => {
-            failed.remove(profile_dir);
-        }
-        Err(stage) if failed.insert(profile_dir.to_owned()) => {
-            tracing::warn!(stage, "could not save daily memory cache");
-        }
-        Err(_) => {}
-    }
-    fresh
-}
-
 fn render_skills_index(skills: &[SkillMeta], compact_categories: &HashSet<String>) -> Option<String> {
     if skills.is_empty() {
         return None;
@@ -435,18 +386,13 @@ pub fn build_prompt(
     }
 
     // Tier 3: Daily-frozen memory snapshot (patch 0023); guest turns strip USER.md & diff notes (patch 0018).
-    let DailyPromptSnapshot { day, memory: live_memory, user: live_user } =
-        DailyPromptSnapshot::read(profile, guest_turn);
-    let snap = if guest_turn {
-        DailyPromptSnapshot { day: day.clone(), memory: live_memory.clone(), user: Vec::new() }
+    let (live, snap) = if guest_turn {
+        let live = DailyPromptSnapshot::read(profile, true);
+        (live.clone(), live)
     } else {
-        let snapshot_root = if profile.coexist_hermes {
-            profile.data_dir.join("prompt-cache").join(hex::encode(&profile.agent_name))
-        } else {
-            profile.profile_dir.clone()
-        };
-        load_or_refresh_daily_snapshot(&snapshot_root, &day, &live_memory, &live_user)
+        daily_cache::load(profile)
     };
+    let DailyPromptSnapshot { day, memory: live_memory, user: live_user } = live;
 
     // A-1 / B5 / C3: Trust the cohabitation baseline (all entries present at switch/init time, including 1.2)
     // plus entries authored by BipAgents since 1.3 (`coexist-authored/<agent>.json`).

@@ -87,6 +87,8 @@ def test_removed_memory_is_not_sent_again(bridges, kind, operation):
         update([old, added, extra])
         added_twice = ask("another")[0]["messages"]
         assert added_twice[:len(added_once)] == added_once
+        # Pure additions must not rewrite even an equivalent snapshot.
+        assert snapshot.read_bytes() == obsolete
         checked = []
         if operation in ("tool", "wrapped"):
             action = via_tool([{"action": "remove", "old_text": x} for x in (old, added)])
@@ -148,7 +150,6 @@ def test_daily_memory_cache_warns_once_per_failure_until_it_recovers(bridges):
         folder = root / "memories"
         source = folder / "USER.md"
         snapshot = folder / ".prompt-day.json"
-        temporary = folder / ".prompt-day.json.tmp"
         marker = "Fictif8127"
         thread = b.get("/v1/threads/main", headers=AUTH, params={"agent": "wellness"}).json()["id"]
 
@@ -162,22 +163,34 @@ def test_daily_memory_cache_warns_once_per_failure_until_it_recovers(bridges):
         source.write_text(marker)
         assert marker in str(ask("start"))
         source.write_text("")
-        for stage, obstacle in (("write", temporary), ("rename", snapshot), ("create", folder)):
-            if stage == "rename":
+        mode = folder.stat().st_mode & 0o777
+        for stage in ("write", "rename", "create"):
+            if stage == "write":
+                # Real failure for an unprivileged bridge. Creation and unlink
+                # fail, but the existing private snapshot remains writable.
+                assert marker in snapshot.read_text()
+                folder.chmod(0o555)
+            elif stage == "rename":
                 snapshot.unlink()
-            if stage == "create":
+                snapshot.mkdir()
+            else:
                 # A regular file prevents creation of the cache directory.
                 snapshot.unlink()
                 folder.rename(root / "held-memories")
                 folder.touch()
-            else:
-                obstacle.mkdir()
-            for attempt in ("first", "repeat"):
-                assert marker not in str(ask(stage + attempt))
-            if stage == "create":
-                folder.unlink()
-            else:
-                obstacle.rmdir()
+            try:
+                for attempt in ("first", "repeat"):
+                    assert marker not in str(ask(stage + attempt))
+                    if stage == "write":
+                        assert snapshot.read_bytes() == b""  # cache miss for Hermes 0023
+            finally:
+                if stage == "write":
+                    folder.chmod(mode)
+                elif stage == "create":
+                    folder.unlink()
+                    (root / "held-memories").rename(folder)
+                else:
+                    snapshot.rmdir()
             assert marker not in str(ask(stage + "recover"))
             assert marker not in snapshot.read_text()
 
@@ -188,6 +201,99 @@ def test_daily_memory_cache_warns_once_per_failure_until_it_recovers(bridges):
         stages = [event["stage"] for event in events]
         print("CACHE_WARNING", stages, flush=True)
         assert stages == ["write", "rename", "create"]
+        assert events[0]["neutralization"] == "emptied"
+    finally:
+        model.stop()
+
+
+@pytest.mark.parametrize("obstacle", ["directory", "link", "dangling"])
+def test_daily_memory_cache_ignores_old_temporary_name(bridges, obstacle):
+    model = MockOpenAI(lambda _: {"content": "Bien reçu."}).start()
+    try:
+        b = _setup_rust_bridge(bridges, model.url)
+        root = Path(b.config["hermes"]["home"]) / "profiles" / "wellness"
+        folder = root / "memories"
+        source, other = folder / "USER.md", folder / "MEMORY.md"
+        snapshot, temporary = folder / ".prompt-day.json", folder / ".prompt-day.json.tmp"
+        old, keep, added = "Oubli822", "Stable217", "Ajout341"
+        source.write_text(old + "\n§\n" + keep)
+        other.write_text("Autre929")
+        thread = b.get("/v1/threads/main", headers=AUTH, params={"agent": "wellness"}).json()["id"]
+
+        def ask(key):
+            before = len(model.calls)
+            assert send(b, thread, "obsolete-" + key, "Quel jour ?").status_code == 200
+            assert wait_until(lambda: len(model.calls) > before and page(b, thread)["pending"]["run"] is None,
+                              timeout=15)
+            return next(c["messages"] for c in model.calls[before:] if c.get("stream"))
+
+        assert old in str(ask("start")[0])
+        target = other if obstacle == "link" else folder / "missing"
+        if obstacle == "directory":
+            temporary.mkdir()
+        else:
+            temporary.symlink_to(target)
+        source.write_text(keep + "\n§\n" + added)
+        after = ask("revoke")
+        assert old not in str(after) and keep in str(after[0])
+        assert added not in str(after[0]) and added in str(after[-1])
+        saved = json.loads(snapshot.read_bytes())
+        assert saved["user"] == [keep] and saved["memory"] == ["Autre929"]
+        assert (snapshot.stat().st_mode & 0o777) == 0o600
+        assert temporary.is_dir() if obstacle == "directory" else temporary.is_symlink()
+        assert other.read_text() == "Autre929" and not (folder / "missing").exists()
+        assert source.read_text() == keep + "\n§\n" + added
+        assert "could not save daily memory cache" not in b.log_path.read_text()
+        b.restart()
+        resumed = ask("restart")
+        assert old not in str(resumed) and resumed[0] == after[0]
+    finally:
+        model.stop()
+
+
+def test_daily_memory_cache_reports_impossible_retirement_and_recovers(bridges):
+    model = MockOpenAI(lambda _: {"content": "Bien reçu."}).start()
+    try:
+        b = _setup_rust_bridge(bridges, model.url)
+        root = Path(b.config["hermes"]["home"]) / "profiles" / "wellness"
+        folder = root / "memories"
+        source, snapshot = folder / "MEMORY.md", folder / ".prompt-day.json"
+        old = "Prive635"
+        thread = b.get("/v1/threads/main", headers=AUTH, params={"agent": "wellness"}).json()["id"]
+
+        def ask(key):
+            before = len(model.calls)
+            assert send(b, thread, "locked-" + key, "Quel jour ?").status_code == 200
+            assert wait_until(lambda: len(model.calls) > before and page(b, thread)["pending"]["run"] is None,
+                              timeout=15)
+            return model.calls[before:]
+
+        source.write_text(old)
+        assert old in str(ask("start"))
+        stale = snapshot.read_bytes()
+        assert old.encode() in stale
+        source.write_text("")
+        mode = folder.stat().st_mode & 0o777
+        try:
+            snapshot.chmod(0o400)
+            folder.chmod(0o555)
+            for key in ("first", "repeat", "restart"):
+                if key == "restart":
+                    b.restart()
+                assert old not in str(ask(key))
+                assert snapshot.read_bytes() == stale
+        finally:
+            folder.chmod(mode)
+            snapshot.chmod(0o600)
+        assert old not in str(ask("recover"))
+        assert old not in snapshot.read_text() and json.loads(snapshot.read_bytes())["memory"] == []
+        warnings = [line for line in b.log_path.read_text().splitlines() if "could not save daily memory cache" in line]
+        assert len(warnings) == 2  # once per process
+        for line in warnings:
+            assert old not in line and str(b.home) not in line and str(root) not in line
+            event = json.loads(line)
+            assert event["level"] == "warning" and event["stage"] == "write"
+            assert event["neutralization"] == "failed"
     finally:
         model.stop()
 
