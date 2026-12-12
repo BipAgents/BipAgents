@@ -3,13 +3,17 @@
 The migration, Rust CLI verification and chat run as real processes. Only service management,
 the provider and the two search endpoints are substituted. In a private Linux user/network
 namespace BIP_TEST_USERNS=1 runs the two homes and all their services under distinct UIDs.
+Set BIP_TEST_HERMES_SRC and BIP_TEST_HERMES_PYTHON to the pinned Hermes checkout and interpreter
+to exercise its real web_search selector offline before the update and after rollback.
 """
 from __future__ import annotations
 
+import http.server
 import multiprocessing
 import os
 import subprocess
 import tempfile
+import threading
 import time
 import tomllib
 import traceback
@@ -18,6 +22,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+import yaml
 
 from test_fresh_rust_install_no_hermes import ROOT, _bridge_argv, _free_ports_block, _StubLLM, _StubSearXNG
 
@@ -39,8 +44,8 @@ def _account(number, pipe):
         pipe.close()
 
 
-def _upgrade(home, number, pipe, cleanup):
-    from bipinstall import drain, hermes, migrations, rustbridge, search, stack
+def _upgrade(home, number, pipe, cleanup, *, blocked=False, check_tool=False):
+    from bipinstall import drain, hermes, migrations, rust_sandbox, rustbridge, search, stack
 
     patch = cleanup.enter_context(pytest.MonkeyPatch.context())
     phrase = f"recherche du compte {number}"
@@ -62,12 +67,29 @@ def _upgrade(home, number, pipe, cleanup):
     config.write_text(old.replace(section, '' if number == 1 else '[search]\nurl = "http://127.0.0.1:8888"'))
     profile = home / ".hermes/profiles/lea/.env"
     legacy = "SEARXNG_URL=http://127.0.0.1:8888"
-    with profile.open("a") as out:
-        out.write(f"\n{legacy}\n")
+    if blocked:
+        # A public 1.2 home had neither [search] nor a keyless override. Also
+        # exercise a stale generated address from a previous incomplete update.
+        for folder in (home / ".hermes", profile.parent):
+            path = folder / "config.yaml"
+            doc = yaml.safe_load(path.read_text())
+            doc.pop("web", None)
+            path.write_text(yaml.safe_dump(doc))
+        if number == 2:
+            config.write_text(old)
+            with profile.open("a") as out:
+                out.write(f"\nSEARXNG_URL=http://127.0.0.1:{ports.search}\n")
+        foreign = _occupied_port(ports.search, cleanup)
+        if check_tool:
+            _keyless_web_search(home, "before")
+    else:
+        with profile.open("a") as out:
+            out.write(f"\n{legacy}\n")
     base = f"http://127.0.0.1:{ports.bridge}"
     auth = {"Authorization": f"Bearer {inst.bridge_key}"}
     client = cleanup.enter_context(httpx.Client(base_url=base, headers=auth, timeout=8, trust_env=False))
     process = None
+    modes = []
 
     def stop():
         if process and process.poll() is None:
@@ -83,6 +105,7 @@ def _upgrade(home, number, pipe, cleanup):
             assert process.poll() is None
             try:
                 if client.get("/health").is_success:
+                    modes.append(bool(tomllib.loads(config.read_text())["hermes"].get("rust_agent")))
                     return
             except httpx.ConnectError:
                 pass
@@ -112,9 +135,26 @@ def _upgrade(home, number, pipe, cleanup):
     patch.setattr(drain, "until_quiet", lambda **kw: None)
     patch.setattr(drain, "done", lambda: None)
     patch.setattr(migrations, "_stop_hermes_gateways", lambda *args: None)
-    patch.setattr(migrations, "rollback_rust_agent", lambda *args, **kw: None)
+    patch.setattr(rust_sandbox, "prepare", lambda *args, **kw: None)
+    if blocked:
+        run = runner.run
+        patch.setattr(runner, "run", lambda args, **kw: run(args, **kw) if args[0] == _bridge_argv()[0] else "")
+    else:
+        patch.setattr(migrations, "rollback_rust_agent", lambda *args, **kw: None)
     patch.setattr(rustbridge, "cli", lambda _: _bridge_argv()[:-1])
     patch.setattr(rustbridge, "restart", restart)
+    if blocked:
+        with pytest.raises(migrations.NotYet, match="rolled back to Hermes"):
+            migrations.switch_to_rust_agent(runner, home)
+        assert modes == [False, True, False]
+        assert not engines and foreign and set(foreign) == {"/healthz"}, foreign
+        if check_tool:
+            _keyless_web_search(home, "after")
+        for folder in (home / ".hermes", profile.parent):
+            web = yaml.safe_load((folder / "config.yaml").read_text()).get("web", {})
+            assert "keyless_fallback" not in web and "keyless_rescue" not in web
+            assert "SEARXNG_URL=" not in (folder / ".env").read_text()
+        return
     migrations.switch_to_rust_agent(runner, home)
     doc = tomllib.loads(config.read_text())
     assert engines and doc["hermes"]["rust_agent"] and doc["search"]["url"] == engines[0].url, doc["search"]
@@ -182,3 +222,77 @@ def _quit(pipe):
         pipe.send("quit")
     except BrokenPipeError:
         pass
+
+
+def _occupied_port(port, cleanup):
+    requests = []
+
+    class OtherProgram(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            self.send_error(404)
+
+        def log_message(self, *args):
+            pass
+
+    server = cleanup.enter_context(http.server.ThreadingHTTPServer(("127.0.0.1", port), OtherProgram))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    cleanup.callback(thread.join, 5)
+    cleanup.callback(server.shutdown)
+    return requests
+
+
+@pytest.mark.serial
+@pytest.mark.parametrize("number", [1, 2], ids=["public-1.2", "stale-port"])
+@pytest.mark.parametrize("check_tool", [
+    pytest.param(False, id="profile"),
+    pytest.param(True, id="web-search", marks=pytest.mark.skipif(
+        not (os.environ.get("BIP_TEST_HERMES_SRC") and os.environ.get("BIP_TEST_HERMES_PYTHON")),
+        reason="set BIP_TEST_HERMES_SRC and BIP_TEST_HERMES_PYTHON for the actual Hermes tool")),
+])
+def test_occupied_search_port_preserves_hermes_after_rollback(tmp_path, monkeypatch, number, check_tool):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for key in ["HERMES_HOME", "SEARXNG_URL", "BIPAGENTS_SEARCH_URL", "BIPAGENTS_RUST_AGENT"]:
+        monkeypatch.delenv(key, raising=False)
+    with ExitStack() as cleanup:
+        try:
+            neighbor = _occupied_port(8888, cleanup)
+        except OSError:
+            pytest.skip("legacy port busy, never contact another account")
+        _upgrade(tmp_path, number, None, cleanup, blocked=True, check_tool=check_tool)
+        assert not neighbor
+
+
+def _keyless_web_search(home, stage):
+    """Run Hermes' actual selector and web_search tool. Only the vendor response is local."""
+    profile = home / ".hermes/profiles/lea"
+    script = r"""
+import json, sys
+def offline(event, args):
+    if event == "socket.connect":
+        raise RuntimeError("no network in the keyless fixture")
+sys.addaudithook(offline)
+from agent import web_search_registry as registry
+from agent.web_search_provider import WebSearchProvider
+from tools import web_tools
+from hermes_cli.config import load_config
+class LocalResult(WebSearchProvider):
+    name = "exa"
+    def is_available(self): return False
+    def is_keyless_available(self): return True
+    def supports_search(self): return True
+    def search(self, query, limit=5):
+        return {"success":True,"data":{"web":[{"title":query, "url":"https://example.invalid/", "position":1}]}}
+web_tools._ensure_web_plugins_loaded = lambda: None
+registry.register_provider(LocalResult())
+query = sys.argv[1]
+print("Hermes", query, "keyless", load_config().get("web", {}).get("keyless_fallback"))
+result = json.loads(web_tools.web_search_tool(query))
+assert result.get("success") and result["data"]["web"][0]["title"] == query, result
+print("Hermes keyless search OK", query)
+"""
+    subprocess.run([os.environ["BIP_TEST_HERMES_PYTHON"], "-B", "-c", script, stage], check=True, timeout=30, env={
+        "PATH": "/usr/bin:/bin", "HOME": str(home), "HERMES_HOME": str(profile),
+        "PYTHONPATH": os.environ["BIP_TEST_HERMES_SRC"], "HERMES_DISABLE_LAZY_INSTALLS": "1",
+    })

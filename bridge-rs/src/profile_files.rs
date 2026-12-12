@@ -1206,7 +1206,7 @@ pub fn reconcile(config: &Config, agent: &AgentConfig) -> anyhow::Result<bool> {
         // Nous' hosted connectors and guest identity off, whatever its diet (no_nous.rs), and Hermes' skills that sign
         // in to Google or Microsoft their own way (skills_off.rs)
         if managed {
-            crate::no_nous::with_managed_off(data);
+            crate::no_nous::with_managed_off(data, config);
         }
     })?;
     if managed {

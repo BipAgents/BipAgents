@@ -177,13 +177,37 @@ pub fn with_keyless_search_off(data: &mut Yaml) {
     web.insert("keyless_rescue", Yaml::Bool(false));
 }
 
-/// What every Hermes config this bridge manages gets ([`homes_off`], profile_files.rs `reconcile`): Nous' hosted
-/// services off, Hermes' own installs off ([`with_installs_off`]), Hermes' anonymous keyless search ring off
-/// ([`with_keyless_search_off`]), and Hermes' skills that connect Google, Microsoft or a mailbox their own way (skills_off.rs).
-pub fn with_managed_off(data: &mut Yaml) {
+/// The new bridge starts on the 1.2 config *before* the installer provisions search. Its
+/// first three starts can span Hermes → Rust → Hermes. None should change the old search
+/// preferences until the account has a replacement. A generated address in bridge.toml
+/// alone is not proof: setup writes it before checking the port. The installer records
+/// search/port only after verification. Custom endpoints and the offer are independent.
+fn pending_home_search(config: &Config) -> bool {
+    if config.cloud || crate::handover::on_offer() {
+        return false;
+    }
+    let url = config.search.url.trim().trim_end_matches('/');
+    if url.is_empty() || url == DEFAULT_LOCAL_SEARXNG_URL {
+        return true;
+    }
+    let Some(port) = config.port.checked_add(3) else { return false };
+    if url != format!("http://127.0.0.1:{port}") {
+        return false;
+    }
+    std::fs::read_to_string(Path::new(&config.data_dir()).join("search/port"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        != Some(port)
+}
+
+/// Shared by the hub, spaces, spares and regular profiles. Never enable keyless search:
+/// leave the person's choice alone during an incomplete home upgrade, including explicit refusals.
+pub fn with_managed_off(data: &mut Yaml, config: &Config) {
     with_nous_off(data);
     with_installs_off(data);
-    with_keyless_search_off(data);
+    if config.search.backend.eq_ignore_ascii_case("off") || !pending_home_search(config) {
+        with_keyless_search_off(data);
+    }
     crate::skills_off::with_skills_off(data);
 }
 
@@ -197,9 +221,6 @@ pub fn with_managed_off(data: &mut Yaml) {
 pub fn sync_local_search_env(folder: &Path, config: &Config) -> bool {
     let cfg_path = folder.join("config.yaml");
     if crate::profile_files::hands_off(&cfg_path) || !folder.is_dir() {
-        return false;
-    }
-    if config.search.backend.eq_ignore_ascii_case("off") {
         return false;
     }
     let target_url = {
@@ -250,11 +271,16 @@ pub fn sync_local_search_env(folder: &Path, config: &Config) -> bool {
         u == DEFAULT_LOCAL_SEARXNG_URL || (u == target_url && u.starts_with("http://127.0.0.1:"))
     });
 
-    if has_user_key || explicit_backend {
+    let pending = pending_home_search(config);
+    if config.search.backend.eq_ignore_ascii_case("off") && !pending {
+        return false;
+    }
+    if pending || has_user_key || explicit_backend {
         if !is_auto_loopback {
             return false;
         }
-        // Drop only the auto-written loopback SEARXNG_URL so user keys (e.g. BRAVE_SEARCH_API_KEY) win.
+        // Drop only generated addresses. A stale loopback overrides both Hermes' 1.2
+        // fallback and the person's own search keys, and might now belong to a neighbour.
         let kept: Vec<&str> = raw
             .lines()
             .filter(|line| {
@@ -273,12 +299,9 @@ pub fn sync_local_search_env(folder: &Path, config: &Config) -> bool {
         return crate::py::write_with_mode(&env_path.to_string_lossy(), out.as_bytes(), 0o600).is_ok();
     }
 
-    // Never seed the old 8888 default during the pre-migration restart.
     // Once the installer has verified the account service, replace precisely
     // the generated legacy URL. A different local port can be a personal URL.
-    if legacy_shared_search(config, &target_url)
-        || existing_searxng.as_deref().is_some_and(|cur| !legacy_shared_search(config, cur))
-    {
+    if existing_searxng.as_deref().is_some_and(|cur| !legacy_shared_search(config, cur)) {
         return false;
     }
 
@@ -334,7 +357,7 @@ pub fn homes_off(config: &Config) -> bool {
         if crate::profile_files::hands_off(&path) {
             continue;
         }
-        match crate::profile_files::edit_existing(&path, with_managed_off) {
+        match crate::profile_files::edit_existing(&path, |data| with_managed_off(data, config)) {
             Ok(true) => {
                 changed = true;
                 tracing::info!(target: "bipbridge::agents", home = %home.display(), "Nous' services and own sign-in skills off");
@@ -424,16 +447,52 @@ mod tests {
         );
         // a config without either section: both written
         let mut bare = pyyaml::load("model:\n  default: glm\n").unwrap();
-        with_managed_off(&mut bare);
+        with_managed_off(&mut bare, &Config::with_key("test"));
         let bare = json(&bare);
         assert_eq!(bare["security"]["allow_lazy_installs"], serde_json::json!(false));
         assert_eq!(bare["plugins"]["disabled"], serde_json::json!(["hermes-mobile-app-connector"]));
     }
 
     #[test]
+    fn home_upgrade_preserves_hermes_search_until_an_account_endpoint_is_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_key("test-key");
+        cfg.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into();
+        let env = dir.path().join(".env");
+        let mut data = pyyaml::load("web:\n  keyless_fallback: false\n  keyless_rescue: true\n").unwrap();
+        std::fs::write(&env, "OTHER=x\nSEARXNG_URL=http://127.0.0.1:8888\n").unwrap();
+        with_managed_off(&mut data, &cfg);
+        assert_eq!(json(&data)["web"], serde_json::json!({"keyless_fallback":false,"keyless_rescue":true}));
+        assert!(sync_local_search_env(dir.path(), &cfg));
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), "OTHER=x\n");
+
+        cfg.search.url = "http://127.0.0.1:8646".into();
+        std::fs::create_dir(dir.path().join("search")).unwrap();
+        let marker = dir.path().join("search/port");
+        std::fs::write(&marker, "8888\n").unwrap();
+        with_managed_off(&mut data, &cfg);
+        assert_eq!(json(&data)["web"]["keyless_rescue"], true);
+        let personal = "SEARXNG_URL=http://127.0.0.1:9999\n";
+        std::fs::write(&env, personal).unwrap();
+        assert!(!sync_local_search_env(dir.path(), &cfg));
+        std::fs::write(&marker, "8646\n").unwrap();
+        with_managed_off(&mut data, &cfg);
+        assert_eq!(json(&data)["web"]["keyless_rescue"], false);
+        assert!(!sync_local_search_env(dir.path(), &cfg));
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), personal);
+
+        cfg.search.url = "https://search.example.org".into();
+        std::fs::remove_file(&env).unwrap();
+        assert!(sync_local_search_env(dir.path(), &cfg));
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), "SEARXNG_URL=https://search.example.org\n");
+    }
+
+    #[test]
     fn managed_off_disables_hermes_keyless_search_and_sync_respects_user_keys() {
         let mut data = pyyaml::load("model:\n  default: glm\n").unwrap();
-        with_managed_off(&mut data);
+        let mut offer = Config::with_key("test-key");
+        offer.cloud = true;
+        with_managed_off(&mut data, &offer);
         let j = json(&data);
         assert_eq!(j["web"]["keyless_fallback"], serde_json::json!(false));
         assert_eq!(j["web"]["keyless_rescue"], serde_json::json!(false));
