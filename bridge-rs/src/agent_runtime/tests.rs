@@ -5072,6 +5072,10 @@ impl ReplyPlace {
     }
 
     async fn with_title(gate: Option<Arc<tokio::sync::Notify>>) -> Self {
+        Self::with_model(gate, None).await
+    }
+
+    async fn with_model(gate: Option<Arc<tokio::sync::Notify>>, event: Option<Value>) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let answer = Arc::new(Mutex::new("Voici le résultat.".to_string()));
         let written = answer.clone();
@@ -5079,6 +5083,7 @@ impl ReplyPlace {
             "/v1/chat/completions",
             post(move |axum::Json(body): axum::Json<Value>| {
                 let gate = gate.clone();
+                let event = event.clone();
                 let text = written.lock().unwrap().clone();
                 async move {
                     if body.get("stream") != Some(&json!(true)) {
@@ -5090,7 +5095,8 @@ impl ReplyPlace {
                             .body(Body::from(r#"{"choices":[{"message":{"content":"Le rapport de test"}}]}"#))
                             .unwrap();
                     }
-                    let event = json!({"choices":[{"delta":{"content":text},"finish_reason":"stop"}]});
+                    let event =
+                        event.unwrap_or_else(|| json!({"choices":[{"delta":{"content":text},"finish_reason":"stop"}]}));
                     Response::builder()
                         .header(header::CONTENT_TYPE, "text/event-stream")
                         .body(Body::from(format!("data: {event}\n\ndata: [DONE]\n\n")))
@@ -5438,23 +5444,65 @@ async fn reply_uid_direct_stream_uses_the_attempt_that_made_each_page() {
 
 #[tokio::test]
 async fn reply_uid_unstored_completion_reaches_the_visible_outbox_once() {
-    use crate::{background_turn::Delivery, outbox::OutboxService, tts::TtsService};
     let place = ReplyPlace::new().await;
+    rusqlite::Connection::open(place.db.path()).unwrap().execute_batch("PRAGMA user_version=99999").unwrap();
+    let (run, end) = place.turn().await;
+    assert_unstored_delivery(&place, run, end).await;
+}
+
+#[tokio::test]
+async fn reply_uid_hermes_turn_lease_keeps_the_notice_and_file_in_the_outbox() {
+    let place = ReplyPlace::new().await;
+    place.config.update(|cfg| cfg.hermes.coexist_hermes = true);
+    let holder = "hermes-gateway:1234";
+    assert!(place.db.acquire_turn_lease("api_uid", holder, 120.0).unwrap());
+    let (run, end) = place.turn().await;
+    let message = end["output"].as_str().unwrap();
+    assert!(message.contains("busy in your Hermes") || message.contains("en cours dans ton Hermes"), "{message}");
+    assert_unstored_delivery(&place, run, end).await;
+    assert!(!place.db.acquire_turn_lease("api_uid", "bipagents-rust:test", 60.0).unwrap());
+    place.db.release_turn_lease("api_uid", holder);
+}
+
+#[tokio::test]
+async fn reply_uid_actual_step_limit_keeps_the_notice_and_file_in_the_outbox() {
+    let tool = json!({"index":0,"id":"tc_todo","type":"function",
+                    "function":{"name":"todo_list","arguments":json!({"action":"list"}).to_string()}});
+    let event = json!({"choices":[{"index":0,"delta":{"tool_calls":[tool]},"finish_reason":"tool_calls"}]});
+    let place = ReplyPlace::with_model(None, Some(event)).await;
+    let config = place.db.path().parent().unwrap().join("config.yaml");
+    let source = std::fs::read_to_string(&config).unwrap();
+    assert!(source.contains("max_turns: 12"));
+    std::fs::write(&config, source.replace("max_turns: 12", "max_turns: 1")).unwrap();
+    let (run, end) = place.turn().await;
+    assert!(end["output"].as_str().unwrap().contains("limite d'étapes"), "{end}");
+    let count: i64 = rusqlite::Connection::open(place.db.path())
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id='api_uid' AND role='tool' AND tool_call_id='tc_todo'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_unstored_delivery(&place, run, end).await;
+}
+
+async fn assert_unstored_delivery(place: &ReplyPlace, run: String, end: Value) {
+    use crate::{background_turn::Delivery, outbox::OutboxService, tts::TtsService};
     place.config.update(|cfg| cfg.outbox.audio_max_chars = 0);
     let (mut pipe, store, _threads) = place.delivery().await;
     let tts = TtsService::new(reqwest::Client::new(), "", Default::default());
     let push = pipe.push.clone().unwrap();
     pipe.outbox = Some(Arc::new(OutboxService::new(place.config.clone(), store.clone(), Arc::new(tts), push)));
-    // A native turn can return completed with no stored reply (e.g. unknown schema).
-    rusqlite::Connection::open(place.db.path()).unwrap().execute_batch("PRAGMA user_version=99999").unwrap();
-    let (run,end)=place.turn().await;
-    assert_eq!(end["status"],"completed");
+    assert_eq!(end["status"], "completed");
     assert!(end.get("message_uid").is_none_or(Value::is_null));
-    let notice=end["output"].as_str().filter(|s|!s.is_empty()).unwrap();
+    assert!(place.runtime.stored_reply(&place.agent, "api_uid", &run).await.unwrap().is_none());
+    let notice = end["output"].as_str().filter(|s| !s.is_empty()).unwrap();
     let request = Delivery {
         agent: place.agent.clone(),
         session: "api_uid".into(),
-        key: "handback:read_only".into(),
+        key: format!("handback:{run}"),
         title: "Compte rendu".into(),
         text: notice.into(),
         as_written: true,
@@ -5474,10 +5522,14 @@ async fn reply_uid_unstored_completion_reaches_the_visible_outbox_once() {
     let notes = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let rows = store.run("SELECT * FROM notifications", vec![]).await.unwrap();
-            if !rows.is_empty() { break rows; }
+            if !rows.is_empty() {
+                break rows;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0]["message_id"], format!("o_{}", items[0]["id"].as_str().unwrap()));
 }
