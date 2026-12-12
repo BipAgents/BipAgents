@@ -375,6 +375,7 @@ def test_shared_user_cache_and_pending_news_after_restart(bridges, fakes, remove
     try:
         b = _setup_rust_bridge(bridges, model.url)
         b.stop()
+        b.env_extra["BIPAGENTS_LAB_REFONTE"] = "1"
         home = managed_install(b, fakes, agents=("budget",), rust_agent=True)
         b.config["agents"]["Wellness"]["hermes_url"] = fakes.hermes.url + "/p/wellness"
         writer, reader = (memories(home, a) for a in ("wellness", "budget"))
@@ -391,11 +392,18 @@ def test_shared_user_cache_and_pending_news_after_restart(bridges, fakes, remove
         queue = notebook(b) / "news.json"
         snapshot = reader / ".prompt-day.json"
 
+        def receipt(key):
+            r = b.get(f"/v1/threads/{thread}/sends/shared-{key}", headers=AUTH, params={"agent": "budget"})
+            assert r.status_code == 200
+            return r.json()
+
         def ask(key, text):
             start = len(model.calls)
             sent = send(b, thread, "shared-" + key, text, agent="budget")
             assert sent.status_code == 200 and sent.json()["thread"] == thread
-            assert wait_until(lambda: any(c.get("stream") for c in model.calls[start:])
+            assert sent.json()["message_id"].startswith("m_")
+            assert wait_until(lambda: receipt(key)["dispatch_state"] == "completed"
+                              and any(c.get("stream") for c in model.calls[start:])
                               and page(b, thread, agent="budget")["pending"]["run"] is None, timeout=15)
             streams = [c["messages"] for c in model.calls[start:] if c.get("stream")]
             assert len(streams) == 1 and text in str(streams[0][-1])
@@ -420,6 +428,8 @@ def test_shared_user_cache_and_pending_news_after_restart(bridges, fakes, remove
             assert not queue.exists()
         finally:
             held.rename(queue)
+        previous = receipt("warm")
+        assert previous["reply_id"] and previous["run_id"]
         original = snapshot.read_bytes()
         cached = json.loads(original)
         assert cached["user"] == [keep, old]
@@ -444,7 +454,7 @@ def test_shared_user_cache_and_pending_news_after_restart(bridges, fakes, remove
         start = len(model.calls)
         b.start()
         assert pending() == [line] and snapshot.read_bytes() == original
-        assert not model.calls[start:]
+        assert receipt("warm") == previous and not model.calls[start:]
         after = ask("resume", "Bonjour QX75")
         assert after[1:len(warm)] == warm[1:] and keep in str(after[0])
         note = after[-1]["content"].split("<!--bip:carnet\n", 1)[1].split("-->", 1)[0]
@@ -462,6 +472,7 @@ def test_shared_user_cache_and_pending_news_after_restart(bridges, fakes, remove
             assert old not in str(model.calls[start:]) and old.encode() not in snapshot.read_bytes()
         assert all(user_md(home, a) == expected for a in ("wellness", "budget"))
         assert toi.read_bytes() == before and journal.read_bytes() == history
+        assert receipt("warm") == previous
         words = [item.get("text") for item in page(b, thread, agent="budget")["items"]]
         assert words.count(prior) == 1 and words.count(reply) == 3
     finally:
