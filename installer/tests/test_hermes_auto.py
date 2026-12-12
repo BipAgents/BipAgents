@@ -362,12 +362,16 @@ def test_refused_fixes_are_respected(checkout, capsys):
     assert hermes_auto.follow(checkout.config, Runner()) is True and checkout.runs
 
 
-def test_the_installer_does_not_enable_hermes_auto_on_existing_hermes():
-    import inspect
-    from bipinstall import __main__ as cli
-    src = inspect.getsource(cli.install_on_existing)
-    assert "hermes_follows" not in src
-    assert "hermes_auto.choose" not in src
+def test_coexist_disables_auto_even_if_it_was_previously_on(home, capsys):
+    cfg = home / ".config/bipagents/bridge.toml"
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    hermes_auto.choose(True)
+    cfg.write_text("[hermes]\nrust_agent = true\ncoexist_hermes = true\n")
+    assert not hermes_auto.enabled()
+    assert hermes_auto.main([]) == 0
+    assert hermes_auto.main(["on"]) == 0
+    assert not capsys.readouterr().out
+    assert json.loads((home / hermes_auto.SETTINGS).read_text())[hermes_auto.KEY] is False
 
 
 def test_an_update_cut_half_way_is_put_back_first(checkout, monkeypatch, capsys):

@@ -896,23 +896,6 @@ def is_offer_place(home: Path) -> bool:
     return is_place(home) or local_search.is_offer_place(home)
 
 
-def _coexist_notice(home: Path) -> str:
-    """Clear localized notice on 1.3 update when the person brought their own Hermes (never forces a switch)."""
-    fr = (
-        "BipAgents 1.3 inclut le nouveau moteur autonome. Comme tu utilises ton propre Hermes, rien n'a été "
-        "basculé automatiquement. Pour faire tourner BipAgents à côté de ton Hermes (même mémoire, mêmes "
-        "agents, ton Hermes jamais arrêté et ses réglages remis comme avant BipAgents), lance : "
-        "`bipagents switch-rust --keep-hermes`"
-    )
-    en = (
-        "BipAgents 1.3 includes the standalone engine. Since you brought your own Hermes, nothing was switched "
-        "automatically. To run BipAgents side by side with your Hermes (shared memory and agents, your Hermes "
-        "never stopped and its settings restored as before BipAgents), run: "
-        "`bipagents switch-rust --keep-hermes`"
-    )
-    return fr if _prefers_french(home) else f"{en}\n  (FR) {fr}"
-
-
 def _cleanup_empty_default_profile(hermes_home: Path) -> None:
     """B3: remove a ghost empty `~/.hermes/profiles/default` folder if created by an earlier build."""
     import shutil
@@ -1021,6 +1004,8 @@ def switch_rust_keep_hermes(
         # 3. Flip bridge.toml to Rust + coexist_hermes (NEVER stopping their Hermes!) and verify live.
         drain.until_quiet(what="bridge")
         try:
+            from . import hermes_auto
+            hermes_auto.choose(False, runner, home)
             bridgeconf.set_coexist_hermes(config, True)
             bridgeconf.set_rust_agent(config, True)
             rustbridge.restart(home)
@@ -1078,10 +1063,9 @@ def switch_to_rust_agent(runner: hermes.Runner, home: Path) -> str:
         return "no bridge config"
     if os.environ.get("BIPAGENTS_KEEP_HERMES") == "1":
         raise NotYet("kept on Hermes (BIPAGENTS_KEEP_HERMES=1)")
-    # 1.3 Cohabitation Guardrail #4: even when invoked via `--apply-to-my-hermes` on an existing Hermes install,
-    # NEVER stop or modify the person's own Hermes! Switch in strict cohabitation mode (`coexist_hermes = true`).
     if _is_preexisting_hermes(home):
-        return switch_rust_keep_hermes(runner, home)
+        from .coexist_notice import notice
+        raise NotYet(notice(home))
 
     if runner.dry:
         search_res = local_search.ensure_local_search(
@@ -1662,17 +1646,28 @@ def run_steps(
     coexist = _is_coexist_mode(home)
     preexisting = _is_preexisting_hermes(home)
     steps: List[Tuple[str, str]] = []
+    if coexist:
+        # Repair existing 1.3 installs too, including a previous explicit "on".
+        from . import hermes_auto
+        if hermes_auto._read(home).get(hermes_auto.KEY) is not False:
+            hermes_auto.choose(False, runner, home)
     warned_hermes_only = False
     for mid, apply in MIGRATIONS:
         if mid not in pending():
             continue
         # B-n2 + C-n5: in cohabitation mode, NEVER propose or apply Hermes-only migrations (even if
         # `--apply-to-my-hermes` was passed!) and NEVER print the repeated Hermes-only notice.
-        if coexist and mid not in BRIDGE_ONLY:
+        if coexist and (mid not in BRIDGE_ONLY or mid == HERMES_AUTO_UPDATE):
             continue
-        if (not own_hermes or (preexisting and mid != RUST_AGENT)) and mid not in BRIDGE_ONLY:
+        if (not own_hermes or preexisting) and mid not in BRIDGE_ONLY:
             if mid == RUST_AGENT:
-                steps.append(("skipped", _coexist_notice(home)))
+                from .coexist_notice import notice
+                doc = _read_state_doc()
+                if not doc.get("coexist_suggested"):
+                    steps.append(("skipped", notice(home)))
+                    if not runner.dry:
+                        doc["coexist_suggested"] = True
+                        _write_state_doc(doc)
             elif not warned_hermes_only:
                 warned_hermes_only = True
                 steps.append((

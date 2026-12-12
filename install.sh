@@ -14,6 +14,17 @@ set -euo pipefail
 # Wrap entire script in a function so bash parses it completely BEFORE `git checkout` / `git pull`
 # can overwrite `install.sh` on disk, and always `exec` Python at the end so its exit code propagates verbatim.
 _bipagents_install_main() {
+# Retired option. Return before fetching code, switching channels or setting up uv.
+if [ "${1:-}" = update ]; then
+  for arg in "$@"; do
+    if [ "$arg" = --apply-to-my-hermes ]; then
+      installer="$(dirname "${BASH_SOURCE[0]:-$HOME/BipAgents/install.sh}")/installer"
+      python="$installer/.venv/bin/python"
+      [ -x "$python" ] || python=python3
+      exec "$python" -IB "$installer/bipinstall/coexist_notice.py"
+    fi
+  done
+fi
 REPO_URL="${BIPAGENTS_REPO:-https://github.com/BipAgents/BipAgents.git}"
 DIR="${BIPAGENTS_DIR:-$HOME/BipAgents}"
 # Every public repository an install may follow or be moved to (installer/bipinstall/public_repo.py: KNOWN), newest last.

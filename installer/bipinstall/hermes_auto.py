@@ -51,6 +51,9 @@ def is_set(home: Optional[Path] = None) -> bool:
 
 def enabled(home: Optional[Path] = None) -> bool:
     """On unless turned off (no choice written yet: on, BipAgents' default)."""
+    from . import migrations
+    if migrations._is_coexist_mode(home or Path.home()):
+        return False
     value = _read(home or Path.home()).get(KEY)
     return value if isinstance(value, bool) else True
 
@@ -92,6 +95,11 @@ def migrate(runner: hermes.Runner, home: Path) -> str:
 def main(argv: List[str]) -> int:
     """`bipagents hermes-auto-update [on|off]`."""
     import argparse
+    from . import migrations
+    if migrations._is_coexist_mode(Path.home()):
+        if _read(Path.home()).get(KEY) is not False:
+            choose(False)
+        return 0
     parser = argparse.ArgumentParser(prog="bipagents hermes-auto-update",
                                      description="Whether BipAgents' updates also update Hermes to the version BipAgents is "
                                                  "tested on (on by default)")

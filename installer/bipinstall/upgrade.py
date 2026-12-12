@@ -321,8 +321,10 @@ def main(argv: List[str]) -> int:
     parser.add_argument("--check", action="store_true", help="only say what is new")
     parser.add_argument("--auto", action="store_true", help="no questions (the nightly timer)")
     parser.add_argument("--all", action="store_true", help="the machine's other installs too, without asking (sudo)")
-    parser.add_argument("--apply-to-my-hermes", action="store_true",
-                        help="apply the new settings to a Hermes you had before BipAgents too")
+    if "--apply-to-my-hermes" in argv:
+        from .coexist_notice import notice
+        say(notice(Path.home()))
+        return 0
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     if platform.system() == "Linux" and not os.environ.get("XDG_RUNTIME_DIR"):
@@ -419,8 +421,7 @@ def _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config)
     if config:
         from . import bridgeconf as _bc
         coexist_on = _bc.coexist_hermes_enabled(config)
-        # B-n2: in cohabitation mode, NEVER apply Hermes-only migrations even with `--apply-to-my-hermes`.
-        apply_hermes = (own_hermes() or args.apply_to_my_hermes) and not coexist_on
+        apply_hermes = own_hermes() and not coexist_on
         for step_status, line in migrations.run_steps(runner, own_hermes=apply_hermes):
             say(format_migration_step(step_status, line))
     else:

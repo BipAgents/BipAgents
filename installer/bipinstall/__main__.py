@@ -634,7 +634,7 @@ def install_on_existing(args, runner: hermes.Runner, machine: Machine, existing)
     """1.3 (B-n3): BipAgents side by side with the person's own Hermes in cohabitation mode.
     Runs BipAgents' standalone Rust engine sharing the same agents, memory, and conversations while writing
     ZERO files into `~/.hermes`, NEVER restarting their Hermes gateway, and NEVER enabling `hermes_auto`."""
-    from . import migrations
+    from . import hermes_auto, migrations
     import json
     from .existing import RECORD, profile_label
     from .upgrade import install_command
@@ -642,7 +642,7 @@ def install_on_existing(args, runner: hermes.Runner, machine: Machine, existing)
 
     say(f"\nYou already have Hermes ({existing.version}): BipAgents 1.3 will run its standalone Rust engine side by side "
         f"with it — same agents, memory ({existing.model or 'your configured model'}) and conversations, without modifying "
-        "any file in ~/.hermes or restarting your Hermes.")
+        "your settings or restarting your Hermes.")
     if (Path.home() / ".config" / "bipagents" / "bridge.toml").exists():
         say(ui.sad("BipAgents is already installed on this account."))
         say("To do it again: bash ~/BipAgents/install.sh uninstall, then run this again.")
@@ -665,13 +665,11 @@ def install_on_existing(args, runner: hermes.Runner, machine: Machine, existing)
     sandbox = hermes.sandbox_runtime()
     if existing.protected:
         say(ui.note("All your agents' tools run in a sandbox: the password vault is available."))
-    elif sandbox:
-        say(ui.note(f"Your agents keep their terminal and file tools (sandboxed with {sandbox} when available). "
-                    "The password vault stays off because your Hermes profiles are not all sandboxed."))
     else:
-        exposed = ", ".join(profile_label(p.name) for p in existing.profiles if not p.sandboxed)
-        say(ui.note(f"{exposed}: terminal and file tools stay local with risk confirmation (no Podman/Docker detected). "
-                    "The password vault stays off."))
+        say(ui.note("Your agents keep their terminal and file tools. On Linux, local profiles run on this machine "
+                    "unless Podman or Docker and the sandbox image (localhost/bipagents-sandbox:latest by default) "
+                    "are available. This setup does not install the image. On Mac, local profiles use the system "
+                    "sandbox. The password vault stays off."))
     browser = False
     if existing.protected and sandbox and machine.system == "linux":
         say("\nEach agent can have its own visible browser: a real Chrome on a desktop of its own, that you watch live\n"
@@ -679,7 +677,7 @@ def install_on_existing(args, runner: hermes.Runner, machine: Machine, existing)
         browser = yes(ask("Give your agents a visible browser? (y/n)", "y"))
 
     say("\nSide-by-side mode summary:")
-    say(ui.note("Nothing is written in ~/.hermes; your Hermes config, keys, MCP servers and updates remain untouched."))
+    say(ui.note("Your Hermes config, keys and MCP servers stay unchanged. Conversations and memories are shared."))
     say(ui.note("Your Hermes gateway is never stopped or restarted."))
     if not yes(ask("\nReady to go? (y/n)", "y")):
         return 1
@@ -714,6 +712,7 @@ def install_on_existing(args, runner: hermes.Runner, machine: Machine, existing)
             encoding="utf-8",
         )
         record_path.chmod(0o600)
+    hermes_auto.choose(False, runner, inst.home)
     install_command(runner)
     # Mark all migrations done (including RUST_AGENT) so `bipagents update` never runs Hermes-only migrations.
     migrations.mark([mid for mid, _ in migrations.MIGRATIONS], runner)
@@ -725,7 +724,7 @@ def install_on_existing(args, runner: hermes.Runner, machine: Machine, existing)
         if not runner.dry:
             pdir = existing.home if profile.name == hermes.HUB_PROFILE else existing.home / "profiles" / profile.name
             migrations.seed_coexist_memory_baseline(inst.data_dir, pdir, profile.name)
-    say(ui.done("BipAgents is configured side by side with your Hermes (nothing changed in ~/.hermes)."))
+    say(ui.done("BipAgents is configured side by side with your Hermes."))
     status = finish(inst, machine, runner, args, steps, total, sandbox, bot_chat=False)
     if status == 0 and not runner.dry:
         rel_key = migrations._release_cap_key()
@@ -1114,7 +1113,7 @@ def switch_rust_main(argv: List[str]) -> int:
     runner = hermes.Runner(dry=args.dry_run)
     home = Path.home()
     try:
-        if args.keep_hermes or migrations._is_preexisting_hermes(home):
+        if args.keep_hermes:
             msg = migrations.switch_rust_keep_hermes(runner, home, say=say)
         else:
             msg = migrations.switch_to_rust_agent(runner, home)

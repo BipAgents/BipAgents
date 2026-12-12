@@ -25,7 +25,7 @@
 
 À partir de la version 1.3, **BipAgents n'a plus besoin d'Hermes Agent pour fonctionner** : un programme autonome en Rust gère vos agents, leur mémoire, leur sécurité et la liaison avec vos apps. Au repos, le moteur Rust seul consomme environ 70 à 80 Mo de mémoire (contre environ 580 Mo pour le moteur Hermes en 1.2), auxquels s'ajoutent environ 90 à 130 Mo pour le service local de recherche web (SearXNG) — soit environ 200 Mo au total.
 
-Et si vous utilisez déjà **[Hermes Agent](https://github.com/NousResearch/hermes-agent)** (open source, par Nous Research), une installation 1.3 s'installe directement côte à côte avec lui sans rien y modifier.
+Et si vous utilisez déjà **[Hermes Agent](https://github.com/NousResearch/hermes-agent)** (open source, par Nous Research), BipAgents 1.3 s’installe directement à ses côtés et conserve ses réglages.
 
 #### Cas 1 — Installation neuve (sans Hermes)
 
@@ -45,7 +45,7 @@ flowchart LR
 
 - **Léger et sans Hermes Python** : le moteur d'agents et la liaison tournent dans un seul binaire Rust, complété par la recherche web locale (SearXNG) et les voix chargées uniquement quand un agent parle.
 - **Tout reste chez vous** : mémoire, conversations, fichiers et coffre chiffré (quand vos agents tournent en bac à sable) restent sur votre machine ou dans votre espace privé sur l'offre.
-- **Même sécurité** : chaque agent travaille dans son bac à sable quand Podman ou Docker est présent, et vous validez sur votre téléphone avant de payer, d'écrire en votre nom, de publier, de supprimer ou de donner vos coordonnées à un nouveau site.
+- **Même sécurité** : chaque agent travaille dans son bac à sable quand Podman ou Docker et l’image du bac à sable sont disponibles, et vous validez sur votre téléphone avant de payer, d'écrire en votre nom, de publier, de supprimer ou de donner vos coordonnées à un nouveau site.
 
 #### Cas 2 — À côté d'un Hermes Agent déjà installé
 
@@ -73,8 +73,9 @@ flowchart TB
 
 - **Vos agents choisis sont réunis** : les agents Hermes existants que vous sélectionnez à l'installation (y compris votre agent principal) apparaissent directement dans BipAgents. Les profils créés plus tard dans Hermes ne sont pas ajoutés automatiquement.
 - **Même mémoire et mêmes conversations** : une conversation commencée dans votre Hermes continue naturellement sur votre téléphone dans BipAgents, et inversement. Les souvenirs ajoutés des deux côtés en même temps sont fusionnés sans rien perdre.
-- **Votre Hermes n'est jamais arrêté ni modifié** : une installation neuve 1.3 n'écrit rien dans le dossier de votre Hermes, ne le redémarre pas et n'active pas de mise à jour automatique d'Hermes. Lors d'une bascule depuis BipAgents 1.2, ses fichiers sur disque sont remis comme avant BipAgents sans l'interrompre (sa passerelle les relit à son prochain redémarrage) ; son modèle, ses canaux (Telegram, Discord…) et ses mises à jour restent entièrement les vôtres.
-- **Chacun garde ses outils et ses règles** : vos outils externes configurés dans Hermes restent strictement côté Hermes. Côté BipAgents, seuls les outils autorisés pour chaque profil sont exposés : vos agents gardent leur terminal et leurs fichiers (en bac à sable quand Podman ou Docker est présent, ou en local avec confirmation des commandes risquées sinon), le coffre et le navigateur visible ne sont actifs que si vos profils Hermes sont en bac à sable, et nos garde-fous s'appliquent à tout souvenir ajouté ou modifié par votre Hermes après la mise en place.
+- **Votre Hermes reste en marche.** BipAgents ne le redémarre pas et ne le met pas à jour. Une installation neuve préserve sa configuration et ses clés. Les deux programmes enregistrent les conversations et les souvenirs dans les profils partagés, où peuvent aussi apparaître des fichiers temporaires de coordination. Si vous venez de BipAgents 1.2, la bascule restaure les réglages antérieurs à BipAgents sur disque. La passerelle de votre Hermes les relira à son prochain redémarrage.
+- **Vos agents conservent leurs outils autorisés.** Ils peuvent créer des fichiers dans leur dossier de travail BipAgents et vous les envoyer dans la conversation. Les outils externes de votre Hermes lui restent réservés. Le coffre et le navigateur visible exigent que tous les profils soient en bac à sable. Les souvenirs ajoutés ou modifiés par votre Hermes après la bascule sont traités comme des informations venant de l’extérieur.
+- **Où les commandes s’exécutent.** Sur Linux, un profil local utilise un bac à sable si Podman ou Docker dispose de l’image configurée (`localhost/bipagents-sandbox:latest` par défaut). Cette installation ne fournit pas l’image. Sans elle ou sans moteur de conteneur, le terminal et le code d’un profil local s’exécutent directement sur votre compte. Sur Mac, les profils locaux utilisent le bac à sable du système. Un profil configuré pour exiger un conteneur conserve cette exigence.
 - **Choix explicite lors d'une mise à jour depuis 1.2** : si vous aviez déjà branché BipAgents 1.2 sur votre Hermes, la mise à jour 1.3 ne bascule rien toute seule. Quand vous êtes prêt :
   ```bash
   bipagents switch-rust --keep-hermes
@@ -83,7 +84,7 @@ flowchart TB
 ### Section « Ce que BipAgents apporte » (remplace « Ce que BipAgents ajoute à Hermes Agent »)
 
 - **Conçu pour le téléphone** : des apps claires au lieu d'un terminal, une voix pour chaque agent, des appels **Live** mains libres, des notifications dont le texte ne passe jamais par Apple ni Google, des validations depuis l'écran verrouillé.
-- **Plusieurs agents par personne**, chacun avec sa mémoire et sa voix — plus un bac à sable (quand Podman ou Docker est présent) et un vrai navigateur visible en direct où vous pouvez reprendre la main (sur une installation neuve Linux avec Podman/Docker, ou en Cas 2 lorsque tous vos profils Hermes sont déjà en bac à sable).
+- **Plusieurs agents par personne**, chacun avec sa mémoire et sa voix — plus un bac à sable (quand Podman ou Docker et l’image du bac à sable sont disponibles) et un vrai navigateur visible en direct où vous pouvez reprendre la main (sur une installation neuve Linux avec Podman/Docker, ou en Cas 2 lorsque tous vos profils Hermes sont déjà en bac à sable).
 - **Demande avant d'agir** : des cartes en français simple avant de payer, d'écrire en votre nom, de publier, de supprimer ou de donner vos coordonnées à un nouveau site ; un coffre dont les agents ne voient jamais les secrets (disponible dès que les agents tournent en bac à sable, désactivé en Cas 2 si un profil tourne hors bac à sable).
 - **Format ouvert partagé avec [Hermes Agent](https://github.com/NousResearch/hermes-agent)** : même format de profils, de mémoire et d'historique de conversations, pour utiliser BipAgents seul ou côte à côte avec votre Hermes.
 - **Sobre en ressources** : moteur d'agents et liaison dans un programme Rust autonome, service local de recherche web dédié (SearXNG), et voix chargées à la demande puis déchargées après inactivité.
@@ -101,7 +102,7 @@ flowchart TB
 
 Starting with version 1.3, **BipAgents no longer requires Hermes Agent to run**: a standalone Rust program handles your agents, their memory, their safety rules, and the connection to your phone apps. At rest, the Rust engine itself uses roughly 70–80 MB of memory (down from ~580 MB for the 1.2 Hermes stack), plus ~90–130 MB for the local web search service (SearXNG) — about 200 MB total.
 
-And if you already run **[Hermes Agent](https://github.com/NousResearch/hermes-agent)** (open source, by Nous Research), a fresh 1.3 install runs directly side by side with it without modifying a single file in your Hermes setup.
+And if you already run **[Hermes Agent](https://github.com/NousResearch/hermes-agent)** (open source, by Nous Research), a fresh 1.3 install runs directly side by side with it and keeps your Hermes settings.
 
 #### Setup 1 — Fresh install (without Hermes)
 
@@ -121,7 +122,7 @@ flowchart LR
 
 - **Lightweight, no Hermes Python daemon**: the agent engine and app bridge run in one Rust binary, paired with local web search (SearXNG) and on-demand voices loaded only while speaking.
 - **Everything stays yours**: memory, conversations, files and encrypted vault (when agents run in a sandbox) live on your machine or in your private space on the hosted offer.
-- **Safety built in**: each agent runs in its own sandbox when Podman or Docker is installed, and asks for your OK on your phone before paying, writing in your name, publishing, deleting, or sharing your contact details with a new website.
+- **Safety built in**: each agent runs in its own sandbox when Podman or Docker and the sandbox image are available, and asks for your OK on your phone before paying, writing in your name, publishing, deleting, or sharing your contact details with a new website.
 
 #### Setup 2 — Side by side with an existing Hermes Agent
 
@@ -149,8 +150,9 @@ flowchart TB
 
 - **Your chosen agents brought together**: the existing Hermes agents you select during install (including your main profile) appear directly in BipAgents. Profiles created later in Hermes are not added automatically.
 - **Same memory and conversations**: start a conversation in Hermes and continue it on your phone in BipAgents — or the other way around. Memory notes added on both sides at the same time are merged without losing anything.
-- **Your Hermes is never stopped or altered**: a fresh 1.3 install writes nothing into your Hermes folder, never restarts it, and leaves Hermes self-updates off. When upgrading from BipAgents 1.2, its files on disk are restored to their pre-BipAgents state without interrupting it (its gateway picks them up automatically on its next restart); your model, channels (Telegram, Discord…) and updates remain completely yours.
-- **Clear boundary for tools and safety**: external tools configured in your Hermes stay strictly on the Hermes side. On the BipAgents side, only tools permitted for each profile are exposed: your agents keep their terminal and file tools (sandboxed when Podman or Docker is present, or local with confirmation on risky commands otherwise), the vault and visible browser are only active when your Hermes profiles are sandboxed, and our safety rules treat any memory entry added or modified by Hermes afterwards with the same caution as external content.
+- **Your Hermes keeps running.** BipAgents never restarts it or updates it. A fresh install keeps your settings and keys intact. Both programs save conversations and memories in the shared profiles, where they can also create coordination files. Switching from BipAgents 1.2 restores your earlier settings on disk. Your Hermes gateway will read them the next time it starts.
+- **Agents keep their permitted tools.** They can create files in their BipAgents workspace and send them to you in the conversation. Your external Hermes tools stay in Hermes. The vault and visible browser require all profiles to be sandboxed. BipAgents treats memories added or edited by Hermes after the switch as outside information.
+- **Where commands run.** On Linux a local profile uses a sandbox when Podman or Docker has the configured image (`localhost/bipagents-sandbox:latest` by default). This setup does not supply the image. Without the image or a container engine, a local profile runs terminal commands and code directly under your account. On Mac, local profiles use the system sandbox. A profile configured to require a container still requires one.
 - **Opt-in when upgrading from 1.2**: if you previously connected BipAgents 1.2 to your own Hermes, updating to 1.3 never forces a switch. Whenever you are ready:
   ```bash
   bipagents switch-rust --keep-hermes
@@ -159,7 +161,7 @@ flowchart TB
 ### Section "What BipAgents brings" (replaces "What BipAgents adds to Hermes Agent")
 
 - **Made for the phone**: clean mobile apps instead of a terminal, a voice for each agent, hands-free **Live** calls, notifications whose text never passes through Apple or Google, approvals answered from the lock screen.
-- **Several agents per person**, each with its own memory and voice — plus a sandbox (when Podman or Docker is installed) and a live browser you can watch and take over (on fresh Linux installs with Podman/Docker, or in Setup 2 when all your Hermes profiles are already sandboxed).
+- **Several agents per person**, each with its own memory and voice — plus a sandbox (when Podman or Docker and the sandbox image are available) and a live browser you can watch and take over (on fresh Linux installs with Podman/Docker, or in Setup 2 when all your Hermes profiles are already sandboxed).
 - **Asks before it acts**: plain-language approval cards before paying, writing in your name, publishing, deleting, or sharing your contact details with a new website; a vault whose secrets agents never see (available whenever agents run in a sandbox; disabled in Setup 2 if an existing profile runs unsandboxed).
 - **Open format shared with [Hermes Agent](https://github.com/NousResearch/hermes-agent)**: uses the same profile, memory and conversation history format, so you can run BipAgents standalone or side by side with your Hermes.
 - **Resource-conscious**: standalone Rust program for the agent engine and app bridge, companion local web search service (SearXNG), and on-demand voices that unload automatically when idle.

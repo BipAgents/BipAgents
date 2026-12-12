@@ -166,7 +166,44 @@ def test_coexist_update_never_forces_switch_and_shows_clear_localized_notice(tmp
     assert not bridgeconf.coexist_hermes_enabled(cfg)
 
 
-def test_coexist_apply_to_my_hermes_never_stops_existing_hermes(tmp_path, monkeypatch):
+    assert migrations.run(hermes.Runner(), tmp_path, own_hermes=False) == []
+
+
+def test_retired_option_is_read_only_even_before_pull(tmp_path, monkeypatch, capsys):
+    import hashlib
+    from bipinstall import __main__ as cli
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cfg = tmp_path / ".config/bipagents/bridge.toml"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text('[bridge]\nlanguage = "fr"\n[hermes]\nhome = "~/.hermes"\n')
+    h = tmp_path / ".hermes"
+    h.mkdir()
+    (h / "config.yaml").write_text("model: test\n")
+    (cfg.parent / existing.RECORD).write_text(json.dumps({"preexisting": True, "home": str(h)}))
+    def snapshot():
+        return {p.relative_to(tmp_path): (p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).digest())
+                for p in tmp_path.rglob("*") if p.is_file()}
+    with subprocess.Popen(["sleep", "60"]) as gateway:
+        try:
+            pid_file = h / "gateway.pid"
+            pid_file.write_text(str(gateway.pid))
+            before = snapshot()
+            args = ["update", "--apply-to-my-hermes"]
+            via_shell = subprocess.run(["bash", str(ROOT / "install.sh"), *args], capture_output=True,
+                                       text=True, timeout=5, check=True)
+            assert cli.main(args) == 0
+            phrase = capsys.readouterr().out.strip()
+            assert phrase == via_shell.stdout.strip()
+            assert len(phrase.splitlines()) == 1 and phrase.startswith("Pour utiliser BipAgents")
+            assert "bipagents switch-rust --keep-hermes" in phrase
+            assert snapshot() == before and gateway.poll() is None and int(pid_file.read_text()) == gateway.pid
+            assert cli.main(["switch-rust"]) != 0
+            assert snapshot() == before
+        finally:
+            gateway.terminate()
+
+
+def test_explicit_coexist_switch_never_stops_existing_hermes(tmp_path, monkeypatch):
     from bipinstall import drain, rustbridge
 
     monkeypatch.setattr(migrations, "STATE", tmp_path / ".local" / "state" / "bipagents" / "migrations.json")
@@ -199,7 +236,9 @@ def test_coexist_apply_to_my_hermes_never_stops_existing_hermes(tmp_path, monkey
         return real_run(cmd, **kw)
 
     runner.run = spy_run
-    out = migrations.switch_to_rust_agent(runner, tmp_path)
+    out = migrations.switch_rust_keep_hermes(runner, tmp_path)
+    from bipinstall import hermes_auto
+    assert hermes_auto.is_set(tmp_path) and not hermes_auto.enabled(tmp_path)
     assert "coexist_hermes = true" not in out  # C9: plain wording, no technical config key
     assert "remis comme avant BipAgents" in out  # C10: accurate restoration wording
     assert bridgeconf.rust_agent_enabled(cfg) is True
@@ -560,7 +599,7 @@ def test_b_n3_fresh_install_alongside_existing_hermes_goes_straight_to_cohabitat
 
     monkeypatch.setattr(cli, "finish", _fake_finish)
     monkeypatch.setattr(cli, "gateway_service", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must never install/start Hermes gateway")))
-    monkeypatch.setattr(hermes_auto, "choose", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must never enable hermes_auto")))
+
 
     ran = []
     runner = hermes.Runner()
@@ -573,6 +612,9 @@ def test_b_n3_fresh_install_alongside_existing_hermes_goes_straight_to_cohabitat
 
     rc = cli.install_on_existing(args, runner, cli.detect(), ex)
     assert rc == 0
+
+    assert hermes_auto.is_set() and not hermes_auto.enabled()
+    assert json.loads((tmp_path / hermes_auto.SETTINGS).read_text())[hermes_auto.KEY] is False
 
     # 1. bridge.toml is directly in 1.3 cohabitation mode!
     cfg = tmp_path / ".config" / "bipagents" / "bridge.toml"
