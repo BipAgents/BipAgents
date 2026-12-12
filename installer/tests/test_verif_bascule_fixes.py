@@ -190,10 +190,11 @@ def test_n2_bis_upgrade_and_install_use_structured_status_never_ready_in_already
     assert ok2 is True and err2 is None and line2 and "✓" in line2
 
 
-def test_b2_two_accounts_get_distinct_searxng_ports_and_stopping_one_keeps_second_working(tmp_path):
+def test_b2_two_accounts_get_distinct_searxng_ports_and_stopping_one_keeps_second_working(tmp_path, monkeypatch):
     """B2 regression: two accounts on the same Linux host MUST get two distinct loopback SearXNG ports
     (never sharing 8888 and never adopting another account's SearXNG), persisted to their own `bridge.toml`
     and units, so stopping account 1 leaves account 2's search completely unaffected."""
+    from contextlib import contextmanager, ExitStack
     import http.server
     import threading
     from bipinstall import search
@@ -224,6 +225,7 @@ def test_b2_two_accounts_get_distinct_searxng_ports_and_stopping_one_keeps_secon
         acct1,
         system_service=False,
         system_unit=no_sys,
+        health_check=lambda _: False,  # fixed port arithmetic only, no contact with a real service
         probe=lambda rt, **kw: (None, "no podman"),
         run_cmd=ok_run,
         direct_installer=fake_direct_installer,
@@ -235,6 +237,7 @@ def test_b2_two_accounts_get_distinct_searxng_ports_and_stopping_one_keeps_secon
         acct2,
         system_service=False,
         system_unit=no_sys,
+        health_check=lambda _: False,  # fixed port arithmetic only, no contact with a real service
         probe=lambda rt, **kw: (None, "no podman"),
         run_cmd=ok_run,
         direct_installer=fake_direct_installer,
@@ -262,48 +265,59 @@ def test_b2_two_accounts_get_distinct_searxng_ports_and_stopping_one_keeps_secon
             self.end_headers()
             self.wfile.write(b"ok")
 
-    srv1 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HealthHandler)
-    p1 = srv1.server_address[1]
-    t1 = threading.Thread(target=srv1.serve_forever, daemon=True)
-    t1.start()
-    srv2 = None
-    try:
-        acct_b = tmp_path / "acct_b"
-        (acct_b / ".local" / "share" / "bipagents" / "search").mkdir(parents=True)
-        # Seed acct_b's preferred port to p1 (same as running Account A!) to prove B NEVER adopts A.
-        (acct_b / ".local" / "share" / "bipagents" / "search" / "port").write_text(f"{p1}\n", encoding="utf-8")
-        rb = search.ensure_local_search(
-            acct_b,
-            system_service=False,
-            system_unit=no_sys,
-            probe=lambda rt, **kw: (None, "no podman"),
-            run_cmd=ok_run,
-            direct_installer=fake_direct_installer,
-            verifier=lambda _u: {"ok": True},
-            system_os="Linux",
-            say=lambda _: None,
-        )
-        assert rb["status"] == "updated", f"account B must install its own instance, not adopt A: {rb}"
-        p2 = rb["port"]
-        assert isinstance(p2, int) and p2 != p1, f"account B must get a distinct port from {p1}, got {p2}"
+    @contextmanager
+    def serving():
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HealthHandler) as server:
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            thread.start()
+            try:
+                yield server.server_port
+            finally:
+                server.shutdown()
+                thread.join()
 
-        # Start Account B's stub on p2, then stop Account A -> Account B keeps answering!
-        srv2 = http.server.ThreadingHTTPServer(("127.0.0.1", p2), _HealthHandler)
-        t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
-        t2.start()
-        srv1.shutdown()
-        srv1.server_close()
+    with ExitStack() as account_b:
+        with serving() as p1:
+            # Let the OS choose and bind B's port atomically. Keep this very socket until after A stops.
+            p2 = None
+
+            def reserve_for_b(host, start):
+                nonlocal p2
+                assert (host, start) == ("127.0.0.1", p1 + 1)
+                p2 = account_b.enter_context(serving())
+                return p2
+
+            monkeypatch.setattr(search, "_pick_free_account_port", reserve_for_b)
+            acct_b = tmp_path / "acct_b"
+            (acct_b / ".local" / "share" / "bipagents" / "search").mkdir(parents=True)
+            # Seed acct_b's preferred port to p1 (same as running Account A!) to prove B NEVER adopts A.
+            (acct_b / ".local" / "share" / "bipagents" / "search" / "port").write_text(f"{p1}\n", encoding="utf-8")
+            rb = search.ensure_local_search(
+                acct_b,
+                system_service=False,
+                system_unit=no_sys,
+                probe=lambda rt, **kw: (None, "no podman"),
+                run_cmd=ok_run,
+                direct_installer=fake_direct_installer,
+                verifier=lambda _u: {"ok": True},
+                system_os="Linux",
+                say=lambda _: None,
+            )
+            assert rb["status"] == "updated", rb
+            assert isinstance(p2, int) and p2 != p1
+            assert rb["port"] == search.account_search_port(acct_b) == p2
+            assert search._endpoint_healthy(f"http://127.0.0.1:{p1}")
+            assert search._endpoint_healthy(f"http://127.0.0.1:{p2}")
         assert not search._endpoint_healthy(f"http://127.0.0.1:{p1}")
         assert search._endpoint_healthy(f"http://127.0.0.1:{p2}")
-    finally:
-        try:
-            srv1.shutdown()
-            srv1.server_close()
-        except Exception:
-            pass
-        if srv2 is not None:
-            srv2.shutdown()
-            srv2.server_close()
+
+
+def test_b2_account_port_selection_skips_busy_ports(monkeypatch):
+    from bipinstall import search
+
+    monkeypatch.setattr(search, "_port_in_use", lambda host, port: port in {9000, 9001})
+    assert search._pick_free_account_port("127.0.0.1", 9000) == 9002
+    assert search._pick_free_account_port("127.0.0.1", 9000, limit=2) is None
 
 
 def test_n5_never_writes_searxng_url_when_local_search_does_not_respond(tmp_path, monkeypatch):
