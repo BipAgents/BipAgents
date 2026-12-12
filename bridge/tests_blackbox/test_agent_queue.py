@@ -369,6 +369,10 @@ def test_a_photo_pushed_into_a_running_turn_is_told_to_it_and_goes_right_after(b
     assert answer["queue"]["items"][0]["id"] == item["id"] and answer["queue"]["items"][0]["pushed"] is True
     assert fakes.hermes.steers[-1]["body"]["input"].startswith("[bipagents:files_next] Your person has just sent you a photo")
     assert "Wrap up now" in fakes.hermes.steers[-1]["body"]["input"]
+    # A second device pushes the same waiting photo before this turn has finished.
+    again = bridge.post(f"/v1/agents/wellness/queue/{item['id']}/now", headers=AUTH)
+    assert again.status_code == 200 and again.json()["pushed"] is True, again.text
+    assert sum(s["body"]["input"].startswith("[bipagents:files_next]") for s in fakes.hermes.steers) == 1
     assert len(fakes.hermes.started) == 1, "the turn going on is not doubled"
     # the turn ends stopped: no pause behind it for a pushed photo, which starts with the photo itself
     gate.set()
