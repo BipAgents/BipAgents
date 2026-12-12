@@ -189,6 +189,7 @@ struct Snapshot {
     rows: BTreeMap<String, String>,
     page: String,
     history: String,
+    zone: String,
     deleted_through: i64,
 }
 
@@ -197,13 +198,15 @@ pub(super) async fn changes(
     thread: &Thread,
     answer: Value,
     stamp: lab_clock::Stamp,
+    zone: &str,
     since: Option<&str>,
 ) -> ApiResult<Value> {
     let agent = thread.agent.clone();
     let thread = thread.id.clone();
     let since = since.map(str::to_owned);
+    let zone = zone.to_owned();
     store
-        .lab_transaction(move |tx| sync(tx, &agent, &thread, answer, stamp, since.as_deref()))
+        .lab_transaction(move |tx| sync(tx, &agent, &thread, answer, stamp, &zone, since.as_deref()))
         .await
         .map_err(super::unavailable)
 }
@@ -214,6 +217,7 @@ fn sync(
     thread: &str,
     mut answer: Value,
     stamp: lab_clock::Stamp,
+    zone: &str,
     since: Option<&str>,
 ) -> anyhow::Result<Value> {
     const KEEP: i64 = 32;
@@ -246,8 +250,13 @@ fn sync(
         params![agent, thread],
         |r| r.get(0),
     )?;
-    let snapshot =
-        serde_json::to_string(&Snapshot { rows: rows.clone(), page, history, deleted_through: latest_deleted })?;
+    let snapshot = serde_json::to_string(&Snapshot {
+        rows: rows.clone(),
+        page,
+        history,
+        zone: zone.to_owned(),
+        deleted_through: latest_deleted,
+    })?;
     let cursor = || uuid::Uuid::new_v4().simple().to_string();
     let mut token = cursor();
     let mut old: Option<Snapshot> = None;
@@ -274,7 +283,7 @@ fn sync(
                     |r| r.get(0),
                 )
                 .optional()?;
-            old = previous.and_then(|s| serde_json::from_str(&s).ok());
+            old = previous.and_then(|s| serde_json::from_str::<Snapshot>(&s).ok()).filter(|s| s.zone == zone);
         }
     }
     let mut deleted = Vec::new();

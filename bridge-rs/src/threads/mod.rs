@@ -1721,8 +1721,8 @@ async fn local_page(state: AppState, id: String, q: QueryMap, sync: bool) -> Api
     let zone =
         q.get("tz").and_then(crate::dates::parse_zone).unwrap_or_else(|| crate::dates::load(&state.config()).zone());
     let stamp = if sync { Some(lab_clock::read(&state, &agent).await?) } else { None };
+    let compact = q.get("compact") == Some("1");
     if let Some(stamp) = &stamp {
-        let compact = q.get("compact") == Some("1");
         if let Some(empty) = lab_clock::hit(&state, &thread, stamp, q.get("since"), Some(zone.name()), compact).await {
             return Ok(web::ok(empty));
         }
@@ -1796,8 +1796,19 @@ async fn local_page(state: AppState, id: String, q: QueryMap, sync: bool) -> Api
             return Err(err);
         }
         answer["version"] = json!(stamp.version());
-        answer = lab::changes(&state.store, &thread, answer, stamp.clone(), q.get("since")).await?;
-        lab_clock::remember(&state.store, &thread, &segments, stamp, Some(zone.name()), &answer);
+        if !lab::scope(&state, &agent, &thread) {
+            return Err(HttpError::not_found());
+        }
+        let since = q.get("since");
+        answer = lab::changes(&state.store, &thread, answer, stamp.clone(), zone.name(), since).await?;
+        lab_clock::remember(&state.store, &thread, &segments, stamp.clone(), Some(zone.name()), &answer);
+        // After a restart a persisted exact match can earn the same small reply.
+        // Validate live state just as for a warm entry, including pending work.
+        if compact && since.is_some() && since == answer["sync_cursor"].as_str() && answer["reset"] == false {
+            if let Some(empty) = lab_clock::hit(&state, &thread, &stamp, since, Some(zone.name()), true).await {
+                return Ok(web::ok(empty));
+            }
+        }
     } else if lab::scope(&state, &agent, &thread) {
         let blocked = lab::writable_profile(&state, &agent).await.is_err();
         answer["read_only"] = json!(blocked);
