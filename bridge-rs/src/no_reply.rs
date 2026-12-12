@@ -32,6 +32,21 @@ pub fn is_hermes_no_reply(output: &str) -> bool {
     HERMES_PREFIXES.iter().any(|prefix| text.starts_with(prefix))
 }
 
+/// A custom model can stream the same unparsed call on every empty retry, then end either on
+/// Hermes' explanation or the raw markup. A quote, a code fence or any prose around it is an answer.
+/// This is only a visibility check. Never interpret or run the contents.
+pub fn only_call_markup(text: &str) -> bool {
+    let mut rest = text.trim();
+    if !rest.starts_with("<tool_call>") {
+        return false;
+    }
+    while let Some(call) = rest.strip_prefix("<tool_call>") {
+        let Some((_, tail)) = call.split_once("</tool_call>") else { return false };
+        rest = tail.trim_start();
+    }
+    rest.is_empty() || is_hermes_no_reply(rest)
+}
+
 /// The words of an answer Hermes ended with its explanation (`_explain_abnormal_exit`: `words + "\n\n" +
 /// explanation`); None when no explanation follows words. Only Hermes' two cases, so that an agent's own paragraph
 /// opening on the same words stays its own: a fragment (24 characters at most, not ended like a sentence: Hermes'
@@ -81,6 +96,18 @@ pub fn plain(name: &str, lang: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_whole_sequence_of_unreadable_calls_counts_as_no_reply() {
+        let call = "<tool_call>health_read<arg_key>ID</arg_key><arg_value>1</arg_value></tool_call>";
+        assert!(only_call_markup(call));
+        assert!(only_call_markup(&format!("  {call}\n{call}")));
+        assert!(only_call_markup(&format!("{call}\n⚠️ No reply: no words")));
+        assert!(!only_call_markup(&format!("Example: {call}")));
+        assert!(!only_call_markup(&format!("{call} is an example.")));
+        assert!(!only_call_markup(&format!("```\n{call}\n```")));
+        assert!(!only_call_markup("<tool_call>unfinished"));
+    }
 
     #[test]
     fn hermes_explanations_are_recognised_and_answers_are_not() {

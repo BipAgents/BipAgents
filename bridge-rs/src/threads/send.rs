@@ -594,11 +594,9 @@ async fn tip_of(state: &AppState, threads: &Threads, agent: &AgentConfig, thread
         // its shared memory off since (the person, an outside model): a new session first, unless a turn goes on there
         // (the words join it, or wait in the queue, which moves them; agent_shared_memory.rs `fresh_tip`, review 2 B2-a)
         if state.hub.session_run(&agent.name, &tip.session_id).is_none() {
-            if let Some(fresh) =
-                crate::agent_shared_memory::fresh_tip(&state.config(), &state.hermes, threads, agent, thread).await
-            {
-                return Ok(fresh);
-            }
+            return crate::agent_shared_memory::chat_tip(
+                &state.config(), &state.hub, threads, agent, thread, &tip.session_id,
+            ).await.map_err(unavailable);
         }
         return Ok(tip.session_id.clone());
     }

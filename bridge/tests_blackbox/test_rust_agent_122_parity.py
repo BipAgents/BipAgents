@@ -59,6 +59,10 @@ class MockOpenAI:
                     chunks = []
                     if spec.get("tool_calls"):
                         chunks.append({"choices": [{"index": 0, "delta": {"tool_calls": spec["tool_calls"]}, "finish_reason": "tool_calls"}]})
+                    elif "parts" in spec:
+                        for part in spec["parts"]:
+                            chunks.append({"choices": [{"index": 0, "delta": {"content": part}}]})
+                        chunks.append({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
                     else:
                         chunks.append({"choices": [{"index": 0, "delta": {"content": spec.get("content", "OK")}, "finish_reason": "stop"}]})
                     chunks.append({"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 10}})

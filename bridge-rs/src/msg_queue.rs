@@ -822,15 +822,14 @@ impl Queues {
         self.start(&agent, &head).await;
     }
 
-    /// The session a turn of the conversation holding `session` goes on in now: a new one when the agent's shared memory
-    /// went off since (agent_shared_memory.rs `fresh_tip`), else its tip (None: not known here).
+    /// Re-read the current tip, including a session moved since this message was queued. A failed
+    /// creation leaves the item in the queue, ready for the next attempt.
     async fn tip_for(&self, config: &crate::config::Config, agent: &AgentConfig, session: &str) -> Option<String> {
-        let threads = crate::threads::upgrade(&self.hub.threads)?;
-        let thread = threads.thread_of(agent, session).await?;
-        if let Some(fresh) = crate::agent_shared_memory::fresh_tip(config, &self.hermes, &threads, agent, &thread).await {
-            return Some(fresh);
-        }
-        threads.segments(&thread.id).await.ok()?.last().map(|s| s.session_id.clone())
+        let Some(threads) = crate::threads::upgrade(&self.hub.threads) else { return Some(session.into()) };
+        let Some(thread) = threads.thread_of(agent, session).await else { return Some(session.into()) };
+        let segments = threads.segments(&thread.id).await.ok()?;
+        let tip = segments.last()?;
+        crate::agent_shared_memory::chat_tip(config, &self.hub, &threads, agent, &thread, &tip.session_id).await.ok()
     }
 
     /// Starts an item as a turn of its conversation (taken out of the list once Hermes has it).
@@ -842,7 +841,8 @@ impl Queues {
         // its conversation moved on to another session since it was queued (a new one for a shared memory off, review
         // 2 B2-a; a migration): it starts there, and the others waiting for the old one follow it
         let mut item = item.clone();
-        if let Some(tip) = self.tip_for(&config, agent, &item.session_id).await.filter(|tip| *tip != item.session_id) {
+        let tip = self.tip_for(&config, agent, &item.session_id).await?;
+        if tip != item.session_id {
             let old = std::mem::replace(&mut item.session_id, tip.clone());
             self.update(&agent.name, |q| {
                 for waiting in q.items.iter_mut().filter(|i| i.session_id == old) {

@@ -248,7 +248,10 @@ pub fn recover_leaked_tool_calls(
 
     // Check if the reply was raw non-reasoning tool markup with zero visible text (e.g., GLM `<arg_key>`).
     let stripped_tags = Regex::new(r"(?is)<[^>]+>").unwrap().replace_all(trimmed, "");
-    let call_markup_only = recovered.is_empty() && ANY_MARKUP_TAG.is_match(trimmed) && stripped_tags.trim().is_empty();
+    let call_markup_only = recovered.is_empty()
+        && allows_leaked_tool_recovery(endpoint)
+        && (crate::no_reply::only_call_markup(trimmed)
+            || (ANY_MARKUP_TAG.is_match(trimmed) && stripped_tags.trim().is_empty()));
 
     (recovered, call_markup_only)
 }
@@ -1101,7 +1104,7 @@ where
         let final_content = if tool_calls.is_empty() && !raw_content.is_empty() {
             let (rec, markup) = recover_leaked_tool_calls(&raw_content, endpoint, allowed_recovery_tools);
             call_markup_only = markup;
-            if !rec.is_empty() {
+            if !rec.is_empty() || markup {
                 tool_calls = rec;
                 String::new()
             } else {
@@ -1135,6 +1138,8 @@ where
     let mut usage = CallUsage::default();
     let mut buf = String::new();
     let mut in_think_tag = false;
+    let mut inspect_opening = allows_leaked_tool_recovery(endpoint);
+    let mut held_markup = false;
     let mut at_line_start = true;
     let mut pending_stream = String::new();
     let mut interrupted_by_steer = false;
@@ -1207,6 +1212,27 @@ where
             if let Some(c) = delta.get("content").and_then(Value::as_str) {
                 if !c.is_empty() {
                     raw_content.push_str(c);
+                    // A custom server can split even the opening "<" from "tool_call>". Once an
+                    // answer starts like markup, only the complete reply distinguishes an unreadable
+                    // call from an example with prose. Ordinary words still stream immediately.
+                    if held_markup {
+                        continue;
+                    }
+                    if inspect_opening && !in_think_tag {
+                        let start = c.trim_start();
+                        if start.is_empty() {
+                            continue;
+                        }
+                        if start.starts_with('<') {
+                            // A standalone thought delimiter is handled by the existing stream filter.
+                            if !matches!(start, "<think>" | "<THINK>") {
+                                held_markup = true;
+                                continue;
+                            }
+                        } else {
+                            inspect_opening = false;
+                        }
+                    }
                     // Suppress streaming of inline `<think>` or raw leaked tool-call markup, while streaming normal
                     // French text (including mid-line `" :"`) immediately!
                     if c.contains("<think>") || c.contains("<THINK>") {
@@ -1215,6 +1241,10 @@ where
                     if in_think_tag {
                         if c.contains("</think>") || c.contains("</THINK>") {
                             in_think_tag = false;
+                            // Text on the same chunk as the closing tag may start a tool call.
+                            if inspect_opening && !c.trim_end().to_ascii_lowercase().ends_with("</think>") {
+                                held_markup = true;
+                            }
                         }
                         continue;
                     }
@@ -1262,7 +1292,7 @@ where
     let final_content = if tool_calls.is_empty() && !raw_content.is_empty() {
         let (rec, markup) = recover_leaked_tool_calls(&raw_content, endpoint, allowed_recovery_tools);
         call_markup_only = markup;
-        if !rec.is_empty() {
+        if !rec.is_empty() || markup {
             tool_calls = rec;
             String::new()
         } else {
@@ -1272,6 +1302,9 @@ where
         clean_content
     };
 
+    if held_markup && !final_content.is_empty() && tool_calls.is_empty() {
+        on_delta(&final_content);
+    }
     let content_filtered = finish_reason.as_deref() == Some("content_filter");
     Ok(LlmResponse {
         content: final_content,
@@ -1330,7 +1363,7 @@ where
     }
 
     // Swallowed stream retry (patch 0010): completion_tokens > 0 with nothing visible -> retry non-streaming once.
-    if stream && resp.usage.output_tokens > 0 && resp.reasoning.is_empty() {
+    if stream && !resp.call_markup_only && resp.usage.output_tokens > 0 && resp.reasoning.is_empty() {
         tracing::warn!(model = %endpoint.model, output_tokens = resp.usage.output_tokens, "swallowed stream reply, retrying non-streaming");
         let ns_opts = CallOptions { stream: false, stream_interrupt: None, ..opts.clone() };
         resp = chat_once(http, endpoint, messages, direct_tools, &ns_opts, allowed_recovery_tools, &mut on_delta).await?;

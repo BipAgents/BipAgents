@@ -1768,6 +1768,34 @@ pub async fn fresh_tip(
     make_fresh(hermes, threads, agent, thread, &since).await
 }
 
+/// A person's next message, sent directly or queued. After two exhausted turns start fresh in this
+/// conversation alone. Keep the old mark so a concurrent sender holding the old tip also re-reads it.
+pub async fn chat_tip(
+    config: &Config,
+    hub: &crate::runs::RunHub,
+    threads: &crate::threads::Threads,
+    agent: &AgentConfig,
+    thread: &crate::threads::Thread,
+    session: &str,
+) -> anyhow::Result<String> {
+    if let Some(new) = fresh_tip(config, &hub.hermes, threads, agent, thread).await {
+        return Ok(new);
+    }
+    if thread.hidden || !hub.needs_new_session(&agent.name, session) {
+        return Ok(session.to_owned());
+    }
+    let _one = FRESH.lock().await;
+    let segments = threads.segments(&thread.id).await?;
+    let tip = segments.last().ok_or_else(|| anyhow::anyhow!("conversation has no session"))?;
+    if tip.session_id != session || hub.session_run(&agent.name, session).is_some()
+        || !hub.needs_new_session(&agent.name, session)
+    {
+        return Ok(tip.session_id.clone());
+    }
+    make_fresh(&hub.hermes, threads, agent, thread, &iso_now()).await
+        .ok_or_else(|| anyhow::anyhow!("could not start a new session"))
+}
+
 /// Review 3, B2-a: whether `session` is the session of a conversation its agent's shared memory went off after (the
 /// agent marked `fresh`, the conversation not moved yet, as [`fresh_tip`] reads it): a turn the bridge goes on with
 /// there (runs.rs: a restart for new words, the brake's rescue, a promise's continuation) would replay what it was

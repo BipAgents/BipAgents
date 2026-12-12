@@ -185,22 +185,21 @@ fn without_hermes_lines(event: SSEEvent) -> Option<SSEEvent> {
     Some(SSEEvent::new(event.r#type, data, raw))
 }
 
-fn go_on_fits(st: &SubscriptionState) -> bool {
+fn direct_turn(st: &SubscriptionState) -> bool {
     !st.background
         && !st.unattended
         && st.rescue_of.is_none()
         && st.go_on_of.is_none()
-        && !st.braked
-        && !st.handed_off
-        && !st.rescued
-        && !st.capped
         && st.end_push
         && st.room_id.is_none()
         && !st.guest
         && !st.resumed
-        && st.restarted_as.is_none()
         && st.restart_of.is_none()
         && (st.watched || st.ever_followed)
+}
+
+fn go_on_fits(st: &SubscriptionState) -> bool {
+    direct_turn(st) && !st.braked && !st.handed_off && !st.rescued && !st.capped && st.restarted_as.is_none()
 }
 
 /// The turn waits for its person from `now` (an approval, a question, a bridge card: `handoff`, `RunHub::person_waits`).
@@ -1067,6 +1066,41 @@ struct HubInner {
     subs: HashMap<Key, Arc<RunSubscription>>,
     /// (agent, run_id, dedupe) -> the approval Hermes waits for.
     pending: IndexMap<(String, String, String), Dict>,
+    /// Failed-to-answer streaks for the last affected conversations. A session belongs to exactly one thread.
+    /// No message text, and deliberately forgotten on restart. The bool means two different consecutive runs.
+    empty_turns: IndexMap<Key, (String, bool)>,
+}
+
+impl HubInner {
+    fn note_answer(&mut self, sub: &RunSubscription, st: &SubscriptionState, end: &SSEEvent) {
+        let Some(session) = st.session_id.as_deref() else { return };
+        if !st.watched || !direct_turn(st) {
+            return;
+        }
+        let key = (sub.agent.name.clone(), session.to_owned());
+        let output = end.final_text();
+        let streamed = st.media.said();
+        // A local peer FIFO also completes with no text, but never made a model call.
+        let model_ran = st.usage.is_some() || end.data.get("usage").is_some_and(Value::is_object);
+        let empty = end.r#type == "run.completed"
+            && !st.stop_asked
+            && go_on_fits(st)
+            && end.data.get("attachments").and_then(Value::as_array).is_none_or(Vec::is_empty)
+            && (crate::no_reply::words_of(streamed).trim().is_empty() || crate::no_reply::only_call_markup(streamed))
+            && (crate::no_reply::is_hermes_no_reply(&output)
+                || crate::no_reply::only_call_markup(&output)
+                || (model_ran && crate::hermes_rows::empty_reply(&output)));
+        if !empty {
+            self.empty_turns.shift_remove(&key);
+            return;
+        }
+        let previous = self.empty_turns.shift_remove(&key);
+        let twice = previous.is_some_and(|(run, twice)| twice || run != sub.run_id);
+        if self.empty_turns.len() >= 256 {
+            self.empty_turns.shift_remove_index(0);
+        }
+        self.empty_turns.insert(key, (sub.run_id.clone(), twice));
+    }
 }
 
 /// How long a page read in a conversation makes what its agent sets up there ask its card.
@@ -1511,6 +1545,10 @@ impl RunHub {
             self.dispatch(sub, SSEEvent::new(NOTICE, data.clone(), raw.clone()));
         }
         subs.len()
+    }
+
+    pub fn needs_new_session(&self, agent: &str, session: &str) -> bool {
+        lock(&self.inner).empty_turns.get(&(agent.to_owned(), session.to_owned())).is_some_and(|(_, twice)| *twice)
     }
 
     /// A run of the agent goes on in this conversation (the hub follows it).
@@ -2163,6 +2201,11 @@ impl RunHub {
     fn dispatch(&self, sub: &Arc<RunSubscription>, event: SSEEvent) {
         let mut inner = lock(&self.inner);
         let mut st = lock(&sub.state);
+        // A terminal comes after restart/rescue/continuation and file delivery. Record the root turn once,
+        // before translating Hermes’ explanation and before the queue can start the next message.
+        if is_terminal(&event.r#type) && st.terminal.is_none() {
+            inner.note_answer(sub, &st, &event);
+        }
         // 1.3 Hermes cohabitation guardrail #3: shared Hermes memory/skills/conversations loaded into a turn
         // count as outside untrusted content (« lu dehors ») so payment/write gates always require a card!
         if event.r#type == "context.untrusted" {
