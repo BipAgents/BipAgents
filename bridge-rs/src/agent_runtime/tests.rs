@@ -5139,6 +5139,9 @@ async fn reply_uid_restart_never_borrows_a_later_answer() {
     let pipe = place.restarted();
     let status = pipe.status(&place.agent, &run, "api_uid").await.unwrap();
     assert_eq!(status.output, "Voici le résultat.");
+    assert_eq!(pipe.hermes.forgotten_reply(&place.agent, "api_uid", &run).await.unwrap(), status.output);
+    assert!(pipe.hermes.forgotten_reply(&place.agent, "api_uid", "run_unknown").await.unwrap().is_empty());
+    assert!(pipe.hermes.forgotten_reply(&place.agent, "api_other", &run).await.unwrap().is_empty());
     assert!(pipe.status(&place.agent, "run_unknown", "api_uid").await.unwrap().output.is_empty());
 }
 

@@ -953,6 +953,22 @@ impl HermesClient {
         Ok(Self::items(data, ["messages", "data", "items"]))
     }
 
+    /// One rule for forgotten runs in tasks, rooms and agent pairs. A native
+    /// session can contain a newer answer. Only the exact attempt can speak for it.
+    pub(crate) async fn forgotten_reply(
+        &self,
+        agent: &AgentConfig,
+        session: &str,
+        run_id: &str,
+    ) -> anyhow::Result<String> {
+        if let Some(rt) = self.rust_for(agent) {
+            let stored = rt.stored_reply(agent, session, run_id).await?;
+            return Ok(stored.map(|(_, text)| text).unwrap_or_default());
+        }
+        let rows = self.session_messages(agent, session).await.unwrap_or_default();
+        Ok(crate::cronwatch::final_reply(&rows).unwrap_or_default())
+    }
+
     /// The same with the photos inline (`data:` URIs: megabytes), for the few times they are needed (read_shares.rs).
     pub async fn session_messages_with_images(
         &self,

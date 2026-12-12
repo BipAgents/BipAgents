@@ -699,19 +699,10 @@ impl Pipeline {
                     status,
                 })
             }
-            // On a restart the native registry is empty. A missing row is not a
-            // successful turn; a transient database error should be polled again.
-            Err(HermesError::Http { status: 404 | 410, .. }) if self.hermes.is_rust_agent(agent) => {
-                let stored = self.hermes.rust_runtime()?.stored_reply(agent, session, run_id).await.ok()?;
-                let output = stored.map(|(_, text)| text).unwrap_or_default();
-                Some(End { status: "gone".into(), output, ..End::default() })
-            }
-            // Hermes restarted, or forgot the run long after it ended: its conversation's last reply
+            // On a restart a missing native row is not a successful turn.
+            // A transient database error should be polled again.
             Err(HermesError::Http { status: 404 | 410, .. }) => {
-                let output = match self.hermes.session_messages(agent, session).await {
-                    Ok(m) => crate::cronwatch::final_reply(&m).unwrap_or_default(),
-                    Err(_) => String::new(),
-                };
+                let output = self.hermes.forgotten_reply(agent, session, run_id).await.ok()?;
                 Some(End { status: "gone".into(), output, ..End::default() })
             }
             Err(_) => None, // Hermes restarting: asked again next look
@@ -949,7 +940,10 @@ impl Pipeline {
                 match threads.find_message(agent, &d.session, d.run_id.as_deref(), Some(&d.text), wait).await {
                     Some((thread, message)) => {
                         if !d.files.is_empty() && !threads.attach(agent, &thread, &message, &d.files).await && native {
-                            return false;
+                            // The answer is already visible. Put only its missing files in
+                            // the Boîte, under the same idempotent work key.
+                            let label = if d.title.trim().is_empty() || d.title == said { "📎" } else { &d.title };
+                            return self.post_to_outbox(d, label.to_owned(), notify, urgent, true).await;
                         }
                         if native {
                             stored = Some(message);
@@ -959,10 +953,18 @@ impl Pipeline {
                         tracing::warn!(target: "bipbridge::background_turn", agent = %agent.name,
                             session = %d.session, "work's message not found");
                         if native {
-                            return false;
+                            // A read-only profile, a busy conversation or a step limit may
+                            // finish with words but no stored row. Keep the actual result.
+                            if self.outbox.is_some() {
+                                return self.post_to_outbox(d, said, notify, urgent, d.seen).await;
+                            }
+                            // Reduced services without a Boîte can only issue a notice.
+                            // No message pointer may be invented in this case.
                         }
                     }
                 }
+            } else if native && self.outbox.is_some() {
+                return self.post_to_outbox(d, said, notify, urgent, d.seen).await;
             }
             if let (true, Some(push)) = (notify, &self.push) {
                 let run = d.run_id.clone().unwrap_or_else(|| format!("session:{}", d.session));
@@ -972,6 +974,11 @@ impl Pipeline {
             }
             return true;
         }
+        self.post_to_outbox(d, said, notify, urgent, d.seen).await
+    }
+
+    async fn post_to_outbox(&self, d: &Delivery, said: String, notify: bool, urgent: bool, seen: bool) -> bool {
+        let agent = &d.agent;
         let Some(outbox) = &self.outbox else { return false };
         let message = BoiteMessage {
             id: Some(d.key.clone()),
@@ -983,7 +990,7 @@ impl Pipeline {
         };
         match outbox.ingest(agent, message, notify).await {
             Ok(stored) => {
-                if stored.is_some() && !d.seen {
+                if stored.is_some() && !seen {
                     self.keep_posted(d).await;
                 }
                 true

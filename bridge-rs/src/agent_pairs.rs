@@ -912,13 +912,9 @@ async fn follow_turn(
                 }
             }
             Err(HermesError::Http { status: 404 | 410, .. }) => {
-                // Hermes restarted, or forgot the run: its last reply in the conversation
-                let output = match hermes.session_messages(target, &session).await {
-                    Ok(messages) => crate::cronwatch::final_reply(&messages).unwrap_or_default(),
-                    Err(_) => String::new(),
-                };
+                let output = hermes.forgotten_reply(target, &session, &run_id).await.unwrap_or_default();
                 tracing::info!(agent = %target.name, run_id = %run_id, words = tk::chars(&output),
-                    "agent pair: the target's run forgotten by Hermes, its last reply read");
+                    "agent pair: checked the stored reply after the run was forgotten");
                 return ended(&output);
             }
             Err(exc) => {
