@@ -299,7 +299,7 @@ def _any_rust_place_or_switch():
             return True
         if _rust_switch_lock_held(entry.pw_dir):
             return True
-        st = _read_rust_switch_state(entry.pw_dir)
+        st = _rust_switch_record(entry.pw_dir)
         if isinstance(st, dict) and st.get("state") == "switching":
             return True
     return False

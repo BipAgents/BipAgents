@@ -1596,6 +1596,35 @@ def test_s1_bis_last_rust_health_persists_across_oneshot_rounds(tmp_path, monkey
     assert r3._bridge_engine_health(str(home), 1001, state_path=cache_file) == ("rust", False, None)
 
 
+def test_shared_search_round_checks_every_seat_after_a_hermes_place(tmp_path, monkeypatch):
+    """The periodic search check sees a Rust place or a switch even when the first place runs Hermes."""
+    from types import SimpleNamespace
+
+    agent = _seat_agent()
+    homes = {agent.account(n): tmp_path / f"seat{n}" for n in (1, 2)}
+    monkeypatch.setattr(agent.pwd, "getpwnam", lambda user: SimpleNamespace(pw_dir=str(homes[user])))
+    for home in homes.values():
+        folder = home / ".config" / "bipagents"
+        folder.mkdir(parents=True)
+        (folder / "bridge.toml").write_text("[hermes]\nrust_agent = false\n")
+    second = homes[agent.account(2)]
+    config = second / ".config" / "bipagents" / "bridge.toml"
+    config.write_text("[hermes]\nrust_agent = true\n")
+    assert agent._any_rust_place_or_switch() is True
+    config.write_text("[hermes]\nrust_agent = false\n")
+    assert agent._any_rust_place_or_switch() is False
+
+    record = second / agent.RUST_SWITCH_STATE
+    record.parent.mkdir(parents=True)
+    record.write_text(json.dumps({"state": "switching", "at": 100}))
+    assert agent._any_rust_place_or_switch() is True
+    # A newer fallback record supersedes the stale switch in progress.
+    migrations = second / agent.MIGRATIONS_STATE
+    migrations.parent.mkdir(parents=True)
+    migrations.write_text(json.dumps({"_rust_switch_fallback": {"state": "failed", "at": 200}}))
+    assert agent._any_rust_place_or_switch() is False
+
+
 def test_b2_backoff_and_d3_ignore_leftover_pretest_repo(tmp_path, monkeypatch):
     """B2/D1 backoff (1 h on periodic failure; force=True always retries) + D3 (never fall back to PRETEST_REPO)."""
     agent = _seat_agent()
