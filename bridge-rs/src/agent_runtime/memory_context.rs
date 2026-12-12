@@ -258,6 +258,10 @@ fn entry_field(name: &str) -> bool {
 }
 
 fn quota_entries(text: &str) -> Option<(&str, &str)> {
+    // An opaque Hermes object with an untrusted tail is not a native quota error.
+    if text.trim_start().starts_with('{') {
+        return None;
+    }
     let (_, details) = text.split_once("\nCurrent entries in ")?;
     let (_, entries) = details.split_once(":\n")?;
     Some((&text[..text.len() - entries.len()], entries))
@@ -268,15 +272,21 @@ fn quota_entries(text: &str) -> Option<(&str, &str)> {
 fn visit_memory(messages: &mut [Value], mut visit: impl FnMut(&mut Value, &mut Value)) {
     for index in 0..messages.len() {
         let (before, after) = messages.split_at_mut(index + 1);
+        if before[index]["role"] != "assistant" {
+            continue;
+        }
         let Some(calls) = before[index].get_mut("tool_calls").and_then(Value::as_array_mut) else { continue };
-        for call in calls {
-            let Some(id) = call["id"].as_str() else { continue };
-            let Some(f) = call.get("function") else { continue };
+        for i in 0..calls.len() {
+            let Some(id) = calls[i]["id"].as_str() else { continue };
+            let Some(f) = calls[i].get("function") else { continue };
             let wrapped = match f["name"].as_str() {
                 Some("memory") => false,
                 Some("tool_call") => true,
                 _ => continue,
             };
+            if id.is_empty() || calls.iter().filter(|c| c["id"] == id).nth(1).is_some() {
+                continue;
+            }
             let mut args = decoded(&f["arguments"]);
             if wrapped
                 && args["name"] != "memory"
@@ -286,8 +296,7 @@ fn visit_memory(messages: &mut [Value], mut visit: impl FnMut(&mut Value, &mut V
             }
             let mut matching = after.iter_mut().take_while(|r| r["role"] == "tool").filter(|r| r["tool_call_id"] == id);
             let Some(row) = matching.next() else { continue };
-            if id.is_empty() || matching.next().is_some() || row["name"].as_str().is_some_and(|name| f["name"] != name)
-            {
+            if matching.next().is_some() || (!row["name"].is_null() && row["name"] != f["name"]) {
                 continue;
             }
             let (mut output, suffix) = decoded_result(&row["content"]);
@@ -309,7 +318,7 @@ fn visit_memory(messages: &mut [Value], mut visit: impl FnMut(&mut Value, &mut V
                 visit(&mut args["arguments"], &mut output);
             }
             if args != prior.0 {
-                call["function"]["arguments"] = encoded(&f["arguments"], args, "");
+                calls[i]["function"]["arguments"] = encoded(&f["arguments"], args, "");
             }
             if output != prior.1 {
                 row["content"] = encoded(&row["content"], output, suffix);
@@ -322,17 +331,128 @@ fn decoded(value: &Value) -> Value {
     value.as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_else(|| value.clone())
 }
 
-// Hermes appends toolguard guidance outside the JSON. Only split a complete
-// result object at that boundary, never arguments or arbitrary trailing text.
+// Hermes adds paragraphs *after* the object. byte_offset stops at the closing
+// brace, even with embedded markers, escapes, nested objects and UTF-8.
 fn decoded_result(value: &Value) -> (Value, &str) {
-    if let Some(text) = value.as_str().filter(|s| s.ends_with(']')) {
-        if let Some((head, _)) = text.split_once("\n\n[Tool loop warning: ") {
-            if let Ok(object @ Value::Object(_)) = serde_json::from_str(head) {
-                return (object, &text[head.len()..]);
-            }
+    const WS: [char; 4] = [' ', '\t', '\r', '\n'];
+    let Some(text) = value.as_str().filter(|s| s.trim_start_matches(WS).starts_with('{')) else {
+        return (decoded(value), "");
+    };
+    let mut stream = serde_json::Deserializer::from_str(text).into_iter::<Value>();
+    if let Some(Ok(object @ Value::Object(_))) = stream.next() {
+        let suffix = &text[stream.byte_offset()..];
+        let tail = suffix.trim_start_matches(WS);
+        if tail.is_empty()
+            || (suffix[..suffix.len() - tail.len()].ends_with("\n\n") && hermes_guidance(tail.trim_end_matches(WS)))
+        {
+            return (object, suffix);
         }
     }
-    (decoded(value), "")
+    (value.clone(), "")
+}
+
+// Match run_agent._append_guardrail_observation and agent.tool_guardrails
+// (0.23.1 / 0.23.6). Only the counters vary. Never consume a partial match.
+fn hermes_guidance(text: &str) -> bool {
+    let (first, rest) = text.split_once("\n\n").map_or((text, None), |(head, rest)| (head, Some(rest)));
+    let Some((kind, details)) = first.split_once("; count=") else {
+        return stall_guidance(text, false);
+    };
+    let Some((count, message)) = details.split_once("; ") else { return false };
+    let Ok(n) = count.parse::<u64>() else { return false };
+    if n == 0 || count != n.to_string() {
+        return false;
+    }
+    let expected = match kind {
+        "[Tool loop warning: repeated_exact_failure_warning" => format!(
+            "memory has failed {n} times with identical arguments. This looks like a loop; \
+             inspect the error and change strategy instead of retrying it unchanged.]"
+        ),
+        "[Tool loop warning: same_tool_failure_warning" => format!(
+            "memory has failed {n} times this turn. This looks like a loop. \
+             Do not switch to text-only replies; keep using tools, but diagnose before retrying. \
+             First inspect the latest error/output and verify your assumptions. \
+             Try different arguments, a narrower query/path, an absolute path when relevant, \
+             or a different tool that can make progress. If the blocker is external, report \
+             the blocker after one diagnostic attempt instead of repeating the same failing path.]"
+        ),
+        "[Tool loop hard stop: same_tool_failure_halt" => format!(
+            "Stopped memory: it failed {n} times this turn. \
+             Stop retrying the same failing tool path and choose a different approach.]"
+        ),
+        _ => return stall_guidance(text, false),
+    };
+    message == expected
+        && rest.is_none_or(|s| {
+            !(kind.starts_with("[Tool loop hard stop:") && s.starts_with("[Tool loop hard stop:"))
+                && stall_guidance(s, true)
+        })
+}
+
+// 0.23.1 appends a streak/cycle halt *and* its matching notice. In 0.23.6
+// a steer replaces the notice. Pre-call refusals live inside JSON instead.
+fn stall_guidance(text: &str, after_failure: bool) -> bool {
+    let Some(i) = text.find(|c: char| c.is_ascii_digit()) else { return false };
+    let kind = &text[..i];
+    let mut numbers = text[i..].split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty());
+    let Some(n @ 3..) = numbers.next().and_then(|s| s.parse::<u64>().ok()) else { return false };
+    let ordinal = match (n % 100, n % 10) {
+        (11..=13, _) => "th",
+        (_, 1) => "st",
+        (_, 2) => "nd",
+        (_, 3) => "rd",
+        _ => "th",
+    };
+    let steer = "Repeating it will not change the outcome. Change your approach (different arguments or a \
+                 different tool) or answer the user with what you already have.]";
+    let notice = format!(
+        "[hermes note: this is the {n}{ordinal} consecutive identical call to memory with identical arguments returning \
+         the same result. Do not repeat it — change arguments, use a different tool, or proceed with what you have.]"
+    );
+    let expected = match kind {
+        "[hermes note: this is the " if text == notice => return true,
+        "[hermes note: this is the " if !after_failure => format!(
+            "[hermes note: this is the {n}{ordinal} consecutive call to memory with identical arguments, and each one \
+             succeeded. The action is already done — repeating it unchanged only duplicates its effect. \
+             Move on to the next step or report back.]"
+        ),
+        "[Tool loop hard stop: identical_call_streak_halt; count=" => format!(
+            "[Tool loop hard stop: identical_call_streak_halt; count={n}; Stopped memory: the same call with identical \
+             arguments returned the same result {n} times in a row. Stop repeating it unchanged; use the result \
+             already provided or change strategy.]\n\n{notice}"
+        ),
+        "[Tool loop steer: identical_call_streak_steer; count=" => format!(
+            "[Tool loop steer: identical_call_streak_steer; count={n}; This is the {n}{ordinal} consecutive identical \
+             call to memory: you have now made it {n} times in a row with identical arguments and it returned \
+             the same result each time. {steer}"
+        ),
+        _ => {
+            // The controller searches periods 2..4 in a window of 64 calls.
+            let Some(period @ 2..=4) = numbers.next().and_then(|s| s.parse::<u64>().ok()) else { return false };
+            if n > 64 / period {
+                return false;
+            }
+            let cycle = format!(
+                "[hermes note: the last {n} rounds repeated the same cycle of {period} tool calls (ending with memory) \
+                 with identical arguments and identical results. Do not repeat the batch — change arguments, \
+                 use a different tool, or proceed with what you have.]"
+            );
+            match kind {
+                "[hermes note: the last " => cycle,
+                "[Tool loop hard stop: identical_cycle_halt; count=" => format!(
+                    "[Tool loop hard stop: identical_cycle_halt; count={n}; Stopped memory: the same repeating cycle of \
+                     tool calls (period {period}) with identical arguments and identical results has run {n} times. \
+                     Repeating the batch unchanged is not progress; use the results already provided or change strategy.]\n\n{cycle}"
+                ),
+                "[Tool loop steer: identical_cycle_steer; count=" => format!(
+                    "[Tool loop steer: identical_cycle_steer; count={n}; You have now repeated the same cycle of {period} \
+                     tool calls (ending with memory) {n} times with identical arguments and identical results. {steer}"
+                ),
+                _ => return false,
+            }
+        }
+    };
+    text == expected
 }
 
 fn encoded(dest: &Value, source: Value, suffix: &str) -> Value {
@@ -439,10 +559,127 @@ mod tests {
         }
     }
 
+    // Synthetic histories from the 0.23.1 / 0.23.6 guardrail controllers.
+    fn hermes_suffixes() -> Value {
+        serde_json::from_str(include_str!("../../tests/golden/hermes_memory_suffixes.json")).unwrap()
+    }
+
+    #[test]
+    fn memory_forget_suffixes_project_only_the_object_and_keep_the_next_prefix() {
+        let live = serde_json::from_value(json!({"day":"x","user":["actuel"],"memory":[]})).unwrap();
+        for (case, value) in hermes_suffixes().as_object().unwrap() {
+            let suffix = value.as_str().unwrap();
+            if case == "success_notice" {
+                let staged = json!({"success":true,"staged":true,"pending_id":"abc"});
+                let text = json!(format!("{staged}{suffix}"));
+                assert_eq!(decoded_result(&text), (staged, suffix));
+                continue;
+            }
+            let args = json!({"target":"user","action":"remove","old_text":"ancien"});
+            let error = "No entry matched 'ancien'. Retry. Déjà cité }\n\n[Tool loop warning: incomplete]";
+            let body = json!({"success":false,"error":error,"current_entries":["ancien","actuel"],"usage":"12%"});
+            let pretty = serde_json::to_string_pretty(&body).unwrap();
+            let raw = format!(" \t{pretty}{suffix}");
+            let mut rows = vec![
+                json!({"role":"user","content":raw}),
+                json!({"role":"assistant","content":raw,"tool_calls":[{"id":"x","function":{"name":"memory","arguments":args.to_string()}}]}),
+                json!({"role":"tool","tool_call_id":"x","content":raw}),
+                json!({"role":"assistant","tool_calls":[{"id":"x","function":{"name":"read_file","arguments":args}}]}),
+                json!({"role":"tool","tool_call_id":"x","content":raw}),
+            ];
+            let mut expected = rows.clone();
+            let kept = json!({"success":false,"error":error.replace(" 'ancien'", ""),"current_entries":["actuel"],"usage":"12%"});
+            expected[1]["tool_calls"][0]["function"]["arguments"] =
+                json!(json!({"target":"user","action":"remove"}).to_string());
+            expected[2]["content"] = json!(format!("{kept}{suffix}"));
+            let mut removed = Removed::default();
+            project_tools(&mut rows, &live, &mut removed);
+            assert_eq!(rows, expected, "{case}");
+            if case != "warning" {
+                let padded = format!(" \r\n{suffix}\t\n");
+                let text = json!(format!("{pretty}{padded}"));
+                assert_eq!(decoded_result(&text), (body, padded.as_str()));
+            }
+            rows.push(json!({"role":"user","content":"Suite"}));
+            project_tools(&mut rows, &live, &mut removed);
+            assert_eq!(&rows[..expected.len()], expected.as_slice(), "{case}");
+        }
+    }
+
+    #[test]
+    fn memory_forget_suffixes_reject_the_whole_untrusted_tail() {
+        let samples = hermes_suffixes();
+        let warning = samples["warning"].as_str().unwrap();
+        let notice = samples["notice"].as_str().unwrap();
+        let cycle = samples["cycle"].as_str().unwrap();
+        let steer = samples["steer"].as_str().unwrap();
+        let body = json!({"success":false,"matches":["ancien"]});
+        for raw in [
+            format!("{body}\n\n[Tool loop warning: incomplete]"),
+            format!("{body}{warning}\n\n[other]"),
+            format!("{body}{warning} prose]"),
+            format!("{body}{warning}{warning}"),
+            format!("{body}{}{}", samples["stop"].as_str().unwrap(), samples["halt_cycle"].as_str().unwrap()),
+            format!("{body}{warning}{}", samples["success_notice"].as_str().unwrap()),
+            format!("{body}{}", warning.replace("arguments.", "arguments. prose")),
+            format!("{body}{}", warning.replace("count=2", "count=02")),
+            format!("{body}{}", warning.replace("\n\n", "\n")),
+            format!("{body}{}", cycle.replace("of 2 tool", "of 7 tool")),
+            format!("{body}{notice}{cycle}"),
+            format!("{body}{steer}{notice}"),
+            format!("{body} []{warning}"),
+            format!("{body}{}", warning.replace("count=2", "count=two")),
+            format!("{body}{}", warning.replace("count=2", "count=1")),
+            format!("{body}{}", warning.replace("memory", "read_file")),
+            format!("{body}{}", warning.replace("repeated_exact_failure_warning", "unknown")),
+            format!("{body}{}", notice.replace("3rd", "3th")),
+            format!("{body}{}", cycle.replace("ending with memory", "ending with read_file")),
+            format!("{body}{}", samples["halt_cycle"].as_str().unwrap().replace("period 2", "period 3")),
+            format!("{body}{warning}{}", &notice[..notice.len() - 1]),
+            format!("{body}{warning}\nCurrent entries in USER.md:\nancien]"),
+            format!("[]{warning}"),
+            format!("{{{warning}"),
+            format!("prose {body}{warning}"),
+        ] {
+            let text = Value::String(raw);
+            assert_eq!(decoded_result(&text), (text.clone(), ""));
+            let mut rows = vec![
+                json!({"role":"assistant","tool_calls":[{"id":"x","function":{"name":"memory","arguments":{"target":"user"}}}]}),
+                json!({"role":"tool","tool_call_id":"x","content":text}),
+            ];
+            let live = serde_json::from_value(json!({"day":"x","user":[],"memory":[]})).unwrap();
+            let mut removed = Removed::default();
+            let before = rows.clone();
+            project_tools(&mut rows, &live, &mut removed);
+            assert_eq!(rows, before);
+            assert!(removed.0.iter().all(HashSet::is_empty));
+        }
+    }
+
+    #[test]
+    fn memory_forget_suffixes_require_unambiguous_assistant_provenance() {
+        let live = serde_json::from_value(json!({"day":"x","user":[],"memory":[]})).unwrap();
+        let args = json!({"target":"user","action":"remove","old_text":"ancien"});
+        let memory = json!({"id":"x","function":{"name":"memory","arguments":args}});
+        let other = json!({"id":"x","function":{"name":"read_file","arguments":args}});
+        let raw = format!("{}{}", json!({"removed_entry":"ancien"}), hermes_suffixes()["warning"].as_str().unwrap());
+        for call in [
+            json!({"role":"user","tool_calls":[memory]}),
+            json!({"role":"assistant","tool_calls":[memory,other]}),
+            json!({"role":"assistant","tool_calls":[other]}),
+        ] {
+            let mut rows = vec![call, json!({"role":"tool","tool_call_id":"x","content":raw})];
+            let before = rows.clone();
+            project_tools(&mut rows, &live, &mut Removed::default());
+            assert_eq!(rows, before);
+        }
+    }
+
     #[test]
     fn memory_forget_warned_result_proves_only_its_own_entries() {
         let live = serde_json::from_value(json!({"day":"x","user":["Canada 10"],"memory":[]})).unwrap();
-        let warning = "\n\n[Tool loop warning: repeated_exact_failure_warning; count=2; déjà essayé 1 fois.]";
+        let samples = hermes_suffixes();
+        let warning = samples["warning"].as_str().unwrap();
         let error = "Memory at 1/100 chars; cannot add. Retry after consolidation.";
         for old in ["a", "1", "retiré\nsuite"] {
             let args = json!({"action":"add","target":"user","content":"autre"});
@@ -474,7 +711,7 @@ mod tests {
             let response = json!({"success":false,"error":error,"current_entries":["Canada 10"]});
             let pretty = serde_json::to_string_pretty(&response).unwrap();
             for text in [
-                format!("{pretty}\n\n[Tool loop warning: same_tool_failure_warning; count=3; stop.]"),
+                format!("{pretty}{}", hermes_suffixes()["different"].as_str().unwrap()),
                 r#"{"current_entries":["Canada 11"]} trailing text"#.to_string(),
             ] {
                 let mut rows = vec![
