@@ -35,10 +35,17 @@ pub const OFFER_SPARES: usize = 3;
 pub const POOL_FILE: &str = "spare-agents.json";
 pub const SPARE_PREFIX: &str = "agent_";
 
+/// A pool is for future Hermes profiles. An allowlist covering today's agents
+/// does not cover a new name (or a random spare id). Never maintain the person's
+/// own Hermes as a pool, even with an old explicit spare count.
+pub fn inactive(config: &Config) -> bool {
+    config.hermes.coexist_hermes || crate::agent_runtime::is_enabled(Some(config), "")
+}
+
 /// How many spares the place keeps: `[place] spare_agents` when written, else `OFFER_SPARES` on a place of the
 /// offer (a server the app created) and none on a self-install.
 pub fn wanted(config: &Config) -> usize {
-    if !config.hermes.enabled() {
+    if !config.hermes.enabled() || inactive(config) {
         return 0;
     }
     match config.place_spare_agents {
@@ -216,6 +223,9 @@ fn usable(config: &Config, spare: &Spare) -> bool {
 
 /// The spares ready to be taken.
 pub fn spares(config: &Config) -> Vec<Spare> {
+    if inactive(config) {
+        return Vec::new();
+    }
     let _lock = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     read_raw(config).into_iter().filter(|s| usable(config, s)).collect()
 }
@@ -245,12 +255,17 @@ pub fn being_made(config: &Config, id: &str) -> Option<AgentConfig> {
 /// The first spare, out of the pool (None: none left). The file is rewritten without it (and without those that
 /// can't be used any more).
 pub fn take(config: &Config) -> Option<Spare> {
+    if wanted(config) == 0 {
+        return None;
+    }
     let _lock = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut kept: Vec<Spare> = read_raw(config).into_iter().filter(|s| usable(config, s)).collect();
     if kept.is_empty() {
         return None;
     }
-    let taken = kept.remove(0);
+    // A spare pinned to Rust in a mixed install stays in the file.
+    let index = kept.iter().position(|s| !crate::agent_runtime::is_enabled(Some(config), &s.id))?;
+    let taken = kept.remove(index);
     held().insert(taken.id.clone()); // in no list until `[agents]` has it: never abandoned meanwhile
     if let Err(exc) = write_raw(config, &kept) {
         tracing::warn!(error = %exc, "spare agents' file not written: the spare is not taken");
@@ -264,7 +279,7 @@ pub fn take(config: &Config) -> Option<Spare> {
 /// `agent_06161a63`'s browser was set up; the gateway still served that profile (its tools refused, « unknown agent »)
 /// and its browser proxy stayed the public release's after the wave, as no update looked at it.
 pub fn abandoned(config: &Config) -> Vec<String> {
-    if !config.hermes.enabled() {
+    if !config.hermes.enabled() || inactive(config) {
         return Vec::new();
     }
     let _lock = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -446,7 +461,7 @@ pub async fn clean_then_refill(shared: SharedConfig, http: reqwest::Client, run:
 /// The pool refilled in the background when spares are missing, once the hub's agents are all idle.
 pub fn refill_soon(shared: &SharedConfig, http: &reqwest::Client, run: &Run) {
     let config = shared.get();
-    if wanted(&config) <= spares(&config).len() && abandoned(&config).is_empty() {
+    if inactive(&config) || (wanted(&config) <= spares(&config).len() && abandoned(&config).is_empty()) {
         return;
     }
     let Some(refilling) = Refilling::start(&config) else { return };

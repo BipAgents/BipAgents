@@ -1487,3 +1487,44 @@ async fn the_doorbell_rings_200_403_without_ban_and_429() {
     let ok2 = app2.send_json("POST", "/v1/seat/nudge", &[], &valid).await;
     assert_eq!((ok2.status.as_u16(), ok2.json()), (200, json!({"ok": true, "seat": SEAT})));
 }
+
+#[tokio::test]
+async fn native_creation_claim_makes_extra_agents_before_answering() {
+    use bipbridge::agent_pool;
+    use bipbridge::config::SharedConfig;
+    let _claims = CLAIMS.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = cloud(dir.path());
+    config.hermes.rust_agent = true;
+    config.agents.clear();
+    config.place_spare_agents = None;
+    let home = dir.path().join(".hermes");
+    let spare = home.join("profiles/agent_1a2b3c4d");
+    std::fs::create_dir_all(&spare).unwrap();
+    for folder in [&home, &spare] {
+        std::fs::write(folder.join("config.yaml"), "model:\n  provider: custom\n  default: test-model\n").unwrap();
+        std::fs::write(folder.join(".env"), "CUSTOM_MODEL_API_KEY=old-key\n").unwrap();
+    }
+    let pool = dir.path().join(agent_pool::POOL_FILE);
+    let bytes = r#"[{"id":"agent_1a2b3c4d","key":"old-spare-key"}]"#;
+    std::fs::write(&pool, bytes).unwrap();
+    let shared = SharedConfig::new(config);
+    let http = reqwest::Client::new();
+    let run: bipbridge::agents_admin::Run = Arc::new(|args, _| panic!("unexpected command {args:?}"));
+    cloud_setup::prepare_place(&shared, &http, Some(run.clone())).await.unwrap().unwrap();
+    let request = ClaimRequest::from_value(&json!({
+        "model":{"provider":"custom","name":"test-model","key":"sk-synthetic-only","base_url":"https://127.0.0.1:1/v1"},
+        "agents":[{"name":"Bip","kind":"daily"},{"name":"Pivoine","kind":"daily"},{"name":"Aster","kind":"daily"}]
+    })).unwrap();
+    let agents = cloud_setup::claim_server(&shared, &request, &http, Some(run)).await.unwrap();
+    assert_eq!(agents[1]["id"], "pivoine");
+    assert_eq!(agents[2]["id"], "aster");
+    assert!(!cloud_setup::has_pending(&shared.get()));
+    for id in ["pivoine", "aster"] {
+        let folder = home.join("profiles").join(id);
+        assert!(folder.join("state.db").is_file());
+        assert!(std::fs::read_to_string(folder.join(".env")).unwrap().contains("sk-synthetic-only"));
+    }
+    assert_eq!(std::fs::read_to_string(pool).unwrap(), bytes);
+    assert_eq!(std::fs::read_to_string(spare.join(".env")).unwrap(), "CUSTOM_MODEL_API_KEY=old-key\n");
+}

@@ -786,15 +786,15 @@ pub async fn create_agent(
     }
     // no Carnet news before its first turn: what was learnt before reaches it through the common memory
     crate::notebook::news::start(&config, &planned.profile, crate::py::time_time());
-    let took = spare.is_some();
-    // at once (Alex 2/12): a spare, or on a place that keeps spares (the offer) its profile made right after in the
-    // background (agent_prepare.rs); a place without spares makes it now, as before
+    // Only Hermes benefits from returning before the profile exists. A native
+    // first turn must never enter the queue waiting for a burst to end.
+    let pooled = uses_pool(&config, &planned.profile);
     let made = match spare {
         Some(spare) => from_spare(shared, &planned, spare, http, run).await,
-        None if crate::agent_pool::wanted(&config) > 0 => reserve_now(shared, &planned, http, run),
+        None if pooled => reserve_now(shared, &planned, http, run),
         None => make_now(shared, &planned, http, run).await,
     };
-    if took || crate::agent_pool::wanted(&config) > 0 {
+    if pooled {
         // a spare taken, or none left to take (2/12 lab: a pool emptied otherwise stayed empty)
         crate::agent_pool::refill_soon(shared, http, run);
     }
@@ -847,6 +847,9 @@ pub async fn create_agent_ready(
     run: &Run,
 ) -> anyhow::Result<AgentConfig> {
     let agent = create_agent(shared, body, http, run).await?;
+    if crate::agent_runtime::is_enabled(Some(&shared.get()), &agent.name) {
+        return Ok(agent);
+    }
     if let Err(exc) = crate::agent_prepare::ready(&agent.name).await {
         undo_creation(shared, &agent.name, run).await?;
         return Err(exc);
@@ -869,9 +872,8 @@ pub async fn undo_creation(shared: &SharedConfig, name: &str, run: &Run) -> anyh
     Ok(())
 }
 
-/// Several new agents at once (a team card, guide_team.rs): planned one after the other (distinct profiles), each
-/// listed at once (a spare, else its profile made right after with the others no spare was left for: agent_prepare.rs,
-/// `make_profiles`). One result per body, in order: a failed agent never undoes the others.
+/// A team card: plan distinct profiles in order. Native members are ready on return.
+/// Only pooled Hermes members may still be preparing. One result per body, in order.
 pub async fn create_agents(
     shared: &SharedConfig,
     bodies: &[NewAgent],
@@ -879,6 +881,10 @@ pub async fn create_agents(
     run: &Run,
 ) -> Vec<anyhow::Result<AgentConfig>> {
     let mut planned_config: Config = Config::clone(&shared.get());
+    // Another creation can fill the place between the card's check and LOCK.
+    if !room_for(&planned_config, bodies.len()) {
+        return bodies.iter().map(|_| Err(TooManyAgents.into())).collect();
+    }
     let mut out: Vec<Option<anyhow::Result<AgentConfig>>> = Vec::new();
     let mut batch: Vec<(usize, PlannedAgent, AgentConfig, bool)> = Vec::new();
     // as many members as there are spares take one (files only); the others are made as one batch
@@ -915,20 +921,22 @@ pub async fn create_agents(
         out.push(None);
     }
     let mut results: Vec<(usize, PlannedAgent, bool, anyhow::Result<AgentConfig>)> = Vec::new();
-    let took = !spared.is_empty();
+    let mut refill = !spared.is_empty();
     for (i, planned, spare, roleless) in spared {
         let made = from_spare(shared, &planned, spare, http, run).await;
         results.push((i, planned, roleless, made));
     }
-    if crate::agent_pool::wanted(&shared.get()) > 0 {
-        // a place that keeps spares (the offer): the members no spare was left for are listed at once too, their
-        // profiles made right after, side by side (agent_prepare.rs `make_profiles`)
-        for (i, planned, _agent, roleless) in batch {
+    // In a mixed team only the Hermes members wait for background preparation.
+    let (deferred, batch): (Vec<_>, Vec<_>) =
+        batch.into_iter().partition(|(_, p, _, _)| uses_pool(&planned_config, &p.profile));
+    if !deferred.is_empty() {
+        refill = true;
+        for (i, planned, _agent, roleless) in deferred {
             let made = reserve_now(shared, &planned, http, run);
             results.push((i, planned, roleless, made));
         }
-    } else {
-        // a place without spares: made now as one batch, as before
+    }
+    if !batch.is_empty() {
         let items: Vec<(PlannedAgent, AgentConfig)> = batch.iter().map(|(_, p, a, _)| (p.clone(), a.clone())).collect();
         let ids: Vec<String> = items.iter().map(|(p, _)| p.profile.clone()).collect();
         let _making = Making::hold(&ids);
@@ -944,7 +952,7 @@ pub async fn create_agents(
             results.push((i, planned, roleless, made));
         }
     }
-    if took || crate::agent_pool::wanted(&shared.get()) > 0 {
+    if refill {
         crate::agent_pool::refill_soon(shared, http, run);
     }
     for (i, planned, roleless, result) in results {
@@ -1017,7 +1025,10 @@ pub fn retryable(exc: &anyhow::Error) -> bool {
 /// A creation that failed for good: what it made of the profile `id` removed (its profile, browser, tools' entry),
 /// unless the bridge's config lists it.
 pub async fn discard_unfinished(config: &Config, id: &str, run: &Run) {
-    if config.agents.contains_key(id) || !PathBuf::from(install_home(config)).join("profiles").join(id).exists() {
+    let folder = PathBuf::from(install_home(config)).join("profiles").join(id);
+    if config.agents.contains_key(id) || !folder.exists()
+        || (crate::profile_files::hands_off(&folder) && !folder.join(MAKING_MARK).is_file())
+    {
         return;
     }
     if crate::agent_pool::discard_profile(config, id, run).await {
@@ -1028,7 +1039,7 @@ pub async fn discard_unfinished(config: &Config, id: &str, run: &Run) {
 /// At start: the profiles a creation cut short left (their mark, no section in the bridge's config), removed.
 pub async fn discard_all_unfinished(config: SharedConfig, run: Run) {
     let config = config.get();
-    if !config.hermes.enabled() {
+    if !config.hermes.enabled() || config.hermes.coexist_hermes {
         return;
     }
     let root = PathBuf::from(install_home(&config)).join("profiles");
@@ -1042,6 +1053,8 @@ pub async fn discard_all_unfinished(config: SharedConfig, run: Run) {
         .filter(|e| e.path().join(MAKING_MARK).exists())
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|id| PROFILE_ID.is_match(id) && !config.agents.contains_key(id) && !pooled.contains(id))
+        // Legacy spares can still bear the mark, even without a readable pool file.
+        .filter(|id| !crate::agent_pool::inactive(&config) || !crate::agent_pool::is_spare_id(id))
         // nor one being made or taken right now (a refill under way, a take at the very start)
         .filter(|id| !crate::agent_pool::is_held(id))
         .filter(|id| !MAKING.lock().unwrap_or_else(|e| e.into_inner()).contains(id))
@@ -1051,10 +1064,14 @@ pub async fn discard_all_unfinished(config: SharedConfig, run: Run) {
     }
 }
 
+fn uses_pool(config: &Config, profile: &str) -> bool {
+    !crate::agent_runtime::is_enabled(Some(config), profile) && crate::agent_pool::wanted(config) > 0
+}
+
 /// A spare for a planned agent (agent_pool.rs), out of the pool: never for the family's agent nor a project agent
 /// (marked before they are made: their tools differ from their creation on).
 fn spare_for(config: &Config, planned_profile: &str) -> Option<crate::agent_pool::Spare> {
-    if crate::agent_pool::wanted(config) == 0
+    if !uses_pool(config, planned_profile)
         || crate::family_agent::is_family(config, planned_profile)
         || crate::project_agent::is_project(config, planned_profile)
     {
@@ -1291,7 +1308,8 @@ pub async fn make_profiles(
     }
     let prepared: Vec<anyhow::Result<()>> =
         futures::stream::iter(preparing).buffered(PREPARED_TOGETHER).collect().await;
-    let rust_mode = crate::agent_runtime::all_agents_enabled(&shared.get());
+    let config = shared.get();
+    let native_batch = items.iter().all(|(_, a)| crate::agent_runtime::is_enabled(Some(&config), &a.name));
     let mut serving: Vec<BoxFuture<'_, anyhow::Result<()>>> = Vec::new();
     for ((_, agent), ready) in items.iter().zip(prepared) {
         serving.push(Box::pin(async move {
@@ -1305,16 +1323,25 @@ pub async fn make_profiles(
         }));
     }
     let served = futures::future::join_all(serving).await;
+    let mut before = if native_batch { crate::rules_live::offered_now(&config) } else { Vec::new() };
     let mut out = Vec::new();
     for ((planned, agent), served) in items.into_iter().zip(served) {
         out.push(match served {
+            Ok(()) if native_batch => save_profile(shared, &planned, agent, run, &mut before).await,
             Ok(()) => finish_profile(shared, &planned, agent, run).await,
             Err(exc) => Err(exc),
         });
     }
-    if !rust_mode {
-        let made: Vec<AgentConfig> = out.iter().filter_map(|r| r.as_ref().ok().cloned()).collect();
+    if native_batch {
+        // Recompute contacts, shared mounts, guide blocks and common tools once,
+        // with the complete team. No restart or deferred first turn.
+        if out.iter().any(Result::is_ok) {
+            sync_native(shared, run, &before).await;
+        }
+    } else {
         let config = shared.get();
+        let made: Vec<_> = out.iter().filter_map(|r| r.as_ref().ok())
+            .filter(|a| !crate::agent_runtime::is_enabled(Some(&config), &a.name)).cloned().collect();
         futures::future::join_all(made.iter().map(|a| crate::hermes_control::reload_mcp(&config, a))).await;
         tools_loaded(shared, &made, http, run).await;
     }
@@ -1341,10 +1368,11 @@ async fn prepare_profile(
     let family =
         crate::family_agent::is_family(&config, &profile) || crate::project_agent::is_project(&config, &profile);
     let strip_disk = !install.isolated || family;
+    let native = crate::agent_runtime::is_enabled(Some(&config), &profile);
     // The hub's (default profile's) model and settings, never another agent's: cloning the active profile would copy
     // its MCP servers and peer keys. Its own key, its personality.
     if !made {
-        if crate::agent_runtime::is_enabled(Some(&config), &profile) {
+        if native {
             crate::profile_files::create_profile_native_for(
                 Path::new(&install_home(&config)),
                 &profile,
@@ -1373,8 +1401,8 @@ async fn prepare_profile(
     // The family's agent (family_agent.rs): never anything that reads the place's disk or drives a browser with
     // someone's logins, sandboxed or not.
     // A project agent (project_agent.rs) the same: shown to friends, it reaches nobody's files.
-    if strip_disk && (!disk_tools_off(&folder) || crate::profile_files::hands_off(&folder)) {
-        if crate::agent_runtime::is_enabled(Some(&config), &profile) {
+    if strip_disk && (crate::profile_files::hands_off(&folder) || (!native || made) && !disk_tools_off(&folder)) {
+        if native {
             crate::profile_files::set_toolsets_for(&config, &profile, &folder, &[], &strings(&DISK_TOOLS))?;
         } else {
             // Same account as this bridge and no sandbox: nothing that reads the disk until the person turns it on (a
@@ -1392,8 +1420,22 @@ async fn prepare_profile(
     // (`make_profile` has them reloaded at once, hermes_control.rs; 2026-10-30 bench:
     // a new agent answered its first messages with Hermes' tools only, and wrote « call me Max » into the shared
     // memory instead of using propose_profile). Given again below, once it is saved (its guide blocks, its browser).
-    give_tools(&shared.get(), agent, run).await?;
-    crate::profile_files::new_soul(&folder, &planned.soul)?;
+    // No gateway reads a native profile here. Register once, with its final
+    // browser, personality and permissions, before publishing it.
+    if !native {
+        give_tools(&shared.get(), agent, run).await?;
+    }
+    if native && !made && crate::profile_files::hands_off(&folder) {
+        // Only in the directory just created exclusively for this request.
+        // Never overwrite a personal SOUL, including when resuming an old entry.
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut soul = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(folder.join("SOUL.md"))?;
+        soul.write_all(planned.soul.as_bytes())?;
+        soul.sync_all()?;
+    } else {
+        crate::profile_files::new_soul(&folder, &planned.soul)?;
+    }
     tracing::info!(target: "bipbridge::agents", agent = %profile, commands_ms = disabled.as_millis() as u64,
                    files_ms = (started.elapsed() - disabled).as_millis() as u64, "agent profile prepared");
     Ok(())
@@ -1414,12 +1456,13 @@ fn disk_tools_off(folder: &Path) -> bool {
     }
 }
 
-/// A served profile finished: its browser, uploads, section in the bridge's config, guide blocks and tools.
-async fn finish_profile(
+/// Publish a served profile, including its browser and uploads.
+async fn save_profile(
     shared: &SharedConfig,
     planned: &PlannedAgent,
     agent: AgentConfig,
     run: &Run,
+    before: &mut Vec<(String, bool)>,
 ) -> anyhow::Result<AgentConfig> {
     let config = shared.get();
     let profile = planned.profile.clone();
@@ -1429,18 +1472,52 @@ async fn finish_profile(
     let mut agent = if family { agent } else { with_browser(&config, agent, run).await };
     let browser = started.elapsed();
     agent = mount_uploads(shared, &agent, run, false).await?;
+    if crate::agent_runtime::is_enabled(Some(&config), &profile) {
+        // register also guards outside models and renders the soul. It needs to
+        // see this agent, but callers must not see it without its tools.
+        let mut next = Config::clone(&shared.get());
+        next.agents.insert(profile.clone(), agent.clone());
+        give_tools(&next, &agent, run).await?;
+        // A later team member may be this agent's first recipient.
+        before.push((profile.clone(), crate::agent_messages::offered(&next, &profile)));
+    }
     if shared.get().agents.contains_key(&profile) {
         save_agent(shared, &agent)?;
     } else {
         reserve_agent(shared, &agent)?;
     }
     let _ = std::fs::remove_file(PathBuf::from(install_home(&config)).join("profiles").join(&profile).join(MAKING_MARK));
-    crate::guide::refresh(&shared.get()); // its blocks, and the guide's list of agents
-    let before = crate::rules_live::offered_now(&config);
-    give_tools(&shared.get(), &agent, run).await?;
-    crate::rules_live::agents_changed(&shared.get(), run, &before).await; // the rules cover it at once
     tracing::info!(target: "bipbridge::agents", agent = %agent.name, browser_ms = browser.as_millis() as u64,
-                   rest_ms = (started.elapsed() - browser).as_millis() as u64, "agent profile finished");
+                   rest_ms = (started.elapsed() - browser).as_millis() as u64, "agent profile saved");
+    Ok(agent)
+}
+
+async fn sync_native(shared: &SharedConfig, run: &Run, before: &[(String, bool)]) {
+    // Only the other agents' lists can wait. Contacts, mounts and common
+    // tools are in force before returning, including during a legacy resume.
+    crate::guide::refresh_soon(shared);
+    crate::rules_live::agents_changed(&shared.get(), run, before).await;
+    if crate::agent_prepare::deferring() {
+        crate::tool_access::sync(&shared.get(), run).await;
+    }
+}
+
+async fn finish_profile(
+    shared: &SharedConfig,
+    planned: &PlannedAgent,
+    agent: AgentConfig,
+    run: &Run,
+) -> anyhow::Result<AgentConfig> {
+    let config = shared.get();
+    let mut before = crate::rules_live::offered_now(&config);
+    let agent = save_profile(shared, planned, agent, run, &mut before).await?;
+    if crate::agent_runtime::is_enabled(Some(&config), &agent.name) {
+        sync_native(shared, run, &before).await;
+    } else {
+        crate::guide::refresh(&shared.get());
+        give_tools(&shared.get(), &agent, run).await?;
+        crate::rules_live::agents_changed(&shared.get(), run, &before).await;
+    }
     Ok(agent)
 }
 
