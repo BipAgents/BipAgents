@@ -543,7 +543,7 @@ def test_the_wave_s_update_gives_a_place_s_backup_units_the_start_timeout(tmp_pa
     monkeypatch.setattr(upgrade, "git", git)
     monkeypatch.setattr(upgrade, "head", lambda: "d" * 40)
     monkeypatch.setattr(upgrade, "pocket_restart", lambda: None)
-    monkeypatch.setattr(local_search, "follow_pinned_searxng", lambda *a, **k: None)
+    monkeypatch.setattr(local_search, "follow_pinned_searxng_result", lambda *a, **k: {"status": "unchanged"})
     monkeypatch.setattr(upgrade, "own_hermes", lambda: True)
     monkeypatch.setattr(shared_hermes, "root", lambda: None)
     monkeypatch.setattr(upgrade, "install_command", lambda runner, home=None: None)

@@ -484,7 +484,7 @@ def updating(home, tmp_path, monkeypatch):
     monkeypatch.setattr(upgrade, "git", fake_git)
     monkeypatch.setattr(upgrade, "head", lambda: "d" * 40)
     monkeypatch.setattr(upgrade, "pocket_restart", lambda: None)
-    monkeypatch.setattr(local_search, "follow_pinned_searxng", lambda *a, **k: None)
+    monkeypatch.setattr(local_search, "follow_pinned_searxng_result", lambda *a, **k: {"status": "unchanged"})
     monkeypatch.setattr(upgrade, "own_hermes", lambda: True)
     monkeypatch.setattr(upgrade, "runs_bipagents", lambda account: True)
     monkeypatch.setattr(shared_hermes, "root", lambda: None)
