@@ -167,15 +167,33 @@ pub(super) fn project_tools(messages: &mut [Value], live: &DailyPromptSnapshot, 
         return;
     }
     visit_memory(messages, |args, result| {
-        let removed = &revoked.0[(args["target"] == "user") as usize];
+        let user = args["target"] == "user";
+        let removed = &revoked.0[user as usize];
         if removed.is_empty() {
             return;
         }
         let keep = |v: &Value| v.as_str().is_none_or(|s| !removed.contains(s.trim()));
-        let prune = |op: &mut Value| {
-            if let Some(fields) = op.as_object_mut() {
-                fields.retain(|key, val| !matches!(key.as_str(), "old_text" | "content" | "new_text") || keep(val));
+        let failed = result["success"] == false;
+        let mut prune = |op: &mut Value| {
+            let Some(fields) = op.as_object_mut() else { return };
+            // A settings edit leaves only the full entry in the old API note. Hermes
+            // quotes the exact old_text selector (possibly just a span) on a miss.
+            if let (Some(selector), Some(Value::String(error))) =
+                (fields.get("old_text").and_then(Value::as_str), result.get_mut("error"))
+            {
+                let quote = format!("No entry matched '{selector}'.");
+                if failed
+                    && !selector.trim().is_empty()
+                    && error.contains(&quote)
+                    && (removed.contains(selector.trim())
+                        || (removed.iter().any(|entry| entry.contains(selector))
+                            && !live.entries(user).iter().any(|entry| entry.contains(selector))))
+                {
+                    *error = error.replacen(&quote, "No entry matched.", 1);
+                    fields.remove("old_text");
+                }
             }
+            fields.retain(|key, val| !matches!(key.as_str(), "old_text" | "content" | "new_text") || keep(val));
         };
         if let Some(ops) = args.get_mut("operations").and_then(Value::as_array_mut) {
             ops.iter_mut().for_each(prune);
@@ -272,18 +290,18 @@ fn visit_memory(messages: &mut [Value], mut visit: impl FnMut(&mut Value, &mut V
             {
                 continue;
             }
-            let mut output = decoded(&row["content"]);
+            let (mut output, suffix) = decoded_result(&row["content"]);
             let prior = (args.clone(), output.clone());
             if !wrapped {
                 visit(&mut args, &mut output);
             } else if let Some(items) = args.get_mut("calls").and_then(Value::as_array_mut) {
                 for (i, item) in items.iter_mut().enumerate() {
                     if item["name"] == "memory" && output[i]["name"] == "memory" && item.get("arguments").is_some() {
-                        let mut result = decoded(&output[i]["result"]);
+                        let (mut result, note) = decoded_result(&output[i]["result"]);
                         let original = result.clone();
                         visit(&mut item["arguments"], &mut result);
                         if original != result {
-                            assign(&mut output[i]["result"], result);
+                            output[i]["result"] = encoded(&output[i]["result"], result, note);
                         }
                     }
                 }
@@ -291,10 +309,10 @@ fn visit_memory(messages: &mut [Value], mut visit: impl FnMut(&mut Value, &mut V
                 visit(&mut args["arguments"], &mut output);
             }
             if args != prior.0 {
-                assign(&mut call["function"]["arguments"], args);
+                call["function"]["arguments"] = encoded(&f["arguments"], args, "");
             }
             if output != prior.1 {
-                assign(&mut row["content"], output);
+                row["content"] = encoded(&row["content"], output, suffix);
             }
         }
     }
@@ -304,8 +322,25 @@ fn decoded(value: &Value) -> Value {
     value.as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_else(|| value.clone())
 }
 
-fn assign(dest: &mut Value, source: Value) {
-    *dest = if dest.is_string() && !source.is_string() { Value::String(source.to_string()) } else { source };
+// Hermes appends toolguard guidance outside the JSON. Only split a complete
+// result object at that boundary, never arguments or arbitrary trailing text.
+fn decoded_result(value: &Value) -> (Value, &str) {
+    if let Some(text) = value.as_str().filter(|s| s.ends_with(']')) {
+        if let Some((head, _)) = text.split_once("\n\n[Tool loop warning: ") {
+            if let Ok(object @ Value::Object(_)) = serde_json::from_str(head) {
+                return (object, &text[head.len()..]);
+            }
+        }
+    }
+    (decoded(value), "")
+}
+
+fn encoded(dest: &Value, source: Value, suffix: &str) -> Value {
+    if dest.is_string() && !source.is_string() {
+        Value::String(source.to_string() + suffix)
+    } else {
+        source
+    }
 }
 
 #[cfg(test)]
@@ -401,6 +436,55 @@ mod tests {
             result = rows[1]["content"].clone();
             let kept: Value = serde_json::from_str(result.as_str().unwrap()).unwrap();
             assert_eq!(kept, json!({"success":success, "target":"user", "entry_count":1}));
+        }
+    }
+
+    #[test]
+    fn memory_forget_warned_result_proves_only_its_own_entries() {
+        let live = serde_json::from_value(json!({"day":"x","user":["Canada 10"],"memory":[]})).unwrap();
+        let warning = "\n\n[Tool loop warning: repeated_exact_failure_warning; count=2; déjà essayé 1 fois.]";
+        let error = "Memory at 1/100 chars; cannot add. Retry after consolidation.";
+        for old in ["a", "1", "retiré\nsuite"] {
+            let args = json!({"action":"add","target":"user","content":"autre"});
+            let response = json!({"success":false,"error":error,"current_entries":[old,"Canada 10"]});
+            let raw = format!("{response}{warning}");
+            let mut rows = vec![
+                json!({"role":"user","content":raw}),
+                json!({"role":"assistant","content":old,"tool_calls":[{"id":"x","function":{"name":"memory","arguments":args}}]}),
+                json!({"role":"tool","name":"memory","tool_call_id":"x","content":raw}),
+                json!({"role":"assistant","tool_calls":[{"id":"x","function":{"name":"read_file","arguments":args}}]}),
+                json!({"role":"tool","tool_call_id":"x","content":raw}),
+            ];
+            let mut expected = rows.clone();
+            let kept = json!({"success":false,"error":error,"current_entries":["Canada 10"]});
+            expected[2]["content"] = json!(format!("{kept}{warning}"));
+            project_tools(&mut rows, &live, &mut Removed::default());
+            assert_eq!(rows, expected);
+        }
+    }
+
+    #[test]
+    fn memory_forget_keeps_unrelated_warned_failures_and_opaque_tails_identical() {
+        let live = serde_json::from_value(json!({"day":"x","user":["Canada 10"],"memory":[]})).unwrap();
+        let mut removed = Removed::default();
+        removed.observe(&live, true, "Canada 11", false);
+        for selector in ["a", "1", "inconnu"] {
+            let args = json!({"action":"remove","target":"user","old_text":selector});
+            let error = format!("No entry matched '{selector}'. Retry the remove.");
+            let response = json!({"success":false,"error":error,"current_entries":["Canada 10"]});
+            let pretty = serde_json::to_string_pretty(&response).unwrap();
+            for text in [
+                format!("{pretty}\n\n[Tool loop warning: same_tool_failure_warning; count=3; stop.]"),
+                r#"{"current_entries":["Canada 11"]} trailing text"#.to_string(),
+            ] {
+                let mut rows = vec![
+                    json!({"role":"assistant","tool_calls":[{"id":"x","function":{"name":"memory","arguments":args.to_string()}}]}),
+                    json!({"role":"tool","tool_call_id":"x","content":text}),
+                ];
+                let original = rows.clone();
+                project_tools(&mut rows, &live, &mut removed);
+                assert_eq!(rows, original);
+            }
         }
     }
 

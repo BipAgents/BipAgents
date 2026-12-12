@@ -2503,6 +2503,8 @@ impl RustAgentRuntime {
             json!({"role": "user", "content": user_prompt}),
         ];
 
+        // A projected success no longer contains the selector needed to clean a later retry.
+        let mut removed = memory_context::Removed::default();
         for _ in 0..max_steps {
             if handle.cancelled.load(Ordering::SeqCst) {
                 return "Sub-agent cancelled by parent.".into();
@@ -2510,11 +2512,7 @@ impl RustAgentRuntime {
             let dump_dir = profile.profile_dir.join("sessions");
             let tr_sub = usage_tracker.clone();
             if msgs.len() > 2 {
-                memory_context::project_tools(
-                    &mut msgs,
-                    &prompt::DailyPromptSnapshot::read(profile, false),
-                    &mut memory_context::Removed::default(),
-                );
+                memory_context::project_tools(&mut msgs, &prompt::DailyPromptSnapshot::read(profile, false), &mut removed);
             }
             let sub_model = profile.model.model.clone();
             let resp = match chat_with_resilience(
