@@ -104,7 +104,9 @@ pub(super) fn bridge(db: &Connection) -> rusqlite::Result<()> {
 
 pub(crate) fn profile(db: &Connection) -> rusqlite::Result<()> {
     if lab::enabled() {
-        let tx = db.unchecked_transaction()?;
+        // Installation always writes. Reserve the writer before reading the schema so
+        // concurrent profile opens can wait instead of racing to upgrade a read transaction.
+        let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
         install(&tx, &["messages", "sessions"])?;
         lab_history::install(&tx)?;
         tx.commit()?;
