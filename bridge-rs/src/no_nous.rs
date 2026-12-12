@@ -54,7 +54,14 @@ use crate::config::Config;
 
 /// Default local SearXNG loopback URL written to managed Hermes profiles when the person has not configured
 /// their own search API key or explicit `web.backend` / `web.search_backend`.
-pub const DEFAULT_LOCAL_SEARXNG_URL: &str = "http://127.0.0.1:8888";
+pub const DEFAULT_LOCAL_SEARXNG_URL: &str = crate::config::DEFAULT_SEARCH_URL;
+
+/// A 1.2 agent may still have the generated shared address in its profile
+/// when the bridge first restarts. Only the offer owns a shared search service.
+pub(crate) fn legacy_shared_search(config: &Config, url: &str) -> bool {
+    url.trim().trim_end_matches('/') == DEFAULT_LOCAL_SEARXNG_URL
+        && !config.cloud && !crate::handover::on_offer()
+}
 
 /// User search API keys that take precedence over BipAgents' default local SearXNG: when any of these is set
 /// non-empty in a profile's `.env`, the person's choice is kept untouched.
@@ -240,7 +247,7 @@ pub fn sync_local_search_env(folder: &Path, config: &Config) -> bool {
 
     let is_auto_loopback = existing_searxng.as_deref().is_some_and(|u| {
         let u = u.trim_end_matches('/');
-        u == DEFAULT_LOCAL_SEARXNG_URL || u == target_url.trim_end_matches('/')
+        u == DEFAULT_LOCAL_SEARXNG_URL || (u == target_url && u.starts_with("http://127.0.0.1:"))
     });
 
     if has_user_key || explicit_backend {
@@ -253,7 +260,7 @@ pub fn sync_local_search_env(folder: &Path, config: &Config) -> bool {
             .filter(|line| {
                 let t = line.trim();
                 let b = t.strip_prefix("export ").unwrap_or(t).trim();
-                !b.starts_with("SEARXNG_URL=")
+                !b.split_once('=').is_some_and(|(key, _)| key.trim() == "SEARXNG_URL")
             })
             .collect();
         let mut out = kept.join("\n");
@@ -266,10 +273,13 @@ pub fn sync_local_search_env(folder: &Path, config: &Config) -> bool {
         return crate::py::write_with_mode(&env_path.to_string_lossy(), out.as_bytes(), 0o600).is_ok();
     }
 
-    if let Some(ref cur) = existing_searxng {
-        if !cur.is_empty() {
-            return false; // custom or already-set SEARXNG_URL preserved
-        }
+    // Never seed the old 8888 default during the pre-migration restart.
+    // Once the installer has verified the account service, replace precisely
+    // the generated legacy URL. A different local port can be a personal URL.
+    if legacy_shared_search(config, &target_url)
+        || existing_searxng.as_deref().is_some_and(|cur| !legacy_shared_search(config, cur))
+    {
+        return false;
     }
 
     let mut lines: Vec<String> = raw
@@ -277,7 +287,7 @@ pub fn sync_local_search_env(folder: &Path, config: &Config) -> bool {
         .filter(|line| {
             let t = line.trim();
             let b = t.strip_prefix("export ").unwrap_or(t).trim();
-            !b.starts_with("SEARXNG_URL=")
+            !b.split_once('=').is_some_and(|(key, _)| key.trim() == "SEARXNG_URL")
         })
         .map(str::to_string)
         .collect();
@@ -430,13 +440,26 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("config.yaml"), "model:\n  default: glm\n").unwrap();
-        let cfg = Config::with_key("test-key");
-
-        // 1. Default profile with no search key gets loopback SEARXNG_URL
+        let mut cfg = Config::with_key("test-key");
+        // Pre-migration restart without [search]. 8888 is available on an offer only.
+        assert!(!sync_local_search_env(dir.path(), &cfg));
+        assert!(!dir.path().join(".env").exists());
+        cfg.cloud = true;
+        // 1. An offer profile with no search key gets its shared loopback SEARXNG_URL
         assert!(sync_local_search_env(dir.path(), &cfg));
         let env1 = std::fs::read_to_string(dir.path().join(".env")).unwrap();
         assert!(env1.contains("SEARXNG_URL=http://127.0.0.1:8888"), "{env1}");
         assert!(!sync_local_search_env(dir.path(), &cfg), "idempotent");
+
+        cfg.cloud = false;
+        cfg.search.url = "http://127.0.0.1:9206".into();
+        let env_path = dir.path().join(".env");
+        std::fs::write(&env_path, "OTHER=x\nexport SEARXNG_URL = 'http://127.0.0.1:8888/'\n").unwrap();
+        assert!(sync_local_search_env(dir.path(), &cfg));
+        assert_eq!(std::fs::read_to_string(&env_path).unwrap(), "OTHER=x\nSEARXNG_URL=http://127.0.0.1:9206\n");
+        assert!(!sync_local_search_env(dir.path(), &cfg));
+        std::fs::write(&env_path, "SEARXNG_URL=http://127.0.0.1:9901\n").unwrap();
+        assert!(!sync_local_search_env(dir.path(), &cfg));
 
         // 2. User adds BRAVE_SEARCH_API_KEY -> auto loopback SEARXNG_URL is removed so Brave wins
         std::fs::write(

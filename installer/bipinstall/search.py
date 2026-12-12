@@ -1,7 +1,7 @@
 """Local per-server web search service (`bipagents-search.service`), backed by stripped 1-process SearXNG (AGPL-3.0).
 
-One loopback-only instance (`127.0.0.1:8888`) serves all places on an offer server, or the local
-place on a self-hosted install.
+One loopback-only instance (`127.0.0.1:8888`) serves all places on an offer server.
+A home install has its own loopback port per account.
 
 Measured diet on Hetzner cx23 (2026-12-10, pinned `2026.12.6+410179429`):
 - BEFORE (`use_default_settings: true`, 359 engines, Granian 3 processes):
@@ -1144,12 +1144,14 @@ def _parse_loopback_port(url: str) -> Optional[int]:
 def account_search_port(home: Path, *, default: int = DEFAULT_PORT) -> int:
     """Resolve the dedicated loopback SearXNG port for `home` (B2: one port per account, never shared across
     non-system Linux accounts):
-    1. Explicit `[search] url` loopback port in `bridge.toml` if configured;
-    2. Offer place (`cloud = true` or `setup.json`): shared server-wide `DEFAULT_PORT` (8888);
+    1. Offer place (`cloud = true` or `setup.json`): shared server-wide `DEFAULT_PORT` (8888);
+    2. A dedicated `[search] url` loopback port in `bridge.toml` (never the old shared default);
     3. Account's own 10-port block from `[bridge] port` (`base + 6`, i.e. `bridge_port + 3`, e.g. 8646 / 9206);
     4. Persisted `<home>/.local/share/bipagents/search/port` file;
     5. Fallback `default` (8888).
     """
+    if is_offer_place(home):
+        return int(default)
     cfg_file = home / ".config" / "bipagents" / "bridge.toml"
     if cfg_file.is_file():
         try:
@@ -1158,17 +1160,13 @@ def account_search_port(home: Path, *, default: int = DEFAULT_PORT) -> int:
             search_tbl = doc.get("search")
             if isinstance(search_tbl, dict):
                 p = _parse_loopback_port(str(search_tbl.get("url") or ""))
-                if p is not None:
+                if p is not None and p != DEFAULT_PORT:
                     return p
-            if doc.get("cloud") is True:
-                return int(default)
             bridge_port = doc.get("port")
             if isinstance(bridge_port, int) and 1024 <= bridge_port <= 65500:
                 return int(bridge_port) + 3  # Ports.bridge = base+3 -> Ports.search = base+6
         except Exception:
             pass
-    if is_offer_place(home):
-        return int(default)
     port_file = home / ".local" / "share" / "bipagents" / "search" / "port"
     try:
         raw = port_file.read_text(encoding="utf-8").strip()
@@ -1204,6 +1202,16 @@ def _persist_account_search_port(home: Path, install_dir: Path, host: str, port:
     if cfg_file.is_file() and not is_offer_place(home):
         try:
             from . import bridgeconf
+            import tomllib
+            cfg = tomllib.loads(cfg_file.read_text(encoding="utf-8"))
+            current = str(cfg.get("search", {}).get("url") or "").strip().rstrip("/")
+            bridge_port = cfg.get("port")
+            # An independently configured endpoint belongs to the person.
+            managed = {"", f"http://{DEFAULT_HOST}:{DEFAULT_PORT}", f"http://{host}:{port}"}
+            if isinstance(bridge_port, int):
+                managed.add(f"http://{DEFAULT_HOST}:{bridge_port + 3}")
+            if current not in managed:
+                return False
             return bridgeconf.set_search_url(cfg_file, f"http://{host}:{int(port)}")
         except Exception:
             pass
@@ -1529,11 +1537,14 @@ USER_SEARCH_KEY_ENVS: Tuple[str, ...] = (
 
 def _is_preexisting_hermes(home: Path) -> bool:
     """True if this account was installed over the person's own Hermes (hands off)."""
-    record = home / ".config" / "bipagents" / "hermes.json"
-    try:
-        return bool(json.loads(record.read_text(encoding="utf-8")).get("preexisting"))
-    except (OSError, ValueError):
-        return False
+    for name in ("existing-hermes.json", "hermes.json"):
+        record = home / ".config" / "bipagents" / name
+        try:
+            if json.loads(record.read_text(encoding="utf-8")).get("preexisting"):
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
 
 
 def _managed_hermes_profile_dirs(home: Path) -> List[Path]:
@@ -1670,7 +1681,6 @@ def configure_hermes_local_search(
 
         is_auto_loopback = (
             existing_searxng.rstrip("/") in (default_loopback, target_url.rstrip("/"))
-            or _parse_loopback_port(existing_searxng) is not None
         )
         new_env: Optional[str] = None
         if has_user_key or explicit_backend:

@@ -2151,6 +2151,18 @@ async fn claude_step3b_wire_accounting_glm_rules_web_search_batch_and_memory_not
     cfg_ws.search.backend = "searxng".into();
     let sx_out = exec_web_search_with_config(&reqwest::Client::new(), &cfg_ws, &prof0, &ws_args).await.unwrap();
     assert!(sx_out.contains("SearXNG mutuelle famille") && sx_out.contains("Extrait searxng"), "local searxng must work: {sx_out}");
+    let mut stale = prof0.clone();
+    stale.env.insert("SEARXNG_URL".into(), "http://127.0.0.1:8888/".into());
+    let corrected = exec_web_search_with_config(&reqwest::Client::new(), &cfg_ws, &stale, &ws_args).await.unwrap();
+    assert_eq!(corrected, sx_out, "an old .env must defer to the account port");
+    let mut not_migrated = cfg_ws.clone();
+    not_migrated.search.url = crate::config::DEFAULT_SEARCH_URL.into();
+    let err = exec_web_search_with_config(&reqwest::Client::new(), &not_migrated, &stale, &ws_args).await.unwrap_err();
+    assert!(err.contains("Aucun moteur"), "no connection to the old default during migration: {err}");
+    stale.env.insert("SEARXNG_URL".into(), cfg_ws.search.url.clone());
+    let custom = exec_web_search_with_config(&reqwest::Client::new(), &not_migrated, &stale, &ws_args).await.unwrap();
+    assert_eq!(custom, sx_out, "keep a user's own local endpoint");
+
 
     // Local search unreachable -> MUST return clear error (never silently hit api.firecrawl.dev or Exa)!
     cfg_ws.search.url = "http://127.0.0.1:1".into();

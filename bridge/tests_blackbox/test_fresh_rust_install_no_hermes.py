@@ -15,6 +15,7 @@ from __future__ import annotations
 import http.server
 import json
 import os
+import random
 import shlex
 import socket
 import subprocess
@@ -34,10 +35,8 @@ sys.path.insert(0, str(ROOT / "installer"))
 def _free_ports_block(stack_mod):
     """Pick a 10-port block whose entire range (`base..base+9`) is free (never collides with stub servers)."""
     for _ in range(50):
-        p = _free_port()
-        base = p - (p % 10)
-        if base < 10000 or base > 60000:
-            continue
+        # A kernel may allocate ephemeral ports sequentially above 60000.
+        base = random.randrange(10000, 60000, 10)
         socks = []
         ok = True
         try:
@@ -55,14 +54,8 @@ def _free_ports_block(stack_mod):
     raise RuntimeError("could not find free 10-port block")
 
 
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 class _StubSearXNG:
-    def __init__(self) -> None:
+    def __init__(self, port=0) -> None:
         self.queries: list[str] = []
         parent = self
 
@@ -76,6 +69,9 @@ class _StubSearXNG:
                     self.send_response(200)
                     self.end_headers()
                     self.wfile.write(b"ok")
+                    return
+                if parsed.path != "/search" or "format=html" in parsed.query:
+                    self.send_error(404)
                     return
                 qs = parse_qs(parsed.query)
                 q = (qs.get("q") or [""])[0]
@@ -94,7 +90,7 @@ class _StubSearXNG:
                 self.end_headers()
                 self.wfile.write(payload)
 
-        self._srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        self._srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), _H)
         self.url = f"http://127.0.0.1:{self._srv.server_address[1]}"
         self._thread = threading.Thread(target=self._srv.serve_forever, daemon=True)
 
@@ -108,7 +104,7 @@ class _StubSearXNG:
 
 
 class _StubLLM:
-    def __init__(self) -> None:
+    def __init__(self, query="population Lyon INSEE") -> None:
         self.calls: list[dict[str, Any]] = []
         parent = self
 
@@ -133,13 +129,15 @@ class _StubLLM:
                     return
 
                 tool_names = [t.get("function", {}).get("name") for t in (body.get("tools") or [])]
-                has_tool_result = any(m.get("role") == "tool" for m in (body.get("messages") or []))
+                messages = body.get("messages") or []
+                last = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
+                has_tool_result = any(m.get("role") == "tool" for m in messages[last + 1:])
                 if not has_tool_result and "web_search" in tool_names:
                     tc = [{
                         "index": 0,
                         "id": "call_web_1",
                         "type": "function",
-                        "function": {"name": "web_search", "arguments": json.dumps({"query": "population Lyon INSEE"})},
+                        "function": {"name": "web_search", "arguments": json.dumps({"query": query})},
                     }]
                     chunks = [
                         {"choices": [{"index": 0, "delta": {"tool_calls": tc}, "finish_reason": "tool_calls"}]},

@@ -470,8 +470,8 @@ SKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task pro
 /// Web search for BipAgents 1.3 (local-first, zero third-party keyless leaks):
 /// 1. User's own explicit API key / endpoint in their profile `.env` (`TAVILY_API_KEY`, `EXA_API_KEY`,
 ///    `BRAVE_API_KEY` / `BRAVE_SEARCH_API_KEY`, `FIRECRAWL_API_KEY` / `FIRECRAWL_API_URL`, `SEARXNG_URL`, `WEBSURFX_URL`),
-/// 2. Local per-server search engine (`[search]` in `bridge.toml`, default `websurfx` on `http://127.0.0.1:8888`,
-///    or `searxng` when `backend = "searxng"`).
+/// 2. The account's local search engine (`[search]` in `bridge.toml`, default SearXNG).
+///    Only the hosted offer uses the server-wide service on 8888.
 ///
 /// NEVER falls back to keyless third-party services (Exa, Parallel, Firecrawl, Keenable, etc.): if the local search
 /// engine is down or returns an error, report it clearly to the agent instead of sending user queries elsewhere.
@@ -709,7 +709,10 @@ pub async fn exec_web_search_with_config(
     }
 
     // 5. Explicit SearXNG (`SEARXNG_URL` in profile `.env`)
-    if let Some(base) = profile.env.get("SEARXNG_URL").filter(|u| !u.is_empty()) {
+    // During an upgrade the profile can still contain 1.2's generated URL
+    // (including read-only or adopted profiles). Never query a neighbour's 8888.
+    if let Some(base) = profile.env.get("SEARXNG_URL")
+        .filter(|u| !u.is_empty() && !crate::no_nous::legacy_shared_search(config, u)) {
         return query_searxng(http, base, query, limit).await;
     }
 
@@ -735,7 +738,7 @@ pub async fn exec_web_search_with_config(
         .ok()
         .filter(|u| !u.trim().is_empty())
         .unwrap_or_else(|| config.search.url.clone());
-    if local_url.trim().is_empty() {
+    if local_url.trim().is_empty() || crate::no_nous::legacy_shared_search(config, &local_url) {
         return Err("Aucun moteur de recherche web local n'est configuré.".into());
     }
     match config.search.backend.as_str() {

@@ -443,3 +443,28 @@ def test_d4_rust_switch_attempt_cap_enforced_without_git(monkeypatch, tmp_path):
     with pytest.raises(migrations.NotYet, match="paused after 3 failures"):
         migrations.switch_to_rust_agent(runner, tmp_path)
     assert called == []
+
+
+def test_search_migration_preserves_custom_endpoints_and_an_adopted_profile(tmp_path):
+    from bipinstall import search
+    config_dir = tmp_path / ".config/bipagents"
+    config_dir.mkdir(parents=True)
+    config = config_dir / "bridge.toml"
+    profile = tmp_path / ".hermes"
+    profile.mkdir()
+    (profile / "config.yaml").write_text("model: {}\n")
+    env = profile / ".env"
+    legacy = "http://127.0.0.1:8888"
+    config.write_text(f'port = 9203\n[search]\nurl = "{legacy}"\n')
+    assert search.account_search_port(tmp_path) == 9206
+    for target in ("https://search.example.org", "http://127.0.0.1:9991", "http://127.0.0.1:9991/custom"):
+        env.write_text(f"SEARXNG_URL={target}\n")
+        search.configure_hermes_local_search(tmp_path)
+        assert env.read_text() == f"SEARXNG_URL={target}\n"
+        config.write_text(f'port = 9203\n[search]\nurl = "{target}"\n')
+        assert not search._persist_account_search_port(tmp_path, tmp_path / "search", "127.0.0.1", 9206)
+        assert target in config.read_text()
+    env.write_text(f"SEARXNG_URL={legacy}\n")
+    (config_dir / "existing-hermes.json").write_text('{"preexisting":true}')
+    assert search.configure_hermes_local_search(tmp_path, port=9206) == 0
+    assert env.read_text() == f"SEARXNG_URL={legacy}\n"

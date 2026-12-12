@@ -1107,7 +1107,7 @@ pub async fn verify_post_switch(
             search_report = json!({"ok": true, "mode": "user_key", "checks": checks});
         } else {
             let base = cfg.search.url.trim().trim_end_matches('/');
-            if base.is_empty() || cfg.search.backend.eq_ignore_ascii_case("off") {
+            if base.is_empty() || crate::no_nous::legacy_shared_search(cfg, base) || cfg.search.backend.eq_ignore_ascii_case("off") {
                 return Err("local search is disabled or unconfigured".into());
             }
             let hz = http
