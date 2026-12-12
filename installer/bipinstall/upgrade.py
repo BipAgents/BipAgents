@@ -382,6 +382,12 @@ def _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config)
     except SystemExit:
         config = None   # an account without its own install (an administrator's): its Pocket, the others
 
+    # Retry a missing image on earlier Rust installs, including side-by-side accounts. A 1.2
+    # installation gets this only at its actual switch, never by updating a personal Hermes.
+    from . import bridgeconf, rust_sandbox
+    if config and bridgeconf.rust_agent_enabled(config) and not migrations.is_offer_place(Path.home()):
+        rust_sandbox.prepare(runner, Path.home(), hermes.sandbox_runtime(), say=say)
+
     # 2. What runs here (the bridge also when an earlier update ran before its release was out).
     bridge = bool(config) and (touched("bridge-rs/") or rustbridge.missed(Path.home()))
     if bridge:
@@ -419,8 +425,7 @@ def _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config)
 
     # 3. Settings a fresh install now makes.
     if config:
-        from . import bridgeconf as _bc
-        coexist_on = _bc.coexist_hermes_enabled(config)
+        coexist_on = bridgeconf.coexist_hermes_enabled(config)
         apply_hermes = own_hermes() and not coexist_on
         for step_status, line in migrations.run_steps(runner, own_hermes=apply_hermes):
             say(format_migration_step(step_status, line))
@@ -431,7 +436,7 @@ def _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config)
     if not args.auto and platform.system() == "Linux" and (args.all or ask(
             "Update the other BipAgents installs of this machine too (your sudo password, asked once)?")):
         update_others(runner)
-    from . import bridgeconf, shared_hermes
+    from . import shared_hermes
     rust_on = bool(config and bridgeconf.rust_agent_enabled(config))
     lost = None
     if config and not rust_on and not own_hermes() and Path(hermes.hermes_bin()).exists() and not runner.dry:

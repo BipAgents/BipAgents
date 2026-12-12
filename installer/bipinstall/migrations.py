@@ -981,6 +981,9 @@ def switch_rust_keep_hermes(
         if not cli:
             raise NotYet("bipbridge CLI not found")
 
+        from . import rust_sandbox
+        rust_sandbox.prepare(runner, home, hermes.sandbox_runtime(), say=say)
+
         # 1. Backup FIRST (fail-closed)
         mig_out = runner.run(cli + ["rust-migrate", "--config", str(config)], check=True)
         backup_dir = _parse_backup_dir(mig_out)
@@ -1136,6 +1139,11 @@ def switch_to_rust_agent(runner: hermes.Runner, home: Path) -> str:
                 home, "failed", phase="backup", error=clean, attempts=prev_attempts + 1, bridge_release=rel_key
             )
             raise NotYet(clean)
+
+        # Fetch before draining. An unavailable default must not weaken any existing container requirement.
+        if not offer_place:
+            from . import rust_sandbox
+            rust_sandbox.prepare(runner, home, hermes.sandbox_runtime())
 
         drain.until_quiet(what="gateways")
         drain.until_quiet(what="bridge")

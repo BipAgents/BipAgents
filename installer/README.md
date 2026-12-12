@@ -30,18 +30,13 @@ Add `--dry-run` to see every step and command without changing anything.
    | Large | Linux server ≥ 64 GB | elsewhere | Pocket + your voice model (if one already runs) | permanent, one per person |
 
    On a 16 GB Mac mini with the model elsewhere: about 1 GB per person plus the voices — a family fits.
-4. **Installs Hermes** with its official installer, at the version tested with BipAgents (v0.23.6, `a6d60eda2a`), applies the
-   patches of `hermes/patches/` (the time with each message, the cost of each message, cheaper repeated prompts, agents writing to each other, the vault in the browser), as **one gateway per person** (Hermes' multiplex mode): every
-   agent is a profile reached at `/p/<agent>/` with its own key. New agents are picked up without a restart.
-   On Linux with podman, each agent's tools run in a sandbox the bridge keeps isolated: no folder of the machine
-   inside (the files sent to the agent are copied into a podman volume of its own; shared folders between agents are
-   podman volumes too, `/partage` and `/lecture/<agent>`, kept in step with `<data>/shares/` for backups) and the
-   internet only through the `bipagents-egress` proxy on a network without a route out: reading any public site is
-   open, sending more than a little to a site the person didn't allow asks first (package registries have their own
-   allowance). Hermes then runs harmless work there without asking each time. `bipagents update`
-   switches existing installs (`2026-10-22-isolated-sandboxes`, `2026-10-23-share-volumes`). `[sandbox] isolate =
-   "off"` in the bridge's config, then a restart of the bridge, steps back: folders mounted as before, the network and
-   proxy settings taken out.
+4. **Sets up the Rust engine** on a new personal installation of BipAgents 1.3. You do not need Hermes.
+   On Linux with Podman, the installer checks the default image (`localhost/bipagents-sandbox:latest`) under
+   your ordinary user account. If it is missing, it fetches the project's image and tests that the container
+   can write to a temporary workspace. It keeps any existing image. With Docker or a custom image, you supply
+   the image yourself. If the Podman check fails, a new installation starts without terminal or file tools
+   or the password vault. Once Podman and the network are available, `bipagents update` checks the image
+   again and fetches it if missing. That check does not enable tools or the vault on existing profiles.
 5. **Creates the first agents**, named by the person, from kinds (Everyday, Wellness, Finances, Home, Work, Learn, Creative, Tech) or a custom « Other » (its role, tone, rules, language and colour, described by the person),
    each with a starting personality (`SOUL.md`) and joined to Bot Mode so they can talk to each other.
 6. **Sets up the voices** (Pocket TTS, one server per machine, shared by everyone) and **the bridge** (one program in
@@ -101,29 +96,14 @@ run without a sandbox, and the bridge does not run on Windows yet. It stays as i
 
 ## If you already have Hermes
 
-The installer sees it and plugs into it **without touching your settings**: no question about the model, and your
-model, tools, platforms (Telegram…) and agents stay as they are. It asks which agents (profiles) to show in the app,
-your main profile included, and shows everything it will change before it starts:
+A fresh 1.3 installation runs alongside your Hermes. Choose which profiles to show in the app, including
+your main profile if you like. Both engines can add conversations and memories to those profiles. BipAgents
+leaves your Hermes configuration and keys in place and does not restart or update your gateway.
 
-- Hermes' local API, when it is off: on, on 127.0.0.1, on a port of your block, with a new key;
-- a key for each shown agent that has none;
-- BipAgents' patches in Hermes' code, if you want them and your version is the tested one;
-- a service for your gateway when it is not running, or a restart when it already runs as a service (one you started
-  by hand, you restart yourself).
-
-Once running, the bridge adds one thing to the shown agents other than your main profile: an entry in their
-`config.yaml` that gives them the app's tools (`mcp_servers.bipagents`). It never touches their personality
-(`SOUL.md`), thinking level, other tools, skills, memory or scheduled jobs: they stay yours, so they don't get the
-app's own rules either (the Carnet's habits, the language they write first in, the documents' styles), and files sent
-from the app aren't mounted in a sandbox of yours.
-
-All of it is written down in `~/.config/bipagents/existing-hermes.json`, with a copy of each shown profile's
-`config.yaml`, `.env` and `SOUL.md` as they were: uninstalling puts those files back byte for byte (when you changed
-nothing else in them meanwhile; otherwise only what BipAgents added is taken out), removes what it added, takes the
-patches off, and leaves your gateway as it ran before. `--all` never removes a Hermes that was there before BipAgents.
-When your agents' tools do not run in a sandbox, the bridge keeps no passwords (no vault): it tells you so, without
-changing their tools. It needs a
-Hermes that serves several agents at one address (`hermes update` otherwise).
+On Linux, installing alongside Hermes, switching to Rust and updating an existing Rust installation all check
+the default Podman image in your own account. The check leaves `~/.hermes` alone. A local profile can run
+commands directly under your account if its container engine or configured image is missing. A profile that
+requires a container keeps that requirement. Local Mac profiles use the system sandbox.
 
 ## The Carnet
 
@@ -147,8 +127,10 @@ What no account can do this way comes as commands to run (Hermes' own update).
 Local changes in `~/BipAgents` that block it are shown with the commands that put them aside.
 
 The first time, it offers to do this each night at 4:30 (a timer of this account, `install.sh update --auto`: no
-questions; `systemctl --user disable --now bipagents-update.timer` stops it). `--check` only says what is new. A Hermes
-you had before BipAgents keeps its settings unless you add `--apply-to-my-hermes`.
+questions; `systemctl --user disable --now bipagents-update.timer` stops it). `--check` only says what is new. If you connected BipAgents 1.2
+to your own Hermes, updating keeps that setup. Run `bipagents switch-rust --keep-hermes` when you want to
+switch. The switch restores your previous Hermes settings on disk. Your gateway picks them up the next time
+you restart it.
 
 The agents' browser does not wait for these updates: each night a timer of its own (`bipagents-refresh-browser`) checks
 whether Chrome or the image's packages have security fixes and, only then, builds the image again and swaps it in
@@ -183,7 +165,10 @@ What may need you afterwards:
 - **Losing the sandbox.** Moving to a Mac, or to a Linux without podman, leaves the agents without terminal, file
   access, vault or browser until one is there.
 
-## Updating Hermes
+## Updating Hermes on a 1.2 installation
+
+These instructions apply while Hermes still runs the agents for BipAgents. In side-by-side mode,
+you manage your own Hermes updates.
 
 **By itself, with BipAgents** (on by default; the installer asks once): each `bipagents update`, the nightly one
 included, updates Hermes to the version BipAgents is built and tested on (never to Hermes' latest), the same way as

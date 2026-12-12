@@ -31,10 +31,14 @@ Ajouter `--dry-run` pour voir chaque étape et chaque commande sans rien modifie
    | Costaud | Serveur Linux ≥ 64 Go | ailleurs | Pocket + ton modèle de voix (s'il tourne déjà) | permanent, un par personne |
 
    Sur un Mac mini 16 Go avec le modèle ailleurs : environ 1 Go par personne plus les voix, une famille y tient.
-4. **Installe Hermes** avec son installateur officiel, dans la version testée avec BipAgents (v0.23.6, `a6d60eda2a`), y applique
-   les patches de `hermes/patches/` (l'heure avec chaque message, le coût de chaque message, des prompts répétés moins chers, les agents qui s'écrivent, le coffre dans le navigateur), en **une gateway par personne** (mode multiplex d'Hermes) :
-   chaque agent est un profil joint à `/p/<agent>/` avec sa propre clé. Les nouveaux agents sont pris en compte sans
-   redémarrage.
+4. **Installe le moteur Rust** sur une nouvelle installation personnelle de BipAgents 1.3. Tu n’as pas besoin
+   d’Hermes. Sous Linux avec Podman, l’installateur vérifie l’image par défaut
+   (`localhost/bipagents-sandbox:latest`) dans ton compte habituel, sans droits d’administration. Si elle manque,
+   il récupère l’image du projet et vérifie que le conteneur peut écrire dans un dossier de travail temporaire.
+   Il conserve l’image déjà présente. Avec Docker ou une image personnalisée, tu fournis l’image toi-même.
+   Si le test Podman échoue, l’installation neuve démarre sans terminal, outils de fichiers ni coffre.
+   Quand Podman et le réseau sont disponibles, `bipagents update` vérifie de nouveau l’image et la récupère
+   si elle manque. Ce contrôle n’active ni les outils ni le coffre sur les profils existants.
 5. **Crée les premiers agents**, que la personne nomme elle-même, à partir de genres (Quotidien, Bien-être, Finances, Maison, Travail, Apprendre,
    Créatif, Tech) ou « Autre » sur mesure (son rôle, son ton, ses règles, sa langue et sa couleur, décrits par la personne), chacun avec une personnalité de départ (`SOUL.md`) et inscrit au Bot Mode pour qu'ils se parlent.
 6. **Met en place les voix** (Pocket TTS, un serveur par machine, partagé par tous) et **le bridge** (un seul
@@ -102,30 +106,16 @@ côté de BipAgents.
 
 ## Si tu as déjà Hermes
 
-L'installateur le voit et s'y branche **sans toucher à tes réglages** : pas de question sur le modèle, et ni ton
-modèle, ni tes outils, ni tes plateformes (Telegram…), ni tes agents ne changent. Il te demande quels agents (profils)
-afficher dans l'app, ton profil principal compris, et te montre avant de commencer tout ce qu'il va changer :
+Une nouvelle installation 1.3 fonctionne à côté de ton Hermes. Tu sélectionnes les profils à afficher dans
+l’app, y compris ton profil principal si tu le souhaites. Les deux moteurs peuvent ajouter des conversations et
+des souvenirs à ces profils. BipAgents conserve les réglages et les clés de ton Hermes. Il ne redémarre pas
+ta passerelle et ne met pas ton Hermes à jour.
 
-- l'API locale d'Hermes, si elle est coupée : activée sur 127.0.0.1, sur un port de ton bloc, avec une nouvelle clé ;
-- une clé pour chaque agent affiché qui n'en a pas ;
-- les correctifs BipAgents dans le code d'Hermes, si tu les veux et si ta version est celle testée ;
-- un service pour ta gateway si elle ne tourne pas, ou un redémarrage si elle tourne déjà en service (à la main,
-  tu la redémarres toi-même).
-
-Une fois lancé, le bridge ajoute une seule chose aux agents affichés autres que ton profil principal : une entrée
-dans leur `config.yaml` qui leur donne les outils de l'app (`mcp_servers.bipagents`). Il ne touche jamais à leur
-personnalité (`SOUL.md`), leur niveau de réflexion, leurs autres outils, leurs skills, leur mémoire ni leurs tâches
-planifiées : tout ça reste à toi. Ils n'ont donc pas non plus les règles propres à l'app (les habitudes du Carnet, la
-langue dans laquelle ils écrivent en premier, les styles des documents), et les fichiers envoyés depuis l'app ne sont
-pas montés dans un bac à sable à toi.
-
-Tout ça est noté dans `~/.config/bipagents/existing-hermes.json`, avec une copie du `config.yaml`, du `.env` et du
-`SOUL.md` de chaque profil affiché tels qu'ils étaient : la désinstallation remet ces fichiers à l'identique, octet
-pour octet (si tu n'y as rien changé entre-temps ; sinon elle retire seulement ce que BipAgents a ajouté), supprime ce
-qu'il a ajouté, retire les correctifs et laisse ta gateway comme elle tournait avant. `--all` ne supprime jamais un
-Hermes qui était là avant BipAgents. Si les outils de tes agents ne tournent pas dans un bac à sable, le bridge ne
-garde pas de mots de passe (pas de coffre) : il te le dit, sans changer leurs outils. Il faut une version d'Hermes qui sert plusieurs agents à la même adresse
-(`hermes update` sinon).
+Sous Linux, l’installation à côté d’Hermes, la bascule vers Rust et les mises à jour d’une installation Rust
+vérifient l’image Podman par défaut dans ton compte. Ce contrôle ne touche pas à `~/.hermes`. Un profil local
+peut exécuter des commandes directement sur ton compte si le moteur de conteneur ou l’image configurée manque.
+Un profil qui exige un conteneur garde cette exigence. Sur Mac, les profils locaux utilisent le bac à sable
+du système.
 
 ## Le Carnet
 
@@ -152,7 +142,9 @@ de côté.
 
 La première fois, il propose de le faire chaque nuit à 4 h 30 (un minuteur de ce compte, `install.sh update --auto` :
 sans questions ; `systemctl --user disable --now bipagents-update.timer` l'arrête). `--check` dit seulement ce qui est
-nouveau. Un Hermes que tu avais avant BipAgents garde ses réglages, sauf avec `--apply-to-my-hermes`.
+nouveau. Si tu avais branché BipAgents 1.2 sur ton Hermes, la mise à jour conserve ce fonctionnement.
+Quand tu souhaites passer à la cohabitation, lance `bipagents switch-rust --keep-hermes`. La bascule restaure
+les anciens réglages de ton Hermes sur disque. Ta passerelle les relira à son prochain démarrage.
 
 Le navigateur des agents n'attend pas ces mises à jour : chaque nuit, un minuteur à lui (`bipagents-refresh-browser`)
 regarde si Chrome ou les paquets de l'image ont des correctifs de sécurité et, seulement alors, reconstruit l'image et
@@ -191,7 +183,10 @@ Ce qui peut te demander quelque chose après :
 - **La perte du bac à sable.** Vers un Mac, ou un Linux sans podman, les agents n'ont plus de terminal, d'accès aux
   fichiers, de coffre ni de navigateur tant qu'il n'y en a pas.
 
-## Mettre Hermes à jour
+## Mettre Hermes à jour sur une installation 1.2
+
+Ces instructions concernent les installations où Hermes fait encore tourner les agents pour BipAgents.
+En cohabitation, tu gères toi-même les mises à jour de ton Hermes.
 
 **Tout seul, avec BipAgents** (activé par défaut ; l'installeur le demande une fois) : chaque `bipagents update`,
 celui de la nuit compris, met Hermes à jour vers la version sur laquelle BipAgents est construit et testé (jamais la

@@ -431,10 +431,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     if shared_images.use_shared(runner, sandbox, say=say):   # a machine whose administrator pulled them once
         say(ui.note("The agents' browser and sandbox: this machine's shared images."))
     if sandbox:
-        say(ui.note(f"Sandbox: the agents' tools run in a container ({Path(sandbox).name})."))
+        say(ui.note(f"Container engine found ({Path(sandbox).name}). The sandbox needs its own image."))
     elif machine.system == "linux":
         say("  · No sandbox: your agents won't have a terminal or file access by default, and no vault.\n"
-               "    For both, have podman installed once (sudo apt install podman, or dnf), then run this again.")
+               "    To start with those tools, install Podman before continuing (sudo apt install podman, or dnf).")
     else:
         say("  · No sandbox on a Mac yet: your agents won't have a terminal or file access by default,\n"
                "    and no password vault.")
@@ -449,6 +449,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     chosen = pick_agents()
     if not yes(ask("\nReady to go? (y/n)", "y")):
         return 1
+
+    from . import rust_sandbox
+    if rust_sandbox.prepare(runner, Path.home(), sandbox, say=say, fresh=True) is False:
+        sandbox = None
+        browser = False
 
     # 1.3 (Alex): a brand-new personal install runs directly on BipAgents' standalone Rust engine
     # (`rust_agent = true`) + local SearXNG — NO Hermes Python download, venv, or gateway!
@@ -664,11 +669,11 @@ def install_on_existing(args, runner: hermes.Runner, machine: Machine, existing)
 
     sandbox = hermes.sandbox_runtime()
     if existing.protected:
-        say(ui.note("All your agents' tools run in a sandbox: the password vault is available."))
+        say(ui.note("Your agents require a sandbox. If their configured image is missing, their commands cannot run."))
     else:
         say(ui.note("Your agents keep their terminal and file tools. On Linux, local profiles run on this machine "
                     "unless Podman or Docker and the sandbox image (localhost/bipagents-sandbox:latest by default) "
-                    "are available. This setup does not install the image. On Mac, local profiles use the system "
+                    "are available. Setup checks the default image with Podman. On Mac, local profiles use the system "
                     "sandbox. The password vault stays off."))
     browser = False
     if existing.protected and sandbox and machine.system == "linux":
@@ -682,6 +687,8 @@ def install_on_existing(args, runner: hermes.Runner, machine: Machine, existing)
     if not yes(ask("\nReady to go? (y/n)", "y")):
         return 1
 
+    from . import rust_sandbox
+    rust_sandbox.prepare(runner, Path.home(), sandbox, say=say)
     inst = Install(repo=REPO, home=Path.home(), ports=ports, tailnet_name=machine.tailnet_name,
                    lan_address=(machine.lan_addresses or [None])[0],
                    push_service_url=args.push_service, isolated=existing.protected, browser=browser,

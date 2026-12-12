@@ -92,3 +92,50 @@ def pytest_collection_modifyitems(config, items):
         if item.get_closest_marker("linux") is not None:
             item.add_marker(skip)
 
+
+@pytest.fixture(autouse=True)
+def _no_personal_podman_store(monkeypatch):
+    """The installer may provision an image. Ordinary tests must never touch a developer's image store."""
+    from bipinstall import rust_sandbox
+    monkeypatch.setattr(rust_sandbox, "_run", lambda cmd, timeout: (125, "Podman unavailable in this test"))
+
+
+@pytest.fixture
+def sandbox_podman(tmp_path, monkeypatch):
+    """An empty rootless store. Only a successful test container can create its host-side marker."""
+    from bipinstall import hermes, rust_sandbox, shared_images
+    calls = []
+    images = set()
+
+    def run(cmd, timeout):
+        calls.append(cmd)
+        assert cmd[0] == "/usr/bin/podman"
+        if cmd[1:3] == ["image", "exists"]:
+            return (0 if cmd[3] in images else 1), ""
+        if cmd[1] == "pull":
+            images.add(cmd[-1])
+        elif cmd[1] == "build":
+            Path(cmd[cmd.index("--iidfile") + 1]).write_text("local-build-id\n")
+            images.add("local-build-id")
+        elif cmd[1] == "run":
+            assert cmd[-4] in images and "--pull=never" in cmd
+            mount = cmd[cmd.index("-v") + 1]
+            assert mount.endswith(":/workspace:rw,Z")
+            target = Path(mount.split(":")[0])
+            assert target.is_relative_to(tmp_path / ".local/share/bipagents")
+            (target / "check").write_bytes(b"ok")
+        elif cmd[1] == "tag":
+            assert cmd[2] in images and cmd[3] not in images
+            images.add(cmd[3])
+        else:
+            pytest.fail(str(cmd))
+        return 0, ""
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for key in ("CONTAINER_HOST", "CONTAINER_CONNECTION"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(os, "geteuid", lambda: 1001)
+    monkeypatch.setattr(hermes, "sandbox_runtime", lambda: "/usr/bin/podman")
+    monkeypatch.setattr(shared_images, "tree_key", lambda folder: "ab123" if folder == "sandbox" else None)
+    monkeypatch.setattr(rust_sandbox, "_run", run)
+    return calls

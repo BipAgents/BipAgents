@@ -531,3 +531,15 @@ def test_a_place_of_the_offer_is_not_updated_this_way(updating):
     finally:
         mp.undo()
     assert updating.seen.follow == []
+
+
+def test_rust_updates_retry_the_default_image_without_touching_hermes(updating, monkeypatch):
+    from bipinstall import rust_sandbox
+    updating.config.write_text('bridge_key = "k"\n[hermes]\nrust_agent = true\ncoexist_hermes = true\n')
+    calls = []
+    monkeypatch.setattr(rust_sandbox, "prepare", lambda runner, home, engine, **kw: calls.append(home))
+    assert updating.upgrade.main(["--check"]) == 0
+    assert not calls
+    assert updating.upgrade.main(["--auto"]) == 0
+    assert calls == [updating.home]
+    assert not updating.seen.follow and not updating.seen.fixes

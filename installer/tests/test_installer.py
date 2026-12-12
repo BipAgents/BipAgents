@@ -399,6 +399,7 @@ def test_linux_with_podman_offers_the_visible_browser(monkeypatch, tmp_path, cap
     assert cli.main(["--dry-run"]) == 0
     out = capsys.readouterr().out
     assert "visible browser" in out and "[6/6]" in out
+    assert "localhost/bipagents-sandbox:latest" in out   # the image is provisioned separately from Chrome
     assert "/usr/bin/podman build --pull=newer --build-arg BROWSER_REFRESH=" in out and "/browser/Containerfile" in out
     assert " -t bipagents-browser -f " in out                          # today's Chrome, never a cached layer
     assert "bipagents-refresh-browser.timer" in out                     # and its security fixes each night

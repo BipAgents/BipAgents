@@ -9,6 +9,8 @@ import subprocess
 import types
 from pathlib import Path
 
+import pytest
+
 from bipinstall import bridgeconf, existing, hermes, migrations, search
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -427,7 +429,8 @@ def test_b3_cleanup_empty_default_profile_removes_ghost_only(tmp_path):
     assert ghost.exists()
 
 
-def test_fresh_install_without_hermes_writes_rust_agent_true_and_skips_hermes_python(tmp_path, monkeypatch):
+@pytest.mark.parametrize("podman", [False, True, "offline"])
+def test_fresh_install_without_hermes_writes_rust_agent_true_and_skips_hermes_python(tmp_path, monkeypatch, request, podman):
     """1.3 (Alex): a brand-new personal install writes `rust_agent = true`, creates Hermes-compatible profiles directly
     in Python, and NEVER downloads Hermes Python or installs a Hermes gateway."""
     from bipinstall import __main__ as cli, models, rustbridge
@@ -437,7 +440,13 @@ def test_fresh_install_without_hermes_writes_rust_agent_true_and_skips_hermes_py
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(cli, "detect", lambda: Machine("linux", "x86_64", 8, 4, "box", "box.tail.ts.net", lan_addresses=[]))
     monkeypatch.setattr(cli, "pick_block", lambda wanted=None: Ports(8640))
-    monkeypatch.setattr(cli.hermes, "sandbox_runtime", lambda: None)
+    if podman:
+        calls = request.getfixturevalue("sandbox_podman")
+        if podman == "offline":
+            from bipinstall import rust_sandbox
+            monkeypatch.setattr(rust_sandbox, "_run", lambda cmd, timeout: (1, "offline"))
+    else:
+        monkeypatch.setattr(cli.hermes, "sandbox_runtime", lambda: None)
     monkeypatch.setattr(cli, "pocket_running", lambda: True)
     monkeypatch.setattr(cli, "own_voice_model", lambda args, machine: [])
     monkeypatch.setattr(cli.models, "discover", lambda addresses: _async_val([models.Server("http://192.168.1.30:8888/v1", "vLLM", ["glm"])]))
@@ -456,13 +465,22 @@ def test_fresh_install_without_hermes_writes_rust_agent_true_and_skips_hermes_py
     monkeypatch.setattr(account, "ensure_user_services", lambda say: True)
     monkeypatch.setattr(existing_mod, "detect_existing", lambda: None)
 
-    answers = iter(["1", "1", "", "1", "Léa", "y"])
+    answers = iter(["1", "1", ""] + (["n"] if podman else []) + ["1", "Léa", "y"])
     monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
     rc = cli.main(["--no-tailscale"])
+    if podman is True:
+        assert [c[1] for c in calls] == ["image", "pull", "run", "image", "tag", "image"]
     assert rc == 0
     cfg = tmp_path / ".config" / "bipagents" / "bridge.toml"
     assert cfg.is_file()
     assert bridgeconf.rust_agent_enabled(cfg) is True
+    import yaml
+    profile = yaml.safe_load((tmp_path / ".hermes/profiles/lea/config.yaml").read_text())
+    if podman is True:
+        assert profile["terminal"]["backend"] == "docker" and "isolated = true" in cfg.read_text()
+    else:
+        assert "isolated = true" not in cfg.read_text()
+        assert profile["platform_toolsets"]["api_server"] == ["web", "memory", "clarify", "todo"]
     assert (tmp_path / ".hermes" / "profiles" / "lea" / "config.yaml").is_file()
     assert (tmp_path / ".hermes" / "profiles" / "lea" / "SOUL.md").is_file()
     assert (tmp_path / ".hermes" / "profiles" / "lea" / ".env").is_file()
@@ -535,7 +553,8 @@ def test_b_n2_c_n5_coexist_never_runs_or_proposes_hermes_migrations_or_restarts_
     assert all("--apply-to-my-hermes" not in s for s in said_pre), said_pre
 
 
-def test_b_n3_fresh_install_alongside_existing_hermes_goes_straight_to_cohabitation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("podman", [False, True])
+def test_b_n3_fresh_install_alongside_existing_hermes_goes_straight_to_cohabitation(tmp_path, monkeypatch, request, podman):
     """B-n3: fresh 1.3 install when choosing 'I already have Hermes' MUST install directly in cohabitation mode
     (`rust_agent = true`, `coexist_hermes = true`), with ZERO writes to `~/.hermes`, ZERO gateway restarts,
     NO `hermes_auto`, and A-1 memory baseline seeded."""
@@ -548,7 +567,10 @@ def test_b_n3_fresh_install_alongside_existing_hermes_goes_straight_to_cohabitat
     monkeypatch.setattr(migrations, "STATE", tmp_path / ".local" / "state" / "bipagents" / "migrations.json")
     monkeypatch.setattr(cli, "detect", lambda: Machine("linux", "x86_64", 8, 4, "box", "box.tail.ts.net", lan_addresses=[]))
     monkeypatch.setattr(cli, "pick_block", lambda wanted=None: Ports(8640))
-    monkeypatch.setattr(cli.hermes, "sandbox_runtime", lambda: None)
+    if podman:
+        calls = request.getfixturevalue("sandbox_podman")
+    else:
+        monkeypatch.setattr(cli.hermes, "sandbox_runtime", lambda: None)
     monkeypatch.setattr(cli, "install_command", lambda runner: None, raising=False)
     from bipinstall import upgrade as upgrade_mod
     monkeypatch.setattr(upgrade_mod, "install_command", lambda runner: None)
@@ -611,6 +633,8 @@ def test_b_n3_fresh_install_alongside_existing_hermes_goes_straight_to_cohabitat
     monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
 
     rc = cli.install_on_existing(args, runner, cli.detect(), ex)
+    if podman:
+        assert [c[1] for c in calls] == ["image", "pull", "run", "image", "tag", "image"]
     assert rc == 0
 
     assert hermes_auto.is_set() and not hermes_auto.enabled()
