@@ -1140,6 +1140,17 @@ async fn delete_page(State(state): State<AppState>, Path(page): Path<String>, q:
     Ok(web::ok(json!({"deleted": page})))
 }
 
+/// What `/v1/status` reports when an agent's `/v1/capabilities` probe times out after 5 s:
+/// if the agent has an active turn or tool call running (e.g. a long podcast on a 2-vCPU server),
+/// it is busy, NOT down (`ok: true, busy: true`) so apps never flash « Hors ligne ».
+fn hermes_timeout_status(busy: bool) -> Value {
+    if busy {
+        json!({"ok": true, "busy": true})
+    } else {
+        json!({"ok": false, "error": "TimeoutError"})
+    }
+}
+
 /// Is each agent's Hermes up, and does the model answer? Lets the app tell « server down » from « model
 /// down » (its machine off, an expired API key).
 /// `?agent=<name>`: that agent's Hermes only (the app refreshes one agent at a time).
@@ -1156,7 +1167,7 @@ async fn status(State(state): State<AppState>, headers: HeaderMap, q: QueryMap) 
             match tokio::time::timeout(Duration::from_secs(5), state.hermes.capabilities(&agent)).await {
                 Ok(Ok(_)) => json!({"ok": true}),
                 Ok(Err(exc)) => json!({"ok": false, "error": exc.type_name()}),
-                Err(_) => json!({"ok": false, "error": "TimeoutError"}),
+                Err(_) => hermes_timeout_status(state.hub.agent_running(&agent.name)),
             }
         }
     };
@@ -2233,7 +2244,8 @@ fn internal_error(panic: Box<dyn std::any::Any + Send + 'static>) -> Response {
 
 #[cfg(test)]
 mod device_tests {
-    use super::previous_token;
+    use super::{hermes_timeout_status, previous_token};
+    use serde_json::json;
 
     #[test]
     fn a_previous_token_is_written_as_its_environment_keeps_tokens() {
@@ -2242,5 +2254,11 @@ mod device_tests {
         assert_eq!(previous_token(Some("r2.AbC"), "relay").as_deref(), Some("r2.AbC"));
         assert_eq!(previous_token(Some("  "), "fcm"), None);
         assert_eq!(previous_token(None, "fcm"), None);
+    }
+
+    #[test]
+    fn a_capabilities_timeout_during_an_active_run_reports_busy_not_offline() {
+        assert_eq!(hermes_timeout_status(true), json!({"ok": true, "busy": true}));
+        assert_eq!(hermes_timeout_status(false), json!({"ok": false, "error": "TimeoutError"}));
     }
 }
