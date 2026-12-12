@@ -76,9 +76,7 @@ pub(super) struct Proof {
     observer: (i64, i64, i64),
     appends: i64,
     counts: i64,
-    #[serde(default)]
     native: i64,
-    #[serde(default)]
     usages: i64,
     tick: i64,
     session: Option<String>,
@@ -169,6 +167,13 @@ pub(super) fn read(
     )?))
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum NativeStep {
+    Question,
+    Reply,
+    Complete,
+}
+
 impl Proof {
     // Subtract only observed, committed writes. No amount of innocent traffic
     // cancels even one uncredited mutation, including a change undone before GET.
@@ -188,19 +193,25 @@ impl Proof {
         .then_some(usize::try_from(n).ok()?)
     }
 
-    // One finished request between checkpoints. No credit for a partial turn,
-    // a second send, a late file, a visibility change or any other extra tick.
-    pub(super) fn native_turn(&self, old: &Self, tip: &Value) -> bool {
+    // Each native row costs exactly its insert and session update. Only the
+    // reply accounts for usage. A write undone between reads still costs ticks.
+    pub(super) fn native_step(&self, old: &Self, tip: &Value, step: NativeStep) -> bool {
+        let (rows, usage) = match step {
+            NativeStep::Question => (1, 0),
+            NativeStep::Reply => (1, 1),
+            NativeStep::Complete => (2, 1),
+        };
         self.scope == old.scope
             && self.observer.0 == old.observer.0
             && self.observer.2 == old.observer.2
             && self.session.is_some()
             && self.session.as_deref() == tip.as_str()
-            && self.appends.checked_sub(old.appends) == Some(2)
+            && (!matches!(step, NativeStep::Reply) || self.session == old.session)
+            && self.appends.checked_sub(old.appends) == Some(rows)
             && self.counts == old.counts
-            && self.native.checked_sub(old.native) == Some(2)
-            && self.usages.checked_sub(old.usages) == Some(1)
-            && self.tick.checked_sub(old.tick) == Some(5)
+            && self.native.checked_sub(old.native) == Some(rows)
+            && self.usages.checked_sub(old.usages) == Some(usage)
+            && self.tick.checked_sub(old.tick) == Some(2 * rows + usage)
     }
 
     pub(super) fn bridge_tick(&self) -> i64 {
