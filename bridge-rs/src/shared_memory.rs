@@ -31,7 +31,7 @@
 //!   person for an edit in the app), and queued as « Nouvelles du Carnet » (notebook/news.rs) for the other agents:
 //!   Hermes takes a USER.md change into its system prompt at the night's refresh (patch 0023: the day's copy, a
 //!   turn note tells the agent what changed since), the news line reaches the ongoing ones at once. A removal
-//!   is not mirrored (the page keeps its history; the person corrects it there);
+//!   withdraws the pending news only (the page keeps its history; the person corrects it there);
 //! - **« Toi » → USER.md** (the real-day bench, 2026-10-29: told « je déménage à Nantes », GLM and DeepSeek filed it in
 //!   the Carnet with notebook_write, never with Hermes' memory tool, so the common memory never saw it): a fact that
 //!   appears on the person's « Toi » page (the main part only: the private health part is never read) joins the
@@ -765,6 +765,12 @@ pub fn common_texts(config: &Config) -> Vec<String> {
     load(config).common.into_iter().map(|c| c.text).collect()
 }
 
+/// After detaching news, wait for any ongoing round before deciding what can still be sent.
+pub(crate) fn state_for_news(config: &Config) -> Stored {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load(config)
+}
+
 /// « Oublie ça » (notebook/forget.rs): the common entries `matches` takes out, and every trace of them in the bridge's
 /// records (the removed keys, each agent's last entries and given keys, the « Toi » page's: they are folded texts, so
 /// none may stay); the caller takes them out of the files, and the common memory's next round (`sync`) never takes
@@ -833,6 +839,9 @@ pub fn sync(config: &Config, now: f64, edited: Option<&str>) -> usize {
         }
         take_toi(&mut stored, &read_toi(config), now);
         let round = plan_edited(&mut stored, &members, &current, now, edited);
+        // Withdraw before updating the recipients or committing the new state. An interrupted
+        // round can replay the removal without leaving a stale notification behind.
+        notebook::news::withdraw(config, &stored);
         for (agent, keys) in &round.left {
             clean_left(config, agent, keys);
         }
@@ -1021,21 +1030,19 @@ fn privacy_pass(config: &Config, stored: &mut Stored, members: &[Member]) {
 
 /// An entry learnt by `agent`, on the person's « Toi » page and in the other agents' news.
 fn mirror(config: &Config, agent: &str, entry: &str, by_person: bool, now: f64) {
+    // Same lock order as notebook::forget. A later sync can win the gap after save:
+    // never publish its predecessor (even if the same key was since learnt again).
+    let _notebook = notebook::lock();
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !load(config).common.iter().any(|c| c.at == now && c.by == agent && c.text == entry) {
+        return;
+    }
     let who = if by_person { Who::you(config) } else { Who::agent(config, agent) };
     let me = notebook::words(&notebook::language(config)).me;
     let fact = tk::squeeze(&entry.replace('\n', " "));
-    match notebook::note(config, Part::Main, "self", me, "", &[fact], &[], "", "", &who) {
+    match notebook::note_locked(config, Part::Main, "self", me, "", &[fact], &[], "", "", &who) {
         Ok(written) if !written.added.is_empty() => {
-            notebook::news::queue(
-                config,
-                agent,
-                Part::Main,
-                &written.path,
-                &written.title,
-                "",
-                &written.added.join(" ; "),
-                now,
-            );
+            notebook::news::queue_memory(config, agent, &written, &key(entry), now);
         }
         Ok(_) => {}
         Err(err) => tracing::warn!(agent = %agent, error = %err, "shared memory entry not filed in the Carnet"),
