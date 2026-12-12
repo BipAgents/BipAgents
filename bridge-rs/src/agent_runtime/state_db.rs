@@ -982,7 +982,7 @@ impl StateDb {
         format!("msg_{}", hex::encode(&digest[..16]))
     }
 
-    pub(super) fn read_reply(profile: &Path, session: &str, uid: &str) -> rusqlite::Result<Option<String>> {
+    pub(crate) fn read_reply(profile: &Path, session: &str, uid: &str) -> rusqlite::Result<Option<String>> {
         let conn = Connection::open_with_flags(profile.join("state.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.query_row(

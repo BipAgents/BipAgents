@@ -320,7 +320,7 @@ impl PushService {
             Some(event) => self.emit(event).await,
             None => {
                 let built = notices::build(agent, &self.context(agent), &notice, &Pointer::default());
-                self.fanout(agent, built.payload, None, built.push_type, built.priority, None).await
+                self.fanout(agent, built.payload, None, built.push_type, built.priority, None).await.unwrap_or_default()
             }
         }
     }
@@ -524,35 +524,37 @@ impl PushService {
         PreparedNotice { thread, message, title, key, settled, on_screen }
     }
 
-    // Only the transaction that inserted the journal row may call this.
-    pub(crate) async fn dispatch(&self, event: Event, mut pointer: Pointer, settled: Option<&str>) -> usize {
-        let (thread, message) = event.target(&pointer);
-        let id = pointer.n.clone();
-        let context = self.context(&event.agent);
-        let kind = event.kind.as_str();
-        let threads = crate::threads::upgrade(&self.threads);
-        pointer.badge = crate::notifications::unread_total(&self.store).await.unwrap_or(0);
-        let built = event.push(&pointer);
-        let payload = built.payload;
+    async fn dispatch(&self, event: Event, pointer: Pointer, settled: Option<&str>) -> usize {
         let sent = if settled.is_some() {
             0
         } else {
-            // collapsed only where one notification replaces another (a run's, an approval's, a card's)
-            let sealed = event.sealed(&context);
-            let sent = self
-                .fanout(&event.agent, payload.clone(), Some(&sealed), built.push_type, built.priority, built.collapse_id)
-                .await;
+            let sent = self.transmit(&event, &pointer, true).await.unwrap_or_default();
             let push = if sent > 0 { format!("sent:{sent}") } else { "skipped:no_device".into() };
-            if let Err(exc) = crate::notifications::set_push(&self.store, &id, &push).await {
+            if let Err(exc) = crate::notifications::set_push(&self.store, &pointer.n, &push).await {
                 tracing::error!(exc = %format!("{exc:#}"), "notification not journaled");
             }
             sent
         };
-        if let Some(threads) = &threads {
-            threads.publish(&event.agent, "notification",
-                json!({"n": id, "agent": event.agent, "t": kind, "c": thread, "m": message, "state": "open"}));
-        }
+        self.announce(&event, &pointer);
         sent
+    }
+
+    pub(crate) fn announce(&self, event: &Event, pointer: &Pointer) {
+        if let Some(threads) = crate::threads::upgrade(&self.threads) {
+            let (thread, message) = event.target(pointer);
+            threads.publish(&event.agent, "notification",
+                json!({"n": pointer.n, "agent": event.agent, "t": event.kind.as_str(), "c": thread, "m": message, "state": "open"}));
+        }
+    }
+
+    // Recovery sends only the neutral pointer, even to a device with a key.
+    // None means no configured destination. Zero successes can be ambiguous.
+    pub(crate) async fn transmit(&self, event: &Event, pointer: &Pointer, preview: bool) -> Option<usize> {
+        let mut pointer = pointer.clone();
+        pointer.badge = crate::notifications::unread_total(&self.store).await.unwrap_or(0);
+        let built = event.push(&pointer);
+        let sealed = preview.then(|| event.sealed(&self.context(&event.agent)));
+        self.fanout(&event.agent, built.payload, sealed.as_ref(), built.push_type, built.priority, built.collapse_id).await
     }
 
     pub(crate) fn sender(&self, device: &Row) -> Option<Sender> {
@@ -573,17 +575,17 @@ impl PushService {
         push_type: &str,
         priority: u8,
         collapse_id: Option<String>,
-    ) -> usize {
+    ) -> Option<usize> {
         let devices = match self.store.devices_for_agent(agent).await {
             Ok(devices) => devices,
             Err(exc) => {
                 tracing::error!(exc = %format!("{exc:#}"), agent = %agent, "push failed");
-                return 0;
+                return Some(0);
             }
         };
         let devices: Vec<(Row, Sender)> = devices.into_iter().filter_map(|d| self.sender(&d).map(|s| (d, s))).collect();
         if devices.is_empty() {
-            return 0;
+            return None;
         }
         let payloads: Vec<Value> = devices
             .iter()
@@ -619,7 +621,7 @@ impl PushService {
                 Ok(_) => {}
             }
         }
-        sent
+        Some(sent)
     }
 
     /// The push one device gets: sealed for its key when it gave one, else `payload` (the neutral line) as built.

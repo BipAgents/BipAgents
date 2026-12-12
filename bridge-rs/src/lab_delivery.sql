@@ -20,3 +20,6 @@ CREATE TABLE IF NOT EXISTS lab_deliveries (
 );
 CREATE INDEX IF NOT EXISTS lab_deliveries_pending ON lab_deliveries(agent,phase) WHERE phase<>'published';
 CREATE UNIQUE INDEX IF NOT EXISTS lab_deliveries_reply ON lab_deliveries(agent,reply_id) WHERE reply_id IS NOT NULL;
+
+-- Only new, unsent alerts. Legacy 'pending' could already have reached a phone.
+CREATE INDEX IF NOT EXISTS lab_ready_alerts ON notifications(agent) WHERE push='lab:ready';
