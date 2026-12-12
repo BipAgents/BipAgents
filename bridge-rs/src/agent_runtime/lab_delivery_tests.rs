@@ -24,6 +24,9 @@ async fn lab_delivery_concurrent_refusal_then_late_retry() {
     store.run("DROP TRIGGER reject_files", vec![]).await.unwrap();
     // A replay after the storage outage must not switch from o_ back to m_.
     assert!(pipe.deliver(&work).await);
+    // Another producer rediscovers the native answer, well after the fallback.
+    pipe.push.as_ref().unwrap().notify_reply_at("bip", "session:api_uid", &work.text, Some("api_uid"),
+        Some(format!("m_{}", place.uid()))).await;
     tokio::time::sleep(Duration::from_millis(700)).await;
     let rows = store.run("SELECT message_id, thread_id FROM notifications", vec![]).await.unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
@@ -68,8 +71,24 @@ async fn lab_delivery_routine_atomic_journal_and_scope() {
         assert_eq!(row["ntfy_id"], work.key);
         assert_eq!(serde_json::from_str::<Value>(row["attachments"].as_str().unwrap()).unwrap()[0]["path"], work.files[0]);
     }
-    store.run("UPDATE lab_migration SET phase='repair'", vec![]).await.unwrap();
     let third = Delivery { key: "routine:r1:run_c".into(), run_id: Some("run_c".into()), ..one };
+    store.run("UPDATE lab_migration SET phase='repair'", vec![]).await.unwrap();
+    assert!(!pipe.deliver(&third).await);
+    store.run("UPDATE lab_migration SET phase='active'", vec![]).await.unwrap();
+    store.run("INSERT INTO threads(id,agent,kind,created_at,updated_at) VALUES('t_other','other','main','x','x')", vec![]).await.unwrap();
+    store.run("INSERT INTO thread_segments VALUES('other','other_session','t_other',0,'root','x')", vec![]).await.unwrap();
+    let foreign = Delivery { session: "other_session".into(), ..third.clone() };
+    assert!(!pipe.deliver(&foreign).await);
+    // A formerly private destination is now shared. Do not retry via the old path.
+    store.run("CREATE TRIGGER refuse BEFORE INSERT ON notifications BEGIN SELECT RAISE(FAIL,'offline'); END", vec![]).await.unwrap();
+    assert!(!pipe.deliver(&third).await);
+    store.run("DROP TRIGGER refuse", vec![]).await.unwrap();
+    let family = std::path::PathBuf::from(place.config.get().data_dir()).join("family-agent.json");
+    std::fs::write(&family, r#"{"agent":"bip","agents":["bip"]}"#).unwrap();
+    assert!(!pipe.deliver(&third).await);
+    assert_eq!(store.run("SELECT * FROM notifications", vec![]).await.unwrap().len(), 2);
+    std::fs::remove_file(family).unwrap();
+    store.run("UPDATE lab_migration SET generation=1", vec![]).await.unwrap();
     assert!(!pipe.deliver(&third).await);
     assert_eq!(store.run("SELECT * FROM outbox", vec![]).await.unwrap().len(), 2);
 }

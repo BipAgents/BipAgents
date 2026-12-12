@@ -16,12 +16,16 @@ from test_threads_send import page, send
 
 def start(bridges, fake):
     b = _setup_rust_bridge(bridges, fake.url)
+    b.config["cron"].update(watch=True, interval_seconds=0.25)
     b.env_extra["BIPAGENTS_LAB_REFONTE"] = "1"
     b.restart()
     root = b.get("/v1/threads/main", headers=AUTH, params={"agent": "wellness"}).json()["id"]
     first = send(b, root, "setup", "Bonjour")
     assert first.status_code == 200
     idle(b, root)
+    with b.db() as db:
+        db.execute("INSERT INTO devices(token,environment,agent_ids,created_at,updated_at) VALUES(?,?,?,?,?)",
+                   ("a" * 64, "sandbox", '["wellness"]', "2026-12-12T10:00:00Z", "2026-12-12T10:00:00Z"))
     return b, root, first.json()["tip"]
 
 
@@ -46,7 +50,7 @@ def check_item(b, root, item, path, name):
 
 
 @pytest.mark.parametrize("reject", [False, True], ids=["normal", "attachment-refused"])
-def test_late_task_duplicate_after_lost_ack(bridges, reject):
+def test_late_task_duplicate_after_lost_ack(bridges, fakes, reject):
     answers = ["Bonjour.", None, "Voici ton billet."]
     calls = []
 
@@ -94,11 +98,26 @@ def test_late_task_duplicate_after_lost_ack(bridges, reject):
         assert check_item(b, root, after, path, "train.txt") == note
         assert {n["id"] for n in journal(b)} == before
         assert len(calls) == 3
+        push, = [p for p in fakes.apns.payloads() if p.get("n") == note]
+        assert push["c"] == root and push["m"] == item["id"]
+        check_receipts(b, root, 1)
     finally:
         fake.stop()
 
 
-def test_routine_journal_rollback_restart_and_identical_reports(bridges):
+def check_receipts(b, root, count):
+    with b.db() as db:
+        rows = db.execute(
+            "SELECT d.thread_id,d.message_id,d.pending,t.hidden,d.phase,n.id FROM lab_deliveries d "
+            "JOIN threads t ON t.id=d.source_thread AND t.agent=d.agent "
+            "JOIN notifications n ON n.id=d.notification_id AND n.agent=d.agent AND n.thread_id=d.thread_id "
+            "AND n.message_id=d.message_id AND n.session_id IS d.session_id WHERE d.agent='wellness'").fetchall()
+        assert len(rows) == count, rows
+        for thread, message, pending, hidden, phase, _ in rows:
+            assert thread == root and message and pending is None and hidden and phase == "published"
+
+
+def test_routine_journal_rollback_restart_and_identical_reports(bridges, fakes):
     paths, calls = [], []
 
     def model(body):
@@ -132,11 +151,58 @@ def test_routine_journal_rollback_restart_and_identical_reports(bridges):
         paths.append(upload(b, "b.txt"))
         assert b.post(route, headers=AUTH).status_code == 200
         assert wait_until(lambda: len(reports()) == 2, timeout=30)
+        assert wait_until(lambda: len([p for p in fakes.apns.payloads() if p.get("t") == "boite"]) >= 2)
         b.restart()
         time.sleep(4)
         one, two = reports()
         assert one["text"] == two["text"] and one["id"] != two["id"]
-        assert check_item(b, root, one, paths[0], "a.txt") != check_item(b, root, two, paths[1], "b.txt")
+        notes = [check_item(b, root, item, path, name)
+                 for item, path, name in zip([one, two], paths, ["a.txt", "b.txt"])]
+        assert len(set(notes)) == 2
+        for note, item in zip(notes, [one, two]):
+            push, = [p for p in fakes.apns.payloads() if p.get("n") == note]
+            assert push["c"] == root and push["m"] == item["id"]
+        check_receipts(b, root, 2)
+        assert len(calls) == 3
+    finally:
+        fake.stop()
+
+
+def test_reconcile_native_answer_before_ready(bridges):
+    calls, paths = [], []
+
+    def model(body):
+        if not body.get("stream"):
+            return {"content": "Train"}
+        calls.append(1)
+        if len(calls) == 1:
+            return {"content": "Bonjour."}
+        if len(calls) == 2:
+            return {"content": "Billet pour Lyon.\nMEDIA:" + paths[0]}
+        return {"content": "Ton train part demain."}
+
+    fake = MockOpenAI(model).start()
+    try:
+        b, root, tip = start(bridges, fake)
+        paths.append(upload(b, "train.txt"))
+        with b.db() as db:
+            db.execute("CREATE TRIGGER refuse BEFORE UPDATE OF phase ON lab_deliveries "
+                       "BEGIN SELECT RAISE(ABORT,'bridge interrupted'); END")
+        result = call(b, "start_task", {"title": "Trajet", "instructions": "Trouve le train pour Lyon."}, session=tip)
+        assert not result["isError"], text_of(result)
+        assert wait_until(lambda: b.logged("handback delivery failed"), timeout=40), b.log_tail(20)
+        assert not tasks(b)[0].get("handed_back")
+        b.stop()
+        with b.db() as db:
+            key, = db.execute("SELECT reply_id FROM lab_deliveries WHERE phase='writing'").fetchone()
+            assert key.startswith("m_msg_")
+            db.execute("DROP TRIGGER refuse")
+        b.start()
+        assert wait_until(lambda: tasks(b)[0].get("handed_back"), timeout=30)
+        found, = [i for i in page(b, root)["items"] if i.get("attachments")]
+        assert found["id"] == key and found["text"] == "Ton train part demain."
+        check_item(b, root, found, paths[0], "train.txt")
+        check_receipts(b, root, 1)
         assert len(calls) == 3
     finally:
         fake.stop()
