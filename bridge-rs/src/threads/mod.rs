@@ -292,7 +292,22 @@ impl Threads {
     }
 
     pub fn source(&self, agent: &AgentConfig) -> Source {
-        Source::of(&self.config.get(), agent, &self.hermes, &self.cache)
+        let config = self.config.get();
+        // A lab-native reader must use the exact database that owns the mutation
+        // clock. The API fallback otherwise retains old rows for up to 30 seconds.
+        if lab::enabled()
+            && self.hermes.is_rust_agent(agent)
+            && !crate::family_thread::is_common(&config, &agent.name)
+            && crate::agent_shares::shared_with(&config, &agent.name).is_empty()
+            && !crate::agent_shares::is_shared_with_me(&config, &agent.name)
+        {
+            let (root, _) = crate::agent_runtime::profile::resolve_profile_dir(&config, agent);
+            let path = root.join("state.db");
+            if path.is_file() {
+                return Source::Db(path);
+            }
+        }
+        Source::of(&config, agent, &self.hermes, &self.cache)
     }
 
     fn agent(&self, name: &str) -> Option<AgentConfig> {
