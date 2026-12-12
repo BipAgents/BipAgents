@@ -5339,15 +5339,20 @@ async fn reply_uid_unstored_completion_reaches_the_visible_outbox_once() {
     let push = pipe.push.clone().unwrap();
     pipe.outbox = Some(Arc::new(OutboxService::new(place.config.clone(), store.clone(), Arc::new(tts), push)));
     // A native turn can return completed with no stored reply (e.g. unknown schema).
+    rusqlite::Connection::open(place.db.path()).unwrap().execute_batch("PRAGMA user_version=99999").unwrap();
+    let (run,end)=place.turn().await;
+    assert_eq!(end["status"],"completed");
+    assert!(end.get("message_uid").is_none_or(Value::is_null));
+    let notice=end["output"].as_str().filter(|s|!s.is_empty()).unwrap();
     let request = Delivery {
         agent: place.agent.clone(),
         session: "api_uid".into(),
         key: "handback:read_only".into(),
         title: "Compte rendu".into(),
-        text: "Lecture seule.".into(),
+        text: notice.into(),
         as_written: true,
         seen: false,
-        run_id: Some("run_without_reply".into()),
+        run_id: Some(run),
         notify: true,
         files: vec!["plan.txt".into()],
     };
