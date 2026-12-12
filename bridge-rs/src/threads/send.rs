@@ -895,7 +895,7 @@ fn said_for_ack(words: &str, attachments: &[Attachment]) -> String {
 /// `POST /v1/threads/{thread}/messages`.
 pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>, body: NewMessage) -> ApiResult<Value> {
     let threads = threads_of(state);
-    let (_guard, receipt) = if let Some(target) = thread.as_ref().filter(|t| super::lab::scope(state, agent, t)) {
+    let (_guard, mut receipt) = if let Some(target) = thread.as_ref().filter(|t| super::lab::scope(state, agent, t)) {
         let guard = super::lab::gate(&agent.name).await;
         match super::lab::identify(state, agent, target, &body).await? {
             Ok(receipt) => (Some(guard), Some(receipt)),
@@ -944,6 +944,9 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
                 ),
             ));
         };
+        if let Some(receipt) = receipt.as_mut() {
+            receipt.hashes.push(super::lab::digest(body.text.trim().as_bytes()));
+        }
         long_text = file.path.clone();
         body.attachments.push(file);
         body.text = String::new();
@@ -987,6 +990,12 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
             crate::family_thread::said(state, agent, a, &words, &client_id, tip);
         }
     };
+    if receipt.is_some() {
+        // Only a copy stored by this account may be used for recovery.
+        for photo in body.attachments.iter_mut().filter(|a| a.kind == "image") {
+            photo.path = None;
+        }
+    }
     body.attachments = keep_photos(state, agent, std::mem::take(&mut body.attachments)).await;
     if !body.attachments.is_empty() {
         // an agent others use too (shared with relatives, the family's): its files also go into its pool, everyone's
@@ -998,13 +1007,21 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
     crate::agent_shared_memory::guard_on_send(state.config(), agent).await;
     let tip = tip_of(state, &threads, agent, &thread, &words).await?;
     let tip = tip.as_str();
-    let answer = |state: &str, run: Option<&str>| json!({"client_id": body.client_id, "thread": thread.id, "state": state, "run_id": run, "tip": tip});
-    if let Some(receipt) = receipt {
-        receipt.keep(&state.store, &agent.name, &thread.id, &body, &said).await?;
+    let message_id = receipt.as_ref().map(|r| format!("m_{}", r.uid));
+    let answer = |state: &str, run: Option<&str>| {
+        let mut ack = json!({"client_id": body.client_id, "thread": thread.id, "state": state, "run_id": run, "tip": tip});
+        if let Some(id) = &message_id {
+            ack["message_id"] = json!(id);
+        }
+        ack
+    };
+    let queues = queues_of(state);
+    if receipt.is_some() {
+        // Recreate any missing predecessors before deciding whether this is a clarification.
+        queues.recover(state, agent).await?;
     } else {
         keep(&threads, &agent.name, &thread.id, &body.client_id, &said, &body.attachments).await?;
     }
-    let queues = queues_of(state);
     let running = state.hub.session_run(&agent.name, tip);
     let waits = queues.get(&agent.name).items.iter().any(|i| i.session_id == tip);
     // in the family conversation, words steer only their writer's own turn: else they wait behind it; the others'
@@ -1043,8 +1060,8 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
     .then(|| crate::instant_reply::first_mode(&config, agent, crate::py::time_time()))
     .filter(|m| *m != crate::instant_reply::FirstMode::Off)
     .filter(|_| crate::instant_reply::reserve(&agent.name, &first_key, crate::py::time_time()));
-    let first_line = first_mode
-        .map(|_| crate::instant_reply::first(state, agent, &thread, &body.client_id, &said_for_ack(&words, &body.attachments)));
+    let ask_first = || crate::instant_reply::first(state, agent, &thread, &body.client_id, &said_for_ack(&words, &body.attachments));
+    let mut first_line = first_mode.filter(|_| receipt.is_none()).map(|_| ask_first());
     // a turn about to start again with earlier words (runs.rs `restart` starting it): Hermes ended it, it takes no
     // words; these wait first in line, for the turn after
     let restarting = |r: &str| state.hub.subscription(&agent.name, r).is_some_and(|sub| sub.restarting());
@@ -1055,7 +1072,7 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
         // 1.3 (Rust agent runtime, 11-12g): the Rust engine owns its turn loop and integrates mid-turn
         // clarifications directly into the same turn (or cleanly hands off via `pending_steer` at turn end).
         // Never cancel/restart a Rust turn (`interrupt` produced `not_processed` / « renvoie-la » notices).
-        if !config.hermes.rust_agent
+        if receipt.is_none() && !config.hermes.rust_agent
             && author.is_none()
             && state.hub.subscription(&agent.name, run).is_some_and(|sub| !sub.acted())
         {
@@ -1096,14 +1113,23 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
         // (instant_reply.rs), the turn told so with them, so it does not acknowledge them again
         instant = instant || crate::instant_reply::reserve(&agent.name, &cap_key, crate::py::time_time());
         let steer = if instant { crate::instant_reply::with_note(&said, Mode::Steered) } else { said.clone() };
-        let steered = match queues.steer(agent, tip, Some(run), &steer, Some(&body.client_id)).await {
-            Ok(steered) => steered,
-            Err(_) => {
-                // nothing said: the conversation's slot for a line stays free
-                if instant {
-                    crate::instant_reply::release(&agent.name, &cap_key);
+        let steered = if let Some(receipt) = receipt.take() {
+            receipt.keep(state, &thread, &body, tip, super::lab::dispatch::Input::Clarification(run)).await?;
+            let result = super::lab::dispatch::steer(state, agent, tip, run, &body.client_id, &steer).await?;
+            if result.is_none() {
+                return Ok(answer("needs_review", Some(run)));
+            }
+            result
+        } else {
+            match queues.steer(agent, tip, Some(run), &steer, Some(&body.client_id)).await {
+                Ok(steered) => steered,
+                Err(_) => {
+                    // nothing said: the conversation's slot for a line stays free
+                    if instant {
+                        crate::instant_reply::release(&agent.name, &cap_key);
+                    }
+                    return Err(HttpError::new(502, "your agent isn't answering right now: try again in a moment"));
                 }
-                return Err(HttpError::new(502, "your agent isn't answering right now: try again in a moment"));
             }
         };
         if let Some(run) = steered {
@@ -1132,6 +1158,23 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
         false => input_of(Some(&notes), &said, &body.attachments),
     };
     let by = crate::family_thread::by_value(author.as_ref());
+    let lab = receipt.is_some();
+    if let Some(receipt) = receipt {
+        if queues.get(&agent.name).items.len() >= crate::msg_queue::ITEMS_MAX {
+            return Err(HttpError::new(409, "too many messages waiting"));
+        }
+        let suffix = if instant {
+            crate::instant_reply::with_note("", Mode::Queued)
+        } else if first_mode.is_some() {
+            crate::instant_reply::with_standing_note("")
+        } else {
+            String::new()
+        };
+        let prepared = super::lab::dispatch::Input::Turn { notes: notes.clone(), suffix };
+        receipt.keep(state, &thread, &body, tip, prepared).await?;
+        // Never start the optional acknowledgement model before the durable receipt.
+        first_line = first_mode.map(|_| ask_first());
+    }
     if running.is_some() || waits || body.after {
         // first in line when the turn just stopped taking words, else after what waits (someone else's turn too)
         let front = running.is_some() && !body.after && !waits;
@@ -1145,9 +1188,14 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
             by: by.clone(),
         };
         let shown = sent.attachments.clone();
-        queues
-            .add(agent, tip, &words, running.as_deref(), front, sent)
-            .map_err(|_| HttpError::new(409, "too many messages waiting"))?;
+        if lab {
+            queues.recover(state, agent).await?;
+            queues.kick(&agent.name);
+        } else {
+            queues
+                .add(agent, tip, &words, running.as_deref(), front, sent)
+                .map_err(|_| HttpError::new(409, "too many messages waiting"))?;
+        }
         if let (Some(run), false, false) = (running.as_deref(), body.after, shown.is_empty()) {
             // files Hermes' steer cannot carry: the turn going on knows they wait for it (10/11: a background task
             // started without Alex's photo, and its answer came after the right one)
@@ -1178,12 +1226,26 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
         Some(_) => input_of(Some(&notes), &crate::instant_reply::with_standing_note(&said), &body.attachments),
         None => input.clone(),
     };
+    let launch = if lab {
+        Some(super::lab::dispatch::reserve(state, agent, tip, &body.client_id, None).await?)
+    } else {
+        None
+    };
     let run = match state
         .hermes
-        .start_request(agent, start_input, tip, instructions, options.clone(), Some((&state.store, &body.client_id)))
+        .start_request(agent, start_input, tip, instructions, options.clone(), launch)
         .await
     {
         Ok(run) => run,
+        Err(_) if lab => {
+            queues.recover(state, agent).await?;
+            let status = super::lab::dispatch::status(state, agent, &thread, &body.client_id).await?
+                .ok_or_else(HttpError::internal)?;
+            if status["dispatch_state"] == "queued" {
+                queues.kick(&agent.name);
+            }
+            return Ok(status);
+        }
         Err(exc) => match exc.status() {
             Some(status @ (400 | 413 | 415 | 422)) => {
                 return Err(HttpError::new(status, "your agent refused this message"))

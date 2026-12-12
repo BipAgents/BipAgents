@@ -1997,8 +1997,32 @@ async fn sends_route(
     }
     let threads = threads_of(&state);
     let (agent, thread) = threads.named(agent_param(&state, &q)?.as_ref(), &id).await?;
+    let dispatch = if lab::scope(&state, &agent, &thread) {
+        lab::dispatch::status(&state, &agent, &thread, &client_id).await?
+    } else {
+        None
+    };
+    if let Some(status) = &dispatch {
+        if !matches!(status["dispatch_state"].as_str(), Some("running" | "completed")) {
+            return Ok(web::ok(status.clone()));
+        }
+    }
     let segments = threads.line(&agent, &thread).await.map_err(unavailable)?;
     let items = threads.items(&agent, &thread, &segments).await.map_err(unavailable)?;
+    if let Some(status) = dispatch.as_ref().filter(|s| s["dispatch_state"] == "completed") {
+        // A later turn or a second clarification cannot claim this reply.
+        let pair: Vec<_> = items.iter()
+            .filter(|item| status["message_id"] == item.id || status["reply_id"] == item.id)
+            .cloned().collect();
+        let mut answer = follow::state_of(&pair, &[], &[], None, false, &client_id, &thread.id);
+        if answer["state"] != "reply" {
+            return Ok(web::ok(status.clone()));
+        }
+        for key in ["dispatch_state", "message_id", "run_id", "reply_id"] {
+            answer[key] = status[key].clone();
+        }
+        return Ok(web::ok(answer));
+    }
     let Waiting { approvals, questions, run, .. } = waiting_here(&state, &agent, &thread, &segments, &items).await;
     let live = run.and_then(|(run_id, _)| {
         let (tool, answer) = state.hub.glance(&agent.name, &run_id, true)?;
@@ -2009,7 +2033,13 @@ async fn sends_route(
         .items
         .iter()
         .any(|i| i.client_id.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&client_id)));
-    Ok(web::ok(follow::state_of(&items, &approvals, &questions, live.as_ref(), queued, &client_id, &thread.id)))
+    let mut answer = follow::state_of(&items, &approvals, &questions, live.as_ref(), queued, &client_id, &thread.id);
+    if let Some(status) = dispatch {
+        for key in ["dispatch_state", "message_id", "run_id", "reply_id"] {
+            answer[key] = status[key].clone();
+        }
+    }
+    Ok(web::ok(answer))
 }
 
 /// `DELETE /v1/threads/{thread}/sends/{client_id}?agent=`: a message « Pas envoyé » deleted (send.rs `forget`). A

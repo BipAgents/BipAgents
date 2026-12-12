@@ -427,7 +427,7 @@ impl RunUsageTracker {
         let _ = self.db.add_usage_for_model(
             &self.session_id,
             model,
-            call_u.input_tokens,
+            call_u.uncached_input(),
             call_u.output_tokens,
             call_u.cache_read_tokens,
             call_u.cache_write_tokens,
@@ -1044,7 +1044,7 @@ impl RustAgentRuntime {
         instructions: Option<&str>,
         model_options: Option<Value>,
         guest_turn_raw: Option<Value>,
-        request: Option<(String, String)>,
+        request: Option<(crate::threads::lab::dispatch::Launch, oneshot::Sender<()>)>,
     ) -> Result<String, HermesError> {
         // Patch 0018: fail-closed 400 validation of `guest_turn` before accepting run.
         let guest_allow = parse_guest_turn(guest_turn_raw.as_ref()).map_err(|e| HermesError::http(400, e))?;
@@ -1059,8 +1059,8 @@ impl RustAgentRuntime {
         }
         let lease = SessionLeaseGuard { runtime: Arc::clone(self), key: skey };
 
-        let (run_id, input_uid) = match request {
-            Some((run, uid)) => (run, Some(uid)),
+        let (run_id, input_uid) = match &request {
+            Some((launch, _)) => (launch.run.clone(), Some(launch.uid.clone())),
             None => (format!("run_{}", uuid::Uuid::new_v4().simple()), None),
         };
         let admission_id = format!("adm_{}", uuid::Uuid::new_v4().simple());
@@ -1113,6 +1113,17 @@ impl RustAgentRuntime {
             let _lease = lease; // held until execute_run finishes or panics
             let mut panic_guard =
                 PanicGuard { rt: Arc::clone(&rt), agent_name: agent_cloned.name.clone(), armed: true };
+            // A spawned but never polled task is still only reserved. No profile write,
+            // model request or tool may precede the durable, generation-checked fence.
+            if let Some((launch, started)) = request {
+                if let Err(error) = launch.begin().await {
+                    tracing::warn!(run_id=%rid, status=%error.status, "request did not cross the start fence");
+                    rt.runs.lock().unwrap_or_else(|e| e.into_inner()).remove(&rid);
+                    panic_guard.armed = false;
+                    return;
+                }
+                let _ = started.send(());
+            }
             rt.clone().execute_run(handle, agent_cloned, input, sid, inst, model_options, guest_allow, input_uid).await;
             panic_guard.armed = false;
             rt.prune_finished(rid);

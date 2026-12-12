@@ -252,7 +252,7 @@ def shared_on():
 
 SHARED_SEARCH_UNIT = "/etc/systemd/system/bipagents-search.service"
 SHARED_SEARCH_STATE = "/var/lib/bipagents/shared-search-state.json"
-SHARED_SEARCH_BACKOFF = 3600   # B2: wait 1 h before retrying a failed periodic search install
+SHARED_SEARCH_BACKOFF = 3600   # maximum wait between attempts
 
 
 def _state_file(default_path):
@@ -284,17 +284,17 @@ def _write_json_state(path, data):
                 os.unlink(tmp)
 
 
-def _any_rust_place_or_switch(commit=None):
-    """D3: True iff at least one seat runs Rust or currently has a Rust switch in progress."""
+def _any_rust_place_or_switch(commit=None, *, pending_search=False):
+    """A seat on the requested revision using Rust, switching, or waiting on that pretest search."""
     for number in range(1, MAX_SEATS + 1):
         try:
             entry = pwd.getpwnam(account(number))
         except KeyError:
             continue
         home = entry.pw_dir
-        if commit is not None and version(home) != commit:
+        if commit is not None and version(home, length=40) != commit:
             continue
-        if _rust_agent_enabled(home) or _rust_switch_active(home, _rust_switch_record(home)):
+        if pending_search or _rust_agent_enabled(home) or _rust_switch_active(home, _rust_switch_record(home)):
             return True
     return False
 
@@ -303,47 +303,75 @@ def _has_search(repo):
     return repo and os.path.isfile(os.path.join(repo, "installer", "bipinstall", "search.py"))
 
 
+def _search_revision(repo):
+    return (home_read(repo, ".git/HEAD", 4096) or b"").strip().decode("ascii", "replace")
+
+
 def _shared_search_round_repo():
-    """Retry only from root's checkout. A pretest may be the only place running 1.3."""
+    """A first switch may be waiting on an interrupted install, before any place runs Rust."""
+    pending = _read_json_state(_state_file(SHARED_SEARCH_STATE))
+
+    def retry(repo, revision):
+        return (len(revision) == 40 and pending.get("repo") == str(repo)
+                and pending.get("revision") == revision and pending.get("retry_at"))
+
     if _has_search(SHARED_REPO):
-        return SHARED_REPO if _any_rust_place_or_switch() else None
+        if retry(SHARED_REPO, _search_revision(SHARED_REPO)) or _any_rust_place_or_switch():
+            return SHARED_REPO
     if _has_search(PRETEST_REPO):
-        # prepare_pretest checks out a detached commit. Ignore leftover versions with no active place.
-        head = (home_read(PRETEST_REPO, ".git/HEAD", 4096) or b"").strip()
-        if len(head) == 40 and all(c in b"0123456789abcdef" for c in head):
-            if _any_rust_place_or_switch(head[:12].decode("ascii")):
-                return PRETEST_REPO
+        # Even with a pending retry, only a place still on this exact pretest can keep it alive.
+        head = _search_revision(PRETEST_REPO)
+        if len(head) == 40 and _any_rust_place_or_switch(head, pending_search=retry(PRETEST_REPO, head)):
+            return PRETEST_REPO
     return None
 
 
 def ensure_shared_search(repo=SHARED_REPO, runner=subprocess.run, unit_path=SHARED_SEARCH_UNIT,
                          force=False, state_path=None, now=None):
-    """D1/B2: install the server-wide SearXNG service (`bipagents-search.service`) before any 1.3 pretest or wave.
-    - Only checks the requested `repo` (never silently falls back to a leftover `PRETEST_REPO` checkout, D3).
-    - When `force` is False (periodic round check), respects a 1-hour backoff after a failed install (B2/D1).
-    - Explicit wave/pretest orders (`force=True`) always retry immediately."""
-    if os.path.isfile(unit_path):
-        return False
+    """Run the pinned installer's strict health + real search check. Never trust a unit file alone."""
     if not _has_search(repo):
         return False
     st_file = state_path or _state_file(SHARED_SEARCH_STATE)
     now_ts = time.time() if now is None else float(now)
-    if not force:
-        prev = _read_json_state(st_file)
-        failed_at = prev.get("failed_at")
-        if isinstance(failed_at, (int, float)) and (now_ts - float(failed_at)) < SHARED_SEARCH_BACKOFF:
-            return False
+    prev = _read_json_state(st_file)
+    revision = _search_revision(repo)
+    if prev.get("repo") != str(repo) or prev.get("revision") != revision:
+        prev = {}
+
+    def running():
+        return (os.path.isfile(unit_path) and
+                runner(["systemctl", "is-active", "--quiet", "bipagents-search.service"], timeout=10).returncode == 0)
+
+    if not force and now_ts < prev.get("retry_at", 0):
+        return False
+    if not force and "checked_at" in prev and now_ts < prev["checked_at"] + 3600:
+        try:
+            if running():
+                return False  # no new check needed; do not send web queries on each heartbeat
+        except (OSError, subprocess.SubprocessError):
+            pass
+    # Persist the retry BEFORE the subprocess. Even a killed seat agent leaves a bounded retry.
+    failures = min(6, int(prev.get("failures", 0)) + 1)
+    delay = min(SHARED_SEARCH_BACKOFF, 180 * 2 ** (failures - 1))
+    scope = {"repo": str(repo), "revision": revision}
+    _write_json_state(st_file, dict(scope, failures=failures, retry_at=now_ts + delay))
     search_env = dict(os.environ, PYTHONPATH=os.path.join(repo, "installer"), BIPAGENTS_OFFER_SERVER="1")
-    with open("/var/log/bipagents-search.log", "a") as out:
-        done = runner(["python3", "-m", "bipinstall.search", "ensure", "--system"], env=search_env, stdout=out,
-                      stderr=out, timeout=300, cwd=repo)
-    ok = getattr(done, "returncode", 1) == 0
-    if ok:
-        _write_json_state(st_file, {})
-    else:
-        _write_json_state(st_file, {"failed_at": now_ts})
-    log("shared search ensured: %s" % ("ready" if ok else "not ready"))
-    return ok
+    try:
+        with open("/var/log/bipagents-search.log", "a") as out:
+            done = runner(["python3", "-m", "bipinstall.search", "ensure", "--system", "--strict"],
+                          env=search_env, stdout=out, stderr=out, timeout=300, cwd=repo)
+        if done.returncode != 0:
+            reason = "installer or search check failed"
+        elif not running():
+            reason = "system service missing or inactive"
+        else:
+            _write_json_state(st_file, dict(scope, checked_at=now_ts))
+            log("shared search ensured: ready")
+            return True
+    except (OSError, subprocess.SubprocessError) as exc:
+        reason = type(exc).__name__
+    log("shared search not ready (%s); retry in %d s" % (reason, delay))
+    return False
 
 
 def prepare_pretest(commit, repo=None):
@@ -762,22 +790,22 @@ def running(uid, words, proc="/proc"):
     return False
 
 
-def version(home):
+def version(home, *, length=12):
     """The BipAgents commit the place runs (its repository's HEAD, read without git), else None. Its files only: a ref
     is a name under refs/, never a path elsewhere."""
     git = "BipAgents/.git/"
     head = (home_read(home, git + "HEAD", 4096) or b"").decode("utf-8", "replace").strip()
     if not head.startswith("ref: "):
-        return head[:12] or None
+        return head[:length] or None
     ref = head[5:].strip()
     if not ref.startswith("refs/") or ".." in ref.split("/") or not all(c.isalnum() or c in "._/-" for c in ref):
         return None
     found = home_read(home, git + ref, 4096)
     if found is not None:
-        return found.decode("utf-8", "replace").strip()[:12] or None
+        return found.decode("utf-8", "replace").strip()[:length] or None
     for line in (home_read(home, git + "packed-refs") or b"").decode("utf-8", "replace").splitlines():
         if line.strip().endswith(" " + ref):
-            return line.split()[0][:12]
+            return line.split()[0][:length]
     return None
 
 

@@ -11,7 +11,8 @@ use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -368,6 +369,7 @@ pub struct StateDb {
     path: PathBuf,
     read_only: bool,
     unknown_schema_version: Option<i64>,
+    warned_model_usage: Arc<AtomicBool>,
 }
 
 impl StateDb {
@@ -376,10 +378,10 @@ impl StateDb {
         let path = profile_dir.join("state.db");
         if path.is_file() {
             if let Some(ver) = Self::detect_unknown_schema_version(&path) {
-                return Ok(Self { path, read_only: true, unknown_schema_version: Some(ver) });
+                return Ok(Self { path, read_only: true, unknown_schema_version: Some(ver), warned_model_usage: Arc::default() });
             }
         }
-        let db = Self { path, read_only: false, unknown_schema_version: None };
+        let db = Self { path, read_only: false, unknown_schema_version: None, warned_model_usage: Arc::default() };
         let conn = db.conn()?;
         conn.execute_batch(SCHEMA_SQL)?;
         Self::ensure_legacy_columns(&conn)?;
@@ -1213,19 +1215,22 @@ impl StateDb {
             ],
         )?;
         if !model.is_empty() {
-            let _ = conn.execute(
+            // Hermes 0.23.6 keys a model by route and task too. These tokens are already included in the
+            // session totals above, so keep the default empty task (an auxiliary task is added separately).
+            if let Err(error) = conn.execute(
                 "INSERT INTO session_model_usage (
                     session_id, model, input_tokens, output_tokens, cache_read_tokens,
-                    cache_write_tokens, reasoning_tokens, api_call_count, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8)
-                 ON CONFLICT(session_id, model) DO UPDATE SET
+                    cache_write_tokens, reasoning_tokens, api_call_count, first_seen, last_seen
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?8)
+                 ON CONFLICT(session_id, model, billing_provider, billing_base_url, billing_mode, task) DO UPDATE SET
                     input_tokens = input_tokens + excluded.input_tokens,
                     output_tokens = output_tokens + excluded.output_tokens,
                     cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
                     cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
                     reasoning_tokens = reasoning_tokens + excluded.reasoning_tokens,
                     api_call_count = api_call_count + 1,
-                    updated_at = excluded.updated_at",
+                    first_seen = COALESCE(first_seen, excluded.first_seen),
+                    last_seen = excluded.last_seen",
                 params![
                     session_id,
                     model,
@@ -1236,7 +1241,12 @@ impl StateDb {
                     reasoning_tokens,
                     now
                 ],
-            );
+            ) {
+                // All model calls sharing this open database may fail for the same legacy schema.
+                if !self.warned_model_usage.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(%error, "could not record per-model usage");
+                }
+            }
         }
         Ok(())
     }

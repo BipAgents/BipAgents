@@ -14,6 +14,7 @@ use super::profile::ModelEndpoint;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CallUsage {
+    /// The whole prompt, including cache reads and writes, as sent in run usage events.
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
@@ -22,6 +23,11 @@ pub struct CallUsage {
 }
 
 impl CallUsage {
+    /// Hermes stores three disjoint input buckets. Session readers add them back together.
+    pub fn uncached_input(&self) -> i64 {
+        self.input_tokens.saturating_sub(self.cache_read_tokens).saturating_sub(self.cache_write_tokens).max(0)
+    }
+
     pub fn total_tokens(&self) -> i64 {
         self.input_tokens + self.output_tokens
     }
@@ -275,35 +281,47 @@ pub fn strip_inline_think(text: &str) -> (String, String) {
     (clean, thoughts.join("\n"))
 }
 
+// Match Hermes normalize_usage. Some proxies send several aliases for the same counter.
+fn first_count(u: &Value, paths: &[&str]) -> i64 {
+    paths.iter().filter_map(|path| u.pointer(path)?.as_i64()).find(|&n| n > 0).unwrap_or(0)
+}
+
 fn extract_usage(val: &Value) -> CallUsage {
-    let u = match val.get("usage") {
-        Some(v @ Value::Object(_)) => v,
-        _ => return CallUsage::default(),
-    };
-    let input = u.get("prompt_tokens").and_then(Value::as_i64).unwrap_or(0);
-    let output = u.get("completion_tokens").and_then(Value::as_i64).unwrap_or(0);
-    let cache_read = u
-        .get("prompt_tokens_details")
-        .and_then(|d| d.get("cached_tokens"))
-        .and_then(Value::as_i64)
-        .or_else(|| u.get("cache_read_input_tokens").and_then(Value::as_i64))
-        .unwrap_or(0);
-    let cache_write = u
-        .get("cache_creation_input_tokens")
-        .and_then(Value::as_i64)
-        .or_else(|| u.get("prompt_tokens_details").and_then(|d| d.get("cache_write_tokens")).and_then(Value::as_i64))
-        .unwrap_or(0);
-    let reasoning = u
-        .get("completion_tokens_details")
-        .and_then(|d| d.get("reasoning_tokens"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
+    let Some(u) = val.get("usage") else { return CallUsage::default() };
     CallUsage {
-        input_tokens: input,
-        output_tokens: output,
-        cache_read_tokens: cache_read,
-        cache_write_tokens: cache_write,
-        reasoning_tokens: reasoning,
+        input_tokens: first_count(u, &["/prompt_tokens", "/input_tokens"]),
+        output_tokens: first_count(u, &["/completion_tokens", "/output_tokens"]),
+        cache_read_tokens: first_count(u, &[
+            "/prompt_tokens_details/cached_tokens", "/cache_read_input_tokens", "/prompt_cache_hit_tokens", "/cached_tokens",
+        ]),
+        cache_write_tokens: first_count(u, &[
+            "/prompt_tokens_details/cache_write_tokens", "/prompt_tokens_details/cache_creation_input_tokens",
+            "/cache_creation_input_tokens", "/cache_write_tokens",
+        ]),
+        reasoning_tokens: first_count(u, &["/completion_tokens_details/reasoning_tokens"]),
+    }
+}
+
+fn responses_usage(u: &Value) -> CallUsage {
+    CallUsage {
+        input_tokens: first_count(u, &["/input_tokens"]),
+        output_tokens: first_count(u, &["/output_tokens"]),
+        cache_read_tokens: first_count(u, &["/input_tokens_details/cached_tokens"]),
+        cache_write_tokens: first_count(u, &["/input_tokens_details/cache_write_tokens", "/input_tokens_details/cache_creation_tokens"]),
+        reasoning_tokens: first_count(u, &["/output_tokens_details/reasoning_tokens"]),
+    }
+}
+
+fn anthropic_usage(u: &Value) -> CallUsage {
+    // Native Messages gives the fresh input directly. Chat and Responses already include the cache.
+    let read = first_count(u, &["/cache_read_input_tokens"]);
+    let written = first_count(u, &["/cache_creation_input_tokens"]);
+    CallUsage {
+        input_tokens: first_count(u, &["/input_tokens"]).saturating_add(read).saturating_add(written),
+        output_tokens: first_count(u, &["/output_tokens"]),
+        cache_read_tokens: read,
+        cache_write_tokens: written,
+        reasoning_tokens: first_count(u, &["/output_tokens_details/thinking_tokens"]),
     }
 }
 
@@ -550,9 +568,7 @@ where
     if !opts.stream {
         let val: Value = resp.json().await.map_err(|e| format!("invalid responses JSON: {e}"))?;
         if let Some(u) = val.get("usage") {
-            usage.input_tokens = u.get("input_tokens").and_then(Value::as_i64).unwrap_or(0);
-            usage.output_tokens = u.get("output_tokens").and_then(Value::as_i64).unwrap_or(0);
-            usage.cache_read_tokens = u.get("input_tokens_details").and_then(|d| d.get("cached_tokens")).and_then(Value::as_i64).unwrap_or(0);
+            usage = responses_usage(u);
         }
         if let Some(items) = val.get("output").and_then(Value::as_array) {
             for item in items {
@@ -654,9 +670,7 @@ where
                 "response.completed" => {
                     finish_reason = Some("stop".into());
                     if let Some(u) = ev.get("response").and_then(|r| r.get("usage")) {
-                        usage.input_tokens = u.get("input_tokens").and_then(Value::as_i64).unwrap_or(0);
-                        usage.output_tokens = u.get("output_tokens").and_then(Value::as_i64).unwrap_or(0);
-                        usage.cache_read_tokens = u.get("input_tokens_details").and_then(|d| d.get("cached_tokens")).and_then(Value::as_i64).unwrap_or(0);
+                        usage = responses_usage(u);
                     }
                 }
                 _ => {}
@@ -817,10 +831,7 @@ where
     if !opts.stream {
         let val: Value = resp.json().await.map_err(|e| format!("invalid anthropic JSON: {e}"))?;
         if let Some(u) = val.get("usage") {
-            usage.input_tokens = u.get("input_tokens").and_then(Value::as_i64).unwrap_or(0);
-            usage.output_tokens = u.get("output_tokens").and_then(Value::as_i64).unwrap_or(0);
-            usage.cache_read_tokens = u.get("cache_read_input_tokens").and_then(Value::as_i64).unwrap_or(0);
-            usage.cache_write_tokens = u.get("cache_creation_input_tokens").and_then(Value::as_i64).unwrap_or(0);
+            usage = anthropic_usage(u);
         }
         finish_reason = val.get("stop_reason").and_then(Value::as_str).map(str::to_string);
         if let Some(blocks) = val.get("content").and_then(Value::as_array) {
@@ -899,9 +910,7 @@ where
             match ev.get("type").and_then(Value::as_str).unwrap_or("") {
                 "message_start" => {
                     if let Some(u) = ev.get("message").and_then(|m| m.get("usage")) {
-                        usage.input_tokens = u.get("input_tokens").and_then(Value::as_i64).unwrap_or(0);
-                        usage.cache_read_tokens = u.get("cache_read_input_tokens").and_then(Value::as_i64).unwrap_or(0);
-                        usage.cache_write_tokens = u.get("cache_creation_input_tokens").and_then(Value::as_i64).unwrap_or(0);
+                        usage = anthropic_usage(u);
                     }
                 }
                 "content_block_start" => {
@@ -1558,5 +1567,30 @@ pub async fn generate_title(
     match chat_once(http, endpoint, &msgs, &[], &opts, &empty_set, |_| {}).await {
         Ok(resp) => (sanitize_generated_title(&resp.content, &clean), Some(resp.usage)),
         Err(_) => (fallback_title_from_message(&clean), None),
+    }
+}
+
+#[test]
+fn usage_shapes_agree_on_prompt_cost_and_hermes_storage() {
+    use crate::background_turn::TurnTokens;
+    use crate::task_cost::Prices;
+    let prices = Prices { input: 1.0, cached: 0.1, output: 2.0 };
+    for usage in [
+        extract_usage(&json!({"usage":{"prompt_tokens":1000,"completion_tokens":50,
+            "prompt_tokens_details":{"cached_tokens":400,"cache_write_tokens":100}}})),
+        extract_usage(&json!({"usage":{"prompt_tokens":1000,"completion_tokens":50,
+            "prompt_cache_hit_tokens":400,"cache_creation_input_tokens":100}})),
+        responses_usage(&json!({"input_tokens":1000,"output_tokens":50,
+            "input_tokens_details":{"cached_tokens":400,"cache_creation_tokens":100}})),
+        anthropic_usage(&json!({"input_tokens":500,"output_tokens":50,
+            "cache_read_input_tokens":400,"cache_creation_input_tokens":100})),
+    ] {
+        assert_eq!(usage.uncached_input(), 500);
+        let mut counters = json!(usage);
+        let live = TurnTokens::of_usage(&counters).unwrap();
+        assert_eq!(live, TurnTokens { input: 1000, cached: 400, output: 50 });
+        counters["input_tokens"] = json!(usage.uncached_input());
+        assert_eq!(TurnTokens::of_session(counters.as_object().unwrap()), live);
+        assert_eq!(prices.cost(live.input, live.cached, live.output), 740.0 / 1e6);
     }
 }
