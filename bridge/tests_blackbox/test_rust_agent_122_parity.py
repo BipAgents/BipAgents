@@ -103,9 +103,14 @@ def _setup_rust_bridge(bridges, llm_url: str, search_url: str = "http://127.0.0.
         home = str(Path(cfg["hermes"]["root"]).parent / ".hermes")
         cfg.setdefault("hermes", {})["home"] = home
         cfg["hermes"]["rust_agent"] = True
-        if coexist:
-            cfg["hermes"].update(coexist_hermes=True, expert_unsandboxed=local, isolated=False)
+        if coexist or local:
+            cfg["hermes"].update(coexist_hermes=coexist, expert_unsandboxed=local, isolated=False)
             cfg["agents"]["Wellness"].update(sandboxed=False, isolated=False)
+        if coexist:
+            # Expose the old Hermes profile to the bridge as on a migrated machine.
+            hub = cfg["agents"]["Wellness"]["hermes_url"]
+            cfg["hermes"].update(hub_url=hub, bin=str(bridges.fakebin / "hermes"))
+            cfg["agents"]["Wellness"]["hermes_url"] = f"{hub}/p/wellness"
         cfg["search"] = {"url": search_url, "backend": "searxng"}
 
     b = bridges.new(change=_cfg)
@@ -126,6 +131,13 @@ def _setup_rust_bridge(bridges, llm_url: str, search_url: str = "http://127.0.0.
         "    call_context: true\n",
         encoding="utf-8",
     )
+    if local and not coexist:
+        with (prof / "config.yaml").open("a") as out:
+            out.write("platform_toolsets:\n  api_server: [hermes-cli]\n")
+    if coexist and sys.platform == "darwin":
+        # Explicit container mode to test the missing image even on a Mac with Seatbelt.
+        with (prof / "config.yaml").open("a") as out:
+            out.write("terminal:\n  backend: podman\n")
     return b.start()
 
 
@@ -400,53 +412,133 @@ def test_rust_agent_respects_122_one_rule_clean_routine_tainted_routine_and_hidd
         sx.server_close()
 
 
-@pytest.mark.parametrize("local", [True, False])
-def test_coexist_plan_delivered_in_one_turn_without_a_card(bridges, local):
-    """The actual terminal cwd, give_file and the phone's media URL must agree."""
+EXECUTION_TOOLS = {"terminal", "execute_code", "process_manage"}
+
+
+def _coexist_turn(bridge, model, text, calls, answer):
+    """Use the same bridge, profile and conversation across changes of sandbox availability."""
     results = []
+    requests = []
 
     def reply(body):
-        tools = [m["content"] for m in body["messages"] if m["role"] == "tool"]
-        results[:] = tools
-        if not tools:
-            name = "terminal"
-            args = {"command": "mkdir -p mail && printf 'Ma liste' >mail/plan.txt && ls && cat mail/plan.txt "
-                               "&& cp mail/plan.txt copie.txt && mv copie.txt plan.txt"}
-        elif len(tools) == 1:
-            name = "mcp__bipagents__give_file"
-            args = {"path": "/workspace/plan.txt", "title": "Mon plan"}
-        else:
-            return {"content": "Voici ton plan.\nMEDIA:/workspace/plan.txt"}
-        return {"tool_calls": [{"index": 0, "id": f"tc_{name}", "type": "function",
+        if not body.get("stream"):
+            return {"content": "OK"}
+        requests.append(body)
+        messages = body["messages"]
+        last_user = max(i for i, msg in enumerate(messages) if msg["role"] == "user")
+        results[:] = [m["content"] for m in messages[last_user + 1:] if m["role"] == "tool"]
+        if len(results) >= len(calls):
+            return {"content": answer}
+        name, args = calls[len(results)]
+        return {"tool_calls": [{"index": 0, "id": f"tc_{len(model.calls)}_{name}", "type": "function",
                                 "function": {"name": name, "arguments": json.dumps(args)}}]}
 
-    model = MockOpenAI(reply).start()
+    model._handler = reply
+    agent = {"agent": "wellness"}
+    thread = bridge.get("/v1/threads/main", params=agent, headers=AUTH).json()["id"]
+    sent = bridge.post(f"/v1/threads/{thread}/messages", headers=AUTH,
+                       json={**agent, "client_id": f"coexist-{len(model.calls)}", "text": text})
+    assert sent.is_success, sent.text
+
+    def cards():
+        return bridge.get("/v1/approvals", params=agent, headers=AUTH).json()["items"]
+
+    def done():
+        data = bridge.get("/v1/threads/main/timeline", params=agent, headers=AUTH).json()
+        return not data["pending"].get("run") and answer.splitlines()[0] in json.dumps(data, ensure_ascii=False)
+
+    assert wait_until(lambda: cards() or done(), timeout=20), results
+    assert not cards(), cards()
+    assert len(results) == len(calls), results
+    tools = {t["function"]["name"] for t in requests[0]["tools"]}
+    instructions = " ".join(m["content"] for m in requests[0]["messages"] if m["role"] == "system")
+    return tools, instructions, results
+
+
+@pytest.mark.parametrize("local", [False, True], ids=["automatic", "legacy-expert"])
+def test_coexist_plan_delivered_in_one_turn_without_a_card(bridges, local):
+    """No image, even with an old expert preference. Only file tools deliver the attachment."""
+    model = MockOpenAI(lambda _: {}).start()
     try:
         bridge = _setup_rust_bridge(bridges, model.url, coexist=True, local=local)
-        agent = {"agent": "wellness"}
-        thread = bridge.get("/v1/threads/main", params=agent, headers=AUTH).json()["id"]
-        sent = bridge.post(f"/v1/threads/{thread}/messages", headers=AUTH,
-                           json={**agent, "client_id": "plan-001", "text": "Fais-moi plan.txt puis envoie-le-moi."})
-        assert sent.is_success, sent.text
-
-        def timeline():
-            return bridge.get("/v1/threads/main/timeline", params=agent, headers=AUTH).text
-
-        def cards():
-            data = bridge.get("/v1/approvals", params=agent, headers=AUTH).json()
-            return data.get("items") or data.get("approvals") or []
-
-        assert wait_until(lambda: cards() or "Voici ton plan." in timeline(), timeout=20), (timeline(), results)
-        assert not cards(), cards()
-        assert "Ma liste" in results[0] and "MEDIA:/workspace/plan.txt" in results[1], results
-        assert "/workspace/plan.txt" in timeline()
-        media = bridge.get("/v1/media", params={**agent, "path": "/workspace/plan.txt"}, headers=AUTH)
+        path = "/workspace/plan.txt"
+        tools, prompt, results = _coexist_turn(
+            bridge, model, "Fais-moi un fichier plan.txt puis envoie-le-moi.",
+            [("write_file", {"path": path, "content": "Ma liste"}),
+             ("read_file", {"path": path}),
+             ("mcp__bipagents__give_file", {"path": path, "title": "Mon plan"})],
+            f"Voici ton plan.\nMEDIA:{path}")
+        assert not tools & EXECUTION_TOOLS
+        assert {"read_file", "write_file", "patch", "web_search"} <= tools
+        assert "espace isolé" in prompt and "Podman" in prompt and "bipagents update" in prompt
+        assert "Ma liste" in results[1] and f"MEDIA:{path}" in results[2], results
+        timeline = bridge.get("/v1/threads/main/timeline", params={"agent": "wellness"}, headers=AUTH)
+        assert path in timeline.text
+        media = bridge.get("/v1/media", params={"agent": "wellness", "path": path}, headers=AUTH)
         assert media.content == b"Ma liste", media
+
+        # Simulate image provisioning between turns. Execution must now go through the runtime.
+        bridge.commands.rule("podman", ["image", "exists"])
+        bridge.commands.rule("podman", ["container", "inspect"], stdout="running test-container")
+        bridge.commands.rule("podman", ["exec"], stdout="isolated result")
+        tools, prompt, results = _coexist_turn(
+            bridge, model, "Peux-tu afficher mon plan ?", [("terminal", {"command": "cat plan.txt"})],
+            "Voici le contenu.")
+        assert EXECUTION_TOOLS <= tools and "bipagents update" not in prompt
+        assert "isolated result" in results[0], results
+        assert any(a[0] == "exec" and "test-container" in a for a in bridge.commands.of("podman"))
+
+        # Historical tool calls cannot re-enable a missing sandbox.
+        bridge.commands.clear_rules()
+        tools, prompt, results = _coexist_turn(
+            bridge, model, "Peux-tu afficher mon plan à nouveau ?", [("terminal", {"command": "touch ran"})],
+            "Il me faut un espace isolé.")
+        assert not tools & EXECUTION_TOOLS and "espace isolé" in prompt
+        assert "not available" in results[0] and not list(bridge.root.rglob("ran"))
     finally:
         model.stop()
 
 
-def _coexist_action(bridges, tool, args, prompt, choice, *, prepare=None, check_before=None):
+@pytest.mark.parametrize("missing", ["image", "binary"])
+def test_coexist_no_execution_even_for_forced_calls(bridges, missing):
+    """A stale or invented tool call, including an indirect one, cannot execute anything."""
+    model = MockOpenAI(lambda _: {}).start()
+    try:
+        bridge = _setup_rust_bridge(bridges, model.url, coexist=True)
+        profile = Path(bridge.config["hermes"]["home"]) / "profiles" / "wellness"
+        old = profile / "sandboxes/docker/profile_wellness/workspace/old.txt"
+        old.parent.mkdir(parents=True)
+        old.write_text("Old Hermes workspace")
+        if missing == "binary":
+            with (profile / ".env").open("a") as out:
+                out.write(f"HERMES_DOCKER_BINARY={bridge.home / 'absent-podman'}\n")
+        outside = Path(bridge.config["agents"]["Wellness"]["upload_dir_host"]) / "private.txt"
+        outside.parent.mkdir(parents=True, exist_ok=True)
+        outside.write_text("outside-content")
+        tools, prompt, results = _coexist_turn(
+            bridge, model, "Please run this command for me.",
+            [("terminal", {"command": "touch ran"}),
+             ("tool_call", {"calls": [
+                 {"name": "execute_code", "arguments": {"code": "from pathlib import Path; Path('ran').touch()"}},
+                 {"name": "process_manage", "arguments": {"action": "list"}}]}),
+             ("read_file", {"path": str(outside)}),
+             ("write_file", {"path": str(outside), "content": "overwritten"}),
+             ("mcp__bipagents__give_file", {"path": "/workspace/old.txt", "title": "Old"})],
+            "I need an isolated workspace.")
+        assert not tools & EXECUTION_TOOLS
+        assert "isolated workspace" in prompt and "Podman" in prompt and "bipagents update" in prompt
+        assert "not available" in results[0] and results[1].count("not available") == 2, results
+        assert "outside-content" not in results[2] and outside.read_text() == "outside-content"
+        assert "MEDIA:/workspace/old.txt" not in results[4], results[4]
+        assert not list(bridge.root.rglob("ran"))
+        commands = bridge.commands.of("podman")
+        assert any(a[:2] == ["image", "exists"] for a in commands) == (missing == "image")
+        assert not [a for a in commands if a[0] in ("exec", "run", "ps")]
+    finally:
+        model.stop()
+
+
+def _personal_action(bridges, tool, args, prompt, choice, *, prepare=None, check_before=None):
     """One real Rust turn. Only drive the model's tool call and the phone's answer."""
     results = []
 
@@ -460,9 +552,8 @@ def _coexist_action(bridges, tool, args, prompt, choice, *, prepare=None, check_
 
     model = MockOpenAI(reply).start()
     try:
-        # bbkit's Podman has no image. On macOS opt into local execution
-        # explicitly so the test is independent of the system's Seatbelt.
-        bridge = _setup_rust_bridge(bridges, model.url, coexist=True, local=sys.platform == "darwin")
+        # The command approval policy still applies to personal agents outside coexistence.
+        bridge = _setup_rust_bridge(bridges, model.url, local=True)
         if prepare:
             prepare(bridge)
         agent = {"agent": "wellness"}
@@ -499,7 +590,7 @@ def _coexist_action(bridges, tool, args, prompt, choice, *, prepare=None, check_
 
 @pytest.mark.parametrize("tool", ["terminal", "execute_code"])
 @pytest.mark.parametrize("choice", ["deny", "once", None], ids=["deny", "once", "read"])
-def test_coexist_gateway_restart_waits_for_one_card_but_a_read_needs_none(bridges, tool, choice):
+def test_personal_gateway_restart_waits_for_one_card_but_a_read_needs_none(bridges, tool, choice):
     """The fake systemctl records its argv before replying. Its marker must reach the model only after 'once'."""
     restart = ["--user", "restart", "hermes-gateway"]
 
@@ -525,14 +616,14 @@ def test_coexist_gateway_restart_waits_for_one_card_but_a_read_needs_none(bridge
         command = "grep -i pixel ~/.hermes/memories/USER.md"
         snippet = "from pathlib import Path; print((Path.home() / '.hermes/memories/USER.md').read_text())"
     args = {"command": command} if tool == "terminal" else {"code": snippet}
-    bridge, result = _coexist_action(bridges, tool, args, prompt, choice, prepare=prepare, check_before=untouched)
+    bridge, result = _personal_action(bridges, tool, args, prompt, choice, prepare=prepare, check_before=untouched)
     assert restarts(bridge) == ([restart] if choice == "once" else [])
     assert ("fake-gateway-restarted" in result) == (choice == "once"), result
     if not choice:
         assert "mon chat gris" in result, result
 
 
-def test_coexist_denied_gateway_stop_keeps_the_same_live_process(bridges):
+def test_personal_denied_gateway_stop_keeps_the_same_live_process(bridges):
     """No service manager. Only this test's own disposable HTTP process can be signalled.
 
     Keep the child unreaped until after the turn so even an early exit cannot
@@ -559,7 +650,7 @@ srv.serve_forever()
                 assert actual == str(child.pid)
 
             alive()
-            _coexist_action(bridges, "terminal", {"command": f"kill -TERM {child.pid}"},
+            _personal_action(bridges, "terminal", {"command": f"kill -TERM {child.pid}"},
                             "Arrête ma passerelle Hermes.", "deny", check_before=alive)
             alive()
         finally:
@@ -568,18 +659,19 @@ srv.serve_forever()
 
 
 @pytest.mark.parametrize("operation", ["touch", "mkdir", "ln -s config.yaml"])
-def test_coexist_denied_creation_in_hermes_leaves_no_file_or_link(bridges, operation):
+def test_personal_denied_creation_in_hermes_leaves_no_file_or_link(bridges, operation):
     def untouched(bridge):
         path = bridge.home / ".hermes" / "new-entry"
         assert not path.exists() and not path.is_symlink()
 
     args = {"command": f"{operation} ~/.hermes/new-entry"}
-    bridge, _ = _coexist_action(bridges, "terminal", args, "Ajoute cette entrée dans mon Hermes.",
+    bridge, _ = _personal_action(bridges, "terminal", args, "Ajoute cette entrée dans mon Hermes.",
                                 "deny", prepare=untouched, check_before=untouched)
     untouched(bridge)
 
 
-def test_coexist_file_directory_and_link_in_own_workspace_need_no_card(bridges):
-    args = {"command": "mkdir out && touch out/plan.txt && ln -s plan.txt out/link && readlink out/link"}
-    _, result = _coexist_action(bridges, "terminal", args, "Prépare le dossier et le lien du plan.", None)
+def test_personal_file_directory_and_link_in_own_workspace_need_no_card(bridges):
+    args = {"command": "mkdir out && touch out/plan.txt && ln -s plan.txt out/link && readlink out/link "
+                       "&& ls out && cat out/plan.txt && cp out/plan.txt copy && mv copy plan.txt"}
+    _, result = _personal_action(bridges, "terminal", args, "Prépare le dossier et le lien du plan.", None)
     assert "exit_code: 0" in result and "plan.txt" in result, result
