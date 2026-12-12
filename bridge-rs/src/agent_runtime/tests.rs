@@ -4933,3 +4933,169 @@ esac
     assert!(out.starts_with("exit_code: 0") && !out.contains("stopping"));
     kill().await.unwrap();
 }
+
+struct ReplyPlace {
+    _tmp: tempfile::TempDir,
+    config: SharedConfig,
+    agent: AgentConfig,
+    db: StateDb,
+    runtime: Arc<RustAgentRuntime>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ReplyPlace {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl ReplyPlace {
+    async fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Voici le résultat.\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    )))
+                    .unwrap()
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (mut cfg, agent) = make_test_place(&tmp, &format!("http://{addr}/v1"), "test-model");
+        cfg.agents.insert(agent.name.clone(), agent.clone());
+        let db = StateDb::open(&tmp.path().join("hermes/profiles/bip")).unwrap();
+        db.ensure_session("api_uid", "bip", Some("test-model")).unwrap();
+        let config = SharedConfig::new(cfg);
+        let runtime = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), config.clone()));
+        Self { _tmp: tmp, config, agent, db, runtime, server }
+    }
+
+    async fn turn(&self) -> (String, Value) {
+        let id = self.runtime.start_run(&self.agent, json!("Mon rapport"), "api_uid", None, None, None).unwrap();
+        let mut events = self.runtime.run_events(&id).unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(Ok(ev)) = events.next().await {
+                if matches!(ev.r#type.as_str(), "run.failed" | "run.completed" | "run.cancelled" | "run.interrupted") {
+                    return Value::Object(ev.data);
+                }
+            }
+            panic!("missing terminal event");
+        })
+        .await
+        .unwrap();
+        (id, end)
+    }
+
+    fn uid(&self) -> String {
+        rusqlite::Connection::open(self.db.path())
+            .unwrap()
+            .query_row(
+                "SELECT message_uid FROM messages WHERE session_id='api_uid' AND role='assistant' ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn restarted(&self) -> crate::background_turn::Pipeline {
+        let hermes = crate::hermes::HermesClient::of_place(reqwest::Client::new(), self.config.clone());
+        crate::background_turn::Pipeline::new(self.config.clone(), hermes)
+    }
+}
+
+#[tokio::test]
+async fn reply_uid_same_words_different_files_in_reverse_after_restart() {
+    use crate::{background_turn::Delivery, push::PushService, store::Store, threads::Threads};
+    let place = ReplyPlace::new().await;
+    let mut replies = Vec::new();
+    for file in ["first.txt", "second.txt"] {
+        let (run, event) = place.turn().await;
+        assert_eq!(event["status"], "completed", "{event}");
+        replies.push((run, file, format!("m_{}", place.uid())));
+    }
+    assert_ne!(replies[0].2, replies[1].2);
+    let mut pipe = place.restarted();
+    let store = Store::open(&place.config.get().outbox.db_path).unwrap();
+    let threads = Arc::new(Threads::new(place.config.clone(), store.clone(), pipe.hermes.clone()));
+    let push = PushService::new(place.config.clone(), store.clone(), None, None, None);
+    let _ = push.threads.set(Arc::downgrade(&threads));
+    pipe.push = Some(Arc::new(push));
+    for sql in [
+        "INSERT INTO threads (id, agent, kind, created_at, updated_at) VALUES ('t_uid', 'bip', 'main', 'x', 'x')",
+        "INSERT INTO thread_segments (agent, session_id, thread_id, position, linked, added_at) \
+         VALUES ('bip', 'api_uid', 't_uid', 0, 'root', 'x')",
+    ] {
+        store.run(sql, vec![]).await.unwrap();
+    }
+    for (run, file, _) in replies.iter().rev().chain(replies.iter().take(1)) {
+        let delivery = Delivery {
+            agent: place.agent.clone(),
+            session: "api_uid".into(),
+            key: format!("handback:{run}"),
+            title: "Test".into(),
+            text: "Voici le résultat.".into(),
+            as_written: true,
+            seen: true,
+            run_id: Some(run.clone()),
+            notify: true,
+            files: vec![file.to_string()],
+        };
+        assert!(pipe.deliver(&delivery).await);
+    }
+    let rows = store
+        .run(
+            "SELECT message_id, files FROM thread_files JOIN notifications USING (agent, thread_id, message_id) \
+             WHERE agent='bip' AND thread_id='t_uid'",
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for (_, file, message) in replies {
+        let row = rows.iter().find(|r| r["message_id"] == message).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(row["files"].as_str().unwrap()).unwrap()[0]["path"], file);
+    }
+}
+
+#[tokio::test]
+async fn reply_uid_committed_in_event_and_status() {
+    let place = ReplyPlace::new().await;
+    let (run, event) = place.turn().await;
+    assert_eq!(event["status"], "completed", "{event}");
+    let uid = place.uid();
+    assert_eq!(event["message_uid"], uid);
+    assert_eq!(place.runtime.get_run(&run).unwrap().get("message_uid"), Some(&json!(uid)));
+}
+
+#[tokio::test]
+async fn reply_uid_write_failure_never_announces_completion() {
+    let place = ReplyPlace::new().await;
+    rusqlite::Connection::open(place.db.path())
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_reply BEFORE INSERT ON messages WHEN NEW.role='assistant' \
+             BEGIN SELECT RAISE(FAIL,'test write failure'); END;",
+        )
+        .unwrap();
+    let (_, event) = place.turn().await;
+    assert_eq!(event["status"], "failed", "{event}");
+    assert!(event.get("message_uid").is_none());
+}
+
+#[tokio::test]
+async fn reply_uid_restart_never_borrows_a_later_answer() {
+    let place = ReplyPlace::new().await;
+    let (run, event) = place.turn().await;
+    assert_eq!(event["status"], "completed", "{event}");
+    place.db.append_message("api_uid", "assistant", Some("Autre réponse"), None, None, None, None, None, None, None).unwrap();
+    let pipe = place.restarted();
+    let status = pipe.status(&place.agent, &run, "api_uid").await.unwrap();
+    assert_eq!(status.output, "Voici le résultat.");
+    assert!(pipe.status(&place.agent, "run_unknown", "api_uid").await.unwrap().output.is_empty());
+}
