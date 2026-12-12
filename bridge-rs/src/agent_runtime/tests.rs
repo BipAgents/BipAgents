@@ -623,6 +623,8 @@ async fn anthropic_native_messages_supports_api_key_and_oauth_bearer_streaming()
     assert_eq!(seen_auth.lock().unwrap().as_str(), "Bearer sk-ant-oat01-demo");
     assert_eq!(streamed, "Bonjour Claude !");
     assert_eq!(resp.content, "Bonjour Claude !");
+    assert_eq!(resp.usage.input_tokens, 950);
+    assert_eq!(resp.usage.uncached_input(), 500);
     assert_eq!(resp.usage.cache_read_tokens, 450);
     assert_eq!(resp.usage.output_tokens, 7);
 }
@@ -867,6 +869,8 @@ async fn openai_codex_responses_api_streams_text_and_usage() {
     .unwrap();
     assert_eq!(deltas, "Salut Codex !");
     assert_eq!(resp.content, "Salut Codex !");
+    assert_eq!(resp.usage.input_tokens, 300);
+    assert_eq!(resp.usage.uncached_input(), 50);
     assert_eq!(resp.usage.cache_read_tokens, 250);
 }
 
