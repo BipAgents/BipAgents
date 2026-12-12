@@ -388,8 +388,8 @@ pub struct Queues {
     hermes: HermesClient,
     hub: Arc<RunHub>,
     state: Mutex<HashMap<String, AgentQueue>>,
-    /// One look at the queues at a time (a run's end and a tick, two devices adding at once).
-    advancing: tokio::sync::Mutex<()>,
+    /// One start per agent at a time. Never hold the map lock while preparing a session.
+    advancing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     me: Weak<Queues>,
 }
 
@@ -400,7 +400,7 @@ impl Queues {
             hermes,
             hub,
             state: Mutex::new(HashMap::new()),
-            advancing: tokio::sync::Mutex::new(()),
+            advancing: Mutex::new(HashMap::new()),
             me: me.clone(),
         })
     }
@@ -799,10 +799,18 @@ impl Queues {
         });
     }
 
+    fn start_lock(&self, agent: &str) -> Arc<tokio::sync::Mutex<()>> {
+        lock(&self.advancing).entry(agent.trim().to_lowercase()).or_default().clone()
+    }
+
     /// Starts the agent's next item when nothing holds it (paused, a turn going on in its conversation, or the
     /// queue's own turn still running).
     pub async fn advance(&self, agent_name: &str) {
-        let _one = self.advancing.lock().await;
+        let one = self.start_lock(agent_name).lock_owned().await;
+        self.advance_locked(agent_name, one).await;
+    }
+
+    async fn advance_locked(&self, agent_name: &str, _one: tokio::sync::OwnedMutexGuard<()>) {
         let Some(agent) = self.config.get().agent(Some(agent_name)).cloned() else { return };
         let queue = self.get(&agent.name);
         // a pushed message goes even paused (the person asked for it now)
@@ -915,6 +923,8 @@ impl Queues {
     /// stopped after `PUSH_STOP_SECONDS` if it goes on); nothing going on: started at once (even paused).
     /// Answer: `{steered, pushed, run_id?, queue}`.
     pub async fn send_now(&self, agent: &AgentConfig, item_id: &str) -> Result<Value, HttpError> {
+        // A second device must see that the first has already sent or steered this item.
+        let _one = self.start_lock(&agent.name).lock_owned().await;
         let queue = self.get(&agent.name);
         let item = queue.items.iter().find(|i| i.id == item_id).cloned().ok_or_else(HttpError::not_found)?;
         let steerable = item.input.as_ref().is_none_or(Value::is_string) && item.attachments.is_empty();
@@ -934,18 +944,23 @@ impl Queues {
             }
         } else if let Some(run) = self.running_run(&agent.name, &item.session_id) {
             // first in line and pushed before the turn hears of it: its end, however quick, starts it
-            let (queue, _) = self.update(&agent.name, |q| (q.push_first(item_id), ()));
-            let told = self.hermes.steer_run(agent, &run, &files_steer(&item.attachments, true)).await;
-            match &told {
-                Ok(()) => self.stop_if_still_going(agent, &item, &run),
-                Err(exc) => tracing::info!(agent = %agent.name, run_id = %run, error = %exc,
-                    "queue: the turn could not be told of a pushed message (it starts at its end)"),
+            let (queue, changed) = self.update(&agent.name, |q| {
+                let changed = q.push_first(item_id);
+                (changed, changed)
+            });
+            // Pushing a photo already first and pushed must not ask the turn to wrap up twice.
+            if changed {
+                let told = self.hermes.steer_run(agent, &run, &files_steer(&item.attachments, true)).await;
+                match &told {
+                    Ok(()) => self.stop_if_still_going(agent, &item, &run),
+                    Err(exc) => tracing::info!(agent = %agent.name, run_id = %run, error = %exc,
+                        "queue: the turn could not be told of a pushed message (it starts at its end)"),
+                }
+                tracing::info!(agent = %agent.name, run_id = %run, told = told.is_ok(), "queue: a message with files pushed");
             }
-            tracing::info!(agent = %agent.name, run_id = %run, told = told.is_ok(), "queue: a message with files pushed");
             self.kick(&agent.name); // the turn may have ended meanwhile
             return Ok(json!({"steered": false, "pushed": true, "run_id": run, "queue": queue.snapshot(&agent.name)}));
         }
-        let _one = self.advancing.lock().await;
         if self.busy(agent, &item.session_id).await {
             // a turn just started there and takes no words yet (or one the hub doesn't follow): first in line,
             // pushed, starts at its end
@@ -1003,7 +1018,12 @@ impl Queues {
                     .collect()
             };
             for agent in agents {
-                self.advance(&agent).await;
+                // A slow check must not delay the other queues or the next tick. Skip an
+                // already active check instead of accumulating retries behind it.
+                if let Ok(one) = self.start_lock(&agent).try_lock_owned() {
+                    let me = self.clone();
+                    tokio::spawn(async move { me.advance_locked(&agent, one).await });
+                }
             }
             tokio::time::sleep(Duration::from_secs_f64(TICK_SECONDS)).await;
         }
