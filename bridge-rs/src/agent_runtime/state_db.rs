@@ -1037,7 +1037,7 @@ impl StateDb {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn insert_message(
+    pub(super) fn insert_message(
         &self,
         session_id: &str,
         role: &str,

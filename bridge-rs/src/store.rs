@@ -347,6 +347,7 @@ impl Store {
         let conn = open_wal(std::path::Path::new(path), std::time::Duration::from_secs(5))
             .with_context(|| format!("cannot open {path}"))?;
         conn.execute_batch(SCHEMA)?;
+        crate::threads::lab::init(&conn)?;
         Self::migrate(&conn)?;
         if path != ":memory:" {
             let _ = py::chmod(path, 0o600);
@@ -414,6 +415,23 @@ impl Store {
     pub fn close(&self) {
         let mut conn = self.inner.conn.lock().unwrap_or_else(|e| e.into_inner());
         *conn = None;
+    }
+
+    pub(crate) async fn lab_transaction<T, F>(&self, f: F) -> anyhow::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&rusqlite::Transaction<'_>) -> anyhow::Result<T> + Send + 'static,
+    {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = store.inner.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let conn = guard.as_mut().ok_or_else(|| anyhow!("closed database"))?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let out = f(&tx)?;
+            tx.commit()?;
+            Ok(out)
+        })
+        .await?
     }
 
     fn exec_sync(&self, sql: &str, params: &[Param]) -> anyhow::Result<Vec<Row>> {

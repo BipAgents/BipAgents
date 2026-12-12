@@ -30,6 +30,7 @@
 
 pub mod follow;
 mod instant;
+pub(crate) mod lab;
 pub mod layout;
 pub mod long_texts;
 pub mod send;
@@ -1534,6 +1535,13 @@ async fn delete_thread(
     if thread.kind == "main" && crate::family_thread::is_common(&state.config(), &agent.name) {
         return Err(HttpError::new(409, "the family's conversation is everyone's: it can't be deleted"));
     }
+    let _lab = if lab::scope(&state, &agent, &thread) {
+        let guard = lab::gate(&agent.name).await;
+        lab::writable(&state.store).await?;
+        Some(guard)
+    } else {
+        None
+    };
     // A turn going on in it (a reply being written, or one just stopped and still ending): stopped as the person's Stop
     // stops it, and its end waited for. Hermes deletes no session a turn still holds (v0.23.1: 409
     // `session_active_turn`). 07/12, measured on the real Hermes: « stop » then delete at once was refused, the
@@ -1553,6 +1561,19 @@ async fn delete_thread(
     }
     let _guard = threads.registry.lock().await;
     let segments = threads.segments(&thread.id).await?;
+    let deleted = if _lab.is_some() {
+        Some(
+            threads
+                .items(&agent, &thread, &segments)
+                .await
+                .map_err(unavailable)?
+                .into_iter()
+                .map(|item| item.id)
+                .collect(),
+        )
+    } else {
+        None
+    };
     for segment in &segments {
         loop {
             match threads.hermes.delete_session(&agent, &segment.session_id).await {
@@ -1588,6 +1609,9 @@ async fn delete_thread(
     if thread.kind != "main" {
         threads.store.run("DELETE FROM threads WHERE id = ?", vec![text(&thread.id)]).await?;
     }
+    if let Some(ids) = deleted {
+        lab::deleted(&state.store, &thread, ids).await?;
+    }
     threads.publish(&agent.name, "thread", json!({"thread": thread.id, "agent": agent.name, "reason": "deleted"}));
     tracing::info!(agent = %agent.name, thread = %thread.id, kind = %thread.kind, "thread deleted");
     Ok(web::no_content())
@@ -1621,9 +1645,41 @@ async fn timeline_route(
     if let Some(relayed) = shared(&state, &q, &format!("{id}/timeline")).await {
         return relayed;
     }
+    local_page(state, id, q, false).await
+}
+
+async fn changes_route(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+    q: QueryMap,
+) -> ApiResult<Response> {
+    if q.pairs.iter().any(|(key, _)| !matches!(key.as_str(), "agent" | "since" | "tz")) {
+        return Err(HttpError::new(422, "Not a paged timeline"));
+    }
+    if crate::rooms::of_thread(&id).is_some()
+        || q.get("agent").is_some_and(|a| crate::agent_shares::is_shared_with_me(&state.config(), a))
+    {
+        return Err(HttpError::not_found());
+    }
+    local_page(state, id, q, true).await
+}
+
+async fn local_page(state: AppState, id: String, q: QueryMap, sync: bool) -> ApiResult<Response> {
     let threads = threads_of(&state);
     let (agent, thread) = threads.named(agent_param(&state, &q)?.as_ref(), &id).await?;
-    let want = want_of(&q)?;
+    let _guard = if sync {
+        if !lab::scope(&state, &agent, &thread) {
+            return Err(HttpError::not_found());
+        }
+        Some(lab::gate(&agent.name).await)
+    } else {
+        None
+    };
+    let mut want = want_of(&q)?;
+    if sync {
+        want.chosen = false;
+        want.limit = 80;
+    }
     let segments = threads.line(&agent, &thread).await.map_err(unavailable)?;
     let thread = threads.get(&thread.id).await?.unwrap_or(thread);
     let mut items = threads.items(&agent, &thread, &segments).await.map_err(unavailable)?;
@@ -1637,6 +1693,7 @@ async fn timeline_route(
         q.get("tz").and_then(crate::dates::parse_zone).unwrap_or_else(|| crate::dates::load(&state.config()).zone());
     let days = timeline::days(&items, zone);
     let Waiting { tip, approvals, questions, run } = waiting_here(&state, &agent, &thread, &segments, &items).await;
+    let history = sync.then(|| lab::history(&items, &thread.id));
     let (page, open) = conversation_page(items, &want, &days, run.is_some());
     let queue =
         tip.as_deref().map(|t| crate::msg_queue::queues_of(&state).get(&agent.name).snapshot_of(&agent.name, t));
@@ -1679,6 +1736,9 @@ async fn timeline_route(
     answer["layout"] = json!({"open": open});
     if common {
         crate::family_thread::own_urls(&agent.name, &mut answer);
+    }
+    if let Some(history) = history {
+        answer = lab::changes(&state.store, &thread, answer, history, q.get("since")).await?;
     }
     Ok(web::ok(answer))
 }
@@ -2305,7 +2365,13 @@ async fn events(State(state): State<AppState>, q: QueryMap) -> ApiResult<Respons
 
 /// Mounted under /v1 with the bridge key.
 pub fn router() -> Router<AppState> {
-    Router::new()
+    let mut router = Router::new();
+    if lab::enabled() {
+        router = router
+            .route("/threads/{thread}/changes", get(changes_route))
+            .route("/threads/{thread}/lab-delivery", post(lab::deliver));
+    }
+    router
         .route("/threads", get(list))
         .route("/threads/resolve", get(resolve))
         .route("/threads/events", get(events))

@@ -895,6 +895,15 @@ fn said_for_ack(words: &str, attachments: &[Attachment]) -> String {
 /// `POST /v1/threads/{thread}/messages`.
 pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>, body: NewMessage) -> ApiResult<Value> {
     let threads = threads_of(state);
+    let (_guard, receipt) = if let Some(target) = thread.as_ref().filter(|t| super::lab::scope(state, agent, t)) {
+        let guard = super::lab::gate(&agent.name).await;
+        match super::lab::identify(&state.store, agent, target, &body).await? {
+            Ok(receipt) => (Some(guard), Some(receipt)),
+            Err(known) => return Ok(known),
+        }
+    } else {
+        (None, None)
+    };
     // the same message again (an answer lost on the way): nothing sent twice, no conversation made twice
     let known = state
         .store
@@ -990,7 +999,11 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
     let tip = tip_of(state, &threads, agent, &thread, &words).await?;
     let tip = tip.as_str();
     let answer = |state: &str, run: Option<&str>| json!({"client_id": body.client_id, "thread": thread.id, "state": state, "run_id": run, "tip": tip});
-    keep(&threads, &agent.name, &thread.id, &body.client_id, &said, &body.attachments).await?;
+    if let Some(receipt) = receipt {
+        receipt.keep(&state.store, &agent.name, &thread.id, &body, &said).await?;
+    } else {
+        keep(&threads, &agent.name, &thread.id, &body.client_id, &said, &body.attachments).await?;
+    }
     let queues = queues_of(state);
     let running = state.hub.session_run(&agent.name, tip);
     let waits = queues.get(&agent.name).items.iter().any(|i| i.session_id == tip);
@@ -1165,7 +1178,11 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
         Some(_) => input_of(Some(&notes), &crate::instant_reply::with_standing_note(&said), &body.attachments),
         None => input.clone(),
     };
-    let run = match state.hermes.start_run_input(agent, start_input, tip, instructions, options.clone()).await {
+    let run = match state
+        .hermes
+        .start_request(agent, start_input, tip, instructions, options.clone(), Some((&state.store, &body.client_id)))
+        .await
+    {
         Ok(run) => run,
         Err(exc) => match exc.status() {
             Some(status @ (400 | 413 | 415 | 422)) => {

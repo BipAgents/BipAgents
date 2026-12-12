@@ -1,0 +1,413 @@
+//! One private native conversation on a synthetic lab account. No new public API or
+//! storage on a normal bridge. The app always gets the server's canonical layout.
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+
+use super::{send, text, timeline::Item, Thread};
+use crate::app::AppState;
+use crate::config::AgentConfig;
+use crate::store::{iso, utcnow, Store};
+use crate::web::{ApiResult, HttpError};
+
+pub(crate) fn enabled() -> bool {
+    std::env::var("BIPAGENTS_LAB_REFONTE").as_deref() == Ok("1")
+}
+
+pub(crate) fn init(conn: &Connection) -> anyhow::Result<()> {
+    if !enabled() {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    let fresh: bool = tx.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name GLOB 'lab_*')",
+        [],
+        |r| r.get(0),
+    )?;
+    tx.execute_batch(include_str!("lab.sql"))?;
+    if fresh {
+        tx.execute("INSERT INTO lab_migration(singleton,phase,generation) VALUES(1,'active',0)", [])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn scope(state: &AppState, agent: &AgentConfig, thread: &Thread) -> bool {
+    enabled()
+        && !thread.hidden
+        && thread.kind == "main"
+        && thread.agent == agent.name
+        && state.hermes.is_rust_agent(agent)
+        && !crate::family_thread::is_common(&state.config(), &agent.name)
+        && crate::agent_shares::shared_with(&state.config(), &agent.name).is_empty()
+}
+
+// One flight per private thread from *before* reading its rows until the checkpoint
+// commits. Unlike a global queue lock, this cannot hold another agent back.
+type Gate = tokio::sync::Mutex<()>;
+pub(super) async fn gate(agent: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    static GATES: LazyLock<Mutex<HashMap<String, Weak<Gate>>>> = LazyLock::new(Default::default);
+    let lock = {
+        let mut locks = GATES.lock().unwrap_or_else(|e| e.into_inner());
+        locks.retain(|_, l| l.strong_count() > 0);
+        let lock = locks.get(agent).and_then(Weak::upgrade).unwrap_or_default();
+        locks.insert(agent.into(), Arc::downgrade(&lock));
+        lock
+    };
+    lock.lock_owned().await
+}
+
+fn locked() -> HttpError {
+    HttpError::new(423, "This account is read-only while it is being repaired.")
+}
+
+pub(super) async fn writable(store: &Store) -> ApiResult<i64> {
+    let rows = store
+        .run("SELECT generation FROM lab_migration WHERE singleton=1 AND phase='active' AND generation>=0", vec![])
+        .await
+        .map_err(|_| locked())?;
+    rows.first().and_then(|row| row.get("generation")).and_then(Value::as_i64).ok_or_else(locked)
+}
+
+fn digest(bytes: impl AsRef<[u8]>) -> String {
+    hex::encode(Sha256::digest(bytes.as_ref()))
+}
+
+fn fingerprint(agent: &AgentConfig, files: &[send::Attachment]) -> Option<Vec<Value>> {
+    use std::{fs, io, path::Path};
+    files
+        .iter()
+        .map(|file| {
+            let hash = if file.kind == "image" {
+                digest(send::photo_bytes(file.data.as_deref()?)?)
+            } else {
+                // Uploaded paths carry a random prefix. Verify the file belongs to this
+                // profile, hash the bytes, and never use the generated path as identity.
+                let prefix = Path::new(agent.upload_dir_container.as_deref()?);
+                let name = Path::new(file.path.as_deref()?).strip_prefix(prefix).ok()?;
+                let root = fs::canonicalize(agent.upload_dir_host.as_deref()?).ok()?;
+                let path = fs::canonicalize(root.join(name)).ok()?;
+                if !path.starts_with(&root) || !path.is_file() {
+                    return None;
+                }
+                let mut reader = fs::File::open(path).ok()?;
+                let mut sha = Sha256::new();
+                io::copy(&mut reader, &mut sha).ok()?;
+                hex::encode(sha.finalize())
+            };
+            Some(json!([file.kind, file.name, file.mime, hash, file.text]))
+        })
+        .collect()
+}
+
+pub(super) struct Receipt {
+    generation: i64,
+    hash: String,
+    uid: String,
+}
+
+pub(super) async fn identify(
+    store: &Store,
+    agent: &AgentConfig,
+    thread: &Thread,
+    body: &send::NewMessage,
+) -> ApiResult<Result<Receipt, Value>> {
+    let generation = writable(store).await?;
+    let a = agent.clone();
+    let files = body.attachments.clone();
+    let files = tokio::task::spawn_blocking(move || fingerprint(&a, &files))
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| HttpError::new(422, "Unknown attachment"))?;
+    let hash = digest(
+        json!([
+            "owner",
+            agent.name,
+            thread.id,
+            body.text,
+            files,
+            body.instructions,
+            body.notes,
+            body.after,
+            body.thinking
+        ])
+        .to_string(),
+    );
+    let rows = store
+        .run(
+            "SELECT thread_id,input_hash,run_id,message_uid FROM lab_requests WHERE agent=? AND client_id=?",
+            vec![text(&agent.name), text(&body.client_id)],
+        )
+        .await?;
+    if let Some(row) = rows.first() {
+        if row["thread_id"] != thread.id || row["input_hash"] != hash {
+            return Err(HttpError::new(409, "This message identifier already has a different request."));
+        }
+        return Ok(Err(
+            json!({"state":"known","client_id":body.client_id,"thread":thread.id,"run_id":row["run_id"],"message_id":format!("m_{}",row["message_uid"].as_str().unwrap_or_default())}),
+        ));
+    }
+    Ok(Ok(Receipt { generation, hash, uid: format!("msg_{}", uuid::Uuid::new_v4().simple()) }))
+}
+
+impl Receipt {
+    pub(super) async fn keep(
+        self,
+        store: &Store,
+        agent: &str,
+        thread: &str,
+        body: &send::NewMessage,
+        words: &str,
+    ) -> ApiResult<String> {
+        let (agent, thread, id, words) =
+            (agent.to_owned(), thread.to_owned(), body.client_id.clone(), words.trim().to_owned());
+        let files = (!body.attachments.is_empty())
+            .then(|| serde_json::to_string(&body.attachments))
+            .transpose()
+            .map_err(anyhow::Error::from)?;
+        store.lab_transaction(move |tx| {
+            let inserted=tx.execute("INSERT INTO lab_requests(agent,thread_id,client_id,input_hash,message_uid) SELECT ?,?,?,?,? FROM lab_migration WHERE singleton=1 AND phase='active' AND generation=?",params![agent,thread,id,self.hash,self.uid,self.generation])?;
+            if inserted==0 { return Ok(None); }
+            tx.execute("INSERT INTO thread_sends(agent,thread_id,client_id,text,attachments,message_id,created_at) VALUES (?,?,?,?,?,?,?)",params![agent,thread,id,words,files,format!("m_{}",self.uid),iso(utcnow())])?;
+            tx.execute("UPDATE lab_migration SET dirty=1 WHERE singleton=1 AND dirty=0",[])?;
+            Ok(Some(self.uid))
+        }).await?.ok_or_else(locked)
+    }
+}
+
+pub(super) fn history(items: &[Item], thread: &str) -> String {
+    let mut sha = Sha256::new();
+    for item in items {
+        sha.update(item.to_json(thread, false).to_string().as_bytes());
+    }
+    hex::encode(sha.finalize())
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Snapshot {
+    rows: BTreeMap<String, String>,
+    page: String,
+    history: String,
+    deleted_through: i64,
+}
+
+pub(super) async fn changes(
+    store: &Store,
+    thread: &Thread,
+    answer: Value,
+    history: String,
+    since: Option<&str>,
+) -> ApiResult<Value> {
+    let agent = thread.agent.clone();
+    let thread = thread.id.clone();
+    let since = since.map(str::to_owned);
+    store
+        .lab_transaction(move |tx| sync(tx, &agent, &thread, answer, history, since.as_deref()))
+        .await
+        .map_err(super::unavailable)
+}
+
+fn sync(
+    tx: &Transaction<'_>,
+    agent: &str,
+    thread: &str,
+    mut answer: Value,
+    history: String,
+    since: Option<&str>,
+) -> anyhow::Result<Value> {
+    const KEEP: i64 = 32;
+    let active: Option<i64> = tx
+        .query_row(
+            "SELECT generation FROM lab_migration WHERE singleton=1 AND phase='active' AND generation>=0",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let items = answer["items"].as_array().ok_or_else(|| anyhow::anyhow!("timeline missing items"))?;
+    let mut order = Vec::new();
+    let mut rows = BTreeMap::new();
+    for item in items {
+        let id = item["id"].as_str().ok_or_else(|| anyhow::anyhow!("missing item id"))?.to_owned();
+        anyhow::ensure!(rows.insert(id.clone(), digest(item.to_string())).is_none(), "duplicate item id");
+        order.push(id);
+    }
+    let latest_deleted: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(version),0) FROM lab_deletions WHERE agent=? AND thread_id=?",
+        params![agent, thread],
+        |r| r.get(0),
+    )?;
+    let snapshot = serde_json::to_string(&Snapshot {
+        rows: rows.clone(),
+        page: digest(answer.to_string()),
+        history,
+        deleted_through: latest_deleted,
+    })?;
+    let cursor = || uuid::Uuid::new_v4().simple().to_string();
+    let mut token = cursor();
+    let mut old: Option<Snapshot> = None;
+    if let Some(generation) = active {
+        let last:Option<(i64,String,String)>=tx.query_row("SELECT revision,sync_cursor,snapshot FROM lab_windows WHERE agent=? AND thread_id=? AND generation=? ORDER BY revision DESC LIMIT 1",params![agent,thread,generation],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        if let Some((_, known, _)) = last.as_ref().filter(|(_, _, s)| s == &snapshot) {
+            token = known.clone();
+        } else {
+            let version = last.map_or(1, |(n, _, _)| n + 1);
+            tx.execute(
+                "INSERT INTO lab_windows(agent,thread_id,generation,revision,sync_cursor,snapshot) VALUES(?,?,?,?,?,?)",
+                params![agent, thread, generation, version, token, snapshot],
+            )?;
+            tx.execute(
+                "DELETE FROM lab_windows WHERE agent=? AND thread_id=? AND (generation<>? OR revision<=?)",
+                params![agent, thread, generation, version - KEEP],
+            )?;
+        }
+        if let Some(since) = since {
+            let previous: Option<String> = tx
+                .query_row(
+                    "SELECT snapshot FROM lab_windows WHERE agent=? AND thread_id=? AND generation=? AND sync_cursor=?",
+                    params![agent, thread, generation, since],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            old = previous.and_then(|s| serde_json::from_str(&s).ok());
+        }
+    }
+    let mut deleted = Vec::new();
+    let mut removed = Vec::new();
+    if let Some(ref previous) = old {
+        let mut statement=tx.prepare("SELECT item_id,version FROM lab_deletions WHERE agent=? AND thread_id=? AND version>? ORDER BY version,item_id")?;
+        let gone = statement.query_map(params![agent, thread, previous.deleted_through], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        let mut ids = HashSet::new();
+        for row in gone {
+            let (id, version) = row?;
+            deleted.push(json!({"id":id,"version":version}));
+            ids.insert(id);
+        }
+        for id in previous.rows.keys() {
+            if !rows.contains_key(id) && !ids.contains(id) {
+                removed.push(id.clone());
+            }
+        }
+        answer["items"].as_array_mut().unwrap().retain(|i| {
+            let id = i["id"].as_str().unwrap();
+            rows.get(id) != previous.rows.get(id)
+        });
+    }
+    answer["read_only"] = json!(active.is_none());
+    answer["thread"]["read_only"] = json!(active.is_none());
+    answer["reset"] = json!(old.is_none());
+    answer["sync_cursor"] = json!(token);
+    answer["history_cursor"] = json!(digest(format!("history:{token}")));
+    answer["window"] = json!({"first":order.first(),"last":order.last()});
+    answer["order"] = json!(order);
+    answer["removed"] = json!(removed);
+    answer["deleted"] = json!(deleted);
+    Ok(answer)
+}
+
+/// A run reservation precedes any external call. If the bridge disappears after
+/// the reservation, a later send can recover its identity, never repeat its effect.
+pub(crate) async fn reserve(
+    store: Option<&Store>,
+    agent: &AgentConfig,
+    client: Option<&str>,
+    run: &str,
+) -> Result<Option<String>, crate::hermes::HermesError> {
+    use crate::hermes::HermesError;
+    let (Some(store), Some(client)) = (store, client) else { return Ok(None) };
+    if !enabled() {
+        return Ok(None);
+    }
+    let (agent, client, run) = (agent.name.clone(), client.to_owned(), run.to_owned());
+    store.lab_transaction(move|tx|{
+        let uid:Option<String>=tx.query_row("SELECT message_uid FROM lab_requests WHERE agent=? AND client_id=?",params![agent,client],|row|row.get(0)).optional()?;
+        if uid.is_some() {
+            let n=tx.execute("UPDATE lab_requests SET run_id=? WHERE agent=? AND client_id=? AND run_id IS NULL AND (SELECT phase FROM lab_migration WHERE singleton=1)='active'",params![run,agent,client])?;
+            anyhow::ensure!(n==1,"request already attempted or read-only");
+        }
+        Ok(uid)
+    }).await.map_err(|_|HermesError::http(409,"Cannot reserve this attempt"))
+}
+
+pub(crate) async fn release(store: Option<&Store>, uid: &str, run: &str) {
+    if let Some(store) = store {
+        if let Err(e) = store
+            .run("UPDATE lab_requests SET run_id=NULL WHERE message_uid=? AND run_id=?", vec![text(uid), text(run)])
+            .await
+        {
+            tracing::warn!(error=%e,"failed to release an unstarted request");
+        }
+    }
+}
+
+pub(super) async fn deleted(store: &Store, thread: &Thread, ids: Vec<String>) -> ApiResult<()> {
+    let (agent, thread) = (thread.agent.clone(), thread.id.clone());
+    store
+        .lab_transaction(move |tx| {
+            let version: i64 = tx.query_row(
+                "UPDATE threads SET version=version+1 WHERE id=? AND agent=? RETURNING version",
+                params![thread, agent],
+                |r| r.get(0),
+            )?;
+            for id in ids {
+                tx.execute(
+                    "INSERT OR REPLACE INTO lab_deletions(agent,thread_id,item_id,version) VALUES(?,?,?,?)",
+                    params![agent, thread, id, version],
+                )?;
+            }
+            tx.execute("UPDATE lab_migration SET dirty=1 WHERE singleton=1 AND dirty=0", [])?;
+            Ok(())
+        })
+        .await?;
+    Ok(())
+}
+
+/// Synthetic delayed delivery from the lab fixture. Resolve the real run in its
+/// original profile; never let the fixture select the target message directly.
+pub(super) async fn deliver(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    q: crate::web::QueryMap,
+) -> ApiResult<axum::response::Response> {
+    let get = |key: &str| q.get(key).ok_or_else(HttpError::not_found);
+    let agent = crate::app::agent_or_404(&state.config(), Some(get("agent")?))?;
+    let threads = super::threads_of(&state);
+    let (_, thread) = threads.named_exact(Some(&agent), &id).await?;
+    if !scope(&state, &agent, &thread) {
+        return Err(HttpError::not_found());
+    }
+    let _guard = gate(&agent.name).await;
+    writable(&state.store).await?;
+    let (run, session, path) = (get("run")?, get("session")?, get("path")?);
+    let known=state.store.run("SELECT 1 FROM lab_requests r JOIN thread_segments s USING (agent,thread_id) WHERE agent=? AND thread_id=? AND run_id=? AND s.session_id=?",vec![text(&agent.name),text(&thread.id),text(run),text(session)]).await?;
+    if known.is_empty() {
+        return Err(HttpError::not_found());
+    }
+    let upload = send::Attachment {
+        kind: "document".into(),
+        path: Some(path.into()),
+        name: None,
+        mime: None,
+        size: None,
+        data: None,
+        text: None,
+    };
+    let owner = agent.clone();
+    if tokio::task::spawn_blocking(move || fingerprint(&owner, &[upload])).await.ok().flatten().is_none() {
+        return Err(HttpError::not_found());
+    }
+    let (target, message) =
+        threads.find_message(&agent, session, Some(run), None, 0.0).await.ok_or_else(HttpError::not_found)?;
+    if target != thread.id {
+        return Err(HttpError::not_found());
+    }
+    if !threads.attach(&agent, &thread.id, &message, &[path.to_owned()]).await {
+        return Err(HttpError::new(503, "Delivery not committed"));
+    }
+    threads.bump(&thread, "file").await?;
+    Ok(crate::web::ok(json!({"message_id":message})))
+}

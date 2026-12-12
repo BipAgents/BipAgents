@@ -114,7 +114,7 @@ struct RunState {
     events: Vec<SSEEvent>,
     terminal: bool,
     pending_prompt: Option<PromptWaiter>,
-    steer_queue: VecDeque<String>,
+    steer_queue: VecDeque<(String, Option<String>)>,
     todo_revision: u64,
     model_calls: u64,
     usage: CallUsage,
@@ -250,12 +250,8 @@ impl RunHandle {
             // (`completed`, `failed`, `cancelled`, `interrupted`) so failed turns (401/429/credit/network),
             // loop-brake stops (`loop_rescue`), token/euro cap stops, and background tasks (`untaken`) NEVER lose
             // user words. Explicit user Stop drops queued steer words in `runs.rs`/`msg_queue.rs` via `stopped_at`.
-            let parts: Vec<String> = st
-                .steer_queue
-                .drain(..)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
+            let parts: Vec<String> =
+                st.steer_queue.drain(..).map(|(s, _)| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
             let steer = if parts.is_empty() { None } else { Some(parts.join("\n")) };
             let ev_name = match status {
                 "completed" => "run.completed",
@@ -952,13 +948,17 @@ impl RustAgentRuntime {
     }
 
     pub fn steer_run(&self, run_id: &str, text: &str) -> Result<(), HermesError> {
+        self.steer_tagged(run_id, text, None)
+    }
+
+    pub(crate) fn steer_tagged(&self, run_id: &str, text: &str, uid: Option<String>) -> Result<(), HermesError> {
         let handle = { self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(run_id).cloned() };
         let Some(h) = handle else { return Err(HermesError::http(404, "run not found")) };
         let mut st = h.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.terminal {
             return Err(HermesError::http(409, "run already finished"));
         }
-        st.steer_queue.push_back(text.to_string());
+        st.steer_queue.push_back((text.to_string(), uid));
         drop(st);
         h.stream_wake.notify_waiters();
         Ok(())
@@ -1032,6 +1032,20 @@ impl RustAgentRuntime {
         model_options: Option<Value>,
         guest_turn_raw: Option<Value>,
     ) -> Result<String, HermesError> {
+        self.start_tagged(agent, input, session_id, instructions, model_options, guest_turn_raw, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_tagged(
+        self: &Arc<Self>,
+        agent: &AgentConfig,
+        input: Value,
+        session_id: &str,
+        instructions: Option<&str>,
+        model_options: Option<Value>,
+        guest_turn_raw: Option<Value>,
+        request: Option<(String, String)>,
+    ) -> Result<String, HermesError> {
         // Patch 0018: fail-closed 400 validation of `guest_turn` before accepting run.
         let guest_allow = parse_guest_turn(guest_turn_raw.as_ref()).map_err(|e| HermesError::http(400, e))?;
 
@@ -1045,7 +1059,10 @@ impl RustAgentRuntime {
         }
         let lease = SessionLeaseGuard { runtime: Arc::clone(self), key: skey };
 
-        let run_id = format!("run_{}", uuid::Uuid::new_v4().simple());
+        let (run_id, input_uid) = match request {
+            Some((run, uid)) => (run, Some(uid)),
+            None => (format!("run_{}", uuid::Uuid::new_v4().simple()), None),
+        };
         let admission_id = format!("adm_{}", uuid::Uuid::new_v4().simple());
         let handle = Arc::new(RunHandle {
             state: Mutex::new(RunState {
@@ -1094,12 +1111,9 @@ impl RustAgentRuntime {
                 }
             }
             let _lease = lease; // held until execute_run finishes or panics
-            let mut panic_guard = PanicGuard {
-                rt: Arc::clone(&rt),
-                agent_name: agent_cloned.name.clone(),
-                armed: true,
-            };
-            rt.clone().execute_run(handle, agent_cloned, input, sid, inst, model_options, guest_allow).await;
+            let mut panic_guard =
+                PanicGuard { rt: Arc::clone(&rt), agent_name: agent_cloned.name.clone(), armed: true };
+            rt.clone().execute_run(handle, agent_cloned, input, sid, inst, model_options, guest_allow, input_uid).await;
             panic_guard.armed = false;
             rt.prune_finished(rid);
         });
@@ -1215,6 +1229,7 @@ impl RustAgentRuntime {
         instructions: Option<String>,
         model_options: Option<Value>,
         guest_allow: Option<HashSet<String>>,
+        input_uid: Option<String>,
     ) {
         let cfg = self.config.get();
         // The bridge runs one event loop. Keep slow profile reads and SQLite startup off it,
@@ -1397,8 +1412,29 @@ impl RustAgentRuntime {
             other => Some(other.to_string()),
         };
 
-        let user_row_id = db
-            .append_message(
+        let user_row_id = if let Some(uid) = input_uid {
+            match db.insert_message(
+                &session_id,
+                "user",
+                Some(&display_user_text),
+                api_content_str.as_deref(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &uid,
+            ) {
+                Ok(id) => id,
+                Err(e) => {
+                    tracing::warn!(error=%e,"failed to store a reserved request");
+                    handle.set_terminal("failed", String::new(), Some("request_storage_failed".into()));
+                    return;
+                }
+            }
+        } else {
+            db.append_message(
                 &session_id,
                 "user",
                 Some(&display_user_text),
@@ -1410,7 +1446,8 @@ impl RustAgentRuntime {
                 None,
                 None,
             )
-            .unwrap_or(0);
+            .unwrap_or(0)
+        };
 
         // Assemble tool definitions: built-ins + in-process bridge MCP + cached stealth browser + external MCP.
         let mut all_tools = builtin_tools::builtin_tool_defs(&profile);
@@ -1469,41 +1506,72 @@ impl RustAgentRuntime {
             )
         }
 
-        fn drain_coalesced_steer(handle: &RunHandle) -> Option<String> {
-            let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
-            let parts: Vec<String> = st
-                .steer_queue
-                .drain(..)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if parts.is_empty() { None } else { Some(parts.join("\n")) }
+        // Keep the coalesced message sent to the model. In the lab only, persist each
+        // authored clarification under its own accepted id, including identical words.
+        struct Clarification {
+            wrapped: String,
+            accepted: VecDeque<(String, Option<String>)>,
         }
 
-        /// Drain coalesced steering messages ONLY when at least one carries real user words (not solely
-        /// an internal bridge note such as `instant_reply::first_note` or `[bipagents:handoff]`).
-        /// Keeps internal `[bipagents:handoff]` intact for `set_terminal` and silently discards pure `first_note`.
-        fn drain_user_clarification(handle: &RunHandle) -> Option<String> {
+        impl Clarification {
+            fn persist(self, handle: &RunHandle, db: &StateDb, session: &str) -> Result<String, ()> {
+                if self.accepted.iter().any(|(_, uid)| uid.is_some()) {
+                    for (line, uid) in self.accepted {
+                        if let Some(uid) = uid {
+                            let part = wrap_steer_message(line.trim());
+                            if let Err(e) = db.insert_message(
+                                session,
+                                "user",
+                                Some(&part),
+                                Some(&part),
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                &uid,
+                            ) {
+                                tracing::warn!(error=%e,"failed to store a reserved clarification");
+                                handle.set_terminal(
+                                    "failed",
+                                    String::new(),
+                                    Some("clarification_storage_failed".into()),
+                                );
+                                return Err(());
+                            }
+                        }
+                    }
+                } else {
+                    let _ = db.append_message(
+                        session,
+                        "user",
+                        Some(&self.wrapped),
+                        Some(&self.wrapped),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+                Ok(self.wrapped)
+            }
+        }
+
+        fn drain_steer(handle: &RunHandle, only_user: bool) -> Option<Clarification> {
             let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
-            let parts: Vec<String> = st
-                .steer_queue
-                .iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
+            let parts: Vec<&str> = st.steer_queue.iter().map(|(s, _)| s.trim()).filter(|s| !s.is_empty()).collect();
             if parts.is_empty() {
                 return None;
             }
-            let joined = parts.join("\n");
-            let wrapped = wrap_steer_message(&joined);
-            if crate::threads::timeline::person_text(&wrapped).is_some() {
-                st.steer_queue.clear();
-                Some(joined)
-            } else {
-                // Keep handoff marks for `runs.rs`, drop spent `first_note` acks so they never trigger an extra turn.
-                st.steer_queue.retain(|s| s.contains("[bipagents:handoff]"));
-                None
+            let wrapped = wrap_steer_message(&parts.join("\n"));
+            if only_user && crate::threads::timeline::person_text(&wrapped).is_none() {
+                st.steer_queue.retain(|(s, _)| s.contains("[bipagents:handoff]"));
+                return None;
             }
+            Some(Clarification { wrapped, accepted: std::mem::take(&mut st.steer_queue) })
         }
 
         let reply_uid = || {
@@ -1535,7 +1603,7 @@ impl RustAgentRuntime {
                         let parts: Vec<String> = st
                             .steer_queue
                             .iter()
-                            .map(|s| s.trim().to_string())
+                            .map(|(s, _)| s.trim().to_string())
                             .filter(|s| !s.is_empty())
                             .collect();
                         if !parts.is_empty() {
@@ -1672,7 +1740,7 @@ impl RustAgentRuntime {
                     }
                 }
                 if _step + 1 < profile.model.max_turns {
-                    if let Some(steer) = drain_user_clarification(&handle) {
+                    if let Some(clarification) = drain_steer(&handle, true) {
                         if !resp.interrupted_by_steer {
                             fragment("interrupted_by_steer");
                         }
@@ -1682,19 +1750,7 @@ impl RustAgentRuntime {
                             handle.emit("message.delta", sep);
                             messages.push(json!({"role": "assistant", "content": final_output}));
                         }
-                        let wrapped = wrap_steer_message(&steer);
-                        let _ = db.append_message(
-                            &session_id,
-                            "user",
-                            Some(&wrapped),
-                            Some(&wrapped),
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                        );
+                        let Ok(wrapped) = clarification.persist(&handle, &db, &session_id) else { return };
                         messages.push(json!({"role": "user", "content": wrapped}));
                         continue;
                     }
@@ -1951,9 +2007,8 @@ impl RustAgentRuntime {
 
             // Drain and coalesce any mid-run steer messages queued by the user (patch 0019 + 11-12g) using
             // Hermes' exact steering marker so rapid additions combine into one clarification inside the same turn.
-            if let Some(steer) = drain_coalesced_steer(&handle) {
-                let wrapped = wrap_steer_message(&steer);
-                let _ = db.append_message(&session_id, "user", Some(&wrapped), Some(&wrapped), None, None, None, None, None, None);
+            if let Some(clarification) = drain_steer(&handle, false) {
+                let Ok(wrapped) = clarification.persist(&handle, &db, &session_id) else { return };
                 messages.push(json!({"role": "user", "content": wrapped}));
             }
         }

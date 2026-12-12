@@ -733,7 +733,7 @@ impl Queues {
         let Some(run) = run_id.map(str::to_string).or_else(|| self.running_run(&agent.name, session_id)) else {
             return Ok(None);
         };
-        match self.hermes.steer_run(agent, &run, text).await {
+        match self.hermes.steer_request(agent, &run, text, self.hub.store.as_ref().zip(client_id)).await {
             Ok(()) => {
                 // kept quietly: nothing the apps show changed
                 self.update_quiet(&agent.name, |q| {
@@ -868,8 +868,17 @@ impl Queues {
         let input = item.input.clone().or_else(|| again.map(|(i, _)| i)).unwrap_or_else(|| Value::String(item.text.clone()));
         let options = crate::turn_thinking::turn_options(&config, agent, &item.text, item.thinking);
         let thinks = crate::turn_thinking::thought(options.as_ref());
-        let started =
-            self.hermes.start_run_input(agent, input, &item.session_id, instructions.as_deref(), options.clone()).await;
+        let started = self
+            .hermes
+            .start_request(
+                agent,
+                input,
+                &item.session_id,
+                instructions.as_deref(),
+                options.clone(),
+                self.hub.store.as_ref().zip(item.client_id.as_deref()),
+            )
+            .await;
         let run_id = match started {
             Ok(run_id) => run_id,
             Err(exc) => {
