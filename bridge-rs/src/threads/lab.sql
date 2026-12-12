@@ -1,4 +1,4 @@
--- Only installed in a laboratory bridge.db. No migration row means a fresh lab.
+-- Only installed in a laboratory bridge.db. A missing marker leaves the account read-only.
 CREATE TABLE IF NOT EXISTS lab_migration (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   phase TEXT NOT NULL,
@@ -29,4 +29,11 @@ CREATE TABLE IF NOT EXISTS lab_deletions (
   item_id TEXT NOT NULL,
   version INTEGER NOT NULL,
   PRIMARY KEY (agent, thread_id, item_id)
+);
+CREATE TABLE IF NOT EXISTS lab_uploads (
+  agent TEXT NOT NULL,
+  upload_id TEXT NOT NULL,
+  hash TEXT NOT NULL,
+  result TEXT,
+  PRIMARY KEY (agent,upload_id)
 );

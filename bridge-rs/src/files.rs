@@ -306,6 +306,11 @@ async fn read_form(request: Request) -> Result<Vec<(String, FormItem)>, FormErro
 /// `POST /v1/files` (multipart: `agent`, `file`): the file stored in the agent's uploads, its path as the agent
 /// sees it.
 pub async fn handle_upload(state: AppState, request: Request) -> ApiResult<Value> {
+    use crate::threads::lab;
+    // Refuse before spooling any bytes or running storage notifications.
+    if lab::enabled() {
+        lab::writable(&state.store).await?;
+    }
     let config = state.config();
     if let Err(full) = crate::place_backup::refuse_when_full().await {
         // an offer's place with its 5 GB used up: refused, and a card for the person (storage_watch.rs)
@@ -349,6 +354,22 @@ pub async fn handle_upload(state: AppState, request: Request) -> ApiResult<Value
         return Err(HttpError::new(400, "missing 'file' part"));
     };
     let source = spooled.path.clone();
+    let keyed = if lab::enabled() && state.hermes.is_rust_agent(&agent) {
+        match last("upload_id") {
+            Some(FormItem::Field(id)) => Some((id.clone(), lab::gate(&agent.name).await)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some((id, _)) = &keyed {
+        if let Some(stored) =
+            lab::reserve_upload(&state.store, &agent.name, id, &source, filename, content_type.as_deref()).await?
+        {
+            return Ok(stored);
+        }
+    }
+    let owner = agent.name.clone();
     let (filename, content_type, limits) = (filename.clone(), content_type.clone(), config.limits.clone());
     let stored = tokio::task::spawn_blocking(move || {
         let stored = store_upload(&agent, &source, &filename, content_type.as_deref(), &limits, None)?;
@@ -359,6 +380,9 @@ pub async fn handle_upload(state: AppState, request: Request) -> ApiResult<Value
     .await
     .map_err(anyhow::Error::from)?;
     drop(form);
+    if let (Some((id, _)), Ok(result)) = (&keyed, &stored) {
+        lab::finish_upload(&state.store, &owner, id, result).await?;
+    }
     stored
 }
 

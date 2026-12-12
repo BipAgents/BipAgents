@@ -47,7 +47,7 @@ pub(super) fn scope(state: &AppState, agent: &AgentConfig, thread: &Thread) -> b
 // One flight per private thread from *before* reading its rows until the checkpoint
 // commits. Unlike a global queue lock, this cannot hold another agent back.
 type Gate = tokio::sync::Mutex<()>;
-pub(super) async fn gate(agent: &str) -> tokio::sync::OwnedMutexGuard<()> {
+pub(crate) async fn gate(agent: &str) -> tokio::sync::OwnedMutexGuard<()> {
     static GATES: LazyLock<Mutex<HashMap<String, Weak<Gate>>>> = LazyLock::new(Default::default);
     let lock = {
         let mut locks = GATES.lock().unwrap_or_else(|e| e.into_inner());
@@ -63,7 +63,7 @@ fn locked() -> HttpError {
     HttpError::new(423, "This account is read-only while it is being repaired.")
 }
 
-pub(super) async fn writable(store: &Store) -> ApiResult<i64> {
+pub(crate) async fn writable(store: &Store) -> ApiResult<i64> {
     let rows = store
         .run("SELECT generation FROM lab_migration WHERE singleton=1 AND phase='active' AND generation>=0", vec![])
         .await
@@ -410,4 +410,57 @@ pub(super) async fn deliver(
     }
     threads.bump(&thread, "file").await?;
     Ok(crate::web::ok(json!({"message_id":message})))
+}
+
+/// A key can only describe one byte stream. An interrupted storage operation
+/// deliberately leaves a pending reservation: do not copy it a second time.
+pub(crate) async fn reserve_upload(
+    store: &Store,
+    owner: &str,
+    id: &str,
+    path: &std::path::Path,
+    name: &str,
+    mime: Option<&str>,
+) -> ApiResult<Option<Value>> {
+    if !(8..=64).contains(&id.len()) || !id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')) {
+        return Err(HttpError::new(422, "Invalid upload identifier"));
+    }
+    let generation = writable(store).await?;
+    let path = path.to_owned();
+    let bytes = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
+        let mut reader = std::fs::File::open(path)?;
+        let mut sha = Sha256::new();
+        std::io::copy(&mut reader, &mut sha)?;
+        Ok(hex::encode(sha.finalize()))
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+    .map_err(anyhow::Error::from)?;
+    let hash = digest(json!([name, mime, bytes]).to_string());
+    let (owner, id) = (owner.to_owned(), id.to_owned());
+    let prior=store.lab_transaction(move|tx|{
+        let old: Option<(String,Option<String>)>=tx.query_row(
+            "SELECT hash,result FROM lab_uploads WHERE agent=? AND upload_id=?",params![owner,id],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
+        if let Some((seen,prior))=old {
+            return Ok(Some(if hash==seen {prior} else {None}));
+        }
+        let inserted=tx.execute("INSERT INTO lab_uploads(agent,upload_id,hash) SELECT ?,?,? FROM lab_migration WHERE singleton=1 AND phase='active' AND generation=?",params![owner,id,hash,generation])?;
+        anyhow::ensure!(inserted==1,"generation changed");
+        tx.execute("UPDATE lab_migration SET dirty=1 WHERE singleton=1 AND dirty=0",[])?;
+        Ok(None)
+    }).await.map_err(|_|locked())?;
+    match prior {
+        None => Ok(None),
+        Some(Some(data)) => Ok(Some(serde_json::from_str(&data).map_err(anyhow::Error::from)?)),
+        Some(None) => Err(HttpError::new(409, "The upload identifier is taken or needs verification.")),
+    }
+}
+
+pub(crate) async fn finish_upload(store: &Store, owner: &str, id: &str, stored: &Value) -> ApiResult<()> {
+    let n=store.run_count("UPDATE lab_uploads SET result=? WHERE agent=? AND upload_id=? AND result IS NULL AND (SELECT phase FROM lab_migration WHERE singleton=1)='active'",vec![text(&stored.to_string()),text(owner),text(id)]).await?;
+    if n == 1 {
+        Ok(())
+    } else {
+        Err(locked())
+    }
 }

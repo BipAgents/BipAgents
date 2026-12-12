@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import collections
 import concurrent.futures
+import http.server
 import json
 import os
 from pathlib import Path
@@ -107,7 +108,6 @@ def exercise(bridges, lab):
             if seen["model"] == 1:
                 entered.set()
                 assert release.wait(25)
-            seen["simulated_effect"] += 1
         return {"content": ANSWER}
 
     fake = MockOpenAI(model).start()
@@ -139,7 +139,7 @@ def exercise(bridges, lab):
             return get(b, timeline)["pending"]["run"] is None
 
         assert wait_until(idle, timeout=15)
-        assert seen == {"model": 1, "simulated_effect": 1}, seen
+        assert seen == {"model": 1}, seen
         print("LAB_DUPLICATE", lab, dict(seen))
         conflict = b.post(endpoint, headers=AUTH, json=dict(request, text="Autre demande"))
         assert conflict.status_code == (409 if lab else 200), conflict.text
@@ -153,7 +153,7 @@ def exercise(bridges, lab):
         assert b.post(endpoint, headers=AUTH, json=duplicate).json()["state"] == "known"
         changed = dict(second, attachments=[uploaded(b, "notes.txt", b"different")])
         assert b.post(endpoint, headers=AUTH, json=changed).status_code == (409 if lab else 200)
-        assert seen == {"model": 2, "simulated_effect": 2}
+        assert seen == {"model": 2}
         view = get(b, timeline)
         replies = [i for i in view["items"] if i.get("role") == "agent"]
         assert [i["text"] for i in replies] == [ANSWER, ANSWER], view
@@ -204,7 +204,7 @@ def exercise(bridges, lab):
             trace(f"around-{n}.json", around)
             trace(f"attachment-{n}.txt", data.content)
         assert b.post(endpoint, headers=AUTH, json=request).json()["state"] == "known"
-        assert seen == {"model": 2, "simulated_effect": 2}
+        assert seen == {"model": 2}
         pause(b, thread, 3, files)
         with b.db() as db:
             db.execute("UPDATE lab_migration SET phase='maintenance'")
@@ -281,4 +281,158 @@ def test_real_native_task_delivers_file_to_origination(bridges):
         assert wait_until(lambda: any(n.get("m") == item["id"] and n["c"] == root for n in journal(b))), journal(b)
         print("LAB_TASK_DELIVERED", item["id"], "main", root, "bytes", len(content), "model", len(calls))
     finally:
+        fake.stop()
+
+
+def test_upload_identity_and_read_only(bridges):
+    fake = MockOpenAI(lambda _: {"content": ANSWER}).start()
+    try:
+        b = pilot(bridges, fake)
+        uploads = Path(b.config["agents"]["Vie"]["upload_dir_host"])
+
+        def post(data=b"plan", key="stable-key"):
+            form = {"agent": AGENT}
+            if key:
+                form["upload_id"] = key
+            return b.post("/v1/files", headers=AUTH, data=form, files={"file": ("plan.txt", data, "text/plain")})
+
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            responses = [pool.submit(post) for _ in range(2)]
+        one, two = [f.result() for f in responses]
+        assert one.status_code == two.status_code == 200 and one.json() == two.json()
+        assert len(list(uploads.rglob("*-plan.txt"))) == 1
+        b.restart()
+        assert post().json() == one.json()
+        assert post(b"different").status_code == 409
+        assert len(list(uploads.rglob("*-plan.txt"))) == 1
+        # The old client's multipart contract contains no upload key.
+        assert post(key=None).json()["path"] != post(key=None).json()["path"]
+        before = set(uploads.rglob("*"))
+        with b.db() as db:
+            db.execute("UPDATE lab_migration SET phase='maintenance'")
+        for key in ("fresh-key", None):
+            assert post(key=key).status_code == 423
+        assert set(uploads.rglob("*")) == before
+        with b.db() as db:
+            assert db.execute("SELECT COUNT(*) FROM lab_uploads").fetchone()[0] == 1
+        assert fake.calls == []
+    finally:
+        fake.stop()
+
+
+def test_concurrent_retry_after_effect_before_ack(bridges, tmp_path):
+    """Two senders race, the HTTP response is lost, and one real tool call reaches a loopback service."""
+    ledger = tmp_path / "requests.log"
+    reached = threading.Event()
+    release = threading.Event()
+
+    class SyntheticSearch(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            with ledger.open("a") as out:
+                out.write(self.path + "\n")
+            reached.set()
+            assert release.wait(15)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"results": [{"title": "Horaires", "url": "https://example.test/t",
+                                                     "content": "Train pour Lyon à 8h32."}]}).encode())
+
+    sx = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SyntheticSearch)
+    threading.Thread(target=sx.serve_forever, daemon=True).start()
+    decisions = []
+
+    def model(body):
+        if not body.get("stream"):
+            return {"content": "Les trains"}
+        if any(m["role"] == "tool" for m in body["messages"]):
+            return {"content": "Le train part à huit heures trente-deux."}
+        decisions.append(1)
+        return {"tool_calls": [{"index": 0, "id": "tc_lab", "type": "function",
+                                "function": {"name": "tool_call", "arguments": json.dumps({"calls": [
+                                    {"name": "web_search", "arguments": {"query": "train pour Lyon"}}
+                                ]})}}]}
+
+    fake = MockOpenAI(model).start()
+    try:
+        b = _setup_rust_bridge(bridges, fake.url, "http://127.0.0.1:" + str(sx.server_port))
+        b.env_extra["BIPAGENTS_LAB_REFONTE"] = "1"
+        b.restart()
+        root = b.get("/v1/threads/main", headers=AUTH, params={"agent": "wellness"}).json()["id"]
+        request = dict(agent="wellness", client_id="concurrent-action", text="À quelle heure part le train pour Lyon ?")
+        path = f"/v1/threads/{root}/messages"
+        start = threading.Barrier(2)
+
+        def drop():
+            start.wait()
+            post_and_drop(b, path, request)
+
+        def resend():
+            start.wait()
+            return b.post(path, headers=AUTH, json=request)
+
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            lost = pool.submit(drop)
+            response = pool.submit(resend)
+        lost.result()
+        assert response.result().status_code == 200
+        assert reached.wait(5), (fake.calls, b.log_tail(10))
+        duplicate = b.post(path, headers=AUTH, json=request)
+        assert duplicate.json()["state"] == "known"
+        release.set()
+        from test_empty_sessions import idle
+        idle(b, root)
+        assert len(decisions) == len(ledger.read_text().splitlines()) == 1, ledger.read_text()
+        assert [i["client_id"] for i in page(b, root)["items"] if i.get("role") == "person"] == [request["client_id"]]
+        b.restart()
+        assert b.post(path, headers=AUTH, json=request).json()["state"] == "known"
+        assert len(decisions) == len(ledger.read_text().splitlines()) == 1
+        print("LAB_CONCURRENT initial_decisions=1 real_search_requests=1 stream_calls=",
+              sum(bool(c.get("stream")) for c in fake.calls))
+    finally:
+        release.set()
+        fake.stop()
+        sx.shutdown()
+        sx.server_close()
+
+
+def test_clarification_keeps_its_identity_through_restart(bridges):
+    entered = threading.Event()
+    release = threading.Event()
+
+    def model(body):
+        if body.get("stream") and not entered.is_set():
+            entered.set()
+            assert release.wait(10)
+        return {"content": ANSWER}
+
+    fake = MockOpenAI(model).start()
+    try:
+        b = pilot(bridges, fake)
+        thread = get(b, "/v1/threads/main")["id"]
+        root = f"/v1/threads/{thread}"
+        first = get(b, root + "/changes")
+        def same(client):
+            return send(b, thread, client, "Et le jeudi ?", agent=AGENT).json()
+        original = same("clarification-first")
+        assert entered.wait(10)
+        extra = same("clarification-added")
+        assert extra["state"] == "steered" and extra["run_id"] == original["run_id"], extra
+        assert same("clarification-added")["state"] == "known"
+        release.set()
+        assert wait_until(lambda: get(b, root + "/timeline")["pending"]["run"] is None, timeout=20)
+        b.restart()
+        delta = get(b, root + "/changes", since=first["sync_cursor"])
+        person = [i for i in delta["items"] if i.get("role") == "person"]
+        assert [i.get("client_id") for i in person] == ["clarification-first", "clarification-added"], person
+        assert len({i["id"] for i in person}) == 2
+        with b.db() as db:
+            rows = dict(db.execute("SELECT client_id,'m_' || message_uid FROM lab_requests WHERE run_id=?",
+                                   (original["run_id"],)))
+        assert rows == {i["client_id"]: i["id"] for i in person}
+    finally:
+        release.set()
         fake.stop()
