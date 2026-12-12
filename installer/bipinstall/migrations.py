@@ -1269,6 +1269,66 @@ def _stop_hermes_gateways(runner: hermes.Runner, home: Path, system: str, uid: i
         runner.run(["systemctl", "--user", "daemon-reload"], check=False)
 
 
+def _restore_space_units(home: Path, config: Path, system: str, warnings: List[str]) -> None:
+    """Rust creates a project space without a gateway. Restore only missing managed services.
+
+    Use the *current* agents, not a pre-switch backup. The space root, not its profile, owns
+    the gateway port and route (spaces.rs). Existing units and custom launchers stay in charge.
+    """
+    import shlex
+    import tempfile
+    from . import stack
+
+    doc = bridgeconf.tomllib.loads(config.read_text(encoding="utf-8"))
+    settings = doc.get("hermes", {})
+    if (settings.get("rust_agent") or settings.get("coexist_hermes") or _is_preexisting_hermes(home)
+            or doc.get("spaces", {}).get("start")):
+        return
+    binary = Path(settings.get("bin") or home / ".local/bin/hermes").expanduser()
+    mac = system == "Darwin"
+    folder = home / ("Library/LaunchAgents" if mac else ".config/systemd/user")
+    for raw, agent in doc.get("agents", {}).items():
+        if not isinstance(agent, dict) or not agent.get("space"):
+            continue
+        name = raw.strip().lower()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name):
+            warnings.append("invalid space name")
+            continue
+        label = f"io.github.bipagents.space.{name}" if mac else f"bipagents-space-{name}"
+        path = folder / (label + (".plist" if mac else ".service"))
+        # Stage a new LaunchAgent like one disabled by the switch, so the same loop restores both.
+        target = path.with_suffix(".plist.disabled-for-rust") if mac else path
+        if os.path.lexists(path) or os.path.lexists(target):
+            continue
+        try:
+            space = Path(agent["space"]).expanduser()
+            if not space.is_absolute() or not space.is_dir() or not binary.is_absolute() or not binary.is_file():
+                warnings.append(f"{name}: space or Hermes executable missing")
+                continue
+            env = {"HERMES_HOME": str(space), "PYTHONUNBUFFERED": "1",
+                   "PATH": f"{home}/.local/bin:" + ("/opt/homebrew/bin:" if mac else "") + "/usr/local/bin:/usr/bin:/bin"}
+            if mac:
+                log = home / "Library/Logs" / f"bipagents-space-{name}.log"
+                log.parent.mkdir(parents=True, exist_ok=True)
+                content = stack.launchd_plist(label, [str(binary), "gateway", "run"], space, env, log)
+            else:
+                if any(c in str(part) for part in (home, space, binary) for c in "\r\n"):
+                    raise ValueError("invalid service path")
+                exe = shlex.quote(str(binary).replace("%", "%%").replace("$", "$$"))
+                env = {k: v.replace("%", "%%").replace(" ", r"\x20") for k, v in env.items()}
+                content = stack.systemd_unit(f"BipAgents space of {name} (Hermes gateway)", [exe, "gateway", "run"],
+                                             Path(str(space).replace("%", "%%")), env, privileges=False)
+            folder.mkdir(parents=True, exist_ok=True)
+            # Publish the entire file or nothing, never replace an administrator's service.
+            with tempfile.NamedTemporaryFile(dir=folder) as temp:
+                temp.write(content.encode())
+                temp.flush()
+                os.fsync(temp.fileno())
+                os.link(temp.name, target)
+        except (OSError, ValueError, TypeError) as exc:
+            warnings.append(f"space {name}: {exc}")
+
+
 def rollback_rust_agent(
     runner: hermes.Runner,
     home: Path,
@@ -1337,12 +1397,19 @@ def rollback_rust_agent(
     #    If flipping failed (e.g. full disk / read-only FS), ensure Hermes gateways stay stopped so two
     #    engines never run side-by-side; the next update sees `state != "ok"` and re-verifies.
     if flipped_to_hermes:
+        if not runner.dry:
+            try:
+                _restore_space_units(home, config, platform.system(), warnings)
+            except Exception as exc:
+                warnings.append(f"space units: {exc}")
         try:
             if platform.system() == "Darwin":
                 agents_dir = home / "Library" / "LaunchAgents"
                 if agents_dir.is_dir():
                     for disabled in sorted(agents_dir.glob("io.github.bipagents.*.plist.disabled-for-rust")):
                         plist = disabled.with_name(disabled.name.removesuffix(".disabled-for-rust"))
+                        if plist.name.startswith("io.github.bipagents.space.") and os.path.lexists(plist):
+                            continue  # preserve an administrator's replacement for the disabled space
                         runner.log.append(f"rename {disabled} -> {plist}")
                         if not runner.dry:
                             try:
