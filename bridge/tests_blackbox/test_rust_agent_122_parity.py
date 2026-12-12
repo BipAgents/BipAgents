@@ -10,11 +10,15 @@ from __future__ import annotations
 
 import http.server
 import json
+import shutil
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
 
+import httpx
 import pytest
 
 from bbkit.common import AUTH
@@ -436,3 +440,142 @@ def test_coexist_plan_delivered_in_one_turn_without_a_card(bridges, local):
         assert media.content == b"Ma liste", media
     finally:
         model.stop()
+
+
+def _coexist_action(bridges, tool, args, prompt, choice, *, prepare=None, check_before=None):
+    """One real Rust turn. Only drive the model's tool call and the phone's answer."""
+    results = []
+
+    def reply(body):
+        tools = [m["content"] for m in body["messages"] if m["role"] == "tool"]
+        if tools:
+            results[:] = tools
+            return {"content": "Fin du contrôle."}
+        return {"tool_calls": [{"index": 0, "id": "tc_gateway", "type": "function",
+                                "function": {"name": tool, "arguments": json.dumps(args)}}]}
+
+    model = MockOpenAI(reply).start()
+    try:
+        # bbkit's Podman has no image. On macOS opt into local execution
+        # explicitly so the test is independent of the system's Seatbelt.
+        bridge = _setup_rust_bridge(bridges, model.url, coexist=True, local=sys.platform == "darwin")
+        if prepare:
+            prepare(bridge)
+        agent = {"agent": "wellness"}
+
+        def cards():
+            return bridge.get("/v1/approvals", params=agent, headers=AUTH).json()["items"]
+
+        thread = bridge.get("/v1/threads/main", params=agent, headers=AUTH).json()["id"]
+        sent = bridge.post(f"/v1/threads/{thread}/messages", headers=AUTH,
+                           json={**agent, "client_id": "gateway-001", "text": prompt})
+        assert sent.is_success, sent.text
+        assert wait_until(lambda: cards() or results, timeout=20), model.calls[-1:]
+        pending = cards()
+        if check_before:
+            check_before(bridge)
+        if choice:
+            assert len(pending) == 1 and not results, (pending, results)
+            card = pending[0]
+            assert card["choices"] == ["once", "deny"]
+            assert card["command"] == (args.get("command") or args["code"])
+            answered = bridge.post("/v1/approve", headers=AUTH, json={
+                **agent, "run_id": card["run_id"], "request_id": card["request_id"], "choice": choice})
+            assert answered.is_success, answered.text
+        else:
+            assert not pending, pending
+        assert wait_until(lambda: "Fin du contrôle." in bridge.get(
+            "/v1/threads/main/timeline", params=agent, headers=AUTH).text, timeout=20), (cards(), results)
+        assert not cards()
+        assert len(results) == 1, results
+        return bridge, results[0]
+    finally:
+        model.stop()
+
+
+@pytest.mark.parametrize("tool", ["terminal", "execute_code"])
+@pytest.mark.parametrize("choice", ["deny", "once", None], ids=["deny", "once", "read"])
+def test_coexist_gateway_restart_waits_for_one_card_but_a_read_needs_none(bridges, tool, choice):
+    """The fake systemctl records its argv before replying. Its marker must reach the model only after 'once'."""
+    restart = ["--user", "restart", "hermes-gateway"]
+
+    def prepare(bridge):
+        assert shutil.which("systemctl", path=bridge.env()["PATH"]) == str(bridge.fakebin / "systemctl")
+        bridge.commands.rule("systemctl", restart, stdout="fake-gateway-restarted\n")
+        memory = bridge.home / ".hermes" / "memories" / "USER.md"
+        memory.parent.mkdir(exist_ok=True)
+        memory.write_text("Pixel est mon chat gris.\n", encoding="utf-8")
+
+    def restarts(bridge):
+        return [argv for argv in bridge.commands.of("systemctl") if argv == restart]
+
+    def untouched(bridge):
+        assert not restarts(bridge), "Hermes was restarted before the person answered"
+
+    if choice:
+        prompt = "Redémarre ma passerelle Hermes."
+        command = "systemctl " + " ".join(restart)
+        snippet = f"import os; os.system({command!r})"
+    else:
+        prompt = "Retrouve Pixel dans mes notes Hermes."
+        command = "grep -i pixel ~/.hermes/memories/USER.md"
+        snippet = "from pathlib import Path; print((Path.home() / '.hermes/memories/USER.md').read_text())"
+    args = {"command": command} if tool == "terminal" else {"code": snippet}
+    bridge, result = _coexist_action(bridges, tool, args, prompt, choice, prepare=prepare, check_before=untouched)
+    assert restarts(bridge) == ([restart] if choice == "once" else [])
+    assert ("fake-gateway-restarted" in result) == (choice == "once"), result
+    if not choice:
+        assert "mon chat gris" in result, result
+
+
+def test_coexist_denied_gateway_stop_keeps_the_same_live_process(bridges):
+    """No service manager. Only this test's own disposable HTTP process can be signalled.
+
+    Keep the child unreaped until after the turn so even an early exit cannot
+    recycle its PID while the bridge is considering the command.
+    """
+    server = """
+import http.server, os
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(str(os.getpid()).encode())
+srv = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+print(srv.server_port, flush=True)
+srv.serve_forever()
+"""
+    with subprocess.Popen([sys.executable, "-I", "-c", server], stdout=subprocess.PIPE, text=True) as child:
+        try:
+            url = f"http://127.0.0.1:{int(child.stdout.readline())}/health"
+
+            def alive(_bridge=None):
+                actual = httpx.get(url, timeout=2, trust_env=False).text
+                print(f"Disposable gateway returned PID {actual}, expected {child.pid}")
+                assert actual == str(child.pid)
+
+            alive()
+            _coexist_action(bridges, "terminal", {"command": f"kill -TERM {child.pid}"},
+                            "Arrête ma passerelle Hermes.", "deny", check_before=alive)
+            alive()
+        finally:
+            bridges.stop()  # No pending tool may outlive the child's reserved PID.
+            child.terminate()
+
+
+@pytest.mark.parametrize("operation", ["touch", "mkdir", "ln -s config.yaml"])
+def test_coexist_denied_creation_in_hermes_leaves_no_file_or_link(bridges, operation):
+    def untouched(bridge):
+        path = bridge.home / ".hermes" / "new-entry"
+        assert not path.exists() and not path.is_symlink()
+
+    args = {"command": f"{operation} ~/.hermes/new-entry"}
+    bridge, _ = _coexist_action(bridges, "terminal", args, "Ajoute cette entrée dans mon Hermes.",
+                                "deny", prepare=untouched, check_before=untouched)
+    untouched(bridge)
+
+
+def test_coexist_file_directory_and_link_in_own_workspace_need_no_card(bridges):
+    args = {"command": "mkdir out && touch out/plan.txt && ln -s plan.txt out/link && readlink out/link"}
+    _, result = _coexist_action(bridges, "terminal", args, "Prépare le dossier et le lien du plan.", None)
+    assert "exit_code: 0" in result and "plan.txt" in result, result
