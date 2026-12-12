@@ -96,7 +96,7 @@ pub(super) fn bridge_schema(db: &Connection, tables: &[&str]) -> rusqlite::Resul
     db.query_row(
         "SELECT CASE WHEN count(*)=? THEN (SELECT schema_version FROM pragma_schema_version) ELSE -1 END
          FROM sqlite_master WHERE type='trigger' AND (name GLOB 'lab_owner_tick_*' OR name='lab_phase_tick')",
-        [3 * tables.len() + 1],
+        [3 * tables.len() as i64 + 1],
         |r| r.get(0),
     )
 }
