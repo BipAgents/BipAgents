@@ -559,6 +559,8 @@ def test_old_message_changed_outside_latest_window_invalidates_history(bridges):
         note = get(b, "/v1/notifications/" + journal(b)[0]["id"])
         target = note["m"]
         db_path = Path(b.config["hermes"]["home"]) / "profiles" / AGENT / "state.db"
+        previous = get(b, path + "/changes")
+        assert len(previous["order"]) == 2
         # Append fixture traffic after the real native answer so it is outside the visible window.
         with sqlite3.connect(db_path) as db:
             sid, t0 = db.execute("SELECT session_id,MAX(timestamp) FROM messages").fetchone()
@@ -566,13 +568,14 @@ def test_old_message_changed_outside_latest_window_invalidates_history(bridges):
                 db.execute("INSERT INTO messages(id,display_order,session_id,role,content,timestamp,message_uid)"
                            " VALUES(?,?,?,?,?,?,?)", (n, n, sid, "assistant" if n % 2 == 0 else "user",
                                                        f"Message {n}", t0 + n / 1000, f"msg_{n:032x}"))
-            db.execute("UPDATE sessions SET message_count=102 WHERE session_id=?", (sid,))
+            db.execute("UPDATE sessions SET message_count=102 WHERE id=?", (sid,))
 
         def around():
             page = get(b, path + "/timeline", around=target)
             return next(i for i in page["items"] if i["id"] == target)
 
-        before = get(b, path + "/changes")
+        before = get(b, path + "/changes", since=previous["sync_cursor"], compact=1)
+        assert not before.get("unchanged") and set(before["removed"]) == set(previous["order"])
         assert len(before["order"]) == 80 and target not in before["order"]
         assert around()["text"] == ANSWER and not around().get("attachments")
         contents = b"Historique, jeudi 14 h"
