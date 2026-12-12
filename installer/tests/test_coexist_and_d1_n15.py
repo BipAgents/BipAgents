@@ -24,6 +24,8 @@ def _seat_agent():
 
 
 def test_d1_pretest_ensures_server_wide_searxng(tmp_path, monkeypatch):
+    from functools import partial
+
     agent = _seat_agent()
     ran = []
     monkeypatch.setattr(
@@ -37,6 +39,16 @@ def test_d1_pretest_ensures_server_wide_searxng(tmp_path, monkeypatch):
     monkeypatch.setattr(agent, "shared_on", lambda: True)
     monkeypatch.setattr(agent, "log", lambda *a: None)
     monkeypatch.setattr(agent, "open", lambda *a, **k: io.StringIO(), raising=False)
+    # Both defaults are bound at import time. Never inspect a host unit or invoke its real installer.
+    monkeypatch.setattr(agent, "ensure_shared_search", partial(
+        agent.ensure_shared_search, runner=agent.subprocess.run, unit_path=tmp_path / "bipagents-search.service",
+    ))
+    agent.prepare_pretest("a" * 40)
+    assert not any("bipinstall.search ensure --system" in c for c in ran), ran
+    ran.clear()
+    module = repo / "installer/bipinstall/search.py"
+    module.parent.mkdir(parents=True)
+    module.touch()
     agent.prepare_pretest("b" * 40)
     assert any("bipinstall.search ensure --system" in c for c in ran), ran
 
