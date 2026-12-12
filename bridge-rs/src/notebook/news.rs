@@ -45,15 +45,16 @@
 //!
 //! `<data>/notebook/news.json` (0600): `{"agents": {agent: [entry]}, "fresh": {agent: since}}`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::{fold, Part, WORDS};
 use crate::config::{AgentConfig, Config};
-use crate::{py, tools_knowledge as tk};
+use crate::{py, shared_memory, tools_knowledge as tk};
 
 /// Lines in one note at most (the others counted on one more line).
 pub const LINES_MAX: usize = 6;
@@ -87,6 +88,151 @@ pub struct Entry {
     /// The facts filed, short.
     pub text: String,
     pub at: f64,
+    // One source per visible " ; " piece on the main self page only. Nothing survives the queue.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sources: Vec<Source>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+enum Source {
+    // The full USER.md key, hashed before the Carnet can reshape, split or clip the text.
+    Memory(String),
+    Independent,
+    // Old news.json had just the line and its last update time.
+    Legacy(f64),
+}
+
+fn memory_id(key: &str) -> String {
+    hex::encode(Sha256::digest(key.as_bytes()))
+}
+
+const JOIN: &str = " ; ";
+
+impl Entry {
+    fn on_self(&self) -> bool {
+        self.part == Part::Main.as_str() && is_self(&self.path)
+    }
+
+    fn sources(&self) -> Vec<Source> {
+        let count = self.text.split(JOIN).count();
+        if self.sources.len() == count {
+            self.sources.clone()
+        } else {
+            vec![Source::Legacy(self.at); count]
+        }
+    }
+
+    fn merge(&mut self, old: Entry) {
+        if self.text != old.text {
+            if self.on_self() {
+                let room = TEXT_MAX.saturating_sub(tk::chars(&self.text) + JOIN.len());
+                let tail = tk::head(&old.text, room);
+                if !tail.is_empty() {
+                    self.sources.extend(old.sources().into_iter().take(tail.split(JOIN).count()));
+                    self.text.push_str(JOIN);
+                    self.text.push_str(tail);
+                }
+            } else {
+                self.text = tk::head(&format!("{}{JOIN}{}", self.text, old.text), TEXT_MAX).to_string();
+            }
+        } else if self.on_self() {
+            // An independent notification with identical wording must survive a memory removal.
+            for (source, previous) in self.sources.iter_mut().zip(old.sources()) {
+                if previous == Source::Independent {
+                    *source = previous;
+                }
+            }
+        }
+        if old.by != self.by && !old.by.is_empty() {
+            self.by = format!("{}, {}", self.by, old.by);
+        }
+    }
+}
+
+/// Existing removal markers only. An old line has no provenance: check complete facts on
+/// the main self page (or the clipped tail), never a word in the middle or a later notification.
+struct Withdrawn<'a> {
+    keys: BTreeMap<&'a str, f64>,
+    ids: HashSet<String>,
+    live: &'a [shared_memory::Common],
+}
+
+impl<'a> Withdrawn<'a> {
+    fn new(state: &'a shared_memory::Stored) -> Self {
+        let keys: BTreeMap<_, _> =
+            state.removed.iter().filter(|(k, _)| !k.is_empty()).map(|(k, t)| (k.as_str(), *t)).collect();
+        let ids = keys.keys().map(|k| memory_id(k)).collect();
+        Self { keys, ids, live: &state.common }
+    }
+
+    fn legacy(&self, piece: &str, at: f64, clipped: bool) -> bool {
+        let k = shared_memory::key(piece);
+        if self.keys.get(k.as_str()).is_some_and(|t| *t >= at) {
+            return true;
+        }
+        // Only the last piece of a full line can have been cut by the old bridge. Require
+        // a substantial, unique prefix, and never guess between a removed and a live value.
+        if !clipped || tk::chars(&k) < 16 {
+            return false;
+        }
+        let mut candidates = self.keys.iter().filter(|(key, when)| **when >= at && key.starts_with(&k));
+        candidates.next().is_some()
+            && candidates.next().is_none()
+            && !self.live.iter().any(|c| shared_memory::key(&c.text).starts_with(&k))
+    }
+
+    fn filter(&self, entries: &mut Vec<Entry>) -> bool {
+        let mut changed = false;
+        entries.retain_mut(|entry| {
+            if !entry.on_self() {
+                return true;
+            }
+            let mut kept = Vec::new();
+            let mut sources = Vec::new();
+            let mut cut = false;
+            let full = tk::chars(&entry.text) == TEXT_MAX;
+            let mut pieces = entry.text.split(JOIN).zip(entry.sources()).peekable();
+            while let Some((piece, source)) = pieces.next() {
+                let gone = match &source {
+                    Source::Independent => false,
+                    Source::Memory(id) => self.ids.contains(id),
+                    Source::Legacy(at) => self.legacy(piece, *at, full && pieces.peek().is_none()),
+                };
+                if gone {
+                    cut = true;
+                } else {
+                    kept.push(piece);
+                    sources.push(source);
+                }
+            }
+            if cut {
+                changed = true;
+                entry.text = kept.join(JOIN);
+                entry.sources = sources;
+            }
+            !cut || !entry.text.is_empty()
+        });
+        changed
+    }
+}
+
+/// Called under the shared memory lock. Leave the queue untouched if nothing matched.
+pub(crate) fn withdraw(config: &Config, state: &shared_memory::Stored) {
+    if state.removed.is_empty() || !path(config).exists() {
+        return;
+    }
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut stored = load(config);
+    let withdrawn = Withdrawn::new(state);
+    let mut changed = false;
+    for entries in stored.agents.values_mut() {
+        changed |= withdrawn.filter(entries);
+    }
+    if changed {
+        if let Err(err) = save(config, &stored) {
+            tracing::warn!(error = %err, "Carnet news not withdrawn");
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -368,6 +514,35 @@ pub fn queue(
     text: &str,
     now: f64,
 ) -> Vec<String> {
+    queue_from(config, writer, part, path, title, extra, text, now, Source::Independent)
+}
+
+pub(crate) fn queue_memory(config: &Config, writer: &str, written: &super::Written, key: &str, now: f64) {
+    queue_from(
+        config,
+        writer,
+        Part::Main,
+        &written.path,
+        &written.title,
+        "",
+        &written.added.join(JOIN),
+        now,
+        Source::Memory(memory_id(key)),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn queue_from(
+    config: &Config,
+    writer: &str,
+    part: Part,
+    path: &str,
+    title: &str,
+    extra: &str,
+    text: &str,
+    now: f64,
+    source: Source,
+) -> Vec<String> {
     let text = tk::squeeze(text);
     if text.is_empty() || path.is_empty() {
         return Vec::new();
@@ -380,12 +555,14 @@ pub fn queue(
         return Vec::new();
     }
     let by = config.agent(Some(writer)).map(|a| a.display_name.clone()).unwrap_or_else(|| writer.to_string());
+    let text = tk::head(&text, TEXT_MAX);
     let entry = Entry {
         part: part.as_str().into(),
         path: path.to_string(),
         by,
         writer: writer.to_string(),
-        text: tk::head(&text, TEXT_MAX).to_string(),
+        text: text.to_string(),
+        sources: if part == Part::Main && is_self(path) { vec![source; text.split(JOIN).count()] } else { Vec::new() },
         at: now,
     };
     let done = change(config, |stored| {
@@ -397,13 +574,7 @@ pub fn queue(
             let mut new = entry.clone();
             if let Some(i) = list.iter().position(|e| e.path == entry.path && e.part == entry.part) {
                 // one line per page: the newer facts first, the older ones after while they fit
-                let old = list.remove(i);
-                if old.text != new.text {
-                    new.text = tk::head(&format!("{} ; {}", new.text, old.text), TEXT_MAX).to_string();
-                }
-                if old.by != new.by && !old.by.is_empty() {
-                    new.by = format!("{}, {}", new.by, old.by);
-                }
+                new.merge(list.remove(i));
             }
             list.push(new);
             let extra = list.len().saturating_sub(QUEUED_MAX);
@@ -505,11 +676,19 @@ pub fn take(config: &Config, agent: &str, now: f64) -> Option<String> {
         return None;
     }
     let health = super::health_agent(config, agent);
-    let kept: Vec<Entry> = entries
+    let mut kept: Vec<Entry> = entries
         .into_iter()
         .filter(|e| now - e.at < KEPT_SECONDS)
         .filter(|e| health || e.part != Part::Health.as_str())
         .collect();
+    // A previous bridge or failed queue write may have left these pending. change() released
+    // the news lock before we wait for a concurrent sync.
+    if kept.iter().any(|e| e.on_self() && !e.sources().iter().all(|s| *s == Source::Independent)) {
+        let state = shared_memory::state_for_news(config);
+        if !state.removed.is_empty() {
+            Withdrawn::new(&state).filter(&mut kept);
+        }
+    }
     // what the agent is given of the Carnet, in the journal of reads (reads.rs, `how: news`)
     let pages: Vec<(Part, String)> = kept.iter().map(|e| (Part::parse(&e.part), e.path.clone())).collect();
     super::reads::log_news(config, agent, &pages);

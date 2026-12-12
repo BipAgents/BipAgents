@@ -31,7 +31,7 @@
 //!   person for an edit in the app), and queued as « Nouvelles du Carnet » (notebook/news.rs) for the other agents:
 //!   Hermes takes a USER.md change into its system prompt at the night's refresh (patch 0023: the day's copy, a
 //!   turn note tells the agent what changed since), the news line reaches the ongoing ones at once. A removal
-//!   is not mirrored (the page keeps its history; the person corrects it there);
+//!   withdraws the pending news only (the page keeps its history; the person corrects it there);
 //! - **« Toi » → USER.md** (the real-day bench, 2026-10-29: told « je déménage à Nantes », GLM and DeepSeek filed it in
 //!   the Carnet with notebook_write, never with Hermes' memory tool, so the common memory never saw it): a fact that
 //!   appears on the person's « Toi » page (the main part only: the private health part is never read) joins the
@@ -765,6 +765,12 @@ pub fn common_texts(config: &Config) -> Vec<String> {
     load(config).common.into_iter().map(|c| c.text).collect()
 }
 
+/// After detaching news, wait for any ongoing round before deciding what can still be sent.
+pub(crate) fn state_for_news(config: &Config) -> Stored {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load(config)
+}
+
 /// « Oublie ça » (notebook/forget.rs): the common entries `matches` takes out, and every trace of them in the bridge's
 /// records (the removed keys, each agent's last entries and given keys, the « Toi » page's: they are folded texts, so
 /// none may stay); the caller takes them out of the files, and the common memory's next round (`sync`) never takes
@@ -833,6 +839,9 @@ pub fn sync(config: &Config, now: f64, edited: Option<&str>) -> usize {
         }
         take_toi(&mut stored, &read_toi(config), now);
         let round = plan_edited(&mut stored, &members, &current, now, edited);
+        // Withdraw before updating the recipients or committing the new state. An interrupted
+        // round can replay the removal without leaving a stale notification behind.
+        notebook::news::withdraw(config, &stored);
         for (agent, keys) in &round.left {
             clean_left(config, agent, keys);
         }
@@ -1021,21 +1030,19 @@ fn privacy_pass(config: &Config, stored: &mut Stored, members: &[Member]) {
 
 /// An entry learnt by `agent`, on the person's « Toi » page and in the other agents' news.
 fn mirror(config: &Config, agent: &str, entry: &str, by_person: bool, now: f64) {
+    // Same lock order as notebook::forget. A later sync can win the gap after save:
+    // never publish its predecessor (even if the same key was since learnt again).
+    let _notebook = notebook::lock();
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !load(config).common.iter().any(|c| c.at == now && c.by == agent && c.text == entry) {
+        return;
+    }
     let who = if by_person { Who::you(config) } else { Who::agent(config, agent) };
     let me = notebook::words(&notebook::language(config)).me;
     let fact = tk::squeeze(&entry.replace('\n', " "));
-    match notebook::note(config, Part::Main, "self", me, "", &[fact], &[], "", "", &who) {
+    match notebook::note_locked(config, Part::Main, "self", me, "", &[fact], &[], "", "", &who) {
         Ok(written) if !written.added.is_empty() => {
-            notebook::news::queue(
-                config,
-                agent,
-                Part::Main,
-                &written.path,
-                &written.title,
-                "",
-                &written.added.join(" ; "),
-                now,
-            );
+            notebook::news::queue_memory(config, agent, &written, &key(entry), now);
         }
         Ok(_) => {}
         Err(err) => tracing::warn!(agent = %agent, error = %err, "shared memory entry not filed in the Carnet"),
@@ -1606,6 +1613,206 @@ mod tests {
         sync_if_changed(&config);
         assert!(!soul(&config, "coach").contains(crate::souls::SHARED_MEMORY_START));
         assert!(soul(&config, "budget").contains(crate::souls::SHARED_MEMORY_RULE));
+    }
+
+    mod carnet_news {
+        use super::*;
+        use crate::notebook::news;
+        use std::fs;
+
+        const BASE: &str = "Fixture Nebula";
+        const OLD: &str = "Orbite ZQ741";
+        const NEXT: &str = "Orbite ZQ742";
+
+        fn queue_file(config: &Config) -> PathBuf {
+            notebook::root(config).join("news.json")
+        }
+
+        fn learn(config: &Config, entry: &str, now: f64) {
+            let path = user_md(config, "budget");
+            fs::write(&path, BASE).unwrap();
+            sync(config, now - 2.0, None);
+            fs::write(&path, [BASE, entry].join(DELIMITER)).unwrap();
+            sync(config, now - 1.0, None);
+            assert!(fs::read_to_string(user_md(config, "coach")).unwrap().contains(entry));
+            assert_eq!(news::pending(config, "coach", now), 1);
+        }
+
+        // Same write and sync as PUT /agents/{id}/memory/user, without a server.
+        fn edit(config: &Config, entries: &[&str], now: f64) {
+            let folder = crate::agents_admin::profile_folder(config, config.agent(Some("budget")).unwrap());
+            memory_edit::write_entries(&folder, "user", &entries.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+                .unwrap();
+            sync(config, now, Some("budget"));
+        }
+
+        fn turn(config: &Config) -> String {
+            crate::dates::now::stamped(config, config.agent(Some("coach")).unwrap(), "Fixture message")
+        }
+
+        #[test]
+        fn app_removal_keeps_the_page_history_and_other_news_in_the_actual_turn() {
+            let (_dir, config) = place();
+            let now = py::time_time();
+            let w = notebook::words(&notebook::language(&config));
+            notebook::note(
+                &config,
+                Part::Main,
+                "self",
+                w.me,
+                "",
+                &["Note humaine QX81".into()],
+                &[],
+                "",
+                "",
+                &Who::you(&config),
+            )
+            .unwrap();
+            learn(&config, OLD, now);
+            let page = || notebook::read_page_text(&config, Part::Main, &w.self_path()).unwrap();
+            let log = notebook::root(&config).join("history/log.jsonl");
+            let (before, history) = (page(), fs::read(&log).unwrap());
+            assert!(before.contains(OLD) && before.contains("QX81"));
+            news::queue(&config, "budget", Part::Main, &w.self_path(), w.me, "", "Festival QX82", now);
+            edit(&config, &[BASE], now);
+            assert_eq!(page(), before);
+            assert_eq!(fs::read(&log).unwrap(), history);
+            assert!(!fs::read_to_string(user_md(&config, "coach")).unwrap().contains(OLD));
+            let queued = fs::read_to_string(queue_file(&config)).unwrap();
+            let text = turn(&config);
+            assert!(text.contains(news::OPEN) && text.contains("Festival QX82") && text.ends_with("Fixture message"));
+            assert!(!text.contains(OLD), "removed memory still in Coach's turn");
+            assert!(!queued.contains(OLD), "removed memory still on disk");
+            assert!(!turn(&config).contains(news::OPEN));
+            assert!(news::take(&config, "quotidien", now).is_some_and(|n| n.contains("QX82") && !n.contains(OLD)));
+        }
+
+        #[test]
+        fn replacement_from_agent_or_app_announces_only_the_new_value() {
+            for app in [false, true] {
+                let (_dir, config) = place();
+                let now = py::time_time();
+                learn(&config, OLD, now);
+                if app {
+                    edit(&config, &[BASE, NEXT], now);
+                } else {
+                    fs::write(user_md(&config, "budget"), [BASE, NEXT].join(DELIMITER)).unwrap();
+                    sync(&config, now, None);
+                }
+                assert_eq!(sync(&config, now + 1.0, None), 0);
+                let text = turn(&config);
+                assert!(text.contains(NEXT) && !text.contains(OLD));
+                assert_eq!(text.matches(NEXT).count(), 1);
+                assert!(news::take(&config, "coach", now + 2.0).is_none());
+            }
+        }
+
+        #[test]
+        fn agent_removes_short_fact_but_keeps_similar_fact_and_unrelated_page() {
+            let (_dir, mut config) = place();
+            config.agents.get_mut("coach").unwrap().category = Some("home".into());
+            learn(&config, "Q7", 3.0);
+            let path = user_md(&config, "budget");
+            fs::write(&path, [BASE, "Q7", "Q71"].join(DELIMITER)).unwrap();
+            sync(&config, 4.0, None);
+            news::queue(&config, "budget", Part::Main, "Domaines/Maison.md", "Maison", "", "Q7", 5.0);
+            fs::write(&path, [BASE, "Q71"].join(DELIMITER)).unwrap();
+            sync(&config, 6.0, None);
+            let text = news::take(&config, "coach", 7.0).unwrap();
+            assert!(text.contains("« Q71 »"));
+            assert!(!text.contains(" ; Q7"));
+            assert!(text.contains("« Q7 » (Domaines/Maison)"));
+            assert!(news::take(&config, "sante", 7.0).is_some_and(|n| n.contains("Q71")));
+        }
+
+        #[test]
+        fn mixed_line_keeps_independent_identical_words_and_clipped_unicode_stays_with_its_source() {
+            let (_dir, config) = place();
+            let fact = format!("ZQ711 ; Étoile {}", "é".repeat(170));
+            learn(&config, &fact, 3.0);
+            let w = notebook::words(&notebook::language(&config));
+            news::queue(&config, "budget", Part::Main, &w.self_path(), w.me, "", "ZQ711 ; QX83", 3.0);
+            edit(&config, &[BASE], 4.0);
+            let text = news::take(&config, "coach", 5.0).unwrap();
+            assert!(text.contains("« ZQ711 ; QX83 »") && !text.contains("Étoile"));
+            assert_eq!(text.matches("ZQ711").count(), 1);
+        }
+
+        #[test]
+        fn legacy_long_entry_clipped_in_a_mixed_line_is_still_identifiable_on_removal() {
+            let (_dir, config) = place();
+            let fact = format!("ZQ901 {}", "é".repeat(165));
+            learn(&config, &fact, 3.0);
+            let mixed = format!("Festival ZX01 ; {fact}");
+            let legacy = serde_json::json!({"agents": {"coach": [{
+                "part": "main", "path": "Toi.md", "writer": "budget", "by": "Budget",
+                "text": tk::head(&mixed, news::TEXT_MAX), "at": 2.0
+            }]}});
+            fs::write(queue_file(&config), legacy.to_string()).unwrap();
+            edit(&config, &[BASE], 4.0);
+            let text = news::take(&config, "coach", 5.0).unwrap();
+            assert!(text.contains("« Festival ZX01 »") && !text.contains("ZQ901"));
+        }
+
+        #[test]
+        fn legacy_queue_is_filtered_before_the_first_sync_and_on_replay() {
+            let (_dir, config) = place();
+            let now = py::time_time();
+            learn(&config, OLD, now);
+            edit(&config, &[BASE], now);
+            let entry = serde_json::json!({
+                "part": "main", "path": "Toi.md", "by": "Budget",
+                "text": "QX91 ; Orbite ZQ741 ; Orbite ZQ7410", "at": now - 1.0
+            });
+            let mut other = entry.clone();
+            other["path"] = serde_json::json!("Domaines/Maison.md");
+            let mut later = entry.clone();
+            later["at"] = serde_json::json!(now + 5.0);
+            let saved = serde_json::json!({"agents": {
+                "coach": [entry.clone(), other], "quotidien": [entry], "sante": [later]
+            }});
+            fs::write(queue_file(&config), saved.to_string()).unwrap();
+            let text = turn(&config);
+            assert!(text.contains("« QX91 ; Orbite ZQ7410 » (Toi)"));
+            assert!(text.contains("« QX91 ; Orbite ZQ741 ; Orbite ZQ7410 » (Domaines/Maison)"));
+            sync(&config, now + 6.0, None);
+            let once = fs::read(queue_file(&config)).unwrap();
+            sync(&config, now + 7.0, None);
+            assert_eq!(fs::read(queue_file(&config)).unwrap(), once);
+            assert!(news::take(&config, "quotidien", now + 8.0).unwrap().contains("« QX91 ; Orbite ZQ7410 »"));
+            assert!(news::take(&config, "sante", now + 8.0).unwrap().contains(" ; Orbite ZQ741 ; "));
+        }
+
+        #[test]
+        fn late_mirror_cannot_queue_a_fact_after_a_concurrent_removal() {
+            let (_dir, config) = place();
+            // Suspend the add just before mirror, as if a second sync won the race.
+            let members = circle(&config);
+            let mut stored = Stored::default();
+            plan(&mut stored, &members, &files(&[("budget", &[BASE])]), 1.0);
+            let pending = plan(&mut stored, &members, &files(&[("budget", &[BASE, OLD])]), 2.0);
+            plan(&mut stored, &members, &files(&[("budget", &[BASE])]), 3.0);
+            save(&config, &stored).unwrap();
+            assert_eq!(pending.learnt.len(), 1);
+            for (agent, text) in pending.learnt {
+                mirror(&config, &agent, &text, false, 2.0);
+            }
+            assert_eq!(news::pending(&config, "coach", 4.0), 0);
+        }
+
+        #[test]
+        fn without_removal_the_queue_and_cached_round_stay_unchanged() {
+            let (_dir, config) = place();
+            learn(&config, OLD, py::time_time());
+            let before = fs::read(queue_file(&config)).unwrap();
+            sync_if_changed(&config);
+            let print = fingerprint(&config, circle(&config));
+            assert_eq!(sync_if_changed(&config), 0);
+            assert_eq!(fingerprint(&config, circle(&config)), print);
+            assert_eq!(fs::read(queue_file(&config)).unwrap(), before);
+            assert!(turn(&config).contains(OLD));
+            assert!(!turn(&config).contains(OLD));
+        }
     }
 
     #[test]
