@@ -64,6 +64,7 @@ pub(super) fn bridge(db: &Connection) -> rusqlite::Result<()> {
         "notifications",
         "outbox",
         "lab_requests",
+        "lab_dispatch",
         "lab_deletions",
     ] {
         for (event, owners, expected) in [
