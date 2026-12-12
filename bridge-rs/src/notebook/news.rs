@@ -91,6 +91,9 @@ pub struct Entry {
     // One source per visible " ; " piece on the main self page only. Nothing survives the queue.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sources: Vec<Source>,
+    // A previous withdrawal shortened a full legacy line, leaving its original tail in place.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    legacy_full_tail: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -128,6 +131,7 @@ impl Entry {
                 let room = TEXT_MAX.saturating_sub(tk::chars(&self.text) + JOIN.len());
                 let tail = tk::head(&old.text, room);
                 if !tail.is_empty() {
+                    self.legacy_full_tail = old.legacy_full_tail && tail == old.text.as_str();
                     self.sources.extend(old.sources().into_iter().take(tail.split(JOIN).count()));
                     self.text.push_str(JOIN);
                     self.text.push_str(tail);
@@ -190,17 +194,20 @@ impl<'a> Withdrawn<'a> {
             let mut kept = Vec::new();
             let mut sources = Vec::new();
             let mut cut = false;
-            let full = tk::chars(&entry.text) == TEXT_MAX;
+            let full = entry.legacy_full_tail || tk::chars(&entry.text) == TEXT_MAX;
+            let mut keep_tail = false;
             let mut pieces = entry.text.split(JOIN).zip(entry.sources()).peekable();
             while let Some((piece, source)) = pieces.next() {
+                let tail = full && pieces.peek().is_none();
                 let gone = match &source {
                     Source::Independent => false,
                     Source::Memory(id) => self.ids.contains(id),
-                    Source::Legacy(at) => self.legacy(piece, *at, full && pieces.peek().is_none()),
+                    Source::Legacy(at) => self.legacy(piece, *at, tail),
                 };
                 if gone {
                     cut = true;
                 } else {
+                    keep_tail |= tail && matches!(source, Source::Legacy(_));
                     kept.push(piece);
                     sources.push(source);
                 }
@@ -209,6 +216,7 @@ impl<'a> Withdrawn<'a> {
                 changed = true;
                 entry.text = kept.join(JOIN);
                 entry.sources = sources;
+                entry.legacy_full_tail = keep_tail;
             }
             !cut || !entry.text.is_empty()
         });
@@ -562,6 +570,7 @@ fn queue_from(
         by,
         writer: writer.to_string(),
         text: text.to_string(),
+        legacy_full_tail: false,
         sources: if part == Part::Main && is_self(path) { vec![source; text.split(JOIN).count()] } else { Vec::new() },
         at: now,
     };
@@ -746,6 +755,48 @@ mod tests {
             ("maison", "Maison", Some("home")),
             ("comptes", "Mes comptes", None),
         ])
+    }
+
+    #[test]
+    fn legacy_full_tail_still_matches_after_a_first_withdrawal_reload_and_merge() {
+        let (_dir, config) = team();
+        let fact = format!("ZQ901 {}", "é".repeat(165));
+        let full = format!("ZQ101 ; Festival ; {fact}");
+        let line = tk::head(&full, TEXT_MAX);
+        let tail = line.rsplit_once(JOIN).unwrap().1;
+        let old = serde_json::json!({"agents": {"coach": [{
+            "part": "main", "path": "Toi.md", "by": "Budget", "text": line, "at": 1.0
+        }]}});
+        save(&config, &serde_json::from_value(old).unwrap()).unwrap();
+        let mut state = shared_memory::Stored::default();
+        state.removed.push(("zq101".into(), 2.0));
+        withdraw(&config, &state);
+        assert_eq!(load(&config).agents["coach"][0].text, format!("Festival ; {tail}"));
+        // A new, independent piece also fits without cutting the tail again.
+        queue(&config, "budget", Part::Main, "Toi.md", "Toi", "", "QX", 3.0);
+        state.removed.push((shared_memory::key(&fact), 4.0));
+        withdraw(&config, &state);
+        assert_eq!(load(&config).agents["coach"][0].text, "QX ; Festival");
+        let text = take(&config, "coach", 5.0).unwrap();
+        assert!(text.contains("« QX ; Festival »") && !text.contains("ZQ901"));
+    }
+
+    #[test]
+    fn legacy_tail_requires_an_old_enough_unique_prefix_with_no_live_match() {
+        let prefix = "motif commun zq901";
+        let mut state = shared_memory::Stored::default();
+        state.removed.push((format!("{prefix} alpha"), 2.0));
+        let matches = |s: &shared_memory::Stored, text, at, full| Withdrawn::new(s).legacy(text, at, full);
+        assert!(matches(&state, prefix, 1.0, true));
+        assert!(!matches(&state, prefix, 3.0, true));
+        assert!(!matches(&state, prefix, 1.0, false));
+        assert!(!matches(&state, "motif commun", 1.0, true));
+        let text = format!("{prefix} beta");
+        state.common.push(shared_memory::Common { text: text.clone(), by: "budget".into(), at: 1.0 });
+        assert!(!matches(&state, prefix, 1.0, true));
+        state.common.clear();
+        state.removed.push((text, 2.0));
+        assert!(!matches(&state, prefix, 1.0, true));
     }
 
     #[test]
