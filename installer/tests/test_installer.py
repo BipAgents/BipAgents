@@ -451,6 +451,7 @@ def test_an_existing_hermes_keeps_its_settings(monkeypatch, tmp_path, capsys):
     agents' keys are added, and the app reaches the main profile at the gateway's root."""
     from bipinstall import __main__ as cli
     from bipinstall import existing
+    monkeypatch.setenv("LC_ALL", "C.UTF-8")  # This test checks the English installer messages.
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
     _existing_hermes(tmp_path)
