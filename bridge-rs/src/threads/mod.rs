@@ -32,6 +32,7 @@ pub mod follow;
 mod instant;
 pub(crate) mod lab;
 pub(crate) mod lab_clock;
+mod lab_history;
 pub mod layout;
 pub mod long_texts;
 pub mod send;

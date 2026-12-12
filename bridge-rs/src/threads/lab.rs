@@ -1,12 +1,13 @@
 //! One private native conversation on a synthetic lab account. No new public API or
 //! storage on a normal bridge. The app always gets the server's canonical layout.
+use indexmap::IndexMap;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
-use super::{lab_clock, send, text, Thread};
+use super::{lab_clock, lab_history, send, text, Thread};
 use crate::app::AppState;
 use crate::config::AgentConfig;
 use crate::store::{iso, utcnow, Store};
@@ -186,11 +187,33 @@ impl Receipt {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Snapshot {
-    rows: BTreeMap<String, String>,
+    // Retain server order with the existing hashes, without storing keys twice.
+    rows: IndexMap<String, String>,
     page: String,
     history: String,
+    proof: Option<lab_history::Proof>,
+    history_cursor: String,
     zone: String,
     deleted_through: i64,
+}
+
+impl Snapshot {
+    fn continues(&self, old: &Self, tip: &Value) -> bool {
+        let (Some(new), Some(prior)) = (&self.proof, &old.proof) else { return false };
+        if self.zone != old.zone || self.deleted_through != old.deleted_through {
+            return false;
+        }
+        if new == prior {
+            return self.page == old.page && self.rows == old.rows && self.history == old.history;
+        }
+        let Some(n) = new.appended(prior, tip) else { return false };
+        // Require an exact join, including the layout of every surviving line.
+        let Some(kept) = self.rows.len().checked_sub(n) else { return false };
+        kept > 0
+            && self.rows.len() == (old.rows.len() + n).min(80)
+            && self.rows.iter().take(kept).eq(old.rows.iter().skip(old.rows.len().saturating_sub(kept)))
+            && self.rows.keys().skip(kept).all(|id| !old.rows.contains_key(id))
+    }
 }
 
 pub(super) async fn changes(
@@ -234,7 +257,7 @@ fn sync(
     // row contents already participate in the comparison through Snapshot.rows.
     let items = answer["items"].take();
     let mut order = Vec::new();
-    let mut rows = BTreeMap::new();
+    let mut rows = IndexMap::new();
     let mut bytes = Vec::new();
     for item in items.as_array().ok_or_else(|| anyhow::anyhow!("timeline missing items"))? {
         let id = item["id"].as_str().ok_or_else(|| anyhow::anyhow!("missing item id"))?.to_owned();
@@ -250,25 +273,35 @@ fn sync(
         params![agent, thread],
         |r| r.get(0),
     )?;
-    let snapshot = serde_json::to_string(&Snapshot {
+    let cursor = || uuid::Uuid::new_v4().simple().to_string();
+    let mut snapshot = Snapshot {
+        history_cursor: digest(cursor()),
+        proof: stamp.proof,
         rows: rows.clone(),
         page,
         history,
         zone: zone.to_owned(),
         deleted_through: latest_deleted,
-    })?;
-    let cursor = || uuid::Uuid::new_v4().simple().to_string();
+    };
     let mut token = cursor();
     let mut old: Option<Snapshot> = None;
     if let Some(generation) = active {
         let last:Option<(i64,String,String)>=tx.query_row("SELECT revision,sync_cursor,snapshot FROM lab_windows WHERE agent=? AND thread_id=? AND generation=? ORDER BY revision DESC LIMIT 1",params![agent,thread,generation],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-        if let Some((_, known, _)) = last.as_ref().filter(|(_, _, s)| s == &snapshot) {
+        // A checkpoint is canonical across readers. A stale or foreign since
+        // must never choose which history cursor the next reader will get.
+        if let Some(previous) = last.as_ref().and_then(|(_, _, s)| serde_json::from_str::<Snapshot>(s).ok()) {
+            if snapshot.continues(&previous, &answer["thread"]["tip"]) {
+                snapshot.history_cursor = previous.history_cursor;
+            }
+        }
+        let encoded = serde_json::to_string(&snapshot)?;
+        if let Some((_, known, _)) = last.as_ref().filter(|(_, _, s)| s == &encoded) {
             token = known.clone();
         } else {
             let version = last.map_or(1, |(n, _, _)| n + 1);
             tx.execute(
                 "INSERT INTO lab_windows(agent,thread_id,generation,revision,sync_cursor,snapshot) VALUES(?,?,?,?,?,?)",
-                params![agent, thread, generation, version, token, snapshot],
+                params![agent, thread, generation, version, token, encoded],
             )?;
             tx.execute(
                 "DELETE FROM lab_windows WHERE agent=? AND thread_id=? AND (generation<>? OR revision<=?)",
@@ -283,7 +316,9 @@ fn sync(
                     |r| r.get(0),
                 )
                 .optional()?;
-            old = previous.and_then(|s| serde_json::from_str::<Snapshot>(&s).ok()).filter(|s| s.zone == zone);
+            old = previous.and_then(|s| serde_json::from_str::<Snapshot>(&s).ok()).filter(|s| {
+                s.zone == zone && !matches!((&s.proof, &snapshot.proof), (Some(a), Some(b)) if a.scope != b.scope)
+            });
         }
     }
     let mut deleted = Vec::new();
@@ -304,6 +339,7 @@ fn sync(
                 removed.push(id.clone());
             }
         }
+        removed.sort_unstable(); // Preserve the previous BTreeMap enumeration on the wire.
         answer["items"].as_array_mut().unwrap().retain(|i| {
             let id = i["id"].as_str().unwrap();
             rows.get(id) != previous.rows.get(id)
@@ -313,7 +349,7 @@ fn sync(
     answer["thread"]["read_only"] = json!(active.is_none());
     answer["reset"] = json!(old.is_none());
     answer["sync_cursor"] = json!(token);
-    answer["history_cursor"] = json!(digest(format!("history:{token}")));
+    answer["history_cursor"] = json!(snapshot.history_cursor);
     answer["window"] = json!({"first":order.first(),"last":order.last()});
     answer["order"] = json!(order);
     answer["removed"] = json!(removed);
@@ -474,5 +510,48 @@ pub(crate) async fn finish_upload(store: &Store, owner: &str, id: &str, stored: 
         Ok(())
     } else {
         Err(locked())
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    fn window(first: i64, changes: i64) -> Snapshot {
+        let order: Vec<_> = (first..first + 80).map(|id| id.to_string()).collect();
+        Snapshot {
+            rows: order.iter().map(|id| (id.clone(), digest(id))).collect(),
+            page: first.to_string(),
+            history: changes.to_string(),
+            proof: serde_json::from_value(json!({
+                "scope":"owner", "observer":[1,20,7], "appends":first, "counts":first,
+                "tick":2*first+changes, "session":"s"
+            }))
+            .unwrap(),
+            history_cursor: "marker".into(),
+            zone: "UTC".into(),
+            deleted_through: 0,
+        }
+    }
+
+    #[test]
+    fn history_needs_both_a_join_and_a_write_proof() {
+        let old: Snapshot = serde_json::from_slice(&serde_json::to_vec(&window(1, 0)).unwrap()).unwrap();
+        let tip = json!("s");
+        assert!(window(1, 0).continues(&old, &tip));
+        assert!(window(2, 0).continues(&old, &tip));
+        assert!(window(4, 0).continues(&old, &tip));
+        assert!(!window(2, 1).continues(&old, &tip));
+        assert!(!window(2, 2).continues(&old, &tip));
+        assert!(!window(2, 0).continues(&old, &json!("another")));
+        let mut next = window(2, 0);
+        next.rows.swap_indices(0, 1);
+        assert!(!next.continues(&old, &tip));
+        next.rows.swap_indices(0, 1);
+        next.rows.insert("2".into(), "edited".into());
+        assert!(!next.continues(&old, &tip));
+        let mut unknown = window(1, 0);
+        unknown.proof = None;
+        assert!(!unknown.continues(&old, &tip));
     }
 }
