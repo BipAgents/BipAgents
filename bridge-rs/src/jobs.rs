@@ -299,6 +299,13 @@ pub(crate) fn stopped_on_disk(job: &Dict) -> bool {
 
 /// Whether `job` or any ancestor in its `launched.job` chain was stopped by the person on disk or in the hub.
 pub(crate) fn task_stopped(hub: Option<&Arc<RunHub>>, config: &crate::config::Config, job: &Dict) -> bool {
+    stopped_in_chain(hub, config, job, false).unwrap_or(true)
+}
+
+// Only delivery requires a complete chain. A failed read must not conceal a stopped parent.
+fn stopped_in_chain(
+    hub: Option<&Arc<RunHub>>, config: &crate::config::Config, job: &Dict, strict: bool,
+) -> anyhow::Result<bool> {
     let run_stop = |agent: &str, run: &str| {
         !run.is_empty()
             && hub
@@ -309,14 +316,12 @@ pub(crate) fn task_stopped(hub: Option<&Arc<RunHub>>, config: &crate::config::Co
     let mut cur = Some(job.clone());
     while let Some(j) = cur {
         let id = tk::str_or_empty(j.get("id"));
-        if !id.is_empty() && !seen.insert(id) {
-            break;
-        }
-        if seen.len() > 32 {
-            break;
+        if (!id.is_empty() && !seen.insert(id)) || seen.len() > 32 {
+            // A cycle or an overlong chain cannot authorize delivery.
+            return Ok(strict);
         }
         if stopped_on_disk(&j) || run_stop(&agent_of(&j), &tk::str_or_empty(j.get("run_id"))) {
-            return true;
+            return Ok(true);
         }
         let launched = j.get("launched");
         if let (Some(la), Some(lr)) = (
@@ -324,13 +329,21 @@ pub(crate) fn task_stopped(hub: Option<&Arc<RunHub>>, config: &crate::config::Co
             launched.and_then(|l| l.get("run")).and_then(Value::as_str),
         ) {
             if run_stop(la, lr) {
-                return true;
+                return Ok(true);
             }
         }
-        let parent_id = launched.and_then(|l| l.get("job")).and_then(Value::as_str).filter(|s| !s.is_empty());
-        cur = parent_id.and_then(|pid| load(config, pid));
+        let parent = launched.and_then(|l| l.get("job")).filter(|v| !v.is_null());
+        cur = match parent {
+            Some(value) if strict => {
+                let Some(pid) = value.as_str() else { return Ok(true) };
+                let Some(parent) = result_file(config, pid)? else { return Ok(true) };
+                Some(parent)
+            }
+            Some(value) => value.as_str().filter(|s| !s.is_empty()).and_then(|pid| load(config, pid)),
+            None => None,
+        };
     }
-    false
+    Ok(false)
 }
 
 /// The background task this MCP tool call comes from: by its followed `run_id`, else by `CALL_SESSION`
@@ -3052,16 +3065,43 @@ fn task_result_key(id: &str, runs: i64) -> String {
     if runs > 1 { format!("{id}:{runs}") } else { id.to_owned() }
 }
 
-/// Recheck the task file when publishing a delayed native delivery. A later
-/// run of the same task has its own work key and must keep its own result.
-pub(crate) fn current_result(p: &crate::background_turn::Pipeline, agent: &str, key: &str) -> bool {
+// A bad identity is final. A missing file alone proves no deletion. Propagate
+// read and decode failures so an unclaimed alert can be checked again.
+fn result_file(config: &crate::config::Config, id: &str) -> anyhow::Result<Option<Dict>> {
+    use anyhow::Context;
+    let Ok(path) = path_of(config, id) else { return Ok(None) };
+    let text = tk::read_text(&path).context("task result unavailable")?;
+    let Value::Object(job) = serde_json::from_str(&text).context("unreadable task result")? else {
+        anyhow::bail!("expected a task object");
+    };
+    if job.get("id").and_then(Value::as_str) != Some(id)
+        || job.get("launched").is_some_and(|v| !v.is_null() && !v.is_object())
+        || job.get("reason").and_then(Value::as_str) == Some(STOPPED_REASON)
+    {
+        return Ok(None);
+    }
+    Ok(Some(job))
+}
+
+/// Recheck the exact task occurrence before publishing or claiming its alert.
+pub(crate) fn current_result(p: &Pipeline, agent: &str, key: &str, generation: i64) -> anyhow::Result<bool> {
+    let (id, runs) = match key.split_once(':') {
+        None => (key, 1),
+        Some((id, suffix)) => {
+            let Ok(runs) = suffix.parse::<i64>() else { return Ok(false) };
+            if task_result_key(id, runs) != key {
+                return Ok(false);
+            }
+            (id, runs)
+        }
+    };
     let config = p.config.get();
-    let id = key.split_once(':').map_or(key, |(id, _)| id);
-    let Some(job) = load(&config, id) else { return false };
-    agent_of(&job) == agent
-        && task_result_key(id, int_of(job.get("runs"))) == key
+    let Some(job) = result_file(&config, id)? else { return Ok(false) };
+    Ok(job.get("agent").and_then(Value::as_str) == Some(agent)
+        && result_generation(&job) == Some(generation)
+        && job.get("runs").and_then(Value::as_i64) == Some(runs)
         && matches!(state_of(&job).as_str(), "done" | "failed")
-        && !task_stopped(p.hub.as_ref(), &config, &job)
+        && !stopped_in_chain(p.hub.as_ref(), &config, &job, true)?)
 }
 
 /// How long after its end a task never told is still told after a restart (`resume_following`).

@@ -5741,6 +5741,7 @@ async fn assert_unstored_delivery(place: &ReplyPlace, run: String, end: Value) {
 }
 
 include!("lab_delivery_tests.rs");
+include!("lab_task_alert_tests.rs");
 
 #[test]
 fn model_usage_keeps_session_and_model_totals_in_sync() {
