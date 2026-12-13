@@ -2976,6 +2976,7 @@ fn reminder(config: &Config, offer: &Offer, origin: Option<&str>) -> Result<Stri
     );
     match crate::routines::add_said(config, &made) {
         Ok(()) => {
+            super::remember_reminder(config, &made).map_err(|_| NotDone::Uncertain)?;
             tracing::info!(target: "bipbridge::offers", agent = %offer.agent, offer = %offer.id, routine = %made.id, "reminder set");
             Ok(made.id)
         }
@@ -3184,9 +3185,13 @@ async fn turn(state: &AppState, agent: &AgentConfig, offer: &Offer, place: &crat
 /// such moment). Unasked: the daily caps hold it (not placed, logged); « Initiative » off, or a kind it can't do any
 /// more: not placed.
 pub async fn at_moment(state: &AppState, agent: &AgentConfig, r: &crate::routines::Routine) -> Option<String> {
-    let plan_id = r.plan.as_deref().filter(|p| !p.is_empty())?;
     let config = state.config();
-    let plan = super::get(&config, plan_id)?;
+    // None would fall back to saying the words. A lost authorization never does.
+    let plan = match super::authorized_plan(&config, r) {
+        Ok(Some(plan)) => plan,
+        Ok(None) => return None,
+        Err(()) => return Some("plan moment withheld".into()),
+    };
     let spec = plan.moments.iter().find(|m| m.routine.as_deref() == Some(r.id.as_str()))?.offer.clone()?;
     if !crate::agent_proactive::proposes(&config, &agent.name) {
         tracing::info!(target: "bipbridge::offers", agent = %agent.name, plan = %plan.id, "moment's offer not placed: Initiative off");

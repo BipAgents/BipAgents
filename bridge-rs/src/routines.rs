@@ -368,12 +368,13 @@ pub(crate) fn insert(config: &Config, routines: Vec<Routine>) -> io::Result<()> 
 
 /// A previous unconfirmed rename may have left these moments visible and the plan waiting.
 /// Do not create a second batch on another answer.
-pub(crate) fn insert_plan(config: &Config, plan: &str, routines: Vec<Routine>) -> io::Result<()> {
-    if routines.is_empty() {
-        return Ok(());
-    }
+pub(crate) fn insert_plan(
+    config: &Config, plan: &str, routines: Vec<Routine>, separate_reminder: impl Fn(&Routine) -> bool,
+) -> io::Result<()> {
+    // Even skipping every moment must not accept a previous, unconfirmed batch.
+    // An empty insertion on first use leaves the missing registry untouched.
     change_saved(config, true, |b| {
-        if b.routines.iter().any(|r| r.plan.as_deref() == Some(plan)) {
+        if b.routines.iter().any(|r| r.plan.as_deref() == Some(plan) && !separate_reminder(r)) {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "plan routines already present"));
         }
         b.routines.extend(routines);
@@ -1854,6 +1855,12 @@ pub async fn scheduler(state: AppState) {
             continue;
         };
         for r in book.routines {
+            // An unconfirmed plan batch must not enter recovery, skip or run.
+            if (book.attempts.contains_key(&r.id) || clock_start(&r, now).is_some())
+                && !crate::plans::moment_allowed(&config, &r)
+            {
+                continue;
+            }
             // A consumed occurrence may have no next deadline at all. Never
             // let the clock overwrite its session while checking the receipt.
             if crate::threads::lab::enabled() && book.attempts.contains_key(&r.id) {
@@ -1972,7 +1979,7 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
     let Ok(book) = existing(&config) else { return };
     let pending = book.attempts.contains_key(id);
     let Some(r) = book.routines.into_iter().find(|r| r.id == id) else { return };
-    if moved.as_ref().is_some_and(|(owner, _)| r.agent != *owner) {
+    if moved.as_ref().is_some_and(|(owner, _)| r.agent != *owner) || !crate::plans::moment_ready(&config, &r) {
         return;
     }
     if r.awaits_start {
@@ -2026,7 +2033,7 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
     // advancing the durable clock would repeat the same effect next tick.
     let claimed = try_change(&config, |book| {
         let Some(x) = book.routines.iter_mut().find(|x| x.id == id) else { return false };
-        if *x != r || (pilot && book.attempts.contains_key(id)) {
+        if *x != r || (pilot && book.attempts.contains_key(id)) || !crate::plans::moment_allowed(&config, x) {
             return false;
         }
         if !retry {

@@ -43,6 +43,8 @@
 //!
 //! No Python counterpart.
 
+use std::collections::BTreeMap;
+use std::io;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -266,6 +268,25 @@ pub struct Store {
     /// The agents whose first plan card was shown (its line on where to set its suggestions).
     #[serde(default)]
     pub hinted: Vec<String>,
+    /// Durable before changing routines.json. Never infer a previous shift from the card's
+    /// times: the person may have edited a routine, or an offer may have been postponed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    moving: BTreeMap<String, PendingMove>,
+    /// An offer's own « Oui » can set a separate reminder even while the plan waits.
+    /// Keep its grouping in routines.json, but remember which decision authorized it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    reminders: BTreeMap<String, (String, String)>,
+}
+
+type Clocks = BTreeMap<String, (f64, Option<f64>)>;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct PendingMove {
+    event: EventRef,
+    /// The registry can already reflect an earlier, unconfirmed move of this event.
+    registry_start: f64,
+    target: f64,
+    before: Clocks,
 }
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -276,28 +297,95 @@ fn path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join("plans.json")
 }
 
+fn read_store(config: &Config) -> io::Result<Store> {
+    let file = path(config);
+    match std::fs::symlink_metadata(&file) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Store::default()),
+        Err(e) => return Err(e),
+        Ok(m) if !m.is_file() => return Err(io::Error::other("invalid plans file")),
+        Ok(_) => {}
+    }
+    let text = std::fs::read_to_string(file)?;
+    if !text.trim_start().starts_with('{') {
+        return Err(io::Error::other("invalid plans document"));
+    }
+    serde_json::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
 pub fn load(config: &Config) -> Store {
-    std::fs::read_to_string(path(config)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    read_store(config).unwrap_or_default()
+}
+
+fn separate_reminder(store: &Store, r: &crate::routines::Routine) -> bool {
+    store.reminders.get(&r.id).is_some_and(|(agent, plan)| agent == &r.agent && Some(plan) == r.plan.as_ref())
+}
+
+fn remember_reminder(config: &Config, r: &crate::routines::Routine) -> io::Result<()> {
+    let Some(plan) = &r.plan else { return Ok(()) };
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = read_store(config)?;
+    let book = crate::routines::existing(config)?;
+    if !book.routines.contains(r) {
+        return Err(io::Error::other("reminder changed"));
+    }
+    store.reminders.retain(|id, _| book.routines.iter().any(|r| &r.id == id));
+    store.reminders.insert(r.id.clone(), (r.agent.clone(), plan.clone()));
+    save_held(config, store)
+}
+
+/// This read may run under the registry lock. Never acquire the plans lock here:
+/// writers take plans first, then routines. The plan file is replaced atomically.
+/// Ok(None) is a separately approved reminder. Err withholds both offer and speech.
+fn authorized_plan(config: &Config, r: &crate::routines::Routine) -> Result<Option<Plan>, ()> {
+    let Some(id) = &r.plan else { return Ok(None) };
+    let store = read_store(config).map_err(|_| ())?;
+    if separate_reminder(&store, r) {
+        return Ok(None);
+    }
+    if store.moving.contains_key(id) {
+        return Err(());
+    }
+    let mut plans = store.plans.into_iter().filter(|p| &p.id == id);
+    let p = plans.next().ok_or(())?;
+    if plans.next().is_some() || p.state != SET || p.agent != r.agent || !p.routines.contains(&r.id) {
+        return Err(());
+    }
+    Ok(Some(p))
+}
+
+pub(crate) fn moment_allowed(config: &Config, r: &crate::routines::Routine) -> bool {
+    authorized_plan(config, r).is_ok()
+}
+
+/// A visible SET (or the removal of a move record) can itself come from an
+/// unconfirmed plans.json rename. Require its directory barrier before starting.
+pub(crate) fn moment_ready(config: &Config, r: &crate::routines::Routine) -> bool {
+    r.plan.is_none() || (moment_allowed(config, r)
+        && std::fs::File::open(config.data_dir()).and_then(|dir| dir.sync_all()).is_ok())
 }
 
 /// Read, change, write (0600), under one lock; what is older than its keeping dropped.
-pub fn change<T>(config: &Config, f: impl FnOnce(&mut Store) -> T) -> T {
+fn try_change<T>(config: &Config, f: impl FnOnce(&mut Store) -> T) -> io::Result<T> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut store = load(config);
+    let mut store = read_store(config)?;
     let out = f(&mut store);
-    save_held(config, store);
-    out
+    save_held(config, store)?;
+    Ok(out)
 }
 
-fn save_held(config: &Config, mut store: Store) {
+pub fn change<T: Default>(config: &Config, f: impl FnOnce(&mut Store) -> T) -> T {
+    try_change(config, f).unwrap_or_else(|e| {
+        tracing::warn!(file = %path(config).display(), error = %e, "plans not saved");
+        T::default()
+    })
+}
+
+fn save_held(config: &Config, mut store: Store) -> io::Result<()> {
     let now = py::time_time();
     store.declined.retain(|d| now - d.at < DECLINED_DAYS * 86400.0);
     store.made.retain(|m| now - m.at < 2.0 * 86400.0);
-    let file = path(config);
-    let body = serde_json::to_string_pretty(&store).unwrap_or_default();
-    if let Err(e) = crate::profile_files::write_atomic_with(&file, body.as_bytes(), 0o600) {
-        tracing::warn!(file = %file.display(), error = %e, "plans not saved");
-    }
+    let body = serde_json::to_vec_pretty(&store).map_err(io::Error::other)?;
+    crate::profile_files::write_registry(&path(config), &body)
 }
 
 pub fn get(config: &Config, id: &str) -> Option<Plan> {
@@ -1546,7 +1634,7 @@ async fn leg_minutes(config: &Config, home: Option<&str>, leg: &Leg) -> Result<u
 /// « Prévoir » to a plan with routes from home: each one timed now (the home's address to the geocoder, then its
 /// coordinates to the router) and written into the waiting plan; those not timed (the home gone from « Coordonnées »,
 /// not found, no way) returned (their moment id and place): left out, said in one line.
-async fn time_legs(state: &AppState, config: &Config, plan: &Plan, skip: &[String], lang: &str) -> Vec<(String, String)> {
+async fn time_legs(state: &AppState, config: &Config, plan: &Plan, skip: &[String], lang: &str) -> io::Result<Vec<(String, String)>> {
     let legs: Vec<(String, Leg)> = plan
         .moments
         .iter()
@@ -1554,7 +1642,7 @@ async fn time_legs(state: &AppState, config: &Config, plan: &Plan, skip: &[Strin
         .filter_map(|m| m.leg.clone().map(|l| (m.id.clone(), l)))
         .collect();
     if legs.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let home = if legs.iter().all(|(_, l)| l.from.is_some()) { None } else { home_address(state, config, &plan.agent) };
     let mut timed = Vec::new();
@@ -1568,15 +1656,15 @@ async fn time_legs(state: &AppState, config: &Config, plan: &Plan, skip: &[Strin
             }
         }
     }
-    change(config, |store| {
+    try_change(config, |store| {
         let Some(p) = store.plans.iter_mut().find(|p| p.id == plan.id && p.state == WAITING) else { return };
         for (id, at, words) in &timed {
             if let Some(m) = p.moments.iter_mut().find(|m| &m.id == id) {
                 (m.at, m.what, m.say, m.leg) = (*at, words.clone(), words.clone(), None);
             }
         }
-    });
-    failed
+    })?;
+    Ok(failed)
 }
 
 /// The first mailbox `agent` reads (an e-mail trigger's).
@@ -1689,7 +1777,7 @@ pub async fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict, asked
     plan.asked = asked;
     // unasked: its offers' cards count with the plans' (one waiting, the day's caps)
     let offered = offers::load(&config);
-    let made = change(&config, |store| {
+    let made = try_change(&config, |store| {
         if let Some(why) = refused(store, &plan, run, person, now) {
             return Err(why);
         }
@@ -1707,8 +1795,9 @@ pub async fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict, asked
         Ok(plan.clone())
     });
     let plan = match made {
-        Ok(plan) => plan,
-        Err(why) => return refusal(&why),
+        Ok(Ok(plan)) => plan,
+        Ok(Err(why)) => return refusal(&why),
+        Err(_) => return refusal("Plan storage unconfirmed. Check the waiting cards before trying again."),
     };
     if granted {
         sources::use_grant(&config, &agent.name);
@@ -1770,7 +1859,7 @@ pub async fn approve(state: &AppState, agent: &AgentConfig, id: &str, choice: &s
     let mut skip = skip.to_vec();
     // a route from home: timed now, never before « Prévoir » (R1)
     let untimed = match (&waiting, yes) {
-        (Some(plan), true) => time_legs(state, &config, plan, &skip, lang).await,
+        (Some(plan), true) => time_legs(state, &config, plan, &skip, lang).await.map_err(crate::routines::storage_http)?,
         _ => Vec::new(),
     };
     skip.extend(untimed.iter().map(|(id, _)| id.clone()));
@@ -1813,48 +1902,52 @@ fn try_answer(
     config: &Config, agent: &str, id: &str, yes: bool, skip: &[String], origin: &str, now: f64,
 ) -> std::io::Result<Option<Answer>> {
     // Serialize competing answers. Prepare all the moments in a single registry write before
-    // accepting the plan or installing its watch. A failure leaves the waiting card alone.
-    let (plan, offered, kept, passed) = {
+    // accepting the plan or installing its watch. A registry error leaves the card waiting.
+    let (plan, kept, passed) = {
         let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut store = load(config);
+        let mut store = read_store(config)?;
         let Some(at) = store.plans.iter().position(|p| p.agent == agent && p.id == id && p.state == WAITING) else {
             return Ok(None);
         };
         if !yes {
             let plan = store.plans.remove(at);
+            discard_waiting(config, &plan)?;
             store.declined.push(Print { agent: plan.agent.clone(), print: print_of(&plan.agent, &plan.title), at: now });
-            save_held(config, store);
+            save_held(config, store)?;
             drop(guard);
             offers::withdraw_plan(config, &plan.id);
             tracing::info!(target: "bipbridge::plans", agent, plan = id, "plan declined");
             return Ok(Some(Answer::Declined));
         }
+        store.plans[at].origin = origin.to_string();
+        let (ids, offered, kept, passed) = set_up(config, &store, &store.plans[at], skip, now)?;
         let plan = &mut store.plans[at];
-        plan.origin = origin.to_string();
-        let (ids, offered, kept, passed) = set_up(config, plan, skip, now)?;
         plan.state = SET.into();
         plan.routines = ids;
+        // Publish the authorization, the offer links and the end together. A clock reader
+        // must never see an approved offer as plain words between two plan saves.
+        plan.ends = match &plan.repeat {
+            Some(r) => first_midnight(r, crate::routines::zone(config)) + f64::from(r.weeks) * 7.0 * 86400.0 + END_AFTER_SECONDS,
+            None => plan.moments.iter().map(|m| m.at).fold(0.0, f64::max) + END_AFTER_SECONDS,
+        };
+        for (moment, routine) in offered {
+            if let Some(m) = plan.moments.iter_mut().find(|m| m.id == moment) {
+                m.routine = Some(routine);
+            }
+        }
         let accepted = plan.clone();
-        save_held(config, store);
-        (accepted, offered, kept, passed)
+        save_held(config, store)?;
+        (accepted, kept, passed)
     };
     let trigger = (!plan.watch.is_empty()).then(|| watch_trigger(config, &plan)).flatten();
     let of = plan.moments.len();
-    let ends = match &plan.repeat {
-        Some(r) => first_midnight(r, crate::routines::zone(config)) + f64::from(r.weeks) * 7.0 * 86400.0 + END_AFTER_SECONDS,
-        None => plan.moments.iter().map(|m| m.at).fold(0.0, f64::max) + END_AFTER_SECONDS,
-    };
-    change(config, |store| {
-        if let Some(p) = store.plans.iter_mut().find(|p| p.id == plan.id) {
-            p.trigger = trigger.clone();
-            p.ends = ends;
-            for (moment, routine) in &offered {
-                if let Some(m) = p.moments.iter_mut().find(|m| &m.id == moment) {
-                    m.routine = Some(routine.clone());
-                }
+    if trigger.is_some() {
+        change(config, |store| {
+            if let Some(p) = store.plans.iter_mut().find(|p| p.id == plan.id) {
+                p.trigger = trigger.clone();
             }
-        }
-    });
+        });
+    }
     let watch = (!plan.watch.is_empty()).then_some(trigger.is_some());
     tracing::info!(target: "bipbridge::plans", agent, plan = id, kept, passed, ?watch, "plan set");
     Ok(Some(Answer::Set { kept, of, passed, watch }))
@@ -1863,7 +1956,7 @@ fn try_answer(
 /// Routine ids, links for moments that offer, and the counts kept and passed.
 type SetUp = (Vec<String>, Vec<(String, String)>, usize, usize);
 
-fn set_up(config: &Config, plan: &Plan, skip: &[String], now: f64) -> std::io::Result<SetUp> {
+fn set_up(config: &Config, store: &Store, plan: &Plan, skip: &[String], now: f64) -> std::io::Result<SetUp> {
     let mut routines = Vec::new();
     let mut offered = Vec::new();
     let (mut kept, mut passed) = (0, 0);
@@ -1876,7 +1969,7 @@ fn set_up(config: &Config, plan: &Plan, skip: &[String], now: f64) -> std::io::R
         if let Some(r) = &plan.repeat {
             let after = first_midnight(r, crate::routines::zone(config)).max(now) - 1.0;
             for (expr, runs) in habit_schedules(r, approx_shift(&plan.id)) {
-                let made = crate::routines::said(
+                let mut made = crate::routines::said(
                     config,
                     &plan.agent,
                     &name,
@@ -1888,6 +1981,7 @@ fn set_up(config: &Config, plan: &Plan, skip: &[String], now: f64) -> std::io::R
                     Some(runs),
                     after,
                 );
+                made.id.insert_str(0, MOMENT_PREFIX);
                 routines.push(made);
             }
             kept += 1;
@@ -1900,7 +1994,7 @@ fn set_up(config: &Config, plan: &Plan, skip: &[String], now: f64) -> std::io::R
         // a moment that offers: its routine carries its line on the card, its card placed at its time
         // (plans/offers.rs `at_moment`), never a turn
         let words = if m.offer.is_some() { &m.what } else { &m.say };
-        let made = crate::routines::said(
+        let mut made = crate::routines::said(
             config,
             &plan.agent,
             &name,
@@ -1912,6 +2006,7 @@ fn set_up(config: &Config, plan: &Plan, skip: &[String], now: f64) -> std::io::R
             Some(1),
             now,
         );
+        made.id.insert_str(0, MOMENT_PREFIX);
         if m.offer.is_some() {
             offered.push((m.id.clone(), made.id.clone()));
         }
@@ -1919,7 +2014,7 @@ fn set_up(config: &Config, plan: &Plan, skip: &[String], now: f64) -> std::io::R
         kept += 1;
     }
     let ids = routines.iter().map(|r| r.id.clone()).collect();
-    crate::routines::insert_plan(config, &plan.id, routines)?;
+    crate::routines::insert_plan(config, &plan.id, routines, |r| separate_reminder(store, r))?;
     Ok((ids, offered, kept, passed))
 }
 
@@ -1953,20 +2048,48 @@ fn watch_trigger(config: &Config, plan: &Plan) -> Option<String> {
     }
 }
 
+// Only a batch we created may be discarded automatically. An older unlisted
+// routine might equally be a separately accepted reminder. Withhold it, never erase it.
+const MOMENT_PREFIX: &str = "moment-";
+
+/// A waiting plan has no saved routine ids. Only remove its own batch, including
+/// moments left visible by an earlier failed answer. Absence is normal before the first yes.
+fn discard_waiting(config: &Config, plan: &Plan) -> io::Result<()> {
+    let ours = |r: &crate::routines::Routine| {
+        r.id.starts_with(MOMENT_PREFIX) && r.agent == plan.agent && r.plan.as_ref() == Some(&plan.id)
+    };
+    if !crate::routines::try_load(config)?.is_some_and(|b| b.routines.iter().any(ours)) {
+        return Ok(());
+    }
+    crate::routines::change(config, |book| {
+        let ids: Vec<_> = book.routines.iter().filter(|r| ours(r)).map(|r| r.id.clone()).collect();
+        book.routines.retain(|r| !ours(r));
+        book.attempts.retain(|id, _| !ids.contains(id));
+    })
+}
+
 /// A plan gone, however (its event cancelled, its end, « Initiative » off): its routines, its trigger and its offers
 /// still waiting with it (review R5), counted for nothing.
 fn remove(config: &Config, plan: &Plan) -> bool {
-    if !plan.routines.is_empty() && crate::routines::change(config, |book| {
+    let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(mut store) = read_store(config) else { return false };
+    let Some(at) = store.plans.iter().position(|p| p == plan) else { return false };
+    if plan.state == WAITING {
+        if discard_waiting(config, plan).is_err() { return false }
+    } else if !plan.routines.is_empty() && crate::routines::change(config, |book| {
         book.routines.retain(|r| !plan.routines.contains(&r.id));
         book.attempts.retain(|id, _| !plan.routines.contains(id));
     }).is_err() {
         return false;
     }
+    store.plans.remove(at);
+    store.moving.remove(&plan.id);
+    if save_held(config, store).is_err() { return false }
+    drop(guard);
     offers::withdraw_plan(config, &plan.id);
     if let Some(t) = &plan.trigger {
         crate::triggers::remove(config, t);
     }
-    change(config, |store| store.plans.retain(|p| p.id != plan.id));
     true
 }
 
@@ -2093,30 +2216,118 @@ thread_local! {
     static FAIL_SHIFT_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The plan's moments moved by `delta` (its routines with them), its event's start now `start`.
-fn shift(config: &Config, plan: &Plan, start: f64, delta: f64) -> std::io::Result<()> {
+fn clocks(book: &crate::routines::Book, plan: &Plan) -> io::Result<Clocks> {
+    let mut clocks = Clocks::new();
+    for r in book.routines.iter().filter(|r| plan.routines.contains(&r.id)) {
+        if r.agent != plan.agent || r.plan.as_ref() != Some(&plan.id) {
+            return Err(io::Error::other("plan routine ownership changed"));
+        }
+        // Cron habits and routines already deleted by the person do not move.
+        if book.routines.iter().filter(|other| other.id == r.id).count() != 1 {
+            return Err(io::Error::other("duplicate plan routine"));
+        }
+        if let crate::routines::Schedule::Once { at } = r.schedule {
+            clocks.insert(r.id.clone(), (at, r.next_run));
+        }
+    }
+    Ok(clocks)
+}
+
+impl PendingMove {
+    fn after(&self) -> Clocks {
+        let delta = self.target - self.registry_start;
+        self.before.iter().map(|(id, &(at, next))| (id.clone(), (at + delta, next.map(|t| t + delta)))).collect()
+    }
+}
+
+/// Compare the entire batch before touching any clock, under the registry lock.
+/// A replay with the exact target visible only needs the directory sync barrier.
+fn move_clocks(config: &Config, plan: &Plan, pending: &PendingMove) -> io::Result<()> {
+    let after = pending.after();
     #[cfg(test)]
     if FAIL_SHIFT_SYNC.replace(false) {
         crate::profile_files::FAIL_FOLDER_SYNC.set(true);
     }
-    crate::routines::shift_moments(config, &plan.routines, delta)?;
-    change(config, |store| {
-        if let Some(p) = store.plans.iter_mut().find(|p| p.id == plan.id) {
-            for m in p.moments.iter_mut() {
-                m.at += delta;
-                if let Some(leg) = m.leg.as_mut() {
-                    leg.arrive += delta;
-                }
-            }
-            if let Some(e) = p.event.as_mut() {
-                e.start = start;
-            }
-            if p.ends > 0.0 {
-                p.ends += delta;
+    let already_visible = crate::routines::change(config, |book| -> io::Result<bool> {
+        let current = clocks(book, plan)?;
+        if current == after {
+            return Ok(true);
+        }
+        if current != pending.before {
+            return Err(io::Error::other("plan clocks changed during move"));
+        }
+        for r in &mut book.routines {
+            if let Some(&(at, next)) = after.get(&r.id) {
+                r.schedule = crate::routines::Schedule::Once { at };
+                r.next_run = next;
             }
         }
-    });
+        Ok(false)
+    })??;
+    if already_visible {
+        std::fs::File::open(config.data_dir())?.sync_all()?;
+    }
     Ok(())
+}
+
+/// Only a fresh, fully confirmed move may announce itself. A replay repairs the
+/// plan silently. Neither a stale calendar reader nor an ambiguous batch can add a delta.
+fn shift(config: &Config, plan: &Plan, start: f64, delta: f64) -> io::Result<bool> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = read_store(config)?;
+    let index = store.plans.iter().position(|p| p == plan).ok_or_else(|| io::Error::other("stale plan"))?;
+    let event = plan.event.as_ref().ok_or_else(|| io::Error::other("missing event"))?;
+    if !start.is_finite() || !delta.is_finite() || start - event.start != delta || delta == 0.0 {
+        return Err(io::Error::other("invalid event move"));
+    }
+    let previous = store.moving.remove(&plan.id);
+    let fresh = previous.is_none();
+    if !plan.routines.is_empty() {
+        let current = clocks(&crate::routines::existing(config)?, plan)?;
+        let mut registry_start = event.start;
+        if let Some(pending) = previous {
+            if pending.event != *event {
+                return Err(io::Error::other("event changed during move"));
+            }
+            registry_start = if current == pending.after() {
+                // Confirm this basis before replacing its proof for a different destination.
+                if start != pending.target {
+                    std::fs::File::open(config.data_dir())?.sync_all()?;
+                }
+                pending.target
+            } else if current == pending.before {
+                pending.registry_start
+            } else {
+                return Err(io::Error::other("uncertain plan clocks"));
+            };
+        }
+        if !current.is_empty() {
+            let pending = PendingMove { event: event.clone(), registry_start, target: start, before: current };
+            // Keep the original proof until the registry rename is confirmed. For the same
+            // target after a visible rename, no write to either file precedes that barrier.
+            if registry_start != start {
+                store.moving.insert(plan.id.clone(), pending.clone());
+                save_held(config, store.clone())?;
+                store.moving.remove(&plan.id);
+            }
+            move_clocks(config, plan, &pending)?;
+        }
+    }
+    let p = &mut store.plans[index];
+    for m in &mut p.moments {
+        m.at += delta;
+        if let Some(leg) = m.leg.as_mut() {
+            leg.arrive += delta;
+        }
+    }
+    if let Some(e) = p.event.as_mut() {
+        e.start = start;
+    }
+    if p.ends > 0.0 {
+        p.ends += delta;
+    }
+    save_held(config, store)?;
+    Ok(fresh)
 }
 
 /// One look: plans at their end, cards whose moments all passed, the phone events moved or cancelled.
@@ -2192,7 +2403,7 @@ async fn apply_news(state: &AppState, plan: &Plan, news: EventNews, person: Tz) 
     match news {
         EventNews::Same => {}
         EventNews::Moved { start, delta } => {
-            if shift(&config, plan, start, delta).is_err() { return }
+            if !matches!(shift(&config, plan, start, delta), Ok(true)) { return }
             tracing::info!(target: "bipbridge::plans", plan = %plan.id, delta, "plan's event moved");
             if plan.state == SET {
                 tell(state, plan, moved_line(lang, &plan.title, start, person)).await;

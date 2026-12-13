@@ -1936,3 +1936,21 @@ fn the_done_line_is_in_the_answer_and_kept_with_the_decision() {
 /// bridge writes the event anyway. The wait, the phone's included, ends well before, with room for a slow network
 /// (checked when the tests build).
 const _: () = assert!(CARD_WAIT_SECONDS + 5 <= 15 && (PHONE_WAIT_SECONDS as u64) < CARD_WAIT_SECONDS);
+
+#[test]
+fn confirmation_separately_accepted_reminder_survives_plan_decline() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(dir.path());
+    let plan = plan_of("p1", crate::plans::WAITING, now());
+    crate::plans::change(&config, |s| s.plans.push(plan.clone()));
+    let mut offer = read("reminder", "Dentiste");
+    offer.plan = Some(plan.id.clone());
+    let id = reminder(&config, &offer, None).unwrap();
+    let r = crate::routines::get(&config, &id).unwrap();
+    assert_eq!(r.plan, offer.plan);
+    assert!(crate::plans::moment_ready(&config, &r));
+    assert!(matches!(crate::plans::answer(&config, "vie", &plan.id, false, &[], "", now()),
+        Some(crate::plans::Answer::Declined)));
+    assert_eq!(crate::routines::get(&config, &id).unwrap(), r);
+    assert!(crate::plans::moment_ready(&config, &r));
+}
