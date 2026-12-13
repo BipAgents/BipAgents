@@ -171,3 +171,90 @@ async fn outlook_cursor_waits_for_the_plan_registry_then_queues_headers_once() {
     assert!(t.pending[0].text.is_empty());
     assert!(!graph.lock().unwrap().requests.iter().any(|r| r.1.ends_with("/messages/gate")));
 }
+
+#[tokio::test]
+async fn outlook_body_failure_retries_filters_and_rules_without_blocking_another_inbox() {
+    use bipbridge::{outlook, outlook_watch, triggers};
+    let (url, graph) = fake_graph().await;
+    let second = add_second(&graph);
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_for(dir.path(), &url, true);
+    let app = common::TestApp::new(config.clone());
+    let (k, v) = auth();
+    let h = [(k, v.as_str())];
+    for code in ["good", "second"] {
+        assert_eq!(connect(&app, &h, code).await.0, 200);
+    }
+    let watch = |account: &str| {
+        let fields = serde_json::from_value(json!({
+            "name":account, "prompt":"Check", "kind":"mail",
+            "mail":{"account":account, "from":"shop.example", "words":"voucher"}
+        })).unwrap();
+        triggers::create(&config, "coach", &fields, "person").unwrap().id
+    };
+    let first_id = watch("outlook-1");
+    let other_id = watch("outlook-2");
+    let rules = json!({"rules":[{
+        "id":"body", "agent":"coach", "account":"outlook-1", "folder":"INBOX",
+        "matcher":{"from":"offers@shop.example"}, "mark_read":true
+    }]});
+    let mail = std::path::PathBuf::from(config.data_dir()).join("mail");
+    std::fs::create_dir_all(&mail).unwrap();
+    std::fs::write(mail.join("rules.json"), rules.to_string()).unwrap();
+    let first_cursor = || {
+        let bytes = outlook::read_file(&config, "watch.json").unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["1"].clone()
+    };
+    let state = &app.app.state;
+    assert_eq!(outlook_watch::watched(&config), [1, 2]);
+    assert_eq!(outlook_watch::look(state).await, 0);
+    let before = first_cursor();
+    assert_eq!(before["seen"], json!(["m1"]));
+
+    // Fixed timestamps put one accepted event before the 503. Only the body carries the keyword.
+    let insert = |box_: &Shared, id: &str, minute: u8, sender: &str, body: &str| {
+        let m = message(id, "inbox-id", ("Shop", sender), id, "2026-11-22", json!({
+            "receivedDateTime":format!("2026-11-22T08:{minute:02}:00Z"),
+            "body":{"contentType":"text","content":body}
+        }));
+        box_.lock().unwrap().messages.insert(id.into(), m);
+    };
+    insert(&graph, "first", 0, "news@shop.example", "Voucher A");
+    insert(&graph, "retry", 1, "offers@shop.example", "Voucher B");
+    insert(&graph, "empty", 2, "news@shop.example", "");
+    insert(&graph, "outside", 3, "news@other.example", "Voucher C");
+    insert(&second, "other", 0, "news@shop.example", "Voucher D");
+    graph.lock().unwrap().unavailable_body = Some("retry".into());
+    let reads = || graph.lock().unwrap().requests.iter()
+        .filter(|r| r.0 == "GET" && r.1.ends_with("/messages/retry")).count();
+
+    let result = outlook_watch::look_at(&config, 1).await;
+    assert_eq!(reads(), 1);
+    assert_eq!(first_cursor(), before);
+    assert!(result.is_err());
+    let prefix = triggers::get(&config, &first_id).unwrap();
+    assert_eq!((prefix.events_total, prefix.pending.len()), (1, 1));
+    assert_eq!(prefix.pending[0].text, "Voucher A");
+    assert_eq!(outlook_watch::look(state).await, 1);
+    assert_eq!(reads(), 2);
+    assert_eq!(first_cursor(), before);
+    assert_eq!(triggers::get(&config, &first_id).unwrap(), prefix);
+    let other = triggers::get(&config, &other_id).unwrap();
+    assert_eq!((other.events_total, other.pending.len()), (1, 1));
+    assert_eq!(other.pending[0].text, "Voucher D");
+    assert!(writes(&graph).is_empty());
+
+    graph.lock().unwrap().unavailable_body = None;
+    assert_eq!(outlook_watch::look(state).await, 4);
+    assert_eq!(first_cursor()["after"], "2026-11-22T08:03:00Z");
+    assert_eq!(outlook_watch::look(state).await, 0);
+    assert_eq!(reads(), 3);
+    let stored = triggers::get(&config, &first_id).unwrap();
+    assert_eq!((stored.events_total, stored.pending.len()), (2, 2));
+    assert_eq!(stored.pending[0], prefix.pending[0]);
+    assert_eq!(stored.pending[1].message_id, "<retry@example>");
+    assert_eq!(stored.pending[1].text, "Voucher B");
+    assert_eq!(triggers::get(&config, &other_id).unwrap(), other);
+    assert_eq!(writes(&graph).len(), 1);
+    assert_eq!(graph.lock().unwrap().messages["retry"]["isRead"], true);
+}
