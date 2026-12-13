@@ -436,6 +436,10 @@ mod tests {
 
     /// A small IMAP server with IDLE: one message at first, a second told while idling.
     fn serve(one_batch: bool) -> (u16, std::sync::mpsc::Sender<()>) {
+        serve_batch(one_batch, None)
+    }
+
+    fn serve_batch(one_batch: bool, rules: Option<std::sync::mpsc::Sender<String>>) -> (u16, std::sync::mpsc::Sender<()>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, rx) = std::sync::mpsc::channel::<()>();
@@ -444,6 +448,9 @@ mod tests {
             sock.write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE] ready\r\n").unwrap();
             let mut reader = BufReader::new(sock.try_clone().unwrap());
             let mut messages: Vec<(u64, String)> = vec![(7, "Message-ID: <a@x>\r\nFrom: x@flytap.com\r\nSubject: un\r\n\r\nUn".into())];
+            if rules.is_some() {
+                messages.push((8, "Message-ID: <b@x>\r\nFrom: x@flytap.com\r\nSubject: deux\r\n\r\nDeux".into()));
+            }
             loop {
                 let mut line = String::new();
                 if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -455,7 +462,7 @@ mod tests {
                 if upper.starts_with("CAPABILITY") {
                     sock.write_all(b"* CAPABILITY IMAP4rev1 IDLE\r\n").unwrap();
                 } else if upper.starts_with("EXAMINE") {
-                    sock.write_all(b"* 1 EXISTS\r\n* OK [UIDVALIDITY 3] ok\r\n").unwrap();
+                    sock.write_all(format!("* {} EXISTS\r\n* OK [UIDVALIDITY 3] ok\r\n", messages.len()).as_bytes()).unwrap();
                 } else if upper.starts_with("UID FETCH * (UID)") {
                     sock.write_all(b"* 1 FETCH (UID 7)\r\n").unwrap();
                 } else if upper.starts_with("UID SEARCH UID") {
@@ -465,6 +472,9 @@ mod tests {
                         uids.push(messages.last().unwrap().0.to_string()); // `n:*` always gives the last one
                     }
                     sock.write_all(format!("* SEARCH {}\r\n", uids.join(" ")).as_bytes()).unwrap();
+                } else if upper.starts_with("UID FETCH") && upper.contains("RFC822.SIZE") {
+                    // Record the header set requested for filing. No message is moved by the fake server.
+                    rules.as_ref().unwrap().send(rest.split_whitespace().nth(2).unwrap().to_string()).unwrap();
                 } else if upper.starts_with("UID FETCH") {
                     let uid: u64 = rest.split_whitespace().nth(2).unwrap().parse().unwrap();
                     let raw = &messages.iter().find(|m| m.0 == uid).unwrap().1;
@@ -498,6 +508,44 @@ mod tests {
             }
         });
         (port, tx)
+    }
+
+    #[test]
+    fn imap_rule_headers_keep_the_first_uid_when_the_second_offer_fails() {
+        use crate::plans::watch_tests::{accepted, FAIL_WATCH_SYNC_ON};
+        for check in [4, 5] { // second message: reading the watch, then confirming it under the writer lock
+            let (_dir, config, _plan, t) = accepted();
+            let shared = crate::config::SharedConfig::new(config.clone());
+            let mail = PathBuf::from(config.data_dir()).join("mail");
+            std::fs::create_dir_all(&mail).unwrap();
+            let rules = json!({"rules":[{"id":"r","agent":"vie","account":"a","folder":"INBOX"}]});
+            std::fs::write(mail.join("rules.json"), rules.to_string()).unwrap();
+            assert!(crate::mail_rules::has_rules(&config, "a"));
+            save_cursor(&config, "a", &Cursor { validity: 3, last_uid: 6 });
+            let run = || {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (port, _news) = serve_batch(true, Some(tx));
+                let account = serde_json::from_value(json!({
+                    "host":"127.0.0.1", "port":port, "starttls":true, "username":"test", "password":"test"
+                })).unwrap();
+                let result = session(&shared, "a", &account, &AtomicBool::new(false));
+                (result, rx.try_iter().collect::<Vec<_>>())
+            };
+            FAIL_WATCH_SYNC_ON.set(check);
+            let (result, headers) = run();
+            assert!(matches!(result, Ended::Failed(_)));
+            assert_eq!(FAIL_WATCH_SYNC_ON.get(), 0);
+            assert!(headers.is_empty());
+            assert_eq!(triggers::get(&config, &t.id).unwrap().events_total, 1);
+            assert_eq!(cursor(&config, "a").unwrap().last_uid, 6);
+            assert_eq!(run().1, vec!["7:8"]);
+            assert_eq!(cursor(&config, "a").unwrap().last_uid, 8);
+            assert!(run().1.is_empty());
+            let stored = triggers::get(&config, &t.id).unwrap();
+            assert_eq!((stored.events_total, stored.pending.len()), (2, 2));
+            assert_eq!(stored.pending[0].mail_ref, "a|INBOX|7");
+            assert_eq!(stored.pending[1].mail_ref, "a|INBOX|8");
+        }
     }
 
     #[test]
