@@ -34,6 +34,7 @@ pub(crate) mod lab;
 mod lab_cache;
 pub(crate) mod lab_clock;
 mod lab_history;
+mod lab_legacy;
 #[cfg(test)]
 mod lab_scope_tests;
 pub mod layout;
@@ -64,6 +65,7 @@ use crate::config::{AgentConfig, SharedConfig};
 use crate::hermes::HermesClient;
 use crate::store::{iso, utcnow, Store};
 use crate::web::{self, ApiResult, FieldError, HttpError, Json, QueryMap, Validate};
+use lab_legacy::LegacyRead;
 use source::{ApiCache, Session, Source};
 use timeline::{Item, Want};
 
@@ -188,6 +190,13 @@ pub fn work_kind(title: Option<&str>) -> Option<&'static str> {
     }
     const WATCHERS: [&str; 5] = ["Veilleur : ", "Watcher: ", "Wächter: ", "Vigilante: ", "Bewaker: "];
     WATCHERS.iter().any(|w| title.starts_with(w)).then_some("watcher")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Projection {
+    Items,
+    SyncWindow,
+    Attachment,
 }
 
 /// The service: the registry, the timelines, the events.
@@ -936,7 +945,7 @@ impl Threads {
 
     /// Every item of the thread, in order: its segments' rows, the Boîte's messages among them.
     pub async fn items(&self, agent: &AgentConfig, thread: &Thread, segments: &[Segment]) -> anyhow::Result<Vec<Item>> {
-        self.items_and_tip(agent, thread, segments, false).await.map(|(items, _, _)| items)
+        self.items_and_tip(agent, thread, segments, Projection::Items).await.map(|(items, _, _)| items)
     }
 
     /// Keep the last segment's rows until the page has also read its background
@@ -946,12 +955,12 @@ impl Threads {
         agent: &AgentConfig,
         thread: &Thread,
         segments: &[Segment],
-        mut reusable: bool,
+        projection: Projection,
     ) -> anyhow::Result<(Vec<Item>, Option<Arc<Vec<source::Row>>>, Option<String>)> {
         let source = self.source(agent);
         let mut items = Vec::new();
         let mut turn = String::new();
-        reusable = reusable && matches!(source, Source::Db(_));
+        let mut reusable = projection == Projection::SyncWindow && matches!(source, Source::Db(_));
         let mut previous: Option<Arc<Vec<source::Row>>> = None;
         for (i, segment) in segments.iter().enumerate() {
             let rows = source.rows(&segment.session_id, i + 1 == segments.len()).await?;
@@ -1011,7 +1020,11 @@ impl Threads {
         });
         with_maps_once(self.config.get(), agent, &mut items).await;
         without_missing_pages(self.config.get(), &mut items).await;
-        with_document_sizes(agent, &mut items).await;
+        // Only JSON responses expose sizes. A redirect or a photo still needs
+        // all the attachment merging, filtering and renumbering above.
+        if projection != Projection::Attachment {
+            with_document_sizes(agent, &mut items).await;
+        }
         Ok((items, previous, reusable.then_some(lang)))
     }
 
@@ -1705,7 +1718,7 @@ async fn timeline_route(
     if let Some(relayed) = shared(&state, &q, &format!("{id}/timeline")).await {
         return relayed;
     }
-    local_page(state, id, q, false).await
+    read_page(state, id, q, false).await
 }
 
 async fn changes_route(
@@ -1721,8 +1734,13 @@ async fn changes_route(
     {
         return Err(HttpError::not_found());
     }
+    read_page(state, id, q, true).await
+}
+
+async fn read_page(state: AppState, id: String, q: QueryMap, sync: bool) -> ApiResult<Response> {
+    let mut target = lab_legacy::Target::default();
     for _ in 0..3 {
-        match local_page(state.clone(), id.clone(), q.clone(), true).await {
+        match local_page(&state, &id, &q, sync, &mut target).await {
             Err(e) if e.code == Some("lab_snapshot_changed") => tokio::task::yield_now().await,
             result => return result,
         }
@@ -1730,19 +1748,25 @@ async fn changes_route(
     Err(HttpError::new(503, "The conversation is changing. Please retry."))
 }
 
-async fn local_page(state: AppState, id: String, q: QueryMap, sync: bool) -> ApiResult<Response> {
-    let threads = threads_of(&state);
+async fn local_page(
+    state: &AppState,
+    id: &str,
+    q: &QueryMap,
+    sync: bool,
+    target: &mut lab_legacy::Target,
+) -> ApiResult<Response> {
+    let threads = threads_of(state);
     let (agent, thread) = if sync {
-        lab::named(&state, agent_param(&state, &q)?.as_ref(), &id).await?
+        lab::named(state, agent_param(state, q)?.as_ref(), id).await?
     } else {
-        threads.named(agent_param(&state, &q)?.as_ref(), &id).await?
+        threads.named(agent_param(state, q)?.as_ref(), id).await?
     };
     let _guard = if sync {
         Some(lab::gate(&agent.name).await)
     } else {
         None
     };
-    let mut want = want_of(&q)?;
+    let mut want = want_of(q)?;
     if sync {
         want.chosen = false;
         want.limit = 80;
@@ -1750,25 +1774,21 @@ async fn local_page(state: AppState, id: String, q: QueryMap, sync: bool) -> Api
     // the day dividers where the phone is (`tz`, its IANA zone), else where the person said they live
     let zone =
         q.get("tz").and_then(crate::dates::parse_zone).unwrap_or_else(|| crate::dates::load(&state.config()).zone());
-    let stamp = if sync {
-        Some(lab_clock::read(&threads, &agent).await?)
-    } else if lab::scope(&state, &agent, &thread) {
-        lab_clock::read(&threads, &agent).await.ok()
-    } else {
-        None
-    };
+    // Legacy pages use the ordinary projection, including the original tip
+    // rows. Only /changes needs a history proof or a reusable window.
+    let legacy = if sync { None } else { LegacyRead::begin(state, &threads, &agent, &thread).await };
+    target.check(legacy.as_ref())?;
+    let stamp = if sync { Some(lab_clock::read(&threads, &agent).await?) } else { None };
     let since = q.get("since");
     let compact = q.get("compact") == Some("1");
     let mut cached = stamp.as_ref().and_then(|s| threads.lab_views.find(&threads, &thread, s));
     if let Some(view) = &cached {
-        if !view.current(&state, &threads, &agent).await {
+        if !view.current(state, &threads, &agent).await {
             cached = None;
-        } else if sync {
-            if let Some(window) = view.for_zone(zone.name()) {
-                let stamp = stamp.as_ref().unwrap();
-                let answer = lab::changes(&state.store, &thread, window, stamp.clone(), since).await?;
-                return Ok(web::ok(lab::compact(answer, compact, since)));
-            }
+        } else if let Some(window) = view.for_zone(zone.name()) {
+            let stamp = stamp.as_ref().unwrap();
+            let answer = lab::changes(&state.store, &thread, window, stamp.clone(), since).await?;
+            return Ok(web::ok(lab::compact(answer, compact, since)));
         }
     }
     let (thread, segments, items, tip_rows, language) = if let Some(view) = &cached {
@@ -1776,13 +1796,14 @@ async fn local_page(state: AppState, id: String, q: QueryMap, sync: bool) -> Api
     } else {
         let segments = threads.line(&agent, &thread).await.map_err(unavailable)?;
         let thread = threads.get(&thread.id).await?.unwrap_or(thread);
+        let projection = if sync { Projection::SyncWindow } else { Projection::Items };
         let (items, tip, language) = threads
-            .items_and_tip(&agent, &thread, &segments, stamp.is_some())
+            .items_and_tip(&agent, &thread, &segments, projection)
             .await
             .map_err(unavailable)?;
-        (thread, segments, items, if stamp.is_some() { tip } else { None }, language)
+        (thread, segments, items, if sync || legacy.is_some() { tip } else { None }, language)
     };
-    let mut candidate = stamp.as_ref().filter(|_| sync || cached.is_none()).and_then(|s| {
+    let mut candidate = stamp.as_ref().and_then(|s| {
         lab_cache::View::candidate(&threads, &agent, &thread, s, &segments, &items, language)
     });
     let mut items = items;
@@ -1792,10 +1813,10 @@ async fn local_page(state: AppState, id: String, q: QueryMap, sync: bool) -> Api
         crate::family_thread::with_by(&mut items, crate::family_thread::CREATOR, &state.households.name(), &former);
     }
     let days = timeline::days(&items, zone);
-    let Waiting { tip, approvals, questions, run } = waiting_here(&state, &agent, &thread, &segments, &items).await;
+    let Waiting { tip, approvals, questions, run } = waiting_here(state, &agent, &thread, &segments, &items).await;
     let (page, open) = conversation_page(items, &want, &days, run.is_some());
     let queue =
-        tip.as_deref().map(|t| crate::msg_queue::queues_of(&state).get(&agent.name).snapshot_of(&agent.name, t));
+        tip.as_deref().map(|t| crate::msg_queue::queues_of(state).get(&agent.name).snapshot_of(&agent.name, t));
     let mut out_thread = thread.to_json();
     out_thread["tip"] = json!(tip);
     // `started`: the working line's clock on every phone, also on one that reopens the conversation mid-turn
@@ -1843,13 +1864,12 @@ async fn local_page(state: AppState, id: String, q: QueryMap, sync: bool) -> Api
     if common {
         crate::family_thread::own_urls(&agent.name, &mut answer);
     }
-    if sync {
-        let stamp = stamp.unwrap();
+    if let Some(stamp) = stamp {
         if lab_clock::read(&threads, &agent).await? != stamp {
             return Err(lab::changed());
         }
         answer["version"] = json!(stamp.version());
-        if !lab::scope(&state, &agent, &thread) {
+        if !lab::scope(state, &agent, &thread) {
             return Err(HttpError::not_found());
         }
         let observed = stamp.reusable();
@@ -1863,17 +1883,16 @@ async fn local_page(state: AppState, id: String, q: QueryMap, sync: bool) -> Api
         } else {
             candidate = None;
         }
-    } else if lab::scope(&state, &agent, &thread) {
-        let current = lab_clock::read(&threads, &agent).await.ok();
-        let blocked = current.as_ref().and_then(lab_clock::Stamp::active).is_none();
-        if blocked || current != stamp || !lab_cache::idle(&answer["pending"]) {
-            candidate = None;
+        if let Some(view) = candidate {
+            threads.lab_views.remember(view);
         }
+    } else if let Some(read) = legacy {
+        let blocked = read.page(state, &threads, &agent).await?;
         answer["read_only"] = json!(blocked);
         answer["thread"]["read_only"] = json!(blocked);
-    }
-    if let Some(view) = candidate {
-        threads.lab_views.remember(view);
+    } else if lab::scope(state, &agent, &thread) {
+        // Scope changed while resolving the line. Start again with its own clocks.
+        return Err(lab::changed());
     }
     Ok(web::ok(answer))
 }
@@ -2122,24 +2141,38 @@ async fn forget_route(
 }
 
 /// A thread's items and the agent whose files they are: a conversation's, or a room's (`None`: each item's `from`).
-async fn all_items(state: &AppState, id: &str, q: &QueryMap) -> ApiResult<(Option<AgentConfig>, String, Vec<Item>)> {
+async fn all_items(
+    state: &AppState,
+    id: &str,
+    q: &QueryMap,
+    attachment: Option<&mut lab_legacy::Target>,
+) -> ApiResult<(Option<AgentConfig>, String, Vec<Item>, Option<LegacyRead>)> {
     if crate::rooms::of_thread(id).is_some() {
-        return Ok((None, id.to_string(), room_of(state, id)?.messages.iter().map(crate::rooms::item).collect()));
+        let items = room_of(state, id)?.messages.iter().map(crate::rooms::item).collect();
+        return Ok((None, id.to_string(), items, None));
     }
     let threads = threads_of(state);
     let (agent, thread) = threads.named(agent_param(state, q)?.as_ref(), id).await?;
-    if lab::scope(state, &agent, &thread) {
+    if attachment.is_none() && lab::scope(state, &agent, &thread) {
         if let Ok(stamp) = lab_clock::read(&threads, &agent).await {
             if let Some(view) = threads.lab_views.find(&threads, &thread, &stamp) {
                 if view.current(state, &threads, &agent).await {
-                    return Ok((Some(agent), thread.id, view.items.clone()));
+                    return Ok((Some(agent), thread.id, view.items.clone(), None));
                 }
             }
         }
     }
+    let read = if let Some(target) = attachment {
+        let read = LegacyRead::begin(state, &threads, &agent, &thread).await;
+        target.check(read.as_ref())?;
+        read
+    } else {
+        None
+    };
     let segments = threads.line(&agent, &thread).await.map_err(unavailable)?;
-    let items = threads.items(&agent, &thread, &segments).await.map_err(unavailable)?;
-    Ok((Some(agent), thread.id, items))
+    let projection = if read.is_some() { Projection::Attachment } else { Projection::Items };
+    let (items, _, _) = threads.items_and_tip(&agent, &thread, &segments, projection).await.map_err(unavailable)?;
+    Ok((Some(agent), thread.id, items, read))
 }
 
 async fn item_route(
@@ -2147,7 +2180,7 @@ async fn item_route(
     UrlPath((id, item)): UrlPath<(String, String)>,
     q: QueryMap,
 ) -> ApiResult<Response> {
-    let (_, thread, items) = all_items(&state, &id, &q).await?;
+    let (_, thread, items, _) = all_items(&state, &id, &q, None).await?;
     let found = items.iter().find(|i| i.id == item).ok_or_else(HttpError::not_found)?;
     Ok(web::ok(found.to_json(&thread, q.get("debug").is_some_and(|d| d == "1"))))
 }
@@ -2400,14 +2433,33 @@ async fn attachment_route(
 ) -> ApiResult<Response> {
     let (message, n) = attachment.rsplit_once(".a").ok_or_else(HttpError::not_found)?;
     let n: usize = n.parse().map_err(|_| HttpError::not_found())?;
-    let (agent, _, items) = all_items(&state, &id, &q).await?;
-    let item = items.iter().find(|i| i.id == message).ok_or_else(HttpError::not_found)?;
-    let att = item.body.get("attachments").and_then(|a| a.get(n)).cloned().ok_or_else(HttpError::not_found)?;
+    let mut target = lab_legacy::Target::default();
+    for _ in 0..3 {
+        let (agent, _, items, read) = all_items(&state, &id, &q, Some(&mut target)).await?;
+        // Check a miss too: a late file may have arrived after with_files.
+        let response = match items.into_iter().find(|i| i.id == message) {
+            Some(item) => attachment_response(&state, agent.as_ref(), &item, n).await,
+            None => Err(HttpError::not_found()),
+        };
+        if let Some(read) = read {
+            let owner = agent.as_ref().ok_or_else(HttpError::not_found)?;
+            match read.attachment(&state, &threads_of(&state), owner).await {
+                Err(e) if e.code == Some("lab_snapshot_changed") => continue,
+                result => result?,
+            }
+        }
+        return response;
+    }
+    Err(HttpError::new(503, "The conversation is changing. Please retry."))
+}
+
+async fn attachment_response(state: &AppState, agent: Option<&AgentConfig>, item: &Item, n: usize) -> ApiResult<Response> {
+    let att = item.body.get("attachments").and_then(|a| a.get(n)).ok_or_else(HttpError::not_found)?;
     if let Some(path) = att.get("path").and_then(Value::as_str) {
         let mut response = Response::new(Body::empty());
         *response.status_mut() = axum::http::StatusCode::TEMPORARY_REDIRECT;
         let enc = |v: &str| percent_encoding::utf8_percent_encode(v, percent_encoding::NON_ALPHANUMERIC).to_string();
-        let owner = agent.as_ref().map(|a| a.name.as_str()).or(item.body.get("from").and_then(Value::as_str));
+        let owner = agent.map(|a| a.name.as_str()).or(item.body.get("from").and_then(Value::as_str));
         let target = format!("/v1/media?path={}&agent={}", enc(path), enc(owner.unwrap_or_default()));
         response
             .headers_mut()
@@ -2416,7 +2468,7 @@ async fn attachment_route(
     }
     // a photo of the message: the n-th image part of its row, decoded (a room's files all have a path)
     let agent = agent.ok_or_else(HttpError::not_found)?;
-    let (mime, bytes) = photo_of(&state, &agent, item, n).await?;
+    let (mime, bytes) = photo_of(state, agent, item, n).await?;
     let mut response = Response::new(Body::from(bytes));
     response
         .headers_mut()
