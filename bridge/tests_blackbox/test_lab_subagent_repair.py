@@ -56,8 +56,8 @@ def test_open_during_checking_then_preserve_stopped_child(bridges, fakes, monkey
         b.env_extra["BIPAGENTS_LAB_REFONTE"] = "1"
 
         def open_checking(folder, dirty):
-            # As in the review, 'bip' has no main segment yet. Its adoption
-            # would write during checking and fails with 503 before dispatch.
+            # GET cannot adopt the missing main segment during checking.
+            # B1 rejects a send before resolving that alias, even on a fresh import.
             assert lab.status(folder) == ("checking", dirty)
             copy_db(folder / "bridge.db", b.db_path)
             copy_db(folder / "state.db", primary)
@@ -66,7 +66,8 @@ def test_open_during_checking_then_preserve_stopped_child(bridges, fakes, monkey
                 read = b.get("/v1/threads/main", headers=AUTH, params={"agent": "bip"})
                 tried = send(b, "main", "checking-send-" + folder.name, "Bonjour", agent="bip")
                 assert read.status_code == 503, read.text
-                assert tried.status_code == 503, tried.text
+                assert tried.status_code == 423, tried.text
+                assert tried.json()["detail"] == "This account is read-only while it is being repaired."
             finally:
                 b.stop()
             copy_db(b.db_path, folder / "bridge.db")
