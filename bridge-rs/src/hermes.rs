@@ -837,13 +837,36 @@ impl HermesClient {
         }
     }
 
-    /// `GET /api/jobs?include_disabled=true`: the jobs Hermes kept before the bridge ran the routines (read once by
-    /// routines.rs `migrate`).
+    /// A migration needs an explicit list with unambiguous identities. Unlike
+    /// session display, it cannot drop invalid rows or treat an error as [].
+    pub(crate) fn routine_rows(data: &Value) -> Option<&[Value]> {
+        let rows = if let Some(rows) = data.as_array() {
+            rows
+        } else {
+            let mut lists = ["jobs", "data", "items"].into_iter().filter_map(|key| data.get(key));
+            let rows = lists.next()?.as_array()?;
+            if lists.next().is_some() {
+                return None;
+            }
+            rows
+        };
+        let mut seen = std::collections::HashSet::new();
+        for row in rows {
+            let id = row.get("id")?.as_str()?;
+            if id.is_empty() || id.trim() != id || !seen.insert(id) {
+                return None;
+            }
+        }
+        Some(rows)
+    }
+
+    /// The initial inventory and the fresh check before claiming a transfer.
     pub async fn routines(&self, agent: &AgentConfig) -> Result<Vec<Map<String, Value>>, HermesError> {
         if self.rust_for(agent).is_some() {
             return Ok(Vec::new());
         }
         let data = self.get_json(agent, "/api/jobs", &[("include_disabled", "true".to_string())]).await?;
+        Self::routine_rows(&data).ok_or_else(|| HermesError::Decode("invalid Hermes job inventory".into()))?;
         Ok(Self::items(data, ["jobs", "data", "items"]))
     }
 

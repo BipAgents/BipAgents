@@ -187,3 +187,26 @@ fn malformed_lists_and_personal_or_uncertain_homes_are_never_confirmation() {
         assert!(!migrates_jobs(&c));
     }
 }
+
+#[test]
+fn every_transfer_read_requires_one_explicit_list_of_identifiable_jobs() {
+    use crate::hermes::HermesClient;
+    for data in [
+        json!([]), json!({"jobs": []}), json!({"items": []}), json!({"data": [], "object": "list"}),
+    ] {
+        assert!(HermesClient::routine_rows(&data).is_some_and(|rows| rows.is_empty()));
+        assert!(job_absent(&data, "j1"));
+    }
+    for data in [
+        json!({"error":"not ready"}), json!({"data":null}), json!({"jobs":[],"data":null}),
+        json!({"items":[], "jobs":[{"id":"j1"}]}), json!({"jobs":[{"id":"j2"},null]}),
+        json!([{"id":"j2"},{}]), json!([{"id":1}]), json!([{"id":"j2 "},{"id":"j3"}]),
+        json!([{"id":"j2"},{"id":"j2"}]),
+    ] {
+        assert!(HermesClient::routine_rows(&data).is_none());
+        assert!(!job_absent(&data, "j1"));
+    }
+    let data = json!({"jobs":[{"id":"j1","enabled":false},{"id":"j2"}]});
+    assert_eq!(HermesClient::routine_rows(&data).unwrap().len(), 2);
+    assert!(!job_absent(&data, "j1"));
+}

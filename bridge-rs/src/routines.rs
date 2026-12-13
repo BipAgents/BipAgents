@@ -2804,22 +2804,10 @@ fn unique_job<'a>(jobs: &'a [Dict], id: &str) -> Option<&'a Dict> {
     (matching.next().is_none() && job["id"].as_str() == Some(id)).then_some(job)
 }
 
-// HermesClient::routines also returns [] for an unrecognized envelope or a
-// native agent. Neither is evidence that Hermes has actually removed a job.
+// A native agent's synthetic empty list is never proof of a remote removal.
 fn job_absent(data: &Value, id: &str) -> bool {
-    let rows = if data.is_array() {
-        data.as_array()
-    } else {
-        let mut lists = ["jobs", "data", "items"].into_iter().filter_map(|k| data.get(k));
-        let list = lists.next().and_then(Value::as_array);
-        if lists.next().is_some() {
-            return false;
-        }
-        list
-    };
-    rows.is_some_and(|jobs| jobs.iter().all(|row| {
-        row.get("id").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty() && s.trim() != id)
-    }))
+    crate::hermes::HermesClient::routine_rows(data)
+        .is_some_and(|jobs| jobs.iter().all(|row| row["id"].as_str() != Some(id)))
 }
 
 async fn removed_from_hermes(state: &AppState, agent: &AgentConfig, id: &str) -> Option<bool> {
@@ -2939,6 +2927,7 @@ pub async fn migrate(state: &AppState, agent: &AgentConfig) {
     for job in &jobs {
         let Some(id) = job.get("id").and_then(Value::as_str) else { continue };
         if unique_job(&jobs, id).is_none() {
+            complete = false;
             tracing::warn!(agent = %agent.name, "unsafe or ambiguous Hermes job id, left at source");
             continue;
         }
