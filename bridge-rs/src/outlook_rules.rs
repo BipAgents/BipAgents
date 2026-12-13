@@ -264,6 +264,9 @@ async fn signed_in_for(config: &Config, rule: &Rule) -> Result<(AccountId, Api),
 }
 
 async fn run_existing(config: &Config, id: &str) -> Result<(), String> {
+    if !crate::threads::lab::automation::open(config) {
+        return Ok(());
+    }
     let lock = run_lock(id);
     let _running = lock.lock().await;
     let Some(rule) = mail_rules::rules_of(config, None).into_iter().find(|r| r.id == id) else { return Ok(()) };

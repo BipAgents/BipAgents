@@ -997,6 +997,9 @@ fn due_look(config: &Config, key: &str, at: Option<(u32, u32)>, zone: Tz, now: f
 
 /// The morning look: the calendars and the trips (new hints), the hints' cards due today, the consent cards.
 pub async fn morning(state: &AppState) {
+    if crate::threads::lab::automation::ready(&state.store).await.is_err() {
+        return;
+    }
     let config = state.config();
     let now = py::time_time();
     let zone = person_zone(&config);
@@ -1436,6 +1439,9 @@ pub fn dealt_with(conn: &mut crate::mailbox::Connection, mails: &[Mail]) -> Resu
 /// The evening look of each mailbox watched: its e-mails due, dealt with ones set aside (IMAP, headers only), then
 /// ONE card when some are new.
 pub async fn evening(state: &AppState) {
+    if crate::threads::lab::automation::ready(&state.store).await.is_err() {
+        return;
+    }
     let config = state.config();
     let now = py::time_time();
     let zone = person_zone(&config);
@@ -1852,6 +1858,9 @@ pub async fn remote_news(config: &Config, agent: &str, event: &EventRef, zone: T
 
 /// Every `follow_seconds`: the plans' Google and CalDAV events read again (plans.rs `apply_news`).
 pub async fn follow(state: &AppState) {
+    if crate::threads::lab::automation::ready(&state.store).await.is_err() {
+        return;
+    }
     let config = state.config();
     let now = py::time_time();
     {
@@ -2107,6 +2116,9 @@ async fn reconcile(state: &AppState) {
 
 /// One look (plans.rs `watch`, every few seconds; at most every `tick_seconds` here).
 pub async fn tick(state: &AppState) {
+    if crate::threads::lab::automation::ready(&state.store).await.is_err() {
+        return;
+    }
     let config = state.config();
     let now = py::time_time();
     {

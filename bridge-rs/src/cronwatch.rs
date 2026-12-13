@@ -357,6 +357,9 @@ impl CronWatcher {
 
     /// One round for one agent: its recent conversations, each read only when it moved.
     pub async fn poll(&self, agent: &AgentConfig) -> anyhow::Result<()> {
+        if crate::threads::lab::automation::ready(&self.outbox.store).await.is_err() {
+            return Ok(());
+        }
         if crate::threads::lab::enabled() {
             let mut pipeline = crate::background_turn::Pipeline::new(self.config.clone(), self.hermes.clone());
             pipeline.outbox = Some(self.outbox.clone());

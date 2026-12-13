@@ -636,6 +636,16 @@ impl Pipeline {
         }
         let agent = &turn.agent;
         let session = self.wait_idle(turn).await?;
+        // An admitted trigger may have waited behind a long conversation.
+        let automated = matches!(turn.kind, Kind::Routine | Kind::Trigger | Kind::Watcher)
+            || (turn.kind == Kind::Card && reservation.is_none());
+        if automated && crate::threads::lab::enabled() {
+            if let Some(outbox) = &self.outbox {
+                if !crate::threads::lab::automation::after_pause(&outbox.store).await {
+                    return Err(NotRun::Gone);
+                }
+            }
+        }
         if let Some(Reservation::Card(state, id)) = reservation {
             let run = crate::held_approvals::deferred::start(state, agent, &session, id, turn.options.clone())
                 .await

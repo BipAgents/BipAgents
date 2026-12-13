@@ -871,6 +871,11 @@ async fn decide_held(
     if !valid_id(&id) {
         return Err(HttpError::new(404, "no such mail"));
     }
+    let _decision = if crate::threads::lab::enabled() {
+        Some(crate::threads::lab::gate(&format!("held/{}/{}/{id}", dir.display(), agent.name)).await)
+    } else {
+        None
+    };
     let meta = held_list(&dir, &agent.name)
         .into_iter()
         .find(|h| h.id == id)
@@ -880,6 +885,7 @@ async fn decide_held(
         drop_held(&dir, &agent.name, &id);
         return Ok(web::ok(view(&dir, &agent.name, place_token(&deps.home).is_some())));
     }
+    crate::threads::lab::automation::admit(&state, &agent).await?;
     let message = std::fs::read(held_dir(&dir, &agent.name).join(format!("{id}.eml"))).map_err(anyhow::Error::from)?;
     let mut record = load(&dir, &agent.name).ok_or_else(|| HttpError::new(404, "no address"))?;
     crate::agent_email_smtp::deliver(&record, &meta.from, &meta.to, &message)
@@ -934,10 +940,15 @@ pub fn start(state: &AppState) {
         });
     });
     let guard = crate::agent_email_smtp::Guard { folder: folder(&config), notify };
-    state.spawn(crate::agent_email_smtp::serve(guard, crate::agent_email_smtp::guard_port()));
+    state.spawn(crate::agent_email_smtp::serve_account(guard, crate::agent_email_smtp::guard_port(), Some(state.store.clone())));
+    let store = state.store.clone();
     let dir = folder(&config);
     state.spawn(async move {
         loop {
+            if crate::threads::lab::automation::ready(&store).await.is_err() {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                continue;
+            }
             purge_due(&dir).await;
             tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
         }

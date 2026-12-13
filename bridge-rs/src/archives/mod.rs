@@ -357,6 +357,9 @@ fn now() -> f64 {
 
 /// One archive's index brought up to date (blocking; one run per archive at a time). Ok(false): already running.
 pub fn update(config: &Config, archive: &Archive, opener: &Connect) -> anyhow::Result<bool> {
+    if !crate::threads::lab::automation::open(config) {
+        return Ok(false);
+    }
     let key = archive.key();
     if !RUNNING.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) {
         return Ok(false);
@@ -462,6 +465,10 @@ pub async fn scheduler(shared: SharedConfig) {
     tokio::time::sleep(Duration::from_secs(20)).await;
     loop {
         let config = shared.get();
+        if !crate::threads::lab::automation::open(&config) {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
         for archive in all(&config) {
             let c = config.clone();
             let a = archive.clone();
@@ -1169,6 +1176,7 @@ async fn add_route(
     UrlPath(agent_id): UrlPath<String>,
     JsonObject(body): JsonObject,
 ) -> ApiResult<Response> {
+    crate::threads::lab::automation::ready(&state.store).await?;
     let config = state.config();
     let agent = agent_of(&config, &agent_id)?;
     let (c, a) = (config.clone(), agent.clone());
@@ -1185,6 +1193,7 @@ async fn change_route(
     UrlPath((agent_id, id)): UrlPath<(String, String)>,
     JsonObject(body): JsonObject,
 ) -> ApiResult<Response> {
+    crate::threads::lab::automation::ready(&state.store).await?;
     let config = state.config();
     let agent = agent_of(&config, &agent_id)?;
     let (c, name) = (config.clone(), agent.name.clone());
@@ -1215,6 +1224,7 @@ async fn refresh_route(
     State(state): State<AppState>,
     UrlPath((agent_id, id)): UrlPath<(String, String)>,
 ) -> ApiResult<Response> {
+    crate::threads::lab::automation::ready(&state.store).await?;
     let config = state.config();
     let agent = agent_of(&config, &agent_id)?;
     let Some(archive) = of_agent(&config, &agent.name).into_iter().find(|a| a.id == id) else {

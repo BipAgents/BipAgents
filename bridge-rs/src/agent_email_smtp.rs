@@ -52,6 +52,10 @@ pub fn guard_port() -> u16 {
 
 /// Listens until the bridge stops (a port already taken is logged: the gateway's sends then fail, nothing else).
 pub async fn serve(guard: Guard, port: u16) {
+    serve_account(guard, port, None).await
+}
+
+pub(crate) async fn serve_account(guard: Guard, port: u16, store: Option<crate::store::Store>) {
     let listener = match TcpListener::bind(("127.0.0.1", port)).await {
         Ok(l) => l,
         Err(e) => {
@@ -59,15 +63,20 @@ pub async fn serve(guard: Guard, port: u16) {
             return;
         }
     };
-    run(guard, listener).await
+    run_account(guard, listener, store).await
 }
 
 pub async fn run(guard: Guard, listener: TcpListener) {
+    run_account(guard, listener, None).await
+}
+
+async fn run_account(guard: Guard, listener: TcpListener, store: Option<crate::store::Store>) {
     loop {
         let Ok((stream, _)) = listener.accept().await else { continue };
         let guard = guard.clone();
+        let store = store.clone();
         tokio::spawn(async move {
-            if let Err(e) = tokio::time::timeout(Duration::from_secs(600), session(guard, stream)).await {
+            if let Err(e) = tokio::time::timeout(Duration::from_secs(600), session(guard, stream, store)).await {
                 tracing::debug!(error = %e, "e-mail guard session timed out");
             }
         });
@@ -94,7 +103,7 @@ fn path_address(arg: &str) -> String {
     inner.trim().to_lowercase()
 }
 
-async fn session(guard: Guard, stream: TcpStream) -> anyhow::Result<()> {
+async fn session(guard: Guard, stream: TcpStream, store: Option<crate::store::Store>) -> anyhow::Result<()> {
     let (read, mut w) = stream.into_split();
     let mut r = BufReader::new(read);
     reply(&mut w, "220 bipagents e-mail guard ESMTP").await?;
@@ -219,7 +228,12 @@ async fn session(guard: Guard, stream: TcpStream) -> anyhow::Result<()> {
                     rcpts.clear();
                     continue;
                 };
-                let answer = decide(&guard, &record.agent, sender, &rcpts, &message).await;
+                let answer = match &store {
+                    Some(db) if crate::threads::lab::automation::ready(db).await.is_err() => {
+                        "451 4.3.0 Account paused, try again later".into()
+                    }
+                    _ => decide(&guard, &record.agent, sender, &rcpts, &message).await,
+                };
                 reply(&mut w, &answer).await?;
                 from = None;
                 rcpts.clear();

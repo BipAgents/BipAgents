@@ -1677,6 +1677,10 @@ like a background task's report (what you did, what you found or made).{ending}{
 pub async fn scheduler(state: AppState) {
     loop {
         let config = state.config();
+        if crate::threads::lab::automation::ready(&state.store).await.is_err() {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
         let migrated: Vec<String> =
             if migrates_jobs(&config) { load(&config).migrated } else { config.agents.keys().cloned().collect() };
         for agent in config.agents.values().filter(|a| !migrated.contains(&a.name)) {
@@ -1699,30 +1703,38 @@ pub async fn scheduler(state: AppState) {
         let credit = crate::credit::now_at(None).paused();
         let zone = zone(&config);
         for r in load(&config).routines {
-            let via = if due(&r, now) {
+            // The retry belongs to the preceding occurrence. Do not clear
+            // it when a pause has also made the next occurrence due.
+            let retry = retry_due(&r, now);
+            let via = if due(&r, now) && !(crate::threads::lab::enabled() && retry) {
                 Via::Schedule
-            } else if retry_due(&r, now) {
+            } else if retry {
                 Via::Retry
             } else {
                 continue;
             };
-            if config.agent(Some(&r.agent)).is_none() {
+            let Some(agent) = config.agent(Some(&r.agent)) else { continue };
+            if crate::threads::lab::automation::check(&state, agent).await.is_err() {
                 continue;
             }
-            if via == Via::Retry && ((credit && r.say.is_none()) || retry_missed(&r, now)) {
+            // In the pilot the stored deadline is authoritative, including
+            // after a long, offline repair. A pause is not a missed run.
+            let pilot = crate::threads::lab::enabled();
+            let missed_retry = !pilot && retry_missed(&r, now);
+            if via == Via::Retry && ((credit && r.say.is_none()) || missed_retry) {
                 // the month's credit used: no retry (its notice waits for the next run); missed while the bridge was
                 // down: not run late, its failure told now (review C3 b)
                 let _ = update(&config, &r.id, |x| {
                     x.frame.retry_at = None;
                     Ok(())
                 });
-                if retry_missed(&r, now) && !r.muted {
+                if missed_retry && !r.muted {
                     let (state, r) = (state.clone(), r.clone());
                     tokio::spawn(async move { tell_missed_retry(&state, &r).await });
                 }
                 continue;
             }
-            if let Some(why) = held(&r, credit, now).filter(|_| via == Via::Schedule) {
+            if let Some(why) = held(&r, credit, now).filter(|why| via == Via::Schedule && (!pilot || *why != "missed")) {
                 // the month's credit used, or missed while the bridge was down: skipped, the next one kept
                 let next = next_run_of(&r, now, zone);
                 let _ = update(&config, &r.id, |x| {
@@ -1732,15 +1744,20 @@ pub async fn scheduler(state: AppState) {
                 });
                 continue;
             }
-            if RUNNING.lock().unwrap_or_else(|e| e.into_inner()).insert(r.id.clone()) {
+            if !is_running(&r.id) {
                 let state = state.clone();
-                tokio::spawn(async move {
-                    fire_via(&state, &r.id, via).await;
-                    RUNNING.lock().unwrap_or_else(|e| e.into_inner()).remove(&r.id);
-                });
+                tokio::spawn(async move { fire_via(&state, &r.id, via).await });
             }
         }
         tokio::time::sleep(Duration::from_secs(TICK_SECONDS)).await;
+    }
+}
+
+struct RunningRoutine(String);
+
+impl Drop for RunningRoutine {
+    fn drop(&mut self) {
+        RUNNING.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
     }
 }
 
@@ -1753,6 +1770,12 @@ pub async fn fire(state: &AppState, id: &str) {
 /// made in (else the main one). A run that fails is counted (task_frame.rs): a scheduled one's first failure tried
 /// again in silence 15 minutes later, then today's notice, and after 3 in a row the card « Réparer / Arrêter ».
 pub async fn fire_via(state: &AppState, id: &str, via: Via) {
+    // Clock, move catch-up, HTTP and MCP share one claim. Re-read the
+    // occurrence after taking it, including when a previous run just ended.
+    if !RUNNING.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_owned()) {
+        return;
+    }
+    let _running = RunningRoutine(id.to_owned());
     let config = state.config();
     let Some(r) = get(&config, id) else { return };
     if r.awaits_start {
@@ -1762,6 +1785,9 @@ pub async fn fire_via(state: &AppState, id: &str, via: Via) {
     }
     let Some(agent) = config.agent(Some(&r.agent)).cloned() else { return };
     let pipeline = Pipeline::of(state);
+    if crate::threads::lab::automation::check(state, &agent).await.is_err() {
+        return;
+    }
     let protocol = if r.say.is_none() {
         match lab_delivery::routine_generation(&pipeline, &agent, &r).await {
             Ok(generation) => generation,
@@ -1780,17 +1806,32 @@ pub async fn fire_via(state: &AppState, id: &str, via: Via) {
     let next = match r.repeat {
         _ if retry => r.next_run,
         Some(n) if n <= 1 => None,
+        _ if via == Via::Schedule && crate::threads::lab::enabled() => next_run_of(&r, r.next_run.unwrap_or(now), zone),
         _ => next_run_of(&r, now, zone),
     };
-    let _ = update(&config, id, |x| {
+    if (via == Via::Schedule && !due(&r, now)) || (retry && !retry_due(&r, now))
+        || crate::threads::lab::automation::admit(state, &agent).await.is_err()
+    {
+        return;
+    }
+    // Fail closed on a concurrent edit or a failed save. Running without
+    // advancing the durable clock would repeat the same effect next tick.
+    let claimed = try_change(&config, |book| {
+        let Some(x) = book.routines.iter_mut().find(|x| x.id == id) else { return false };
+        if *x != r {
+            return false;
+        }
         if !retry {
             x.next_run = next;
             x.repeat = x.repeat.map(|n| n.saturating_sub(1));
         }
         x.last_run = Some(now);
         x.frame.retry_at = None;
-        Ok(())
+        true
     });
+    if !matches!(claimed, Ok(true)) {
+        return;
+    }
     if let Some(words) = r.say.as_deref().filter(|w| !w.trim().is_empty()) {
         // a plan's moment (plans.rs): its words as written, where its plan's card showed, no turn of the model; one
         // that offers: its card (plans/offers.rs), no turn either
@@ -1832,6 +1873,9 @@ pub async fn fire_via(state: &AppState, id: &str, via: Via) {
             let origin = json!({"kind": "routine", "routine": r.id});
             let thread = crate::threads::threads_of(state).adopt(&agent, &session, &title, "routine", origin).await;
             let result = run_report(&pipeline, &agent, &r, thread.as_deref().unwrap_or(&session), &session, protocol).await;
+            if !crate::threads::lab::automation::after_pause(&state.store).await {
+                return;
+            }
             if let (Ok(ran), Some(household)) = (&result, &r.by) {
                 // a family member's routine: its runs are counted to her (the family's credit, per member)
                 crate::family_thread::routine_counted(state, &agent, household, &ran.run_id, ran.tokens).await;
@@ -2101,6 +2145,9 @@ propose. Never write technical words, file names or tool names.\n-->",
 /// reply where its reports land (pushed: the person asked for it). It changes something only through its proposal's
 /// card; the routine stays paused until then.
 pub async fn repair(state: &AppState, agent: &AgentConfig, id: &str) {
+    if crate::threads::lab::automation::check(state, agent).await.is_err() {
+        return;
+    }
     let config = state.config();
     let Some(r) = get(&config, id) else { return };
     let (pipeline, zone, now) = (Pipeline::of(state), zone(&config), py::time_time());
@@ -2432,6 +2479,9 @@ fn migrates_jobs(config: &crate::config::Config) -> bool {
 /// The agent's Hermes jobs, read once, kept here, and deleted from Hermes (it no longer runs them). An unreachable
 /// Hermes is tried again at the next look.
 pub async fn migrate(state: &AppState, agent: &AgentConfig) {
+    if crate::threads::lab::automation::check(state, agent).await.is_err() {
+        return;
+    }
     let config = state.config();
     let jobs = match state.hermes.routines(agent).await {
         Ok(jobs) => jobs,
@@ -3133,7 +3183,9 @@ async fn action_route(State(state): State<AppState>, UrlPath((id, action)): UrlP
         "pause" => false,
         "resume" => true,
         "run" => {
-            get(&config, &id).ok_or_else(HttpError::not_found)?;
+            let routine = get(&config, &id).ok_or_else(HttpError::not_found)?;
+            let agent = agent_of(&state, &routine.agent)?;
+            crate::threads::lab::automation::check(&state, &agent).await?;
             let (state, id) = (state.clone(), id.clone());
             tokio::spawn(async move { fire(&state, &id).await });
             return Ok(web::ok(json!({"ok": true})));

@@ -747,6 +747,7 @@ impl RoutineReport {
     pub(crate) async fn reserve(&self, source: &str, run: &str, files: Vec<String>, silent: bool) -> Result<()> {
         let (p, agent, r) = (&self.pipeline, &self.agent, &self.routine);
         ensure!(!r.muted && run.starts_with(ROUTINE_RUN), "invalid report");
+        ensure!(lab::automation::after_pause(store(p)?).await, "inactive account");
         check_routine(p, agent, r, source, self.generation).await?;
         let home = if !r.origin.is_empty() && p.hermes.session(agent, &r.origin).await.is_ok() {
             r.origin.clone()

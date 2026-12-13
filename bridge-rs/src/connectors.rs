@@ -371,6 +371,17 @@ pub fn set_last_run(config: &Config, agent: &str, id: &str, ok: bool, message: &
     });
 }
 
+pub(crate) fn claim_schedule(config: &Config, agent: &str, id: &str, expected: f64, at: f64) -> bool {
+    change(config, |store| {
+        let Some(c) = find(store, agent, id) else { return false };
+        if !c.enabled || c.status != APPROVED || c.last_scheduled != expected {
+            return false;
+        }
+        c.last_scheduled = at;
+        true
+    }).unwrap_or(false)
+}
+
 pub fn set_scheduled(config: &Config, agent: &str, id: &str, at: f64) {
     let _ = change(config, |store| {
         if let Some(c) = find(store, agent, id) {

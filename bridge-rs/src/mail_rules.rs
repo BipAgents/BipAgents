@@ -754,6 +754,9 @@ fn account_of(config: &Config, rule: &Rule) -> Option<Dict> {
 
 /// Files the mails already there for a rule just turned on (its folder read again, headers only).
 pub fn run_existing(config: &Config, id: &str, opener: &Connect) -> anyhow::Result<()> {
+    if !crate::threads::lab::automation::open(config) {
+        return Ok(());
+    }
     let lock = run_lock(id);
     let _running = lock.lock().unwrap_or_else(|e| e.into_inner());
     let Some(rule) = load(config).rules.into_iter().find(|r| r.id == id) else { return Ok(()) };
@@ -1043,6 +1046,9 @@ pub fn take_digest(config: &Config, agent: &str, lang: &str, now: chrono::DateTi
 pub async fn run_forever(state: AppState) {
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
+        if crate::threads::lab::automation::ready(&state.store).await.is_err() {
+            continue;
+        }
         let config = state.config();
         let c = config.clone();
         let due = tokio::task::spawn_blocking(move || {

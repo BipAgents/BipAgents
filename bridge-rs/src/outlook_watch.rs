@@ -157,6 +157,9 @@ async fn event_of(config: &Config, account: AccountId, api: &Api, v: &Value, who
 /// One look at account `account`'s inbox: its new mails offered to its routines, then sorted by its rules. The number
 /// of new mails.
 pub async fn look_at(config: &Config, account: AccountId) -> Result<usize, String> {
+    if !crate::threads::lab::automation::open(config) {
+        return Ok(0);
+    }
     let api = outlook::signed_in(config, account).await.map_err(|f| outlook::words(&f))?;
     let inbox = outlook_mail::inbox(&api).await.map_err(|f| outlook::words(&f))?;
     let url = format!("{}/me/mailFolders/{}/messages", outlook::base(&api), inbox.id);
@@ -169,6 +172,9 @@ pub async fn look_at(config: &Config, account: AccountId) -> Result<usize, Strin
             Some(m) => Cursor { after: text(&m, "receivedDateTime"), seen: vec![text(&m, "id")] },
             None => Cursor { after: stamp(chrono::Utc::now()), seen: Vec::new() },
         };
+        if !crate::threads::lab::automation::open(config) {
+            return Ok(0);
+        }
         save(config, account, Some(&cursor));
         tracing::info!(account, "outlook: inbox watched from its newest mail");
         return Ok(0);
@@ -213,7 +219,12 @@ pub async fn look_at(config: &Config, account: AccountId) -> Result<usize, Strin
     seen.extend(older);
     seen.truncate(SEEN_MAX);
     cursor.seen = seen;
-    save(config, account, Some(&cursor));
+    if !crate::threads::lab::automation::open(config) {
+        return Ok(0);
+    }
+    if new.is_empty() || !crate::threads::lab::enabled() {
+        save(config, account, Some(&cursor));
+    }
     if new.is_empty() {
         return Ok(0);
     }
@@ -228,19 +239,32 @@ pub async fn look_at(config: &Config, account: AccountId) -> Result<usize, Strin
     if routines {
         for m in &new {
             let event = event_of(config, account, &api, m, whole).await;
+            if !crate::threads::lab::automation::open(config) {
+                return Ok(0);
+            }
             let (c, k) = (config.clone(), key.clone());
-            let _ = tokio::task::spawn_blocking(move || crate::triggers_mail::offer(&c, &k, &event)).await;
+            tokio::task::spawn_blocking(move || crate::triggers_mail::offer_checked(&c, &k, &event))
+                .await.map_err(|err| err.to_string())??;
         }
+    }
+    if !crate::threads::lab::automation::open(config) {
+        return Ok(0);
     }
     let rows = outlook_mail::rows_of(config, account, &new);
     crate::outlook_rules::sort_new(config, account, &api, &inbox.id, &rows).await;
     tracing::info!(account, new = new.len(), "outlook: new mail looked at");
+    if crate::threads::lab::enabled() {
+        save(config, account, Some(&cursor));
+    }
     Ok(new.len())
 }
 
 /// One look at every mailbox watched now, whatever the time since the last one (the tests; `run_forever` waits its
 /// time). The number of new mails.
 pub async fn look(state: &AppState) -> usize {
+    if crate::threads::lab::automation::ready(&state.store).await.is_err() {
+        return 0;
+    }
     let config = state.config();
     let mut seen = 0;
     for account in watched(&config) {
@@ -258,7 +282,7 @@ pub async fn run_forever(state: AppState) {
     loop {
         let config = state.config();
         let every = Duration::from_secs_f64((config.triggers.poll_minutes.min(MAX_MINUTES) * 60.0).max(1.0));
-        if config.triggers.mail && config.outlook.enabled {
+        if config.triggers.mail && config.outlook.enabled && crate::threads::lab::automation::ready(&state.store).await.is_ok() {
             for account in watched(&config) {
                 let key = (config.data_dir(), account);
                 let due = LOOKED.lock().unwrap_or_else(|e| e.into_inner()).get(&key).is_none_or(|at| at.elapsed() >= every);

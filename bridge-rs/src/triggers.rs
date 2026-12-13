@@ -314,20 +314,22 @@ pub fn load(config: &Config) -> Store {
 
 /// A change to the store, saved whole (0600), one at a time.
 pub fn change<T>(config: &Config, f: impl FnOnce(&mut Store) -> T) -> T {
+    change_saved(config, f).0
+}
+
+fn change_saved<T>(config: &Config, f: impl FnOnce(&mut Store) -> T) -> (T, std::io::Result<()>) {
     let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = load(config);
     let out = f(&mut store);
     let file = path(config);
-    if let Some(dir) = file.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Ok(body) = serde_json::to_vec(&store) {
-        let tmp = file.with_extension("part");
-        if py::write_with_mode(&tmp.to_string_lossy(), &body, 0o600).is_ok() {
-            let _ = std::fs::rename(&tmp, &file);
+    let saved = (|| {
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)?;
         }
-    }
-    out
+        let body = serde_json::to_vec(&store).map_err(std::io::Error::other)?;
+        crate::profile_files::write_atomic_with(&file, &body, 0o600)
+    })();
+    (out, saved)
 }
 
 pub fn get(config: &Config, id: &str) -> Option<Trigger> {
@@ -462,7 +464,7 @@ pub fn seen_key(event: &Event) -> String {
 /// Queues `event` for trigger `id`. Ok(false): seen before (a message already queued or run). Err: plain words.
 pub fn enqueue(config: &Config, id: &str, mut event: Event) -> Result<bool, String> {
     let max = config.triggers.pending_max;
-    change(config, |store| {
+    let (result, saved) = change_saved(config, |store| {
         let Some(t) = store.triggers.iter_mut().find(|t| t.id == id) else { return Err("no such routine".into()) };
         if !t.enabled {
             return Err("this routine is paused".into());
@@ -490,7 +492,9 @@ pub fn enqueue(config: &Config, id: &str, mut event: Event) -> Result<bool, Stri
             t.dropped += extra as u64;
         }
         Ok(true)
-    })
+    });
+    saved.map_err(|err| err.to_string())?;
+    result
 }
 
 // --- what the agent reads -----------------------------------------------------------------------------------------------
@@ -1005,6 +1009,9 @@ pub async fn scheduler(state: AppState) {
         tokio::time::sleep(Duration::from_secs_f64(if first { tick.min(2.0) } else { tick })).await;
         first = false;
         let config = state.config();
+        if crate::threads::lab::automation::ready(&state.store).await.is_err() {
+            continue;
+        }
         if crate::credit::now_at(None).paused() {
             continue; // the month's credit used: the events wait
         }
@@ -1088,6 +1095,9 @@ pub async fn fire(state: &AppState, id: &str) {
     let config = state.config();
     let Some(t) = get(&config, id) else { return };
     let Some(agent) = config.agent(Some(&t.agent)).cloned() else { return };
+    if !t.enabled || crate::threads::lab::automation::admit(state, &agent).await.is_err() {
+        return;
+    }
     // its agent lost the mailbox since the mails were queued (review perso D1): they never reach its model
     if let Some(m) = t.mail.as_ref().filter(|_| t.kind == MAIL) {
         if !t.pending.is_empty() && !reads_mailbox(&config, &t.agent, &m.account) {
@@ -1110,15 +1120,23 @@ pub async fn fire(state: &AppState, id: &str) {
     let taken: HashSet<String> = events.iter().map(|e| e.id.clone()).collect();
     let dropped = t.dropped;
     // taken now (and counted against the limits); a run that cannot start puts them back (`put_back`), a few times
-    change(&config, |store| {
-        if let Some(slot) = store.triggers.iter_mut().find(|o| o.id == id) {
+    let claimed = change_saved(&config, |store| {
+        if let Some(slot) = store.triggers.iter_mut().find(|o| o.id == id && o.enabled && o.agent == t.agent) {
+            if !slot.pending.starts_with(&events) {
+                return false;
+            }
             slot.pending.retain(|e| !taken.contains(&e.id));
             slot.dropped = 0;
             let now = py::time_time();
             slot.fired.retain(|at| now - *at < 86_400.0);
             slot.fired.push(now);
+            return true;
         }
+        false
     });
+    if !matches!(claimed, (true, Ok(()))) {
+        return;
+    }
     let at = py::time_time();
     let pipeline = Pipeline::of(state);
     let Some(session) = session_of(&pipeline, &agent, &t).await else {
@@ -1141,6 +1159,9 @@ pub async fn fire(state: &AppState, id: &str) {
             return;
         }
     };
+    if !crate::threads::lab::automation::after_pause(&state.store).await {
+        return;
+    }
     let ok = turn.status == "completed" || turn.status == "gone";
     let silent = crate::background_turn::is_silent(&turn.text);
     let mut message = if !ok { format!("ended {}", turn.status) } else if silent { "silent".into() } else { "sent".into() };
@@ -1226,6 +1247,7 @@ async fn hook_route(
     if !t.enabled || config.agent(Some(&t.agent)).is_none() {
         return Err(HttpError::new(409, "this routine is paused"));
     }
+    crate::threads::lab::automation::ready(&state.store).await?;
     if body.len() > config.triggers.hook_max_bytes {
         return Err(HttpError::new(413, format!("at most {} bytes", config.triggers.hook_max_bytes)));
     }
@@ -1330,6 +1352,7 @@ async fn run_route(State(state): State<AppState>, UrlPath(id): UrlPath<String>, 
         .and_then(|v| v.get("text").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_default();
     let Some(t) = get(&config, &id) else { return Err(HttpError::new(404, "no such routine")) };
+    crate::threads::lab::automation::ready(&state.store).await?;
     if replies_watch(&t) {
         // it runs no turn: nothing to try
         return Err(HttpError::new(409, "this watch runs no turn: it only tells which e-mails wait for a reply"));

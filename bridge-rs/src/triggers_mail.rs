@@ -256,6 +256,9 @@ enum Ended {
 
 /// One connection's life: log in, catch up, then IDLE (or look every `poll_minutes`) until it fails or is stopped.
 fn session(config: &Config, id: &str, account: &Dict, stop: &AtomicBool, tx: &UnboundedSender<(String, Event)>) -> Ended {
+    if !crate::threads::lab::automation::open(config) {
+        return Ended::Stopped;
+    }
     let mut conn = match mailbox::connect(account) {
         Ok(c) => c,
         Err(e) => return Ended::Failed(e.0),
@@ -270,6 +273,9 @@ fn session(config: &Config, id: &str, account: &Dict, stop: &AtomicBool, tx: &Un
             Some(c) if c.validity == validity => c,
             _ => {
                 let fresh = Cursor { validity, last_uid: newest_uid(&mut conn)? };
+                if !crate::threads::lab::automation::open(config) {
+                    return Ok(());
+                }
                 save_cursor(config, id, &fresh);
                 tracing::info!(target: "bipbridge::triggers", account = id, uid = fresh.last_uid, "mailbox watched from its newest message");
                 fresh
@@ -279,26 +285,46 @@ fn session(config: &Config, id: &str, account: &Dict, stop: &AtomicBool, tx: &Un
         let settings = config.triggers.clone();
         tracing::info!(target: "bipbridge::triggers", account = id, idle, "mailbox connected for routines");
         loop {
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Ordering::Relaxed) || !crate::threads::lab::automation::open(config) {
                 return Ok(());
             }
             let uids: Vec<u64> = new_uids(&mut conn, at.last_uid)?.into_iter().take(PER_LOOK).collect();
+            if !uids.is_empty() && !crate::threads::lab::automation::open(config) {
+                return Ok(());
+            }
             // a mailbox watched only for its rules: no message read whole
             let routines = !uids.is_empty() && has_routines(config, id);
             let text = routines && reads_text(config, id);
             for &uid in &uids {
                 if routines {
                     if let Some(event) = read_one(&mut conn, id, uid, text)? {
-                        let _ = tx.send((id.to_string(), event));
+                        if crate::threads::lab::enabled() {
+                            // Do not advance the durable UID past an event
+                            // waiting only in a process-local channel.
+                            if !crate::threads::lab::automation::open(config) {
+                                return Ok(());
+                            }
+                            offer_checked(config, id, &event)?;
+                        } else {
+                            let _ = tx.send((id.to_string(), event));
+                        }
                     }
                 }
                 at.last_uid = uid;
-                save_cursor(config, id, &at);
+                if !crate::threads::lab::enabled() {
+                    save_cursor(config, id, &at);
+                }
             }
             // then the standing rules file them (their headers only, another connection: mail_rules.rs)
             if !uids.is_empty() && crate::mail_rules::has_rules(config, id) {
                 let rows = headers_of(&mut conn, &uids)?;
+                if !crate::threads::lab::automation::open(config) {
+                    return Ok(());
+                }
                 crate::mail_rules::sort_new(config, id, &rows, &mailbox::default_connect());
+            }
+            if !uids.is_empty() && crate::threads::lab::enabled() {
+                save_cursor(config, id, &at);
             }
             if idle {
                 conn.idle(Duration::from_secs_f64(settings.idle_minutes * 60.0), &|| stop.load(Ordering::Relaxed))
@@ -344,6 +370,10 @@ struct Worker {
 
 /// A new message offered to the routines of its mailbox: the ones whose filter it fits get it queued.
 pub fn offer(config: &Config, account: &str, event: &Event) -> usize {
+    offer_checked(config, account, event).unwrap_or_default()
+}
+
+pub(crate) fn offer_checked(config: &Config, account: &str, event: &Event) -> Result<usize, String> {
     let mut queued = 0;
     for t in triggers::load(config).triggers {
         let Some(filter) = t.mail.as_ref().filter(|m| m.account == account) else { continue };
@@ -375,10 +405,15 @@ pub fn offer(config: &Config, account: &str, event: &Event) -> usize {
                 tracing::info!(target: "bipbridge::triggers", agent = %t.agent, trigger = %t.id, "e-mail queued for a routine");
             }
             Ok(false) => {}
-            Err(why) => tracing::info!(target: "bipbridge::triggers", trigger = %t.id, why = %why, "e-mail not queued"),
+            Err(why) => {
+                tracing::info!(target: "bipbridge::triggers", trigger = %t.id, why = %why, "e-mail not queued");
+                if crate::threads::lab::enabled() {
+                    return Err(why);
+                }
+            }
         }
     }
-    queued
+    Ok(queued)
 }
 
 /// Keeps one watcher per mailbox needed, and hands their messages to the routines.
@@ -394,7 +429,7 @@ pub async fn supervisor(state: AppState) {
     let mut workers: HashMap<String, Worker> = HashMap::new();
     loop {
         let config = state.config();
-        let wanted = if config.triggers.mail {
+        let wanted = if config.triggers.mail && crate::threads::lab::automation::ready(&state.store).await.is_ok() {
             let c = config.clone();
             tokio::task::spawn_blocking(move || needed(&c)).await.unwrap_or_default()
         } else {
@@ -405,7 +440,8 @@ pub async fn supervisor(state: AppState) {
             if !keep {
                 w.stop.store(true, Ordering::Relaxed);
             }
-            keep
+            // Wait for the previous worker to leave IDLE before replacing it.
+            !w.thread.is_finished()
         });
         for (id, account) in wanted {
             if workers.contains_key(&id) {

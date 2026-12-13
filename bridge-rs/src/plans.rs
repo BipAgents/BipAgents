@@ -1748,6 +1748,9 @@ pub enum Answer {
 pub async fn approve(state: &AppState, agent: &AgentConfig, id: &str, choice: &str, skip: &[String]) -> ApiResult<axum::response::Response> {
     let choice = choice.trim().to_lowercase();
     let yes = matches!(choice.as_str(), "once" | "session" | "always");
+    if yes {
+        crate::threads::lab::automation::check(state, agent).await?;
+    }
     if !yes && !crate::routines::refuses(&choice) {
         return Err(HttpError::new(422, "choice: once or deny"));
     }
@@ -2090,6 +2093,9 @@ fn shift(config: &Config, plan: &Plan, start: f64, delta: f64) {
 
 /// One look: plans at their end, cards whose moments all passed, the phone events moved or cancelled.
 pub async fn tick(state: &AppState) {
+    if crate::threads::lab::automation::ready(&state.store).await.is_err() {
+        return;
+    }
     let config = state.config();
     if !path(&config).exists() {
         return;
@@ -2104,6 +2110,15 @@ pub async fn tick(state: &AppState) {
         let (over, lapsed) = (over(plan, now), lapsed(plan, now));
         // « Initiative » turned off: its cards still waiting withdrawn without a word (§2.1); what was set goes on
         let withdrawn = plan.state == WAITING && !crate::agent_proactive::proposes(&config, &plan.agent);
+        // A plan can outlive its nominal end during maintenance. Keep
+        // approved moments through their last pending occurrence.
+        if over && crate::threads::lab::enabled() && plan.routines.iter().any(|id| {
+            crate::routines::is_running(id) || crate::routines::get(&config, id).is_some_and(|r| {
+                crate::routines::due(&r, now) || crate::routines::retry_due(&r, now)
+            })
+        }) {
+            continue;
+        }
         if over || lapsed || withdrawn {
             tracing::info!(target: "bipbridge::plans", agent = %plan.agent, plan = %plan.id, over, lapsed, withdrawn,
                            "plan gone");

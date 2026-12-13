@@ -1761,6 +1761,9 @@ pub fn place(conn: &mut Connection, batch: &[u32], expected: &HashMap<u32, Strin
 
 /// Does (or goes on with) a job: `ACT_BATCH` messages at a time, its progress kept after each.
 pub fn run_job(config: &Config, id: &str, opener: &Connect) -> anyhow::Result<()> {
+    if !crate::threads::lab::automation::open(config) {
+        return Ok(());
+    }
     let Some(mut job) = load(config).jobs.into_iter().find(|j| j.id == id) else { return Ok(()) };
     if job.status != "running" {
         return Ok(());
@@ -1806,6 +1809,9 @@ pub fn run_job(config: &Config, id: &str, opener: &Connect) -> anyhow::Result<()
         let expected: HashMap<u32, String> =
             job.uids.iter().copied().zip(job.message_ids.iter().cloned()).filter(|(_, id)| !id.is_empty()).collect();
         while job.done < job.uids.len() {
+            if !crate::threads::lab::automation::open(config) {
+                return Ok(()); // resume at the last committed batch
+            }
             if started.elapsed() > Duration::from_secs(RUN_SECONDS) {
                 return Ok(()); // the rest at the next tick
             }
@@ -1873,6 +1879,9 @@ pub fn resume(config: &Config, opener: &Connect) -> usize {
 pub async fn run_forever(state: crate::app::AppState) {
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
+        if crate::threads::lab::automation::ready(&state.store).await.is_err() {
+            continue;
+        }
         let config = state.config();
         let _ = tokio::task::spawn_blocking(move || resume(&config, &mailbox::default_connect())).await;
     }

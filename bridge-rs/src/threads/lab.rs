@@ -16,6 +16,8 @@ use crate::web::{ApiResult, HttpError};
 
 #[path = "lab_dispatch.rs"]
 pub(crate) mod dispatch;
+#[path = "lab_automation.rs"]
+pub(crate) mod automation;
 
 pub(crate) fn enabled() -> bool {
     std::env::var("BIPAGENTS_LAB_REFONTE").as_deref() == Ok("1")
