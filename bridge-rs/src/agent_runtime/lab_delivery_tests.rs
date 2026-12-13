@@ -13,6 +13,8 @@ async fn lab_delivery_concurrent_refusal_then_late_retry() {
     pipe.outbox = Some(Arc::new(OutboxService::new(
         place.config.clone(), store.clone(), Arc::new(tts), pipe.push.clone().unwrap(),
     )));
+    let job = json!({"agent":"bip","id":"t123456789abc","runs":1,"state":"done"});
+    crate::jobs::save(&place.config.get(), job.as_object().unwrap()).unwrap();
     let work = Delivery {
         agent: place.agent.clone(), session: "api_uid".into(), key: "handback:t123456789abc".into(),
         title: "Test".into(), text: "Voici le résultat.".into(), as_written: true,
@@ -923,6 +925,8 @@ async fn lab_delivery_ready_waits_for_durable_answer_across_retries() {
     reader.execute_batch("BEGIN; SELECT count(*) FROM messages;").unwrap();
     let uid = StateDb::reply_uid("bip", "api_uid", "run_train");
     place.db.append_reply("api_uid", uid.clone(), "Train", None, None, None).unwrap();
+    let job = json!({"agent":"bip","id":"t123456789abc","runs":1,"state":"done"});
+    crate::jobs::save(&place.config.get(), job.as_object().unwrap()).unwrap();
     let work = Delivery {
         agent: place.agent.clone(), session: "api_uid".into(), key: "handback:t123456789abc".into(),
         title: "Test".into(), text: "Train".into(), as_written: true, seen: true,
@@ -1371,4 +1375,219 @@ async fn lab_delivery_trigger_alert_waits_for_readable_registry() {
         expected[0].insert("claimed".into(), json!(usize::from(allowed)));
         assert_eq!(store.run(receipt, vec![]).await.unwrap(), expected, "{case}");
     }
+}
+
+async fn task_publication_fixture(
+    place: &ReplyPlace,
+) -> (crate::background_turn::Pipeline, crate::store::Store, Arc<crate::threads::Threads>) {
+    use crate::{outbox::OutboxService, tts::TtsService};
+    assert_eq!(std::env::var("BIPAGENTS_LAB_REFONTE").as_deref(), Ok("1"));
+    place.config.update(|cfg| cfg.outbox.audio_max_chars = 0);
+    let (mut pipe, store, threads) = place.delivery().await;
+    let tts = TtsService::new(reqwest::Client::new(), "", Default::default());
+    pipe.outbox = Some(Arc::new(OutboxService::new(
+        place.config.clone(), store.clone(), Arc::new(tts), pipe.push.clone().unwrap(),
+    )));
+    (pipe, store, threads)
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated lab bridge"]
+async fn lab_delivery_task_publication_rechecks_pending_occurrence() {
+    use crate::{background_turn::{lab_delivery, Delivery}, handback::Request, jobs};
+    use std::fs;
+
+    for source in ["", "unlinked", "linked"] {
+        for ready in [false, true] {
+            let place = ReplyPlace::new().await;
+            let (mut pipe, store, threads) = task_publication_fixture(&place).await;
+            let cfg = place.config.get();
+            let agent = &place.agent;
+            let linked = source == "linked";
+            if linked {
+                threads.adopt(agent, source, "Train", "task", json!({"kind":"task","job":"t123456789abc"}))
+                    .await.unwrap();
+            }
+            let mut job = json!({"agent":"bip","id":"t123456789abc","runs":1,"state":"done",
+                "session_id":source,"launched":{"job":"tffffffffffff"}});
+            let mut parent = json!({"id":"tffffffffffff","agent":"bip","state":"done"});
+            let task = if ready {
+                job["runs"] = json!(2);
+                job["state"] = json!("failed");
+                job["lab_generation"] = json!(0);
+                "t123456789abc:2"
+            } else {
+                "t123456789abc"
+            };
+            jobs::save(&cfg, job.as_object().unwrap()).unwrap();
+            jobs::save(&cfg, parent.as_object().unwrap()).unwrap();
+            let mut request = Request::new(agent, "", task, "Train", String::new());
+            request.fallback = "Template".into();
+            request.links = vec!["first.txt".into(), "second.txt".into()];
+            let key = lab_delivery::reserve_task(&pipe, &request, source).await.unwrap();
+            let work = Delivery {
+                agent: agent.clone(), session: String::new(), key: key.clone(), title: "Train".into(),
+                text: "Partial result".into(), files: request.links.clone(), as_written: false,
+                seen: false, run_id: None, notify: true,
+            };
+            if ready {
+                store.run("CREATE TRIGGER cut BEFORE INSERT ON notifications BEGIN SELECT RAISE(ABORT,'cut'); END",
+                    vec![]).await.unwrap();
+                assert!(!pipe.deliver(&work).await);
+                store.run("DROP TRIGGER cut", vec![]).await.unwrap();
+            }
+            pipe.hermes = place.restarted().hermes;
+            let snapshot = "SELECT d.*,t.version,(SELECT sum(version) FROM threads) AS versions,
+                (SELECT count(*) FROM notifications) AS notes,(SELECT count(*) FROM outbox) AS items,
+                (SELECT count(*) FROM thread_files) AS files FROM lab_deliveries d JOIN threads t ON t.id=d.thread_id";
+            let pending = store.run(snapshot, vec![]).await.unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0]["phase"], if ready { "ready" } else { "writing" });
+            assert_eq!(pending[0]["source_thread"].is_string(), linked);
+            assert_eq!(pending[0]["source_session"].as_str(), (!source.is_empty()).then_some(source));
+            for field in ["versions", "notes", "items", "files"] {
+                assert_eq!(pending[0][field], 0);
+            }
+            for (field, value) in [
+                ("runs", json!(if ready { 3 } else { 2 })), ("agent", json!("other")),
+                ("state", json!("running")), ("stopping", json!("stopped")),
+                ("lab_generation", json!(1)), ("lab_generation", json!("0")),
+                ("launched", json!({"job":"t123456789abc"})),
+            ] {
+                let mut stale = job.clone();
+                stale[field] = value;
+                jobs::save(&cfg, stale.as_object().unwrap()).unwrap();
+                lab_delivery::resume(&pipe, agent).await.unwrap();
+                assert_eq!(store.run(snapshot, vec![]).await.unwrap(), pending, "{source}/{ready}/{field}");
+                assert!(lab_delivery::replay(&pipe, agent, &key).await.is_err());
+            }
+            jobs::save(&cfg, job.as_object().unwrap()).unwrap();
+            let path = jobs::folder(&cfg).join("tffffffffffff.json");
+            fs::remove_file(&path).unwrap();
+            assert!(lab_delivery::replay(&pipe, agent, &key).await.is_err());
+            parent["reason"] = json!("stopped");
+            jobs::save(&cfg, parent.as_object().unwrap()).unwrap();
+            lab_delivery::resume(&pipe, agent).await.unwrap();
+            assert_eq!(store.run(snapshot, vec![]).await.unwrap(), pending);
+            parent["reason"] = Value::Null;
+            jobs::save(&cfg, parent.as_object().unwrap()).unwrap();
+            let path = jobs::folder(&cfg).join("t123456789abc.json");
+            fs::write(&path, b"{").unwrap();
+            assert!(lab_delivery::replay(&pipe, agent, &key).await.is_err());
+            jobs::save(&cfg, job.as_object().unwrap()).unwrap();
+            store.run("UPDATE lab_migration SET generation=1", vec![]).await.unwrap();
+            lab_delivery::resume(&pipe, agent).await.unwrap();
+            assert_eq!(store.run(snapshot, vec![]).await.unwrap(), pending);
+            store.run("UPDATE lab_migration SET generation=0", vec![]).await.unwrap();
+
+            lab_delivery::resume(&pipe, agent).await.unwrap();
+            let receipt = store.run(snapshot, vec![]).await.unwrap();
+            assert_eq!(receipt[0]["phase"], "published");
+            assert!(receipt[0]["pending"].is_null());
+            assert_eq!(receipt[0]["version"], 1);
+            assert_eq!(receipt[0]["versions"], if linked { 2 } else { 1 });
+            assert_eq!(receipt[0]["notes"], 1);
+            assert_eq!(receipt[0]["items"], 1);
+            let rows = store.run("SELECT o.text,o.attachments FROM lab_deliveries d JOIN outbox o
+                ON d.message_id='o_'||o.id JOIN notifications n ON n.id=d.notification_id AND n.message_id=d.message_id",
+                vec![]).await.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["text"], if ready { "Partial result" } else { "Template" });
+            let files: Vec<Value> = serde_json::from_str(rows[0]["attachments"].as_str().unwrap()).unwrap();
+            assert_eq!(files.len(), 2);
+            assert_eq!(files[0]["path"], "first.txt");
+            assert_eq!(files[1]["path"], "second.txt");
+
+            // A lost secondary acknowledgement must not require fresh proof for this receipt.
+            fs::remove_file(path).unwrap();
+            store.run("UPDATE lab_migration SET generation=1", vec![]).await.unwrap();
+            assert!(lab_delivery::replay(&pipe, agent, &key).await.unwrap());
+            assert!(pipe.deliver(&work).await);
+            lab_delivery::resume(&pipe, agent).await.unwrap();
+            assert_eq!(store.run(snapshot, vec![]).await.unwrap(), receipt);
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated lab bridge"]
+async fn lab_delivery_task_publication_rechecks_reserved_source() {
+    use crate::{background_turn::lab_delivery, handback::Request, jobs};
+
+    for linked in [false, true] {
+        let place = ReplyPlace::new().await;
+        let (pipe, store, threads) = task_publication_fixture(&place).await;
+        let agent = &place.agent;
+        let job = json!({"agent":"bip","id":"t123456789abc","runs":1,"state":"done","session_id":"work"});
+        jobs::save(&place.config.get(), job.as_object().unwrap()).unwrap();
+        let mut request = Request::new(agent, "", "t123456789abc", "Train", String::new());
+        request.fallback = "Private".into();
+        store.run("INSERT INTO threads(id,agent,kind,created_at,updated_at) VALUES('t_other','other','main','x','x')",
+            vec![]).await.unwrap();
+        let foreign = "INSERT INTO thread_segments VALUES('other','work','t_other',0,'root','x')";
+        let clear = "DELETE FROM thread_segments WHERE agent='other'";
+        store.run(foreign, vec![]).await.unwrap();
+        assert!(lab_delivery::reserve_task(&pipe, &request, "work").await.is_err());
+        assert!(store.run("SELECT * FROM lab_deliveries", vec![]).await.unwrap().is_empty());
+        store.run(clear, vec![]).await.unwrap();
+        if linked {
+            threads.adopt(agent, "work", "Train", "task", json!({"kind":"task","job":"t123456789abc"}))
+                .await.unwrap();
+        }
+        let key = lab_delivery::reserve_task(&pipe, &request, "work").await.unwrap();
+        store.run(foreign, vec![]).await.unwrap();
+        lab_delivery::resume(&pipe, agent).await.unwrap();
+        assert!(!lab_delivery::published(&pipe, "bip", &key).await.unwrap());
+        store.run(clear, vec![]).await.unwrap();
+        if linked {
+            store.run("UPDATE thread_segments SET session_id='moved' WHERE session_id='work'", vec![]).await.unwrap();
+            assert!(lab_delivery::replay(&pipe, agent, &key).await.is_err());
+            store.run("UPDATE thread_segments SET session_id='work' WHERE session_id='moved'", vec![]).await.unwrap();
+            store.run(r#"UPDATE threads SET origin='{"kind":"task","job":"tffffffffffff"}' WHERE kind='task'"#,
+                vec![]).await.unwrap();
+            assert!(lab_delivery::replay(&pipe, agent, &key).await.is_err());
+            store.run(r#"UPDATE threads SET origin='{"kind":"task","job":"t123456789abc"}' WHERE kind='task'"#,
+                vec![]).await.unwrap();
+        }
+        for table in ["notifications", "outbox"] {
+            assert!(store.run(&format!("SELECT * FROM {table}"), vec![]).await.unwrap().is_empty());
+        }
+        assert!(lab_delivery::replay(&pipe, agent, &key).await.unwrap());
+        assert!(lab_delivery::published(&pipe, "bip", &key).await.unwrap());
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated lab bridge"]
+async fn lab_delivery_task_publication_direct_waits_for_proof() {
+    use crate::{background_turn::{lab_delivery, Delivery}, jobs};
+    let place = ReplyPlace::new().await;
+    let (pipe, store, _threads) = task_publication_fixture(&place).await;
+    let work = Delivery {
+        agent: place.agent.clone(), session: "api_uid".into(), key: "handback:t123456789abc".into(),
+        title: "Test".into(), text: "Result".into(), as_written: false,
+        seen: false, run_id: None, notify: false, files: vec!["first.txt".into()],
+    };
+    assert!(!pipe.deliver(&work).await);
+    let query = "SELECT phase,pending FROM lab_deliveries";
+    let pending = store.run(query, vec![]).await.unwrap();
+    assert_eq!(pending[0]["phase"], "ready");
+    let job = json!({"agent":"bip","id":"t123456789abc","runs":1,"state":"done"});
+    jobs::save(&place.config.get(), job.as_object().unwrap()).unwrap();
+    let path = std::path::PathBuf::from(place.config.get().data_dir()).join("read-shares.json");
+    std::fs::write(&path, b"{").unwrap();
+    assert!(!pipe.deliver(&work).await);
+    lab_delivery::resume(&pipe, &place.agent).await.unwrap();
+    assert_eq!(store.run(query, vec![]).await.unwrap(), pending);
+    for table in ["notifications", "outbox"] {
+        assert!(store.run(&format!("SELECT * FROM {table}"), vec![]).await.unwrap().is_empty());
+    }
+    std::fs::remove_file(path).unwrap();
+    assert!(pipe.deliver(&work).await);
+    // The first occurrence has no suffix. A noncanonical alias cannot publish it again.
+    let alias = Delivery { key: format!("{}:1", work.key), ..work };
+    assert!(!pipe.deliver(&alias).await);
+    let rows = store.run("SELECT push FROM notifications", vec![]).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["push"], "skipped:muted");
 }
