@@ -2050,6 +2050,8 @@ pub(crate) fn watch_ready(config: &Config, t: &crate::triggers::Trigger) -> io::
     if store.moving.contains_key(&plan.id) {
         return Err(io::Error::other("plan move pending"));
     }
+    #[cfg(test)]
+    watch_tests::before_watch_sync()?;
     std::fs::File::open(config.data_dir())?.sync_all()?;
     Ok(true)
 }

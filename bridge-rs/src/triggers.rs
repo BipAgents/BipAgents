@@ -360,7 +360,7 @@ fn existing(config: &Config) -> io::Result<Store> {
 }
 
 pub(crate) fn snapshot(config: &Config) -> io::Result<Store> {
-    // IMAP and Outlook use this view to decide whether to read mail at all.
+    // Discovery and display may hide an uncertain watch. Cursor decisions may not.
     // Keep the row for session restrictions, but never project an orphan as active.
     let mut store = try_load(config)?.unwrap_or_default();
     for t in &mut store.triggers {
@@ -369,6 +369,25 @@ pub(crate) fn snapshot(config: &Config) -> io::Result<Store> {
         }
     }
     Ok(store)
+}
+
+// Validate the whole account before reading a body or offering to any routine.
+// A rules-only mailbox can start without a registry. Once scope found a watch,
+// a vanished file cannot establish that the watch was removed.
+pub(crate) fn mail_watches(config: &Config, account: &str, for_offer: bool) -> io::Result<Vec<Trigger>> {
+    let store = if for_offer { existing(config)? } else { try_load(config)?.unwrap_or_default() };
+    let mut watches = Vec::new();
+    for t in store.triggers {
+        if t.kind != MAIL || t.mail.as_ref().is_none_or(|m| m.account != account) {
+            continue;
+        }
+        // Replies go to plans/sources, never to the turn queue.
+        let eligible = if replies_watch(&t) { t.enabled && !plan_watch(&t) } else { active(&t) };
+        if eligible && checked_source(config, &t)? {
+            watches.push(t);
+        }
+    }
+    Ok(watches)
 }
 
 /// Legacy read-only projections without an error channel.
@@ -582,7 +601,9 @@ pub(crate) fn enqueue_checked(config: &Config, id: &str, mut event: Event, expec
     let now = py::time_time();
     let result = try_change(config, |store| {
         let Some(t) = store.triggers.iter_mut().find(|t| t.id == id) else { return Err("no such routine".into()) };
-        if expected.is_some_and(|prior| !same_source(t, prior)) || !authorized(config, t) {
+        if expected.is_some_and(|prior| !same_source(t, prior)) || !active(t)
+            || !checked_source(config, t).map_err(storage_error)?
+        {
             return Err("this routine is paused".into());
         }
         if calls.as_ref().and_then(|all| all.get(id)).is_some_and(|times| {

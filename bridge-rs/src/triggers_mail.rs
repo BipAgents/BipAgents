@@ -27,7 +27,6 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::sync::mpsc::UnboundedSender;
 
 use crate::app::AppState;
 use crate::config::Config;
@@ -161,17 +160,8 @@ fn newest_uid(conn: &mut Connection) -> Result<u64, String> {
 // Read both decisions from one registry. A failed read cannot authorize
 // advancing the mailbox cursor as if no trigger needed these messages.
 pub(crate) fn mail_scope(config: &Config, account: &str) -> Result<(bool, bool), String> {
-    let store = triggers::snapshot(config).map_err(triggers::storage_error)?;
-    let mut any = false;
-    for t in &store.triggers {
-        if t.enabled && t.kind == MAIL && t.mail.as_ref().is_some_and(|m| m.account == account) {
-            any = true;
-            if !triggers::headers_only(t) {
-                return Ok((true, true));
-            }
-        }
-    }
-    Ok((any, false))
+    let watches = triggers::mail_watches(config, account, false).map_err(triggers::storage_error)?;
+    Ok((!watches.is_empty(), watches.iter().any(|t| !triggers::headers_only(t))))
 }
 
 /// What a plan's watch fetches of a new message: these headers, never its text.
@@ -252,7 +242,9 @@ enum Ended {
 }
 
 /// One connection's life: log in, catch up, then IDLE (or look every `poll_minutes`) until it fails or is stopped.
-fn session(config: &Config, id: &str, account: &Dict, stop: &AtomicBool, tx: &UnboundedSender<(String, Event)>) -> Ended {
+fn session(shared: &crate::config::SharedConfig, id: &str, account: &Dict, stop: &AtomicBool) -> Ended {
+    let initial = shared.get();
+    let config = initial.as_ref();
     if !crate::threads::lab::automation::open(config) {
         return Ended::Stopped;
     }
@@ -290,20 +282,17 @@ fn session(config: &Config, id: &str, account: &Dict, stop: &AtomicBool, tx: &Un
                 return Ok(());
             }
             // a mailbox watched only for its rules: no message read whole
-            let (routines, text) = if uids.is_empty() { (false, false) } else { mail_scope(config, id)? };
+            let (routines, text) = if uids.is_empty() { (false, false) } else { mail_scope(&shared.get(), id)? };
             for &uid in &uids {
                 if routines {
                     if let Some(event) = read_one(&mut conn, id, uid, text)? {
-                        if crate::threads::lab::enabled() {
-                            // Do not advance the durable UID past an event
-                            // waiting only in a process-local channel.
-                            if !crate::threads::lab::automation::open(config) {
-                                return Ok(());
-                            }
-                            offer_checked(config, id, &event)?;
-                        } else {
-                            let _ = tx.send((id.to_string(), event));
+                        // This worker already blocks. Recheck current rights and wait
+                        // for the durable offer before acknowledging the UID in either mode.
+                        let current = shared.get();
+                        if !crate::threads::lab::automation::open(&current) {
+                            return Ok(());
                         }
+                        offer_checked(&current, id, &event)?;
                     }
                 }
                 at.last_uid = uid;
@@ -339,11 +328,11 @@ fn session(config: &Config, id: &str, account: &Dict, stop: &AtomicBool, tx: &Un
 }
 
 /// A mailbox watched until `stop`, reconnecting with backoff.
-fn watch(config: crate::config::SharedConfig, id: String, account: Dict, stop: Arc<AtomicBool>, tx: UnboundedSender<(String, Event)>) {
+fn watch(config: crate::config::SharedConfig, id: String, account: Dict, stop: Arc<AtomicBool>) {
     let mut backoff = BACKOFF_START;
     while !stop.load(Ordering::Relaxed) {
         let started = std::time::Instant::now();
-        match session(&config.get(), &id, &account, &stop, &tx) {
+        match session(&config, &id, &account, &stop) {
             Ended::Stopped => break,
             Ended::Failed(why) => {
                 if started.elapsed() > Duration::from_secs(300) {
@@ -371,21 +360,11 @@ pub fn offer(config: &Config, account: &str, event: &Event) -> usize {
 
 pub(crate) fn offer_checked(config: &Config, account: &str, event: &Event) -> Result<usize, String> {
     let mut queued = 0;
-    for t in triggers::snapshot(config).map_err(triggers::storage_error)?.triggers {
-        let Some(filter) = t.mail.as_ref().filter(|m| m.account == account) else { continue };
-        if !t.enabled || t.kind != MAIL {
-            continue;
-        }
-        // its agent may still read this mailbox (review perso D1): isolated, shared, or left out of a « limité » list,
-        // it gets nothing of it, not even the headers
-        if !triggers::reads_mailbox(config, &t.agent, account) {
-            tracing::info!(target: "bipbridge::triggers", agent = %t.agent, trigger = %t.id,
-                "e-mail not offered: the agent no longer reads this mailbox");
-            continue;
-        }
+    for t in triggers::mail_watches(config, account, true).map_err(triggers::storage_error)? {
+        let Some(filter) = t.mail.as_ref() else { continue };
         if triggers::replies_watch(&t) {
             // a replies-due watch: its headers kept by plans/sources.rs (no turn, no queue)
-            if crate::plans::sources::seen_mail(config, &t, event) {
+            if triggers::reads_mailbox(config, &t.agent, account) && crate::plans::sources::seen_mail(config, &t, event) {
                 tracing::info!(target: "bipbridge::triggers", agent = %t.agent, trigger = %t.id, "e-mail kept for the replies due");
             }
             continue;
@@ -403,9 +382,7 @@ pub(crate) fn offer_checked(config: &Config, account: &str, event: &Event) -> Re
             Ok(false) => {}
             Err(why) => {
                 tracing::info!(target: "bipbridge::triggers", trigger = %t.id, why = %why, "e-mail not queued");
-                if crate::threads::lab::enabled() {
-                    return Err(why);
-                }
+                return Err(why);
             }
         }
     }
@@ -414,14 +391,6 @@ pub(crate) fn offer_checked(config: &Config, account: &str, event: &Event) -> Re
 
 /// Keeps one watcher per mailbox needed, and hands their messages to the routines.
 pub async fn supervisor(state: AppState) {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, Event)>();
-    let receiver = state.clone();
-    tokio::spawn(async move {
-        while let Some((account, event)) = rx.recv().await {
-            let config = receiver.config();
-            let _ = tokio::task::spawn_blocking(move || offer(&config, &account, &event)).await;
-        }
-    });
     let mut workers: HashMap<String, Worker> = HashMap::new();
     loop {
         let config = state.config();
@@ -444,10 +413,10 @@ pub async fn supervisor(state: AppState) {
                 continue;
             }
             let stop = Arc::new(AtomicBool::new(false));
-            let (shared, s, t, i, a) = (state.config.clone(), stop.clone(), tx.clone(), id.clone(), account.clone());
+            let (shared, s, i, a) = (state.config.clone(), stop.clone(), id.clone(), account.clone());
             let spawned = std::thread::Builder::new()
                 .name(format!("mail-watch-{}", tk::head(&id, 8)))
-                .spawn(move || watch(shared, i, a, s, t));
+                .spawn(move || watch(shared, i, a, s));
             match spawned {
                 Ok(thread) => {
                     workers.insert(id, Worker { stop, fingerprint: fingerprint(&account), thread });
@@ -466,7 +435,7 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
 
     /// A small IMAP server with IDLE: one message at first, a second told while idling.
-    fn serve() -> (u16, std::sync::mpsc::Sender<()>) {
+    fn serve(one_batch: bool) -> (u16, std::sync::mpsc::Sender<()>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, rx) = std::sync::mpsc::channel::<()>();
@@ -474,7 +443,7 @@ mod tests {
             let (mut sock, _) = listener.accept().unwrap();
             sock.write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE] ready\r\n").unwrap();
             let mut reader = BufReader::new(sock.try_clone().unwrap());
-            let mut messages: Vec<(u64, String)> = vec![(7, "Message-ID: <a@x>\r\nFrom: a@x\r\nSubject: un\r\n\r\nUn".into())];
+            let mut messages: Vec<(u64, String)> = vec![(7, "Message-ID: <a@x>\r\nFrom: x@flytap.com\r\nSubject: un\r\n\r\nUn".into())];
             loop {
                 let mut line = String::new();
                 if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -500,6 +469,8 @@ mod tests {
                     let uid: u64 = rest.split_whitespace().nth(2).unwrap().parse().unwrap();
                     let raw = &messages.iter().find(|m| m.0 == uid).unwrap().1;
                     sock.write_all(format!("* 1 FETCH (UID {uid} BODY[]<0> {{{}}}\r\n{raw})\r\n", raw.len()).as_bytes()).unwrap();
+                } else if upper.starts_with("IDLE") && one_batch {
+                    return; // end this session after its first batch
                 } else if upper.starts_with("IDLE") {
                     sock.write_all(b"+ idling\r\n").unwrap();
                     // news when the test says so, DONE whenever the client sends it
@@ -530,8 +501,37 @@ mod tests {
     }
 
     #[test]
+    fn imap_uid_waits_for_watch_sync_at_scope_offer_and_enqueue() {
+        use crate::plans::watch_tests::{accepted, FAIL_WATCH_SYNC_ON};
+        let (_dir, config, _plan, t) = accepted();
+        let shared = crate::config::SharedConfig::new(config.clone());
+        save_cursor(&config, "a", &Cursor { validity: 3, last_uid: 6 });
+        let run = || {
+            let (port, _news) = serve(true);
+            let account = serde_json::from_value(json!({
+                "host":"127.0.0.1", "port":port, "starttls":true, "username":"test", "password":"test"
+            })).unwrap();
+            session(&shared, "a", &account, &AtomicBool::new(false))
+        };
+        for check in 1..=3 {
+            FAIL_WATCH_SYNC_ON.set(check);
+            assert!(matches!(run(), Ended::Failed(_)));
+            assert_eq!(FAIL_WATCH_SYNC_ON.get(), 0);
+            assert_eq!(cursor(&config, "a").unwrap().last_uid, 6);
+            assert_eq!(triggers::get(&config, &t.id).unwrap(), t);
+        }
+        run();
+        assert_eq!(cursor(&config, "a").unwrap().last_uid, 7);
+        run();
+        let stored = triggers::get(&config, &t.id).unwrap();
+        assert_eq!((stored.events_total, stored.pending.len()), (1, 1));
+        assert_eq!(stored.pending[0].mail_ref, "a|INBOX|7");
+        assert!(stored.pending[0].text.is_empty());
+    }
+
+    #[test]
     fn idle_tells_new_mail_and_only_new_mail() {
-        let (port, news) = serve();
+        let (port, news) = serve(false);
         let client = crate::tools_knowledge::imap::Client::connect_local("127.0.0.1", port, Duration::from_secs(5)).unwrap();
         let mut conn: Connection = Box::new(client);
         conn.select("\"INBOX\"", true).unwrap();
