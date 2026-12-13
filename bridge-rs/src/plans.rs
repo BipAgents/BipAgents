@@ -2088,8 +2088,17 @@ async fn tell(state: &AppState, plan: &Plan, text: String) {
     pipeline.deliver(&delivery).await;
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_SHIFT_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The plan's moments moved by `delta` (its routines with them), its event's start now `start`.
 fn shift(config: &Config, plan: &Plan, start: f64, delta: f64) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_SHIFT_SYNC.replace(false) {
+        crate::profile_files::FAIL_FOLDER_SYNC.set(true);
+    }
     crate::routines::shift_moments(config, &plan.routines, delta)?;
     change(config, |store| {
         if let Some(p) = store.plans.iter_mut().find(|p| p.id == plan.id) {

@@ -668,3 +668,76 @@ fn verify_a_days_plural_is_that_day() {
     let said = draft(&args(&habit(json!({"days": "mons", "times": ["09:00"]}))), "vie", PARIS, PARIS, now).unwrap_err();
     assert!(said.contains("repeat.days"), "{said}");
 }
+
+fn confirmation_fixture(config: &Config) -> (Plan, f64) {
+    let now = at("2026-11-26T12:00:00+01:00");
+    let mut plan = lisbon().plan;
+    plan.watch.clear();
+    plan.event = Some(EventRef { source: "phone".into(), id: "e".into(), start: now + 10800.0, ..Default::default() });
+    for (i, m) in plan.moments.iter_mut().enumerate() {
+        m.at = now + 3600.0 * (i as f64 + 1.0);
+    }
+    change(config, |s| s.plans.push(plan.clone()));
+    (plan, now)
+}
+
+fn unconfirmed_answer(config: &Config) -> (Plan, f64) {
+    let (plan, now) = confirmation_fixture(config);
+    crate::profile_files::FAIL_FOLDER_SYNC.set(true);
+    let Err(error) = try_answer(config, "vie", &plan.id, true, &[], "", now) else { panic!("expected sync error") };
+    assert!(crate::routines::unconfirmed_rename(&error));
+    assert_eq!(get(config, &plan.id).unwrap(), plan);
+    (plan, now)
+}
+
+#[test]
+fn confirmation_decline_leaves_no_due_words_from_a_visible_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(dir.path());
+    let (plan, now) = unconfirmed_answer(&config);
+    let visible = crate::routines::existing(&config).unwrap().routines;
+    assert_eq!(visible.len(), 3);
+    assert!(visible.iter().all(|r| r.say.is_some() && crate::routines::due(r, now + 10800.0)));
+    assert!(matches!(try_answer(&config, "vie", &plan.id, false, &[], "", now), Ok(Some(Answer::Declined))));
+    assert!(get(&config, &plan.id).is_none());
+    let book = crate::routines::existing(&config).unwrap();
+    assert!(book.routines.iter().all(|r| r.plan.as_ref() != Some(&plan.id)), "declined words still scheduled");
+}
+
+fn confirmed_fixture(config: &Config) -> Plan {
+    let (plan, now) = confirmation_fixture(config);
+    assert!(matches!(answer(config, "vie", &plan.id, true, &[], "", now), Some(Answer::Set { kept: 3, .. })));
+    get(config, &plan.id).unwrap()
+}
+
+#[test]
+fn confirmation_same_calendar_copy_after_restart_moves_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(dir.path());
+    let plan = confirmed_fixture(&config);
+    let copy = args(&json!({"events": [{"id": "e", "start": "2026-11-26T16:00:00+01:00"}]}));
+    let news = |p: &Plan| event_news(p.event.as_ref().unwrap(), &copy, PARIS);
+    let EventNews::Moved { start, delta } = news(&plan) else { panic!("move missing") };
+    assert_eq!(delta, 3600.0);
+    FAIL_SHIFT_SYNC.set(true);
+    let error = shift(&config, &plan, start, delta).unwrap_err();
+    assert!(crate::routines::unconfirmed_rename(&error));
+    let once = crate::routines::existing(&config).unwrap();
+    for (r, m) in once.routines.iter().zip(&plan.moments) {
+        assert_eq!(r.schedule, crate::routines::Schedule::Once { at: m.at + delta });
+        assert_eq!(r.next_run, Some(m.at + delta));
+    }
+    // A fresh reader has no COPY_SEEN. Feed the same calendar to event_news again.
+    let config = config_in(dir.path());
+    let old = get(&config, &plan.id).unwrap();
+    assert_eq!(old, plan);
+    let EventNews::Moved { start, delta } = news(&old) else { panic!("expected the same move") };
+    shift(&config, &old, start, delta).unwrap();
+    assert_eq!(crate::routines::existing(&config).unwrap(), once, "same move applied twice");
+    let current = get(&config, &plan.id).unwrap();
+    assert_eq!(news(&current), EventNews::Same);
+    assert_eq!(current.ends, plan.ends + delta);
+    for (m, old) in current.moments.iter().zip(&plan.moments) {
+        assert_eq!(m.at, old.at + delta);
+    }
+}
