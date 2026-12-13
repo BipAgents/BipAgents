@@ -66,6 +66,19 @@ def test_explicit_delete_reaches_other_device_without_sse(pending):
     assert repeat["deleted"] == [] and repeat["items"] == []
     assert b.delete(path, headers=first, params=params).status_code == 404
     assert changes(since="expired")["reset"]
+    # Lose the older checkpoint exactly as the 32-window retention policy does.
+    # A reset must leave the new checkpoint canonical for other readers.
+    with closing(b.db()) as db, db:
+        assert db.execute("DELETE FROM lab_windows WHERE thread_id=? AND sync_cursor=?",
+                          (thread, before["sync_cursor"])).rowcount == 1
+    reset = changes(since=before["sync_cursor"], compact=1)
+    assert reset["reset"] and reset["sync_cursor"] == delta["sync_cursor"]
+    assert reset["deleted"] == [{"id": "s_" + CLIENT, "version": version}]
+    assert not reset["removed"] and ids.isdisjoint(reset["order"])
+    cold = changes()
+    assert cold["reset"] and not cold["deleted"] and cold["items"] == reset["items"]
+    current = changes(since=reset["sync_cursor"], compact=1)
+    assert current["unchanged"] and current["deleted"] == current["items"] == []
     payload = dict(agent=AGENT, client_id=CLIENT, text=WORDS)
     assert b.post(root + "/messages", headers=second, json=payload).status_code == 409
     with closing(b.db()) as db:

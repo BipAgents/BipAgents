@@ -603,6 +603,26 @@ fn sync(
         );
     } else {
         answer["items"] = if exact { json!([]) } else { Value::Array(items.clone()) };
+        // After cursor expiry the apps keep unsent drafts outside the replacement
+        // window. Only an explicit withdrawal can discard such a draft. Bound
+        // recovery to one page of recent send IDs, outside the cached projection.
+        if !exact && active.is_some() && latest_deleted > 0 && since.is_some_and(|s| !s.is_empty()) {
+            let mut statement = tx.prepare(
+                "SELECT item_id, version FROM lab_deletions
+                 WHERE agent=? AND thread_id=? AND item_id GLOB 's_*'
+                 ORDER BY version DESC, item_id DESC LIMIT 80",
+            )?;
+            let recent = statement.query_map(params![agent, thread], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            for row in recent {
+                let (id, version) = row?;
+                if !rows.contains_key(&id) {
+                    deleted.push(json!({"id":id,"version":version}));
+                }
+            }
+            deleted.reverse();
+        }
     }
     answer["read_only"] = json!(active.is_none());
     answer["thread"]["read_only"] = json!(active.is_none());
