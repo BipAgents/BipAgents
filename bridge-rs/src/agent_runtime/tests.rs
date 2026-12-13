@@ -1031,6 +1031,9 @@ async fn memory_forget_delegated_retry_keeps_evidence_across_child_steps() {
         .unwrap();
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let rt = Arc::new(RustAgentRuntime::new(http, SharedConfig::new(cfg)));
+    // This memory fixture expects the last message to be the tool result,
+    // even when a test run happens to cross a wall-clock minute.
+    *rt.test_time.lock().unwrap() = Some("2026-10-25T01:30:00Z".parse().unwrap());
     let run = rt.start_run(&agent, json!("Délègue la vérification."), "tool", None, None, None).unwrap();
     let mut events = rt.run_events(&run).unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
