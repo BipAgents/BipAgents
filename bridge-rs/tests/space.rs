@@ -599,3 +599,316 @@ fn the_fake_backend_is_refused_without_its_test_switch() {
     assert!(space::mounter("gocryptfs").is_ok());
     assert!(space::mounter("plain").is_err());
 }
+
+fn finish_cli(h: &Home, code: i32) {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_bipbridge"))
+        .env_clear()
+        .env("HOME", &h.home)
+        .env("PATH", &h.home)
+        .env(space::DIR_ENV, &h.space)
+        .env(space::FAKE_ENV, "1")
+        .args(["space", "finish", "--config"])
+        .arg(&h.config)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
+    if code == 0 {
+        assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap()["rollback"], false);
+    } else {
+        assert!(output.stdout.is_empty());
+    }
+}
+
+fn finish_refused(h: &Home) {
+    let mut s = Space::load(&h.space).unwrap().unwrap();
+    let before = snapshot(&h.home);
+    let initial = s.settings.clone();
+    assert!(space::finish(&mut s).is_err());
+    assert_eq!(s.settings, initial);
+    assert_eq!(snapshot(&h.home), before);
+    finish_cli(h, 1);
+    assert_eq!(snapshot(&h.home), before);
+}
+
+#[tokio::test]
+async fn finish_refuses_interrupted_switch_legacy_and_phase_flag_alone() {
+    let _guard = SERIAL.lock().await;
+    let h = home();
+    let mut s = Space::new(h.space.clone());
+    std::fs::create_dir_all(s.rollback_dir()).unwrap();
+    std::fs::create_dir_all(s.mount()).unwrap();
+    std::fs::write(s.mount().join(space::MARKER), "open").unwrap();
+    s.settings.enabled = true;
+    s.settings.rollback = Some(s.rollback_dir().to_str().unwrap().into());
+    s.save().unwrap();
+    let hub = h.home.join(".hermes");
+    std::fs::rename(&hub, s.rollback_dir().join("hermes")).unwrap();
+    finish_refused(&h); // original already moved, its link still missing
+    assert!(!hub.exists());
+    let legacy = serde_json::json!({"enabled":true, "rollback":s.rollback_dir()});
+    std::fs::write(h.space.join("space.json"), legacy.to_string()).unwrap();
+    finish_refused(&h);
+    let mut guessed = legacy;
+    guessed["reopen_verified"] = Value::Bool(true);
+    std::fs::write(h.space.join("space.json"), guessed.to_string()).unwrap();
+    finish_refused(&h);
+}
+
+#[tokio::test]
+async fn finish_rechecks_the_persisted_switch_and_never_uses_an_external_target() {
+    let _guard = SERIAL.lock().await;
+    let h = home();
+    let service = Service::new();
+    let (exec, _) = recorder();
+    let outside = h.home.join("preservation");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("keep"), "external").unwrap();
+    std::os::unix::fs::symlink(&outside, h.home.join(".hermes/external")).unwrap();
+    space::enable(&options(&h, true), &h.space, &*service, &space::FakeMounter, &exec).await.unwrap();
+    let mut stale = Space::load(&h.space).unwrap().unwrap();
+    let settings = h.space.join("space.json");
+    let good = std::fs::read(&settings).unwrap();
+    assert!(!String::from_utf8_lossy(&good).contains("device-keys.json"));
+    std::fs::remove_file(&settings).unwrap();
+    let before = snapshot(&h.home);
+    assert!(space::finish(&mut stale).is_err());
+    finish_cli(&h, 1);
+    assert_eq!(snapshot(&h.home), before);
+    for invalid in ["{", "", "{}", "null"] {
+        std::fs::write(&settings, invalid).unwrap();
+        let before = snapshot(&h.home);
+        assert!(space::finish(&mut stale).is_err());
+        finish_cli(&h, 1);
+        assert_eq!(snapshot(&h.home), before);
+    }
+    for (field, value) in [
+        ("enabled", Value::Bool(false)),
+        ("enabled_at", Value::from(1)),
+        ("rollback", serde_json::json!(outside)),
+        ("v", Value::from(999)),
+        ("items", serde_json::json!([])),
+        ("reopen_proof", Value::Null),
+    ] {
+        let mut changed: Value = serde_json::from_slice(&good).unwrap();
+        changed[field] = value;
+        std::fs::write(&settings, serde_json::to_vec_pretty(&changed).unwrap()).unwrap();
+        let before = snapshot(&h.home);
+        assert!(space::finish(&mut stale).is_err());
+        assert_eq!(snapshot(&h.home), before);
+        finish_refused(&h);
+    }
+    std::fs::write(&settings, &good).unwrap();
+    let kept = stale.rollback_dir();
+    std::fs::rename(&kept, h.space.join("displaced")).unwrap();
+    finish_refused(&h);
+    std::os::unix::fs::symlink(&outside, &kept).unwrap();
+    finish_refused(&h);
+    std::fs::remove_file(&kept).unwrap();
+    std::fs::create_dir(&kept).unwrap();
+    std::fs::write(kept.join("keep"), "replacement").unwrap();
+    finish_refused(&h);
+    assert_eq!(read(&outside.join("keep")), "external");
+}
+
+#[tokio::test]
+async fn finish_requires_the_verified_view_and_the_same_originals() {
+    let _guard = SERIAL.lock().await;
+    let h = home();
+    let service = Service::new();
+    let (exec, _) = recorder();
+    space::enable(&options(&h, true), &h.space, &*service, &space::FakeMounter, &exec).await.unwrap();
+    let s = Space::load(&h.space).unwrap().unwrap();
+    space::lock(&s, &space::FakeMounter, &exec).await.unwrap();
+    finish_refused(&h);
+    space::unlock(&s, &*service, &space::FakeMounter).await.unwrap();
+    s.clear_locked();
+    let marker = s.mount().join(space::MARKER);
+    let original = std::fs::read(&marker).unwrap();
+    std::fs::write(&marker, "open").unwrap();
+    finish_refused(&h);
+    std::fs::write(&marker, original).unwrap();
+    for rel in [".hermes", ".local/state/bipagents", ".config/bipagents", ".local/share/bipagents/notebook"] {
+        let path = h.home.join(rel);
+        let target = std::fs::read_link(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        finish_refused(&h);
+        std::os::unix::fs::symlink(target, path).unwrap();
+    }
+    let config = read(&h.config);
+    std::fs::write(&h.config, outside_upload(&h)).unwrap();
+    finish_refused(&h);
+    std::fs::write(&h.config, config).unwrap();
+    let kept = s.rollback_dir().join("hermes/profiles/vie/SOUL.md");
+    std::fs::write(&kept, "Tu es Bob.").unwrap();
+    finish_refused(&h);
+}
+
+#[tokio::test]
+async fn finish_can_retry_a_failed_save_then_consume_once_after_reopening() {
+    let _guard = SERIAL.lock().await;
+    let h = home();
+    let service = Service::new();
+    let (exec, _) = recorder();
+    let outside = h.home.join("independent");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("keep"), "external").unwrap();
+    std::os::unix::fs::symlink(&outside, h.home.join(".hermes/external")).unwrap();
+    space::enable(&options(&h, true), &h.space, &*service, &space::FakeMounter, &exec).await.unwrap();
+    let mut s = Space::load(&h.space).unwrap().unwrap();
+    let old = read(&h.space.join("space.json"));
+    space::lock(&s, &space::FakeMounter, &exec).await.unwrap();
+    space::unlock(&s, &*service, &space::FakeMounter).await.unwrap();
+    s.clear_locked();
+    std::fs::write(s.mount().join("data/new.bin"), "live").unwrap();
+    let obstacle = h.space.join("space.tmp");
+    std::fs::create_dir(&obstacle).unwrap();
+    let before = snapshot(&h.home);
+    assert!(space::finish(&mut s).is_err());
+    assert!(s.settings.rollback.is_some());
+    assert_eq!(snapshot(&h.home), before);
+    std::fs::remove_dir(obstacle).unwrap();
+    space::finish(&mut s).unwrap();
+    space::finish(&mut s).unwrap();
+    finish_cli(&h, 0);
+    assert_eq!(read(&outside.join("keep")), "external");
+    assert_eq!(read(&s.mount().join("data/new.bin")), "live");
+    assert!(!s.rollback_dir().exists());
+    std::fs::write(h.space.join("space.json"), old).unwrap();
+    std::fs::create_dir(s.rollback_dir()).unwrap();
+    std::fs::write(s.rollback_dir().join("stranger"), "other").unwrap();
+    finish_refused(&h);
+}
+
+// Interrupt the real enable around unmount and remount, before it can check the second view.
+// A panic simulates loss of the call stack: no ordinary error path can undo the fixture.
+struct Cut(&'static str);
+
+#[async_trait::async_trait]
+impl space::Mounter for Cut {
+    fn check(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn init(&self, cipher: &Path, password: &str) -> anyhow::Result<()> {
+        space::Mounter::init(&space::FakeMounter, cipher, password).await
+    }
+
+    async fn mount(&self, cipher: &Path, mount: &Path, password: &str, allow_other: bool) -> anyhow::Result<()> {
+        space::Mounter::mount(&space::FakeMounter, cipher, mount, password, allow_other).await?;
+        if mount.join(space::MARKER).exists() {
+            match self.0 {
+                "remounted" => panic!("cut"),
+                "save" => std::fs::create_dir(mount.parent().unwrap().join("space.tmp"))?,
+                "changed" => std::fs::write(mount.join(space::MARKER), "another view")?,
+                "equal-size" => std::fs::write(mount.join("hermes/profiles/vie/SOUL.md"), "Tu es Bob.")?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    async fn unmount(&self, mount: &Path) -> anyhow::Result<()> {
+        if self.0 == "switched" {
+            panic!("cut");
+        }
+        space::Mounter::unmount(&space::FakeMounter, mount).await?;
+        if self.0 == "closed" {
+            panic!("cut");
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn finish_cannot_be_authorized_by_an_interrupted_or_unpublished_check() {
+    use futures::FutureExt;
+    let _guard = SERIAL.lock().await;
+    for cut in ["switched", "closed", "remounted", "save", "changed", "equal-size"] {
+        for keep in [false, true] {
+            let h = home();
+            let service = Service::new();
+            let opts = options(&h, keep);
+            let stop: space::Exec = Arc::new(|_| Box::pin(async { anyhow::bail!("keep both copies") }));
+            let mounter = Cut(cut);
+            let work = space::enable(&opts, &h.space, &*service, &mounter, &stop);
+            let result = std::panic::AssertUnwindSafe(work).catch_unwind().await;
+            if matches!(cut, "save" | "changed" | "equal-size") {
+                assert!(result.unwrap().is_err());
+            } else {
+                assert_eq!(*result.unwrap_err().downcast::<&str>().unwrap(), "cut");
+            }
+            if cut == "save" {
+                std::fs::remove_dir(h.space.join("space.tmp")).unwrap();
+            }
+            let s = Space::load(&h.space).unwrap().unwrap();
+            assert!(s.settings.enabled && s.settings.rollback.is_some());
+            if !s.is_open() {
+                space::unlock(&s, &*service, &space::FakeMounter).await.unwrap();
+            }
+            finish_refused(&h);
+            assert_eq!(read(&s.rollback_dir().join("data/bridge.db")), "SQLite format 3");
+            assert!(space::enable(&opts, &h.space, &*service, &space::FakeMounter, &stop).await.is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn finish_cli_consumes_only_a_complete_receipt_and_recovers_the_last_rename() {
+    let _guard = SERIAL.lock().await;
+    let h = home();
+    let service = Service::new();
+    let (exec, _) = recorder();
+    space::enable(&options(&h, true), &h.space, &*service, &space::FakeMounter, &exec).await.unwrap();
+    let settings = h.space.join("space.json");
+    let good = std::fs::read(&settings).unwrap();
+    let mut stale = Space::load(&h.space).unwrap().unwrap();
+    for bad in [serde_json::json!({}), serde_json::json!({"originals":"x"}), Value::Bool(true)] {
+        let mut partial: Value = serde_json::from_slice(&good).unwrap();
+        partial["reopen_proof"] = bad;
+        std::fs::write(&settings, serde_json::to_vec_pretty(&partial).unwrap()).unwrap();
+        let before = snapshot(&h.home);
+        finish_cli(&h, 1);
+        assert!(space::finish(&mut stale).is_err());
+        assert_eq!(snapshot(&h.home), before);
+    }
+    std::fs::write(&settings, &good).unwrap();
+    finish_cli(&h, 0);
+    let done = std::fs::read(&settings).unwrap();
+    assert!(!stale.rollback_dir().exists());
+    assert!(space::finish(&mut stale).is_err());
+    assert_eq!(std::fs::read(&settings).unwrap(), done);
+    // Exact disk state between deleting the last directory and renaming space.tmp.
+    std::fs::write(&settings, &good).unwrap();
+    std::fs::write(h.space.join("space.tmp"), &done).unwrap();
+    finish_cli(&h, 0);
+    assert_eq!(std::fs::read(&settings).unwrap(), done);
+    assert!(!h.space.join("space.tmp").exists());
+    finish_cli(&h, 0);
+}
+
+#[tokio::test]
+async fn finish_does_not_inherit_a_receipt_after_failed_undo_or_retry() {
+    let _guard = SERIAL.lock().await;
+    let h = home();
+    let service = Service::new();
+    service.script.lock().unwrap().extend(["ok", "other"]);
+    let (exec, _) = recorder();
+    let opts = options(&h, true);
+    let error = space::enable(&opts, &h.space, &*service, &space::FakeMounter, &exec).await.unwrap_err();
+    assert!(format!("{error:#}").contains("encryption undone"));
+    let mut off = Space::load(&h.space).unwrap().unwrap();
+    assert!(!off.settings.enabled && off.settings.rollback.is_none());
+    space::enable(&opts, &h.space, &*service, &space::FakeMounter, &exec).await.unwrap();
+    let before = snapshot(&h.home);
+    assert!(space::finish(&mut off).is_err());
+    assert_eq!(snapshot(&h.home), before);
+    finish_cli(&h, 0);
+    let h = home();
+    service.script.lock().unwrap().extend(["ok", "other"]);
+    let stop: space::Exec = Arc::new(|_| Box::pin(async { anyhow::bail!("stop failed") }));
+    let error = space::enable(&options(&h, true), &h.space, &*service, &space::FakeMounter, &stop).await.unwrap_err();
+    assert!(format!("{error:#}").contains("rollback failed"));
+    let s = Space::load(&h.space).unwrap().unwrap();
+    space::unlock(&s, &*service, &space::FakeMounter).await.unwrap();
+    finish_refused(&h);
+}
