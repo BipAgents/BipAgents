@@ -31,11 +31,14 @@
 //!
 //!     <data>/held-approvals.json (0600)   {held: [...], grants: [...]}
 //!
-//! In the private 1.3 lab, deferred.rs replaces this file and both generic
-//! grant lookups. Only a native call with its full arguments can consume.
+//! In the private native lab, deferred.rs owns the decision. An owner
+//! using Hermes or a family/shared agent keeps this book. Ids never cross.
 //! No Python counterpart.
 
 pub(crate) mod deferred;
+mod scope;
+use scope::{BookScope, Route};
+use crate::threads::lab;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -113,10 +116,12 @@ pub struct Grant {
     #[serde(default)]
     pub args_sha: String,
     pub card: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<String>,
     pub until: f64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Book {
     #[serde(default)]
     held: Vec<Held>,
@@ -130,34 +135,77 @@ fn path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join(FILE)
 }
 
-fn load(config: &Config) -> Book {
-    std::fs::read_to_string(path(config)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+fn load(config: &Config) -> anyhow::Result<Book> {
+    let book: Book = match std::fs::read(path(config)) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Book::default()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut ids = std::collections::HashSet::new();
+    anyhow::ensure!(book.held.iter().all(|h| ids.insert(&h.id)), "duplicate card");
+    let mut grants = std::collections::HashSet::new();
+    anyhow::ensure!(book.grants.iter().all(|g| grants.insert(&g.card)), "duplicate grant");
+    Ok(book)
 }
 
-fn change<T>(config: &Config, f: impl FnOnce(&mut Book) -> T) -> T {
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut book = load(config);
-    let out = f(&mut book);
-    let now = py::time_time();
-    book.held.retain(|h| match &h.answered {
-        Some((_, at)) => now - at < ANSWERED_SECONDS,
-        None => now < h.until,
-    });
-    book.grants.retain(|g| now < g.until);
-    let file = path(config);
-    let saved = (|| -> std::io::Result<()> {
-        if let Some(parent) = file.parent() {
-            std::fs::create_dir_all(parent)?;
+// A failed read is not an empty book. A failed rename never hands out Once.
+// Lock a stable inode across replacement, including between bridge processes.
+fn change<T: Default>(config: &Config, agent: &str, scope: &BookScope, f: impl FnOnce(&mut Book) -> T) -> T {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let saved = (|| -> anyhow::Result<T> {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let file = path(config);
+        let parent = file.parent().expect("book directory");
+        std::fs::create_dir_all(parent)?;
+        let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600)
+            .open(file.with_extension("lock"))?;
+        lock.lock()?;
+        anyhow::ensure!(scope::book(config, agent).as_ref() == Some(scope), "scope changed");
+        let mut book = load(config)?;
+        let before = book.clone();
+        let out = f(&mut book);
+        if book == before {
+            return Ok(out);
         }
+        let now = py::time_time();
+        book.held.retain(|h| match &h.answered {
+            Some((_, at)) => now - at < ANSWERED_SECONDS,
+            None => now < h.until,
+        });
+        book.grants.retain(|g| now < g.until);
         let temporary = file.with_extension("tmp");
-        let text = serde_json::to_string(&book).map_err(std::io::Error::other)?;
-        py::write_with_mode(&temporary.to_string_lossy(), text.as_bytes(), 0o600)?;
-        std::fs::rename(&temporary, &file)
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true).create(true).truncate(true).mode(0o600).open(&temporary)?;
+        writer.write_all(&serde_json::to_vec(&book)?)?;
+        writer.sync_all()?;
+        anyhow::ensure!(scope::book(config, agent).as_ref() == Some(scope), "scope changed");
+        let _phase = scope.guard(config)?;
+        std::fs::rename(&temporary, &file)?;
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(out)
     })();
-    if let Err(err) = saved {
+    saved.unwrap_or_else(|err| {
         tracing::warn!(target: "bipbridge::held_approvals", error = %err, "held approvals not kept");
+        T::default()
+    })
+}
+
+// Capture the original account and writer before a queue or routine lookup.
+// A missing stamp stays a refusal, even if the account recovers in between.
+pub(crate) fn origin(config: &Config, agent: &AgentConfig) -> Option<String> {
+    if config.agent(Some(&agent.name)) != Some(agent) {
+        return None;
     }
-    out
+    Some(scope::route(config, &agent.name).ok()?.stamp())
+}
+
+pub(crate) fn book_available(state: &AppState, agent: &AgentConfig) -> bool {
+    matches!(scope::current(state, agent), Ok(Route::Book(_)))
+}
+
+pub(crate) fn durable(run: &str) -> bool {
+    run.strip_prefix(RUN_PREFIX).is_some_and(|id| id.starts_with("h13_"))
 }
 
 fn text(data: &Map<String, Value>, key: &str) -> String {
@@ -204,15 +252,26 @@ pub fn hold(
     routine: Option<&str>,
     until: f64,
 ) -> (Held, bool) {
-    if crate::threads::lab::enabled() {
-        // This legacy helper has no authenticated run context. No file write.
-        return (Held::default(), false);
-    }
+    let Some(scope) = scope::book(config, agent) else { return (Held::default(), false) };
     let now = py::time_time();
     let fresh = presentation(agent, run, session, data, routine, until.max(now + 60.0), now);
-    let (held, joined) = change(config, |b| {
+    keep(config, &scope, fresh)
+}
+
+fn keep(config: &Config, scope: &BookScope, mut fresh: Held) -> (Held, bool) {
+    scope.stamp(config, &mut fresh);
+    if !scope.accepts(config, &fresh) {
+        return (Held::default(), false);
+    }
+    let agent = fresh.agent.clone();
+    let now = py::time_time();
+    let (held, joined) = change(config, &agent, scope, |b| {
+        if b.held.iter().any(|h| h.id == fresh.id) {
+            return (Held::default(), false);
+        }
         match b.held.iter_mut().find(|h| {
-            h.answered.is_none() && h.agent == agent && h.command == fresh.command && h.args_sha == fresh.args_sha
+            h.answered.is_none() && now < h.until && h.agent == fresh.agent && h.command == fresh.command
+                && h.args_sha == fresh.args_sha && scope.accepts(config, h)
         }) {
             Some(waiting) => {
                 // the same thing asked again (a later run): one card, where it was asked last
@@ -228,7 +287,10 @@ pub fn hold(
             }
         }
     });
-    tracing::info!(target: "bipbridge::held_approvals", agent, card = %held.id, kind = %held.kind, joined, "approval held for the person");
+    if held.id.is_empty() {
+        return (held, false);
+    }
+    tracing::info!(target: "bipbridge::held_approvals", agent = %agent, card = %held.id, kind = %held.kind, joined, "approval held for the person");
     (held, joined)
 }
 
@@ -278,28 +340,43 @@ pub(crate) async fn defer(
     routine: Option<String>,
     until: f64,
     tool: Option<&str>,
+    original: Option<String>,
 ) -> Option<(Held, bool)> {
-    if crate::threads::lab::enabled() {
-        let card =
-            presentation(&agent.name, run, session.as_deref(), &data, routine.as_deref(), until, py::time_time());
-        return deferred::hold(state, agent, card, &data, tool).await.ok().map(|h| (h, false));
+    let route = scope::current(state, agent).ok()?;
+    if original? != route.stamp() {
+        return None;
     }
-    let (config, name, run) = (state.config(), agent.name.clone(), run.to_string());
-    tokio::task::spawn_blocking(move || {
-        hold(&config, &name, &run, session.as_deref(), &data, routine.as_deref(), until)
-    })
-    .await
-    .ok()
+    let now = py::time_time();
+    let mut card = presentation(&agent.name, run, session.as_deref(), &data, routine.as_deref(), until, now);
+    if !scope::owner(&state.config(), &card)
+        || card.routine.as_ref().is_some_and(|id| {
+            crate::routines::get(&state.config(), id).is_none_or(|r| Some(&r.last_session) != card.session.as_ref())
+        })
+    {
+        return None;
+    }
+    match route {
+        Route::Native(principal) => deferred::hold(state, agent, card, &data, tool, principal).await.ok().map(|h| (h, false)),
+        Route::Book(scope) => {
+            card.until = until.max(now + 60.0);
+            let config = state.config.clone();
+            tokio::task::spawn_blocking(move || keep(&config.get(), &scope, card))
+                .await.ok().filter(|(h, _)| !h.id.is_empty())
+        }
+    }
 }
 
 /// The person's answer to card `id` (`allow`: a one-use grant for its command). None: no such card waiting.
 pub fn answer(config: &Config, agent: &str, id: &str, allow: bool) -> Option<Held> {
-    if crate::threads::lab::enabled() {
-        return None;
-    }
-    let now = py::time_time();
-    change(config, |b| {
-        let held = b.held.iter_mut().find(|h| h.agent == agent && h.id == id && h.answered.is_none() && now < h.until)?;
+    let scope = scope::book(config, agent)?;
+    change(config, agent, &scope, |b| {
+        let now = py::time_time();
+        if b.grants.iter().any(|g| g.card == id) {
+            return None;
+        }
+        let held = b.held.iter_mut().find(|h| {
+            h.agent == agent && h.id == id && h.answered.is_none() && h.at <= now && now < h.until && scope.accepts(config, h)
+        })?;
         held.answered = Some((if allow { "once" } else { "deny" }.to_string(), now));
         let held = held.clone();
         if allow {
@@ -308,6 +385,7 @@ pub fn answer(config: &Config, agent: &str, id: &str, allow: bool) -> Option<Hel
                 command: held.command.clone(),
                 args_sha: held.args_sha.clone(),
                 card: held.id.clone(),
+                proof: Some(scope.proof(config, &held)),
                 until: now + GRANT_SECONDS,
             });
         }
@@ -319,56 +397,99 @@ pub fn answer(config: &Config, agent: &str, id: &str, allow: bool) -> Option<Hel
 /// A grant for exactly `command` of `agent` with those arguments (`args_sha` of the approval asked now), taken (used
 /// once). None: nothing approved for that call.
 pub fn take_grant(config: &Config, agent: &str, command: &str, args_sha: &str) -> Option<Grant> {
-    if crate::threads::lab::enabled() || command.is_empty() || args_sha.is_empty() || !path(config).exists() {
+    if command.is_empty() || args_sha.is_empty() || !path(config).exists() {
         return None;
     }
-    let now = py::time_time();
-    change(config, |b| {
-        let at = b
-            .grants
-            .iter()
-            .position(|g| g.agent == agent && g.command == command && g.args_sha == args_sha && now < g.until)?;
+    let scope = scope::book(config, agent)?;
+    change(config, agent, &scope, |b| {
+        let now = py::time_time();
+        let at = b.grants.iter().position(|g| {
+            g.agent == agent && g.command == command && g.args_sha == args_sha && now < g.until
+                && authorized(config, &scope, &b.held, g, now)
+        })?;
         Some(b.grants.remove(at))
     })
+}
+
+fn authorized(config: &Config, scope: &BookScope, held: &[Held], grant: &Grant, now: f64) -> bool {
+    let Some(card) = held.iter().find(|h| h.id == grant.card) else {
+        // Pre-pilot books could keep a standalone grant. Never honor one
+        // inside the pilot, nor for a new signed card or a native id.
+        return !lab::enabled() && grant.proof.is_none() && !grant.card.starts_with("h13_") && !grant.card.starts_with("j13_");
+    };
+    let verified = match &grant.proof {
+        Some(tag) => *tag == scope.proof(config, card),
+        None => !card.id.starts_with("j13_"),
+    };
+    verified && card.agent == grant.agent && card.command == grant.command && card.args_sha == grant.args_sha
+        && scope.accepts(config, card)
+        && card.answered.as_ref().is_some_and(|(choice, at)| {
+            choice == "once" && card.at <= *at && *at < card.until && *at <= now && now < *at + GRANT_SECONDS
+        })
 }
 
 /// A grant of `agent` for a command starting with `prefix` but other than `command` (drives_write.rs: the same new
 /// version asked again for another revision of its file, changed since the person's « Oui »), taken so that it is never
 /// used. True when there was one.
 pub fn take_stale_grant(config: &Config, agent: &str, prefix: &str, command: &str) -> bool {
-    if crate::threads::lab::enabled() || prefix.is_empty() || !path(config).exists() {
+    if prefix.is_empty() || !path(config).exists() {
         return false;
     }
-    let now = py::time_time();
-    change(config, |b| {
+    let Some(scope) = scope::book(config, agent) else { return false };
+    change(config, agent, &scope, |b| {
+        let now = py::time_time();
         let before = b.grants.len();
-        b.grants.retain(|g| !(g.agent == agent && g.command.starts_with(prefix) && g.command != command && now < g.until));
+        b.grants.retain(|g| {
+            !(g.agent == agent && g.command.starts_with(prefix) && g.command != command && now < g.until
+                && authorized(config, &scope, &b.held, g, now))
+        });
         b.grants.len() != before
     })
 }
 
 /// A held card by its id (answered or not).
 pub fn get(config: &Config, id: &str) -> Option<Held> {
-    if crate::threads::lab::enabled() {
+    if id.starts_with("h13_") {
+        if !lab::enabled() {
+            return None;
+        }
         return deferred::read(config, None, Some(id)).ok()?.pop();
     }
-    load(config).held.into_iter().find(|h| h.id == id)
+    let h = load(config).ok()?.held.into_iter().find(|h| h.id == id)?;
+    scope::book(config, &h.agent)?.accepts(config, &h).then_some(h)
+}
+
+// A surviving place is only a wake-up hint. Never reconstruct a positive
+// decision from it after a refusal, a change of owner or consumption.
+pub(crate) fn book_resume(config: &Config, agent: &str, id: &str, allow: bool) -> bool {
+    let Some(scope) = scope::book(config, agent) else { return false };
+    let Ok(b) = load(config) else { return false };
+    let Some(h) = b.held.iter().find(|h| h.id == id && h.agent == agent && scope.accepts(config, h)) else {
+        return false;
+    };
+    let Some(place) = crate::card_place::of(config, &format!("{RUN_PREFIX}{id}")) else { return false };
+    if place.agent != agent || place.run.as_deref() != Some(h.run.as_str()) || place.session != h.session {
+        return false;
+    }
+    if !allow {
+        return h.answered.as_ref().is_some_and(|(choice, _)| choice == "deny");
+    }
+    let now = py::time_time();
+    b.grants.iter().any(|g| g.card == id && now < g.until && authorized(config, &scope, &b.held, g, now))
 }
 
 /// The cards waiting, oldest first, in Hermes' approvals' shape.
 pub fn pending_items(config: &Config, agent: Option<&str>) -> Vec<Dict> {
     let now = py::time_time();
-    let cards = if crate::threads::lab::enabled() {
-        deferred::read(config, agent, None).unwrap_or_default()
-    } else {
-        load(config).held
-    };
-    let mut held: Vec<Held> = cards
-        .into_iter()
-        .filter(|h| h.answered.is_none() && now < h.until && agent.is_none_or(|a| a == h.agent))
-        .collect();
-    held.sort_by(|a, b| a.at.total_cmp(&b.at));
-    held.iter().map(item_of).collect()
+    let mut cards = if lab::enabled() { deferred::read(config, agent, None).unwrap_or_default() } else { Vec::new() };
+    let mut scopes = std::collections::HashMap::new();
+    cards.extend(load(config).unwrap_or_default().held.into_iter().filter(|h| {
+        h.answered.is_none() && now < h.until && agent.is_none_or(|a| a == h.agent)
+            && scopes.entry(h.agent.clone()).or_insert_with(|| scope::book(config, &h.agent))
+                .as_ref().is_some_and(|s| s.accepts(config, h))
+    }));
+    cards.sort_by(|a, b| a.at.total_cmp(&b.at));
+    cards.iter().map(item_of).collect()
 }
 
 pub fn item_of(h: &Held) -> Dict {
@@ -411,7 +532,7 @@ pub fn resume_words(config: &Config, card: &str, summary: &str, allowed: bool) -
 #[derive(Debug, Clone)]
 pub enum Unattended {
     /// An approval Hermes waits for (`item`: the hub's pending item).
-    Approval { agent: AgentConfig, run_id: String, session: Option<String>, item: Dict },
+    Approval { agent: AgentConfig, run_id: String, session: Option<String>, item: Dict, origin: Option<String> },
     /// A question Hermes waits for.
     Question { agent: AgentConfig, run_id: String, request_id: Option<String> },
 }
@@ -430,7 +551,9 @@ async fn run_forever(state: AppState, mut rx: mpsc::UnboundedReceiver<Unattended
         let state = state.clone();
         tokio::spawn(async move {
             match request {
-                Unattended::Approval { agent, run_id, session, item } => held(&state, &agent, &run_id, session, item).await,
+                Unattended::Approval { agent, run_id, session, item, origin } => {
+                    held(&state, &agent, &run_id, session, item, origin).await
+                }
                 Unattended::Question { agent, run_id, request_id } => {
                     let answered = state.hermes.answer_prompt(&agent, &run_id, "clarify", QUESTION_NOTE, request_id.as_deref()).await;
                     tracing::info!(target: "bipbridge::held_approvals", agent = %agent.name, run_id = %run_id,
@@ -447,7 +570,7 @@ async fn routine_of(state: &AppState, agent: &AgentConfig, session: Option<&str>
     crate::routines::of_session(state, agent, session?).await
 }
 
-async fn held(state: &AppState, agent: &AgentConfig, run_id: &str, session: Option<String>, item: Dict) {
+async fn held(state: &AppState, agent: &AgentConfig, run_id: &str, session: Option<String>, item: Dict, origin: Option<String>) {
     let config = state.config();
     let request_id = item.get("request_id").and_then(Value::as_str).map(str::to_string);
     let command = item.get("command").and_then(Value::as_str).unwrap_or("");
@@ -493,12 +616,10 @@ async fn held(state: &AppState, agent: &AgentConfig, run_id: &str, session: Opti
         .and_then(|r| r.next_run)
         .filter(|next| *next > now)
         .map_or(now + KEEP_SECONDS, |next| next.min(now + KEEP_SECONDS));
-    let Some((card, joined)) = defer(state, agent, run_id, session, item, routine.map(|r| r.id), until, None).await
+    let Some((card, joined)) = defer(state, agent, run_id, session, item, routine.map(|r| r.id), until, None, origin).await
     else {
-        if crate::threads::lab::enabled() {
-            let _ = state.hermes.answer_prompt(agent, run_id, "approval", "deny", request_id.as_deref()).await;
-            state.hub.forget_approval(&agent.name, run_id, request_id.as_deref());
-        }
+        let _ = state.hermes.answer_prompt(agent, run_id, "approval", "deny", request_id.as_deref()).await;
+        state.hub.forget_approval(&agent.name, run_id, request_id.as_deref());
         return;
     };
     // placed in the turn's conversation first (an answer from then on resumes the agent there)
@@ -521,9 +642,15 @@ async fn held(state: &AppState, agent: &AgentConfig, run_id: &str, session: Opti
 mod tests {
     use super::*;
 
-    fn config_in(dir: &tempfile::TempDir) -> Config {
+    fn config_in(dir: &tempfile::TempDir, name: &str) -> Config {
         let mut config = Config::with_key("k");
         config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        config.agents.insert(name.into(), AgentConfig { name: name.into(), ..Default::default() });
+        crate::store::Store::open(&config.outbox.db_path).unwrap();
+        // Keep this a book fixture even under a forced native runtime.
+        std::fs::write(dir.path().join("family-agent.json"), json!({"agent":name}).to_string()).unwrap();
+        let routine = json!({"id":"r1","agent":name,"name":"test","prompt":"test","schedule":{"kind":"interval","minutes":60}});
+        std::fs::write(dir.path().join("routines.json"), json!({"routines":[routine]}).to_string()).unwrap();
         config
     }
 
@@ -534,7 +661,7 @@ mod tests {
     #[test]
     fn a_held_approval_waits_joins_the_same_and_is_granted_once() {
         let dir = tempfile::tempdir().unwrap();
-        let config = config_in(&dir);
+        let config = config_in(&dir, "vie");
         let mut ask = crate::approval_level::hermes_gate("move_page", "notion");
         ask.insert("bip_summary".into(), json!("Vie veut ranger"));
         let now = py::time_time();
@@ -571,7 +698,7 @@ mod tests {
     #[test]
     fn a_refused_or_expired_card_grants_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let config = config_in(&dir);
+        let config = config_in(&dir, "vie");
         let ask = data(json!({"command": "rm -rf /tmp/x", "pattern_key": "recursive delete"}));
         let now = py::time_time();
         let (card, _) = hold(&config, "vie", "run_1", None, &ask, None, now + 3600.0);
@@ -579,7 +706,7 @@ mod tests {
         assert!(take_grant(&config, "vie", "rm -rf /tmp/x", &args_sha(&ask)).is_none());
         // past its time (its routine ran again): gone, not answerable
         let (late, _) = hold(&config, "vie", "run_2", None, &data(json!({"command": "ls"})), None, now + 3600.0);
-        change(&config, |b| b.held.iter_mut().for_each(|h| h.until = now - 1.0));
+        change(&config, "vie", &scope::book(&config, "vie").unwrap(), |b| b.held.iter_mut().for_each(|h| h.until = now - 1.0));
         assert!(pending_items(&config, None).is_empty());
         assert!(answer(&config, "vie", &late.id, true).is_none());
     }
@@ -589,7 +716,7 @@ mod tests {
     #[test]
     fn a_grant_is_bound_to_the_arguments_shown() {
         let dir = tempfile::tempdir().unwrap();
-        let config = config_in(&dir);
+        let config = config_in(&dir, "vie");
         let gate = "MCP tool 'delete_page' on UNTRUSTED server 'notion' wants to run.";
         let a = data(json!({"command": gate, "bip_summary": "Vie veut supprimer la page « Courses »",
                             "bip_detail": "notion · delete_page\n{\"page\": \"Courses\"}"}));
@@ -617,7 +744,7 @@ mod tests {
     #[test]
     fn a_grant_for_another_revision_is_taken_never_used() {
         let dir = tempfile::tempdir().unwrap();
-        let config = config_in(&dir);
+        let config = config_in(&dir, "vie");
         let ask = data(json!({"command": "drive_write dropbox:id:f plan.txt abc rev:r1/", "bip_summary": "Nouvelle version"}));
         let (card, _) = hold(&config, "vie", "run_1", Some("s1"), &ask, None, py::time_time() + 3600.0);
         answer(&config, "vie", &card.id, true).unwrap();
@@ -633,7 +760,7 @@ mod tests {
     #[test]
     fn review_the_grant_of_a_held_gate_card_survives_the_title_arriving() {
         let dir = tempfile::tempdir().unwrap();
-        let config = config_in(&dir);
+        let config = config_in(&dir, "compta");
         let mut gate = crate::approval_level::hermes_gate("ask_alex", "compta");
         gate.remove("pattern_key");
         let with = |title: Option<&str>| {
@@ -656,3 +783,7 @@ mod tests {
     }
 
 }
+
+#[cfg(test)]
+#[path = "held_approvals/perimeter_tests.rs"]
+mod perimeter;

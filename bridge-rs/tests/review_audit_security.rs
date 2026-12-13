@@ -7,6 +7,9 @@ use serde_json::{json, Map, Value};
 fn config_in(dir: &tempfile::TempDir) -> Config {
     let mut config = Config::with_key("k");
     config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+    config.agents.insert("vie".into(), bipbridge::config::AgentConfig { name: "vie".into(), ..Default::default() });
+    bipbridge::store::Store::open(&config.outbox.db_path).unwrap();
+    std::fs::write(dir.path().join("family-agent.json"), r#"{"agent":"vie"}"#).unwrap();
     config
 }
 

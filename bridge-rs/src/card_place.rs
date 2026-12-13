@@ -251,7 +251,7 @@ fn fold_key(item: &Dict) -> Option<String> {
         return Some(format!("{agent}\u{1f}mailrule\u{1f}{action}\u{1f}{mailbox}"));
     }
     if run.starts_with(crate::held_approvals::RUN_PREFIX) {
-        if crate::threads::lab::enabled() {
+        if crate::held_approvals::durable(&run) {
             return None; // a later request of the same kind was not on this card
         }
         // what a turn nobody followed asked, of the same kind (held_approvals.rs): one card; a critical kind never
@@ -867,9 +867,10 @@ const ASK_HERMES_EVERY: f64 = 10.0;
 /// This bridge process (`Decision::resuming`).
 static BOOT: LazyLock<String> = LazyLock::new(py::uuid4_hex);
 
-/// What each answer said: (the card's run id, what it asked, allowed), by (agent, conversation), until its turn starts.
+/// What each answer said: (the card's run id, what it asked, allowed), by agent, conversation and account.
 type Decisions = Vec<(String, String, bool)>;
-static RESUMES: Mutex<BTreeMap<(String, String), Decisions>> = Mutex::new(BTreeMap::new());
+type ResumeKey = (String, String, String);
+static RESUMES: Mutex<BTreeMap<ResumeKey, Decisions>> = Mutex::new(BTreeMap::new());
 /// When Hermes was last asked about a turn (`turn_now`).
 static ASKED: Mutex<BTreeMap<String, f64>> = Mutex::new(BTreeMap::new());
 
@@ -920,7 +921,7 @@ pub async fn answered_unplaced(state: &AppState, agent: &AgentConfig, run_id: &s
 /// The card `place` answered with `choice`: kept until the agent knows it (`settle`). A card never placed was asked
 /// in no conversation: nobody to tell.
 fn decide(state: &AppState, run_id: &str, place: &Place, choice: &str) {
-    if crate::threads::lab::enabled() && run_id.starts_with(crate::held_approvals::RUN_PREFIX) && !allowed(choice) {
+    if crate::held_approvals::durable(run_id) && !allowed(choice) {
         return;
     }
     if place.agent.is_empty() || run_id.starts_with(crate::plans::offers::RUN_PREFIX) || main_only(run_id) {
@@ -1229,13 +1230,20 @@ fn resume(state: &AppState, card: &str, place: &Place, decision: &Decision) {
         forget(&config, card);
         return;
     }
+    if let Some(id) = card.strip_prefix(crate::held_approvals::RUN_PREFIX) {
+        if !crate::threads::lab::automation::open(&config) {
+            return; // still pending after the pause
+        }
+        if !crate::held_approvals::durable(card)
+            && !crate::held_approvals::book_resume(&config, &agent.name, id, allowed(&decision.choice))
+        {
+            return;
+        }
+    }
     if !claim(&config, card) {
         return;
     }
-    if let Some(id) = card
-        .strip_prefix(crate::held_approvals::RUN_PREFIX)
-        .filter(|id| crate::threads::lab::enabled() || id.starts_with("h13_"))
-    {
+    if let Some(id) = card.strip_prefix(crate::held_approvals::RUN_PREFIX).filter(|id| id.starts_with("h13_")) {
         // Never mix two lab capabilities, nor take the action from the place/log.
         let held = crate::held_approvals::get(&config, id).filter(|h| {
             crate::threads::lab::enabled()
@@ -1261,7 +1269,7 @@ fn resume(state: &AppState, card: &str, place: &Place, decision: &Decision) {
         Some((asked_from, _)) => asked_from.clone(),
         None => resume_in(place),
     };
-    let key = (agent.name.clone(), conversation);
+    let key = (agent.name.clone(), conversation, config.outbox.db_path.clone());
     let first = {
         let mut waiting = RESUMES.lock().unwrap_or_else(|e| e.into_inner());
         let list = waiting.entry(key.clone()).or_default();
@@ -1290,7 +1298,17 @@ fn resume(state: &AppState, card: &str, place: &Place, decision: &Decision) {
         let config = state.config();
         let decisions: Decisions = decisions
             .into_iter()
-            .filter(|(card, ..)| {
+            .filter(|(card, _, ok)| {
+                if let Some(id) = card.strip_prefix(crate::held_approvals::RUN_PREFIX) {
+                    if !crate::held_approvals::book_resume(&config, &agent.name, id, *ok) {
+                        update(&config, card, |p| {
+                            if let Some(d) = p.decided.as_mut() {
+                                d.resuming = None;
+                            }
+                        });
+                        return false;
+                    }
+                }
                 let taken = of(&config, card).is_none_or(|p| p.taken || p.decided.is_none());
                 if taken {
                     forget(&config, card);
@@ -1327,7 +1345,7 @@ async fn resume_turn(state: &AppState, agent: &AgentConfig, conversation: &str, 
     let held = cards
         .first()
         .and_then(|card| card.strip_prefix(crate::held_approvals::RUN_PREFIX))
-        .filter(|_| crate::threads::lab::enabled())
+        .filter(|id| id.starts_with("h13_"))
         .map(|id| (state, id));
     match pipeline.run_then_held(&turn, started, held).await {
         Ok(ran) if ran.answered() && !crate::background_turn::is_silent(&ran.text) && routine.is_some() => {

@@ -63,7 +63,7 @@ struct Action {
     rights: String,
 }
 
-fn mac(config: &Config, data: Value) -> String {
+pub(super) fn mac(config: &Config, data: Value) -> String {
     let mut tag = Hmac::<Sha256>::new_from_slice(config.bridge_key.as_bytes()).expect("HMAC key");
     tag.update(b"bip-held-v1\0");
     tag.update(data.to_string().as_bytes());
@@ -117,6 +117,9 @@ fn owner(config: &Config, agent: &AgentConfig, held: &Held) -> Result<()> {
             && !crate::agent_shares::relative_run(config, &held.run),
         "not private"
     );
+    if lab::enabled() {
+        ensure!(matches!(super::scope::route(config, &agent.name)?, super::Route::Native(_)));
+    }
     if let Some(id) = &held.routine {
         let r = crate::routines::get(config, id).context("routine removed")?;
         ensure!(
@@ -131,7 +134,7 @@ fn owner(config: &Config, agent: &AgentConfig, held: &Held) -> Result<()> {
     Ok(())
 }
 
-fn active(tx: &Connection, generation: i64) -> Result<()> {
+pub(super) fn active(tx: &Connection, generation: i64) -> Result<()> {
     let current: i64 = tx.query_row(
         "SELECT generation FROM lab_migration WHERE singleton=1 AND phase='active' AND generation>=0",
         [],
@@ -199,6 +202,9 @@ pub(super) fn read(config: &Config, agent: Option<&str>, id: Option<&str>) -> Re
             continue;
         };
         let mut h = action.held;
+        if !config.agent(Some(&h.agent)).is_some_and(|a| owner(config, a, &h).is_ok()) {
+            continue;
+        }
         if let Some(choice) = row.get::<_, Option<String>>(3)? {
             h.answered = Some((choice, row.get(4)?));
         }
@@ -277,7 +283,9 @@ pub(super) async fn hold(
     held: Held,
     data: &Dict,
     tool: Option<&str>,
+    principal: String,
 ) -> Result<Held> {
+    ensure!(!resumed(&held.run), "cannot reissue a resumed action");
     let scope = Scope::new(state, agent).await?;
     let session = held.session.as_deref().context("missing session")?;
     let origin_generation = live(state, agent, &held.run, session)?;
@@ -302,6 +310,7 @@ pub(super) async fn hold(
         .lab_transaction(move |tx| {
             let c = shared.get();
             ensure!(c.bridge_key == config.bridge_key);
+            ensure!(super::scope::route(&c, &scope.agent.name)? == super::Route::Native(principal));
             owner(&c, &scope.agent, &action.held)?;
             insert(tx, &c, scope.generation, action, py::time_time())
         })
