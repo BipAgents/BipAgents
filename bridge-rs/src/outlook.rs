@@ -452,6 +452,18 @@ fn agent_may(config: &Config, agent: &str) -> bool {
     config.outlook.enabled && !shared_with_others(config, agent) && kept_on_the_place(config, agent)
 }
 
+/// Same policy as parts_of, with a single required read for an existing watch.
+pub(crate) fn watch_access(config: &Config, agent: &str, id: AccountId) -> anyhow::Result<bool> {
+    if !config.outlook.enabled {
+        return Ok(false);
+    }
+    let stored = connections::store_of(config).read_existing()?;
+    let mut matches = accounts_in(&stored).into_iter().filter(|a| a.id == id);
+    let Some(a) = matches.next() else { return Ok(false) };
+    anyhow::ensure!(matches.next().is_none(), "ambiguous Outlook account");
+    Ok(agent_may(config, agent) && a.link.agents.iter().any(|x| x == agent) && effective(a).mail)
+}
+
 /// The accounts `agent` uses, each with what it uses of it (connected or ended: it is told to ask for a new sign-in),
 /// the first one first. Never for the family's agent nor a project agent (shown to others).
 pub fn accounts_for(config: &Config, agent: &str) -> Vec<(Account, Parts)> {

@@ -344,7 +344,13 @@ impl Store {
         if !path.exists() {
             return Ok(Stored::default());
         }
-        let token = std::fs::read_to_string(&path)?;
+        self.read_existing()
+    }
+
+    // An existing Outlook watch must distinguish a vanished file from
+    // a readable store in which the account has been removed.
+    pub(crate) fn read_existing(&self) -> anyhow::Result<Stored> {
+        let token = std::fs::read_to_string(self.folder.join("connections.json.enc"))?;
         let plain = self
             .fernet()?
             .decrypt(token.trim())
