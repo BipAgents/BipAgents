@@ -189,16 +189,21 @@ def _publish(parent_fd, holder, staged, name):
         raise RestoreError("exclusive-rename")
 
 
+def _snapshot_tree(snapshot, reference, stack):
+    source = inv._Tree(snapshot.root, stack)
+    _private(source)
+    inv._check(inv._stamp(source.owner) == reference.snapshot_stamp, "snapshot-identity")
+    entries = tuple(_entries(source))
+    inv._check(entries == reference.entries, "changed")
+    return source
+
+
 def restore_profiles(snapshot: ms.Snapshot, reference: Reference, destination: Path) -> inv.Inventory:
     """Publish a new independent directory only after a complete cold verification."""
     with _errors(), ExitStack() as stack:
         inv._check(snapshot.inventory == reference.inventory and snapshot.inventory.origin == "managed"
                    and snapshot.inventory.issue is None and not snapshot.inventory.activation_allowed, "origin")
-        source = inv._Tree(snapshot.root, stack)
-        _private(source)
-        inv._check(inv._stamp(source.owner) == reference.snapshot_stamp, "snapshot-identity")
-        entries = tuple(_entries(source))
-        inv._check(entries == reference.entries, "changed")
+        source = _snapshot_tree(snapshot, reference, stack)
         inv._check(destination.name and destination.name != "..", "destination")
         parent = inv._Tree(destination.parent, stack)
         _private(parent)
@@ -210,7 +215,7 @@ def restore_profiles(snapshot: ms.Snapshot, reference: Reference, destination: P
             scope.allocated(stage)
             holder = inv._Tree(Path(tmp), stack)
             _private(holder)
-            _transfer(source, stage, entries)
+            _transfer(source, stage, reference.entries)
             staged = inv._Tree(stage, stack)
             inventory = _verify(staged, reference)
             source.recheck()

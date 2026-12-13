@@ -35,6 +35,12 @@ def bind_record():
         scope.bind_record()
 
 
+def finish_observation():
+    scope = _scope.get()
+    if scope is not None:
+        scope.close("finished")
+
+
 def identity():
     scope = _scope.get()
     return scope.identity if scope is not None else None

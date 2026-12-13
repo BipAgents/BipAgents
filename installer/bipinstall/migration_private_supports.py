@@ -13,10 +13,11 @@ import stat
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Protocol
+from typing import Callable, Protocol
 
 from . import migration_catchup as catchup
 from . import migration_copy_scope as scope
+from . import migration_handoff as handoff
 from . import migration_inventory as inv
 from . import migration_paired_preservation as paired
 from . import migration_pause as pause
@@ -156,6 +157,16 @@ def _read(plan):
             return stream.read()
 
 
+# Neither an interrupted rehearsal after recovery nor a completed final
+# observation issues a grant. Both require a fresh capture on new supports.
+_TERMINAL = ("recovered", "finished")
+
+
+def _grant_record(grant):
+    proof._require(proof._digest(grant, grant.evidence) == grant.digest)
+    return [str(grant.destination), grant.evidence.hex(), grant.digest.hex()]
+
+
 class _Journal:
     """One append-only account history. Only the last sealed generation is usable."""
 
@@ -169,7 +180,11 @@ class _Journal:
         events = [json.loads(line) for line in self.raw.splitlines()]
         self.history = [data for _, state, data in events if state == "pending"]
         self.last = events[-1] if events else None
-        self.closed = {g: data[1] for g, state, data in events if state in ("sealed", "recovered")}
+        self.closed = {g: data[1] for g, state, data in events if state == "sealed" or state in _TERMINAL}
+        # A session can span several rollovers, including a reused destination.
+        # New approvals must never hide a previously revoked right in that chain.
+        start = 1 + max((g for g, state, _ in events if state in _TERMINAL), default=0)
+        self.required = range(start if plan.reserves is None else plan.generation, plan.generation + 1)
         self.record = None
         self.allocations = {}
         self.origin = tuple(self.history[0][3]) if self.history else _directory(plan.home)
@@ -177,7 +192,7 @@ class _Journal:
             proof._require(_directory(plan.home) == self.origin)
         if begin:
             proof._require(plan.generation == len(self.history) + 1
-                           and (not self.last or self.last[1] in ("sealed", "recovered")))
+                           and (not self.last or self.last[1] == "sealed" or self.last[1] in _TERMINAL))
             self.history.append(_binding(plan, self.origin))
         else:
             allowed = ("paused", "allocated") if recover else ("sealed",)
@@ -198,7 +213,7 @@ class _Journal:
 
     def check(self):
         plan = self.plan
-        proof._require(all(w.review(plan.account) == review and plan.generation not in review.revoked
+        proof._require(all(w.review(plan.account) == review and review.revoked.isdisjoint(self.required)
                            for w, review in zip(self.witnesses, self.reviews, strict=True)))
         if not self.cold:
             proof._require(_directory(plan.home) == self.origin)
@@ -274,13 +289,16 @@ class _Journal:
     def start(self):
         self.append("pending", self.history[-1])
 
+    def close(self, state):
+        proof._require(state in _TERMINAL)
+        self.append(state, [None, _residue(self.plan)])
+
     def seal(self, *issuers):
         records = []
         for issuer in issuers:
             grant = issuer.current(self.plan.account)
-            proof._require(grant.generation == self.plan.generation and
-                           proof._digest(grant, grant.evidence) == grant.digest)
-            records.append([str(grant.destination), grant.evidence.hex(), grant.digest.hex()])
+            proof._require(grant.generation == self.plan.generation)
+            records.append(_grant_record(grant))
         self.append("sealed", [records, _residue(self.plan)])
 
 
@@ -292,6 +310,8 @@ class _Issuer:
         self.previous = None
 
     def current(self, account):
+        # Never export a live private grant to a detached ordinary rehearsal.
+        proof._require(self.journal.cold or scope.identity() == self.journal.identity)
         self.journal.check()
         proof._require(account == self.grant.account)
         return self.grant
@@ -352,14 +372,14 @@ class Route:
         with _errors():
             proof._require(plan.reserves is None)
             journal = _Journal(self, plan, begin=True)
-            proof._require(not journal.last or journal.last[1] == "recovered")
+            proof._require(not journal.last or journal.last[1] in _TERMINAL)
             journal.start()
             owner, = _issuers(journal)
             with scope.protecting(journal):
                 trial = catchup.VerifiedRehearsal(plan.home, plan.scratch, manager, plan.profiles,
                                                  account=plan.account, generation=plan.generation,
                                                  authority=owner)
-            journal.seal(owner)
+                journal.seal(owner)
             return Session(self, trial, owner)
 
     def preserve(self, plan: Plan, manager: pause.SimulatedManager) -> keep.Preservation:
@@ -370,7 +390,7 @@ class Route:
             issuers = _issuers(journal)
             with scope.protecting(journal):
                 result = _pair(plan, issuers).preserve(plan.home, plan.scratch, manager)
-            journal.seal(*issuers)
+                journal.seal(*issuers)
             return result
 
     def reverify(self, plan: Plan):
@@ -389,7 +409,7 @@ class Route:
             recover = pause.recover_pause if plan.reserves is None else paired.recover_pause
             with scope.protecting(journal):
                 recover(plan.home, plan.scratch, manager)
-            journal.append("recovered", [None, _residue(plan)])
+            journal.close("recovered")
 
 
 class Session:
@@ -398,18 +418,49 @@ class Session:
     def __init__(self, route, trial, owner):
         self._route, self._trial, self._owner = route, trial, owner
 
+    def _next(self, plan, *, final=False):
+        old = self._owner.journal
+        proof._require(plan.reserves is None and plan.generation == old.plan.generation + 1
+                       and plan.ledger == old.plan.ledger and plan.account == old.plan.account
+                       and plan.home == old.plan.home)
+        journal = _Journal(self._route, plan, begin=True)
+        proof._require(journal.raw == old.raw and journal.last[1] == "sealed"
+                       and self._trial._authority is self._owner
+                       and self._owner.grant.generation == old.plan.generation
+                       and journal.last[2][0] == [_grant_record(self._owner.grant)])
+        if final:
+            # Refuse an already prepared layout before consuming the old seal.
+            proof._require(catchup._binding(plan.home) == self._trial._binding)
+        self._owner.journal = journal
+        self._trial._scratch = plan.scratch
+        return journal
+
     def catchup(self, plan: Plan):
         with _errors():
-            old = self._owner.journal
-            proof._require(plan.reserves is None and plan.generation == old.plan.generation + 1
-                           and plan.ledger == old.plan.ledger and plan.account == old.plan.account
-                           and plan.home == old.plan.home)
-            journal = _Journal(self._route, plan, begin=True)
-            proof._require(journal.raw == old.raw and journal.last[1] == "sealed"
-                           and all(old.plan.generation not in r.revoked for r in journal.reviews))
-            self._owner.journal = journal
-            self._trial._scratch = plan.scratch
+            journal = self._next(plan)
             with scope.protecting(journal):
                 self._trial.rehearse_catchup(self._trial.current, plan.profiles)
-            journal.seal(self._owner)
+                journal.seal(self._owner)
             return self._route.reverify(plan)
+
+    def rehearse(self, plan: Plan, read_only: Callable[[], None]) -> None:
+        """Consume this session for one observation. Never publish or rotate a grant."""
+        with _errors():
+            proof._require(callable(read_only))
+            journal = self._next(plan, final=True)
+            with scope.protecting(journal):
+                # The last sealed grant stays in memory during the comparison.
+                # All cold readers are excluded from pending onwards.
+                journal.start()
+
+                def observe():
+                    proof._require(scope.identity() == journal.identity and journal.record is not None
+                                   and set(journal.allocations) == {plan.scratch / ".snapshot"}
+                                   and set(os.listdir(plan.scratch)) == {pause._RECORD, ".snapshot"}
+                                   and not os.listdir(plan.profiles.parent))
+                    before = _residue(plan)
+                    journal.check()
+                    read_only()
+                    proof._require(_residue(plan) == before)
+
+                handoff.rehearse(self._trial, self._trial.current, observe)
