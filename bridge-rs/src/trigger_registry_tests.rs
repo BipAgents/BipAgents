@@ -289,6 +289,35 @@ mod mailbox_change {
     }
 
     #[test]
+    fn unconfirmed_mail_cannot_follow_a_switch_or_confirm_the_next_mailbox() {
+        use crate::profile_files::FAIL_FOLDER_SYNC;
+        let (_dir, c) = fixture();
+        grant(&c, true);
+        let a = watch(&c, "person");
+        FAIL_FOLDER_SYNC.set(true);
+        assert_eq!(enqueue_checked(&c, &a.id, message("a"), Some(&a)).unwrap_err(), UNCERTAIN);
+        let before = fs::read(path(&c)).unwrap();
+        assert!(update(&c, &a.id, &mailbox("b")).unwrap_err().contains("mailbox busy"));
+        assert_eq!(fs::read(path(&c)).unwrap(), before);
+        assert_eq!(enqueue_checked(&c, &a.id, message("a"), Some(&a)), Ok(false));
+        // Explicitly discard A, then queue the same Message-ID for B.
+        update(&c, &a.id, &Fields { enabled: Some(false), ..mailbox("b") }).unwrap();
+        let b = update(&c, &a.id, &Fields { enabled: Some(true), ..Default::default() }).unwrap();
+        FAIL_FOLDER_SYNC.set(true);
+        assert_eq!(enqueue_checked(&c, &b.id, message("b"), Some(&b)).unwrap_err(), UNCERTAIN);
+        let visible = fs::read(path(&c)).unwrap();
+        FAIL_FOLDER_SYNC.set(true);
+        assert!(enqueue_checked(&c, &a.id, message("a"), Some(&a)).is_err());
+        assert_eq!(enqueue_checked(&c, &b.id, message("b"), Some(&b)).unwrap_err(), UNCERTAIN);
+        assert_eq!(enqueue_checked(&c, &b.id, message("b"), Some(&b)), Ok(false));
+        assert_eq!(fs::read(path(&c)).unwrap(), visible);
+        let stored = get(&c, &b.id).unwrap();
+        assert_eq!(stored.pending.len(), 1);
+        assert_eq!(stored.pending[0].mail_ref, "b|INBOX|1");
+        assert_eq!(stored.events_total, 2);
+    }
+
+    #[test]
     fn return_to_a_does_not_restore_old_claims_retries_or_alerts() {
         let (_dir, c) = fixture();
         grant(&c, true);

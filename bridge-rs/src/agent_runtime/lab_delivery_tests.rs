@@ -1242,7 +1242,7 @@ async fn lab_delivery_trigger_alert_waits_for_readable_registry() {
     use crate::{background_turn::{lab_delivery::resume, Delivery}, outbox::OutboxService, triggers, tts::TtsService};
     use std::fs;
     assert_eq!(std::env::var("BIPAGENTS_LAB_REFONTE").as_deref(), Ok("1"));
-    for case in ["allowed", "deleted", "disabled", "owner", "awaiting", "expired", "mailbox", "reassigned"] {
+    for case in ["allowed", "deleted", "disabled", "owner", "awaiting", "expired", "mailbox", "reassigned", "return_after_share_outage"] {
         let place = ReplyPlace::new().await;
         place.config.update(|cfg| cfg.outbox.audio_max_chars = 0);
         let (mut pipe, store, _threads) = place.delivery().await;
@@ -1261,7 +1261,7 @@ async fn lab_delivery_trigger_alert_waits_for_readable_registry() {
         let mut fields = triggers::Fields {
             name: Some("Courses".into()), kind: Some("link".into()), prompt: Some("Note.".into()), ..Default::default()
         };
-        if case == "reassigned" {
+        if matches!(case, "reassigned" | "return_after_share_outage") {
             grant(true);
             fields.kind = Some("mail".into());
             fields.mail = Some(triggers::MailFilter { account: "a".into(), ..Default::default() });
@@ -1309,7 +1309,7 @@ async fn lab_delivery_trigger_alert_waits_for_readable_registry() {
         let mut recovered: Value = serde_json::from_slice(&saved).unwrap();
         let t = &mut recovered["triggers"][0];
         match case {
-            "allowed" | "reassigned" => {}
+            "allowed" | "reassigned" | "return_after_share_outage" => {}
             "deleted" => recovered["triggers"] = json!([]),
             "owner" => t["agent"] = json!("other"),
             "disabled" => t["enabled"] = json!(false),
@@ -1322,6 +1322,23 @@ async fn lab_delivery_trigger_alert_waits_for_readable_registry() {
             _ => unreachable!(),
         }
         fs::write(&path, serde_json::to_vec(&recovered).unwrap()).unwrap();
+        if case == "return_after_share_outage" {
+            // The producer changed twice while the sharing proof could not be read.
+            let shares = std::path::PathBuf::from(cfg.data_dir()).join("read-shares.json");
+            fs::write(&shares, b"{").unwrap();
+            for account in ["b", "a"] {
+                let edit = triggers::Fields {
+                    mail: Some(triggers::MailFilter { account: account.into(), ..Default::default() }),
+                    ..Default::default()
+                };
+                triggers::update(&cfg, &trigger.id, &edit).unwrap();
+                resume(&pipe, &place.agent).await.unwrap();
+                assert_eq!(store.run(receipt, vec![]).await.unwrap(), expected);
+                assert_eq!(fs::read(&shares).unwrap(), b"{");
+            }
+            assert!(triggers::reads_mailbox(&cfg, "bip", "a"));
+            fs::write(&shares, br#"{"shares":{}}"#).unwrap();
+        }
         if case == "reassigned" {
             let edit = triggers::Fields {
                 mail: Some(triggers::MailFilter { account: "b".into(), ..Default::default() }), ..Default::default()
@@ -1342,7 +1359,7 @@ async fn lab_delivery_trigger_alert_waits_for_readable_registry() {
         let (a, b) = tokio::join!(resume(&pipe, &place.agent), resume(&pipe, &place.agent));
         a.unwrap();
         b.unwrap();
-        if case == "reassigned" {
+        if matches!(case, "reassigned" | "return_after_share_outage") {
             let after = store.run(receipt, vec![]).await.unwrap();
             assert_eq!(after[0]["push"], "skipped:invalid");
             assert_eq!(after[0]["claimed"], 0);
