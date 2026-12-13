@@ -229,3 +229,15 @@ fn an_error_or_partial_inventory_never_confirms_removal() {
     assert!(job_absent(&complete, "j1"));
     assert!(!job_absent(&complete, "other"));
 }
+
+#[test]
+fn removal_receipt_has_one_unambiguous_named_boolean() {
+    use crate::hermes::HermesClient;
+    assert!(HermesClient::confirmed_removal(br#" { "ok": true } "#));
+    for raw in [
+        "", "true", "[true]", "null", "{}", r#"{"ok":1}"#, r#"{"ok":false}"#,
+        r#"{"ok":false,"ok":true}"#, r#"{"ok":true,"error":"busy"}"#, r#"{"ok":true} {}"#,
+    ] {
+        assert!(!HermesClient::confirmed_removal(raw.as_bytes()));
+    }
+}

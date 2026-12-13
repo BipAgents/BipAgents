@@ -882,6 +882,17 @@ impl HermesClient {
         Ok(Self::items(data, ["jobs", "data", "items"]))
     }
 
+    pub(crate) fn confirmed_removal(body: &[u8]) -> bool {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Removal {
+            ok: bool,
+        }
+        // Derived struct deserialization also accepts positional arrays.
+        body.trim_ascii_start().starts_with(b"{")
+            && serde_json::from_slice::<Removal>(body).is_ok_and(|receipt| receipt.ok)
+    }
+
     /// `DELETE /api/jobs/{id}`: a job moved to the bridge's routines (routines.rs `migrate`).
     pub async fn delete_routine(&self, agent: &AgentConfig, id: &str) -> Result<(), HermesError> {
         ready(agent).await;
@@ -898,12 +909,7 @@ impl HermesClient {
         if status != 200 {
             return Err(HermesError::http(status, "Hermes job removal not confirmed"));
         }
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Removal {
-            ok: bool,
-        }
-        if !response.json::<Removal>().await?.ok {
+        if !Self::confirmed_removal(&response.bytes().await?) {
             return Err(HermesError::Decode("Hermes job removal refused".into()));
         }
         Ok(())
