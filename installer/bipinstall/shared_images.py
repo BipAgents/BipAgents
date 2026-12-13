@@ -393,6 +393,18 @@ def pull(repo: Path = REPO, store: Path = STORE, run: Run = browser_refresh.run,
     return 0 if {"browser", "sandbox"} <= set(found) or (not key and "sandbox" in found) else 1
 
 
+# The checkout selected at execution time may predate server_tools' guard.
+# Evaluate only the fixed local policy, without importing from that checkout
+# (isolated Python, no site). The first-boot template carries the same check.
+# /etc/bipagents already contains cloud.json at boot and the store setting
+# for a configured nightly pull. A missing guichet.json is historical.
+ORDINARY_HOST = (
+    'import json,os,sys; d="/etc/bipagents"; f="guichet.json"; '
+    'sys.exit(f in os.listdir(d) and json.load(os.fdopen(os.open(d+"/"+f,'
+    'os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK))).get("migration_candidates",[])!=[])'
+)
+
+
 def units(repo: Path) -> List[Tuple[str, str]]:
     """root's nightly pull: after the workflow's build (21:00 UTC) and the night's reboot (00:00-00:44), before the
     places' own browser refresh (01:00-03:00), which then restarts the idle browsers on the new image."""
@@ -400,6 +412,7 @@ def units(repo: Path) -> List[Tuple[str, str]]:
                "After=network-online.target\nWants=network-online.target\n\n"
                "[Service]\nType=oneshot\nNice=10\nIOSchedulingClass=idle\n"
                f"Environment=PYTHONPATH={repo / 'installer'}\nWorkingDirectory={repo}\n"
+               f"ExecCondition=/usr/bin/python3 -IS -c '{ORDINARY_HOST}'\n"
                "ExecStart=/usr/bin/python3 -m bipinstall.shared_images pull\n")
     timer = ("[Unit]\nDescription=BipAgents: pull the server's shared images each night\n\n[Timer]\n"
              "OnCalendar=*-*-* 00:50:00\nRandomizedDelaySec=10min\nPersistent=true\n\n"

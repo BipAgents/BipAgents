@@ -202,6 +202,8 @@ def drop_view(user, views=IMAGE_VIEWS, mountinfo="/proc/self/mountinfo", runner=
 def views_again(repo=None):
     """Each account's view of the shared images mounted (or mounted again when it is an earlier account's), by root's
     checkout: after a place's --prepare, whatever its pull did."""
+    if not shared_revision_allowed():
+        return
     repo = repo or SHARED_REPO
     if not os.path.isdir(os.path.join(repo, "installer", "bipinstall")):
         return
@@ -329,7 +331,7 @@ def _shared_search_round_repo():
 def ensure_shared_search(repo=SHARED_REPO, runner=subprocess.run, unit_path=SHARED_SEARCH_UNIT,
                          force=False, state_path=None, now=None):
     """Run the pinned installer's strict health + real search check. Never trust a unit file alone."""
-    if not _has_search(repo):
+    if not shared_revision_allowed() or not _has_search(repo):
         return False
     st_file = state_path or _state_file(SHARED_SEARCH_STATE)
     now_ts = time.time() if now is None else float(now)
@@ -379,6 +381,8 @@ def prepare_pretest(commit, repo=None):
     Hermes (one per version, beside production's) built from a checkout of its own (PRETEST_REPO); root's checkout,
     the seat tools and the images' store stay as production has them. The place itself gets its browser from its own
     pull when the server's store doesn't have its image (shared_images.browser)."""
+    if not shared_revision_allowed():
+        return
     if not os.path.isdir(os.path.join(PRETEST_REPO, ".git")):
         source = SHARED_REPO if os.path.isdir(os.path.join(SHARED_REPO, ".git")) else (repo or PUBLIC_REPO)
         subprocess.run(["git", "clone", "--quiet", "--filter=blob:none", source, PRETEST_REPO], check=True,
@@ -408,6 +412,10 @@ def prepare_shared(commit, repo=None):
     (installer/bipinstall/shared_images.py), with root's nightly pull set up the first time. `commit` "main": the
     latest (a place installed without a pinned version, add-seat.sh): `stable` where the repository has it, else
     `main`. `repo` (one of KNOWN_REPOS): the public repository the commit lives in, root's checkout moved there."""
+    # Do not even move the checkout: the nightly timer runs its own pull,
+    # possibly from before the host guard. A flag passed to a child cannot fix that.
+    if not shared_revision_allowed():
+        return
     if not os.path.isdir(os.path.join(SHARED_REPO, ".git")):
         subprocess.run(["git", "clone", "--quiet", "--filter=blob:none", repo or PUBLIC_REPO, SHARED_REPO], check=True,
                        timeout=600)
@@ -450,7 +458,7 @@ def refresh_tools(repo=SHARED_REPO, lib=LIB):
     already runs that checkout's own code (shared_hermes build), so nothing new is trusted. The new agent runs from
     the next round."""
     for name in TOOLS:
-        if name == "seat-agent.py" and MIGRATION_SEATS != frozenset():
+        if name == "seat-agent.py" and not shared_revision_allowed():
             continue  # another seat's ordinary rollback must not replace this guard
         source, target = os.path.join(repo, "installer", "cloud", name), os.path.join(lib, name)
         try:
@@ -473,6 +481,8 @@ def refresh_tools(repo=SHARED_REPO, lib=LIB):
 
 def shared_gc():
     """The shared versions no place points at and no process runs any more, deleted."""
+    if not shared_revision_allowed():
+        return
     if not shared_on() or not os.path.isdir(os.path.join(SHARED_REPO, "installer")):
         return
     # BIPAGENTS_OFFER_SERVER: a server of the offer (shared_hermes.py `offer_server`: root's managed Hermes config);
@@ -499,13 +509,17 @@ def update(number, commit, repo=None, pretest=False):
     except KeyError:
         return
     try:
-        if pretest:
+        if not shared_revision_allowed():
+            log("local migration scope: shared preparation deferred")
+        elif pretest:
             prepare_pretest(commit, repo)
         else:
             prepare_shared(commit, repo)
     except (OSError, subprocess.SubprocessError) as exc:
         log("shared Hermes for %s not built: %s" % (commit[:12], exc))
-    if not pretest:
+    # The frozen checkout does not describe this update. Leave its tools
+    # and caps alone. The place's own updater still receives the signed pin.
+    if not pretest and shared_revision_allowed():
         if no_door_in(SHARED_REPO):   # a rollback before the door apart: no agents' cap left behind (review 10/12)
             for number_, uid_ in places().items():
                 no_agents_cap(number_, uid_)
@@ -629,7 +643,10 @@ def bootstrap(conf_path=CONF, folder="/etc/bipagents", tries=20, wait=15, caller
         return 1
     for number in numbers:
         write_private(setup_path(number, folder), seats[str(number)])
-    write_private(conf_path, {"url": conf["url"], "token": token, "server": conf["server"]})
+    installed = {"url": conf["url"], "token": token, "server": conf["server"]}
+    if "migration_candidates" in conf:
+        installed["migration_candidates"] = conf["migration_candidates"]  # local only, never the reply
+    write_private(conf_path, installed)
     log("bootstrap: %d places' setups and the seat agent's token fetched" % len(numbers))
     return 0
 
@@ -1884,6 +1901,29 @@ def migration_seats(conf):
         log("invalid local migration candidates: holding orders, continuing health checks")
         return None  # unknown scope, no admission
     return frozenset(seats)
+
+
+def shared_revision_allowed():
+    """Only ordinary hosts may run another revision as root. A seat permit cannot authorize this."""
+    return MIGRATION_SEATS == frozenset()  # None means unknown scope
+
+
+def _prepare_migration_seats():
+    """--prepare runs in a fresh process, before the usual round reads CONF."""
+    try:
+        fd = os.open(CONF, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return frozenset()  # historical installations without a guichet
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, encoding="utf-8") as fh:
+            if not stat_mod.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            conf = json.load(fh)
+    except (OSError, ValueError, RecursionError):
+        return None
+    return migration_seats(conf) if isinstance(conf, dict) else None
 
 
 @contextlib.contextmanager
@@ -4393,6 +4433,9 @@ def main(argv=()):
         ceiling(vitals().get("memory_mb"), read_json(SETTINGS))
         return 0
     if "--prepare" in argv:   # add-seat.sh, before a place's install: Hermes and the images of its version, shared
+        if not shared_revision_allowed() or _prepare_migration_seats() != frozenset():
+            log("local migration scope: shared preparation deferred")
+            return 0
         at = list(argv).index("--prepare")
         commit = argv[at + 1] if len(argv) > at + 1 else "main"
         repo = argv[at + 2] if len(argv) > at + 2 and argv[at + 2] in KNOWN_REPOS else None   # add-seat.sh's setup

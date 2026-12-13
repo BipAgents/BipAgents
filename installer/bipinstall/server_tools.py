@@ -11,12 +11,15 @@ commit changes nothing. ASCII only, like the files it copies.
 """
 from __future__ import annotations
 
+import json
 import os
+import stat
 import subprocess
 from pathlib import Path
 from typing import List, Optional
 
 LIB = Path("/usr/local/lib/bipagents")
+CONF = Path("/etc/bipagents/guichet.json")
 # Fetched by every first boot (bootstrap.rs) and replaced whatever: the others only where a server already has them.
 # place_check.py too: bootstrap.rs does not fetch it, and the seat agent's own refresh_tools brings it only with a
 # wave's update; here the first boot's `shared_images pull` puts it beside the agent, whose first rounds then look at
@@ -48,9 +51,31 @@ def forward(repo: Path, old: Optional[str], new: str) -> bool:
     return done.returncode == 0
 
 
+def _ordinary_host() -> bool:
+    """Independent of the running agent (nightly pull). Only an absent option or [] is ordinary."""
+    try:
+        fd = os.open(CONF, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return True  # also used at first boot on hosts without a guichet
+    except OSError:
+        return False
+    try:
+        with os.fdopen(fd, encoding="utf-8") as fh:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return False
+            conf = json.load(fh)
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(conf, dict) and conf.get("migration_candidates", []) == []
+
+
 def refresh(repo: Path, lib: Path = LIB, root_only: bool = True) -> List[str]:
     """The tools at `lib` replaced by the checkout's own when it is newer; returns the files replaced."""
     if root_only and os.geteuid() != 0:
+        return []
+    # Freeze the batch before staging any file. MARK covers the agent too:
+    # advancing it on a partial refresh would prevent retrying that revision.
+    if not _ordinary_host():
         return []
     head = _git(repo, "rev-parse", "HEAD")
     if not head or not (repo / "installer" / "cloud" / "seat-agent.py").is_file():

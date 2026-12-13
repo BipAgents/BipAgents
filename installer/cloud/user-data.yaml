@@ -281,6 +281,8 @@ runcmd:
   # at them instead of installing their own, the images through a read-only view of root's store for each account. A failure only costs time: the place installs its own, as before.
   # Each phase's time goes to /var/log/bipagents-timeline.log (installer/README.md, measuring an install).
   - echo "$(date -u +%FT%TZ) shared start" >> /var/log/bipagents-timeline.log
+  # Before selecting a checkout that might predate the local guard (shared_images.ORDINARY_HOST).
+  - if python3 -IS -c 'import json,os,sys; d="/etc/bipagents"; f="guichet.json"; sys.exit(f in os.listdir(d) and json.load(os.fdopen(os.open(d+"/"+f,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK))).get("migration_candidates",[])!=[])' 2>/dev/null; then
   - test -d /usr/local/lib/bipagents/repo/.git || git clone --quiet --filter=blob:none https://github.com/BipAgents/BipAgents.git /usr/local/lib/bipagents/repo
   # Root's checkout at the BipAgents commit the places install: the latest of the repository's default branch here
   # (origin/HEAD: stable on the BipAgents organisation's repository, main on the first one). A guichet whose update
@@ -289,6 +291,7 @@ runcmd:
   # place would otherwise install for itself. If it fails, root's BipAgents stays where it is: time lost only.
   - git -C /usr/local/lib/bipagents/repo -c advice.detachedHead=false checkout --quiet --force origin/HEAD
   - cd /usr/local/lib/bipagents/repo && { PYTHONPATH=installer python3 -m bipinstall.shared_hermes enable > /var/log/bipagents-shared-hermes.log 2>&1 & { PYTHONPATH=installer python3 -m bipinstall.shared_images pull --timer > /var/log/bipagents-images.log 2>&1; PYTHONPATH=installer python3 -m bipinstall.search ensure --system > /var/log/bipagents-search.log 2>&1 || true; } & wait; }; cd /
+  - fi
   - echo "$(date -u +%FT%TZ) shared done, install start" >> /var/log/bipagents-timeline.log
   - sudo -iu bip bash -c 'curl -fsSL https://raw.githubusercontent.com/BipAgents/BipAgents/stable/install.sh | bash -s -- --cloud /etc/bipagents/cloud.json' > /var/log/bipagents-install.log 2>&1
   - echo "$(date -u +%FT%TZ) install done" >> /var/log/bipagents-timeline.log
