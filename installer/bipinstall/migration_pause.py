@@ -307,13 +307,9 @@ def recover_pause(home: Path, scratch: Path, manager: SimulatedManager):
         pass
 
 
-def rehearse_restoration(home: Path, scratch: Path, manager: SimulatedManager,
-                         destination: Path) -> restore.Reference:
-    """Capture once under the hold, then restore offline while the original runs.
-
-    This proves a point-in-time copy only. Never use it to switch a live
-    account without catching up later writes and confirming ownership.
-    """
+@contextmanager
+def _capture_for_restore(home, scratch, manager, destination):
+    """Provide one verified snapshot only after the original is running again."""
     with restore._errors(), ExitStack() as checks:
         parent = inv._Tree(destination.parent, checks)
         restore._private(parent)
@@ -327,6 +323,17 @@ def rehearse_restoration(home: Path, scratch: Path, manager: SimulatedManager,
             snapshot, reference = copies.enter_context(restore.prepare_restore(home, scratch))
         # resume() checked the revision before the first restart and confirmed
         # release. Never expose a copy if either the capture or resume failed.
+        yield snapshot, reference
+
+
+def rehearse_restoration(home: Path, scratch: Path, manager: SimulatedManager,
+                         destination: Path) -> restore.Reference:
+    """Capture once under the hold, then restore offline while the original runs.
+
+    This proves a point-in-time copy only. Never use it to switch a live
+    account without catching up later writes and confirming ownership.
+    """
+    with _capture_for_restore(home, scratch, manager, destination) as (snapshot, reference):
         restore.restore_profiles(snapshot, reference, destination)
     restore.verify_restoration(destination, reference)
     return reference

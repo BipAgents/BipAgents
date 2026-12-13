@@ -14,6 +14,7 @@ from typing import Protocol
 
 from . import migration_inventory as inv
 from . import migration_restore as restore
+from . import migration_pause as pause
 from .migration_snapshot import Snapshot
 
 
@@ -154,3 +155,18 @@ def reverify_restoration(destination: Path, *, account: str, generation: int,
         with _inspect(destination, reference) as (inventory, identity):
             _require(identity == expected and _current(authority, account, generation, destination) == grant)
             return inventory
+
+
+def rehearse_with_evidence(home: Path, scratch: Path, manager: pause.SimulatedManager,
+                           destination: Path, *, account: str, generation: int,
+                           authority: Issuer) -> inv.Inventory:
+    """Check independent authority before touching services, then at transfer and cold read."""
+    with _opaque():
+        pending = _current(authority, account, generation, destination)
+        source = home.lstat()
+        _require(pending.home_id == (source.st_dev, source.st_ino)
+                 and pending.evidence is None and pending.digest is None)
+    with pause._capture_for_restore(home, scratch, manager, destination) as (snapshot, ref):
+        restore_with_evidence(snapshot, ref, destination, account=account, generation=generation,
+                              authority=authority)
+    return reverify_restoration(destination, account=account, generation=generation, authority=authority)
