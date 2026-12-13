@@ -1568,9 +1568,9 @@ async fn bridge_card(
     }
     // what a turn nobody followed asked (held_approvals.rs): « Oui » lets the agent do exactly that once, as it goes on
     if let Some(id) = run_id.strip_prefix(crate::held_approvals::RUN_PREFIX) {
-        if crate::threads::lab::enabled() {
-            if body.request_id.as_deref().is_some_and(|request| request != id) || body.answer.is_some() {
-                return Err(HttpError::new(409, "Approval identity mismatch"));
+        if crate::held_approvals::durable(run_id) {
+            if !crate::threads::lab::enabled() {
+                return Err(HttpError::new(423, "Unavailable approval"));
             }
             let choice = body.choice.trim().to_lowercase();
             let allow = matches!(choice.as_str(), "once" | "session" | "always");
@@ -1581,9 +1581,12 @@ async fn bridge_card(
             return Ok(Some(web::ok(json!({"ok":true, "choice":if allow {"once"} else {"deny"},
                 "verification_required": allow && !resume}))));
         }
+        if !crate::held_approvals::book_available(state, agent) {
+            return Err(HttpError::new(423, "Unavailable approval"));
+        }
         let allow = crate::card_place::allowed(&body.choice); // an unknown word: refused
-        let (config, name, id) = (state.config(), agent.name.clone(), id.to_string());
-        let answered = tokio::task::spawn_blocking(move || crate::held_approvals::answer(&config, &name, &id, allow))
+        let (config, name, id) = (state.config.clone(), agent.name.clone(), id.to_string());
+        let answered = tokio::task::spawn_blocking(move || crate::held_approvals::answer(&config.get(), &name, &id, allow))
             .await
             .map_err(anyhow::Error::from)?;
         return Ok(Some(match answered {
@@ -1622,7 +1625,7 @@ pub(crate) async fn routine_card(state: &AppState, agent: &AgentConfig, id: &str
 /// A card of the bridge's own answered by the bridge itself, as `/v1/approve` would (approval_level.rs: a
 /// non-critical card, the one rule). True when it was answered.
 pub(crate) async fn answer_bridge_card(state: &AppState, agent: &AgentConfig, run_id: &str, choice: &str) -> bool {
-    if crate::threads::lab::enabled() && run_id.starts_with(crate::held_approvals::RUN_PREFIX) {
+    if crate::held_approvals::durable(run_id) {
         return false; // a deferred decision requires the authenticated owner
     }
     let body = ApproveRequest {
@@ -1670,6 +1673,12 @@ async fn approve(State(state): State<AppState>, Json(body): Json<ApproveRequest>
     // a card of the bridge's own, answered here; then gone from the Boîte and the conversation on every device
     // (a card that folds several requests of the same kind: each of them, card_place.rs `fold`)
     if run_id.starts_with("bip-") {
+        // Check the presented leader before expanding a historical group.
+        if let Some(id) = run_id.strip_prefix(crate::held_approvals::RUN_PREFIX) {
+            if body.request_id.as_deref().is_some_and(|r| r != id) || body.answer.is_some() {
+                return Err(HttpError::new(409, "Approval identity mismatch"));
+            }
+        }
         let members = crate::card_place::members(&state, &agent.name, &run_id);
         let choice = body.choice.trim().to_lowercase();
         // the cards as shown, before the answer takes them away: what each asked is kept with its decision

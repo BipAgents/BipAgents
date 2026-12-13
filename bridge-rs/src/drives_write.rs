@@ -1295,9 +1295,7 @@ pub async fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> Di
     let kind = if replacing { KIND_REPLACE } else { KIND_CREATE };
     // without a card only a document or a picture (review B1), a new file or a new version (owner 10/12); anything
     // else asks
-    let deferred = crate::threads::lab::enabled()
-        .then(|| state.hub.turn_of(&agent.name, TOOL))
-        .flatten()
+    let deferred = state.hub.turn_of(&agent.name, TOOL)
         .map(|t| t.run_id)
         .filter(|r| crate::held_approvals::deferred::resumed(r));
     let at_once = deferred.is_none()

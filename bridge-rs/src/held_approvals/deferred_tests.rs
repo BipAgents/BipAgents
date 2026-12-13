@@ -328,3 +328,44 @@ fn relative_cannot_decide_and_parallel_consumers_get_one_ticket() {
         assert_ne!(a.join().unwrap(), b.join().unwrap());
     });
 }
+
+#[test]
+fn changing_scope_cannot_transfer_or_reopen_either_decision() {
+    use crate::held_approvals as cards;
+    let f = Fixture::new();
+    let pending = f.card("pending", true);
+    let consumed = f.card("consumed", true);
+    let run = format!("{RUN}{consumed}");
+    f.answer(&consumed, true).unwrap();
+    f.bind(&consumed).unwrap();
+    f.take(&run).unwrap();
+    let family = f._home.path().join("family-agent.json");
+    std::fs::write(&family, r#"{"agent":"vie"}"#).unwrap();
+    let ask = json!({"command": COMMAND}).as_object().unwrap().clone();
+    let (book, _) = cards::hold(&f.config, "vie", "run_source", Some(SESSION), &ask, None, py::time_time() + 3600.);
+    assert!(!book.id.is_empty());
+    assert_eq!(cards::pending_items(&f.config, None).len(), 1);
+    assert!(cards::get(&f.config, &pending).is_none());
+    assert!(cards::answer(&f.config, "vie", &pending, true).is_none());
+    assert!(f.answer(&pending, true).is_err());
+    cards::answer(&f.config, "vie", &book.id, true).unwrap();
+    let bytes = std::fs::read(cards::path(&f.config)).unwrap();
+    std::fs::remove_file(family).unwrap();
+    if lab::enabled() {
+        assert_eq!(cards::pending_items(&f.config, None)[0]["request_id"], pending);
+        f.db().execute_batch("CREATE TRIGGER broken BEFORE UPDATE OF choice ON lab_held_cards BEGIN SELECT RAISE(ABORT,'disk error'); END;").unwrap();
+        assert!(f.answer(&pending, true).is_err());
+        assert!(cards::hold(&f.config, "vie", "run_source", Some(SESSION), &ask, None, py::time_time() + 3600.)
+            .0
+            .id
+            .is_empty());
+        f.db().execute_batch("DROP TRIGGER broken").unwrap();
+    }
+    assert!(cards::get(&f.config, &book.id).is_none());
+    assert!(cards::take_grant(&f.config, "vie", COMMAND, &book.args_sha).is_none());
+    assert_eq!(std::fs::read(cards::path(&f.config)).unwrap(), bytes);
+    assert!(cards::get(&f.config, &consumed).is_none());
+    assert!(f.take(&run).is_err());
+    assert!(f.answer(&consumed, true).is_err());
+    assert!(f.bind(&consumed).is_err());
+}
