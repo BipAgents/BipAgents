@@ -203,6 +203,27 @@ impl Dir {
         cvt(unsafe { libc::flock(self.raw(), libc::LOCK_EX) }).map(|_| ())
     }
 
+    /// Check the open descriptor, even if the mount path changes.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_fuse(&self) -> io::Result<bool> {
+        // SAFETY: a valid directory descriptor and a writable statfs buffer.
+        let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        cvt(unsafe { libc::fstatfs(self.raw(), st.as_mut_ptr()) })?;
+        // SAFETY: fstatfs succeeded and initialized the buffer.
+        Ok(unsafe { st.assume_init() }.f_type as u64 == libc::FUSE_SUPER_MAGIC as u64)
+    }
+
+    /// As lock_exclusive, but never wait for an active operation.
+    pub(crate) fn try_lock_exclusive(&self) -> io::Result<()> {
+        // SAFETY: this folder owns the descriptor.
+        cvt(unsafe { libc::flock(self.raw(), libc::LOCK_EX | libc::LOCK_NB) }).map(|_| ())
+    }
+
+    pub(crate) fn unlock(&self) -> io::Result<()> {
+        // SAFETY: this folder owns the descriptor.
+        cvt(unsafe { libc::flock(self.raw(), libc::LOCK_UN) }).map(|_| ())
+    }
+
     /// Another descriptor of the same folder.
     pub fn try_clone(&self) -> io::Result<Dir> {
         Ok(Dir { fd: self.fd.try_clone()? })

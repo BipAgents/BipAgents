@@ -23,6 +23,8 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::app::AppState;
 use crate::config::{AgentConfig, Limits};
+use crate::private_temp::Folder;
+use crate::sealed_keys::Place;
 use crate::web::{ApiResult, HttpError};
 
 pub const MAX_NAME_CHARS: usize = 120;
@@ -194,19 +196,31 @@ pub async fn upload_size_limit(State(state): State<AppState>, request: Request, 
 /// A part's file, spooled to the disk while the form is read (Starlette's `SpooledTemporaryFile`); gone when dropped.
 struct Spooled {
     path: PathBuf,
+    folder: Option<Folder>,
 }
 
 impl Spooled {
-    fn create() -> std::io::Result<(Spooled, std::fs::File)> {
+    fn create(place: &Place) -> Result<(Spooled, std::fs::File), FormError> {
+        if let Some(folder) = Folder::upload(place).map_err(|_| FormError::Storage)? {
+            let (name, file) = folder.dir.create_temp().map_err(|_| FormError::Storage)?;
+            return Ok((Spooled { path: folder.path.join(name), folder: Some(folder) }, file));
+        }
         let path = std::env::temp_dir().join(format!("bipbridge-upload-{}", crate::py::uuid4_hex()));
-        let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
-        Ok((Spooled { path }, file))
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|_| FormError::Invalid)?;
+        Ok((Spooled { path, folder: None }, file))
     }
 }
 
 impl Drop for Spooled {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if self.folder.is_none() {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -217,9 +231,11 @@ enum FormItem {
 }
 
 /// Why the form could not be read.
+#[derive(Debug)]
 enum FormError {
     TooLarge(u64),
     Invalid,
+    Storage,
 }
 
 /// Starlette's `_user_safe_decode`: UTF-8, else Latin-1.
@@ -231,7 +247,7 @@ fn safe_decode(data: &[u8]) -> String {
 }
 
 /// `request.form(max_files=1, max_fields=8)`: (name, item) pairs in order.
-async fn read_form(request: Request) -> Result<Vec<(String, FormItem)>, FormError> {
+async fn read_form(request: Request, place: Place) -> Result<Vec<(String, FormItem)>, FormError> {
     let limit = request.extensions().get::<UploadLimit>().cloned();
     let too_large = |limit: &Option<UploadLimit>| match limit {
         Some(l) if l.exceeded.load(Ordering::SeqCst) => FormError::TooLarge(l.max),
@@ -268,14 +284,22 @@ async fn read_form(request: Request) -> Result<Vec<(String, FormItem)>, FormErro
                 }
                 let content_type =
                     field.headers().get("content-type").and_then(|v| v.to_str().ok()).map(str::to_string);
-                let (spooled, mut file) = Spooled::create().map_err(|_| FormError::Invalid)?;
+                // Metadata checks, crash recovery and FUSE writes stay off the async worker.
+                let target = place.clone();
+                let (spooled, file) = tokio::task::spawn_blocking(move || Spooled::create(&target))
+                    .await
+                    .map_err(|_| FormError::Storage)??;
+                let failed = |_| if spooled.folder.is_some() { FormError::Storage } else { FormError::Invalid };
+                use tokio::io::AsyncWriteExt;
+                let mut file = tokio::io::BufWriter::with_capacity(64 * 1024, tokio::fs::File::from_std(file));
                 loop {
                     match field.chunk().await {
-                        Ok(Some(chunk)) => file.write_all(&chunk).map_err(|_| FormError::Invalid)?,
+                        Ok(Some(chunk)) => file.write_all(&chunk).await.map_err(failed)?,
                         Ok(None) => break,
                         Err(_) => return Err(too_large(&limit)),
                     }
                 }
+                file.flush().await.map_err(failed)?;
                 items.push((name, FormItem::File { filename, content_type, spooled }));
             }
             None => {
@@ -318,9 +342,10 @@ pub async fn handle_upload(state: AppState, request: Request) -> ApiResult<Value
         let _ = tokio::task::spawn_blocking(move || crate::storage_watch::upload_refused(&c, None)).await;
         return Err(full);
     }
-    let form = match read_form(request).await {
+    let form = match read_form(request, Place::of(&config)).await {
         Ok(form) => form,
         Err(FormError::TooLarge(max)) => return Err(body_too_large(max)),
+        Err(FormError::Storage) => return Err(HttpError::new(503, "upload storage unavailable")),
         Err(FormError::Invalid) => return Err(HttpError::new(400, "invalid multipart body")),
     };
     // `form.get(key)`: the last item of that name.
@@ -546,6 +571,41 @@ pub fn purge_uploads(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_temp_multipart_is_private_and_cleaned_on_errors() {
+        crate::private_temp::tests::isolated(|place| {
+            let request = |last: &str| {
+                let body = format!(
+                    "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"../../x\"\r\n\r\n{}\r\n--b{last}",
+                    "w".repeat(90_000)
+                );
+                axum::http::Request::builder()
+                    .header("content-type", "multipart/form-data; boundary=b")
+                    .body(Body::from(body))
+                    .unwrap()
+            };
+            tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+                let form = read_form(request("--\r\n"), place.clone()).await.unwrap();
+                let FormItem::File { spooled, .. } = &form[0].1 else { panic!("missing file") };
+                let root = place.space.join("open/.bridge-tmp");
+                assert!(spooled.path.canonicalize().unwrap().starts_with(&root));
+                let mode = |p: &std::path::Path| p.metadata().unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode(spooled.path.parent().unwrap()), 0o700);
+                assert_eq!(mode(&spooled.path), 0o600);
+                assert_eq!(std::fs::read(&spooled.path).unwrap(), vec![b'w'; 90_000]);
+                drop(form);
+                assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+                assert!(matches!(read_form(request("\r\n"), place.clone()).await, Err(FormError::Invalid)));
+                let mut over = request("\r\n");
+                over.extensions_mut().insert(UploadLimit { exceeded: Arc::new(AtomicBool::new(true)), max: 42 });
+                assert!(matches!(read_form(over, place.clone()).await, Err(FormError::TooLarge(42))));
+                assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+                std::fs::remove_file(place.space.join("open").join(crate::space::MARKER)).unwrap();
+                assert!(matches!(read_form(request("--\r\n"), place).await, Err(FormError::Storage)));
+            });
+        });
+    }
 
     /// test_http_routes.py::test_sanitize_filename.
     #[test]
