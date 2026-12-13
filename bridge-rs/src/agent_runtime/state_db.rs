@@ -372,6 +372,18 @@ pub struct StateDb {
     warned_model_usage: Arc<AtomicBool>,
 }
 
+// The lab only tags rows it creates in a private, non-cohabiting profile.
+// No extra assistant message, tool history, or change to the Hermes schema.
+pub(crate) const ROUTINE_REPLY: &str = "bip_routine_reply_v1";
+pub(super) const ROUTINE_INPUT: &str = "bip_routine_input_v1";
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum RoutineResult {
+    Reply(String),
+    Silent,
+    Files,
+}
+
 impl StateDb {
     pub fn open(profile_dir: &Path) -> rusqlite::Result<Self> {
         let _ = std::fs::create_dir_all(profile_dir);
@@ -980,6 +992,50 @@ impl StateDb {
         use sha2::{Digest, Sha256};
         let digest = Sha256::digest(json!([agent, session, run]).to_string());
         format!("msg_{}", hex::encode(&digest[..16]))
+    }
+
+    pub(super) fn routine_input_uid(agent: &str, session: &str, run: &str) -> String {
+        Self::reply_uid(agent, session, &format!("routine-input:{run}"))
+    }
+
+    // Only the original input can receive a wordless completion, once.
+    pub(super) fn finish_routine(&self, session: &str, row: i64, uid: &str, silent: bool) -> rusqlite::Result<()> {
+        let kind = if silent { "bip_routine_silent_v1" } else { "bip_routine_files_v1" };
+        let changed = self.conn()?.execute(
+            "UPDATE messages SET display_kind=?1 WHERE id=?2 AND session_id=?3 AND message_uid=?4
+             AND role='user' AND display_kind=?5 AND active=1 AND _compressed_summary=0",
+            params![kind, row, session, uid, ROUTINE_INPUT],
+        )?;
+        if changed != 1 {
+            return Err(rusqlite::Error::StatementChangedRows(changed));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn routine_result(
+        root: &Path, agent: &str, session: &str, run: &str,
+    ) -> rusqlite::Result<Option<RoutineResult>> {
+        let conn = Connection::open_with_flags(root.join("state.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut stmt = conn.prepare(
+            "SELECT display_kind,CASE WHEN role='assistant' THEN content END FROM messages
+             WHERE session_id=?1 AND (message_uid=?2 OR message_uid=?3)
+             AND (active=1 OR compacted=1) AND _compressed_summary=0 AND tool_calls IS NULL
+             AND COALESCE(finish_reason,'') NOT IN ('cancelled','interrupted_by_steer')
+             AND COALESCE(finish_reason,'') <> 'content_filter'
+             AND ((role='user' AND message_uid=?2 AND display_kind IN ('bip_routine_silent_v1','bip_routine_files_v1'))
+               OR (role='assistant' AND message_uid=?3 AND display_kind=?4 AND content IS NOT NULL AND content<>''))
+             ORDER BY id DESC LIMIT 2"
+        )?;
+        let mut rows = stmt.query(params![session, Self::routine_input_uid(agent, session, run),
+            Self::reply_uid(agent, session, run), ROUTINE_REPLY])?;
+        let Some(row) = rows.next()? else { return Ok(None) };
+        let result = match row.get::<_, String>(0)?.as_str() {
+            "bip_routine_silent_v1" => RoutineResult::Silent,
+            "bip_routine_files_v1" => RoutineResult::Files,
+            ROUTINE_REPLY => RoutineResult::Reply(row.get(1)?),
+            _ => return Ok(None),
+        };
+        Ok(rows.next()?.is_none().then_some(result))
     }
 
     /// Alert recovery may only read the reply bound to the journal's exact run.

@@ -57,7 +57,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::app::AppState;
-use crate::background_turn::{is_silent, Delivery, Kind, Pipeline, Turn, SILENT_RULE};
+use crate::background_turn::{is_silent, lab_delivery, Delivery, Kind, Pipeline, Turn, SILENT_RULE};
 use crate::config::{AgentConfig, Config};
 use crate::tools_knowledge::tool_text;
 use crate::web::{self, ApiResult, HttpError, QueryMap};
@@ -1655,6 +1655,11 @@ pub fn answer(config: &Config, agent: &str, card_id: &str, choice: &str) -> Opti
 /// The hidden note a run reads after the routine's words: its rules travel in the message, never as run
 /// instructions (the system prompt stays the conversations', and with it the prompt cache).
 pub fn note(r: &Routine) -> String {
+    note_with_rule(r, SILENT_RULE)
+}
+
+fn note_with_rule(r: &Routine, rule: &str) -> String {
+    let ending = if rule.is_empty() { String::new() } else { format!(" If there is nothing new worth telling, {rule}.") };
     let skills = match r.skills.as_slice() {
         [] => String::new(),
         names => format!(" Load your skill{} « {} » first (skill_view).", if names.len() > 1 { "s" } else { "" }, names.join(" », « ")),
@@ -1662,8 +1667,7 @@ pub fn note(r: &Routine) -> String {
     format!(
         "{}\n\n<!--bip:routine\nThis is your routine « {} », started by its schedule: your person is not in this \
 conversation. Do it on your own with your tools, then end with a short message for them in their language, written \
-like a background task's report (what you did, what you found or made). If there is nothing new worth telling, \
-{SILENT_RULE}.{skills}\n-->",
+like a background task's report (what you did, what you found or made).{ending}{skills}\n-->",
         r.prompt, r.name
     )
 }
@@ -1757,6 +1761,18 @@ pub async fn fire_via(state: &AppState, id: &str, via: Via) {
         return;
     }
     let Some(agent) = config.agent(Some(&r.agent)).cloned() else { return };
+    let pipeline = Pipeline::of(state);
+    let protocol = if r.say.is_none() {
+        match lab_delivery::routine_generation(&pipeline, &agent, &r).await {
+            Ok(generation) => generation,
+            Err(err) => {
+                tracing::warn!(routine=%r.id, error=%err, "routine authorization unavailable");
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let zone = zone(&config);
     let now = py::time_time();
     // taken now: a run that fails is not tried again in a loop (its retry is the same run: its next one stays)
@@ -1775,7 +1791,6 @@ pub async fn fire_via(state: &AppState, id: &str, via: Via) {
         x.frame.retry_at = None;
         Ok(())
     });
-    let pipeline = Pipeline::of(state);
     if let Some(words) = r.say.as_deref().filter(|w| !w.trim().is_empty()) {
         // a plan's moment (plans.rs): its words as written, where its plan's card showed, no turn of the model; one
         // that offers: its card (plans/offers.rs), no turn either
@@ -1816,26 +1831,34 @@ pub async fn fire_via(state: &AppState, id: &str, via: Via) {
             // the run in its own hidden thread, never at the tip of the conversation the routine was made in
             let origin = json!({"kind": "routine", "routine": r.id});
             let thread = crate::threads::threads_of(state).adopt(&agent, &session, &title, "routine", origin).await;
-            let mut turn = Turn::new(&agent, Kind::Routine, thread.as_deref().unwrap_or(&session), note(&r));
-            turn.max_seconds = TURN_MAX_SECONDS;
-            let result = pipeline.run(&turn).await;
+            let result = run_report(&pipeline, &agent, &r, thread.as_deref().unwrap_or(&session), &session, protocol).await;
             if let (Ok(ran), Some(household)) = (&result, &r.by) {
                 // a family member's routine: its runs are counted to her (the family's credit, per member)
                 crate::family_thread::routine_counted(state, &agent, household, &ran.run_id, ran.tokens).await;
             }
-            match result {
+            match (protocol, result) {
                 // the month's credit: its own note (credit.rs)
-                Err(why @ crate::background_turn::NotRun::Credit) => {
+                (_, Err(why @ crate::background_turn::NotRun::Credit)) => {
                     counted = false;
                     why.to_string()
                 }
-                Err(why) => {
+                (_, Err(why)) => {
                     failure = Some((Ended::NotStarted, not_started(), ran_in.clone()));
                     why.to_string()
                 }
-                // an empty reply after a turn that went to its end: nothing to tell, like [SILENT]
-                Ok(ran) if ran.status == "completed" && ran.text.is_empty() => format!("ended {}", ran.status),
-                Ok(ran) if !ran.answered() => {
+                (Some(generation), Ok(ran)) if matches!(ran.status.as_str(), "completed" | "gone") => {
+                    match finish_report(&pipeline, &agent, &r, &ran, generation).await {
+                        Ok(status) => status.into(),
+                        Err(err) => {
+                            tracing::warn!(routine=%r.id, error=%err, "unconfirmed routine outcome");
+                            failure = Some((Ended::Failed, ran.run_id, ran.session));
+                            "ended unconfirmed".into()
+                        }
+                    }
+                }
+                // Compatibility for turns launched with the legacy note only.
+                (None, Ok(ran)) if ran.status == "completed" && ran.text.is_empty() => format!("ended {}", ran.status),
+                (_, Ok(ran)) if !ran.answered() => {
                     // ended without its report (the brake stopped it, too long, failed): the person told where its
                     // reports land, in plain words, with when it tries again (10/11: a routine the brake stopped
                     // left nothing anywhere)
@@ -1856,16 +1879,21 @@ pub async fn fire_via(state: &AppState, id: &str, via: Via) {
                     failure = Some((why, ran.run_id.clone(), ran.session.clone()));
                     format!("ended {}", ran.status)
                 }
-                Ok(ran) if is_silent(&ran.text) => "silent".into(),
+                (None, Ok(ran)) if is_silent(&ran.text) => "silent".into(),
                 // muted: the report stays in the run's own conversation, nothing in the person's, no push
-                Ok(_) if r.muted => "muted".into(),
-                Ok(ran) => deliver(state, &pipeline, &agent, &r, &ran).await,
+                (_, Ok(_)) if r.muted => "muted".into(),
+                (_, Ok(ran)) => deliver(state, &pipeline, &agent, &r, &ran).await,
             }
         }
     };
+    let retry_safe = failure.as_ref().is_none_or(|(_, run, _)| {
+        !run.starts_with(crate::agent_runtime::ROUTINE_RUN)
+            || pipeline.hermes.rust_runtime().is_some_and(|rt| rt.routine_failed_before_tools(run))
+    });
     match failure {
         // (counted from its end, not its start: a run cut after 30 min is tried again 15 min later, review C3 a)
-        Some((why, run, session)) => match failed_as(&config, id, why, ai, py::time_time(), via == Via::Schedule) {
+        Some((why, run, session)) => match failed_as(&config, id, why, ai, py::time_time(),
+            via == Via::Schedule && retry_safe) {
             // its agent's common card waits already: nothing more (Alex 24/11)
             Some(crate::task_frame::After::Joined) => status.push_str(", paused"),
             // tried again in silence in 15 minutes (task_frame.rs)
@@ -1890,7 +1918,12 @@ pub async fn fire_via(state: &AppState, id: &str, via: Via) {
             _ => {
                 let lang = crate::handback::language_of(&config, &agent);
                 let text = ended_notice(&r.name, why, next.map(|t| (t, now)), zone, &lang);
-                if tell_ended(state, &pipeline, &agent, &r, &run, &session, &text).await {
+                let authorized = match protocol {
+                    None => true,
+                    Some(generation) => get(&pipeline.config.get(), id).is_some_and(|x| !x.muted)
+                        && lab_delivery::check_routine(&pipeline, &agent, &r, &session, generation).await.is_ok(),
+                };
+                if authorized && tell_ended(state, &pipeline, &agent, &r, &run, &session, &text).await {
                     status.push_str(", told");
                 }
             }
@@ -2325,6 +2358,55 @@ async fn report_home(
         },
     };
     (home, origin)
+}
+
+pub(crate) async fn run_report(
+    pipeline: &Pipeline, agent: &AgentConfig, r: &Routine, thread: &str, session: &str, generation: Option<i64>,
+) -> Result<crate::background_turn::Ran, crate::background_turn::NotRun> {
+    let prompt = if generation.is_some() { note_with_rule(r, "") } else { note(r) };
+    let mut turn = Turn::new(agent, Kind::Routine, thread, prompt);
+    turn.max_seconds = TURN_MAX_SECONDS;
+    match generation {
+        Some(generation) => pipeline.run_routine(&turn, r, session, generation).await,
+        None => pipeline.run(&turn).await,
+    }
+}
+
+// Read the same bound result live and after losing the in-memory registry.
+// The scheduler never runs tools again to reconstruct an uncertain outcome.
+pub(crate) async fn finish_report(
+    pipeline: &Pipeline, agent: &AgentConfig, r: &Routine, ran: &crate::background_turn::Ran, generation: i64,
+) -> anyhow::Result<&'static str> {
+    use crate::agent_runtime::state_db::RoutineResult;
+    let result = lab_delivery::routine_result(pipeline, agent, ran).await?;
+    let files = crate::made_files::MADE.in_run(&agent.name, &ran.run_id);
+    if r.muted {
+        return Ok("muted");
+    }
+    let (text, notify) = match result {
+        RoutineResult::Silent if files.is_empty() => return Ok("silent"),
+        RoutineResult::Silent => (String::new(), false),
+        RoutineResult::Files => {
+            anyhow::ensure!(!files.is_empty(), "missing routine files");
+            (String::new(), true)
+        }
+        RoutineResult::Reply(words) => (words, true),
+    };
+    let home = if !r.origin.is_empty() && pipeline.hermes.session(agent, &r.origin).await.is_ok() {
+        r.origin.clone()
+    } else {
+        let tip = pipeline.tip(agent, "main").await;
+        if tip == "main" { String::new() } else { tip }
+    };
+    let delivery = Delivery {
+        agent: agent.clone(), session: home, key: format!("routine:{}:{}", r.id, ran.run_id),
+        title: r.name.clone(), text, as_written: false, seen: false, run_id: Some(ran.run_id.clone()), notify, files,
+    };
+    if let Err(err) = lab_delivery::deliver_report(pipeline, &delivery, &ran.session, generation).await {
+        tracing::warn!(routine=%r.id, error=%err, "routine report pending");
+        return Ok("not delivered");
+    }
+    Ok("sent")
 }
 
 /// The report where the routine was made (that conversation still there), else under the main conversation; the
