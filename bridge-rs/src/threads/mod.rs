@@ -2589,6 +2589,12 @@ async fn send_route(
         return relayed;
     }
     let agent = crate::app::agent_or_404(&state.config(), body.agent.as_deref())?;
+    // Resolving the main alias may create its row on an imported account.
+    // Refuse before that write hits a freeze trigger. identify checks again
+    // under the send gate once the actual thread is known.
+    if id == "main" && lab::private_main(&state, &agent) {
+        lab::writable_profile(&state, &agent).await?;
+    }
     // an agent still being made: into its queue, answered at once, started once it is made (review n5)
     if let Some(answer) = send::queue_while_made(&state, &agent, &id, &body).await? {
         return Ok(web::ok(answer));

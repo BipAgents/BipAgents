@@ -45,10 +45,11 @@ pub(crate) fn init(conn: &Connection) -> anyhow::Result<()> {
 }
 
 pub(super) fn scope(state: &AppState, agent: &AgentConfig, thread: &Thread) -> bool {
+    !thread.hidden && thread.kind == "main" && thread.agent == agent.name && private_main(state, agent)
+}
+
+pub(super) fn private_main(state: &AppState, agent: &AgentConfig) -> bool {
     enabled()
-        && !thread.hidden
-        && thread.kind == "main"
-        && thread.agent == agent.name
         && state.hermes.is_rust_agent(agent)
         && !crate::family_thread::is_common(&state.config(), &agent.name)
         && crate::agent_shares::shared_with(&state.config(), &agent.name).is_empty()
