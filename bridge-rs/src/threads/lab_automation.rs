@@ -4,13 +4,37 @@ use super::{enabled, locked, writable, writable_profile};
 use crate::app::AppState;
 use crate::config::{AgentConfig, Config};
 use crate::store::Store;
-use crate::web::ApiResult;
+use crate::web::{ApiResult, HttpError};
 
 pub(crate) async fn ready(store: &Store) -> ApiResult<()> {
     if enabled() {
         writable(store).await?;
     }
     Ok(())
+}
+
+// Only after the link has been authorized. Decide from the same marker read as
+// admission: a generic 423 can also mean checking, a bad marker or a DB error.
+pub(crate) async fn ready_for_link(store: &Store) -> ApiResult<()> {
+    if !enabled() {
+        return Ok(());
+    }
+    let rows = store
+        .run(
+            "SELECT phase FROM lab_migration WHERE singleton=1 AND typeof(generation)='integer' AND generation>=0 \
+             AND phase IN ('active','maintenance')",
+            vec![],
+        )
+        .await
+        .map_err(|_| locked())?;
+    match rows.first().and_then(|row| row["phase"].as_str()) {
+        Some("active") => Ok(()),
+        Some("maintenance") => Err(
+            HttpError::new(423, "Temporary maintenance. This event was not queued. Please retry later.")
+                .with_header("retry-after", "60"),
+        ),
+        _ => Err(locked()),
+    }
 }
 
 // IMAP and archive workers have only a Config. Do not initialize a missing
@@ -106,9 +130,29 @@ mod tests {
         let here = Store::open(&cfg.outbox.db_path).unwrap();
         let other = Store::open(":memory:").unwrap();
         assert!(open(&cfg));
-        for change in ["phase='checking'", "phase='maintenance'", "phase='unknown'", "phase='active',generation=-1"] {
+        ready_for_link(&here).await.unwrap();
+        for (change, retry) in [
+            ("phase='checking'", false),
+            ("phase='maintenance'", true),
+            ("phase='unknown'", false),
+            ("phase=CAST('active' AS BLOB)", false),
+            ("phase=CAST('maintenance' AS BLOB)", false),
+            ("phase='active',generation=-1", false),
+            ("phase='maintenance',generation=-1", false),
+            ("phase='maintenance',generation=0.5", false),
+        ] {
             here.run(&format!("UPDATE lab_migration SET {change}"), vec![]).await.unwrap();
-            assert_eq!(ready(&here).await.unwrap_err().status.as_u16(), 423);
+            let ordinary = ready(&here).await.unwrap_err();
+            assert_eq!(ordinary.status.as_u16(), 423);
+            assert!(ordinary.headers.is_empty());
+            let link = ready_for_link(&here).await.unwrap_err();
+            assert_eq!(link.status.as_u16(), 423);
+            if retry {
+                assert!(link.headers.iter().any(|(n, v)| n == "retry-after" && v == "60"));
+            } else {
+                assert!(link.headers.is_empty());
+                assert_eq!(link.detail, ordinary.detail);
+            }
             assert!(!open(&cfg));
             assert_eq!(writable(&other).await.unwrap(), 0);
         }
@@ -125,7 +169,9 @@ mod tests {
         assert!(!open(&cfg));
         assert!(!after_pause(&here).await);
         assert_eq!(ready(&here).await.unwrap_err().status.as_u16(), 423);
+        assert!(ready_for_link(&here).await.unwrap_err().headers.is_empty());
         here.close();
         assert!(ready(&here).await.is_err());
+        assert!(ready_for_link(&here).await.unwrap_err().headers.is_empty());
     }
 }
