@@ -2341,7 +2341,7 @@ async fn read(config: &Config, mine: &[(Provider, Folder)], file: &str, page: us
         Ok(got) => got,
         Err(fault) => return told(provider, &format!("{} can't be read", item.name), &fault),
     };
-    let text = match tokio::task::spawn_blocking(move || text_of_bytes(&bytes, &name, &mime)).await {
+    let text = match tokio::task::spawn_blocking(move || text_of_download(bytes, &name, &mime)).await {
         Ok(Ok(text)) => text,
         Ok(Err(why)) => return tool_text(&format!("{}: {why}", item.name), true),
         Err(e) => return tool_text(&format!("{}: {e}", item.name), true),
@@ -2365,24 +2365,13 @@ async fn read(config: &Config, mine: &[(Provider, Folder)], file: &str, page: us
     )
 }
 
-/// A downloaded file's words (doc_text.rs reads from a path: a private temporary file, removed after).
+/// A borrowed download (the drive reader itself transfers ownership).
 pub fn text_of_bytes(bytes: &[u8], name: &str, mime: &str) -> Result<String, String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let path = std::env::temp_dir().join(format!("bip-drive-{}", py::token_hex(8)));
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .and_then(|mut fh| fh.write_all(bytes));
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&path);
-        return Err(e.to_string());
-    }
-    let read = crate::doc_text::document_text(&path, name, mime);
-    let _ = std::fs::remove_file(&path);
-    match read {
+    text_of_download(bytes.to_vec(), name, mime)
+}
+
+fn text_of_download(bytes: Vec<u8>, name: &str, mime: &str) -> Result<String, String> {
+    match crate::doc_text::document_bytes(bytes, name, mime) {
         crate::doc_text::Read::Text(text) => Ok(text),
         crate::doc_text::Read::NoText => Err("no text in it (a scan?): copy it with drive_save to look at it".into()),
         crate::doc_text::Read::Unreadable => {

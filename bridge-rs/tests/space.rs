@@ -152,6 +152,7 @@ async fn enable_moves_everything_personal_inside_and_keeps_the_door_outside() {
     let s = Space::load(&h.space).unwrap().unwrap();
     assert!(s.settings.enabled && s.is_open());
     assert_eq!(s.settings.rollback, None, "the originals go once opening again worked");
+    assert!(!read(&h.space.join("space.json")).contains("device-keys.json"));
     assert!(!h.space.join("rollback").exists());
     // the key service was asked twice: to enrol, then to open again from scratch
     assert_eq!(*service.asked.lock().unwrap(), 2);
@@ -186,6 +187,69 @@ async fn enable_moves_everything_personal_inside_and_keeps_the_door_outside() {
     assert!(!h.home.join(".hermes/profiles/vie/SOUL.md").exists());
     assert!(!h.home.join(".config/bipagents/bridge.toml").exists());
     assert_eq!(s.locked().unwrap()["reason"], "closed by hand");
+}
+
+#[tokio::test]
+async fn first_backup_after_migration_uses_the_open_state_even_when_initially_absent() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = SERIAL.lock().await;
+    let h = home();
+    let state = h.home.join(".local/state/bipagents");
+    std::fs::remove_dir_all(state.parent().unwrap()).unwrap();
+    let service = Service::new();
+    let (exec, _) = recorder();
+    space::enable(&options(&h, false), &h.space, &*service, &space::FakeMounter, &exec).await.unwrap();
+    let s = Space::load(&h.space).unwrap().unwrap();
+    assert_eq!(std::fs::read_link(&state).unwrap(), s.mount().join("state"));
+    assert_eq!(std::fs::metadata(&state).unwrap().permissions().mode() & 0o777, 0o700);
+    let stage = state.join("backup-stage/sqlite");
+    std::fs::create_dir_all(&stage).unwrap();
+    std::fs::write(stage.join("state.db"), "synthetic").unwrap();
+    assert_eq!(read(&s.mount().join("state/backup-stage/sqlite/state.db")), "synthetic");
+    space::lock(&s, &space::FakeMounter, &exec).await.unwrap();
+    assert!(!stage.exists());
+    assert!(std::fs::create_dir_all(&stage).is_err());
+    space::unlock(&s, &*service, &space::FakeMounter).await.unwrap();
+    assert_eq!(read(&stage.join("state.db")), "synthetic");
+}
+
+#[tokio::test]
+async fn plan_refuses_personal_hermes_and_redirected_state() {
+    let _guard = SERIAL.lock().await;
+    let h = home();
+    let path = h.config.to_string_lossy();
+    let mut cfg = bipbridge::config::load_config(Some(&path)).unwrap();
+    cfg.hermes.coexist_hermes = true;
+    assert!(space::plan(&cfg, &path, &h.home, &h.space).is_err());
+    cfg.hermes.coexist_hermes = false;
+    let record = h.config.with_file_name("existing-hermes.json");
+    std::fs::write(&record, r#"{"preexisting":true}"#).unwrap();
+    assert!(space::plan(&cfg, &path, &h.home, &h.space).is_err());
+    std::fs::remove_file(record).unwrap();
+    let state = h.home.join(".local/state/bipagents");
+    std::fs::remove_dir_all(&state).unwrap();
+    let (items, _) = space::plan(&cfg, &path, &h.home, &h.space).unwrap();
+    assert!(items.iter().any(|item| item.name == "state"));
+    assert!(!state.exists(), "planning alone creates nothing");
+    std::os::unix::fs::symlink(h.home.join("absent"), &state).unwrap();
+    assert!(space::plan(&cfg, &path, &h.home, &h.space).is_err());
+    assert!(!h.space.exists());
+}
+
+#[tokio::test]
+async fn failed_reopen_restores_an_empty_state_without_a_dangling_link() {
+    let _guard = SERIAL.lock().await;
+    let h = home();
+    let state = h.home.join(".local/state/bipagents");
+    std::fs::remove_dir_all(&state).unwrap();
+    let service = Service::new();
+    *service.script.lock().unwrap() = vec!["ok", "other"];
+    let (exec, _) = recorder();
+    assert!(space::enable(&options(&h, false), &h.space, &*service, &space::FakeMounter, &exec).await.is_err());
+    assert_eq!(*service.asked.lock().unwrap(), 2);
+    assert!(std::fs::symlink_metadata(&state).unwrap().is_dir());
+    assert!(std::fs::read_dir(state).unwrap().next().is_none());
+    assert!(!h.space.join("rollback").exists());
 }
 
 #[tokio::test]
@@ -237,8 +301,50 @@ async fn opening_again_with_another_key_puts_everything_back() {
     assert!(!s.settings.enabled && !h.space.join("cipher").exists() && !h.space.join("share").exists());
 }
 
+// Include symlink targets (even when closed), retained originals, settings, the local share and SQLite sidecars.
+fn snapshot(home: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    fn visit(path: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+        let kind = path.symlink_metadata().unwrap();
+        if kind.is_symlink() {
+            out.insert(path.to_owned(), std::fs::read_link(path).unwrap().into_os_string().into_encoded_bytes());
+        } else if kind.is_dir() {
+            out.insert(path.to_owned(), vec![]);
+            for entry in path.read_dir().unwrap() {
+                visit(&entry.unwrap().path(), out);
+            }
+        } else {
+            out.insert(path.to_owned(), std::fs::read(path).unwrap());
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    visit(home, &mut out);
+    out
+}
+
+async fn refused(h: &Home, s: &mut Space) {
+    let before = snapshot(&h.home);
+    let settings = s.settings.clone();
+    let exec: space::Exec = Arc::new(|_| panic!("late rollback must not stop or start services"));
+    let e = space::rollback(s, &space::FakeMounter, &exec).await.unwrap_err();
+    assert!(e.to_string().contains("rollback refused"));
+    assert_eq!(s.settings, settings);
+    assert_eq!(snapshot(&h.home), before);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_bipbridge"))
+        .env_clear()
+        .env("HOME", &h.home)
+        .env("PATH", &h.home)
+        .env(space::DIR_ENV, &h.space)
+        .env(space::FAKE_ENV, "1")
+        .args(["space", "rollback"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty() && String::from_utf8_lossy(&out.stderr).contains("rollback refused"));
+    assert_eq!(snapshot(&h.home), before);
+}
+
 #[tokio::test]
-async fn rollback_puts_the_originals_back_while_they_are_kept() {
+async fn retained_originals_allow_finish_but_never_a_late_restore() {
     let _guard = SERIAL.lock().await;
     let h = home();
     let service = Service::new();
@@ -246,7 +352,83 @@ async fn rollback_puts_the_originals_back_while_they_are_kept() {
     space::enable(&options(&h, true), &h.space, &*service, &space::FakeMounter, &exec).await.unwrap();
     let mut s = Space::load(&h.space).unwrap().unwrap();
     assert!(s.settings.rollback.is_some());
-    space::rollback(&mut s, &space::FakeMounter, &exec).await.unwrap();
+    refused(&h, &mut s).await;
+    let profile = h.home.join(".hermes/profiles/vie");
+    std::fs::write(profile.join("SOUL.md"), "Tu es Bob.").unwrap();
+    assert_eq!(read(&profile.join("SOUL.md")).len(), "Tu es Vie.".len());
+    refused(&h, &mut s).await;
+    std::fs::write(s.mount().join("data/new.bin"), [0, 255]).unwrap();
+    refused(&h, &mut s).await;
+    let memory = profile.join("memories/MEMORY.md");
+    std::fs::remove_file(&memory).unwrap();
+    refused(&h, &mut s).await;
+    assert!(!memory.exists());
+    assert!(s.rollback_dir().join("hermes/profiles/vie/memories/MEMORY.md").is_file());
+    space::finish(&mut s).unwrap();
+    assert!(s.settings.enabled && s.is_open() && s.settings.rollback.is_none());
+    assert!(!s.rollback_dir().exists() && s.cipher().exists() && h.space.join("share").is_file());
+    assert_eq!(read(&profile.join("SOUL.md")), "Tu es Bob.");
+    assert!(!memory.exists());
+    refused(&h, &mut s).await;
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn late_rollback_preserves_wal_closed_and_legacy_spaces() {
+    let _guard = SERIAL.lock().await;
+    let h = home();
+    let service = Service::new();
+    let (exec, _) = recorder();
+    space::enable(&options(&h, true), &h.space, &*service, &space::FakeMounter, &exec).await.unwrap();
+    let mut s = Space::load(&h.space).unwrap().unwrap();
+    let db = s.mount().join("data/live.db");
+    let writer = rusqlite::Connection::open(&db).unwrap();
+    writer
+        .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE notes(body TEXT); INSERT INTO notes VALUES ('new');")
+        .unwrap();
+    assert!(db.with_file_name("live.db-wal").metadata().unwrap().len() > 0);
+    refused(&h, &mut s).await;
+    drop(writer);
+    space::lock(&s, &space::FakeMounter, &exec).await.unwrap();
+    refused(&h, &mut s).await;
+    space::unlock(&s, &*service, &space::FakeMounter).await.unwrap();
+    s.clear_locked();
+    let reader = rusqlite::Connection::open(&db).unwrap();
+    assert_eq!(reader.query_row("SELECT body FROM notes", [], |row| row.get::<_, String>(0)).unwrap(), "new");
+    drop(reader);
+    let settings = h.space.join("space.json");
+    std::fs::write(&settings, serde_json::json!({"enabled":true, "rollback":s.rollback_dir()}).to_string()).unwrap();
+    let mut legacy = Space::load(&h.space).unwrap().unwrap();
+    refused(&h, &mut legacy).await;
+    legacy.settings.rollback = Some(s.cipher().to_string_lossy().into_owned());
+    let before = snapshot(&h.home);
+    assert!(space::finish(&mut legacy).is_err());
+    assert_eq!(snapshot(&h.home), before);
+    std::fs::write(settings, "{").unwrap(); // stale handle and unreadable state on disk
+    refused(&h, &mut s).await;
+}
+
+fn outside_upload(h: &Home) -> String {
+    read(&h.config).replace(
+        &format!(r#"upload_dir_host = "{}""#, h.home.join(".hermes/profiles/vie/uploads").display()),
+        &format!(r#"upload_dir_host = "{}""#, h.home.join("outside").display()),
+    )
+}
+
+#[tokio::test]
+async fn switch_failure_recovers_only_while_enable_still_owns_the_switch() {
+    let _guard = SERIAL.lock().await;
+    let h = home();
+    let service = Service::new();
+    let (exec, calls) = recorder();
+    let config = outside_upload(&h);
+    std::fs::write(&h.config, &config).unwrap();
+    let e = space::enable(&options(&h, true), &h.space, &*service, &space::FakeMounter, &exec).await.unwrap_err();
+    let why = format!("{e:#}");
+    assert!(why.contains("stay unencrypted") && why.contains("encryption undone"), "{why}");
+    assert_eq!(*service.asked.lock().unwrap(), 1);
+    assert_eq!(read(&h.config), config);
+    let s = Space::load(&h.space).unwrap().unwrap();
     assert!(!s.settings.enabled);
     assert!(std::fs::symlink_metadata(h.home.join(".hermes")).unwrap().is_dir());
     assert!(std::fs::symlink_metadata(h.home.join(".config/bipagents")).unwrap().is_dir());
@@ -257,9 +439,80 @@ async fn rollback_puts_the_originals_back_while_they_are_kept() {
         calls.lock().unwrap().last().unwrap(),
         &vec!["--user".to_string(), "stop".into(), "bipagents-hermes.service".into()]
     );
-    // without a kept copy, nothing to put back
-    let e = space::rollback(&mut s, &space::FakeMounter, &exec).await.unwrap_err();
-    assert!(e.to_string().contains("nothing to put back"));
+}
+
+#[tokio::test]
+async fn failed_stop_during_switch_recovery_leaves_the_open_space_intact() {
+    let _guard = SERIAL.lock().await;
+    let h = home();
+    let service = Service::new();
+    std::fs::write(&h.config, outside_upload(&h)).unwrap();
+    let exec: space::Exec = Arc::new(|_| Box::pin(async { anyhow::bail!("stop refused") }));
+    let e = space::enable(&options(&h, false), &h.space, &*service, &space::FakeMounter, &exec).await.unwrap_err();
+    let why = format!("{e:#}");
+    assert!(
+        why.contains("stay unencrypted") && why.contains("stop refused") && why.contains("rollback failed"),
+        "{why}"
+    );
+    assert!(!why.contains("encryption undone") && !why.contains("as before"));
+    let mut s = Space::load(&h.space).unwrap().unwrap();
+    assert!(s.settings.enabled && s.is_open() && s.server_share().is_ok());
+    assert!(h.home.join(".hermes").is_symlink() && s.cipher().exists());
+    assert_eq!(read(&s.rollback_dir().join("data/bridge.db")), "SQLite format 3");
+    assert_eq!(read(&s.mount().join("data/bridge.db")), "SQLite format 3");
+    refused(&h, &mut s).await;
+}
+
+#[tokio::test]
+async fn failed_automatic_undo_reports_both_errors_without_discarding_either_copy() {
+    let _guard = SERIAL.lock().await;
+    for failure in ["stop", "collision", "missing", "replacement", "save"] {
+        let h = home();
+        let service = Service::new();
+        service.script.lock().unwrap().extend(["ok", "other"]);
+        let root = h.space.clone();
+        let exec: space::Exec = Arc::new(move |args| {
+            assert_eq!(args[1], "stop");
+            let root = root.clone();
+            Box::pin(async move {
+                match failure {
+                    "stop" => anyhow::bail!("synthetic stop failure"),
+                    "collision" => std::fs::write(root.parent().unwrap().join("bridge.db"), "new")?,
+                    "save" => std::fs::create_dir(root.join("space.tmp"))?,
+                    _ => {
+                        std::fs::rename(root.join("rollback/state"), root.join("displaced"))?;
+                        if failure == "replacement" {
+                            std::fs::create_dir(root.join("rollback/state"))?;
+                        }
+                    }
+                }
+                Ok(())
+            })
+        });
+        let e = space::enable(&options(&h, false), &h.space, &*service, &space::FakeMounter, &exec).await.unwrap_err();
+        let why = format!("{e:#}");
+        assert!(why.contains("wrong key") && why.contains("rollback failed"), "{why}");
+        assert!(!why.contains("encryption undone") && !why.contains("as before"), "{why}");
+        let mut s = Space::load(&h.space).unwrap().unwrap();
+        assert!(s.settings.enabled && s.settings.rollback.is_some() && !s.is_open());
+        assert_eq!(read(&s.cipher().join("store/data/bridge.db")), "SQLite format 3");
+        assert!(s.server_share().is_ok());
+        if failure == "save" {
+            assert!(h.home.join(".hermes").symlink_metadata().unwrap().is_dir());
+            assert_eq!(read(&h.space.parent().unwrap().join("bridge.db")), "SQLite format 3");
+        } else {
+            assert!(h.home.join(".hermes").is_symlink());
+            assert_eq!(read(&s.rollback_dir().join("data/bridge.db")), "SQLite format 3");
+        }
+        match failure {
+            "stop" => assert!(why.contains("synthetic stop failure")),
+            "collision" => assert_eq!(read(&h.space.parent().unwrap().join("bridge.db")), "new"),
+            "replacement" => assert!(why.contains("original replaced")),
+            "missing" => assert!(why.contains("missing")),
+            _ => assert!(h.space.join("space.tmp").is_dir()),
+        }
+        refused(&h, &mut s).await;
+    }
 }
 
 async fn get(port: u16, path: &str) -> (u16, Value) {
