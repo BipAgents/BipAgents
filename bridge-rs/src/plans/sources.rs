@@ -1169,12 +1169,6 @@ pub fn watch_on(config: &Config, agent: &str, account: &str) -> Result<String, S
         .triggers
         .into_iter()
         .find(|t| t.by == crate::triggers::REPLIES && t.mail.as_ref().is_some_and(|m| m.account == account));
-    // « from its newest message: nothing older is ever read » (the contract): a mailbox nothing watches now keeps the
-    // cursor an earlier watch left (an e-mail routine, a plan's watch, weeks ago): forgotten, so the watch starts at the
-    // « Oui » (review C5)
-    if !crate::triggers_mail::needed(config).contains_key(account) {
-        crate::triggers_mail::forget_cursor(config, account);
-    }
     let lang = lang_of(config, agent);
     let t = texts(lang);
     let trigger = match existing {

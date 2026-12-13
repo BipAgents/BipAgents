@@ -426,6 +426,11 @@ fn change_saved<T>(config: &Config, create: bool, f: impl FnOnce(&mut Store) -> 
     let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Mutations must never persist the read-only projection of plan rights.
     let before = if create { try_load(config)?.unwrap_or_default() } else { existing(config)? };
+    change_held(config, before, f)
+}
+
+// Caller holds LOCK across the write and any dependent cursor decision.
+fn change_held<T>(config: &Config, before: Store, f: impl FnOnce(&mut Store) -> T) -> io::Result<T> {
     let mut store = before.clone();
     let out = f(&mut store);
     if store != before {
@@ -942,7 +947,11 @@ fn create_bound(
     } else {
         t.card = Some(Card { id: py::token_hex(6), at: now });
     }
-    change_saved(config, true, |store| {
+    let held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let before = try_load(config).map_err(storage_error)?;
+    // First use allows creation, but cannot prove an existing UID abandoned.
+    let known = before.is_some();
+    let reset = change_held(config, before.unwrap_or_default(), |store| {
         if store.triggers.iter().any(|o| o.id == t.id) {
             return Err("trigger id already in use".into());
         }
@@ -953,9 +962,23 @@ fn create_bound(
         if kind == LINK {
             t.token = new_token();
         }
+        // Every enabled raw row reserves its inbox, even when discovery
+        // hides a moving plan or a temporarily unavailable mailbox grant.
+        let reset = t.mail.as_ref().filter(|mail| {
+            by == REPLIES && known && !store.triggers.iter().any(|o| {
+                o.enabled && o.kind == MAIL
+                    && o.mail.as_ref().is_none_or(|m| m.account.trim().is_empty() || m.account == mail.account)
+            })
+        }).map(|m| m.account.clone());
         store.triggers.push(t.clone());
-        Ok(())
+        Ok(reset)
     }).map_err(storage_error)??;
+    // C5: start from newest only after confirmed registration, before
+    // another trigger can claim the inbox.
+    if let Some(account) = reset {
+        crate::triggers_mail::forget_if_idle(config, &account);
+    }
+    drop(held);
     tracing::info!(target: "bipbridge::triggers", agent, trigger = %t.id, kind = %t.kind, by, "routine trigger made");
     Ok(t)
 }
