@@ -642,7 +642,7 @@ mod tests {
     }
 
     async fn refused(state: &AppState, body: NewAgent, status: u16) {
-        let err = new_agent(State(state.clone()), Json(body)).await.err().expect("expected refusal");
+        let err = new_agent(State(state.clone()), Json(body)).await.expect_err("expected refusal");
         assert_eq!(err.status.as_u16(), status);
         let detail = err.detail.to_string();
         assert!(!detail.contains("atelier") && !detail.contains("guide.json") && !detail.contains("iris"));
