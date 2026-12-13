@@ -574,6 +574,9 @@ pub(crate) fn enqueue_checked(config: &Config, id: &str, mut event: Event, expec
         let key = seen_key(&event);
         if !key.is_empty() {
             if t.seen.contains(&key) {
+                // A failed sync after rename leaves the key visible. The caller
+                // can advance its mailbox cursor only after the queue is durable.
+                crate::profile_files::confirm_registry(&path(config)).map_err(storage_error)?;
                 return Ok(false);
             }
             t.seen.push(key);

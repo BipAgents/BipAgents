@@ -374,7 +374,13 @@ fn write_keeping_owner(
     })
 }
 
-/// Only the routine registry requires a confirmed rename. Other writers keep best-effort directory sync.
+/// Reconfirm a visible registry under the writer lock. The file was synced
+/// before rename, but its directory entry may not yet be durable.
+pub(crate) fn confirm_registry(path: &Path) -> std::io::Result<()> {
+    sync_folder(&folder_of(path)).map_err(|e| std::io::Error::other(UnconfirmedRename(e)))
+}
+
+/// Registry writes require a confirmed rename. Other writers keep best-effort directory sync.
 pub(crate) fn write_registry(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic_impl(path, bytes, 0o600, |_| Ok(()), true)
 }
