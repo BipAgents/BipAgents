@@ -799,6 +799,16 @@ pub fn when_text(lang: &str, t: &Trigger) -> String {
     }
 }
 
+// A held batch can still be recovered. Both pause confirmations need to
+// include it until the start marker replaces it, without disclosing its contents.
+fn pending_count(t: &Trigger) -> usize {
+    let held = match &t.mail_claim {
+        Some(MailClaim::Held { events, .. }) => events.len(),
+        _ => 0,
+    };
+    t.pending.len().saturating_add(held)
+}
+
 /// What the apps get (the link only for the person: never in an agent's tool result).
 pub fn view(config: &Config, t: &Trigger) -> Value {
     let lang = crate::names::person_lang(config, Some(&t.agent));
@@ -818,7 +828,7 @@ pub fn view(config: &Config, t: &Trigger) -> Value {
         "when_text": when_text(lang, t), "by": t.by, "created": t.created, "last_run": last,
         "runs": t.runs.iter().rev().map(|r| json!({"at": r.at, "ok": r.ok, "events": r.events, "tokens": r.tokens,
             "message": r.message})).collect::<Vec<_>>(),
-        "pending": t.pending.len(), "events_total": t.events_total,
+        "pending": pending_count(t), "events_total": t.events_total,
         "session_id": if t.session.is_empty() { Value::Null } else { json!(t.session) },
         "card_run_id": t.card.as_ref().map(|c| format!("{RUN_PREFIX}{}", c.id)),
     });
@@ -1075,6 +1085,10 @@ pub fn update(config: &Config, id: &str, f: &Fields) -> Result<Trigger, String> 
                 }
                 edited.from.clone_from(&bound.from);
             }
+        }
+        // A new filter would also invalidate the binding of a held batch.
+        if matches!(&slot.mail_claim, Some(MailClaim::Held { .. })) && !same_source(&t, slot) && f.enabled != Some(false) {
+            return Err("mailbox busy: wait for pending messages or pause the routine to discard them".into());
         }
         if t.kind == MAIL && t.mail.as_ref().map(|m| &m.account) != slot.mail.as_ref().map(|m| &m.account) {
             // Pausing explicitly discards the queue. An ordinary edit must never silently discard or move it.
@@ -2087,7 +2101,7 @@ pub fn autonomous_item(config: &Config, t: &Trigger) -> Value {
                  "words": t.mail.as_ref().map(|m| m.words.clone())},
         "state": state, "raw_state": state, "last_run": last, "next_run": null, "cost": null,
         "actions": actions, "main_action": main,
-        "detail": {"kind": t.kind, "pending": t.pending.len(), "events": t.events_total, "prompt": t.prompt},
+        "detail": {"kind": t.kind, "pending": pending_count(t), "events": t.events_total, "prompt": t.prompt},
     });
     if let (Some(map), Value::Object(more)) = (item.as_object_mut(), frame_view(config, t)) {
         map.extend(more);
