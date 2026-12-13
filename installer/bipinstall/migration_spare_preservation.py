@@ -95,20 +95,19 @@ def _candidates(tree):
     inv._check(pooled <= names, "stale-pool")
     roots = spares._roots(tree, doc, names)
     inv._check(names, "no-candidates")
-    return names, roots, agents
+    return names, roots, doc
 
 
 def _selection(tree):
-    names, roots, agents = _candidates(tree)
+    names, roots, doc = _candidates(tree)
     spares._pin_databases(tree, roots, names)
     entries = _entries(tree, names)
     # Check populated histories against their folder, without ever allowing
     # an undeclared name in the bridge. A new profile may lack state.db.
-    for name in names:
-        if tree.info(spares._PROFILES / name / "state.db"):
-            roots[inv._HUB].add(name)
-    spares._databases(tree, roots, agents, set())
-    return entries
+    histories = {name for name in names if tree.info(spares._PROFILES / name / "state.db")}
+    stores = roots | {inv._HUB: roots[inv._HUB] | histories}
+    spares._databases(tree, stores, doc["agents"], set())
+    return entries, roots
 
 
 def _entries(tree, names):
@@ -160,6 +159,32 @@ def _evidence(tree, content, entries):
     return b"spare-preservation/1\0" + hashlib.sha256(content + proof._json(identity)).digest()
 
 
+def _publish_copy(source, parent, destination, entries, expected, check, stack):
+    fd = parent.directory(Path())
+    # The staging name cannot be a valid final name. No cleanup, reuse
+    # or adoption after a failure, even if the rename already succeeded.
+    stage = parent.home / ".incomplete"
+    os.mkdir(stage.name, 0o700, dir_fd=fd)
+    holder = inv._Tree(parent.home, stack)
+    restore._private(holder)
+    restore._separate(holder.home, inv._stamp(source.owner)[:2])
+    inv._check(os.path.samestat(holder.owner, parent.owner), "support")
+    restore._transfer(source, stage, entries)
+    staged = inv._Tree(stage, stack)
+    content, objects = _inspect(staged)
+    inv._check(content == expected, "copy-integrity")
+    check()
+    _stable(source)
+    _stable(holder)
+    restore._publish(fd, holder, staged, destination.name)
+
+    published = inv._Tree(destination, stack)
+    actual, final = _inspect(published)
+    inv._check(os.path.samestat(published.owner, staged.owner) and final == objects
+               and actual == expected, "copy-integrity")
+    return published, _evidence(published, actual, final)
+
+
 def preserve_spares(home: Path, destination: Path, *, account: str, generation: int,
                     authority: proof.Issuer) -> Preservation:
     """One attempt per empty dedicated parent. Leave interrupted copies untouched."""
@@ -173,31 +198,17 @@ def preserve_spares(home: Path, destination: Path, *, account: str, generation: 
         restore._separate(home, pending.parent_id)
         fd = parent.directory(Path())
         inv._check(not os.listdir(fd), "destination-occupied")
-        entries = _selection(source)
+        entries, _ = _selection(source)
         expected = _content(source, entries, source=True)
-        inv._check(_grant(authority, account, generation, destination) == pending, "authorization")
+
+        def check():
+            inv._check(_grant(authority, account, generation, destination) == pending, "authorization")
+
+        check()
         _stable(source)
         _stable(parent)
 
-        # The staging name cannot be a valid final name. No cleanup, reuse
-        # or adoption after a failure, even if the rename already succeeded.
-        stage = parent.home / ".incomplete"
-        os.mkdir(stage.name, 0o700, dir_fd=fd)
-        holder = _parent(pending, stack)
-        restore._transfer(source, stage, entries)
-        staged = inv._Tree(stage, stack)
-        content, objects = _inspect(staged)
-        inv._check(content == expected, "copy-integrity")
-        inv._check(_grant(authority, account, generation, destination) == pending, "authorization")
-        _stable(source)
-        _stable(holder)
-        restore._publish(fd, holder, staged, destination.name)
-
-        published = inv._Tree(destination, stack)
-        actual, final = _inspect(published)
-        inv._check(os.path.samestat(published.owner, staged.owner) and final == objects
-                   and actual == expected, "copy-integrity")
-        evidence = _evidence(published, actual, final)
+        published, evidence = _publish_copy(source, parent, destination, entries, expected, check, stack)
         digest = proof._digest(pending, evidence)
         support = _parent(pending, stack)
         _stable(source)

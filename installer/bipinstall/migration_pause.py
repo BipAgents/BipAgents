@@ -73,14 +73,21 @@ def _require(ok):
         raise PauseError("unverified-pause")
 
 
-def _scope(home):
+def _scope(home, *, paired=False):
     # The cold inventory would reject a legitimate WAL. Reuse its ownership
     # and routing checks before any manager mutation, without opening SQLite.
     with ExitStack() as stack:
         tree = inv._Tree(home, stack)
-        doc = inv._managed_config(tree)
-        _require(doc is not None)
-        roots = inv._layout(tree, doc)
+        if paired:
+            # Preservation only. Include every ambiguous directory in the
+            # pause identity, never authorize one as a declared producer.
+            from . import migration_spare_preservation as keep
+            restore._private(tree)
+            _, roots, doc = keep._candidates(tree)
+        else:
+            doc = inv._managed_config(tree)
+            _require(doc is not None)
+            roots = inv._layout(tree, doc)
         projects = {f"bipagents-space-{p.name}.service" for p in roots if p != inv._HUB}
         browsers = {f"bipagents-browser-{name}.service" for name in doc["agents"]}
         allowed = {space.BRIDGE, *_HUBS, *projects, *browsers, *_JOBS, *space.TIMERS}
@@ -117,6 +124,8 @@ def _scope(home):
                     for p, s in sorted(tree.seen.items())]
         owner = tree.owner
         identity = (str(home), owner.st_dev, owner.st_ino, owner.st_uid, evidence)
+        if paired:
+            identity = ("paired-preservation/1", identity)
         # Check required database entries and journal types without reading
         # their contents. Closing a writer may legitimately change these.
         snap._plan(tree, roots)
@@ -141,7 +150,7 @@ def _running(name, unit):
     return True
 
 
-def _observe(manager, home, scope, barrier):
+def _observe(manager, home, scope, barrier, *, paired):
     uid, names, _ = scope
     view = manager.observe()
     _require(view.complete is True and view.home == home and type(view.uid) is int and view.uid == uid
@@ -152,7 +161,7 @@ def _observe(manager, home, scope, barrier):
         _require(unit.barrier == barrier)
         if _running(name, unit):
             active.add(name)
-    _require(_scope(home) == scope)
+    _require(_scope(home, paired=paired) == scope)
     return view.revision, active
 
 
@@ -179,15 +188,16 @@ def _append(stream, data):
 
 
 class _Pause:
-    def __init__(self, home, manager, directory, stack, *, recover):
+    def __init__(self, home, manager, directory, stack, *, recover, paired):
         self.home, self.manager, self.directory = home, manager, directory
-        self.scope = _scope(home)
+        self.paired = paired
+        self.scope = _scope(home, paired=paired)
         _, names, identity = self.scope
         flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
         if not recover:
             _require(not os.listdir(directory))
             flags |= os.O_CREAT | os.O_EXCL
-            revision, active = _observe(manager, home, self.scope, None)
+            revision, active = _observe(manager, home, self.scope, None, paired=paired)
         fd = os.open(_RECORD, flags, 0o600, dir_fd=directory)
         self.stream = stack.enter_context(os.fdopen(fd, "r+b", buffering=0))
         info = os.fstat(fd)
@@ -216,7 +226,7 @@ class _Pause:
             self._apply("hold", names)
             self.check()
             return
-        revision, active = _observe(manager, home, self.scope, self.token)
+        revision, active = _observe(manager, home, self.scope, self.token, paired=paired)
         # Only the last call can have been interrupted before taking effect.
         done = revision - initial - 1
         stops = intents.count(b"-")
@@ -240,7 +250,8 @@ class _Pause:
                  and os.pread(fd, len(self.expected) + 1, 0) == self.expected)
 
     def check(self, *, held=True):
-        observed = _observe(self.manager, self.home, self.scope, self.token if held else None)
+        observed = _observe(self.manager, self.home, self.scope,
+                            self.token if held else None, paired=self.paired)
         _require(observed == (self.revision, set(self.order[self.depth:])))
         self._verify_record()
 
@@ -272,10 +283,10 @@ class _Pause:
 
 
 @contextmanager
-def _coordinator(home, scratch, manager, *, recover):
+def _coordinator(home, scratch, manager, *, recover, paired=False):
     with _private_scratch(home, scratch) as directory, ExitStack() as stack:
         try:
-            pause = _Pause(home, manager, directory, stack, recover=recover)
+            pause = _Pause(home, manager, directory, stack, recover=recover, paired=paired)
             if not recover:
                 pause.stop()
         except Exception:
