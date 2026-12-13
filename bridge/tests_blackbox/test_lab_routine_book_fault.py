@@ -80,8 +80,14 @@ def test_unreadable_book_is_not_a_new_account(bridges, damage, operation):
         else:
             response = b.delete(f"/v1/routines/{second}", headers=AUTH)
         intact()
-        errors = (409, 422, 500, 503, 507)
-        assert response.status_code in (errors if operation == "create" else (*errors, 404))
+        # A storage fault is neither a missing job nor an empty account.
+        unavailable = {"detail": "Routine storage unavailable. Check the registry before trying again."}
+        assert response.status_code == 503
+        assert response.json() == unavailable
+        listing = b.get(endpoint, headers=AUTH)
+        assert listing.status_code == 503
+        assert listing.json() == unavailable
+        intact()
         b.stop()
         intact()
         # Explicit fixture repair while stopped. No repair is inferred from reading a failed book.
