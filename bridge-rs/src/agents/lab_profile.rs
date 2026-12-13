@@ -12,7 +12,9 @@ const TABLES: &[&str] =
 const ACTIVE: &str = "SELECT generation FROM lab_migration WHERE singleton=1 AND phase='active' AND generation>=0";
 
 fn open(path: &Path) -> Result<Connection> {
-    Ok(Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW)?)
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+    crate::store::durable_writer(&db)?;
+    Ok(db)
 }
 
 fn identity(path: &Path, directory: bool) -> Result<(u64, u64)> {

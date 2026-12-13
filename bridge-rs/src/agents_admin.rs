@@ -1767,7 +1767,7 @@ pub fn public_agent_url(config: &Config, profile: &str) -> Option<String> {
 /// requested, ensures its permanent « Bot Chat » session exists — without polling a Hermes HTTP gateway.
 pub(crate) fn ensure_rust_served(config: &Config, agent: &AgentConfig, bot_chat: bool) -> anyhow::Result<()> {
     let (pdir, _) = crate::agent_runtime::profile::resolve_profile_dir(config, agent);
-    let db = crate::agent_runtime::state_db::StateDb::open(&pdir)
+    let db = crate::agent_runtime::state_db::StateDb::open_for_agent(&pdir, config, agent)
         .map_err(|e| anyhow::anyhow!("state.db init failed for {}: {e}", agent.name))?;
     if bot_chat {
         let existing = db.list_sessions(5, 0, Some(crate::threads::LEGACY_MAIN_TITLE), false, false)?;

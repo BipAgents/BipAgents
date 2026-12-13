@@ -368,6 +368,7 @@ pub const MAX_KNOWN_HERMES_SCHEMA_VERSION: i64 = 35;
 pub struct StateDb {
     path: PathBuf,
     read_only: bool,
+    durable: bool,
     unknown_schema_version: Option<i64>,
     warned_model_usage: Arc<AtomicBool>,
 }
@@ -386,14 +387,27 @@ pub(crate) enum RoutineResult {
 
 impl StateDb {
     pub fn open(profile_dir: &Path) -> rusqlite::Result<Self> {
+        Self::open_with_policy(profile_dir, crate::threads::lab::enabled())
+    }
+
+    pub(crate) fn open_for_agent(
+        profile_dir: &Path,
+        config: &crate::config::Config,
+        agent: &crate::config::AgentConfig,
+    ) -> rusqlite::Result<Self> {
+        Self::open_with_policy(profile_dir, crate::threads::lab::managed_profile(config, agent))
+    }
+
+    fn open_with_policy(profile_dir: &Path, durable: bool) -> rusqlite::Result<Self> {
+        let durable = durable && !crate::profile_files::hands_off(profile_dir);
         let _ = std::fs::create_dir_all(profile_dir);
         let path = profile_dir.join("state.db");
         if path.is_file() {
             if let Some(ver) = Self::detect_unknown_schema_version(&path) {
-                return Ok(Self { path, read_only: true, unknown_schema_version: Some(ver), warned_model_usage: Arc::default() });
+                return Ok(Self { path, durable: false, read_only: true, unknown_schema_version: Some(ver), warned_model_usage: Arc::default() });
             }
         }
-        let db = Self { path, read_only: false, unknown_schema_version: None, warned_model_usage: Arc::default() };
+        let db = Self { path, durable, read_only: false, unknown_schema_version: None, warned_model_usage: Arc::default() };
         let conn = db.conn()?;
         conn.execute_batch(SCHEMA_SQL)?;
         Self::ensure_legacy_columns(&conn)?;
@@ -529,8 +543,18 @@ impl StateDb {
         }
         let conn = Connection::open(&self.path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
-        let _ = conn.pragma_update(None, "journal_mode", "WAL");
-        let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+        if self.durable {
+            // Every write, including a terminal routine update, reopens the file.
+            // Set FULL after the journal switch and before any transaction.
+            let mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+            if mode != "wal" {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            crate::store::durable_writer(&conn)?;
+        } else {
+            let _ = conn.pragma_update(None, "journal_mode", "WAL");
+            let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+        }
         Ok(conn)
     }
 

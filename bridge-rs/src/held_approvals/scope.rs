@@ -198,6 +198,7 @@ impl BookScope {
             return Ok(None);
         }
         let db = Connection::open_with_flags(&config.outbox.db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        crate::store::durable_writer(&db)?;
         ensure!(
             db.execute(
                 "UPDATE lab_migration SET dirty=1 WHERE singleton=1 AND phase='active' AND generation=?",

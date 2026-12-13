@@ -895,7 +895,7 @@ impl RustAgentRuntime {
     fn db_for(&self, agent: &AgentConfig) -> Result<StateDb, HermesError> {
         let cfg = self.config.get();
         let (profile_dir, _) = resolve_profile_dir(&cfg, agent);
-        StateDb::open(&profile_dir).map_err(|e| HermesError::Decode(format!("state.db open failed: {e}")))
+        StateDb::open_for_agent(&profile_dir, &cfg, agent).map_err(|e| HermesError::Decode(format!("state.db open failed: {e}")))
     }
 
     /// Reconcile against the profile's actual message, even after losing the in-memory run registry.
@@ -1368,7 +1368,7 @@ impl RustAgentRuntime {
         let (config, owner) = (cfg.clone(), agent.clone());
         let prepared = tokio::task::spawn_blocking(move || {
             let profile = load_profile(&config, &owner);
-            StateDb::open(&profile.profile_dir).map(|db| (profile, db)).map_err(|e| e.to_string())
+            StateDb::open_for_agent(&profile.profile_dir, &config, &owner).map(|db| (profile, db)).map_err(|e| e.to_string())
         })
         .await;
         let (mut profile, db) = match prepared.map_err(|e| e.to_string()).and_then(|result| result) {

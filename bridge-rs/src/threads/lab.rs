@@ -23,6 +23,19 @@ pub(crate) fn enabled() -> bool {
     std::env::var("BIPAGENTS_LAB_REFONTE").as_deref() == Ok("1")
 }
 
+// Only native private profiles managed by this installation participate.
+// The runtime also serves personal Hermes homes and shared agents.
+pub(crate) fn managed_profile(config: &crate::config::Config, agent: &AgentConfig) -> bool {
+    enabled()
+        && crate::agent_runtime::is_enabled(Some(config), &agent.name)
+        && !config.hermes.coexist_hermes
+        && !crate::agent_restart::existing_hermes(config)
+        && !crate::family_thread::is_common(config, &agent.name)
+        && !crate::project_agent::is_project(config, &agent.name)
+        && !crate::agent_shares::is_shared_with_me(config, &agent.name)
+        && crate::agent_shares::shared_with(config, &agent.name).is_empty()
+}
+
 pub(crate) fn init(conn: &Connection) -> anyhow::Result<()> {
     if !enabled() {
         return Ok(());

@@ -57,19 +57,13 @@ fn native_routine(key: &str, run: Option<&str>) -> bool {
     key.starts_with("routine:") && run.is_some_and(|id| id.starts_with(ROUTINE_RUN))
 }
 
-fn private_routine(p: &Pipeline, agent: &AgentConfig) -> bool {
-    let cfg = p.config.get();
-    private(p, agent) && !cfg.hermes.coexist_hermes && !crate::agent_restart::existing_hermes(&cfg)
-        && crate::agent_shares::shared_with(&cfg, &agent.name).is_empty()
-}
-
 // Only the clock launcher selects this protocol, before composing the note.
 // Repairs, continuations, legacy profiles and other APIs keep their own contract.
 pub(crate) async fn routine_generation(
     p: &Pipeline, agent: &AgentConfig, r: &crate::routines::Routine,
 ) -> Result<Option<i64>> {
     if !lab::enabled() || r.by.is_some() || r.asker.is_some() || !r.enabled || r.awaits_start
-        || !private_routine(p, agent) || !eligible(p, agent, &r.origin).await?
+        || !private(p, agent) || !eligible(p, agent, &r.origin).await?
     {
         return Ok(None);
     }
@@ -89,7 +83,7 @@ pub(crate) async fn routine_generation(
 pub(crate) async fn check_routine(
     p: &Pipeline, agent: &AgentConfig, r: &crate::routines::Routine, session: &str, generation: i64,
 ) -> Result<()> {
-    ensure!(lab::enabled() && private_routine(p, agent) && eligible(p, agent, &r.origin).await?, "routine scope changed");
+    ensure!(lab::enabled() && private(p, agent) && eligible(p, agent, &r.origin).await?, "routine scope changed");
     let source = p.threads().context("missing conversations")?.thread_of(agent, session).await.context("missing routine")?;
     ensure!(source.hidden && source.kind == "routine" && source.agent == agent.name
         && source.origin["kind"] == "routine" && source.origin["routine"] == r.id, "wrong routine");
@@ -117,8 +111,8 @@ fn private(p: &Pipeline, agent: &AgentConfig) -> bool {
     let cfg = p.config.get();
     cfg.agent(Some(&agent.name)) == Some(agent)
         && p.hermes.is_rust_agent(agent)
-        && !crate::family_thread::is_common(&cfg, &agent.name)
-        && !crate::agent_shares::is_shared_with_me(&cfg, &agent.name)
+        && lab::managed_profile(&cfg, agent)
+        && !crate::profile_files::hands_off(&crate::agent_runtime::profile::resolve_profile_dir(&cfg, agent).0)
         && crate::agent_messages::others_read(&cfg, &agent.name, None).is_none()
 }
 
@@ -206,8 +200,7 @@ async fn stage(p: &Pipeline, d: &Delivery, source: Option<&str>, writing: bool, 
             params![agent, source], |r| r.get(0),
         ).optional()?;
         if native_routine(&key, run.as_deref()) {
-            ensure!(writing && expected_generation.is_some() && hidden.is_some() && expected.is_none()
-                && private_routine(&pipe, &owner), "unbound routine");
+            ensure!(writing && expected_generation.is_some() && hidden.is_some() && expected.is_none(), "unbound routine");
         }
         if source.is_some() && hidden.is_none() {
             ensure!(!tx.query_row(
@@ -419,7 +412,7 @@ fn bound_routine(
     tx: &Transaction<'_>, p: &Pipeline, agent: &AgentConfig, key: &str, run: &str,
 ) -> Result<Option<RoutineResult>> {
     let id = key.strip_prefix("routine:").and_then(|s| s.split_once(':')).context("invalid work key")?.0;
-    if !private_routine(p, agent) || p.hub.as_ref().and_then(|h| h.brake_said(&agent.name, run)).is_some()
+    if !private(p, agent) || p.hub.as_ref().and_then(|h| h.brake_said(&agent.name, run)).is_some()
         || !crate::routines::get(&p.config.get(), id).is_some_and(|r| {
             r.agent == agent.name && r.enabled && !r.muted && !r.awaits_start && r.by.is_none() && r.asker.is_none()
         })
@@ -778,7 +771,7 @@ pub(crate) async fn finish_report(
 ) -> Result<&'static str> {
     ensure!(lab::enabled() && ran.run_id.starts_with(ROUTINE_RUN)
         && matches!(ran.status.as_str(), "completed" | "gone") && ran.error.is_empty()
-        && ran.stopped.is_none() && private_routine(p, agent), "routine not completed");
+        && ran.stopped.is_none() && private(p, agent), "routine not completed");
     let key = format!("routine:{}:{}", r.id, ran.run_id);
     let reserved = if r.muted {
         false

@@ -336,6 +336,30 @@ pub fn open_wal(path: &std::path::Path, busy: std::time::Duration) -> rusqlite::
     }
 }
 
+// SQLite synchronous is connection-local. Check the effective setting, including
+// on builds with a different default or a disabled/ignored PRAGMA. Never change
+// the generic WAL opener (archives have their own policy).
+pub(crate) fn durable_writer(conn: &Connection) -> rusqlite::Result<()> {
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    check_writer(conn)
+}
+
+fn check_writer(conn: &Connection) -> rusqlite::Result<()> {
+    let level: i64 = conn.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+    let journal: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    // In-memory stores are used by unit tests. Never accept MEMORY/OFF for a file.
+    let memory = journal == "memory" && conn.query_row(
+        "SELECT file='' FROM pragma_database_list WHERE name='main'", [], |row| row.get::<_, bool>(0),
+    )?;
+    if level < 2 || !(memory || matches!(journal.as_str(), "wal" | "delete" | "truncate" | "persist")) {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some("unsafe SQLite delivery writer".into()),
+        ));
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: &str) -> anyhow::Result<Store> {
         if path != ":memory:" {
@@ -346,6 +370,9 @@ impl Store {
         // Python's sqlite3 waits 5 s for a lock by default.
         let conn = open_wal(std::path::Path::new(path), std::time::Duration::from_secs(5))
             .with_context(|| format!("cannot open {path}"))?;
+        if crate::threads::lab::enabled() {
+            durable_writer(&conn)?;
+        }
         conn.execute_batch(SCHEMA)?;
         crate::threads::lab::init(&conn)?;
         Self::migrate(&conn)?;
@@ -426,6 +453,11 @@ impl Store {
         tokio::task::spawn_blocking(move || {
             let mut guard = store.inner.conn.lock().unwrap_or_else(|e| e.into_inner());
             let conn = guard.as_mut().ok_or_else(|| anyhow!("closed database"))?;
+            // A shared connection may have been reconfigured. Refuse before
+            // running any reservation, publication or transport claim closure.
+            if crate::threads::lab::enabled() {
+                check_writer(conn)?;
+            }
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let out = f(&tx)?;
             tx.commit()?;
