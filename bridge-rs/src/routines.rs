@@ -2904,6 +2904,103 @@ fn finish_migration(config: &Config, agent: &str) -> io::Result<bool> {
     })
 }
 
+enum HermesClock {
+    Archived,
+    Ready { schedule: Schedule, enabled: bool, repeat: Option<u32>, next_run: Option<f64> },
+}
+
+// Validate before staging. Only a terminal record can stay at source without
+// keeping discovery open. A paused job can still be resumed by its owner.
+fn hermes_clock(job: &Dict, now: f64, zone: Tz) -> Result<HermesClock, &'static str> {
+    let enabled = match job.get("enabled") {
+        None => true,
+        Some(Value::Bool(value)) => *value,
+        _ => return Err("invalid enabled flag"),
+    };
+    let present = |key: &str| job.get(key).is_some_and(|v| !v.is_null());
+    if present("live_execution") || present("run_claim") || present("fire_claim") {
+        return Err("unresolved Hermes execution");
+    }
+    match job.get("state") {
+        Some(Value::String(s)) if s == "completed" && !enabled && !present("next_run_at") => {
+            // Hermes retains completed jobs for inspection. Importing one as
+            // paused would make it resumable with an already spent budget.
+            return Ok(HermesClock::Archived);
+        }
+        Some(Value::String(s)) if s == "paused" && !enabled => {}
+        Some(Value::String(s)) if s == "scheduled" || s == "active" => {}
+        None => {}
+        _ => return Err("unknown or conflicting state"),
+    }
+    if enabled {
+        if present("paused_at") {
+            return Err("active job with a pause marker");
+        }
+        // Older listings omit the next instant. An explicit missing or
+        // unreadable one is not evidence that we may restart this clock.
+        if let Some(next) = job.get("next_run_at") {
+            let at = next.as_str().ok_or("missing next run")?;
+            if DateTime::parse_from_rfc3339(at).is_err() && at.parse::<NaiveDateTime>().is_err() {
+                return Err("invalid next run");
+            }
+        }
+    }
+    // A turn with just the prompt cannot reproduce a script or a monitor.
+    if present("script") || present("monitor_script") || present("monitor_url")
+        || job.get("no_agent").is_some_and(|v| v.as_bool() != Some(false))
+    {
+        return Err("unsupported Hermes job mode");
+    }
+    if job.get("prompt").and_then(Value::as_str).is_none_or(|p| p.trim().is_empty()) {
+        return Err("missing prompt");
+    }
+    let s = job.get("schedule").ok_or("missing schedule")?;
+    let schedule = match s.get("kind").and_then(Value::as_str) {
+        Some("cron") => s.get("expr").and_then(Value::as_str)
+            .filter(|e| e.split_whitespace().count() == 5 && cron_matches(e, &NaiveDateTime::default()).is_some())
+            .map(|e| Schedule::Cron { expr: e.into() }),
+        Some("interval") => s.get("minutes").and_then(Value::as_u64)
+            .and_then(|m| u32::try_from(m).ok()).filter(|m| *m > 0).map(|minutes| Schedule::Interval { minutes }),
+        Some("once") => s.get("run_at").and_then(Value::as_str)
+            .and_then(|d| DateTime::parse_from_rfc3339(d).ok())
+            .map(|d| Schedule::Once { at: d.timestamp() as f64 }),
+        _ => s.as_str().and_then(|t| parse(t, zone).ok()),
+    }.ok_or("unsupported schedule")?;
+
+    // Read the stored GET shape, not the user-facing create/update argument.
+    // Legacy jobs can omit repeat. Never infer an unlimited budget or zero
+    // prior runs from a broken counter object.
+    let repeat = match job.get("repeat") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(r)) => {
+            let done = r.get("completed").and_then(Value::as_u64).ok_or("invalid repeat.completed")?;
+            if matches!(schedule, Schedule::Once { .. }) && done != 0 {
+                return Err("one-shot already claimed");
+            }
+            match r.get("times") {
+                Some(Value::Null) => None,
+                Some(t) => {
+                    let total = t.as_u64().ok_or("invalid repeat.times")?;
+                    let left = total.checked_sub(done).filter(|n| *n > 0).ok_or("no runs left")?;
+                    Some(u32::try_from(left).map_err(|_| "too many runs left")?)
+                }
+                None => return Err("missing repeat.times"),
+            }
+        }
+        _ => return Err("invalid repeat"),
+    };
+    let next_run = if enabled {
+        Some(next_after(&schedule, now, zone).ok_or("no future occurrence")?)
+    } else {
+        None
+    };
+    Ok(HermesClock::Ready { schedule, enabled, repeat, next_run })
+}
+
+#[cfg(test)]
+#[path = "routine_transfer_counter_tests.rs"]
+mod transfer_counter_tests;
+
 pub async fn migrate(state: &AppState, agent: &AgentConfig) {
     let config = state.config();
     let current = || {
@@ -2925,45 +3022,23 @@ pub async fn migrate(state: &AppState, agent: &AgentConfig) {
     let mut moved = 0;
     let mut complete = true;
     for job in &jobs {
-        let Some(id) = job.get("id").and_then(Value::as_str) else { continue };
+        let Some(id) = job.get("id").and_then(Value::as_str) else { return };
         if unique_job(&jobs, id).is_none() {
             complete = false;
             tracing::warn!(agent = %agent.name, "unsafe or ambiguous Hermes job id, left at source");
             continue;
         }
         let text = |k: &str| job.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
-        let s = job.get("schedule").cloned().unwrap_or(Value::Null);
-        let schedule = match s.get("kind").and_then(Value::as_str) {
-            Some("cron") => s.get("expr").and_then(Value::as_str).map(|e| Schedule::Cron { expr: e.into() }),
-            Some("interval") => s.get("minutes").and_then(Value::as_u64)
-                .and_then(|m| u32::try_from(m).ok()).filter(|m| *m > 0).map(|minutes| Schedule::Interval { minutes }),
-            Some("once") => s
-                .get("run_at")
-                .and_then(Value::as_str)
-                .and_then(|d| DateTime::parse_from_rfc3339(d).ok())
-                .map(|d| Schedule::Once { at: d.timestamp() as f64 }),
-            _ => s.as_str().and_then(|t| parse(t, zone).ok()),
-        };
-        let (Some(schedule), false) = (schedule, text("prompt").is_empty()) else {
-            tracing::warn!(target: "bipbridge::routines", agent = %agent.name, job = %text("id"), "a Hermes job without a schedule or prompt: left there");
-            continue;
-        };
-        let enabled = match job.get("enabled") {
-            None => true,
-            Some(Value::Bool(value)) => *value,
-            _ => continue,
-        } && !matches!(text("state").as_str(), "paused" | "completed");
-        let times = job.get("repeat").and_then(|r| r.get("times")).and_then(Value::as_u64);
-        let done = job.get("repeat").and_then(|r| r.get("completed")).and_then(Value::as_u64).unwrap_or(0);
-        let repeat = match times.map(|t| u32::try_from(t.saturating_sub(done))).transpose() {
-            Ok(remaining) => remaining,
-            Err(_) => continue,
-        };
         let now = py::time_time();
-        let next_run = if enabled { next_after(&schedule, now, zone) } else { None };
-        if enabled && next_run.is_none() {
-            continue;
-        }
+        let (schedule, enabled, repeat, next_run) = match hermes_clock(job, now, zone) {
+            Ok(HermesClock::Archived) => continue,
+            Ok(HermesClock::Ready { schedule, enabled, repeat, next_run }) => (schedule, enabled, repeat, next_run),
+            Err(reason) => {
+                complete = false;
+                tracing::warn!(agent = %agent.name, job = %id, reason, "Hermes job left at source");
+                continue;
+            }
+        };
         let routine = Routine {
             id: id.into(),
             agent: agent.name.clone(),
