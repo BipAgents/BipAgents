@@ -348,10 +348,8 @@ def test_fresh_rust_install_without_hermes_end_to_end(tmp_path, monkeypatch):
         searx.stop()
 
 
-def test_b1_offer_place_create_agent_from_spare_in_rust_mode(tmp_path, monkeypatch):
-    """B1 regression: an offer place (`cloud = true` with spare-agents.json) switched to Rust mode
-    MUST create an agent from a spare via `POST /v1/agents` in < 2s with ZERO Hermes gateway running.
-    """
+def test_b1_offer_place_creates_native_agent_without_consuming_legacy_spare(tmp_path, monkeypatch):
+    """A migrated Rust place can still have a 1.2 spare. Create directly without a Hermes gateway."""
     from bipinstall import hermes as inst_hermes
     from bipinstall import stack
 
@@ -422,6 +420,9 @@ def test_b1_offer_place_create_agent_from_spare_in_rust_mode(tmp_path, monkeypat
             encoding="utf-8",
         )
 
+        inventory = cfg_dir / "spare-agents.json"
+        previous_pool = inventory.read_bytes()
+        previous_profile = (spare_dir / "profile.yaml").read_bytes()
         env = {
             **os.environ,
             "HOME": str(home),
@@ -448,7 +449,7 @@ def test_b1_offer_place_create_agent_from_spare_in_rust_mode(tmp_path, monkeypat
                 pass
             time.sleep(0.2)
 
-        # Create agent from spare: MUST return 201 quickly (< 5s, never 202 + 90s gateway timeout!).
+        # The new profile must already be usable when the request returns.
         t0 = time.monotonic()
         created = httpx.post(
             f"{base_url}/v1/agents",
@@ -458,17 +459,21 @@ def test_b1_offer_place_create_agent_from_spare_in_rust_mode(tmp_path, monkeypat
         )
         elapsed = time.monotonic() - t0
         assert created.status_code in (200, 201), f"expected 200/201, got {created.status_code}: {created.text}"
-        assert elapsed < 5.0, f"from_spare took {elapsed:.2f}s (should be instant in Rust mode)"
+        assert elapsed < 5.0, f"native creation took {elapsed:.2f}s"
         body = created.json()
         new_id = body.get("id") or body.get("agent", {}).get("id")
-        assert new_id == spare_id, f"expected spare {spare_id} to be taken, got {body}"
+        assert new_id == "max", "expected a new native profile"
 
         # Agent MUST immediately appear in `/v1/agents` and have an initialized `state.db`.
         listed = httpx.get(f"{base_url}/v1/agents", headers=auth, timeout=5.0)
         assert listed.status_code == 200, listed.text
         ids = [a.get("id") or a.get("name") for a in (listed.json().get("agents") or listed.json())]
-        assert spare_id in ids, f"created agent {spare_id} missing from /v1/agents: {listed.json()}"
+        assert ids.count(new_id) == 1
+        assert spare_id not in ids
+        assert (spare_dir.parent / new_id / "state.db").is_file()
         assert (spare_dir / "state.db").is_file()
+        assert (spare_dir / "profile.yaml").read_bytes() == previous_profile
+        assert inventory.read_bytes() == previous_pool
     finally:
         if proc is not None:
             proc.terminate()
