@@ -1153,7 +1153,7 @@ def put_back(fetched: Path, base: Path, repo: Path, address: Optional[str]) -> D
     """The backup's files in this account, over the fresh install, then its settings moved to this place: home and
     local ports (each port once: two blocks may overlap); this place's own door, address, browser ports, setup files
     and backup token stay as the fresh install made them. Returns the backup's manifest."""
-    from . import moving
+    from . import moving, space
     mount = _check_staging(base, RESTORE_TMP)
     info, stage = _manifest(fetched)
     fresh = fresh_state(base)
@@ -1170,6 +1170,10 @@ def put_back(fetched: Path, base: Path, repo: Path, address: Optional[str]) -> D
     def own(dst: Path) -> bool:
         """This server's own: its bridge binaries (a backup from before 19/11 holds the dead place's), what the
         bridge derives again in its data folder."""
+        # The installer reads keys.json on the next enable. It belongs to
+        # this account just like the active space/keyservice.json.
+        if mount is not None and dst == mount / "config" / space.KEYS.name:
+            return True
         parts = moving._relative(dst, data_dir)
         return moving._relative(dst, binaries) is not None or bool(parts and parts[0] in moving.DATA_SKIP)
 
@@ -1190,6 +1194,8 @@ def put_back(fetched: Path, base: Path, repo: Path, address: Optional[str]) -> D
                 # The SQLite copies are stored separately from the root trees.
                 # A nested link must not send a database or its journals outside.
                 parent = dest.parent.resolve()
+                if (parent / dest.name).is_relative_to(mount / "config" / space.KEYS.name):
+                    raise BackupError("Unexpected enrolment database in the encrypted space.")
                 if copy.is_symlink() or not any(parent.is_relative_to(dst.resolve()) for dst in destinations.values()):
                     raise BackupError("Database outside the encrypted space.")
             for sidecar in ("-wal", "-shm", "-journal"):
@@ -1218,7 +1224,7 @@ def settle(info: Dict, base: Path, repo: Path, address: Optional[str], fresh: Di
     """Once another place's files are here (a restore, a planned move): its settings moved to this place (home,
     local ports: first to marks, then to this place's, each port once), this place's own values (`fresh_state`) put
     back, the person's backup key kept with this seat's token."""
-    from . import bridgeconf, moving
+    from . import bridgeconf, moving, space
     import re
     import tomllib
     config = base / ".config" / "bipagents" / "bridge.toml"
@@ -1230,7 +1236,10 @@ def settle(info: Dict, base: Path, repo: Path, address: Optional[str], fresh: Di
                if k in info["ports"] and int(info["ports"][k]) != int(new_ports[k])}
     roots = [moving.rehome(path, info, target) for path in info["roots"].values()]
     marks = {old: f"BIPAGENTSPORT{i}X" for i, old in enumerate(mapping)}   # first to marks, then to the new ports
-    moving.rewrite(moving.settings_files(roots), moving.replacements(info, moving.Target(
+    settings_paths = moving.settings_files(roots)
+    if mount is not None:
+        settings_paths = (path for path in settings_paths if path != base / space.KEYS)
+    moving.rewrite(settings_paths, moving.replacements(info, moving.Target(
         home=base, repo=repo, tailnet_name=None, lan_address=address, ports=marks)),
         [(re.compile(re.escape(mark)), str(mapping[old])) for old, mark in marks.items()])
     moving.adjust_bridge(config, info, target, old_toml)
