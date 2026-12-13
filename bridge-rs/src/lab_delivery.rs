@@ -70,7 +70,7 @@ pub(crate) async fn routine_generation(
     p: &Pipeline, agent: &AgentConfig, r: &crate::routines::Routine,
 ) -> Result<Option<i64>> {
     if !lab::enabled() || r.by.is_some() || r.asker.is_some() || !r.enabled || r.awaits_start
-        || !private(p, agent) || !eligible(p, agent, &r.origin).await?
+        || !private(p, agent)? || !eligible(p, agent, &r.origin).await?
     {
         return Ok(None);
     }
@@ -90,7 +90,7 @@ pub(crate) async fn routine_generation(
 pub(crate) async fn check_routine(
     p: &Pipeline, agent: &AgentConfig, r: &crate::routines::Routine, session: &str, generation: i64,
 ) -> Result<String> {
-    ensure!(lab::enabled() && private(p, agent) && eligible(p, agent, &r.origin).await?, "routine scope changed");
+    ensure!(lab::enabled() && private(p, agent)? && eligible(p, agent, &r.origin).await?, "routine scope changed");
     let source = p.threads().context("missing conversations")?.thread_of(agent, session).await.context("missing routine")?;
     ensure!(source.hidden && source.kind == "routine" && source.agent == agent.name
         && source.origin["kind"] == "routine" && source.origin["routine"] == r.id, "wrong routine");
@@ -115,13 +115,19 @@ async fn routine_result(
         .await??.context("no durable routine result")
 }
 
-fn private(p: &Pipeline, agent: &AgentConfig) -> bool {
+// Ok(false) is a known exclusion. An error must neither select ordinary
+// delivery nor turn a ready alert into a permanent skipped:invalid.
+fn private(p: &Pipeline, agent: &AgentConfig) -> Result<bool> {
     let cfg = p.config.get();
-    cfg.agent(Some(&agent.name)) == Some(agent)
+    let name = &agent.name;
+    Ok(cfg.agent(Some(name)) == Some(agent)
         && p.hermes.is_rust_agent(agent)
-        && lab::managed_profile(&cfg, agent)
+        && lab::managed_runtime(&cfg, agent)
         && !crate::profile_files::hands_off(&crate::agent_runtime::profile::resolve_profile_dir(&cfg, agent).0)
-        && crate::agent_messages::others_read(&cfg, &agent.name, None).is_none()
+        && !crate::family_agent::family_for_delivery(&cfg, name).context("family membership unavailable")?
+        && !crate::project_agent::project_for_delivery(&cfg, name).context("project membership unavailable")?
+        && !crate::agent_shares::shared_for_delivery(&cfg, name).context("household sharing unavailable")?
+        && !crate::read_shares::shared_for_delivery(&cfg, name).context("read sharing unavailable")?)
 }
 
 fn store(p: &Pipeline) -> Result<&Store> {
@@ -153,7 +159,7 @@ fn with_active_profile<T>(
     file.read_verified(|db| {
         check_generation(db, generation)?;
         let result = read(db)?;
-        ensure!(private(p, agent) && delivery_root(&p.config.get(), agent)? == root, "delivery scope changed");
+        ensure!(private(p, agent)? && delivery_root(&p.config.get(), agent)? == root, "delivery scope changed");
         Ok(result)
     })
 }
@@ -220,7 +226,7 @@ async fn stage(p: &Pipeline, d: &Delivery, source: Option<&str>, writing: bool, 
     let payload = serde_json::to_string(&Payload::from(d))?;
     db.lab_transaction(move |tx| {
         active(tx, generation)?;
-        ensure!(private(&pipe, &owner), "delivery scope changed");
+        ensure!(private(&pipe, &owner)?, "delivery scope changed");
         profile_active(&pipe, &owner, generation)?;
         target(tx, &agent, &main.id, session.as_deref())?;
         let hidden: Option<String> = tx.query_row(
@@ -276,7 +282,7 @@ pub(crate) async fn reserve_task(p: &Pipeline, request: &crate::handback::Reques
         text: request.fallback.clone(), files: request.links.clone(), as_written: false,
         seen: false, run_id: None, notify: true,
     };
-    ensure!(private(p, &request.agent), "delivery scope changed");
+    ensure!(private(p, &request.agent)?, "delivery scope changed");
     if !fallback.session.is_empty()
         && p.threads().context("missing conversations")?.resolve(&request.agent, &fallback.session).await?.is_none()
     {
@@ -292,7 +298,7 @@ pub(crate) async fn reserve_task(p: &Pipeline, request: &crate::handback::Reques
 }
 
 pub(super) async fn bind(p: &Pipeline, agent: &AgentConfig, key: &str, session: &str) -> Result<String> {
-    ensure!(private(p, agent), "delivery scope changed");
+    ensure!(private(p, agent)?, "delivery scope changed");
     let (name, key, session) = (agent.name.clone(), key.to_owned(), session.to_owned());
     let run = format!("run_{}", crate::py::uuid4_hex());
     let owner = agent.clone();
@@ -419,7 +425,7 @@ fn bind_answer(work: &mut std::sync::Arc<Pending>, uid: &str, words: String) -> 
 async fn publish(p: &Pipeline, agent: &AgentConfig, key: &str, recovering: bool) -> Result<()> {
     let Some(pending) = prepare(p, agent, key).await? else { return Ok(()) };
     let mut pending = std::sync::Arc::new(pending);
-    ensure!(private(p, agent), "delivery scope changed");
+    ensure!(private(p, agent)?, "delivery scope changed");
     let mut reply = None;
     let mut proof = None;
     if native_routine(key, pending.run.as_deref()) {
@@ -473,7 +479,7 @@ fn bound_routine(
     let id = key.strip_prefix("routine:").and_then(|s| s.split_once(':')).context("invalid work key")?.0;
     let book = routines::existing(&p.config.get())?;
     let Some(r) = book.routines.iter().find(|r| r.id == id) else { return Ok(None) };
-    if !private(p, agent) || p.hub.as_ref().and_then(|h| h.brake_said(&agent.name, run)).is_some()
+    if !private(p, agent)? || p.hub.as_ref().and_then(|h| h.brake_said(&agent.name, run)).is_some()
         || r.agent != agent.name || !r.enabled || r.muted || r.awaits_start || r.by.is_some() || r.asker.is_some()
     {
         return Ok(None);
@@ -554,7 +560,7 @@ async fn commit(
             params![name,key,work.generation,phase,work.thread,work.session,work.run,work.source],
             |r| r.get::<_, bool>(0),
         )?, "delivery changed before publication");
-        ensure!(private(&pipe, &owner), "delivery scope changed");
+        ensure!(private(&pipe, &owner)?, "delivery scope changed");
         active(tx, work.generation)?;
         target(tx, name, &work.thread, work.session.as_deref())?;
         let mut work = work;
@@ -706,7 +712,7 @@ async fn commit(
 // The producer must still belong to this agent. A deleted definition never
 // inherits permission from the fact that its report used to be visible.
 fn alert_allowed(p: &Pipeline, agent: &AgentConfig, key: &str) -> Result<bool> {
-    if !private(p, agent) {
+    if !private(p, agent)? {
         return Ok(false);
     }
     let cfg = p.config.get();
@@ -757,7 +763,7 @@ fn claim_alert(
     let mut valid = row.get::<_, Option<bool>>(7)? == Some(true)
         && !reference.is_empty()
         && match key.strip_prefix("handback:") {
-            Some(task) => private(pipe, owner) && crate::jobs::current_result(pipe, name, task, generation)?,
+            Some(task) => private(pipe, owner)? && crate::jobs::current_result(pipe, name, task, generation)?,
             None => alert_allowed(pipe, owner, &key)?,
         }
         && valid_target(tx, name, &thread, session.as_deref())?;
@@ -848,7 +854,7 @@ pub(crate) async fn eligible(p: &Pipeline, agent: &AgentConfig, session: &str) -
         return Ok(false);
     }
     ensure!(p.config.get().agent(Some(&agent.name)) == Some(agent), "unknown delivery owner");
-    if !private(p, agent) {
+    if !private(p, agent)? {
         return Ok(false);
     }
     let threads = p.threads().context("missing conversations")?;
@@ -982,7 +988,7 @@ async fn seal_failed_write(
             "invalid failed reservation");
         active(tx, a.generation)?;
         target(tx, &owner.name, &thread, session.as_deref())?;
-        ensure!(private(&pipe, &owner)
+        ensure!(private(&pipe, &owner)?
             && pipe.hub.as_ref().and_then(|h| h.brake_said(&owner.name, &a.run)).is_none(), "routine scope changed");
         let root = delivery_root(&pipe.config.get(), &owner)?;
         let db = StateDb::sync_recovered(&root)?;
@@ -1127,7 +1133,7 @@ pub(crate) async fn finish_report(
 ) -> Result<&'static str> {
     ensure!(lab::enabled() && ran.run_id.starts_with(ROUTINE_RUN)
         && matches!(ran.status.as_str(), "completed" | "gone") && ran.error.is_empty()
-        && ran.stopped.is_none() && private(p, agent), "routine not completed");
+        && ran.stopped.is_none() && private(p, agent)?, "routine not completed");
     let key = format!("routine:{}:{}", r.id, ran.run_id);
     let reserved = if r.muted {
         false
@@ -1185,7 +1191,7 @@ pub(super) async fn deliver(p: &Pipeline, d: &Delivery, source: Option<&str>) ->
     if !known && !eligible(p, &d.agent, &visible.session).await? {
         return Ok(None);
     }
-    ensure!(private(p, &d.agent), "delivery scope changed");
+    ensure!(private(p, &d.agent)?, "delivery scope changed");
     if d.key.starts_with("trigger:") {
         if let Some(run) = &d.run_id {
             for path in crate::made_files::MADE.in_run(&d.agent.name, run) {
@@ -1250,8 +1256,15 @@ pub(crate) async fn resume(p: &Pipeline, agent: &AgentConfig) -> Result<()> {
             tracing::warn!(agent=%agent.name,error=%err,"delivery alert interrupted");
         }
     }
-    if !private(p, agent) {
-        return Ok(());
+    // Keep an unavailable sharing registry local to delivery. The watcher
+    // can still poll unrelated sessions and retry these receipts next time.
+    match private(p, agent) {
+        Ok(true) => {}
+        Ok(false) => return Ok(()),
+        Err(err) => {
+            tracing::warn!(agent=%agent.name,error=%err,"delivery sharing unavailable");
+            return Ok(());
+        }
     }
     let rows = store(p)?.run(
         "SELECT work_key FROM lab_deliveries WHERE agent=? AND phase<>'published'

@@ -264,6 +264,27 @@ pub fn is_family(config: &Config, agent: &str) -> bool {
     !agent.is_empty() && owns(config).iter().any(|a| a == agent)
 }
 
+pub(crate) fn family_for_delivery(config: &Config, agent: &str) -> anyhow::Result<bool> {
+    use anyhow::{ensure, Context};
+
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(data) = crate::agent_shares::delivery_data(&state_path(config))? else { return Ok(false) };
+    // Older files only name the first agent. Refresh can also create a
+    // checked-only file before this household has any family agents.
+    if let Some(first) = data.get("agent") {
+        ensure!(first.as_str().is_some_and(|s| !s.trim().is_empty()), "invalid family agent");
+    }
+    if let Some(all) = data.get("agents") {
+        for id in all.as_array().context("invalid family agents")? {
+            ensure!(id.as_str().is_some_and(|s| !s.trim().is_empty()), "invalid family agent");
+        }
+    } else {
+        ensure!(data.contains_key("agent") || data.get("checked").is_some_and(Value::is_number),
+            "missing family state");
+    }
+    Ok(owns_in(&data).iter().any(|id| id == agent))
+}
+
 /// Its creation starts: the profile is marked before it is made (its tools are set up from the start). `members`:
 /// only those households (the creator always in), none for the whole family. A new one has a common conversation
 /// from its start (`common`: never cleared by `family_thread::migrate`).

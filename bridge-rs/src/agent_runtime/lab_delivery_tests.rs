@@ -203,6 +203,154 @@ async fn lab_delivery_alert_rechecks_access_and_target() {
 
 #[tokio::test]
 #[ignore = "requires the isolated lab bridge"]
+async fn lab_delivery_share_outage_stops_admission_and_pending_publication() {
+    use crate::background_turn::{lab_delivery, Delivery};
+    use std::{fs, os::unix::fs::symlink};
+
+    let ReportFixture { place, pipe, store, threads: _threads, r, .. } =
+        report_fixture(finish_call(), false, false).await;
+    let agent = &place.agent;
+    let path = std::path::PathBuf::from(place.config.get().data_dir()).join("read-shares.json");
+    let work = Delivery {
+        agent: agent.clone(), session: "api_uid".into(), key: format!("routine:{}:run_a", r.id),
+        title: "Test".into(), text: "Train confirmé.".into(), as_written: false,
+        seen: false, run_id: Some("run_a".into()), notify: true, files: vec![],
+    };
+    assert!(lab_delivery::eligible(&pipe, agent, "api_uid").await.unwrap());
+    symlink("missing.json", &path).unwrap();
+    assert!(lab_delivery::eligible(&pipe, agent, "api_uid").await.is_err());
+    assert!(lab_delivery::routine_generation(&pipe, agent, &r).await.is_err());
+    assert!(!pipe.deliver(&work).await);
+    for table in ["lab_deliveries", "notifications", "outbox"] {
+        assert!(store.run(&format!("SELECT * FROM {table}"), vec![]).await.unwrap().is_empty());
+    }
+    fs::remove_file(&path).unwrap();
+    store.run("CREATE TRIGGER pause_insert BEFORE INSERT ON notifications
+        BEGIN SELECT RAISE(ABORT,'pause'); END", vec![]).await.unwrap();
+    assert!(!pipe.deliver(&work).await);
+    store.run("DROP TRIGGER pause_insert", vec![]).await.unwrap();
+    let snapshot = "SELECT work_key,phase,pending,generation,thread_id FROM lab_deliveries";
+    let pending = store.run(snapshot, vec![]).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["phase"], "ready");
+    fs::create_dir(&path).unwrap();
+    assert!(lab_delivery::replay(&pipe, agent, &work.key).await.is_err());
+    lab_delivery::resume(&pipe, agent).await.unwrap();
+    assert_eq!(store.run(snapshot, vec![]).await.unwrap(), pending);
+    for table in ["notifications", "outbox"] {
+        assert!(store.run(&format!("SELECT * FROM {table}"), vec![]).await.unwrap().is_empty());
+    }
+    fs::remove_dir(&path).unwrap();
+    fs::write(&path, r#"{"shares":{"old":{"agent":"bip","ends":1},"live":{"agent":"other","ends":9e9}}}"#).unwrap();
+    store.run("CREATE TRIGGER pause_claim BEFORE UPDATE OF push ON notifications
+        BEGIN SELECT RAISE(ABORT,'pause'); END", vec![]).await.unwrap();
+    lab_delivery::resume(&pipe, agent).await.unwrap();
+    store.run("DROP TRIGGER pause_claim", vec![]).await.unwrap();
+    // Exercise the non-task claim as well as the publication gate.
+    fs::write(&path, b"{").unwrap();
+    lab_delivery::resume(&pipe, agent).await.unwrap();
+    assert_eq!(store.run("SELECT push FROM notifications", vec![]).await.unwrap()[0]["push"], "lab:ready");
+    fs::remove_file(&path).unwrap();
+    lab_delivery::resume(&pipe, agent).await.unwrap();
+    let rows = store.run("SELECT o.ntfy_id,n.push FROM outbox o JOIN notifications n ON n.ref_id=o.id", vec![]).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["ntfy_id"], work.key);
+    assert_eq!(rows[0]["push"], "skipped:no_device");
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated lab bridge"]
+async fn lab_delivery_share_outage_keeps_ready_until_verified_repair() {
+    use crate::background_turn::lab_delivery::{eligible, resume};
+    use std::fs;
+
+    for native in [true, false] {
+        let place = ReplyPlace::new().await;
+        let (mut pipe, store, _threads) = interrupted_alert(&place, native, true).await;
+        pipe.hermes = place.restarted().hermes;
+        let root = std::path::PathBuf::from(place.config.get().data_dir());
+        let snapshot = "SELECT n.id,n.message_id,n.read_at,n.push,d.work_key,d.generation,t.version,
+                        (SELECT count(*) FROM attempts WHERE attempts.n=n.id) AS claimed
+                        FROM notifications n JOIN lab_deliveries d ON d.notification_id=n.id
+                        JOIN threads t ON t.id=d.thread_id WHERE d.phase='published' AND d.pending IS NULL";
+        let mut expected = store.run(snapshot, vec![]).await.unwrap();
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0]["push"], "lab:ready");
+        assert_eq!(expected[0]["claimed"], 0);
+        for (file, broken, repaired) in [
+            ("family-agent.json", r#"{"agents":"bip"}"#, r#"{"checked":1}"#),
+            ("family-agent.json", r#"{"agent":null}"#, r#"{"agents":[]}"#),
+            ("project-agents.json", r#"{"projects":{"bip":false}}"#, r#"{"projects":{}}"#),
+            ("read-shares.json", r#"{"shares":[]}"#, r#"{"shares":{}}"#),
+            ("read-shares.json", r#"{"shares":{"s":{"ends":9e9}}}"#, r#"{"shares":{}}"#),
+            ("read-shares.json", r#"{"shares":{"s":{"agent":"bip","ends":"later"}}}"#, r#"{"shares":{}}"#),
+            ("agent-shares.json", r#"{"shared":{"bip":[null]}}"#, r#"{"shared":{"bip":["gone"]}}"#),
+            ("households.json", r#"{"households":{"gone":null}}"#, r#"{"households":{}}"#),
+        ] {
+            let path = root.join(file);
+            for bytes in [b"{".as_slice(), b"\xff", b"[]", b"{}", broken.as_bytes()] {
+                fs::write(&path, bytes).unwrap();
+                assert!(eligible(&pipe, &place.agent, "api_uid").await.is_err(), "{file}");
+                resume(&pipe, &place.agent).await.unwrap();
+                assert_eq!(store.run(snapshot, vec![]).await.unwrap(), expected, "{file}");
+                assert_eq!(fs::read(&path).unwrap(), bytes);
+            }
+            fs::write(&path, repaired).unwrap();
+            if file == "agent-shares.json" {
+                assert!(eligible(&pipe, &place.agent, "api_uid").await.is_err());
+                resume(&pipe, &place.agent).await.unwrap();
+                assert_eq!(store.run(snapshot, vec![]).await.unwrap(), expected);
+            } else {
+                assert!(eligible(&pipe, &place.agent, "api_uid").await.unwrap(), "{file}");
+            }
+        }
+        let (a, b) = tokio::join!(resume(&pipe, &place.agent), resume(&pipe, &place.agent));
+        a.unwrap();
+        b.unwrap();
+        resume(&pipe, &place.agent).await.unwrap();
+        expected[0].insert("claimed".into(), json!(1));
+        expected[0].insert("push".into(), json!("skipped:no_device"));
+        assert_eq!(store.run(snapshot, vec![]).await.unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated lab bridge"]
+async fn lab_delivery_share_repair_can_confirm_refusal() {
+    use crate::background_turn::lab_delivery::{eligible, resume};
+    use std::fs;
+
+    for (file, shared) in [
+        ("family-agent.json", r#"{"agent":"bip"}"#),
+        ("family-agent.json", r#"{"agent":"other","agents":["other","bip"]}"#),
+        ("project-agents.json", r#"{"projects":{"bip":{}}}"#),
+        ("agent-shares.json", r#"{"shared":{"bip":["lea"]}}"#),
+        ("read-shares.json", r#"{"shares":{"s":{"agent":"bip","session":"other","ends":9e9}}}"#),
+        ("read-shares.json", r#"{"shares":{"s":{"agent":"bip","thread":true,"ends":9e9}}}"#),
+    ] {
+        let place = ReplyPlace::new().await;
+        let (pipe, store, _threads) = interrupted_alert(&place, false, true).await;
+        let root = std::path::PathBuf::from(place.config.get().data_dir());
+        fs::write(root.join("households.json"), r#"{"households":{"lea":{}}}"#).unwrap();
+        let path = root.join(file);
+        fs::write(&path, b"{").unwrap();
+        resume(&pipe, &place.agent).await.unwrap();
+        let status = "SELECT push,(SELECT count(*) FROM attempts) AS claims FROM notifications";
+        assert_eq!(store.run(status, vec![]).await.unwrap()[0]["push"], "lab:ready");
+        fs::write(&path, shared).unwrap();
+        assert!(!eligible(&pipe, &place.agent, "api_uid").await.unwrap());
+        resume(&pipe, &place.agent).await.unwrap();
+        fs::remove_file(path).unwrap();
+        resume(&pipe, &place.agent).await.unwrap();
+        let rows = store.run(status, vec![]).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["push"], "skipped:invalid", "{file}");
+        assert_eq!(rows[0]["claims"], 0, "{file}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated lab bridge"]
 async fn lab_delivery_alert_silent_handback_interrupted_before_ready() {
     use crate::{background_turn::lab_delivery, outbox::OutboxService, tts::TtsService};
     assert_eq!(std::env::var("BIPAGENTS_LAB_REFONTE").as_deref(), Ok("1"));

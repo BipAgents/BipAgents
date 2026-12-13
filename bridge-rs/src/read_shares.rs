@@ -248,6 +248,24 @@ pub fn has_live_share(config: &Config, agent: &str) -> bool {
         .any(|v| s(v, "agent") == agent && v["ends"].as_f64().unwrap_or(0.0) > at)
 }
 
+// Delivery has no session restriction. Any live share of this agent counts,
+// including a single conversation. Never infer expiry from a missing timestamp.
+pub(crate) fn shared_for_delivery(config: &Config, agent: &str) -> anyhow::Result<bool> {
+    use anyhow::{ensure, Context};
+
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let shares = crate::agent_shares::delivery_entries(&path(config), "shares")?;
+    let at = now();
+    for share in shares.values() {
+        let owner = share["agent"].as_str().context("missing read share owner")?;
+        ensure!(!owner.trim().is_empty(), "empty read share owner");
+        if owner == agent && share["ends"].as_f64().context("invalid read share expiry")? > at {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The share of this agent's thread kept here, if any.
 pub fn thread_share(config: &Config, agent: &str) -> Option<Value> {
     shares_of(config).into_values().find(|v| s(v, "agent") == agent && is_thread(v))

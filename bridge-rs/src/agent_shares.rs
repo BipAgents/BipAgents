@@ -233,6 +233,39 @@ fn mine_path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join("shared-with-me.json")
 }
 
+// Private delivery cannot use the empty collections synthesized by the ordinary
+// readers. Only a missing entry in an accessible data directory means first use.
+// Keep each module's writer lock and never follow a link or create a file.
+pub(crate) fn delivery_data(path: &std::path::Path) -> anyhow::Result<Option<Dict>> {
+    use anyhow::{ensure, Context};
+    use crate::beneath::{Dir, Kind};
+    use std::{io::Read, path::Path};
+
+    let parent = path.parent().context("missing sharing directory")?;
+    let dir = Dir::open(if parent.as_os_str().is_empty() { Path::new(".") } else { parent })?;
+    let name = path.file_name().context("missing sharing file name")?;
+    let before = match dir.stat(name) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    ensure!(before.kind == Kind::File, "invalid sharing file");
+    let mut raw = String::new();
+    dir.open_file(Path::new(name))?.read_to_string(&mut raw)?;
+    ensure!(dir.stat(name)? == before, "sharing file changed");
+    let Value::Object(data) = serde_json::from_str(&raw)? else {
+        anyhow::bail!("invalid sharing document");
+    };
+    Ok(Some(data))
+}
+
+pub(crate) fn delivery_entries(path: &std::path::Path, key: &str) -> anyhow::Result<Dict> {
+    let Some(mut data) = delivery_data(path)? else { return Ok(Dict::new()) };
+    match data.shift_remove(key) {
+        Some(Value::Object(entries)) => Ok(entries),
+        _ => anyhow::bail!("invalid sharing collection: {key}"),
+    }
+}
+
 fn load(path: &PathBuf) -> Dict {
     let data: Value =
         std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
@@ -299,6 +332,49 @@ fn household_name(linked: &Households, household: &str) -> String {
 }
 
 // -- the owner's side: who may use which agent ----------------------------------------------------------------------
+
+// Same linked-household rule as shared_with and is_shared_with_me. A stale
+// grant is harmless only when the link can actually be checked.
+pub(crate) fn shared_for_delivery(config: &Config, agent: &str) -> anyhow::Result<bool> {
+    use anyhow::{ensure, Context};
+
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let grants = delivery_entries(&owner_path(config), "shared")?;
+    let mut ids = Vec::new();
+    if let Some(grant) = grants.get(agent) {
+        for id in grant.as_array().context("invalid sharing grant")? {
+            ids.push(id.as_str().context("invalid household id")?);
+        }
+    }
+    let received = split(agent);
+    if let Some((_, household)) = &received {
+        let incoming = delivery_entries(&mine_path(config), "agents")?;
+        if let Some(entry) = incoming.get(agent) {
+            let id = entry["household"].as_str().context("missing sharing household")?;
+            ensure!(id == household.as_str(), "wrong sharing household");
+            match entry["state"].as_str() {
+                Some("added") => ids.push(household.as_str()),
+                Some("offered") => {}
+                _ => anyhow::bail!("invalid sharing state"),
+            }
+        }
+    }
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    // A grant requires a prior link. Unlinking writes the remaining map,
+    // so a missing file here cannot attest that all grants are stale.
+    let data = delivery_data(&households(config).path)?.context("missing linked households")?;
+    let linked = object(&data, "households").context("invalid linked households")?;
+    for id in ids {
+        ensure!(!id.trim().is_empty(), "empty sharing household");
+        if let Some(entry) = linked.get(id) {
+            ensure!(entry.is_object(), "invalid linked household");
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 /// The linked households `agent` is shared with (unlinked ones left out).
 pub fn shared_with(config: &Config, agent: &str) -> Vec<String> {
@@ -2035,6 +2111,39 @@ pub async fn drop_relative_conversations(state: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delivery_only_requires_links_for_relevant_grants() {
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::with_key("test");
+        cfg.outbox.db_path = dir.path().join("bridge.db").display().to_string();
+        let links = households(&cfg).path;
+        let id = "bip__lea";
+        fs::write(mine_path(&cfg), b"{").unwrap();
+        assert!(!shared_for_delivery(&cfg, "bip").unwrap());
+        assert!(shared_for_delivery(&cfg, id).is_err());
+        assert!(!is_shared_with_me(&cfg, id));
+        let offer = |state: &str| {
+            let mine = json!({"agents":{"bip__lea":{"household":"lea","state":state}}});
+            fs::write(mine_path(&cfg), mine.to_string()).unwrap();
+        };
+        offer("offered");
+        assert!(!shared_for_delivery(&cfg, id).unwrap());
+        offer("added");
+        assert!(shared_for_delivery(&cfg, id).is_err());
+        fs::write(&links, r#"{"households":{"lea":{}}}"#).unwrap();
+        assert!(shared_for_delivery(&cfg, id).unwrap());
+        fs::write(&links, r#"{"households":{}}"#).unwrap();
+        assert!(!shared_for_delivery(&cfg, id).unwrap());
+        fs::write(&links, b"{").unwrap();
+        assert!(shared_for_delivery(&cfg, id).is_err());
+        assert!(!shared_for_delivery(&cfg, "bip").unwrap());
+        fs::write(owner_path(&cfg), r#"{"shared":{"bip":["lea"]}}"#).unwrap();
+        assert!(shared_for_delivery(&cfg, "bip").is_err());
+        assert!(shared_with(&cfg, "bip").is_empty());
+    }
 
     /// A relative's turn of a shared or family agent, counted for her household (`count_turn`): from its run's usage
     /// (the whole prompt, cache reads included), else from what its conversation's counters grew by. Hermes 0.23.1
