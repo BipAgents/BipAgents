@@ -1773,17 +1773,19 @@ pub async fn fire_via(state: &AppState, id: &str, via: Via) {
     // Outside the pilot each accepted manual request is a separate run.
     // Wait for the previous one instead of silently dropping a second 200.
     // The pilot coalesces overlapping starts under the claim below.
-    let _serial = if crate::threads::lab::enabled() {
-        None
+    let pilot = crate::threads::lab::enabled();
+    let _serial = if pilot { None } else { Some(crate::threads::lab::gate(&format!("routine/{id}")).await) };
+    // Historically an explicit run leaves the public schedule state alone.
+    // In the pilot the clock, HTTP and MCP share one claim. Always re-read
+    // the occurrence after taking the lock, even if a run just ended.
+    let _running = if pilot || via != Via::Asked {
+        if !RUNNING.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_owned()) {
+            return;
+        }
+        Some(RunningRoutine(id.to_owned()))
     } else {
-        Some(crate::threads::lab::gate(&format!("routine/{id}")).await)
+        None
     };
-    // Clock, move catch-up, HTTP and MCP share one claim. Re-read the
-    // occurrence after taking it, including when a previous run just ended.
-    if !RUNNING.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_owned()) {
-        return;
-    }
-    let _running = RunningRoutine(id.to_owned());
     let config = state.config();
     let Some(r) = get(&config, id) else { return };
     if r.awaits_start {
