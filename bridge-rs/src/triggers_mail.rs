@@ -283,6 +283,9 @@ fn session(shared: &crate::config::SharedConfig, id: &str, account: &Dict, stop:
             }
             // a mailbox watched only for its rules: no message read whole
             let (routines, text) = if uids.is_empty() { (false, false) } else { mail_scope(&shared.get(), id)? };
+            // A rule consumes the entire batch. Never checkpoint a prefix that
+            // has reached the watches but has not reached the filing step.
+            let file_batch = !uids.is_empty() && crate::mail_rules::has_rules(config, id);
             for &uid in &uids {
                 if routines {
                     if let Some(event) = read_one(&mut conn, id, uid, text)? {
@@ -296,15 +299,18 @@ fn session(shared: &crate::config::SharedConfig, id: &str, account: &Dict, stop:
                     }
                 }
                 at.last_uid = uid;
-                if !crate::threads::lab::enabled() {
+                if !file_batch && !crate::threads::lab::enabled() {
                     save_cursor(config, id, &at);
                 }
             }
             // then the standing rules file them (their headers only, another connection: mail_rules.rs)
-            if !uids.is_empty() && crate::mail_rules::has_rules(config, id) {
+            if file_batch {
                 let rows = headers_of(&mut conn, &uids)?;
                 if !crate::threads::lab::automation::open(config) {
                     return Ok(());
+                }
+                if !crate::threads::lab::enabled() {
+                    save_cursor(config, id, &at);
                 }
                 crate::mail_rules::sort_new(config, id, &rows, &mailbox::default_connect());
             }
