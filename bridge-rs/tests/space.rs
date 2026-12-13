@@ -189,6 +189,69 @@ async fn enable_moves_everything_personal_inside_and_keeps_the_door_outside() {
 }
 
 #[tokio::test]
+async fn first_backup_after_migration_uses_the_open_state_even_when_initially_absent() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = SERIAL.lock().await;
+    let h = home();
+    let state = h.home.join(".local/state/bipagents");
+    std::fs::remove_dir_all(state.parent().unwrap()).unwrap();
+    let service = Service::new();
+    let (exec, _) = recorder();
+    space::enable(&options(&h, false), &h.space, &*service, &space::FakeMounter, &exec).await.unwrap();
+    let s = Space::load(&h.space).unwrap().unwrap();
+    assert_eq!(std::fs::read_link(&state).unwrap(), s.mount().join("state"));
+    assert_eq!(std::fs::metadata(&state).unwrap().permissions().mode() & 0o777, 0o700);
+    let stage = state.join("backup-stage/sqlite");
+    std::fs::create_dir_all(&stage).unwrap();
+    std::fs::write(stage.join("state.db"), "synthetic").unwrap();
+    assert_eq!(read(&s.mount().join("state/backup-stage/sqlite/state.db")), "synthetic");
+    space::lock(&s, &space::FakeMounter, &exec).await.unwrap();
+    assert!(!stage.exists());
+    assert!(std::fs::create_dir_all(&stage).is_err());
+    space::unlock(&s, &*service, &space::FakeMounter).await.unwrap();
+    assert_eq!(read(&stage.join("state.db")), "synthetic");
+}
+
+#[tokio::test]
+async fn plan_refuses_personal_hermes_and_redirected_state() {
+    let _guard = SERIAL.lock().await;
+    let h = home();
+    let path = h.config.to_string_lossy();
+    let mut cfg = bipbridge::config::load_config(Some(&path)).unwrap();
+    cfg.hermes.coexist_hermes = true;
+    assert!(space::plan(&cfg, &path, &h.home, &h.space).is_err());
+    cfg.hermes.coexist_hermes = false;
+    let record = h.config.with_file_name("existing-hermes.json");
+    std::fs::write(&record, r#"{"preexisting":true}"#).unwrap();
+    assert!(space::plan(&cfg, &path, &h.home, &h.space).is_err());
+    std::fs::remove_file(record).unwrap();
+    let state = h.home.join(".local/state/bipagents");
+    std::fs::remove_dir_all(&state).unwrap();
+    let (items, _) = space::plan(&cfg, &path, &h.home, &h.space).unwrap();
+    assert!(items.iter().any(|item| item.name == "state"));
+    assert!(!state.exists(), "planning alone creates nothing");
+    std::os::unix::fs::symlink(h.home.join("absent"), &state).unwrap();
+    assert!(space::plan(&cfg, &path, &h.home, &h.space).is_err());
+    assert!(!h.space.exists());
+}
+
+#[tokio::test]
+async fn failed_reopen_restores_an_empty_state_without_a_dangling_link() {
+    let _guard = SERIAL.lock().await;
+    let h = home();
+    let state = h.home.join(".local/state/bipagents");
+    std::fs::remove_dir_all(&state).unwrap();
+    let service = Service::new();
+    *service.script.lock().unwrap() = vec!["ok", "other"];
+    let (exec, _) = recorder();
+    assert!(space::enable(&options(&h, false), &h.space, &*service, &space::FakeMounter, &exec).await.is_err());
+    assert_eq!(*service.asked.lock().unwrap(), 2);
+    assert!(std::fs::symlink_metadata(&state).unwrap().is_dir());
+    assert!(std::fs::read_dir(state).unwrap().next().is_none());
+    assert!(!h.space.join("rollback").exists());
+}
+
+#[tokio::test]
 async fn enable_is_refused_while_the_bridge_runs_and_twice() {
     let _guard = SERIAL.lock().await;
     let h = home();
