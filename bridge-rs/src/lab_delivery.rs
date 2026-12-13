@@ -705,22 +705,24 @@ async fn commit(
 
 // The producer must still belong to this agent. A deleted definition never
 // inherits permission from the fact that its report used to be visible.
-fn alert_allowed(p: &Pipeline, agent: &AgentConfig, key: &str) -> bool {
+fn alert_allowed(p: &Pipeline, agent: &AgentConfig, key: &str) -> Result<bool> {
     if !private(p, agent) {
-        return false;
+        return Ok(false);
     }
     let cfg = p.config.get();
     let name = &agent.name;
     if let Some(task) = key.strip_prefix("handback:") {
-        return crate::jobs::current_result(p, name, task);
+        return Ok(crate::jobs::current_result(p, name, task));
     }
-    let Some((kind, rest)) = key.split_once(':') else { return false };
-    let Some((id, _)) = rest.split_once(':') else { return false };
-    match kind {
-        "routine" => crate::routines::get(&cfg, id).is_some_and(|r| r.agent == *name && r.enabled && !r.muted && !r.awaits_start),
+    let Some((kind, rest)) = key.split_once(':') else { return Ok(false) };
+    let Some((id, _)) = rest.split_once(':') else { return Ok(false) };
+    Ok(match kind {
+        // Only a readable registry can confirm deletion. On error leave the alert ready.
+        "routine" => routines::existing(&cfg)?.routines.iter().find(|r| r.id == id)
+            .is_some_and(|r| r.agent == *name && r.enabled && !r.muted && !r.awaits_start),
         "trigger" => crate::triggers::get(&cfg, id).is_some_and(|t| t.agent == *name && t.enabled),
         _ => false,
-    }
+    })
 }
 
 // Read only identities from the journal. Both the publisher and recovery
@@ -757,7 +759,7 @@ fn claim_alert(
     let kind: String = row.get(6)?;
     let mut valid = row.get::<_, Option<bool>>(7)? == Some(true)
         && !reference.is_empty()
-        && alert_allowed(pipe, owner, &key)
+        && alert_allowed(pipe, owner, &key)?
         && valid_target(tx, name, &thread, session.as_deref())?;
     let run: Option<String> = row.get(9)?;
     let routine = native_routine(&key, run.as_deref());

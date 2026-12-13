@@ -533,6 +533,94 @@ async fn native_routine_report_and_files_survive_replay() {
 
 #[tokio::test]
 #[ignore = "requires the isolated lab bridge"]
+async fn lab_delivery_alert_waits_for_readable_routine_registry() {
+    use crate::{background_turn::lab_delivery, routines};
+    use std::fs;
+
+    for case in ["allowed", "deleted", "muted", "owner", "disabled", "awaiting"] {
+        let event = json!({"choices":[{"delta":{"content":"Train confirmé."},"finish_reason":"stop"}]});
+        let ReportFixture { place, script, mut pipe, store, threads: _threads, r, session, thread, generation } =
+            report_fixture(event, false, false).await;
+        let agent = &place.agent;
+        let ran = routines::run_report(&pipe, agent, &r, &thread, &session, Some(generation)).await.unwrap();
+        for sql in [
+            "CREATE TABLE claims(id TEXT)",
+            "CREATE TRIGGER audit AFTER UPDATE OF push ON notifications WHEN NEW.push='lab:attempted'
+             BEGIN INSERT INTO claims VALUES(NEW.id); END",
+            "CREATE TRIGGER interrupt BEFORE UPDATE OF push ON notifications
+             BEGIN SELECT RAISE(ABORT,'interrupted'); END",
+        ] {
+            store.run(sql, vec![]).await.unwrap();
+        }
+        assert_eq!(lab_delivery::finish_report(&pipe, agent, &r, &ran, generation).await.unwrap(), "sent");
+        store.run("DROP TRIGGER interrupt", vec![]).await.unwrap();
+        pipe.hermes = place.restarted().hermes;
+        let receipt = "SELECT n.id,n.message_id,n.read_at,n.push,d.work_key,d.generation,o.text,
+                       (SELECT count(*) FROM claims WHERE id=n.id) AS claimed
+                       FROM notifications n JOIN lab_deliveries d ON d.notification_id=n.id
+                       JOIN outbox o ON o.id=n.ref_id AND o.ntfy_id=d.work_key
+                       WHERE d.phase='published' AND d.pending IS NULL";
+        let mut expected = store.run(receipt, vec![]).await.unwrap();
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0]["push"], "lab:ready");
+        assert_eq!(expected[0]["claimed"], 0);
+        let cfg = place.config.get();
+        let path = std::path::PathBuf::from(cfg.data_dir()).join("routines.json");
+        let saved = path.with_extension("saved");
+        fs::rename(&path, &saved).unwrap();
+        for damage in [b"{".as_slice(), b"\xff"] {
+            fs::write(&path, damage).unwrap();
+            lab_delivery::resume(&pipe, agent).await.unwrap();
+            assert_eq!(store.run(receipt, vec![]).await.unwrap(), expected, "{case}");
+            assert_eq!(fs::read(&path).unwrap(), damage);
+        }
+        fs::remove_file(&path).unwrap();
+        lab_delivery::resume(&pipe, agent).await.unwrap();
+        assert_eq!(store.run(receipt, vec![]).await.unwrap(), expected, "{case}");
+        assert!(!path.exists());
+        fs::rename(&saved, &path).unwrap();
+        match case {
+            "allowed" => {
+                // Repair alone cannot bypass a maintenance stop or a different generation.
+                for sql in [
+                    "UPDATE lab_migration SET phase='maintenance'",
+                    "UPDATE lab_migration SET phase='active',generation=generation+1",
+                ] {
+                    store.run(sql, vec![]).await.unwrap();
+                    lab_delivery::resume(&pipe, agent).await.unwrap();
+                    assert_eq!(store.run(receipt, vec![]).await.unwrap(), expected, "{sql}");
+                }
+                store.run("UPDATE lab_migration SET generation=generation-1", vec![]).await.unwrap();
+            }
+            "deleted" => assert!(routines::delete(&cfg, &r.id)),
+            _ => {
+                routines::update(&cfg, &r.id, |current| {
+                    match case {
+                        "muted" => current.muted = true,
+                        "owner" => current.agent = "other".into(),
+                        "disabled" => current.enabled = false,
+                        "awaiting" => current.awaits_start = true,
+                        _ => unreachable!(),
+                    }
+                    Ok(())
+                }).unwrap().unwrap();
+            }
+        }
+        let (a, b) = tokio::join!(lab_delivery::resume(&pipe, agent), lab_delivery::resume(&pipe, agent));
+        a.unwrap();
+        b.unwrap();
+        lab_delivery::resume(&pipe, agent).await.unwrap();
+        let allowed = case == "allowed";
+        let status = if allowed { "skipped:no_device" } else { "skipped:invalid" };
+        expected[0].insert("push".into(), json!(status));
+        expected[0].insert("claimed".into(), json!(usize::from(allowed)));
+        assert_eq!(store.run(receipt, vec![]).await.unwrap(), expected, "{case}");
+        assert_eq!(script.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated lab bridge"]
 async fn native_routine_restart_before_ready_twice() {
     use crate::{background_turn::lab_delivery, made_files::MADE, routines};
     for case in ["reply", "reply_file", "silent_file", "files", "ready_refused"] {

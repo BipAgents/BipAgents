@@ -208,7 +208,7 @@ def test_reconcile_native_answer_before_ready(bridges):
         fake.stop()
 
 
-@pytest.mark.parametrize("cut", ["before", "after", "legacy", "read", "hidden", "muted"])
+@pytest.mark.parametrize("cut", ["before", "after", "legacy", "read", "hidden", "muted", "registry"])
 def test_alert_restart_at_transport_boundary(bridges, fakes, cut):
     """Stop the first reservation, or lose the write after fake APNs received the push."""
     import base64
@@ -259,8 +259,30 @@ def test_alert_restart_at_transport_boundary(bridges, fakes, cut):
             if cut == "legacy":
                 db.execute("UPDATE notifications SET push='pending' WHERE id=?", (n,))
                 db.execute("DROP INDEX IF EXISTS lab_ready_alerts")
+        if cut == "registry":
+            registry = b.state_dir / "routines.json"
+            original = registry.read_bytes()
+            damaged = original.rstrip()[:-1]
+            registry.write_bytes(damaged)
+            b.start()
+            assert b.get("/v1/agents/wellness/routines", headers=AUTH).status_code == 503
+
+            def status():
+                row, = [r for r in journal(b) if r["type"] == "boite"]
+                assert (row["id"], row["c"], row["m"], row["ref"]) == (n, root, note["m"], note["ref"])
+                return row["push"]
+
+            # Observe a recovery pass from this start, even on the old bridge that consumed the alert.
+            assert wait_until(lambda: status() != "lab:ready" or b.logged("delivery alert interrupted"),
+                              timeout=20), b.log_tail(20)
+            assert status() == "lab:ready"
+            check_receipts(b, root, 1)
+            b.stop()
+            assert not pushes()
+            assert registry.read_bytes() == damaged
+            registry.write_bytes(original)
         b.start()
-        if cut == "before":
+        if cut in ("before", "registry"):
             assert wait_until(lambda: any(r["id"] == n and r["push"] == "sent:1" for r in journal(b)),
                               timeout=20), b.log_tail(20)
         b.restart()
@@ -272,7 +294,7 @@ def test_alert_restart_at_transport_boundary(bridges, fakes, cut):
         else:
             assert posted.read_bytes() == before
         assert row[:4] == (n, root, note["m"], note["ref"])
-        if cut in ("before", "after"):
+        if cut in ("before", "after", "registry"):
             push, = pushes()
             assert (push["c"], push["m"], push["r"]) == row[1:4]
             assert "confidentiel" not in json.dumps(push)
