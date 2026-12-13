@@ -7,6 +7,7 @@ external ownership claim, service operation or activation decision is made.
 from __future__ import annotations
 
 import ctypes
+import operator
 import os
 import shutil
 import sqlite3
@@ -62,15 +63,15 @@ def _separate(path, *excluded):
         inv._check((info.st_dev, info.st_ino) not in excluded, "overlap")
 
 
-def _entries(tree, folder=Path()):
+def _entries(tree, folder=Path(), *, child=operator.truediv):
     # Enumerate even empty directories and unexpected sidecars. Do not follow links.
     for name in sorted(os.listdir(tree.directory(folder))):
-        path = folder / name
+        path = child(folder, name)
         info = tree.info(path)
         inv._check(info, "changed")
         yield path, inv._stamp(info)
         if stat.S_ISDIR(info.st_mode):
-            yield from _entries(tree, path)
+            yield from _entries(tree, path, child=child)
 
 
 def _profile(tree, path):

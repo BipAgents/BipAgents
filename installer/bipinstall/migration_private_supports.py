@@ -12,6 +12,7 @@ import os
 import stat
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Protocol
 
@@ -109,7 +110,23 @@ def _paths(plan):
             *(str(path) for pair in _stages(plan).items() for path in pair if path is not None)]
 
 
-def _residue(plan):
+class _RelativeName(str):
+    # listdir supplies single POSIX components. Retain the lexical parent
+    # for the second descriptor-relative stat, without rebuilding a Path.
+    __slots__ = ("parent", "name")
+
+    def __new__(cls, parent, name):
+        relative = f"{parent}/{name}" if isinstance(parent, cls) else str(parent / name)
+        path = super().__new__(cls, relative)
+        path.parent, path.name = parent, name
+        return path
+
+
+def _entry(name, stamp):
+    return proof._json([name, stamp])
+
+
+def _residue(plan, encode=_entry):
     # Seal even absent candidates and abandoned staging trees. Recheck all
     # closed generations, including ones whose receipts have been revoked.
     digest = hashlib.sha256()
@@ -117,8 +134,9 @@ def _residue(plan):
         with ExitStack() as stack:
             tree = inv._Tree(path, stack)
             digest.update(proof._json(inv._stamp(tree.owner)))
-            for name, stamp in restore._entries(tree):
-                digest.update(proof._json([str(name), stamp]))
+            for path_name, stamp in restore._entries(tree, child=_RelativeName):
+                name = str(path_name)
+                digest.update(encode(name, stamp) if len(name) <= 512 else _entry(name, stamp))
             tree.recheck()
     return digest.hexdigest()
 
@@ -206,6 +224,9 @@ class _Journal:
                     self.allocations[Path(data[0])] = data[1]
             proof._require(self.record is not None)
         self.identity = _statement(self.history[-1])
+        # Only memoize JSON bytes, keyed by the full name and all eight
+        # freshly read fields. Keep synthetic names local to this journal.
+        self._encode = lru_cache(maxsize=1024)(_entry)
         self.cold = cold
         self.check()
         if begin:
@@ -227,7 +248,7 @@ class _Journal:
                            and all(r.approved.get(generation) == _statement(binding) for r in self.reviews))
             # Even a partial tree must still be a safe subtree of its
             # attested root before writing or issuing recovery commands.
-            residue = _residue(old)
+            residue = _residue(old, self._encode)
             if generation in self.closed:
                 proof._require(residue == self.closed[generation])
             for path, identity in binding[6][1:]:
