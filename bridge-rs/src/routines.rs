@@ -2011,6 +2011,15 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
                 }
                 // Compatibility for turns launched with the legacy note only.
                 (None, Ok(ran)) if ran.status == "completed" && ran.text.is_empty() => format!("ended {}", ran.status),
+                (Some(_), Ok(ran)) if !r.muted && ran.status == "failed" && ran.error == "reply_storage_failed"
+                    && pipeline.hermes.rust_runtime().is_some_and(|rt|
+                        rt.reserved_write_failed(&agent.name, &ran.session, &ran.run_id)) =>
+                {
+                    if let Err(err) = lab_delivery::reconcile_routine(&pipeline, &agent, id, Some(&ran)).await {
+                        tracing::warn!(routine=%id, error=%err, "routine write failure pending");
+                    }
+                    return;
+                }
                 (_, Ok(ran)) if !ran.answered() => {
                     // A terminal storage error can leave a reserved report.
                     // Never compete with it or discard an unreadable receipt.
@@ -2140,7 +2149,7 @@ pub fn failed_as(
     now: f64,
     scheduled: bool,
 ) -> Option<crate::task_frame::After> {
-    use crate::task_frame::{After, Fix, AI, REPAIR};
+    use crate::task_frame::{After, Fix, AI};
     let mut after = None;
     let mut replaced = None;
     // its agent's common card waiting, if any
@@ -2174,22 +2183,7 @@ pub fn failed_as(
                 },
             });
         } else if step == After::Repair {
-            replaced = r.frame.fix.take().map(|f| f.id);
-            if replaced.is_some() {
-                // its « Garder ? » given way: asked again once it is answered (review C6)
-                r.frame.keep_asked = false;
-            }
-            r.enabled = false;
-            r.frame.retry_at = None;
-            r.frame.fix = Some(Fix {
-                id: py::token_hex(6),
-                at: now,
-                variant: REPAIR.into(),
-                since: r.frame.failing_since,
-                failures: r.frame.failures,
-                reason: reason_of(why).into(),
-                ..Fix::default()
-            });
+            replaced = pause_for_repair(r, now);
         }
         after = Some(step);
         Ok(())
@@ -2199,6 +2193,39 @@ pub fn failed_as(
         crate::task_frame::withdraw(config, &old);
     }
     after
+}
+
+fn pause_for_repair(r: &mut Routine, now: f64) -> Option<String> {
+    use crate::task_frame::{Fix, REPAIR};
+    let replaced = r.frame.fix.take().map(|f| f.id);
+    if replaced.is_some() {
+        // its « Garder ? » given way: asked again once it is answered (review C6)
+        r.frame.keep_asked = false;
+    }
+    r.enabled = false;
+    r.frame.retry_at = None;
+    r.frame.fix = Some(Fix {
+        id: py::token_hex(6),
+        at: now,
+        variant: REPAIR.into(),
+        since: r.frame.failing_since,
+        failures: r.frame.failures,
+        reason: r.frame.reason.clone(),
+        ..Fix::default()
+    });
+    replaced
+}
+
+// Count once, in the same book write that retires the attempt. Its tools
+// may already have run. Never create a retry or a second delivery.
+pub(crate) fn count_storage_failure(r: &mut Routine) -> Option<String> {
+    let now = py::time_time();
+    r.frame.reason = reason_of(Ended::Failed).into();
+    if crate::task_frame::after_failure(&mut r.frame, now, false, r.next_run) == crate::task_frame::After::Repair {
+        r.next_run = None;
+        return pause_for_repair(r, now);
+    }
+    None
 }
 
 /// Routine `id`'s run worked: the count starts again. On, a card « Réparer / Arrêter » left goes (its id returned, to
