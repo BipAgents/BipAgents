@@ -649,3 +649,125 @@ def test_the_seat_agent_tells_until_when_the_place_is_safe_and_makes_the_server_
     agent.backup_lock(str(lock))
     assert lock.stat().st_mode & 0o777 == 0o644 and lock.parent.stat().st_mode & 0o777 == 0o711
     agent.backup_lock(str(lock))   # once
+
+
+@pytest.mark.parametrize("mask", [0o077, 0o027, 0o022])
+def test_server_backup_lock_creation_with_competing_beats(tmp_path, mask):
+    import sys
+    script = """
+import runpy, sys, threading
+from concurrent.futures import ThreadPoolExecutor
+prepare = runpy.run_path(sys.argv[1])["backup_lock"]
+start = threading.Barrier(8)
+def beat(_):
+    start.wait(timeout=10)
+    prepare(sys.argv[2])
+with ThreadPoolExecutor(max_workers=8) as pool:
+    list(pool.map(beat, range(8)))
+"""
+    lock = tmp_path / "lib" / "backup.lock"
+    subprocess.run([sys.executable, "-B", "-c", script, ROOT / "installer/cloud/seat-agent.py", lock],
+                   umask=mask, check=True, timeout=20)
+    assert lock.parent.stat().st_mode & 0o7777 == 0o711
+    assert lock.stat().st_mode & 0o7777 == 0o644
+    with backup.one_at_a_time(tmp_path / "a", 0, server=lock) as first:
+        assert first is None
+        _seat_agent().backup_lock(str(lock))
+        with backup.one_at_a_time(tmp_path / "b", 0, server=lock) as second:
+            assert second == "server"
+
+
+def _lock_metadata(path):
+    st = path.lstat()
+    return st.st_ino, st.st_mode, st.st_uid, st.st_gid, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+@pytest.mark.parametrize("mode", [0o700, 0o710, 0o750, 0o755, 0o711])
+@pytest.mark.parametrize("existing", [False, True])
+def test_server_backup_lock_shared_directory(tmp_path, mode, existing):
+    agent = _seat_agent()
+    folder = tmp_path / "bipagents"
+    folder.mkdir()
+    lock = folder / "backup.lock"
+    agent.BACKUP_LOCK = str(lock)
+    (folder / "nudge").mkdir()
+    (folder / "nudge").chmod(0o755)
+    private = folder / "vault"
+    private.write_bytes(b"private")
+    private.chmod(0o600)
+    watched = [private, folder / "nudge"]
+    if existing:
+        lock.touch()
+        lock.chmod(0o444)
+        watched.append(lock)
+    folder.chmod(mode)
+    before = [_lock_metadata(p) for p in watched]
+    agent.backup_lock(str(lock))
+    assert folder.stat().st_mode & 0o7777 == 0o711
+    assert lock.stat().st_mode & 0o7777 == (0o444 if existing else 0o644)
+    ready = _lock_metadata(folder), _lock_metadata(lock)
+    agent.backup_lock(str(lock))
+    assert (_lock_metadata(folder), _lock_metadata(lock)) == ready
+    assert [_lock_metadata(p) for p in watched] == before
+
+
+def test_server_backup_lock_leaves_unrelated_directory_and_private_siblings_alone(tmp_path):
+    agent = _seat_agent()
+    folder = tmp_path / "bipagents"
+    folder.mkdir(mode=0o700)
+    lock = folder / "backup.lock"
+    other = folder / "data"
+    other.write_bytes(b"private")
+    other.chmod(0o644)
+    before = _lock_metadata(folder), _lock_metadata(other)
+    agent.backup_lock(str(lock))
+    agent.BACKUP_LOCK = str(lock)
+    with pytest.raises(OSError):
+        agent.backup_lock(str(lock))
+    assert (_lock_metadata(folder), _lock_metadata(other)) == before
+    assert not lock.exists()
+
+
+@pytest.mark.parametrize("kind",
+                         ["ancestor", "directory", "link", "dangling", "hardlink", "fifo", "writable",
+                          "private", "open", "subdir"])
+def test_server_backup_lock_refuses_unsafe_paths(tmp_path, kind):
+    agent = _seat_agent()
+    outside = tmp_path / "outside"
+    outside.mkdir(mode=0o700)
+    data = outside / "data"
+    data.write_bytes(b"private")
+    data.chmod(0o600)
+    folder = tmp_path / "lib"
+    if kind in ("ancestor", "directory"):
+        folder.symlink_to(outside, target_is_directory=True)
+        if kind == "ancestor":
+            folder /= "bipagents"
+    else:
+        folder.mkdir()
+        folder.chmod(0o711)
+    lock = folder / "backup.lock"
+    if kind == "link":
+        lock.symlink_to(data)
+    if kind == "dangling":
+        lock.symlink_to(outside / "missing")
+    if kind == "hardlink":
+        os.link(data, lock)
+    if kind == "fifo":
+        os.mkfifo(lock)
+    if kind in ("private", "open"):
+        lock.write_bytes(b"preserve")
+        lock.chmod(0o600 if kind == "private" else 0o666)
+    if kind == "subdir":
+        lock.mkdir()
+    if kind == "writable":
+        folder.chmod(0o777)
+    agent.BACKUP_LOCK = str(lock)
+    watched = [outside, data, tmp_path / "lib"]
+    if os.path.lexists(lock):
+        watched.append(lock)
+    before = [_lock_metadata(p) for p in watched]
+    with pytest.raises(OSError):
+        agent.backup_lock(str(lock))
+    assert [_lock_metadata(p) for p in watched] == before
+    assert data.read_bytes() == b"private" and list(outside.iterdir()) == [data]

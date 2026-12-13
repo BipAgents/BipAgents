@@ -203,6 +203,27 @@ impl Dir {
         cvt(unsafe { libc::flock(self.raw(), libc::LOCK_EX) }).map(|_| ())
     }
 
+    /// Check the open descriptor, even if the mount path changes.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_fuse(&self) -> io::Result<bool> {
+        // SAFETY: a valid directory descriptor and a writable statfs buffer.
+        let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        cvt(unsafe { libc::fstatfs(self.raw(), st.as_mut_ptr()) })?;
+        // SAFETY: fstatfs succeeded and initialized the buffer.
+        Ok(unsafe { st.assume_init() }.f_type as u64 == libc::FUSE_SUPER_MAGIC as u64)
+    }
+
+    /// As lock_exclusive, but never wait for an active operation.
+    pub(crate) fn try_lock_exclusive(&self) -> io::Result<()> {
+        // SAFETY: this folder owns the descriptor.
+        cvt(unsafe { libc::flock(self.raw(), libc::LOCK_EX | libc::LOCK_NB) }).map(|_| ())
+    }
+
+    pub(crate) fn unlock(&self) -> io::Result<()> {
+        // SAFETY: this folder owns the descriptor.
+        cvt(unsafe { libc::flock(self.raw(), libc::LOCK_UN) }).map(|_| ())
+    }
+
     /// Another descriptor of the same folder.
     pub fn try_clone(&self) -> io::Result<Dir> {
         Ok(Dir { fd: self.fd.try_clone()? })
@@ -440,21 +461,24 @@ impl Dir {
         cvt(unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) }).map(|_| ())
     }
 
+    /// Exclusively create a private regular file relative to this directory.
+    pub(crate) fn create_new(&self, name: &OsStr) -> io::Result<File> {
+        let c = name_of(name)?;
+        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: a valid folder descriptor and a NUL-terminated plain name; owned right after.
+        let fd = cvt(unsafe { libc::openat(self.raw(), c.as_ptr(), flags, 0o600 as libc::c_uint) })?;
+        // SAFETY: just opened, owned by nobody else.
+        Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
     /// A new file, empty, under a temporary name (`.bip-<random>.part`) no one else had: (its name, the file).
     pub fn create_temp(&self) -> io::Result<(OsString, File)> {
         for _ in 0..8 {
             let name = OsString::from(format!(".bip-{}.part", crate::py::token_urlsafe(9)));
-            let c = name_of(&name)?;
-            let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-            // SAFETY: a valid folder descriptor and a NUL-terminated plain name; owned right after.
-            let fd = unsafe { libc::openat(self.raw(), c.as_ptr(), flags, 0o600 as libc::c_uint) };
-            if fd >= 0 {
-                // SAFETY: just opened, owned by nobody else.
-                return Ok((name, File::from(unsafe { OwnedFd::from_raw_fd(fd) })));
-            }
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::AlreadyExists {
-                return Err(err);
+            match self.create_new(&name) {
+                Ok(file) => return Ok((name, file)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
             }
         }
         Err(io::Error::other("no free temporary name"))

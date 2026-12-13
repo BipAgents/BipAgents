@@ -395,10 +395,16 @@ impl StateDb {
         }
         let db = Self { path, read_only: false, unknown_schema_version: None, warned_model_usage: Arc::default() };
         let conn = db.conn()?;
-        conn.execute_batch(SCHEMA_SQL)?;
-        Self::ensure_legacy_columns(&conn)?;
-        crate::threads::lab_clock::profile(&conn)?;
+        Self::initialize_schema(&conn)?;
         Ok(db)
+    }
+
+    // The pilot's exclusive creator already holds a checked, empty database.
+    // Reuse that connection instead of reopening the logical path with CREATE.
+    pub(crate) fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
+        conn.execute_batch(SCHEMA_SQL)?;
+        Self::ensure_legacy_columns(conn)?;
+        crate::threads::lab_clock::profile(conn)
     }
 
     /// Inspects an existing `state.db` in strict SQLite read-only mode BEFORE any DDL/write runs.
@@ -700,6 +706,17 @@ impl StateDb {
         title_source: crate::hermes::TitleSource,
     ) -> Result<String, String> {
         let conn = self.conn().map_err(|e| e.to_string())?;
+        Self::insert_session(&conn, title, profile_name, model, coexist_hermes, title_source)
+    }
+
+    pub(crate) fn insert_session(
+        conn: &Connection,
+        title: &str,
+        profile_name: &str,
+        model: Option<&str>,
+        coexist_hermes: bool,
+        title_source: crate::hermes::TitleSource,
+    ) -> Result<String, String> {
         let trimmed = title.trim();
         if !trimmed.is_empty() && trimmed != crate::threads::LEGACY_MAIN_TITLE {
             let exists: Option<String> = conn

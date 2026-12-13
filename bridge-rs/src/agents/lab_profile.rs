@@ -1,24 +1,183 @@
 //! Only the direct creator can hold this reservation. Never infer ownership
 //! from an empty state.db, a session title, a retry, a claim or a spare.
-use super::{ensure_rust_served, install_home, AgentConfig, Config, SharedConfig, PROFILE_ID};
-use anyhow::{ensure, Result};
+use super::{install_home, AgentConfig, Config, SharedConfig, PROFILE_ID};
+use crate::{agent_runtime::state_db::StateDb, beneath::Dir};
+use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use std::fs;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 const TABLES: &[&str] =
     &["messages", "sessions", "system_prompts", "session_model_usage", "state_meta", "gateway_routing"];
 const ACTIVE: &str = "SELECT generation FROM lab_migration WHERE singleton=1 AND phase='active' AND generation>=0";
 
-fn open(path: &Path) -> Result<Connection> {
-    Ok(Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW)?)
+// Resolve only ancestors of configured roots. Never canonicalize a database,
+// "profiles" or a profile name. The encrypted switch links the hub itself,
+// but the destination is fixed by space::enable, not chosen by the link.
+fn physical_root(path: &Path) -> Result<PathBuf> {
+    ensure!(path.is_absolute() && !path.components().any(|c| c == std::path::Component::ParentDir), "invalid root");
+    let parent = path.parent().context("missing parent")?;
+    let name = path.file_name().context("missing root")?;
+    Ok(parent.canonicalize()?.join(name))
 }
 
-fn identity(path: &Path, directory: bool) -> Result<(u64, u64)> {
+type Id = (u64, u64);
+
+fn optional<T>(value: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match value {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        other => other.map(Some),
+    }
+}
+
+fn dir_id(dir: &Dir) -> Result<Id> {
+    let st = dir.stat_self()?;
+    Ok((st.dev, st.ino))
+}
+
+fn file_id(path: &Path) -> Result<Id> {
     let m = path.symlink_metadata()?;
-    ensure!(if directory { m.is_dir() } else { m.is_file() && m.nlink() == 1 }, "unsafe lab path");
+    ensure!(m.is_file() && m.nlink() == 1, "unsafe lab file");
     Ok((m.dev(), m.ino()))
+}
+
+fn check_journals(path: &Path, fresh: bool) -> Result<()> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        if let Some(m) = optional(fs::symlink_metadata(name))? {
+            ensure!(!fresh && m.is_file() && m.nlink() == 1, "unsafe lab journal");
+        }
+    }
+    Ok(())
+}
+
+fn checked_open(path: &Path, id: Id) -> Result<Connection> {
+    check_journals(path, false)?;
+    ensure!(file_id(path)? == id, "database changed");
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+    // Also ask the Unix VFS about the file SQLite actually opened. Two
+    // pathname checks alone cannot detect a swap followed by a swap back.
+    let mut moved = -1;
+    db.file_control(Some("main"), rusqlite::FileControl::HasMoved(&mut moved))?;
+    ensure!(moved == 0 && file_id(path)? == id, "database replaced");
+    Ok(db)
+}
+
+#[derive(PartialEq, Eq)]
+struct Roots {
+    bridge: PathBuf,
+    file: Id,
+    data: Id,
+    home: PathBuf,
+    mount: Option<Id>,
+}
+
+impl Roots {
+    fn resolve(config: &Config) -> Result<Self> {
+        let logical = PathBuf::from(install_home(config));
+        ensure!(
+            crate::profile_files::hands_off_home(config).is_none() && !crate::profile_files::hands_off(&logical),
+            "personal Hermes"
+        );
+        let mut place = crate::sealed_keys::Place::of(config);
+        place.data = physical_root(&place.data)?;
+        // A fresh, unencrypted home need not have a space control directory.
+        if place.space.parent().is_some_and(Path::is_dir) {
+            place.space = physical_root(&place.space)?;
+        }
+        let expected_data = place.space.join("open/data");
+        if place.data != expected_data && place.data.canonicalize()? == expected_data {
+            place.data = expected_data;
+        }
+        let mount = crate::private_temp::verified_mount(&place)?;
+        let data = Dir::open_exact(&place.data)?;
+        let bridge = place.data.join(Path::new(&config.outbox.db_path).file_name().context("missing database")?);
+        let file = file_id(&bridge)?;
+        let home = if let Some(open) = &mount {
+            let home = open.sub_one("hermes".as_ref())?;
+            let expected = open.real_path()?.join("hermes");
+            ensure!(
+                home.real_path()? == expected
+                    && logical.canonicalize()? == expected
+                    && dir_id(&home)?.0 == dir_id(open)?.0
+                    && file.0 == dir_id(open)?.0,
+                "profile or outbox outside encrypted space"
+            );
+            expected
+        } else {
+            let home = physical_root(&logical)?;
+            ensure!(!home.starts_with(place.space.join("open")), "unverified encrypted profile");
+            home
+        };
+        ensure!(!crate::profile_files::hands_off(&home), "personal Hermes");
+        Ok(Self { bridge, file, data: dir_id(&data)?, home, mount: mount.as_ref().map(dir_id).transpose()? })
+    }
+
+    fn open_bridge(&self) -> Result<Connection> {
+        checked_open(&self.bridge, self.file)
+    }
+
+    // Generation zero also has legacy retries and cleanup. Validate existing
+    // components before either can write through the logical profile path.
+    fn existing(&self, name: &str) -> Result<Option<Dir>> {
+        ensure!(PROFILE_ID.is_match(name) && name != "default", "unsafe profile name");
+        let Some(home) = optional(Dir::open_exact(&self.home))? else {
+            ensure!(self.mount.is_none() && optional(self.home.symlink_metadata())?.is_none(), "missing hub");
+            return Ok(None);
+        };
+        let Some(profiles) = optional(home.sub_one("profiles".as_ref()))? else { return Ok(None) };
+        let Some(dir) = optional(profiles.sub_one(name.as_ref()))? else { return Ok(None) };
+        self.check_dir(&dir, name)?;
+        let path = dir.real_path()?.join("state.db");
+        if optional(path.symlink_metadata())?.is_some() {
+            file_id(&path)?;
+        }
+        check_journals(&path, false)?;
+        Ok(Some(dir))
+    }
+
+    fn profile(&self, name: &str) -> Result<Dir> {
+        self.existing(name)?.context("missing profile")
+    }
+
+    fn check_dir(&self, dir: &Dir, name: &str) -> Result<()> {
+        let path = self.home.join("profiles").join(name);
+        let id = dir_id(dir)?;
+        ensure!(
+            dir.real_path()? == path
+                && id == dir_id(&Dir::open_exact(&path)?)?
+                && !crate::profile_files::hands_off(&path)
+                && self.mount.is_none_or(|m| m.0 == id.0),
+            "profile replaced"
+        );
+        Ok(())
+    }
+
+    fn reserve(&self, name: &str) -> Result<Dir> {
+        let home = if self.mount.is_none() {
+            Dir::open_exact(self.home.parent().context("missing parent")?)?
+                .make_dirs(Path::new(self.home.file_name().context("missing hub")?), None)?
+        } else {
+            Dir::open_exact(&self.home)?
+        };
+        let profiles = home.make_dirs(Path::new("profiles"), None)?;
+        let device = dir_id(&profiles)?.0;
+        ensure!(self.mount.is_none_or(|m| m.0 == device), "profiles outside encrypted space");
+        if let Some(deleted) = optional(profiles.sub_one(".deleted".as_ref()))? {
+            ensure!(optional(deleted.stat(name.as_ref()))?.is_none(), "deleted profile");
+        }
+        profiles.mkdir(name.as_ref(), 0o700)?;
+        let dir = profiles.sub_one(name.as_ref())?;
+        self.check_dir(&dir, name)?;
+        Ok(dir)
+    }
+}
+
+fn making(dir: &Dir) -> Result<bool> {
+    Ok(optional(dir.stat(super::MAKING_MARK.as_ref()))?
+        .is_some_and(|s| s.kind == crate::beneath::Kind::File && s.nlink == 1))
 }
 
 fn active(db: &Connection) -> Result<i64> {
@@ -37,21 +196,33 @@ fn private(config: &Config, name: &str) -> bool {
 // A failed positive-generation creation must not fall through to the
 // unguarded resume path or delete a pre-existing or already registered file.
 pub(super) fn protected(config: &Config, name: &str) -> bool {
-    private(config, name) && !matches!(open(Path::new(&config.outbox.db_path)).and_then(|db| active(&db)), Ok(0))
+    private(config, name)
+        && !matches!(
+            Roots::resolve(config).and_then(|roots| {
+                let generation = active(&roots.open_bridge()?)?;
+                if generation == 0 {
+                    if let Some(dir) = roots.existing(name)? {
+                        ensure!(making(&dir)?, "unowned profile");
+                    }
+                }
+                Ok(generation)
+            }),
+            Ok(0)
+        )
 }
 
 pub(super) struct Creation {
-    bridge: (u64, u64),
+    roots: Roots,
     generation: i64,
     folder: PathBuf,
-    reserved: Option<(u64, u64)>,
+    reserved: Dir,
+    existing_state: Option<Id>,
 }
 
-fn eligible(config: &Config, agent: &AgentConfig, folder: &Path) -> bool {
+fn in_scope(config: &Config, agent: &AgentConfig, folder: &Path) -> bool {
     let name = &agent.name;
     PROFILE_ID.is_match(name)
         && name != "default"
-        && !config.agents.contains_key(name)
         && crate::profile_files::hands_off_home(config).is_none()
         && !crate::profile_files::hands_off(folder)
         && agent.space.is_none()
@@ -66,26 +237,35 @@ impl Creation {
         if !private(config, planned) {
             return Ok(None);
         }
-        let path = Path::new(&config.outbox.db_path);
-        let bridge = identity(path, false)?;
-        let generation = active(&open(path)?)?;
-        let root = PathBuf::from(install_home(config)).join("profiles");
-        let folder = root.join(planned);
-        let reserved = if generation > 0 {
-            ensure!(!resume && planned == agent.name && eligible(config, agent, &folder), "not a new private profile");
-            fs::create_dir_all(&root)?;
-            identity(&root, true)?;
-            ensure!(!root.join(".deleted").join(planned).try_exists()?, "deleted profile");
-            fs::create_dir(&folder)?;
-            Some(identity(&folder, true)?)
+        let roots = Roots::resolve(config)?;
+        let generation = active(&roots.open_bridge()?)?;
+        let folder = PathBuf::from(install_home(config)).join("profiles").join(planned);
+        ensure!(planned == agent.name && in_scope(config, agent, &folder), "not a private profile");
+        let reserved = if generation == 0 && resume {
+            match roots.existing(planned)? {
+                Some(dir) => {
+                    ensure!(config.agents.contains_key(planned) || making(&dir)?, "unowned profile");
+                    dir
+                }
+                None => roots.reserve(planned)?,
+            }
+        } else {
+            ensure!(!resume && !config.agents.contains_key(planned), "not a new private profile");
+            roots.reserve(planned)?
+        };
+        let state = reserved.real_path()?.join("state.db");
+        let existing_state = if resume && optional(state.symlink_metadata())?.is_some() {
+            let id = file_id(&state)?;
+            ensure_unmigrated(&checked_open(&state, id)?)?;
+            Some(id)
         } else {
             None
         };
-        Ok(Some(Self { bridge, generation, folder, reserved }))
+        Ok(Some(Self { roots, generation, folder, reserved, existing_state }))
     }
 
-    pub(super) fn migrated(&self) -> bool {
-        self.reserved.is_some()
+    fn migrated(&self) -> bool {
+        self.generation > 0
     }
 
     // No await while locked. The registry must commit BEFORE publishing the
@@ -97,37 +277,83 @@ impl Creation {
         publish: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let config = shared.get();
-        let path = Path::new(&config.outbox.db_path);
-        let mut bridge = open(path)?;
+        ensure!(Roots::resolve(&config)? == self.roots, "lab roots changed");
+        let mut bridge = self.roots.open_bridge()?;
         let tx = bridge.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let check = |db: &Connection| -> Result<()> {
-            ensure!(identity(path, false)? == self.bridge && active(db)? == self.generation, "lab generation changed");
+            let current = shared.get();
+            ensure!(
+                current.outbox.db_path == config.outbox.db_path
+                    && Roots::resolve(&current)? == self.roots
+                    && active(db)? == self.generation
+                    && private(&current, &agent.name)
+                    && in_scope(&current, agent, &self.folder),
+                "lab scope changed"
+            );
+            self.roots.check_dir(&self.reserved, &agent.name)?;
+            if self.migrated() {
+                ensure!(!current.agents.contains_key(&agent.name), "profile already published");
+            }
             Ok(())
         };
         check(&tx)?;
-        let Some(dir) = self.reserved else {
+        let dir = &self.reserved;
+        let state = dir.real_path()?.join("state.db");
+        if let Some(file) = self.existing_state {
+            // Only a generation-zero retry may reuse an existing state. Do
+            // not initialize or repair a file whose creator is no longer here.
+            let mut db = checked_open(&state, file)?;
+            let proof = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            ensure_unmigrated(&proof)?;
+            ensure!(
+                proof.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE title=? AND archived=0
+                AND hidden=0 AND parent_session_id IS NULL)",
+                    [crate::threads::LEGACY_MAIN_TITLE],
+                    |r| r.get::<_, bool>(0)
+                )?,
+                "missing Bot Chat"
+            );
+            check(&tx)?;
+            ensure!(file_id(&state)? == file, "profile replaced");
             return publish();
-        };
-        ensure!(
-            private(&config, &agent.name)
-                && eligible(&config, agent, &self.folder)
-                && identity(&self.folder, true)? == dir,
-            "profile scope changed"
-        );
-        let state = self.folder.join("state.db");
-        for suffix in ["-wal", "-shm", "-journal"] {
-            ensure!(!self.folder.join(format!("state.db{suffix}")).try_exists()?, "unexpected profile journal");
         }
-        let new = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&state)?;
-        let file = (new.metadata()?.dev(), new.metadata()?.ino());
+        check_journals(&state, true)?;
+        // Exclusive, descriptor-relative creation. Do not follow a replacement
+        // directory during the gap between reservation and schema installation.
+        let new = dir.create_new("state.db".as_ref())?;
+        let meta = new.metadata()?;
+        let file = (meta.dev(), meta.ino());
         let origin = uuid::Uuid::new_v4().simple().to_string();
-        register(&tx, &agent.name, &origin, self.generation)?;
-        let db = crate::agent_runtime::state_db::StateDb::open(&self.folder)?;
-        ensure!(!db.is_read_only() && identity(&state, false)? == file, "profile replaced");
-        let mut profile = open(&state)?;
-        initialize(&mut profile, &agent.name, &origin, self.generation)?;
-        ensure_rust_served(&config, agent, true)?;
+        if self.migrated() {
+            register(&tx, &agent.name, &origin, self.generation)?;
+        }
+        check(&tx)?;
+        let mut profile = checked_open(&state, file)?;
+        ensure!(new.metadata()?.len() == 0, "nonempty profile");
+        profile.pragma_update(None, "journal_mode", "WAL")?;
+        profile.pragma_update(None, "synchronous", "NORMAL")?;
+        StateDb::initialize_schema(&profile)?;
+        if self.migrated() {
+            initialize(&mut profile, &agent.name, &origin, self.generation)?;
+        }
+        let prof = crate::agent_runtime::profile::load_profile(&config, agent);
+        StateDb::insert_session(
+            &profile,
+            crate::threads::LEGACY_MAIN_TITLE,
+            &prof.hermes_profile_name,
+            Some(&prof.model.model),
+            false,
+            crate::hermes::TitleSource::Api,
+        )
+        .map_err(anyhow::Error::msg)?;
         let proof = profile.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !self.migrated() {
+            ensure_unmigrated(&proof)?;
+            check(&tx)?;
+            ensure!(file_id(&state)? == file, "profile replaced");
+            return publish();
+        }
         ensure!(active(&proof)? == self.generation && proof.query_row(
             "SELECT EXISTS(SELECT 1 FROM lab_profile_origin WHERE singleton=1 AND agent=? AND origin=? AND born=?)",
             params![agent.name, origin, self.generation], |r| r.get::<_,bool>(0))? && proof.query_row(
@@ -135,17 +361,12 @@ impl Creation {
              WHERE s.title=? AND s.archived=0 AND s.hidden=0 AND s.parent_session_id IS NULL)",
             [crate::threads::LEGACY_MAIN_TITLE], |r| r.get::<_,bool>(0))?, "missing tracked Bot Chat");
         check(&tx)?;
+        ensure!(file_id(&state)? == file, "profile replaced");
         tx.commit()?;
         let gate = bridge.transaction_with_behavior(TransactionBehavior::Immediate)?;
         check(&gate)?;
-        let current = shared.get();
         ensure!(
-            current.outbox.db_path == config.outbox.db_path
-                && private(&current, &agent.name)
-                && eligible(&current, agent, &self.folder)
-                && identity(&self.folder, true)? == dir
-                && identity(&state, false)? == file
-                && registered(&gate, &agent.name, &origin, self.generation)?,
+            file_id(&state)? == file && registered(&gate, &agent.name, &origin, self.generation)?,
             "lab registration changed"
         );
         // gate and proof only hold locks. All writes have already committed.
@@ -153,28 +374,38 @@ impl Creation {
     }
 }
 
+fn ensure_unmigrated(db: &Connection) -> Result<()> {
+    ensure!(
+        !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name IN
+                 ('lab_migration','lab_profile_origin','lab_repair_keys'))",
+            [],
+            |r| r.get::<_, bool>(0)
+        )?,
+        "unexpected migrated profile"
+    );
+    Ok(())
+}
+
 // A pending welcome may outlive both the creator and its SQLite locks.
 // Never initialize a database here. In particular, keep the mark and the
 // pending welcome during maintenance or if a different profile was restored.
 pub(super) fn finish_published(config: &Config, agent: &AgentConfig) -> Result<()> {
-    let dir = super::profile_folder(config, agent);
-    let path = dir.join("state.db");
-    let file = identity(&path, false)?;
-    let mut bridge = open(Path::new(&config.outbox.db_path))?;
+    let roots = Roots::resolve(config)?;
+    let folder = PathBuf::from(install_home(config)).join("profiles").join(&agent.name);
+    ensure!(private(config, &agent.name) && in_scope(config, agent, &folder), "profile scope changed");
+    let dir = roots.profile(&agent.name)?;
+    let path = dir.real_path()?.join("state.db");
+    let file = file_id(&path)?;
+    let mut bridge = roots.open_bridge()?;
     let gate = bridge.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let generation = active(&gate)?;
-    let mut profile = open(&path)?;
+    ensure!(Roots::resolve(config)? == roots, "lab roots changed");
+    roots.check_dir(&dir, &agent.name)?;
+    let mut profile = checked_open(&path, file)?;
     let proof = profile.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if generation == 0 {
-        ensure!(
-            !proof.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name IN
-                 ('lab_migration','lab_profile_origin','lab_repair_keys'))",
-                [],
-                |r| r.get::<_, bool>(0)
-            )?,
-            "unexpected migrated profile"
-        );
+        ensure_unmigrated(&proof)?;
     } else {
         ensure!(active(&proof)? == generation, "inactive profile");
         let (origin, born): (String, i64) = proof.query_row(
@@ -193,8 +424,13 @@ pub(super) fn finish_published(config: &Config, agent: &AgentConfig) -> Result<(
         )?;
         ensure!(known, "profile registration changed");
     }
-    ensure!(identity(&path, false)? == file, "profile replaced");
-    let _ = fs::remove_file(dir.join(super::MAKING_MARK));
+    ensure!(Roots::resolve(config)? == roots && file_id(&path)? == file, "profile replaced");
+    roots.check_dir(&dir, &agent.name)?;
+    if let Err(e) = dir.unlink(super::MAKING_MARK.as_ref()) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(e.into());
+        }
+    }
     Ok(())
 }
 
@@ -295,7 +531,7 @@ fn track(db: &Connection, table: &str, generation: i64) -> Result<()> {
 
 #[cfg(test)]
 pub(super) fn migrate_form_fixture(config: &Config) {
-    let bridge = open(Path::new(&config.outbox.db_path)).unwrap();
+    let bridge = Roots::resolve(config).unwrap().open_bridge().unwrap();
     bridge
         .execute_batch(
             "UPDATE lab_migration SET generation=7;
@@ -309,7 +545,12 @@ pub(super) fn migrate_form_fixture(config: &Config) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agents_admin::{hub_agent, publish_profile};
+    use crate::agents_admin::{ensure_rust_served, hub_agent, publish_profile};
+
+    fn open_profile(cfg: &Config, name: &str) -> Result<Connection> {
+        let path = Roots::resolve(cfg)?.profile(name)?.real_path()?.join("state.db");
+        checked_open(&path, file_id(&path)?)
+    }
 
     fn place(root: &Path) -> (Config, AgentConfig, Connection) {
         assert!(crate::threads::lab::enabled());
@@ -344,11 +585,14 @@ mod tests {
         let shared = SharedConfig::new(cfg.clone());
         let ticket = Creation::begin(&cfg, &agent, "lilas", false).unwrap().unwrap();
         assert!(!ticket.migrated());
-        ensure_rust_served(&cfg, &agent, true).unwrap();
-        let profile = open(&ticket.folder.join("state.db")).unwrap();
+        assert!(!ticket.folder.join("state.db").exists());
         ticket.publish(&shared, &agent, || publish_profile(&shared, &agent)).unwrap();
+        let profile = open_profile(&cfg, &agent.name).unwrap();
         assert!(active(&profile).is_err());
         assert!(shared.get().agents.contains_key("lilas"));
+        let retry = Creation::begin(&shared.get(), &agent, "lilas", true).unwrap().unwrap();
+        retry.publish(&shared, &agent, || Ok(())).unwrap();
+        assert_eq!(profile.query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     }
 
     #[test]
@@ -358,11 +602,10 @@ mod tests {
         let (cfg, agent, db) = place(temp.path());
         let shared = SharedConfig::new(cfg.clone());
         let ticket = Creation::begin(&cfg, &agent, "lilas", false).unwrap().unwrap();
-        let path = ticket.folder.join("state.db");
         assert!(!shared.get().agents.contains_key("lilas"));
         ticket.publish(&shared, &agent, || publish_profile(&shared, &agent)).unwrap();
         assert!(shared.get().agents.contains_key("lilas"));
-        let profile = open(&path).unwrap();
+        let profile = open_profile(&cfg, &agent.name).unwrap();
         let origin: String = profile.query_row("SELECT origin FROM lab_profile_origin", [], |r| r.get(0)).unwrap();
         assert!(registered(&db, "lilas", &origin, 7).unwrap());
         ensure_rust_served(&cfg, &agent, true).unwrap();
@@ -408,7 +651,7 @@ mod tests {
         assert!(Creation::begin(&cfg, &agent, "lilas", true).is_err());
         assert!(!folder.exists());
         crate::agent_runtime::state_db::StateDb::open(&folder).unwrap();
-        let profile = open(&folder.join("state.db")).unwrap();
+        let profile = open_profile(&cfg, &agent.name).unwrap();
         profile
             .execute_batch(
                 "CREATE TRIGGER reject_session BEFORE INSERT ON sessions
@@ -418,5 +661,251 @@ mod tests {
         assert!(Creation::begin(&cfg, &agent, "lilas", false).is_err());
         assert!(ensure_rust_served(&cfg, &agent, true).is_err());
         assert!(active(&profile).is_err());
+    }
+
+    fn publish(cfg: &Config, agent: &AgentConfig) -> Result<()> {
+        let shared = SharedConfig::new(cfg.clone());
+        let ticket = Creation::begin(cfg, agent, &agent.name, false)?.unwrap();
+        ticket.publish(&shared, agent, || publish_profile(&shared, agent))
+    }
+
+    #[test]
+    #[ignore = "Linux, BIP_TEST_PROFILE_ORIGINS contains both migrated synthetic copies"]
+    fn linked_origins_create_and_finish_on_both_imports() {
+        let Some(sources) = std::env::var_os("BIP_TEST_PROFILE_ORIGINS") else { return };
+        for version in ["1", "6"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let data = root.join("real/account");
+            fs::create_dir_all(&data).unwrap();
+            std::os::unix::fs::symlink(root.join("real"), root.join("linked")).unwrap();
+            let alias = root.join("linked/account");
+            fs::copy(Path::new(&sources).join(version), data.join("bridge.db")).unwrap();
+            let mut cfg = Config::with_key("test");
+            cfg.hermes.home = alias.join("home").display().to_string();
+            cfg.hermes.rust_agent = true;
+            cfg.hermes.hub_url = "http://127.0.0.1:1".into();
+            cfg.outbox.db_path = alias.join("bridge.db").display().to_string();
+            let _store = crate::store::Store::open(&cfg.outbox.db_path).unwrap();
+            let agent = hub_agent(&cfg, "lilas", "Lilas", "key");
+            publish(&cfg, &agent).unwrap();
+            let mark = data.join("home/profiles/lilas").join(super::super::MAKING_MARK);
+            fs::write(&mark, "pending").unwrap();
+            finish_published(&cfg, &agent).unwrap();
+            assert!(!mark.exists());
+            let state = open_profile(&cfg, &agent.name).unwrap();
+            assert_eq!(active(&state).unwrap(), 1);
+            assert_eq!(state.query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+            println!("0.23.{version} active g1, registered and resumed");
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
+    fn linked_ancestors_create_and_resume_but_never_follow_profile_links() {
+        use std::os::unix::fs::symlink;
+        for (outbox, home) in [(true, false), (false, true), (true, true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let real = root.join("real/account");
+            fs::create_dir_all(&real).unwrap();
+            symlink(root.join("real"), root.join("alias")).unwrap();
+            let alias = root.join("alias/account");
+            let (mut cfg, _, _db) = place(&real);
+            if outbox {
+                cfg.outbox.db_path = alias.join("bridge.db").display().to_string();
+            }
+            if home {
+                cfg.hermes.home = alias.join("home").display().to_string();
+            }
+            let agent = hub_agent(&cfg, "lilas", "Lilas", "key");
+            publish(&cfg, &agent).unwrap();
+            let folder = real.join("home/profiles/lilas");
+            let mark = folder.join(super::super::MAKING_MARK);
+            fs::write(&mark, "pending").unwrap();
+            let rose = hub_agent(&cfg, "rose", "Rose", "other");
+            publish(&cfg, &rose).unwrap();
+            let state = folder.join("state.db");
+            let saved = folder.join("saved");
+            let db = open_profile(&cfg, &agent.name).unwrap();
+            db.execute_batch("UPDATE lab_migration SET generation=6").unwrap();
+            assert!(finish_published(&cfg, &agent).is_err());
+            assert!(mark.is_file());
+            db.execute_batch("UPDATE lab_migration SET generation=7").unwrap();
+            drop(db);
+            fs::rename(&state, &saved).unwrap();
+            for target in [&saved, &real.join("home/profiles/rose/state.db")] {
+                symlink(target, &state).unwrap();
+                assert!(finish_published(&cfg, &agent).is_err());
+                fs::remove_file(&state).unwrap();
+                fs::hard_link(target, &state).unwrap();
+                assert!(finish_published(&cfg, &agent).is_err());
+                fs::remove_file(&state).unwrap();
+                fs::copy(target, &state).unwrap();
+                if target != &saved {
+                    assert!(finish_published(&cfg, &agent).is_err());
+                }
+                fs::remove_file(&state).unwrap();
+                assert!(mark.is_file());
+            }
+            fs::rename(saved, &state).unwrap();
+            let away = root.join("away");
+            fs::rename(&folder, &away).unwrap();
+            symlink(&away, &folder).unwrap();
+            assert!(finish_published(&cfg, &agent).is_err());
+            assert!(mark.is_file());
+            fs::remove_file(&folder).unwrap();
+            fs::rename(away, &folder).unwrap();
+            finish_published(&cfg, &agent).unwrap();
+            assert!(!mark.exists());
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
+    fn missing_bridge_is_never_bootstrapped_by_creation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, agent, db) = place(tmp.path());
+        drop(db);
+        let path = Path::new(&cfg.outbox.db_path);
+        fs::remove_file(path).unwrap();
+        assert!(protected(&cfg, "lilas"));
+        assert!(Creation::begin(&cfg, &agent, "lilas", false).is_err());
+        assert!(!path.exists() && !Path::new(&cfg.hermes.home).join("profiles").exists());
+        let _store = crate::store::Store::open(&cfg.outbox.db_path).unwrap();
+        assert!(!protected(&cfg, "lilas"));
+        assert!(!Creation::begin(&cfg, &agent, "lilas", false).unwrap().unwrap().migrated());
+    }
+
+    #[test]
+    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
+    fn reject_replaced_anchors_and_unsafe_files() {
+        use std::os::unix::fs::symlink;
+        for fault in ["bridge", "hard", "link", "profiles", "folder", "journal", "retarget", "personal"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let (mut cfg, agent, db) = place(&root);
+            let profiles = root.join("home/profiles");
+            let folder = profiles.join("lilas");
+            let outside = root.join("personal");
+            fs::create_dir(&outside).unwrap();
+            let path = root.join("bridge.db");
+            if fault == "personal" {
+                cfg.hermes.coexist_hermes = true;
+            }
+            if fault == "profiles" {
+                fs::create_dir_all(profiles.parent().unwrap()).unwrap();
+                symlink(&outside, &profiles).unwrap();
+            }
+            if fault == "hard" {
+                fs::hard_link(&path, root.join("hard")).unwrap();
+            }
+            if fault == "link" {
+                fs::rename(&path, root.join("real.db")).unwrap();
+                symlink(root.join("real.db"), &path).unwrap();
+            }
+            if matches!(fault, "hard" | "link" | "profiles" | "personal") {
+                assert!(Creation::begin(&cfg, &agent, "lilas", false).is_err());
+                assert!(!folder.exists());
+            } else {
+                let ticket = Creation::begin(&cfg, &agent, "lilas", false).unwrap().unwrap();
+                match fault {
+                    "bridge" => {
+                        fs::rename(&path, root.join("old")).unwrap();
+                        fs::copy(root.join("old"), &path).unwrap();
+                    }
+                    "folder" => {
+                        fs::rename(&folder, root.join("old")).unwrap();
+                        fs::create_dir(&folder).unwrap();
+                    }
+                    "journal" => symlink(outside.join("missing"), folder.join("state.db-wal")).unwrap(),
+                    "retarget" => {
+                        fs::rename(&profiles, root.join("old")).unwrap();
+                        symlink(root.join("old"), &profiles).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                let shared = SharedConfig::new(cfg);
+                assert!(ticket.publish(&shared, &agent, || panic!("unsafe publication")).is_err());
+                assert!(!folder.join("state.db").exists());
+            }
+            assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+            assert_eq!(db.query_row("SELECT count(*) FROM lab_repair_keys", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
+    fn encrypted_profile_requires_live_mount_and_exact_destinations() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let space = root.join("space");
+        if std::env::var_os("BIP_TEST_PROFILE_CHILD").is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", std::thread::current().name().unwrap()])
+                .env("BIP_TEST_PROFILE_CHILD", "1")
+                .env(crate::space::DIR_ENV, &space)
+                .env(crate::space::FAKE_ENV, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            return;
+        }
+        let space = crate::space::default_dir();
+        assert!(space.starts_with(std::env::temp_dir().canonicalize().unwrap()));
+        let mount = space.join("open");
+        let data = mount.join("data");
+        let home = mount.join("hermes");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir(&home).unwrap();
+        let alias = root.join("hub");
+        symlink(&home, &alias).unwrap();
+        let (mut cfg, _, _db) = place(&data);
+        cfg.hermes.home = alias.display().to_string();
+        let agent = hub_agent(&cfg, "lilas", "Lilas", "key");
+        let marker = mount.join(crate::space::MARKER);
+        let settings = space.join("space.json");
+        fs::write(&settings, r#"{"enabled":true,"backend":"fake"}"#).unwrap();
+        assert!(Creation::begin(&cfg, &agent, "lilas", false).is_err());
+        assert!(!home.join("profiles").exists());
+        fs::write(&marker, "open").unwrap();
+        fs::write(&settings, r#"{"enabled":true,"backend":"gocryptfs"}"#).unwrap();
+        assert!(Creation::begin(&cfg, &agent, "lilas", false).is_err());
+        fs::write(&settings, r#"{"enabled":true,"backend":"fake"}"#).unwrap();
+        symlink(&data, root.join("outbox")).unwrap();
+        cfg.outbox.db_path = root.join("outbox/bridge.db").display().to_string();
+        publish(&cfg, &agent).unwrap();
+        let mark = home.join("profiles/lilas").join(super::super::MAKING_MARK);
+        fs::write(&mark, "pending").unwrap();
+        let rose = hub_agent(&cfg, "rose", "Rose", "other");
+        let ticket = Creation::begin(&cfg, &rose, "rose", false).unwrap().unwrap();
+        fs::remove_file(&marker).unwrap();
+        assert!(ticket.publish(&SharedConfig::new(cfg.clone()), &rose, || panic!("closed")).is_err());
+        assert!(!home.join("profiles/rose/state.db").exists());
+        assert!(finish_published(&cfg, &agent).is_err());
+        fs::write(&marker, "open").unwrap();
+        fs::write(space.join("locked.json"), "{}").unwrap();
+        assert!(finish_published(&cfg, &agent).is_err());
+        fs::remove_file(space.join("locked.json")).unwrap();
+        fs::remove_file(&alias).unwrap();
+        symlink(&root, &alias).unwrap();
+        assert!(Creation::begin(&cfg, &agent, "lilas", false).is_err());
+        assert!(!root.join("profiles").exists());
+        fs::remove_file(&alias).unwrap();
+        symlink(&home, &alias).unwrap();
+        let mut clear = cfg.clone();
+        let (other, _, _clear_db) = place(&root);
+        clear.outbox.db_path = other.outbox.db_path;
+        let mint = hub_agent(&clear, "mint", "Mint", "other");
+        assert!(Creation::begin(&clear, &mint, "mint", false).is_err());
+        assert!(!home.join("profiles/mint").exists());
+        assert!(mark.exists());
+        finish_published(&cfg, &agent).unwrap();
+        assert!(!mark.exists());
     }
 }

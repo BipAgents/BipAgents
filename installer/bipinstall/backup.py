@@ -291,6 +291,8 @@ def _staged(path: Path, stage: Path, seen: Dict[str, List[int]], attempt: bool =
     when the database hasn't changed since (its browser's other databases are locked: not tried)."""
     from .moving import COPIED, LOCKED, sqlite_backup
     target = stage / "sqlite" / str(path).lstrip("/")
+    if not target.parent.resolve().is_relative_to(stage.resolve()) or target.is_symlink():
+        raise BackupError("Database outside the backup staging folder.")
     signature = _signature(path)
     if target.exists() and seen.get(str(path)) == signature:
         return target, False
@@ -594,6 +596,7 @@ def one_at_a_time(base: Path, wait: float, server: Optional[Path] = None) -> Ite
     decides)."""
     server = SERVER_LOCK if server is None else server
     until = time.monotonic() + wait
+    _check_staging(base, OWN_LOCK)
     own = base / OWN_LOCK
     own.parent.mkdir(parents=True, exist_ok=True)
     fds = [os.open(own, os.O_RDWR | os.O_CREAT, 0o600)]
@@ -618,6 +621,7 @@ def check(base: Optional[Path] = None, config: Optional[Path] = None, now: Optio
     backup wrote). Says nothing, does nothing, on a place without backups or not paired yet."""
     from . import moving
     base = base or home()
+    _check_staging(base, STAGE)
     data = settings(base)
     if not data.get("url") or not data.get("token") or not data.get("password"):
         return {"backup": False, "why": "no backups set up here"}
@@ -680,10 +684,53 @@ def _short(text: str) -> str:
     return (lines[-1] if lines else "no output")[:300]
 
 
+def _check_staging(base: Path, folder: Path) -> Optional[Path]:
+    """Old plans could omit state before the first backup. Refuse an unprotected
+    stage without trying to move live files. Plain and vault-only places return None."""
+    from . import space
+    root = vault_keys.space_dir(base)
+    settings_file = root / "space.json"
+    mount = root / "open"
+    marker = mount / space.MARKER
+
+    def present(path: Path) -> bool:
+        try:
+            path.lstat()  # a dangling link is not evidence that the file is absent
+        except FileNotFoundError:
+            return False
+        return True
+
+    try:
+        if root.is_symlink() or mount.is_symlink() or present(root / "locked.json"):
+            raise ValueError
+        enabled = False
+        if present(settings_file):
+            if settings_file.is_symlink() or not settings_file.is_file():
+                raise ValueError
+            enabled = json.loads(settings_file.read_text(encoding="utf-8"))["enabled"]
+        if enabled is False:
+            # Like private_temp::protected_root, distinguish a completed rollback
+            # or vault-only install from an interrupted switch.
+            if any(present(path) for path in (root / "cipher", root / "share", marker)):
+                raise ValueError
+            return None
+        state = mount / "state"
+        if (enabled is not True or marker.is_symlink() or not marker.is_file()
+                or state.is_symlink() or not state.is_dir()
+                or (base / folder.parent).resolve(strict=True) != state.resolve(strict=True)
+                or (base / folder).is_symlink()
+                or (folder == STAGE and any((base / STAGE / child).is_symlink() for child in ("sqlite", "volumes")))):
+            raise ValueError
+        return mount
+    except (OSError, RuntimeError, TypeError, KeyError, ValueError) as exc:
+        raise BackupError("Cannot verify the encrypted space for backup or restore staging.") from exc
+
+
 def run(base: Optional[Path] = None, config: Optional[Path] = None, now: Optional[float] = None) -> Dict:
     """One backup (and the history thinned once a day). Returns the state written."""
     from . import moving
     base = base or home()
+    _check_staging(base, STAGE)
     data = settings(base)
     state_path = base / STATE
     state = read_json(state_path)
@@ -884,6 +931,7 @@ def progress(base: Path, step: int, done: bool = False, error: Optional[str] = N
 def fetch(base: Path, key: str) -> Path:
     """The last backup, into a folder of this account, with the key the phone gave back. The key becomes this
     place's (its backups go on into the same repository)."""
+    mount = _check_staging(base, RESTORE_TMP)
     data = dict(settings(base), password=key)
     if not data.get("url"):
         raise BackupError("this place has no backups set up")
@@ -895,13 +943,24 @@ def fetch(base: Path, key: str) -> Path:
                           else "the backups can't be reached: " + _short(opened.stderr))
     restic(["unlock"], env, timeout=120)   # locks the dead server left behind
     target = base / RESTORE_TMP
+    import shutil
     if target.exists():
-        import shutil
         shutil.rmtree(target)
     target.mkdir(parents=True)
     got = restic(["restore", "latest", "--host", HOST, "--target", str(target)], env)
     if got.returncode != 0:
         raise BackupError("the last backup couldn't be fetched: " + _short(got.stderr))
+    if mount is not None:
+        # Refuse incompatible layouts before changing the local password or
+        # stopping services. put_back checks again at the actual copy boundary.
+        from . import moving
+        try:
+            info, _ = _manifest(target)
+            destination = moving.Target(home=base, repo=moving.REPO, tailnet_name=None, lan_address=None)
+            _restore_space_roots(base, mount, info, destination, target)
+        except Exception:
+            shutil.rmtree(target, ignore_errors=True)
+            raise
     set_password(key, base)
     return target
 
@@ -1023,16 +1082,87 @@ def fresh_state(base: Path) -> Dict:
             "ports": moving.read_inventory(config, base).ports(), "backup": settings(base)}
 
 
+def _space_folder(mount: Path, name: str, link: Path) -> Path:
+    """Only the top-level links installed by space.rs may redirect a restore.
+    Never pass an arbitrary link to _copy or change its handling of child links."""
+    folder = mount / name
+    if (folder.is_symlink() or not folder.is_dir() or not link.is_symlink()
+            or not link.is_dir() or link.resolve(strict=True) != folder.resolve(strict=True)):
+        raise BackupError("Unexpected folder layout in the encrypted space.")
+    return folder
+
+
+def _bridge_root_matches(inv, expected: Path) -> bool:
+    """Config::data_dir is the parent of outbox.db_path, even with an explicit
+    data_dir. Inventory.roots does not add a root for a nested database."""
+    outbox = inv.toml.get("outbox", {})
+    if inv.data_dir != expected or not isinstance(outbox, dict) or "$" in str(expected):
+        return False
+    if "db_path" not in outbox:
+        return True
+    db = outbox["db_path"]
+    # Hosted paths must survive the home rewrite without env or cwd expansion.
+    return (isinstance(db, str) and "$" not in db and Path(db).parent == expected
+            and Path(db).name not in ("", "..") and str(Path(db)) == db)
+
+
+def _restore_space_roots(base: Path, mount: Path, info: Dict, target, fetched: Path) -> Dict[Path, Path]:
+    """Cold copy between matching hosted layouts only. Check the entire mapping
+    before replacing any file. The target needs its own enrolment to reopen."""
+    from . import moving
+    roots = info["roots"]
+    current = moving.read_inventory(base / CONFIG_DIR / "bridge.toml", base)
+    if (not _bridge_root_matches(current, mount / "data") or current.hermes_home != base / ".hermes"
+            or current.toml.get("cloud") is not True or current.toml.get("hermes", {}).get("coexist_hermes")
+            or (base / CONFIG_DIR / "existing-hermes.json").exists()):
+        raise BackupError("Unexpected target settings for the encrypted space.")
+    expected = {"hermes": base / ".hermes", "config": base / CONFIG_DIR, "data": mount / "data"}
+    if not expected.keys() <= roots.keys() or roots.keys() - expected.keys() - {"space-keyservice"}:
+        raise BackupError("Unsupported backup roots for the encrypted space.")
+    mapped = {}
+    for name, dst in expected.items():
+        src = _inside(fetched, roots[name])
+        if (moving.rehome(roots[name], info, target) != dst or src.is_symlink()
+                or (src.exists() and not src.is_dir())):
+            raise BackupError("Backup layout does not match the encrypted space.")
+        mapped[dst] = dst if name == "data" else _space_folder(mount, name, dst)
+    if (mount / "data").is_symlink() or not (mount / "data").is_dir():
+        raise BackupError("Missing data folder in the encrypted space.")
+    # settle() will rewrite this file and clean the managed Hermes home it names.
+    # An unverified or personal profile must never become that target.
+    config = _inside(fetched, roots["config"]) / "bridge.toml"
+    if config.is_symlink() or not config.is_file():
+        raise BackupError("Missing configuration for the encrypted space.")
+    inv = moving.read_inventory(config, Path(info["source"]["home"]))
+    if (inv.toml.get("cloud") is not True or inv.toml.get("hermes", {}).get("coexist_hermes")
+            or (config.parent / "existing-hermes.json").exists()
+            or inv.hermes_home != Path(roots["hermes"]) or not _bridge_root_matches(inv, Path(roots["data"]))):
+        raise BackupError("Backup settings do not match the encrypted space.")
+    # With a sealed source, the vault needs its own service. Substituting it
+    # would strand the target space on reboot. No key transfer here.
+    if vault_keys.sealed(_inside(fetched, roots["data"])):
+        raise BackupError("Cannot restore a sealed vault over an encrypted space.")
+    if "space-keyservice" in roots:
+        if moving.rehome(roots["space-keyservice"], info, target) != mount.parent / "keyservice.json":
+            raise BackupError("Unexpected key service path for the encrypted space.")
+        del roots["space-keyservice"]  # neither copy nor rewrite the target's service in settle()
+    return mapped
+
+
 def put_back(fetched: Path, base: Path, repo: Path, address: Optional[str]) -> Dict:
     """The backup's files in this account, over the fresh install, then its settings moved to this place: home and
     local ports (each port once: two blocks may overlap); this place's own door, address, browser ports, setup files
     and backup token stay as the fresh install made them. Returns the backup's manifest."""
-    from . import moving
+    from . import moving, space
+    mount = _check_staging(base, RESTORE_TMP)
     info, stage = _manifest(fetched)
     fresh = fresh_state(base)
     target = moving.Target(home=base, repo=repo, tailnet_name=None, lan_address=address)
     binaries = moving.own_binaries(base)
     data_dir = moving.read_inventory(base / CONFIG_DIR / "bridge.toml", base).data_dir
+    destinations = {}
+    if mount is not None:
+        destinations = _restore_space_roots(base, mount, info, target, fetched)
     fresh_sealed = vault_keys.sealed(data_dir)
     came = info["roots"].get("data")
     backup_data = _inside(fetched, came) if came else None
@@ -1040,13 +1170,18 @@ def put_back(fetched: Path, base: Path, repo: Path, address: Optional[str]) -> D
     def own(dst: Path) -> bool:
         """This server's own: its bridge binaries (a backup from before 19/11 holds the dead place's), what the
         bridge derives again in its data folder."""
+        # The installer reads keys.json on the next enable. It belongs to
+        # this account just like the active space/keyservice.json.
+        if mount is not None and dst == mount / "config" / space.KEYS.name:
+            return True
         parts = moving._relative(dst, data_dir)
         return moving._relative(dst, binaries) is not None or bool(parts and parts[0] in moving.DATA_SKIP)
 
     for old in info["roots"].values():
         source = _inside(fetched, old)
         if source.exists() or source.is_symlink():
-            _copy(source, moving.rehome(old, info, target), own)
+            dst = moving.rehome(old, info, target)
+            _copy(source, destinations.get(dst, dst), own)
     if backup_data is not None:
         info["reseal"] = vault_layout(backup_data, moving.rehome(came, info, target), fresh_sealed, base)
     sqlite_root = _inside(fetched, info.get("stage") or str(stage)) / "sqlite"
@@ -1055,6 +1190,14 @@ def put_back(fetched: Path, base: Path, repo: Path, address: Optional[str]) -> D
             if not copy.is_file():
                 continue
             dest = moving.rehome("/" + str(copy.relative_to(sqlite_root)), info, target)
+            if mount is not None:
+                # The SQLite copies are stored separately from the root trees.
+                # A nested link must not send a database or its journals outside.
+                parent = dest.parent.resolve()
+                if (parent / dest.name).is_relative_to(mount / "config" / space.KEYS.name):
+                    raise BackupError("Unexpected enrolment database in the encrypted space.")
+                if copy.is_symlink() or not any(parent.is_relative_to(dst.resolve()) for dst in destinations.values()):
+                    raise BackupError("Database outside the encrypted space.")
             for sidecar in ("-wal", "-shm", "-journal"):
                 dest.with_name(dest.name + sidecar).unlink(missing_ok=True)
             _copy(copy, dest)
@@ -1067,7 +1210,7 @@ def put_back(fetched: Path, base: Path, repo: Path, address: Optional[str]) -> D
         for tar in exported.glob(f"*{volumes.SUFFIX}"):
             _copy(tar, staged / tar.name)
         info["volumes_restored"] = moving.import_volumes(base)
-    settle(info, base, repo, address, fresh)
+    settle(info, base, repo, address, fresh, mount=mount)
     return info
 
 
@@ -1076,11 +1219,12 @@ def vault_layout(came: Path, data: Path, fresh_sealed: bool, base: Path) -> bool
     return vault_keys.files_came(came, data, fresh_sealed, base)
 
 
-def settle(info: Dict, base: Path, repo: Path, address: Optional[str], fresh: Dict) -> None:
+def settle(info: Dict, base: Path, repo: Path, address: Optional[str], fresh: Dict,
+           *, mount: Optional[Path] = None) -> None:
     """Once another place's files are here (a restore, a planned move): its settings moved to this place (home,
     local ports: first to marks, then to this place's, each port once), this place's own values (`fresh_state`) put
     back, the person's backup key kept with this seat's token."""
-    from . import bridgeconf, moving
+    from . import bridgeconf, moving, space
     import re
     import tomllib
     config = base / ".config" / "bipagents" / "bridge.toml"
@@ -1092,14 +1236,23 @@ def settle(info: Dict, base: Path, repo: Path, address: Optional[str], fresh: Di
                if k in info["ports"] and int(info["ports"][k]) != int(new_ports[k])}
     roots = [moving.rehome(path, info, target) for path in info["roots"].values()]
     marks = {old: f"BIPAGENTSPORT{i}X" for i, old in enumerate(mapping)}   # first to marks, then to the new ports
-    moving.rewrite(moving.settings_files(roots), moving.replacements(info, moving.Target(
+    settings_paths = moving.settings_files(roots)
+    if mount is not None:
+        settings_paths = (path for path in settings_paths if path != base / space.KEYS)
+    moving.rewrite(settings_paths, moving.replacements(info, moving.Target(
         home=base, repo=repo, tailnet_name=None, lan_address=address, ports=marks)),
         [(re.compile(re.escape(mark)), str(mapping[old])) for old, mark in marks.items()])
     moving.adjust_bridge(config, info, target, old_toml)
     # Nothing that would run outside the sandbox comes back (an import made before 27/11 kept a profile's code:
     # profile_guard.py); said in the journal.
     from . import profile_guard
-    for folder, out in profile_guard.own_code(moving.read_inventory(config, base).hermes_home, base).items():
+    restored = moving.read_inventory(config, base)
+    # TOML escapes can defeat the textual home substitution. Re-read the actual
+    # result before touching a profile or allowing the bridge to reopen it.
+    if mount is not None and (restored.hermes_home != base / ".hermes"
+                              or not _bridge_root_matches(restored, mount / "data")):
+        raise BackupError("Restored settings do not match the encrypted space.")
+    for folder, out in profile_guard.own_code(restored.hermes_home, base).items():
         print(f"bipinstall: taken out of {folder}: {', '.join(out)}", file=sys.stderr)
 
     stuck = []
@@ -1152,6 +1305,7 @@ def _fresh_folders(base: Path) -> Dict[str, Path]:
 def keep_fresh(base: Path) -> None:
     """The fresh folders kept aside (written whole, then renamed: the copy is complete or absent)."""
     import shutil
+    _check_staging(base, FRESH_COPY)
     kept = base / FRESH_COPY
     if kept.exists():
         return
@@ -1175,12 +1329,17 @@ def back_to_fresh(base: Path) -> bool:
     """A restore that failed (or was killed: the next try calls it first): the fresh folders as they were, what the
     backup brought there removed. False when nothing was kept (no restore started putting files back)."""
     import shutil
+    mount = _check_staging(base, FRESH_COPY)
     kept = base / FRESH_COPY
     if not (kept / WHERE).is_file():
         shutil.rmtree(kept, ignore_errors=True)   # a copy never finished: the files hadn't come yet
         return False
     for name, place in read_json(kept / WHERE).items():
         folder, copy = Path(place), kept / name
+        if mount is not None and name == "config":
+            if folder != base / CONFIG_DIR or copy.is_symlink() or not copy.is_dir():
+                raise BackupError("Unexpected recovery folder in the encrypted space.")
+            folder = _space_folder(mount, "config", folder)
         live = _live if name == "config" else (lambda rel: False)
         for path in sorted(folder.rglob("*") if folder.is_dir() else [], key=lambda p: len(p.parts), reverse=True):
             rel = path.relative_to(folder)   # children first

@@ -1315,7 +1315,7 @@ async fn make_with_settings(
     let prepared = started.elapsed();
     let rust_mode = crate::agent_runtime::is_enabled(Some(&shared.get()), &agent.name);
     if rust_mode {
-        if !creation.as_ref().is_some_and(lab_profile::Creation::migrated) {
+        if creation.is_none() {
             ensure_rust_served(&shared.get(), &agent, true)?;
         }
     } else {
@@ -1370,7 +1370,7 @@ pub async fn make_profiles(
             let creation = ready?;
             let cfg = shared.get();
             if crate::agent_runtime::is_enabled(Some(&cfg), &agent.name) {
-                if !creation.as_ref().is_some_and(lab_profile::Creation::migrated) {
+                if creation.is_none() {
                     ensure_rust_served(&cfg, agent, true)?;
                 }
             } else {
