@@ -1484,3 +1484,36 @@ impl StateDb {
         !self.needs_llm_title(session_id)
     }
 }
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+
+    fn level(conn: &Connection) -> i64 {
+        conn.query_row("PRAGMA synchronous", [], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn durability_profile_reopens_and_guards() {
+        let home = tempfile::tempdir().unwrap();
+        let db = StateDb::open(home.path()).unwrap();
+        let expected = if crate::threads::lab::enabled() { 2 } else { 1 };
+        let pinned = db.conn().unwrap();
+        assert_eq!(level(&pinned), expected, "profile writer synchronous");
+        pinned.execute_batch("PRAGMA synchronous=OFF").unwrap();
+        for _ in 0..2 {
+            let reopened = StateDb::open(home.path()).unwrap();
+            assert_eq!(level(&reopened.conn().unwrap()), expected);
+            assert_eq!(level(&reopened.clone().conn().unwrap()), expected);
+        }
+        assert_eq!(level(&pinned), 0);
+        pinned.execute_batch("PRAGMA user_version=99999").unwrap();
+        let future = StateDb::open(home.path()).unwrap();
+        assert!(future.is_read_only() && future.conn().is_err());
+        assert!(future.read_conn().unwrap().execute("DELETE FROM sessions", []).is_err());
+
+        let personal = tempfile::tempdir().unwrap();
+        crate::profile_files::set_hands_off(Some(personal.path().to_owned()));
+        assert_eq!(level(&StateDb::open(personal.path()).unwrap().conn().unwrap()), 1);
+    }
+}

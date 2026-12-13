@@ -845,3 +845,27 @@ mod tests {
         store.close();
     }
 }
+
+#[tokio::test]
+async fn durability_store_rejects_downgraded_writer() {
+    if !crate::threads::lab::enabled() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bridge.db");
+    for _ in 0..2 {
+        let db = Store::open(path.to_str().unwrap()).unwrap();
+        let level: i64 = db.lab_transaction(|tx| {
+            Ok(tx.query_row("PRAGMA synchronous", [], |row| row.get(0))?)
+        }).await.unwrap();
+        assert_eq!(level, 2);
+        db.run("PRAGMA synchronous=NORMAL", vec![]).await.unwrap();
+        let write = db.lab_transaction(|tx| {
+            tx.execute("UPDATE lab_migration SET dirty=1", [])?;
+            Ok(())
+        }).await;
+        assert!(write.is_err(), "downgraded bridge writer accepted");
+        assert_eq!(db.run("SELECT dirty FROM lab_migration", vec![]).await.unwrap()[0]["dirty"], 0);
+        db.close();
+    }
+}
