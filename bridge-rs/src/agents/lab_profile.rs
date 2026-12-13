@@ -419,4 +419,201 @@ mod tests {
         assert!(ensure_rust_served(&cfg, &agent, true).is_err());
         assert!(active(&profile).is_err());
     }
+
+    fn publish(cfg: &Config, agent: &AgentConfig) -> Result<()> {
+        let shared = SharedConfig::new(cfg.clone());
+        let ticket = Creation::begin(cfg, agent, &agent.name, false)?.unwrap();
+        ticket.publish(&shared, agent, || publish_profile(&shared, agent))
+    }
+
+    #[test]
+    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
+    fn linked_ancestors_create_and_resume_but_never_follow_profile_links() {
+        use std::os::unix::fs::symlink;
+        for (outbox, home) in [(true, false), (false, true), (true, true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let real = root.join("real/account");
+            fs::create_dir_all(&real).unwrap();
+            symlink(root.join("real"), root.join("alias")).unwrap();
+            let alias = root.join("alias/account");
+            let (mut cfg, _, _db) = place(&real);
+            if outbox {
+                cfg.outbox.db_path = alias.join("bridge.db").display().to_string();
+            }
+            if home {
+                cfg.hermes.home = alias.join("home").display().to_string();
+            }
+            let agent = hub_agent(&cfg, "lilas", "Lilas", "key");
+            publish(&cfg, &agent).unwrap();
+            let folder = real.join("home/profiles/lilas");
+            let mark = folder.join(super::super::MAKING_MARK);
+            fs::write(&mark, "pending").unwrap();
+            let rose = hub_agent(&cfg, "rose", "Rose", "other");
+            publish(&cfg, &rose).unwrap();
+            let state = folder.join("state.db");
+            let saved = folder.join("saved");
+            fs::rename(&state, &saved).unwrap();
+            for target in [&saved, &real.join("home/profiles/rose/state.db")] {
+                symlink(target, &state).unwrap();
+                assert!(finish_published(&cfg, &agent).is_err());
+                fs::remove_file(&state).unwrap();
+                fs::hard_link(target, &state).unwrap();
+                assert!(finish_published(&cfg, &agent).is_err());
+                fs::remove_file(&state).unwrap();
+                fs::copy(target, &state).unwrap();
+                if target != &saved {
+                    assert!(finish_published(&cfg, &agent).is_err());
+                }
+                fs::remove_file(&state).unwrap();
+                assert!(mark.is_file());
+            }
+            fs::rename(saved, &state).unwrap();
+            let away = root.join("away");
+            fs::rename(&folder, &away).unwrap();
+            symlink(&away, &folder).unwrap();
+            assert!(finish_published(&cfg, &agent).is_err());
+            assert!(mark.is_file());
+            fs::remove_file(&folder).unwrap();
+            fs::rename(away, &folder).unwrap();
+            finish_published(&cfg, &agent).unwrap();
+            assert!(!mark.exists());
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
+    fn missing_bridge_is_never_bootstrapped_by_creation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, agent, db) = place(tmp.path());
+        drop(db);
+        let path = Path::new(&cfg.outbox.db_path);
+        fs::remove_file(path).unwrap();
+        assert!(protected(&cfg, "lilas"));
+        assert!(Creation::begin(&cfg, &agent, "lilas", false).is_err());
+        assert!(!path.exists() && !Path::new(&cfg.hermes.home).join("profiles").exists());
+        let _store = crate::store::Store::open(&cfg.outbox.db_path).unwrap();
+        assert!(!protected(&cfg, "lilas"));
+        assert!(!Creation::begin(&cfg, &agent, "lilas", false).unwrap().unwrap().migrated());
+    }
+
+    #[test]
+    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
+    fn reject_replaced_anchors_and_unsafe_files() {
+        use std::os::unix::fs::symlink;
+        for fault in ["bridge", "hard", "profiles", "folder", "journal", "retarget", "personal"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let (mut cfg, agent, db) = place(&root);
+            let profiles = root.join("home/profiles");
+            let folder = profiles.join("lilas");
+            let outside = root.join("personal");
+            fs::create_dir(&outside).unwrap();
+            let path = root.join("bridge.db");
+            if fault == "personal" {
+                cfg.hermes.coexist_hermes = true;
+            }
+            if fault == "profiles" {
+                fs::create_dir_all(profiles.parent().unwrap()).unwrap();
+                symlink(&outside, &profiles).unwrap();
+            }
+            if fault == "hard" {
+                fs::hard_link(&path, root.join("hard")).unwrap();
+            }
+            if matches!(fault, "hard" | "profiles" | "personal") {
+                assert!(Creation::begin(&cfg, &agent, "lilas", false).is_err());
+                assert!(!folder.exists());
+            } else {
+                let ticket = Creation::begin(&cfg, &agent, "lilas", false).unwrap().unwrap();
+                match fault {
+                    "bridge" => {
+                        fs::rename(&path, root.join("old")).unwrap();
+                        fs::copy(root.join("old"), &path).unwrap();
+                    }
+                    "folder" => {
+                        fs::rename(&folder, root.join("old")).unwrap();
+                        fs::create_dir(&folder).unwrap();
+                    }
+                    "journal" => symlink(outside.join("missing"), folder.join("state.db-wal")).unwrap(),
+                    "retarget" => {
+                        fs::rename(&profiles, root.join("old")).unwrap();
+                        symlink(root.join("old"), &profiles).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                let shared = SharedConfig::new(cfg);
+                assert!(ticket.publish(&shared, &agent, || panic!("unsafe publication")).is_err());
+                assert!(!folder.join("state.db").exists());
+            }
+            assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+            assert_eq!(db.query_row("SELECT count(*) FROM lab_repair_keys", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
+    fn encrypted_profile_requires_live_mount_and_exact_destinations() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let space = root.join("space");
+        if std::env::var_os("BIP_TEST_PROFILE_CHILD").is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", std::thread::current().name().unwrap()])
+                .env("BIP_TEST_PROFILE_CHILD", "1")
+                .env(crate::space::DIR_ENV, &space)
+                .env(crate::space::FAKE_ENV, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            return;
+        }
+        let space = crate::space::default_dir();
+        let mount = space.join("open");
+        let data = mount.join("data");
+        let home = mount.join("hermes");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir(&home).unwrap();
+        let alias = root.join("hub");
+        symlink(&home, &alias).unwrap();
+        let (mut cfg, _, _db) = place(&data);
+        cfg.hermes.home = alias.display().to_string();
+        let agent = hub_agent(&cfg, "lilas", "Lilas", "key");
+        let marker = mount.join(crate::space::MARKER);
+        let settings = space.join("space.json");
+        fs::write(&settings, r#"{"enabled":true,"backend":"fake"}"#).unwrap();
+        assert!(Creation::begin(&cfg, &agent, "lilas", false).is_err());
+        assert!(!home.join("profiles").exists());
+        fs::write(&marker, "open").unwrap();
+        publish(&cfg, &agent).unwrap();
+        let mark = home.join("profiles/lilas").join(super::super::MAKING_MARK);
+        fs::write(&mark, "pending").unwrap();
+        let rose = hub_agent(&cfg, "rose", "Rose", "other");
+        let ticket = Creation::begin(&cfg, &rose, "rose", false).unwrap().unwrap();
+        fs::remove_file(&marker).unwrap();
+        assert!(ticket.publish(&SharedConfig::new(cfg.clone()), &rose, || panic!("closed")).is_err());
+        assert!(!home.join("profiles/rose/state.db").exists());
+        assert!(finish_published(&cfg, &agent).is_err());
+        fs::write(&marker, "open").unwrap();
+        fs::write(space.join("locked.json"), "{}").unwrap();
+        assert!(finish_published(&cfg, &agent).is_err());
+        fs::remove_file(space.join("locked.json")).unwrap();
+        fs::remove_file(&alias).unwrap();
+        symlink(&root, &alias).unwrap();
+        assert!(Creation::begin(&cfg, &agent, "lilas", false).is_err());
+        assert!(!root.join("profiles").exists());
+        fs::remove_file(&alias).unwrap();
+        symlink(&home, &alias).unwrap();
+        let mut clear = cfg.clone();
+        let (_other, _, _clear_db) = place(&root);
+        clear.outbox.db_path = _other.outbox.db_path;
+        assert!(Creation::begin(&clear, &rose, "rose", false).is_err());
+        assert!(mark.exists());
+        finish_published(&cfg, &agent).unwrap();
+        assert!(!mark.exists());
+    }
 }
