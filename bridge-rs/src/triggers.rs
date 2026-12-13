@@ -250,6 +250,9 @@ pub struct Trigger {
     pub updated: f64,
     /// `person`, `agent`, or `plan` (plans.rs: a plan's e-mail watch, its headers only: `headers_only`).
     pub by: String,
+    /// Bound at creation. Older plan watches have only Plan::trigger.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch_plan: Option<String>,
     /// Waiting for the person's OK (proposed by an agent).
     pub card: Option<Card>,
     pub pending: Vec<Event>,
@@ -354,7 +357,15 @@ fn existing(config: &Config) -> io::Result<Store> {
 }
 
 pub(crate) fn snapshot(config: &Config) -> io::Result<Store> {
-    Ok(try_load(config)?.unwrap_or_default())
+    // IMAP and Outlook use this view to decide whether to read mail at all.
+    // Keep the row for session restrictions, but never project an orphan as active.
+    let mut store = try_load(config)?.unwrap_or_default();
+    for t in &mut store.triggers {
+        if plan_watch(t) && t.enabled {
+            t.enabled = authorized(config, t);
+        }
+    }
+    Ok(store)
 }
 
 /// Legacy read-only projections without an error channel.
@@ -391,7 +402,8 @@ fn edit_http(status: u16, why: String) -> HttpError {
 // replacement, or without touching the file for a no-op or refused edit.
 fn change_saved<T>(config: &Config, create: bool, f: impl FnOnce(&mut Store) -> T) -> io::Result<T> {
     let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let before = if create { snapshot(config)? } else { existing(config)? };
+    // Mutations must never persist the read-only projection of plan rights.
+    let before = if create { try_load(config)?.unwrap_or_default() } else { existing(config)? };
     let mut store = before.clone();
     let out = f(&mut store);
     if store != before {
@@ -478,12 +490,16 @@ pub fn matches(filter: &MailFilter, from: &str, subject: &str, text: &str) -> bo
     words.iter().any(|w| body.contains(w.as_str()))
 }
 
+fn plan_watch(t: &Trigger) -> bool {
+    t.by == crate::plans::MAKER || t.watch_plan.is_some()
+}
+
 /// A plan's e-mail watch (plans.rs, made by `plans::MAKER`) reads the headers only (design §3.4, §3.7): its senders
 /// matched on the From address's domain (`from_domain`), its events kept without their text (`headers_of`), its turn
 /// reading the sender's address, the subject and the date (`turn_text`); the IMAP watch then fetches no text
 /// (triggers_mail.rs `reads_text`).
 pub fn headers_only(t: &Trigger) -> bool {
-    t.by == crate::plans::MAKER || t.by == REPLIES
+    plan_watch(t) || t.by == REPLIES
 }
 
 /// A mailbox's replies-due watch (`REPLIES`): its messages' headers to plans/sources.rs, never a turn.
@@ -853,13 +869,23 @@ fn apply(config: &Config, t: &mut Trigger, f: &Fields) -> Result<(), String> {
     Ok(())
 }
 
-/// A new trigger of `agent`. `by`: `person` or `plan` (active at once) or `agent` (waits for the person's OK on a card).
+/// A new trigger of `agent`. A plan stages its watch before saving the link.
 pub fn create(config: &Config, agent: &str, f: &Fields, by: &str) -> Result<Trigger, String> {
     create_in(config, agent, f, by, false)
 }
 
 /// `create`; `asked`: an agent's made in its person's own turn (owner 10/12), active at once with no card.
 pub fn create_in(config: &Config, agent: &str, f: &Fields, by: &str, asked: bool) -> Result<Trigger, String> {
+    create_bound(config, agent, f, by, asked, None)
+}
+
+pub(crate) fn stage_plan_watch(config: &Config, plan: &crate::plans::Plan, f: &Fields) -> Result<Trigger, String> {
+    create_bound(config, &plan.agent, f, crate::plans::MAKER, false, Some(&plan.id))
+}
+
+fn create_bound(
+    config: &Config, agent: &str, f: &Fields, by: &str, asked: bool, plan: Option<&str>,
+) -> Result<Trigger, String> {
     let kind = f.kind.as_deref().unwrap_or("").trim().to_lowercase();
     if kind != MAIL && kind != LINK {
         return Err("kind: mail or link".into());
@@ -876,17 +902,23 @@ pub fn create_in(config: &Config, agent: &str, f: &Fields, by: &str, asked: bool
         created: now,
         updated: now,
         by: by.to_string(),
+        watch_plan: plan.map(str::to_string),
         ..Trigger::default()
     };
-    if by == "person" || by == crate::plans::MAKER || by == REPLIES || asked {
-        // the person's own, a plan's e-mail watch (the person said « Prévoir » to the plan's card, plans.rs), or a
-        // replies-due watch (their « Oui » to its consent card, plans/sources.rs): no end of its own, never stopped
+    if by == crate::plans::MAKER {
+        // The plan must confirm its link first. No separate consent card.
+        t.enabled = false;
+    } else if by == "person" || by == REPLIES || asked {
+        // The person's own or a replies-due watch (their « Oui » to its consent card, plans/sources.rs): never stopped
         // without the person (Alex's B2, 24/11); its agent's in the person's own turn (owner 10/12)
         t.enabled = true;
     } else {
         t.card = Some(Card { id: py::token_hex(6), at: now });
     }
     change_saved(config, true, |store| {
+        if store.triggers.iter().any(|o| o.id == t.id) {
+            return Err("trigger id already in use".into());
+        }
         if store.triggers.iter().filter(|o| o.agent == agent).count() >= MAX_PER_AGENT {
             return Err(format!("{MAX_PER_AGENT} routines of this kind already: remove one first"));
         }
@@ -899,6 +931,21 @@ pub fn create_in(config: &Config, agent: &str, f: &Fields, by: &str, asked: bool
     }).map_err(storage_error)??;
     tracing::info!(target: "bipbridge::triggers", agent, trigger = %t.id, kind = %t.kind, by, "routine trigger made");
     Ok(t)
+}
+
+// Do not undo a concurrent edit or pause. A failed final sync is an error,
+// never a claim that the (now linked) watch is off.
+pub(crate) fn enable_plan_watch(config: &Config, plan: &str, staged: &Trigger) -> io::Result<bool> {
+    try_change(config, |store| {
+        let Some(t) = store.triggers.iter_mut().find(|t| **t == *staged) else { return false };
+        if t.by != crate::plans::MAKER || t.watch_plan.as_deref() != Some(plan)
+            || t.enabled || t.card.is_some() || !source_allowed(config, t)
+        {
+            return false;
+        }
+        t.enabled = true;
+        true
+    })
 }
 
 pub fn update(config: &Config, id: &str, f: &Fields) -> Result<Trigger, String> {
@@ -1154,7 +1201,7 @@ fn active(t: &Trigger) -> bool {
 
 fn same_source(t: &Trigger, prior: &Trigger) -> bool {
     t.id == prior.id && t.agent == prior.agent && t.kind == prior.kind && t.by == prior.by
-        && t.mail == prior.mail && t.token == prior.token
+        && t.mail == prior.mail && t.token == prior.token && t.watch_plan == prior.watch_plan
 }
 
 fn authorized(config: &Config, t: &Trigger) -> bool {
@@ -1162,18 +1209,28 @@ fn authorized(config: &Config, t: &Trigger) -> bool {
 }
 
 fn source_allowed(config: &Config, t: &Trigger) -> bool {
-    match t.kind.as_str() {
+    checked_source(config, t).unwrap_or(false)
+}
+
+fn checked_source(config: &Config, t: &Trigger) -> io::Result<bool> {
+    if plan_watch(t) && !crate::plans::watch_ready(config, t)? {
+        return Ok(false);
+    }
+    Ok(match t.kind.as_str() {
         LINK => true,
         MAIL => t.mail.as_ref().is_some_and(|m| reads_mailbox(config, &t.agent, &m.account)),
         _ => false,
-    }
+    })
 }
 
 // A published alert already has a producer. A missing file proves nothing
 // about its deletion, whereas a readable registry can revoke it.
 pub(crate) fn alert_allowed(config: &Config, agent: &str, id: &str) -> io::Result<bool> {
-    Ok(existing(config)?.triggers.iter().find(|t| t.id == id)
-        .is_some_and(|t| t.agent == agent && authorized(config, t)))
+    let store = existing(config)?;
+    let Some(t) = store.triggers.iter().find(|t| t.id == id && t.agent == agent && active(t)) else {
+        return Ok(false);
+    };
+    checked_source(config, t)
 }
 
 pub(crate) fn still_allowed(config: &Config, agent: &AgentConfig, prior: &Trigger) -> bool {
@@ -1192,7 +1249,7 @@ async fn session_of(pipeline: &Pipeline, agent: &AgentConfig, t: &Trigger) -> io
     };
     if id != t.session {
         try_change(&config, |store| {
-            let slot = store.triggers.iter_mut().find(|o| same_source(o, t) && active(o))?;
+            let slot = store.triggers.iter_mut().find(|o| same_source(o, t) && authorized(&config, o))?;
             slot.session.clone_from(&id);
             slot.session_day = day;
             Some(())
@@ -1244,7 +1301,7 @@ fn put_back(config: &Config, prior: &Trigger, events: &[Event], dropped: u64, wh
 // A later arrival can extend the batch, but cannot change the claimed prefix.
 fn claim(config: &Config, prior: &Trigger, events: &[Event]) -> io::Result<bool> {
     try_change(config, |store| {
-        let Some(slot) = store.triggers.iter_mut().find(|t| same_source(t, prior) && active(t)) else {
+        let Some(slot) = store.triggers.iter_mut().find(|t| same_source(t, prior) && authorized(config, t)) else {
             return false;
         };
         if events.is_empty() || !slot.pending.starts_with(events) || slot.dropped != prior.dropped {
@@ -1269,7 +1326,8 @@ pub async fn fire(state: &AppState, id: &str) {
         return;
     }
     // Its agent may have lost the mailbox since these messages were queued.
-    if !source_allowed(&config, &t) {
+    let Ok(allowed) = checked_source(&config, &t) else { return };
+    if !allowed {
         if t.kind == MAIL {
             let _ = try_change(&config, |store| {
                 if let Some(slot) = store.triggers.iter_mut().find(|o| **o == t) {
@@ -1933,6 +1991,7 @@ mod tests {
             mail: Some(MailFilter { account: "a".into(), from: "flytap.com".into(), words: String::new() }),
             ..Trigger::default()
         };
+        crate::plans::watch_tests::legacy_owner(&config, "gplan");
         change(&config, |s| s.triggers.extend([watch("gplan", crate::plans::MAKER), watch("gperson", "person")]));
         let mail = |id: &str, from: &str| Event {
             kind: MAIL.into(),
@@ -1971,3 +2030,6 @@ mod tests {
 #[cfg(test)]
 #[path = "trigger_registry_tests.rs"]
 mod registry_tests;
+
+#[cfg(test)]
+mod plan_watch_tests;

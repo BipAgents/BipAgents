@@ -68,7 +68,7 @@ pub const RUN_PREFIX: &str = "bip-plan-";
 /// Its notification's key (notifications.rs `Kind::of_card`: a request's neutral line, as a tool asked for; its id the
 /// card's run id, so an older app's « Refuser » answers it: contracts/notifications/types/card.json `plan`).
 pub const PUSH_KEY: &str = "plan_request";
-/// Who made an e-mail trigger of a plan (triggers.rs: on at once, the person said « Prévoir »).
+/// Who made an e-mail trigger of a plan (enabled only after « Prévoir » and the saved link).
 pub const MAKER: &str = "plan";
 
 pub const MAX_MOMENTS: usize = 6;
@@ -298,9 +298,13 @@ fn path(config: &Config) -> PathBuf {
 }
 
 fn read_store(config: &Config) -> io::Result<Store> {
+    Ok(read_existing(config)?.unwrap_or_default())
+}
+
+fn read_existing(config: &Config) -> io::Result<Option<Store>> {
     let file = path(config);
     match std::fs::symlink_metadata(&file) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Store::default()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
         Ok(m) if !m.is_file() => return Err(io::Error::other("invalid plans file")),
         Ok(_) => {}
@@ -309,7 +313,7 @@ fn read_store(config: &Config) -> io::Result<Store> {
     if !text.trim_start().starts_with('{') {
         return Err(io::Error::other("invalid plans document"));
     }
-    serde_json::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    serde_json::from_str(&text).map(Some).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 pub fn load(config: &Config) -> Store {
@@ -1902,8 +1906,8 @@ fn try_answer(
     config: &Config, agent: &str, id: &str, yes: bool, skip: &[String], origin: &str, now: f64,
 ) -> std::io::Result<Option<Answer>> {
     // Serialize competing answers. Prepare all the moments in a single registry write before
-    // accepting the plan or installing its watch. A registry error leaves the card waiting.
-    let (plan, kept, passed) = {
+    // accepting the plan or staging its watch. A failed routine write leaves the card waiting.
+    let (of, kept, passed, watch) = {
         let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut store = read_store(config)?;
         let Some(at) = store.plans.iter().position(|p| p.agent == agent && p.id == id && p.state == WAITING) else {
@@ -1935,20 +1939,19 @@ fn try_answer(
                 m.routine = Some(routine);
             }
         }
-        let accepted = plan.clone();
+        // Keep the plans lock through installation. A failed stage can only leave a
+        // disabled row. Publish SET and its exact id together before enabling anything.
+        let of = plan.moments.len();
+        let wanted = !plan.watch.is_empty();
+        let staged = wanted.then(|| watch_trigger(config, plan)).flatten();
+        plan.trigger = staged.as_ref().map(|t| t.id.clone());
         save_held(config, store)?;
-        (accepted, kept, passed)
+        let watch = match staged {
+            Some(t) => Some(crate::triggers::enable_plan_watch(config, id, &t)?),
+            None => wanted.then_some(false),
+        };
+        (of, kept, passed, watch)
     };
-    let trigger = (!plan.watch.is_empty()).then(|| watch_trigger(config, &plan)).flatten();
-    let of = plan.moments.len();
-    if trigger.is_some() {
-        change(config, |store| {
-            if let Some(p) = store.plans.iter_mut().find(|p| p.id == plan.id) {
-                p.trigger = trigger.clone();
-            }
-        });
-    }
-    let watch = (!plan.watch.is_empty()).then_some(trigger.is_some());
     tracing::info!(target: "bipbridge::plans", agent, plan = id, kept, passed, ?watch, "plan set");
     Ok(Some(Answer::Set { kept, of, passed, watch }))
 }
@@ -2018,11 +2021,46 @@ fn set_up(config: &Config, store: &Store, plan: &Plan, skip: &[String], now: f64
     Ok((ids, offered, kept, passed))
 }
 
-/// The senders' e-mails watched: an e-mail trigger on their domains, on at once (the person said « Prévoir »).
-fn watch_trigger(config: &Config, plan: &Plan) -> Option<String> {
+fn watch_domains(plan: &Plan) -> String {
+    plan.watch.iter().map(|s| s.domain.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+// Older watches have only the link from plans.json. Never infer ownership from
+// a title, an agent or a sender alone. New watches also name the plan.
+fn owns_watch(plan: &Plan, t: &crate::triggers::Trigger) -> bool {
+    t.by == MAKER && t.kind == crate::triggers::MAIL && t.agent == plan.agent
+        && plan.trigger.as_ref() == Some(&t.id) && !plan.id.trim().is_empty()
+        && t.watch_plan.as_ref().is_none_or(|id| id == &plan.id)
+        && !plan.watch.is_empty() && plan.watch.iter().all(|s| domain_ok(&s.domain))
+        && t.mail.as_ref().is_some_and(|m| m.from == watch_domains(plan))
+}
+
+// May run under the trigger lock. Read the atomic file without taking LOCK:
+// plan writers take LOCK first. An unreadable registry cannot revoke a queued
+// alert definitively, nor can it authorize a read or a turn.
+pub(crate) fn watch_ready(config: &Config, t: &crate::triggers::Trigger) -> io::Result<bool> {
+    let store = read_existing(config)?.ok_or_else(|| io::Error::other("missing plans registry"))?;
+    let mut owners = store.plans.iter().filter(|p| p.trigger.as_ref() == Some(&t.id));
+    let Some(plan) = owners.next() else { return Ok(false) };
+    if owners.next().is_some() || !owns_watch(plan, t) || plan.state != SET || over(plan, py::time_time())
+        || store.plans.iter().filter(|p| p.id == plan.id).count() != 1
+    {
+        return Ok(false);
+    }
+    if store.moving.contains_key(&plan.id) {
+        return Err(io::Error::other("plan move pending"));
+    }
+    std::fs::File::open(config.data_dir())?.sync_all()?;
+    Ok(true)
+}
+
+/// Stage a disabled watch. Even a visible but unconfirmed rename confers no rights.
+fn watch_trigger(config: &Config, plan: &Plan) -> Option<crate::triggers::Trigger> {
     let account = mailbox_of(config, &plan.agent)?;
+    if !crate::triggers::reads_mailbox(config, &plan.agent, &account) {
+        return None;
+    }
     let names: Vec<String> = plan.watch.iter().map(|s| s.name.clone()).collect();
-    let domains: Vec<String> = plan.watch.iter().map(|s| s.domain.clone()).collect();
     let fields = crate::triggers::Fields {
         name: Some(format!("{} · {}", plan.title, names.join(", ")).chars().take(crate::triggers::NAME_MAX).collect()),
         prompt: Some(format!(
@@ -2034,13 +2072,13 @@ fn watch_trigger(config: &Config, plan: &Plan) -> Option<String> {
             plan.title
         )),
         kind: Some(crate::triggers::MAIL.into()),
-        mail: Some(crate::triggers::MailFilter { account, from: domains.join(", "), words: String::new() }),
+        mail: Some(crate::triggers::MailFilter { account, from: watch_domains(plan), words: String::new() }),
         enabled: None,
         // headers only: a few k tokens (§3.8), the smallest budget
         budget_tokens: Some(crate::triggers::BUDGET_MIN),
     };
-    match crate::triggers::create(config, &plan.agent, &fields, MAKER) {
-        Ok(t) => Some(t.id),
+    match crate::triggers::stage_plan_watch(config, plan, &fields) {
+        Ok(t) => Some(t),
         Err(why) => {
             tracing::warn!(target: "bipbridge::plans", plan = %plan.id, why = %why, "plan's e-mail watch not made");
             None
@@ -2084,12 +2122,18 @@ fn remove(config: &Config, plan: &Plan) -> bool {
     }
     store.plans.remove(at);
     store.moving.remove(&plan.id);
+    // Revocation is the saved absence of the plan. A leftover row cannot
+    // authorize mail even if cleanup fails or its rename is uncertain.
+    let clean = plan.state == SET && plan.trigger.is_some()
+        && !store.plans.iter().any(|p| p.trigger == plan.trigger);
     if save_held(config, store).is_err() { return false }
+    if clean {
+        if let Err(e) = crate::triggers::try_change(config, |s| s.triggers.retain(|t| !owns_watch(plan, t))) {
+            tracing::warn!(target: "bipbridge::plans", plan = %plan.id, error = %e, "revoked watch cleanup unconfirmed");
+        }
+    }
     drop(guard);
     offers::withdraw_plan(config, &plan.id);
-    if let Some(t) = &plan.trigger {
-        crate::triggers::remove(config, t);
-    }
     true
 }
 
@@ -2439,3 +2483,6 @@ pub mod sources;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) mod watch_tests;
