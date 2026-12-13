@@ -12,7 +12,7 @@ from test_notifications_journal import journal
 from test_rust_agent_122_parity import MockOpenAI, _setup_rust_bridge
 
 
-@pytest.mark.parametrize("case", ["daily", "interval-retry", "once-pair", "interrupted"])
+@pytest.mark.parametrize("case", ["daily", "interval-retry", "once-pair", "daily-pair", "interrupted"])
 def test_latest_only(bridges, case):
     started, release = threading.Event(), threading.Event()
     calls = []
@@ -29,7 +29,7 @@ def test_latest_only(bridges, case):
     try:
         b = _setup_rust_bridge(bridges, fake.url)
         pilot(b)
-        count = 2 if case == "once-pair" else 1
+        count = 2 if case.endswith("-pair") else 1
         ids = []
         for i in range(count):
             made = b.post("/v1/agents/wellness/routines", headers=AUTH,
@@ -59,7 +59,7 @@ def test_latest_only(bridges, case):
             elif case == "interval-retry":
                 r["schedule"] = {"kind": "interval", "minutes": 60}
                 r.setdefault("frame", {})["retry_at"] = first - 1800
-            elif case == "daily":
+            elif case in ("daily", "daily-pair"):
                 # In the UTC fixture, pick an hour far enough from a tick.
                 slot = time.gmtime(now - 600)
                 r.update(next_run=first - slot.tm_sec,

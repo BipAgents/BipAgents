@@ -69,7 +69,7 @@ pub use crate::background_turn::SILENT;
 /// How often the clock looks, and how long one run may take.
 const TICK_SECONDS: u64 = 20;
 const TURN_MAX_SECONDS: f64 = 1800.0;
-/// A run missed by more than this (the bridge was down) is skipped, not caught up.
+/// Outside the pilot, a run missed by more than this is skipped.
 const LATE_MAX_SECONDS: f64 = 2.0 * 3600.0;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1563,7 +1563,11 @@ fn after_catch_up(r: &Routine, now: f64, zone: Tz) -> Option<f64> {
         Schedule::Interval { minutes } => {
             let first = r.next_run?;
             let period = f64::from(minutes.max(1)) * 60.0;
-            Some(first + (((now - first) / period).floor() + 1.0) * period)
+            // Subtraction can round an exact tick down. Compare the nearest
+            // tick on the original timeline before choosing its successor.
+            let ticks = ((now - first) / period).round();
+            let nearest = first + ticks * period;
+            Some(if nearest > now { nearest } else { first + (ticks + 1.0) * period })
         }
         Schedule::Cron { .. } => next_run_of(r, now, zone),
         Schedule::Once { .. } => None,
@@ -3544,6 +3548,18 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
                 assert_eq!(after_catch_up(&r, now, Tz::UTC), Some(latest + 1800.0));
             }
         }
+    }
+
+    #[test]
+    fn catch_up_never_returns_the_tick_just_consumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = said(&config_in(&dir));
+        let first = 1_070_868_987.317_706_7;
+        r.next_run = Some(first);
+        r.schedule = Schedule::Interval { minutes: 60 };
+        let tick = first + 1809.0 * 3600.0;
+        assert_eq!(after_catch_up(&r, tick, Tz::UTC), Some(first + 1810.0 * 3600.0));
+        assert_eq!(after_catch_up(&r, tick - 0.001, Tz::UTC), Some(tick));
     }
 
     #[test]
