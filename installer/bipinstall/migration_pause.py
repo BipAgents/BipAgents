@@ -18,6 +18,7 @@ from typing import Protocol
 
 from . import migration_inventory as inv
 from . import migration_snapshot as snap
+from . import migration_restore as restore
 from . import space
 
 _HUBS = {"hermes-gateway.service", "bipagents-hermes.service"}
@@ -304,3 +305,28 @@ def recover_pause(home: Path, scratch: Path, manager: SimulatedManager):
     """Explicitly unwind a proven prefix. Never reuse an interrupted copy."""
     with _coordinator(home, scratch, manager, recover=True):
         pass
+
+
+def rehearse_restoration(home: Path, scratch: Path, manager: SimulatedManager,
+                         destination: Path) -> restore.Reference:
+    """Capture once under the hold, then restore offline while the original runs.
+
+    This proves a point-in-time copy only. Never use it to switch a live
+    account without catching up later writes and confirming ownership.
+    """
+    with restore._errors(), ExitStack() as checks:
+        parent = inv._Tree(destination.parent, checks)
+        restore._private(parent)
+        inv._check(destination.name and destination.name != "..", "destination")
+        identities = [inv._stamp(path.lstat())[:2] for path in (home, scratch)]
+        restore._separate(destination.parent, *identities)
+        inv._check(parent.info(Path(destination.name)) is None, "destination-exists")
+
+    with ExitStack() as copies:
+        with _coordinator(home, scratch, manager, recover=False):
+            snapshot, reference = copies.enter_context(restore.prepare_restore(home, scratch))
+        # resume() checked the revision before the first restart and confirmed
+        # release. Never expose a copy if either the capture or resume failed.
+        restore.restore_profiles(snapshot, reference, destination)
+    restore.verify_restoration(destination, reference)
+    return reference
