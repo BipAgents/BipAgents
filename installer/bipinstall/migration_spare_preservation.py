@@ -50,10 +50,10 @@ def _errors():
 def _grant(authority, account, generation, destination):
     try:
         with proof._opaque():
-            grant = proof._current(authority, account, generation, destination)
+            grant = proof._check_scope(authority, account, generation, destination)
     except restore.RestoreError:
         raise inv._Refusal("authorization") from None
-    inv._check(isinstance(grant, LabGrant) and grant.synthetic_frozen is True, "fixture-proof")
+    inv._check(type(grant) is LabGrant and grant.synthetic_frozen is True, "fixture-proof")
     inv._check(grant.protected_storage is True, "support")
     inv._check(isinstance(destination, Path) and re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", destination.name),
                "destination")

@@ -55,12 +55,19 @@ def _require(condition):
         raise restore.RestoreError("restore-evidence")
 
 
-def _current(authority, account, generation, destination):
+def _check_scope(authority, account, generation, destination):
     _require(type(account) is str and account.strip() and type(generation) is int and generation > 0)
     grant = authority.current(account)
     _require(isinstance(grant, Grant) and grant.account == account
              and type(grant.generation) is int and grant.generation == generation
              and grant.destination == destination)
+    return grant
+
+
+def _current(authority, account, generation, destination):
+    grant = _check_scope(authority, account, generation, destination)
+    # A specialized grant (such as spare preservation) is not a restore right.
+    _require(type(grant) is Grant)
     return grant
 
 
