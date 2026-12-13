@@ -267,29 +267,39 @@ impl Drop for PersonWaits {
 pub async fn ask(state: &AppState, agent: &AgentConfig, card: Card) -> Answer {
     let config = state.config();
     let data = data_of(&card);
-    if !crate::threads::lab::enabled() {
-        let sha = crate::held_approvals::args_sha(&data);
-        let (c, name, command) = (config.clone(), agent.name.clone(), card.command.clone());
-        let grant = tokio::task::spawn_blocking(move || crate::held_approvals::take_grant(&c, &name, &command, &sha))
-            .await
-            .ok()
-            .flatten();
-        if grant.is_some() {
-            return Answer::Once;
-        }
-    }
     let turn = state.hub.turn_of(&agent.name, card.tool).map(|t| t.run_id);
-    if let Some(run) =
-        turn.as_deref().filter(|r| crate::threads::lab::enabled() && crate::held_approvals::deferred::resumed(r))
-    {
+    if let Some(run) = turn.as_deref().filter(|r| crate::held_approvals::deferred::resumed(r)) {
         return match crate::held_approvals::deferred::take(state, agent, run, card.tool, &data).await {
             Ok(()) => Answer::Once,
             Err(_) => Answer::Deny,
         };
     }
+    let origin = crate::held_approvals::origin(&config, agent);
+    if origin.is_some() && !turn.as_deref().is_some_and(|r| crate::agent_shares::relative_run(&config, r))
+        && crate::held_approvals::book_available(state, agent)
+    {
+        let sha = crate::held_approvals::args_sha(&data);
+        let (c, agent, command) = (state.config.clone(), agent.clone(), card.command.clone());
+        let config = config.clone();
+        let expected = origin.clone();
+        let grant = tokio::task::spawn_blocking(move || {
+            let current = c.get();
+            if crate::held_approvals::origin(&current, &agent) != expected || current.outbox.db_path != config.outbox.db_path
+            {
+                return None;
+            }
+            crate::held_approvals::take_grant(&current, &agent.name, &command, &sha)
+        })
+        .await
+        .ok()
+        .flatten();
+        if grant.is_some() {
+            return Answer::Once;
+        }
+    }
     let unattended = turn.as_deref().and_then(|run| state.hub.nobody_there_for(&agent.name, run).map(|s| (run, s)));
     if let Some((run, session)) = unattended {
-        return hold(state, agent, run, session, data, card.tool).await;
+        return hold(state, agent, run, session, data, card.tool, origin).await;
     }
     let (id, notify, new) = open_ask(&config.data_dir(), &agent.name, card.clone());
     let _gone = CardGone(id.clone());
@@ -355,6 +365,7 @@ async fn hold(
     session: Option<String>,
     data: Dict,
     tool: &str,
+    origin: Option<String>,
 ) -> Answer {
     let routine = match session.as_deref() {
         Some(s) => crate::routines::of_session(state, agent, s).await,
@@ -367,7 +378,7 @@ async fn hold(
         .filter(|next| *next > now)
         .map_or(now + crate::held_approvals::KEEP_SECONDS, |next| next.min(now + crate::held_approvals::KEEP_SECONDS));
     let Some((card, joined)) =
-        crate::held_approvals::defer(state, agent, run, session, data, routine.map(|r| r.id), until, Some(tool)).await
+        crate::held_approvals::defer(state, agent, run, session, data, routine.map(|r| r.id), until, Some(tool), origin).await
     else {
         return Answer::Deny;
     };

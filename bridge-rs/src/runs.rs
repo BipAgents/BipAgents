@@ -4651,9 +4651,16 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         // not critical, and the person validates only what is: answered « once » at once, nothing pushed, a line in the
         // Boîte (approval_level.rs); kept waiting until Hermes settles it, so a failed answer still shows in the Boîte
         let elsewhere = self.someone_elses(&sub.run_id);
+        let held_origin = self.config.as_ref().and_then(|c| crate::held_approvals::origin(&c.get(), &sub.agent));
         // exactly what the person approved on a held card (held_approvals.rs): answered « once », used up; the same
         // call only (its arguments as the card showed them, audit 1.5)
         let granted = self.config.as_ref().map(|c| c.get()).filter(|_| !elsewhere).and_then(|config| {
+            if held_origin.is_none() || crate::held_approvals::deferred::resumed(&sub.run_id)
+                || config.agent(Some(&sub.agent.name)) != Some(&sub.agent)
+                || self.hermes.is_rust_agent(&sub.agent) != crate::agent_runtime::is_enabled(Some(&config), &sub.agent.name)
+            {
+                return None;
+            }
             let (command, sha) = (command.as_deref().unwrap_or(""), crate::held_approvals::args_sha(&item));
             let grant = crate::held_approvals::take_grant(&config, &sub.agent.name, command, &sha)?;
             Some((config, crate::approval_level::classify_hermes(data), Auto::Held(grant.card)))
@@ -4699,6 +4706,7 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
                 run_id: sub.run_id.clone(),
                 session: st.session_id.clone(),
                 item: held,
+                origin: held_origin,
             };
             if self.unattended.get().is_some_and(|tx| tx.send(request).is_ok()) {
                 st.pushed.insert(dedupe);
