@@ -1847,7 +1847,7 @@ pub async fn fire_via(state: &AppState, id: &str, via: Via) {
                     why.to_string()
                 }
                 (Some(generation), Ok(ran)) if matches!(ran.status.as_str(), "completed" | "gone") => {
-                    match finish_report(&pipeline, &agent, &r, &ran, generation).await {
+                    match lab_delivery::finish_report(&pipeline, &agent, &r, &ran, generation).await {
                         Ok(status) => status.into(),
                         Err(err) => {
                             tracing::warn!(routine=%r.id, error=%err, "unconfirmed routine outcome");
@@ -2370,43 +2370,6 @@ pub(crate) async fn run_report(
         Some(generation) => pipeline.run_routine(&turn, r, session, generation).await,
         None => pipeline.run(&turn).await,
     }
-}
-
-// Read the same bound result live and after losing the in-memory registry.
-// The scheduler never runs tools again to reconstruct an uncertain outcome.
-pub(crate) async fn finish_report(
-    pipeline: &Pipeline, agent: &AgentConfig, r: &Routine, ran: &crate::background_turn::Ran, generation: i64,
-) -> anyhow::Result<&'static str> {
-    use crate::agent_runtime::state_db::RoutineResult;
-    let result = lab_delivery::routine_result(pipeline, agent, ran).await?;
-    let files = crate::made_files::MADE.in_run(&agent.name, &ran.run_id);
-    if r.muted {
-        return Ok("muted");
-    }
-    let (text, notify) = match result {
-        RoutineResult::Silent if files.is_empty() => return Ok("silent"),
-        RoutineResult::Silent => (String::new(), false),
-        RoutineResult::Files => {
-            anyhow::ensure!(!files.is_empty(), "missing routine files");
-            (String::new(), true)
-        }
-        RoutineResult::Reply(words) => (words, true),
-    };
-    let home = if !r.origin.is_empty() && pipeline.hermes.session(agent, &r.origin).await.is_ok() {
-        r.origin.clone()
-    } else {
-        let tip = pipeline.tip(agent, "main").await;
-        if tip == "main" { String::new() } else { tip }
-    };
-    let delivery = Delivery {
-        agent: agent.clone(), session: home, key: format!("routine:{}:{}", r.id, ran.run_id),
-        title: r.name.clone(), text, as_written: false, seen: false, run_id: Some(ran.run_id.clone()), notify, files,
-    };
-    if let Err(err) = lab_delivery::deliver_report(pipeline, &delivery, &ran.session, generation).await {
-        tracing::warn!(routine=%r.id, error=%err, "routine report pending");
-        return Ok("not delivered");
-    }
-    Ok("sent")
 }
 
 /// The report where the routine was made (that conversation still there), else under the main conversation; the

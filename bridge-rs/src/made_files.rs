@@ -108,6 +108,13 @@ impl MadeFiles {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn forget_run(&self, agent: &str, run: &str) {
+        if let Some(files) = self.by_agent.lock().unwrap().get_mut(agent) {
+            files.retain(|m| m.run_id.as_deref() != Some(run));
+        }
+    }
+
     /// The files made in the run `run_id`, oldest first.
     pub fn in_run(&self, agent: &str, run_id: &str) -> Vec<String> {
         let all = self.by_agent.lock().unwrap_or_else(|e| e.into_inner());

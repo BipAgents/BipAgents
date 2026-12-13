@@ -238,10 +238,20 @@ async fn lab_delivery_alert_silent_handback_interrupted_before_ready() {
 struct RoutineScript {
     requests: Arc<Mutex<Vec<Value>>>,
     replies: Arc<Vec<Value>>,
+    file_runtime: Arc<Mutex<Option<std::sync::Weak<RustAgentRuntime>>>>,
 }
 
 impl RoutineScript {
     fn respond(&self, body: Value) -> Response<Body> {
+        // This fixture owns one turn. Simulate a tool completing before the
+        // final model response, while its run still owns the file.
+        if let Some(runtime) = self.file_runtime.lock().unwrap().take() {
+            let runtime = runtime.upgrade().unwrap();
+            let runs = runtime.runs.lock().unwrap();
+            assert_eq!(runs.len(), 1);
+            let run = runs.keys().next().unwrap();
+            crate::made_files::MADE.note("bip", "billet.pdf", Some(run), crate::py::time_time());
+        }
         let stream = body["stream"] == true;
         let mut requests = self.requests.lock().unwrap();
         let index = requests.len();
@@ -263,7 +273,7 @@ impl RoutineScript {
 
     async fn place(replies: Vec<Value>) -> (ReplyPlace, Self) {
         assert!(crate::threads::lab::enabled());
-        let script = Self { requests: Default::default(), replies: Arc::new(replies) };
+        let script = Self { requests: Default::default(), replies: Arc::new(replies), file_runtime: Default::default() };
         let place = ReplyPlace::scripted(None, None, Some(script.clone())).await;
         place.db.update_session("api_uid", json!({"title":"Test"}).as_object().unwrap()).unwrap();
         (place, script)
@@ -279,7 +289,7 @@ fn finish_call() -> Value {
 async fn routine_terminal(place: &ReplyPlace, stop: bool, file: bool) -> (String, Value) {
     let rt = &place.runtime;
     let run = rt.start_tagged(&place.agent, json!("Vérifie"), "api_uid", None, None, None,
-        Some(super::LabStart::Routine)).unwrap();
+        Some(super::LabStart::Routine(None))).unwrap();
     if stop {
         rt.stop_run(&run).unwrap();
     }
@@ -429,39 +439,58 @@ async fn native_routine_external_result_has_no_authority() {
     assert_eq!(requests.len(), 1);
 }
 
+struct ReportFixture {
+    place: ReplyPlace,
+    script: RoutineScript,
+    pipe: crate::background_turn::Pipeline,
+    store: crate::store::Store,
+    threads: Arc<crate::threads::Threads>,
+    r: crate::routines::Routine,
+    session: String,
+    thread: String,
+    generation: i64,
+}
+
+async fn report_fixture(event: Value, muted: bool, file: bool) -> ReportFixture {
+    use crate::{background_turn::lab_delivery, outbox::OutboxService, routines, tts::TtsService};
+    let (place, script) = RoutineScript::place(vec![event]).await;
+    place.config.update(|cfg| cfg.outbox.audio_max_chars = 0);
+    let (mut pipe, store, threads) = place.delivery().await;
+    pipe.poll = 0.01;
+    let tts = TtsService::new(reqwest::Client::new(), "", Default::default());
+    pipe.outbox = Some(Arc::new(OutboxService::new(
+        place.config.clone(), store.clone(), Arc::new(tts), pipe.push.clone().unwrap(),
+    )));
+    let r = routines::create(&place.config.get(), "bip", "Train", "every 2h", "Vérifie", Some("api_uid"),
+        routines::Maker::Person { muted }).unwrap();
+    let session = pipe.work_session(&place.agent, "Train", "").await.unwrap();
+    routines::update(&place.config.get(), &r.id, |x| { x.last_session = session.clone(); Ok(()) }).unwrap();
+    let thread = threads.adopt(&place.agent, &session, "Train", "routine",
+        json!({"kind":"routine","routine":r.id})).await.unwrap();
+    let generation = lab_delivery::routine_generation(&pipe, &place.agent, &r).await.unwrap().unwrap();
+    if file {
+        *script.file_runtime.lock().unwrap() = Some(Arc::downgrade(pipe.hermes.rust_runtime().unwrap()));
+    }
+    ReportFixture { place, script, pipe, store, threads, r, session, thread, generation }
+}
+
 #[tokio::test]
 #[ignore = "requires the isolated lab bridge"]
 async fn native_routine_report_and_files_survive_replay() {
-    use crate::{background_turn::lab_delivery, outbox::OutboxService, routines, tts::TtsService};
+    use crate::{background_turn::lab_delivery, routines};
     for case in ["[Vol annulé]", "NO_REPLY", "[SILENT] cité", "quiet", "quiet_file", "muted", "revoked", "lost_alert", "cancelled_after_publish"] {
         let quiet = case.starts_with("quiet");
         let event = if quiet { finish_call() } else { json!({"choices":[{"delta":{"content":case},"finish_reason":"stop"}]}) };
-        let (place, script) = RoutineScript::place(vec![event]).await;
-        place.config.update(|cfg| cfg.outbox.audio_max_chars = 0);
-        let (mut pipe, store, threads) = place.delivery().await;
-        pipe.poll = 0.01;
-        let tts = TtsService::new(reqwest::Client::new(), "", Default::default());
-        pipe.outbox = Some(Arc::new(OutboxService::new(
-            place.config.clone(), store.clone(), Arc::new(tts), pipe.push.clone().unwrap(),
-        )));
-        let r = routines::create(&place.config.get(), "bip", "Train", "every 2h", "Vérifie", Some("api_uid"),
-            routines::Maker::Person { muted: case == "muted" }).unwrap();
-        let session = pipe.work_session(&place.agent, "Train", "").await.unwrap();
-        routines::update(&place.config.get(), &r.id, |x| { x.last_session = session.clone(); Ok(()) }).unwrap();
-        let thread = threads.adopt(&place.agent, &session, "Train", "routine",
-            json!({"kind":"routine","routine":r.id})).await.unwrap();
-        let generation = lab_delivery::routine_generation(&pipe, &place.agent, &r).await.unwrap().unwrap();
+        let ReportFixture { place, script, mut pipe, store, threads, r, session, thread, generation } =
+            report_fixture(event, case == "muted", case != "quiet").await;
         let ran = routines::run_report(&pipe, &place.agent, &r, &thread, &session, Some(generation)).await.unwrap();
         assert_eq!(ran.status, "completed", "{case}");
         let wire = script.requests.lock().unwrap()[0]["messages"].as_array().unwrap().last().unwrap().to_string();
         assert!(wire.contains("finish_silently") && !wire.contains("[SILENT]"), "{case}");
-        if case != "quiet" {
-            crate::made_files::MADE.note("bip", "billet.pdf", Some(&ran.run_id), crate::py::time_time());
-        }
         let published = matches!(case, "lost_alert" | "cancelled_after_publish");
         let fault = if published { "UPDATE OF push" } else { "INSERT" };
         store.run(&format!("CREATE TRIGGER refuse BEFORE {fault} ON notifications BEGIN SELECT RAISE(ABORT,'offline'); END"), vec![]).await.unwrap();
-        let status = routines::finish_report(&pipe, &place.agent, &r, &ran, generation).await.unwrap();
+        let status = lab_delivery::finish_report(&pipe, &place.agent, &r, &ran, generation).await.unwrap();
         assert_eq!(store.run("SELECT * FROM outbox", vec![]).await.unwrap().len(), usize::from(published));
         store.run("DROP TRIGGER refuse", vec![]).await.unwrap();
         if case == "cancelled_after_publish" {
@@ -499,5 +528,143 @@ async fn native_routine_report_and_files_survive_replay() {
         let main = threads.get("t_uid").await.unwrap().unwrap();
         let items = threads.items(&place.agent, &main, &threads.segments("t_uid").await.unwrap()).await.unwrap();
         assert_eq!(items.iter().filter(|i| i.text() == if quiet { "Train" } else { case }).count(), 1);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated lab bridge"]
+async fn native_routine_restart_before_ready_twice() {
+    use crate::{background_turn::lab_delivery, made_files::MADE, routines};
+    for case in ["reply", "reply_file", "silent_file", "files", "ready_refused"] {
+        let silent = case == "silent_file";
+        let words = if case == "files" { "" } else { "[Vol annulé]" };
+        let file = case != "reply";
+        let event = if silent { finish_call() } else {
+            json!({"choices":[{"delta":{"content":words},"finish_reason":"stop"}]})
+        };
+        let ReportFixture { place, script, mut pipe, store, threads: _threads, r, session, thread, generation } =
+            report_fixture(event, false, file).await;
+        let ran = routines::run_report(&pipe, &place.agent, &r, &thread, &session, Some(generation)).await.unwrap();
+        assert_eq!(ran.status, "completed", "{case}");
+        let key = format!("routine:{}:{}", r.id, ran.run_id);
+        let receipt = "SELECT work_key,run_id,source_session,source_thread,phase,pending,reply_id FROM lab_deliveries";
+        let reserved = store.run(receipt, vec![]).await.unwrap();
+        assert_eq!(reserved.len(), 1);
+        assert_eq!(reserved[0]["work_key"], key);
+        assert_eq!(reserved[0]["run_id"], ran.run_id);
+        assert_eq!(reserved[0]["source_session"], session);
+        assert_eq!(reserved[0]["source_thread"], thread);
+        assert!(reserved[0]["reply_id"].is_null());
+        assert_eq!(reserved[0]["phase"], "writing");
+        let data: Value = serde_json::from_str(reserved[0]["pending"].as_str().unwrap()).unwrap();
+        assert_eq!(data["text"], "");
+        assert_eq!(data["files"], if file { json!(["billet.pdf"]) } else { json!([]) });
+        assert_eq!(data["notify"], !silent);
+        // No finish_report at all on the normal cut. On the other cut even
+        // the transaction promoting a confirmed result is rolled back.
+        if case == "ready_refused" {
+            store.run("CREATE TRIGGER cut BEFORE UPDATE ON lab_deliveries WHEN NEW.phase='ready'
+                BEGIN SELECT RAISE(ABORT,'offline'); END", vec![]).await.unwrap();
+            assert_eq!(lab_delivery::finish_report(&pipe, &place.agent, &r, &ran, generation).await.unwrap(), "not delivered");
+            store.run("DROP TRIGGER cut", vec![]).await.unwrap();
+            assert_eq!(store.run(receipt, vec![]).await.unwrap(), reserved);
+        }
+        assert!(store.run("SELECT * FROM notifications", vec![]).await.unwrap().is_empty());
+        MADE.forget_run("bip", &ran.run_id);
+        assert!(MADE.in_run("bip", &ran.run_id).is_empty());
+        pipe.hermes = place.restarted().hermes;
+        let (a, b) = tokio::join!(lab_delivery::resume(&pipe, &place.agent), lab_delivery::resume(&pipe, &place.agent));
+        a.unwrap();
+        b.unwrap();
+        let snapshot = "SELECT o.ntfy_id,o.text,o.attachments,n.id,n.push,d.message_id,d.phase,d.pending
+            FROM outbox o JOIN notifications n ON n.message_id='o_'||o.id
+            JOIN lab_deliveries d ON d.notification_id=n.id AND d.message_id=n.message_id";
+        let rows = store.run(snapshot, vec![]).await.unwrap();
+        assert_eq!(rows.len(), 1, "{case}");
+        assert_eq!(rows[0]["ntfy_id"], key);
+        assert_eq!(rows[0]["text"], if silent || words.is_empty() { "Train" } else { words });
+        assert_eq!(rows[0]["push"], if silent { "skipped:muted" } else { "skipped:no_device" });
+        assert_eq!(rows[0]["phase"], "published");
+        assert!(rows[0]["pending"].is_null());
+        if file {
+            let list: Vec<Value> = serde_json::from_str(rows[0]["attachments"].as_str().unwrap()).unwrap();
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0]["path"], "billet.pdf");
+        }
+        let versions = "SELECT id,version FROM threads ORDER BY id";
+        let before = store.run(versions, vec![]).await.unwrap();
+        pipe.hermes = place.restarted().hermes;
+        lab_delivery::resume(&pipe, &place.agent).await.unwrap();
+        assert_eq!(store.run(snapshot, vec![]).await.unwrap(), rows);
+        assert_eq!(store.run(versions, vec![]).await.unwrap(), before);
+        assert_eq!(store.run("SELECT * FROM notifications", vec![]).await.unwrap().len(), 1);
+        assert_eq!(store.run("SELECT * FROM outbox", vec![]).await.unwrap().len(), 1);
+        assert_eq!(script.requests.lock().unwrap().len(), if case == "files" { 3 } else { 1 });
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated lab bridge"]
+async fn native_routine_writing_never_implies_success() {
+    use crate::{background_turn::lab_delivery, routines};
+    for case in ["reservation", "profile", "silent_profile", "cancelled", "revoked", "generation",
+                 "repair", "source", "target", "shared", "other_run"] {
+        let event = if case == "silent_profile" { finish_call() } else {
+            json!({"choices":[{"delta":{"content":"[Vol annulé]"},"finish_reason":"stop"}]})
+        };
+        let ReportFixture { place, script, mut pipe, store, threads: _threads, r, session, thread, generation } =
+            report_fixture(event, false, true).await;
+        if case == "reservation" {
+            store.run("CREATE TRIGGER cut BEFORE INSERT ON lab_deliveries
+                BEGIN SELECT RAISE(ABORT,'offline'); END", vec![]).await.unwrap();
+        }
+        let db = rusqlite::Connection::open(place.db.path()).unwrap();
+        if matches!(case, "profile" | "silent_profile") {
+            db.execute_batch("CREATE TRIGGER cut BEFORE INSERT ON messages WHEN NEW.display_kind='bip_routine_reply_v1'
+                BEGIN SELECT RAISE(ABORT,'offline'); END;
+                CREATE TRIGGER cut_silent BEFORE UPDATE OF display_kind ON messages
+                BEGIN SELECT RAISE(ABORT,'offline'); END;").unwrap();
+        }
+        let ran = routines::run_report(&pipe, &place.agent, &r, &thread, &session, Some(generation)).await.unwrap();
+        if matches!(case, "reservation" | "profile" | "silent_profile") {
+            assert_eq!(ran.status, "failed", "{case}");
+            assert!(!pipe.hermes.rust_runtime().unwrap().routine_failed_before_tools(&ran.run_id));
+            assert_eq!(StateDb::routine_result(place.db.path().parent().unwrap(), "bip", &session, &ran.run_id).unwrap(), None);
+        } else {
+            assert_eq!(ran.status, "completed", "{case}");
+        }
+        let uid = StateDb::reply_uid("bip", &session, &ran.run_id);
+        match case {
+            "cancelled" => place.db.cancel_reply(&session, &uid).unwrap(),
+            "revoked" => { routines::update(&place.config.get(), &r.id, |x| { x.muted = true; Ok(()) }).unwrap(); }
+            "generation" => { store.run("UPDATE lab_migration SET generation=generation+1", vec![]).await.unwrap(); }
+            "repair" => { store.run("UPDATE lab_migration SET phase='repair'", vec![]).await.unwrap(); }
+            "source" => { store.run("UPDATE threads SET origin='{}' WHERE kind='routine'", vec![]).await.unwrap(); }
+            "target" => { store.run("UPDATE threads SET hidden=1 WHERE id='t_uid'", vec![]).await.unwrap(); }
+            "shared" => {
+                let family = std::path::PathBuf::from(place.config.get().data_dir()).join("family-agent.json");
+                std::fs::write(family, r#"{"agent":"bip","agents":["bip"]}"#).unwrap();
+            }
+            "other_run" => {
+                let other = StateDb::reply_uid("bip", &session, "run_routine_v1_neighbor");
+                assert_eq!(db.execute("UPDATE messages SET message_uid=? WHERE message_uid=?", [&other, &uid]).unwrap(), 1);
+            }
+            _ => {}
+        }
+        crate::made_files::MADE.forget_run("bip", &ran.run_id);
+        for _ in 0..2 {
+            pipe.hermes = place.restarted().hermes;
+            lab_delivery::resume(&pipe, &place.agent).await.unwrap();
+        }
+        let rows = store.run("SELECT phase FROM lab_deliveries", vec![]).await.unwrap();
+        if case == "reservation" {
+            assert!(rows.is_empty());
+        } else {
+            assert_eq!(rows.len(), 1, "{case}");
+            assert_eq!(rows[0]["phase"], "writing", "{case}");
+        }
+        assert!(store.run("SELECT * FROM notifications", vec![]).await.unwrap().is_empty(), "{case}");
+        assert!(store.run("SELECT * FROM outbox", vec![]).await.unwrap().is_empty(), "{case}");
+        assert_eq!(script.requests.lock().unwrap().len(), 1);
     }
 }

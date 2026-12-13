@@ -652,8 +652,11 @@ impl Pipeline {
             lab_delivery::check_routine(self, agent, r, &session, generation).await
                 .map_err(|e| NotRun::Refused(HermesError::Decode(e.to_string())))?;
             let rt = self.hermes.rust_runtime().ok_or(NotRun::Gone)?;
+            let report = (!r.muted).then(|| Box::new(lab_delivery::RoutineReport {
+                pipeline: self.clone(), agent: agent.clone(), routine: r.clone(), generation,
+            }));
             rt.start_tagged(agent, Value::String(text), &session, None,
-                self.hermes.turn_options(agent, turn.options.clone()), None, Some(crate::agent_runtime::LabStart::Routine))
+                self.hermes.turn_options(agent, turn.options.clone()), None, Some(crate::agent_runtime::LabStart::Routine(report)))
         } else if let Some(Reservation::Delivery(key)) = reservation {
             let run = lab_delivery::bind(self, agent, key, &session).await
                 .map_err(|e| NotRun::Refused(HermesError::Decode(e.to_string())))?;
@@ -825,6 +828,15 @@ impl Pipeline {
             let paying = spent < max_seconds + PAYING_EXTRA && crate::card_pay::in_progress(&agent.name);
             if spent >= max_seconds && !paying {
                 let _ = self.hermes.stop_run(agent, run_id).await;
+                // The routine's terminal write may have won the Stop lock
+                // since the poll. Do not also issue a timeout notice.
+                if run_id.starts_with(crate::agent_runtime::ROUTINE_RUN) && crate::threads::lab::enabled()
+                    && self.hermes.is_rust_agent(agent)
+                {
+                    if let Some(done) = self.status(agent, run_id, session).await.filter(|s| s.status == "completed") {
+                        break done;
+                    }
+                }
                 break End { status: "timeout".into(), ..End::default() };
             }
         };

@@ -96,7 +96,7 @@ pub(crate) async fn check_routine(
     let current = crate::routines::get(&p.config.get(), &r.id).context("deleted routine")?;
     ensure!(current.agent == agent.name && current.enabled && !current.awaits_start
         && current.origin == r.origin && current.last_session == session && current.by.is_none()
-        && current.asker.is_none() && current.prompt == r.prompt, "routine changed");
+        && current.asker.is_none() && current.prompt == r.prompt && current.muted == r.muted, "routine changed");
     let (pipe, owner) = (p.clone(), agent.clone());
     store(p)?.lab_transaction(move |tx| {
         active(tx, generation)?;
@@ -104,12 +104,9 @@ pub(crate) async fn check_routine(
     }).await
 }
 
-pub(crate) async fn routine_result(
+async fn routine_result(
     p: &Pipeline, agent: &AgentConfig, ran: &super::Ran,
 ) -> Result<RoutineResult> {
-    ensure!(lab::enabled() && ran.run_id.starts_with(ROUTINE_RUN)
-        && matches!(ran.status.as_str(), "completed" | "gone") && ran.error.is_empty()
-        && ran.stopped.is_none() && private_routine(p, agent), "routine not completed");
     let (root, _) = crate::agent_runtime::profile::resolve_profile_dir(&p.config.get(), agent);
     let (name, session, run) = (agent.name.clone(), ran.session.clone(), ran.run_id.clone());
     tokio::task::spawn_blocking(move || StateDb::routine_result(&root, &name, &session, &run))
@@ -209,7 +206,8 @@ async fn stage(p: &Pipeline, d: &Delivery, source: Option<&str>, writing: bool, 
             params![agent, source], |r| r.get(0),
         ).optional()?;
         if native_routine(&key, run.as_deref()) {
-            ensure!(expected_generation.is_some() && hidden.is_some() && expected.is_none(), "unbound routine");
+            ensure!(writing && expected_generation.is_some() && hidden.is_some() && expected.is_none()
+                && private_routine(&pipe, &owner), "unbound routine");
         }
         if source.is_some() && hidden.is_none() {
             ensure!(!tx.query_row(
@@ -230,7 +228,7 @@ async fn stage(p: &Pipeline, d: &Delivery, source: Option<&str>, writing: bool, 
             let changed = tx.execute(
                 "UPDATE lab_deliveries SET pending=?1,phase='ready',session_id=?2
                  WHERE agent=?3 AND work_key=?4 AND phase='writing' AND generation=?5 AND thread_id=?6
-                   AND (?7 IS NULL OR run_id=?7)",
+                   AND work_key LIKE 'handback:%' AND (?7 IS NULL OR run_id=?7)",
                 params![payload,session,agent,key,generation,main.id,run],
             )?;
             if changed == 0 {
@@ -284,9 +282,10 @@ pub(super) async fn bind(p: &Pipeline, agent: &AgentConfig, key: &str, session: 
     }).await
 }
 
-async fn read(db: &Store, name: &str, key: &str) -> Result<Option<Pending>> {
-    let (name, key) = (name.to_owned(), key.to_owned());
-    db.lab_transaction(move |tx| {
+async fn prepare(p: &Pipeline, agent: &AgentConfig, key: &str) -> Result<Option<Pending>> {
+    let (pipe, owner, key) = (p.clone(), agent.clone(), key.to_owned());
+    store(p)?.lab_transaction(move |tx| {
+        let name = &owner.name;
         let mut stmt = tx.prepare(
             "SELECT thread_id,session_id,source_thread,run_id,generation,phase,pending
              FROM lab_deliveries WHERE agent=? AND work_key=?")?;
@@ -296,11 +295,35 @@ async fn read(db: &Store, name: &str, key: &str) -> Result<Option<Pending>> {
         if phase == "published" {
             return Ok(None);
         }
-        Ok(Some(Pending {
+        let mut work = Pending {
             thread: row.get(0)?, session: row.get(1)?, source: row.get(2)?, run: row.get(3)?,
             generation: row.get(4)?, writing: phase == "writing",
             payload: serde_json::from_str(&row.get::<_, String>(6)?)?,
-        }))
+        };
+        // A reservation alone proves neither success nor silence. Only the
+        // exact terminal row can turn the sealed file list into a report.
+        if work.writing && key.starts_with("routine:") {
+            ensure!(lab::enabled() && native_routine(&key, work.run.as_deref()), "invalid routine attempt");
+            active(tx, work.generation)?;
+            profile_active(&pipe, &owner, work.generation)?;
+            target(tx, name, &work.thread, work.session.as_deref())?;
+            let run = work.run.as_deref().context("missing routine attempt")?;
+            let data = &mut work.payload;
+            ensure!(!data.as_written && !data.seen && data.text.is_empty(), "invalid routine reservation");
+            match bound_routine(tx, &pipe, &owner, &key, run)? {
+                Some(RoutineResult::Reply(words)) if data.notify => data.text = words,
+                Some(RoutineResult::Silent) if !data.notify && !data.files.is_empty() => {}
+                Some(RoutineResult::Files) if data.notify && !data.files.is_empty() => {}
+                _ => anyhow::bail!("unconfirmed routine reservation"),
+            }
+            ensure!(tx.execute(
+                "UPDATE lab_deliveries AS d SET phase='ready',pending=?
+                 WHERE agent=? AND work_key=? AND generation=? AND run_id=? AND phase='writing' AND reply_id IS NULL",
+                params![serde_json::to_string(data)?,name,key,work.generation,run],
+            )? == 1, "routine result not ready");
+            work.writing = false;
+        }
+        Ok(Some(work))
     }).await
 }
 
@@ -340,8 +363,7 @@ impl std::fmt::Display for AttachmentFailure {
 }
 
 async fn publish(p: &Pipeline, agent: &AgentConfig, key: &str) -> Result<()> {
-    let db = store(p)?;
-    let Some(mut pending) = read(db, &agent.name, key).await? else { return Ok(()) };
+    let Some(mut pending) = prepare(p, agent, key).await? else { return Ok(()) };
     ensure!(private(p, agent), "delivery scope changed");
     let mut reply = None;
     if native_routine(key, pending.run.as_deref()) {
@@ -392,22 +414,27 @@ fn bound_routine(
     tx: &Transaction<'_>, p: &Pipeline, agent: &AgentConfig, key: &str, run: &str,
 ) -> Result<Option<RoutineResult>> {
     let id = key.strip_prefix("routine:").and_then(|s| s.split_once(':')).context("invalid work key")?.0;
-    if !private_routine(p, agent) || !crate::routines::get(&p.config.get(), id).is_some_and(|r| {
-        r.agent == agent.name && r.enabled && !r.muted && !r.awaits_start && r.by.is_none() && r.asker.is_none()
-    }) {
+    if !private_routine(p, agent) || p.hub.as_ref().and_then(|h| h.brake_said(&agent.name, run)).is_some()
+        || !crate::routines::get(&p.config.get(), id).is_some_and(|r| {
+            r.agent == agent.name && r.enabled && !r.muted && !r.awaits_start && r.by.is_none() && r.asker.is_none()
+        })
+    {
         return Ok(None);
     }
     let source: Option<String> = tx.query_row(
         "SELECT d.source_session FROM lab_deliveries d
          JOIN threads t ON t.id=d.source_thread AND t.agent=d.agent
          JOIN thread_segments s ON s.agent=t.agent AND s.thread_id=t.id AND s.session_id=d.source_session
-         WHERE d.agent=?1 AND d.work_key=?2 AND d.run_id=?3 AND t.kind='routine' AND t.hidden=1
+         WHERE d.agent=?1 AND d.work_key=?2 AND d.run_id=?3 AND d.reply_id IS NULL AND t.kind='routine' AND t.hidden=1
            AND json_extract(t.origin,'$.kind')='routine'
            AND d.work_key='routine:'||json_extract(t.origin,'$.routine')||':'||d.run_id",
         params![agent.name,key,run], |r| r.get(0),
     ).optional()?;
     let Some(source) = source else { return Ok(None) };
     let (root, _) = crate::agent_runtime::profile::resolve_profile_dir(&p.config.get(), agent);
+    if crate::profile_files::hands_off(&root) {
+        return Ok(None);
+    }
     Ok(StateDb::routine_result(&root, &agent.name, &source, run)?)
 }
 
@@ -522,6 +549,9 @@ async fn commit(
         Ok(Some((event, pointer, prepared.settled, version, spoken, posted, work, key)))
     }).await?;
     if let Some((event, pointer, settled, version, spoken, posted, work, key)) = result {
+        if native_routine(&key, work.run.as_deref()) {
+            crate::offer_ideas::noted(&p.config.get(), &agent.name, &key);
+        }
         if posted {
             let data = &work.payload;
             if let Err(err) = crate::posted::keep(&p.config.get().data_dir(), &agent.name, &work.thread,
@@ -704,14 +734,72 @@ pub(crate) async fn eligible(p: &Pipeline, agent: &AgentConfig, session: &str) -
     Ok(!thread.hidden && thread.kind == "main")
 }
 
-// A native report always lands in the main conversation as a Boîte item.
-// Never fall back to a text-based delivery if the destination has changed.
-pub(crate) async fn deliver_report(p: &Pipeline, d: &Delivery, source: &str, generation: i64) -> Result<()> {
-    ensure!(native_routine(&d.key, d.run_id.as_deref()) && private_routine(p, &d.agent)
-        && eligible(p, &d.agent, &d.session).await?, "report no longer authorized");
-    crate::offer_ideas::noted(&p.config.get(), &d.agent.name, &d.key);
-    stage(p, d, Some(source), false, Some(generation)).await?;
-    publish(p, &d.agent, &d.key).await
+// Only the private launcher can supply a report destination. Muted turns
+// and explicit silence without files never acquire a delivery reservation.
+pub(crate) struct RoutineReport {
+    pub(super) pipeline: Pipeline,
+    pub(super) agent: AgentConfig,
+    pub(super) routine: crate::routines::Routine,
+    pub(super) generation: i64,
+}
+
+impl RoutineReport {
+    pub(crate) async fn reserve(&self, source: &str, run: &str, files: Vec<String>, silent: bool) -> Result<()> {
+        let (p, agent, r) = (&self.pipeline, &self.agent, &self.routine);
+        ensure!(!r.muted && run.starts_with(ROUTINE_RUN), "invalid report");
+        check_routine(p, agent, r, source, self.generation).await?;
+        let home = if !r.origin.is_empty() && p.hermes.session(agent, &r.origin).await.is_ok() {
+            r.origin.clone()
+        } else {
+            let tip = p.tip(agent, "main").await;
+            if tip == "main" { String::new() } else { tip }
+        };
+        ensure!(eligible(p, agent, &home).await?, "report no longer authorized");
+        let d = Delivery {
+            agent: agent.clone(), session: home, key: format!("routine:{}:{run}", r.id),
+            title: r.name.clone(), text: String::new(), files, as_written: false,
+            seen: false, run_id: Some(run.to_owned()), notify: !silent,
+        };
+        stage(p, &d, Some(source), true, Some(self.generation)).await?;
+        // The loop brake records its decision before scheduling Stop.
+        ensure!(p.hub.as_ref().and_then(|h| h.brake_said(&agent.name, run)).is_none(), "routine stopped");
+        Ok(())
+    }
+}
+
+pub(crate) async fn finish_report(
+    p: &Pipeline, agent: &AgentConfig, r: &crate::routines::Routine, ran: &super::Ran, generation: i64,
+) -> Result<&'static str> {
+    ensure!(lab::enabled() && ran.run_id.starts_with(ROUTINE_RUN)
+        && matches!(ran.status.as_str(), "completed" | "gone") && ran.error.is_empty()
+        && ran.stopped.is_none() && private_routine(p, agent), "routine not completed");
+    let key = format!("routine:{}:{}", r.id, ran.run_id);
+    let reserved = if r.muted {
+        false
+    } else {
+        match exists(p, &agent.name, &key).await {
+            Ok(found) => found,
+            Err(err) => {
+                tracing::warn!(routine=%r.id, error=%err, "routine reservation unreadable");
+                return Ok("not delivered");
+            }
+        }
+    };
+    if !reserved {
+        let result = routine_result(p, agent, ran).await?;
+        ensure!(r.muted || result == RoutineResult::Silent, "missing routine reservation");
+        return Ok(if r.muted { "muted" } else { "silent" });
+    }
+    // A read failure after reservation must not create a competing failure
+    // notice. Recovery will use the same key and recheck both databases.
+    if lab::writable(store(p)?).await.ok() != Some(generation) {
+        return Ok("not delivered");
+    }
+    if let Err(err) = publish(p, agent, &key).await {
+        tracing::warn!(routine=%r.id, error=%err, "routine report pending");
+        return Ok("not delivered");
+    }
+    Ok("sent")
 }
 
 pub(super) async fn deliver(p: &Pipeline, d: &Delivery, source: Option<&str>) -> Result<Option<bool>> {
@@ -773,7 +861,11 @@ async fn exists(p: &Pipeline, agent: &str, key: &str) -> Result<bool> {
 }
 
 pub(crate) async fn published(p: &Pipeline, agent: &str, key: &str) -> Result<bool> {
-    Ok(read(store(p)?, agent, key).await?.is_none())
+    let (agent, key) = (agent.to_owned(), key.to_owned());
+    store(p)?.lab_transaction(move |tx| {
+        Ok(tx.query_row("SELECT phase='published' FROM lab_deliveries WHERE agent=? AND work_key=?",
+            params![agent,key], |r| r.get(0))?)
+    }).await
 }
 
 pub(crate) async fn replay(p: &Pipeline, agent: &AgentConfig, key: &str) -> Result<bool> {
