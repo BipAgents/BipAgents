@@ -2221,3 +2221,6 @@ mod plan_watch_tests;
 
 #[cfg(test)]
 mod mail_retry_tests;
+
+#[cfg(test)]
+mod mail_claim_stop_tests;
