@@ -2,15 +2,16 @@
 agent (`routine_schedule`) in a conversation or by the app (`/v1/agents/{agent}/routines`), kept by the bridge, run as
 one background turn with the conversations' prompt (its rules in a hidden note of its message, never as run
 instructions), in a hidden conversation of its own; its report a Boîte message where it was made (muted: kept in
-its run's conversation only, no Boîte message, no push), `[SILENT]` nothing; each agent's Hermes jobs read once and moved."""
+its run's conversation only, no Boîte message, no push), `[SILENT]` nothing; Hermes jobs moved only after confirmed removal."""
 import threading
 import time
 
 from starlette.responses import JSONResponse
 
 from bbkit.common import AUTH, sse, boite_items
+from bbkit.hermes_jobs import HermesJobs, assert_inert, listed, restart_and_wait_for_scan
 from bbkit.mcp import call, give_token, media_of, not_done, text_of
-from bbkit.servers import wait_until
+from bbkit.servers import wait_flag, wait_until
 
 TOKEN = "c" * 64
 NOW = "2026-11-03T08:00:00.000Z"
@@ -461,26 +462,46 @@ def test_the_hermes_jobs_move_to_the_bridge_once(bridges, fakes):
              "schedule": {"kind": "cron", "expr": "0 8 * * 1"}, "origin_session_id": "api_c",
              "repeat": {"times": None, "completed": 4}, "skills": ["plan"]}]
 
-    def hermes(seen):
-        if seen.path == "/api/jobs" and seen.method == "GET":
-            return JSONResponse({"jobs": jobs})
-        if seen.path == "/api/jobs/j1" and seen.method == "DELETE":
-            return JSONResponse({"ok": True})
-        return None
+    hermes = fakes.hermes
+    source = HermesJobs(jobs)
+    confirming, release = threading.Event(), threading.Event()
 
-    fakes.hermes.override = hermes
-    bridge = bridges.new().start()
-    assert wait_until(lambda: bridge.get("/v1/agents/wellness/routines", headers=AUTH).json()["jobs"], timeout=15)
-    [moved] = bridge.get("/v1/agents/wellness/routines", headers=AUTH).json()["jobs"]
+    async def hold_confirmation(seen):
+        if seen.method == "GET" and seen.path == source.path and not source.rows:
+            confirming.set()
+            await wait_flag(release, 10)
+            if not release.is_set():
+                return JSONResponse({"error": "confirmation timed out"}, status_code=503)
+        return source(seen)
+
+    hermes.override = hold_confirmation
+    hermes.rounds, hermes.run_output = 1, "[SILENT]"
+    bridge = bridges.new()
+    try:
+        bridge.start()
+        assert confirming.wait(15), bridge.log_tail()
+        assert_inert(bridge, "j1")  # DELETE succeeded, but its confirmation has not returned
+    finally:
+        release.set()
+    assert wait_until(lambda: listed(bridge), timeout=15)
+    [moved] = listed(bridge)
     assert (moved["id"], moved["schedule"]["expr"], moved["origin_session_id"], moved["skills"]) == \
         ("j1", "0 8 * * 1", "api_c", ["plan"])
-    assert wait_until(lambda: fakes.hermes.seen("/api/jobs/j1", "DELETE"), timeout=10)
-    time.sleep(1.0)
-    assert len(fakes.hermes.seen("/api/jobs", "GET")) == 1   # once
-    bridge.restart()
-    time.sleep(2.0)
-    assert len(fakes.hermes.seen("/api/jobs", "GET")) == 1 and \
-        len(bridge.get("/v1/agents/wellness/routines", headers=AUTH).json()["jobs"]) == 1
+    assert moved["state"] == "scheduled" and moved["next_run_at"]
+    assert source.rows == [] and source.listings == [jobs, jobs, []]
+    transfer = ("GET", "GET", "DELETE j1", "GET")
+    source.check(hermes, *transfer)
+    assert bridge.post("/v1/routines/j1/run", headers=AUTH).status_code == 200
+    assert wait_until(lambda: listed(bridge)[0]["last_status"] == "silent", timeout=20), bridge.log_tail()
+    [turn] = turns(fakes)
+    assert "Fais le point" in turn["input"] and turn["agent"] == ""
+    [ran] = listed(bridge)
+    assert ran["last_run_at"] and ran["last_session_id"] == turn["session_id"]
+    source.check(hermes, *transfer, "RUN")
+    restart_and_wait_for_scan(bridge)
+    assert listed(bridge) == [ran]
+    source.check(hermes, *transfer, "RUN")
+    assert turns(fakes) == [turn]
 
 
 def run_rows(fakes, turn, reply):
@@ -561,20 +582,17 @@ def test_a_routine_moved_from_a_hermes_job_of_the_main_conversation_runs_apart(b
              "state": "scheduled", "schedule": {"kind": "cron", "expr": "0 18 * * *"}, "deliver": "origin",
              "origin": {"platform": "api_server", "chat_id": "api_main"}, "repeat": {"times": None, "completed": 2}}]
 
-    def jobs_api(seen):
-        if seen.path == "/api/jobs" and seen.method == "GET":
-            return JSONResponse({"jobs": jobs})
-        if seen.path.startswith("/api/jobs/") and seen.method == "DELETE":
-            return JSONResponse({"ok": True})
-        return None
-
-    hermes.override = jobs_api
+    source = HermesJobs(jobs)
+    hermes.override = source
     bridge = bridges.new()
     bridge.seed_db([("INSERT INTO devices (token, environment, agent_ids, created_at, updated_at) VALUES (?,?,?,?,?)",
                      (TOKEN, "sandbox", "[]", NOW, NOW))])
     bridge.start()
     assert wait_until(lambda: len(bridge.get("/v1/agents/wellness/routines", headers=AUTH).json()["jobs"]) == 2,
                       timeout=15)
+    assert source.rows == []
+    transfer = ("GET", "GET", "DELETE j_new", "GET", "GET", "DELETE j_old", "GET")
+    source.check(hermes, *transfer)
     main = timeline(bridge, "main")
     assert main["thread"]["tip"] == "api_main"
     hermes.rounds = 4
@@ -606,6 +624,7 @@ def test_a_routine_moved_from_a_hermes_job_of_the_main_conversation_runs_apart(b
     assert [i for i in boite(bridge)] and not [i for i in boite(bridge) if "PAS UN MOT" in i["text"]]
     time.sleep(1.5)
     assert len([p for p in fakes.apns.payloads() if p.get("m")]) == 1
+    source.check(hermes, *transfer, "RUN", "RUN")
 
 
 def routine_runs(fakes):
