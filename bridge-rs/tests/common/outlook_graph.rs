@@ -27,6 +27,8 @@ pub struct Graph {
     pub requests: Vec<(String, String, String, String, String, String)>,
     pub folders: Vec<Value>,
     pub messages: BTreeMap<String, Value>,
+    /// A message still listed in the inbox whose body alone is unavailable.
+    pub unavailable_body: Option<String>,
     pub calendars: Vec<Value>,
     /// (calendar, event) → the event
     pub events: BTreeMap<(String, String), Value>,
@@ -224,6 +226,11 @@ async fn graph_answer(graph: Shared, method: Method, uri: Uri, headers: HeaderMa
                 return reply(200, json!({"value": found, "@odata.nextLink": format!("http://{}{path}?{next}", header("host"))}));
             }
             reply(200, json!({"value": found}))
+        }
+        ("GET", ["messages", id])
+            if g.unavailable_body.as_deref() == Some(*id) && q.get("$select").map(String::as_str) == Some("body") =>
+        {
+            reply(503, json!({"error":{"code":"ServiceUnavailable"}}))
         }
         ("GET", ["messages", id]) => g.messages.get(*id).cloned().map(|m| reply(200, m)).unwrap_or_else(not_found),
         ("GET", ["messages", id, "attachments"]) => match g.messages.get(*id) {

@@ -446,6 +446,20 @@ mod tests {
     }
 
     fn serve_batch(one_batch: bool, rules: Option<std::sync::mpsc::Sender<String>>) -> (u16, std::sync::mpsc::Sender<()>) {
+        serve_fetch(one_batch, rules, Fetch::Normal)
+    }
+
+    enum Fetch {
+        Normal,
+        RefuseMessage,
+        Gone,
+        RefuseHeaders,
+        ReturnHeaders,
+    }
+
+    fn serve_fetch(
+        one_batch: bool, rules: Option<std::sync::mpsc::Sender<String>>, fetch: Fetch,
+    ) -> (u16, std::sync::mpsc::Sender<()>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, rx) = std::sync::mpsc::channel::<()>();
@@ -481,6 +495,25 @@ mod tests {
                 } else if upper.starts_with("UID FETCH") && upper.contains("RFC822.SIZE") {
                     // Record the header set requested for filing. No message is moved by the fake server.
                     rules.as_ref().unwrap().send(rest.split_whitespace().nth(2).unwrap().to_string()).unwrap();
+                    if matches!(fetch, Fetch::RefuseHeaders) {
+                        sock.write_all(format!("{tag} NO headers unavailable\r\n").as_bytes()).unwrap();
+                        continue;
+                    }
+                    if matches!(fetch, Fetch::ReturnHeaders) {
+                        for (i, (uid, raw)) in messages.iter().enumerate() {
+                            let headers = &raw[..raw.find("\r\n\r\n").unwrap() + 4];
+                            let line = format!("* {} FETCH (UID {uid} FLAGS () BODY[HEADER] {{{}}}\r\n{headers})\r\n",
+                                               i + 1, headers.len());
+                            sock.write_all(line.as_bytes()).unwrap();
+                        }
+                    }
+                } else if upper == "UID FETCH 7:8 (UID FLAGS)" {
+                    // The filing connection rechecks flags before marking either message read.
+                    sock.write_all(b"* 1 FETCH (UID 7 FLAGS ())\r\n* 2 FETCH (UID 8 FLAGS ())\r\n").unwrap();
+                } else if upper.starts_with("UID FETCH 7 ") && matches!(fetch, Fetch::RefuseMessage | Fetch::Gone) {
+                    let status = if matches!(fetch, Fetch::Gone) { "OK" } else { "NO" };
+                    sock.write_all(format!("{tag} {status} no message data\r\n").as_bytes()).unwrap();
+                    continue;
                 } else if upper.starts_with("UID FETCH") {
                     let uid: u64 = rest.split_whitespace().nth(2).unwrap().parse().unwrap();
                     let raw = &messages.iter().find(|m| m.0 == uid).unwrap().1;
@@ -514,6 +547,80 @@ mod tests {
             }
         });
         (port, tx)
+    }
+
+    fn test_account(port: u16) -> Dict {
+        serde_json::from_value(json!({
+            "id":"a", "agents":["vie"], "host":"127.0.0.1", "port":port,
+            "starttls":true, "username":"test", "password":"test"
+        })).unwrap()
+    }
+
+    fn fetch_once(config: &Config, fetch: Fetch) -> (Ended, Vec<String>) {
+        let shared = crate::config::SharedConfig::new(config.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (port, _news) = serve_fetch(true, crate::mail_rules::has_rules(config, "a").then_some(tx), fetch);
+        let result = session(&shared, "a", &test_account(port), &AtomicBool::new(false));
+        (result, rx.try_iter().collect())
+    }
+
+    #[test]
+    fn imap_fetch_no_retries_the_message_once() {
+        let (_dir, config, _plan, t) = crate::plans::watch_tests::accepted();
+        save_cursor(&config, "a", &Cursor { validity: 3, last_uid: 6 });
+        let (result, _) = fetch_once(&config, Fetch::RefuseMessage);
+        assert_eq!(cursor(&config, "a").unwrap().last_uid, 6);
+        // The fake also closes successful sessions at IDLE. Check which failure ended this one.
+        assert!(matches!(result, Ended::Failed(why) if why == "the message fetch was refused"));
+        assert_eq!(triggers::get(&config, &t.id).unwrap(), t);
+        fetch_once(&config, Fetch::Normal);
+        assert_eq!(cursor(&config, "a").unwrap().last_uid, 7);
+        fetch_once(&config, Fetch::Normal);
+        let stored = triggers::get(&config, &t.id).unwrap();
+        assert_eq!((stored.events_total, stored.pending.len()), (1, 1));
+        assert_eq!(stored.pending[0].mail_ref, "a|INBOX|7");
+        assert!(stored.pending[0].text.is_empty());
+    }
+
+    #[test]
+    fn imap_fetch_ok_without_a_literal_consumes_the_vanished_uid() {
+        let (_dir, config, _plan, t) = crate::plans::watch_tests::accepted();
+        save_cursor(&config, "a", &Cursor { validity: 3, last_uid: 6 });
+        fetch_once(&config, Fetch::Gone);
+        assert_eq!(cursor(&config, "a").unwrap().last_uid, 7);
+        fetch_once(&config, Fetch::Normal);
+        assert_eq!(triggers::get(&config, &t.id).unwrap(), t);
+    }
+
+    #[test]
+    fn imap_fetch_no_retries_rule_headers_and_files_once() {
+        let (_dir, config, _plan, t) = crate::plans::watch_tests::accepted();
+        let rules = json!({"rules":[{
+            "id":"fetch", "agent":"vie", "account":"a", "folder":"INBOX",
+            "matcher":{"from":"x@flytap.com"}, "mark_read":true
+        }]});
+        std::fs::write(PathBuf::from(config.data_dir()).join("mail/rules.json"), rules.to_string()).unwrap();
+        save_cursor(&config, "a", &Cursor { validity: 3, last_uid: 6 });
+        let (result, headers) = fetch_once(&config, Fetch::RefuseHeaders);
+        assert_eq!(headers, ["7:8"]);
+        assert_eq!(cursor(&config, "a").unwrap().last_uid, 6);
+        assert!(matches!(result, Ended::Failed(why) if why == "the header fetch was refused"));
+        assert_eq!(crate::mail_rules::rules_of(&config, None)[0].runs, 0);
+        let offered = triggers::get(&config, &t.id).unwrap();
+        assert_eq!((offered.events_total, offered.pending.len()), (2, 2));
+        assert_eq!(offered.pending[0].mail_ref, "a|INBOX|7");
+        assert_eq!(offered.pending[1].mail_ref, "a|INBOX|8");
+
+        // sort_new opens its own connection. Only the retry supplies headers to sort.
+        let (port, _news) = serve(true);
+        mailbox::of(&config).write(&[test_account(port)]).unwrap();
+        assert_eq!(fetch_once(&config, Fetch::ReturnHeaders).1, ["7:8"]);
+        assert_eq!(cursor(&config, "a").unwrap().last_uid, 8);
+        assert!(fetch_once(&config, Fetch::ReturnHeaders).1.is_empty());
+        assert_eq!(triggers::get(&config, &t.id).unwrap(), offered);
+        let rules = crate::mail_rules::rules_of(&config, None);
+        assert_eq!((rules[0].runs, rules[0].applied), (1, 2));
+        assert_eq!(rules[0].filed_ids, ["<a@x>", "<b@x>"]);
     }
 
     #[test]
