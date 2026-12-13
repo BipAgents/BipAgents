@@ -422,7 +422,11 @@ def test_b1_offer_place_creates_native_agent_without_consuming_legacy_spare(tmp_
 
         inventory = cfg_dir / "spare-agents.json"
         previous_pool = inventory.read_bytes()
-        previous_profile = (spare_dir / "profile.yaml").read_bytes()
+
+        def spare_contents():
+            return {p.relative_to(spare_dir): p.read_bytes() for p in spare_dir.rglob("*") if p.is_file()}
+
+        previous_profile = spare_contents()
         env = {
             **os.environ,
             "HOME": str(home),
@@ -471,8 +475,7 @@ def test_b1_offer_place_creates_native_agent_without_consuming_legacy_spare(tmp_
         assert ids.count(new_id) == 1
         assert spare_id not in ids
         assert (spare_dir.parent / new_id / "state.db").is_file()
-        assert (spare_dir / "state.db").is_file()
-        assert (spare_dir / "profile.yaml").read_bytes() == previous_profile
+        assert spare_contents() == previous_profile
         assert inventory.read_bytes() == previous_pool
     finally:
         if proc is not None:
