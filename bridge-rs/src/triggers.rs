@@ -233,6 +233,15 @@ pub struct Card {
     pub at: f64,
 }
 
+/// Only Held can return to the queue after an interruption. Drop the mail itself
+/// before handing control to the pipeline. A missing phase must never mean Held.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MailClaim {
+    Held { binding: String, events: Vec<Event>, dropped: u64 },
+    Starting { nonce: String, count: usize },
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Trigger {
@@ -259,6 +268,8 @@ pub struct Trigger {
     /// Waiting for the person's OK (proposed by an agent).
     pub card: Option<Card>,
     pub pending: Vec<Event>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mail_claim: Option<MailClaim>,
     /// Events left out because too many waited.
     pub dropped: u64,
     pub seen: Vec<String>,
@@ -1092,6 +1103,9 @@ pub fn update(config: &Config, id: &str, f: &Fields) -> Result<Trigger, String> 
         if !t.enabled {
             t.pending.clear();
         }
+        if t.kind == MAIL && (!t.enabled || !same_source(&t, slot)) {
+            discard_claim(&mut t);
+        }
         t.updated = py::time_time();
         *slot = t.clone();
         Ok(t)
@@ -1221,6 +1235,7 @@ pub fn mailbox_gone(config: &Config, account: &str) -> usize {
             n += usize::from(t.enabled || !t.pending.is_empty());
             t.enabled = false;
             t.pending.clear();
+            discard_claim(t);
             t.updated = py::time_time();
         }
         n
@@ -1275,16 +1290,30 @@ pub fn is_running(id: &str) -> bool {
 
 /// Whether trigger `t` should run now: events waiting past the batch's wait, within its rate limits.
 pub fn due(t: &Trigger, settings: &Settings, now: f64) -> bool {
-    if !t.enabled || t.pending.is_empty() {
+    if !t.enabled || t.pending.is_empty() || t.mail_claim.is_some() {
         return false;
     }
     let first = t.pending.iter().map(|e| e.at).fold(f64::INFINITY, f64::min);
     if now - first < settings.batch_seconds {
         return false;
     }
+    within_limits(t, settings, now)
+}
+
+fn within_limits(t: &Trigger, settings: &Settings, now: f64) -> bool {
     let hour = t.fired.iter().filter(|at| now - **at < 3600.0).count();
     let day = t.fired.iter().filter(|at| now - **at < 86_400.0).count();
     hour < settings.runs_per_hour && day < settings.runs_per_day
+}
+
+// Even an empty queue, exhausted quota or projected pause can hide an
+// interrupted claim. Never fire from this snapshot after a repair.
+fn ready_to_fire(config: &Config, t: &Trigger, now: f64, paused: bool) -> bool {
+    if t.kind == MAIL && t.mail_claim.is_some() {
+        let _ = recover_mail(config, t);
+        return false;
+    }
+    !paused && due(t, &config.triggers, now) && config.agent(Some(&t.agent)).is_some()
 }
 
 /// Looks for triggers due, every `tick_seconds`; each runs apart.
@@ -1298,13 +1327,11 @@ pub async fn scheduler(state: AppState) {
         if crate::threads::lab::automation::ready(&state.store).await.is_err() {
             continue;
         }
-        if crate::credit::now_at(None).paused() {
-            continue; // the month's credit used: the events wait
-        }
+        let paused = crate::credit::now_at(None).paused();
         let now = py::time_time();
         let Ok(store) = snapshot(&config) else { continue };
         for t in store.triggers {
-            if !due(&t, &config.triggers, now) || config.agent(Some(&t.agent)).is_none() {
+            if !ready_to_fire(&config, &t, now, paused) {
                 continue;
             }
             if !RUNNING.lock().unwrap_or_else(|e| e.into_inner()).insert(t.id.clone()) {
@@ -1372,7 +1399,9 @@ pub(crate) fn alert_allowed(config: &Config, agent: &str, producer: &str) -> io:
 
 pub(crate) fn still_allowed(config: &Config, agent: &AgentConfig, prior: &Trigger) -> bool {
     config.agent(Some(&prior.agent)) == Some(agent)
-        && existing(config).is_ok_and(|s| s.triggers.iter().any(|t| same_source(t, prior) && authorized(config, t)))
+        && existing(config).is_ok_and(|s| s.triggers.iter().any(|t| {
+            same_source(t, prior) && (prior.mail_claim.is_none() || t.mail_claim == prior.mail_claim) && authorized(config, t)
+        }))
 }
 
 /// The trigger's conversation of the day (made when missing).
@@ -1398,14 +1427,113 @@ async fn session_of(pipeline: &Pipeline, agent: &AgentConfig, t: &Trigger) -> io
     Ok(Some(id))
 }
 
+fn append_run(t: &mut Trigger, run: RunRecord) {
+    t.runs.push(run);
+    let extra = t.runs.len().saturating_sub(RUNS_KEPT);
+    t.runs.drain(..extra);
+}
+
 fn record(config: &Config, prior: &Trigger, run: RunRecord) {
     let _ = try_change(config, |store| {
-        if let Some(t) = store.triggers.iter_mut().find(|t| same_source(t, prior)) {
-            t.runs.push(run);
-            let extra = t.runs.len().saturating_sub(RUNS_KEPT);
-            t.runs.drain(..extra);
+        if let Some(t) = store.triggers.iter_mut().find(|t| same_source(t, prior) && t.mail_claim == prior.mail_claim) {
+            t.mail_claim = None;
+            append_run(t, run);
         }
     });
+}
+
+// Bind the exact prefix to the source (including A -> B -> A) and to the
+// AgentConfig compared by still_allowed, without persisting its credentials.
+fn mail_binding(config: &Config, t: &Trigger, events: &[Event], dropped: u64) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let agent = config.agent(Some(&t.agent))?;
+    let bytes = serde_json::to_vec(&(
+        &t.id, &t.agent, &t.kind, &t.by, &t.mail, &t.mail_epoch, &t.token, &t.watch_plan, agent, events, dropped,
+    )).ok()?;
+    Some(hex::encode(Sha256::digest(bytes)))
+}
+
+fn holds_mail(config: &Config, t: &Trigger, events: &[Event], dropped: u64) -> bool {
+    matches!(&t.mail_claim, Some(MailClaim::Held { binding, events: held, dropped: lost })
+        if held.as_slice() == events && *lost == dropped && mail_binding(config, t, events, dropped).as_ref() == Some(binding))
+}
+
+// No turn, alert or delivery from recovery. On a pause or source change the
+// same write that invalidates the claim also removes any private payload.
+fn discard_claim(t: &mut Trigger) {
+    let (events, message) = match t.mail_claim.take() {
+        Some(MailClaim::Held { events, .. }) => (events.len(), "mail watch or access changed, not started"),
+        Some(MailClaim::Starting { count, .. }) => (count, "start unconfirmed, not retried"),
+        None => return,
+    };
+    append_run(t, RunRecord { at: py::time_time(), ok: false, events, tokens: 0, message: message.into() });
+}
+
+fn prepend(slot: &mut Trigger, events: Vec<Event>, dropped: u64, max: usize) {
+    let later = std::mem::take(&mut slot.pending);
+    slot.pending = events.into_iter().chain(later).collect();
+    slot.dropped += dropped;
+    let extra = slot.pending.len().saturating_sub(max);
+    slot.pending.drain(..extra);
+    slot.dropped += extra as u64;
+}
+
+// RUNNING covers the whole live fire, including session creation and final
+// delivery. Check again under LOCK: an old scheduler snapshot is not a lease.
+fn recover_mail(config: &Config, prior: &Trigger) -> io::Result<bool> {
+    if prior.kind != MAIL || prior.mail_claim.is_none() || is_running(&prior.id) {
+        return Ok(false);
+    }
+    try_change(config, |store| {
+        let Some(t) = store.triggers.iter_mut().find(|t| same_source(t, prior) && t.mail_claim == prior.mail_claim)
+        else { return false };
+        if is_running(&t.id) {
+            return false;
+        }
+        if let Some(MailClaim::Held { events, dropped, .. }) = &prior.mail_claim {
+            if active(t) && holds_mail(config, t, events, *dropped) {
+                match checked_source(config, t) {
+                    Err(_) => return false, // wait for proof, even across another restart
+                    Ok(true) => {
+                        t.mail_claim = None;
+                        prepend(t, events.clone(), *dropped, config.triggers.pending_max);
+                        return true;
+                    }
+                    Ok(false) => {}
+                }
+            }
+        }
+        discard_claim(t);
+        true
+    })
+}
+
+// A confirmed replacement is the only permission to attempt a start. Keep
+// its nonce through the pipeline's last rights check, including a pause/resume.
+fn mark_mail_start(config: &Config, agent: &AgentConfig, prior: &mut Trigger, events: &[Event]) -> io::Result<bool> {
+    let marker = MailClaim::Starting { nonce: py::token_hex(16), count: events.len() };
+    let saved = try_change(config, |store| {
+        let Some(t) = store.triggers.iter_mut().find(|t| same_source(t, prior)) else { return false };
+        if t.kind != MAIL || config.agent(Some(&t.agent)) != Some(agent)
+            || !holds_mail(config, t, events, prior.dropped) || !active(t)
+        {
+            return false;
+        }
+        match checked_source(config, t) {
+            Err(_) => return false,
+            Ok(false) => {
+                discard_claim(t);
+                return false;
+            }
+            Ok(true) => {}
+        }
+        t.mail_claim = Some(marker.clone());
+        true
+    })?;
+    if saved {
+        prior.mail_claim = Some(marker);
+    }
+    Ok(saved)
 }
 
 /// A run that did not start: its events back at the head of the queue for the next round (its run still counted
@@ -1420,6 +1548,16 @@ fn restore(config: &Config, prior: &Trigger, events: &[Event], dropped: u64, why
     let max = config.triggers.pending_max;
     try_change(config, |store| {
         let slot = store.triggers.iter_mut().find(|o| same_source(o, prior) && active(o))?;
+        if slot.kind == MAIL {
+            let ours = match &prior.mail_claim {
+                None => holds_mail(config, slot, events, dropped),
+                Some(MailClaim::Starting { .. }) => why.is_some() && slot.mail_claim == prior.mail_claim,
+                Some(MailClaim::Held { .. }) => false,
+            };
+            if !ours {
+                return None;
+            }
+        }
         let failure = match checked_source(config, slot) {
             Ok(false) => return None,
             Ok(true) => why,
@@ -1433,14 +1571,8 @@ fn restore(config: &Config, prior: &Trigger, events: &[Event], dropped: u64, why
             again.retain(|e| e.tries < START_TRIES);
         }
         let kept = again.len();
-        let later = std::mem::take(&mut slot.pending);
-        slot.pending = again.into_iter().chain(later).collect();
-        slot.dropped += dropped;
-        if slot.pending.len() > max {
-            let extra = slot.pending.len() - max;
-            slot.pending.drain(..extra);
-            slot.dropped += extra as u64;
-        }
+        slot.mail_claim = None;
+        prepend(slot, again, dropped, max);
         Some(match (failure, kept, events.len() - kept) {
             (None, _, _) => "waiting for mail authorization or session storage".into(),
             (Some(why), _, 0) => format!("{why}: tried again at the next round"),
@@ -1489,9 +1621,16 @@ fn claim(config: &Config, prior: &Trigger, events: &[Event]) -> io::Result<bool>
         if events.is_empty() || !slot.pending.starts_with(events) || slot.dropped != prior.dropped {
             return false;
         }
+        let now = py::time_time();
+        if slot.kind == MAIL {
+            if slot.mail_claim.is_some() || !within_limits(slot, &config.triggers, now) {
+                return false;
+            }
+            let Some(binding) = mail_binding(config, slot, events, slot.dropped) else { return false };
+            slot.mail_claim = Some(MailClaim::Held { binding, events: events.to_vec(), dropped: slot.dropped });
+        }
         slot.pending.drain(..events.len());
         slot.dropped = 0;
-        let now = py::time_time();
         slot.fired.retain(|at| now - *at < 86_400.0);
         slot.fired.push(now);
         true
@@ -1502,7 +1641,10 @@ fn claim(config: &Config, prior: &Trigger, events: &[Event]) -> io::Result<bool>
 pub async fn fire(state: &AppState, id: &str) {
     let config = state.config();
     let Ok(store) = existing(&config) else { return };
-    let Some(t) = store.triggers.into_iter().find(|t| t.id == id) else { return };
+    let Some(mut t) = store.triggers.into_iter().find(|t| t.id == id) else { return };
+    if t.mail_claim.is_some() {
+        return;
+    }
     let Some(agent) = config.agent(Some(&t.agent)).cloned() else { return };
     if !active(&t) || t.pending.is_empty() || crate::threads::lab::automation::admit(state, &agent).await.is_err() {
         return;
@@ -1537,6 +1679,9 @@ pub async fn fire(state: &AppState, id: &str) {
     turn.budget = Some(t.budget_tokens);
     turn.max_seconds = settings.turn_max_seconds;
     turn.busy_wait = settings.busy_wait_seconds;
+    if t.kind == MAIL && !matches!(mark_mail_start(&state.config(), &agent, &mut t, &events), Ok(true)) {
+        return;
+    }
     let turn = match pipeline.run_trigger(&turn, &t).await {
         Ok(ran) => ran,
         Err(why) => {
@@ -1553,6 +1698,7 @@ pub async fn fire(state: &AppState, id: &str) {
                 return;
             }
             let Some(message) = put_back(&current, &t, &events, dropped, &why.to_string()) else { return };
+            t.mail_claim = None; // the confirmed retry already consumed the marker
             record(&config, &t, RunRecord { at, ok: false, events: events.len(), tokens: 0, message });
             return;
         }
@@ -2221,3 +2367,6 @@ mod plan_watch_tests;
 
 #[cfg(test)]
 mod mail_retry_tests;
+
+#[cfg(test)]
+mod mail_claim_stop_tests;
