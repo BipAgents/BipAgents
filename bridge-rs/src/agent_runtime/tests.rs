@@ -577,6 +577,8 @@ async fn anthropic_native_messages_supports_api_key_and_oauth_bearer_streaming()
                 *sa.lock().unwrap() = auth;
                 assert_eq!(headers.get("anthropic-version").and_then(|v| v.to_str().ok()), Some("2023-06-01"));
                 assert!(body.get("system").is_some(), "system prompt must be top-level on Anthropic");
+                assert_eq!(body["messages"][0]["content"], "<!--bip:now first-->\nSalut");
+                assert_eq!(body["messages"][1]["content"], "<!--bip:now later-->");
                 let sse = concat!(
                     "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":500,\"cache_read_input_tokens\":450,\"cache_creation_input_tokens\":0}}}\n\n",
                     "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Bonjour Claude !\"}}\n\n",
@@ -611,9 +613,11 @@ async fn anthropic_native_messages_supports_api_key_and_oauth_bearer_streaming()
     let resp = super::llm::chat_once(
         &reqwest::Client::new(),
         &ep,
-        &[json!({"role": "system", "content": "Tu es Bip."}), json!({"role": "user", "content": "Salut"})],
+        &[json!({"role": "system", "content": "Tu es Bip."}), json!({"role": "user", "content": [
+            {"type":"text","text":"<!--bip:now first-->"}, {"type":"text","text":"Salut"}
+        ]})],
         &[],
-        &super::llm::CallOptions { stream: true, ..Default::default() },
+        &super::llm::CallOptions { stream: true, extra_user_hint: Some("<!--bip:now later-->".into()), ..Default::default() },
         &HashSet::new(),
         |d| streamed.push_str(d),
     )
@@ -828,6 +832,8 @@ async fn openai_codex_responses_api_streams_text_and_usage() {
             assert_eq!(body["model"], "gpt-5.3-codex");
             assert!(body.get("instructions").is_some());
             assert!(body.get("input").is_some());
+            assert_eq!(body["input"][0]["content"][0]["text"], "<!--bip:now first-->\nCoucou");
+            assert_eq!(body["input"][1]["content"][0]["text"], "<!--bip:now later-->");
             let sse = concat!(
                 "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Salut \"}\n\n",
                 "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Codex !\"}\n\n",
@@ -859,9 +865,11 @@ async fn openai_codex_responses_api_streams_text_and_usage() {
     let resp = super::llm::chat_once(
         &reqwest::Client::new(),
         &ep,
-        &[json!({"role": "system", "content": "Tu es Bip."}), json!({"role": "user", "content": "Coucou"})],
+        &[json!({"role": "system", "content": "Tu es Bip."}), json!({"role": "user", "content": [
+            {"type":"text","text":"<!--bip:now first-->"}, {"type":"text","text":"Coucou"}
+        ]})],
         &[],
-        &super::llm::CallOptions { stream: true, ..Default::default() },
+        &super::llm::CallOptions { stream: true, extra_user_hint: Some("<!--bip:now later-->".into()), ..Default::default() },
         &HashSet::new(),
         |d| deltas.push_str(d),
     )
@@ -5775,3 +5783,5 @@ fn model_usage_keeps_the_session_and_logs_a_broken_breakdown() {
     assert_eq!(saved["input_tokens"], 4000);
     assert_eq!(std::fs::read_to_string(path).unwrap().matches("could not record per-model usage").count(), 1);
 }
+
+mod local_time;
