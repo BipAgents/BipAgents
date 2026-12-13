@@ -4,6 +4,7 @@ An explicit refusal before any run exists must leave a sign. A start the gateway
 The fake gateway's own ledger of runs says which of the two happened, never the HTTP status alone."""
 from contextlib import closing
 import json
+import struct
 import time
 
 import pytest
@@ -93,6 +94,16 @@ def state(b, before, current, quiet):
                 outbox=told, journal=noted)
 
 
+def exact_notice(before, at_start, after, posts):
+    """Match this clock claim rather than an unrelated journal notification."""
+    stamp = struct.pack(">d", at_start["last_run"]).hex()
+    key = f"routine:{before['id']}:dispatch-{stamp}:ended"
+    assert after["outbox"] == [key], after
+    assert len(posts) == 1 and posts[0], "one dispatch with an idempotency key"
+    assert after["repeat"] == at_start["repeat"] and after["next_run"] == at_start["next_run"], after
+    assert not after["retry_at"] and not after["attempt"], after
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("case", sorted(REFUSALS))
 def test_refusal_before_any_run_leaves_a_sign(bridges, fakes, case):
@@ -101,7 +112,7 @@ def test_refusal_before_any_run_leaves_a_sign(bridges, fakes, case):
     b, before, current, posts, claims, quiet = prepare(
         bridges, fakes, lambda seen, n: JSONResponse(body, status_code=status) if refusing[0] else None)
     b.start(write=False)
-    claimed(b, before, posts, claims)
+    at_start = claimed(b, before, posts, claims)
     found = {}
 
     def sign():
@@ -131,6 +142,11 @@ def test_refusal_before_any_run_leaves_a_sign(bridges, fakes, case):
     final = state(b, before, current, quiet)
     assert len(runs(fakes)) <= 1 and final["repeat"] >= before["repeat"] - 1, final
     assert len(runs(fakes)) == 0 or final["repeat"] == before["repeat"] - 1, final
+    exact_notice(before, at_start, final, posts)
+    assert final["last_status"] in {"start refused", "dispatch unconfirmed"}, final
+    assert final["failures"] == int(final["last_status"] == "start refused"), final
+    if case == "gone":
+        assert final["last_status"] == "start refused", final
 
 
 @pytest.mark.slow
@@ -166,3 +182,5 @@ def test_possible_start_is_never_sent_again(bridges, fakes, case):
     assert after["repeat"] == before["repeat"] - 1 and after["next_run"] == before["next_run"] + PERIOD, after
     assert current()[0]["last_run"] == at_start["last_run"]
     assert len(after["outbox"]) <= 1 and after["journal"] <= 1, after
+    exact_notice(before, at_start, after, posts)
+    assert after["last_status"] == "dispatch unconfirmed" and after["failures"] == 0, after
