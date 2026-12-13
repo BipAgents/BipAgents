@@ -125,3 +125,39 @@ fn replies_mailbox_switch_cannot_report_success_or_pause_as_a_side_effect() {
     assert_eq!(paused.mail, watch.mail);
     assert_eq!(get(&c, &plan.id).unwrap(), plan);
 }
+
+#[test]
+fn replies_edits_never_report_success_for_ignored_changes() {
+    let (_dir, c, _p, plan) = accepted();
+    let accounts: Vec<Dict> = serde_json::from_value(json!([{"id":"a", "agents":["vie"]}])).unwrap();
+    crate::mailbox::of(&c).write(&accounts).unwrap();
+    let original = Fields {
+        name: Some("Replies".into()), kind: Some(MAIL.into()), prompt: Some("Check.".into()),
+        mail: Some(MailFilter { account: "a".into(), ..Default::default() }), ..Default::default()
+    };
+    let watch = create(&c, "vie", &original, REPLIES).unwrap();
+    let before = std::fs::read(path(&c)).unwrap();
+    for body in [
+        json!({"name":"Other"}), json!({"prompt":"Other."}), json!({"kind":LINK}),
+        json!({"budget_tokens":watch.budget_tokens + 1}),
+        json!({"mail":{"account":"a","from":"elsewhere.test"}}),
+        json!({"mail":{"account":"a","words":"other"}}),
+        json!({"name":"Replies","prompt":"Check.","mail":{"account":"a","from":"","words":"changed"}}),
+    ] {
+        let mut edit: Fields = serde_json::from_value(body).unwrap();
+        for enabled in [None, Some(false)] {
+            edit.enabled = enabled;
+            assert!(update(&c, &watch.id, &edit).is_err());
+            assert_eq!(std::fs::read(path(&c)).unwrap(), before);
+        }
+    }
+    let echo = Fields { enabled: Some(false), budget_tokens: Some(watch.budget_tokens), ..original };
+    let paused = update(&c, &watch.id, &echo).unwrap();
+    assert!(!paused.enabled);
+    assert_eq!(paused.mail, watch.mail);
+    let resumed = update(&c, &watch.id, &Fields { enabled: Some(true), ..Default::default() }).unwrap();
+    assert!(resumed.enabled);
+    assert_eq!(resumed.name, watch.name);
+    assert_eq!(resumed.prompt, watch.prompt);
+    assert_eq!(get(&c, &plan.id).unwrap(), plan);
+}

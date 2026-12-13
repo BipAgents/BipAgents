@@ -1003,11 +1003,22 @@ pub fn update(config: &Config, id: &str, f: &Fields) -> Result<Trigger, String> 
         let mut t = slot.clone();
         if replies_watch(&t) {
             // Replies-due watches are owned by the mailbox subscription.
-            // A pause is valid, but never acknowledge an ignored mailbox switch.
+            // The clients can echo the original fields. Reject changes before applying even a bundled pause.
+            if f.name.as_ref().is_some_and(|s| tk::squeeze(s) != t.name)
+                || f.prompt.as_ref().is_some_and(|s| tk::strip(s) != t.prompt)
+                || f.kind.as_ref().is_some_and(|s| s != &t.kind)
+                || f.budget_tokens.is_some_and(|budget| budget != t.budget_tokens)
+            {
+                return Err("only the enabled state of this replies watch can change".into());
+            }
             if let Some(mail) = &f.mail {
                 let account = mail.account.trim();
-                if !account.is_empty() && t.mail.as_ref().map(|m| m.account.as_str()) != Some(account) {
+                let bound = t.mail.as_ref().ok_or_else(|| "missing replies mailbox".to_string())?;
+                if !account.is_empty() && account != bound.account {
                     return Err("this watch belongs to its replies mailbox".into());
+                }
+                if mail.from.trim() != bound.from || mail.words.trim() != bound.words {
+                    return Err("this replies watch cannot change its mail filters".into());
                 }
             }
         } else {
