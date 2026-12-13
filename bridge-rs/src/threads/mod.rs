@@ -2594,6 +2594,10 @@ async fn send_route(
     // under the send gate once the actual thread is known.
     if id == "main" && lab::private_main(&state, &agent) {
         lab::writable_profile(&state, &agent).await?;
+        // A missing file must not turn a pending creation into a text-only queue entry.
+        if body.attachments.is_empty() {
+            lab::check_file_count(&body.client_id, 0)?;
+        }
     }
     // an agent still being made: into its queue, answered at once, started once it is made (review n5)
     if let Some(answer) = send::queue_while_made(&state, &agent, &id, &body).await? {

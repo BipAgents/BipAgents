@@ -135,6 +135,25 @@ fn fingerprint(agent: &AgentConfig, files: &[send::Attachment]) -> Option<Vec<Va
         .collect()
 }
 
+/// A pilot file send carries its expected count even before its first receipt.
+/// This is only a negative check. Never rewrite client_id or trust it for file access.
+pub(super) fn check_file_count(client_id: &str, actual: usize) -> ApiResult<()> {
+    if client_id.len() != 36 {
+        return Ok(());
+    }
+    let Ok(id) = uuid::Uuid::parse_str(client_id) else {
+        return Ok(());
+    };
+    let bytes = id.as_bytes();
+    if bytes[6] == 0x8b && bytes[7] == 0xfa && bytes[8] & 0xc0 == 0x80 {
+        let expected = u16::from_be_bytes([bytes[9], bytes[10]]);
+        if expected != 0 && usize::from(expected) != actual {
+            return Err(HttpError::new(409, "This message has a different attachment count."));
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct Receipt {
     generation: i64,
     hash: String,
@@ -150,6 +169,7 @@ pub(super) async fn identify(
 ) -> ApiResult<Result<Receipt, Value>> {
     let store = &state.store;
     let generation = writable_profile(state, agent).await?;
+    check_file_count(&body.client_id, body.attachments.len())?;
     let a = agent.clone();
     let files = body.attachments.clone();
     let files = tokio::task::spawn_blocking(move || fingerprint(&a, &files))
@@ -1012,5 +1032,37 @@ mod history_tests {
         tx.execute("UPDATE lab_agent_clock SET turn_start=21,turn_writes=9", [])?;
         assert_eq!(finish(serde_json::from_str(&saved)?, 7)?.history_cursor, "fresh-3");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod file_count_tests {
+    use super::check_file_count;
+
+    #[test]
+    fn both_phone_formats_require_the_whole_selection() {
+        let id = "CCABB210-A123-8BFA-9200-02EFC0ACEE35";
+        for key in [id.to_owned(), id.to_ascii_lowercase()] {
+            for n in [0, 1, 3] {
+                assert_eq!(check_file_count(&key, n).unwrap_err().status.as_u16(), 409);
+            }
+            check_file_count(&key, 2).unwrap();
+        }
+        check_file_count("CCABB210-A123-8BFA-9201-01EFC0ACEE35", 257).unwrap();
+    }
+
+    #[test]
+    fn legacy_ids_and_other_uuid_formats_remain_opaque() {
+        for key in [
+            "opaque-id",
+            "CCABB210-A123-4BFA-9200-02EFC0ACEE35",
+            "CCABB210-A123-8BFC-9200-02EFC0ACEE35",
+            "CCABB210-A123-8BFA-0200-02EFC0ACEE35",
+            "CCABB210-A123-8BFA-9200-00EFC0ACEE35",
+            "CCABB210-A123-8BFA-9200-02EFC0ACEE3Z",
+        ] {
+            check_file_count(key, 0).unwrap();
+            check_file_count(key, 1).unwrap();
+        }
     }
 }
