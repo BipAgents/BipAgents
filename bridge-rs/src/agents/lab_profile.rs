@@ -355,6 +355,23 @@ mod tests {
 
     #[test]
     #[ignore = "requires BIPAGENTS_LAB_REFONTE=1 in a separate process"]
+    fn durability_creation_writers_and_personal_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut cfg, agent, _db) = place(temp.path());
+        let bridge = Path::new(&cfg.outbox.db_path);
+        let folder = temp.path().join("home/profiles/lilas");
+        let profile = crate::agent_runtime::state_db::StateDb::open(&folder).unwrap();
+        for path in [bridge, profile.path(), bridge, profile.path()] {
+            let writer = open(path).unwrap();
+            assert_eq!(writer.query_row("PRAGMA synchronous", [], |row| row.get::<_, i64>(0)).unwrap(), 2);
+        }
+        assert!(crate::threads::lab::managed_profile(&cfg, &agent));
+        cfg.hermes.coexist_hermes = true;
+        assert!(!crate::threads::lab::managed_profile(&cfg, &agent));
+    }
+
+    #[test]
+    #[ignore = "requires BIPAGENTS_LAB_REFONTE=1 in a separate process"]
     fn registration_precedes_publication_and_survives_reopen() {
         let temp = tempfile::tempdir().unwrap();
         let (cfg, agent, db) = place(temp.path());

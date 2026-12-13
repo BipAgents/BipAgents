@@ -210,3 +210,19 @@ impl BookScope {
         Ok(Some(db))
     }
 }
+
+#[test]
+#[ignore = "requires BIPAGENTS_LAB_REFONTE=1"]
+fn durability_guard_uses_its_own_full_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_key("test");
+    cfg.outbox.db_path = dir.path().join("bridge.db").display().to_string();
+    let owner = crate::store::Store::open(&cfg.outbox.db_path).unwrap();
+    let scope = BookScope { principal: "owner".into(), generation: 0 };
+    for _ in 0..2 {
+        let db = scope.guard(&cfg).unwrap().unwrap();
+        assert_eq!(db.query_row("PRAGMA synchronous", [], |row| row.get::<_, i64>(0)).unwrap(), 2);
+        assert!(db.query_row("SELECT dirty FROM lab_migration", [], |row| row.get::<_, bool>(0)).unwrap());
+    }
+    owner.close();
+}

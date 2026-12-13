@@ -901,3 +901,13 @@ async fn durability_store_rejects_downgraded_writer() {
         db.close();
     }
 }
+
+#[test]
+fn durability_configuration_is_fallible() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("PRAGMA synchronous=OFF; BEGIN").unwrap();
+    assert!(durable_writer(&db).is_err());
+    db.execute_batch("ROLLBACK").unwrap();
+    durable_writer(&db).unwrap();
+    assert_eq!(db.query_row("PRAGMA synchronous", [], |row| row.get::<_, i64>(0)).unwrap(), 2);
+}
