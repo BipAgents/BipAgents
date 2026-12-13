@@ -721,3 +721,107 @@ async fn lab_delivery_ready_waits_for_durable_answer_across_retries() {
     assert_eq!(rows[0]["version"], 1);
     assert_eq!(store.run("SELECT * FROM notifications", vec![]).await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+#[ignore = "requires the isolated lab bridge"]
+async fn native_routine_interruption_reconciles_exact_attempt() {
+    use crate::{background_turn::lab_delivery, routines};
+    for case in ["journal", "alert", "silent", "muted", "muted_done", "silent_file", "reply", "writing",
+                 "owner", "generation", "shared", "prompt", "source", "missing", "paused", "muted_late", "pending_revoked"] {
+        let muted = matches!(case, "muted" | "muted_done");
+        let done = matches!(case, "silent" | "silent_file" | "reply" | "muted_done");
+        let event = if case == "reply" {
+            json!({"choices":[{"delta":{"content":"Train confirmé."},"finish_reason":"stop"}]})
+        } else {
+            finish_call()
+        };
+        let ReportFixture { place, script, mut pipe, store, threads: _threads, r, session, thread, generation } =
+            report_fixture(event, muted, matches!(case, "silent_file" | "writing")).await;
+        let cfg = place.config.get();
+        let db = rusqlite::Connection::open(place.db.path()).unwrap();
+        // Keep only the real input, exactly as during the model request.
+        // "writing" also has the reservation, but no terminal receipt.
+        if !done {
+            db.execute_batch("CREATE TRIGGER cut BEFORE UPDATE OF display_kind ON messages
+                BEGIN SELECT RAISE(ABORT,'cut before completion'); END").unwrap();
+        }
+        let ran = routines::run_report(&pipe, &place.agent, &r, &thread, &session, Some(generation)).await.unwrap();
+        assert_eq!(ran.status, if done { "completed" } else { "failed" }, "{case}");
+        let snapshot = routines::load(&cfg);
+        assert_eq!(snapshot.attempts[&r.id].run, ran.run_id);
+        let before = routines::get(&cfg, &r.id).unwrap();
+        pipe.hermes = place.restarted().hermes;
+        match case {
+            "owner" | "prompt" | "muted_late" => {
+                routines::update(&cfg, &r.id, |x| {
+                    match case {
+                        "owner" => x.agent = "other".into(),
+                        "prompt" => x.prompt.push('!'),
+                        _ => x.muted = true,
+                    }
+                    Ok(())
+                }).unwrap();
+            }
+            "shared" => {
+                std::fs::write(std::path::Path::new(&cfg.data_dir()).join("family-agent.json"),
+                    r#"{"agent":"bip","agents":["bip"]}"#).unwrap();
+            }
+            "generation" => { store.run("UPDATE lab_migration SET generation=generation+1", vec![]).await.unwrap(); }
+            "source" => { store.run("UPDATE threads SET origin='{}' WHERE kind='routine'", vec![]).await.unwrap(); }
+            "missing" => {
+                let uid = StateDb::routine_input_uid("bip", &session, &ran.run_id);
+                assert_eq!(db.execute("UPDATE messages SET message_uid='neighbor' WHERE message_uid=?", [uid]).unwrap(), 1);
+            }
+            "paused" => { store.run("UPDATE lab_migration SET phase='maintenance'", vec![]).await.unwrap(); }
+            "journal" | "pending_revoked" | "alert" => {
+                let fault = if case == "alert" { "UPDATE OF push" } else { "INSERT" };
+                store.run(&format!("CREATE TRIGGER cut BEFORE {fault} ON notifications
+                    BEGIN SELECT RAISE(ABORT,'offline'); END"), vec![]).await.unwrap();
+                let result = lab_delivery::recover_routine(&pipe, &place.agent, &r.id).await;
+                assert_eq!(result.is_ok(), case == "alert", "{case}: {result:?}");
+                assert_eq!(store.run("SELECT * FROM outbox", vec![]).await.unwrap().len(), usize::from(case == "alert"));
+                store.run("DROP TRIGGER cut", vec![]).await.unwrap();
+                if case == "pending_revoked" {
+                    routines::update(&cfg, &r.id, |x| { x.muted = true; Ok(()) }).unwrap();
+                } else if case == "alert" {
+                    // Simulate process death after journal commit but before the book rename.
+                    routines::try_change(&cfg, |b| *b = snapshot).unwrap();
+                }
+            }
+            _ => {}
+        }
+        let blocked = matches!(case, "owner" | "generation" | "shared" | "prompt" | "source" | "missing" |
+            "paused" | "muted_late" | "pending_revoked" | "writing");
+        for _ in 0..2 {
+            pipe.hermes = place.restarted().hermes;
+            let result = lab_delivery::recover_routine(&pipe, &place.agent, &r.id).await;
+            assert_eq!(result.is_err(), blocked, "{case}: {result:?}");
+            lab_delivery::resume(&pipe, &place.agent).await.unwrap();
+        }
+        assert_eq!(script.requests.lock().unwrap().len(), 1, "{case}");
+        let after = routines::get(&cfg, &r.id).unwrap();
+        assert_eq!(after.last_run, before.last_run);
+        assert_eq!(after.next_run, before.next_run);
+        assert!(after.frame.retry_at.is_none());
+        assert_eq!(routines::load(&cfg).attempts.contains_key(&r.id), blocked, "{case}");
+        let visible = !blocked && !muted && case != "silent";
+        let rows = store.run("SELECT o.ntfy_id,o.text,n.push FROM outbox o JOIN notifications n
+            ON n.message_id='o_'||o.id", vec![]).await.unwrap();
+        assert_eq!(rows.len(), usize::from(visible), "{case}");
+        assert_eq!(store.run("SELECT * FROM notifications", vec![]).await.unwrap().len(), rows.len());
+        assert_eq!(store.run("SELECT * FROM outbox", vec![]).await.unwrap().len(), rows.len());
+        if visible {
+            let suffix = if done { "" } else { ":interrupted" };
+            assert_eq!(rows[0]["ntfy_id"], format!("routine:{}:{}{suffix}", r.id, ran.run_id));
+            assert_eq!(rows[0]["push"], if case == "silent_file" { "skipped:muted" } else { "skipped:no_device" });
+            assert_eq!(after.last_status, if done { "sent" } else { "interrupted, told" });
+            if done {
+                assert_eq!(rows[0]["text"], if case == "reply" { "Train confirmé." } else { "Train" });
+            }
+        } else if blocked {
+            assert_eq!(after.last_status, before.last_status);
+        } else {
+            assert_eq!(after.last_status, match case { "silent" => "silent", "muted" => "interrupted, muted", _ => "muted" });
+        }
+    }
+}

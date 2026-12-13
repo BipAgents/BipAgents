@@ -307,7 +307,7 @@ impl RunHandle {
         };
         let empty = files.is_empty();
         let silent = result == RoutineResult::Silent;
-        if let Some(report) = report.filter(|_| !empty || matches!(result, RoutineResult::Reply(_))) {
+        if let Some(report) = report.filter(|r| !r.muted() && (!empty || matches!(result, RoutineResult::Reply(_)))) {
             if let Err(err) = report.reserve(&session, &run, files, silent).await {
                 tracing::warn!(error=%err, "routine result not reserved");
                 self.set_terminal("failed", String::new(), Some("routine_reservation_failed".into()));
@@ -1595,6 +1595,17 @@ impl RustAgentRuntime {
             )
             .unwrap_or(0)
         };
+
+        // The exact native input is durable. No model or tool before the
+        // clock can identify this attempt again after a process restart.
+        if let Some(report) = report.as_ref() {
+            let run = handle.state.lock().unwrap_or_else(|e| e.into_inner()).run_id.clone();
+            if let Err(err) = report.started(&session_id, &run) {
+                tracing::warn!(error=%err, "routine start not saved");
+                handle.set_terminal("failed", String::new(), Some("request_storage_failed".into()));
+                return;
+            }
+        }
 
         // Assemble tool definitions: built-ins + in-process bridge MCP + cached stealth browser + external MCP.
         let mut all_tools = builtin_tools::builtin_tool_defs(&profile);

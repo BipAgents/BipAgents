@@ -659,11 +659,11 @@ impl Pipeline {
             if turn.kind != Kind::Routine || session != expected {
                 return Err(NotRun::Gone);
             }
-            lab_delivery::check_routine(self, agent, r, &session, generation).await
+            let thread = lab_delivery::check_routine(self, agent, r, &session, generation).await
                 .map_err(|e| NotRun::Refused(HermesError::Decode(e.to_string())))?;
             let rt = self.hermes.rust_runtime().ok_or(NotRun::Gone)?;
-            let report = (!r.muted).then(|| Box::new(lab_delivery::RoutineReport {
-                pipeline: self.clone(), agent: agent.clone(), routine: r.clone(), generation,
+            let report = Some(Box::new(lab_delivery::RoutineReport {
+                pipeline: self.clone(), agent: agent.clone(), routine: r.clone(), generation, thread,
             }));
             rt.start_tagged(agent, Value::String(text), &session, None,
                 self.hermes.turn_options(agent, turn.options.clone()), None, Some(crate::agent_runtime::LabStart::Routine(report)))

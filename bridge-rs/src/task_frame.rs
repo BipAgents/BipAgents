@@ -1260,6 +1260,9 @@ pub fn due(config: &Config, now: f64) -> Vec<Due> {
         let mut withdrawn: Vec<String> = Vec::new();
         routines::change(config, |b| {
             for r in b.routines.iter_mut().filter(|r| !routines::is_running(&r.id)) {
+                if crate::threads::lab::enabled() && b.attempts.contains_key(&r.id) {
+                    continue; // even the final occurrence may still have a receipt to settle
+                }
                 if routine_ends_now(r, now) {
                     gone.push(r.clone());
                     continue;
