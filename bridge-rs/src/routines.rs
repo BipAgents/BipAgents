@@ -229,9 +229,32 @@ fn path(config: &Config) -> std::path::PathBuf {
     std::path::Path::new(&config.data_dir()).join("routines.json")
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_ENCODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DIET_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn read_registry(file: &std::path::Path) -> std::io::Result<String> {
+    #[cfg(test)]
+    if FAIL_READ.replace(false) {
+        return Err(std::io::Error::other("injected registry read failure"));
+    }
+    std::fs::read_to_string(file)
+}
+
+fn encode_registry(book: &Book) -> serde_json::Result<String> {
+    #[cfg(test)]
+    if FAIL_ENCODE.replace(false) {
+        return Err(serde_json::Error::io(std::io::Error::other("injected serialization failure")));
+    }
+    serde_json::to_string_pretty(book)
+}
+
 pub fn load(config: &Config) -> Book {
     let mut book: Book =
-        std::fs::read_to_string(path(config)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        read_registry(&path(config)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     for r in book.routines.iter_mut().filter(|r| !r.notify) {
         (r.muted, r.notify) = (true, true);
     }
@@ -307,7 +330,7 @@ fn change_saved<T>(config: &Config, f: impl FnOnce(&mut Book) -> T) -> (T, std::
         let mut book = load(config);
         let before = with_routines(&book);
         let out = f(&mut book);
-        let body = serde_json::to_string_pretty(&book).unwrap_or_default();
+        let body = encode_registry(&book).unwrap_or_default();
         let saved = crate::profile_files::write_atomic_with(&path(config), body.as_bytes(), 0o600);
         let after = with_routines(&book);
         (out, saved, before.symmetric_difference(&after).cloned().collect::<Vec<_>>())
@@ -338,6 +361,8 @@ pub fn in_view(config: &Config, agent: &str) -> bool {
 /// an agent whose Hermes profile this bridge serves (`shares::profile_dir`, as tool_diet.rs `current`): never a folder
 /// guessed under `~/.hermes` (review: a test's agent named like a real one).
 fn follow_diet(config: &Config, names: Vec<String>) {
+    #[cfg(test)]
+    DIET_CALLS.set(DIET_CALLS.get() + 1);
     let agents: Vec<AgentConfig> = names
         .iter()
         .filter_map(|n| config.agent(Some(n.as_str())).cloned())
@@ -3408,6 +3433,10 @@ pub fn router() -> Router<AppState> {
         .route("/cron-jobs", get_route(mutes))
         .route("/cron-jobs/{agent}/{job}", put(set_mute))
 }
+
+#[cfg(test)]
+#[path = "routine_registry_tests.rs"]
+mod registry_tests;
 
 #[cfg(test)]
 mod tests {

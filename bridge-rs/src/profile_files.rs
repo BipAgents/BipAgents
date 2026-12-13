@@ -404,8 +404,21 @@ fn write_atomic_then(
         let _ = std::fs::remove_file(&temporary);
     }
     written?;
-    let _ = std::fs::File::open(&folder).and_then(|d| d.sync_all()); // the rename itself on disk
+    let _ = sync_folder(&folder);
     Ok(())
+}
+
+fn sync_folder(folder: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_FOLDER_SYNC.replace(false) {
+        return Err(std::io::Error::other("injected directory sync failure"));
+    }
+    std::fs::File::open(folder)?.sync_all()
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_FOLDER_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `yaml.safe_load(text) or {}` of a config file (missing: empty); Err for a file that doesn't load (never
