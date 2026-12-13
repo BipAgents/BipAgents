@@ -143,3 +143,63 @@ def test_no_hermes_job_request_on_a_protected_or_ambiguous_route(bridges, fakes,
     assert source.rows == [JOB]
     source.check(fakes.hermes)
     assert not [r for r in fakes.hermes.seen() if "/api/jobs" in r.path]
+
+
+@pytest.mark.parametrize("stage", ["first", "verify"])
+@pytest.mark.parametrize("bad", ["missing", "conflict", "broken_row"])
+def test_bad_inventory_neither_completes_nor_claims_and_allows_a_clean_restart(bridges, fakes, stage, bad):
+    hermes = fakes.hermes
+    source = HermesJobs([JOB])
+    # A separate, last profile proves the first sweep finished even on early return.
+    witness = HermesJobs([], prefix="/p/zzcheck")
+    bridge = bridges.new()
+    bridge.config["agents"]["zzcheck"] = {"hermes_url": hermes.url + witness.prefix, "hermes_key": HERMES_KEY}
+    injected = []
+    position = 1 if stage == "first" else 2
+
+    def inventory(seen):
+        if seen.path == source.path and seen.method == "GET" and len(hermes.seen(source.path, "GET")) == position:
+            injected.append(bad)
+            return JSONResponse({
+                "missing": {"error": "inventory not ready"},
+                "conflict": {"jobs": [] if stage == "first" else [JOB], "items": [dict(JOB, prompt="Changed")]},
+                "broken_row": {"jobs": [JOB, None]},
+            }[bad])
+        if seen.path == witness.path:
+            return witness(seen)
+        return source(seen)
+
+    hermes.override = inventory
+    bridge.start()
+    registry = bridge.state_dir / "routines.json"
+
+    def read():
+        return json.loads(registry.read_text()) if registry.exists() else {}
+
+    assert wait_until(lambda: "zzcheck" in read().get("migrated", []), timeout=15), bridge.log_tail()
+    witness.check(hermes, "GET")
+    assert injected == [bad] and source.rows == [JOB]
+    assert_inert(bridge, JOB["id"])
+    initial = ("GET",) * position
+    source.check(hermes, *initial)
+    book = read()
+    assert "wellness" not in book["migrated"] and not book["routines"]
+    if stage == "first":
+        assert not book.get("transfers")
+    else:
+        [copy] = book["transfers"]
+        assert copy["deleting"] is False
+        assert (copy["routine"]["id"], copy["routine"]["prompt"]) == (JOB["id"], JOB["prompt"])
+
+    # An unclaimed copy may proceed after validating the exact original again.
+    bridge.restart()
+    assert wait_until(lambda: "wellness" in read().get("migrated", []), timeout=15), bridge.log_tail()
+    witness.check(hermes, "GET")
+    source.check(hermes, *initial, "GET", "GET", "DELETE old_1", "GET")
+    assert injected == [bad] and source.rows == [] and not hermes.started
+    [moved] = listed(bridge)
+    assert moved["id"] == JOB["id"]
+    book = read()
+    assert not book.get("transfers") and book["migrated"].count("wellness") == 1
+    [saved] = book["routines"]
+    assert (saved["id"], saved["prompt"]) == (JOB["id"], JOB["prompt"])
