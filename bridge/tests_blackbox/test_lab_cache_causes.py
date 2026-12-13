@@ -1,6 +1,8 @@
 """D1. Synthetic private fixture. No apps, SSE, external models or real accounts."""
+import json
 import os
 import sqlite3
+import threading
 import time
 from contextlib import closing
 from pathlib import Path
@@ -9,14 +11,32 @@ import pytest
 
 from bbkit.common import AUTH
 from bbkit.servers import wait_until
-from test_lab_pilot import AGENT, ANSWER, MockOpenAI, get, journal, pilot, send
+from test_lab_pilot import AGENT, ANSWER, MockOpenAI, get, journal, pilot, send, uploaded
 
 ZONE = "Europe/Paris"
+POINTS = "Notes de test pour jeudi."
 
 
 @pytest.fixture
-def ready(bridges):
-    fake = MockOpenAI(lambda _: {"content": ANSWER}).start()
+def notes():
+    entered, release = threading.Event(), threading.Event()
+    release.set()
+    return entered, release, []
+
+
+@pytest.fixture
+def ready(bridges, notes):
+    entered, release, calls = notes
+
+    def model(body):
+        if body.get("stream") and "<!--bip:notes-->" in str(body["messages"][-1]):
+            calls.append(body)
+            entered.set()
+            assert release.wait(25)
+            return {"content": POINTS}
+        return {"content": ANSWER}
+
+    fake = MockOpenAI(model).start()
     try:
         b = pilot(bridges, fake)
         thread = get(b, "/v1/threads/main")["id"]
@@ -27,6 +47,7 @@ def ready(bridges):
         profile = Path(b.config["hermes"]["home"]) / "profiles" / AGENT / "state.db"
         yield b, thread, root + "/changes", profile
     finally:
+        release.set()
         fake.stop()
 
 
@@ -125,7 +146,7 @@ def test_zone_boundary_and_eviction_cannot_restore_an_old_cursor(ready):
 
 @pytest.mark.skipif(os.getenv("LAB_D1_OBSERVE") != "1", reason="optional 30s scheduler probe")
 @pytest.mark.parametrize("count", [9, 82])
-def test_first_notes_cycle(ready, count):
+def test_first_notes_cycle(ready, count, notes):
     b, _, path, profile = ready
     fill(profile, count)
     # Install before the baseline. Record categories only, even inside the fixture.
@@ -138,27 +159,113 @@ def test_first_notes_cycle(ready, count):
                 db.execute(f"""CREATE TRIGGER d1_{table}_{op} AFTER {op} ON {table} BEGIN
                     INSERT INTO d1_events VALUES('{table}.{op}',{title} GLOB 'BipAgents · notes · *');
                     END""")
+        sid, = db.execute("SELECT session_id FROM messages WHERE id=1").fetchone()
+        clock = db.execute("SELECT * FROM lab_clock").fetchone()
         start, = db.execute("SELECT tick FROM lab_clock").fetchone()
     with closing(b.db()) as db:
         bridge, = db.execute("SELECT tick FROM lab_agent_clock WHERE agent=?", (AGENT,)).fetchone()
     initial = get(b, path, tz=ZONE)
     assert initial["version"] == bridge + start
     assert len(initial["items"]) == min(count, 80)
-    time.sleep(36)
+    if count == 9:
+        time.sleep(36)
+        assert not notes[0].is_set()
+    else:
+        assert notes[0].wait(45)
+        check_points(b, sid, notes)
     with closing(sqlite3.connect(profile)) as db:
         ops = db.execute("SELECT op,notes FROM d1_events ORDER BY rowid").fetchall()
         delta = db.execute("SELECT tick FROM lab_clock").fetchone()[0] - start
+        current = db.execute("SELECT * FROM lab_clock").fetchone()
     print("D1 notes", count, "profile delta", delta, "ops", ops)
     with closing(b.db()) as db:
         assert db.execute("SELECT tick FROM lab_agent_clock WHERE agent=?", (AGENT,)).fetchone() == (bridge,)
     after = resume(b, path, initial)
-    if count == 9:
-        assert ops == [] and delta == 0
-        exact(after, initial)
-    else:
-        assert delta == 11 and len(ops) == 11 and all(flag == 1 for _, flag in ops)
-        assert ops[0][0] == "sessions.INSERT" and ops[-1][0] == "sessions.DELETE"
-        assert after["version"] == initial["version"] + delta and not after.get("unchanged")
-        assert after["history_cursor"] != initial["history_cursor"] and after["order"] == initial["order"]
-        assert after["items"] == after["removed"] == after["deleted"] == []
-        assert get(b, path, tz=ZONE)["items"] == initial["items"]
+    assert ops == [] and delta == 0 and current == clock
+    assert not (b.state_dir / "briefs" / "scratch.json").exists()
+    exact(after, initial)
+    assert get(b, path, tz=ZONE) == initial
+    if count == 82:
+        # The notes must not steal tail_session from the next append.
+        with closing(sqlite3.connect(profile)) as db, db:
+            db.execute("INSERT INTO messages(id,display_order,session_id,role,content,timestamp,message_uid) "
+                       "SELECT 83,83,session_id,'user','Line 83',timestamp+0.001,? FROM messages WHERE id=82",
+                       (f"msg_{83:032x}",))
+            db.execute("UPDATE sessions SET message_count=message_count+1 WHERE id=?", (sid,))
+        tail = resume(b, path, initial)
+        assert tail["version"] == initial["version"] + 2 and tail["order"][:-1] == initial["order"][1:]
+        assert tail["history_cursor"] == initial["history_cursor"] and tail["items"][0]["text"] == "Line 83"
+
+
+def check_points(b, sid, notes):
+    path = b.state_dir / "briefs" / AGENT / f"{sid}.json"
+    assert wait_until(lambda: json.loads(path.read_text())["points"] == POINTS)
+    state = json.loads(path.read_text())
+    assert state["upto"] == state["count"] == 82
+    call, = notes[2]
+    assert "Line 82" in str(call["messages"][-1])
+    brief = get(b, "/v1/live/brief", session=sid)
+    assert brief["points_at"] == state["points_at"] and POINTS in brief["text"]
+
+
+@pytest.mark.skipif(os.getenv("LAB_D1_OBSERVE") != "1", reason="optional 30s scheduler probe")
+def test_changes_during_notes(ready, notes):
+    b, thread, path, profile = ready
+    entered, release, _ = notes
+    release.clear()
+    fill(profile, 82)
+    note = get(b, "/v1/notifications/" + journal(b)[0]["id"])
+    upload = uploaded(b, "train.txt", b"Train de 16h")
+    with closing(sqlite3.connect(profile)) as db:
+        sid, = db.execute("SELECT session_id FROM messages WHERE id=1").fetchone()
+    initial = get(b, path, tz=ZONE)
+    assert initial["more_before"] and len(initial["order"]) == 80
+    assert entered.wait(45)
+    exact(resume(b, path, initial), initial)
+
+    def invalidated(old, ticks=None):
+        new = resume(b, path, old)
+        assert not new.get("unchanged")
+        assert new["history_cursor"] != old["history_cursor"] and new["sync_cursor"] != old["sync_cursor"]
+        if ticks is not None:
+            assert new["version"] == old["version"] + ticks
+        return new
+
+    # Old row outside the window, changed and restored in separate commits.
+    with closing(sqlite3.connect(profile)) as db:
+        original, = db.execute("SELECT content FROM messages WHERE id=1").fetchone()
+        for value in ("corrected", original):
+            with db:
+                assert db.execute("UPDATE messages SET content=? WHERE id=1", (value,)).rowcount == 1
+    edited = invalidated(initial, 2)
+    assert edited["order"] == initial["order"]
+    with closing(b.db()) as db, db:
+        assert db.execute("UPDATE thread_segments SET linked='moved' WHERE agent=? AND session_id=?",
+                          (AGENT, sid)).rowcount == 1
+    linked = invalidated(edited, 1)
+    params = dict(agent=AGENT, run=note["ref"], session=sid, path=upload["path"])
+    delivery = b.post(f"/v1/threads/{thread}/lab-delivery", headers=AUTH, params=params)
+    assert delivery.status_code == 200 and delivery.json()["message_id"] == note["m"]
+    late = invalidated(linked)
+    with closing(sqlite3.connect(profile)) as db, db:
+        assert db.execute("DELETE FROM messages WHERE id=1").rowcount == 1
+    # No intervening GET. Completion must not erase the unseen deletion.
+    release.set()
+    check_points(b, sid, notes)
+    gone = invalidated(late, 1)
+    assert get(b, path, tz=ZONE)["history_cursor"] == gone["history_cursor"]
+
+
+def test_persistent_hidden_lookalike_is_observed(ready):
+    b, _, path, profile = ready
+    initial = get(b, path, tz=ZONE)
+    with closing(sqlite3.connect(profile)) as db, db:
+        db.execute("INSERT INTO sessions(id,title,hidden,started_at) VALUES('tmp','BipAgents · notes · aabbccdd',1,1)")
+        db.execute("INSERT INTO messages(session_id,role,content,timestamp) VALUES('tmp','user','<!--bip:notes-->',2)")
+        for _ in range(7):
+            db.execute("UPDATE sessions SET api_call_count=api_call_count+1 WHERE id='tmp'")
+        db.execute("DELETE FROM messages WHERE session_id='tmp'")
+        db.execute("DELETE FROM sessions WHERE id='tmp'")
+    changed = resume(b, path, initial)
+    assert changed["version"] == initial["version"] + 11 and not changed.get("unchanged")
+    assert changed["history_cursor"] != initial["history_cursor"] and changed["order"] == initial["order"]

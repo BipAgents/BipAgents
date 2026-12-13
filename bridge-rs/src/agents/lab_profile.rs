@@ -42,28 +42,34 @@ fn file_id(path: &Path) -> Result<Id> {
     Ok((m.dev(), m.ino()))
 }
 
-fn check_journals(path: &Path, fresh: bool) -> Result<()> {
-    for suffix in ["-wal", "-shm", "-journal"] {
+fn check_journals(path: &Path, fresh: bool) -> Result<[Option<Id>; 3]> {
+    let mut ids = [None; 3];
+    for (id, suffix) in ids.iter_mut().zip(["-wal", "-shm", "-journal"]) {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
         if let Some(m) = optional(fs::symlink_metadata(name))? {
             ensure!(!fresh && m.is_file() && m.nlink() == 1, "unsafe lab journal");
+            *id = Some((m.dev(), m.ino()));
         }
     }
-    Ok(())
+    Ok(ids)
 }
 
 fn checked_handle(path: &Path, id: Id, access: OpenFlags) -> Result<Connection> {
     check_journals(path, false)?;
     ensure!(file_id(path)? == id, "database changed");
     let db = Connection::open_with_flags(path, access | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+    verify_handle(&db, path, id)?;
+    Ok(db)
+}
+
+fn verify_handle(db: &Connection, path: &Path, id: Id) -> Result<[Option<Id>; 3]> {
     // Also ask the Unix VFS about the file SQLite actually opened. Two
     // pathname checks alone cannot detect a swap followed by a swap back.
     let mut moved = -1;
     db.file_control(Some("main"), rusqlite::FileControl::HasMoved(&mut moved))?;
     ensure!(moved == 0 && file_id(path)? == id, "database replaced");
-    check_journals(path, false)?;
-    Ok(db)
+    check_journals(path, false)
 }
 
 fn checked_open(path: &Path, id: Id) -> Result<Connection> {
@@ -80,6 +86,11 @@ pub(crate) struct StateFile {
     path: PathBuf,
     id: Id,
     volume: Option<(crate::sealed_keys::Place, Id)>,
+}
+
+pub(crate) enum ProfileAccess {
+    Writer(Connection),
+    Future(i64),
 }
 
 impl StateFile {
@@ -143,28 +154,61 @@ impl StateFile {
         Ok(state)
     }
 
-    pub(crate) fn reader(&self) -> Result<Connection> {
+    fn check_root(&self) -> Result<()> {
         if let Some((place, mount)) = &self.volume {
             let open = crate::private_temp::verified_mount(place)?.context("missing private volume")?;
             ensure!(dir_id(&open)? == *mount, "private volume replaced");
         }
-        ensure!(self.dir.real_path()?.join("state.db") == self.path);
+        let root = self.dir.real_path()?;
+        ensure!(root.join("state.db") == self.path && !crate::profile_files::hands_off(&root), "profile changed");
+        Ok(())
+    }
+
+    pub(crate) fn reader(&self) -> Result<Connection> {
+        self.check_root()?;
         checked_handle(&self.path, self.id, OpenFlags::SQLITE_OPEN_READ_ONLY)
     }
 
+    // One synchronous proof only. Never return the handle or carry a snapshot
+    // into the next bridge transaction. A concurrent commit invalidates it.
+    pub(crate) fn read_verified<T>(&self, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let db = self.reader()?;
+        let version = || db.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0));
+        let before = version()?;
+        // First access may have materialized the WAL and its shared memory.
+        let journals = check_journals(&self.path, false)?;
+        let result = read(&db)?;
+        ensure!(db.is_autocommit() && version()? == before, "profile changed during read");
+        self.check_root()?;
+        ensure!(verify_handle(&db, &self.path, self.id)? == journals, "profile journal changed");
+        Ok(result)
+    }
+
+    // Opening StateDb already needs the read-only preflight to report a
+    // future schema. Consume it here, never store its verdict for later writes.
+    pub(crate) fn initial_writer(&self) -> Result<ProfileAccess> {
+        let version = StateDb::schema_version(&self.reader()?, false)?;
+        if version > crate::agent_runtime::state_db::MAX_KNOWN_HERMES_SCHEMA_VERSION {
+            return Ok(ProfileAccess::Future(version));
+        }
+        Ok(ProfileAccess::Writer(self.open_writer(false)?))
+    }
+
     pub(crate) fn writer(&self, require_schema: bool) -> Result<Connection> {
-        // Check before requesting write access and again on the actual writer.
-        let known = |db: &Connection| -> Result<()> {
-            let version = StateDb::schema_version(db, require_schema)?;
-            ensure!(
-                version <= crate::agent_runtime::state_db::MAX_KNOWN_HERMES_SCHEMA_VERSION,
-                "unknown profile schema"
-            );
-            Ok(())
-        };
-        known(&self.reader()?)?;
+        Self::known(&self.reader()?, require_schema)?;
+        self.open_writer(require_schema)
+    }
+
+    fn known(db: &Connection, require_schema: bool) -> Result<()> {
+        let version = StateDb::schema_version(db, require_schema)?;
+        ensure!(version <= crate::agent_runtime::state_db::MAX_KNOWN_HERMES_SCHEMA_VERSION, "unknown profile schema");
+        Ok(())
+    }
+
+    fn open_writer(&self, require_schema: bool) -> Result<Connection> {
+        self.check_root()?;
         let db = checked_handle(&self.path, self.id, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        known(&db)?;
+        Self::known(&db, require_schema)?;
         crate::store::durable_writer(&db)?;
         Ok(db)
     }
@@ -700,6 +744,84 @@ mod tests {
         track(&db, "threads", 7).unwrap();
         let agent = hub_agent(&cfg, "lilas", "Lilas", "key");
         (cfg, agent, db)
+    }
+
+    #[test]
+    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
+    fn opening_verified_reader_rejects_stale_or_replaced_proofs() {
+        use std::os::unix::fs::symlink;
+        assert!(crate::threads::lab::enabled());
+        for fault in ["commit", "snapshot", "file", "dir", "link", "hard", "journal", "sidecar", "personal"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap().join("profile");
+            let runtime = StateDb::open(&root).unwrap();
+            let pin = StateFile::pin(&root, false).unwrap();
+            let state = root.join("state.db");
+            let saved = tmp.path().join("saved");
+            let version = |db: &Connection| StateDb::schema_version(db, true);
+            assert_eq!(pin.read_verified(|db| {
+                assert!(db.execute("DELETE FROM sessions", []).is_err());
+                Ok(version(db)?)
+            }).unwrap(), 34);
+            let result = pin.read_verified(|db| {
+                let read = version(db)?;
+                match fault {
+                    "commit" => runtime.ensure_session("changed", "bip", None)?,
+                    "snapshot" => db.execute_batch("BEGIN; SELECT version FROM schema_version")?,
+                    "file" | "link" => {
+                        fs::rename(&state, &saved)?;
+                        if fault == "file" {
+                            fs::copy(&saved, &state)?;
+                        } else {
+                            symlink(&saved, &state)?;
+                        }
+                    }
+                    "dir" => {
+                        fs::rename(&root, &saved)?;
+                        fs::create_dir(&root)?;
+                        fs::rename(saved.join("state.db"), &state)?;
+                    }
+                    "hard" => fs::hard_link(&state, &saved)?,
+                    "journal" => symlink(&saved, root.join("state.db-journal"))?,
+                    "sidecar" => {
+                        let wal = root.join("state.db-wal");
+                        fs::rename(&wal, &saved)?;
+                        fs::copy(&saved, &wal)?;
+                    }
+                    "personal" => crate::profile_files::set_hands_off(Some(root.clone())),
+                    _ => unreachable!(),
+                }
+                Ok(read)
+            });
+            assert!(result.is_err(), "{fault}");
+            if fault == "commit" {
+                assert_eq!(pin.read_verified(|db| Ok(db.query_row(
+                    "SELECT count(*) FROM sessions WHERE id='changed'", [], |row| row.get::<_, i64>(0),
+                )?)).unwrap(), 1);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
+    fn opening_preflight_is_never_reused_after_initialization() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let runtime = StateDb::open(&root).unwrap();
+        let pin = StateFile::pin(&root, false).unwrap();
+        let ProfileAccess::Writer(writer) = pin.initial_writer().unwrap() else { panic!("expected writer") };
+        crate::store::check_writer(&writer).unwrap();
+        runtime.ensure_session("first", "bip", None).unwrap();
+        for change in ["PRAGMA user_version=99999", "UPDATE schema_version SET version=99999"] {
+            writer.execute_batch(change).unwrap();
+            assert!(matches!(pin.initial_writer().unwrap(), ProfileAccess::Future(99999)));
+            assert!(StateDb::open(&root).unwrap().is_read_only());
+            assert!(runtime.clone().ensure_session("future", "bip", None).is_err());
+            assert!(pin.writer(true).is_err());
+            writer.execute_batch("PRAGMA user_version=0; UPDATE schema_version SET version=34").unwrap();
+        }
+        assert_eq!(writer.query_row("SELECT count(*) FROM sessions", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+        runtime.ensure_session("second", "bip", None).unwrap();
     }
 
     #[test]

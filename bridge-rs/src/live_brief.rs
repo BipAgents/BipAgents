@@ -581,9 +581,21 @@ impl Briefs {
         };
         let request = points_request(pystr::strip(&points), &text);
         // thinking off, or GLM's « low » through EUrouter (« none » makes it answer nothing there)
-        let options = crate::agents_admin::quick_turn_options(&self.config.get(), agent);
-        let extra = json!({"model_options": options});
-        let reply = self.scratch_chat(agent, POINTS_TITLE, &request, extra, 240.0).await?;
+        let config = self.config.get();
+        let options = crate::agents_admin::quick_turn_options(&config, agent);
+        // Only this producer can request a disposable notes turn. A title, hidden
+        // flag or prompt supplied to a normal chat never changes its persistence.
+        let native = self.hermes.rust_runtime().filter(|_| {
+            crate::threads::lab::managed_profile(&config, agent)
+                && self.hermes.is_rust_agent(agent)
+                && !crate::profile_files::hands_off(&crate::agent_runtime::profile::resolve_profile_dir(&config, agent).0)
+        });
+        let reply = if let Some(runtime) = native {
+            runtime.live_notes(agent, request, self.hermes.turn_options(agent, Some(options))).await?
+        } else {
+            let extra = json!({"model_options": options});
+            self.scratch_chat(agent, POINTS_TITLE, &request, extra, 240.0).await?
+        };
         let points = visible(&reply);
         if points.is_empty() {
             return Ok(false);
