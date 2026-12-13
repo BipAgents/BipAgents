@@ -825,3 +825,39 @@ async fn native_routine_interruption_reconciles_exact_attempt() {
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
+async fn lab_delivery_opening_alert_rechecks_profile_before_claim() {
+    use crate::background_turn::lab_delivery::resume;
+    use std::os::unix::fs::symlink;
+    let place = ReplyPlace::new().await;
+    let (pipe, store, _threads) = interrupted_alert(&place, true, true).await;
+    let path = place.db.path();
+    let pin = rusqlite::Connection::open(path).unwrap();
+    StateDb::configure_profile_writer(&pin).unwrap();
+    pin.execute_batch(
+        "CREATE TABLE lab_migration(singleton INTEGER PRIMARY KEY, phase TEXT, generation INTEGER);
+         INSERT INTO lab_migration VALUES(1,'active',1)"
+    ).unwrap();
+    let journal = path.with_file_name("state.db-journal");
+    for fault in ["generation", "repair", "link"] {
+        match fault {
+            "generation" => {}
+            "repair" => pin.execute_batch("UPDATE lab_migration SET generation=0,phase='repair'").unwrap(),
+            "link" => {
+                pin.execute_batch("UPDATE lab_migration SET phase='active'").unwrap();
+                symlink(path.with_file_name("absent"), &journal).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        resume(&pipe, &place.agent).await.unwrap();
+        assert!(store.run("SELECT * FROM attempts", vec![]).await.unwrap().is_empty(), "{fault}");
+        assert_eq!(store.run("SELECT push FROM notifications", vec![]).await.unwrap()[0]["push"], "lab:ready");
+    }
+    std::fs::remove_file(journal).unwrap();
+    for _ in 0..2 {
+        resume(&pipe, &place.agent).await.unwrap();
+    }
+    assert_eq!(store.run("SELECT * FROM attempts", vec![]).await.unwrap().len(), 1);
+}
