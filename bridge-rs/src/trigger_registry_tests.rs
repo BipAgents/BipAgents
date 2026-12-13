@@ -213,3 +213,52 @@ fn no_start_receipt_on_failed_or_unconfirmed_claim() {
     assert!(!claim(&c, &t, &t.pending).unwrap());
     assert_eq!(get(&c, &made.id).unwrap(), visible);
 }
+
+#[test]
+fn duplicate_must_confirm_the_visible_queue_before_cursor_advance() {
+    use crate::profile_files::{FAIL_FILE_SYNC, FAIL_FOLDER_SYNC};
+    let (_dir, c) = fixture();
+    let t = add(&c, "person").unwrap();
+    let event = Event { kind: LINK.into(), message_id: "mail-1".into(), ..Default::default() };
+    FAIL_FOLDER_SYNC.set(true);
+    assert_eq!(enqueue_checked(&c, &t.id, event.clone(), Some(&t)).unwrap_err(), UNCERTAIN);
+    let bytes = fs::read(path(&c)).unwrap();
+    let inode = fs::metadata(path(&c)).unwrap().ino();
+    for _ in 0..2 {
+        FAIL_FOLDER_SYNC.set(true);
+        assert_eq!(enqueue_checked(&c, &t.id, event.clone(), Some(&t)).unwrap_err(), UNCERTAIN);
+        assert!(!FAIL_FOLDER_SYNC.replace(false));
+    }
+    // A confirmed duplicate is not an edit or another billable call.
+    FAIL_FILE_SYNC.set(true);
+    assert_eq!(enqueue_checked(&c, &t.id, event.clone(), Some(&t)), Ok(false));
+    assert!(FAIL_FILE_SYNC.replace(false));
+    assert_eq!(fs::read(path(&c)).unwrap(), bytes);
+    assert_eq!(fs::metadata(path(&c)).unwrap().ino(), inode);
+    let stored = get(&c, &t.id).unwrap();
+    assert_eq!(stored.pending.len(), 1);
+    assert_eq!(stored.events_total, 1);
+    assert_eq!(stored.seen.len(), 1);
+    assert!(!HOOK_CALLS.lock().unwrap().contains_key(&t.id));
+    let rotated = rotate(&c, &t.id).unwrap();
+    FAIL_FOLDER_SYNC.set(true);
+    assert!(enqueue_checked(&c, &t.id, event, Some(&t)).is_err());
+    assert!(FAIL_FOLDER_SYNC.replace(false));
+    assert_ne!(rotated.token, t.token);
+}
+
+#[test]
+fn duplicate_mail_reference_also_requires_confirmation_after_dequeue() {
+    use crate::profile_files::FAIL_FOLDER_SYNC;
+    let (_dir, c) = fixture();
+    let t = add(&c, "person").unwrap();
+    let event = Event { mail_ref: "test|inbox|123".into(), ..Default::default() };
+    assert_eq!(enqueue(&c, &t.id, event.clone()), Ok(true));
+    try_change(&c, |store| store.triggers[0].pending.clear()).unwrap();
+    FAIL_FOLDER_SYNC.set(true);
+    assert_eq!(enqueue(&c, &t.id, event.clone()).unwrap_err(), UNCERTAIN);
+    assert_eq!(enqueue(&c, &t.id, event), Ok(false));
+    let stored = get(&c, &t.id).unwrap();
+    assert!(stored.pending.is_empty());
+    assert_eq!(stored.events_total, 1);
+}
