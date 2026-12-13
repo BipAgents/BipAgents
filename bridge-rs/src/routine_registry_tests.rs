@@ -126,3 +126,108 @@ fn ordinary_profile_writer_still_tolerates_directory_sync_failure() {
     assert!(!crate::profile_files::FAIL_FOLDER_SYNC.get());
     assert_eq!(fs::read(file).unwrap(), b"saved");
 }
+
+#[test]
+fn change_and_first_creation_both_refuse_a_read_error_without_effects() {
+    let (_dir, c) = fixture();
+    fs::write(path(&c), BEFORE).unwrap();
+    FAIL_READ.set(true);
+    let result: io::Result<()> = change(&c, |_| panic!("edit must not run"));
+    assert!(result.is_err());
+    FAIL_READ.set(true);
+    assert!(add(&c).is_err());
+    assert_eq!(fs::read_to_string(path(&c)).unwrap(), BEFORE);
+    add(&c).unwrap();
+    let b = existing(&c).unwrap();
+    assert_eq!(b.routines.len(), 2);
+    assert!(b.routines[0].muted && b.routines[0].notify);
+    assert_eq!(b.attempts["r"].run, "run");
+    assert_eq!(b.migrated, ["a"]);
+}
+
+#[test]
+fn an_uncertain_reminder_is_reported_once_and_remains_visible() {
+    let (_dir, c) = fixture();
+    let now = py::time_time();
+    let r = said(&c, "a", "note", Schedule::Once { at: now + 600.0 }, "x", false, None, None, Some(1), now);
+    crate::profile_files::FAIL_FOLDER_SYNC.set(true);
+    assert_eq!(add_said(&c, &r), Err(NotAdded::Uncertain));
+    let b = existing(&c).unwrap();
+    assert_eq!(b.routines.len(), 1);
+    assert_eq!(b.routines[0].id, r.id);
+}
+
+#[test]
+fn the_tool_never_announces_an_uncertain_creation_or_queues_a_card() {
+    let (_dir, c) = fixture();
+    let args = json!({"action":"create","name":"Agenda","schedule":"every 2h","prompt":"Check agenda."});
+    crate::profile_files::FAIL_FOLDER_SYNC.set(true);
+    let called = call_asked(&c, "a", args.as_object().unwrap(), None, false);
+    assert_eq!(called.result.get("isError"), Some(&json!(true)));
+    assert!(serde_json::to_string(&called.result).unwrap().contains("uncertain"));
+    assert!(called.card.is_none() && called.notice.is_none() && called.run.is_none() && called.touched.is_none());
+    assert_eq!(existing(&c).unwrap().routines.len(), 1);
+}
+
+#[test]
+fn a_failed_frame_save_does_not_offer_a_retry_or_a_card() {
+    let (_dir, c) = fixture();
+    let r = add(&c).unwrap();
+    let now = py::time_time();
+    update(&c, &r.id, |x| {
+        x.frame.until = Some(now + 600.0);
+        x.frame.default_end = true;
+        Ok(())
+    }).unwrap();
+    let before = fs::read(path(&c)).unwrap();
+    FAIL_ENCODE.set(true);
+    assert!(failed(&c, &r.id, Ended::Failed, now, true).is_none());
+    assert!(!FAIL_ENCODE.get());
+    FAIL_ENCODE.set(true);
+    assert!(crate::task_frame::due(&c, now).is_empty());
+    assert!(!FAIL_ENCODE.get());
+    assert_eq!(fs::read(path(&c)).unwrap(), before);
+}
+
+#[test]
+fn temporary_file_failure_preserves_the_original_without_side_effects() {
+    let (dir, c) = fixture();
+    fs::write(path(&c), BEFORE).unwrap();
+    let old = fs::metadata(path(&c)).unwrap().ino();
+    DIET_CALLS.set(0);
+    crate::profile_files::FAIL_FILE_SYNC.set(true);
+    let error = change(&c, |b| b.routines.clear()).unwrap_err();
+    assert!(!unconfirmed_rename(&error));
+    assert!(!crate::profile_files::FAIL_FILE_SYNC.get());
+    assert_eq!(fs::metadata(path(&c)).unwrap().ino(), old);
+    assert_eq!(fs::read_to_string(path(&c)).unwrap(), BEFORE);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(DIET_CALLS.get(), 0);
+}
+
+#[test]
+fn unconfirmed_receipt_retirement_cannot_be_counted_twice() {
+    let (_dir, c) = fixture();
+    fs::write(path(&c), BEFORE).unwrap();
+    let attempt = existing(&c).unwrap().attempts.remove("r").unwrap();
+    let settle = || try_change(&c, |book| {
+        if book.attempts.get("r") != Some(&attempt) {
+            return false;
+        }
+        let r = &mut book.routines[0];
+        let _ = count_storage_failure(r);
+        r.last_status = "failed".into();
+        book.attempts.remove("r");
+        true
+    });
+    crate::profile_files::FAIL_FOLDER_SYNC.set(true);
+    assert!(unconfirmed_rename(&settle().unwrap_err()));
+    let visible = fs::metadata(path(&c)).unwrap().ino();
+    assert!(!settle().unwrap());
+    assert_eq!(fs::metadata(path(&c)).unwrap().ino(), visible);
+    let b = existing(&c).unwrap();
+    assert!(b.attempts.is_empty());
+    assert_eq!(b.routines[0].last_status, "failed");
+    assert_eq!(b.routines[0].frame.failures, 1);
+    assert_eq!(b.routines[0].frame.retry_at, None);
+}
