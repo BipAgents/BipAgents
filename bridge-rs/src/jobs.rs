@@ -563,6 +563,47 @@ pub fn tasks(config: &crate::config::Config) -> Vec<Dict> {
     out
 }
 
+// Job files are replaced atomically by save(). Retain only the identity
+// of acknowledged files between scans, never a report or an authorization.
+// Pending, unreadable and replaced files must be examined again.
+#[derive(Default)]
+struct DeliveryScan {
+    acknowledged: HashMap<PathBuf, (u64, u64, i64, i64, u64)>,
+}
+
+impl DeliveryScan {
+    fn pending(&mut self, config: &crate::config::Config) -> Vec<Dict> {
+        use std::os::unix::fs::MetadataExt;
+        let mut next = HashMap::with_capacity(self.acknowledged.len());
+        let mut pending = Vec::new();
+        let now = py::time_time();
+        for entry in std::fs::read_dir(folder(config)).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".json")).filter(|id| JOB_ID.is_match(id)) else {
+                continue;
+            };
+            let path = entry.path();
+            let stamp = entry.metadata().ok().filter(|m| m.is_file()).map(|m| {
+                (m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.len())
+            });
+            if let Some(key) = stamp.filter(|k| self.acknowledged.get(&path) == Some(k)) {
+                next.insert(path, key);
+                continue;
+            }
+            let Some(job) = load(config, id) else { continue };
+            if job.get("handed_back").is_some_and(Value::is_object) {
+                if let Some(key) = stamp {
+                    next.insert(path, key);
+                }
+            } else if job.get("lab_generation").is_some_and(Value::is_i64) && hand_back_due(&job, now) {
+                pending.push(job);
+            }
+        }
+        self.acknowledged = next;
+        pending
+    }
+}
+
 /// The conversation's token counters (Hermes keeps them per session, updated after each model call).
 pub fn counters(session: &Dict) -> Dict {
     let number = |key: &str| -> i64 {
@@ -1522,6 +1563,7 @@ impl Jobs {
     pub(crate) async fn recover_deliveries(self: Arc<Self>) {
         let Some(pipe) = &self.handback else { return };
         let Some(outbox) = &pipe.outbox else { return };
+        let mut scan = DeliveryScan::default();
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
             if crate::threads::lab::writable(&outbox.store).await.is_err() {
@@ -1533,12 +1575,11 @@ impl Jobs {
                     tracing::warn!(agent=%agent.name,error=%err,"delivery recovery deferred");
                 }
             }
-            let pending = tokio::task::spawn_blocking(move || {
-                let now = py::time_time();
-                tasks(&config).into_iter().filter(|j| {
-                    j.get("lab_generation").is_some_and(Value::is_i64) && hand_back_due(j, now)
-                }).collect::<Vec<_>>()
+            let (updated, pending) = tokio::task::spawn_blocking(move || {
+                let pending = scan.pending(&config);
+                (scan, pending)
             }).await.unwrap_or_default();
+            scan = updated;
             for job in pending {
                 let id = tk::str_or_empty(job.get("id"));
                 // The live follower keeps its full report and late steer.
@@ -4497,6 +4538,37 @@ mod tests {
         let flat = json!({"budget_eur": 0.2, "prices": task_cost::configured_on(&config, true).to_value(),
                           "tokens": {"input": 1_200_000, "output": 40_000, "cached": 1_140_000}});
         assert_eq!(task_view_on(flat.as_object().unwrap(), false)["tokens"], flat["tokens"]);
+    }
+
+    #[test]
+    fn recovery_scan_rechecks_pending_and_replaced_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        let id = "t0000000000d1";
+        let mut job = a_task(id, "bip", "done", json!({
+            "finished": py::time_time(), "hand_back_due": true, "lab_generation": 0, "handed_back": {"at": 1}
+        }));
+        let mut scan = DeliveryScan::default();
+        save(&config, &job).unwrap();
+        assert!(scan.pending(&config).is_empty());
+        assert_eq!(scan.acknowledged.len(), 1);
+        assert!(scan.pending(&config).is_empty());
+        job.remove("handed_back");
+        save(&config, &job).unwrap();
+        for _ in 0..2 {
+            assert_eq!(scan.pending(&config), vec![job.clone()]);
+            assert!(scan.acknowledged.is_empty());
+        }
+        job.insert("reason".into(), json!(STOPPED_REASON));
+        save(&config, &job).unwrap();
+        assert!(scan.pending(&config).is_empty());
+        job.insert("handed_back".into(), json!({"at": 2}));
+        save(&config, &job).unwrap();
+        assert!(scan.pending(&config).is_empty());
+        std::fs::remove_file(path_of(&config, id).unwrap()).unwrap();
+        assert!(scan.pending(&config).is_empty());
+        assert!(scan.acknowledged.is_empty());
     }
 
     #[test]
