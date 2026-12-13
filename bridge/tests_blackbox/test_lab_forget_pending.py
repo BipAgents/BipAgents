@@ -25,7 +25,7 @@ def pending(bridges):
         b = pilot(bridges, model)
         thread = get(b, "/v1/threads/main")["id"]
         keys = devices(b)
-        stamp = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(timespec="milliseconds")
+        stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
         with closing(b.db()) as db, db:
             agent, = db.execute("SELECT agent FROM threads WHERE id=?", (thread,)).fetchone()
             db.execute("INSERT INTO thread_sends(agent,client_id,thread_id,text,created_at) VALUES(?,?,?,?,?)",
@@ -37,21 +37,42 @@ def pending(bridges):
         model.stop()
 
 
+def age_pending(b, thread):
+    # Move both inherited rows past LOST_AFTER without sleeping or changing their relative time.
+    stamp = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(timespec="milliseconds")
+    with closing(b.db()) as db, db:
+        for table in ("thread_sends", "thread_instant"):
+            updated = db.execute(f"UPDATE {table} SET created_at=? WHERE thread_id=? AND client_id=?",
+                                 (stamp, thread, CLIENT))
+            assert updated.rowcount == 1
+
+
 def test_explicit_delete_reaches_other_device_without_sse(pending):
     b, thread, (first, second), turns = pending
     root = f"/v1/threads/{thread}"
     path = root + "/sends/" + CLIENT
     params = {"agent": AGENT}
 
-    def changes(**extra):
-        r = b.get(root + "/changes", params={**params, **extra}, headers=second)
+    def changes(headers=second, **extra):
+        r = b.get(root + "/changes", params={**params, **extra}, headers=headers)
         assert r.status_code == 200
         return r.json()
 
+    # The second device goes offline while the instant reply is still visible.
     before = changes()
     ids = {"s_" + CLIENT, "i_" + CLIENT}
     assert ids.issubset(before["order"])
-    assert next(i for i in before["items"] if i["id"] == "s_" + CLIENT)["not_sent"]
+    assert next(i for i in before["items"] if i["id"] == "s_" + CLIENT)["sending"]
+    line = next(i for i in before["items"] if i["id"] == "i_" + CLIENT)
+    assert line["instant"] and line["answers"] == CLIENT
+
+    # On the first device a lost send hides its reply before any explicit deletion.
+    age_pending(b, thread)
+    lost = changes(headers=first)
+    assert "s_" + CLIENT in lost["order"] and "i_" + CLIENT not in lost["order"]
+    assert next(i for i in lost["items"] if i["id"] == "s_" + CLIENT)["not_sent"]
+    assert not any(i["id"] == "i_" + CLIENT for i in lost["items"])
+    assert lost["deleted"] == []
     assert b.delete(path, headers=first, params=params).status_code == 200
     with closing(b.db()) as db:
         version, = db.execute("SELECT version FROM threads WHERE id=?", (thread,)).fetchone()
@@ -62,6 +83,7 @@ def test_explicit_delete_reaches_other_device_without_sse(pending):
     assert not delta["reset"]
     assert delta["deleted"] == [dict(id=item, version=version) for item in sorted(ids)]
     assert ids.isdisjoint(delta["removed"]) and ids.isdisjoint(delta["order"])
+    assert changes(headers=first, since=lost["sync_cursor"])["deleted"] == delta["deleted"]
     repeat = changes(since=delta["sync_cursor"])
     assert repeat["deleted"] == [] and repeat["items"] == []
     assert b.delete(path, headers=first, params=params).status_code == 404
@@ -84,6 +106,7 @@ def test_explicit_delete_reaches_other_device_without_sse(pending):
     with closing(b.db()) as db:
         assert not db.execute("SELECT 1 FROM lab_requests WHERE client_id=?", (CLIENT,)).fetchone()
         assert not db.execute("SELECT 1 FROM thread_sends WHERE client_id=?", (CLIENT,)).fetchone()
+        assert not db.execute("SELECT 1 FROM thread_instant WHERE client_id=?", (CLIENT,)).fetchone()
     assert not turns
     payload["client_id"] = "new-deliberate-send"
     assert b.post(root + "/messages", headers=second, json=payload).status_code == 200
@@ -92,6 +115,7 @@ def test_explicit_delete_reaches_other_device_without_sse(pending):
 
 def test_delete_refuses_maintenance_and_rolls_back_both_rows(pending):
     b, thread, keys, turns = pending
+    age_pending(b, thread)
     path = f"/v1/threads/{thread}/sends/{CLIENT}"
 
     def attempt():
