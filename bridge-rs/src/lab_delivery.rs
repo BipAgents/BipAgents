@@ -650,7 +650,7 @@ async fn commit(
         let version = bump(tx, name, thread)?;
         if let Some(hidden) = &work.source {
             if let Some(task) = key.strip_prefix("handback:") {
-                ensure!(crate::jobs::current_result(&pipe, name, task), "task stopped or superseded");
+                ensure!(crate::jobs::current_result(&pipe, name, task, work.generation)?, "task stopped or superseded");
             }
             if let Some((id, _)) = key.strip_prefix("routine:").filter(|_| !native_routine(&key, work.run.as_deref()))
                 .and_then(|k| k.split_once(':')) {
@@ -711,9 +711,6 @@ fn alert_allowed(p: &Pipeline, agent: &AgentConfig, key: &str) -> Result<bool> {
     }
     let cfg = p.config.get();
     let name = &agent.name;
-    if let Some(task) = key.strip_prefix("handback:") {
-        return Ok(crate::jobs::current_result(p, name, task));
-    }
     let Some((kind, rest)) = key.split_once(':') else { return Ok(false) };
     let Some((id, _)) = rest.split_once(':') else { return Ok(false) };
     Ok(match kind {
@@ -759,7 +756,10 @@ fn claim_alert(
     let kind: String = row.get(6)?;
     let mut valid = row.get::<_, Option<bool>>(7)? == Some(true)
         && !reference.is_empty()
-        && alert_allowed(pipe, owner, &key)?
+        && match key.strip_prefix("handback:") {
+            Some(task) => private(pipe, owner) && crate::jobs::current_result(pipe, name, task, generation)?,
+            None => alert_allowed(pipe, owner, &key)?,
+        }
         && valid_target(tx, name, &thread, session.as_deref())?;
     let run: Option<String> = row.get(9)?;
     let routine = native_routine(&key, run.as_deref());
