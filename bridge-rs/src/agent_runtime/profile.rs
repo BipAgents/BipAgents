@@ -81,6 +81,7 @@ pub struct LoadedProfile {
     pub vision_model: Option<ModelEndpoint>,
     pub image_endpoint: Option<ModelEndpoint>,
     pub timezone: String,
+    pub(super) language: String,
     pub soul: String,
     pub user_profile_enabled: bool,
     pub memory_char_limit: usize,
@@ -124,7 +125,27 @@ pub(crate) fn coexist_workspace(data: &Path, agent: &str) -> PathBuf {
     data.join("workspaces").join(hex::encode(agent))
 }
 
+// Follow the person's selected zone, never device or cron.timezone. Adopted
+// Hermes profiles may live outside profiles/<agent> and inherit hub defaults.
+fn yaml_zone(cfg: &Value) -> Option<chrono_tz::Tz> {
+    str_at(cfg, &["timezone"]).and_then(crate::dates::parse_zone)
+}
+
+fn local_zone(person: &crate::dates::Person, fallback: impl Iterator<Item = Option<chrono_tz::Tz>>) -> chrono_tz::Tz {
+    crate::dates::parse_zone(&person.time_zone)
+        .or_else(|| fallback.flatten().next())
+        .unwrap_or_else(|| person.zone())
+}
+
+pub(crate) fn zone_at(person: &crate::dates::Person, profile: &Path, hub: &Path) -> chrono_tz::Tz {
+    local_zone(person, [profile, hub].into_iter().map(|dir| yaml_zone(&load_yaml_json(&dir.join("config.yaml")))))
+}
+
 impl LoadedProfile {
+    pub(super) fn current_zone(&self, person: &crate::dates::Person) -> chrono_tz::Tz {
+        zone_at(person, &self.profile_dir, &self.hub_dir)
+    }
+
     /// Unprobed profiles must not advertise or grant host execution.
     pub(crate) fn coexist_without_sandbox(&self) -> bool {
         self.coexist_hermes && self.terminal.sandbox_available.get() != Some(&true)
@@ -607,18 +628,10 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
             })
         });
 
-    // Dynamic timezone (patch 0008): profile config -> hub config -> place time.json -> UTC.
-    let timezone = pick_str(&["timezone"])
-        .or_else(|| {
-            let tpath = PathBuf::from(config.data_dir()).join("time.json");
-            std::fs::read_to_string(tpath)
-                .ok()
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .and_then(|v| v.get("timezone").and_then(Value::as_str).map(str::to_string))
-        })
-        .unwrap_or_else(|| "Europe/Paris".into());
-
+    let timezone = local_zone(&crate::dates::load(config), [&cfg, &hub_cfg].into_iter().map(yaml_zone));
     let soul = std::fs::read_to_string(profile_dir.join("SOUL.md")).unwrap_or_default();
+    let language = crate::souls::split_language(&soul).1
+        .unwrap_or_else(|| crate::handback::language_of(config, agent));
 
     let user_profile_enabled = bool_at(&cfg, &["memory", "user_profile_enabled"], true);
     let memory_char_limit = u64_at(&cfg, &["memory", "memory_char_limit"], 2200) as usize;
@@ -876,7 +889,8 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
         model,
         vision_model,
         image_endpoint,
-        timezone,
+        timezone: timezone.name().into(),
+        language,
         soul,
         user_profile_enabled,
         memory_char_limit,

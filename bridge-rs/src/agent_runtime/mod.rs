@@ -8,6 +8,7 @@
 pub mod browser_vault;
 pub mod builtin_tools;
 pub mod llm;
+mod local_time;
 pub mod mcp_bridge;
 mod memory_context;
 pub mod migrate;
@@ -38,8 +39,7 @@ use crate::config::{AgentConfig, Config, SharedConfig};
 use crate::hermes::{EventStream, HermesError, SSEEvent};
 
 use self::llm::{
-    chat_with_resilience, chat_with_resilience_interruptible, generate_title, CallUsage, StreamInterrupt,
-    StreamInterruptHandle,
+    chat_with_resilience_interruptible, generate_title, CallUsage, StreamInterrupt, StreamInterruptHandle,
 };
 use self::mcp_bridge::McpBridge;
 use self::profile::{load_profile, resolve_profile_dir, LoadedProfile};
@@ -455,6 +455,8 @@ impl RunUsageTracker {
 
 /// Core in-process Rust agent runtime attached to `HermesClient` when the hidden switch is active.
 pub struct RustAgentRuntime {
+    #[cfg(test)]
+    test_time: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
     http: reqwest::Client,
     config: SharedConfig,
     mcp: Arc<McpBridge>,
@@ -491,6 +493,8 @@ impl RustAgentRuntime {
         Self {
             http,
             config,
+            #[cfg(test)]
+            test_time: Mutex::new(None),
             mcp: Arc::new(McpBridge::new()),
             runs: Mutex::new(HashMap::new()),
             active_sessions: Mutex::new(HashSet::new()),
@@ -1407,6 +1411,9 @@ impl RustAgentRuntime {
 
         // Build cache-stable tiered system prompt + deduplicated turn notes (patches 0015, 0018, 0023, 0037).
         sandbox_exec::prepare_coexist_sandbox(&profile).await;
+        let mut input = input;
+        let anchor = self.time_line(&profile);
+        local_time::stamp(&mut input, &anchor);
         let external_hermes_session = profile.coexist_hermes && db.has_external_hermes_rows(&session_id);
         let build_context = || {
             let mut built = build_prompt(&profile, instructions.as_deref(), guest_turn, &seen_notes);
@@ -1679,6 +1686,7 @@ impl RustAgentRuntime {
                 &toolset.all_names,
                 Some((dump_dir.as_path(), session_id.as_str())),
                 Some(stream_interrupt),
+                || self.clock_update(&profile, &anchor),
                 |delta| {
                     let mut d = Map::new();
                     d.insert("delta".into(), json!(delta));
@@ -2498,9 +2506,10 @@ impl RustAgentRuntime {
         } else {
             format!("Goal: {goal}\n\nContext:\n{context}")
         };
+        let anchor = self.time_line(profile);
         let mut msgs = vec![
-            json!({"role": "system", "content": sys}),
-            json!({"role": "user", "content": user_prompt}),
+            json!({"role": "system", "content": format!("{sys}\n\n{}", prompt::NOW_LINE_HINT)}),
+            json!({"role": "user", "content": format!("{anchor}\n{user_prompt}")}),
         ];
 
         // A projected success no longer contains the selector needed to clean a later retry.
@@ -2515,7 +2524,7 @@ impl RustAgentRuntime {
                 memory_context::project_tools(&mut msgs, &prompt::DailyPromptSnapshot::read(profile, false), &mut removed);
             }
             let sub_model = profile.model.model.clone();
-            let resp = match chat_with_resilience(
+            let resp = match chat_with_resilience_interruptible(
                 &self.http,
                 &profile.model,
                 &msgs,
@@ -2525,6 +2534,8 @@ impl RustAgentRuntime {
                 false,
                 &child_allowed,
                 Some((dump_dir.as_path(), session_id)),
+                None,
+                || self.clock_update(profile, &anchor),
                 |_| {},
                 |u| {
                     tr_sub.record(&sub_model, u);
