@@ -943,6 +943,9 @@ impl Scans {
 
     /// Err: a ScanError (409) or what Python lets through (the store unreadable: a 500).
     pub fn start(self: &Arc<Self>, config: &Config, agent: &AgentConfig, account_id: &str) -> anyhow::Result<Dict> {
+        if !crate::threads::lab::automation::open(config) {
+            return Err(scan_error("account paused"));
+        }
         if self.running(&agent.name) {
             return Err(scan_error("a scan is already under way for this agent"));
         }
@@ -1042,6 +1045,9 @@ impl Scans {
         agent: &AgentConfig,
         max_tokens: Option<i64>,
     ) -> anyhow::Result<Dict> {
+        if !crate::threads::lab::automation::open(config) {
+            return Err(scan_error("account paused"));
+        }
         let job = load(config, &agent.name);
         let Some(mut job) = job.filter(|j| j.get("step").is_some_and(py::truthy) && !self.running(&agent.name)) else {
             return Err(scan_error("nothing to resume"));
@@ -1411,6 +1417,7 @@ async fn start_route(
     UrlPath(agent_id): UrlPath<String>,
     Json(body): Json<NewScan>,
 ) -> ApiResult<Response> {
+    crate::threads::lab::automation::ready(&state.store).await?;
     let (config, agent, scans) = setup(&state, &agent_id)?;
     Ok(web::ok(Value::Object(scans.start(&config, &agent, &body.account).map_err(refused)?)))
 }
@@ -1420,6 +1427,7 @@ async fn step_route(
     UrlPath(agent_id): UrlPath<String>,
     Json(body): Json<Step>,
 ) -> ApiResult<Response> {
+    crate::threads::lab::automation::ready(&state.store).await?;
     let (config, agent, scans) = setup(&state, &agent_id)?;
     Ok(web::ok(Value::Object(scans.step(&config, &agent, &body.since, &body.until, body.max_tokens).map_err(refused)?)))
 }
@@ -1434,6 +1442,7 @@ async fn resume_route(
     UrlPath(agent_id): UrlPath<String>,
     OptionalJson(body): OptionalJson<Resume>,
 ) -> ApiResult<Response> {
+    crate::threads::lab::automation::ready(&state.store).await?;
     let (config, agent, scans) = setup(&state, &agent_id)?;
     let max_tokens = body.and_then(|b| b.max_tokens);
     Ok(web::ok(Value::Object(scans.resume(&config, &agent, max_tokens).map_err(refused)?)))

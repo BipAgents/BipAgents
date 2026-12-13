@@ -1007,6 +1007,9 @@ impl Jobs {
     /// running, or failed): the running tasks and the starts under way together never pass `AGENT_RUNNING_MAX` for the
     /// agent nor `RUNNING_MAX` for the install.
     pub(crate) fn may_run(&self, agent: &str) -> Result<Slot, JobError> {
+        if !crate::threads::lab::automation::open(&self.config.get()) {
+            return Err(JobError("this account is read-only (423)".into()));
+        }
         if self.credit_used() {
             return Err(JobError(self.credit_refused()));
         }
@@ -1250,6 +1253,9 @@ impl Jobs {
         let mut to_remove: Vec<PathBuf> = Vec::new();
         let mut to_record: Vec<(String, f64)> = Vec::new();
         for job in ended.iter().skip(KEPT_PER_AGENT) {
+            if crate::threads::lab::enabled() && hand_back_due(job, py::time_time()) {
+                continue;
+            }
             if let Ok(path) = path_of(&config, &tk::str_or_empty(job.get("id"))) {
                 if let Some(link) = chain_of(job).filter(|l| l.by_agents && !l.uid.is_empty()) {
                     to_record.push((link.uid, eur_spent(&config, job)));
@@ -1276,6 +1282,13 @@ impl Jobs {
 
     /// A run in the task's conversation (made the first time), followed until it ends.
     async fn launch(self: &Arc<Self>, job: &mut Dict, text: &str) -> anyhow::Result<()> {
+        if crate::threads::lab::enabled() {
+            if let Some(outbox) = self.handback.as_ref().and_then(|pipe| pipe.outbox.as_ref()) {
+                let generation = crate::threads::lab::writable(&outbox.store).await
+                    .map_err(|_| job_error("this account is read-only (423)"))?;
+                job.insert("lab_generation".into(), json!(generation));
+            }
+        }
         let agent = self.agent(&agent_of(job))?;
         if crate::place_move::moving(&self.config.get()) {
             // The place is moving (place_move.rs): queued, started on the new server with these words.
@@ -1385,6 +1398,14 @@ impl Jobs {
             turn.options = Some(options);
         }
         turn.busy_wait = 0.0; // its own conversation: a route never waits here
+        // Browser setup and pricing can take long enough to cross a freeze.
+        if let Some(outbox) = self.handback.as_ref().and_then(|pipe| pipe.outbox.as_ref()).filter(|_| crate::threads::lab::enabled()) {
+            let generation = crate::threads::lab::writable(&outbox.store).await
+                .map_err(|_| job_error("this account is read-only (423)"))?;
+            if job.get("lab_generation").and_then(Value::as_i64) != Some(generation) {
+                return Err(job_error("this account changed during task setup"));
+            }
+        }
         let run_id = match pipeline.start(&turn).await {
             Ok((run_id, _)) => run_id,
             Err(NotRun::Credit) => return Err(JobError(self.credit_refused()).into()),
@@ -1495,6 +1516,42 @@ impl Jobs {
         }
     }
 
+    // A task can finish while the journal is locked, before it even has
+    // a delivery row. Reconcile only terminal tasks here. Never restart a
+    // task, a browser or a model turn that already has a reservation.
+    pub(crate) async fn recover_deliveries(self: Arc<Self>) {
+        let Some(pipe) = &self.handback else { return };
+        let Some(outbox) = &pipe.outbox else { return };
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            if crate::threads::lab::writable(&outbox.store).await.is_err() {
+                continue;
+            }
+            let config = self.config.get();
+            for agent in config.agents.values() {
+                if let Err(err) = crate::background_turn::lab_delivery::resume(pipe, agent).await {
+                    tracing::warn!(agent=%agent.name,error=%err,"delivery recovery deferred");
+                }
+            }
+            let pending = tokio::task::spawn_blocking(move || {
+                let now = py::time_time();
+                tasks(&config).into_iter().filter(|j| {
+                    j.get("lab_generation").is_some_and(Value::is_i64) && hand_back_due(j, now)
+                }).collect::<Vec<_>>()
+            }).await.unwrap_or_default();
+            for job in pending {
+                let id = tk::str_or_empty(job.get("id"));
+                // The live follower keeps its full report and late steer.
+                // Recovery takes the slot only after that follower has left.
+                let mut followers = self.followers();
+                if followers.get(&id).is_none_or(|t| t.is_finished()) {
+                    let this = self.clone();
+                    followers.insert(id, tokio::spawn(async move { this.tell_end_again(job).await }));
+                }
+            }
+        }
+    }
+
     /// After a restart: the running tasks followed again.
     pub async fn resume_following(self: Arc<Self>) -> usize {
         let config = self.config.get();
@@ -1513,9 +1570,13 @@ impl Jobs {
             let state = state_of(&job);
             self.held_again(&config, &job);
             if hand_back_due(&job, py::time_time()) {
-                // over before the restart, never told: told now (review of 11/12, hidden since 09/12)
+                // The pilot's recovery loop takes the same follower slot.
                 let this = self.clone();
-                tokio::spawn(async move { this.tell_end_again(job).await });
+                let id = tk::str_or_empty(job.get("id"));
+                let task = tokio::spawn(async move { this.tell_end_again(job).await });
+                if crate::threads::lab::enabled() {
+                    self.followers().insert(id, task);
+                }
                 count += 1;
                 continue;
             }
@@ -1884,13 +1945,20 @@ impl Jobs {
         // Hold only this task occurrence. Do not block the parent's sends or
         // another task while its model writes. A durable receipt wins over
         // the secondary JSON acknowledgement on disk.
-        let _delivery_guard = if crate::threads::lab::enabled() && handback.outbox.is_some()
-            && self.hermes.is_rust_agent(agent)
-        {
+        let _delivery_guard = if let Some(outbox) = handback.outbox.as_ref().filter(|_| crate::threads::lab::enabled()) {
             let id = tk::str_or_empty(job.get("id"));
             let runs = int_of(job.get("runs"));
             let key = format!("handback:{}", task_result_key(&id, runs));
             let guard = crate::threads::lab::gate(&format!("delivery/{}/{key}", agent.name)).await;
+            let Ok(generation) = crate::threads::lab::writable(&outbox.store).await else { return };
+            let Some(current) = load(&self.config.get(), &id) else { return };
+            if !hand_back_due(&current, py::time_time()) || agent_of(&current) != agent.name
+                || int_of(current.get("runs")) != runs || current.get("last_run_id") != job.get("last_run_id")
+                || current.get("session_id") != job.get("session_id") || current.get("from_session") != job.get("from_session")
+                || self.asker_stopped(&current)
+            {
+                return;
+            }
             match lab_delivery::replay(&handback, agent, &key).await {
                 Ok(true) => {
                     let config = self.config.get();
@@ -1906,7 +1974,13 @@ impl Jobs {
                     }
                     return;
                 }
-                Ok(false) => Some(guard),
+                Ok(false) => {
+                    // Only an attested receipt may cross generations.
+                    if current.get("lab_generation").is_some_and(|g| g.as_i64() != Some(generation)) {
+                        return;
+                    }
+                    Some(guard)
+                }
                 Err(err) => {
                     tracing::warn!(agent=%agent.name,error=%err,"task delivery pending");
                     return;
@@ -1936,7 +2010,9 @@ impl Jobs {
         let held = self.fold_held(&tk::str_or_empty(job.get("id")));
         let full = if held.is_empty() { full } else { format!("{full}\n\n{}", held.join("\n")) };
         self.hand_back(&handback, agent, job, &from, &full, why).await;
-        self.report_back(&handback, agent, job, &full, why).await;
+        if !crate::threads::lab::enabled() || job.get("handed_back").is_some_and(Value::is_object) {
+            self.report_back(&handback, agent, job, &full, why).await;
+        }
     }
 
     /// The task's key comments still held, taken for its result (marked « folded »: `tell_key_comment` skips them).
@@ -2951,7 +3027,9 @@ fn hand_back_due(job: &Dict, now: f64) -> bool {
         && job.get("handed_back").is_none_or(Value::is_null)
         && !stopped_on_disk(job)
         && tk::str_or_empty(job.get("reason")) != STOPPED_REASON
-        && job.get("finished").and_then(Value::as_f64).is_some_and(|f| now - f < TELL_AGAIN_SECONDS)
+        && job.get("finished").and_then(Value::as_f64).is_some_and(|f| {
+            now - f < TELL_AGAIN_SECONDS || (crate::threads::lab::enabled() && job.get("lab_generation").is_some_and(Value::is_i64))
+        })
 }
 
 /// The key comments as the task's file has them now (`tell_person` writes them while a round of its watch holds an
@@ -4644,6 +4722,24 @@ mod tests {
         assert!(after.get("passed_at").is_some(), "Jobs::stop() erased passed_at on disk!");
         assert!(after.get("told").is_some(), "Jobs::stop() erased told on disk!");
         assert!(after.get("untaken").is_some(), "Jobs::stop() erased untaken on disk!");
+    }
+
+    #[test]
+    #[ignore = "requires BIPAGENTS_LAB_REFONTE=1 in a separate process"]
+    fn lab_pause_only_extends_an_outstanding_task() {
+        assert!(crate::threads::lab::enabled());
+        let later = 300.0 + 2.0 * TELL_AGAIN_SECONDS;
+        for state in ["done", "failed"] {
+            let mut job = a_task("t0000000000d1", "quotidien", state, json!({"finished": 300.0, "hand_back_due": true}));
+            assert!(!hand_back_due(&job, later));
+            job.insert("lab_generation".into(), json!(0));
+            assert!(hand_back_due(&job, later));
+            job.insert("reason".into(), json!(STOPPED_REASON));
+            assert!(!hand_back_due(&job, later));
+            job.remove("reason");
+            job.insert("handed_back".into(), json!({"receipt": "seen"}));
+            assert!(!hand_back_due(&job, later));
+        }
     }
 
     /// D1 (#9): a failed task with `hand_back_due: true` stays `at_work_now` until `handed_back` is written.

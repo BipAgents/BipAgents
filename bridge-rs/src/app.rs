@@ -397,9 +397,19 @@ impl AppState {
         self.spawn(crate::fast_browser::follow(self.config.clone()));
         let jobs = jobs_of(self);
         self.spawn(async move {
+            if crate::threads::lab::enabled() {
+                if let Some(outbox) = jobs.handback.as_ref().and_then(|p| p.outbox.as_ref()) {
+                    while crate::threads::lab::writable(&outbox.store).await.is_err() {
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
+                }
+            }
             jobs.clone().resume_following().await;
             crate::archives::records_fill::resume_all(jobs.config.get(), jobs.tell.clone());
             crate::notebook::fill::follow(&jobs);
+            if crate::threads::lab::enabled() {
+                jobs.recover_deliveries().await;
+            }
         });
         if config.hermes.enabled() {
             self.spawn(crate::sandbox::isolate_all(self.config.clone(), agents_admin::default_run()));
@@ -1421,6 +1431,9 @@ async fn bridge_card(
     // a standing mail rule's card (mail_rules.rs): on with « Oui », the mails already there filed by the bridge
     if let Some(id) = run_id.strip_prefix(crate::mail_rules::RUN_PREFIX) {
         let allow = crate::card_place::allowed(&body.choice); // an unknown word: refused
+        if allow {
+            crate::threads::lab::automation::check(state, agent).await?;
+        }
         let (config, name, id) = (state.config(), agent.name.clone(), id.to_string());
         let rule = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<crate::mail_rules::Rule>> {
             let rule = crate::mail_rules::answer(&config, &name, &id, allow, "app")?;
@@ -1441,6 +1454,9 @@ async fn bridge_card(
     // a mail tidy card (archive, mark read, move or trash many e-mails, mail_tidy.rs): done by the bridge on « Oui »
     if let Some(id) = run_id.strip_prefix(crate::mail_tidy::RUN_PREFIX) {
         let allow = crate::card_place::allowed(&body.choice); // an unknown word: refused
+        if allow {
+            crate::threads::lab::automation::check(state, agent).await?;
+        }
         let (config, name, id) = (state.config(), agent.name.clone(), id.to_string());
         let job = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<crate::mail_tidy::Job>> {
             let job = crate::mail_tidy::answer(&config, &name, &id, allow, "app")?;

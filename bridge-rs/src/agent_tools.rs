@@ -2353,6 +2353,13 @@ async fn mcp_call(
         crate::tool_answers::settle_for(&hub, claim.as_ref(), SERVER_NAME, &caller, &mut result);
         crate::web::json_response(200, &rpc_result(&request_id, Value::Object(result)))
     };
+    if (matches!(name.as_str(), crate::plans::TOOL_NAME | crate::plans::offers::TOOL_NAME | "start_task" | "tell_task")
+        || (name == crate::routines::TOOL_NAME && arguments.get("action").and_then(Value::as_str) == Some("run"))
+        || name.starts_with("mail_"))
+        && crate::threads::lab::automation::check(&state, &agent).await.is_err()
+    {
+        return Ok(answer(tool_text("Not started: this account is read-only (423).", true)));
+    }
     if crate::sealed_keys::closed(&state.config()) && reads_sealed_stores(&name) {
         // the vault's keys sealed and not reopened yet (a server restart): plain words, never « give me the password »
         tracing::info!(agent = %agent.name, tool = %name, "a mail tool called while the vault is closed");

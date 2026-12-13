@@ -1093,6 +1093,9 @@ pub fn settle(config: &Config, agent: &str, fix_id: &str, yes: bool) -> Option<S
 pub async fn approve(state: &AppState, agent: &AgentConfig, id: &str, choice: &str) -> ApiResult<axum::response::Response> {
     let choice = choice.trim().to_lowercase();
     let yes = matches!(choice.as_str(), "once" | "session" | "always" | REPAIR | KEEP);
+    if yes {
+        crate::threads::lab::automation::check(state, agent).await?;
+    }
     if !yes && !(routines::refuses(&choice) || choice == "stop") {
         return Err(HttpError::new(422, "choice: once or deny"));
     }
@@ -1139,7 +1142,7 @@ fn paused(r: &Routine) -> bool {
 }
 
 fn routine_ends_now(r: &Routine, now: f64) -> bool {
-    if r.frame.retry_at.is_some() {
+    if r.frame.retry_at.is_some() || (crate::threads::lab::enabled() && routines::due(r, now)) {
         // its last run's retry waits (review C3 c)
         return false;
     }
@@ -1440,6 +1443,9 @@ pub fn due(config: &Config, now: f64) -> Vec<Due> {
 
 /// Every look of the routines' clock (routines.rs `scheduler`): `due`, then its lines, cards and removals.
 pub async fn tick(state: &AppState) {
+    if crate::threads::lab::automation::ready(&state.store).await.is_err() {
+        return;
+    }
     let (config, now) = (state.config(), py::time_time());
     let found = {
         let config = config.clone();

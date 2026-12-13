@@ -2746,6 +2746,9 @@ pub async fn start_direct(state: &AppState, agent: &AgentConfig, offer: Offer) {
 pub async fn approve(state: &AppState, agent: &AgentConfig, id: &str, choice: &str) -> ApiResult<axum::response::Response> {
     let choice = choice.trim().to_lowercase();
     let yes = choice == "once";
+    if yes {
+        crate::threads::lab::automation::check(state, agent).await?;
+    }
     if !yes && (matches!(choice.as_str(), "session" | "always") || !crate::routines::refuses(&choice)) {
         return Err(HttpError::new(422, "choice: once or deny (an offer is answered each time: no « Toujours »)"));
     }
@@ -2867,6 +2870,23 @@ fn running(id: &str, on: bool) {
 /// event's outcome, for its card's line (`approve`); none, or no longer waited for: a failure is one Boîte line.
 async fn work(state: &AppState, agent: &AgentConfig, doing: Doing, told: Option<tokio::sync::oneshot::Sender<Result<Done, NotDone>>>) {
     let id = doing.offer.id.clone();
+    if crate::threads::lab::enabled() {
+        let admitted = crate::threads::lab::automation::admit(state, agent).await.is_ok();
+        if !admitted || !matches!(try_change(&state.config(), |s| {
+            let Some(item) = s.doing.iter_mut().find(|d| d.offer.id == id && d.offer.agent == agent.name) else {
+                return false;
+            };
+            if item.tries >= MAX_TRIES {
+                return false;
+            }
+            item.tries = MAX_TRIES;
+            item.at = py::time_time();
+            true
+        }), Ok(true)) {
+            running(&id, false);
+            return;
+        }
+    }
     running(&id, true);
     let place = crate::card_place::Place {
         agent: agent.name.clone(),
@@ -3237,6 +3257,9 @@ pub async fn at_moment(state: &AppState, agent: &AgentConfig, r: &crate::routine
 /// resumes the agent when it is answered) and pushed: the caps of the cards nobody asked for, the rules (the same
 /// offer in 14 days, a subject declined, its source quiet). Err: why not, and whether it is only held by the caps.
 pub async fn place_bridge(state: &AppState, agent: &AgentConfig, mut offer: Offer) -> Result<String, (String, bool)> {
+    if crate::threads::lab::automation::check(state, agent).await.is_err() {
+        return Err(("account paused".into(), true));
+    }
     let config = state.config();
     let (now, person) = (py::time_time(), person_zone(&config));
     let plans = super::load(&config);
@@ -3272,6 +3295,9 @@ pub async fn place_bridge(state: &AppState, agent: &AgentConfig, mut offer: Offe
 /// One look (plans.rs `watch`): the offers past their time go without a word (their decision kept as « expired »,
 /// the apps 1.1 fold them into « Passée »); those of an agent turned off go too, uncounted.
 pub async fn tick(state: &AppState) {
+    if crate::threads::lab::automation::ready(&state.store).await.is_err() {
+        return;
+    }
     let config = state.config();
     if !path(&config).exists() {
         return;
@@ -3293,10 +3319,13 @@ pub async fn tick(state: &AppState) {
     let running_now = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
     for mut doing in stale(&store, &running_now, now) {
         let Some(agent) = config.agent(Some(&doing.offer.agent)).cloned() else { continue };
-        (doing.tries, doing.at) = (doing.tries + 1, now);
-        let (id, kept) = (doing.offer.id.clone(), doing.clone());
-        if try_change(&config, |s| s.doing.iter_mut().filter(|d| d.offer.id == id).for_each(|d| *d = kept.clone())).is_err() {
-            continue;
+        let id = doing.offer.id.clone();
+        if !crate::threads::lab::enabled() {
+            (doing.tries, doing.at) = (doing.tries + 1, now);
+            let kept = doing.clone();
+            if try_change(&config, |s| s.doing.iter_mut().filter(|d| d.offer.id == id).for_each(|d| *d = kept.clone())).is_err() {
+                continue;
+            }
         }
         tracing::info!(target: "bipbridge::offers", agent = %agent.name, offer = %id, tries = doing.tries,
                        "a yes left undone by a restart: done now");

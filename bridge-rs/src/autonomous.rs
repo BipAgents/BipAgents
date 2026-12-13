@@ -568,6 +568,7 @@ async fn run_connector_route(
     let config = state.config();
     let agent = config.agent(Some(&agent_id)).cloned().ok_or_else(|| HttpError::new(404, "no such agent"))?;
     let conn = connectors::get(&config, &agent.name, &id).ok_or_else(|| HttpError::new(404, "no such connector"))?;
+    crate::threads::lab::automation::check(&state, &agent).await?;
     if conn.watch.is_some() {
         // a watcher: checked now (« Lancer maintenant »), gently
         crate::watchers::may_run_now(&config, &agent.name, &conn).map_err(|code| HttpError::json(409, json!({"code": code})))?;

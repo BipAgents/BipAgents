@@ -961,6 +961,9 @@ pub fn is_running(agent: &str, id: &str) -> bool {
 
 /// One check of watcher `id` of `agent`: run, compare, maybe wake the agent. `via`: schedule or person.
 pub async fn check(state: &AppState, agent: &AgentConfig, id: &str, via: &str) -> Outcome {
+    if crate::threads::lab::automation::check(state, agent).await.is_err() {
+        return Outcome::plain(false, "skipped", "account paused");
+    }
     let key = format!("{}/{id}", agent.name);
     if !RUNNING.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) {
         return Outcome::plain(false, "skipped", "already checking");
@@ -972,7 +975,13 @@ pub async fn check(state: &AppState, agent: &AgentConfig, id: &str, via: &str) -
     };
     let Some(watch) = conn.watch.clone() else { return Outcome::plain(false, "skipped", "not a watcher") };
     let started = py::time_time();
+    if crate::threads::lab::automation::admit(state, agent).await.is_err() {
+        return Outcome::plain(false, "skipped", "account paused");
+    }
     let ran = runner::watch_run(state, agent, id).await;
+    if !crate::threads::lab::automation::after_pause(&state.store).await {
+        return Outcome::plain(false, "skipped", "account changed");
+    }
     let now = py::time_time();
     let settings = config.watchers.clone();
     let seen = match ran {
@@ -1188,6 +1197,9 @@ async fn raise_fix(state: &AppState, agent: &AgentConfig, conn: &Connector, fail
 /// « Réparer » (task_frame.rs): ONE turn of its agent in the watcher's own conversation, with what failed; its reply
 /// there (a Boîte message, pushed: the person asked for it). It changes something only through connector_update's card.
 pub async fn repair(state: &AppState, agent: &AgentConfig, id: &str) {
+    if crate::threads::lab::automation::check(state, agent).await.is_err() {
+        return;
+    }
     let config = state.config();
     let Some(conn) = connectors::get(&config, &agent.name, id) else { return };
     let rt = load(&config, &agent.name, id);
@@ -1318,6 +1330,9 @@ pub async fn scheduler(state: AppState) {
     loop {
         let tick = state.config().watchers.tick_seconds;
         tokio::time::sleep(Duration::from_secs_f64(tick)).await;
+        if crate::threads::lab::automation::ready(&state.store).await.is_err() {
+            continue;
+        }
         let config = state.config();
         let now = py::time_time();
         for (agent, conn) in connectors::all(&config) {

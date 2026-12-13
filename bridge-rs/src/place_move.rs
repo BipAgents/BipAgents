@@ -243,6 +243,7 @@ async fn drain_route(State(state): State<AppState>, body: Bytes) -> ApiResult<Re
 
 /// After the switch (or a move called off): everything the drain held goes on.
 pub async fn resume(state: &AppState) -> anyhow::Result<Dict> {
+    crate::threads::lab::automation::ready(&state.store).await?;
     let config = state.config();
     let file = path(&config);
     let data = read(&file);
@@ -260,7 +261,13 @@ pub async fn resume(state: &AppState) -> anyhow::Result<Dict> {
         if item["due"].as_f64().is_some_and(|due| due <= now) {
             // its run, missed while the place moved, now (the clock skips runs while moving: routines.rs)
             let (state, id) = (state.clone(), id.to_string());
-            tokio::spawn(async move { crate::routines::fire(&state, &id).await });
+            tokio::spawn(async move {
+                if crate::threads::lab::enabled() {
+                    crate::routines::fire_via(&state, &id, crate::routines::Via::Schedule).await;
+                } else {
+                    crate::routines::fire(&state, &id).await;
+                }
+            });
             caught_up.push(json!({"agent": name, "id": item["id"]}));
         }
     }
@@ -291,6 +298,7 @@ pub async fn resume(state: &AppState) -> anyhow::Result<Dict> {
 }
 
 async fn resume_route(State(state): State<AppState>) -> ApiResult<Response> {
+    crate::threads::lab::automation::ready(&state.store).await?;
     Ok(web::ok(Value::Object(resume(&state).await?)))
 }
 

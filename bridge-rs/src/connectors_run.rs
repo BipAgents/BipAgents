@@ -724,6 +724,9 @@ pub async fn call_tool(
     arguments: Dict,
     via: &str,
 ) -> Result<Value, RunError> {
+    if via != "schedule" && crate::threads::lab::automation::admit(state, agent).await.is_err() {
+        return Err(RunError::Off);
+    }
     let outcome = run(state, agent, id, tool, arguments).await;
     let config = state.config();
     let lang = crate::names::person_lang(&config, Some(&agent.name));
@@ -850,11 +853,20 @@ pub async fn scheduler(state: AppState) {
             let Ok(when) = parse_when(&schedule.when) else { continue };
             let base = if conn.last_scheduled > 0.0 { conn.last_scheduled } else { continue };
             let Some(after) = chrono::DateTime::from_timestamp(base as i64, 0) else { continue };
-            if now < next_after(&when, after.with_timezone(&zone)) {
+            let due = next_after(&when, after.with_timezone(&zone));
+            if now < due {
                 continue;
             }
-            connectors::set_scheduled(&config, &agent, &conn.id, py::time_time());
             let Some(agent_cfg) = config.agent(Some(&agent)).cloned() else { continue };
+            if crate::threads::lab::automation::admit(&state, &agent_cfg).await.is_err()
+                || !connectors::claim_schedule(&config, &agent, &conn.id, base, if crate::threads::lab::enabled() {
+                    due.timestamp() as f64
+                } else {
+                    py::time_time()
+                })
+            {
+                continue;
+            }
             let arguments = schedule.arguments.as_object().cloned().unwrap_or_default();
             let (state, tool, id) = (state.clone(), schedule.tool.clone(), conn.id.clone());
             tokio::spawn(async move {

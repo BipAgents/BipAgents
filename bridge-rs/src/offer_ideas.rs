@@ -1846,6 +1846,9 @@ static LOOKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub async fn look(state: &AppState) -> Vec<Value> {
     // the decision and the call under one lock: the state is read after the look before it was counted
     let _looking = LOOKING.lock().await;
+    if crate::threads::lab::automation::ready(&state.store).await.is_err() {
+        return Vec::new();
+    }
     let config = state.config();
     let agents = smart_agents(&config);
     let mut records = Vec::new();
@@ -1941,6 +1944,10 @@ async fn pass(state: &AppState, config: &Config, g: &mut Gathered, now: f64, zon
         record["reason"] = json!("no model to call");
         return record;
     };
+    if crate::threads::lab::automation::admit(state, &agent).await.is_err() {
+        record["reason"] = json!("account paused");
+        return record;
+    }
     record["model_called"] = json!(true);
     let body = pass_body(&name, &base, &user, &config.model_provider_order);
     let sent = state
@@ -1961,6 +1968,10 @@ async fn pass(state: &AppState, config: &Config, g: &mut Gathered, now: f64, zon
             (0, Value::Null)
         }
     };
+    if !crate::threads::lab::automation::after_pause(&state.store).await {
+        record["reason"] = json!("account changed");
+        return record;
+    }
     let usage = data.get("usage").cloned().unwrap_or(json!({}));
     let tokens_in = usage.get("prompt_tokens").and_then(Value::as_i64).unwrap_or_else(|| offers_tokens(INSTRUCTIONS.len() + user.len()));
     let tokens_out = usage.get("completion_tokens").and_then(Value::as_i64).unwrap_or(0);
@@ -2141,6 +2152,7 @@ async fn get_passes(State(state): State<AppState>) -> ApiResult<Response> {
 }
 
 async fn post_passes(State(state): State<AppState>) -> ApiResult<Response> {
+    crate::threads::lab::automation::ready(&state.store).await?;
     let records = look(&state).await;
     Ok(web::ok(json!({"runs": records})))
 }
