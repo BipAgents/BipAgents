@@ -1913,6 +1913,13 @@ fn try_answer(
         let Some(at) = store.plans.iter().position(|p| p.agent == agent && p.id == id && p.state == WAITING) else {
             return Ok(None);
         };
+        let waiting = &store.plans[at];
+        if yes && !waiting.watch.is_empty() && (waiting.trigger.is_some() || id.trim().is_empty()
+            || store.plans.iter().filter(|p| p.id == id).count() != 1)
+        {
+            return Err(io::Error::other("ambiguous waiting plan"));
+        }
+        let prior = reconcile_watch(config, &store, waiting, yes)?;
         if !yes {
             let plan = store.plans.remove(at);
             discard_waiting(config, &plan)?;
@@ -1924,7 +1931,7 @@ fn try_answer(
             return Ok(Some(Answer::Declined));
         }
         store.plans[at].origin = origin.to_string();
-        let (ids, offered, kept, passed) = set_up(config, &store, &store.plans[at], skip, now)?;
+        let (ids, offered, kept, passed) = set_up(config, &store, &store.plans[at], skip, now, prior.as_ref())?;
         let plan = &mut store.plans[at];
         plan.state = SET.into();
         plan.routines = ids;
@@ -1943,8 +1950,17 @@ fn try_answer(
         // disabled row. Publish SET and its exact id together before enabling anything.
         let of = plan.moments.len();
         let wanted = !plan.watch.is_empty();
-        let staged = wanted.then(|| watch_trigger(config, plan)).flatten();
+        let staged = if wanted { prior.or_else(|| watch_trigger(config, plan)) } else { None };
         plan.trigger = staged.as_ref().map(|t| t.id.clone());
+        if wanted && staged.is_none() {
+            // A failed stage may have renamed its disabled row without returning an id.
+            // No link has been published. Keep the promised watch:false outcome.
+            if let Err(e) = reconcile_watch(config, &store, &store.plans[at], false) {
+                tracing::warn!(target: "bipbridge::plans", plan = id, error = %e, "watch cleanup unconfirmed");
+            }
+        }
+        // Never roll back on a publication error: SET + id may already be visible.
+        // If still WAITING, the same stage is recoverable on another answer.
         save_held(config, store)?;
         let watch = match staged {
             Some(t) => Some(crate::triggers::enable_plan_watch(config, id, &t)?),
@@ -1959,7 +1975,10 @@ fn try_answer(
 /// Routine ids, links for moments that offer, and the counts kept and passed.
 type SetUp = (Vec<String>, Vec<(String, String)>, usize, usize);
 
-fn set_up(config: &Config, store: &Store, plan: &Plan, skip: &[String], now: f64) -> std::io::Result<SetUp> {
+fn set_up(
+    config: &Config, store: &Store, plan: &Plan, skip: &[String], now: f64,
+    prior: Option<&crate::triggers::Trigger>,
+) -> io::Result<SetUp> {
     let mut routines = Vec::new();
     let mut offered = Vec::new();
     let (mut kept, mut passed) = (0, 0);
@@ -2017,7 +2036,43 @@ fn set_up(config: &Config, store: &Store, plan: &Plan, skip: &[String], now: f64
         kept += 1;
     }
     let ids = routines.iter().map(|r| r.id.clone()).collect();
-    crate::routines::insert_plan(config, &plan.id, routines, |r| separate_reminder(store, r))?;
+    // Staging follows the confirmed batch. A retry must match every requested
+    // moment, in order, except for its generated id and creation time. Never
+    // bypass insert_plan's fence for a routine write alone or a changed choice.
+    let expected = prior.filter(|_| !routines.is_empty()).map(|t| (t.created, routines.clone()));
+    if let Err(e) = crate::routines::insert_plan(config, &plan.id, routines, |r| separate_reminder(store, r)) {
+        let Some((staged_at, mut expected)) = expected.filter(|_| e.kind() == io::ErrorKind::AlreadyExists) else {
+            return Err(e);
+        };
+        let resumed = crate::routines::change(config, |book| {
+            let mut batch = book.routines.iter().filter(|r| {
+                r.plan.as_ref() == Some(&plan.id) && !separate_reminder(store, r)
+            });
+            for wanted in &mut expected {
+                let r = batch.next()?;
+                if !generated_id(&r.id, MOMENT_PREFIX) || r.created < plan.made || r.created > staged_at
+                    || book.attempts.contains_key(&r.id) || crate::routines::is_running(&r.id)
+                    || book.routines.iter().filter(|other| other.id == r.id).count() != 1
+                    || store.plans.iter().any(|p| p.routines.contains(&r.id)
+                        || p.moments.iter().any(|m| m.routine.as_ref() == Some(&r.id)))
+                {
+                    return None;
+                }
+                for (_, id) in &mut offered {
+                    if *id == wanted.id {
+                        id.clone_from(&r.id);
+                    }
+                }
+                wanted.id.clone_from(&r.id);
+                wanted.created = r.created;
+                if *wanted != *r {
+                    return None;
+                }
+            }
+            batch.next().is_none().then(|| expected.into_iter().map(|r| r.id).collect())
+        })?;
+        return Ok((resumed.ok_or(e)?, offered, kept, passed));
+    }
     Ok((ids, offered, kept, passed))
 }
 
@@ -2060,8 +2115,19 @@ fn watch_trigger(config: &Config, plan: &Plan) -> Option<crate::triggers::Trigge
     if !crate::triggers::reads_mailbox(config, &plan.agent, &account) {
         return None;
     }
+    let fields = watch_fields(plan, account);
+    match crate::triggers::stage_plan_watch(config, plan, &fields) {
+        Ok(t) => Some(t),
+        Err(why) => {
+            tracing::warn!(target: "bipbridge::plans", plan = %plan.id, why = %why, "plan's e-mail watch not made");
+            None
+        }
+    }
+}
+
+fn watch_fields(plan: &Plan, account: String) -> crate::triggers::Fields {
     let names: Vec<String> = plan.watch.iter().map(|s| s.name.clone()).collect();
-    let fields = crate::triggers::Fields {
+    crate::triggers::Fields {
         name: Some(format!("{} · {}", plan.title, names.join(", ")).chars().take(crate::triggers::NAME_MAX).collect()),
         prompt: Some(format!(
             "An e-mail from {} about the plan « {} » you set up with your person: you see its sender, subject and date \
@@ -2076,14 +2142,51 @@ fn watch_trigger(config: &Config, plan: &Plan) -> Option<crate::triggers::Trigge
         enabled: None,
         // headers only: a few k tokens (§3.8), the smallest budget
         budget_tokens: Some(crate::triggers::BUDGET_MIN),
-    };
-    match crate::triggers::stage_plan_watch(config, plan, &fields) {
-        Ok(t) => Some(t),
-        Err(why) => {
-            tracing::warn!(target: "bipbridge::plans", plan = %plan.id, why = %why, "plan's e-mail watch not made");
-            None
-        }
     }
+}
+
+// Both token_hex(6) and the first 12 characters of uuid4_hex are lowercase.
+fn generated_id(id: &str, prefix: &str) -> bool {
+    id.strip_prefix(prefix).is_some_and(|s| {
+        s.len() == 12 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+// LOCK is held. Only an unlinked, untouched stage of this exact plan can
+// be reclaimed. Never infer a stage from a legacy watch or a projected pause.
+fn reconcile_watch(
+    config: &Config, store: &Store, plan: &Plan, resume: bool,
+) -> io::Result<Option<crate::triggers::Trigger>> {
+    use crate::triggers::{self, Trigger};
+
+    if plan.trigger.is_some() || plan.id.trim().is_empty() || plan.made <= 0.0
+        || plan.watch.is_empty() || plan.watch.len() > SENDERS_MAX
+        || !plan.watch.iter().all(|s| domain_ok(&s.domain))
+        || watch_domains(plan).chars().count() > triggers::FILTER_MAX
+        || store.plans.iter().filter(|p| p.id == plan.id).count() != 1
+    {
+        return Ok(None);
+    }
+    let Some(account) = mailbox_of(config, &plan.agent) else { return Ok(None) };
+    let resume = resume && plan.state == WAITING && triggers::reads_mailbox(config, &plan.agent, &account);
+    let fields = watch_fields(plan, account.trim().to_owned());
+    let template = Trigger {
+        agent: plan.agent.clone(),
+        name: crate::tools_knowledge::squeeze(fields.name.as_deref().unwrap_or_default()),
+        prompt: fields.prompt.unwrap_or_default(),
+        kind: triggers::MAIL.into(),
+        mail: fields.mail,
+        budget_tokens: triggers::BUDGET_MIN,
+        by: MAKER.into(),
+        watch_plan: Some(plan.id.clone()),
+        ..Trigger::default()
+    };
+    triggers::reconcile_plan_stages(config, resume, |t| {
+        t.watch_plan.as_ref() == Some(&plan.id)
+            && !store.plans.iter().any(|p| p.trigger.as_ref() == Some(&t.id))
+            && generated_id(&t.id, "g") && t.created >= plan.made
+            && *t == Trigger { id: t.id.clone(), created: t.created, updated: t.created, ..template.clone() }
+    })
 }
 
 // Only a batch we created may be discarded automatically. An older unlisted
@@ -2112,6 +2215,9 @@ fn remove(config: &Config, plan: &Plan) -> bool {
     let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(mut store) = read_store(config) else { return false };
     let Some(at) = store.plans.iter().position(|p| p == plan) else { return false };
+    if (plan.state == WAITING || plan.state == SET) && reconcile_watch(config, &store, plan, false).is_err() {
+        return false;
+    }
     if plan.state == WAITING {
         if discard_waiting(config, plan).is_err() { return false }
     } else if !plan.routines.is_empty() && crate::routines::change(config, |book| {
