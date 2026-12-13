@@ -962,6 +962,7 @@ pub(crate) async fn recover_routine(p: &Pipeline, agent: &AgentConfig, id: &str)
                     "fr" => "La routine a été interrompue. Pour éviter de répéter une action, je ne l’ai pas relancée.",
                     "es" => "La rutina se interrumpió. Para evitar repetir una acción, no la volví a ejecutar.",
                     "de" => "Die Routine wurde unterbrochen. Um keine Aktion zu wiederholen, habe ich sie nicht erneut gestartet.",
+                    "nl" => "De routine is onderbroken. Ik heb die niet opnieuw gestart om te voorkomen dat ik een actie herhaal.",
                     _ => "The routine was interrupted. I didn’t restart it to avoid repeating an action.",
                 }.into();
                 stage(p, &d, Some(&a.session), false, Some(generation)).await?;
