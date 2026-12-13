@@ -1,0 +1,108 @@
+"""Private Rust pilot, two device identities and an inherited send without a receipt."""
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from test_lab_dispatch import devices
+from test_lab_pilot import AGENT, ANSWER, MockOpenAI, get, pilot
+
+CLIENT = "c-inherited-unsent"
+WORDS = "Document du laboratoire"
+
+
+@pytest.fixture
+def pending(bridges):
+    turns = []
+
+    def answer(body):
+        if body.get("stream"):
+            turns.append(1)
+        return {"content": ANSWER}
+
+    model = MockOpenAI(answer).start()
+    try:
+        b = pilot(bridges, model)
+        thread = get(b, "/v1/threads/main")["id"]
+        keys = devices(b)
+        stamp = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(timespec="milliseconds")
+        with closing(b.db()) as db, db:
+            agent, = db.execute("SELECT agent FROM threads WHERE id=?", (thread,)).fetchone()
+            db.execute("INSERT INTO thread_sends(agent,client_id,thread_id,text,created_at) VALUES(?,?,?,?,?)",
+                       (agent, CLIENT, thread, WORDS, stamp))
+            db.execute("INSERT INTO thread_instant(agent,client_id,thread_id,text,created_at) VALUES(?,?,?,?,?)",
+                       (agent, CLIENT, thread, "Bien reçu", stamp))
+        yield b, thread, keys, turns
+    finally:
+        model.stop()
+
+
+def test_explicit_delete_reaches_other_device_without_sse(pending):
+    b, thread, (first, second), turns = pending
+    root = f"/v1/threads/{thread}"
+    path = root + "/sends/" + CLIENT
+    params = {"agent": AGENT}
+
+    def changes(**extra):
+        r = b.get(root + "/changes", params={**params, **extra}, headers=second)
+        assert r.status_code == 200
+        return r.json()
+
+    before = changes()
+    ids = {"s_" + CLIENT, "i_" + CLIENT}
+    assert ids.issubset(before["order"])
+    assert next(i for i in before["items"] if i["id"] == "s_" + CLIENT)["not_sent"]
+    assert b.delete(path, headers=first, params=params).status_code == 200
+    with closing(b.db()) as db:
+        version, = db.execute("SELECT version FROM threads WHERE id=?", (thread,)).fetchone()
+        assert db.execute("SELECT dirty FROM lab_migration").fetchone()[0] == 1
+    assert version > 0
+    b.restart()
+    delta = changes(since=before["sync_cursor"], compact=1)
+    assert not delta["reset"]
+    assert delta["deleted"] == [dict(id=item, version=version) for item in sorted(ids)]
+    assert ids.isdisjoint(delta["removed"]) and ids.isdisjoint(delta["order"])
+    repeat = changes(since=delta["sync_cursor"])
+    assert repeat["deleted"] == [] and repeat["items"] == []
+    assert b.delete(path, headers=first, params=params).status_code == 404
+    assert changes(since="expired")["reset"]
+    payload = dict(agent=AGENT, client_id=CLIENT, text=WORDS)
+    assert b.post(root + "/messages", headers=second, json=payload).status_code == 409
+    with closing(b.db()) as db:
+        assert not db.execute("SELECT 1 FROM lab_requests WHERE client_id=?", (CLIENT,)).fetchone()
+        assert not db.execute("SELECT 1 FROM thread_sends WHERE client_id=?", (CLIENT,)).fetchone()
+    assert not turns
+    payload["client_id"] = "new-deliberate-send"
+    assert b.post(root + "/messages", headers=second, json=payload).status_code == 200
+    assert b.delete(root + "/sends/" + payload["client_id"], headers=first, params=params).status_code == 409
+
+
+def test_delete_refuses_maintenance_and_rolls_back_both_rows(pending):
+    b, thread, keys, turns = pending
+    path = f"/v1/threads/{thread}/sends/{CLIENT}"
+
+    def attempt():
+        return b.delete(path, headers=keys[0], params={"agent": AGENT}).status_code
+
+    def snapshot():
+        with closing(b.db()) as db:
+            return [list(map(tuple, db.execute(sql))) for sql in (
+                "SELECT version,updated_at FROM threads ORDER BY id", "SELECT dirty FROM lab_migration",
+                "SELECT * FROM thread_sends", "SELECT * FROM thread_instant", "SELECT * FROM lab_deletions")]
+
+    with closing(b.db()) as db, db:
+        db.execute("UPDATE lab_migration SET phase='maintenance'")
+    before = snapshot()
+    assert attempt() == 423
+    assert snapshot() == before
+    with closing(b.db()) as db, db:
+        db.execute("UPDATE lab_migration SET phase='active'")
+        db.execute("""CREATE TRIGGER reject_second_marker BEFORE INSERT ON lab_deletions
+                      WHEN substr(NEW.item_id,1,2)='i_' BEGIN SELECT RAISE(ABORT,'test'); END""")
+    before = snapshot()
+    assert attempt() == 500
+    assert snapshot() == before
+    with closing(b.db()) as db, db:
+        db.execute("DROP TRIGGER reject_second_marker")
+    assert attempt() == 200
+    assert not turns

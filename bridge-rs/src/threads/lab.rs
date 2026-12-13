@@ -173,10 +173,17 @@ pub(super) async fn identify(
     );
     let rows = store
         .run(
-            "SELECT thread_id,input_hash,run_id,message_uid FROM lab_requests WHERE agent=? AND client_id=?",
-            vec![text(&agent.name), text(&body.client_id)],
+            "SELECT thread_id,input_hash FROM lab_requests WHERE agent=?1 AND client_id=?2
+             UNION ALL SELECT thread_id,NULL FROM lab_deletions
+             WHERE agent=?1 AND thread_id=?3 AND item_id='s_'||?2",
+            vec![text(&agent.name), text(&body.client_id), text(&thread.id)],
         )
         .await?;
+    // An imported, unsent row has no request receipt. A stale phone must not
+    // recreate it after its explicit deletion, even if its cursor has expired.
+    if rows.iter().any(|row| row["input_hash"].is_null()) {
+        return Err(HttpError::new(409, "This unsent message was deleted."));
+    }
     if let Some(row) = rows.first() {
         if row["thread_id"] != thread.id || row["input_hash"] != hash {
             return Err(HttpError::new(409, "This message identifier already has a different request."));
@@ -589,6 +596,65 @@ fn sync(
     Ok(Some(answer))
 }
 
+fn mark_deleted(tx: &Transaction<'_>, agent: &str, thread: &str, ids: Vec<String>, version: i64) -> anyhow::Result<()> {
+    for id in ids {
+        tx.execute(
+            "INSERT OR REPLACE INTO lab_deletions(agent,thread_id,item_id,version) VALUES(?,?,?,?)",
+            params![agent, thread, id, version],
+        )?;
+    }
+    tx.execute("UPDATE lab_migration SET dirty=1 WHERE singleton=1 AND dirty=0", [])?;
+    Ok(())
+}
+
+/// Only the explicit DELETE gets tombstones. A disappearing window item, or
+/// replacement by the accepted message, must never be treated as a deletion.
+pub(super) async fn forget_pending(
+    store: &Store,
+    thread: &Thread,
+    client: &str,
+    created: &str,
+    generation: i64,
+) -> ApiResult<i64> {
+    let (agent, thread) = (thread.agent.clone(), thread.id.clone());
+    let (client, created) = (client.to_owned(), created.to_owned());
+    store
+        .lab_transaction(move |tx| {
+            let active: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM lab_migration WHERE singleton=1 AND phase='active' AND generation=?)",
+                [generation],
+                |r| r.get(0),
+            )?;
+            if !active {
+                return Ok(Err(locked()));
+            }
+            let removed = tx.execute(
+                "DELETE FROM thread_sends WHERE agent=?1 AND thread_id=?2 AND client_id=?3 AND created_at=?4
+             AND COALESCE(message_id,'')='' AND NOT EXISTS(SELECT 1 FROM lab_requests WHERE agent=?1 AND client_id=?3)",
+                params![agent, thread, client, created],
+            )?;
+            if removed != 1 {
+                return Ok(Err(HttpError::new(409, "This pending message changed.")));
+            }
+            let mut ids = vec![format!("s_{client}")];
+            if tx.execute(
+                "DELETE FROM thread_instant WHERE agent=? AND thread_id=? AND client_id=?",
+                params![agent, thread, client],
+            )? == 1
+            {
+                ids.push(format!("i_{client}"));
+            }
+            let version = tx.query_row(
+                "UPDATE threads SET version=version+1,updated_at=? WHERE agent=? AND id=? RETURNING version",
+                params![crate::store::iso(crate::store::utcnow()), agent, thread],
+                |r| r.get(0),
+            )?;
+            mark_deleted(tx, &agent, &thread, ids, version)?;
+            Ok(Ok(version))
+        })
+        .await?
+}
+
 pub(super) async fn deleted(store: &Store, thread: &Thread, ids: Vec<String>) -> ApiResult<()> {
     let (agent, thread) = (thread.agent.clone(), thread.id.clone());
     store
@@ -598,13 +664,7 @@ pub(super) async fn deleted(store: &Store, thread: &Thread, ids: Vec<String>) ->
                 params![thread, agent],
                 |r| r.get(0),
             )?;
-            for id in ids {
-                tx.execute(
-                    "INSERT OR REPLACE INTO lab_deletions(agent,thread_id,item_id,version) VALUES(?,?,?,?)",
-                    params![agent, thread, id, version],
-                )?;
-            }
-            tx.execute("UPDATE lab_migration SET dirty=1 WHERE singleton=1 AND dirty=0", [])?;
+            mark_deleted(tx, &agent, &thread, ids, version)?;
             Ok(())
         })
         .await?;
