@@ -1656,7 +1656,7 @@ impl RustAgentRuntime {
         // clock can identify this attempt again after a process restart.
         if let Some(report) = report.as_ref() {
             let run = handle.state.lock().unwrap_or_else(|e| e.into_inner()).run_id.clone();
-            if let Err(err) = report.started(&session_id, &run) {
+            if let Err(err) = report.started(&session_id, &run).await {
                 tracing::warn!(error=%err, "routine start not saved");
                 handle.set_terminal("failed", String::new(), Some("request_storage_failed".into()));
                 return;

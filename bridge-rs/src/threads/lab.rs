@@ -126,7 +126,11 @@ pub(crate) async fn writable(store: &Store) -> ApiResult<i64> {
 }
 
 pub(crate) async fn writable_profile(state: &AppState, agent: &AgentConfig) -> ApiResult<i64> {
-    lab_clock::read(&super::threads_of(state), agent)
+    writable_threads(&super::threads_of(state), agent).await
+}
+
+pub(crate) async fn writable_threads(threads: &super::Threads, agent: &AgentConfig) -> ApiResult<i64> {
+    lab_clock::read(threads, agent)
         .await
         .map_err(|_| locked())?
         .active()

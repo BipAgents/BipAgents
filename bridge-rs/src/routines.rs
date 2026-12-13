@@ -1680,6 +1680,43 @@ fn after_catch_up(r: &Routine, now: f64, zone: Tz) -> Option<f64> {
     }
 }
 
+// The clock is still due while a worker prepares its private session. Only
+// this compare-and-save can release it to the model. A retry overtaken by a
+// new deadline yields to the next tick, without consuming either occurrence.
+pub(crate) fn claim_clock(
+    config: &Config, expected: &Routine, via: Via, attempt: Option<lab_delivery::RoutineAttempt>,
+) -> io::Result<Option<(f64, Option<f64>)>> {
+    let zone = zone(config);
+    try_change(config, |book| {
+        let id = &expected.id;
+        let mut matches = book.routines.iter_mut().filter(|x| &x.id == id);
+        let x = matches.next()?;
+        let now = py::time_time();
+        if matches.next().is_some() || *x != *expected || book.attempts.contains_key(id)
+            || (via == Via::Schedule && x.repeat == Some(0)) || x.say.is_some()
+            || via == Via::Asked || clock_start(x, now) != Some(via) || x.awaits_start
+            || crate::place_move::moving(config) || !crate::plans::moment_ready(config, x)
+        {
+            return None;
+        }
+        if via == Via::Schedule {
+            x.next_run = if x.repeat.is_some_and(|n| n <= 1) { None } else { after_catch_up(x, now, zone) };
+            x.repeat = x.repeat.map(|n| n.saturating_sub(1));
+        }
+        x.last_run = Some(now);
+        x.frame.retry_at = None;
+        if let Some(attempt) = attempt {
+            x.last_status.clear();
+            book.attempts.insert(id.clone(), attempt);
+        } else {
+            // Compatibility dispatch has no native receipt. An ambiguous
+            // handoff must stay consumed, including an unconfirmed rename.
+            x.last_status = "start unconfirmed".into();
+        }
+        Some((now, x.next_run))
+    })
+}
+
 /// Silent for this answer? `notify`/`once` → told each time, `silent`/`deny` (and other refusals) → silent.
 pub fn silent_for(choice: &str) -> bool {
     let choice = choice.trim().to_lowercase();
@@ -1894,6 +1931,9 @@ pub async fn scheduler(state: AppState) {
                 // the month's credit used: no retry (its notice waits for the next run); missed while the bridge was
                 // down: not run late, its failure told now (review C3 b)
                 let saved = update(&config, &r.id, |x| {
+                    if pilot && (*x != r || is_running(&r.id) || crate::place_move::moving(&config)) {
+                        return Ok(());
+                    }
                     x.frame.retry_at = None;
                     Ok(())
                 });
@@ -1909,7 +1949,7 @@ pub async fn scheduler(state: AppState) {
                 let _ = update(&config, &r.id, |x| {
                     // A move reserves its old deadlines before reopening the
                     // clock. A stale tick must not skip or overwrite one.
-                    if why == "missed" && (*x != r || is_running(&r.id) || crate::place_move::moving(&config)) {
+                    if (pilot || why == "missed") && (*x != r || is_running(&r.id) || crate::place_move::moving(&config)) {
                         return Ok(());
                     }
                     x.next_run = next;
@@ -1996,7 +2036,7 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
         return;
     }
     // A restart may expose a published report before the first clock tick.
-    let r = if pilot && via == Via::Asked && pending {
+    let mut r = if pilot && via == Via::Asked && pending {
         if let Err(err) = lab_delivery::recover_routine(&pipeline, &agent, id).await {
             tracing::warn!(routine=%id, error=%err, "routine recovery deferred");
             return;
@@ -2019,9 +2059,25 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
     };
     let zone = zone(&config);
     let now = py::time_time();
-    // taken now: a run that fails is not tried again in a loop (its retry is the same run: its next one stays)
+    // Explicit runs retain their historical timing. A plan saying its
+    // approved words has no worker and starts at the claim itself.
+    let words = r.say.as_deref().filter(|w| !w.trim().is_empty());
+    let clock = if pilot && via != Via::Asked && words.is_none() {
+        if pending || r.say.is_some() || crate::place_move::moving(&config) {
+            return;
+        }
+        let Ok(generation) = crate::threads::lab::writable(&state.store).await else { return };
+        if protocol.is_some_and(|g| g != generation) {
+            return;
+        }
+        Some(lab_delivery::ClockStart::new(via, generation))
+    } else {
+        None
+    };
     let retry = via == Via::Retry;
-    let next = match r.repeat {
+    let mut started_at = now;
+    let mut next = match r.repeat {
+        _ if clock.is_some() => None,
         _ if retry => r.next_run,
         Some(n) if n <= 1 => None,
         _ if via == Via::Schedule && pilot => after_catch_up(&r, now, zone),
@@ -2032,25 +2088,27 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
     {
         return;
     }
-    // Fail closed on a concurrent edit or a failed save. Running without
-    // advancing the durable clock would repeat the same effect next tick.
-    let claimed = try_change(&config, |book| {
-        let Some(x) = book.routines.iter_mut().find(|x| x.id == id) else { return false };
-        if *x != r || (pilot && book.attempts.contains_key(id)) || !crate::plans::moment_allowed(&config, x) {
-            return false;
+    if clock.is_none() {
+        // Fail closed on a concurrent edit or a failed save. Running without
+        // advancing the durable clock would repeat the same effect next tick.
+        let claimed = try_change(&config, |book| {
+            let Some(x) = book.routines.iter_mut().find(|x| x.id == id) else { return false };
+            if *x != r || (pilot && book.attempts.contains_key(id)) || !crate::plans::moment_allowed(&config, x) {
+                return false;
+            }
+            if !retry {
+                x.next_run = next;
+                x.repeat = x.repeat.map(|n| n.saturating_sub(1));
+            }
+            x.last_run = Some(now);
+            x.frame.retry_at = None;
+            true
+        });
+        if !matches!(claimed, Ok(true)) {
+            return;
         }
-        if !retry {
-            x.next_run = next;
-            x.repeat = x.repeat.map(|n| n.saturating_sub(1));
-        }
-        x.last_run = Some(now);
-        x.frame.retry_at = None;
-        true
-    });
-    if !matches!(claimed, Ok(true)) {
-        return;
     }
-    if let Some(words) = r.say.as_deref().filter(|w| !w.trim().is_empty()) {
+    if let Some(words) = words {
         // a plan's moment (plans.rs): its words as written, where its plan's card showed, no turn of the model; one
         // that offers: its card (plans/offers.rs), no turn either
         let status = match crate::plans::offers::at_moment(state, &agent, &r).await {
@@ -2087,6 +2145,10 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
         pipeline.work_session(&agent, &title, "").await
     };
     let mut status = match session {
+        Err(e) if clock.is_some() => {
+            tracing::warn!(routine=%id, error=%e, "routine preparation deferred");
+            return;
+        }
         Err(e) => {
             failure = Some((Ended::NotStarted, not_started(), String::new()));
             format!("no conversation ({e})")
@@ -2095,14 +2157,40 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
             ran_in = session.clone();
             // Record `last_session` before running so post-SSE expiry or bridge restarts mid-run still recognise it
             // as a hidden routine session (`is_routine_session`).
-            let Ok(Some(_)) = update(&config, id, |x| {
-                x.last_session = ran_in.clone();
-                Ok(())
-            }) else { return };
+            if clock.is_some() {
+                // Fence a stale worker by its fresh session without touching
+                // the deadline, retry, last_run or remaining count.
+                let prepared = try_change(&config, |book| {
+                    let x = book.routines.iter_mut().find(|x| x.id == id)?;
+                    if *x != r || book.attempts.contains_key(id) || session.is_empty() || session == x.last_session {
+                        return None;
+                    }
+                    x.last_session = session.clone();
+                    Some(x.clone())
+                });
+                let Ok(Some(prepared)) = prepared else { return };
+                r = prepared;
+            } else {
+                let Ok(Some(_)) = update(&config, id, |x| {
+                    x.last_session = ran_in.clone();
+                    Ok(())
+                }) else { return };
+            }
             // the run in its own hidden thread, never at the tip of the conversation the routine was made in
             let origin = json!({"kind": "routine", "routine": r.id});
             let thread = crate::threads::threads_of(state).adopt(&agent, &session, &title, "routine", origin).await;
-            let result = run_report(&pipeline, &agent, &r, thread.as_deref().unwrap_or(&session), &session, protocol).await;
+            if clock.is_some() && thread.is_none() {
+                return;
+            }
+            let result = run_report_with_clock(
+                &pipeline, &agent, &r, thread.as_deref().unwrap_or(&session), &session, protocol, clock.as_ref(),
+            ).await;
+            if let Some(clock) = &clock {
+                // Neither a runtime handle nor a visible but unconfirmed
+                // rename proves a start. Leave any receipt to recovery.
+                let (Ok(_), Some(times)) = (&result, clock.confirmed()) else { return };
+                (started_at, next) = times;
+            }
             if !crate::threads::lab::automation::after_pause(&state.store).await {
                 return;
             }
@@ -2196,7 +2284,9 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
     });
     // Outside the pilot, move failures have always been reported immediately.
     // Rechecking their deadline must not introduce a new silent retry.
-    let can_retry = via == Via::Schedule && (pilot || moved.is_none()) && retry_safe;
+    // A compatibility dispatch cannot prove absence of tool effects.
+    let can_retry = via == Via::Schedule && (pilot || moved.is_none()) && retry_safe
+        && (clock.is_none() || protocol.is_some());
     match failure {
         // (counted from its end, not its start: a run cut after 30 min is tried again 15 min later, review C3 a)
         Some((why, run, session)) => match failed_as(&config, id, why, ai, py::time_time(), can_retry) {
@@ -2224,7 +2314,7 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
             _ if r.muted => {}
             _ => {
                 let lang = crate::handback::language_of(&config, &agent);
-                let text = ended_notice(&r.name, why, next.map(|t| (t, now)), zone, &lang);
+                let text = ended_notice(&r.name, why, next.map(|t| (t, started_at)), zone, &lang);
                 let authorized = match protocol {
                     None => true,
                     Some(generation) => get(&pipeline.config.get(), id).is_some_and(|x| !x.muted)
@@ -2704,15 +2794,24 @@ async fn report_home(
     (home, origin)
 }
 
+#[cfg(test)]
 pub(crate) async fn run_report(
     pipeline: &Pipeline, agent: &AgentConfig, r: &Routine, thread: &str, session: &str, generation: Option<i64>,
+) -> Result<crate::background_turn::Ran, crate::background_turn::NotRun> {
+    run_report_with_clock(pipeline, agent, r, thread, session, generation, None).await
+}
+
+pub(crate) async fn run_report_with_clock(
+    pipeline: &Pipeline, agent: &AgentConfig, r: &Routine, thread: &str, session: &str, generation: Option<i64>,
+    clock: Option<&lab_delivery::ClockStart>,
 ) -> Result<crate::background_turn::Ran, crate::background_turn::NotRun> {
     let prompt = if generation.is_some() { note_with_rule(r, "") } else { note(r) };
     let mut turn = Turn::new(agent, Kind::Routine, thread, prompt);
     turn.max_seconds = TURN_MAX_SECONDS;
-    match generation {
-        Some(generation) => pipeline.run_routine(&turn, r, session, generation).await,
-        None => pipeline.run(&turn).await,
+    if generation.is_some() || clock.is_some() {
+        pipeline.run_routine(&turn, r, session, generation, clock).await
+    } else {
+        pipeline.run(&turn).await
     }
 }
 

@@ -888,6 +888,84 @@ pub(crate) async fn eligible(p: &Pipeline, agent: &AgentConfig, session: &str) -
     Ok(!thread.hidden && thread.kind == "main")
 }
 
+// Shared only by one automatic launch and its waiter. This acknowledgement
+// is never reconstructed from a visible file after a failed directory sync.
+#[derive(Clone)]
+pub(crate) struct ClockStart {
+    via: routines::Via,
+    generation: i64,
+    confirmed: std::sync::Arc<std::sync::OnceLock<(f64, Option<f64>)>>,
+    #[cfg(test)]
+    pub(crate) fail_folder_sync: bool,
+}
+
+impl ClockStart {
+    pub(crate) fn new(via: routines::Via, generation: i64) -> Self {
+        Self {
+            via, generation, confirmed: Default::default(),
+            #[cfg(test)]
+            fail_folder_sync: false,
+        }
+    }
+
+    pub(crate) fn confirmed(&self) -> Option<(f64, Option<f64>)> {
+        self.confirmed.get().copied()
+    }
+
+    pub(super) async fn commit(
+        &self, p: &Pipeline, agent: &AgentConfig, r: &Routine, attempt: Option<RoutineAttempt>,
+    ) -> Result<()> {
+        let (pipe, owner, r) = (p.clone(), agent.clone(), r.clone());
+        let (generation, via) = (self.generation, self.via);
+        #[cfg(test)]
+        let fault = self.fail_folder_sync;
+        if attempt.is_none() && p.hermes.is_rust_agent(agent) {
+            // Compatibility profiles use the automation admission rules,
+            // including profiles ineligible for private report delivery.
+            let threads = p.threads().context("missing conversations")?;
+            ensure!(lab::writable_threads(&threads, agent).await.ok() == Some(generation), "inactive profile");
+        }
+        let times = store(p)?.lab_transaction(move |tx| {
+            active(tx, generation)?;
+            ensure!(tx.query_row("SELECT dirty=1 FROM lab_migration WHERE singleton=1", [], |row| row.get::<_, bool>(0))?,
+                "missing automation admission");
+            let cfg = pipe.config.get();
+            ensure!(lab::enabled() && cfg.agent(Some(&r.agent)) == Some(&owner) && !pipe.credit_used(),
+                "routine no longer admitted");
+            if let Some(a) = &attempt {
+                ensure!(a.generation == generation && a.matches(&r) && a.run.starts_with(ROUTINE_RUN),
+                    "wrong routine attempt");
+                with_active_profile(&pipe, &owner, generation, |db| {
+                    ensure!(StateDb::routine_unfinished(db, &owner.name, &a.session, &a.run)?,
+                        "missing or ambiguous routine input");
+                    Ok(())
+                })?;
+            }
+            ensure!(tx.query_row(
+                "SELECT count(*)=1 FROM threads t JOIN thread_segments s ON s.agent=t.agent AND s.thread_id=t.id
+                 WHERE t.agent=?1 AND s.session_id=?2 AND t.hidden=1 AND t.kind='routine'
+                   AND json_extract(t.origin,'$.kind')='routine' AND json_extract(t.origin,'$.routine')=?3
+                   AND (?4 IS NULL OR t.id=?4)",
+                params![owner.name, r.last_session, r.id, attempt.as_ref().map(|a| a.thread.as_str())],
+                |row| row.get::<_, bool>(0),
+            )?, "routine thread changed");
+            // The registry fault is thread-local. Arm it inside the blocking
+            // worker, immediately around the actual clock write.
+            #[cfg(test)]
+            if fault {
+                crate::profile_files::FAIL_FOLDER_SYNC.set(true);
+            }
+            let saved = routines::claim_clock(&cfg, &r, via, attempt);
+            #[cfg(test)]
+            if fault {
+                assert!(!crate::profile_files::FAIL_FOLDER_SYNC.replace(false));
+            }
+            saved?.context("routine changed before launch")
+        }).await?;
+        self.confirmed.set(times).map_err(|_| anyhow::anyhow!("duplicate clock start"))
+    }
+}
+
 // Only the private launcher can supply a report destination. Muted turns
 // and explicit silence without files never acquire a delivery reservation.
 pub(crate) struct RoutineReport {
@@ -896,6 +974,7 @@ pub(crate) struct RoutineReport {
     pub(super) routine: crate::routines::Routine,
     pub(super) generation: i64,
     pub(super) thread: String,
+    pub(super) clock: Option<ClockStart>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -926,12 +1005,15 @@ impl RoutineReport {
         self.routine.muted
     }
 
-    pub(crate) fn started(&self, session: &str, run: &str) -> Result<()> {
+    pub(crate) async fn started(&self, session: &str, run: &str) -> Result<()> {
         let r = &self.routine;
         let attempt = RoutineAttempt {
             run: run.into(), session: session.into(), thread: self.thread.clone(),
             generation: self.generation, scope: scope(r),
         };
+        if let Some(clock) = &self.clock {
+            return clock.commit(&self.pipeline, &self.agent, r, Some(attempt)).await;
+        }
         ensure!(routines::try_change(&self.pipeline.config.get(), |book| {
             let Some(current) = book.routines.iter_mut().find(|x| x.id == r.id) else { return false };
             if book.attempts.contains_key(&r.id) || !attempt.matches(current) {
@@ -1106,7 +1188,7 @@ pub(crate) async fn reconcile_routine(
             None => {
                 let report = RoutineReport {
                     pipeline: p.clone(), agent: agent.clone(), routine: r.clone(),
-                    generation, thread: a.thread.clone(),
+                    generation, thread: a.thread.clone(), clock: None,
                 };
                 let mut d = report.delivery(&a.run, Vec::new(), false).await?;
                 d.key = interrupted;
