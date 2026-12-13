@@ -461,21 +461,24 @@ impl Dir {
         cvt(unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) }).map(|_| ())
     }
 
+    /// Exclusively create a private regular file relative to this directory.
+    pub(crate) fn create_new(&self, name: &OsStr) -> io::Result<File> {
+        let c = name_of(name)?;
+        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: a valid folder descriptor and a NUL-terminated plain name; owned right after.
+        let fd = cvt(unsafe { libc::openat(self.raw(), c.as_ptr(), flags, 0o600 as libc::c_uint) })?;
+        // SAFETY: just opened, owned by nobody else.
+        Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
     /// A new file, empty, under a temporary name (`.bip-<random>.part`) no one else had: (its name, the file).
     pub fn create_temp(&self) -> io::Result<(OsString, File)> {
         for _ in 0..8 {
             let name = OsString::from(format!(".bip-{}.part", crate::py::token_urlsafe(9)));
-            let c = name_of(&name)?;
-            let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-            // SAFETY: a valid folder descriptor and a NUL-terminated plain name; owned right after.
-            let fd = unsafe { libc::openat(self.raw(), c.as_ptr(), flags, 0o600 as libc::c_uint) };
-            if fd >= 0 {
-                // SAFETY: just opened, owned by nobody else.
-                return Ok((name, File::from(unsafe { OwnedFd::from_raw_fd(fd) })));
-            }
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::AlreadyExists {
-                return Err(err);
+            match self.create_new(&name) {
+                Ok(file) => return Ok((name, file)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
             }
         }
         Err(io::Error::other("no free temporary name"))

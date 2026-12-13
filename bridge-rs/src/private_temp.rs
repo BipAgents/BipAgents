@@ -26,7 +26,7 @@ fn exists(dir: &Dir, name: &str) -> io::Result<bool> {
 
 /// Only a genuinely unprotected place can use the system temporary directory. A vault alone
 /// (vault.share, keyservice.json) is independent. A rollback leaves an empty open/ and enabled=false.
-fn protected_root(place: &Place) -> io::Result<Option<Dir>> {
+pub(crate) fn verified_mount(place: &Place) -> io::Result<Option<Dir>> {
     let mount = place.space.join("open");
     let inside = place.data.starts_with(&mount)
         || place.data.ends_with(".local/share/bipagents/space/open/data")
@@ -90,6 +90,12 @@ fn protected_root(place: &Place) -> io::Result<Option<Dir>> {
     if marker.kind != Kind::File || marker.dev != dev || open.sub(Path::new("data"))?.stat_self()?.dev != dev {
         return Err(unavailable());
     }
+    Ok(Some(open))
+}
+
+fn protected_root(place: &Place) -> io::Result<Option<Dir>> {
+    let Some(open) = verified_mount(place)? else { return Ok(None) };
+    let dev = open.stat_self()?.dev;
     if !exists(&open, ROOT)? {
         match open.mkdir(ROOT.as_ref(), 0o700) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
