@@ -35,6 +35,7 @@ use futures::Stream;
 use serde_json::{json, Map, Value};
 use tokio::sync::{oneshot, Notify};
 
+use crate::background_turn::lab_delivery::RoutineReport;
 use crate::config::{AgentConfig, Config, SharedConfig};
 use crate::hermes::{EventStream, HermesError, SSEEvent};
 
@@ -47,7 +48,7 @@ use self::prompt::{
     build_prompt, newest_note_in_history, INSTRUCTIONS_NOTE_END, INSTRUCTIONS_NOTE_PREFIX,
     MEMORY_NOTE_END, MEMORY_NOTE_PREFIX,
 };
-use self::state_db::{now_unix, StateDb};
+use self::state_db::{now_unix, RoutineResult, StateDb};
 use self::tools::{
     parse_args_map, parse_guest_turn, resolve_toolset, run_tool_describe_multi, run_tool_search_multi,
     scrub_json_value, scrub_vault_secrets, wrap_untrusted_tool_result, ClosedTools, ToolSource,
@@ -294,26 +295,62 @@ impl RunHandle {
         self.notify.notify_waiters();
     }
 
-    // Linearize Stop and additions with this single, terminal decision. No
-    // external call, synthetic assistant row, or tool execution is involved.
-    fn finish_routine(&self, db: &StateDb, row: i64, silent: bool) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let uid = StateDb::routine_input_uid(&st.agent_name, &st.session_id, &st.run_id);
-        let (status, error) = if self.cancelled.load(Ordering::SeqCst) {
-            ("cancelled", None)
-        } else if !st.steer_queue.is_empty() {
-            ("interrupted", None)
-        } else if !silent && crate::made_files::MADE.in_run(&st.agent_name, &st.run_id).is_empty() {
-            st.disposition = Some("no_reply");
-            ("failed", Some("empty_routine_reply".into()))
-        } else if let Err(err) = db.finish_routine(&st.session_id, row, &uid, silent) {
-            tracing::warn!(error=%err, "routine result not saved");
-            ("failed", Some("reply_storage_failed".into()))
-        } else {
-            st.disposition = Some(if silent { "silent" } else { "files" });
-            ("completed", None)
+    // Seal the turn's own files before the profile can attest completion.
+    // Stop and steer still win until the final, synchronous profile write.
+    async fn finish_routine(
+        &self, db: &StateDb, row: i64, report: Option<&RoutineReport>, result: RoutineResult,
+        finish: Option<&str>, reasoning: Option<&str>,
+    ) {
+        let (session, run, files) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.session_id.clone(), st.run_id.clone(), crate::made_files::MADE.in_run(&st.agent_name, &st.run_id))
         };
-        self.terminal_locked(&mut st, status, String::new(), error);
+        let empty = files.is_empty();
+        let silent = result == RoutineResult::Silent;
+        if let Some(report) = report.filter(|_| !empty || matches!(result, RoutineResult::Reply(_))) {
+            if let Err(err) = report.reserve(&session, &run, files, silent).await {
+                tracing::warn!(error=%err, "routine result not reserved");
+                self.set_terminal("failed", String::new(), Some("routine_reservation_failed".into()));
+                return;
+            }
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cancelled.load(Ordering::SeqCst) {
+            self.terminal_locked(&mut st, "cancelled", String::new(), None);
+            return;
+        }
+        if !st.steer_queue.is_empty() {
+            self.terminal_locked(&mut st, "interrupted", String::new(), None);
+            return;
+        }
+        let (stored, output, disposition) = match result {
+            RoutineResult::Reply(words) => {
+                let uid = StateDb::reply_uid(&st.agent_name, &session, &run);
+                let stored = db.append_reply(&session, uid, &words, finish, reasoning, Some(state_db::ROUTINE_REPLY));
+                (stored.map(Some), words, "reply")
+            }
+            RoutineResult::Files if empty => {
+                st.disposition = Some("no_reply");
+                self.terminal_locked(&mut st, "failed", String::new(), Some("empty_routine_reply".into()));
+                return;
+            }
+            _ => {
+                let uid = StateDb::routine_input_uid(&st.agent_name, &session, &run);
+                let stored = db.finish_routine(&session, row, &uid, silent);
+                (stored.map(|_| None), String::new(), if silent { "silent" } else { "files" })
+            }
+        };
+        match stored {
+            Ok(uid) => {
+                st.message_uid = uid;
+                st.disposition = Some(disposition);
+                self.terminal_locked(&mut st, "completed", output, None);
+            }
+            Err(err) => {
+                tracing::warn!(error=%err, "routine result not saved");
+                self.terminal_locked(&mut st, "failed", output, Some("reply_storage_failed".into()));
+            }
+        }
     }
 
     async fn ask_approval(&self, command: String, description: String, pattern_key: String, timeout: Duration) -> bool {
@@ -525,7 +562,7 @@ pub(crate) enum LabStart {
     // A handback or held card has already bound this run in its own transaction.
     Bound(String),
     // Issued only by the private routine launcher. Never a model option.
-    Routine,
+    Routine(Option<Box<RoutineReport>>),
 }
 
 impl RustAgentRuntime {
@@ -987,7 +1024,8 @@ impl RustAgentRuntime {
         let handle = self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(run).cloned();
         handle.is_some_and(|h| {
             let st = h.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.status == "failed" && !st.events.iter().any(|e| e.r#type == "tool.started")
+            st.status == "failed" && !matches!(st.error.as_deref(), Some("routine_reservation_failed" | "reply_storage_failed"))
+                && !st.events.iter().any(|e| e.r#type == "tool.started")
         })
     }
 
@@ -1127,9 +1165,11 @@ impl RustAgentRuntime {
         }
         let lease = SessionLeaseGuard { runtime: Arc::clone(self), key: skey };
 
-        let routine = matches!(tag, Some(LabStart::Routine));
+        let mut report = None;
+        let routine = matches!(tag, Some(LabStart::Routine(_)));
         let (run_id, input_uid, request) = match tag {
-            Some(LabStart::Routine) => {
+            Some(LabStart::Routine(plan)) => {
+                report = plan;
                 let run = format!("{ROUTINE_RUN}{}", uuid::Uuid::new_v4().simple());
                 let uid = StateDb::routine_input_uid(&agent.name, session_id, &run);
                 (run, Some(uid), None)
@@ -1202,7 +1242,7 @@ impl RustAgentRuntime {
                 }
                 let _ = started.send(());
             }
-            rt.clone().execute_run(handle, agent_cloned, input, sid, inst, model_options, guest_allow, input_uid, routine).await;
+            rt.clone().execute_run(handle, agent_cloned, input, sid, inst, model_options, guest_allow, input_uid, routine, report).await;
             panic_guard.armed = false;
             rt.prune_finished(rid);
         });
@@ -1320,6 +1360,7 @@ impl RustAgentRuntime {
         guest_allow: Option<HashSet<String>>,
         input_uid: Option<String>,
         routine: bool,
+        report: Option<Box<RoutineReport>>,
     ) {
         let cfg = self.config.get();
         // The bridge runs one event loop. Keep slow profile reads and SQLite startup off it,
@@ -1858,7 +1899,7 @@ impl RustAgentRuntime {
                 } else if !resp.native_silence || tool_failed || resp.interrupted_by_steer {
                     handle.set_terminal("failed", String::new(), Some("invalid_routine_finish".into()));
                 } else {
-                    handle.finish_routine(&db, user_row_id, true);
+                    handle.finish_routine(&db, user_row_id, report.as_deref(), RoutineResult::Silent, None, None).await;
                     self.record_real_turn_ok(&agent.name);
                 }
                 return;
@@ -1930,19 +1971,28 @@ impl RustAgentRuntime {
                     handle.set_terminal("interrupted", final_output, None);
                     return;
                 }
-                if routine && final_output.is_empty() {
-                    if tool_failed || resp.interrupted_by_cancel || resp.finish_reason.as_deref() != Some("stop") {
-                        handle.set_terminal("failed", String::new(), Some("incomplete_routine".into()));
+                if routine {
+                    if resp.interrupted_by_cancel {
+                        handle.set_terminal("cancelled", final_output, None);
                         return;
                     }
-                    handle.finish_routine(&db, user_row_id, false);
+                    let result = if final_output.is_empty() {
+                        if tool_failed || resp.finish_reason.as_deref() != Some("stop") {
+                            handle.set_terminal("failed", String::new(), Some("incomplete_routine".into()));
+                            return;
+                        }
+                        RoutineResult::Files
+                    } else {
+                        RoutineResult::Reply(final_output)
+                    };
+                    handle.finish_routine(&db, user_row_id, report.as_deref(), result,
+                        resp.finish_reason.as_deref(), reasoning).await;
                     self.record_real_turn_ok(&agent.name);
                     return;
                 }
                 // The answer is durable before completion. The title has a separate lifetime.
                 let stored = (!final_output.is_empty())
-                    .then(|| db.append_reply(&session_id, reply_uid(), &final_output, resp.finish_reason.as_deref(), reasoning,
-                        routine.then_some(state_db::ROUTINE_REPLY)))
+                    .then(|| db.append_reply(&session_id, reply_uid(), &final_output, resp.finish_reason.as_deref(), reasoning, None))
                     .transpose();
                 self.record_real_turn_ok(&agent.name);
                 if handle.cancelled.load(Ordering::SeqCst) {
@@ -1954,7 +2004,7 @@ impl RustAgentRuntime {
                     handle.set_terminal("cancelled", final_output, None);
                     return;
                 }
-                handle.finish_reply(stored, final_output, routine.then_some("reply"));
+                handle.finish_reply(stored, final_output, None);
                 return;
             }
 
