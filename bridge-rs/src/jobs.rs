@@ -32,7 +32,7 @@
 //!
 //! No route: the 1.0 and 1.1 apps' `/v1/jobs…` are gone with the screens (« Tâches de fond », the small Bips).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
@@ -1294,8 +1294,8 @@ impl Jobs {
     fn trim(&self, agent: &str) {
         let config = self.config.get();
         let _ledger = CHAIN_LEDGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut ended: Vec<Dict> = tasks(&config)
-            .into_iter()
+        let all = tasks(&config);
+        let mut ended: Vec<&Dict> = all.iter()
             .filter(|j| agent_of(j) == agent && ["done", "failed"].contains(&state_of(j).as_str()))
             .collect();
         // sorted(..., reverse=True) keeps equal keys in their order
@@ -1304,13 +1304,30 @@ impl Jobs {
                 .partial_cmp(&first_number(a, &["finished", "created"]))
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+        if ended.len() <= KEPT_PER_AGENT {
+            return;
+        }
+        // Read after scanning the files: handed_back can already be on disk
+        // while the first attempt to claim the published alert failed.
+        let protected = if crate::threads::lab::enabled() {
+            match task_alert_proofs(&config, &all) {
+                Ok(ids) => ids,
+                Err(err) => {
+                    tracing::warn!(agent = %agent, error = %err, "task alert proofs unavailable; deferring trim");
+                    return;
+                }
+            }
+        } else {
+            HashSet::new()
+        };
         let mut to_remove: Vec<PathBuf> = Vec::new();
         let mut to_record: Vec<(String, f64)> = Vec::new();
-        for job in ended.iter().skip(KEPT_PER_AGENT) {
-            if crate::threads::lab::enabled() && hand_back_due(job, py::time_time()) {
+        for job in ended.into_iter().skip(KEPT_PER_AGENT) {
+            let id = tk::str_or_empty(job.get("id"));
+            if protected.contains(&id) {
                 continue;
             }
-            if let Ok(path) = path_of(&config, &tk::str_or_empty(job.get("id"))) {
+            if let Ok(path) = path_of(&config, &id) {
                 if let Some(link) = chain_of(job).filter(|l| l.by_agents && !l.uid.is_empty()) {
                     to_record.push((link.uid, eur_spent(&config, job)));
                 }
@@ -3083,18 +3100,58 @@ fn result_file(config: &crate::config::Config, id: &str) -> anyhow::Result<Optio
     Ok(Some(job))
 }
 
+fn task_result_parts(key: &str) -> Option<(&str, i64)> {
+    let Some((id, suffix)) = key.split_once(':') else { return Some((key, 1)) };
+    let runs = suffix.parse::<i64>().ok()?;
+    (task_result_key(id, runs) == key).then_some((id, runs))
+}
+
+// A parent can belong to another agent. Look across the account, even
+// during maintenance. Explicitly forgotten messages no longer need proof.
+fn task_alert_proofs(config: &crate::config::Config, all: &[Dict]) -> anyhow::Result<HashSet<String>> {
+    // trim can hold CHAIN_GATE and CHAIN_LEDGER_LOCK. Never wait for the
+    // bridge writer or its mutex, and release the reader before file I/O.
+    let keys = {
+        use rusqlite::{Connection, OpenFlags};
+        let db = Connection::open_with_flags(&config.outbox.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.busy_timeout(Duration::ZERO)?;
+        let mut stmt = db.prepare(
+            "SELECT d.work_key FROM notifications n JOIN lab_deliveries d ON d.notification_id=n.id AND d.agent=n.agent
+             WHERE n.push='lab:ready' AND d.phase='published' AND d.work_key GLOB 'handback:*'
+               AND n.hidden=0 AND n.read_at IS NULL AND n.state='open'
+               AND NOT EXISTS(SELECT 1 FROM lab_deletions x WHERE x.agent=d.agent
+                   AND x.thread_id=d.thread_id AND x.item_id=d.message_id)",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    // Also cover the hand-off: a result still due in the file snapshot
+    // can publish while we trim. Its ancestors are needed just as early.
+    let now = py::time_time();
+    let due = all.iter().filter(|j| hand_back_due(j, now)).filter_map(|j| j.get("id")?.as_str());
+    let ready = keys.iter().filter_map(|key| task_result_parts(key.strip_prefix("handback:")?).map(|(id, _)| id));
+    let mut keep = HashSet::new();
+    for root in due.chain(ready) {
+        let mut id = root.to_owned();
+        let mut seen = HashSet::new();
+        // stopped_in_chain reads the next file before rejecting depth > 32.
+        // An unreadable link may hide another parent: defer the whole pass.
+        for _ in 0..=32 {
+            if !JOB_ID.is_match(&id) || !seen.insert(id.clone()) {
+                break;
+            }
+            keep.insert(id.clone());
+            let Some(job) = result_file(config, &id)? else { break };
+            let Some(parent) = job.get("launched").and_then(|l| l.get("job")).and_then(Value::as_str) else { break };
+            id = parent.to_owned();
+        }
+    }
+    Ok(keep)
+}
+
 /// Recheck the exact task occurrence before publishing or claiming its alert.
 pub(crate) fn current_result(p: &Pipeline, agent: &str, key: &str, generation: i64) -> anyhow::Result<bool> {
-    let (id, runs) = match key.split_once(':') {
-        None => (key, 1),
-        Some((id, suffix)) => {
-            let Ok(runs) = suffix.parse::<i64>() else { return Ok(false) };
-            if task_result_key(id, runs) != key {
-                return Ok(false);
-            }
-            (id, runs)
-        }
-    };
+    let Some((id, runs)) = task_result_parts(key) else { return Ok(false) };
     let config = p.config.get();
     let Some(job) = result_file(&config, id)? else { return Ok(false) };
     Ok(job.get("agent").and_then(Value::as_str) == Some(agent)
@@ -4609,6 +4666,113 @@ mod tests {
         std::fs::remove_file(path_of(&config, id).unwrap()).unwrap();
         assert!(scan.pending(&config).is_empty());
         assert!(scan.acknowledged.is_empty());
+    }
+
+    fn trim_alert_fixture(dir: &std::path::Path) -> (Jobs, rusqlite::Connection) {
+        assert!(crate::threads::lab::enabled());
+        let mut cfg = crate::config::Config::with_key("k");
+        cfg.outbox.db_path = dir.join("bridge.db").to_string_lossy().into_owned();
+        crate::store::Store::open(&cfg.outbox.db_path).unwrap().close();
+        let db = rusqlite::Connection::open(&cfg.outbox.db_path).unwrap();
+        db.execute_batch(
+            "INSERT INTO notifications(id,agent,type,thread_id,message_id,state,created_at,push)
+             VALUES('n','bip','reply','main','m','open','1','lab:ready');
+             INSERT INTO lab_deliveries(agent,work_key,generation,thread_id,phase,message_id,notification_id)
+             VALUES('bip','handback:t000000000001:2',0,'main','published','m','n');"
+        ).unwrap();
+        for (i, owner) in ["bip", "coach"].iter().enumerate() {
+            for n in 0..KEPT_PER_AGENT {
+                let id = format!("t{:012x}", 100 + i * KEPT_PER_AGENT + n);
+                save(&cfg, &a_task(&id, owner, "done", json!({"finished":100+n}))).unwrap();
+            }
+        }
+        let child = a_task("t000000000001", "bip", "failed", json!({
+            "runs":2, "lab_generation":0, "finished":3, "hand_back_due":true, "handed_back":{"at":4},
+            "launched":{"job":"t000000000002"}
+        }));
+        let parent = a_task("t000000000002", "coach", "done", json!({
+            "finished":2, "launched":{"job":"t000000000003"}
+        }));
+        let grandparent = a_task("t000000000003", "coach", "done", json!({
+            "finished":1, "chain":{"key":"root","uid":"trim","by_agents":true}
+        }));
+        for job in [child, parent, grandparent, a_task("t000000000004", "coach", "done", json!({"finished":4}))] {
+            save(&cfg, &job).unwrap();
+        }
+        (Jobs::new(SharedConfig::new(cfg), HermesClient::new(reqwest::Client::new()), None, None, None), db)
+    }
+
+    #[test]
+    #[ignore = "requires BIPAGENTS_LAB_REFONTE=1 in a separate process"]
+    fn lab_trim_keeps_ready_task_and_other_agents_ancestors_until_claim_or_deletion() {
+        for settle in [
+            "UPDATE notifications SET push='lab:attempted'",
+            "INSERT INTO lab_deletions VALUES('bip','main','m',2)",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (board, db) = trim_alert_fixture(dir.path());
+            let cfg = board.config.get();
+            let pipe = board.pipeline();
+            for agent in ["coach", "bip"] {
+                board.trim(agent);
+            }
+            assert!(current_result(&pipe, "bip", "t000000000001:2", 0).unwrap());
+            assert!(load(&cfg, "t000000000004").is_none(), "unrelated task trimmed");
+            assert_eq!(tasks(&cfg).len(), 2 * KEPT_PER_AGENT + 3);
+            assert!(!chain_ledger_path(&cfg).exists());
+            db.execute_batch(settle).unwrap();
+            for agent in ["bip", "coach", "coach"] {
+                board.trim(agent);
+            }
+            assert_eq!(tasks(&cfg).len(), 2 * KEPT_PER_AGENT);
+            assert_eq!(load_chain_ledger(&cfg).unwrap().chains["trim"].tasks, 1);
+            assert!(current_result(&pipe, "bip", "t000000000001:2", 0).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires BIPAGENTS_LAB_REFONTE=1 in a separate process"]
+    fn lab_trim_defers_on_locked_journal_or_unreadable_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (board, db) = trim_alert_fixture(dir.path());
+        let cfg = board.config.get();
+        db.execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE").unwrap();
+        board.trim("coach");
+        assert!(load(&cfg, "t000000000004").is_some());
+        db.execute_batch("ROLLBACK").unwrap();
+        let path = path_of(&cfg, "t000000000002").unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"{").unwrap();
+        board.trim("coach");
+        assert!(load(&cfg, "t000000000003").is_some());
+        assert!(!chain_ledger_path(&cfg).exists());
+        assert!(current_result(&board.pipeline(), "bip", "t000000000001:2", 0).is_err());
+        std::fs::write(&path, saved).unwrap();
+        board.trim("coach");
+        assert!(load(&cfg, "t000000000004").is_none());
+        assert!(current_result(&board.pipeline(), "bip", "t000000000001:2", 0).unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires BIPAGENTS_LAB_REFONTE=1 in a separate process"]
+    fn lab_trim_covers_handoff_and_releases_noncanonical_alerts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (board, db) = trim_alert_fixture(dir.path());
+        let cfg = board.config.get();
+        let id = "t000000000001";
+        let ack = load(&cfg, id).unwrap();
+        let mut due = ack.clone();
+        due.remove("handed_back");
+        save(&cfg, &due).unwrap();
+        db.execute_batch("UPDATE lab_deliveries SET work_key='handback:t000000000001:02'").unwrap();
+        board.trim("bip");
+        board.trim("coach");
+        assert!(current_result(&board.pipeline(), "bip", "t000000000001:2", 0).unwrap());
+        save(&cfg, &ack).unwrap();
+        board.trim("bip");
+        board.trim("coach");
+        assert_eq!(tasks(&cfg).len(), 2 * KEPT_PER_AGENT);
+        assert!(!current_result(&board.pipeline(), "bip", "t000000000001:02", 0).unwrap());
     }
 
     #[test]
