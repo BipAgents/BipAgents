@@ -912,3 +912,40 @@ async fn finish_does_not_inherit_a_receipt_after_failed_undo_or_retry() {
     space::unlock(&s, &*service, &space::FakeMounter).await.unwrap();
     finish_refused(&h);
 }
+
+#[tokio::test]
+async fn finish_rechecks_local_keys_and_rejects_replayed_or_partial_inventories() {
+    let _guard = SERIAL.lock().await;
+    let h = home();
+    let service = Service::new();
+    let (exec, _) = recorder();
+    space::enable(&options(&h, true), &h.space, &*service, &space::FakeMounter, &exec).await.unwrap();
+    let mut s = Space::load(&h.space).unwrap().unwrap();
+    let receipt = s.settings.reopen_proof.clone().unwrap();
+    for rel in ["share", "keyservice.json", "cipher/fake.conf"] {
+        let path = h.space.join(rel);
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::write(&path, vec![b'x'; saved.len()]).unwrap();
+        finish_refused(&h);
+        std::fs::write(path, saved).unwrap();
+    }
+    let other = home();
+    space::enable(&options(&other, true), &other.space, &*service, &space::FakeMounter, &exec).await.unwrap();
+    let mut second = Space::load(&other.space).unwrap().unwrap();
+    second.settings.reopen_proof = Some(receipt);
+    second.save().unwrap();
+    finish_refused(&other);
+    std::env::set_var("HOME", &h.home);
+    space::finish(&mut s).unwrap();
+    assert!(s.settings.reopen_proof.is_none());
+    // Simulate an interrupted deletion after staging, then removing just one original.
+    let h = home();
+    space::enable(&options(&h, true), &h.space, &*service, &space::FakeMounter, &exec).await.unwrap();
+    let partial = Space::load(&h.space).unwrap().unwrap();
+    let mut done = partial.settings.clone();
+    done.reopen_proof = None;
+    done.rollback = None;
+    std::fs::write(h.space.join("space.tmp"), serde_json::to_vec_pretty(&done).unwrap()).unwrap();
+    std::fs::remove_file(partial.rollback_dir().join("data/bridge.db")).unwrap();
+    finish_refused(&h);
+}

@@ -1,0 +1,314 @@
+//! Only enable can issue a receipt, after checking the same view on both sides
+//! of the unmount. This is a local consistency check, not a signature. The
+//! private control folder and retained originals must remain under our control.
+use super::{Moved, Settings, Space, MARKER};
+use crate::beneath::{Dir, Kind, Stat, MAX_DEPTH};
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::ffi::{OsStr, OsString};
+use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ReopenProof {
+    originals: String,
+    binding: String,
+}
+
+// The marker stays inside. Even two migrations of identical files get distinct views.
+// Keep paths needed for checking the switch here, never a plaintext list of data files.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Marker {
+    pub generation: String,
+    pub config: String,
+    pub old_data: Option<String>,
+}
+
+pub(super) fn exclusive(dir: &Path) -> Result<Dir> {
+    let root = Dir::open_exact(dir)?;
+    root.try_lock_exclusive().context("another space operation is active")?;
+    Ok(root)
+}
+
+fn current(root: &Dir, settings: &Settings) -> Result<()> {
+    require_record(root, "space.json", &serde_json::to_vec_pretty(settings)?)
+}
+
+fn require_record(root: &Dir, path: &str, expected: &[u8]) -> Result<()> {
+    // Require the full record we wrote. Serde defaults are for reading old
+    // configurations, never for completing a partial receipt.
+    let mut disk = Vec::new();
+    root.open_file(Path::new(path))?.take(expected.len() as u64 + 1).read_to_end(&mut disk)?;
+    ensure!(disk == expected, "space settings changed or incomplete");
+    Ok(())
+}
+
+fn absent(root: &Dir, name: &str) -> Result<bool> {
+    match root.stat(name.as_ref()) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e.into()),
+        Ok(_) => Ok(false),
+    }
+}
+
+// Do not rescan and recursively remove whatever happens to be there later.
+// Only visit names included in the verified inventory, through pinned parents.
+struct Tree {
+    stat: Stat,
+    children: Vec<(OsString, Tree)>,
+}
+
+impl Tree {
+    fn remove(&self, parent: &Dir, name: &OsStr) -> Result<()> {
+        let st = parent.stat(name)?;
+        // Unlinking another hard link may already have changed ctime and nlink.
+        ensure!(
+            (st.dev, st.ino, st.kind, st.size, st.mtime, st.mtime_nsec)
+                == (
+                    self.stat.dev,
+                    self.stat.ino,
+                    self.stat.kind,
+                    self.stat.size,
+                    self.stat.mtime,
+                    self.stat.mtime_nsec
+                ),
+            "retained entry changed"
+        );
+        if st.kind == Kind::Dir {
+            let folder = parent.sub_one(name)?;
+            ensure!(folder.stat_self()? == st, "retained folder replaced");
+            for (child, tree) in &self.children {
+                tree.remove(&folder, child)?;
+            }
+            ensure!(parent.stat(name)? == folder.stat_self()?, "retained folder moved");
+            parent.rmdir(name)?;
+        } else {
+            parent.unlink(name)?;
+        }
+        Ok(())
+    }
+}
+
+// Hash bytes and names, including empty folders. Mount identities and metadata
+// can change across a FUSE remount, so bind those only for retained originals.
+// The live digest is compared inside enable only: later edits are legitimate.
+fn inventory(dir: &Dir, dev: u64, depth: usize, physical: bool, hash: &mut Sha256) -> Result<Tree> {
+    let here = dir.stat_self()?;
+    ensure!(depth <= MAX_DEPTH && here.dev == dev, "unexpected space folder");
+    let entries = dir.entries()?;
+    let mut children = Vec::new();
+    if physical {
+        hash.update(serde_json::to_vec(&(here.dev, here.ino))?);
+    }
+    hash.update((entries.len() as u64).to_le_bytes());
+    for (name, st) in entries {
+        ensure!(st.dev == dev, "unexpected nested mount");
+        hash.update((name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+        if physical {
+            hash.update(serde_json::to_vec(&(st.ino, st.mode, st.size, st.mtime, st.mtime_nsec, st.ctime))?);
+        }
+        let mut tree = Tree { stat: st, children: Vec::new() };
+        match st.kind {
+            Kind::Dir => {
+                hash.update(b"d");
+                tree = inventory(&dir.sub_one(&name)?, dev, depth + 1, physical, hash)?;
+                ensure!(tree.stat == st, "folder replaced");
+            }
+            Kind::File => {
+                hash.update(b"f");
+                let mut file = dir.open_file(Path::new(&name))?;
+                let mut content = Sha256::new();
+                ensure!(std::io::copy(&mut file, &mut content)? == st.size, "file changed");
+                hash.update(content.finalize());
+            }
+            Kind::Link => {
+                hash.update(b"l");
+                hash.update(Sha256::digest(dir.read_link(&name)?.as_os_str().as_bytes()));
+            }
+            Kind::Other => bail!("unexpected special file in space"),
+        }
+        ensure!(dir.stat(&name)? == st, "entry changed");
+        if physical {
+            children.push((name, tree));
+        }
+    }
+    ensure!(dir.stat_self()? == here, "folder changed");
+    Ok(Tree { stat: here, children })
+}
+
+fn originals(space: &Space, root: &Dir) -> Result<(String, Tree)> {
+    ensure!(root.real_path()? == space.dir, "space moved");
+    // A bind mount can share st_dev with its parent. Reject even those mounts
+    // before walking or removing anything under rollback.
+    #[cfg(target_os = "linux")]
+    {
+        let path = space.rollback_dir();
+        let wanted = path
+            .to_str()
+            .context("invalid rollback path")?
+            .replace('\\', "\\134")
+            .replace(' ', "\\040")
+            .replace('\t', "\\011")
+            .replace('\n', "\\012");
+        let mounts = std::fs::read_to_string("/proc/self/mountinfo")?;
+        for line in mounts.lines() {
+            let mount = line.split(' ').nth(4).context("invalid mount information")?;
+            ensure!(!Path::new(mount).starts_with(&wanted), "mount in retained originals");
+        }
+    }
+    let mut hash = Sha256::new();
+    let tree = inventory(&root.sub_one("rollback".as_ref())?, root.stat_self()?.dev, 0, true, &mut hash)?;
+    Ok((hex::encode(hash.finalize()), tree))
+}
+
+fn binding(space: &Space, root: &Dir, marker: &[u8], originals: &str) -> Result<String> {
+    let mut settings = space.settings.clone();
+    settings.reopen_proof = None;
+    let control = root.stat_self()?;
+    let cipher = root.sub_one("cipher".as_ref())?.stat_self()?;
+    let mut hash = Sha256::new();
+    hash.update(b"bipagents/finish/v1");
+    hash.update(serde_json::to_vec(&(settings, control.dev, control.ino, cipher.dev, cipher.ino, originals))?);
+    let backend_config = if space.settings.backend == "fake" { "cipher/fake.conf" } else { "cipher/gocryptfs.conf" };
+    for name in ["share", "keyservice.json", backend_config] {
+        let mut file = root.open_file(Path::new(name))?;
+        let mut digest = Sha256::new();
+        ensure!(std::io::copy(&mut file, &mut digest)? > 0, "missing local key material");
+        hash.update(digest.finalize());
+    }
+    hash.update(marker);
+    Ok(hex::encode(hash.finalize()))
+}
+
+fn view(space: &Space, root: &Dir) -> Result<(Dir, Vec<u8>)> {
+    let open = root.sub_one("open".as_ref())?;
+    if space.settings.backend == "fake" {
+        ensure!(std::env::var(super::FAKE_ENV).as_deref() == Ok("1"), "test backend disabled");
+    } else {
+        #[cfg(target_os = "linux")]
+        ensure!(open.is_fuse()?, "space is not mounted");
+        #[cfg(not(target_os = "linux"))]
+        bail!("cannot verify space mount");
+    }
+    let mut bytes = Vec::new();
+    open.open_file(Path::new(MARKER))?.take(65537).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 65536, "invalid space marker");
+    Ok((open, bytes))
+}
+
+fn routes(space: &Space, root: &Dir, open: &Dir, bytes: &[u8], retained: bool) -> Result<()> {
+    let marker: Marker = serde_json::from_slice(bytes)?;
+    for item in &space.settings.items {
+        open.sub_one(item.name.as_ref())?;
+        ensure!(std::fs::read_link(&item.path)? == space.mount().join(&item.name), "space link changed");
+    }
+    ensure!(super::inside(Path::new(&marker.config), &space.mount().join("config")), "config moved");
+    let config = crate::config::load_config(Some(&marker.config))?;
+    ensure!(super::outside_paths(&config, &space.mount()).is_empty(), "config points outside the space");
+    if let Some(old) = marker.old_data {
+        let data = open.sub_one("data".as_ref())?;
+        ensure!(Path::new(&config.data_dir()) == space.mount().join("data"), "data path changed");
+        if retained {
+            for (name, entry) in root.sub(Path::new("rollback/data"))?.entries()? {
+                if entry.kind == Kind::Dir {
+                    data.sub_one(&name)?;
+                    ensure!(
+                        std::fs::read_link(Path::new(&old).join(&name))? == space.mount().join("data").join(&name),
+                        "data link changed"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// The first observation stays on the stack. Neither a normal unlock nor a
+// recovered settings file can promote a switch to verified.
+pub(super) fn observe(space: &Space, root: &Dir, expected: &[u8], moved: &[Moved]) -> Result<(ReopenProof, String)> {
+    current(root, &space.settings)?;
+    let (open, bytes) = view(space, root)?;
+    ensure!(bytes == expected, "unexpected space after opening");
+    routes(space, root, &open, &bytes, true)?;
+    let (originals, tree) = originals(space, root)?;
+    // Every top-level original must belong to this enable's private move list.
+    let mut count = 0;
+    for (name, entry) in &tree.children {
+        count += if name.as_os_str() == OsStr::new("data") { entry.children.len() } else { 1 };
+    }
+    ensure!(count == moved.len(), "unexpected retained entries");
+    for entry in moved {
+        let (parent, name) = root.parent_of(entry.saved.strip_prefix(&space.dir)?)?;
+        let saved = parent.stat(&name)?;
+        ensure!((saved.dev, saved.ino) == entry.identity, "original replaced");
+    }
+    let binding = binding(space, root, &bytes, &originals)?;
+    let mut live = Sha256::new();
+    inventory(&open, open.stat_self()?.dev, 0, false, &mut live)?;
+    Ok((ReopenProof { originals, binding }, hex::encode(live.finalize())))
+}
+
+/// Discard only the verified plaintext originals. This does not wipe disk blocks.
+pub fn finish(space: &mut Space) -> Result<()> {
+    let root = exclusive(&space.dir)?;
+    finish_locked(space, &root)
+}
+
+pub(super) fn finish_locked(space: &mut Space, root: &Dir) -> Result<()> {
+    let Some(kept) = &space.settings.rollback else {
+        ensure!(space.settings.reopen_proof.is_none() && absent(root, "rollback")?, "unexpected retained originals");
+        return Ok(());
+    };
+    ensure!(
+        space.settings.enabled && space.settings.v == 1 && Path::new(kept) == space.rollback_dir(),
+        "unexpected location or state for retained originals"
+    );
+    let proof =
+        space.settings.reopen_proof.as_ref().context("reopening not verified; preserve originals for inspection")?;
+    current(root, &space.settings)?;
+    let (open, bytes) = view(space, root)?;
+    ensure!(binding(space, root, &bytes, &proof.originals)? == proof.binding, "stale reopening receipt");
+    let retained = if absent(root, "rollback")? {
+        None
+    } else {
+        let (digest, tree) = originals(space, root)?;
+        ensure!(digest == proof.originals, "retained originals changed");
+        Some(tree)
+    };
+    routes(space, root, &open, &bytes, retained.is_some())?;
+    current(root, &space.settings)?;
+
+    // Stage before removing anything. Publish only after removal. If the last
+    // rename failed, retry the settings update with no tree to delete. Never
+    // accept a partially removed or newly arrived tree on that retry.
+    let mut done = space.settings.clone();
+    done.rollback = None;
+    done.reopen_proof = None;
+    let body = serde_json::to_vec_pretty(&done)?;
+    if let Some(tree) = retained {
+        root.write_file("space.tmp".as_ref(), 0o600, None, |file| {
+            file.write_all(&body)?;
+            file.sync_all()
+        })?;
+        // The inventory may have taken a long time. Recheck the live view
+        // and its local key material immediately before consuming the receipt.
+        current(root, &space.settings)?;
+        let (live, marker) = view(space, root)?;
+        ensure!(live.stat_self()? == open.stat_self()? && marker == bytes, "open view changed");
+        ensure!(binding(space, root, &marker, &proof.originals)? == proof.binding, "space changed");
+        tree.remove(root, "rollback".as_ref())?;
+    }
+    // A missing tree alone could mean it was moved. Only the exact staged
+    // record makes an interrupted final rename eligible for completion.
+    require_record(root, "space.tmp", &body)?;
+    ensure!(absent(root, "rollback")?, "unexpected retained originals");
+    current(root, &space.settings)?;
+    root.rename("space.tmp".as_ref(), root, "space.json".as_ref())?;
+    space.settings = done;
+    Ok(())
+}

@@ -45,6 +45,9 @@ use zeroize::Zeroizing;
 
 use crate::py;
 
+mod completion;
+pub use completion::{finish, ReopenProof};
+
 /// The file inside the opened folder that shows it is open (the agents' services wait for it: their drop-in's
 /// `ConditionPathExists`).
 pub const MARKER: &str = ".bipagents-space";
@@ -124,6 +127,9 @@ pub struct Settings {
     pub data: Option<DataMove>,
     /// Location of retained plaintext originals. Never authorizes a later restore.
     pub rollback: Option<String>,
+    /// Issued by enable only after the switch survives a complete close and reopen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reopen_proof: Option<ReopenProof>,
     pub enabled_at: f64,
 }
 
@@ -549,6 +555,12 @@ pub async fn unlock(space: &Space, source: &dyn ShareSource, mounter: &dyn Mount
     if space.is_open() {
         return Ok(());
     }
+    open_closed(space, source, mounter).await
+}
+
+// During enable an already-open marker cannot substitute for the second
+// key request and mount, even if another opener races the close check.
+async fn open_closed(space: &Space, source: &dyn ShareSource, mounter: &dyn Mounter) -> Result<()> {
     let server = space.server_share()?;
     let service = source.share().await?;
     let pass = password(&server, &service)?;
@@ -1165,26 +1177,6 @@ fn enable_error(cause: anyhow::Error, undo: Result<()>) -> anyhow::Error {
     }
 }
 
-/// The unencrypted originals deleted (`space finish`). Deleted, not wiped: on an SSD or a provider's volume, their
-/// blocks may stay readable until overwritten (the design note says so).
-pub fn finish(space: &mut Space) -> Result<()> {
-    if let Some(kept) = &space.settings.rollback {
-        if !space.settings.enabled || Path::new(kept) != space.rollback_dir() {
-            bail!("unexpected location or state for retained originals");
-        }
-        std::fs::remove_dir_all(space.rollback_dir()).or_else(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                Ok(())
-            } else {
-                Err(e)
-            }
-        })?;
-        space.settings.rollback = None;
-        space.save()?;
-    }
-    Ok(())
-}
-
 /// An existing space encrypted in place, with its services stopped (`bipagents encrypt` stops them, and the bridge):
 /// the other share from the key service (the place enrolled), this server's made, the folder made and opened, each
 /// folder copied in and checked, the originals set aside and replaced by links, the config pointed inside; then the
@@ -1201,7 +1193,7 @@ pub async fn enable(
         if existing.settings.enabled {
             bail!("this space is already encrypted");
         }
-        if existing.settings.rollback.is_some() {
+        if existing.settings.rollback.is_some() || existing.settings.reopen_proof.is_some() {
             bail!("inspect the previous space migration before retrying");
         }
     }
@@ -1238,6 +1230,7 @@ pub async fn enable(
         }
     }
     py::makedirs(&dir.to_string_lossy(), 0o700)?;
+    let control = completion::exclusive(dir)?;
     let needed = total.bytes + total.bytes / 10 + 256 * 1024 * 1024;
     if let Some(free) = free_bytes(dir) {
         if free < needed {
@@ -1276,8 +1269,13 @@ pub async fn enable(
     }
 
     // 2. Copies, checked.
+    let marker = serde_json::to_vec(&completion::Marker {
+        generation: py::token_urlsafe(32),
+        config: py::expand(&opts.config_path),
+        old_data: data.as_ref().map(|d| d.old.clone()),
+    })?;
     let copied = async {
-        std::fs::write(space.mount().join(MARKER), b"BipAgents: this folder is the encrypted space, open.\n")?;
+        std::fs::write(space.mount().join(MARKER), &marker)?;
         for item in &items {
             copy_tree(Path::new(&item.path), &space.mount().join(&item.name)).await?;
             let (a, b) = (tally(Path::new(&item.path)), tally(&space.mount().join(&item.name)));
@@ -1386,11 +1384,10 @@ pub async fn enable(
         if before.files != total.files {
             bail!("{} files inside instead of {}", before.files, total.files);
         }
+        let first = completion::observe(&space, &control, &marker, &moved)?;
         mounter.unmount(&space.mount()).await?;
-        if space.is_open() {
-            bail!("the folder did not close");
-        }
-        unlock(&space, source, mounter).await?;
+        require_closed(&space)?;
+        open_closed(&space, source, mounter).await?;
         // File counts cannot prove that an empty folder survived reopening.
         let state = space.mount().join("state");
         if !std::fs::symlink_metadata(&state)?.is_dir()
@@ -1408,14 +1405,23 @@ pub async fn enable(
                 before.bytes
             );
         }
-        Ok(())
+        let reopened = completion::observe(&space, &control, &marker, &moved)?;
+        if first != reopened {
+            bail!("the switch changed during reopening");
+        }
+        Ok(reopened.0)
     }
     .await;
-    if let Err(e) = checked {
-        return Err(enable_error(e, undo_switch(&mut space, &moved, mounter, exec).await));
-    }
+    let proof = match checked {
+        Ok(proof) => proof,
+        Err(e) => return Err(enable_error(e, undo_switch(&mut space, &moved, mounter, exec).await)),
+    };
+    // Recovery ends here. A failed publication must leave both copies, and
+    // the persisted switch must still be ineligible for a later finish.
+    space.settings.reopen_proof = Some(proof);
+    space.save().context("could not record verified reopening; inspect retained originals")?;
     if !opts.keep_rollback {
-        finish(&mut space)?;
+        completion::finish_locked(&mut space, &control)?;
     }
     space.clear_locked();
     Ok(json!({
@@ -1444,7 +1450,7 @@ const USAGE: &str = "usage: bipbridge space {status|enable|unlock|lock|rollback|
   unlock     open it now (the key service asked) and start its services
   lock       stop its services and close it
   rollback   refused after enable, even with --keep-rollback (retains plaintext for inspection only)
-  finish     delete the unencrypted originals now
+  finish     delete verified originals while the same space is open
 ";
 
 fn env(name: &str) -> Option<String> {
