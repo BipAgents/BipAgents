@@ -959,8 +959,27 @@ pub fn update(config: &Config, id: &str, f: &Fields) -> Result<Trigger, String> 
         let slot = store.triggers.iter_mut().find(|t| t.id == id).ok_or_else(|| MISSING.to_string())?;
         // Validate on a copy: a later field can fail after an earlier one changed.
         let mut t = slot.clone();
-        if !replies_watch(&t) {
+        if replies_watch(&t) {
+            // Replies-due watches are owned by the mailbox subscription.
+            // A pause is valid, but never acknowledge an ignored mailbox switch.
+            if let Some(mail) = &f.mail {
+                let account = mail.account.trim();
+                if !account.is_empty() && t.mail.as_ref().map(|m| m.account.as_str()) != Some(account) {
+                    return Err("this watch belongs to its replies mailbox".into());
+                }
+            }
+        } else {
             apply(config, &mut t, f)?;
+            if plan_watch(slot) && f.mail.is_some() {
+                let bound = slot.mail.as_ref().ok_or_else(|| "missing plan mailbox".to_string())?;
+                let edited = t.mail.as_mut().ok_or_else(|| "missing plan mailbox".to_string())?;
+                // A mailbox-only PATCH defaults the sender to empty. The plan
+                // owns the domain filter, including for removal of its watch.
+                if !edited.from.is_empty() && edited.from != bound.from {
+                    return Err("this watch uses the senders from its plan".into());
+                }
+                edited.from.clone_from(&bound.from);
+            }
         }
         if t.kind == MAIL && t.mail.as_ref().map(|m| &m.account) != slot.mail.as_ref().map(|m| &m.account) {
             // Pausing explicitly discards the queue. An ordinary edit must never silently discard or move it.
