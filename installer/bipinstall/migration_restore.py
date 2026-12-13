@@ -12,11 +12,11 @@ import shutil
 import sqlite3
 import stat
 import sys
-import tempfile
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import migration_copy_scope as scope
 from . import migration_inventory as inv
 from . import migration_snapshot as ms
 
@@ -149,6 +149,7 @@ def _transfer(source, stage, entries):
         target = inv._Tree(stage, stack)
         _private(target)
         for path, _ in entries:
+            scope.check()
             parent = target.directory(path.parent)
             if stat.S_ISDIR(source.info(path).st_mode):
                 os.mkdir(path.name, 0o700, dir_fd=parent)
@@ -164,6 +165,7 @@ def _transfer(source, stage, entries):
 def _publish(parent_fd, holder, staged, name):
     # Keep the verified descriptors alive up to publication. Check the name
     # inside the private temporary directory still denotes the verified tree.
+    scope.check()
     staged.recheck()
     holder.recheck()
     stage_fd = holder.directory(Path())
@@ -187,27 +189,33 @@ def _publish(parent_fd, holder, staged, name):
         raise RestoreError("exclusive-rename")
 
 
+def _snapshot_tree(snapshot, reference, stack):
+    source = inv._Tree(snapshot.root, stack)
+    _private(source)
+    inv._check(inv._stamp(source.owner) == reference.snapshot_stamp, "snapshot-identity")
+    entries = tuple(_entries(source))
+    inv._check(entries == reference.entries, "changed")
+    return source
+
+
 def restore_profiles(snapshot: ms.Snapshot, reference: Reference, destination: Path) -> inv.Inventory:
     """Publish a new independent directory only after a complete cold verification."""
     with _errors(), ExitStack() as stack:
         inv._check(snapshot.inventory == reference.inventory and snapshot.inventory.origin == "managed"
                    and snapshot.inventory.issue is None and not snapshot.inventory.activation_allowed, "origin")
-        source = inv._Tree(snapshot.root, stack)
-        _private(source)
-        inv._check(inv._stamp(source.owner) == reference.snapshot_stamp, "snapshot-identity")
-        entries = tuple(_entries(source))
-        inv._check(entries == reference.entries, "changed")
+        source = _snapshot_tree(snapshot, reference, stack)
         inv._check(destination.name and destination.name != "..", "destination")
         parent = inv._Tree(destination.parent, stack)
         _private(parent)
         _separate(destination.parent, reference.home_id, reference.snapshot_stamp[:2])
         inv._check(parent.info(Path(destination.name)) is None, "destination-exists")
-        with tempfile.TemporaryDirectory(prefix=".restore-", dir=destination.parent) as tmp:
+        with scope.temporary(destination.parent) as tmp:
             stage = Path(tmp) / "tree"
             stage.mkdir(mode=0o700)
+            scope.allocated(stage)
             holder = inv._Tree(Path(tmp), stack)
             _private(holder)
-            _transfer(source, stage, entries)
+            _transfer(source, stage, reference.entries)
             staged = inv._Tree(stage, stack)
             inventory = _verify(staged, reference)
             source.recheck()

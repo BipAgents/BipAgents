@@ -16,6 +16,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Protocol
 
+from . import migration_copy_scope as copy_scope
 from . import migration_inventory as inv
 from . import migration_snapshot as snap
 from . import migration_restore as restore
@@ -198,6 +199,7 @@ class _Pause:
             _require(not os.listdir(directory))
             flags |= os.O_CREAT | os.O_EXCL
             revision, active = _observe(manager, home, self.scope, None, paired=paired)
+        copy_scope.check()
         fd = os.open(_RECORD, flags, 0o600, dir_fd=directory)
         self.stream = stack.enter_context(os.fdopen(fd, "r+b", buffering=0))
         info = os.fstat(fd)
@@ -216,6 +218,8 @@ class _Pause:
         header, intents = raw[:header_size], raw[header_size:]
         self.expected = header
         _require(len(header) == header_size and set(header[24:]) <= {0, 1})
+        if copy_scope.identity() is not None:
+            identity = b"private-copy/1" + copy_scope.identity() + identity
         self.token = hashlib.sha256(identity + header).hexdigest()
         initial = int.from_bytes(header[16:24], "big")
         self.order = sorted((n for n, bit in zip(names, header[24:]) if bit),
@@ -223,6 +227,7 @@ class _Pause:
         self.revision = initial
         self.depth = 0
         if not recover:
+            copy_scope.bind_record()
             self._apply("hold", names)
             self.check()
             return
@@ -239,6 +244,7 @@ class _Pause:
         _require(active == set(self.order[self.depth:]))
         self.expected += intents[:done]
         self.stream.seek(header_size + done)
+        copy_scope.check()
         self.stream.truncate()
         os.fsync(fd)
 
@@ -256,6 +262,7 @@ class _Pause:
         self._verify_record()
 
     def _apply(self, action, names):
+        copy_scope.check()
         if action in ("stop", "start"):
             intent = b"-" if action == "stop" else b"+"
             _append(self.stream, intent)
@@ -278,7 +285,8 @@ class _Pause:
             self.check()
         self._apply("release", self.scope[1])
         self.check(held=False)
-        os.unlink(_RECORD, dir_fd=self.directory)
+        if copy_scope.identity() is None:
+            os.unlink(_RECORD, dir_fd=self.directory)
         os.fsync(self.directory)
 
 

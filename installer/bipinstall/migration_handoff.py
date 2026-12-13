@@ -10,6 +10,7 @@ from contextlib import ExitStack
 from typing import Callable
 
 from . import migration_catchup as catchup
+from . import migration_copy_scope as scope
 from . import migration_inventory as inv
 from . import migration_pause as pause
 from . import migration_restore as restore
@@ -41,14 +42,22 @@ def rehearse(trial: catchup.VerifiedRehearsal, receipt: catchup.Copy,
                 _, observed = checks.enter_context(proof._inspect(receipt.destination, receipt.reference))
                 proof._require(identity == observed)
 
+            fresh = None
+
             def recheck():
                 inv._check(_current(trial, receipt) == (grant, identity), "changed-grant")
                 inv._check(inv._stamp(home.lstat()) == inv._stamp(source.owner), "different-account")
                 source.recheck()
                 hold.check()
+                # Private captures survive preparation. Pin their full manifest
+                # as well as the approved roots, including at callback entry.
+                if fresh is not None and scope.identity() is not None:
+                    with ExitStack() as pins:
+                        restore._snapshot_tree(snapshot, fresh, pins).recheck()
+                scope.check()
 
             recheck()
-            with restore.prepare_restore(home, scratch) as (_, fresh):
+            with restore.prepare_restore(home, scratch) as (snapshot, fresh):
                 stale = catchup._changed(receipt.reference, fresh)
             recheck()
             if not stale:
@@ -60,5 +69,6 @@ def rehearse(trial: catchup.VerifiedRehearsal, receipt: catchup.Copy,
                 recheck()
     # A stable but outdated copy is a normal retry. Uncertainty inside the
     # critical section instead leaves the journal for explicit recovery.
+    scope.finish_observation()
     if stale:
         raise restore.RestoreError("catchup-required")
