@@ -131,3 +131,43 @@ async fn a_standing_rule_files_new_outlook_mail() {
     bipbridge::outlook_watch::look(&state).await;
     assert_eq!(graph.lock().unwrap().messages["n3"]["parentFolderId"], "inbox-id");
 }
+
+#[tokio::test]
+async fn outlook_cursor_waits_for_the_plan_registry_then_queues_headers_once() {
+    use bipbridge::{outlook_watch::look_at, plans, triggers};
+    let (url, graph) = fake_graph().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_for(dir.path(), &url, true);
+    let app = common::TestApp::new(config.clone());
+    let (k, v) = auth();
+    assert_eq!(connect(&app, &[(k, v.as_str())], "good").await.0, 200);
+    let data = std::path::PathBuf::from(config.data_dir());
+    let file = data.join("plans.json");
+    // Historical watch with the link from the plan only.
+    std::fs::write(data.join("triggers.json"), json!({"triggers":[{
+        "id":"g", "agent":"coach", "kind":"mail", "enabled":true, "by":plans::MAKER,
+        "mail":{"account":"outlook-1", "from":"flytap.com", "words":""}
+    }]}).to_string()).unwrap();
+    let plan = json!({"plans":[{
+        "id":"p", "agent":"coach", "kind":"trip", "title":"Trip", "city":"", "zone":"UTC",
+        "made":1.0, "state":plans::SET, "trigger":"g", "moments":[],
+        "watch":[{"name":"TAP","domain":"flytap.com"}]
+    }]}).to_string();
+    std::fs::write(&file, &plan).unwrap();
+    assert!(triggers::get(&config, "g").unwrap().enabled);
+    assert_eq!(look_at(&config, 1).await.unwrap(), 0);
+    // The fixture starts on 2026-11-20, independent of the test host's clock.
+    let gate = message("gate", "inbox-id", ("TAP", "x@flytap.com"), "Gate", "2026-11-21", json!({}));
+    graph.lock().unwrap().messages.insert("gate".into(), gate);
+    std::fs::write(&file, "{").unwrap();
+    assert!(look_at(&config, 1).await.is_err());
+    assert_eq!(triggers::get(&config, "g").unwrap().events_total, 0);
+    std::fs::write(file, plan).unwrap();
+    assert_eq!(look_at(&config, 1).await.unwrap(), 1);
+    assert_eq!(look_at(&config, 1).await.unwrap(), 0);
+    let t = triggers::get(&config, "g").unwrap();
+    assert_eq!((t.events_total, t.pending.len()), (1, 1));
+    assert_eq!(t.pending[0].subject, "Gate");
+    assert!(t.pending[0].text.is_empty());
+    assert!(!graph.lock().unwrap().requests.iter().any(|r| r.1.ends_with("/messages/gate")));
+}

@@ -149,3 +149,148 @@ fn an_unresolved_move_suspends_the_watch_without_permanently_revoking_it() {
     change(&c, |s| s.moving.clear());
     assert!(triggers::still_allowed(&c, c.agent(Some("vie")).unwrap(), &t));
 }
+
+fn new_mail() -> Event {
+    Event {
+        kind: triggers::MAIL.into(), from: "TAP <x@flytap.com>".into(), subject: "Gate".into(),
+        message_id: "<gate@flytap.com>".into(), mail_ref: "a|INBOX|8".into(), text: "private".into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn mail_cursor_waits_for_a_move_and_retries_once() {
+    use crate::triggers_mail::{mail_scope, offer_checked};
+    let (_dir, c, p, t) = accepted();
+    let mail = new_mail();
+    assert_eq!(mail_scope(&c, "a"), Ok((true, false)));
+    try_change(&c, |s| {
+        s.moving.insert(p.id.clone(), PendingMove {
+            event: EventRef::default(), registry_start: 10.0, target: 20.0, before: Clocks::new(),
+        });
+    }).unwrap();
+    assert!(!triggers::get(&c, &t.id).unwrap().enabled);
+    assert!(!triggers::load(&c).triggers[0].enabled);
+    assert!(crate::triggers_mail::needed(&c).is_empty());
+    assert!(offer_checked(&c, "a", &mail).is_err()); // move started after scope
+    assert!(mail_scope(&c, "a").is_err());
+    assert_eq!(triggers::try_change(&c, |s| s.triggers.clone()).unwrap(), vec![t.clone()]);
+
+    try_change(&c, |s| s.moving.clear()).unwrap();
+    assert_eq!(mail_scope(&c, "a"), Ok((true, false)));
+    assert_eq!(offer_checked(&c, "a", &mail), Ok(1));
+    assert_eq!(offer_checked(&c, "a", &mail), Ok(0));
+    let stored = triggers::get(&c, &t.id).unwrap();
+    assert_eq!((stored.events_total, stored.pending.len()), (1, 1));
+    assert_eq!(stored.pending[0].from, "x@flytap.com");
+    assert!(stored.pending[0].text.is_empty());
+
+    // A readable registry with no owner is a refusal, even with a residual trigger.
+    try_change(&c, |s| s.plans.clear()).unwrap();
+    assert_eq!(mail_scope(&c, "a"), Ok((false, false)));
+    assert_eq!(offer_checked(&c, "a", &Event { message_id: "other".into(), ..mail }), Ok(0));
+    assert_eq!(triggers::get(&c, &t.id).unwrap().events_total, 1);
+}
+
+#[test]
+fn mail_cursor_checks_all_watches_of_just_this_account_before_offering() {
+    use crate::triggers_mail::{mail_scope, offer_checked};
+    let (dir, c, _p, t) = accepted();
+    let accounts = serde_json::from_value::<Vec<Dict>>(json!([
+        {"id":"a","agents":["vie"]}, {"id":"b","agents":["vie"]}
+    ])).unwrap();
+    crate::mailbox::of(&c).write(&accounts).unwrap();
+    let ordinary = |id: &str| Trigger {
+        id: id.into(), agent: "vie".into(), by: "person".into(), enabled: true, kind: triggers::MAIL.into(),
+        mail: Some(triggers::MailFilter { account: id.into(), ..Default::default() }), ..Default::default()
+    };
+    triggers::try_change(&c, |s| {
+        s.triggers.insert(0, ordinary("a")); // whole text requested before the uncertain watch
+        s.triggers.push(ordinary("b"));
+    }).unwrap();
+    let file = dir.path().join("plans.json");
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::write(&file, "{").unwrap();
+    assert!(mail_scope(&c, "a").is_err());
+    assert!(offer_checked(&c, "a", &new_mail()).is_err());
+    assert_eq!(triggers::get(&c, "a").unwrap().events_total, 0);
+    assert!(!triggers::get(&c, &t.id).unwrap().enabled);
+    std::fs::remove_file(&file).unwrap();
+    assert!(mail_scope(&c, "a").is_err());
+    assert!(offer_checked(&c, "a", &new_mail()).is_err());
+    assert_eq!(mail_scope(&c, "b"), Ok((true, true)));
+    let other = Event { mail_ref: "b|INBOX|8".into(), ..new_mail() };
+    assert_eq!(offer_checked(&c, "b", &other), Ok(1));
+    assert_eq!(mail_scope(&c, "unused"), Ok((false, false)));
+    std::fs::write(file, bytes).unwrap();
+    assert_eq!(mail_scope(&c, "a"), Ok((true, true)));
+    assert_eq!(offer_checked(&c, "a", &new_mail()), Ok(2));
+    assert_eq!(offer_checked(&c, "a", &new_mail()), Ok(0));
+    assert_eq!(triggers::get(&c, "a").unwrap().pending[0].text, "private");
+    assert!(triggers::get(&c, &t.id).unwrap().pending[0].text.is_empty());
+}
+
+// Independent of the write fault: target a particular read, including the
+// last authorization under the trigger lock after another watch has queued.
+thread_local! {
+    pub(crate) static FAIL_WATCH_SYNC_ON: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn before_watch_sync() -> io::Result<()> {
+    let n = FAIL_WATCH_SYNC_ON.get();
+    if n > 0 {
+        FAIL_WATCH_SYNC_ON.set(n - 1);
+        if n == 1 {
+            return Err(io::Error::other("injected watch directory sync failure"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mail_cursor_retries_a_partial_offer_after_the_locked_check_fails() {
+    use crate::triggers_mail::{mail_scope, offer_checked};
+    let (_dir, c, _p, t) = accepted();
+    let mut ordinary = t.clone();
+    ordinary.id = "ordinary".into();
+    ordinary.by = "person".into();
+    ordinary.watch_plan = None;
+    triggers::try_change(&c, |s| s.triggers.insert(0, ordinary)).unwrap();
+    let mail = new_mail();
+    assert_eq!(mail_scope(&c, "a"), Ok((true, true)));
+    FAIL_WATCH_SYNC_ON.set(2); // offer succeeds, enqueue fails
+    let error = offer_checked(&c, "a", &mail).unwrap_err();
+    assert_eq!(FAIL_WATCH_SYNC_ON.get(), 0);
+    assert_eq!(error, triggers::storage_error(io::Error::other("unavailable")));
+    assert_eq!(triggers::get(&c, "ordinary").unwrap().events_total, 1);
+    assert_eq!(triggers::get(&c, &t.id).unwrap(), t);
+    assert_eq!(offer_checked(&c, "a", &mail), Ok(1));
+    assert_eq!(offer_checked(&c, "a", &mail), Ok(0));
+    for row in triggers::load(&c).triggers {
+        assert_eq!((row.events_total, row.pending.len()), (1, 1));
+    }
+}
+
+#[test]
+fn mail_cursor_ignores_disabled_watches_and_respects_revoked_access() {
+    use crate::triggers_mail::{mail_scope, offer_checked};
+    let (dir, c, _p, t) = accepted();
+    crate::mailbox::of(&c).write(&[]).unwrap();
+    assert_eq!(mail_scope(&c, "a"), Ok((false, false)));
+    assert_eq!(offer_checked(&c, "a", &new_mail()), Ok(0));
+    assert!(triggers::get(&c, &t.id).unwrap().pending.is_empty());
+
+    let account: Dict = serde_json::from_value(json!({"id":"a","agents":["vie"]})).unwrap();
+    crate::mailbox::of(&c).write(&[account]).unwrap();
+    triggers::try_change(&c, |s| {
+        s.triggers[0].enabled = false;
+        s.triggers.push(Trigger {
+            id: "replies".into(), by: triggers::REPLIES.into(), watch_plan: None, ..t
+        });
+    }).unwrap();
+    std::fs::write(dir.path().join("plans.json"), "{").unwrap();
+    assert_eq!(mail_scope(&c, "a"), Ok((true, false)));
+    std::fs::remove_file(dir.path().join("triggers.json")).unwrap();
+    assert!(offer_checked(&c, "a", &new_mail()).is_err());
+    assert_eq!(mail_scope(&c, "a"), Ok((false, false))); // rules alone need no registry
+}

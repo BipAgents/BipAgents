@@ -222,10 +222,8 @@ pub async fn look_at(config: &Config, account: AccountId) -> Result<usize, Strin
     if !crate::threads::lab::automation::open(config) {
         return Ok(0);
     }
-    if new.is_empty() || !crate::threads::lab::enabled() {
-        save(config, account, Some(&cursor));
-    }
     if new.is_empty() {
+        save(config, account, Some(&cursor));
         return Ok(0);
     }
     let key = outlook::mailbox_key(account);
@@ -243,6 +241,11 @@ pub async fn look_at(config: &Config, account: AccountId) -> Result<usize, Strin
             tokio::task::spawn_blocking(move || crate::triggers_mail::offer_checked(&c, &k, &event))
                 .await.map_err(|err| err.to_string())??;
         }
+    }
+    // Keep the ordinary checkpoint before rules, but only after every
+    // offer has succeeded. On error both modes retry the same Graph ids.
+    if !crate::threads::lab::enabled() {
+        save(config, account, Some(&cursor));
     }
     if !crate::threads::lab::automation::open(config) {
         return Ok(0);
