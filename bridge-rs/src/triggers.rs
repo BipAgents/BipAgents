@@ -243,6 +243,9 @@ pub struct Trigger {
     pub kind: String,
     pub enabled: bool,
     pub mail: Option<MailFilter>,
+    /// Rotated with the mailbox in the same registry write. None keeps pre-switch delivery keys valid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mail_epoch: Option<String>,
     /// The link's secret (kind `link`).
     pub token: String,
     pub budget_tokens: i64,
@@ -912,6 +915,21 @@ pub fn update(config: &Config, id: &str, f: &Fields) -> Result<Trigger, String> 
         if !replies_watch(&t) {
             apply(config, &mut t, f)?;
         }
+        if t.kind == MAIL && t.mail.as_ref().map(|m| &m.account) != slot.mail.as_ref().map(|m| &m.account) {
+            // Pausing explicitly discards the queue. An ordinary edit must never silently discard or move it.
+            if is_running(id) {
+                return Err("mailbox busy: wait for the current run to finish".into());
+            }
+            if !slot.pending.is_empty() && f.enabled != Some(false) {
+                return Err("mailbox busy: wait for pending messages or pause the routine to discard them".into());
+            }
+            // A new epoch even on A -> B -> A. Keep the trigger's rate limits and history.
+            t.mail_epoch = Some(py::token_hex(16));
+            t.seen.clear();
+            t.dropped = 0;
+            t.session.clear();
+            t.session_day.clear();
+        }
         if let Some(on) = f.enabled {
             t.enabled = on;
             if on {
@@ -1157,7 +1175,7 @@ fn active(t: &Trigger) -> bool {
 
 fn same_source(t: &Trigger, prior: &Trigger) -> bool {
     t.id == prior.id && t.agent == prior.agent && t.kind == prior.kind && t.by == prior.by
-        && t.mail == prior.mail && t.token == prior.token
+        && t.mail == prior.mail && t.mail_epoch == prior.mail_epoch && t.token == prior.token
 }
 
 fn authorized(config: &Config, t: &Trigger) -> bool {
@@ -1172,11 +1190,21 @@ fn source_allowed(config: &Config, t: &Trigger) -> bool {
     }
 }
 
+// Both normal and stopped deliveries use the producer from the claimed snapshot.
+// Generated trigger ids and epochs are hex (with a leading g for ids), never containing @ or :.
+fn alert_producer(t: &Trigger) -> String {
+    match &t.mail_epoch {
+        Some(epoch) => format!("{}@{epoch}", t.id),
+        None => t.id.clone(),
+    }
+}
+
 // A published alert already has a producer. A missing file proves nothing
 // about its deletion, whereas a readable registry can revoke it.
-pub(crate) fn alert_allowed(config: &Config, agent: &str, id: &str) -> io::Result<bool> {
+pub(crate) fn alert_allowed(config: &Config, agent: &str, producer: &str) -> io::Result<bool> {
+    let (id, epoch) = producer.split_once('@').map_or((producer, None), |(id, e)| (id, Some(e)));
     Ok(existing(config)?.triggers.iter().find(|t| t.id == id)
-        .is_some_and(|t| t.agent == agent && authorized(config, t)))
+        .is_some_and(|t| t.mail_epoch.as_deref() == epoch && t.agent == agent && authorized(config, t)))
 }
 
 pub(crate) fn still_allowed(config: &Config, agent: &AgentConfig, prior: &Trigger) -> bool {
@@ -1247,7 +1275,7 @@ fn put_back(config: &Config, prior: &Trigger, events: &[Event], dropped: u64, wh
 // A later arrival can extend the batch, but cannot change the claimed prefix.
 fn claim(config: &Config, prior: &Trigger, events: &[Event]) -> io::Result<bool> {
     try_change(config, |store| {
-        let Some(slot) = store.triggers.iter_mut().find(|t| same_source(t, prior) && active(t)) else {
+        let Some(slot) = store.triggers.iter_mut().find(|t| same_source(t, prior) && authorized(config, t)) else {
             return false;
         };
         if events.is_empty() || !slot.pending.starts_with(events) || slot.dropped != prior.dropped {
@@ -1324,7 +1352,8 @@ pub async fn fire(state: &AppState, id: &str) {
     let ok = turn.status == "completed" || turn.status == "gone";
     let silent = crate::background_turn::is_silent(&turn.text);
     let mut message = if !ok { format!("ended {}", turn.status) } else if silent { "silent".into() } else { "sent".into() };
-    if !ok && pipeline.tell_stopped(&agent, &turn, &t.name, &format!("trigger:{id}")).await {
+    let key = format!("trigger:{}", alert_producer(&t));
+    if !ok && pipeline.tell_stopped(&agent, &turn, &t.name, &key).await {
         message.push_str(", told");   // the brake stopped it: its plain line, never silence
     }
     if ok && !silent {
@@ -1332,7 +1361,7 @@ pub async fn fire(state: &AppState, id: &str) {
         let delivery = Delivery {
             agent: agent.clone(),
             session: turn.session.clone(),
-            key: format!("trigger:{id}:{}", turn.run_id),
+            key: format!("{key}:{}", turn.run_id),
             title: t.name.clone(),
             text: turn.text.clone(),
             as_written: true,

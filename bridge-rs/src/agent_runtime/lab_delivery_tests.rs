@@ -1094,7 +1094,7 @@ async fn lab_delivery_trigger_alert_waits_for_readable_registry() {
     use crate::{background_turn::{lab_delivery::resume, Delivery}, outbox::OutboxService, triggers, tts::TtsService};
     use std::fs;
     assert_eq!(std::env::var("BIPAGENTS_LAB_REFONTE").as_deref(), Ok("1"));
-    for case in ["allowed", "deleted", "disabled", "owner", "awaiting", "expired", "mailbox"] {
+    for case in ["allowed", "deleted", "disabled", "owner", "awaiting", "expired", "mailbox", "reassigned"] {
         let place = ReplyPlace::new().await;
         place.config.update(|cfg| cfg.outbox.audio_max_chars = 0);
         let (mut pipe, store, _threads) = place.delivery().await;
@@ -1103,9 +1103,22 @@ async fn lab_delivery_trigger_alert_waits_for_readable_registry() {
             place.config.clone(), store.clone(), Arc::new(tts), pipe.push.clone().unwrap(),
         )));
         let cfg = place.config.get();
-        let fields = triggers::Fields {
+        let grant = |allow_a: bool| {
+            let agents = if allow_a { vec!["bip"] } else { vec![] };
+            let accounts: Vec<crate::Dict> = serde_json::from_value(json!([
+                {"id":"a", "agents":agents}, {"id":"b", "agents":["bip"]}
+            ])).unwrap();
+            crate::mailbox::of(&cfg).write(&accounts).unwrap();
+        };
+        let mut fields = triggers::Fields {
             name: Some("Courses".into()), kind: Some("link".into()), prompt: Some("Note.".into()), ..Default::default()
         };
+        if case == "reassigned" {
+            grant(true);
+            fields.kind = Some("mail".into());
+            fields.mail = Some(triggers::MailFilter { account: "a".into(), ..Default::default() });
+            assert!(triggers::reads_mailbox(&cfg, "bip", "a"));
+        }
         let trigger = triggers::create(&cfg, "bip", &fields, "person").unwrap();
         let path = std::path::PathBuf::from(cfg.data_dir()).join("triggers.json");
         let saved = fs::read(&path).unwrap();
@@ -1148,7 +1161,7 @@ async fn lab_delivery_trigger_alert_waits_for_readable_registry() {
         let mut recovered: Value = serde_json::from_slice(&saved).unwrap();
         let t = &mut recovered["triggers"][0];
         match case {
-            "allowed" => {}
+            "allowed" | "reassigned" => {}
             "deleted" => recovered["triggers"] = json!([]),
             "owner" => t["agent"] = json!("other"),
             "disabled" => t["enabled"] = json!(false),
@@ -1161,6 +1174,14 @@ async fn lab_delivery_trigger_alert_waits_for_readable_registry() {
             _ => unreachable!(),
         }
         fs::write(&path, serde_json::to_vec(&recovered).unwrap()).unwrap();
+        if case == "reassigned" {
+            let edit = triggers::Fields {
+                mail: Some(triggers::MailFilter { account: "b".into(), ..Default::default() }), ..Default::default()
+            };
+            triggers::update(&cfg, &trigger.id, &edit).unwrap();
+            grant(false);
+            assert!(!triggers::reads_mailbox(&cfg, "bip", "a") && triggers::reads_mailbox(&cfg, "bip", "b"));
+        }
         for sql in [
             "UPDATE lab_migration SET phase='maintenance'",
             "UPDATE lab_migration SET phase='active',generation=generation+1",
@@ -1173,6 +1194,11 @@ async fn lab_delivery_trigger_alert_waits_for_readable_registry() {
         let (a, b) = tokio::join!(resume(&pipe, &place.agent), resume(&pipe, &place.agent));
         a.unwrap();
         b.unwrap();
+        if case == "reassigned" {
+            let after = store.run(receipt, vec![]).await.unwrap();
+            assert_eq!(after[0]["push"], "skipped:invalid");
+            assert_eq!(after[0]["claimed"], 0);
+        }
         fs::write(&path, saved).unwrap();
         resume(&pipe, &place.agent).await.unwrap();
         let allowed = case == "allowed";

@@ -175,6 +175,156 @@ fn a_failed_or_revoked_retry_cannot_report_requeue() {
     assert!(get(&c, &t.id).unwrap().pending.is_empty());
 }
 
+mod mailbox_change {
+    use super::*;
+
+    fn grant(c: &Config, allow_a: bool) {
+        let agents = if allow_a { vec!["vie"] } else { vec![] };
+        let accounts: Vec<Dict> = serde_json::from_value(json!([
+            {"id":"a", "agents":agents}, {"id":"b", "agents":["vie"]}
+        ])).unwrap();
+        crate::mailbox::of(c).write(&accounts).unwrap();
+    }
+
+    fn mailbox(account: &str) -> Fields {
+        Fields { mail: Some(MailFilter { account: account.into(), ..Default::default() }), ..Default::default() }
+    }
+
+    fn watch(c: &Config, by: &str) -> Trigger {
+        let fields = Fields {
+            name: Some("Note".into()), kind: Some(MAIL.into()), prompt: Some("Note.".into()), ..mailbox("a")
+        };
+        create(c, "vie", &fields, by).unwrap()
+    }
+
+    fn message(account: &str) -> Event {
+        Event {
+            kind: MAIL.into(), message_id: "<same@example.org>".into(), mail_ref: format!("{account}|INBOX|1"),
+            text: format!("private {account}"), ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pending_mail_cannot_follow_an_edit_even_if_both_boxes_are_readable() {
+        let (_dir, c) = fixture();
+        grant(&c, true);
+        let t = watch(&c, "person");
+        let plan = watch(&c, crate::plans::MAKER);
+        let replies = watch(&c, REPLIES);
+        let link = add(&c, "person").unwrap();
+        assert_eq!(enqueue_checked(&c, &t.id, message("a"), Some(&t)), Ok(true));
+        let before = fs::read(path(&c)).unwrap();
+        for enabled in [None, Some(true)] {
+            let edit = Fields { enabled, name: Some("partial".into()), ..mailbox(" b ") };
+            assert!(update(&c, &t.id, &edit).unwrap_err().contains("mailbox busy"));
+            assert_eq!(fs::read(path(&c)).unwrap(), before);
+        }
+        let mut edit = mailbox(" ");
+        edit.mail.as_mut().unwrap().words = "important".into();
+        let same = update(&c, &t.id, &edit).unwrap();
+        assert_eq!(same.pending[0].mail_ref, "a|INBOX|1");
+        assert_eq!(same.mail.as_ref().unwrap().words, "important");
+        assert!(alert_allowed(&c, "vie", &t.id).unwrap());
+        grant(&c, false);
+        assert!(reads_mailbox(&c, "vie", "b"));
+        assert!(!claim(&c, &same, &same.pending).unwrap());
+        assert!(!alert_allowed(&c, "vie", &t.id).unwrap());
+        assert_eq!(get(&c, &t.id).unwrap(), same);
+        assert_eq!(get(&c, &plan.id).unwrap(), plan);
+        assert_eq!(get(&c, &replies.id).unwrap(), replies);
+        assert_eq!(get(&c, &link.id).unwrap(), link);
+        assert!(alert_allowed(&c, "vie", &link.id).unwrap());
+    }
+
+    #[test]
+    fn an_already_claimed_alert_cannot_borrow_b_after_a_is_revoked() {
+        let (_dir, c) = fixture();
+        grant(&c, true);
+        let t = watch(&c, "person");
+        assert_eq!(crate::triggers_mail::offer_checked(&c, "a", &message("a")), Ok(1));
+        let a = get(&c, &t.id).unwrap();
+        assert!(claim(&c, &a, &a.pending).unwrap());
+        assert!(alert_allowed(&c, "vie", &a.id).unwrap());
+        let b = update(&c, &a.id, &mailbox("b")).unwrap();
+        grant(&c, false);
+        assert!(reads_mailbox(&c, "vie", "b") && !reads_mailbox(&c, "vie", "a"));
+        assert_eq!(mailbox_gone(&c, "a"), 0);
+        FAIL_READ.set(true);
+        assert!(alert_allowed(&c, "vie", &a.id).is_err());
+        assert!(!alert_allowed(&c, "vie", &a.id).unwrap());
+        assert_eq!(b.id, a.id);
+        assert_eq!(crate::triggers_mail::offer_checked(&c, "b", &message("b")), Ok(1));
+        let now = get(&c, &b.id).unwrap();
+        assert_eq!(now.pending.len(), 1);
+        assert_eq!(now.pending[0].text, "private b");
+        assert!(claim(&c, &now, &now.pending).unwrap());
+    }
+
+    #[test]
+    fn switch_waits_for_the_running_turn_and_changes_session_with_the_mailbox() {
+        let (_dir, c) = fixture();
+        grant(&c, true);
+        let t = watch(&c, "person");
+        try_change(&c, |store| {
+            let slot = &mut store.triggers[0];
+            slot.session = "old".into();
+            slot.session_day = "today".into();
+            slot.fired.push(12.0);
+            slot.dropped = 2;
+        }).unwrap();
+        let before = fs::read(path(&c)).unwrap();
+        assert!(RUNNING.lock().unwrap().insert(t.id.clone()));
+        let running = Running(t.id.clone());
+        assert!(update(&c, &t.id, &mailbox("b")).is_err());
+        drop(running);
+        assert_eq!(fs::read(path(&c)).unwrap(), before);
+        crate::profile_files::FAIL_FOLDER_SYNC.set(true);
+        assert_eq!(update(&c, &t.id, &mailbox("b")).unwrap_err(), UNCERTAIN);
+        let visible = get(&c, &t.id).unwrap();
+        assert_eq!(visible.mail.as_ref().unwrap().account, "b");
+        assert!(visible.session.is_empty() && visible.session_day.is_empty());
+        assert_eq!(visible.dropped, 0);
+        assert_eq!(visible.fired, [12.0]);
+        assert!(!alert_allowed(&c, "vie", &t.id).unwrap());
+    }
+
+    #[test]
+    fn return_to_a_does_not_restore_old_claims_retries_or_alerts() {
+        let (_dir, c) = fixture();
+        grant(&c, true);
+        let t = watch(&c, "person");
+        let mut event = message("a");
+        event.id = "same".into();
+        event.at = 1.0;
+        enqueue(&c, &t.id, event.clone()).unwrap();
+        let a = get(&c, &t.id).unwrap();
+        let pause = Fields { enabled: Some(false), ..mailbox("b") };
+        crate::profile_files::FAIL_FILE_SYNC.set(true);
+        let before = fs::read(path(&c)).unwrap();
+        assert_eq!(update(&c, &t.id, &pause).unwrap_err(), UNAVAILABLE);
+        assert_eq!(fs::read(path(&c)).unwrap(), before);
+        let paused = update(&c, &t.id, &pause).unwrap();
+        assert!(paused.pending.is_empty() && paused.seen.is_empty() && !paused.enabled);
+        let resume = Fields { enabled: Some(true), ..Default::default() };
+        let b = update(&c, &t.id, &resume).unwrap();
+        let b_key = alert_producer(&b);
+        assert!(alert_allowed(&c, "vie", &b_key).unwrap());
+        assert!(!alert_allowed(&c, "vie", &a.id).unwrap());
+        assert!(enqueue_checked(&c, &t.id, event.clone(), Some(&a)).is_err());
+        let current = update(&c, &t.id, &mailbox("a")).unwrap();
+        assert!(!alert_allowed(&c, "vie", &b_key).unwrap());
+        assert!(!alert_allowed(&c, "vie", &a.id).unwrap());
+        assert!(alert_allowed(&c, "vie", &alert_producer(&current)).unwrap());
+        assert!(!still_allowed(&c, c.agent(Some("vie")).unwrap(), &a));
+        assert!(put_back(&c, &a, &a.pending, 0, "offline").is_none());
+        assert_eq!(enqueue_checked(&c, &t.id, event, Some(&current)), Ok(true));
+        let fresh = get(&c, &t.id).unwrap();
+        assert_eq!(fresh.pending, a.pending);
+        assert!(!claim(&c, &a, &a.pending).unwrap());
+        assert!(claim(&c, &fresh, &fresh.pending).unwrap());
+    }
+}
+
 #[test]
 fn revoked_mailbox_never_reactivates_by_card_or_patch() {
     let (_dir, c) = fixture();
