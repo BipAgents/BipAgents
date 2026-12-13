@@ -360,11 +360,13 @@ impl std::fmt::Display for AttachmentFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("attachment refused") }
 }
 
-async fn publish(p: &Pipeline, agent: &AgentConfig, key: &str) -> Result<()> {
+async fn publish(p: &Pipeline, agent: &AgentConfig, key: &str, recovering: bool) -> Result<()> {
     let Some(mut pending) = prepare(p, agent, key).await? else { return Ok(()) };
     ensure!(private(p, agent), "delivery scope changed");
     let mut reply = None;
+    let mut recovered_row = false;
     if native_routine(key, pending.run.as_deref()) {
+        recovered_row = recovering;
         ensure!(!pending.writing && !pending.payload.as_written && pending.source.is_some(), "invalid routine receipt");
     } else if let (Some(run), Some(session)) = (&pending.run, &pending.session) {
         if pending.writing || pending.payload.as_written {
@@ -377,6 +379,7 @@ async fn publish(p: &Pipeline, agent: &AgentConfig, key: &str) -> Result<()> {
                 Ok(found) => found,
             };
             if let Some((uid, words)) = found {
+                recovered_row = recovering;
                 if super::is_silent(&words) {
                     // If the brief was lost before ready, keep just the subject
                     // and files. Never show the fallback or the reason for silence.
@@ -393,7 +396,7 @@ async fn publish(p: &Pipeline, agent: &AgentConfig, key: &str) -> Result<()> {
     }
     let pending = std::sync::Arc::new(pending);
     for attempt in 0..=2 {
-        let result = commit(p, agent, key, pending.clone(), reply.clone(), attempt == 2).await;
+        let result = commit(p, agent, key, pending.clone(), reply.clone(), attempt == 2, recovered_row).await;
         match result {
             Err(err) if err.is::<AttachmentFailure>() && attempt < 2 => {
                 if attempt == 0 {
@@ -438,7 +441,7 @@ fn bound_routine(
 
 async fn commit(
     p: &Pipeline, agent: &AgentConfig, key: &str, work: std::sync::Arc<Pending>,
-    reply: Option<String>, files_only: bool,
+    reply: Option<String>, files_only: bool, recovered_row: bool,
 ) -> Result<()> {
     let outbox = p.outbox.clone().context("missing outbox")?;
     let push = outbox.push.clone();
@@ -475,6 +478,13 @@ async fn commit(
                 None => false,
             };
             ensure!(valid, "routine receipt changed");
+        }
+        // A live turn reported a successful FULL commit. A recovered row may
+        // instead be from an old NORMAL writer, or a valid frame left in the
+        // OS cache after xSync failed. Visibility alone is insufficient.
+        if recovered_row {
+            let (root, _) = crate::agent_runtime::profile::resolve_profile_dir(&pipe.config.get(), &owner);
+            StateDb::sync_recovered(&root)?;
         }
         let context = push.context(name);
         let mut spoken = None;
@@ -794,7 +804,7 @@ pub(crate) async fn finish_report(
     if lab::writable(store(p)?).await.ok() != Some(generation) {
         return Ok("not delivered");
     }
-    if let Err(err) = publish(p, agent, &key).await {
+    if let Err(err) = publish(p, agent, &key, false).await {
         tracing::warn!(routine=%r.id, error=%err, "routine report pending");
         return Ok("not delivered");
     }
@@ -847,7 +857,7 @@ pub(super) async fn deliver(p: &Pipeline, d: &Delivery, source: Option<&str>) ->
         }
     }
     stage(p, &visible, source, false, None).await?;
-    publish(p, &d.agent, &d.key).await?;
+    publish(p, &d.agent, &d.key, false).await?;
     Ok(Some(true))
 }
 
@@ -871,7 +881,7 @@ pub(crate) async fn replay(p: &Pipeline, agent: &AgentConfig, key: &str) -> Resu
     if !exists(p, &agent.name, key).await? {
         return Ok(false);
     }
-    publish(p, agent, key).await?;
+    publish(p, agent, key, true).await?;
     Ok(true)
 }
 
@@ -906,7 +916,7 @@ pub(crate) async fn resume(p: &Pipeline, agent: &AgentConfig) -> Result<()> {
         let Ok(_guard) = tokio::time::timeout(std::time::Duration::from_millis(10), lab::gate(&gate)).await else {
             continue;
         };
-        if let Err(err) = publish(p, agent, key).await {
+        if let Err(err) = publish(p, agent, key, true).await {
             tracing::warn!(agent=%agent.name,error=%err,"delivery pending");
         }
     }

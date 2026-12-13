@@ -411,7 +411,9 @@ impl StateDb {
         let conn = db.conn()?;
         conn.execute_batch(SCHEMA_SQL)?;
         Self::ensure_legacy_columns(&conn)?;
-        crate::threads::lab_clock::profile(&conn)?;
+        if durable {
+            crate::threads::lab_clock::profile(&conn)?;
+        }
         Ok(db)
     }
 
@@ -1062,6 +1064,32 @@ impl StateDb {
         Ok(rows.next()?.is_none().then_some(result))
     }
 
+    /// Recovery only. No CREATE, schema initialization, or change of journal
+    /// mode. PASSIVE may return success with pages still outstanding, e.g.
+    /// behind an old reader. In that case leave the bridge receipt pending.
+    pub(crate) fn sync_recovered(root: &Path) -> anyhow::Result<()> {
+        anyhow::ensure!(crate::threads::lab::enabled() && !crate::profile_files::hands_off(root));
+        let path = root.join("state.db");
+        let known = |db: &Connection| -> anyhow::Result<()> {
+            let version: i64 = db.query_row(
+                "SELECT max((SELECT user_version FROM pragma_user_version), (SELECT max(version) FROM schema_version))",
+                [],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(version <= MAX_KNOWN_HERMES_SCHEMA_VERSION, "unknown profile schema");
+            Ok(())
+        };
+        known(&Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?)?;
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        known(&db)?;
+        crate::store::durable_writer(&db)?;
+        let (busy, pages, copied): (i64, i64, i64) = db.query_row(
+            "PRAGMA wal_checkpoint(PASSIVE)", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        anyhow::ensure!(busy == 0 && pages >= 0 && copied == pages, "profile checkpoint incomplete");
+        Ok(())
+    }
+
     /// Alert recovery may only read the reply bound to the journal's exact run.
     pub(crate) fn read_bound_reply(
         profile: &Path,
@@ -1540,4 +1568,25 @@ mod durability_tests {
         crate::profile_files::set_hands_off(Some(personal.path().to_owned()));
         assert_eq!(level(&StateDb::open(personal.path()).unwrap().conn().unwrap()), 1);
     }
+}
+
+#[test]
+#[ignore = "requires BIPAGENTS_LAB_REFONTE=1"]
+fn durability_checkpoint_waits_for_reader_and_rejects_unknown_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert!(StateDb::sync_recovered(root).is_err());
+    assert!(!root.join("state.db").exists());
+    let db = StateDb::open(root).unwrap();
+    let reader = db.conn().unwrap();
+    reader.execute_batch("BEGIN; SELECT count(*) FROM messages;").unwrap();
+    db.ensure_session("s", "bip", None).unwrap();
+    let uid = StateDb::reply_uid("bip", "s", "r");
+    db.append_reply("s", uid.clone(), "Train", None, None, None).unwrap();
+    assert!(StateDb::sync_recovered(root).is_err());
+    reader.execute_batch("ROLLBACK").unwrap();
+    StateDb::sync_recovered(root).unwrap();
+    assert_eq!(StateDb::read_reply(root, "s", &uid).unwrap().as_deref(), Some("Train"));
+    reader.execute_batch("PRAGMA user_version=99999").unwrap();
+    assert!(StateDb::sync_recovered(root).is_err());
 }
