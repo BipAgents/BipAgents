@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::agents_admin::lab_profile::StateFile;
+use crate::agents_admin::lab_profile::{ProfileAccess, StateFile};
 use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -436,9 +436,14 @@ impl StateDb {
         let path = profile_dir.join("state.db");
         let file = file.map(Arc::new);
         let unknown_schema_version = if let Some(pin) = &file {
-            let reader = pin.reader().map_err(Self::profile_error)?;
-            let version = Self::schema_version(&reader, false)?;
-            (version > MAX_KNOWN_HERMES_SCHEMA_VERSION).then_some(version)
+            match pin.initial_writer().map_err(Self::profile_error)? {
+                ProfileAccess::Writer(conn) => {
+                    Self::prepare_writer(&conn)?;
+                    Self::initialize_schema(&conn, true)?;
+                    None
+                }
+                ProfileAccess::Future(version) => Some(version),
+            }
         } else if path.is_file() {
             Self::detect_unknown_schema_version(&path)
         } else {
@@ -448,9 +453,9 @@ impl StateDb {
             path, file, read_only: unknown_schema_version.is_some(), unknown_schema_version,
             warned_model_usage: Arc::default(), live_notes: None,
         };
-        if !db.read_only {
+        if db.file.is_none() && !db.read_only {
             let conn = db.conn()?;
-            Self::initialize_schema(&conn, db.file.is_some())?;
+            Self::initialize_schema(&conn, false)?;
         }
         Ok(db)
     }
@@ -610,6 +615,11 @@ impl StateDb {
         &self.path
     }
 
+    fn prepare_writer(conn: &Connection) -> rusqlite::Result<()> {
+        conn.busy_timeout(Duration::from_secs(5))?;
+        Self::configure_profile_writer(conn)
+    }
+
     // Never register this session in scratch.json or delete it from the profile.
     // The last run-local handle drops its entire transcript, even on cancellation.
     pub(super) fn into_live_notes(mut self, id: &str, profile: &str, model: &str) -> rusqlite::Result<Self> {
@@ -646,8 +656,7 @@ impl StateDb {
         }
         if let Some(file) = &self.file {
             let conn = file.writer(false).map_err(Self::profile_error)?;
-            conn.busy_timeout(Duration::from_secs(5))?;
-            Self::configure_profile_writer(&conn)?;
+            Self::prepare_writer(&conn)?;
             return Ok(conn);
         }
         let conn = Connection::open(&self.path)?;

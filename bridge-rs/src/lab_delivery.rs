@@ -18,7 +18,7 @@ use rusqlite::{params, params_from_iter, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Payload {
     title: String,
     text: String,
@@ -45,6 +45,7 @@ impl From<&Delivery> for Payload {
     }
 }
 
+#[derive(Clone)]
 struct Pending {
     thread: String,
     session: Option<String>,
@@ -135,6 +136,22 @@ fn profile_active(p: &Pipeline, agent: &AgentConfig, generation: i64) -> Result<
     let root = delivery_root(&p.config.get(), agent)?;
     let db = StateFile::pin(&root, false)?.reader()?;
     check_generation(&db, generation)
+}
+
+// A terminal row and the generation authorizing it must come from the same
+// checked file. Open afresh for every attempt, including the alert claim.
+fn with_active_profile<T>(
+    p: &Pipeline, agent: &AgentConfig, generation: i64,
+    read: impl FnOnce(&rusqlite::Connection) -> Result<T>,
+) -> Result<T> {
+    let root = delivery_root(&p.config.get(), agent)?;
+    let file = StateFile::pin(&root, false)?;
+    file.read_verified(|db| {
+        check_generation(db, generation)?;
+        let result = read(db)?;
+        ensure!(private(p, agent) && delivery_root(&p.config.get(), agent)? == root, "delivery scope changed");
+        Ok(result)
+    })
 }
 
 fn check_generation(db: &rusqlite::Connection, generation: i64) -> Result<()> {
@@ -314,12 +331,14 @@ async fn prepare(p: &Pipeline, agent: &AgentConfig, key: &str) -> Result<Option<
         if work.writing && key.starts_with("routine:") {
             ensure!(lab::enabled() && native_routine(&key, work.run.as_deref()), "invalid routine attempt");
             active(tx, work.generation)?;
-            profile_active(&pipe, &owner, work.generation)?;
             target(tx, name, &work.thread, work.session.as_deref())?;
             let run = work.run.as_deref().context("missing routine attempt")?;
             let data = &mut work.payload;
             ensure!(!data.as_written && !data.seen && data.text.is_empty(), "invalid routine reservation");
-            match bound_routine(tx, &pipe, &owner, &key, run, None)? {
+            let proof = with_active_profile(&pipe, &owner, work.generation, |db| {
+                bound_routine(tx, &pipe, &owner, &key, run, db)
+            })?;
+            match proof {
                 Some(RoutineProof::Finished(RoutineResult::Reply(words))) if data.notify => data.text = words,
                 Some(RoutineProof::Finished(RoutineResult::Silent)) if !data.notify && !data.files.is_empty() => {}
                 Some(RoutineProof::Finished(RoutineResult::Files)) if data.notify && !data.files.is_empty() => {}
@@ -371,60 +390,58 @@ impl std::fmt::Display for AttachmentFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("attachment refused") }
 }
 
-enum Recovery {
+enum Proof {
+    Live,
     Routine,
     Answer { uid: String, words: String },
 }
 
+fn bind_answer(work: &mut std::sync::Arc<Pending>, uid: &str, words: String) -> Option<String> {
+    if super::is_silent(&words) {
+        // Never show the fallback or the reason for silence.
+        let work = std::sync::Arc::make_mut(work);
+        work.payload.notify = false;
+        work.payload.text = work.payload.title.clone();
+        None
+    } else {
+        if work.writing {
+            std::sync::Arc::make_mut(work).payload.text = if code_word_in(&words) { without_code_word(&words) } else { words };
+        }
+        Some(format!("m_{uid}"))
+    }
+}
+
 async fn publish(p: &Pipeline, agent: &AgentConfig, key: &str, recovering: bool) -> Result<()> {
-    let Some(mut pending) = prepare(p, agent, key).await? else { return Ok(()) };
+    let Some(pending) = prepare(p, agent, key).await? else { return Ok(()) };
+    let mut pending = std::sync::Arc::new(pending);
     ensure!(private(p, agent), "delivery scope changed");
     let mut reply = None;
-    let mut recovery = None;
+    let mut proof = None;
     if native_routine(key, pending.run.as_deref()) {
-        recovery = recovering.then(|| std::sync::Arc::new(Recovery::Routine));
+        proof = recovering.then(|| std::sync::Arc::new(Proof::Routine));
         ensure!(!pending.writing && !pending.payload.as_written && pending.source.is_some(), "invalid routine receipt");
     } else if let (Some(run), Some(session)) = (&pending.run, &pending.session) {
         if pending.writing || pending.payload.as_written {
-            let rt = p.hermes.rust_runtime().context("missing native runtime")?;
-            let found = if recovering {
+            p.hermes.rust_runtime().context("missing native runtime")?;
+            if recovering {
                 let root = delivery_root(&p.config.get(), agent)?;
                 let uid = StateDb::reply_uid(&agent.name, session, run);
                 let session = session.clone();
-                tokio::task::spawn_blocking(move || -> Result<_> {
+                let found = tokio::task::spawn_blocking(move || -> Result<_> {
                     let db = StateFile::pin(&root, false)?.reader()?;
                     Ok(StateDb::read_reply_on(&db, &session, &uid)?.map(|words| (uid, words)))
-                }).await??
+                }).await??;
+                if let Some((uid, words)) = found {
+                    reply = bind_answer(&mut pending, &uid, words.clone());
+                    proof = Some(std::sync::Arc::new(Proof::Answer { uid, words }));
+                }
             } else {
-                match rt.stored_reply(agent, session, run).await {
-                    Err(_) => rt.stored_reply(agent, session, run).await.unwrap_or_else(|err| {
-                        tracing::warn!(agent=%agent.name,error=%err,"native reply unreadable, keeping result in outbox");
-                        None
-                    }),
-                    Ok(found) => found,
-                }
-            };
-            if let Some((uid, words)) = found {
-                if recovering {
-                    recovery = Some(std::sync::Arc::new(Recovery::Answer { uid: uid.clone(), words: words.clone() }));
-                }
-                if super::is_silent(&words) {
-                    // If the brief was lost before ready, keep just the subject
-                    // and files. Never show the fallback or the reason for silence.
-                    pending.payload.notify = false;
-                    pending.payload.text = pending.payload.title.clone();
-                } else {
-                    reply = Some(format!("m_{uid}"));
-                    if pending.writing {
-                        pending.payload.text = if code_word_in(&words) { without_code_word(&words) } else { words };
-                    }
-                }
+                proof = Some(std::sync::Arc::new(Proof::Live));
             }
         }
     }
-    let pending = std::sync::Arc::new(pending);
     for attempt in 0..=2 {
-        let result = commit(p, agent, key, pending.clone(), reply.clone(), attempt == 2, recovery.clone()).await;
+        let result = commit(p, agent, key, pending.clone(), reply.clone(), attempt == 2, proof.clone()).await;
         match result {
             Err(err) if err.is::<AttachmentFailure>() && attempt < 2 => {
                 if attempt == 0 {
@@ -446,7 +463,7 @@ enum RoutineProof {
 // source attempt (including a cancelled/deleted answer) before any alert.
 fn bound_routine(
     tx: &Transaction<'_>, p: &Pipeline, agent: &AgentConfig, key: &str, run: &str,
-    verified: Option<&rusqlite::Connection>,
+    db: &rusqlite::Connection,
 ) -> Result<Option<RoutineProof>> {
     let id = key.strip_prefix("routine:").and_then(|s| s.split_once(':')).context("invalid work key")?.0;
     let book = routines::load(&p.config.get());
@@ -479,14 +496,6 @@ fn bound_routine(
     if crate::profile_files::hands_off(&root) {
         return Ok(None);
     }
-    let reader;
-    let db = if let Some(db) = verified {
-        db
-    } else {
-        let root = delivery_root(&p.config.get(), agent)?;
-        reader = StateFile::pin(&root, false)?.reader()?;
-        &reader
-    };
     if interrupted {
         let other: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM lab_deliveries WHERE agent=? AND work_key IN (?,?))",
@@ -498,9 +507,28 @@ fn bound_routine(
     Ok(StateDb::routine_result_on(db, &agent.name, &source, run)?.map(RoutineProof::Finished))
 }
 
+// Only a failed answer query may retry and finally fall back to the
+// outbox. Access, identity, generation and freshness errors always propagate.
+fn live_answer(p: &Pipeline, owner: &AgentConfig, work: &Pending) -> Result<Option<(String, String)>> {
+    let session = work.session.as_deref().context("missing reply session")?;
+    let run = work.run.as_deref().context("missing reply attempt")?;
+    let uid = StateDb::reply_uid(&owner.name, session, run);
+    let read = || with_active_profile(p, owner, work.generation, |db| {
+        Ok(StateDb::read_bound_reply(db, &owner.name, session, run, &uid))
+    });
+    let answer = match read()? {
+        Ok(words) => words,
+        Err(_) => read()?.unwrap_or_else(|err| {
+            tracing::warn!(agent=%owner.name,error=%err,"native reply unreadable, keeping result in outbox");
+            None
+        }),
+    };
+    Ok(answer.map(|words| (uid, words)))
+}
+
 async fn commit(
     p: &Pipeline, agent: &AgentConfig, key: &str, work: std::sync::Arc<Pending>,
-    reply: Option<String>, files_only: bool, recovery: Option<std::sync::Arc<Recovery>>,
+    reply: Option<String>, files_only: bool, proof: Option<std::sync::Arc<Proof>>,
 ) -> Result<()> {
     let outbox = p.outbox.clone().context("missing outbox")?;
     let push = outbox.push.clone();
@@ -523,19 +551,28 @@ async fn commit(
         )?, "delivery changed before publication");
         ensure!(private(&pipe, &owner), "delivery scope changed");
         active(tx, work.generation)?;
-        profile_active(&pipe, &owner, work.generation)?;
+        target(tx, name, &work.thread, work.session.as_deref())?;
+        let mut work = work;
+        let mut reply = reply;
+        let routine = native_routine(&key, work.run.as_deref());
+        if matches!(proof.as_deref(), Some(Proof::Live)) {
+            if let Some((uid, words)) = live_answer(&pipe, &owner, &work)? {
+                reply = bind_answer(&mut work, &uid, words);
+            }
+        } else if !routine || proof.is_some() {
+            profile_active(&pipe, &owner, work.generation)?;
+        }
         let thread = &work.thread;
         let session = &work.session;
-        target(tx, name, thread, session.as_deref())?;
         let data = &work.payload;
         // A live turn already committed with FULL. Recovery may instead see
         // cached frames after a failed xSync. Checkpoint and prove the exact
         // terminal row on that very same verified connection, including silence.
-        let recovered = if let Some(proof) = recovery.as_deref() {
+        let recovered = if let Some(proof @ (Proof::Routine | Proof::Answer { .. })) = proof.as_deref() {
             let root = delivery_root(&pipe.config.get(), &owner)?;
             let db = StateDb::sync_recovered(&root)?;
             check_generation(&db, work.generation)?;
-            if let Recovery::Answer { uid, words } = proof {
+            if let Proof::Answer { uid, words } = proof {
                 let session = session.as_deref().context("missing reply session")?;
                 let run = work.run.as_deref().context("missing reply attempt")?;
                 ensure!(StateDb::read_bound_reply(&db, name, session, run, uid)?.as_ref() == Some(words)
@@ -546,9 +583,14 @@ async fn commit(
         } else {
             None
         };
-        if native_routine(&key, work.run.as_deref()) {
+        if routine {
             let run = work.run.as_deref().context("missing attempt")?;
-            let valid = match bound_routine(tx, &pipe, &owner, &key, run, recovered.as_ref())? {
+            let read = |db: &rusqlite::Connection| bound_routine(tx, &pipe, &owner, &key, run, db);
+            let result = match &recovered {
+                Some(db) => read(db)?,
+                None => with_active_profile(&pipe, &owner, work.generation, read)?,
+            };
+            let valid = match result {
                 Some(RoutineProof::Finished(RoutineResult::Reply(words))) => data.text == words,
                 Some(RoutineProof::Finished(RoutineResult::Silent)) => !data.notify && !data.files.is_empty() && data.text.is_empty(),
                 Some(RoutineProof::Finished(RoutineResult::Files)) => !data.files.is_empty() && data.text.is_empty(),
@@ -702,7 +744,6 @@ fn claim_alert(
     let Some(row) = rows.next()? else { return Ok(None) };
     let generation = row.get(0)?;
     active(tx, generation)?;
-    profile_active(pipe, owner, generation)?;
     let key: String = row.get(1)?;
     let thread: String = row.get(2)?;
     let session: Option<String> = row.get(3)?;
@@ -714,21 +755,26 @@ fn claim_alert(
         && alert_allowed(pipe, owner, &key)
         && valid_target(tx, name, &thread, session.as_deref())?;
     let run: Option<String> = row.get(9)?;
-    if native_routine(&key, run.as_deref()) {
+    let routine = native_routine(&key, run.as_deref());
+    if valid && routine && kind == "boite" {
         let run = run.as_deref().context("missing attempt")?;
-        valid = valid && kind == "boite" && matches!(bound_routine(tx, pipe, owner, &key, run, None)?,
-            Some(RoutineProof::Finished(RoutineResult::Reply(_) | RoutineResult::Files) | RoutineProof::Interrupted));
-    }
-    let notice = if kind == "reply" {
-        if valid {
-            let root = delivery_root(&pipe.config.get(), owner)?;
-            let reader = StateFile::pin(&root, false)?.reader()?;
-            valid = match (&session, message.strip_prefix("m_")) {
-                (Some(s), Some(uid)) => StateDb::read_bound_reply(&reader, name, s, &reference, uid)?
+        valid = with_active_profile(pipe, owner, generation, |db| {
+            Ok(matches!(bound_routine(tx, pipe, owner, &key, run, db)?,
+                Some(RoutineProof::Finished(RoutineResult::Reply(_) | RoutineResult::Files) | RoutineProof::Interrupted)))
+        })?;
+    } else if valid && kind == "reply" && !routine {
+        valid = with_active_profile(pipe, owner, generation, |db| {
+            Ok(match (&session, message.strip_prefix("m_")) {
+                (Some(s), Some(uid)) => StateDb::read_bound_reply(db, name, s, &reference, uid)?
                     .is_some_and(|body| !super::is_silent(&body)),
                 _ => false,
-            };
-        }
+            })
+        })?;
+    } else {
+        profile_active(pipe, owner, generation)?;
+        valid = valid && !routine;
+    }
+    let notice = if kind == "reply" {
         Notice::Reply { run_id: reference, text: String::new(), session_id: session }
     } else {
         Notice::Message { outbox_id: reference, text: String::new(), session_id: session, urgent: false }
