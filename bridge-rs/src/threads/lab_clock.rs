@@ -77,6 +77,22 @@ pub(super) fn bridge(db: &Connection) -> rusqlite::Result<()> {
             if old {
                 db.execute_batch(&format!("DROP TRIGGER IF EXISTS lab_tick_{table}_{event};"))?;
             }
+            if *table == "notifications" && event == "UPDATE" {
+                // Upgrade the original observer once, inside the schema transaction.
+                // Recreating it on every restart would invalidate every schema proof.
+                let sql = include_str!("lab_read.sql").trim();
+                let installed: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger'
+                     AND name='lab_owner_tick_notifications_UPDATE' AND sql=?)",
+                    [sql],
+                    |r| r.get(0),
+                )?;
+                if !installed {
+                    db.execute_batch("DROP TRIGGER IF EXISTS lab_owner_tick_notifications_UPDATE;")?;
+                    db.execute_batch(sql)?;
+                }
+                continue;
+            }
             // Every changed owner, once each, including both ends of a move.
             // A suppressed write (RAISE IGNORE) must fail the source write too.
             db.execute_batch(&format!(
@@ -262,5 +278,43 @@ impl Stamp {
     }
     pub(super) fn history(&self) -> String {
         format!("{:?}/{}/{}", self.generation, self.bridge, self.profile)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_pure_first_reply_read_leaves_the_conversation_clock_alone() -> rusqlite::Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        let tx = db.transaction()?;
+        tx.execute_batch(crate::store::SCHEMA)?;
+        tx.execute_batch(include_str!("lab.sql"))?;
+        tx.execute_batch(include_str!("lab_dispatch.sql"))?;
+        tx.execute_batch(
+            "CREATE TRIGGER lab_owner_tick_notifications_UPDATE AFTER UPDATE ON notifications
+                          BEGIN SELECT RAISE(ABORT,'legacy observer'); END;",
+        )?;
+        bridge(&tx)?;
+        let schema = lab_history::bridge_schema(&tx, OWNER_TABLES)?;
+        assert!(schema > 0);
+        bridge(&tx)?;
+        assert_eq!(lab_history::bridge_schema(&tx, OWNER_TABLES)?, schema);
+        tx.execute_batch(
+            "INSERT INTO notifications(id,agent,type,thread_id,message_id,state,created_at)
+             VALUES('n','a','reply','t','m','open','1');
+             UPDATE notifications SET read_at='2' WHERE id='n';",
+        )?;
+        let tick = |owner: &str| {
+            tx.query_row("SELECT tick FROM lab_agent_clock WHERE agent=?", [owner], |r| r.get::<_, i64>(0))
+        };
+        assert_eq!(tick("a")?, 1);
+        tx.execute_batch(
+            "UPDATE notifications SET read_at=NULL;
+                          UPDATE notifications SET read_at='3',agent='b';",
+        )?;
+        assert_eq!((tick("a")?, tick("b")?), (3, 1));
+        Ok(())
     }
 }
