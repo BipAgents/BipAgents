@@ -1546,6 +1546,30 @@ pub enum Via {
     Asked,
 }
 
+/// A newer deadline supersedes a retry of the previous occurrence.
+/// Recheck under the claim too, in case the deadline passed while waiting.
+fn clock_start(r: &Routine, now: f64) -> Option<Via> {
+    if due(r, now) {
+        Some(Via::Schedule)
+    } else {
+        retry_due(r, now).then_some(Via::Retry)
+    }
+}
+
+/// One catch-up per routine. Consume all deadlines through now in the same
+/// save as the single run. Keep intervals anchored to their original phase.
+fn after_catch_up(r: &Routine, now: f64, zone: Tz) -> Option<f64> {
+    match r.schedule {
+        Schedule::Interval { minutes } => {
+            let first = r.next_run?;
+            let period = f64::from(minutes.max(1)) * 60.0;
+            Some(first + (((now - first) / period).floor() + 1.0) * period)
+        }
+        Schedule::Cron { .. } => next_run_of(r, now, zone),
+        Schedule::Once { .. } => None,
+    }
+}
+
 /// Silent for this answer? `notify`/`once` → told each time, `silent`/`deny` (and other refusals) → silent.
 pub fn silent_for(choice: &str) -> bool {
     let choice = choice.trim().to_lowercase();
@@ -1725,16 +1749,7 @@ pub async fn scheduler(state: AppState) {
                 });
                 continue;
             }
-            // The retry belongs to the preceding occurrence. Do not clear
-            // it when a pause has also made the next occurrence due.
-            let retry = retry_due(&r, now);
-            let via = if due(&r, now) && !(crate::threads::lab::enabled() && retry) {
-                Via::Schedule
-            } else if retry {
-                Via::Retry
-            } else {
-                continue;
-            };
+            let Some(via) = clock_start(&r, now) else { continue };
             let Some(agent) = config.agent(Some(&r.agent)) else { continue };
             if crate::threads::lab::automation::check(&state, agent).await.is_err() {
                 continue;
@@ -1853,10 +1868,10 @@ pub async fn fire_via(state: &AppState, id: &str, via: Via) {
     let next = match r.repeat {
         _ if retry => r.next_run,
         Some(n) if n <= 1 => None,
-        _ if via == Via::Schedule && crate::threads::lab::enabled() => next_run_of(&r, r.next_run.unwrap_or(now), zone),
+        _ if via == Via::Schedule && pilot => after_catch_up(&r, now, zone),
         _ => next_run_of(&r, now, zone),
     };
-    if (via == Via::Schedule && !due(&r, now)) || (retry && !retry_due(&r, now))
+    if (via != Via::Asked && clock_start(&r, now) != Some(via))
         || crate::threads::lab::automation::admit(state, &agent).await.is_err()
     {
         return;
@@ -3514,6 +3529,57 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
                                 approx: None };
         settle_change(&mut r, proposal, true, Tz::UTC);
         assert_eq!(r.say.as_deref(), Some("Ouvert : tap.pt"));
+    }
+
+    #[test]
+    fn catch_up_interval_preserves_phase_even_at_an_exact_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = said(&config_in(&dir));
+        r.schedule = Schedule::Interval { minutes: 30 };
+        let first = 1_700_000_000.25;
+        r.next_run = Some(first);
+        for n in [0, 1, 144, 1_000_000] {
+            let latest = first + f64::from(n) * 1800.0;
+            for now in [latest, latest + 0.125, latest + 1799.75] {
+                assert_eq!(after_catch_up(&r, now, Tz::UTC), Some(latest + 1800.0));
+            }
+        }
+    }
+
+    #[test]
+    fn catch_up_daily_follows_the_local_clock_across_summer_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = said(&config_in(&dir));
+        r.schedule = Schedule::Cron { expr: "0 7 * * *".into() };
+        let zone: Tz = "Europe/Paris".parse().unwrap();
+        let at = |day, hour| zone.with_ymd_and_hms(2026, 3, day, hour, 0, 0).unwrap().timestamp() as f64;
+        r.next_run = Some(at(26, 7));
+        r.approx = false;
+        assert_eq!(after_catch_up(&r, at(29, 6), zone), Some(at(29, 7)));
+        assert_eq!(after_catch_up(&r, at(29, 7), zone), Some(at(30, 7)));
+        r.approx = true;
+        let next = next_run_of(&r, at(30, 0), zone);
+        assert!(next.is_some());
+        assert_eq!(after_catch_up(&r, at(29, 12), zone), next);
+    }
+
+    #[test]
+    fn catch_up_prefers_a_new_due_run_to_an_old_retry_and_respects_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = said(&config_in(&dir));
+        r.enabled = true;
+        r.schedule = Schedule::Interval { minutes: 60 };
+        r.next_run = Some(3600.0);
+        r.frame.retry_at = Some(900.0);
+        assert_eq!(clock_start(&r, 899.0), None);
+        assert_eq!(clock_start(&r, 900.0), Some(Via::Retry));
+        assert_eq!(clock_start(&r, 3600.0), Some(Via::Schedule));
+        r.frame.until = Some(3599.0);
+        assert_eq!(clock_start(&r, 7200.0), Some(Via::Retry));
+        r.frame.retry_at = None;
+        assert_eq!(clock_start(&r, 7200.0), None);
+        r.frame.until = Some(3600.0);
+        assert_eq!(clock_start(&r, 7200.0), Some(Via::Schedule));
     }
 
     /// Review 1 of plans (R7): the month's credit used holds every routine but a plan's moment (no model).
