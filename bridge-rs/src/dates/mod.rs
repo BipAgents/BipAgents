@@ -807,12 +807,18 @@ pub fn tool() -> Value {
 /// The tool's answer for `agent` (its language for the texts).
 pub fn call(config: &Config, agent: &AgentConfig, arguments: &Dict) -> Dict {
     let days = arguments.get("days").and_then(Value::as_i64).unwrap_or(30).clamp(1, MAX_DAYS);
-    let person = load(config);
+    let mut person = load(config);
+    // Until the place knows the zone, give native turns and their date tool
+    // the same Hermes profile fallback. Never write it into the settings.
+    if crate::agent_runtime::is_enabled(Some(config), &agent.name) && parse_zone(&person.time_zone).is_none() {
+        person.time_zone = now::zone_for(config, agent, &person).name().into();
+    }
     let soul = crate::agents_admin::read_soul(config, agent).unwrap_or_default();
     let lang = words::lang(&crate::souls::split_language(&soul).1.unwrap_or_else(|| crate::notebook::language(config)));
     let zone = person.zone();
     let now = Utc::now().with_timezone(&zone);
-    let (today, items) = upcoming(&person, days, lang);
+    let today = now.date_naive();
+    let items = standard::upcoming(&person.dates_for(), today, days, lang);
     let mut lines = vec![format!(
         "Time zone: {} (now {}, UTC{}).",
         person.zone_name(),

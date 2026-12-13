@@ -34,9 +34,16 @@ pub fn line_at(at: DateTime<Utc>, zone: Tz, lang: &str) -> String {
 
 /// The person's zone (dates/mod.rs), else the one the agent's profile says, else the server's.
 pub fn zone_of(config: &Config, agent: &AgentConfig) -> Tz {
-    let person = super::load(config);
+    zone_for(config, agent, &super::load(config))
+}
+
+pub(super) fn zone_for(config: &Config, agent: &AgentConfig, person: &super::Person) -> Tz {
     if let Some(zone) = super::parse_zone(&person.time_zone) {
         return zone;
+    }
+    if crate::agent_runtime::is_enabled(Some(config), &agent.name) {
+        let (profile, hub) = crate::agent_runtime::profile::resolve_profile_dir(config, agent);
+        return crate::agent_runtime::profile::zone_at(person, &profile, &hub);
     }
     let profile = crate::agents_admin::profile_folder(config, agent).join("config.yaml");
     let named = crate::agents_admin::load_or_empty(&profile)
@@ -47,8 +54,9 @@ pub fn zone_of(config: &Config, agent: &AgentConfig) -> Tz {
 
 /// The agent's line now, in its language.
 pub fn line(config: &Config, agent: &AgentConfig) -> String {
-    let (zone, lang) = (zone_of(config, agent), crate::handback::language_of(config, agent));
-    with_country(&line_at(Utc::now(), zone, &lang), &super::load(config), zone, &lang)
+    let person = super::load(config);
+    let (zone, lang) = (zone_for(config, agent, &person), crate::handback::language_of(config, agent));
+    with_country(&line_at(Utc::now(), zone, &lang), &person, zone, &lang)
 }
 
 /// The line with the person's country when their zone doesn't say it (2026-10-30, from the claim or their pick: an

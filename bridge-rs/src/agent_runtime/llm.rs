@@ -462,6 +462,18 @@ where
     chat_once_openai(http, endpoint, messages, tools, opts, allowed_recovery_tools, on_delta).await
 }
 
+// The native text adapters also receive Runs API arrays. Keep their text
+// (including the leading clock) instead of silently sending an empty user.
+fn user_text(message: &Value) -> std::borrow::Cow<'_, str> {
+    match &message["content"] {
+        Value::String(text) => text.as_str().into(),
+        Value::Array(parts) => {
+            parts.iter().filter_map(|p| p.get("text")?.as_str()).collect::<Vec<_>>().join("\n").into()
+        }
+        _ => "".into(),
+    }
+}
+
 async fn chat_once_openai_responses<F>(
     http: &reqwest::Client,
     endpoint: &ModelEndpoint,
@@ -487,7 +499,7 @@ where
                 }
             }
             "user" => {
-                let text = m.get("content").and_then(Value::as_str).unwrap_or("");
+                let text = user_text(m);
                 input.push(json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}));
             }
             "assistant" => {
@@ -719,7 +731,7 @@ where
                 }
             }
             "user" => {
-                let text = m.get("content").and_then(Value::as_str).unwrap_or("");
+                let text = user_text(m);
                 anthropic_msgs.push(json!({"role": "user", "content": text}));
             }
             "assistant" => {
@@ -1342,6 +1354,7 @@ pub async fn chat_with_resilience_interruptible<F, U>(
     allowed_recovery_tools: &HashSet<String>,
     dump_ctx: Option<(&std::path::Path, &str)>,
     stream_interrupt: Option<StreamInterruptHandle>,
+    clock_update: impl Fn() -> Option<String>,
     mut on_delta: F,
     mut on_usage: U,
 ) -> Result<LlmResponse, String>
@@ -1354,7 +1367,9 @@ where
         stream,
         disable_thinking_for_recovery: false,
         drop_tools: false,
-        extra_user_hint: None,
+        // The providers all append this hint after the last result. Never
+        // change a stored row, tool JSON or system prefix to refresh the time.
+        extra_user_hint: clock_update(),
         dump_sessions_dir: dump_ctx.map(|(d, _)| d.to_path_buf()),
         dump_session_id: dump_ctx.map(|(_, s)| s.to_string()),
         stream_interrupt,
@@ -1374,7 +1389,12 @@ where
     // Swallowed stream retry (patch 0010): completion_tokens > 0 with nothing visible -> retry non-streaming once.
     if stream && !resp.call_markup_only && resp.usage.output_tokens > 0 && resp.reasoning.is_empty() {
         tracing::warn!(model = %endpoint.model, output_tokens = resp.usage.output_tokens, "swallowed stream reply, retrying non-streaming");
-        let ns_opts = CallOptions { stream: false, stream_interrupt: None, ..opts.clone() };
+        let ns_opts = CallOptions {
+            stream: false,
+            stream_interrupt: None,
+            extra_user_hint: clock_update(),
+            ..opts.clone()
+        };
         resp = chat_once(http, endpoint, messages, direct_tools, &ns_opts, allowed_recovery_tools, &mut on_delta).await?;
         on_usage(&resp.usage);
         if resp.content_filtered || !resp.content.trim().is_empty() || !resp.tool_calls.is_empty() {
@@ -1399,7 +1419,10 @@ where
             stream: false,
             disable_thinking_for_recovery: true,
             drop_tools,
-            extra_user_hint: Some(hint.to_string()),
+            extra_user_hint: Some(match clock_update() {
+                Some(line) => format!("{line}\n{hint}"),
+                None => hint.to_string(),
+            }),
             dump_sessions_dir: opts.dump_sessions_dir.clone(),
             dump_session_id: opts.dump_session_id.clone(),
             stream_interrupt: None,
@@ -1447,6 +1470,7 @@ where
         allowed_recovery_tools,
         dump_ctx,
         None,
+        || None,
         on_delta,
         on_usage,
     )

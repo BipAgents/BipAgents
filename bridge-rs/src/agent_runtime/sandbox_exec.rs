@@ -792,7 +792,9 @@ pub(super) async fn exec_local_or_sandboxed(
     let timeout_secs = args.get("timeout").and_then(Value::as_u64).unwrap_or(60).clamp(1, 300);
     let started_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
 
-    let tz_quoted = shlex::try_quote(&profile.timezone).unwrap_or_else(|_| "UTC".into());
+    let zone = profile.current_zone(&crate::dates::load(config));
+    let timezone = zone.name();
+    let tz_quoted = shlex::try_quote(timezone).unwrap_or_else(|_| "UTC".into());
     let wrapped = format!("export TZ={tz_quoted}; {command}");
 
     profile.workspace().map_err(|e| format!("terminal: workspace invalid: {e}"))?;
@@ -816,7 +818,7 @@ pub(super) async fn exec_local_or_sandboxed(
                 "-w",
                 "/workspace",
                 "-e",
-                &format!("TZ={}", profile.timezone),
+                &format!("TZ={timezone}"),
                 &id,
                 "sh",
                 "-c",
@@ -841,7 +843,7 @@ pub(super) async fn exec_local_or_sandboxed(
             c.kill_on_drop(true);
             c.args(["-p", &sbpl, "/bin/sh", "-c", &wrapped])
                 .current_dir(&profile.terminal.cwd)
-                .env("TZ", &profile.timezone)
+                .env("TZ", timezone)
                 .env("TMPDIR", &agent_tmp);
             c
         }
@@ -872,7 +874,7 @@ pub(super) async fn exec_local_or_sandboxed(
             c.arg("-c")
                 .arg(&wrapped)
                 .current_dir(&profile.terminal.cwd)
-                .env("TZ", &profile.timezone);
+                .env("TZ", timezone);
             c
         }
     };
