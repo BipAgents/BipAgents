@@ -5,7 +5,7 @@ import time
 import pytest
 
 from bbkit.common import AUTH
-from bbkit.mcp import call
+from bbkit.mcp import call, not_done, text_of
 from bbkit.servers import wait_until
 from test_notifications_journal import journal
 from test_rust_agent_122_parity import MockOpenAI, _setup_rust_bridge
@@ -138,7 +138,12 @@ def test_long_pause_keeps_explicit_silence(bridges, paused, retry):
         assert made.status_code == 200, made.text
         rid = made.json()["job"]["id"]
         phase(b, paused)
-        assert call(b, "routine_schedule", {"action": "run", "name": "Silence"})["isError"]
+        # On the MCP wire a policy refusal is a plain reply (tool_answers::settle).
+        # Three consecutive refusals must not trip the Hermes circuit breaker.
+        for _ in range(3):
+            refusal = call(b, "routine_schedule", {"action": "run", "name": "Silence"})
+            assert not_done(refusal), refusal
+            assert text_of(refusal) == "Not started: this account is read-only (423)."
         path = b.state_dir / "routines.json"
         book = json.loads(path.read_text())
         r = next(x for x in book["routines"] if x["id"] == rid)
