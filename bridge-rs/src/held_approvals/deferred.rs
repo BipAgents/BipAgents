@@ -235,7 +235,7 @@ impl Scope {
         tokio::task::spawn_blocking(move || -> Result<()> {
             let (root, _) = crate::agent_runtime::profile::resolve_profile_dir(&config, &a);
             ensure!(root.join("state.db").is_file(), "missing profile");
-            ensure!(!crate::agent_runtime::state_db::StateDb::open(&root)?.is_read_only(), "read only");
+            ensure!(!crate::agent_runtime::state_db::StateDb::open_for_agent(&root, &config, &a)?.is_read_only(), "read only");
             Ok(())
         })
         .await??;

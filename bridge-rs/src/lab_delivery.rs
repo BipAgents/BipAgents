@@ -5,6 +5,7 @@ use super::{code_word_in, without_code_word, Delivery, Pipeline};
 use crate::agent_runtime::state_db::{RoutineResult, StateDb};
 use crate::agent_runtime::ROUTINE_RUN;
 use crate::config::AgentConfig;
+use crate::agents_admin::lab_profile::{delivery_root, StateFile};
 use crate::notifications::{self, BoiteFrom};
 use crate::outbox::BoiteMessage;
 use crate::push::notices::{Notice, Pointer};
@@ -57,19 +58,13 @@ fn native_routine(key: &str, run: Option<&str>) -> bool {
     key.starts_with("routine:") && run.is_some_and(|id| id.starts_with(ROUTINE_RUN))
 }
 
-fn private_routine(p: &Pipeline, agent: &AgentConfig) -> bool {
-    let cfg = p.config.get();
-    private(p, agent) && !cfg.hermes.coexist_hermes && !crate::agent_restart::existing_hermes(&cfg)
-        && crate::agent_shares::shared_with(&cfg, &agent.name).is_empty()
-}
-
 // Only the clock launcher selects this protocol, before composing the note.
 // Repairs, continuations, legacy profiles and other APIs keep their own contract.
 pub(crate) async fn routine_generation(
     p: &Pipeline, agent: &AgentConfig, r: &crate::routines::Routine,
 ) -> Result<Option<i64>> {
     if !lab::enabled() || r.by.is_some() || r.asker.is_some() || !r.enabled || r.awaits_start
-        || !private_routine(p, agent) || !eligible(p, agent, &r.origin).await?
+        || !private(p, agent) || !eligible(p, agent, &r.origin).await?
     {
         return Ok(None);
     }
@@ -89,7 +84,7 @@ pub(crate) async fn routine_generation(
 pub(crate) async fn check_routine(
     p: &Pipeline, agent: &AgentConfig, r: &crate::routines::Routine, session: &str, generation: i64,
 ) -> Result<()> {
-    ensure!(lab::enabled() && private_routine(p, agent) && eligible(p, agent, &r.origin).await?, "routine scope changed");
+    ensure!(lab::enabled() && private(p, agent) && eligible(p, agent, &r.origin).await?, "routine scope changed");
     let source = p.threads().context("missing conversations")?.thread_of(agent, session).await.context("missing routine")?;
     ensure!(source.hidden && source.kind == "routine" && source.agent == agent.name
         && source.origin["kind"] == "routine" && source.origin["routine"] == r.id, "wrong routine");
@@ -117,8 +112,8 @@ fn private(p: &Pipeline, agent: &AgentConfig) -> bool {
     let cfg = p.config.get();
     cfg.agent(Some(&agent.name)) == Some(agent)
         && p.hermes.is_rust_agent(agent)
-        && !crate::family_thread::is_common(&cfg, &agent.name)
-        && !crate::agent_shares::is_shared_with_me(&cfg, &agent.name)
+        && lab::managed_profile(&cfg, agent)
+        && !crate::profile_files::hands_off(&crate::agent_runtime::profile::resolve_profile_dir(&cfg, agent).0)
         && crate::agent_messages::others_read(&cfg, &agent.name, None).is_none()
 }
 
@@ -129,14 +124,18 @@ fn store(p: &Pipeline) -> Result<&Store> {
 // A migrated profile and its bridge must belong to the same active
 // generation. The original, unmarked generation is only valid in a fresh lab.
 fn profile_active(p: &Pipeline, agent: &AgentConfig, generation: i64) -> Result<()> {
-    use rusqlite::{Connection, OpenFlags};
     let (root, _) = crate::agent_runtime::profile::resolve_profile_dir(&p.config.get(), agent);
     let path = root.join("state.db");
     if !path.try_exists()? {
         ensure!(generation == 0, "missing migrated profile");
         return Ok(());
     }
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let root = delivery_root(&p.config.get(), agent)?;
+    let db = StateFile::pin(&root, false)?.reader()?;
+    check_generation(&db, generation)
+}
+
+fn check_generation(db: &rusqlite::Connection, generation: i64) -> Result<()> {
     let table = |name: &str| db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
         [name], |r| r.get::<_, bool>(0),
@@ -180,7 +179,8 @@ fn valid_target(tx: &Transaction<'_>, agent: &str, thread: &str, session: Option
 
 // The caller owns a per-work gate across the optional writing turn. The DB
 // constraint also arbitrates independent connections and persists past restart.
-async fn stage(p: &Pipeline, d: &Delivery, source: Option<&str>, writing: bool, expected_generation: Option<i64>) -> Result<()> {
+// Return true only if a previous attempt supplied the retained payload.
+async fn stage(p: &Pipeline, d: &Delivery, source: Option<&str>, writing: bool, expected_generation: Option<i64>) -> Result<bool> {
     let db = store(p)?;
     let generation = lab::writable(db).await.map_err(|_| anyhow::anyhow!("inactive account"))?;
     ensure!(expected_generation.is_none_or(|g| g == generation), "delivery generation changed");
@@ -206,8 +206,7 @@ async fn stage(p: &Pipeline, d: &Delivery, source: Option<&str>, writing: bool, 
             params![agent, source], |r| r.get(0),
         ).optional()?;
         if native_routine(&key, run.as_deref()) {
-            ensure!(writing && expected_generation.is_some() && hidden.is_some() && expected.is_none()
-                && private_routine(&pipe, &owner), "unbound routine");
+            ensure!(writing && expected_generation.is_some() && hidden.is_some() && expected.is_none(), "unbound routine");
         }
         if source.is_some() && hidden.is_none() {
             ensure!(!tx.query_row(
@@ -221,6 +220,7 @@ async fn stage(p: &Pipeline, d: &Delivery, source: Option<&str>, writing: bool, 
              VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(agent,work_key) DO NOTHING",
             params![agent,key,generation,source,hidden,main.id,session,run,phase,payload,expected],
         )?;
+        let mut replay = false;
         if inserted == 0 {
             ensure!(!writing, "work already reserved");
             // Only a reserved turn can replace its template. A late retry
@@ -232,6 +232,7 @@ async fn stage(p: &Pipeline, d: &Delivery, source: Option<&str>, writing: bool, 
                 params![payload,session,agent,key,generation,main.id,run],
             )?;
             if changed == 0 {
+                replay = true;
                 ensure!(tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM lab_deliveries WHERE agent=? AND work_key=?
                        AND phase IN ('ready','published') AND thread_id=?)",
@@ -240,7 +241,7 @@ async fn stage(p: &Pipeline, d: &Delivery, source: Option<&str>, writing: bool, 
             }
         }
         tx.execute("UPDATE lab_migration SET dirty=1 WHERE singleton=1 AND dirty=0", [])?;
-        Ok(())
+        Ok(replay)
     }).await
 }
 
@@ -315,7 +316,7 @@ async fn prepare(p: &Pipeline, agent: &AgentConfig, key: &str) -> Result<Option<
             let run = work.run.as_deref().context("missing routine attempt")?;
             let data = &mut work.payload;
             ensure!(!data.as_written && !data.seen && data.text.is_empty(), "invalid routine reservation");
-            match bound_routine(tx, &pipe, &owner, &key, run)? {
+            match bound_routine(tx, &pipe, &owner, &key, run, None)? {
                 Some(RoutineResult::Reply(words)) if data.notify => data.text = words,
                 Some(RoutineResult::Silent) if !data.notify && !data.files.is_empty() => {}
                 Some(RoutineResult::Files) if data.notify && !data.files.is_empty() => {}
@@ -367,23 +368,43 @@ impl std::fmt::Display for AttachmentFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("attachment refused") }
 }
 
-async fn publish(p: &Pipeline, agent: &AgentConfig, key: &str) -> Result<()> {
+enum Recovery {
+    Routine,
+    Answer { uid: String, words: String },
+}
+
+async fn publish(p: &Pipeline, agent: &AgentConfig, key: &str, recovering: bool) -> Result<()> {
     let Some(mut pending) = prepare(p, agent, key).await? else { return Ok(()) };
     ensure!(private(p, agent), "delivery scope changed");
     let mut reply = None;
+    let mut recovery = None;
     if native_routine(key, pending.run.as_deref()) {
+        recovery = recovering.then(|| std::sync::Arc::new(Recovery::Routine));
         ensure!(!pending.writing && !pending.payload.as_written && pending.source.is_some(), "invalid routine receipt");
     } else if let (Some(run), Some(session)) = (&pending.run, &pending.session) {
         if pending.writing || pending.payload.as_written {
             let rt = p.hermes.rust_runtime().context("missing native runtime")?;
-            let found = match rt.stored_reply(agent, session, run).await {
-                Err(_) => rt.stored_reply(agent, session, run).await.unwrap_or_else(|err| {
-                    tracing::warn!(agent=%agent.name,error=%err,"native reply unreadable, keeping result in outbox");
-                    None
-                }),
-                Ok(found) => found,
+            let found = if recovering {
+                let root = delivery_root(&p.config.get(), agent)?;
+                let uid = StateDb::reply_uid(&agent.name, session, run);
+                let session = session.clone();
+                tokio::task::spawn_blocking(move || -> Result<_> {
+                    let db = StateFile::pin(&root, false)?.reader()?;
+                    Ok(StateDb::read_reply_on(&db, &session, &uid)?.map(|words| (uid, words)))
+                }).await??
+            } else {
+                match rt.stored_reply(agent, session, run).await {
+                    Err(_) => rt.stored_reply(agent, session, run).await.unwrap_or_else(|err| {
+                        tracing::warn!(agent=%agent.name,error=%err,"native reply unreadable, keeping result in outbox");
+                        None
+                    }),
+                    Ok(found) => found,
+                }
             };
             if let Some((uid, words)) = found {
+                if recovering {
+                    recovery = Some(std::sync::Arc::new(Recovery::Answer { uid: uid.clone(), words: words.clone() }));
+                }
                 if super::is_silent(&words) {
                     // If the brief was lost before ready, keep just the subject
                     // and files. Never show the fallback or the reason for silence.
@@ -400,7 +421,7 @@ async fn publish(p: &Pipeline, agent: &AgentConfig, key: &str) -> Result<()> {
     }
     let pending = std::sync::Arc::new(pending);
     for attempt in 0..=2 {
-        let result = commit(p, agent, key, pending.clone(), reply.clone(), attempt == 2).await;
+        let result = commit(p, agent, key, pending.clone(), reply.clone(), attempt == 2, recovery.clone()).await;
         match result {
             Err(err) if err.is::<AttachmentFailure>() && attempt < 2 => {
                 if attempt == 0 {
@@ -417,9 +438,10 @@ async fn publish(p: &Pipeline, agent: &AgentConfig, key: &str) -> Result<()> {
 // source attempt (including a cancelled/deleted answer) before any alert.
 fn bound_routine(
     tx: &Transaction<'_>, p: &Pipeline, agent: &AgentConfig, key: &str, run: &str,
+    verified: Option<&rusqlite::Connection>,
 ) -> Result<Option<RoutineResult>> {
     let id = key.strip_prefix("routine:").and_then(|s| s.split_once(':')).context("invalid work key")?.0;
-    if !private_routine(p, agent) || p.hub.as_ref().and_then(|h| h.brake_said(&agent.name, run)).is_some()
+    if !private(p, agent) || p.hub.as_ref().and_then(|h| h.brake_said(&agent.name, run)).is_some()
         || !crate::routines::get(&p.config.get(), id).is_some_and(|r| {
             r.agent == agent.name && r.enabled && !r.muted && !r.awaits_start && r.by.is_none() && r.asker.is_none()
         })
@@ -440,12 +462,17 @@ fn bound_routine(
     if crate::profile_files::hands_off(&root) {
         return Ok(None);
     }
-    Ok(StateDb::routine_result(&root, &agent.name, &source, run)?)
+    if let Some(db) = verified {
+        return Ok(StateDb::routine_result_on(db, &agent.name, &source, run)?);
+    }
+    let root = delivery_root(&p.config.get(), agent)?;
+    let db = StateFile::pin(&root, false)?.reader()?;
+    Ok(StateDb::routine_result_on(&db, &agent.name, &source, run)?)
 }
 
 async fn commit(
     p: &Pipeline, agent: &AgentConfig, key: &str, work: std::sync::Arc<Pending>,
-    reply: Option<String>, files_only: bool,
+    reply: Option<String>, files_only: bool, recovery: Option<std::sync::Arc<Recovery>>,
 ) -> Result<()> {
     let outbox = p.outbox.clone().context("missing outbox")?;
     let push = outbox.push.clone();
@@ -473,9 +500,27 @@ async fn commit(
         let session = &work.session;
         target(tx, name, thread, session.as_deref())?;
         let data = &work.payload;
+        // A live turn already committed with FULL. Recovery may instead see
+        // cached frames after a failed xSync. Checkpoint and prove the exact
+        // terminal row on that very same verified connection, including silence.
+        let recovered = if let Some(proof) = recovery.as_deref() {
+            let root = delivery_root(&pipe.config.get(), &owner)?;
+            let db = StateDb::sync_recovered(&root)?;
+            check_generation(&db, work.generation)?;
+            if let Recovery::Answer { uid, words } = proof {
+                let session = session.as_deref().context("missing reply session")?;
+                let run = work.run.as_deref().context("missing reply attempt")?;
+                ensure!(StateDb::read_bound_reply(&db, name, session, run, uid)?.as_ref() == Some(words)
+                    && reply.is_some() != super::is_silent(words)
+                    && reply.as_ref().is_none_or(|id| id == &format!("m_{uid}")), "recovered reply changed");
+            }
+            Some(db)
+        } else {
+            None
+        };
         if native_routine(&key, work.run.as_deref()) {
             let run = work.run.as_deref().context("missing attempt")?;
-            let valid = match bound_routine(tx, &pipe, &owner, &key, run)? {
+            let valid = match bound_routine(tx, &pipe, &owner, &key, run, recovered.as_ref())? {
                 Some(RoutineResult::Reply(words)) => data.text == words,
                 Some(RoutineResult::Silent) => !data.notify && !data.files.is_empty() && data.text.is_empty(),
                 Some(RoutineResult::Files) => !data.files.is_empty() && data.text.is_empty(),
@@ -642,14 +687,15 @@ fn claim_alert(
     let run: Option<String> = row.get(9)?;
     if native_routine(&key, run.as_deref()) {
         let run = run.as_deref().context("missing attempt")?;
-        valid = valid && kind == "boite" && matches!(bound_routine(tx, pipe, owner, &key, run)?,
+        valid = valid && kind == "boite" && matches!(bound_routine(tx, pipe, owner, &key, run, None)?,
             Some(RoutineResult::Reply(_) | RoutineResult::Files));
     }
     let notice = if kind == "reply" {
         if valid {
-            let (root, _) = crate::agent_runtime::profile::resolve_profile_dir(&pipe.config.get(), owner);
+            let root = delivery_root(&pipe.config.get(), owner)?;
+            let reader = StateFile::pin(&root, false)?.reader()?;
             valid = match (&session, message.strip_prefix("m_")) {
-                (Some(s), Some(uid)) => StateDb::read_bound_reply(&root, name, s, &reference, uid)?
+                (Some(s), Some(uid)) => StateDb::read_bound_reply(&reader, name, s, &reference, uid)?
                     .is_some_and(|body| !super::is_silent(&body)),
                 _ => false,
             };
@@ -778,7 +824,7 @@ pub(crate) async fn finish_report(
 ) -> Result<&'static str> {
     ensure!(lab::enabled() && ran.run_id.starts_with(ROUTINE_RUN)
         && matches!(ran.status.as_str(), "completed" | "gone") && ran.error.is_empty()
-        && ran.stopped.is_none() && private_routine(p, agent), "routine not completed");
+        && ran.stopped.is_none() && private(p, agent), "routine not completed");
     let key = format!("routine:{}:{}", r.id, ran.run_id);
     let reserved = if r.muted {
         false
@@ -801,7 +847,7 @@ pub(crate) async fn finish_report(
     if lab::writable(store(p)?).await.ok() != Some(generation) {
         return Ok("not delivered");
     }
-    if let Err(err) = publish(p, agent, &key).await {
+    if let Err(err) = publish(p, agent, &key, false).await {
         tracing::warn!(routine=%r.id, error=%err, "routine report pending");
         return Ok("not delivered");
     }
@@ -853,8 +899,8 @@ pub(super) async fn deliver(p: &Pipeline, d: &Delivery, source: Option<&str>) ->
             visible.as_written = false;
         }
     }
-    stage(p, &visible, source, false, None).await?;
-    publish(p, &d.agent, &d.key).await?;
+    let replay = stage(p, &visible, source, false, None).await?;
+    publish(p, &d.agent, &d.key, replay).await?;
     Ok(Some(true))
 }
 
@@ -878,7 +924,7 @@ pub(crate) async fn replay(p: &Pipeline, agent: &AgentConfig, key: &str) -> Resu
     if !exists(p, &agent.name, key).await? {
         return Ok(false);
     }
-    publish(p, agent, key).await?;
+    publish(p, agent, key, true).await?;
     Ok(true)
 }
 
@@ -913,7 +959,7 @@ pub(crate) async fn resume(p: &Pipeline, agent: &AgentConfig) -> Result<()> {
         let Ok(_guard) = tokio::time::timeout(std::time::Duration::from_millis(10), lab::gate(&gate)).await else {
             continue;
         };
-        if let Err(err) = publish(p, agent, key).await {
+        if let Err(err) = publish(p, agent, key, true).await {
             tracing::warn!(agent=%agent.name,error=%err,"delivery pending");
         }
     }

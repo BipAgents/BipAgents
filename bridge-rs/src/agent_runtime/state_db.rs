@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::agents_admin::lab_profile::StateFile;
 use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -368,6 +369,7 @@ pub const MAX_KNOWN_HERMES_SCHEMA_VERSION: i64 = 35;
 pub struct StateDb {
     path: PathBuf,
     read_only: bool,
+    file: Option<Arc<StateFile>>,
     unknown_schema_version: Option<i64>,
     warned_model_usage: Arc<AtomicBool>,
 }
@@ -386,25 +388,88 @@ pub(crate) enum RoutineResult {
 
 impl StateDb {
     pub fn open(profile_dir: &Path) -> rusqlite::Result<Self> {
-        let _ = std::fs::create_dir_all(profile_dir);
-        let path = profile_dir.join("state.db");
-        if path.is_file() {
-            if let Some(ver) = Self::detect_unknown_schema_version(&path) {
-                return Ok(Self { path, read_only: true, unknown_schema_version: Some(ver), warned_model_usage: Arc::default() });
-            }
+        let file = if crate::threads::lab::enabled() && !crate::profile_files::hands_off(profile_dir) {
+            std::fs::create_dir_all(profile_dir).map_err(|e| Self::profile_error(e.into()))?;
+            Some(StateFile::standalone(profile_dir).map_err(Self::profile_error)?)
+        } else {
+            None
+        };
+        Self::open_with_policy(profile_dir, file)
+    }
+
+    pub(crate) fn open_for_agent(
+        profile_dir: &Path,
+        config: &crate::config::Config,
+        agent: &crate::config::AgentConfig,
+    ) -> rusqlite::Result<Self> {
+        let file = if crate::threads::lab::managed_profile(config, agent) && !crate::profile_files::hands_off(profile_dir) {
+            Some(StateFile::for_agent(config, agent, profile_dir).map_err(Self::profile_error)?)
+        } else {
+            None
+        };
+        Self::open_with_policy(profile_dir, file)
+    }
+
+    fn open_with_policy(profile_dir: &Path, file: Option<StateFile>) -> rusqlite::Result<Self> {
+        if file.is_none() {
+            let _ = std::fs::create_dir_all(profile_dir);
         }
-        let db = Self { path, read_only: false, unknown_schema_version: None, warned_model_usage: Arc::default() };
-        let conn = db.conn()?;
-        Self::initialize_schema(&conn)?;
+        let path = profile_dir.join("state.db");
+        let file = file.map(Arc::new);
+        let unknown_schema_version = if let Some(pin) = &file {
+            let reader = pin.reader().map_err(Self::profile_error)?;
+            let version = Self::schema_version(&reader, false)?;
+            (version > MAX_KNOWN_HERMES_SCHEMA_VERSION).then_some(version)
+        } else if path.is_file() {
+            Self::detect_unknown_schema_version(&path)
+        } else {
+            None
+        };
+        let db = Self { path, file, read_only: unknown_schema_version.is_some(), unknown_schema_version, warned_model_usage: Arc::default() };
+        if !db.read_only {
+            let conn = db.conn()?;
+            Self::initialize_schema(&conn, db.file.is_some())?;
+        }
         Ok(db)
     }
 
-    // The pilot's exclusive creator already holds a checked, empty database.
-    // Reuse that connection instead of reopening the logical path with CREATE.
-    pub(crate) fn initialize_schema(conn: &Connection) -> rusqlite::Result<()> {
+    fn profile_error(err: anyhow::Error) -> rusqlite::Error {
+        err.downcast::<rusqlite::Error>().unwrap_or_else(|e| rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN), Some(e.to_string()),
+        ))
+    }
+
+    pub(crate) fn schema_version(conn: &Connection, require_schema: bool) -> rusqlite::Result<i64> {
+        let user: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if !require_schema && !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='schema_version')", [], |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(user);
+        }
+        let table: i64 = conn.query_row("SELECT max(version) FROM schema_version", [], |r| r.get(0))?;
+        Ok(user.max(table))
+    }
+
+    // Exclusive creation and the runtime use the same policy on the actual
+    // connection, after the journal switch and before the first schema write.
+    pub(crate) fn configure_profile_writer(conn: &Connection) -> rusqlite::Result<()> {
+        let mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+        if mode != "wal" {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        crate::store::durable_writer(conn)
+    }
+
+    pub(crate) fn initialize_schema(conn: &Connection, durable: bool) -> rusqlite::Result<()> {
+        if durable {
+            crate::store::check_writer(conn)?;
+        }
         conn.execute_batch(SCHEMA_SQL)?;
         Self::ensure_legacy_columns(conn)?;
-        crate::threads::lab_clock::profile(conn)
+        if durable {
+            crate::threads::lab_clock::profile(conn)?;
+        }
+        Ok(())
     }
 
     /// Inspects an existing `state.db` in strict SQLite read-only mode BEFORE any DDL/write runs.
@@ -533,6 +598,12 @@ impl StateDb {
                 )),
             ));
         }
+        if let Some(file) = &self.file {
+            let conn = file.writer(false).map_err(Self::profile_error)?;
+            conn.busy_timeout(Duration::from_secs(5))?;
+            Self::configure_profile_writer(&conn)?;
+            return Ok(conn);
+        }
         let conn = Connection::open(&self.path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
@@ -542,6 +613,9 @@ impl StateDb {
 
     fn read_conn(&self) -> rusqlite::Result<Connection> {
         if self.read_only {
+            if let Some(file) = &self.file {
+                return file.reader().map_err(Self::profile_error);
+            }
             let conn = Connection::open_with_flags(
                 &self.path,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -1033,6 +1107,12 @@ impl StateDb {
         root: &Path, agent: &str, session: &str, run: &str,
     ) -> rusqlite::Result<Option<RoutineResult>> {
         let conn = Connection::open_with_flags(root.join("state.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Self::routine_result_on(&conn, agent, session, run)
+    }
+
+    pub(crate) fn routine_result_on(
+        conn: &Connection, agent: &str, session: &str, run: &str,
+    ) -> rusqlite::Result<Option<RoutineResult>> {
         let mut stmt = conn.prepare(
             "SELECT display_kind,CASE WHEN role='assistant' THEN content END FROM messages
              WHERE session_id=?1 AND (message_uid=?2 OR message_uid=?3)
@@ -1055,9 +1135,29 @@ impl StateDb {
         Ok(rows.next()?.is_none().then_some(result))
     }
 
+    /// Recovery only. No CREATE, schema initialization, or change of journal
+    /// mode. PASSIVE may return success with pages still outstanding, e.g.
+    /// behind an old reader. In that case leave the bridge receipt pending.
+    pub(crate) fn sync_recovered(root: &Path) -> anyhow::Result<Connection> {
+        anyhow::ensure!(crate::threads::lab::enabled() && !crate::profile_files::hands_off(root));
+        let file = StateFile::pin(root, false)?;
+        let conn = file.writer(true)?;
+        let version: i64 = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        let (busy, pages, copied): (i64, i64, i64) = conn.query_row(
+            "PRAGMA wal_checkpoint(PASSIVE)", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        anyhow::ensure!(busy == 0 && pages >= 0 && copied == pages, "profile checkpoint incomplete");
+        // Keep the proof on the same snapshot. A concurrent commit between
+        // checkpoint and read must be synchronized by a subsequent attempt.
+        conn.execute_batch("BEGIN; SELECT version FROM schema_version;")?;
+        anyhow::ensure!(conn.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))? == version,
+            "profile changed during checkpoint");
+        Ok(conn)
+    }
+
     /// Alert recovery may only read the reply bound to the journal's exact run.
     pub(crate) fn read_bound_reply(
-        profile: &Path,
+        conn: &Connection,
         agent: &str,
         session: &str,
         run: &str,
@@ -1066,12 +1166,16 @@ impl StateDb {
         if Self::reply_uid(agent, session, run) != uid {
             return Ok(None);
         }
-        Self::read_reply(profile, session, uid)
+        Self::read_reply_on(conn, session, uid)
     }
 
     pub(super) fn read_reply(profile: &Path, session: &str, uid: &str) -> rusqlite::Result<Option<String>> {
         let conn = Connection::open_with_flags(profile.join("state.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(Duration::from_secs(5))?;
+        Self::read_reply_on(&conn, session, uid)
+    }
+
+    pub(crate) fn read_reply_on(conn: &Connection, session: &str, uid: &str) -> rusqlite::Result<Option<String>> {
         conn.query_row(
             "SELECT content FROM messages WHERE session_id=?1 AND message_uid=?2 AND role='assistant'
              AND (active=1 OR compacted=1) AND COALESCE(_compressed_summary,0)=0
@@ -1500,4 +1604,58 @@ impl StateDb {
     pub fn has_title(&self, session_id: &str) -> bool {
         !self.needs_llm_title(session_id)
     }
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+
+    fn level(conn: &Connection) -> i64 {
+        conn.query_row("PRAGMA synchronous", [], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn durability_profile_reopens_and_guards() {
+        let home = tempfile::tempdir().unwrap();
+        let db = StateDb::open(home.path()).unwrap();
+        let expected = if crate::threads::lab::enabled() { 2 } else { 1 };
+        let pinned = db.conn().unwrap();
+        assert_eq!(level(&pinned), expected, "profile writer synchronous");
+        pinned.execute_batch("PRAGMA synchronous=OFF").unwrap();
+        for _ in 0..2 {
+            let reopened = StateDb::open(home.path()).unwrap();
+            assert_eq!(level(&reopened.conn().unwrap()), expected);
+            assert_eq!(level(&reopened.clone().conn().unwrap()), expected);
+        }
+        assert_eq!(level(&pinned), 0);
+        pinned.execute_batch("PRAGMA user_version=99999").unwrap();
+        let future = StateDb::open(home.path()).unwrap();
+        assert!(future.is_read_only() && future.conn().is_err());
+        assert!(future.read_conn().unwrap().execute("DELETE FROM sessions", []).is_err());
+
+        let personal = tempfile::tempdir().unwrap();
+        crate::profile_files::set_hands_off(Some(personal.path().to_owned()));
+        assert_eq!(level(&StateDb::open(personal.path()).unwrap().conn().unwrap()), 1);
+    }
+}
+
+#[test]
+#[ignore = "requires BIPAGENTS_LAB_REFONTE=1"]
+fn durability_checkpoint_waits_for_reader_and_rejects_unknown_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert!(StateDb::sync_recovered(root).is_err());
+    assert!(!root.join("state.db").exists());
+    let db = StateDb::open(root).unwrap();
+    let reader = db.conn().unwrap();
+    reader.execute_batch("BEGIN; SELECT count(*) FROM messages;").unwrap();
+    db.ensure_session("s", "bip", None).unwrap();
+    let uid = StateDb::reply_uid("bip", "s", "r");
+    db.append_reply("s", uid.clone(), "Train", None, None, None).unwrap();
+    assert!(StateDb::sync_recovered(root).is_err());
+    reader.execute_batch("ROLLBACK").unwrap();
+    StateDb::sync_recovered(root).unwrap();
+    assert_eq!(StateDb::read_reply(root, "s", &uid).unwrap().as_deref(), Some("Train"));
+    reader.execute_batch("PRAGMA user_version=99999").unwrap();
+    assert!(StateDb::sync_recovered(root).is_err());
 }

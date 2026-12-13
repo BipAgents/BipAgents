@@ -336,6 +336,30 @@ pub fn open_wal(path: &std::path::Path, busy: std::time::Duration) -> rusqlite::
     }
 }
 
+// SQLite synchronous is connection-local. Check the effective setting, including
+// on builds with a different default or a disabled/ignored PRAGMA. Never change
+// the generic WAL opener (archives have their own policy).
+pub(crate) fn durable_writer(conn: &Connection) -> rusqlite::Result<()> {
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    check_writer(conn)
+}
+
+pub(crate) fn check_writer(conn: &Connection) -> rusqlite::Result<()> {
+    let level: i64 = conn.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+    let journal: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    // In-memory stores are used by unit tests. Never accept MEMORY/OFF for a file.
+    let memory = journal == "memory" && conn.query_row(
+        "SELECT file='' FROM pragma_database_list WHERE name='main'", [], |row| row.get::<_, bool>(0),
+    )?;
+    if level < 2 || !(memory || matches!(journal.as_str(), "wal" | "delete" | "truncate" | "persist")) {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some("unsafe SQLite delivery writer".into()),
+        ));
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: &str) -> anyhow::Result<Store> {
         if path != ":memory:" {
@@ -346,6 +370,9 @@ impl Store {
         // Python's sqlite3 waits 5 s for a lock by default.
         let conn = open_wal(std::path::Path::new(path), std::time::Duration::from_secs(5))
             .with_context(|| format!("cannot open {path}"))?;
+        if crate::threads::lab::enabled() {
+            durable_writer(&conn)?;
+        }
         conn.execute_batch(SCHEMA)?;
         crate::threads::lab::init(&conn)?;
         Self::migrate(&conn)?;
@@ -426,6 +453,11 @@ impl Store {
         tokio::task::spawn_blocking(move || {
             let mut guard = store.inner.conn.lock().unwrap_or_else(|e| e.into_inner());
             let conn = guard.as_mut().ok_or_else(|| anyhow!("closed database"))?;
+            // A shared connection may have been reconfigured. Refuse before
+            // running any reservation, publication or transport claim closure.
+            if crate::threads::lab::enabled() {
+                check_writer(conn)?;
+            }
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let out = f(&tx)?;
             tx.commit()?;
@@ -844,4 +876,38 @@ mod tests {
         assert!(store.watched_runs(3600.0).await.unwrap().is_empty());
         store.close();
     }
+}
+
+#[tokio::test]
+async fn durability_store_rejects_downgraded_writer() {
+    if !crate::threads::lab::enabled() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bridge.db");
+    for _ in 0..2 {
+        let db = Store::open(path.to_str().unwrap()).unwrap();
+        let level: i64 = db.lab_transaction(|tx| {
+            Ok(tx.query_row("PRAGMA synchronous", [], |row| row.get(0))?)
+        }).await.unwrap();
+        assert_eq!(level, 2);
+        db.run("PRAGMA synchronous=NORMAL", vec![]).await.unwrap();
+        let write = db.lab_transaction(|tx| {
+            tx.execute("UPDATE lab_migration SET dirty=1", [])?;
+            Ok(())
+        }).await;
+        assert!(write.is_err(), "downgraded bridge writer accepted");
+        assert_eq!(db.run("SELECT dirty FROM lab_migration", vec![]).await.unwrap()[0]["dirty"], 0);
+        db.close();
+    }
+}
+
+#[test]
+fn durability_configuration_is_fallible() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("PRAGMA synchronous=OFF; BEGIN").unwrap();
+    assert!(durable_writer(&db).is_err());
+    db.execute_batch("ROLLBACK").unwrap();
+    durable_writer(&db).unwrap();
+    assert_eq!(db.query_row("PRAGMA synchronous", [], |row| row.get::<_, i64>(0)).unwrap(), 2);
 }

@@ -668,3 +668,56 @@ async fn native_routine_writing_never_implies_success() {
         assert_eq!(script.requests.lock().unwrap().len(), 1);
     }
 }
+
+#[tokio::test]
+#[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
+async fn lab_delivery_ready_waits_for_durable_answer_across_retries() {
+    use crate::{background_turn::{lab_delivery, Delivery}, outbox::OutboxService, tts::TtsService};
+    assert!(crate::threads::lab::enabled());
+    let place = ReplyPlace::new().await;
+    place.config.update(|cfg| cfg.outbox.audio_max_chars = 0);
+    let (mut pipe, store, _threads) = place.delivery().await;
+    let tts = TtsService::new(reqwest::Client::new(), "", Default::default());
+    pipe.outbox = Some(Arc::new(OutboxService::new(
+        place.config.clone(), store.clone(), Arc::new(tts), pipe.push.clone().unwrap(),
+    )));
+    let reader = rusqlite::Connection::open_with_flags(
+        place.db.path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ).unwrap();
+    reader.execute_batch("BEGIN; SELECT count(*) FROM messages;").unwrap();
+    let uid = StateDb::reply_uid("bip", "api_uid", "run_train");
+    place.db.append_reply("api_uid", uid.clone(), "Train", None, None, None).unwrap();
+    let work = Delivery {
+        agent: place.agent.clone(), session: "api_uid".into(), key: "handback:t123456789abc".into(),
+        title: "Test".into(), text: "Train".into(), as_written: true, seen: true,
+        run_id: Some("run_train".into()), notify: false, files: vec!["train.txt".into()],
+    };
+    store.run("CREATE TRIGGER cut BEFORE INSERT ON notifications BEGIN SELECT RAISE(ABORT,'cut'); END",
+        vec![]).await.unwrap();
+    assert!(!pipe.deliver(&work).await);
+    store.run("DROP TRIGGER cut", vec![]).await.unwrap();
+    pipe.hermes = place.restarted().hermes;
+    for _ in 0..2 {
+        assert!(!pipe.deliver(&work).await);
+        lab_delivery::resume(&pipe, &place.agent).await.unwrap();
+        let rows = store.run("SELECT phase FROM lab_deliveries WHERE pending IS NOT NULL", vec![]).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["phase"], "ready");
+        for table in ["notifications", "thread_files", "outbox"] {
+            assert!(store.run(&format!("SELECT * FROM {table}"), vec![]).await.unwrap().is_empty());
+        }
+    }
+    reader.execute_batch("ROLLBACK").unwrap();
+    lab_delivery::resume(&pipe, &place.agent).await.unwrap();
+    assert!(pipe.deliver(&work).await);
+    lab_delivery::resume(&pipe, &place.agent).await.unwrap();
+    let rows = store.run("SELECT d.message_id, f.files, t.version FROM lab_deliveries d
+        JOIN notifications n ON n.id=d.notification_id AND n.message_id=d.message_id
+        JOIN thread_files f ON f.message_id=d.message_id JOIN threads t ON t.id=d.thread_id
+        WHERE d.phase='published' AND d.pending IS NULL", vec![]).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["message_id"], format!("m_{uid}"));
+    assert!(rows[0]["files"].as_str().unwrap().contains("train.txt"));
+    assert_eq!(rows[0]["version"], 1);
+    assert_eq!(store.run("SELECT * FROM notifications", vec![]).await.unwrap().len(), 1);
+}

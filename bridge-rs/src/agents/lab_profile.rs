@@ -53,16 +53,121 @@ fn check_journals(path: &Path, fresh: bool) -> Result<()> {
     Ok(())
 }
 
-fn checked_open(path: &Path, id: Id) -> Result<Connection> {
+fn checked_handle(path: &Path, id: Id, access: OpenFlags) -> Result<Connection> {
     check_journals(path, false)?;
     ensure!(file_id(path)? == id, "database changed");
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+    let db = Connection::open_with_flags(path, access | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
     // Also ask the Unix VFS about the file SQLite actually opened. Two
     // pathname checks alone cannot detect a swap followed by a swap back.
     let mut moved = -1;
     db.file_control(Some("main"), rusqlite::FileControl::HasMoved(&mut moved))?;
     ensure!(moved == 0 && file_id(path)? == id, "database replaced");
+    check_journals(path, false)?;
     Ok(db)
+}
+
+fn checked_open(path: &Path, id: Id) -> Result<Connection> {
+    let db = checked_handle(path, id, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    crate::store::durable_writer(&db)?;
+    Ok(db)
+}
+
+// Keep the physical directory and inode across clones. Only bootstrap can
+// allocate a file. Neither a later writer nor recovery may recreate one.
+#[derive(Debug)]
+pub(crate) struct StateFile {
+    dir: Dir,
+    path: PathBuf,
+    id: Id,
+    volume: Option<(crate::sealed_keys::Place, Id)>,
+}
+
+impl StateFile {
+    pub(crate) fn pin(root: &Path, bootstrap: bool) -> Result<Self> {
+        ensure!(!crate::profile_files::hands_off(root), "personal Hermes");
+        let dir = Dir::open_exact(root)?;
+        let path = root.join("state.db");
+        let id = if bootstrap && optional(path.symlink_metadata())?.is_none() {
+            check_journals(&path, true)?;
+            let new = dir.create_new("state.db".as_ref())?;
+            let meta = new.metadata()?;
+            (meta.dev(), meta.ino())
+        } else {
+            file_id(&path)?
+        };
+        Ok(Self { dir, path, id, volume: None })
+    }
+
+    pub(crate) fn standalone(root: &Path) -> Result<Self> {
+        Self::pin(&physical_root(root)?, true)
+    }
+
+    pub(crate) fn for_agent(config: &Config, agent: &AgentConfig, logical: &Path) -> Result<Self> {
+        let home = PathBuf::from(install_home(config));
+        let place = physical_place(config)?;
+        let mount = crate::private_temp::verified_mount(&place)?;
+        let bridge = Path::new(&config.outbox.db_path);
+        let mut bootstrap = false;
+        let root = if mount.is_some() || optional(bridge.symlink_metadata())?.is_some() {
+            let roots = Roots::resolve(config)?;
+            let root = if logical == home {
+                roots.home.clone()
+            } else {
+                ensure!(logical == home.join("profiles").join(&agent.name), "unmanaged profile");
+                roots.profile(&agent.name)?.real_path()?
+            };
+            if optional(root.join("state.db").symlink_metadata())?.is_none() {
+                // Initial native setup for an unmarked legacy account only.
+                ensure!(active(&roots.open_bridge()?)? == 0, "missing migrated profile");
+                bootstrap = true;
+            }
+            root
+        } else {
+            // A standalone runtime may run before the first Store opens.
+            // There is no authority to allocate a missing database here.
+            ensure!(
+                logical == home
+                    || (PROFILE_ID.is_match(&agent.name) && logical == home.join("profiles").join(&agent.name))
+            );
+            let base = physical_root(&home)?;
+            if logical == home {
+                base
+            } else {
+                base.join("profiles").join(&agent.name)
+            }
+        };
+        let mut state = Self::pin(&root, bootstrap)?;
+        if let Some(dir) = mount {
+            state.volume = Some((place, dir_id(&dir)?));
+        }
+        Ok(state)
+    }
+
+    pub(crate) fn reader(&self) -> Result<Connection> {
+        if let Some((place, mount)) = &self.volume {
+            let open = crate::private_temp::verified_mount(place)?.context("missing private volume")?;
+            ensure!(dir_id(&open)? == *mount, "private volume replaced");
+        }
+        ensure!(self.dir.real_path()?.join("state.db") == self.path);
+        checked_handle(&self.path, self.id, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    }
+
+    pub(crate) fn writer(&self, require_schema: bool) -> Result<Connection> {
+        // Check before requesting write access and again on the actual writer.
+        let known = |db: &Connection| -> Result<()> {
+            let version = StateDb::schema_version(db, require_schema)?;
+            ensure!(
+                version <= crate::agent_runtime::state_db::MAX_KNOWN_HERMES_SCHEMA_VERSION,
+                "unknown profile schema"
+            );
+            Ok(())
+        };
+        known(&self.reader()?)?;
+        let db = checked_handle(&self.path, self.id, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        known(&db)?;
+        crate::store::durable_writer(&db)?;
+        Ok(db)
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -74,6 +179,20 @@ struct Roots {
     mount: Option<Id>,
 }
 
+fn physical_place(config: &Config) -> Result<crate::sealed_keys::Place> {
+    let mut place = crate::sealed_keys::Place::of(config);
+    place.data = physical_root(&place.data)?;
+    // A fresh, unencrypted home need not have a space control directory.
+    if place.space.parent().is_some_and(Path::is_dir) {
+        place.space = physical_root(&place.space)?;
+    }
+    let expected_data = place.space.join("open/data");
+    if place.data != expected_data && place.data.canonicalize()? == expected_data {
+        place.data = expected_data;
+    }
+    Ok(place)
+}
+
 impl Roots {
     fn resolve(config: &Config) -> Result<Self> {
         let logical = PathBuf::from(install_home(config));
@@ -81,16 +200,7 @@ impl Roots {
             crate::profile_files::hands_off_home(config).is_none() && !crate::profile_files::hands_off(&logical),
             "personal Hermes"
         );
-        let mut place = crate::sealed_keys::Place::of(config);
-        place.data = physical_root(&place.data)?;
-        // A fresh, unencrypted home need not have a space control directory.
-        if place.space.parent().is_some_and(Path::is_dir) {
-            place.space = physical_root(&place.space)?;
-        }
-        let expected_data = place.space.join("open/data");
-        if place.data != expected_data && place.data.canonicalize()? == expected_data {
-            place.data = expected_data;
-        }
+        let place = physical_place(config)?;
         let mount = crate::private_temp::verified_mount(&place)?;
         let data = Dir::open_exact(&place.data)?;
         let bridge = place.data.join(Path::new(&config.outbox.db_path).file_name().context("missing database")?);
@@ -175,6 +285,20 @@ impl Roots {
     }
 }
 
+// Resolve trusted aliases only at the data/hub boundary. A recovery must
+// never create directories or files, even for an unmarked generation zero.
+pub(crate) fn delivery_root(config: &Config, agent: &AgentConfig) -> Result<PathBuf> {
+    let roots = Roots::resolve(config)?;
+    let (logical, _) = crate::agent_runtime::profile::resolve_profile_dir(config, agent);
+    let home = PathBuf::from(install_home(config));
+    ensure!(!crate::profile_files::hands_off(&logical), "personal Hermes");
+    if logical == home {
+        return Ok(Dir::open_exact(&roots.home)?.real_path()?);
+    }
+    ensure!(logical == home.join("profiles").join(&agent.name), "unmanaged profile");
+    Ok(roots.profile(&agent.name)?.real_path()?)
+}
+
 fn making(dir: &Dir) -> Result<bool> {
     Ok(optional(dir.stat(super::MAKING_MARK.as_ref()))?
         .is_some_and(|s| s.kind == crate::beneath::Kind::File && s.nlink == 1))
@@ -256,7 +380,7 @@ impl Creation {
         let state = reserved.real_path()?.join("state.db");
         let existing_state = if resume && optional(state.symlink_metadata())?.is_some() {
             let id = file_id(&state)?;
-            ensure_unmigrated(&checked_open(&state, id)?)?;
+            ensure_unmigrated(&checked_handle(&state, id, OpenFlags::SQLITE_OPEN_READ_ONLY)?)?;
             Some(id)
         } else {
             None
@@ -302,7 +426,9 @@ impl Creation {
         if let Some(file) = self.existing_state {
             // Only a generation-zero retry may reuse an existing state. Do
             // not initialize or repair a file whose creator is no longer here.
-            let mut db = checked_open(&state, file)?;
+            let pinned = StateFile::pin(&dir.real_path()?, false)?;
+            ensure!(pinned.id == file, "profile replaced");
+            let mut db = pinned.writer(true)?;
             let proof = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             ensure_unmigrated(&proof)?;
             ensure!(
@@ -331,13 +457,13 @@ impl Creation {
         check(&tx)?;
         let mut profile = checked_open(&state, file)?;
         ensure!(new.metadata()?.len() == 0, "nonempty profile");
-        profile.pragma_update(None, "journal_mode", "WAL")?;
-        profile.pragma_update(None, "synchronous", "NORMAL")?;
-        StateDb::initialize_schema(&profile)?;
+        StateDb::configure_profile_writer(&profile)?;
+        StateDb::initialize_schema(&profile, true)?;
         if self.migrated() {
             initialize(&mut profile, &agent.name, &origin, self.generation)?;
         }
         let prof = crate::agent_runtime::profile::load_profile(&config, agent);
+        crate::store::check_writer(&profile)?;
         StateDb::insert_session(
             &profile,
             crate::threads::LEGACY_MAIN_TITLE,
@@ -362,6 +488,7 @@ impl Creation {
             [crate::threads::LEGACY_MAIN_TITLE], |r| r.get::<_,bool>(0))?, "missing tracked Bot Chat");
         check(&tx)?;
         ensure!(file_id(&state)? == file, "profile replaced");
+        crate::store::check_writer(&tx)?;
         tx.commit()?;
         let gate = bridge.transaction_with_behavior(TransactionBehavior::Immediate)?;
         check(&gate)?;
@@ -402,7 +529,9 @@ pub(super) fn finish_published(config: &Config, agent: &AgentConfig) -> Result<(
     let generation = active(&gate)?;
     ensure!(Roots::resolve(config)? == roots, "lab roots changed");
     roots.check_dir(&dir, &agent.name)?;
-    let mut profile = checked_open(&path, file)?;
+    let pinned = StateFile::pin(&dir.real_path()?, false)?;
+    ensure!(pinned.id == file, "profile replaced");
+    let mut profile = pinned.writer(true)?;
     let proof = profile.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if generation == 0 {
         ensure_unmigrated(&proof)?;
@@ -597,9 +726,36 @@ mod tests {
 
     #[test]
     #[ignore = "requires BIPAGENTS_LAB_REFONTE=1 in a separate process"]
+    fn durability_creation_writers_and_personal_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut cfg, agent, _db) = place(temp.path());
+        let bridge = Path::new(&cfg.outbox.db_path);
+        let folder = temp.path().join("home/profiles/lilas");
+        let profile = crate::agent_runtime::state_db::StateDb::open(&folder).unwrap();
+        for path in [bridge, profile.path(), bridge, profile.path()] {
+            let writer = if path == bridge {
+                Roots::resolve(&cfg).unwrap().open_bridge().unwrap()
+            } else {
+                open_profile(&cfg, &agent.name).unwrap()
+            };
+            assert_eq!(writer.query_row("PRAGMA synchronous", [], |row| row.get::<_, i64>(0)).unwrap(), 2);
+        }
+        assert!(crate::threads::lab::managed_profile(&cfg, &agent));
+        cfg.hermes.coexist_hermes = true;
+        assert!(!crate::threads::lab::managed_profile(&cfg, &agent));
+    }
+
+    #[test]
+    #[ignore = "requires BIPAGENTS_LAB_REFONTE=1 in a separate process"]
     fn registration_precedes_publication_and_survives_reopen() {
         let temp = tempfile::tempdir().unwrap();
         let (cfg, agent, db) = place(temp.path());
+        db.execute_batch(
+            "CREATE TABLE registry_levels(level INTEGER);
+            CREATE TRIGGER registry_level AFTER INSERT ON lab_repair_keys WHEN NEW.name='lab_native_profiles'
+            BEGIN INSERT INTO registry_levels SELECT synchronous FROM pragma_synchronous; END;",
+        )
+        .unwrap();
         let shared = SharedConfig::new(cfg.clone());
         let ticket = Creation::begin(&cfg, &agent, "lilas", false).unwrap().unwrap();
         assert!(!shared.get().agents.contains_key("lilas"));
@@ -608,6 +764,8 @@ mod tests {
         let profile = open_profile(&cfg, &agent.name).unwrap();
         let origin: String = profile.query_row("SELECT origin FROM lab_profile_origin", [], |r| r.get(0)).unwrap();
         assert!(registered(&db, "lilas", &origin, 7).unwrap());
+        assert_eq!(db.query_row("SELECT level FROM registry_levels", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        assert_eq!(profile.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0)).unwrap(), "wal");
         ensure_rust_served(&cfg, &agent, true).unwrap();
         assert_eq!(profile.query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         profile.execute_batch("UPDATE lab_migration SET phase='maintenance'").unwrap();
@@ -663,6 +821,53 @@ mod tests {
         assert!(active(&profile).is_err());
     }
 
+    #[test]
+    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
+    fn durability_exclusive_schema_rejects_downgrade_and_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (cfg, agent, _db) = place(&root);
+        let ticket = Creation::begin(&cfg, &agent, "lilas", false).unwrap().unwrap();
+        let dir = ticket.reserved.real_path().unwrap();
+        let state = dir.join("state.db");
+        let new = ticket.reserved.create_new("state.db".as_ref()).unwrap();
+        let meta = new.metadata().unwrap();
+        let db = checked_open(&state, (meta.dev(), meta.ino())).unwrap();
+        StateDb::configure_profile_writer(&db).unwrap();
+        assert_eq!(db.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        db.execute_batch("PRAGMA synchronous=NORMAL").unwrap();
+        assert!(StateDb::initialize_schema(&db, true).is_err());
+        assert_eq!(db.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        StateDb::configure_profile_writer(&db).unwrap();
+        StateDb::initialize_schema(&db, true).unwrap();
+        drop(db);
+        let runtime = StateDb::open_for_agent(&dir, &cfg, &agent).unwrap();
+        let saved = dir.join("saved");
+        fs::rename(&state, &saved).unwrap();
+        assert!(runtime.clone().ensure_session("gone", "lilas", None).is_err());
+        assert!(StateDb::open_for_agent(&dir, &cfg, &agent).is_err());
+        assert!(StateDb::sync_recovered(&dir).is_err());
+        assert!(!state.exists());
+        fs::copy(&saved, &state).unwrap();
+        assert!(runtime.ensure_session("other", "lilas", None).is_err());
+        fs::remove_file(&state).unwrap();
+        std::os::unix::fs::symlink(&saved, &state).unwrap();
+        assert!(StateDb::sync_recovered(&dir).is_err());
+        fs::remove_file(&state).unwrap();
+        fs::hard_link(&saved, &state).unwrap();
+        assert!(StateDb::sync_recovered(&dir).is_err());
+        fs::remove_file(&state).unwrap();
+        fs::rename(&saved, &state).unwrap();
+        let db = open_profile(&cfg, "lilas").unwrap();
+        db.execute_batch("UPDATE schema_version SET version=99999").unwrap();
+        assert!(runtime.ensure_session("future", "lilas", None).is_err());
+        assert!(StateDb::sync_recovered(&dir).is_err());
+        let foreign = StateDb::open_for_agent(&dir, &cfg, &agent).unwrap();
+        assert!(foreign.is_read_only());
+        assert_eq!(foreign.unknown_schema_version(), Some(99999));
+        assert_eq!(db.query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+
     fn publish(cfg: &Config, agent: &AgentConfig) -> Result<()> {
         let shared = SharedConfig::new(cfg.clone());
         let ticket = Creation::begin(cfg, agent, &agent.name, false)?.unwrap();
@@ -695,6 +900,13 @@ mod tests {
             assert!(!mark.exists());
             let state = open_profile(&cfg, &agent.name).unwrap();
             assert_eq!(active(&state).unwrap(), 1);
+            let dir = delivery_root(&cfg, &agent).unwrap();
+            let runtime = StateDb::open_for_agent(mark.parent().unwrap(), &cfg, &agent).unwrap();
+            runtime.ensure_session("cross", "lilas", None).unwrap();
+            let recovered = StateDb::sync_recovered(&dir).unwrap();
+            assert_eq!(recovered.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+            assert_eq!(active(&recovered).unwrap(), 1);
+            assert_eq!(state.execute("DELETE FROM sessions WHERE id='cross'", []).unwrap(), 1);
             assert_eq!(state.query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
             println!("0.23.{version} active g1, registered and resumed");
         }
@@ -884,12 +1096,22 @@ mod tests {
         fs::write(&mark, "pending").unwrap();
         let rose = hub_agent(&cfg, "rose", "Rose", "other");
         let ticket = Creation::begin(&cfg, &rose, "rose", false).unwrap().unwrap();
+        let logical = alias.join("profiles/lilas");
+        let runtime = StateDb::open_for_agent(&logical, &cfg, &agent).unwrap();
+        let physical = delivery_root(&cfg, &agent).unwrap();
+        assert_eq!(physical, home.join("profiles/lilas"));
+        StateDb::sync_recovered(&physical).unwrap();
         fs::remove_file(&marker).unwrap();
+        assert!(runtime.clone().ensure_session("closed", "lilas", None).is_err());
+        assert!(StateDb::open_for_agent(&logical, &cfg, &agent).is_err());
+        assert!(delivery_root(&cfg, &agent).is_err());
         assert!(ticket.publish(&SharedConfig::new(cfg.clone()), &rose, || panic!("closed")).is_err());
         assert!(!home.join("profiles/rose/state.db").exists());
         assert!(finish_published(&cfg, &agent).is_err());
         fs::write(&marker, "open").unwrap();
         fs::write(space.join("locked.json"), "{}").unwrap();
+        assert!(runtime.ensure_session("locked", "lilas", None).is_err());
+        assert!(delivery_root(&cfg, &agent).is_err());
         assert!(finish_published(&cfg, &agent).is_err());
         fs::remove_file(space.join("locked.json")).unwrap();
         fs::remove_file(&alias).unwrap();
@@ -905,6 +1127,8 @@ mod tests {
         assert!(Creation::begin(&clear, &mint, "mint", false).is_err());
         assert!(!home.join("profiles/mint").exists());
         assert!(mark.exists());
+        let verified = StateDb::sync_recovered(&delivery_root(&cfg, &agent).unwrap()).unwrap();
+        assert_eq!(verified.query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         finish_published(&cfg, &agent).unwrap();
         assert!(!mark.exists());
     }
