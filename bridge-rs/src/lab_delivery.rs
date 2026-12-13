@@ -29,6 +29,8 @@ struct Payload {
     // Tombstone on the exact reservation. Keep its file list and identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reply_storage_failed: Option<RoutineAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    withheld: Option<RoutineAttempt>,
 }
 
 impl From<&Delivery> for Payload {
@@ -45,6 +47,7 @@ impl From<&Delivery> for Payload {
             seen: d.seen,
             notify: d.notify,
             reply_storage_failed: None,
+            withheld: None,
         }
     }
 }
@@ -94,8 +97,11 @@ pub(crate) async fn check_routine(
     let source = p.threads().context("missing conversations")?.thread_of(agent, session).await.context("missing routine")?;
     ensure!(source.hidden && source.kind == "routine" && source.agent == agent.name
         && source.origin["kind"] == "routine" && source.origin["routine"] == r.id, "wrong routine");
-    let current = crate::routines::get(&p.config.get(), &r.id).context("deleted routine")?;
-    ensure!(current.agent == agent.name && current.enabled && !current.awaits_start
+    let book = routines::existing(&p.config.get())?;
+    let mut matching = book.routines.iter().filter(|x| x.id == r.id);
+    let current = matching.next().context("deleted routine")?;
+    ensure!(matching.next().is_none(), "ambiguous routine");
+    ensure!(current.agent == agent.name && current.enabled && !current.awaits_start && current.say.is_none()
         && current.origin == r.origin && current.last_session == session && current.by.is_none()
         && current.asker.is_none() && current.prompt == r.prompt && current.muted == r.muted, "routine changed");
     let (pipe, owner) = (p.clone(), agent.clone());
@@ -336,6 +342,7 @@ async fn prepare(p: &Pipeline, agent: &AgentConfig, key: &str) -> Result<Option<
             generation: row.get(4)?, writing: phase == "writing",
             payload: serde_json::from_str(&row.get::<_, String>(6)?)?,
         };
+        ensure!(work.payload.withheld.is_none(), "routine delivery withheld");
         ensure!(work.payload.reply_storage_failed.is_none(), "routine write failed permanently");
         // A reservation alone proves neither success nor silence. Only the
         // exact terminal row can turn the sealed file list into a report.
@@ -556,7 +563,8 @@ async fn commit(
         let phase = if work.writing { "writing" } else { "ready" };
         ensure!(tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM lab_deliveries WHERE agent=? AND work_key=? AND generation=? AND phase=?
-             AND thread_id=? AND session_id IS ? AND run_id IS ? AND source_thread IS ?)",
+             AND thread_id=? AND session_id IS ? AND run_id IS ? AND source_thread IS ?
+             AND json_type(pending,'$.withheld') IS NULL AND json_type(pending,'$.reply_storage_failed') IS NULL)",
             params![name,key,work.generation,phase,work.thread,work.session,work.run,work.source],
             |r| r.get::<_, bool>(0),
         )?, "delivery changed before publication");
@@ -675,7 +683,9 @@ async fn commit(
         if let Some(hidden) = &work.source {
             if let Some((id, _)) = key.strip_prefix("routine:").filter(|_| !native_routine(&key, work.run.as_deref()))
                 .and_then(|k| k.split_once(':')) {
-                if let Some(routine) = crate::routines::get(&pipe.config.get(), id) {
+                if key.ends_with(":ended") && key.starts_with(&format!("routine:{id}:{ROUTINE_RUN}")) {
+                    ensure!(alert_allowed(&pipe, &owner, &key)?, "routine notice revoked");
+                } else if let Some(routine) = crate::routines::get(&pipe.config.get(), id) {
                     ensure!(routine.agent == *name && !routine.muted, "routine no longer authorized");
                 }
             }
@@ -736,8 +746,15 @@ fn alert_allowed(p: &Pipeline, agent: &AgentConfig, key: &str) -> Result<bool> {
     let Some((id, _)) = rest.split_once(':') else { return Ok(false) };
     Ok(match kind {
         // Only a readable registry can confirm deletion. On error leave the alert ready.
-        "routine" => routines::existing(&cfg)?.routines.iter().find(|r| r.id == id)
-            .is_some_and(|r| r.agent == *name && r.enabled && !r.muted && !r.awaits_start),
+        "routine" => {
+            let book = routines::existing(&cfg)?;
+            book.routines.iter().find(|r| r.id == id).is_some_and(|r| {
+                r.agent == *name && r.enabled && !r.muted && !r.awaits_start
+                    && book.attempts.get(id).is_none_or(|a| {
+                        key != format!("routine:{id}:{}:ended", a.run) || a.matches(r)
+                    })
+            })
+        }
         "trigger" => crate::triggers::alert_allowed(&cfg, name, id)?,
         _ => false,
     })
@@ -905,19 +922,61 @@ pub(crate) struct RoutineAttempt {
     thread: String,
     generation: i64,
     scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<String>,
 }
 
 // Retain the launch-time authorization checks without copying the prompt.
 // Only the run nonce and session identify the native input.
-fn scope(r: &Routine) -> String {
+fn fingerprint(parts: Value) -> String {
     use sha2::{Digest, Sha256};
-    hex::encode(Sha256::digest(json!([r.id, r.agent, r.origin, r.prompt, r.muted]).to_string()))
+    hex::encode(Sha256::digest(parts.to_string()))
+}
+
+fn scope(r: &Routine, prompt: &str, muted: bool) -> String {
+    fingerprint(json!([r.id, r.agent, r.origin, prompt, muted]))
 }
 
 impl RoutineAttempt {
-    fn matches(&self, r: &Routine) -> bool {
-        self.session == r.last_session && self.scope == scope(r) && r.enabled && !r.awaits_start
+    fn same_source(&self, r: &Routine) -> bool {
+        self.session == r.last_session && r.enabled && !r.awaits_start
             && r.by.is_none() && r.asker.is_none() && r.say.is_none()
+    }
+
+    fn binding(&self, r: &Routine, muted: bool) -> String {
+        fingerprint(json!([r.id, r.agent, r.origin, self.session, self.thread,
+            self.generation, self.run, self.scope, muted]))
+    }
+
+    // A real failure can already have paused the routine by the time the
+    // launcher saves its status. It must still own the exact recorded launch.
+    pub(crate) fn owns_completion(&self, r: &Routine, run: &str, generation: i64) -> bool {
+        self.run == run && self.generation == generation && self.session == r.last_session && self.same_scope(r)
+    }
+
+    fn same_scope(&self, r: &Routine) -> bool {
+        self.scope == scope(r, &r.prompt, r.muted)
+            && self.binding.as_ref().is_none_or(|b| *b == self.binding(r, r.muted))
+    }
+
+    fn matches(&self, r: &Routine) -> bool {
+        self.same_source(r) && self.same_scope(r)
+    }
+
+    // Only the prompt and mute switch may differ. Never infer an edit from
+    // an opaque hash mismatch. Older books have just the full scope hash.
+    fn launch_muted(&self, r: &Routine, input: &str) -> Result<bool> {
+        if let Some(binding) = &self.binding {
+            return [false, true].into_iter().find(|&m| *binding == self.binding(r, m))
+                .context("routine launch identity changed");
+        }
+        // Legacy input was stamped before the routine note. Candidates are
+        // checked against the complete original digest, never used as IDs.
+        let note = input.rsplit_once("\n\n<!--bip:routine\n").map(|(head, _)| head);
+        let unstamped = note.and_then(|head| head.split_once('\n')).map(|(_, body)| body);
+        [Some(r.prompt.as_str()), note, unstamped].into_iter().flatten().find_map(|prompt| {
+            [false, true].into_iter().find(|&m| self.scope == scope(r, prompt, m))
+        }).context("unconfirmed legacy routine scope")
     }
 }
 
@@ -928,10 +987,11 @@ impl RoutineReport {
 
     pub(crate) fn started(&self, session: &str, run: &str) -> Result<()> {
         let r = &self.routine;
-        let attempt = RoutineAttempt {
+        let mut attempt = RoutineAttempt {
             run: run.into(), session: session.into(), thread: self.thread.clone(),
-            generation: self.generation, scope: scope(r),
+            generation: self.generation, scope: scope(r, &r.prompt, r.muted), binding: None,
         };
+        attempt.binding = Some(attempt.binding(r, r.muted));
         ensure!(routines::try_change(&self.pipeline.config.get(), |book| {
             let Some(current) = book.routines.iter_mut().find(|x| x.id == r.id) else { return false };
             if book.attempts.contains_key(&r.id) || !attempt.matches(current) {
@@ -976,9 +1036,10 @@ impl RoutineReport {
 // The runtime alone can attest a failed write. A restart can only finish
 // accounting for a failure already sealed on this exact receipt.
 async fn seal_failed_write(
-    p: &Pipeline, agent: &AgentConfig, key: &str, a: &RoutineAttempt, live_failure: bool,
+    p: &Pipeline, agent: &AgentConfig, key: &str, a: &RoutineAttempt, live_failure: bool, routine: &Routine,
 ) -> Result<bool> {
     let (pipe, owner, key, a) = (p.clone(), agent.clone(), key.to_owned(), a.clone());
+    let routine = routine.clone();
     store(p)?.lab_transaction(move |tx| {
         let row: Option<(String, Option<String>, String)> = tx.query_row(
             "SELECT d.thread_id,d.session_id,d.pending FROM lab_deliveries d
@@ -996,6 +1057,7 @@ async fn seal_failed_write(
             return Ok(false);
         };
         let data: Payload = serde_json::from_str(&raw)?;
+        ensure!(data.withheld.is_none() || !live_failure, "conflicting hold");
         if !live_failure && data.reply_storage_failed.is_none() {
             return Ok(false);
         }
@@ -1015,6 +1077,10 @@ async fn seal_failed_write(
              WHERE agent=?1 AND work_key IN (?2||':ended',?2||':interrupted'))",
             params![owner.name,key], |r| r.get::<_, bool>(0),
         )?, "competing routine receipt");
+        if !a.matches(&routine) {
+            let input = StateDb::routine_input_on(&db, &owner.name, &a.session, &a.run, None)?;
+            ensure!(!a.launch_muted(&routine, &input)?, "muted routine cannot reserve");
+        }
         if let Some(proof) = &data.reply_storage_failed {
             ensure!(proof == &a, "failed reservation mismatch");
         } else {
@@ -1026,6 +1092,125 @@ async fn seal_failed_write(
             )? == 1, "failed reservation not sealed");
         }
         Ok(true)
+    }).await
+}
+
+// A hold must commit before releasing the clock in routines.json. If the
+// process dies between those writes, even restoring the original settings
+// cannot make the reservation publishable or lose the launch it belongs to.
+async fn withhold_changed(
+    p: &Pipeline, agent: &AgentConfig, r: &Routine, a: &RoutineAttempt, sealed: bool,
+) -> Result<&'static str> {
+    let (pipe, owner, r, a) = (p.clone(), agent.clone(), r.clone(), a.clone());
+    store(p)?.lab_transaction(move |tx| {
+        let name = &owner.name;
+        active(tx, a.generation)?;
+        let cfg = pipe.config.get();
+        let book = routines::existing(&cfg)?;
+        ensure!(book.attempts.get(&r.id) == Some(&a)
+            && book.routines.iter().filter(|x| x.id == r.id).eq([&r])
+            && private(&pipe, &owner)?
+            && pipe.hub.as_ref().and_then(|h| h.brake_said(name, &a.run)).is_none(),
+            "routine authority changed");
+        ensure!(tx.query_row(
+            "SELECT count(*)=1 AND count(CASE WHEN t.id=?1 AND t.agent=?2 AND t.hidden=1 AND t.kind='routine'
+               AND json_extract(t.origin,'$.kind')='routine' AND json_extract(t.origin,'$.routine')=?3
+               THEN 1 END)=1 FROM thread_segments s LEFT JOIN threads t ON t.id=s.thread_id AND t.agent=s.agent
+             WHERE s.session_id=?4",
+            params![a.thread,name,r.id,a.session], |row| row.get::<_, bool>(0),
+        )?, "ambiguous routine source");
+        let root = delivery_root(&cfg, &owner)?;
+        let db = StateDb::sync_recovered(&root)?;
+        check_generation(&db, a.generation)?;
+        let result = StateDb::routine_result_on(&db, name, &a.session, &a.run)?;
+        let input = StateDb::routine_input_on(&db, name, &a.session, &a.run, result.as_ref())?;
+        let muted = a.launch_muted(&r, &input)?;
+        if let Ok(run) = pipe.hermes.rust_runtime().context("missing native runtime")?.get_run(&a.run) {
+            ensure!((run["status"] == "completed") == result.is_some(), "runtime and profile disagree");
+        }
+        ensure!(private(&pipe, &owner)? && delivery_root(&pipe.config.get(), &owner)? == root,
+            "routine authority changed");
+
+        let key = format!("routine:{}:{}", r.id, a.run);
+        let ended = format!("{key}:ended");
+        let interrupted = format!("{key}:interrupted");
+        let mut stmt = tx.prepare(
+            "SELECT work_key,phase,pending,thread_id,session_id,
+                    agent=?1 AND generation=?2 AND source_session=?3 AND source_thread=?4 AND reply_id IS NULL
+                    AND (CASE WHEN work_key=?6 THEN run_id IS NULL ELSE run_id=?8 END)
+             FROM lab_deliveries WHERE work_key IN (?5,?6,?7)
+                OR run_id=?8 OR (source_session=?3 AND work_key GLOB 'routine:*') LIMIT 2")?;
+        let mut rows = stmt.query(params![name,a.generation,a.session,a.thread,key,ended,interrupted,a.run])?;
+        let Some(row) = rows.next()? else {
+            ensure!(!sealed && !a.matches(&r) && (muted || matches!(result, None | Some(RoutineResult::Silent))),
+                "missing routine reservation");
+            return Ok(if result.is_none() { "interrupted, changed" } else { "ended, changed" });
+        };
+        let work: String = row.get(0)?;
+        let phase: String = row.get(1)?;
+        let pending: Option<String> = row.get(2)?;
+        let thread: String = row.get(3)?;
+        let session: Option<String> = row.get(4)?;
+        let bound: bool = row.get(5)?;
+        ensure!(!muted && bound && rows.next()?.is_none() && (work == key || work == ended || work == interrupted),
+            "conflicting routine receipt");
+        target(tx, name, &thread, session.as_deref())?;
+        if sealed {
+            ensure!(work == key && phase == "writing" && result.is_none(), "failed receipt changed");
+            let data: Payload = serde_json::from_str(pending.as_deref().context("missing seal")?)?;
+            ensure!(data.reply_storage_failed.as_ref() == Some(&a) && data.withheld.is_none(), "invalid seal");
+            return Ok("ended failed, reply_storage_failed");
+        }
+        // A writing template without a terminal result remains uncertain.
+        ensure!((work == key) == result.is_some(), "unconfirmed routine outcome");
+        if phase == "published" {
+            // Keep the acquired receipt and any earlier transport decision.
+            // Retire only this delivery's still unclaimed alert.
+            tx.execute(
+                "UPDATE notifications SET push='skipped:invalid' WHERE agent=?1 AND push='lab:ready'
+                 AND type='boite' AND id=(SELECT d.notification_id FROM lab_deliveries d
+                    JOIN outbox o ON o.agent=d.agent AND o.ntfy_id=d.work_key AND 'o_'||o.id=d.message_id
+                    WHERE d.agent=?1 AND d.work_key=?2 AND d.phase='published' AND o.id=notifications.ref_id
+                      AND d.message_id=notifications.message_id AND d.thread_id=notifications.thread_id
+                      AND d.session_id IS notifications.session_id)",
+                params![name,work],
+            )?;
+            ensure!(!tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM notifications n JOIN lab_deliveries d ON d.notification_id=n.id
+                 WHERE d.agent=? AND d.work_key=? AND n.push='lab:ready')",
+                params![name,work], |row| row.get::<_, bool>(0),
+            )?, "unresolved routine alert");
+            return Ok(if work == key { "sent" } else if work == ended { "ended, told" } else { "interrupted, told" });
+        }
+        let raw = pending.context("missing pending routine")?;
+        let data: Payload = serde_json::from_str(&raw)?;
+        ensure!(!data.as_written && !data.seen && data.reply_storage_failed.is_none()
+            && match result {
+                Some(RoutineResult::Reply(words)) => data.notify
+                    && if phase == "writing" { data.text.is_empty() } else { data.text == words },
+                Some(RoutineResult::Silent) => !data.notify && !data.files.is_empty() && data.text.is_empty(),
+                Some(RoutineResult::Files) => data.notify && !data.files.is_empty() && data.text.is_empty(),
+                None => phase == "ready" && data.notify && data.files.is_empty() && !data.text.is_empty(),
+            }, "invalid routine receipt");
+        if data.withheld.is_none() {
+            ensure!(!a.matches(&r), "routine scope restored");
+            ensure!(tx.execute(
+                "UPDATE lab_deliveries SET pending=json_insert(pending,'$.withheld',json(?1))
+                 WHERE agent=?2 AND work_key=?3 AND phase=?4 AND pending=?5 AND json_type(pending,'$.withheld') IS NULL",
+                params![serde_json::to_string(&a)?,name,work,phase,raw],
+            )? == 1, "routine hold refused");
+        }
+        let held: String = tx.query_row(
+            "SELECT pending FROM lab_deliveries WHERE agent=? AND work_key=? AND phase=?
+             AND generation=? AND source_session=? AND source_thread=?",
+            params![name,work,phase,a.generation,a.session,a.thread], |row| row.get(0),
+        )?;
+        let mut expected: Value = serde_json::from_str(&raw)?;
+        ensure!(expected.is_object(), "invalid routine payload");
+        expected["withheld"] = serde_json::to_value(&a)?;
+        ensure!(data.withheld.as_ref().is_none_or(|proof| proof == &a)
+            && serde_json::from_str::<Value>(&held)? == expected, "wrong withheld attempt");
+        Ok(if work == interrupted { "interrupted, changed" } else { "ended, changed" })
     }).await
 }
 
@@ -1045,7 +1230,9 @@ pub(crate) async fn reconcile_routine(
         return Ok(());
     };
     let r = book.routines.into_iter().find(|r| r.id == id).context("deleted routine")?;
-    ensure!(a.matches(&r) && r.agent == agent.name && a.run.starts_with(ROUTINE_RUN), "routine changed");
+    ensure!(a.same_source(&r) && r.agent == agent.name && a.run.starts_with(ROUTINE_RUN), "routine changed");
+    let changed = a.scope != scope(&r, &r.prompt, r.muted);
+    ensure!(changed || a.matches(&r), "invalid launch binding");
     ensure!(lab::writable(store(p)?).await.ok() == Some(a.generation), "inactive account");
     let runtime = p.hermes.rust_runtime().context("missing native runtime")?;
     let live_failure = runtime.reserved_write_failed(&agent.name, &a.session, &a.run);
@@ -1054,6 +1241,8 @@ pub(crate) async fn reconcile_routine(
             && ran.status == "failed" && ran.error == "reply_storage_failed", "unconfirmed failed write");
     }
     if let Ok(run) = runtime.get_run(&a.run) {
+        ensure!(run["run_id"] == a.run && run["session_id"] == a.session && run["agent"] == agent.name,
+            "routine runtime mismatch");
         ensure!(matches!(run["status"].as_str(), Some("completed" | "failed" | "cancelled" | "interrupted")),
             "routine still running");
     }
@@ -1064,17 +1253,21 @@ pub(crate) async fn reconcile_routine(
     // Even an already published key must belong to this launch. Never
     // replace a pending report (including a quiet file) with a notice.
     let rows = store(p)?.run(
-        "SELECT work_key,run_id,source_session,source_thread,generation FROM lab_deliveries
-         WHERE agent=?1 AND work_key IN (?2,?3,?4)
-         ORDER BY CASE work_key WHEN ?2 THEN 0 WHEN ?3 THEN 1 ELSE 2 END LIMIT 1",
+        "SELECT work_key,run_id,source_session,source_thread,generation,
+                json_type(pending,'$.withheld') IS NOT NULL AS withheld FROM lab_deliveries
+         WHERE agent=?1 AND work_key IN (?2,?3,?4)",
         vec![agent.name.clone().into(), key.clone().into(), ended.clone().into(), interrupted.clone().into()],
     ).await?;
+    ensure!(rows.len() <= 1, "competing routine receipts");
+    let withheld = rows.first().is_some_and(|row| row["withheld"] == 1);
     let sealed = if live_failure || rows.first().is_some_and(|row| row["work_key"] == key) {
-        seal_failed_write(p, agent, &key, &a, live_failure).await?
+        seal_failed_write(p, agent, &key, &a, live_failure, &r).await?
     } else {
         false
     };
-    let status = if sealed {
+    let status = if changed || withheld {
+        withhold_changed(p, agent, &r, &a, sealed).await?
+    } else if sealed {
         "ended failed, reply_storage_failed"
     } else if let Some(row) = rows.first() {
         let work = row["work_key"].as_str().context("missing work key")?;
@@ -1129,7 +1322,11 @@ pub(crate) async fn reconcile_routine(
         if book.attempts.get(id) != Some(&a) {
             return false;
         }
-        let Some(current) = book.routines.iter_mut().find(|x| x.id == id && a.matches(x)) else { return false };
+        let mut matching = book.routines.iter_mut().filter(|x| x.id == id);
+        let Some(current) = matching.next() else { return false };
+        if matching.next().is_some() || *current != r {
+            return false;
+        }
         if sealed {
             replaced = routines::count_storage_failure(current);
         }
@@ -1283,8 +1480,9 @@ pub(crate) async fn resume(p: &Pipeline, agent: &AgentConfig) -> Result<()> {
     }
     let rows = store(p)?.run(
         "SELECT work_key FROM lab_deliveries WHERE agent=? AND phase<>'published'
-         AND CASE WHEN phase='writing' AND work_key GLOB 'routine:*' AND json_valid(pending)
-                  THEN json_type(pending,'$.reply_storage_failed') IS NULL ELSE 1 END",
+         AND CASE WHEN work_key GLOB 'routine:*' AND json_valid(pending)
+                  THEN json_type(pending,'$.withheld') IS NULL AND json_type(pending,'$.reply_storage_failed') IS NULL
+                  ELSE 1 END",
         vec![rusqlite::types::Value::Text(agent.name.clone())],
     ).await?;
     for row in rows {

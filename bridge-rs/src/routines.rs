@@ -2114,7 +2114,7 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
                 if crate::threads::lab::writable(&state.store).await.ok() != Some(generation) {
                     return;
                 }
-                native_run = Some(ran.run_id.clone());
+                native_run = Some((ran.run_id.clone(), generation));
             }
             match (protocol, result) {
                 // the month's credit: its own note (credit.rs)
@@ -2154,6 +2154,15 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
                     return;
                 }
                 (_, Ok(ran)) if !ran.answered() => {
+                    // A changed instruction can itself have prevented reservation.
+                    // Leave the exact attempt to recovery before counting failures,
+                    // scheduling retries or raising a repair card for the new task.
+                    if protocol.is_some() && get(&config, id).is_none_or(|x|
+                        x.agent != r.agent || x.origin != r.origin || x.last_session != ran.session
+                            || x.prompt != r.prompt || x.muted != r.muted)
+                    {
+                        return;
+                    }
                     // A terminal storage error can leave a reserved report.
                     // Never compete with it or discard an unreadable receipt.
                     if protocol.is_some() && !r.muted {
@@ -2246,8 +2255,11 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
     }
     let saved = try_change(&config, |book| {
         let Some(x) = book.routines.iter_mut().find(|x| x.id == id) else { return false };
-        if let Some(run) = native_run {
-            if x.agent != r.agent || x.last_session != ran_in || book.attempts.get(id).is_some_and(|a| a.run != run) {
+        if let Some((run, generation)) = native_run {
+            if x.agent != r.agent || x.last_session != ran_in || x.origin != r.origin
+                || x.prompt != r.prompt || x.muted != r.muted
+                || book.attempts.get(id).is_none_or(|a| !a.owns_completion(x, &run, generation))
+            {
                 return false;
             }
             book.attempts.remove(id);

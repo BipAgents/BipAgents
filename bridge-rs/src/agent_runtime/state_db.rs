@@ -1172,6 +1172,27 @@ impl StateDb {
         )
     }
 
+    // Withholding a changed routine is irreversible. Require its exact live input
+    // even for a reply, and reject extra rows (including inactive replies).
+    pub(crate) fn routine_input_on(
+        db: &Connection, agent: &str, session: &str, run: &str, result: Option<&RoutineResult>,
+    ) -> rusqlite::Result<String> {
+        let kind = match result {
+            Some(RoutineResult::Silent) => "bip_routine_silent_v1",
+            Some(RoutineResult::Files) => "bip_routine_files_v1",
+            _ => ROUTINE_INPUT,
+        };
+        let reply = matches!(result, Some(RoutineResult::Reply(_)));
+        db.query_row(
+            "SELECT content FROM messages WHERE session_id=?1 AND message_uid=?2 AND role='user'
+               AND display_kind=?4 AND active=1 AND _compressed_summary=0 AND tool_calls IS NULL
+               AND finish_reason IS NULL AND (SELECT count(*) FROM messages WHERE message_uid IN (?2,?3))=?5",
+            params![session, Self::routine_input_uid(agent, session, run), Self::reply_uid(agent, session, run),
+                kind, if reply { 2 } else { 1 }],
+            |row| row.get(0),
+        )
+    }
+
     pub(crate) fn routine_result(
         root: &Path, agent: &str, session: &str, run: &str,
     ) -> rusqlite::Result<Option<RoutineResult>> {
