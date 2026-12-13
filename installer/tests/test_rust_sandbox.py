@@ -1,4 +1,6 @@
 """A fresh Rust agent and a migrated one use the same local image as sandbox_exec.rs."""
+import sys
+
 import pytest
 
 from bipinstall import bridgeconf, drain, hermes, migrations, rustbridge, rust_sandbox, search, shared_images
@@ -22,7 +24,7 @@ def test_switch_prepares_the_image_before_starting_rust(tmp_path, monkeypatch, c
     monkeypatch.setattr(search, "ensure_local_search", lambda *a, **k: {"status": "ready"})
     monkeypatch.setattr(drain, "until_quiet", lambda **kw: "")
     monkeypatch.setattr(drain, "done", lambda: None)
-    monkeypatch.setattr(rustbridge, "cli", lambda home: ["/bin/true"])
+    monkeypatch.setattr(rustbridge, "cli", lambda home: [sys.executable, "-c", ""])
     monkeypatch.setattr(migrations, "_stop_hermes_gateways", lambda *a: [])
     monkeypatch.setattr(migrations, "verify_rust_switch", lambda *a, **k: None)
     runner = hermes.Runner()

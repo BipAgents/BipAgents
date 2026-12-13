@@ -136,6 +136,47 @@ def test_ensure_searxng_service_rolls_back_automatically_on_failed_verify(tmp_pa
     assert new_digest not in unit_path.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("failure", ["enable", "restart"])
+@pytest.mark.parametrize("updating", [False, True])
+@pytest.mark.parametrize("raises", [True, False])
+def test_system_service_start_failure_cleans_up_or_restores_previous_unit(tmp_path, failure, updating, raises):
+    unit, install = tmp_path / search.SERVICE_NAME, tmp_path / "search"
+    previous = {unit: "[Service]\nExecStart=/old\n", install / "settings.yml": "old: true\n",
+                install / "run_json_only.py": "# previous runner\n"}
+    if updating:
+        install.mkdir()
+        for path, text in previous.items():
+            path.write_text(text, encoding="utf-8")
+    commands = []
+
+    def run(argv):
+        commands.append(argv)
+        if argv[:2] == ["systemctl", failure] and unit.read_text() != previous[unit]:
+            # Simulate both check=True in production and a runner returning a failed process.
+            if raises:
+                raise subprocess.CalledProcessError(1, argv)
+            return subprocess.CompletedProcess(argv, 1)
+        return subprocess.CompletedProcess(argv, 0)
+
+    def start():
+        return search.ensure_searxng_service(
+            install_dir=install, unit_path=unit, system_service=True, runtime="/usr/bin/podman",
+            run_cmd=run, verifier=lambda _: pytest.fail("a failed start must not reach verification"),
+        )
+
+    if updating:
+        assert start()["status"] == "rolled_back"
+        assert {path: path.read_text() for path in previous} == previous
+        assert commands[-2:] == [["systemctl", "daemon-reload"], ["systemctl", "restart", search.SERVICE_NAME]]
+    else:
+        with pytest.raises(subprocess.CalledProcessError) as error:
+            start()
+        assert error.value.cmd[1] == failure
+        assert commands[-2:] == [["systemctl", "disable", "--now", search.SERVICE_NAME], ["systemctl", "daemon-reload"]]
+        assert not unit.exists()
+    assert all(cmd[:2] != ["systemctl", "show"] for cmd in commands)
+
+
 def test_render_config_lua_enforces_loopback_and_zero_logging():
     lua = search.render_config_lua(port=8888, enabled_engines=("DuckDuckGo", "Bing", "Wikipedia"))
     assert "logging = false" in lua
