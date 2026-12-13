@@ -61,12 +61,35 @@ pub(super) fn scope(state: &AppState, agent: &AgentConfig, thread: &Thread) -> b
     !thread.hidden && thread.kind == "main" && thread.agent == agent.name && private_main(state, agent)
 }
 
+// A configured native engine also serves personal homes and projects. Require
+// both a managed profile and the runtime that actually handles this agent.
+pub(super) fn private_native(
+    config: &crate::config::Config,
+    hermes: &crate::hermes::HermesClient,
+    agent: &AgentConfig,
+) -> bool {
+    managed_profile(config, agent) && hermes.is_rust_agent(agent)
+}
+
 pub(super) fn private_main(state: &AppState, agent: &AgentConfig) -> bool {
-    enabled()
-        && state.hermes.is_rust_agent(agent)
-        && !crate::family_thread::is_common(&state.config(), &agent.name)
-        && crate::agent_shares::shared_with(&state.config(), &agent.name).is_empty()
-        && !crate::agent_shares::is_shared_with_me(&state.config(), &agent.name)
+    private_native(&state.config(), &state.hermes, agent)
+}
+
+// Resolving "main" may adopt sessions or create a thread. Check before that
+// write, then validate the exact thread even when no agent was supplied.
+pub(super) async fn named(
+    state: &AppState,
+    agent: Option<&AgentConfig>,
+    id: &str,
+) -> ApiResult<(AgentConfig, Thread)> {
+    if id == "main" && agent.is_some_and(|a| !private_main(state, a)) {
+        return Err(HttpError::not_found());
+    }
+    let (agent, thread) = super::threads_of(state).named_exact(agent, id).await?;
+    if !scope(state, &agent, &thread) {
+        return Err(HttpError::not_found());
+    }
+    Ok((agent, thread))
 }
 
 // One flight per private thread from *before* reading its rows until the checkpoint
@@ -721,10 +744,7 @@ pub(super) async fn deliver(
     let get = |key: &str| q.get(key).ok_or_else(HttpError::not_found);
     let agent = crate::app::agent_or_404(&state.config(), Some(get("agent")?))?;
     let threads = super::threads_of(&state);
-    let (_, thread) = threads.named_exact(Some(&agent), &id).await?;
-    if !scope(&state, &agent, &thread) {
-        return Err(HttpError::not_found());
-    }
+    let (agent, thread) = named(&state, Some(&agent), &id).await?;
     let _guard = gate(&agent.name).await;
     writable_profile(&state, &agent).await?;
     let (run, session, path) = (get("run")?, get("session")?, get("path")?);

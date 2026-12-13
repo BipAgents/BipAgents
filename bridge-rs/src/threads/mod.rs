@@ -34,6 +34,8 @@ pub(crate) mod lab;
 mod lab_cache;
 pub(crate) mod lab_clock;
 mod lab_history;
+#[cfg(test)]
+mod lab_scope_tests;
 pub mod layout;
 pub mod long_texts;
 pub mod send;
@@ -297,19 +299,11 @@ impl Threads {
         let _ = self.events.send((agent.to_string(), kind.to_string(), data));
     }
 
-    fn private_native(&self, config: &crate::config::Config, agent: &AgentConfig) -> bool {
-        lab::enabled()
-            && self.hermes.is_rust_agent(agent)
-            && !crate::family_thread::is_common(config, &agent.name)
-            && crate::agent_shares::shared_with(config, &agent.name).is_empty()
-            && !crate::agent_shares::is_shared_with_me(config, &agent.name)
-    }
-
     pub fn source(&self, agent: &AgentConfig) -> Source {
         let config = self.config.get();
         // A lab-native reader must use the exact database that owns the mutation
         // clock. The API fallback otherwise retains old rows for up to 30 seconds.
-        if self.private_native(&config, agent) {
+        if lab::private_native(&config, &self.hermes, agent) {
             let (root, _) = crate::agent_runtime::profile::resolve_profile_dir(&config, agent);
             let path = root.join("state.db");
             if path.is_file() {
@@ -1374,7 +1368,7 @@ async fn served(threads: &Threads, agent: &AgentConfig, thread: &Thread, with_se
     let cached = if thread.kind == "main"
         && !thread.hidden
         && thread.agent == agent.name
-        && threads.private_native(&threads.config.get(), agent)
+        && lab::private_native(&threads.config.get(), &threads.hermes, agent)
     {
         let stamp = lab_clock::read(threads, agent).await.ok();
         stamp.and_then(|s| threads.lab_views.find(threads, thread, &s))
@@ -1739,14 +1733,11 @@ async fn changes_route(
 async fn local_page(state: AppState, id: String, q: QueryMap, sync: bool) -> ApiResult<Response> {
     let threads = threads_of(&state);
     let (agent, thread) = if sync {
-        threads.named_exact(agent_param(&state, &q)?.as_ref(), &id).await?
+        lab::named(&state, agent_param(&state, &q)?.as_ref(), &id).await?
     } else {
         threads.named(agent_param(&state, &q)?.as_ref(), &id).await?
     };
     let _guard = if sync {
-        if !lab::scope(&state, &agent, &thread) {
-            return Err(HttpError::not_found());
-        }
         Some(lab::gate(&agent.name).await)
     } else {
         None
