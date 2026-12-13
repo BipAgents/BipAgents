@@ -9,6 +9,7 @@ pub mod browser_vault;
 pub mod builtin_tools;
 pub mod llm;
 pub mod mcp_bridge;
+mod memory_context;
 pub mod migrate;
 pub mod profile;
 pub mod prompt;
@@ -1318,25 +1319,30 @@ impl RustAgentRuntime {
 
         // Build cache-stable tiered system prompt + deduplicated turn notes (patches 0015, 0018, 0023, 0037).
         sandbox_exec::prepare_coexist_sandbox(&profile).await;
-        let mut built = build_prompt(&profile, instructions.as_deref(), guest_turn, &seen_notes);
-        if profile.coexist_without_sandbox() {
-            let (text, _) = format_user_input(&input, &[]);
-            let lang = crate::handback::language_for_text(&cfg, &agent, &text);
-            built.system_prompt.push_str("\n\n");
-            built.system_prompt.push_str(prompt::terminal_advice(&profile, guest_turn, &lang));
-        }
-
-        // 1.3 Cohabitation Guardrail #3 (B5 + C3 — strict 10/12 card rule):
-        // ONLY when genuine external Hermes-written memory entries or external Hermes conversations (Telegram,
-        // Discord, etc.) are loaded, emit `context.untrusted` so `RunHub` marks the turn as « lu dehors » (`mark_read`)
-        // for the 5 real card rules (pay, send as person, publish, delete, give contact details to new site).
-        // NEVER emit on bundled skills or BipAgents' own memory writes, and NEVER add extra cards on files/scripts/terminal!
         let external_hermes_session = profile.coexist_hermes && db.has_external_hermes_rows(&session_id);
-        if profile.coexist_hermes && (built.has_untrusted_shared_context || external_hermes_session) {
-            let mut ut = Map::new();
-            ut.insert("source".into(), json!("shared_hermes"));
-            handle.emit("context.untrusted", ut);
-        }
+        let build_context = || {
+            let mut built = build_prompt(&profile, instructions.as_deref(), guest_turn, &seen_notes);
+            if profile.coexist_without_sandbox() {
+                let (text, _) = format_user_input(&input, &[]);
+                let lang = crate::handback::language_for_text(&cfg, &agent, &text);
+                built.system_prompt.push_str("\n\n");
+                built.system_prompt.push_str(prompt::terminal_advice(&profile, guest_turn, &lang));
+            }
+
+            // 1.3 Cohabitation Guardrail #3 (B5 + C3 — strict 10/12 card rule):
+            // ONLY when genuine external Hermes-written memory entries or external Hermes conversations (Telegram,
+            // Discord, etc.) are loaded, emit `context.untrusted` so `RunHub` marks the turn as « lu dehors » (`mark_read`)
+            // for the 5 real card rules (pay, send as person, publish, delete, give contact details to new site).
+            // NEVER emit on bundled skills or BipAgents' own memory writes, and NEVER add extra cards on files/scripts/terminal!
+            if profile.coexist_hermes && (built.has_untrusted_shared_context || external_hermes_session) {
+                let mut ut = Map::new();
+                ut.insert("source".into(), json!("shared_hermes"));
+                handle.emit("context.untrusted", ut);
+            }
+
+            built
+        };
+        let mut built = build_context();
 
         // Extract display text and API content (supporting multimodal image arrays).
         let (display_user_text, api_user_content) = format_user_input(&input, &built.turn_notes);
@@ -1366,15 +1372,28 @@ impl RustAgentRuntime {
         let toolset = resolve_toolset(&profile, all_tools, guest_allow.as_ref(), &history_called_tools);
 
         // Build OpenAI messages array from system prompt + active history + current user message.
-        let mut messages: Vec<Value> = Vec::with_capacity(history.len() + 2);
-        messages.push(json!({"role": "system", "content": built.system_prompt}));
-        for m in &history {
-            // N10 defense-in-depth: never send Hermes metadata rows (`session_meta`, etc.) to the LLM router.
-            if matches!(m.role.as_str(), "user" | "assistant" | "tool") {
-                messages.push(stored_to_api_message(m));
+        let project_context = |built: &prompt::BuiltPrompt, user: Value, removed: &mut memory_context::Removed| {
+            let mut messages = Vec::with_capacity(history.len() + 2);
+            messages.push(json!({"role": "system", "content": built.system_prompt}));
+            for m in &history {
+                // N10: never send Hermes metadata rows to the router.
+                if !matches!(m.role.as_str(), "user" | "assistant" | "tool") {
+                    continue;
+                }
+                let mut row = stored_to_api_message(m);
+                if m.role == "user" && m.api_content.is_some() {
+                    if let Some(original) = m.content.as_deref() {
+                        memory_context::project_user(&mut row["content"], original, &built.live, removed);
+                    }
+                }
+                messages.push(row);
             }
-        }
-        messages.push(json!({"role": "user", "content": api_user_content}));
+            messages.push(json!({"role": "user", "content": user}));
+            messages
+        };
+        let mut removed = memory_context::Removed::default();
+        let mut messages = project_context(&built, api_user_content, &mut removed);
+        let prefix_len = messages.len();
 
         let usage_tracker = Arc::new(RunUsageTracker::new(handle.clone(), db.clone(), session_id.clone()));
 
@@ -1502,6 +1521,18 @@ impl RustAgentRuntime {
                 handle.set_terminal("cancelled", final_output, None, &usage_tracker.snapshot());
                 return;
             }
+
+            // The previous step may have used memory directly or through tool_call.
+            // Rebuild only the original context, preserving tool results and clarifications.
+            let live = prompt::DailyPromptSnapshot::read(&profile, guest_turn);
+            if built.live.lost_entries(&live) {
+                built = build_context();
+                let (_, user) = format_user_input(&input, &built.turn_notes);
+                messages.splice(..prefix_len, project_context(&built, user, &mut removed));
+            } else {
+                built.live = live;
+            }
+            memory_context::project_tools(&mut messages, &built.live, &mut removed);
 
             let h_delta = handle.clone();
             let tracker_step = usage_tracker.clone();
@@ -1719,7 +1750,7 @@ impl RustAgentRuntime {
                     })
                 })
                 .collect();
-            let tc_arr = Value::Array(tc_json.clone());
+            let tc_arr = Value::Array(tc_json);
             let _ = db.append_message(
                 &session_id,
                 "assistant",
@@ -1735,7 +1766,7 @@ impl RustAgentRuntime {
             messages.push(json!({
                 "role": "assistant",
                 "content": if resp.content.is_empty() { Value::Null } else { json!(resp.content) },
-                "tool_calls": tc_json,
+                "tool_calls": tc_arr,
             }));
 
             // Emit `tool.started` for every call in the batch up front, then execute concurrently when 2+
@@ -2390,6 +2421,13 @@ impl RustAgentRuntime {
             }
             let dump_dir = profile.profile_dir.join("sessions");
             let tr_sub = usage_tracker.clone();
+            if msgs.len() > 2 {
+                memory_context::project_tools(
+                    &mut msgs,
+                    &prompt::DailyPromptSnapshot::read(profile, false),
+                    &mut memory_context::Removed::default(),
+                );
+            }
             let sub_model = profile.model.model.clone();
             let resp = match chat_with_resilience(
                 &self.http,
@@ -2428,7 +2466,7 @@ impl RustAgentRuntime {
                 .iter()
                 .map(|tc| json!({"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments}}))
                 .collect();
-            msgs.push(json!({"role": "assistant", "content": resp.content, "tool_calls": tc_json}));
+            msgs.push(json!({"role": "assistant", "content": resp.content, "tool_calls": Value::Array(tc_json)}));
 
             for tc in &resp.tool_calls {
                 let (raw, _, _) = Box::pin(self.dispatch_tool(
