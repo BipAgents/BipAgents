@@ -190,6 +190,16 @@ impl Readers {
 }
 
 pub(super) async fn read(threads: &Threads, agent: &AgentConfig) -> ApiResult<Stamp> {
+    observe(threads, agent, true).await
+}
+
+// A fresh projection will neither consume nor publish a checkpoint. Observe
+// both databases and the file identity, without proving append-only history.
+pub(super) async fn fresh(threads: &Threads, agent: &AgentConfig) -> ApiResult<Stamp> {
+    observe(threads, agent, false).await
+}
+
+async fn observe(threads: &Threads, agent: &AgentConfig, history: bool) -> ApiResult<Stamp> {
     let config = threads.config.get();
     let readers = Arc::clone(&threads.lab_readers);
     let owner = agent.clone();
@@ -204,7 +214,7 @@ pub(super) async fn read(threads: &Threads, agent: &AgentConfig) -> ApiResult<St
                 [name],
                 |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i64>(1)?)),
             )?;
-            let schema = lab_history::bridge_schema(db, OWNER_TABLES)?;
+            let schema = if history { Some(lab_history::bridge_schema(db, OWNER_TABLES)?) } else { None };
             Ok((row.0, row.1, schema))
         })
         .await?;
@@ -248,7 +258,10 @@ pub(super) async fn read(threads: &Threads, agent: &AgentConfig) -> ApiResult<St
         } else {
             generation == Some(0) && !exists("lab_repair_keys")?
         };
-        let proof = lab_history::read(&db, &path, &account, &owner, &config, (schema, bridge), tick)?;
+        let proof = match schema {
+            Some(schema) => lab_history::read(&db, &path, &account, &owner, &config, (schema, bridge), tick)?,
+            None => None,
+        };
         db.commit()?;
         if let Some(id) = &source {
             anyhow::ensure!(identity(&path)? == source, "profile replaced during clock read");
@@ -262,6 +275,13 @@ pub(super) async fn read(threads: &Threads, agent: &AgentConfig) -> ApiResult<St
 }
 
 impl Stamp {
+    pub(super) fn same_sources(&self, other: &Self) -> bool {
+        self.generation == other.generation
+            && self.bridge == other.bridge
+            && self.profile == other.profile
+            && self.source == other.source
+    }
+
     pub(super) fn reusable(&self) -> bool {
         self.source.is_some() && self.generation.is_some() && self.profile >= 0 && self.proof.is_some()
     }
@@ -284,6 +304,31 @@ impl Stamp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_reads_compare_both_clocks_generation_and_profile_identity() {
+        let original = Stamp {
+            generation: Some(0), bridge: 8, profile: 9, proof: None,
+            source: Some(SourceId { path: "state.db".into(), dev: 1, ino: 2, permissions: (3, 4, 0o600) }),
+        };
+        assert!(original.same_sources(&original));
+        assert!(!original.reusable());
+        for changed in [
+            Stamp { generation: None, ..original.clone() },
+            Stamp { generation: Some(1), ..original.clone() },
+            Stamp { bridge: 9, ..original.clone() },
+            Stamp { profile: 10, ..original.clone() },
+            Stamp { source: None, ..original.clone() },
+        ] {
+            assert!(!original.same_sources(&changed));
+        }
+        let mut replaced = original.clone();
+        replaced.source.as_mut().unwrap().ino += 1;
+        assert!(!original.same_sources(&replaced));
+        let mut restricted = original.clone();
+        restricted.source.as_mut().unwrap().permissions.2 = 0;
+        assert!(!original.same_sources(&restricted));
+    }
 
     #[test]
     fn only_a_pure_first_reply_read_leaves_the_conversation_clock_alone() -> rusqlite::Result<()> {
