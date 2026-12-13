@@ -364,10 +364,16 @@ fn a_different_agent_pause_or_mailbox_epoch_cannot_inherit_a_claim() {
                     {"id":"a","agents":["vie"]}, {"id":"b","agents":["vie"]}
                 ])).unwrap();
                 crate::mailbox::of(c).write(&accounts).unwrap();
-                for account in ["b", "a"] {
-                    let f = serde_json::from_value(json!({"mail":{"account":account}})).unwrap();
+                let edit: Fields = serde_json::from_value(json!({"mail":{"account":"b"}})).unwrap();
+                assert!(update(c, &held.id, &edit).unwrap_err().contains("pending messages"));
+                assert_eq!(row(c, &held.id), held);
+                // Only an explicit pause can drop the held mail. Restore the original
+                // active state on return so the epoch check remains meaningful.
+                for (account, enabled) in [("b", false), ("a", true)] {
+                    let f = serde_json::from_value(json!({"mail":{"account":account}, "enabled":enabled})).unwrap();
                     update(c, &held.id, &f).unwrap();
                 }
+                assert!(active(&row(c, &held.id)));
                 assert_ne!(row(c, &held.id).mail_epoch, held.mail_epoch);
             }
             "gone" => assert_eq!(mailbox_gone(c, "a"), 2),
@@ -472,4 +478,49 @@ fn an_unknown_claim_phase_is_never_rewritten_as_recoverable() {
     assert!(recover_mail(c, &held).is_err());
     assert!(start(c, &s.watch).is_err());
     assert_eq!(fs::read(path(c)).unwrap(), broken);
+}
+
+#[test]
+fn both_lists_count_recoverable_mail_without_exposing_or_double_counting_it() {
+    let s = stopped_after_claim(false);
+    let c = &s.cold;
+    let held = intact(&s);
+    let check = |t: &Trigger, count: usize| {
+        let list = view(c, t);
+        let activity = autonomous_item(c, t);
+        assert_eq!(list["pending"], count);
+        assert_eq!(activity["detail"]["pending"], count);
+        for item in [list, activity] {
+            assert!(!item.to_string().contains(EVENT_ID));
+            assert!(!item.to_string().contains(UID_REF));
+        }
+    };
+    check(&held, 1);
+    let later = Event { id: "later".into(), message_id: "later".into(), ..message() };
+    assert!(enqueue(c, &held.id, later).unwrap());
+    check(&row(c, &held.id), 2);
+    assert!(recover_mail(c, &held).unwrap());
+    let back = row(c, &held.id);
+    check(&back, 2);
+    assert!(claim(c, &back, &back.pending).unwrap());
+    let starting = start(c, &back).unwrap();
+    let live = row(c, &held.id);
+    assert_eq!(live.mail_claim, starting.mail_claim);
+    check(&live, 0);
+    assert_eq!(row(c, &s.near.id), s.near);
+}
+
+#[test]
+fn changing_the_filter_cannot_discard_mail_held_before_a_restart() {
+    let s = stopped_after_claim(false);
+    let c = &s.cold;
+    let held = intact(&s);
+    let mut filter = held.mail.clone().unwrap();
+    filter.words.push_str("edited");
+    let edit = Fields { mail: Some(filter), ..Default::default() };
+    assert!(update(c, &held.id, &edit).unwrap_err().contains("pending messages"));
+    assert_eq!(row(c, &held.id), held);
+    assert!(recover_mail(c, &held).unwrap());
+    assert_eq!(row(c, &held.id).pending, s.watch.pending);
+    assert_eq!(row(c, &s.near.id), s.near);
 }
