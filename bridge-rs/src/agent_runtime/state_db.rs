@@ -1103,6 +1103,20 @@ impl StateDb {
         Ok(())
     }
 
+    // A missing result alone proves nothing. Require this attempt's active
+    // input and reject even an inactive or malformed reply with its UID.
+    pub(crate) fn routine_unfinished(
+        db: &Connection, agent: &str, session: &str, run: &str,
+    ) -> rusqlite::Result<bool> {
+        db.query_row(
+            "SELECT count(*)=1 AND count(CASE WHEN session_id=?1 AND message_uid=?2 AND role='user'
+               AND display_kind=?4 AND active=1 AND _compressed_summary=0 AND tool_calls IS NULL
+               AND finish_reason IS NULL THEN 1 END)=1 FROM messages WHERE message_uid IN (?2,?3)",
+            params![session, Self::routine_input_uid(agent, session, run), Self::reply_uid(agent, session, run), ROUTINE_INPUT],
+            |r| r.get(0),
+        )
+    }
+
     pub(crate) fn routine_result(
         root: &Path, agent: &str, session: &str, run: &str,
     ) -> rusqlite::Result<Option<RoutineResult>> {

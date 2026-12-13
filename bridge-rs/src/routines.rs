@@ -207,6 +207,9 @@ pub struct Book {
     pub routines: Vec<Routine>,
     #[serde(default)]
     pub migrated: Vec<String>,
+    // Private launch receipts stay out of routine cards, exports and prompts.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) attempts: std::collections::BTreeMap<String, lab_delivery::RoutineAttempt>,
     /// The 1.1 « Routines » tile's agents switched off: read once, dropped (1.2: always there, tool_access.rs).
     #[serde(default, skip_serializing)]
     pub off: Vec<String>,
@@ -945,6 +948,7 @@ pub fn delete(config: &Config, id: &str) -> bool {
     change(config, |b| {
         let n = b.routines.len();
         b.routines.retain(|r| r.id != id);
+        b.attempts.remove(id);
         b.routines.len() != n
     })
 }
@@ -1702,7 +1706,25 @@ pub async fn scheduler(state: AppState) {
         let now = py::time_time();
         let credit = crate::credit::now_at(None).paused();
         let zone = zone(&config);
-        for r in load(&config).routines {
+        let book = load(&config);
+        for r in book.routines {
+            // A consumed occurrence may have no next deadline at all. Never
+            // let the clock overwrite its session while checking the receipt.
+            if crate::threads::lab::enabled() && book.attempts.contains_key(&r.id) {
+                let Some(guard) = RunningRoutine::claim(&r.id) else { continue };
+                let Some(agent) = config.agent(Some(&r.agent)).cloned() else { continue };
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    if crate::threads::lab::automation::check(&state, &agent).await.is_err() {
+                        return;
+                    }
+                    if let Err(err) = lab_delivery::recover_routine(&Pipeline::of(&state), &agent, &r.id).await {
+                        tracing::warn!(routine=%r.id, error=%err, "routine recovery deferred");
+                    }
+                });
+                continue;
+            }
             // The retry belongs to the preceding occurrence. Do not clear
             // it when a pause has also made the next occurrence due.
             let retry = retry_due(&r, now);
@@ -1755,6 +1777,12 @@ pub async fn scheduler(state: AppState) {
 
 struct RunningRoutine(String);
 
+impl RunningRoutine {
+    fn claim(id: &str) -> Option<Self> {
+        RUNNING.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_owned()).then(|| Self(id.to_owned()))
+    }
+}
+
 impl Drop for RunningRoutine {
     fn drop(&mut self) {
         RUNNING.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
@@ -1779,10 +1807,8 @@ pub async fn fire_via(state: &AppState, id: &str, via: Via) {
     // In the pilot the clock, HTTP and MCP share one claim. Always re-read
     // the occurrence after taking the lock, even if a run just ended.
     let _running = if pilot || via != Via::Asked {
-        if !RUNNING.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_owned()) {
-            return;
-        }
-        Some(RunningRoutine(id.to_owned()))
+        let Some(guard) = RunningRoutine::claim(id) else { return };
+        Some(guard)
     } else {
         None
     };
@@ -1798,6 +1824,17 @@ pub async fn fire_via(state: &AppState, id: &str, via: Via) {
     if crate::threads::lab::automation::check(state, &agent).await.is_err() {
         return;
     }
+    // A restart may expose a published report before the first clock tick.
+    let r = if pilot && via == Via::Asked && load(&config).attempts.contains_key(id) {
+        if let Err(err) = lab_delivery::recover_routine(&pipeline, &agent, id).await {
+            tracing::warn!(routine=%id, error=%err, "routine recovery deferred");
+            return;
+        }
+        let Some(current) = get(&config, id).filter(|x| x.agent == r.agent && !x.awaits_start) else { return };
+        current
+    } else {
+        r
+    };
     let protocol = if r.say.is_none() {
         match lab_delivery::routine_generation(&pipeline, &agent, &r).await {
             Ok(generation) => generation,
@@ -1828,7 +1865,7 @@ pub async fn fire_via(state: &AppState, id: &str, via: Via) {
     // advancing the durable clock would repeat the same effect next tick.
     let claimed = try_change(&config, |book| {
         let Some(x) = book.routines.iter_mut().find(|x| x.id == id) else { return false };
-        if *x != r {
+        if *x != r || (pilot && book.attempts.contains_key(id)) {
             return false;
         }
         if !retry {
@@ -1859,6 +1896,7 @@ pub async fn fire_via(state: &AppState, id: &str, via: Via) {
     let when = zone.timestamp_opt(now as i64, 0).single().map(|d| d.format("%-d/%-m %H:%M").to_string());
     let title = format!("{} · {}", r.name, when.unwrap_or_default());
     let mut ran_in = String::new();
+    let mut native_run = None;
     // a run that ended without its report (task_frame.rs counts it): why, its run, its conversation
     let mut failure: Option<(Ended, String, String)> = None;
     // its agent's AI didn't answer (task_frame.rs `ai_silent`)
@@ -1890,6 +1928,12 @@ pub async fn fire_via(state: &AppState, id: &str, via: Via) {
                 // a family member's routine: its runs are counted to her (the family's credit, per member)
                 crate::family_thread::routine_counted(state, &agent, household, &ran.run_id, ran.tokens).await;
             }
+            if let (Some(generation), Ok(ran)) = (protocol, &result) {
+                if crate::threads::lab::writable(&state.store).await.ok() != Some(generation) {
+                    return;
+                }
+                native_run = Some(ran.run_id.clone());
+            }
             match (protocol, result) {
                 // the month's credit: its own note (credit.rs)
                 (_, Err(why @ crate::background_turn::NotRun::Credit)) => {
@@ -1902,17 +1946,29 @@ pub async fn fire_via(state: &AppState, id: &str, via: Via) {
                 }
                 (Some(generation), Ok(ran)) if matches!(ran.status.as_str(), "completed" | "gone") => {
                     match lab_delivery::finish_report(&pipeline, &agent, &r, &ran, generation).await {
+                        Ok("not delivered") => {
+                            tracing::warn!(routine=%r.id, "delivery pending");
+                            return;
+                        }
                         Ok(status) => status.into(),
                         Err(err) => {
                             tracing::warn!(routine=%r.id, error=%err, "unconfirmed routine outcome");
-                            failure = Some((Ended::Failed, ran.run_id, ran.session));
-                            "ended unconfirmed".into()
+                            return;
                         }
                     }
                 }
                 // Compatibility for turns launched with the legacy note only.
                 (None, Ok(ran)) if ran.status == "completed" && ran.text.is_empty() => format!("ended {}", ran.status),
                 (_, Ok(ran)) if !ran.answered() => {
+                    // A terminal storage error can leave a reserved report.
+                    // Never compete with it or discard an unreadable receipt.
+                    if protocol.is_some() && !r.muted {
+                        let key = format!("routine:{id}:{}", ran.run_id);
+                        if !matches!(lab_delivery::exists(&pipeline, &agent.name, &key).await, Ok(false)) {
+                            tracing::warn!(routine=%id, "routine receipt unresolved");
+                            return;
+                        }
+                    }
                     // ended without its report (the brake stopped it, too long, failed): the person told where its
                     // reports land, in plain words, with when it tries again (10/11: a routine the brake stopped
                     // left nothing anywhere)
@@ -1990,15 +2046,26 @@ pub async fn fire_via(state: &AppState, id: &str, via: Via) {
         }
         None => {}
     }
-    tracing::info!(target: "bipbridge::routines", agent = %agent.name, routine = %r.id, status = %status, ?via, "routine ran");
-    crate::beta_measures::routine_delivered(&config, py::time_time());
-    let _ = update(&config, id, |x| {
-        x.last_status = status;
+    let saved = try_change(&config, |book| {
+        let Some(x) = book.routines.iter_mut().find(|x| x.id == id) else { return false };
+        if let Some(run) = native_run {
+            if x.agent != r.agent || x.last_session != ran_in || book.attempts.get(id).is_some_and(|a| a.run != run) {
+                return false;
+            }
+            book.attempts.remove(id);
+        }
+        x.last_status = status.clone();
         if !ran_in.is_empty() {
             x.last_session = ran_in;
         }
-        Ok(())
+        true
     });
+    if !matches!(saved, Ok(true)) {
+        tracing::warn!(routine=%r.id, "routine status not saved");
+        return;
+    }
+    tracing::info!(target: "bipbridge::routines", agent = %agent.name, routine = %r.id, status = %status, ?via, "routine ran");
+    crate::beta_measures::routine_delivered(&config, py::time_time());
 }
 
 /// Routine `id`'s run failed at `now` (`scheduled`: by its clock): counted in its frame (task_frame.rs), and what

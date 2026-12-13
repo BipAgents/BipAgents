@@ -8,6 +8,7 @@ use crate::config::AgentConfig;
 use crate::agents_admin::lab_profile::{delivery_root, StateFile};
 use crate::notifications::{self, BoiteFrom};
 use crate::outbox::BoiteMessage;
+use crate::routines::{self, Routine};
 use crate::push::notices::{Notice, Pointer};
 use crate::push::Event;
 use crate::store::{iso, utcnow, Store};
@@ -83,7 +84,7 @@ pub(crate) async fn routine_generation(
 
 pub(crate) async fn check_routine(
     p: &Pipeline, agent: &AgentConfig, r: &crate::routines::Routine, session: &str, generation: i64,
-) -> Result<()> {
+) -> Result<String> {
     ensure!(lab::enabled() && private(p, agent) && eligible(p, agent, &r.origin).await?, "routine scope changed");
     let source = p.threads().context("missing conversations")?.thread_of(agent, session).await.context("missing routine")?;
     ensure!(source.hidden && source.kind == "routine" && source.agent == agent.name
@@ -96,7 +97,8 @@ pub(crate) async fn check_routine(
     store(p)?.lab_transaction(move |tx| {
         active(tx, generation)?;
         profile_active(&pipe, &owner, generation)
-    }).await
+    }).await?;
+    Ok(source.id)
 }
 
 async fn routine_result(
@@ -206,7 +208,8 @@ async fn stage(p: &Pipeline, d: &Delivery, source: Option<&str>, writing: bool, 
             params![agent, source], |r| r.get(0),
         ).optional()?;
         if native_routine(&key, run.as_deref()) {
-            ensure!(writing && expected_generation.is_some() && hidden.is_some() && expected.is_none(), "unbound routine");
+            ensure!(writing != key.ends_with(":interrupted") && expected_generation.is_some()
+                && hidden.is_some() && expected.is_none(), "unbound routine");
         }
         if source.is_some() && hidden.is_none() {
             ensure!(!tx.query_row(
@@ -317,9 +320,9 @@ async fn prepare(p: &Pipeline, agent: &AgentConfig, key: &str) -> Result<Option<
             let data = &mut work.payload;
             ensure!(!data.as_written && !data.seen && data.text.is_empty(), "invalid routine reservation");
             match bound_routine(tx, &pipe, &owner, &key, run, None)? {
-                Some(RoutineResult::Reply(words)) if data.notify => data.text = words,
-                Some(RoutineResult::Silent) if !data.notify && !data.files.is_empty() => {}
-                Some(RoutineResult::Files) if data.notify && !data.files.is_empty() => {}
+                Some(RoutineProof::Finished(RoutineResult::Reply(words))) if data.notify => data.text = words,
+                Some(RoutineProof::Finished(RoutineResult::Silent)) if !data.notify && !data.files.is_empty() => {}
+                Some(RoutineProof::Finished(RoutineResult::Files)) if data.notify && !data.files.is_empty() => {}
                 _ => anyhow::bail!("unconfirmed routine reservation"),
             }
             ensure!(tx.execute(
@@ -434,40 +437,65 @@ async fn publish(p: &Pipeline, agent: &AgentConfig, key: &str, recovering: bool)
     unreachable!()
 }
 
+enum RoutineProof {
+    Finished(RoutineResult),
+    Interrupted,
+}
+
 // A published Boîte receipt has already dropped pending. Recheck the
 // source attempt (including a cancelled/deleted answer) before any alert.
 fn bound_routine(
     tx: &Transaction<'_>, p: &Pipeline, agent: &AgentConfig, key: &str, run: &str,
     verified: Option<&rusqlite::Connection>,
-) -> Result<Option<RoutineResult>> {
+) -> Result<Option<RoutineProof>> {
     let id = key.strip_prefix("routine:").and_then(|s| s.split_once(':')).context("invalid work key")?.0;
+    let book = routines::load(&p.config.get());
+    let Some(r) = book.routines.iter().find(|r| r.id == id) else { return Ok(None) };
     if !private(p, agent) || p.hub.as_ref().and_then(|h| h.brake_said(&agent.name, run)).is_some()
-        || !crate::routines::get(&p.config.get(), id).is_some_and(|r| {
-            r.agent == agent.name && r.enabled && !r.muted && !r.awaits_start && r.by.is_none() && r.asker.is_none()
-        })
+        || r.agent != agent.name || !r.enabled || r.muted || r.awaits_start || r.by.is_some() || r.asker.is_some()
     {
         return Ok(None);
     }
-    let source: Option<String> = tx.query_row(
-        "SELECT d.source_session FROM lab_deliveries d
+    let interrupted = key.ends_with(":interrupted");
+    let source: Option<(String, String, i64, bool)> = tx.query_row(
+        "SELECT d.source_session,d.source_thread,d.generation,d.phase='published' FROM lab_deliveries d
          JOIN threads t ON t.id=d.source_thread AND t.agent=d.agent
          JOIN thread_segments s ON s.agent=t.agent AND s.thread_id=t.id AND s.session_id=d.source_session
          WHERE d.agent=?1 AND d.work_key=?2 AND d.run_id=?3 AND d.reply_id IS NULL AND t.kind='routine' AND t.hidden=1
            AND json_extract(t.origin,'$.kind')='routine'
-           AND d.work_key='routine:'||json_extract(t.origin,'$.routine')||':'||d.run_id",
-        params![agent.name,key,run], |r| r.get(0),
+           AND d.work_key='routine:'||json_extract(t.origin,'$.routine')||':'||d.run_id||?4",
+        params![agent.name,key,run,if interrupted { ":interrupted" } else { "" }],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     ).optional()?;
-    let Some(source) = source else { return Ok(None) };
+    let Some((source, thread, generation, published)) = source else { return Ok(None) };
+    if let Some(a) = book.attempts.get(id).filter(|a| a.run == run || a.session == source) {
+        if a.run != run || a.session != source || a.thread != thread || a.generation != generation || !a.matches(r) {
+            return Ok(None);
+        }
+    } else if interrupted && !published {
+        return Ok(None);
+    }
     let (root, _) = crate::agent_runtime::profile::resolve_profile_dir(&p.config.get(), agent);
     if crate::profile_files::hands_off(&root) {
         return Ok(None);
     }
-    if let Some(db) = verified {
-        return Ok(StateDb::routine_result_on(db, &agent.name, &source, run)?);
+    let reader;
+    let db = if let Some(db) = verified {
+        db
+    } else {
+        let root = delivery_root(&p.config.get(), agent)?;
+        reader = StateFile::pin(&root, false)?.reader()?;
+        &reader
+    };
+    if interrupted {
+        let other: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM lab_deliveries WHERE agent=? AND work_key IN (?,?))",
+            params![agent.name,format!("routine:{id}:{run}"),format!("routine:{id}:{run}:ended")], |row| row.get(0),
+        )?;
+        return Ok((!other && StateDb::routine_unfinished(db, &agent.name, &source, run)?)
+            .then_some(RoutineProof::Interrupted));
     }
-    let root = delivery_root(&p.config.get(), agent)?;
-    let db = StateFile::pin(&root, false)?.reader()?;
-    Ok(StateDb::routine_result_on(&db, &agent.name, &source, run)?)
+    Ok(StateDb::routine_result_on(db, &agent.name, &source, run)?.map(RoutineProof::Finished))
 }
 
 async fn commit(
@@ -521,9 +549,10 @@ async fn commit(
         if native_routine(&key, work.run.as_deref()) {
             let run = work.run.as_deref().context("missing attempt")?;
             let valid = match bound_routine(tx, &pipe, &owner, &key, run, recovered.as_ref())? {
-                Some(RoutineResult::Reply(words)) => data.text == words,
-                Some(RoutineResult::Silent) => !data.notify && !data.files.is_empty() && data.text.is_empty(),
-                Some(RoutineResult::Files) => !data.files.is_empty() && data.text.is_empty(),
+                Some(RoutineProof::Finished(RoutineResult::Reply(words))) => data.text == words,
+                Some(RoutineProof::Finished(RoutineResult::Silent)) => !data.notify && !data.files.is_empty() && data.text.is_empty(),
+                Some(RoutineProof::Finished(RoutineResult::Files)) => !data.files.is_empty() && data.text.is_empty(),
+                Some(RoutineProof::Interrupted) => data.notify && data.files.is_empty() && !data.seen,
                 None => false,
             };
             ensure!(valid, "routine receipt changed");
@@ -599,7 +628,7 @@ async fn commit(
         Ok(Some((event, pointer, prepared.settled, version, spoken, posted, work, key)))
     }).await?;
     if let Some((event, pointer, settled, version, spoken, posted, work, key)) = result {
-        if native_routine(&key, work.run.as_deref()) {
+        if native_routine(&key, work.run.as_deref()) && !key.ends_with(":interrupted") {
             crate::offer_ideas::noted(&p.config.get(), &agent.name, &key);
         }
         if posted {
@@ -688,7 +717,7 @@ fn claim_alert(
     if native_routine(&key, run.as_deref()) {
         let run = run.as_deref().context("missing attempt")?;
         valid = valid && kind == "boite" && matches!(bound_routine(tx, pipe, owner, &key, run, None)?,
-            Some(RoutineResult::Reply(_) | RoutineResult::Files));
+            Some(RoutineProof::Finished(RoutineResult::Reply(_) | RoutineResult::Files) | RoutineProof::Interrupted));
     }
     let notice = if kind == "reply" {
         if valid {
@@ -792,14 +821,69 @@ pub(crate) struct RoutineReport {
     pub(super) agent: AgentConfig,
     pub(super) routine: crate::routines::Routine,
     pub(super) generation: i64,
+    pub(super) thread: String,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RoutineAttempt {
+    pub(crate) run: String,
+    session: String,
+    thread: String,
+    generation: i64,
+    scope: String,
+}
+
+// Retain the launch-time authorization checks without copying the prompt.
+// Only the run nonce and session identify the native input.
+fn scope(r: &Routine) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(json!([r.id, r.agent, r.origin, r.prompt, r.muted]).to_string()))
+}
+
+impl RoutineAttempt {
+    fn matches(&self, r: &Routine) -> bool {
+        self.session == r.last_session && self.scope == scope(r) && r.enabled && !r.awaits_start
+            && r.by.is_none() && r.asker.is_none() && r.say.is_none()
+    }
 }
 
 impl RoutineReport {
+    pub(crate) fn muted(&self) -> bool {
+        self.routine.muted
+    }
+
+    pub(crate) fn started(&self, session: &str, run: &str) -> Result<()> {
+        let r = &self.routine;
+        let attempt = RoutineAttempt {
+            run: run.into(), session: session.into(), thread: self.thread.clone(),
+            generation: self.generation, scope: scope(r),
+        };
+        ensure!(routines::try_change(&self.pipeline.config.get(), |book| {
+            let Some(current) = book.routines.iter_mut().find(|x| x.id == r.id) else { return false };
+            if book.attempts.contains_key(&r.id) || !attempt.matches(current) {
+                return false;
+            }
+            current.last_status.clear();
+            book.attempts.insert(r.id.clone(), attempt);
+            true
+        })?, "routine changed before launch");
+        Ok(())
+    }
+
     pub(crate) async fn reserve(&self, source: &str, run: &str, files: Vec<String>, silent: bool) -> Result<()> {
         let (p, agent, r) = (&self.pipeline, &self.agent, &self.routine);
         ensure!(!r.muted && run.starts_with(ROUTINE_RUN), "invalid report");
         ensure!(lab::automation::after_pause(store(p)?).await, "inactive account");
-        check_routine(p, agent, r, source, self.generation).await?;
+        ensure!(check_routine(p, agent, r, source, self.generation).await? == self.thread, "routine thread changed");
+        let d = self.delivery(run, files, silent).await?;
+        stage(p, &d, Some(source), true, Some(self.generation)).await?;
+        // The loop brake records its decision before scheduling Stop.
+        ensure!(p.hub.as_ref().and_then(|h| h.brake_said(&agent.name, run)).is_none(), "routine stopped");
+        Ok(())
+    }
+
+    async fn delivery(&self, run: &str, files: Vec<String>, silent: bool) -> Result<Delivery> {
+        let (p, agent, r) = (&self.pipeline, &self.agent, &self.routine);
         let home = if !r.origin.is_empty() && p.hermes.session(agent, &r.origin).await.is_ok() {
             r.origin.clone()
         } else {
@@ -807,16 +891,96 @@ impl RoutineReport {
             if tip == "main" { String::new() } else { tip }
         };
         ensure!(eligible(p, agent, &home).await?, "report no longer authorized");
-        let d = Delivery {
+        Ok(Delivery {
             agent: agent.clone(), session: home, key: format!("routine:{}:{run}", r.id),
             title: r.name.clone(), text: String::new(), files, as_written: false,
             seen: false, run_id: Some(run.to_owned()), notify: !silent,
-        };
-        stage(p, &d, Some(source), true, Some(self.generation)).await?;
-        // The loop brake records its decision before scheduling Stop.
-        ensure!(p.hub.as_ref().and_then(|h| h.brake_said(&agent.name, run)).is_none(), "routine stopped");
-        Ok(())
+        })
     }
+}
+
+// Called with the same per-routine guard as the clock and manual starts.
+// Never infer interruption from a failed lookup, or from 'writing' alone.
+pub(crate) async fn recover_routine(p: &Pipeline, agent: &AgentConfig, id: &str) -> Result<()> {
+    let cfg = p.config.get();
+    let mut book = routines::load(&cfg);
+    let Some(a) = book.attempts.remove(id) else { return Ok(()) };
+    let r = book.routines.into_iter().find(|r| r.id == id).context("deleted routine")?;
+    ensure!(a.matches(&r) && r.agent == agent.name && a.run.starts_with(ROUTINE_RUN), "routine changed");
+    ensure!(lab::writable(store(p)?).await.ok() == Some(a.generation), "inactive account");
+    let runtime = p.hermes.rust_runtime().context("missing native runtime")?;
+    if let Ok(run) = runtime.get_run(&a.run) {
+        ensure!(run["status"] != "running", "routine still running");
+    }
+    ensure!(check_routine(p, agent, &r, &a.session, a.generation).await? == a.thread, "routine thread changed");
+    let key = format!("routine:{id}:{}", a.run);
+    let ended = format!("{key}:ended");
+    let interrupted = format!("{key}:interrupted");
+    // Even an already published key must belong to this launch. Never
+    // replace a pending report (including a quiet file) with a notice.
+    let rows = store(p)?.run(
+        "SELECT work_key,run_id,source_session,source_thread,generation FROM lab_deliveries
+         WHERE agent=?1 AND work_key IN (?2,?3,?4)
+         ORDER BY CASE work_key WHEN ?2 THEN 0 WHEN ?3 THEN 1 ELSE 2 END LIMIT 1",
+        vec![agent.name.clone().into(), key.clone().into(), ended.clone().into(), interrupted.clone().into()],
+    ).await?;
+    let status = if let Some(row) = rows.first() {
+        let work = row["work_key"].as_str().context("missing work key")?;
+        let same_run = if work == ended { row["run_id"].is_null() } else { row["run_id"] == a.run };
+        ensure!(same_run && row["generation"] == a.generation && row["source_session"] == a.session
+            && row["source_thread"] == a.thread, "routine receipt mismatch");
+        publish(p, agent, work, true).await?;
+        if work == key { "sent" } else if work == ended { "ended, told" } else { "interrupted, told" }
+    } else if r.frame.retry_at.is_some() {
+        // Only failed_as can have scheduled a proven safe retry after the
+        // claim cleared the previous one. Preserve that decision.
+        "ended failed, retry"
+    } else {
+        let root = delivery_root(&cfg, agent)?;
+        let (owner, session, run, generation) = (agent.name.clone(), a.session.clone(), a.run.clone(), a.generation);
+        let result = tokio::task::spawn_blocking(move || -> Result<_> {
+            let db = StateDb::sync_recovered(&root)?;
+            check_generation(&db, generation)?;
+            let result = StateDb::routine_result_on(&db, &owner, &session, &run)?;
+            ensure!(result.is_some() || StateDb::routine_unfinished(&db, &owner, &session, &run)?,
+                "missing or ambiguous routine input");
+            Ok(result)
+        }).await??;
+        match result {
+            Some(_) if r.muted => "muted",
+            Some(RoutineResult::Silent) => "silent",
+            Some(_) => anyhow::bail!("missing report reservation"),
+            None if r.muted => "interrupted, muted",
+            None => {
+                let report = RoutineReport {
+                    pipeline: p.clone(), agent: agent.clone(), routine: r.clone(),
+                    generation, thread: a.thread.clone(),
+                };
+                let mut d = report.delivery(&a.run, Vec::new(), false).await?;
+                d.key = interrupted;
+                d.text = match crate::handback::language_of(&cfg, agent).as_str() {
+                    "fr" => "La routine a été interrompue. Pour éviter de répéter une action, je ne l’ai pas relancée.",
+                    "es" => "La rutina se interrumpió. Para evitar repetir una acción, no la volví a ejecutar.",
+                    "de" => "Die Routine wurde unterbrochen. Um keine Aktion zu wiederholen, habe ich sie nicht erneut gestartet.",
+                    _ => "The routine was interrupted. I didn’t restart it to avoid repeating an action.",
+                }.into();
+                stage(p, &d, Some(&a.session), false, Some(generation)).await?;
+                publish(p, agent, &d.key, true).await?;
+                "interrupted, told"
+            }
+        }
+    };
+    ensure!(check_routine(p, agent, &r, &a.session, a.generation).await? == a.thread, "routine thread changed");
+    ensure!(routines::try_change(&cfg, |book| {
+        if book.attempts.get(id) != Some(&a) {
+            return false;
+        }
+        let Some(current) = book.routines.iter_mut().find(|x| x.id == id && a.matches(x)) else { return false };
+        current.last_status = status.into();
+        book.attempts.remove(id);
+        true
+    })?, "routine changed during recovery");
+    Ok(())
 }
 
 pub(crate) async fn finish_report(
@@ -838,6 +1002,7 @@ pub(crate) async fn finish_report(
         }
     };
     if !reserved {
+        check_routine(p, agent, r, &ran.session, generation).await?;
         let result = routine_result(p, agent, ran).await?;
         ensure!(r.muted || result == RoutineResult::Silent, "missing routine reservation");
         return Ok(if r.muted { "muted" } else { "silent" });
@@ -904,7 +1069,7 @@ pub(super) async fn deliver(p: &Pipeline, d: &Delivery, source: Option<&str>) ->
     Ok(Some(true))
 }
 
-async fn exists(p: &Pipeline, agent: &str, key: &str) -> Result<bool> {
+pub(crate) async fn exists(p: &Pipeline, agent: &str, key: &str) -> Result<bool> {
     let (agent, key) = (agent.to_owned(), key.to_owned());
     store(p)?.lab_transaction(move |tx| {
         Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM lab_deliveries WHERE agent=? AND work_key=?)",
