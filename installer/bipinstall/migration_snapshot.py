@@ -10,11 +10,11 @@ import hashlib
 import os
 import sqlite3
 import stat
-import tempfile
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import migration_copy_scope as scope
 from . import migration_inventory as inv
 
 
@@ -52,11 +52,13 @@ def _plan(tree, roots):
 
 
 def _write(path, data):
+    scope.check()
     with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
         stream.write(data)
 
 
 def _copy(tree, path, target, has_wal):
+    scope.check()
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     _write(target, tree.read(path, inv._MAX_DB))
     if not has_wal:
@@ -68,6 +70,7 @@ def _copy(tree, path, target, has_wal):
     # SQLite reconstructs its own index. Never transfer -shm locks. SQLite
     # normally ignores a torn or stale tail. Refuse it instead of silently
     # accepting a consistent but older image. Only the scratch copy changes.
+    scope.check()
     with closing(sqlite3.connect(target.as_uri() + "?mode=rw", uri=True, timeout=0)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA temp_store=MEMORY")
@@ -120,10 +123,12 @@ def _digest(stream, size, output=None):
 
 
 def _copy_profile_file(tree, path, target):
+    scope.check()
     target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     with tree.open_regular(path) as (source, info):
         mode = info.st_mode & 0o600
         inv._check(mode & 0o400, "file-mode")
+        scope.check()
         with os.fdopen(os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode), "wb") as out:
             digest = _digest(source, info.st_size, out)
         return mode, info.st_size, digest
@@ -141,7 +146,7 @@ def _prepare(home, scratch, stack, include_profile_files):
     roots = inv._layout(tree, doc)
     plan = _plan(tree, roots)
     files = list(_profile_plan(tree, roots)) if include_profile_files else []
-    root = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=scratch)))
+    root = Path(stack.enter_context(scope.temporary(scratch, snapshot=True)))
     for path, has_wal in plan:
         _copy(tree, path, root / path, has_wal)
     copies = {path: _copy_profile_file(tree, path, root / path) for path in files}

@@ -14,6 +14,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from . import migration_copy_scope as scope
 from . import migration_inventory as inv
 from . import migration_restore as restore
 from . import migration_restore_evidence as proof
@@ -164,7 +165,9 @@ def _publish_copy(source, parent, destination, entries, expected, check, stack):
     # The staging name cannot be a valid final name. No cleanup, reuse
     # or adoption after a failure, even if the rename already succeeded.
     stage = parent.home / ".incomplete"
+    scope.check()
     os.mkdir(stage.name, 0o700, dir_fd=fd)
+    scope.allocated(stage)
     holder = inv._Tree(parent.home, stack)
     restore._private(holder)
     restore._separate(holder.home, inv._stamp(source.owner)[:2])
