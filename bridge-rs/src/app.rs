@@ -732,9 +732,13 @@ async fn list_agents(State(state): State<AppState>, headers: HeaderMap) -> ApiRe
             a
         })
         .collect();
-    Ok(web::ok(
+    let mut response = web::ok(
         json!({"bridge": {"url": config.public_url, "lan": lan_info(&config)}, "agents": agents, "unclaimed": unclaimed}),
-    ))
+    );
+    if !receipts.is_empty() {
+        response.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
+    }
+    Ok(response)
 }
 
 async fn tts_sentence(State(state): State<AppState>, Json(body): Json<TtsRequest>) -> ApiResult<Response> {

@@ -433,13 +433,22 @@ mod tests {
     async fn listing_recognizes_only_the_published_form_without_replaying_it() {
         use axum::body::Body;
         use tower::ServiceExt;
-        async fn list(state: &AppState, key: &str) -> Value {
+        async fn fetch(state: &AppState, key: &str) -> Response {
             let req = axum::http::Request::builder().uri("/agents")
                 .header("authorization", format!("Bearer {key}")).body(Body::empty()).unwrap();
-            let response = crate::app::build_router().with_state(state.clone()).oneshot(req).await.unwrap();
+            let auth = axum::middleware::from_fn_with_state(state.clone(), crate::auth::require_bridge_key);
+            crate::app::build_router().route_layer(auth).with_state(state.clone()).oneshot(req).await.unwrap()
+        }
+        async fn list(state: &AppState, key: &str) -> Value {
+            let response = fetch(state, key).await;
             assert_eq!(response.status(), 200);
-            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-            serde_json::from_slice(&bytes).unwrap()
+            let (parts, body) = response.into_parts();
+            let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            if value["agents"][0].get("lab_form_receipt").is_some() {
+                assert_eq!(parts.headers["cache-control"], "no-store");
+            }
+            value
         }
         let dir = tempfile::tempdir().unwrap();
         let state = fixture(dir.path());
@@ -461,7 +470,11 @@ mod tests {
         // Even a device allowed through the outer middleware cannot read the owner's marker.
         let mut ordinary = listed.clone();
         ordinary["agents"][0].as_object_mut().unwrap().remove("lab_form_receipt");
-        assert_eq!(list(&state, "other").await, ordinary);
+        let devices = crate::device_keys::of(&config);
+        let (device, token) = devices.mint("second", None).unwrap();
+        assert_eq!(list(&state, &token).await, ordinary);
+        devices.remove(&device).unwrap();
+        assert_eq!(fetch(&state, &token).await.status(), 401);
         assert_eq!((std::fs::read(path).unwrap(), std::fs::read(&guide).unwrap()), before);
         let env = profile_folder(&config, &config.agents["iris"]).join(".env");
         let kept = std::fs::read(&env).unwrap();
