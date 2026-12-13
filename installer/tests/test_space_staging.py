@@ -80,6 +80,7 @@ def test_late_sqlite_snapshot_includes_wal_under_open_state(layout):
 def test_plain_and_rolled_back_places_do_not_require_a_mount(layout):
     base, mount, state = layout
     state.unlink()
+    (mount / space.MARKER).unlink()  # rollback unmounts open/ before disabling the space
     settings = mount.parent / "space.json"
     settings.write_text('{"enabled":false}')
     backup._check_staging(base, backup.STAGE)

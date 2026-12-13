@@ -232,7 +232,9 @@ pub(crate) mod tests {
         let blocked = base.join("not-a-directory");
         fs::write(&blocked, "untouched").unwrap();
         let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", std::thread::current().name().unwrap()])
+            .args(["--include-ignored", "--exact", std::thread::current().name().unwrap()])
+            .env("HOME", base.join("home"))
+            .env_remove("BIPAGENTS_SPACE_DIR")
             .env(LAB, &base)
             .env(space::FAKE_ENV, "1")
             .env("TMPDIR", &blocked)
@@ -324,6 +326,97 @@ pub(crate) mod tests {
             fs::write(original.join("keep"), "other").unwrap();
             drop(swapped);
             assert_eq!(fs::read_to_string(original.join("keep")).unwrap(), "other");
+        });
+    }
+
+    // Run explicitly with the installer's Python dependencies. The parent test
+    // isolates HOME; no service, key server or real mount participates.
+    #[test]
+    #[ignore = "requires installer Python environment and an isolated loopback"]
+    fn restored_roots_reopen_and_rollback() {
+        struct Synthetic;
+        #[async_trait::async_trait]
+        impl space::ShareSource for Synthetic {
+            async fn share(&self) -> Result<zeroize::Zeroizing<Vec<u8>>, space::ShareError> {
+                Ok(zeroize::Zeroizing::new(vec![7; 32]))
+            }
+        }
+
+        isolated(|_| {
+            let home = PathBuf::from(std::env::var_os("BIP_TEST_TEMP_ROOT").unwrap()).join("home");
+            assert_eq!(PathBuf::from(std::env::var_os("HOME").unwrap()), home);
+            fs::create_dir(&home).unwrap();
+            let data = home.join(".local/share/bipagents");
+            let config = home.join(".config/bipagents/bridge.toml");
+            fs::create_dir_all(config.parent().unwrap()).unwrap();
+            fs::create_dir_all(&data).unwrap();
+            fs::create_dir(home.join(".hermes")).unwrap();
+            let original = format!(
+                "cloud=true\nbridge_key=\"synthetic\"\nhost=\"127.0.0.1\"\nport=0\ndata_dir=\"{}\"\n",
+                data.display()
+            );
+            fs::write(&config, &original).unwrap();
+            let options = space::EnableOptions {
+                config_path: config.to_str().unwrap().into(),
+                home: home.clone(),
+                key_service: space::KeyService::default(),
+                units: Vec::new(),
+                allow_other: false,
+                keep_rollback: true,
+                backend: "fake".into(),
+            };
+            let load = || crate::config::load_config(config.to_str()).unwrap();
+            let exec: space::Exec = std::sync::Arc::new(|_| panic!("unexpected service command"));
+            let python = |code: &str| {
+                let status = std::process::Command::new("python3")
+                    .args(["-B", "-c", code])
+                    .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../installer/tests"))
+                    .env("TMPDIR", &home)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            };
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                let dir = data.join("space");
+                let fake = space::FakeMounter;
+                space::enable(&options, &dir, &Synthetic, &fake, &exec).await.unwrap();
+                let mut s = space::Space::load(&dir).unwrap().unwrap();
+                let service = fs::read(dir.join("keyservice.json")).unwrap();
+                python(r#"from pathlib import Path
+from test_space_roots import layout, restore_from, backup
+base = Path.home()
+backup.keep_fresh(base)
+restore_from(layout(base.parent / "source", "custom.db"), base)"#);
+                let before = Place::of(&load());
+                assert_eq!(before, Place::new(s.mount().join("data"), &dir));
+                space::lock(&s, &fake, &exec).await.unwrap();
+                assert!(Folder::upload(&before).is_err() && Folder::page(&before).is_err());
+                assert!(!config.exists());
+                space::unlock(&s, &Synthetic, &fake).await.unwrap();
+                s.clear_locked(); // as in the unlock command
+                let restored = load();
+                assert_eq!(Path::new(&restored.outbox.db_path), before.data.join("custom.db"));
+                assert_eq!(fs::read(home.join(".hermes/witness")).unwrap(), b"restored");
+                assert_eq!(fs::read(dir.join("keyservice.json")).unwrap(), service);
+                let check = |place: Place| {
+                    assert_eq!(place, before);
+                    let root = s.mount().join(ROOT);
+                    let upload = Folder::upload(&place).unwrap().unwrap();
+                    let page = Folder::page(&place).unwrap();
+                    assert_eq!(upload.path.parent(), Some(root.as_path()));
+                    assert_eq!(page.path.parent(), Some(root.as_path()));
+                };
+                check(Place::of(&restored));
+                python("from pathlib import Path\nfrom bipinstall import backup\nassert backup.back_to_fresh(Path.home())");
+                check(Place::of(&load()));
+                space::rollback(&mut s, &fake, &exec).await.unwrap();
+                assert_eq!(fs::read_to_string(config).unwrap(), original);
+                assert!(Folder::upload(&before).is_err() && Folder::page(&before).is_err());
+                let plain = Place::of(&crate::config::load_config(Some(&options.config_path)).unwrap());
+                assert_eq!(plain.data, data);
+                assert!(Folder::upload(&plain).unwrap().is_none());
+                python("from pathlib import Path\nfrom bipinstall import backup\nassert backup._check_staging(Path.home(), backup.STAGE) is None");
+            });
         });
     }
 
