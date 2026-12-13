@@ -474,7 +474,7 @@ pub struct Delivery {
 // through the handback path or fall back to an ordinary prompt.
 enum Reservation<'a> {
     Trigger(&'a crate::triggers::Trigger),
-    Routine(&'a crate::routines::Routine, &'a str, i64),
+    Routine(&'a crate::routines::Routine, &'a str, Option<i64>, Option<&'a lab_delivery::ClockStart>),
     Delivery(&'a str),
     Card(&'a crate::app::AppState, &'a str),
 }
@@ -663,7 +663,7 @@ impl Pipeline {
         }
         let prompt = with_line_rule(turn.kind, &turn.prompt);
         let text = crate::dates::now::stamped(&self.config.get(), agent, &prompt);
-        let started = if let Some(Reservation::Routine(r, expected, generation)) = reservation {
+        let started = if let Some(Reservation::Routine(r, expected, Some(generation), clock)) = reservation {
             if turn.kind != Kind::Routine || session != expected {
                 return Err(NotRun::Gone);
             }
@@ -671,10 +671,19 @@ impl Pipeline {
                 .map_err(|e| NotRun::Refused(HermesError::Decode(e.to_string())))?;
             let rt = self.hermes.rust_runtime().ok_or(NotRun::Gone)?;
             let report = Some(Box::new(lab_delivery::RoutineReport {
-                pipeline: self.clone(), agent: agent.clone(), routine: r.clone(), generation, thread,
+                pipeline: self.clone(), agent: agent.clone(), routine: r.clone(), generation, thread, clock: clock.cloned(),
             }));
             rt.start_tagged(agent, Value::String(text), &session, None,
                 self.hermes.turn_options(agent, turn.options.clone()), None, Some(crate::agent_runtime::LabStart::Routine(report)))
+        } else if let Some(Reservation::Routine(r, expected, None, clock)) = reservation {
+            // Last local boundary for an untagged turn. Never roll back an
+            // uncertain dispatch or give it a new idempotency key.
+            if turn.kind != Kind::Routine || session != expected {
+                return Err(NotRun::Gone);
+            }
+            clock.ok_or(NotRun::Gone)?.commit(self, agent, r, None).await
+                .map_err(|e| NotRun::Refused(HermesError::Decode(e.to_string())))?;
+            self.hermes.start_run_with(agent, &text, &session, None, turn.options.clone()).await
         } else if let Some(Reservation::Delivery(key)) = reservation {
             let run = lab_delivery::bind(self, agent, key, &session).await
                 .map_err(|e| NotRun::Refused(HermesError::Decode(e.to_string())))?;
@@ -921,9 +930,10 @@ impl Pipeline {
     }
 
     pub(crate) async fn run_routine(
-        &self, turn: &Turn, r: &crate::routines::Routine, session: &str, generation: i64,
+        &self, turn: &Turn, r: &crate::routines::Routine, session: &str, generation: Option<i64>,
+        clock: Option<&lab_delivery::ClockStart>,
     ) -> Result<Ran, NotRun> {
-        self.run_with(turn, |_| {}, Some(Reservation::Routine(r, session, generation))).await
+        self.run_with(turn, |_| {}, Some(Reservation::Routine(r, session, generation, clock))).await
     }
 
     pub(crate) async fn run_reserved(
@@ -1151,6 +1161,7 @@ mod tests {
         assert!(Kind::Task.needs_credit() && Kind::Trigger.needs_credit() && Kind::Watcher.needs_credit());
         assert!(!Kind::Handback.needs_credit());
         assert!(Kind::Trigger.waits_for_agent() && !Kind::Handback.waits_for_agent());
+        assert!(!Kind::Routine.waits_for_agent()); // Only its own session can block a routine.
         assert!(Kind::Task.long() && !Kind::Watcher.long());
         assert!(Kind::AfterCall.needs_credit() && Kind::AfterCall.long() && !Kind::AfterCall.waits_for_agent());
     }

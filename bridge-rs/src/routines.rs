@@ -1680,6 +1680,43 @@ fn after_catch_up(r: &Routine, now: f64, zone: Tz) -> Option<f64> {
     }
 }
 
+// The clock is still due while a worker prepares its private session. Only
+// this compare-and-save can release it to the model. A retry overtaken by a
+// new deadline yields to the next tick, without consuming either occurrence.
+pub(crate) fn claim_clock(
+    config: &Config, expected: &Routine, via: Via, attempt: Option<lab_delivery::RoutineAttempt>,
+) -> io::Result<Option<(f64, Option<f64>)>> {
+    let zone = zone(config);
+    try_change(config, |book| {
+        let id = &expected.id;
+        let mut matches = book.routines.iter_mut().filter(|x| &x.id == id);
+        let x = matches.next()?;
+        let now = py::time_time();
+        if matches.next().is_some() || *x != *expected || book.attempts.contains_key(id)
+            || (via == Via::Schedule && x.repeat == Some(0)) || x.say.is_some()
+            || via == Via::Asked || clock_start(x, now) != Some(via) || x.awaits_start
+            || crate::place_move::moving(config) || !crate::plans::moment_ready(config, x)
+        {
+            return None;
+        }
+        if via == Via::Schedule {
+            x.next_run = if x.repeat.is_some_and(|n| n <= 1) { None } else { after_catch_up(x, now, zone) };
+            x.repeat = x.repeat.map(|n| n.saturating_sub(1));
+        }
+        x.last_run = Some(now);
+        x.frame.retry_at = None;
+        if let Some(attempt) = attempt {
+            x.last_status.clear();
+            book.attempts.insert(id.clone(), attempt);
+        } else {
+            // Compatibility dispatch has no native receipt. An ambiguous
+            // handoff must stay consumed, including an unconfirmed rename.
+            x.last_status = "start unconfirmed".into();
+        }
+        Some((now, x.next_run))
+    })
+}
+
 /// Silent for this answer? `notify`/`once` → told each time, `silent`/`deny` (and other refusals) → silent.
 pub fn silent_for(choice: &str) -> bool {
     let choice = choice.trim().to_lowercase();
@@ -1894,6 +1931,9 @@ pub async fn scheduler(state: AppState) {
                 // the month's credit used: no retry (its notice waits for the next run); missed while the bridge was
                 // down: not run late, its failure told now (review C3 b)
                 let saved = update(&config, &r.id, |x| {
+                    if pilot && (*x != r || is_running(&r.id) || crate::place_move::moving(&config)) {
+                        return Ok(());
+                    }
                     x.frame.retry_at = None;
                     Ok(())
                 });
@@ -1909,7 +1949,7 @@ pub async fn scheduler(state: AppState) {
                 let _ = update(&config, &r.id, |x| {
                     // A move reserves its old deadlines before reopening the
                     // clock. A stale tick must not skip or overwrite one.
-                    if why == "missed" && (*x != r || is_running(&r.id) || crate::place_move::moving(&config)) {
+                    if (pilot || why == "missed") && (*x != r || is_running(&r.id) || crate::place_move::moving(&config)) {
                         return Ok(());
                     }
                     x.next_run = next;
@@ -1996,7 +2036,7 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
         return;
     }
     // A restart may expose a published report before the first clock tick.
-    let r = if pilot && via == Via::Asked && pending {
+    let mut r = if pilot && via == Via::Asked && pending {
         if let Err(err) = lab_delivery::recover_routine(&pipeline, &agent, id).await {
             tracing::warn!(routine=%id, error=%err, "routine recovery deferred");
             return;
@@ -2019,9 +2059,25 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
     };
     let zone = zone(&config);
     let now = py::time_time();
-    // taken now: a run that fails is not tried again in a loop (its retry is the same run: its next one stays)
+    // Explicit runs retain their historical timing. A plan saying its
+    // approved words has no worker and starts at the claim itself.
+    let words = r.say.as_deref().filter(|w| !w.trim().is_empty());
+    let clock = if pilot && via != Via::Asked && words.is_none() {
+        if pending || r.say.is_some() || crate::place_move::moving(&config) {
+            return;
+        }
+        let Ok(generation) = crate::threads::lab::writable(&state.store).await else { return };
+        if protocol.is_some_and(|g| g != generation) {
+            return;
+        }
+        Some(lab_delivery::ClockStart::new(via, generation))
+    } else {
+        None
+    };
     let retry = via == Via::Retry;
-    let next = match r.repeat {
+    let mut started_at = now;
+    let mut next = match r.repeat {
+        _ if clock.is_some() => None,
         _ if retry => r.next_run,
         Some(n) if n <= 1 => None,
         _ if via == Via::Schedule && pilot => after_catch_up(&r, now, zone),
@@ -2032,25 +2088,27 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
     {
         return;
     }
-    // Fail closed on a concurrent edit or a failed save. Running without
-    // advancing the durable clock would repeat the same effect next tick.
-    let claimed = try_change(&config, |book| {
-        let Some(x) = book.routines.iter_mut().find(|x| x.id == id) else { return false };
-        if *x != r || (pilot && book.attempts.contains_key(id)) || !crate::plans::moment_allowed(&config, x) {
-            return false;
+    if clock.is_none() {
+        // Fail closed on a concurrent edit or a failed save. Running without
+        // advancing the durable clock would repeat the same effect next tick.
+        let claimed = try_change(&config, |book| {
+            let Some(x) = book.routines.iter_mut().find(|x| x.id == id) else { return false };
+            if *x != r || (pilot && book.attempts.contains_key(id)) || !crate::plans::moment_allowed(&config, x) {
+                return false;
+            }
+            if !retry {
+                x.next_run = next;
+                x.repeat = x.repeat.map(|n| n.saturating_sub(1));
+            }
+            x.last_run = Some(now);
+            x.frame.retry_at = None;
+            true
+        });
+        if !matches!(claimed, Ok(true)) {
+            return;
         }
-        if !retry {
-            x.next_run = next;
-            x.repeat = x.repeat.map(|n| n.saturating_sub(1));
-        }
-        x.last_run = Some(now);
-        x.frame.retry_at = None;
-        true
-    });
-    if !matches!(claimed, Ok(true)) {
-        return;
     }
-    if let Some(words) = r.say.as_deref().filter(|w| !w.trim().is_empty()) {
+    if let Some(words) = words {
         // a plan's moment (plans.rs): its words as written, where its plan's card showed, no turn of the model; one
         // that offers: its card (plans/offers.rs), no turn either
         let status = match crate::plans::offers::at_moment(state, &agent, &r).await {
@@ -2087,6 +2145,10 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
         pipeline.work_session(&agent, &title, "").await
     };
     let mut status = match session {
+        Err(e) if clock.is_some() => {
+            tracing::warn!(routine=%id, error=%e, "routine preparation deferred");
+            return;
+        }
         Err(e) => {
             failure = Some((Ended::NotStarted, not_started(), String::new()));
             format!("no conversation ({e})")
@@ -2095,14 +2157,40 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
             ran_in = session.clone();
             // Record `last_session` before running so post-SSE expiry or bridge restarts mid-run still recognise it
             // as a hidden routine session (`is_routine_session`).
-            let Ok(Some(_)) = update(&config, id, |x| {
-                x.last_session = ran_in.clone();
-                Ok(())
-            }) else { return };
+            if clock.is_some() {
+                // Fence a stale worker by its fresh session without touching
+                // the deadline, retry, last_run or remaining count.
+                let prepared = try_change(&config, |book| {
+                    let x = book.routines.iter_mut().find(|x| x.id == id)?;
+                    if *x != r || book.attempts.contains_key(id) || session.is_empty() || session == x.last_session {
+                        return None;
+                    }
+                    x.last_session = session.clone();
+                    Some(x.clone())
+                });
+                let Ok(Some(prepared)) = prepared else { return };
+                r = prepared;
+            } else {
+                let Ok(Some(_)) = update(&config, id, |x| {
+                    x.last_session = ran_in.clone();
+                    Ok(())
+                }) else { return };
+            }
             // the run in its own hidden thread, never at the tip of the conversation the routine was made in
             let origin = json!({"kind": "routine", "routine": r.id});
             let thread = crate::threads::threads_of(state).adopt(&agent, &session, &title, "routine", origin).await;
-            let result = run_report(&pipeline, &agent, &r, thread.as_deref().unwrap_or(&session), &session, protocol).await;
+            if clock.is_some() && thread.is_none() {
+                return;
+            }
+            let result = run_report_with_clock(
+                &pipeline, &agent, &r, thread.as_deref().unwrap_or(&session), &session, protocol, clock.as_ref(),
+            ).await;
+            if let Some(clock) = &clock {
+                // Neither a runtime handle nor a visible but unconfirmed
+                // rename proves a start. Leave any receipt to recovery.
+                let (Ok(_), Some(times)) = (&result, clock.confirmed()) else { return };
+                (started_at, next) = times;
+            }
             if !crate::threads::lab::automation::after_pause(&state.store).await {
                 return;
             }
@@ -2114,7 +2202,7 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
                 if crate::threads::lab::writable(&state.store).await.ok() != Some(generation) {
                     return;
                 }
-                native_run = Some(ran.run_id.clone());
+                native_run = Some((ran.run_id.clone(), generation));
             }
             match (protocol, result) {
                 // the month's credit: its own note (credit.rs)
@@ -2154,6 +2242,15 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
                     return;
                 }
                 (_, Ok(ran)) if !ran.answered() => {
+                    // A changed instruction can itself have prevented reservation.
+                    // Leave the exact attempt to recovery before counting failures,
+                    // scheduling retries or raising a repair card for the new task.
+                    if protocol.is_some() && get(&config, id).is_none_or(|x|
+                        x.agent != r.agent || x.origin != r.origin || x.last_session != ran.session
+                            || x.prompt != r.prompt || x.muted != r.muted)
+                    {
+                        return;
+                    }
                     // A terminal storage error can leave a reserved report.
                     // Never compete with it or discard an unreadable receipt.
                     if protocol.is_some() && !r.muted {
@@ -2196,7 +2293,9 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
     });
     // Outside the pilot, move failures have always been reported immediately.
     // Rechecking their deadline must not introduce a new silent retry.
-    let can_retry = via == Via::Schedule && (pilot || moved.is_none()) && retry_safe;
+    // A compatibility dispatch cannot prove absence of tool effects.
+    let can_retry = via == Via::Schedule && (pilot || moved.is_none()) && retry_safe
+        && (clock.is_none() || protocol.is_some());
     match failure {
         // (counted from its end, not its start: a run cut after 30 min is tried again 15 min later, review C3 a)
         Some((why, run, session)) => match failed_as(&config, id, why, ai, py::time_time(), can_retry) {
@@ -2224,7 +2323,7 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
             _ if r.muted => {}
             _ => {
                 let lang = crate::handback::language_of(&config, &agent);
-                let text = ended_notice(&r.name, why, next.map(|t| (t, now)), zone, &lang);
+                let text = ended_notice(&r.name, why, next.map(|t| (t, started_at)), zone, &lang);
                 let authorized = match protocol {
                     None => true,
                     Some(generation) => get(&pipeline.config.get(), id).is_some_and(|x| !x.muted)
@@ -2246,8 +2345,11 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
     }
     let saved = try_change(&config, |book| {
         let Some(x) = book.routines.iter_mut().find(|x| x.id == id) else { return false };
-        if let Some(run) = native_run {
-            if x.agent != r.agent || x.last_session != ran_in || book.attempts.get(id).is_some_and(|a| a.run != run) {
+        if let Some((run, generation)) = native_run {
+            if x.agent != r.agent || x.last_session != ran_in || x.origin != r.origin
+                || x.prompt != r.prompt || x.muted != r.muted
+                || book.attempts.get(id).is_none_or(|a| !a.owns_completion(x, &run, generation))
+            {
                 return false;
             }
             book.attempts.remove(id);
@@ -2704,15 +2806,24 @@ async fn report_home(
     (home, origin)
 }
 
+#[cfg(test)]
 pub(crate) async fn run_report(
     pipeline: &Pipeline, agent: &AgentConfig, r: &Routine, thread: &str, session: &str, generation: Option<i64>,
+) -> Result<crate::background_turn::Ran, crate::background_turn::NotRun> {
+    run_report_with_clock(pipeline, agent, r, thread, session, generation, None).await
+}
+
+pub(crate) async fn run_report_with_clock(
+    pipeline: &Pipeline, agent: &AgentConfig, r: &Routine, thread: &str, session: &str, generation: Option<i64>,
+    clock: Option<&lab_delivery::ClockStart>,
 ) -> Result<crate::background_turn::Ran, crate::background_turn::NotRun> {
     let prompt = if generation.is_some() { note_with_rule(r, "") } else { note(r) };
     let mut turn = Turn::new(agent, Kind::Routine, thread, prompt);
     turn.max_seconds = TURN_MAX_SECONDS;
-    match generation {
-        Some(generation) => pipeline.run_routine(&turn, r, session, generation).await,
-        None => pipeline.run(&turn).await,
+    if generation.is_some() || clock.is_some() {
+        pipeline.run_routine(&turn, r, session, generation, clock).await
+    } else {
+        pipeline.run(&turn).await
     }
 }
 
@@ -2791,7 +2902,14 @@ struct HermesTransfer {
     routine: Routine,
     source: String,
     deleting: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    acknowledged: bool,
 }
+
+#[path = "routine_transfer_review.rs"]
+mod review;
 
 // DELETE interpolates the id as one path segment. Never trim, escape or
 // choose between two rows (including a malformed row with the same id).
@@ -2834,7 +2952,7 @@ async fn transfer_job(
     verify: impl std::future::Future<Output = bool>,
     remove: impl std::future::Future<Output = bool>,
 ) -> io::Result<bool> {
-    if transfer.deleting {
+    if transfer.deleting || transfer.acknowledged {
         return Ok(false);
     }
     let r = &transfer.routine;
@@ -2843,7 +2961,9 @@ async fn transfer_job(
             return false;
         }
         if let Some(old) = b.transfers.iter_mut().find(|t| t.routine.id == r.id) {
-            if old.deleting || old.routine.agent != r.agent || old.source != transfer.source {
+            if old.deleting || old.acknowledged || old.routine.agent != r.agent || old.source != transfer.source
+                || (old.scope.is_some() && old.scope != transfer.scope)
+            {
                 return false;
             }
             *old = transfer.clone();
@@ -2990,19 +3110,42 @@ pub async fn migrate(state: &AppState, agent: &AgentConfig) {
     let config = state.config();
     let current = || {
         let now = state.config();
-        migrates_jobs(&now) && path(&now) == path(&config) && now.agent(Some(&agent.name)) == Some(agent)
-            && !now.agents.values().any(|other| other.name != agent.name && other.hermes_url == agent.hermes_url)
+        !state.hermes.is_rust_agent(agent) && path(&now) == path(&config) && review::owns_route(&now, agent)
     };
     if !current() || crate::threads::lab::automation::check(state, agent).await.is_err() {
         return;
     }
-    let Some(jobs) = inventory::jobs(state, agent, inventory::Phase::Discovery).await else { return };
+    let Ok(book) = try_load(&config) else { return };
+    let book = book.unwrap_or_default();
+    if book.migrated.contains(&agent.name) {
+        return;
+    }
+    // Reuse the one discovery GET for suspended transfers. Only a genuinely
+    // initial scan may accept an old gateway without a jobs route (404).
+    let phase = if book.transfers.iter().any(|t| t.routine.agent == agent.name) {
+        inventory::Phase::Recheck
+    } else {
+        inventory::Phase::Discovery
+    };
+    let Some(jobs) = inventory::jobs(state, agent, phase).await else { return };
+    if crate::threads::lab::automation::check(state, agent).await.is_err() || !current() {
+        return;
+    }
+    review::observe(&book, agent, &jobs);
+    // A row observed under an existing claim cannot become a fresh transfer
+    // in this scan, even if the registry changes while we await another job.
+    let reserved: std::collections::HashSet<_> = book.transfers.into_iter()
+        .filter(|t| t.deleting || t.acknowledged).map(|t| t.routine.id).collect();
     let zone = zone(&config);
     let Ok(rows) = state.store.cron_jobs(Some(&agent.name)).await else { return };
     let mut moved = 0;
     let mut complete = true;
     for job in &jobs {
         let Some(id) = job.get("id").and_then(Value::as_str) else { return };
+        if reserved.contains(id) {
+            complete = false;
+            continue;
+        }
         if unique_job(&jobs, id).is_none() {
             complete = false;
             tracing::warn!(agent = %agent.name, "unsafe or ambiguous Hermes job id, left at source");
@@ -3061,26 +3204,32 @@ pub async fn migrate(state: &AppState, agent: &AgentConfig) {
             frame: Default::default(),
         };
         let Some(source) = source_stamp(agent, job) else { return };
-        let transfer = HermesTransfer { routine, source, deleting: false };
+        let Some(scope) = review::scope(agent, id, &source) else { return };
+        let transfer = HermesTransfer { routine, source, deleting: false, scope: Some(scope), acknowledged: false };
         let verify = async {
-            if !current() || state.hermes.is_rust_agent(agent) {
+            if !current() {
                 return false;
             }
             let Some(fresh) = inventory::jobs(state, agent, inventory::Phase::Recheck).await else { return false };
-            unique_job(&fresh, id) == Some(job)
+            unique_job(&fresh, id) == Some(job) && current()
                 && crate::threads::lab::automation::admit(state, agent).await.is_ok()
-                && current() && !state.hermes.is_rust_agent(agent)
+                && current()
         };
+        let mut claimed = transfer.clone();
+        claimed.deleting = true;
         let remove = async {
-            if !current() || state.hermes.is_rust_agent(agent)
-                || state.hermes.delete_routine(agent, id).await.is_err()
-            {
+            if !current() || state.hermes.delete_routine(agent, id).await.is_err() {
                 return false;
             }
             // A positive receipt alone cannot establish that the source clock is gone.
-            current() && inventory::removed_from_hermes(state, agent, id).await == Some(true)
-                && crate::threads::lab::automation::check(state, agent).await.is_ok()
-                && current() && !state.hermes.is_rust_agent(agent)
+            let absent = current() && inventory::removed_from_hermes(state, agent, id).await == Some(true);
+            if crate::threads::lab::automation::check(state, agent).await.is_err() || !current() {
+                return false;
+            }
+            if !absent {
+                let _ = review::note_receipt(&config, &claimed);
+            }
+            absent
         };
         match transfer_job(&config, transfer, verify, remove).await {
             Ok(true) => moved += 1,
@@ -3091,7 +3240,9 @@ pub async fn migrate(state: &AppState, agent: &AgentConfig) {
             Err(_) => return,
         }
     }
-    if complete && current() && matches!(finish_migration(&config, &agent.name), Ok(true)) {
+    if complete && crate::threads::lab::automation::check(state, agent).await.is_ok()
+        && current() && matches!(finish_migration(&config, &agent.name), Ok(true))
+    {
         tracing::info!(target: "bipbridge::routines", agent = %agent.name, routines = moved, "routines moved from Hermes to the bridge");
     }
 }

@@ -231,3 +231,48 @@ fn unconfirmed_receipt_retirement_cannot_be_counted_twice() {
     assert_eq!(b.routines[0].frame.failures, 1);
     assert_eq!(b.routines[0].frame.retry_at, None);
 }
+
+#[test]
+fn routine_clock_fences_failed_and_unconfirmed_claims() {
+    for fault in ["read", "file", "folder", "none"] {
+        let (_dir, c) = fixture();
+        fs::write(path(&c), BEFORE).unwrap();
+        let due = py::time_time() - 7500.0;
+        let attempt = try_change(&c, |b| {
+            let x = &mut b.routines[0];
+            x.next_run = Some(due);
+            x.frame.retry_at = Some(due - 60.0);
+            x.repeat = Some(2);
+            b.attempts.remove("r").unwrap()
+        }).unwrap();
+        let before = existing(&c).unwrap();
+        let r = &before.routines[0];
+        let claim = |via| claim_clock(&c, r, via, Some(attempt.clone()));
+        assert_eq!(claim(Via::Retry).unwrap(), None); // newer schedule won
+        assert_eq!(claim(Via::Asked).unwrap(), None);
+        match fault {
+            "read" => FAIL_READ.set(true),
+            "file" => crate::profile_files::FAIL_FILE_SYNC.set(true),
+            "folder" => crate::profile_files::FAIL_FOLDER_SYNC.set(true),
+            _ => {}
+        }
+        let release = claim(Via::Schedule);
+        assert_eq!(matches!(&release, Ok(Some(_))), fault == "none");
+        let visible = existing(&c).unwrap();
+        if matches!(fault, "read" | "file") {
+            assert!(release.is_err());
+            assert_eq!(visible, before);
+            assert!(claim(Via::Schedule).unwrap().is_some());
+        } else {
+            if fault == "folder" {
+                assert!(unconfirmed_rename(&release.unwrap_err()));
+            }
+            assert_eq!(visible.attempts["r"], attempt);
+            assert_eq!(visible.routines[0].next_run, Some(due + 10800.0));
+            assert_eq!(visible.routines[0].repeat, Some(1));
+            assert_eq!(visible.routines[0].frame.retry_at, None);
+        }
+        assert_eq!(claim(Via::Schedule).unwrap(), None);
+        assert_eq!(existing(&c).unwrap().routines[0].repeat, Some(1));
+    }
+}

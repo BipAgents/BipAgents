@@ -18,6 +18,7 @@
 //! `last_run` ({at, ok, error} or null), `next_run` (Unix seconds or null), `cost` (null for a routine; `{ai: false}`
 //! for a connector's schedule), `actions` and `main_action`.
 //!
+//! A transfer is a read-only notice on this screen, never a routine or an export.
 //! The actions go through the existing routes, by kind:
 //!
 //!     routine     pause / resume / run / delete   POST /v1/routines/{ref}/pause|resume|run, DELETE /v1/routines/{ref}
@@ -456,6 +457,26 @@ pub fn connector_item(agent: &str, conn: &Connector, zone: chrono_tz::Tz) -> Opt
     ))
 }
 
+fn transfer_item(agent: &str, position: usize, stage: &str, name: &str, lang: &str) -> Value {
+    let (label, before, check) = match lang {
+        "fr" => ("Transfert en attente", "La routine reste à vérifier chez Hermes.",
+                 "Vérifie dans Hermes si la routine est encore active ou a déjà démarré."),
+        "de" => ("Übertragung ausstehend", "Die Routine muss bei Hermes geprüft werden.",
+                 "Prüfe in Hermes, ob die Routine noch aktiv ist oder schon gestartet wurde."),
+        "es" => ("Transferencia pendiente", "Falta verificar la rutina en Hermes.",
+                 "Comprueba en Hermes si la rutina sigue activa o ya se inició."),
+        _ => ("Transfer pending", "The routine still needs to be checked in Hermes.",
+              "Check in Hermes whether the routine is still active or has already started."),
+    };
+    let title = if name.is_empty() { label.to_owned() } else { format!("{label} · {name}") };
+    let message = if stage == "prepared" { before } else { check };
+    item(
+        format!("transfer:{agent}:{position}"), "transfer", "schedule", agent, "", title,
+        json!({"kind":"custom", "shown":message}), "paused", stage, Value::Null, None, Value::Null,
+        &[], json!({"description":message}),
+    )
+}
+
 // --- the list --------------------------------------------------------------------------------------------------------
 
 fn rank(item: &Value) -> (usize, usize, i64) {
@@ -480,12 +501,27 @@ pub fn sort_items(items: &mut [Value]) {
 
 /// Everything that runs without being asked, for one agent or all.
 pub async fn listing(state: &AppState, only: Option<&str>) -> Vec<Value> {
+    list_items(state, only, false).await
+}
+
+async fn list_items(state: &AppState, only: Option<&str>, notices: bool) -> Vec<Value> {
     let config = state.config();
     let agents: Vec<AgentConfig> =
         config.agents.values().filter(|a| only.is_none_or(|name| a.name == name)).cloned().collect();
     let mut items = Vec::new();
     let zone = crate::routines::zone(&config);
-    for r in crate::routines::list(&config, None) {
+    let book = crate::routines::load(&config);
+    // One registry snapshot, so a promotion cannot appear in both forms.
+    if notices {
+        for agent in &agents {
+            let native = state.hermes.is_rust_agent(agent);
+            for (position, (stage, name)) in book.transfer_notices(&config, agent, native).enumerate() {
+                let lang = crate::names::person_lang(&config, Some(&agent.name));
+                items.push(transfer_item(&agent.name, position, stage, &name, lang));
+            }
+        }
+    }
+    for r in book.routines {
         if let Some(agent) = agents.iter().find(|a| a.name == r.agent) {
             let mut item = crate::routines::view_of(&config, &r).as_object().and_then(|job| {
                 routine_item(&r.agent, job, crate::names::person_lang(&config, Some(&r.agent)))
@@ -520,6 +556,9 @@ pub async fn listing(state: &AppState, only: Option<&str>) -> Vec<Value> {
     // its « when » in words, ready to show (schedule_words.rs; its agent's language, as its frame's)
     let zone = crate::routines::zone(&config);
     for item in &mut items {
+        if item["kind"] == "transfer" {
+            continue;
+        }
         let lang = crate::names::agent_language(&config, item["agent"].as_str().unwrap_or(""));
         if let Some(shown) = crate::schedule_words::when_words(&lang, &item["when"], zone) {
             item["when"]["shown"] = json!(shown);
@@ -540,9 +579,10 @@ async fn list_route(State(state): State<AppState>, q: web::QueryMap) -> ApiResul
         ),
         _ => None,
     };
-    let mut items = listing(&state, only.as_deref()).await;
+    let plan = web::query_str(&q, "plan", false, Some(40))?.filter(|p| !p.is_empty());
+    let mut items = list_items(&state, only.as_deref(), plan.is_none()).await;
     let config = state.config();
-    if let Some(plan) = web::query_str(&q, "plan", false, Some(40))?.filter(|p| !p.is_empty()) {
+    if let Some(plan) = plan {
         // one plan's moments and what it watches (plans.rs, contracts/plans): its routines and its e-mail trigger
         let ids: Vec<String> = crate::routines::all(&config, None)
             .into_iter()

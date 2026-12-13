@@ -602,8 +602,12 @@ struct ReportFixture {
 }
 
 async fn report_fixture(event: Value, muted: bool, file: bool) -> ReportFixture {
+    scripted_report(vec![event], muted, file).await
+}
+
+async fn scripted_report(events: Vec<Value>, muted: bool, file: bool) -> ReportFixture {
     use crate::{background_turn::lab_delivery, outbox::OutboxService, routines, tts::TtsService};
-    let (place, script) = RoutineScript::place(vec![event]).await;
+    let (place, script) = RoutineScript::place(events).await;
     place.config.update(|cfg| cfg.outbox.audio_max_chars = 0);
     let (mut pipe, store, threads) = place.delivery().await;
     pipe.poll = 0.01;
@@ -976,7 +980,7 @@ async fn native_routine_interruption_reconciles_exact_attempt() {
             finish_call()
         };
         let ReportFixture { place, script, mut pipe, store, threads: _threads, r, session, thread, generation } =
-            report_fixture(event, muted, matches!(case, "silent_file" | "writing")).await;
+            scripted_report(vec![event, finish_call()], muted, matches!(case, "silent_file" | "writing")).await;
         let cfg = place.config.get();
         let db = rusqlite::Connection::open(place.db.path()).unwrap();
         // Keep only the real input, exactly as during the model request.
@@ -1030,8 +1034,8 @@ async fn native_routine_interruption_reconciles_exact_attempt() {
             }
             _ => {}
         }
-        let blocked = matches!(case, "owner" | "generation" | "shared" | "prompt" | "source" | "missing" |
-            "paused" | "muted_late" | "pending_revoked" | "writing");
+        let changed = matches!(case, "prompt" | "muted_late" | "pending_revoked");
+        let blocked = matches!(case, "owner" | "generation" | "shared" | "source" | "missing" | "paused" | "writing");
         for _ in 0..2 {
             pipe.hermes = place.restarted().hermes;
             let result = lab_delivery::recover_routine(&pipe, &place.agent, &r.id).await;
@@ -1044,7 +1048,7 @@ async fn native_routine_interruption_reconciles_exact_attempt() {
         assert_eq!(after.next_run, before.next_run);
         assert!(after.frame.retry_at.is_none());
         assert_eq!(routines::load(&cfg).attempts.contains_key(&r.id), blocked, "{case}");
-        let visible = !blocked && !muted && case != "silent";
+        let visible = !blocked && !changed && !muted && case != "silent";
         let rows = store.run("SELECT o.ntfy_id,o.text,n.push FROM outbox o JOIN notifications n
             ON n.message_id='o_'||o.id", vec![]).await.unwrap();
         assert_eq!(rows.len(), usize::from(visible), "{case}");
@@ -1060,6 +1064,40 @@ async fn native_routine_interruption_reconciles_exact_attempt() {
             }
         } else if blocked {
             assert_eq!(after.last_status, before.last_status);
+        } else if changed {
+            assert_eq!(after.last_status, "interrupted, changed");
+            assert_eq!(after.repeat, before.repeat);
+            if case == "pending_revoked" {
+                let key = format!("routine:{}:{}:interrupted", r.id, ran.run_id);
+                assert!(lab_delivery::replay(&pipe, &place.agent, &key).await.is_err());
+            }
+            // Only a genuinely new due occurrence may pass the real clock guard.
+            db.execute_batch("DROP TRIGGER cut").unwrap();
+            let state = crate::app::AppState(Arc::new(crate::app::Services::new((*cfg).clone()).unwrap()));
+            crate::threads::threads_of(&state);
+            let due = crate::py::time_time() - 300.0;
+            routines::update(&cfg, &r.id, |x| {
+                x.next_run = Some(due);
+                x.repeat = Some(3);
+                Ok(())
+            }).unwrap();
+            for _ in 0..2 {
+                routines::fire_via(&state, &r.id, routines::Via::Schedule).await;
+            }
+            let next = routines::get(&cfg, &r.id).unwrap();
+            assert_ne!(next.last_session, session, "{case}");
+            assert_eq!(next.repeat, Some(2), "{case}");
+            assert!(next.next_run.unwrap() > crate::py::time_time());
+            assert!(next.frame.retry_at.is_none());
+            assert_eq!(next.last_status, if after.muted { "muted" } else { "silent" });
+            assert!(!routines::existing(&cfg).unwrap().attempts.contains_key(&r.id));
+            let requests = script.requests.lock().unwrap().clone();
+            assert_eq!(requests.len(), 2, "{case}");
+            assert!(requests[1]["messages"].to_string().contains(&after.prompt));
+            lab_delivery::resume(&pipe, &place.agent).await.unwrap();
+            for table in ["notifications", "outbox"] {
+                assert!(store.run(&format!("SELECT * FROM {table}"), vec![]).await.unwrap().is_empty());
+            }
         } else {
             assert_eq!(after.last_status, match case { "silent" => "silent", "muted" => "interrupted, muted", _ => "muted" });
         }
@@ -1106,7 +1144,7 @@ async fn lab_delivery_opening_alert_rechecks_profile_before_claim() {
 #[ignore = "requires the isolated lab bridge"]
 async fn native_routine_reserved_write_failure_requires_exact_proof() {
     use crate::{background_turn::lab_delivery, routines};
-    for case in ["reply", "silent_file", "third", "seal_refused", "before_book", "wrong_proof",
+    for case in ["reply", "silent_file", "third", "seal_refused", "before_book", "wrong_proof", "edited_seal",
                  "lost_runtime", "in_flight", "error_only", "lost_input", "inactive_reply", "wrong_session", "paused", "competing"] {
         let silent = case == "silent_file";
         let event = if silent { finish_call() } else {
@@ -1191,9 +1229,12 @@ async fn native_routine_reserved_write_failure_requires_exact_proof() {
             | "inactive_reply" | "wrong_session" | "paused" | "competing");
         let result = lab_delivery::recover_routine(&pipe, &place.agent, &r.id).await;
         assert_eq!(result.is_err(), blocked, "{case}: {result:?}");
-        if matches!(case, "before_book" | "wrong_proof") {
+        if matches!(case, "before_book" | "wrong_proof" | "edited_seal") {
             // Bridge transaction committed, book rename lost.
             routines::try_change(&cfg, |b| *b = snapshot).unwrap();
+            if case == "edited_seal" {
+                routines::update(&cfg, &r.id, |x| { x.prompt.push('!'); Ok(()) }).unwrap();
+            }
             if case == "wrong_proof" {
                 store.run("UPDATE lab_deliveries SET pending=json_set(pending,'$.reply_storage_failed.run','other')",
                     vec![]).await.unwrap();
@@ -1597,4 +1638,261 @@ async fn lab_delivery_task_publication_direct_waits_for_proof() {
     let rows = store.run("SELECT push FROM notifications", vec![]).await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["push"], "skipped:muted");
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated lab bridge"]
+async fn native_routine_changed_holds_exact_receipt_before_releasing_clock() {
+    use crate::{background_turn::lab_delivery, routines};
+    for case in ["writing", "ready", "quiet_file", "published", "attempted", "before_book", "rejected",
+                 "legacy", "unknown_scope", "other_origin", "other_thread", "missing_input", "cancelled", "other_hold",
+                 "wrong_session", "competing", "maintenance", "generation", "target", "unconfirmed"] {
+        let silent = case == "quiet_file";
+        let event = if silent { finish_call() } else {
+            json!({"choices":[{"delta":{"content":"Train confirmé."},"finish_reason":"stop"}]})
+        };
+        let ReportFixture { place, script, mut pipe, store, threads: _threads, r, session, thread, generation } =
+            report_fixture(event, false, true).await;
+        let cfg = place.config.get();
+        let db = rusqlite::Connection::open(place.db.path()).unwrap();
+        if case == "unconfirmed" {
+            db.execute_batch("CREATE TRIGGER cut BEFORE INSERT ON messages WHEN NEW.display_kind='bip_routine_reply_v1'
+                BEGIN SELECT RAISE(ABORT,'offline'); END").unwrap();
+        }
+        let ran = routines::run_report(&pipe, &place.agent, &r, &thread, &session, Some(generation)).await.unwrap();
+        assert_eq!(ran.status, if case == "unconfirmed" { "failed" } else { "completed" });
+        let published = matches!(case, "published" | "attempted");
+        if published || matches!(case, "ready" | "before_book") {
+            let fault = if published { "UPDATE OF push" } else { "INSERT" };
+            store.run(&format!("CREATE TRIGGER refuse BEFORE {fault} ON notifications
+                BEGIN SELECT RAISE(ABORT,'offline'); END"), vec![]).await.unwrap();
+            let status = lab_delivery::finish_report(&pipe, &place.agent, &r, &ran, generation).await.unwrap();
+            assert_eq!(status, if published { "sent" } else { "not delivered" });
+            store.run("DROP TRIGGER refuse", vec![]).await.unwrap();
+        }
+        pipe.hermes = place.restarted().hermes;
+        routines::update(&cfg, &r.id, |x| {
+            if case == "writing" { x.muted = true } else { x.prompt.push('!') }
+            if case == "other_origin" { x.origin.clear() }
+            Ok(())
+        }).unwrap();
+        match case {
+            "legacy" | "unknown_scope" => {
+                routines::try_change(&cfg, |b| {
+                    let mut a = serde_json::to_value(&b.attempts[&r.id]).unwrap();
+                    if case == "legacy" {
+                        a.as_object_mut().unwrap().remove("binding");
+                    } else {
+                        a["scope"] = json!("0".repeat(64));
+                    }
+                    b.attempts.insert(r.id.clone(), serde_json::from_value(a).unwrap());
+                }).unwrap();
+            }
+            "missing_input" => {
+                let uid = StateDb::routine_input_uid("bip", &session, &ran.run_id);
+                assert_eq!(db.execute("UPDATE messages SET active=0 WHERE message_uid=?", [uid]).unwrap(), 1);
+            }
+            "cancelled" => {
+                let uid = StateDb::reply_uid("bip", &session, &ran.run_id);
+                place.db.cancel_reply(&session, &uid).unwrap();
+            }
+            "other_hold" => {
+                let proof = &routines::existing(&cfg).unwrap().attempts[&r.id];
+                store.run("UPDATE lab_deliveries SET pending=json_set(pending,'$.withheld',json(?))",
+                    vec![serde_json::to_string(proof).unwrap().into()]).await.unwrap();
+                store.run("UPDATE lab_deliveries SET pending=json_set(pending,'$.withheld.run','other')",
+                    vec![]).await.unwrap();
+            }
+            "wrong_session" => { store.run("UPDATE lab_deliveries SET source_session='other'", vec![]).await.unwrap(); }
+            "other_thread" => { store.run("UPDATE lab_deliveries SET source_thread='other'", vec![]).await.unwrap(); }
+            "competing" => {
+                store.run("INSERT INTO lab_deliveries(agent,work_key,generation,source_session,source_thread,thread_id,phase,pending)
+                    SELECT agent,work_key||':ended',generation,source_session,source_thread,thread_id,'ready','{}'
+                    FROM lab_deliveries", vec![]).await.unwrap();
+            }
+            "maintenance" => { store.run("UPDATE lab_migration SET phase='maintenance'", vec![]).await.unwrap(); }
+            "generation" => { store.run("UPDATE lab_migration SET generation=generation+1", vec![]).await.unwrap(); }
+            "target" => { store.run("UPDATE threads SET hidden=1 WHERE id='t_uid'", vec![]).await.unwrap(); }
+            "attempted" => { store.run("UPDATE notifications SET push='lab:attempted'", vec![]).await.unwrap(); }
+            "rejected" => {
+                store.run("CREATE TRIGGER reject BEFORE UPDATE OF pending ON lab_deliveries
+                    BEGIN SELECT RAISE(ABORT,'offline'); END", vec![]).await.unwrap();
+            }
+            _ => {}
+        }
+        let snapshot = routines::existing(&cfg).unwrap();
+        let proof = serde_json::to_value(&snapshot.attempts[&r.id]).unwrap();
+        let sql = "SELECT * FROM lab_deliveries ORDER BY work_key";
+        let before = store.run(sql, vec![]).await.unwrap();
+        let blocked = !published && !matches!(case, "writing" | "ready" | "quiet_file" | "before_book" | "legacy");
+        for i in 0..2 {
+            pipe.hermes = place.restarted().hermes;
+            let result = lab_delivery::recover_routine(&pipe, &place.agent, &r.id).await;
+            assert_eq!(result.is_err(), blocked, "{case}: {result:?}");
+            if case == "before_book" && i == 0 {
+                // Simulate a lost registry rename followed by restoring the old prompt.
+                routines::try_change(&cfg, |b| *b = snapshot.clone()).unwrap();
+                routines::update(&cfg, &r.id, |x| { x.prompt.clone_from(&r.prompt); Ok(()) }).unwrap();
+            }
+        }
+        let book = routines::existing(&cfg).unwrap();
+        if blocked {
+            assert_eq!(book, snapshot, "{case}");
+            assert_eq!(store.run(sql, vec![]).await.unwrap(), before, "{case}");
+        } else {
+            assert!(!book.attempts.contains_key(&r.id));
+            let status = &book.routines.iter().find(|x| x.id == r.id).unwrap().last_status;
+            assert_eq!(status, if published { "sent" } else { "ended, changed" });
+            routines::update(&cfg, &r.id, |x| { x.prompt.clone_from(&r.prompt); x.muted = false; Ok(()) }).unwrap();
+            let key = format!("routine:{}:{}", r.id, ran.run_id);
+            for _ in 0..2 {
+                lab_delivery::resume(&pipe, &place.agent).await.unwrap();
+                assert_eq!(lab_delivery::replay(&pipe, &place.agent, &key).await.is_ok(), published);
+            }
+            let mut rows = store.run(sql, vec![]).await.unwrap();
+            if !published {
+                let mut payload: Value = serde_json::from_str(rows[0]["pending"].as_str().unwrap()).unwrap();
+                assert_eq!(payload.as_object_mut().unwrap().remove("withheld"), Some(proof));
+                let original: Value = serde_json::from_str(before[0]["pending"].as_str().unwrap()).unwrap();
+                assert_eq!(payload, original);
+                rows[0].insert("pending".into(), before[0]["pending"].clone());
+            }
+            assert_eq!(rows, before, "{case}");
+        }
+        let notices = store.run("SELECT push FROM notifications", vec![]).await.unwrap();
+        assert_eq!(notices.len(), usize::from(published), "{case}");
+        if published {
+            assert_eq!(notices[0]["push"], if case == "attempted" { "lab:attempted" } else { "skipped:invalid" });
+        }
+        assert_eq!(store.run("SELECT * FROM outbox", vec![]).await.unwrap().len(), notices.len());
+        assert_eq!(script.requests.lock().unwrap().len(), 1);
+    }
+}
+
+// This witness also builds on the unmodified launcher. Hold the real profile
+// opening gate, observe a waiter, then cancel its future as a process cut.
+#[tokio::test]
+#[ignore = "requires the isolated lab bridge"]
+async fn routine_clock_cut_before_open() {
+    use crate::{app::{AppState, Services}, routines::{self, Maker, Via}, threads::lab};
+    let (place, script) = RoutineScript::place(vec![finish_call()]).await;
+    let cfg = place.config.get();
+    let state = AppState(Arc::new(Services::new((*cfg).clone()).unwrap()));
+    let r = routines::create(&cfg, "bip", "Train", "every 2h", "Vérifie", None, Maker::Person { muted: false }).unwrap();
+    let due = crate::py::time_time() - 3.0 * 7200.0 - 300.0;
+    let before = routines::update(&cfg, &r.id, |x| {
+        x.next_run = Some(due);
+        x.repeat = Some(2);
+        x.frame.retry_at = Some(due - 600.0);
+        Ok(())
+    }).unwrap().unwrap();
+    let gate = lab::gate("routine-open/bip").await;
+    let (worker, id) = (state.clone(), r.id.clone());
+    let task = tokio::spawn(async move { routines::fire_via(&worker, &id, Via::Schedule).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while Arc::strong_count(tokio::sync::OwnedMutexGuard::mutex(&gate)) < 2 {
+            assert!(!task.is_finished(), "did not reach the opening gate");
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    assert!(routines::is_running(&r.id));
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    drop(gate);
+    assert!(!routines::is_running(&r.id));
+    assert!(script.requests.lock().unwrap().is_empty());
+    assert_eq!(routines::existing(&cfg).unwrap().routines, [before]);
+    assert!(routines::existing(&cfg).unwrap().attempts.is_empty());
+    for _ in 0..2 {
+        routines::fire_via(&state, &r.id, Via::Schedule).await;
+    }
+    let after = routines::get(&cfg, &r.id).unwrap();
+    assert_eq!(after.repeat, Some(1));
+    assert_eq!(after.next_run, Some(due + 4.0 * 7200.0));
+    assert_eq!(after.frame.retry_at, None);
+    assert_eq!(after.last_status, "silent");
+    assert_eq!(script.requests.lock().unwrap().len(), 1);
+    state.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated lab bridge"]
+async fn routine_clock_native_start_requires_proof() {
+    use crate::{background_turn::lab_delivery::ClockStart, routines::{self, Via}};
+    for case in ["busy", "refused", "invalid", "stale", "no_admission", "uncertain", "retry", "scheduled"] {
+        let ReportFixture { place, script, pipe, store, threads: _threads, r, session, thread, generation } =
+            report_fixture(finish_call(), false, false).await;
+        let cfg = place.config.get();
+        let now = crate::py::time_time();
+        let retry = case == "retry";
+        let snapshot = routines::update(&cfg, &r.id, |x| {
+            x.next_run = Some(if retry { now + 3600.0 } else { now - 300.0 });
+            x.repeat = Some(2);
+            x.frame.retry_at = Some(now - 600.0);
+            Ok(())
+        }).unwrap().unwrap();
+        let db = rusqlite::Connection::open(place.db.path()).unwrap();
+        let rt = pipe.hermes.rust_runtime().unwrap();
+        match case {
+            "busy" => {
+                let key = RustAgentRuntime::session_key("bip", &session);
+                assert!(rt.active_sessions.lock().unwrap().insert(key));
+            }
+            "refused" => db.execute_batch("CREATE TRIGGER cut BEFORE INSERT ON messages
+                BEGIN SELECT RAISE(ABORT,'no input'); END").unwrap(),
+            "invalid" => db.execute_batch("CREATE TRIGGER cut AFTER INSERT ON messages
+                BEGIN UPDATE messages SET active=0 WHERE id=NEW.id; END").unwrap(),
+            "stale" => {
+                routines::update(&cfg, &r.id, |x| { x.repeat = Some(7); Ok(()) }).unwrap();
+            }
+            _ => {}
+        }
+        let dirty = if case == "no_admission" { 0 } else { 1 };
+        store.run(&format!("UPDATE lab_migration SET dirty={dirty}"), vec![]).await.unwrap();
+        let before = routines::existing(&cfg).unwrap();
+        let mut clock = ClockStart::new(if retry { Via::Retry } else { Via::Schedule }, generation);
+        clock.fail_folder_sync = case == "uncertain";
+        let result = routines::run_report_with_clock(
+            &pipe, &place.agent, &snapshot, &thread, &session, Some(generation), Some(&clock),
+        ).await;
+        let after = routines::existing(&cfg).unwrap();
+        if matches!(case, "scheduled" | "retry") {
+            let ran = result.unwrap();
+            assert_eq!(ran.status, "completed");
+            assert_eq!(after.attempts[&r.id].run, ran.run_id);
+            let row = &after.routines[0];
+            assert_eq!(row.repeat, Some(if retry { 2 } else { 1 }));
+            assert_eq!(row.next_run, if retry { snapshot.next_run } else { Some(now - 300.0 + 7200.0) });
+            assert_eq!(row.frame.retry_at, None);
+            assert_eq!(clock.confirmed(), Some((row.last_run.unwrap(), row.next_run)));
+            assert_eq!(script.requests.lock().unwrap().len(), 1);
+        } else {
+            if case == "busy" {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap().error, "request_storage_failed", "{case}");
+            }
+            assert!(clock.confirmed().is_none());
+            if case == "uncertain" {
+                assert_eq!(after.routines[0].repeat, Some(1));
+                assert_eq!(after.routines[0].next_run, Some(now - 300.0 + 7200.0));
+                let run = &after.attempts[&r.id].run;
+                let mut restarted = pipe.clone();
+                restarted.hermes = place.restarted().hermes;
+                for _ in 0..2 {
+                    crate::background_turn::lab_delivery::recover_routine(&restarted, &place.agent, &r.id).await.unwrap();
+                }
+                let done = routines::existing(&cfg).unwrap();
+                assert!(done.attempts.is_empty());
+                assert_eq!(done.routines[0].repeat, Some(1));
+                assert_eq!(done.routines[0].last_status, "interrupted, told");
+                let rows = store.run("SELECT ntfy_id FROM outbox", vec![]).await.unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["ntfy_id"], format!("routine:{}:{run}:interrupted", r.id));
+            } else {
+                assert_eq!(before, after, "{case}");
+            }
+            assert!(script.requests.lock().unwrap().is_empty(), "{case}");
+        }
+    }
 }
