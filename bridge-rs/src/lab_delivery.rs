@@ -654,10 +654,25 @@ async fn commit(
         let values = notifications::values(&row);
         ensure!(tx.execute(notifications::INSERT, params_from_iter(values))? == 1, "journal refused");
         let version = bump(tx, name, thread)?;
+        // The task can finish without adopting a local thread. Check the
+        // occurrence even then, including recovery of the writing template.
+        if let Some(task) = key.strip_prefix("handback:") {
+            ensure!(crate::jobs::current_result(&pipe, name, task, work.generation)?, "task stopped or superseded");
+            // A previously unlinked session may now have a conflicting owner.
+            // Never adopt a new link here or require one for a Boîte delivery.
+            let id = task.split_once(':').map_or(task, |(id, _)| id);
+            ensure!(!tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM lab_deliveries d
+                 JOIN thread_segments s ON s.session_id=d.source_session
+                 LEFT JOIN threads t ON t.id=s.thread_id AND t.agent=s.agent
+                 WHERE d.agent=?1 AND d.work_key=?2 AND d.source_session IS NOT NULL
+                   AND (s.agent<>d.agent OR t.id IS NULL
+                     OR (t.hidden=1 AND (t.kind<>'task' OR json_extract(t.origin,'$.kind')<>'task'
+                       OR json_extract(t.origin,'$.job')<>?3))))",
+                params![name,key,id], |r| r.get::<_, bool>(0),
+            )?, "conflicting task source");
+        }
         if let Some(hidden) = &work.source {
-            if let Some(task) = key.strip_prefix("handback:") {
-                ensure!(crate::jobs::current_result(&pipe, name, task, work.generation)?, "task stopped or superseded");
-            }
             if let Some((id, _)) = key.strip_prefix("routine:").filter(|_| !native_routine(&key, work.run.as_deref()))
                 .and_then(|k| k.split_once(':')) {
                 if let Some(routine) = crate::routines::get(&pipe.config.get(), id) {
