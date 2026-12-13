@@ -112,21 +112,21 @@ fn text(v: &Value, key: &str) -> String {
 
 /// A new mail as a routine's event: its text (the first `FETCH_BYTES`, Graph's text body, the attachments named) only
 /// when `whole`, else its headers.
-async fn event_of(config: &Config, account: AccountId, api: &Api, v: &Value, whole: bool) -> Event {
+async fn event_of(config: &Config, account: AccountId, api: &Api, v: &Value, whole: bool) -> Result<Event, String> {
     let id = text(v, "id");
     let mut body = String::new();
     if whole {
         let url = format!("{}/me/messages/{id}", outlook::base(api));
         let prefer = [PREFER_IMMUTABLE, "outlook.body-content-type=\"text\""];
-        if let Ok(m) = outlook::fetch(api, &url, &[("$select", "body".to_string())], &prefer).await {
-            let content = m.pointer("/body/content").and_then(Value::as_str).unwrap_or("");
-            body = if m.pointer("/body/contentType").and_then(Value::as_str) == Some("html") {
-                crate::mailbox::html_text(content)
-            } else {
-                content.to_string()
-            };
-            body = crate::tools_knowledge::head(&body, crate::triggers_mail::FETCH_BYTES).to_string();
-        }
+        // A word filter may match only the body. Retry the batch before recording these ids as seen.
+        let m = outlook::fetch(api, &url, &[("$select", "body".to_string())], &prefer).await.map_err(|f| outlook::words(&f))?;
+        let content = m.pointer("/body/content").and_then(Value::as_str).unwrap_or("");
+        body = if m.pointer("/body/contentType").and_then(Value::as_str) == Some("html") {
+            crate::mailbox::html_text(content)
+        } else {
+            content.to_string()
+        };
+        body = crate::tools_knowledge::head(&body, crate::triggers_mail::FETCH_BYTES).to_string();
         if v.get("hasAttachments").and_then(Value::as_bool).unwrap_or(false) {
             let url = format!("{}/me/messages/{id}/attachments", outlook::base(api));
             if let Ok((files, _)) = outlook::pages(api, &url, &[("$select", "name,isInline".to_string())], &[PREFER_IMMUTABLE], 50).await {
@@ -141,7 +141,7 @@ async fn event_of(config: &Config, account: AccountId, api: &Api, v: &Value, who
             }
         }
     }
-    Event {
+    Ok(Event {
         kind: MAIL.into(),
         at: crate::py::time_time(),
         from: outlook_mail::person_of(v.get("from").unwrap_or(&Value::Null)),
@@ -151,7 +151,7 @@ async fn event_of(config: &Config, account: AccountId, api: &Api, v: &Value, who
         mail_ref: outlook_mail::mail_ref(config, account, "inbox", &id),
         text: body,
         ..Event::default()
-    }
+    })
 }
 
 /// One look at account `account`'s inbox: its new mails offered to its routines, then sorted by its rules. The number
@@ -233,7 +233,7 @@ pub async fn look_at(config: &Config, account: AccountId) -> Result<usize, Strin
         .await.map_err(|err| err.to_string())??;
     if routines {
         for m in &new {
-            let event = event_of(config, account, &api, m, whole).await;
+            let event = event_of(config, account, &api, m, whole).await?;
             if !crate::threads::lab::automation::open(config) {
                 return Ok(0);
             }

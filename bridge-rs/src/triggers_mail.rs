@@ -187,7 +187,10 @@ fn headers_of(conn: &mut Connection, uids: &[u64]) -> Result<Vec<crate::mail_tid
     let (status, data) = conn
         .uid("FETCH", &[&crate::mail_tidy::uid_set(&small), crate::mail_tidy::FETCH_ITEMS])
         .map_err(|e| e.to_string())?;
-    Ok(if status == "OK" { crate::mail_tidy::parse_fetch(&data) } else { Vec::new() })
+    if status != "OK" {
+        return Err("the header fetch was refused".into());
+    }
+    Ok(crate::mail_tidy::parse_fetch(&data))
 }
 
 /// UIDs above `last`, in order.
@@ -207,9 +210,12 @@ fn new_uids(conn: &mut Connection, last: u64) -> Result<Vec<u64>, String> {
 fn read_one(conn: &mut Connection, account: &str, uid: u64, text: bool) -> Result<Option<Event>, String> {
     let items = if text { format!("(BODY.PEEK[]<0.{FETCH_BYTES}>)") } else { HEADERS_ONLY.to_string() };
     let (status, data) = conn.uid("FETCH", &[&uid.to_string(), &items]).map_err(|e| e.to_string())?;
-    let raw = if status == "OK" { data.iter().find_map(Data::literal).map(<[u8]>::to_vec) } else { None };
-    let Some(raw) = raw.filter(|r| !r.is_empty()) else { return Ok(None) };
-    let (message, text, files) = mailbox::message_text(&raw);
+    // Only a successful FETCH without a message can consume a vanished UID.
+    if status != "OK" {
+        return Err("the message fetch was refused".into());
+    }
+    let Some(raw) = data.iter().find_map(Data::literal).filter(|r| !r.is_empty()) else { return Ok(None) };
+    let (message, text, files) = mailbox::message_text(raw);
     let mut text = text;
     if !files.is_empty() {
         text.push_str(&format!("\n\n[attachments: {}]", files.join(", ")));
