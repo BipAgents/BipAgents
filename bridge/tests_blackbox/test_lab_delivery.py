@@ -208,7 +208,10 @@ def test_reconcile_native_answer_before_ready(bridges):
         fake.stop()
 
 
-@pytest.mark.parametrize("cut", ["before", "after", "legacy", "read", "hidden", "muted", "registry"])
+@pytest.mark.parametrize("cut", [
+    "before", "after", "legacy", "read", "hidden", "muted", "registry",
+    "registry-live", "registry-muted", "registry-deleted",
+])
 def test_alert_restart_at_transport_boundary(bridges, fakes, cut):
     """Stop the first reservation, or lose the write after fake APNs received the push."""
     import base64
@@ -259,7 +262,8 @@ def test_alert_restart_at_transport_boundary(bridges, fakes, cut):
             if cut == "legacy":
                 db.execute("UPDATE notifications SET push='pending' WHERE id=?", (n,))
                 db.execute("DROP INDEX IF EXISTS lab_ready_alerts")
-        if cut == "registry":
+        live_repair = cut in ("registry-live", "registry-muted", "registry-deleted")
+        if cut == "registry" or live_repair:
             registry = b.state_dir / "routines.json"
             original = registry.read_bytes()
             damaged = original.rstrip()[:-1]
@@ -277,11 +281,35 @@ def test_alert_restart_at_transport_boundary(bridges, fakes, cut):
                               timeout=20), b.log_tail(20)
             assert status() == "lab:ready"
             check_receipts(b, root, 1)
-            b.stop()
+            if not live_repair:
+                b.stop()
             assert not pushes()
             assert registry.read_bytes() == damaged
-            registry.write_bytes(original)
-        b.start()
+            if live_repair:
+                # The five-second recovery loop must reread the repaired registry, not
+                # rely on access from publication, or require another bridge restart.
+                process = b.process
+                book = json.loads(original)
+                saved, = [r for r in book["routines"] if r["id"] == job["id"]]
+                assert saved["enabled"] and not saved["muted"]
+                if cut == "registry-muted":
+                    saved["muted"] = True
+                elif cut == "registry-deleted":
+                    book["routines"].remove(saved)
+                repaired = registry.with_name("repaired.json")
+                with repaired.open("xb") as out:
+                    repaired.chmod(0o600)
+                    out.write(original if cut == "registry-live" else json.dumps(book).encode())
+                repaired.replace(registry)
+                expected = "sent:1" if cut == "registry-live" else "skipped:invalid"
+                assert wait_until(lambda: status() == expected, timeout=20), b.log_tail(20)
+                assert b.running and b.process is process
+                assert len(pushes()) == int(cut == "registry-live")
+                check_receipts(b, root, 1)
+            else:
+                registry.write_bytes(original)
+        if not live_repair:
+            b.start()
         if cut in ("before", "registry"):
             assert wait_until(lambda: any(r["id"] == n and r["push"] == "sent:1" for r in journal(b)),
                               timeout=20), b.log_tail(20)
@@ -294,7 +322,7 @@ def test_alert_restart_at_transport_boundary(bridges, fakes, cut):
         else:
             assert posted.read_bytes() == before
         assert row[:4] == (n, root, note["m"], note["ref"])
-        if cut in ("before", "after", "registry"):
+        if cut in ("before", "after", "registry", "registry-live"):
             push, = pushes()
             assert (push["c"], push["m"], push["r"]) == row[1:4]
             assert "confidentiel" not in json.dumps(push)
