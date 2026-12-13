@@ -174,7 +174,8 @@ fn valid_target(tx: &Transaction<'_>, agent: &str, thread: &str, session: Option
 
 // The caller owns a per-work gate across the optional writing turn. The DB
 // constraint also arbitrates independent connections and persists past restart.
-async fn stage(p: &Pipeline, d: &Delivery, source: Option<&str>, writing: bool, expected_generation: Option<i64>) -> Result<()> {
+// Return true only if a previous attempt supplied the retained payload.
+async fn stage(p: &Pipeline, d: &Delivery, source: Option<&str>, writing: bool, expected_generation: Option<i64>) -> Result<bool> {
     let db = store(p)?;
     let generation = lab::writable(db).await.map_err(|_| anyhow::anyhow!("inactive account"))?;
     ensure!(expected_generation.is_none_or(|g| g == generation), "delivery generation changed");
@@ -214,6 +215,7 @@ async fn stage(p: &Pipeline, d: &Delivery, source: Option<&str>, writing: bool, 
              VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(agent,work_key) DO NOTHING",
             params![agent,key,generation,source,hidden,main.id,session,run,phase,payload,expected],
         )?;
+        let mut replay = false;
         if inserted == 0 {
             ensure!(!writing, "work already reserved");
             // Only a reserved turn can replace its template. A late retry
@@ -225,6 +227,7 @@ async fn stage(p: &Pipeline, d: &Delivery, source: Option<&str>, writing: bool, 
                 params![payload,session,agent,key,generation,main.id,run],
             )?;
             if changed == 0 {
+                replay = true;
                 ensure!(tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM lab_deliveries WHERE agent=? AND work_key=?
                        AND phase IN ('ready','published') AND thread_id=?)",
@@ -233,7 +236,7 @@ async fn stage(p: &Pipeline, d: &Delivery, source: Option<&str>, writing: bool, 
             }
         }
         tx.execute("UPDATE lab_migration SET dirty=1 WHERE singleton=1 AND dirty=0", [])?;
-        Ok(())
+        Ok(replay)
     }).await
 }
 
@@ -485,6 +488,13 @@ async fn commit(
         if recovered_row {
             let (root, _) = crate::agent_runtime::profile::resolve_profile_dir(&pipe.config.get(), &owner);
             StateDb::sync_recovered(&root)?;
+            if let Some(message) = &reply {
+                let uid = message.strip_prefix("m_").context("invalid reply")?;
+                let session = session.as_deref().context("missing reply session")?;
+                let run = work.run.as_deref().context("missing reply attempt")?;
+                ensure!(StateDb::read_bound_reply(&root, name, session, run, uid)?
+                    .is_some_and(|body| !super::is_silent(&body)), "recovered reply changed");
+            }
         }
         let context = push.context(name);
         let mut spoken = None;
@@ -856,8 +866,8 @@ pub(super) async fn deliver(p: &Pipeline, d: &Delivery, source: Option<&str>) ->
             visible.as_written = false;
         }
     }
-    stage(p, &visible, source, false, None).await?;
-    publish(p, &d.agent, &d.key, false).await?;
+    let replay = stage(p, &visible, source, false, None).await?;
+    publish(p, &d.agent, &d.key, replay).await?;
     Ok(Some(true))
 }
 
