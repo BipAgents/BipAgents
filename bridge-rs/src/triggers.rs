@@ -960,6 +960,27 @@ fn create_bound(
     Ok(t)
 }
 
+// Called with the plans lock held. Inspect the raw rows under the writer lock:
+// snapshot can project a live watch as disabled. Missing on first use is a no-op.
+pub(crate) fn reconcile_plan_stages(
+    config: &Config, resume: bool, matches: impl Fn(&Trigger) -> bool,
+) -> io::Result<Option<Trigger>> {
+    change_saved(config, true, |store| {
+        let mut kept = None;
+        store.triggers.retain(|t| {
+            if t.enabled || !matches(t) || is_running(&t.id) {
+                return true;
+            }
+            if resume && kept.is_none() {
+                kept = Some(t.clone());
+                return true;
+            }
+            false
+        });
+        kept
+    })
+}
+
 // Do not undo a concurrent edit or pause. A failed final sync is an error,
 // never a claim that the (now linked) watch is off.
 pub(crate) fn enable_plan_watch(config: &Config, plan: &str, staged: &Trigger) -> io::Result<bool> {
