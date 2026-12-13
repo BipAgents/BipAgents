@@ -301,6 +301,20 @@ def _migration_leftovers(root: Path) -> bool:
     return False
 
 
+def _gated(units: Sequence[str]) -> List[str]:
+    return [u for u in units if u != BRIDGE and u not in TIMERS]
+
+
+def _verify_stopped(runner, units, gated, config, root, settings) -> None:
+    """Final read-only checks. The caller must already own the stop."""
+    for unit in units:
+        if _active(runner, unit, held=True, gated=unit in gated):
+            raise MigrationError(f"service still running: {unit}")
+    if (_inventory(runner) != units or _personal(config)
+            or _settings(root) != settings):
+        raise MigrationError("service inventory or space configuration changed")
+
+
 def _migrate(action: str, runner, say, keys=None, keep_rollback=False, allow_other=False) -> int:
     """Only enable can undo its own switch, while the verified stop still holds."""
     if action != "enable":
@@ -319,7 +333,7 @@ def _migrate(action: str, runner, say, keys=None, keep_rollback=False, allow_oth
         if settings.get("rollback") is not None or _migration_leftovers(root):
             raise MigrationError("check the previous space migration before retrying")
         units = _inventory(runner)
-        gated = [u for u in units if u != BRIDGE and u not in TIMERS]
+        gated = _gated(units)
         active = [u for u in units if _active(runner, u)]
         command = bridge_command() + ["space", action, "--config", str(config)]
         for unit in started_units(active):
@@ -349,12 +363,7 @@ def _migrate(action: str, runner, say, keys=None, keep_rollback=False, allow_oth
             if group:
                 resume.extend(group)
                 _manager(runner, "stop", *group)
-        for unit in units:
-            if _active(runner, unit, held=True, gated=unit in gated):
-                raise MigrationError(f"service still running: {unit}")
-        if (_inventory(runner) != units or _personal(config)
-                or _settings(root) != settings):
-            raise MigrationError("service inventory or space configuration changed")
+        _verify_stopped(runner, units, gated, config, root, settings)
 
         attempted = True
         result = runner(command, env={**(keys or {}), "BRIDGE_CONFIG": str(config)})

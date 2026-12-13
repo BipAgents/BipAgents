@@ -464,3 +464,13 @@ class Session:
                     proof._require(_residue(plan) == before)
 
                 handoff.rehearse(self._trial, self._trial.current, observe)
+
+    def rehearse_preparation(self, plan: Plan) -> None:
+        """Consume one observation at the installer boundary. Never call enable."""
+        from . import migration_preparation as preparation
+
+        with _errors():
+            manager = self._trial._manager
+            proof._require(callable(getattr(manager, "inspect", None)))
+            preparation._account(plan.home)
+            self.rehearse(plan, lambda: preparation._observe(plan.home, manager))
