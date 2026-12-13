@@ -410,7 +410,7 @@ restore_from(layout(base.parent / "source", "custom.db"), base)"#);
                 python("from pathlib import Path\nfrom bipinstall import backup\nassert backup.back_to_fresh(Path.home())");
                 check(Place::of(&load()));
                 space::rollback(&mut s, &fake, &exec).await.unwrap();
-                assert_eq!(fs::read_to_string(config).unwrap(), original);
+                assert_eq!(fs::read_to_string(&config).unwrap(), original);
                 assert!(Folder::upload(&before).is_err() && Folder::page(&before).is_err());
                 let plain = Place::of(&crate::config::load_config(Some(&options.config_path)).unwrap());
                 assert_eq!(plain.data, data);
