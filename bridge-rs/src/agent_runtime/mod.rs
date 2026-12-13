@@ -563,6 +563,8 @@ pub(crate) enum LabStart {
     Bound(String),
     // Issued only by the private routine launcher. Never a model option.
     Routine(Option<Box<RoutineReport>>),
+    // Only the in-process Live brief producer, never a request option.
+    LiveNotes,
 }
 
 impl RustAgentRuntime {
@@ -1167,6 +1169,7 @@ impl RustAgentRuntime {
 
         let mut report = None;
         let routine = matches!(tag, Some(LabStart::Routine(_)));
+        let live_notes = matches!(tag, Some(LabStart::LiveNotes));
         let (run_id, input_uid, request) = match tag {
             Some(LabStart::Routine(plan)) => {
                 report = plan;
@@ -1178,7 +1181,7 @@ impl RustAgentRuntime {
                 (launch.run.clone(), Some(launch.uid.clone()), Some((launch, started)))
             }
             Some(LabStart::Bound(run)) => (run, Some(format!("msg_{}", uuid::Uuid::new_v4().simple())), None),
-            None => (format!("run_{}", uuid::Uuid::new_v4().simple()), None, None),
+            Some(LabStart::LiveNotes) | None => (format!("run_{}", uuid::Uuid::new_v4().simple()), None, None),
         };
         let admission_id = format!("adm_{}", uuid::Uuid::new_v4().simple());
         let handle = Arc::new(RunHandle {
@@ -1242,7 +1245,9 @@ impl RustAgentRuntime {
                 }
                 let _ = started.send(());
             }
-            rt.clone().execute_run(handle, agent_cloned, input, sid, inst, model_options, guest_allow, input_uid, routine, report).await;
+            rt.clone().execute_run(
+                handle, agent_cloned, input, sid, inst, model_options, guest_allow, input_uid, routine, report, live_notes,
+            ).await;
             panic_guard.armed = false;
             rt.prune_finished(rid);
         });
@@ -1282,6 +1287,23 @@ impl RustAgentRuntime {
         timeout_secs: f64,
     ) -> Result<String, HermesError> {
         let run_id = self.start_run(agent, Value::String(message.to_string()), session_id, None, model_options, guest_turn)?;
+        self.wait_chat(run_id, timeout_secs).await
+    }
+
+    pub(crate) async fn live_notes(
+        self: &Arc<Self>,
+        agent: &AgentConfig,
+        request: String,
+        options: Option<Value>,
+    ) -> Result<String, HermesError> {
+        let session = format!("sess_{}", uuid::Uuid::new_v4().simple());
+        let run = self.start_tagged(
+            agent, Value::String(request), &session, None, options, None, Some(LabStart::LiveNotes),
+        )?;
+        self.wait_chat(run, 240.0).await
+    }
+
+    async fn wait_chat(&self, run_id: String, timeout_secs: f64) -> Result<String, HermesError> {
         let handle = self
             .runs
             .lock()
@@ -1361,14 +1383,32 @@ impl RustAgentRuntime {
         input_uid: Option<String>,
         routine: bool,
         report: Option<Box<RoutineReport>>,
+        live_notes: bool,
     ) {
         let cfg = self.config.get();
         // The bridge runs one event loop. Keep slow profile reads and SQLite startup off it,
         // including a turn in an existing session (no create_session on that path).
         let (config, owner) = (cfg.clone(), agent.clone());
+        let notes_session = live_notes.then(|| session_id.clone());
         let prepared = tokio::task::spawn_blocking(move || {
+            if notes_session.is_some()
+                && (config.agent(Some(&owner.name)) != Some(&owner)
+                    || !crate::threads::lab::managed_profile(&config, &owner)
+                    || crate::profile_files::hands_off(&resolve_profile_dir(&config, &owner).0))
+            {
+                return Err("private notes profile unavailable".to_string());
+            }
             let profile = load_profile(&config, &owner);
-            StateDb::open_for_agent(&profile.profile_dir, &config, &owner).map(|db| (profile, db)).map_err(|e| e.to_string())
+            if notes_session.is_some() && profile.coexist_hermes {
+                return Err("shared notes profile".to_string());
+            }
+            let db = StateDb::open_for_agent(&profile.profile_dir, &config, &owner).map_err(|e| e.to_string())?;
+            let db = match notes_session {
+                Some(id) => db.into_live_notes(&id, &profile.hermes_profile_name, &profile.model.model)
+                    .map_err(|e| e.to_string())?,
+                None => db,
+            };
+            Ok((profile, db))
         })
         .await;
         let (mut profile, db) = match prepared.map_err(|e| e.to_string()).and_then(|result| result) {

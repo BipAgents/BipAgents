@@ -13,7 +13,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -372,6 +372,25 @@ pub struct StateDb {
     file: Option<Arc<StateFile>>,
     unknown_schema_version: Option<i64>,
     warned_model_usage: Arc<AtomicBool>,
+    live_notes: Option<Arc<Mutex<Connection>>>,
+}
+
+// Profile connections remain independent. Only clones within one disposable
+// run (including its usage tracker) share a handle, held for synchronous SQL.
+enum DbConnection<'a> {
+    Profile(Connection),
+    Notes(MutexGuard<'a, Connection>),
+}
+
+impl std::ops::Deref for DbConnection<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        match self {
+            Self::Profile(db) => db,
+            Self::Notes(db) => db,
+        }
+    }
 }
 
 // The lab only tags rows it creates in a private, non-cohabiting profile.
@@ -425,7 +444,10 @@ impl StateDb {
         } else {
             None
         };
-        let db = Self { path, file, read_only: unknown_schema_version.is_some(), unknown_schema_version, warned_model_usage: Arc::default() };
+        let db = Self {
+            path, file, read_only: unknown_schema_version.is_some(), unknown_schema_version,
+            warned_model_usage: Arc::default(), live_notes: None,
+        };
         if !db.read_only {
             let conn = db.conn()?;
             Self::initialize_schema(&conn, db.file.is_some())?;
@@ -588,7 +610,31 @@ impl StateDb {
         &self.path
     }
 
-    fn conn(&self) -> rusqlite::Result<Connection> {
+    // Never register this session in scratch.json or delete it from the profile.
+    // The last run-local handle drops its entire transcript, even on cancellation.
+    pub(super) fn into_live_notes(mut self, id: &str, profile: &str, model: &str) -> rusqlite::Result<Self> {
+        if self.read_only || self.file.is_none() || self.live_notes.is_some() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(SCHEMA_SQL)?;
+        db.execute(
+            "INSERT INTO sessions(id,title,title_source,hidden,profile_name,model,started_at,last_activity_at)
+             VALUES(?1,?2,'user',1,?3,?4,?5,?5)",
+            params![id, crate::live_brief::POINTS_TITLE, profile, model, now_unix()],
+        )?;
+        self.live_notes = Some(Arc::new(Mutex::new(db)));
+        Ok(self)
+    }
+
+    fn conn(&self) -> rusqlite::Result<DbConnection<'_>> {
+        if let Some(notes) = &self.live_notes {
+            return notes.lock().map(DbConnection::Notes).map_err(|_| rusqlite::Error::InvalidQuery);
+        }
+        self.profile_conn().map(DbConnection::Profile)
+    }
+
+    fn profile_conn(&self) -> rusqlite::Result<Connection> {
         if self.read_only {
             return Err(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY),
@@ -611,17 +657,17 @@ impl StateDb {
         Ok(conn)
     }
 
-    fn read_conn(&self) -> rusqlite::Result<Connection> {
+    fn read_conn(&self) -> rusqlite::Result<DbConnection<'_>> {
         if self.read_only {
             if let Some(file) = &self.file {
-                return file.reader().map_err(Self::profile_error);
+                return file.reader().map(DbConnection::Profile).map_err(Self::profile_error);
             }
             let conn = Connection::open_with_flags(
                 &self.path,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
             conn.busy_timeout(Duration::from_secs(5))?;
-            return Ok(conn);
+            return Ok(DbConnection::Profile(conn));
         }
         self.conn()
     }
@@ -1556,7 +1602,18 @@ impl StateDb {
 
     /// Searches past messages across sessions (built-in `session_search` tool).
     pub fn search_messages(&self, query: &str, exclude_session: Option<&str>, limit: usize) -> rusqlite::Result<Vec<Value>> {
-        let conn = self.read_conn()?;
+        // Cross-session search still sees the same pinned profile. It cannot
+        // write through this handle or search another notes run.
+        let conn = if self.live_notes.is_some() {
+            let file = self.file.as_ref().ok_or(rusqlite::Error::InvalidQuery)?;
+            let profile = file.reader().map_err(Self::profile_error)?;
+            if Self::schema_version(&profile, true)? > MAX_KNOWN_HERMES_SCHEMA_VERSION {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            DbConnection::Profile(profile)
+        } else {
+            self.read_conn()?
+        };
         let pattern = format!("%{}%", query.trim());
         let mut stmt = conn.prepare(
             "SELECT m.session_id, COALESCE(s.title, ''), m.role, m.content, m.timestamp
@@ -1626,6 +1683,48 @@ mod durability_tests {
 
     fn level(conn: &Connection) -> i64 {
         conn.query_row("PRAGMA synchronous", [], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn live_notes_keep_even_colliding_ids_separate() -> rusqlite::Result<()> {
+        let home = tempfile::tempdir().unwrap();
+        let db = StateDb::open(home.path())?;
+        let notes = || db.clone().into_live_notes("same", "vie", "model");
+        if !crate::threads::lab::enabled() {
+            assert!(notes().is_err());
+            return Ok(());
+        }
+        db.ensure_session("same", "vie", None)?;
+        db.ensure_session("other", "vie", None)?;
+        db.append_reply("other", "msg_a".into(), "context", None, None, None)?;
+        let tick = || db.conn()?.query_row("SELECT tick FROM lab_clock", [], |r| r.get::<_, i64>(0));
+        let before = tick()?;
+        let first = notes()?;
+        let second = notes()?;
+        assert!(!first.needs_llm_title("same"));
+        assert!(first.list_sessions(10, 0, None, false, false)?.is_empty());
+        first.ensure_session("same", "vie", None)?;
+        first.append_message("same", "user", Some("private"), None, None, None, None, None, None, None)?;
+        let tracker = first.clone();
+        tracker.add_usage_for_model("same", "model", 12, 4, 0, 0, 0)?;
+        first.append_reply("same", "msg_b".into(), "answer", None, None, None)?;
+        assert_eq!(tracker.load_active_messages("same")?.len(), 2);
+        assert_eq!(first.get_session("same")?.unwrap()["api_call_count"], 1);
+        assert!(second.load_active_messages("same")?.is_empty());
+        assert!(db.load_active_messages("same")?.is_empty());
+        assert_eq!(first.search_messages("context", Some("same"), 5)?.len(), 1);
+        assert!(db.search_messages("private", None, 5)?.is_empty());
+        drop(first);
+        tracker.cancel_reply("same", "msg_b")?;
+        drop(tracker);
+        assert_eq!(tick()?, before);
+        db.append_reply("same", "msg_b".into(), "real", None, None, None)?;
+        assert_eq!(tick()?, before + 2);
+        assert!(second.load_active_messages("same")?.is_empty());
+        db.conn()?.execute_batch("PRAGMA user_version=99999")?;
+        assert!(second.search_messages("context", None, 5).is_err());
+        assert!(StateDb::open(home.path())?.into_live_notes("same", "vie", "model").is_err());
+        Ok(())
     }
 
     #[test]
