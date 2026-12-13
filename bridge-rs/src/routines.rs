@@ -1537,8 +1537,8 @@ pub fn retry_missed(r: &Routine, now: f64) -> bool {
     r.frame.retry_at.is_some_and(|t| now - t > LATE_MAX_SECONDS)
 }
 
-/// How a run was started: by its clock, its silent retry, or asked (« Lancer maintenant », its agent's `run`, a place
-/// move's catch-up), which is told at once and never retried in silence.
+/// Scheduled (including after a move), a silent retry, or explicitly requested
+/// (« Lancer maintenant » or the agent's `run`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Via {
     Schedule,
@@ -1779,6 +1779,11 @@ pub async fn scheduler(state: AppState) {
                 // the month's credit used, or missed while the bridge was down: skipped, the next one kept
                 let next = next_run_of(&r, now, zone);
                 let _ = update(&config, &r.id, |x| {
+                    // A move reserves its old deadlines before reopening the
+                    // clock. A stale tick must not skip or overwrite one.
+                    if why == "missed" && (*x != r || is_running(&r.id) || crate::place_move::moving(&config)) {
+                        return Ok(());
+                    }
                     x.next_run = next;
                     x.last_status = why.into();
                     Ok(())
@@ -1808,7 +1813,17 @@ impl Drop for RunningRoutine {
     }
 }
 
-/// One run of routine `id` asked now (« Lancer maintenant », its agent's `run`, a place move's catch-up): `fire_via`.
+/// Reserve before the move clears its flag. Otherwise the ordinary clock
+/// could mark a long switch (>2h) missed before the spawned task even runs.
+pub(crate) fn catch_up_after_move(state: &AppState, r: Routine) {
+    let Some(guard) = RunningRoutine::claim(&r.id) else { return };
+    let state = state.clone();
+    tokio::spawn(async move {
+        start_run(&state, &r.id, Via::Schedule, Some((&r.agent, guard))).await;
+    });
+}
+
+/// One run explicitly requested by the person or the agent.
 pub async fn fire(state: &AppState, id: &str) {
     fire_via(state, id, Via::Asked).await;
 }
@@ -1817,6 +1832,10 @@ pub async fn fire(state: &AppState, id: &str) {
 /// made in (else the main one). A run that fails is counted (task_frame.rs): a scheduled one's first failure tried
 /// again in silence 15 minutes later, then today's notice, and after 3 in a row the card « Réparer / Arrêter ».
 pub async fn fire_via(state: &AppState, id: &str, via: Via) {
+    start_run(state, id, via, None).await;
+}
+
+async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, RunningRoutine)>) {
     // Outside the pilot each accepted manual request is a separate run.
     // Wait for the previous one instead of silently dropping a second 200.
     // The pilot coalesces overlapping starts under the claim below.
@@ -1825,7 +1844,7 @@ pub async fn fire_via(state: &AppState, id: &str, via: Via) {
     // Historically an explicit run leaves the public schedule state alone.
     // In the pilot the clock, HTTP and MCP share one claim. Always re-read
     // the occurrence after taking the lock, even if a run just ended.
-    let _running = if pilot || via != Via::Asked {
+    let _running = if moved.is_none() && (pilot || via != Via::Asked) {
         let Some(guard) = RunningRoutine::claim(id) else { return };
         Some(guard)
     } else {
@@ -1833,6 +1852,9 @@ pub async fn fire_via(state: &AppState, id: &str, via: Via) {
     };
     let config = state.config();
     let Some(r) = get(&config, id) else { return };
+    if moved.as_ref().is_some_and(|(owner, _)| r.agent != *owner) {
+        return;
+    }
     if r.awaits_start {
         // never started by the person: its words never run (every caller refuses it already)
         tracing::warn!(target: "bipbridge::routines", routine = %r.id, "a routine its agent made, not started yet: not run");
@@ -2030,10 +2052,12 @@ pub async fn fire_via(state: &AppState, id: &str, via: Via) {
         !run.starts_with(crate::agent_runtime::ROUTINE_RUN)
             || pipeline.hermes.rust_runtime().is_some_and(|rt| rt.routine_failed_before_tools(run))
     });
+    // Outside the pilot, move failures have always been reported immediately.
+    // Rechecking their deadline must not introduce a new silent retry.
+    let can_retry = via == Via::Schedule && (pilot || moved.is_none()) && retry_safe;
     match failure {
         // (counted from its end, not its start: a run cut after 30 min is tried again 15 min later, review C3 a)
-        Some((why, run, session)) => match failed_as(&config, id, why, ai, py::time_time(),
-            via == Via::Schedule && retry_safe) {
+        Some((why, run, session)) => match failed_as(&config, id, why, ai, py::time_time(), can_retry) {
             // its agent's common card waits already: nothing more (Alex 24/11)
             Some(crate::task_frame::After::Joined) => status.push_str(", paused"),
             // tried again in silence in 15 minutes (task_frame.rs)

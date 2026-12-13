@@ -253,21 +253,17 @@ pub async fn resume(state: &AppState) -> anyhow::Result<Dict> {
     let mut failed = Vec::new();
     for item in data.get("postponed").and_then(Value::as_array).cloned().unwrap_or_default() {
         let (Some(name), Some(id)) = (item["agent"].as_str(), item["id"].as_str()) else { continue };
-        if config.agent(Some(name)).is_none() || crate::routines::get(&config, id).is_none() {
+        let (Some(agent), Some(r)) = (config.agent(Some(name)), crate::routines::get(&config, id)) else {
             failed.push(json!({"agent": name, "id": id}));
             continue;
-        }
+        };
         routines_resumed += 1;
         if item["due"].as_f64().is_some_and(|due| due <= now) {
-            // its run, missed while the place moved, now (the clock skips runs while moving: routines.rs)
-            let (state, id) = (state.clone(), id.to_string());
-            tokio::spawn(async move {
-                if crate::threads::lab::enabled() {
-                    crate::routines::fire_via(&state, &id, crate::routines::Via::Schedule).await;
-                } else {
-                    crate::routines::fire(&state, &id).await;
-                }
-            });
+            // The public counters describe the plan, even on replay. Only a
+            // still-due routine belonging to this agent may actually start.
+            if r.agent == agent.name && crate::routines::due(&r, now) {
+                crate::routines::catch_up_after_move(state, r);
+            }
             caught_up.push(json!({"agent": name, "id": item["id"]}));
         }
     }
