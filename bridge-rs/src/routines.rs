@@ -33,8 +33,8 @@
 //!     GET    /v1/cron-jobs[?agent=]  PUT /v1/cron-jobs/{agent}/{id} {notify}   the Boîte's « stop notifying »:
 //!                                                 notify false = muted
 //!
-//! Migration: the first time the bridge sees an agent's Hermes, its jobs are read once (`GET /api/jobs`), kept here
-//! with their schedule, state, conversation and mute, and deleted from Hermes. Never on an existing Hermes the person
+//! Migration: jobs from `GET /api/jobs` are saved outside the clock with their schedule, state, conversation and
+//! mute. A job joins the clock only after its removal from Hermes. Never on an existing Hermes the person
 //! brought (installer/bipinstall/existing.py): their jobs keep running in their Hermes as they made them (delivered to
 //! Telegram, a script, a model of their own…), and `bipinstall uninstall` could not give back jobs deleted here (test
 //! of 12/11: `hermes cron list` came out empty right after the install).
@@ -207,6 +207,9 @@ pub struct Book {
     pub routines: Vec<Routine>,
     #[serde(default)]
     pub migrated: Vec<String>,
+    // Not in routines: neither the clock nor manual run/resume can start a staged job.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    transfers: Vec<HermesTransfer>,
     // Private launch receipts stay out of routine cards, exports and prompts.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub(crate) attempts: std::collections::BTreeMap<String, lab_delivery::RoutineAttempt>,
@@ -368,12 +371,13 @@ pub(crate) fn insert(config: &Config, routines: Vec<Routine>) -> io::Result<()> 
 
 /// A previous unconfirmed rename may have left these moments visible and the plan waiting.
 /// Do not create a second batch on another answer.
-pub(crate) fn insert_plan(config: &Config, plan: &str, routines: Vec<Routine>) -> io::Result<()> {
-    if routines.is_empty() {
-        return Ok(());
-    }
+pub(crate) fn insert_plan(
+    config: &Config, plan: &str, routines: Vec<Routine>, separate_reminder: impl Fn(&Routine) -> bool,
+) -> io::Result<()> {
+    // Even skipping every moment must not accept a previous, unconfirmed batch.
+    // An empty insertion on first use leaves the missing registry untouched.
     change_saved(config, true, |b| {
-        if b.routines.iter().any(|r| r.plan.as_deref() == Some(plan)) {
+        if b.routines.iter().any(|r| r.plan.as_deref() == Some(plan) && !separate_reminder(r)) {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "plan routines already present"));
         }
         b.routines.extend(routines);
@@ -1854,6 +1858,12 @@ pub async fn scheduler(state: AppState) {
             continue;
         };
         for r in book.routines {
+            // An unconfirmed plan batch must not enter recovery, skip or run.
+            if (book.attempts.contains_key(&r.id) || clock_start(&r, now).is_some())
+                && !crate::plans::moment_allowed(&config, &r)
+            {
+                continue;
+            }
             // A consumed occurrence may have no next deadline at all. Never
             // let the clock overwrite its session while checking the receipt.
             if crate::threads::lab::enabled() && book.attempts.contains_key(&r.id) {
@@ -1972,7 +1982,7 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
     let Ok(book) = existing(&config) else { return };
     let pending = book.attempts.contains_key(id);
     let Some(r) = book.routines.into_iter().find(|r| r.id == id) else { return };
-    if moved.as_ref().is_some_and(|(owner, _)| r.agent != *owner) {
+    if moved.as_ref().is_some_and(|(owner, _)| r.agent != *owner) || !crate::plans::moment_ready(&config, &r) {
         return;
     }
     if r.awaits_start {
@@ -2026,7 +2036,7 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
     // advancing the durable clock would repeat the same effect next tick.
     let claimed = try_change(&config, |book| {
         let Some(x) = book.routines.iter_mut().find(|x| x.id == id) else { return false };
-        if *x != r || (pilot && book.attempts.contains_key(id)) {
+        if *x != r || (pilot && book.attempts.contains_key(id)) || !crate::plans::moment_allowed(&config, x) {
             return false;
         }
         if !retry {
@@ -2758,18 +2768,164 @@ pub async fn deliver_resumed(
     deliver(state, pipeline, agent, r, ran).await
 }
 
-/// Whether the agents' Hermes jobs move here: never on an existing Hermes the person brought (the module's « Migration »).
-fn migrates_jobs(config: &crate::config::Config) -> bool {
-    !crate::agent_restart::existing_hermes(config)
+/// A personal Hermes is never a source. An unreadable ownership record is not consent.
+fn migrates_jobs(config: &Config) -> bool {
+    if config.hermes.coexist_hermes {
+        return false;
+    }
+    let Some(dir) = config.source_path.as_deref().and_then(|p| std::path::Path::new(p).parent()) else {
+        return true;
+    };
+    let record = dir.join("existing-hermes.json");
+    match std::fs::symlink_metadata(&record) {
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+        Ok(meta) if meta.is_file() => std::fs::read(record).ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|v| v.get("preexisting").and_then(Value::as_bool) == Some(false)),
+        _ => false,
+    }
 }
 
-/// The agent's Hermes jobs, read once, kept here, and deleted from Hermes (it no longer runs them). An unreachable
-/// Hermes is tried again at the next look.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct HermesTransfer {
+    routine: Routine,
+    source: String,
+    deleting: bool,
+}
+
+// DELETE interpolates the id as one path segment. Never trim, escape or
+// choose between two rows (including a malformed row with the same id).
+fn unique_job<'a>(jobs: &'a [Dict], id: &str) -> Option<&'a Dict> {
+    if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')) {
+        return None;
+    }
+    let mut matching = jobs.iter().filter(|j| j.get("id").and_then(Value::as_str).is_some_and(|s| s.trim() == id));
+    let job = matching.next()?;
+    (matching.next().is_none() && job["id"].as_str() == Some(id)).then_some(job)
+}
+
+// HermesClient::routines also returns [] for an unrecognized envelope or a
+// native agent. Neither is evidence that Hermes has actually removed a job.
+fn job_absent(data: &Value, id: &str) -> bool {
+    let rows = if data.is_array() {
+        data.as_array()
+    } else {
+        let mut lists = ["jobs", "data", "items"].into_iter().filter_map(|k| data.get(k));
+        let list = lists.next().and_then(Value::as_array);
+        if lists.next().is_some() {
+            return false;
+        }
+        list
+    };
+    rows.is_some_and(|jobs| jobs.iter().all(|row| {
+        row.get("id").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty() && s.trim() != id)
+    }))
+}
+
+async fn removed_from_hermes(state: &AppState, agent: &AgentConfig, id: &str) -> Option<bool> {
+    if state.hermes.is_rust_agent(agent) {
+        return None;
+    }
+    let response = state.hermes.client.get(format!("{}/api/jobs", agent.hermes_url))
+        .query(&[("include_disabled", "true")])
+        .bearer_auth(&agent.hermes_key)
+        .header("Accept", "application/json")
+        .timeout(Duration::from_secs(15))
+        .send().await.ok()?;
+    if response.status() != reqwest::StatusCode::OK {
+        return None;
+    }
+    let data = response.json::<Value>().await.ok()?;
+    Some(job_absent(&data, id))
+}
+
+fn source_stamp(agent: &AgentConfig, job: &Dict) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let identity = (&agent.name, &agent.hermes_url, &agent.hermes_home, job);
+    Some(hex::encode(Sha256::digest(serde_json::to_vec(&identity).ok()?)))
+}
+
+fn transfer_available(book: &Book, r: &Routine) -> bool {
+    !book.migrated.contains(&r.agent) && !book.attempts.contains_key(&r.id)
+        && !book.routines.iter().any(|old| old.id == r.id)
+        && book.transfers.iter().filter(|t| t.routine.id == r.id).count() <= 1
+}
+
+// The first save can be visible without being confirmed. A fresh, matching
+// source can still proceed: claiming always changes the book and must fsync
+// the whole replacement before DELETE. Never replay a claimed DELETE, even
+// after a timeout or crash. An ambiguous claim needs reconciliation.
+async fn transfer_job(
+    config: &Config,
+    transfer: HermesTransfer,
+    verify: impl std::future::Future<Output = bool>,
+    remove: impl std::future::Future<Output = bool>,
+) -> io::Result<bool> {
+    if transfer.deleting {
+        return Ok(false);
+    }
+    let r = &transfer.routine;
+    let prepared = change_saved(config, true, |b| {
+        if !transfer_available(b, r) {
+            return false;
+        }
+        if let Some(old) = b.transfers.iter_mut().find(|t| t.routine.id == r.id) {
+            if old.deleting || old.routine.agent != r.agent || old.source != transfer.source {
+                return false;
+            }
+            *old = transfer.clone();
+        } else {
+            b.transfers.push(transfer.clone());
+        }
+        true
+    })?;
+    if !prepared || !verify.await {
+        return Ok(false);
+    }
+    let claimed = change(config, |b| {
+        if !transfer_available(b, r) {
+            return false;
+        }
+        let Some(t) = b.transfers.iter_mut().find(|t| **t == transfer) else { return false };
+        t.deleting = true;
+        true
+    })?;
+    if !claimed || !remove.await {
+        return Ok(false);
+    }
+    let mut sent = transfer;
+    sent.deleting = true;
+    change(config, |b| {
+        if !transfer_available(b, &sent.routine) {
+            return false;
+        }
+        let Some(index) = b.transfers.iter().position(|t| *t == sent) else { return false };
+        let saved = b.transfers.remove(index);
+        b.routines.push(saved.routine);
+        true
+    })
+}
+
+fn finish_migration(config: &Config, agent: &str) -> io::Result<bool> {
+    change_saved(config, true, |b| {
+        if b.transfers.iter().any(|t| t.routine.agent == agent) || b.migrated.iter().any(|a| a == agent) {
+            return false;
+        }
+        b.migrated.push(agent.into());
+        true
+    })
+}
+
 pub async fn migrate(state: &AppState, agent: &AgentConfig) {
-    if crate::threads::lab::automation::check(state, agent).await.is_err() {
+    let config = state.config();
+    let current = || {
+        let now = state.config();
+        migrates_jobs(&now) && path(&now) == path(&config) && now.agent(Some(&agent.name)) == Some(agent)
+            && !now.agents.values().any(|other| other.name != agent.name && other.hermes_url == agent.hermes_url)
+    };
+    if !current() || crate::threads::lab::automation::check(state, agent).await.is_err() {
         return;
     }
-    let config = state.config();
     let jobs = match state.hermes.routines(agent).await {
         Ok(jobs) => jobs,
         // a Hermes without jobs (no such route): nothing to move
@@ -2777,22 +2933,21 @@ pub async fn migrate(state: &AppState, agent: &AgentConfig) {
         Err(_) => return,
     };
     let zone = zone(&config);
-    let muted: Vec<String> = state
-        .store
-        .cron_jobs(Some(&agent.name))
-        .await
-        .unwrap_or_default()
-        .iter()
-        .filter(|row| row.get("notify").and_then(Value::as_i64) == Some(0))
-        .filter_map(|row| row.get("job").and_then(Value::as_str).map(str::to_string))
-        .collect();
-    let mut kept = Vec::new();
+    let Ok(rows) = state.store.cron_jobs(Some(&agent.name)).await else { return };
+    let mut moved = 0;
+    let mut complete = true;
     for job in &jobs {
+        let Some(id) = job.get("id").and_then(Value::as_str) else { continue };
+        if unique_job(&jobs, id).is_none() {
+            tracing::warn!(agent = %agent.name, "unsafe or ambiguous Hermes job id, left at source");
+            continue;
+        }
         let text = |k: &str| job.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
         let s = job.get("schedule").cloned().unwrap_or(Value::Null);
         let schedule = match s.get("kind").and_then(Value::as_str) {
             Some("cron") => s.get("expr").and_then(Value::as_str).map(|e| Schedule::Cron { expr: e.into() }),
-            Some("interval") => s.get("minutes").and_then(Value::as_u64).map(|m| Schedule::Interval { minutes: m as u32 }),
+            Some("interval") => s.get("minutes").and_then(Value::as_u64)
+                .and_then(|m| u32::try_from(m).ok()).filter(|m| *m > 0).map(|minutes| Schedule::Interval { minutes }),
             Some("once") => s
                 .get("run_at")
                 .and_then(Value::as_str)
@@ -2804,21 +2959,33 @@ pub async fn migrate(state: &AppState, agent: &AgentConfig) {
             tracing::warn!(target: "bipbridge::routines", agent = %agent.name, job = %text("id"), "a Hermes job without a schedule or prompt: left there");
             continue;
         };
-        let enabled = job.get("enabled").and_then(Value::as_bool).unwrap_or(true)
-            && !matches!(text("state").as_str(), "paused" | "completed");
+        let enabled = match job.get("enabled") {
+            None => true,
+            Some(Value::Bool(value)) => *value,
+            _ => continue,
+        } && !matches!(text("state").as_str(), "paused" | "completed");
         let times = job.get("repeat").and_then(|r| r.get("times")).and_then(Value::as_u64);
         let done = job.get("repeat").and_then(|r| r.get("completed")).and_then(Value::as_u64).unwrap_or(0);
+        let repeat = match times.map(|t| u32::try_from(t.saturating_sub(done))).transpose() {
+            Ok(remaining) => remaining,
+            Err(_) => continue,
+        };
         let now = py::time_time();
-        kept.push(Routine {
-            id: text("id"),
+        let next_run = if enabled { next_after(&schedule, now, zone) } else { None };
+        if enabled && next_run.is_none() {
+            continue;
+        }
+        let routine = Routine {
+            id: id.into(),
             agent: agent.name.clone(),
             name: text("name"),
             prompt: text("prompt"),
-            next_run: if enabled { next_after(&schedule, now, zone) } else { None },
+            next_run,
             schedule,
             skills: job.get("skills").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default(),
             enabled,
-            muted: muted.contains(&text("id")),
+            muted: rows.iter().any(|row| row.get("job").and_then(Value::as_str) == Some(id)
+                && row.get("notify").and_then(Value::as_bool) == Some(false)),
             notify: true,
             // where it was made: patch 0019's session, else an older job's api_server chat (the main conversation)
             origin: match text("origin_session_id") {
@@ -2832,7 +2999,7 @@ pub async fn migrate(state: &AppState, agent: &AgentConfig) {
                     .to_string(),
                 o => o,
             },
-            repeat: times.map(|t| t.saturating_sub(done) as u32),
+            repeat,
             last_run: DateTime::parse_from_rfc3339(&text("last_run_at")).ok().map(|d| d.timestamp() as f64),
             last_status: text("last_status"),
             last_session: String::new(),
@@ -2848,28 +3015,46 @@ pub async fn migrate(state: &AppState, agent: &AgentConfig) {
             plan: None,
             approx: false,
             frame: Default::default(),
-        });
-    }
-    let ids: Vec<String> = kept.iter().map(|r| r.id.clone()).collect();
-    let saved = change_saved(&config, true, |b| {
-        if b.migrated.contains(&agent.name) || ids.iter().any(|id| b.attempts.contains_key(id)) {
-            return false;
+        };
+        let Some(source) = source_stamp(agent, job) else { return };
+        let transfer = HermesTransfer { routine, source, deleting: false };
+        let verify = async {
+            if !current() || state.hermes.is_rust_agent(agent) {
+                return false;
+            }
+            let Ok(fresh) = state.hermes.routines(agent).await else { return false };
+            unique_job(&fresh, id) == Some(job)
+                && crate::threads::lab::automation::admit(state, agent).await.is_ok()
+                && current() && !state.hermes.is_rust_agent(agent)
+        };
+        let remove = async {
+            if !current() || state.hermes.is_rust_agent(agent)
+                || state.hermes.delete_routine(agent, id).await.is_err()
+            {
+                return false;
+            }
+            // Even 202 is accepted by the HTTP client. Do not start a job still visible there.
+            current() && removed_from_hermes(state, agent, id).await == Some(true)
+                && crate::threads::lab::automation::check(state, agent).await.is_ok()
+                && current() && !state.hermes.is_rust_agent(agent)
+        };
+        match transfer_job(&config, transfer, verify, remove).await {
+            Ok(true) => moved += 1,
+            Ok(false) => {
+                complete = false;
+                tracing::warn!(agent = %agent.name, job = %id, "Hermes transfer incomplete, check both clocks before retry");
+            }
+            Err(_) => return,
         }
-        b.routines.retain(|r| !(r.agent == agent.name && ids.contains(&r.id)));
-        b.routines.extend(kept);
-        b.migrated.push(agent.name.clone());
-        true
-    });
-    if !matches!(saved, Ok(true)) {
-        return;
     }
-    for id in &ids {
-        if let Err(e) = state.hermes.delete_routine(agent, id).await {
-            tracing::warn!(target: "bipbridge::routines", agent = %agent.name, job = %id, error = %e, "Hermes job not deleted: it may run once more");
-        }
+    if complete && current() && matches!(finish_migration(&config, &agent.name), Ok(true)) {
+        tracing::info!(target: "bipbridge::routines", agent = %agent.name, routines = moved, "routines moved from Hermes to the bridge");
     }
-    tracing::info!(target: "bipbridge::routines", agent = %agent.name, routines = ids.len(), "routines moved from Hermes to the bridge");
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "routine_transfer_tests.rs"]
+mod transfer_tests;
 
 // -- the agent's tool ---------------------------------------------------------------------------------------------------
 
