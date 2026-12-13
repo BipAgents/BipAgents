@@ -1247,7 +1247,7 @@ async fn hook_route(
     if !t.enabled || config.agent(Some(&t.agent)).is_none() {
         return Err(HttpError::new(409, "this routine is paused"));
     }
-    crate::threads::lab::automation::ready(&state.store).await?;
+    crate::threads::lab::automation::ready_for_link(&state.store).await?;
     if body.len() > config.triggers.hook_max_bytes {
         return Err(HttpError::new(413, format!("at most {} bytes", config.triggers.hook_max_bytes)));
     }

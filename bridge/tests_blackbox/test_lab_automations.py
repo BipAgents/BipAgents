@@ -39,8 +39,15 @@ def test_link_batch_untouched_until_activation(bridges, fakes, paused):
     phase(b, paused)
     queue = b.state_dir / "triggers.json"
     before = queue.read_bytes()
-    assert b.post(link, json={"text": "NE_JAMAIS_728"}).status_code == 423
-    assert b.post(f"/v1/triggers/{event['id']}/run", headers=AUTH, json={"text": "test"}).status_code == 423
+    refused = b.post(link, json={"text": "NE_JAMAIS_728"})
+    assert refused.status_code == 423
+    manual = b.post(f"/v1/triggers/{event['id']}/run", headers=AUTH, json={"text": "test"})
+    assert manual.status_code == 423 and "Retry-After" not in manual.headers
+    assert manual.json() == {"detail": "This account is read-only while it is being repaired."}
+    if paused == "checking":
+        assert "Retry-After" not in refused.headers and refused.json() == manual.json()
+    else:
+        assert refused.headers["Retry-After"] == "60"
     assert b.post("/v1/proactive/passes", headers=AUTH).status_code == 423
     time.sleep(5)
     assert not turns(fakes) and queue.read_bytes() == before
@@ -51,6 +58,56 @@ def test_link_batch_untouched_until_activation(bridges, fakes, paused):
     assert "pommes" in turn["input"] and "NE_JAMAIS_728" not in turn["input"]
     row, = json.loads(queue.read_text())["triggers"]
     assert not row["pending"] and len(row["fired"]) == 1 and row["events_total"] == 1
+
+
+def test_link_maintenance_requires_an_explicit_retry(bridges, fakes):
+    from test_triggers import make, setup, turns, with_main
+
+    with_main(fakes)
+    b = setup(bridges, fakes, hook_per_minute=1)
+    b.env_extra["BIPAGENTS_LAB_REFONTE"] = "1"
+    b.start()
+    event = make(b, agent="wellness", name="Courses", prompt="Note mes courses.", kind="link")
+    link = event["link"]["path"]
+    disabled = make(b, agent="wellness", name="Arrêt", prompt="Note.", kind="link")
+    assert b.patch(f"/v1/triggers/{disabled['id']}", headers=AUTH, json={"enabled": False}).status_code == 200
+    phase(b, "maintenance")
+    queue = b.state_dir / "triggers.json"
+
+    def queue_state():
+        stat = queue.stat()
+        return stat.st_ino, stat.st_mtime_ns, queue.read_bytes()
+
+    def marker():
+        with b.db() as db:
+            return db.execute("SELECT phase,generation,dirty FROM lab_migration").fetchone()
+
+    before, frozen = queue_state(), marker()
+
+    for path, status in [("/hook/" + "x" * 43, 404), (disabled["link"]["path"], 409)]:
+        denied = b.post(path, content=b"test")
+        assert denied.status_code == status and "Retry-After" not in denied.headers
+    data = {"text": "P5_UNIQUE_728"}
+    refused = b.post(link, json=data)
+    assert refused.status_code == 423 and refused.headers["Retry-After"] == "60"
+    assert refused.json() == {"detail": "Temporary maintenance. This event was not queued. Please retry later."}
+    assert queue_state() == before and marker() == frozen and not turns(fakes)
+
+    phase(b, "active")
+    time.sleep(1)  # several scheduler ticks without a sender
+    assert queue_state() == before and not turns(fakes)
+    sent = b.post(link, json=data)  # only this POST may consume the one-call limit
+    assert sent.status_code == 202 and sent.json() == {"ok": True} and "Retry-After" not in sent.headers
+
+    def row():
+        return next(t for t in json.loads(queue.read_text())["triggers"] if t["id"] == event["id"])
+
+    assert wait_until(lambda: row()["runs"], timeout=20)
+    turn, = turns(fakes)
+    assert turn["input"].count(data["text"]) == 1
+    saved = row()
+    assert not saved["pending"] and saved["events_total"] == len(saved["fired"]) == len(saved["runs"]) == 1
+    assert saved["runs"][0]["events"] == 1
 
 
 def test_imap_idle_keeps_uid_and_reads_once(bridges, fakes, paused):
