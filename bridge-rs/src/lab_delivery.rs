@@ -183,7 +183,7 @@ fn valid_target(tx: &Transaction<'_>, agent: &str, thread: &str, session: Option
 async fn stage(p: &Pipeline, d: &Delivery, source: Option<&str>, writing: bool, expected_generation: Option<i64>) -> Result<()> {
     let db = store(p)?;
     let generation = lab::writable(db).await.map_err(|_| anyhow::anyhow!("inactive account"))?;
-    ensure!(expected_generation.is_none_or(|g| g == generation), "routine generation changed");
+    ensure!(expected_generation.is_none_or(|g| g == generation), "delivery generation changed");
     let threads = p.threads().context("missing conversations")?;
     let main = threads.main(&d.agent).await?;
     let session = (!d.session.is_empty()).then(|| d.session.clone());
@@ -257,7 +257,12 @@ pub(crate) async fn reserve_task(p: &Pipeline, request: &crate::handback::Reques
     {
         fallback.session.clear();
     }
-    stage(p, &fallback, Some(source), true, None).await?;
+    // Preparing files and resolving the destination can span a freeze.
+    // Bind the reservation itself to the job, not to the current account.
+    let id = request.key.split_once(':').map_or(request.key.as_str(), |(id, _)| id);
+    let job = crate::jobs::load(&p.config.get(), id).context("task unavailable")?;
+    let generation = crate::jobs::result_generation(&job).context("invalid task generation")?;
+    stage(p, &fallback, Some(source), true, Some(generation)).await?;
     Ok(fallback.key)
 }
 

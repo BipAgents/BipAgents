@@ -1976,7 +1976,7 @@ impl Jobs {
                 }
                 Ok(false) => {
                     // Only an attested receipt may cross generations.
-                    if current.get("lab_generation").is_some_and(|g| g.as_i64() != Some(generation)) {
+                    if result_generation(&current) != Some(generation) || result_generation(job) != Some(generation) {
                         return;
                     }
                     Some(guard)
@@ -2999,6 +2999,12 @@ pub async fn tell_person_call(jobs: Option<&Arc<Jobs>>, agent: &AgentConfig, arg
         board.tell_key_comment(&owner, &id, &text, now).await;
     });
     tool_text(kc::TOLD, false)
+}
+
+// An unmarked legacy task belongs only to a fresh lab. A repaired
+// account requires a matching generation or a separately attested receipt.
+pub(crate) fn result_generation(job: &Dict) -> Option<i64> {
+    job.get("lab_generation").map_or(Some(0), Value::as_i64)
 }
 
 fn task_result_key(id: &str, runs: i64) -> String {
