@@ -143,6 +143,14 @@ def encrypt(url: Optional[str], keep_rollback: bool = False, allow_other: bool =
     if problem:
         say(ui.sad(problem))
         return 1
+    # The Rust plan also refuses these homes. Refuse here first: stopping the person's
+    # gateway or installing a drop-in would already change their own Hermes.
+    from . import bridgeconf
+    config_path = home() / ".config" / "bipagents" / "bridge.toml"
+    record = config_path.with_name("existing-hermes.json")
+    if record.exists() or record.is_symlink() or bridgeconf.coexist_hermes_enabled(config_path):
+        say(ui.sad("Cannot move a personal Hermes home into an encrypted space."))
+        return 1
     keys = key_service(url)
     if not keys["BIPAGENTS_KEYS_URL"] or not keys["BIPAGENTS_KEYS_TOKEN"]:
         say(ui.sad("No key service: give --key-service URL and this place's own key-service token in "
@@ -151,7 +159,7 @@ def encrypt(url: Optional[str], keep_rollback: bool = False, allow_other: bool =
     space = home() / SPACE
     gated = gated_units()
     started = started_units(gated)
-    config = str(home() / ".config" / "bipagents" / "bridge.toml")
+    config = str(config_path)
     command = bridge_command() + ["space", "enable", "--config", config]
     for unit in started:
         command += ["--unit", unit]

@@ -139,3 +139,21 @@ def test_the_hardening_script_is_ascii_and_valid_bash():
     text = path.read_text(encoding="utf-8")
     assert text.isascii() and subprocess.run(["bash", "-n", str(path)]).returncode == 0
     assert "Storage=none" in text and "Storage=volatile" in text and "/dev/urandom swap" in text
+
+
+@pytest.mark.parametrize("record,coexist", [(True, False), (False, True)])
+def test_personal_hermes_is_refused_before_any_service_change(tmp_path, monkeypatch, record, coexist):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(space, "missing_tools", lambda: None)
+    monkeypatch.setattr(space, "key_service", lambda *_: pytest.fail("must refuse before reading credentials"))
+    config = tmp_path / ".config/bipagents"
+    config.mkdir(parents=True)
+    (config / "bridge.toml").write_text(f"[hermes]\ncoexist_hermes = {str(coexist).lower()}\n")
+    if record:
+        (config / "existing-hermes.json").write_text('{"preexisting":true}')
+    _units(tmp_path, ["hermes-gateway.service"])
+    said = []
+    assert space.encrypt(None, say=said.append, runner=lambda *_: pytest.fail("no service calls")) == 1
+    assert "Hermes" in said[-1]
+    assert not list(space.units_dir().glob("*.d"))
+    assert not (tmp_path / space.SPACE).exists()

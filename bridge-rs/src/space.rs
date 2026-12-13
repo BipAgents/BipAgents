@@ -925,6 +925,9 @@ pub fn plan(
     home: &Path,
     space_dir: &Path,
 ) -> Result<(Vec<Item>, Option<DataMove>)> {
+    if crate::profile_files::hands_off_home(config).is_some() {
+        bail!("cannot move a personal Hermes home into an encrypted space");
+    }
     let mut items = Vec::new();
     let hermes_home = if config.hermes.home.is_empty() {
         home.join(".hermes")
@@ -937,13 +940,13 @@ pub fn plan(
         .ok_or_else(|| anyhow!("no config folder"))?;
     let state_dir = home.join(".local/state/bipagents");
     for (name, path) in [("hermes", &hermes_home), ("config", &config_dir), ("state", &state_dir)] {
-        let meta = match std::fs::symlink_metadata(path) {
-            Ok(m) => m,
-            Err(_) if name == "state" => continue,
+        match std::fs::symlink_metadata(path) {
+            Ok(m) if !m.is_dir() => bail!("{} is not a folder (already a link?)", path.display()),
+            Ok(_) => {}
+            // A new place may not have run its first backup yet. It still needs
+            // the link for future SQLite snapshots, restores and imports.
+            Err(e) if name == "state" && e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => bail!("{} can't be read: {e}", path.display()),
-        };
-        if !meta.is_dir() {
-            bail!("{} is not a folder (already a link?)", path.display());
         }
         items.push(Item { name: name.into(), path: path.to_string_lossy().into() });
     }
@@ -1157,6 +1160,14 @@ pub async fn enable(
     let (items, data) = plan(&config, &opts.config_path, &opts.home, dir)?;
     let mut total = Tally::default();
     for item in &items {
+        if item.name == "state" {
+            // Use the ordinary copy/switch/rollback path even for an empty
+            // directory. Never accept a link in place of the original.
+            py::makedirs(&item.path, 0o700)?;
+            if !std::fs::symlink_metadata(&item.path)?.is_dir() {
+                bail!("the state folder changed during migration");
+            }
+        }
         let t = tally(Path::new(&item.path));
         total.files += t.files;
         total.bytes += t.bytes;
@@ -1327,6 +1338,13 @@ pub async fn enable(
             bail!("the folder did not close");
         }
         unlock(&space, source, mounter).await?;
+        // File counts cannot prove that an empty folder survived reopening.
+        let state = space.mount().join("state");
+        if !std::fs::symlink_metadata(&state)?.is_dir()
+            || std::fs::canonicalize(opts.home.join(".local/state/bipagents"))? != std::fs::canonicalize(state)?
+        {
+            bail!("the state folder is not in the open space");
+        }
         let again = inside_now();
         if again.files != before.files || again.bytes != before.bytes {
             bail!(
