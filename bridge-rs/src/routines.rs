@@ -1923,7 +1923,18 @@ pub async fn fire_via(state: &AppState, id: &str, via: Via) {
     // a run the month's credit held: neither a failure nor a success
     let mut counted = true;
     let not_started = || format!("{}", now as i64);
-    let mut status = match pipeline.work_session(&agent, &title, "").await {
+    // Two routines can be the first users of the same freshly created
+    // profile after a restart. Serialize session creation for that profile
+    // only, releasing the gate before either routine calls the model.
+    let session = {
+        let _opening = if pilot && state.hermes.is_rust_agent(&agent) {
+            Some(crate::threads::lab::gate(&format!("routine-open/{}", agent.name)).await)
+        } else {
+            None
+        };
+        pipeline.work_session(&agent, &title, "").await
+    };
+    let mut status = match session {
         Err(e) => {
             failure = Some((Ended::NotStarted, not_started(), String::new()));
             format!("no conversation ({e})")
