@@ -3022,7 +3022,7 @@ pub async fn migrate(state: &AppState, agent: &AgentConfig) {
             {
                 return false;
             }
-            // Even 202 is accepted by the HTTP client. Do not start a job still visible there.
+            // A positive receipt alone cannot establish that the source clock is gone.
             current() && removed_from_hermes(state, agent, id).await == Some(true)
                 && crate::threads::lab::automation::check(state, agent).await.is_ok()
                 && current() && !state.hermes.is_rust_agent(agent)

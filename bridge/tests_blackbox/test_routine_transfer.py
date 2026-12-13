@@ -81,8 +81,8 @@ def test_unconfirmed_hermes_job_stays_inert_after_restart(bridges, fakes, fault,
                 return reply
         if seen.path == source.path + "/old_1" and seen.method == "DELETE":
             if fault in ("still_present", "delete_failed"):
-                reply = JSONResponse({"accepted": fault == "still_present"},
-                                     status_code=202 if fault == "still_present" else 503)
+                reply = JSONResponse({"ok": fault == "still_present"},
+                                     status_code=200 if fault == "still_present" else 503)
                 injected.append(fault)
                 return reply
         return source(seen)
@@ -146,7 +146,7 @@ def test_no_hermes_job_request_on_a_protected_or_ambiguous_route(bridges, fakes,
 
 
 @pytest.mark.parametrize("stage", ["first", "verify"])
-@pytest.mark.parametrize("bad", ["missing", "conflict", "broken_row"])
+@pytest.mark.parametrize("bad", ["missing", "conflict", "broken_row", "error", "partial"])
 def test_bad_inventory_neither_completes_nor_claims_and_allows_a_clean_restart(bridges, fakes, stage, bad):
     hermes = fakes.hermes
     source = HermesJobs([JOB])
@@ -164,6 +164,8 @@ def test_bad_inventory_neither_completes_nor_claims_and_allows_a_clean_restart(b
                 "missing": {"error": "inventory not ready"},
                 "conflict": {"jobs": [] if stage == "first" else [JOB], "items": [dict(JOB, prompt="Changed")]},
                 "broken_row": {"jobs": [JOB, None]},
+                "error": {"jobs": [] if stage == "first" else [JOB], "error": "not ready"},
+                "partial": {"jobs": [] if stage == "first" else [JOB], "has_more": True},
             }[bad])
         if seen.path == witness.path:
             return witness(seen)
@@ -203,3 +205,53 @@ def test_bad_inventory_neither_completes_nor_claims_and_allows_a_clean_restart(b
     assert not book.get("transfers") and book["migrated"].count("wellness") == 1
     [saved] = book["routines"]
     assert (saved["id"], saved["prompt"]) == (JOB["id"], JOB["prompt"])
+
+
+@pytest.mark.parametrize("reply", ["error", "partial", "wrong_total", "pending", "denied", "contradiction"])
+def test_a_misleading_empty_list_never_arms_a_second_clock(bridges, fakes, reply):
+    hermes = fakes.hermes
+    source = HermesJobs([JOB])
+    injected = []
+    bad_ack = reply in ("pending", "denied", "contradiction")
+
+    def misleading(seen):
+        if seen.path == source.path + "/old_1" and seen.method == "DELETE":
+            # The source stays active, even though its gateway accepts the request.
+            injected.append("delete")
+            if reply == "pending":
+                return JSONResponse({"ok": True}, status_code=202)
+            if reply == "denied":
+                return JSONResponse({"ok": False})
+            if reply == "contradiction":
+                return JSONResponse({"ok": True, "error": "busy"})
+            return JSONResponse({"ok": True})
+        if seen.path == source.path and seen.method == "GET" and injected:
+            injected.append("empty")
+            extra = {"error": {"error": "not ready"}, "partial": {"has_more": True},
+                     "wrong_total": {"total": 1}}.get(reply, {})
+            return JSONResponse({"jobs": [], **extra})
+        return source(seen)
+
+    hermes.override = misleading
+    bridge = bridges.new().start()
+    warning = "Hermes transfer incomplete, check both clocks before retry"
+    assert wait_until(lambda: bridge.logged(warning), timeout=15), bridge.log_tail()
+    assert injected == (["delete"] if bad_ack else ["delete", "empty"])
+    expected = ("GET", "GET", "DELETE old_1") + (() if bad_ack else ("GET",))
+    source.check(hermes, *expected)
+    registry = bridge.state_dir / "routines.json"
+
+    def suspended():
+        assert source.rows == [JOB]
+        assert_inert(bridge, JOB["id"])
+        book = json.loads(registry.read_text())
+        assert not book["routines"] and "wellness" not in book["migrated"]
+        [copy] = book["transfers"]
+        assert copy["deleting"] is True and copy["routine"]["id"] == JOB["id"]
+        return copy
+
+    before = suspended()
+    hermes.override = source
+    restart_and_wait_for_scan(bridge)
+    source.check(hermes, *expected, "GET")
+    assert suspended() == before

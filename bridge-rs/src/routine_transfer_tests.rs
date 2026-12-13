@@ -210,3 +210,22 @@ fn every_transfer_read_requires_one_explicit_list_of_identifiable_jobs() {
     assert_eq!(HermesClient::routine_rows(&data).unwrap().len(), 2);
     assert!(!job_absent(&data, "j1"));
 }
+
+#[test]
+fn an_error_or_partial_inventory_never_confirms_removal() {
+    use crate::hermes::HermesClient;
+    for data in [
+        json!({"jobs": [], "error": "not ready"}), json!({"jobs": [], "has_more": true}),
+        json!({"jobs": [], "has_more": 0}), json!({"jobs": [], "total": 1}),
+        json!({"jobs": [], "count": -1}), json!({"jobs": [], "ok": false}),
+        json!({"jobs": [], "page": 2}), json!({"jobs": [], "next_cursor": "more"}),
+        json!({"items": [], "partial": true}), json!({"data": [], "object": "error"}),
+        json!({"jobs": [{"id":"other"}], "total": 2}),
+    ] {
+        assert!(HermesClient::routine_rows(&data).is_none());
+        assert!(!job_absent(&data, "j1"));
+    }
+    let complete = json!({"jobs":[{"id":"other"}], "total":1, "has_more":false, "ok":true});
+    assert!(job_absent(&complete, "j1"));
+    assert!(!job_absent(&complete, "other"));
+}

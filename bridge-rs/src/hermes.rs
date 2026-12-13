@@ -848,6 +848,18 @@ impl HermesClient {
             if lists.next().is_some() {
                 return None;
             }
+            // An empty page or an error alongside a list cannot retire the
+            // source clock. Require the complete, non-paginated job contract.
+            for (key, value) in data.as_object()? {
+                match key.as_str() {
+                    "jobs" | "data" | "items" => {}
+                    "object" if value.as_str() == Some("list") => {}
+                    "ok" if value.as_bool() == Some(true) => {}
+                    "has_more" if value.as_bool() == Some(false) => {}
+                    "count" | "total" if value.as_u64() == Some(rows.len() as u64) => {}
+                    _ => return None,
+                }
+            }
             rows
         };
         let mut seen = std::collections::HashSet::new();
@@ -872,10 +884,28 @@ impl HermesClient {
 
     /// `DELETE /api/jobs/{id}`: a job moved to the bridge's routines (routines.rs `migrate`).
     pub async fn delete_routine(&self, agent: &AgentConfig, id: &str) -> Result<(), HermesError> {
-        if self.rust_for(agent).is_some() {
-            return Ok(());
+        ready(agent).await;
+        if self.is_rust_agent(agent) {
+            return Err(HermesError::Decode("Hermes job source changed".into()));
         }
-        self.send(agent, reqwest::Method::DELETE, &format!("/api/jobs/{id}"), None, 15.0).await?;
+        // Unlike a queued command, this is a transfer of scheduling authority.
+        // Hermes returns 200 with {"ok":true} only after removing the job.
+        let response = self.client.delete(format!("{}/api/jobs/{id}", agent.hermes_url))
+            .headers(Self::headers(agent, "application/json"))
+            .timeout(Duration::from_secs(15))
+            .send().await?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(HermesError::http(status, "Hermes job removal not confirmed"));
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Removal {
+            ok: bool,
+        }
+        if !response.json::<Removal>().await?.ok {
+            return Err(HermesError::Decode("Hermes job removal refused".into()));
+        }
         Ok(())
     }
 
