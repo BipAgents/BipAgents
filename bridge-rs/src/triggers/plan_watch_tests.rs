@@ -71,3 +71,57 @@ fn unreadable_plans_do_not_revoke_alerts_or_persist_a_pause_on_other_edits() {
     assert!(alert_allowed(&c, "vie", &t.id).unwrap());
     assert_eq!(get(&c, &t.id).unwrap(), t);
 }
+
+#[test]
+fn plan_mailbox_edit_keeps_domains_alert_generation_and_cleanup() {
+    let (_dir, c, p, t) = accepted();
+    let accounts: Vec<Dict> = serde_json::from_value(json!([
+        {"id":"a", "agents":["vie"]}, {"id":"b", "agents":["vie"]}
+    ])).unwrap();
+    crate::mailbox::of(&c).write(&accounts).unwrap();
+    let agent = c.agent(Some("vie")).unwrap();
+    let before = std::fs::read(path(&c)).unwrap();
+    let bad: Fields = serde_json::from_value(json!({
+        "name":"partial", "mail":{"account":"b","from":"elsewhere.example"}
+    })).unwrap();
+    assert!(update(&c, &t.id, &bad).is_err());
+    assert_eq!(std::fs::read(path(&c)).unwrap(), before);
+    let edit: Fields = serde_json::from_value(json!({"mail":{"account":"b"}})).unwrap();
+    let changed = update(&c, &t.id, &edit).unwrap();
+    assert_eq!(changed.mail.as_ref().unwrap().account, "b");
+    assert_eq!(changed.mail.as_ref().unwrap().from, "flytap.com");
+    assert_eq!(get(&c, &t.id).unwrap(), changed);
+    assert!(still_allowed(&c, agent, &changed));
+    assert!(!still_allowed(&c, agent, &t));
+    assert!(!alert_allowed(&c, "vie", &alert_producer(&t)).unwrap());
+    assert!(alert_allowed(&c, "vie", &alert_producer(&changed)).unwrap());
+    assert_eq!(crate::triggers_mail::mail_scope(&c, "b").unwrap(), (true, false));
+    assert!(cancel(&c, &p));
+    assert!(get(&c, &t.id).is_none());
+}
+
+#[test]
+fn replies_mailbox_switch_cannot_report_success_or_pause_as_a_side_effect() {
+    let (_dir, c, _p, plan) = accepted();
+    let accounts: Vec<Dict> = serde_json::from_value(json!([
+        {"id":"a", "agents":["vie"]}, {"id":"b", "agents":["vie"]}
+    ])).unwrap();
+    crate::mailbox::of(&c).write(&accounts).unwrap();
+    let f = Fields {
+        name: Some("Replies".into()), kind: Some(MAIL.into()), prompt: Some("Check.".into()),
+        mail: Some(MailFilter { account: "a".into(), ..Default::default() }), ..Default::default()
+    };
+    let watch = create(&c, "vie", &f, REPLIES).unwrap();
+    let before = std::fs::read(path(&c)).unwrap();
+    for enabled in [None, Some(false)] {
+        let edit = Fields {
+            enabled, mail: Some(MailFilter { account: "b".into(), ..Default::default() }), ..Default::default()
+        };
+        assert!(update(&c, &watch.id, &edit).is_err());
+        assert_eq!(std::fs::read(path(&c)).unwrap(), before);
+    }
+    let paused = update(&c, &watch.id, &Fields { enabled: Some(false), ..Default::default() }).unwrap();
+    assert!(!paused.enabled);
+    assert_eq!(paused.mail, watch.mail);
+    assert_eq!(get(&c, &plan.id).unwrap(), plan);
+}
