@@ -12,11 +12,11 @@ import shutil
 import sqlite3
 import stat
 import sys
-import tempfile
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import migration_copy_scope as scope
 from . import migration_inventory as inv
 from . import migration_snapshot as ms
 
@@ -149,6 +149,7 @@ def _transfer(source, stage, entries):
         target = inv._Tree(stage, stack)
         _private(target)
         for path, _ in entries:
+            scope.check()
             parent = target.directory(path.parent)
             if stat.S_ISDIR(source.info(path).st_mode):
                 os.mkdir(path.name, 0o700, dir_fd=parent)
@@ -164,6 +165,7 @@ def _transfer(source, stage, entries):
 def _publish(parent_fd, holder, staged, name):
     # Keep the verified descriptors alive up to publication. Check the name
     # inside the private temporary directory still denotes the verified tree.
+    scope.check()
     staged.recheck()
     holder.recheck()
     stage_fd = holder.directory(Path())
@@ -202,9 +204,10 @@ def restore_profiles(snapshot: ms.Snapshot, reference: Reference, destination: P
         _private(parent)
         _separate(destination.parent, reference.home_id, reference.snapshot_stamp[:2])
         inv._check(parent.info(Path(destination.name)) is None, "destination-exists")
-        with tempfile.TemporaryDirectory(prefix=".restore-", dir=destination.parent) as tmp:
+        with scope.temporary(destination.parent) as tmp:
             stage = Path(tmp) / "tree"
             stage.mkdir(mode=0o700)
+            scope.allocated(stage)
             holder = inv._Tree(Path(tmp), stack)
             _private(holder)
             _transfer(source, stage, entries)
