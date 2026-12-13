@@ -113,6 +113,8 @@ struct RunState {
     output: String,
     message_uid: Option<String>,
     disposition: Option<&'static str>,
+    // Private evidence from the synchronous writer, never from model text or SSE.
+    reserved_write_failed: bool,
     error: Option<String>,
     events: Vec<SSEEvent>,
     terminal: bool,
@@ -307,7 +309,8 @@ impl RunHandle {
         };
         let empty = files.is_empty();
         let silent = result == RoutineResult::Silent;
-        if let Some(report) = report.filter(|r| !r.muted() && (!empty || matches!(result, RoutineResult::Reply(_)))) {
+        let reservation = report.filter(|r| !r.muted() && (!empty || matches!(result, RoutineResult::Reply(_))));
+        if let Some(report) = reservation {
             if let Err(err) = report.reserve(&session, &run, files, silent).await {
                 tracing::warn!(error=%err, "routine result not reserved");
                 self.set_terminal("failed", String::new(), Some("routine_reservation_failed".into()));
@@ -348,6 +351,7 @@ impl RunHandle {
             }
             Err(err) => {
                 tracing::warn!(error=%err, "routine result not saved");
+                st.reserved_write_failed = reservation.is_some();
                 self.terminal_locked(&mut st, "failed", output, Some("reply_storage_failed".into()));
             }
         }
@@ -695,6 +699,7 @@ impl RustAgentRuntime {
                 output: String::new(),
                 message_uid: None,
                 disposition: None,
+                reserved_write_failed: false,
                 error: None,
                 events: Vec::new(),
                 terminal: false,
@@ -1021,6 +1026,16 @@ impl RustAgentRuntime {
         }
     }
 
+    pub(crate) fn reserved_write_failed(&self, agent: &str, session: &str, run: &str) -> bool {
+        let handle = self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(run).cloned();
+        handle.is_some_and(|h| {
+            let st = h.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.terminal && st.reserved_write_failed && st.status == "failed"
+                && st.error.as_deref() == Some("reply_storage_failed")
+                && st.agent_name == agent && st.session_id == session && st.run_id == run
+        })
+    }
+
     // Keep the scheduled retry only if we can rule out a previous tool effect.
     pub(crate) fn routine_failed_before_tools(&self, run: &str) -> bool {
         let handle = self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(run).cloned();
@@ -1195,6 +1210,7 @@ impl RustAgentRuntime {
                 output: String::new(),
                 message_uid: None,
                 disposition: None,
+                reserved_write_failed: false,
                 error: None,
                 events: Vec::new(),
                 terminal: false,

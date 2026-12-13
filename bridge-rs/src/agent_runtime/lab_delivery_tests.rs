@@ -861,3 +861,141 @@ async fn lab_delivery_opening_alert_rechecks_profile_before_claim() {
     }
     assert_eq!(store.run("SELECT * FROM attempts", vec![]).await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+#[ignore = "requires the isolated lab bridge"]
+async fn native_routine_reserved_write_failure_requires_exact_proof() {
+    use crate::{background_turn::lab_delivery, routines};
+    for case in ["reply", "silent_file", "third", "seal_refused", "before_book", "wrong_proof",
+                 "lost_runtime", "in_flight", "error_only", "lost_input", "inactive_reply", "wrong_session", "paused", "competing"] {
+        let silent = case == "silent_file";
+        let event = if silent { finish_call() } else {
+            json!({"choices":[{"delta":{"content":"Train confirmé."},"finish_reason":"stop"}]})
+        };
+        let ReportFixture { place, script, mut pipe, store, threads: _threads, r, session, thread, generation } =
+            report_fixture(event, false, silent).await;
+        let cfg = place.config.get();
+        if case == "third" {
+            routines::update(&cfg, &r.id, |x| { x.frame.failures = 2; Ok(()) }).unwrap();
+        }
+        let db = rusqlite::Connection::open(place.db.path()).unwrap();
+        db.execute_batch("CREATE TRIGGER cut BEFORE INSERT ON messages WHEN NEW.display_kind='bip_routine_reply_v1'
+            BEGIN SELECT RAISE(ABORT,'offline'); END;
+            CREATE TRIGGER quiet BEFORE UPDATE OF display_kind ON messages
+            BEGIN SELECT RAISE(ABORT,'offline'); END;").unwrap();
+        let ran = routines::run_report(&pipe, &place.agent, &r, &thread, &session, Some(generation)).await.unwrap();
+        assert_eq!(ran.status, "failed");
+        assert_eq!(ran.error, "reply_storage_failed");
+        let rt = pipe.hermes.rust_runtime().unwrap();
+        assert!(rt.reserved_write_failed("bip", &session, &ran.run_id));
+        assert!(!rt.reserved_write_failed("other", &session, &ran.run_id));
+        assert!(!rt.reserved_write_failed("bip", "other", &ran.run_id));
+        assert!(!rt.routine_failed_before_tools(&ran.run_id));
+        let snapshot = routines::load(&cfg);
+        let proof = serde_json::to_value(&snapshot.attempts[&r.id]).unwrap();
+        let before = routines::get(&cfg, &r.id).unwrap();
+        let key = format!("routine:{}:{}", r.id, ran.run_id);
+        let sql = "SELECT work_key,phase,pending FROM lab_deliveries ORDER BY work_key";
+        let receipt = store.run(sql, vec![]).await.unwrap();
+        assert_eq!(receipt.len(), 1);
+        assert_eq!(receipt[0]["work_key"], key);
+        assert_eq!(receipt[0]["phase"], "writing");
+        let original: Value = serde_json::from_str(receipt[0]["pending"].as_str().unwrap()).unwrap();
+        assert!(original.get("reply_storage_failed").is_none());
+        match case {
+            "lost_runtime" => pipe.hermes = place.restarted().hermes,
+            "in_flight" | "error_only" => {
+                // Neither a live writer nor a matching error string attests the failed reservation.
+                let handle = pipe.hermes.rust_runtime().unwrap().runs.lock().unwrap()[&ran.run_id].clone();
+                let mut st = handle.state.lock().unwrap();
+                if case == "in_flight" {
+                    st.terminal = false;
+                    st.status = "running".into();
+                } else {
+                    st.reserved_write_failed = false;
+                }
+            }
+            "lost_input" => {
+                let uid = StateDb::routine_input_uid("bip", &session, &ran.run_id);
+                assert_eq!(db.execute("UPDATE messages SET active=0 WHERE message_uid=?", [uid]).unwrap(), 1);
+            }
+            "inactive_reply" => {
+                db.execute_batch("DROP TRIGGER cut").unwrap();
+                let uid = StateDb::reply_uid("bip", &session, &ran.run_id);
+                place.db.append_reply(&session, uid.clone(), "Train", None, None, Some(super::state_db::ROUTINE_REPLY)).unwrap();
+                place.db.cancel_reply(&session, &uid).unwrap();
+            }
+            "wrong_session" => {
+                store.run("UPDATE lab_deliveries SET source_session='other'", vec![]).await.unwrap();
+            }
+            "paused" => {
+                store.run("UPDATE lab_migration SET phase='maintenance'", vec![]).await.unwrap();
+            }
+            "competing" => {
+                store.run("INSERT INTO lab_deliveries(agent,work_key,generation,source_session,source_thread,thread_id,phase,pending)
+                    SELECT agent,work_key||':ended',generation,source_session,source_thread,thread_id,'ready','{}'
+                    FROM lab_deliveries", vec![]).await.unwrap();
+            }
+            "seal_refused" => {
+                store.run("CREATE TRIGGER reject BEFORE UPDATE OF pending ON lab_deliveries
+                    BEGIN SELECT RAISE(ABORT,'offline'); END", vec![]).await.unwrap();
+                assert!(lab_delivery::reconcile_routine(&pipe, &place.agent, &r.id, Some(&ran)).await.is_err());
+                assert_eq!(store.run(sql, vec![]).await.unwrap(), receipt);
+                assert_eq!(routines::get(&cfg, &r.id).unwrap(), before);
+                assert!(routines::load(&cfg).attempts.contains_key(&r.id));
+                store.run("DROP TRIGGER reject", vec![]).await.unwrap();
+            }
+            _ => {}
+        }
+        let blocked = matches!(case, "lost_runtime" | "in_flight" | "error_only" | "lost_input"
+            | "inactive_reply" | "wrong_session" | "paused" | "competing");
+        let result = lab_delivery::recover_routine(&pipe, &place.agent, &r.id).await;
+        assert_eq!(result.is_err(), blocked, "{case}: {result:?}");
+        if matches!(case, "before_book" | "wrong_proof") {
+            // Bridge transaction committed, book rename lost.
+            routines::try_change(&cfg, |b| *b = snapshot).unwrap();
+            if case == "wrong_proof" {
+                store.run("UPDATE lab_deliveries SET pending=json_set(pending,'$.reply_storage_failed.run','other')",
+                    vec![]).await.unwrap();
+            }
+        }
+        let blocked = blocked || case == "wrong_proof";
+        for _ in 0..2 {
+            pipe.hermes = place.restarted().hermes;
+            let result = lab_delivery::recover_routine(&pipe, &place.agent, &r.id).await;
+            assert_eq!(result.is_err(), blocked, "{case}: {result:?}");
+            lab_delivery::resume(&pipe, &place.agent).await.unwrap();
+        }
+        let after = routines::get(&cfg, &r.id).unwrap();
+        assert_eq!(routines::load(&cfg).attempts.contains_key(&r.id), blocked, "{case}");
+        let rows = store.run(sql, vec![]).await.unwrap();
+        assert_eq!(rows.len(), 1 + usize::from(case == "competing"));
+        assert_eq!(rows[0]["work_key"], key);
+        assert_eq!(rows[0]["phase"], "writing");
+        let mut payload: Value = serde_json::from_str(rows[0]["pending"].as_str().unwrap()).unwrap();
+        if blocked {
+            assert_eq!(after, before, "{case}");
+            assert_ne!(payload["reply_storage_failed"], proof);
+        } else {
+            assert_eq!(payload.as_object_mut().unwrap().remove("reply_storage_failed"), Some(proof));
+            assert_eq!(payload, original);
+            assert_eq!(after.last_status, "ended failed, reply_storage_failed");
+            assert_eq!(after.last_run, before.last_run);
+            assert_eq!(after.repeat, before.repeat);
+            assert_eq!(after.frame.failures, before.frame.failures + 1);
+            assert!(after.frame.retry_at.is_none());
+            if case == "third" {
+                assert!(!after.enabled && after.next_run.is_none());
+                assert_eq!(after.frame.fix.unwrap().variant, crate::task_frame::REPAIR);
+            } else {
+                assert!(after.enabled);
+                assert_eq!(after.next_run, before.next_run);
+            }
+            assert!(lab_delivery::replay(&pipe, &place.agent, &key).await.is_err());
+        }
+        for table in ["notifications", "outbox", "thread_files"] {
+            assert!(store.run(&format!("SELECT * FROM {table}"), vec![]).await.unwrap().is_empty(), "{case}");
+        }
+        assert_eq!(script.requests.lock().unwrap().len(), 1, "{case}");
+    }
+}
