@@ -2804,27 +2804,12 @@ fn unique_job<'a>(jobs: &'a [Dict], id: &str) -> Option<&'a Dict> {
     (matching.next().is_none() && job["id"].as_str() == Some(id)).then_some(job)
 }
 
-// A native agent's synthetic empty list is never proof of a remote removal.
+#[path = "routine_inventory.rs"]
+mod inventory;
+
 fn job_absent(data: &Value, id: &str) -> bool {
     crate::hermes::HermesClient::routine_rows(data)
         .is_some_and(|jobs| jobs.iter().all(|row| row["id"].as_str() != Some(id)))
-}
-
-async fn removed_from_hermes(state: &AppState, agent: &AgentConfig, id: &str) -> Option<bool> {
-    if state.hermes.is_rust_agent(agent) {
-        return None;
-    }
-    let response = state.hermes.client.get(format!("{}/api/jobs", agent.hermes_url))
-        .query(&[("include_disabled", "true")])
-        .bearer_auth(&agent.hermes_key)
-        .header("Accept", "application/json")
-        .timeout(Duration::from_secs(15))
-        .send().await.ok()?;
-    if response.status() != reqwest::StatusCode::OK {
-        return None;
-    }
-    let data = response.json::<Value>().await.ok()?;
-    Some(job_absent(&data, id))
 }
 
 fn source_stamp(agent: &AgentConfig, job: &Dict) -> Option<String> {
@@ -3011,12 +2996,7 @@ pub async fn migrate(state: &AppState, agent: &AgentConfig) {
     if !current() || crate::threads::lab::automation::check(state, agent).await.is_err() {
         return;
     }
-    let jobs = match state.hermes.routines(agent).await {
-        Ok(jobs) => jobs,
-        // a Hermes without jobs (no such route): nothing to move
-        Err(crate::hermes::HermesError::Http { status: 404, .. }) => Vec::new(),
-        Err(_) => return,
-    };
+    let Some(jobs) = inventory::jobs(state, agent, inventory::Phase::Discovery).await else { return };
     let zone = zone(&config);
     let Ok(rows) = state.store.cron_jobs(Some(&agent.name)).await else { return };
     let mut moved = 0;
@@ -3086,7 +3066,7 @@ pub async fn migrate(state: &AppState, agent: &AgentConfig) {
             if !current() || state.hermes.is_rust_agent(agent) {
                 return false;
             }
-            let Ok(fresh) = state.hermes.routines(agent).await else { return false };
+            let Some(fresh) = inventory::jobs(state, agent, inventory::Phase::Recheck).await else { return false };
             unique_job(&fresh, id) == Some(job)
                 && crate::threads::lab::automation::admit(state, agent).await.is_ok()
                 && current() && !state.hermes.is_rust_agent(agent)
@@ -3098,7 +3078,7 @@ pub async fn migrate(state: &AppState, agent: &AgentConfig) {
                 return false;
             }
             // A positive receipt alone cannot establish that the source clock is gone.
-            current() && removed_from_hermes(state, agent, id).await == Some(true)
+            current() && inventory::removed_from_hermes(state, agent, id).await == Some(true)
                 && crate::threads::lab::automation::check(state, agent).await.is_ok()
                 && current() && !state.hermes.is_rust_agent(agent)
         };
