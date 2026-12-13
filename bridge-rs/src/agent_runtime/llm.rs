@@ -120,6 +120,8 @@ where
 
 #[derive(Debug, Clone, Default)]
 pub struct LlmResponse {
+    // Verified on the wire, before default arguments/IDs, markup recovery or text stripping.
+    pub(super) native_silence: bool,
     pub content: String,
     pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
@@ -610,6 +612,7 @@ where
             on_delta(&content);
         }
         return Ok(LlmResponse {
+            native_silence: false,
             content,
             reasoning: String::new(),
             tool_calls,
@@ -695,6 +698,7 @@ where
         }
     }
     Ok(LlmResponse {
+        native_silence: false,
         content,
         reasoning: String::new(),
         tool_calls,
@@ -875,6 +879,7 @@ where
             on_delta(&content);
         }
         return Ok(LlmResponse {
+            native_silence: false,
             content,
             reasoning,
             tool_calls,
@@ -981,6 +986,7 @@ where
         }
     }
     Ok(LlmResponse {
+        native_silence: false,
         content,
         reasoning,
         tool_calls,
@@ -991,6 +997,36 @@ where
         interrupted_by_steer,
         interrupted_by_cancel,
     })
+}
+
+pub(super) const FINISH: &str = "finish_silently";
+
+// Provider overrides are merged last. A replaced conversation or tool list
+// cannot establish that the launcher offered this decision on this request.
+pub(crate) fn supports_routine_finish(endpoint: &ModelEndpoint) -> bool {
+    !is_anthropic_endpoint(endpoint) && !is_codex_responses_endpoint(endpoint)
+        && !["messages", "tools", "tool_choice", "functions", "function_call", "stream"]
+            .iter().any(|key| endpoint.extra_body.contains_key(*key))
+}
+
+fn clean_message(msg: &Value) -> bool {
+    msg.is_object() && (msg["content"].is_null() || msg["content"] == "")
+        && msg["refusal"].is_null() && msg["function_call"].is_null() && msg["audio"].is_null()
+        && (msg["role"].is_null() || msg["role"] == "assistant")
+        && (msg["tool_calls"].is_null() || msg["tool_calls"].is_array())
+}
+
+fn valid_finish(id: &str, name: &str, args: &str) -> bool {
+    name == FINISH && !id.trim().is_empty()
+        && serde_json::from_str::<Value>(args).is_ok_and(|v| v.as_object().is_some_and(|o| o.is_empty()))
+}
+
+fn native_finish(id: &Value, function: &Value) -> bool {
+    valid_finish(
+        id.as_str().unwrap_or_default(),
+        function["name"].as_str().unwrap_or_default(),
+        function["arguments"].as_str().unwrap_or_default(),
+    )
 }
 
 /// Executes one OpenAI-compatible chat-completion request (streaming SSE or non-streaming JSON).
@@ -1071,6 +1107,7 @@ where
                 || lowered.contains("data_inspection_failed"));
         if is_explicit_filter {
             return Ok(LlmResponse {
+                native_silence: false,
                 content: String::new(),
                 reasoning: String::new(),
                 tool_calls: Vec::new(),
@@ -1085,6 +1122,8 @@ where
         return Err(format!("model HTTP {status}: {snippet}"));
     }
 
+    let offered = !opts.drop_tools && tools.last().is_some_and(|t| t["function"]["name"] == FINISH)
+        && !allowed_recovery_tools.contains(FINISH);
     if !opts.stream {
         let val: Value = resp.json().await.map_err(|e| format!("model JSON decode failed: {e}"))?;
         let usage = extract_usage(&val);
@@ -1138,7 +1177,20 @@ where
             on_delta(&final_content);
         }
         let content_filtered = finish_reason.as_deref() == Some("content_filter");
+        let native_silence = offered
+            && finish_reason.as_deref() == Some("tool_calls")
+            && val["error"].is_null()
+            && (val["choices"][0]["index"].is_null() || val["choices"][0]["index"] == 0)
+            && val["choices"].as_array().is_some_and(|a| a.len() == 1)
+            && msg.is_some_and(|m| {
+                let call = &m["tool_calls"][0];
+                clean_message(m) && m["role"] == "assistant"
+                    && m["tool_calls"].as_array().is_some_and(|a| a.len() == 1)
+                    && call["type"] == "function"
+                    && native_finish(&call["id"], &call["function"])
+            });
         return Ok(LlmResponse {
+            native_silence,
             content: final_content,
             reasoning,
             tool_calls,
@@ -1154,6 +1206,9 @@ where
     // Streaming SSE parsing (patch 0025: line-start-only SSE-echo guard so French `" :"` tokens stream immediately!).
     let mut raw_content = String::new();
     let mut reasoning = String::new();
+    let mut clean = offered;
+    let mut done = false;
+    let mut function = false;
     let mut tc_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
     let mut finish_reason: Option<String> = None;
     let mut usage = CallUsage::default();
@@ -1193,9 +1248,16 @@ where
             let Some(data) = line.strip_prefix("data:") else { continue };
             let data = data.trim();
             if data == "[DONE]" {
+                clean = clean && !done && finish_reason.is_some();
+                done = true;
                 break;
             }
-            let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+            let Ok(v) = serde_json::from_str::<Value>(data) else {
+                clean = false;
+                continue;
+            };
+            clean = clean && !done && v["error"].is_null()
+                && v["choices"].as_array().is_some_and(|a| a.len() == 1 || (a.is_empty() && v["usage"].is_object()));
             let u = extract_usage(&v);
             if u.input_tokens > 0 || u.output_tokens > 0 {
                 usage = u;
@@ -1203,6 +1265,9 @@ where
             let Some(choice) = v.get("choices").and_then(Value::as_array).and_then(|a| a.first()) else {
                 continue;
             };
+            clean = clean && finish_reason.is_none() && clean_message(&choice["delta"])
+                && (choice["index"].is_null() || choice["index"] == 0)
+                && (choice["finish_reason"].is_null() || choice["finish_reason"].is_string());
             if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
                 finish_reason = Some(fr.to_string());
             }
@@ -1213,10 +1278,20 @@ where
             }
             if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
                 for tc in tcs {
+                    if clean {
+                        let f = &tc["function"];
+                        clean = tcs.len() == 1 && tc["index"] == 0
+                            && (tc["type"].is_null() || tc["type"] == "function")
+                            && (tc["id"].is_null() || tc["id"].is_string())
+                            && f.is_object() && (f["name"].is_null() || f["name"].is_string())
+                            && (f["arguments"].is_null() || f["arguments"].is_string());
+                        function |= tc["type"] == "function";
+                    }
                     let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                     let entry = tc_acc.entry(idx).or_insert_with(|| (String::new(), String::new(), String::new()));
                     if let Some(id) = tc.get("id").and_then(Value::as_str) {
                         if !id.is_empty() {
+                            clean &= entry.0.is_empty();
                             entry.0 = id.to_string();
                         }
                     }
@@ -1294,6 +1369,12 @@ where
         on_delta(&pending_stream);
     }
 
+    let native_silence = clean && done && function && buf.trim().is_empty()
+        && !interrupted_by_steer && !interrupted_by_cancel
+        && finish_reason.as_deref() == Some("tool_calls")
+        && tc_acc.len() == 1 && tc_acc.get(&0).is_some_and(|(id, name, args)| {
+            valid_finish(id, name, args)
+        });
     let mut tool_calls: Vec<ToolCall> = tc_acc
         .into_values()
         .filter(|(_, name, _)| !name.is_empty())
@@ -1328,6 +1409,7 @@ where
     }
     let content_filtered = finish_reason.as_deref() == Some("content_filter");
     Ok(LlmResponse {
+        native_silence,
         content: final_content,
         reasoning,
         tool_calls,

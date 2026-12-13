@@ -473,6 +473,7 @@ pub struct Delivery {
 // A turn may own one durable reservation. A card cannot be started
 // through the handback path or fall back to an ordinary prompt.
 enum Reservation<'a> {
+    Routine(&'a crate::routines::Routine, &'a str, i64),
     Delivery(&'a str),
     Card(&'a crate::app::AppState, &'a str),
 }
@@ -644,7 +645,16 @@ impl Pipeline {
         }
         let prompt = with_line_rule(turn.kind, &turn.prompt);
         let text = crate::dates::now::stamped(&self.config.get(), agent, &prompt);
-        let started = if let Some(Reservation::Delivery(key)) = reservation {
+        let started = if let Some(Reservation::Routine(r, expected, generation)) = reservation {
+            if turn.kind != Kind::Routine || session != expected {
+                return Err(NotRun::Gone);
+            }
+            lab_delivery::check_routine(self, agent, r, &session, generation).await
+                .map_err(|e| NotRun::Refused(HermesError::Decode(e.to_string())))?;
+            let rt = self.hermes.rust_runtime().ok_or(NotRun::Gone)?;
+            rt.start_tagged(agent, Value::String(text), &session, None,
+                self.hermes.turn_options(agent, turn.options.clone()), None, Some(crate::agent_runtime::LabStart::Routine))
+        } else if let Some(Reservation::Delivery(key)) = reservation {
             let run = lab_delivery::bind(self, agent, key, &session).await
                 .map_err(|e| NotRun::Refused(HermesError::Decode(e.to_string())))?;
             let rt = self.hermes.rust_runtime().ok_or(NotRun::Gone)?;
@@ -818,7 +828,13 @@ impl Pipeline {
                 break End { status: "timeout".into(), ..End::default() };
             }
         };
-        let (status, text) = ended_with(end.status, &end.output);
+        let (status, text) = if run_id.starts_with(crate::agent_runtime::ROUTINE_RUN)
+            && self.hermes.is_rust_agent(agent) && crate::threads::lab::enabled()
+        {
+            (end.status, end.output)
+        } else {
+            ended_with(end.status, &end.output)
+        };
         let tokens = self.tokens(agent, run_id, session, end.usage.as_ref(), before).await;
         let split = self.split(agent, run_id, session, end.usage.as_ref(), before_split).await;
         tracing::info!(target: "bipbridge::background_turn", agent = %agent.name, run_id = %run_id, status = %status,
@@ -868,6 +884,12 @@ impl Pipeline {
     /// `run`, with `started` told the run's id as soon as Hermes took the turn (card_place.rs: an answer told once).
     pub async fn run_then(&self, turn: &Turn, started: impl FnOnce(&str)) -> Result<Ran, NotRun> {
         self.run_with(turn, started, None).await
+    }
+
+    pub(crate) async fn run_routine(
+        &self, turn: &Turn, r: &crate::routines::Routine, session: &str, generation: i64,
+    ) -> Result<Ran, NotRun> {
+        self.run_with(turn, |_| {}, Some(Reservation::Routine(r, session, generation))).await
     }
 
     pub(crate) async fn run_reserved(

@@ -773,6 +773,9 @@ pub fn segment_items(
                     unanswered = None;
                     let mut body =
                         json!({"kind": "message", "role": "agent", "text": text, "attachments": attachments});
+                    if row.display_kind.as_deref() == Some(crate::agent_runtime::state_db::ROUTINE_REPLY) {
+                        body["_routine_reply"] = json!(true);
+                    }
                     if !renamed.is_empty() {
                         body["renamed"] = Value::Array(renamed);
                     }
@@ -875,7 +878,8 @@ fn hermes_lines_only(item: &Item) -> bool {
 /// never in code: the agent's words in the person's own turn are left as they are (review 27/11), but for the
 /// translated marker alone outside the main conversation, as before.
 pub fn quiet(items: &mut Vec<Item>, main: bool) {
-    let message = |i: &Item| i.body.get("kind") == Some(&json!("message")) && i.body.get("role") == Some(&json!("agent"));
+    let message = |i: &Item| !i.body.contains_key("_routine_reply")
+        && i.body.get("kind") == Some(&json!("message")) && i.body.get("role") == Some(&json!("agent"));
     // a turn here: from the person's words, or from a run's input without them (a routine's, a hand-back's: `OPENS`),
     // to the next (`turn` is the person's message: the runs after it would share it). Only a run without the person
     // has the code word read (review 27/11: the agent's own words in the person's turn are never touched)
@@ -1466,6 +1470,23 @@ mod tests {
         assert_eq!(got[1].body["spoken"], "Quatre choses : lait, œufs, pain et riz.");
         assert_eq!((got[3].text(), got[3].body.get("spoken")), ("De rien", None));
         assert!(!got.iter().any(|i| i.text().contains("bip:")));
+    }
+
+    #[test]
+    fn native_routine_history_preserves_literals_only_on_tagged_rows() {
+        for text in ["[Vol annulé]", "[SILENT]", "NO_REPLY", "[SILENCE]", "[SILENT] explication"] {
+            assert!(crate::background_turn::is_silent(text));
+            for tagged in [false, true] {
+                let mut reply = row(2, "assistant", json!(text));
+                if tagged {
+                    reply.display_kind = Some(crate::agent_runtime::state_db::ROUTINE_REPLY.into());
+                }
+                let mut list = items(&[row(1, "user", json!("Vérifie")), reply]);
+                quiet(&mut list, false);
+                assert_eq!(list.iter().any(|i| i.text() == text), tagged, "{text}");
+                assert!(list.iter().all(|i| i.to_json("t", false).get("_routine_reply").is_none()));
+            }
+        }
     }
 
     #[test]

@@ -5269,6 +5269,12 @@ impl ReplyPlace {
     }
 
     async fn with_model(gate: Option<Arc<tokio::sync::Notify>>, event: Option<Value>) -> Self {
+        Self::scripted(gate, event, None).await
+    }
+
+    async fn scripted(
+        gate: Option<Arc<tokio::sync::Notify>>, event: Option<Value>, script: Option<RoutineScript>,
+    ) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let answer = Arc::new(Mutex::new("Voici le résultat.".to_string()));
         let written = answer.clone();
@@ -5277,8 +5283,12 @@ impl ReplyPlace {
             post(move |axum::Json(body): axum::Json<Value>| {
                 let gate = gate.clone();
                 let event = event.clone();
+                let script = script.clone();
                 let text = written.lock().unwrap().clone();
                 async move {
+                    if let Some(script) = script {
+                        return script.respond(body);
+                    }
                     if body.get("stream") != Some(&json!(true)) {
                         if let Some(gate) = gate {
                             gate.notified().await;

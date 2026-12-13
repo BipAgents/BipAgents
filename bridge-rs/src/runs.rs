@@ -567,6 +567,8 @@ impl WholeWords {
         let said: String = out.iter().filter(|e| is_delta(&e.r#type)).map(SSEEvent::text).collect();
         if !out.iter().any(|e| e.r#type == crate::media::FILE)
             && self.without_the_person()
+            && !self.run.as_ref().is_some_and(|sub| sub.run_id.starts_with(crate::agent_runtime::ROUTINE_RUN)
+                && crate::threads::lab::enabled())
             && crate::background_turn::code_word_in(&said)
             && crate::background_turn::is_silent(&said)
         {
@@ -4541,7 +4543,9 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         let no_reply =
             crate::no_reply::is_hermes_no_reply(&output) || crate::no_reply::words_before(&output).is_some();
         // a thinking turn without an answer: the agent's next turns answer without thinking (turn_thinking.rs)
-        crate::turn_thinking::run_ended(&sub.agent.name, &sub.run_id, !no_reply && !output.trim().is_empty());
+        let deliberate = event.data.get("disposition").and_then(Value::as_str).is_some_and(|d| matches!(d, "silent" | "files"))
+            && sub.run_id.starts_with(crate::agent_runtime::ROUTINE_RUN) && crate::threads::lab::enabled();
+        crate::turn_thinking::run_ended(&sub.agent.name, &sub.run_id, deliberate || (!no_reply && !output.trim().is_empty()));
         if !no_reply {
             return event;
         }
@@ -5027,6 +5031,23 @@ mod tests {
         }
         assert_eq!(full.len(), BACKLOG_EVENTS);
         assert_eq!(full[0].r#type, "e3");
+    }
+
+    #[test]
+    #[ignore = "requires the isolated lab bridge"]
+    fn native_routine_keeps_literal_deltas() {
+        assert!(crate::threads::lab::enabled());
+        let sub = Arc::new(RunSubscription::new(AgentConfig { name: "bip".into(), ..Default::default() }, "run_routine_v1_x"));
+        lock(&sub.state).unattended = true;
+        let mut words = WholeWords::of_run(&sub);
+        for text in ["[Vol annulé]", "[SILENT]", "NO_REPLY"] {
+            for part in text.chars() {
+                assert!(words.pass(delta("message.delta", &part.to_string())).is_empty());
+            }
+            let out = words.pass(SSEEvent::new("run.completed", Map::new(), "{}"));
+            assert_eq!(out.len(), 2);
+            assert_eq!(out[0].text(), text);
+        }
     }
 
     /// Hermes' failed-turn line as a run's output or error: `stopped` says which, for the apps' own words.

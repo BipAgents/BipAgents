@@ -2,7 +2,8 @@
 //! answer. An interrupted handback is reconciled by its reserved native run,
 //! never by its text and never by asking the model for another answer.
 use super::{code_word_in, without_code_word, Delivery, Pipeline};
-use crate::agent_runtime::state_db::StateDb;
+use crate::agent_runtime::state_db::{RoutineResult, StateDb};
+use crate::agent_runtime::ROUTINE_RUN;
 use crate::config::AgentConfig;
 use crate::notifications::{self, BoiteFrom};
 use crate::outbox::BoiteMessage;
@@ -29,7 +30,11 @@ impl From<&Delivery> for Payload {
     fn from(d: &Delivery) -> Self {
         Self {
             title: d.title.clone(),
-            text: if code_word_in(&d.text) { without_code_word(&d.text) } else { d.text.clone() },
+            text: if !native_routine(&d.key, d.run_id.as_deref()) && code_word_in(&d.text) {
+                without_code_word(&d.text)
+            } else {
+                d.text.clone()
+            },
             files: d.files.clone(),
             as_written: d.as_written,
             seen: d.seen,
@@ -46,6 +51,69 @@ struct Pending {
     generation: i64,
     writing: bool,
     payload: Payload,
+}
+
+fn native_routine(key: &str, run: Option<&str>) -> bool {
+    key.starts_with("routine:") && run.is_some_and(|id| id.starts_with(ROUTINE_RUN))
+}
+
+fn private_routine(p: &Pipeline, agent: &AgentConfig) -> bool {
+    let cfg = p.config.get();
+    private(p, agent) && !cfg.hermes.coexist_hermes && !crate::agent_restart::existing_hermes(&cfg)
+        && crate::agent_shares::shared_with(&cfg, &agent.name).is_empty()
+}
+
+// Only the clock launcher selects this protocol, before composing the note.
+// Repairs, continuations, legacy profiles and other APIs keep their own contract.
+pub(crate) async fn routine_generation(
+    p: &Pipeline, agent: &AgentConfig, r: &crate::routines::Routine,
+) -> Result<Option<i64>> {
+    if !lab::enabled() || r.by.is_some() || r.asker.is_some() || !r.enabled || r.awaits_start
+        || !private_routine(p, agent) || !eligible(p, agent, &r.origin).await?
+    {
+        return Ok(None);
+    }
+    let (cfg, owner) = (p.config.get(), agent.clone());
+    let supported = tokio::task::spawn_blocking(move || {
+        use crate::agent_runtime::{llm, profile};
+        let profile = profile::load_profile(&cfg, &owner);
+        llm::supports_routine_finish(&profile.model)
+            && !crate::profile_files::hands_off(&profile.profile_dir)
+    }).await?;
+    if !supported {
+        return Ok(None);
+    }
+    Ok(Some(lab::writable(store(p)?).await.map_err(|_| anyhow::anyhow!("inactive account"))?))
+}
+
+pub(crate) async fn check_routine(
+    p: &Pipeline, agent: &AgentConfig, r: &crate::routines::Routine, session: &str, generation: i64,
+) -> Result<()> {
+    ensure!(lab::enabled() && private_routine(p, agent) && eligible(p, agent, &r.origin).await?, "routine scope changed");
+    let source = p.threads().context("missing conversations")?.thread_of(agent, session).await.context("missing routine")?;
+    ensure!(source.hidden && source.kind == "routine" && source.agent == agent.name
+        && source.origin["kind"] == "routine" && source.origin["routine"] == r.id, "wrong routine");
+    let current = crate::routines::get(&p.config.get(), &r.id).context("deleted routine")?;
+    ensure!(current.agent == agent.name && current.enabled && !current.awaits_start
+        && current.origin == r.origin && current.last_session == session && current.by.is_none()
+        && current.asker.is_none() && current.prompt == r.prompt, "routine changed");
+    let (pipe, owner) = (p.clone(), agent.clone());
+    store(p)?.lab_transaction(move |tx| {
+        active(tx, generation)?;
+        profile_active(&pipe, &owner, generation)
+    }).await
+}
+
+pub(crate) async fn routine_result(
+    p: &Pipeline, agent: &AgentConfig, ran: &super::Ran,
+) -> Result<RoutineResult> {
+    ensure!(lab::enabled() && ran.run_id.starts_with(ROUTINE_RUN)
+        && matches!(ran.status.as_str(), "completed" | "gone") && ran.error.is_empty()
+        && ran.stopped.is_none() && private_routine(p, agent), "routine not completed");
+    let (root, _) = crate::agent_runtime::profile::resolve_profile_dir(&p.config.get(), agent);
+    let (name, session, run) = (agent.name.clone(), ran.session.clone(), ran.run_id.clone());
+    tokio::task::spawn_blocking(move || StateDb::routine_result(&root, &name, &session, &run))
+        .await??.context("no durable routine result")
 }
 
 fn private(p: &Pipeline, agent: &AgentConfig) -> bool {
@@ -115,9 +183,10 @@ fn valid_target(tx: &Transaction<'_>, agent: &str, thread: &str, session: Option
 
 // The caller owns a per-work gate across the optional writing turn. The DB
 // constraint also arbitrates independent connections and persists past restart.
-async fn stage(p: &Pipeline, d: &Delivery, source: Option<&str>, writing: bool) -> Result<()> {
+async fn stage(p: &Pipeline, d: &Delivery, source: Option<&str>, writing: bool, expected_generation: Option<i64>) -> Result<()> {
     let db = store(p)?;
     let generation = lab::writable(db).await.map_err(|_| anyhow::anyhow!("inactive account"))?;
+    ensure!(expected_generation.is_none_or(|g| g == generation), "routine generation changed");
     let threads = p.threads().context("missing conversations")?;
     let main = threads.main(&d.agent).await?;
     let session = (!d.session.is_empty()).then(|| d.session.clone());
@@ -139,6 +208,9 @@ async fn stage(p: &Pipeline, d: &Delivery, source: Option<&str>, writing: bool) 
              WHERE t.agent=? AND s.session_id=? AND t.hidden=1 AND t.kind IN ('task','routine')",
             params![agent, source], |r| r.get(0),
         ).optional()?;
+        if native_routine(&key, run.as_deref()) {
+            ensure!(expected_generation.is_some() && hidden.is_some() && expected.is_none(), "unbound routine");
+        }
         if source.is_some() && hidden.is_none() {
             ensure!(!tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM thread_segments WHERE session_id=? AND agent<>?)",
@@ -187,7 +259,7 @@ pub(crate) async fn reserve_task(p: &Pipeline, request: &crate::handback::Reques
     {
         fallback.session.clear();
     }
-    stage(p, &fallback, Some(source), true).await?;
+    stage(p, &fallback, Some(source), true, None).await?;
     Ok(fallback.key)
 }
 
@@ -272,7 +344,9 @@ async fn publish(p: &Pipeline, agent: &AgentConfig, key: &str) -> Result<()> {
     let Some(mut pending) = read(db, &agent.name, key).await? else { return Ok(()) };
     ensure!(private(p, agent), "delivery scope changed");
     let mut reply = None;
-    if let (Some(run), Some(session)) = (&pending.run, &pending.session) {
+    if native_routine(key, pending.run.as_deref()) {
+        ensure!(!pending.writing && !pending.payload.as_written && pending.source.is_some(), "invalid routine receipt");
+    } else if let (Some(run), Some(session)) = (&pending.run, &pending.session) {
         if pending.writing || pending.payload.as_written {
             let rt = p.hermes.rust_runtime().context("missing native runtime")?;
             let found = match rt.stored_reply(agent, session, run).await {
@@ -312,6 +386,31 @@ async fn publish(p: &Pipeline, agent: &AgentConfig, key: &str) -> Result<()> {
     unreachable!()
 }
 
+// A published Boîte receipt has already dropped pending. Recheck the
+// source attempt (including a cancelled/deleted answer) before any alert.
+fn bound_routine(
+    tx: &Transaction<'_>, p: &Pipeline, agent: &AgentConfig, key: &str, run: &str,
+) -> Result<Option<RoutineResult>> {
+    let id = key.strip_prefix("routine:").and_then(|s| s.split_once(':')).context("invalid work key")?.0;
+    if !private_routine(p, agent) || !crate::routines::get(&p.config.get(), id).is_some_and(|r| {
+        r.agent == agent.name && r.enabled && !r.muted && !r.awaits_start && r.by.is_none() && r.asker.is_none()
+    }) {
+        return Ok(None);
+    }
+    let source: Option<String> = tx.query_row(
+        "SELECT d.source_session FROM lab_deliveries d
+         JOIN threads t ON t.id=d.source_thread AND t.agent=d.agent
+         JOIN thread_segments s ON s.agent=t.agent AND s.thread_id=t.id AND s.session_id=d.source_session
+         WHERE d.agent=?1 AND d.work_key=?2 AND d.run_id=?3 AND t.kind='routine' AND t.hidden=1
+           AND json_extract(t.origin,'$.kind')='routine'
+           AND d.work_key='routine:'||json_extract(t.origin,'$.routine')||':'||d.run_id",
+        params![agent.name,key,run], |r| r.get(0),
+    ).optional()?;
+    let Some(source) = source else { return Ok(None) };
+    let (root, _) = crate::agent_runtime::profile::resolve_profile_dir(&p.config.get(), agent);
+    Ok(StateDb::routine_result(&root, &agent.name, &source, run)?)
+}
+
 async fn commit(
     p: &Pipeline, agent: &AgentConfig, key: &str, work: std::sync::Arc<Pending>,
     reply: Option<String>, files_only: bool,
@@ -342,6 +441,16 @@ async fn commit(
         let session = &work.session;
         target(tx, name, thread, session.as_deref())?;
         let data = &work.payload;
+        if native_routine(&key, work.run.as_deref()) {
+            let run = work.run.as_deref().context("missing attempt")?;
+            let valid = match bound_routine(tx, &pipe, &owner, &key, run)? {
+                Some(RoutineResult::Reply(words)) => data.text == words,
+                Some(RoutineResult::Silent) => !data.notify && !data.files.is_empty() && data.text.is_empty(),
+                Some(RoutineResult::Files) => !data.files.is_empty() && data.text.is_empty(),
+                None => false,
+            };
+            ensure!(valid, "routine receipt changed");
+        }
         let context = push.context(name);
         let mut spoken = None;
         let notice = if let Some(message) = reply.as_ref().filter(|_| !files_only) {
@@ -390,7 +499,8 @@ async fn commit(
             if let Some(task) = key.strip_prefix("handback:") {
                 ensure!(crate::jobs::current_result(&pipe, name, task), "task stopped or superseded");
             }
-            if let Some((id, _)) = key.strip_prefix("routine:").and_then(|k| k.split_once(':')) {
+            if let Some((id, _)) = key.strip_prefix("routine:").filter(|_| !native_routine(&key, work.run.as_deref()))
+                .and_then(|k| k.split_once(':')) {
                 if let Some(routine) = crate::routines::get(&pipe.config.get(), id) {
                     ensure!(routine.agent == *name && !routine.muted, "routine no longer authorized");
                 }
@@ -476,7 +586,7 @@ fn claim_alert(
                 AND ((n.type='reply' AND n.ref_id=d.run_id AND d.message_id=d.reply_id)
                   OR (n.type='boite' AND EXISTS(
                     SELECT 1 FROM outbox o WHERE o.agent=d.agent AND o.id=n.ref_id AND 'o_'||o.id=d.message_id
-                      AND o.ntfy_id=d.work_key AND o.session_id IS d.session_id))) AS valid,n.dedupe_key
+                      AND o.ntfy_id=d.work_key AND o.session_id IS d.session_id))) AS valid,n.dedupe_key,d.run_id
          FROM notifications n JOIN lab_deliveries d ON d.notification_id=n.id AND d.agent=n.agent
          WHERE n.id=? AND n.agent=? AND n.push='lab:ready' AND d.phase='published'")?;
     let mut rows = stmt.query(params![id,name])?;
@@ -494,6 +604,12 @@ fn claim_alert(
         && !reference.is_empty()
         && alert_allowed(pipe, owner, &key)
         && valid_target(tx, name, &thread, session.as_deref())?;
+    let run: Option<String> = row.get(9)?;
+    if native_routine(&key, run.as_deref()) {
+        let run = run.as_deref().context("missing attempt")?;
+        valid = valid && kind == "boite" && matches!(bound_routine(tx, pipe, owner, &key, run)?,
+            Some(RoutineResult::Reply(_) | RoutineResult::Files));
+    }
     let notice = if kind == "reply" {
         if valid {
             let (root, _) = crate::agent_runtime::profile::resolve_profile_dir(&pipe.config.get(), owner);
@@ -588,6 +704,16 @@ pub(crate) async fn eligible(p: &Pipeline, agent: &AgentConfig, session: &str) -
     Ok(!thread.hidden && thread.kind == "main")
 }
 
+// A native report always lands in the main conversation as a Boîte item.
+// Never fall back to a text-based delivery if the destination has changed.
+pub(crate) async fn deliver_report(p: &Pipeline, d: &Delivery, source: &str, generation: i64) -> Result<()> {
+    ensure!(native_routine(&d.key, d.run_id.as_deref()) && private_routine(p, &d.agent)
+        && eligible(p, &d.agent, &d.session).await?, "report no longer authorized");
+    crate::offer_ideas::noted(&p.config.get(), &d.agent.name, &d.key);
+    stage(p, d, Some(source), false, Some(generation)).await?;
+    publish(p, &d.agent, &d.key).await
+}
+
 pub(super) async fn deliver(p: &Pipeline, d: &Delivery, source: Option<&str>) -> Result<Option<bool>> {
     if !lab::enabled() || p.outbox.is_none() || !p.hermes.is_rust_agent(&d.agent) {
         return Ok(None);
@@ -633,7 +759,7 @@ pub(super) async fn deliver(p: &Pipeline, d: &Delivery, source: Option<&str>) ->
             visible.as_written = false;
         }
     }
-    stage(p, &visible, source, false).await?;
+    stage(p, &visible, source, false, None).await?;
     publish(p, &d.agent, &d.key).await?;
     Ok(Some(true))
 }

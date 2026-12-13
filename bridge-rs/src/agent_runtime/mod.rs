@@ -111,6 +111,7 @@ struct RunState {
     status: String,
     output: String,
     message_uid: Option<String>,
+    disposition: Option<&'static str>,
     error: Option<String>,
     events: Vec<SSEEvent>,
     terminal: bool,
@@ -152,6 +153,9 @@ impl RunState {
         m.insert("output".into(), json!(self.output));
         if let Some(uid) = &self.message_uid {
             m.insert("message_uid".into(), json!(uid));
+        }
+        if let Some(disposition) = self.disposition {
+            m.insert("disposition".into(), json!(disposition));
         }
         m.insert("admission_id".into(), json!(self.admission_id));
         m.insert("execution_generation".into(), json!(self.execution_generation));
@@ -226,11 +230,13 @@ impl RunHandle {
 
     /// Keep a failed write's words in the run, but never announce a delivery or
     /// start the model (and its tools) again to reconstruct them.
-    fn finish_reply(&self, stored: rusqlite::Result<Option<String>>, output: String) {
+    fn finish_reply(&self, stored: rusqlite::Result<Option<String>>, output: String, disposition: Option<&'static str>) {
         match stored {
             Ok(uid) => {
-                self.state.lock().unwrap_or_else(|e| e.into_inner()).message_uid = uid;
-                self.set_terminal("completed", output, None);
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.message_uid = uid;
+                st.disposition = disposition;
+                self.terminal_locked(&mut st, "completed", output, None);
             }
             Err(err) => {
                 tracing::error!(error = %err, "could not save the reply");
@@ -240,8 +246,12 @@ impl RunHandle {
     }
 
     fn set_terminal(&self, status: &str, output: String, error: Option<String>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.terminal_locked(&mut st, status, output, error);
+    }
+
+    fn terminal_locked(&self, st: &mut RunState, status: &str, output: String, error: Option<String>) {
         let pending_steer = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.status = status.to_string();
             st.output = output.clone();
             st.error = error.clone();
@@ -265,6 +275,9 @@ impl RunHandle {
             if let Some(uid) = &st.message_uid {
                 d.insert("message_uid".into(), json!(uid));
             }
+            if let Some(disposition) = st.disposition {
+                d.insert("disposition".into(), json!(disposition));
+            }
             d.insert("status".into(), json!(status));
             if let Some(err) = error {
                 d.insert("error".into(), json!(err));
@@ -279,6 +292,28 @@ impl RunHandle {
         };
         let _ = pending_steer;
         self.notify.notify_waiters();
+    }
+
+    // Linearize Stop and additions with this single, terminal decision. No
+    // external call, synthetic assistant row, or tool execution is involved.
+    fn finish_routine(&self, db: &StateDb, row: i64, silent: bool) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let uid = StateDb::routine_input_uid(&st.agent_name, &st.session_id, &st.run_id);
+        let (status, error) = if self.cancelled.load(Ordering::SeqCst) {
+            ("cancelled", None)
+        } else if !st.steer_queue.is_empty() {
+            ("interrupted", None)
+        } else if !silent && crate::made_files::MADE.in_run(&st.agent_name, &st.run_id).is_empty() {
+            st.disposition = Some("no_reply");
+            ("failed", Some("empty_routine_reply".into()))
+        } else if let Err(err) = db.finish_routine(&st.session_id, row, &uid, silent) {
+            tracing::warn!(error=%err, "routine result not saved");
+            ("failed", Some("reply_storage_failed".into()))
+        } else {
+            st.disposition = Some(if silent { "silent" } else { "files" });
+            ("completed", None)
+        };
+        self.terminal_locked(&mut st, status, String::new(), error);
     }
 
     async fn ask_approval(&self, command: String, description: String, pattern_key: String, timeout: Duration) -> bool {
@@ -481,11 +516,16 @@ pub struct RustAgentRuntime {
 /// Expiry window (1 hour) for per-agent engine failure counters (N12-bis).
 pub(crate) const ENGINE_FAILURE_TTL_SECS: f64 = 3600.0;
 
+// This namespace only selects stricter checks. It is never proof of a result.
+pub(crate) const ROUTINE_RUN: &str = "run_routine_v1_";
+
 pub(crate) enum LabStart {
     // A user request still needs the worker to commit reserved -> started.
     Request(Box<crate::threads::lab::dispatch::Launch>, oneshot::Sender<()>),
     // A handback or held card has already bound this run in its own transaction.
     Bound(String),
+    // Issued only by the private routine launcher. Never a model option.
+    Routine,
 }
 
 impl RustAgentRuntime {
@@ -615,6 +655,7 @@ impl RustAgentRuntime {
                 status: "running".into(),
                 output: String::new(),
                 message_uid: None,
+                disposition: None,
                 error: None,
                 events: Vec::new(),
                 terminal: false,
@@ -941,11 +982,26 @@ impl RustAgentRuntime {
         }
     }
 
+    // Keep the scheduled retry only if we can rule out a previous tool effect.
+    pub(crate) fn routine_failed_before_tools(&self, run: &str) -> bool {
+        let handle = self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(run).cloned();
+        handle.is_some_and(|h| {
+            let st = h.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.status == "failed" && !st.events.iter().any(|e| e.r#type == "tool.started")
+        })
+    }
+
     pub fn stop_run(&self, run_id: &str) -> Result<(), HermesError> {
         let handle = { self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(run_id).cloned() };
         if let Some(h) = handle {
-            h.cancelled.store(true, Ordering::SeqCst);
+            let routine = run_id.starts_with(ROUTINE_RUN);
+            if !routine {
+                h.cancelled.store(true, Ordering::SeqCst);
+            }
             let mut st = h.state.lock().unwrap_or_else(|e| e.into_inner());
+            if routine {
+                h.cancelled.store(true, Ordering::SeqCst);
+            }
             if let Some(mut waiter) = st.pending_prompt.take() {
                 if let Some(tx) = waiter.tx.take() {
                     let _ = tx.send("deny".into());
@@ -1071,7 +1127,13 @@ impl RustAgentRuntime {
         }
         let lease = SessionLeaseGuard { runtime: Arc::clone(self), key: skey };
 
+        let routine = matches!(tag, Some(LabStart::Routine));
         let (run_id, input_uid, request) = match tag {
+            Some(LabStart::Routine) => {
+                let run = format!("{ROUTINE_RUN}{}", uuid::Uuid::new_v4().simple());
+                let uid = StateDb::routine_input_uid(&agent.name, session_id, &run);
+                (run, Some(uid), None)
+            }
             Some(LabStart::Request(launch, started)) => {
                 (launch.run.clone(), Some(launch.uid.clone()), Some((launch, started)))
             }
@@ -1089,6 +1151,7 @@ impl RustAgentRuntime {
                 status: "running".into(),
                 output: String::new(),
                 message_uid: None,
+                disposition: None,
                 error: None,
                 events: Vec::new(),
                 terminal: false,
@@ -1139,7 +1202,7 @@ impl RustAgentRuntime {
                 }
                 let _ = started.send(());
             }
-            rt.clone().execute_run(handle, agent_cloned, input, sid, inst, model_options, guest_allow, input_uid).await;
+            rt.clone().execute_run(handle, agent_cloned, input, sid, inst, model_options, guest_allow, input_uid, routine).await;
             panic_guard.armed = false;
             rt.prune_finished(rid);
         });
@@ -1256,6 +1319,7 @@ impl RustAgentRuntime {
         model_options: Option<Value>,
         guest_allow: Option<HashSet<String>>,
         input_uid: Option<String>,
+        routine: bool,
     ) {
         let cfg = self.config.get();
         // The bridge runs one event loop. Keep slow profile reads and SQLite startup off it,
@@ -1285,6 +1349,14 @@ impl RustAgentRuntime {
         .await;
         let guest_turn = guest_allow.is_some();
         let closed_tools = ClosedTools::from_model_options(model_options.as_ref());
+        if routine && (guest_turn || !crate::threads::lab::enabled() || profile.coexist_hermes
+            || crate::profile_files::hands_off(&profile.profile_dir) || crate::agent_restart::existing_hermes(&cfg)
+            || !llm::supports_routine_finish(&profile.model)
+            || closed_tools.refusal_for(llm::FINISH).is_some())
+        {
+            handle.set_terminal("failed", String::new(), Some("routine_protocol_unavailable".into()));
+            return;
+        }
         let base_reasoning = model_options.as_ref().and_then(|o| o.get("reasoning")).cloned();
 
         // 1.3 Cohabitation Guardrail #2 (C-n3): on an unknown newer Hermes `state.db` format, stay strictly
@@ -1457,7 +1529,7 @@ impl RustAgentRuntime {
                 None,
                 None,
                 None,
-                None,
+                routine.then_some(state_db::ROUTINE_INPUT),
                 &uid,
             ) {
                 Ok(id) => id,
@@ -1487,6 +1559,23 @@ impl RustAgentRuntime {
         let mut all_tools = builtin_tools::builtin_tool_defs(&profile);
         all_tools.extend(self.mcp.list_tools(&self.http, &profile).await);
         let toolset = resolve_toolset(&profile, all_tools, guest_allow.as_ref(), &history_called_tools);
+        let mut direct = std::borrow::Cow::Borrowed(toolset.direct_schemas.as_slice());
+        let mut expanded = std::borrow::Cow::Borrowed(toolset.expanded_schemas.as_slice());
+        if routine {
+            if toolset.all_names.contains(llm::FINISH) {
+                handle.set_terminal("failed", String::new(), Some("routine_tool_collision".into()));
+                return;
+            }
+            // Only the model schemas. Never by_name, all_names (markup recovery),
+            // delegated tools, tool_search or the shared catalogue.
+            let finish = json!({"type":"function","function":{
+                "name":llm::FINISH,"description":"End this routine without a report or alert.",
+                "parameters":{"type":"object","properties":{},"additionalProperties":false}
+            }});
+            direct.to_mut().push(finish.clone());
+            expanded.to_mut().push(finish);
+        }
+        let mut tool_failed = false;
 
         // Build OpenAI messages array from system prompt + active history + current user message.
         let project_context = |built: &prompt::BuiltPrompt, user: Value, removed: &mut memory_context::Removed| {
@@ -1505,6 +1594,13 @@ impl RustAgentRuntime {
                 }
                 messages.push(row);
             }
+            let mut user = user;
+            if routine {
+                // A turn-only instruction, never stored in the user's history.
+                if let Value::String(words) = &mut user {
+                    words.push_str("\n\nIf there is nothing new worth telling, call finish_silently once with no arguments, no message and no other call. Never write a silence marker.");
+                }
+            }
             messages.push(json!({"role": "user", "content": user}));
             messages
         };
@@ -1516,6 +1612,7 @@ impl RustAgentRuntime {
 
         // A title has its own lifetime. Its request never holds the session lease or delays Stop.
         if !guest_turn
+            && !routine
             && !display_user_text.is_empty()
             && !external_hermes_session
             && db.needs_llm_title(&session_id)
@@ -1679,8 +1776,8 @@ impl RustAgentRuntime {
                 &self.http,
                 &profile.model,
                 &messages,
-                &toolset.direct_schemas,
-                &toolset.expanded_schemas,
+                &direct,
+                &expanded,
                 base_reasoning.clone(),
                 true,
                 &toolset.all_names,
@@ -1717,7 +1814,7 @@ impl RustAgentRuntime {
             // Send a separate estimate for the cap only, never for billing or
             // the stored provider counters. Totals keep stream replays idempotent.
             if (resp.interrupted_by_cancel || resp.interrupted_by_steer) && resp.usage.total_tokens() == 0 {
-                let input = messages.iter().chain(&toolset.direct_schemas)
+                let input = messages.iter().chain(direct.iter())
                     .map(|m| m.to_string().len()).sum::<usize>();
                 let output = resp.content.len() + resp.reasoning.len();
                 estimated_input += input.div_ceil(3);
@@ -1751,7 +1848,19 @@ impl RustAgentRuntime {
                     Some("content_refused"),
                 );
                 self.record_real_turn_ok(&agent.name);
-                handle.finish_reply(stored.map(Some), refusal.into());
+                handle.finish_reply(stored.map(Some), refusal.into(), routine.then_some("notice"));
+                return;
+            }
+
+            if routine && resp.tool_calls.iter().any(|tc| tc.name == llm::FINISH) {
+                if handle.cancelled.load(Ordering::SeqCst) || resp.interrupted_by_cancel {
+                    handle.set_terminal("cancelled", String::new(), None);
+                } else if !resp.native_silence || tool_failed || resp.interrupted_by_steer {
+                    handle.set_terminal("failed", String::new(), Some("invalid_routine_finish".into()));
+                } else {
+                    handle.finish_routine(&db, user_row_id, true);
+                    self.record_real_turn_ok(&agent.name);
+                }
                 return;
             }
 
@@ -1821,9 +1930,19 @@ impl RustAgentRuntime {
                     handle.set_terminal("interrupted", final_output, None);
                     return;
                 }
+                if routine && final_output.is_empty() {
+                    if tool_failed || resp.interrupted_by_cancel || resp.finish_reason.as_deref() != Some("stop") {
+                        handle.set_terminal("failed", String::new(), Some("incomplete_routine".into()));
+                        return;
+                    }
+                    handle.finish_routine(&db, user_row_id, false);
+                    self.record_real_turn_ok(&agent.name);
+                    return;
+                }
                 // The answer is durable before completion. The title has a separate lifetime.
                 let stored = (!final_output.is_empty())
-                    .then(|| db.append_reply(&session_id, reply_uid(), &final_output, resp.finish_reason.as_deref(), reasoning, None))
+                    .then(|| db.append_reply(&session_id, reply_uid(), &final_output, resp.finish_reason.as_deref(), reasoning,
+                        routine.then_some(state_db::ROUTINE_REPLY)))
                     .transpose();
                 self.record_real_turn_ok(&agent.name);
                 if handle.cancelled.load(Ordering::SeqCst) {
@@ -1835,7 +1954,7 @@ impl RustAgentRuntime {
                     handle.set_terminal("cancelled", final_output, None);
                     return;
                 }
-                handle.finish_reply(stored, final_output);
+                handle.finish_reply(stored, final_output, routine.then_some("reply"));
                 return;
             }
 
@@ -1928,6 +2047,7 @@ impl RustAgentRuntime {
                     end_d.insert("preview".into(), json!(preview));
                     end_d.insert("is_error".into(), json!(is_err));
                     if is_err {
+                        tool_failed = true;
                         end_d.insert("error".into(), json!(preview));
                         handle.emit("tool.failed", end_d);
                     } else {
@@ -2024,6 +2144,7 @@ impl RustAgentRuntime {
                     end_d.insert("preview".into(), json!(preview));
                     end_d.insert("is_error".into(), json!(is_err));
                     if is_err {
+                        tool_failed = true;
                         end_d.insert("error".into(), json!(preview));
                         handle.emit("tool.failed", end_d);
                     } else {
