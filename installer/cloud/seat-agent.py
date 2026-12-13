@@ -740,16 +740,84 @@ def last_backup(user):
     return found
 
 
+def _backup_folder(folder):
+    """Pin /var/lib and its child. A place must not be able to swap the directory between mkdir and open."""
+    parent, leaf = os.path.split(folder)
+    if not os.path.isabs(folder) or leaf in ("", ".", ".."):
+        raise OSError("invalid backup lock directory")
+    base = home_folder("/", parent.lstrip("/"))
+    try:
+        info = os.fstat(base)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise OSError("unsafe parent of backup lock directory")
+        try:
+            os.mkdir(leaf, 0o700, dir_fd=base)
+            made = True
+        except FileExistsError:
+            made = False
+        return os.open(leaf, NO_LINK_DIR, dir_fd=base), made
+    finally:
+        os.close(base)
+
+
+def _check_backup_siblings(directory):
+    # Adding traversal also exposes siblings by name. Only these shared directories are meant for places.
+    for entry in os.listdir(directory):
+        item = os.stat(entry, dir_fd=directory, follow_symlinks=False)
+        if item.st_uid == os.geteuid() and not item.st_mode & 0o022:
+            if entry in ("views", "offer-cards", "nudge") and stat_mod.S_ISDIR(item.st_mode):
+                continue
+            if entry == "backup.lock" and stat_mod.S_ISREG(item.st_mode) and not item.st_size and item.st_nlink == 1:
+                continue
+            if not item.st_mode & 0o077 and not stat_mod.S_ISLNK(item.st_mode):
+                continue
+        raise OSError("cannot expose other server data through the backup lock directory")
+
+
 def backup_lock(path=BACKUP_LOCK):
-    """The server's backup lock, made once (a server installed before it: at its next beat)."""
-    if os.path.exists(path):
-        return
-    folder = os.path.dirname(path)
-    if not os.path.isdir(folder):
-        os.makedirs(folder, mode=0o711)   # crossed by the places, never listed (shared_images.py does the same)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o644)
-    os.close(fd)
-    os.chmod(path, 0o644)
+    """One stable inode for all places. The directory is crossed, never listed (shared_images.views)."""
+    import fcntl
+    path = os.fspath(path)
+    folder, name = os.path.split(path)
+    if name != "backup.lock":
+        raise OSError("invalid backup lock name")
+    directory, made = _backup_folder(folder)
+    try:
+        # Another beat may be between exclusive creation and fchmod. Serialize setup on the directory,
+        # never on the file a backup may hold. Bound the wait in case someone else holds the directory.
+        until = time.monotonic() + 1
+        while True:
+            try:
+                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= until:
+                    raise
+                time.sleep(0.01)
+        info = os.fstat(directory)
+        mode = stat_mod.S_IMODE(info.st_mode)
+        if info.st_uid != os.geteuid() or mode not in (0o700, 0o710, 0o711, 0o750, 0o755):
+            raise OSError("unsafe backup lock directory")
+        if not made and mode != 0o711 and path != BACKUP_LOCK:
+            return   # never change another directory, including one another caller is still preparing
+        if mode & 0o011 != 0o011:
+            _check_backup_siblings(directory)
+        try:
+            fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+        except FileExistsError:
+            lock = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if (not stat_mod.S_ISREG(lock.st_mode) or lock.st_uid != os.geteuid() or lock.st_nlink != 1
+                    or stat_mod.S_IMODE(lock.st_mode) not in (0o444, 0o644)):
+                raise OSError("unsafe backup lock")
+        else:
+            try:
+                os.fchmod(fd, 0o644)
+            finally:
+                os.close(fd)
+        if mode != 0o711:
+            os.fchmod(directory, 0o711)
+    finally:
+        os.close(directory)
 
 
 def locked(home):
