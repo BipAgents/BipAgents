@@ -1347,7 +1347,7 @@ impl RustAgentRuntime {
         let closed_tools = ClosedTools::from_model_options(model_options.as_ref());
         if routine && (guest_turn || !crate::threads::lab::enabled() || profile.coexist_hermes
             || crate::profile_files::hands_off(&profile.profile_dir) || crate::agent_restart::existing_hermes(&cfg)
-            || llm::is_anthropic_endpoint(&profile.model) || llm::is_codex_responses_endpoint(&profile.model)
+            || !llm::supports_routine_finish(&profile.model)
             || closed_tools.refusal_for(llm::FINISH).is_some())
         {
             handle.set_terminal("failed", String::new(), Some("routine_protocol_unavailable".into()));

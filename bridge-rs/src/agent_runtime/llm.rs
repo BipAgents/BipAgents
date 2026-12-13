@@ -989,9 +989,17 @@ where
 
 pub(super) const FINISH: &str = "finish_silently";
 
+// Provider overrides are merged last. A replaced conversation or tool list
+// cannot establish that the launcher offered this decision on this request.
+pub(crate) fn supports_routine_finish(endpoint: &ModelEndpoint) -> bool {
+    !is_anthropic_endpoint(endpoint) && !is_codex_responses_endpoint(endpoint)
+        && !["messages", "tools", "tool_choice", "functions", "function_call", "stream"]
+            .iter().any(|key| endpoint.extra_body.contains_key(*key))
+}
+
 fn clean_message(msg: &Value) -> bool {
     msg.is_object() && (msg["content"].is_null() || msg["content"] == "")
-        && msg["refusal"].is_null() && msg["function_call"].is_null()
+        && msg["refusal"].is_null() && msg["function_call"].is_null() && msg["audio"].is_null()
         && (msg["role"].is_null() || msg["role"] == "assistant")
         && (msg["tool_calls"].is_null() || msg["tool_calls"].is_array())
 }

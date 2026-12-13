@@ -77,7 +77,7 @@ pub(crate) async fn routine_generation(
     let supported = tokio::task::spawn_blocking(move || {
         use crate::agent_runtime::{llm, profile};
         let profile = profile::load_profile(&cfg, &owner);
-        !llm::is_anthropic_endpoint(&profile.model) && !llm::is_codex_responses_endpoint(&profile.model)
+        llm::supports_routine_finish(&profile.model)
             && !crate::profile_files::hands_off(&profile.profile_dir)
     }).await?;
     if !supported {

@@ -307,6 +307,10 @@ async fn native_routine_only_explicit_terminal_and_unchanged_chat_schemas() {
     use super::state_db::RoutineResult;
     let literal = json!({"choices":[{"delta":{"content":"[Vol annulé]"},"finish_reason":"stop"}]});
     let (place, script) = RoutineScript::place(vec![finish_call(), literal]).await;
+    let mut model = load_profile(&place.config.get(), &place.agent).model;
+    assert!(super::llm::supports_routine_finish(&model));
+    model.extra_body.insert("tools".into(), json!([]));
+    assert!(!super::llm::supports_routine_finish(&model));
     let (run, end) = routine_terminal(&place, false, false).await;
     assert_eq!(end["status"], "completed", "{end}");
     assert_eq!(end["disposition"], "silent");
