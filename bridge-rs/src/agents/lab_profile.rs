@@ -901,7 +901,12 @@ mod tests {
             let state = open_profile(&cfg, &agent.name).unwrap();
             assert_eq!(active(&state).unwrap(), 1);
             let dir = delivery_root(&cfg, &agent).unwrap();
-            let runtime = StateDb::open_for_agent(mark.parent().unwrap(), &cfg, &agent).unwrap();
+            // The runtime opens the configured alias. Recovery uses the pinned physical path.
+            let (logical, _) = crate::agent_runtime::profile::resolve_profile_dir(&cfg, &agent);
+            assert_eq!(logical, alias.join("home/profiles/lilas"));
+            assert_eq!(dir, mark.parent().unwrap());
+            assert!(StateDb::open_for_agent(&dir, &cfg, &agent).is_err());
+            let runtime = StateDb::open_for_agent(&logical, &cfg, &agent).unwrap();
             runtime.ensure_session("cross", "lilas", None).unwrap();
             let recovered = StateDb::sync_recovered(&dir).unwrap();
             assert_eq!(recovered.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
