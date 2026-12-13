@@ -121,7 +121,10 @@ pub(super) fn check_legacy(config: &Config, id: Option<&str>) -> ApiResult<()> {
 /// The index survives deletion. Check the original choices, the live agent,
 /// its section and the actual profile, including when both keys were replaced.
 fn receipt(config: &Config, id: &str, expected: Option<&str>) -> ApiResult<Option<(AgentConfig, String)>> {
-    let doc = document(config)?;
+    receipt_in(config, &document(config)?, id, expected)
+}
+
+fn receipt_in(config: &Config, doc: &toml::Table, id: &str, expected: Option<&str>) -> ApiResult<Option<(AgentConfig, String)>> {
     let Some(entry) = doc.get("lab_manual").and_then(|v| v.get(id)) else {
         if doc.get("agents").and_then(|v| v.as_table()).is_some_and(|agents| {
             agents.values().any(|a| a.get("lab_form_id").and_then(|v| v.as_str()) == Some(id))
@@ -145,6 +148,39 @@ fn receipt(config: &Config, id: &str, expected: Option<&str>) -> ApiResult<Optio
         return Err(conflict());
     }
     Ok(Some((agent.clone(), seal)))
+}
+
+/// A listing may retire a local form, never finish one. Verify the same snapshot once
+/// for all rows, with the current owner key only. Never return the id or the storage seal.
+pub(crate) fn listed_receipts(
+    config: &Config,
+    guide: &crate::guide::GuideState,
+    headers: &axum::http::HeaderMap,
+) -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
+    if guide.requested.is_empty() || !enabled(config)
+        || !crate::auth::key_matches(&config.bridge_key, crate::auth::bearer_of(headers).as_deref())
+    {
+        return found;
+    }
+    let Ok(doc) = document(config) else { return found };
+    let Some(agents) = doc.get("agents") else { return found };
+    for name in guide.requested.keys() {
+        let Some(id) = agents.get(name.as_str()).and_then(|a| a.get("lab_form_id")).and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if guide.lab_form.as_ref().is_some_and(|p| p.id == id || &p.agent == name) {
+            continue;
+        }
+        let Ok(Some((agent, _))) = receipt_in(config, &doc, id, None) else { continue };
+        if &agent.name != name || agent.public_url.is_none() {
+            continue;
+        }
+        let mut mac = Hmac::<Sha256>::new_from_slice(config.bridge_key.as_bytes()).expect("HMAC takes any key");
+        mac.update(format!("lab-form-v1\n{id}\n{name}").as_bytes());
+        found.insert(name.clone(), hex::encode(mac.finalize().into_bytes()));
+    }
+    found
 }
 
 pub(super) fn previous(config: &Config, settings: &Settings) -> ApiResult<Option<AgentConfig>> {
@@ -390,6 +426,51 @@ mod tests {
         let status = response.status().as_u16();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated BIPAGENTS_LAB_REFONTE=1 process"]
+    async fn listing_recognizes_only_the_published_form_without_replaying_it() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+        async fn list(state: &AppState, key: &str) -> Value {
+            let req = axum::http::Request::builder().uri("/agents")
+                .header("authorization", format!("Bearer {key}")).body(Body::empty()).unwrap();
+            let response = crate::app::build_router().with_state(state.clone()).oneshot(req).await.unwrap();
+            assert_eq!(response.status(), 200);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path());
+        assert_eq!(post(&state, form()).await.0, 201); // discard the response
+        let state = restart(dir.path());
+        let config = state.config();
+        let key = &config.bridge_key;
+        let path = source(&config).unwrap();
+        let guide = dir.path().join("data/guide.json");
+        let before = (std::fs::read(path).unwrap(), std::fs::read(&guide).unwrap());
+        let listed = list(&state, key).await;
+        let rows = listed["agents"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0]["requested"].is_number() && rows[0]["url"].is_string());
+        assert_eq!(rows[0]["lab_form_receipt"], "fe522786d886364fd9f369371aba9427f64b12352c5cb1f924bcd22f24897660");
+        for private in ["manual-lab-iris", key.as_str(), &config.agents["iris"].hermes_key, "Mon atelier"] {
+            assert!(!listed.to_string().contains(private));
+        }
+        // Even a device allowed through the outer middleware cannot read the owner's marker.
+        let mut ordinary = listed.clone();
+        ordinary["agents"][0].as_object_mut().unwrap().remove("lab_form_receipt");
+        assert_eq!(list(&state, "other").await, ordinary);
+        assert_eq!((std::fs::read(path).unwrap(), std::fs::read(&guide).unwrap()), before);
+        let env = profile_folder(&config, &config.agents["iris"]).join(".env");
+        let kept = std::fs::read(&env).unwrap();
+        std::fs::write(&env, "API_SERVER_KEY=replaced\n").unwrap();
+        assert_eq!(list(&state, key).await, ordinary);
+        std::fs::write(&env, kept).unwrap();
+        remove_agent_section(path, "iris").unwrap();
+        assert_eq!(list(&state, key).await, ordinary);
+        assert!(list(&restart(dir.path()), key).await["agents"].as_array().unwrap().is_empty());
     }
 
     #[tokio::test]

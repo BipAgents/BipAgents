@@ -695,15 +695,16 @@ fn bytes_response(data: bytes::Bytes, content_type: &str, headers: &[(&'static s
 
 // -- the core routes (Python's build_router: /v1, bridge key) ----------------------------------------
 
-async fn list_agents(State(state): State<AppState>) -> ApiResult<Response> {
+async fn list_agents(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
     let config = state.config();
     // made on the person's request (a card accepted): their apps add these at once, in this order
-    let requested = crate::guide::load(&config).requested;
+    let guide = crate::guide::load(&config);
+    let receipts = agents_admin::initial_settings::listed_receipts(&config, &guide, &headers);
     let agents: Vec<Value> = config
         .agents
         .values()
         .map(|a| {
-            json!({
+            let mut row = json!({
                 "id": a.name, "name": a.display_name,
                 "voice": crate::voices::voice_for(&config, Some(a), None),
                 "server_voice": a.server_voice, "category": a.category, "color": a.color,
@@ -713,8 +714,12 @@ async fn list_agents(State(state): State<AppState>) -> ApiResult<Response> {
                 "url": a.public_url,
                 "family": crate::family_agent::is_family(&config, &a.name),
                 "project": crate::project_agent::listing_mark(&config, &a.name),
-                "requested": requested.get(&a.name),
-            })
+                "requested": guide.requested.get(&a.name),
+            });
+            if let Some(receipt) = receipts.get(&a.name) {
+                row["lab_form_receipt"] = json!(receipt);
+            }
+            row
         })
         .collect();
     let unclaimed = agents_admin::unclaimed_profiles(&config);
