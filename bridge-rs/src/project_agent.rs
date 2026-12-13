@@ -158,6 +158,14 @@ pub fn is_project(config: &Config, agent: &str) -> bool {
     entry(config, agent).is_some()
 }
 
+pub(crate) fn project_for_delivery(config: &Config, agent: &str) -> anyhow::Result<bool> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let projects = crate::agent_shares::delivery_entries(&path(config), "projects")?;
+    let Some(entry) = projects.get(agent) else { return Ok(false) };
+    anyhow::ensure!(entry.is_object(), "invalid project agent");
+    Ok(true)
+}
+
 /// What the agents' listing says of it: `{ends, archived}`, or null.
 pub fn listing_mark(config: &Config, agent: &str) -> Value {
     match entry(config, agent) {
