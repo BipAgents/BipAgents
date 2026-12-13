@@ -667,7 +667,7 @@ async fn commit(
                  LEFT JOIN threads t ON t.id=s.thread_id AND t.agent=s.agent
                  WHERE d.agent=?1 AND d.work_key=?2 AND d.source_session IS NOT NULL
                    AND (s.agent<>d.agent OR t.id IS NULL
-                     OR (t.hidden=1 AND (t.kind<>'task' OR json_extract(t.origin,'$.kind')<>'task'
+                     OR (t.hidden=1 AND (t.kind<>'task' OR json_extract(t.origin,'$.kind') IS NOT 'task'
                        OR json_extract(t.origin,'$.job')<>?3))))",
                 params![name,key,id], |r| r.get::<_, bool>(0),
             )?, "conflicting task source");

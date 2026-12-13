@@ -1543,6 +1543,13 @@ async fn lab_delivery_task_publication_rechecks_reserved_source() {
             store.run("UPDATE thread_segments SET session_id='moved' WHERE session_id='work'", vec![]).await.unwrap();
             assert!(lab_delivery::replay(&pipe, agent, &key).await.is_err());
             store.run("UPDATE thread_segments SET session_id='work' WHERE session_id='moved'", vec![]).await.unwrap();
+            // Legacy jobs may lack a job id. The task kind itself must still be attested.
+            for origin in [r#"{}"#, r#"{"kind":null}"#, r#"{"job":"t123456789abc"}"#] {
+                store.run("UPDATE threads SET origin=? WHERE kind='task'",
+                    vec![rusqlite::types::Value::Text(origin.into())]).await.unwrap();
+                assert!(lab_delivery::replay(&pipe, agent, &key).await.is_err());
+                assert!(!lab_delivery::published(&pipe, "bip", &key).await.unwrap());
+            }
             store.run(r#"UPDATE threads SET origin='{"kind":"task","job":"tffffffffffff"}' WHERE kind='task'"#,
                 vec![]).await.unwrap();
             assert!(lab_delivery::replay(&pipe, agent, &key).await.is_err());
