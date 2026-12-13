@@ -4352,6 +4352,9 @@ async fn n1_and_n2_rust_without_hermes_cli_tools_settings_create_delete_and_heal
     .unwrap();
 
     let config = crate::config::load_config(Some(&cfg_path.to_string_lossy())).unwrap();
+    // This fixture bypasses Services::new. Give the pilot its real generation-zero
+    // store before making a profile, just as application startup does.
+    let _store = crate::threads::lab::enabled().then(|| crate::store::Store::open(&config.outbox.db_path).unwrap());
     // N1: empty `[hermes] bin` MUST still be enabled in Rust mode.
     assert!(config.hermes.bin.is_empty());
     assert!(config.hermes.enabled(), "N1: HermesInstall::enabled() must be true in Rust mode without bin");
