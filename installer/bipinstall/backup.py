@@ -690,22 +690,32 @@ def _check_staging(base: Path, folder: Path) -> Optional[Path]:
     from . import space
     root = vault_keys.space_dir(base)
     settings_file = root / "space.json"
-    try:
+    mount = root / "open"
+    marker = mount / space.MARKER
+
+    def present(path: Path) -> bool:
         try:
-            settings_file.lstat()
+            path.lstat()  # a dangling link is not evidence that the file is absent
         except FileNotFoundError:
-            if not (root / "cipher").exists():
-                return   # never encrypted (including vault-only places)
-            raise
-        if settings_file.is_symlink() or not settings_file.is_file():
+            return False
+        return True
+
+    try:
+        if root.is_symlink() or mount.is_symlink() or present(root / "locked.json"):
             raise ValueError
-        enabled = json.loads(settings_file.read_text(encoding="utf-8"))["enabled"]
-        if enabled is False and not (root / "cipher").exists():
-            return   # rolled back
-        mount = root / "open"
-        marker = mount / space.MARKER
+        enabled = False
+        if present(settings_file):
+            if settings_file.is_symlink() or not settings_file.is_file():
+                raise ValueError
+            enabled = json.loads(settings_file.read_text(encoding="utf-8"))["enabled"]
+        if enabled is False:
+            # Like private_temp::protected_root, distinguish a completed rollback
+            # or vault-only install from an interrupted switch.
+            if any(present(path) for path in (root / "cipher", root / "share", marker)):
+                raise ValueError
+            return None
         state = mount / "state"
-        if (enabled is not True or mount.is_symlink() or marker.is_symlink() or not marker.is_file()
+        if (enabled is not True or marker.is_symlink() or not marker.is_file()
                 or state.is_symlink() or not state.is_dir()
                 or (base / folder.parent).resolve(strict=True) != state.resolve(strict=True)
                 or (base / folder).is_symlink()
@@ -1082,13 +1092,27 @@ def _space_folder(mount: Path, name: str, link: Path) -> Path:
     return folder
 
 
+def _bridge_root_matches(inv, expected: Path) -> bool:
+    """Config::data_dir is the parent of outbox.db_path, even with an explicit
+    data_dir. Inventory.roots does not add a root for a nested database."""
+    outbox = inv.toml.get("outbox", {})
+    if inv.data_dir != expected or not isinstance(outbox, dict) or "$" in str(expected):
+        return False
+    if "db_path" not in outbox:
+        return True
+    db = outbox["db_path"]
+    # Hosted paths must survive the home rewrite without env or cwd expansion.
+    return (isinstance(db, str) and "$" not in db and Path(db).parent == expected
+            and Path(db).name not in ("", "..") and str(Path(db)) == db)
+
+
 def _restore_space_roots(base: Path, mount: Path, info: Dict, target, fetched: Path) -> Dict[Path, Path]:
     """Cold copy between matching hosted layouts only. Check the entire mapping
     before replacing any file. The target needs its own enrolment to reopen."""
     from . import moving
     roots = info["roots"]
     current = moving.read_inventory(base / CONFIG_DIR / "bridge.toml", base)
-    if (current.data_dir != mount / "data" or current.hermes_home != base / ".hermes"
+    if (not _bridge_root_matches(current, mount / "data") or current.hermes_home != base / ".hermes"
             or current.toml.get("cloud") is not True or current.toml.get("hermes", {}).get("coexist_hermes")
             or (base / CONFIG_DIR / "existing-hermes.json").exists()):
         raise BackupError("Unexpected target settings for the encrypted space.")
@@ -1112,7 +1136,7 @@ def _restore_space_roots(base: Path, mount: Path, info: Dict, target, fetched: P
     inv = moving.read_inventory(config, Path(info["source"]["home"]))
     if (inv.toml.get("cloud") is not True or inv.toml.get("hermes", {}).get("coexist_hermes")
             or (config.parent / "existing-hermes.json").exists()
-            or inv.hermes_home != Path(roots["hermes"]) or inv.data_dir != Path(roots["data"])):
+            or inv.hermes_home != Path(roots["hermes"]) or not _bridge_root_matches(inv, Path(roots["data"]))):
         raise BackupError("Backup settings do not match the encrypted space.")
     # With a sealed source, the vault needs its own service. Substituting it
     # would strand the target space on reboot. No key transfer here.
@@ -1180,7 +1204,7 @@ def put_back(fetched: Path, base: Path, repo: Path, address: Optional[str]) -> D
         for tar in exported.glob(f"*{volumes.SUFFIX}"):
             _copy(tar, staged / tar.name)
         info["volumes_restored"] = moving.import_volumes(base)
-    settle(info, base, repo, address, fresh)
+    settle(info, base, repo, address, fresh, mount=mount)
     return info
 
 
@@ -1189,7 +1213,8 @@ def vault_layout(came: Path, data: Path, fresh_sealed: bool, base: Path) -> bool
     return vault_keys.files_came(came, data, fresh_sealed, base)
 
 
-def settle(info: Dict, base: Path, repo: Path, address: Optional[str], fresh: Dict) -> None:
+def settle(info: Dict, base: Path, repo: Path, address: Optional[str], fresh: Dict,
+           *, mount: Optional[Path] = None) -> None:
     """Once another place's files are here (a restore, a planned move): its settings moved to this place (home,
     local ports: first to marks, then to this place's, each port once), this place's own values (`fresh_state`) put
     back, the person's backup key kept with this seat's token."""
@@ -1212,7 +1237,13 @@ def settle(info: Dict, base: Path, repo: Path, address: Optional[str], fresh: Di
     # Nothing that would run outside the sandbox comes back (an import made before 27/11 kept a profile's code:
     # profile_guard.py); said in the journal.
     from . import profile_guard
-    for folder, out in profile_guard.own_code(moving.read_inventory(config, base).hermes_home, base).items():
+    restored = moving.read_inventory(config, base)
+    # TOML escapes can defeat the textual home substitution. Re-read the actual
+    # result before touching a profile or allowing the bridge to reopen it.
+    if mount is not None and (restored.hermes_home != base / ".hermes"
+                              or not _bridge_root_matches(restored, mount / "data")):
+        raise BackupError("Restored settings do not match the encrypted space.")
+    for folder, out in profile_guard.own_code(restored.hermes_home, base).items():
         print(f"bipinstall: taken out of {folder}: {', '.join(out)}", file=sys.stderr)
 
     stuck = []
