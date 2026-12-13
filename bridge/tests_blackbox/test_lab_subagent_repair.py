@@ -1,4 +1,5 @@
 """Linux-only RV13 probe. Real StateDb::open, synthetic stop observer, no delegated model."""
+import contextlib
 import hashlib
 import os
 import sys
@@ -19,7 +20,8 @@ REPO = Path(__file__).resolve().parents[2]
 @pytest.mark.skipif(sys.platform != "linux" or "REFONTE_SYNTHETIC" not in os.environ,
                     reason="offline Linux pilot with the pinned Hermes fixtures")
 @pytest.mark.parametrize("hermes", [1, 6], ids=["0.23.1", "0.23.6"])
-def test_open_during_checking_then_preserve_stopped_child(bridges, fakes, monkeypatch, tmp_path, hermes):
+@pytest.mark.parametrize("variable", [False, True], ids=["archive", "identities"])
+def test_open_during_checking_then_preserve_stopped_child(bridges, fakes, monkeypatch, tmp_path, hermes, variable, request):
     monkeypatch.syspath_prepend(str(REPO / "scripts/refonte-lab"))
     import test_subagent_repair as probe
 
@@ -31,12 +33,20 @@ def test_open_during_checking_then_preserve_stopped_child(bridges, fakes, monkey
         files = [m for m in fixtures if not Path(m.name).name.startswith("._")]
         fixtures.extractall(tmp_path / "fixtures", members=files, filter="data")
     root = tmp_path / "fixtures" / f"source{hermes}"
-    source = root / "source"
     neighbor = root.parent / f"source{7 - hermes}" / "source"
+    if variable:
+        import test_subagent_identities as identities
+
+        stack = contextlib.ExitStack()
+        request.addfinalizer(stack.close)
+        root, policy = stack.enter_context(identities.bench.account(root / "source", tools=("memory",)))
+    source = root / "source"
     before = lab.fingerprint(source), lab.fingerprint(neighbor)
     with lab.database(source / "state.db", cold=True) as db:
         assert lab.schema(db) == {1: 33, 6: 34}[hermes]
         assert bool(lab.schema_objects(db, lab.SUBAGENTS)) == (hermes == 6)
+        history = db.execute(probe.RAW).fetchall() if hermes == 6 else []
+        assert len(history) == (3 if variable and hermes == 6 else 0)
 
     model = MockOpenAI(lambda _: {"content": "Unexpected model call"}).start()
     try:
@@ -74,7 +84,10 @@ def test_open_during_checking_then_preserve_stopped_child(bridges, fakes, monkey
             with lab.database(folder / "state.db", cold=True) as db:
                 assert lab.schema(db) == {1: 33, 6: 34}[hermes]
                 assert db.execute("SELECT COUNT(*) FROM lab_clock").fetchone() == (1,)
-                assert db.execute(probe.RAW).fetchall() == ([probe.stopped()] if dirty else [])
+                if variable:
+                    assert db.execute(probe.RAW).fetchall() == (expected[0] if dirty else history)
+                else:
+                    assert db.execute(probe.RAW).fetchall() == ([probe.stopped()] if dirty else [])
             assert not probe.rows(folder, "SELECT 1 FROM lab_requests WHERE agent='bip'")
             assert lab.status(folder) == ("checking", dirty)
             assert not any(c.get("stream") for c in model.calls)
@@ -82,10 +95,13 @@ def test_open_during_checking_then_preserve_stopped_child(bridges, fakes, monkey
         old = lab.migrate(root, "prepare", probe.SQL)
         open_checking(old, False)
         assert lab.migrate(root, "activate") == old
-        # The Rust delegate currently emits events only. Inject a settled
-        # Hermes-shaped record on the pinned Wellness parent, never on bip.
-        run = probe.parent(old)
-        probe.observe(old, probe.stopped())
+        # Rust emits events only. The offline observer writes on the
+        # frozen parent's segment, never on the probe agent bip.
+        if variable:
+            args = identities.observe(old, policy)
+        else:
+            run = probe.parent(old)
+            probe.observe(old, probe.stopped())
         expected = probe.records(old)
         for _ in range(2):
             with pytest.raises(lab.Refused, match="forward repair"):
@@ -95,8 +111,13 @@ def test_open_during_checking_then_preserve_stopped_child(bridges, fakes, monkey
             assert lab.migrate(root, "activate") == fixed
             assert lab.status(fixed) == ("active", True)
             assert probe.records(fixed) == expected
-            assert probe.dispatch.begin(fixed, "child", run) == 0
-            assert (root / "calls").read_text().splitlines() == ["start child " + run]
+            if variable:
+                with lab.database(fixed / "bridge.db") as db:
+                    assert db.execute(identities.query("UPDATE lab_dispatch SET phase='started'"), args).rowcount == 0
+                assert (root / "calls").read_text().splitlines() == [args[-1]]
+            else:
+                assert probe.dispatch.begin(fixed, "child", run) == 0
+                assert (root / "calls").read_text().splitlines() == ["start child " + run]
             assert (lab.fingerprint(source), lab.fingerprint(neighbor)) == before
             old = fixed
         assert model.calls == []
