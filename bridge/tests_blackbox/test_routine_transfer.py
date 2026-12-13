@@ -1,0 +1,145 @@
+"""Transfers must stay off the bridge's clock until Hermes has proved removal."""
+import json
+import time
+from datetime import datetime, timezone
+
+import pytest
+from starlette.responses import JSONResponse
+
+from bbkit.common import HERMES_KEY
+from bbkit.hermes_jobs import HermesJobs, assert_inert, listed, restart_and_wait_for_scan
+from bbkit.servers import wait_until
+
+JOB = {"id": "old_1", "name": "Courrier", "prompt": "Relève le courrier.", "enabled": True,
+       "schedule": {"kind": "interval", "minutes": 180}}
+
+
+@pytest.mark.slow
+def test_transferred_deadline_fires_once_without_a_manual_request(bridges, fakes):
+    hermes = fakes.hermes
+    hermes.rounds, hermes.run_output = 1, "[SILENT]"
+    source = HermesJobs([JOB])
+    due = None
+
+    def once(seen):
+        nonlocal due
+        if due is None and seen.path == source.path and seen.method == "GET":
+            # Set the deadline relative to discovery, independent of process startup time.
+            due = int(seen.at) + 15
+            source.rows[0]["schedule"] = {"kind": "once", "run_at": datetime.fromtimestamp(due, timezone.utc).isoformat()}
+        return source(seen)
+
+    hermes.override = once
+    bridge = bridges.new().start()
+    assert wait_until(lambda: listed(bridge), timeout=15), bridge.log_tail()
+    assert source.rows == []
+    transfer = ("GET", "GET", "DELETE old_1", "GET")
+    source.check(hermes, *transfer)
+    assert wait_until(lambda: any(r["state"] == "completed" and r["last_status"] == "silent"
+                                  for r in listed(bridge)), timeout=50), bridge.log_tail()
+    [done] = listed(bridge)
+    assert (done["id"], done["state"], done["next_run_at"]) == ("old_1", "completed", None)
+    [start] = [r for r in hermes.seen("/v1/runs", "POST") if r.path == "/v1/runs"]
+    assert due is not None and start.at >= due
+    [turn] = hermes.started.values()
+    assert JOB["prompt"] in turn["input"] and "<!--bip:routine" in turn["input"]
+    assert done["last_session_id"] == turn["session_id"] and done["last_run_at"]
+    source.check(hermes, *transfer, "RUN")
+    restart_and_wait_for_scan(bridge)
+    assert listed(bridge) == [done]
+    source.check(hermes, *transfer, "RUN")
+    assert list(hermes.started.values()) == [turn]
+
+
+@pytest.mark.parametrize("fault,expected", [
+    ("changed", ("GET", "GET")),
+    ("duplicate", ("GET", "GET")),
+    ("delete_failed", ("GET", "GET", "DELETE old_1")),
+    ("still_present", ("GET", "GET", "DELETE old_1", "GET")),
+    ("malformed", ("GET", "GET", "DELETE old_1", "GET")),
+    ("ambiguous", ("GET", "GET", "DELETE old_1", "GET")),
+    ("unavailable", ("GET", "GET", "DELETE old_1", "GET")),
+])
+def test_unconfirmed_hermes_job_stays_inert_after_restart(bridges, fakes, fault, expected):
+    hermes = fakes.hermes
+    source = HermesJobs([JOB])
+    changed = dict(JOB, prompt="Autre consigne.")
+    injected = []
+
+    def faulty(seen):
+        if seen.path == source.path and seen.method == "GET":
+            if fault in ("changed", "duplicate") and len(hermes.seen(source.path, "GET")) == 2:
+                source.rows[:] = [changed] if fault == "changed" else [JOB, changed]
+                injected.append(fault)
+            if not source.rows:
+                # The DELETE really took effect. None of these replies proves it.
+                status, body = {"malformed": (200, {"jobs": [{}]}),
+                                "ambiguous": (200, {"jobs": [], "items": [JOB]}),
+                                "unavailable": (503, {"jobs": []})}[fault]
+                reply = JSONResponse(body, status_code=status)
+                injected.append(fault)
+                return reply
+        if seen.path == source.path + "/old_1" and seen.method == "DELETE":
+            if fault in ("still_present", "delete_failed"):
+                reply = JSONResponse({"accepted": fault == "still_present"},
+                                     status_code=202 if fault == "still_present" else 503)
+                injected.append(fault)
+                return reply
+        return source(seen)
+
+    hermes.override = faulty
+    bridge = bridges.new().start()
+    warning = "Hermes transfer incomplete, check both clocks before retry"
+    assert wait_until(lambda: bridge.logged(warning), timeout=15), bridge.log_tail()
+    assert injected == [fault]
+    remaining = {"changed": [changed], "duplicate": [JOB, changed],
+                 "delete_failed": [JOB], "still_present": [JOB]}.get(fault, [])
+    assert source.rows == remaining
+    assert_inert(bridge, JOB["id"])
+    source.check(hermes, *expected)
+
+    def pending():
+        book = json.loads((bridge.state_dir / "routines.json").read_text())
+        assert "wellness" not in book["migrated"] and not book["routines"]
+        [copy] = book["transfers"]
+        assert copy["deleting"] is (fault not in ("changed", "duplicate"))
+        assert (copy["routine"]["id"], copy["routine"]["prompt"]) == (JOB["id"], JOB["prompt"])
+        return copy
+
+    before = pending()
+    responses = len(source.listings)
+    hermes.override = source  # now a healthy, truthful GET, including an empty list after a real deletion
+    restart_and_wait_for_scan(bridge)
+    assert_inert(bridge, JOB["id"])
+    source.check(hermes, *expected, "GET")
+    assert source.listings[responses:] == [remaining]
+    assert source.rows == remaining and pending() == before
+
+
+@pytest.mark.parametrize("guard", ["coexist", "preexisting", "shared_url", "native"])
+def test_no_hermes_job_request_on_a_protected_or_ambiguous_route(bridges, fakes, guard):
+    bridge = bridges.new()
+    if guard == "coexist":
+        bridge.config["hermes"]["coexist_hermes"] = True
+    elif guard == "preexisting":
+        (bridge.root / "existing-hermes.json").write_text('{"preexisting":true}')
+    elif guard == "shared_url":
+        bridge.config["agents"]["other"] = {"hermes_url": fakes.hermes.url, "hermes_key": HERMES_KEY}
+    else:
+        bridge.config["hermes"]["rust_agent"] = True
+
+    # A local, long overdue deadline is skipped after the migration pass. Wait for
+    # that observable tick so an unstarted scheduler cannot make a negative test pass.
+    local = dict(JOB, id="local", agent="wellness", next_run=time.time() - 3 * 3600)
+    bridge.state_dir.mkdir(parents=True, exist_ok=True)
+    (bridge.state_dir / "routines.json").write_text(json.dumps({"routines": [local]}))
+    source = HermesJobs([JOB])
+    fakes.hermes.override = source
+    bridge.start()
+    assert wait_until(lambda: listed(bridge)[0]["last_status"] == "missed", timeout=15), bridge.log_tail()
+    assert [row["id"] for row in listed(bridge)] == ["local"]
+    if guard == "shared_url":
+        assert listed(bridge, "other") == []
+    assert source.rows == [JOB]
+    source.check(fakes.hermes)
+    assert not [r for r in fakes.hermes.seen() if "/api/jobs" in r.path]

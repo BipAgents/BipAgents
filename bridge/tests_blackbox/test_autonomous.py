@@ -1,5 +1,5 @@
 """« Ce que tes agents font tout seuls » (`GET /v1/autonomous`, bridge-rs/src/autonomous.rs): every agent's routines
-(the bridge's own, routines.rs: each Hermes' jobs read once and moved there), background tasks and mailbox scans
+(the bridge's own, routines.rs: each Hermes' jobs moved after confirmed removal), background tasks and mailbox scans
 (jobs.rs) and connectors on a mechanical schedule (connectors.rs) in one list, grouped (schedule / on_change / now),
 with a plain state, the last and next run, the cost fields and the actions."""
 import json
@@ -7,9 +7,12 @@ import time
 
 from starlette.responses import JSONResponse
 
-from bbkit.common import AUTH, HERMES_KEY
+from bbkit.common import AUTH
+from bbkit.hermes_jobs import HermesJobs, listed
 from bbkit.servers import wait_until
 
+COACH_KEY = "hermes-coach-key-xyz"
+WELLNESS_TRANSFER = ("GET", "GET", "DELETE j1", "GET", "GET", "DELETE j2", "GET")
 ROUTINES = [
     {"id": "j1", "name": "Point du lundi", "prompt": "Fais le point sur ma semaine", "state": "scheduled",
      "enabled": True, "schedule": {"kind": "cron", "expr": "0 8 * * 1"}, "schedule_display": "0 8 * * 1",
@@ -19,10 +22,11 @@ ROUTINES = [
 ]
 
 
-def seeded(bridges, fakes, coach_down=True):
+def seeded(bridges, fakes):
     bridge = bridges.new()
     bridge.config["agents"]["coach"] = {"display_name": "Coach", "hermes_url": f"{fakes.hermes.url}/p/coach",
-                                        "hermes_key": HERMES_KEY}
+                                        "hermes_key": COACH_KEY}
+    fakes.hermes.keys["coach"] = COACH_KEY
     now = time.time()
     jobs = bridge.state_dir / "jobs"
     jobs.mkdir(parents=True, exist_ok=True)
@@ -47,23 +51,24 @@ def seeded(bridges, fakes, coach_down=True):
     manual = {"id": "c2", "name": "Strava", "slug": "strava", "status": "approved", "enabled": True}
     (folder / "connectors.json").write_text(json.dumps({"agents": {"coach": [garmin, manual]}}))
 
+    source = HermesJobs(ROUTINES)
+
     def hermes(seen):
-        if seen.path == "/api/jobs" and seen.method == "GET":
-            return JSONResponse({"jobs": ROUTINES})
-        if seen.path == "/p/coach/api/jobs" and coach_down:
+        if seen.path == "/p/coach/api/jobs":
             return JSONResponse({"error": "down"}, status_code=503)
-        return None
+        return source(seen)
 
     fakes.hermes.override = hermes
     bridge.start()
-    # the jobs moved to the bridge at its first look (routines.rs `migrate`)
-    assert wait_until(lambda: len(bridge.get("/v1/agents/wellness/routines", headers=AUTH).json()["jobs"]) == 2,
-                      timeout=15)
-    return bridge
+    assert wait_until(lambda: len(listed(bridge)) == 2 and fakes.hermes.seen("/p/coach/api/jobs", "GET"), timeout=15)
+    assert source.rows == []
+    assert source.listings == [ROUTINES, ROUTINES, ROUTINES[1:], ROUTINES[1:], []]
+    source.check(fakes.hermes, *WELLNESS_TRANSFER)
+    return bridge, source
 
 
 def test_one_list_of_what_the_agents_do_on_their_own(bridges, fakes):
-    bridge = seeded(bridges, fakes)
+    bridge, source = seeded(bridges, fakes)
     answer = bridge.get("/v1/autonomous", headers=AUTH)
     assert answer.status_code == 200, answer.text
     body = answer.json()
@@ -93,24 +98,27 @@ def test_one_list_of_what_the_agents_do_on_their_own(bridges, fakes):
     # groups in order: the schedules first, then what wakes on a change
     groups = [i["group"] for i in body["items"]]
     assert groups == sorted(groups, key=["schedule", "on_change"].index)
-    # Hermes read once, with the paused routines and the agent's key, then its jobs deleted there: it runs none
-    calls = fakes.hermes.seen("/api/jobs", "GET")
-    assert len(calls) == 1 and "include_disabled=true" in calls[0].query
-    assert calls[0].header("authorization") == f"Bearer {HERMES_KEY}"
-    assert {r.path for r in fakes.hermes.seen("", "DELETE")} >= {"/api/jobs/j1", "/api/jobs/j2"}
+    # Listing locally must not touch the two jobs again, including the paused one.
+    source.check(fakes.hermes, *WELLNESS_TRANSFER)
 
 
 def test_an_agent_s_routines_once_its_hermes_answers_and_after(bridges, fakes):
-    bridge = seeded(bridges, fakes, coach_down=True)
+    bridge, source = seeded(bridges, fakes)
     coach_jobs = [{"id": "k1", "name": "Séance du jour", "enabled": True, "prompt": "La séance", "schedule": "0 7 * * *"}]
+    coach = HermesJobs(coach_jobs, "/p/coach", COACH_KEY)
+    coach.check(fakes.hermes, "GET")
+    assert listed(bridge, "coach") == []
 
     def hermes(seen):
-        if seen.path == "/p/coach/api/jobs" and seen.method == "GET":
-            return JSONResponse({"jobs": coach_jobs})
-        return None
+        return coach(seen) if seen.path.startswith("/p/coach/") else source(seen)
 
     fakes.hermes.override = hermes   # its Hermes back: its jobs move at the next look
-    assert wait_until(lambda: bridge.get("/v1/agents/coach/routines", headers=AUTH).json()["jobs"], timeout=90)
+    assert wait_until(lambda: listed(bridge, "coach"), timeout=90)
+    [moved] = listed(bridge, "coach")
+    assert (moved["id"], moved["agent"]) == ("k1", "coach")
+    assert coach.rows == [] and coach.listings == [coach_jobs, coach_jobs, []]
+    coach.check(fakes.hermes, "GET", "GET", "GET", "DELETE k1", "GET")
+    source.check(fakes.hermes, *WELLNESS_TRANSFER)
     first = bridge.get("/v1/autonomous", headers=AUTH, params={"agent": "coach"}).json()
     assert {i["id"] for i in first["items"]} == {"routine:coach:k1", "connector:coach:c1"}
     assert first["items"][0]["when"]["text"] in ("Chaque jour à 7\u00a0h",)
@@ -123,12 +131,13 @@ def test_an_agent_s_routines_once_its_hermes_answers_and_after(bridges, fakes):
     fakes.hermes.override = down   # asleep: its routines are the bridge's, listed as they are
     again = bridge.get("/v1/autonomous", headers=AUTH, params={"agent": "coach"}).json()
     assert "routine:coach:k1" in {i["id"] for i in again["items"]}
+    coach.check(fakes.hermes, "GET", "GET", "GET", "DELETE k1", "GET")
     assert bridge.get("/v1/autonomous", headers=AUTH, params={"agent": "nobody"}).status_code == 404
     assert bridge.get("/v1/autonomous").status_code == 401
 
 
 def test_a_connector_run_now_needs_its_schedule(bridges, fakes):
-    bridge = seeded(bridges, fakes)
+    bridge, _ = seeded(bridges, fakes)
     no_schedule = bridge.post("/v1/agents/coach/connectors/c2/run", headers=AUTH)
     assert no_schedule.status_code == 409 and no_schedule.json()["detail"]["code"] == "no_schedule"
     assert bridge.post("/v1/agents/coach/connectors/zz/run", headers=AUTH).status_code == 404

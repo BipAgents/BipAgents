@@ -6,10 +6,9 @@ note saying who posted it (never as the person's words); another conversation ne
 import threading
 import time
 
-from starlette.responses import JSONResponse
-
 from bbkit.common import AUTH, boite_items, sse
 from bbkit.fakes import CLOSE, taken_notes
+from bbkit.hermes_jobs import HermesJobs, listed
 from bbkit.servers import wait_until
 
 TOKEN = "c" * 64
@@ -103,17 +102,16 @@ def test_a_routine_made_in_a_conversation_tells_that_one_only_once(bridges, fake
              "state": "scheduled", "schedule": {"kind": "cron", "expr": "0 23 * * *"}, "origin_session_id": "api_c",
              "repeat": {"times": None, "completed": 0}}]
 
-    def hermes(seen):
-        if seen.path == "/api/jobs" and seen.method == "GET":
-            return JSONResponse({"jobs": jobs})
-        if seen.path == "/api/jobs/j1" and seen.method == "DELETE":
-            return JSONResponse({"ok": True})
-        return None
-
-    fakes.hermes.override = hermes
+    source = HermesJobs(jobs)
+    fakes.hermes.override = source
     bridge = started_bridge(bridges, fakes)
-    assert wait_until(lambda: bridge.get("/v1/agents/wellness/routines", headers=AUTH).json()["jobs"], timeout=15)
-    item = run_routine(bridge, fakes, {"id": "j1"}, "J'ai corrigé 12 fiches du Carnet.")
+    assert wait_until(lambda: listed(bridge), timeout=15)
+    [moved] = listed(bridge)
+    assert (moved["id"], moved["origin_session_id"]) == ("j1", "api_c")
+    assert source.rows == []
+    source.check(fakes.hermes, "GET", "GET", "DELETE j1", "GET")
+    item = run_routine(bridge, fakes, moved, "J'ai corrigé 12 fiches du Carnet.")
+    source.check(fakes.hermes, "GET", "GET", "DELETE j1", "GET", "RUN")
     assert item["session_id"] == "api_c"
     elsewhere = taken_notes(bridge, session="api_main", text="Bonjour")
     assert "12 fiches" not in elsewhere, elsewhere
