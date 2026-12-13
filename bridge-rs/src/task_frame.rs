@@ -1444,12 +1444,14 @@ pub fn due(config: &Config, now: f64) -> Vec<Due> {
         }
     }
     // a trigger at its end goes, quietly, its card with it
-    let ended: Vec<crate::triggers::Trigger> =
-        crate::triggers::load(config).triggers.into_iter().filter(|t| t.ends.is_some_and(|e| now > e)).collect();
-    if !ended.is_empty() {
-        crate::triggers::change(config, |s| s.triggers.retain(|t| t.ends.is_none_or(|e| now <= e)));
-        for card in ended.iter().filter_map(|t| t.card.as_ref()) {
-            crate::card_place::taken(config, &format!("{}{}", crate::triggers::RUN_PREFIX, card.id));
+    if crate::triggers::snapshot(config).is_ok_and(|s| s.triggers.iter().any(|t| t.ends.is_some_and(|e| now > e))) {
+        let removed = crate::triggers::try_change(config, |s| {
+            s.triggers.extract_if(.., |t| t.ends.is_some_and(|e| now > e)).filter_map(|t| t.card).collect::<Vec<_>>()
+        });
+        if let Ok(cards) = removed {
+            for card in cards {
+                crate::card_place::taken(config, &format!("{}{}", crate::triggers::RUN_PREFIX, card.id));
+            }
         }
     }
     out

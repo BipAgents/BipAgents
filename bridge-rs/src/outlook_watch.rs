@@ -231,11 +231,8 @@ pub async fn look_at(config: &Config, account: AccountId) -> Result<usize, Strin
     let key = outlook::mailbox_key(account);
     // its routines first (a mailbox watched only for its rules: no mail read whole), then its rules
     let (c, k) = (config.clone(), key.clone());
-    let (routines, whole) = tokio::task::spawn_blocking(move || {
-        (crate::triggers_mail::has_routines(&c, &k), crate::triggers_mail::reads_text(&c, &k))
-    })
-    .await
-    .unwrap_or((false, false));
+    let (routines, whole) = tokio::task::spawn_blocking(move || crate::triggers_mail::mail_scope(&c, &k))
+        .await.map_err(|err| err.to_string())??;
     if routines {
         for m in &new {
             let event = event_of(config, account, &api, m, whole).await;

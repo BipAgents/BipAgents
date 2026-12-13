@@ -1483,9 +1483,9 @@ async fn bridge_card(
             return Err(HttpError::new(422, "choice: once or deny"));
         }
         let (config, name, id) = (state.config(), agent.name.clone(), id.to_string());
-        let answered = tokio::task::spawn_blocking(move || crate::triggers::answer(&config, &name, &id, allow))
+        let answered = tokio::task::spawn_blocking(move || crate::triggers::try_answer(&config, &name, &id, allow))
             .await
-            .map_err(anyhow::Error::from)?;
+            .map_err(anyhow::Error::from)??;
         return Ok(Some(match answered {
             Some(_) => Ok(web::ok(json!({"ok": true, "choice": if allow { "once" } else { "deny" }}))),
             None => Err(HttpError::new(404, "no such request (answered already?)")),

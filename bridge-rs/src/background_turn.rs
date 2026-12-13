@@ -473,6 +473,7 @@ pub struct Delivery {
 // A turn may own one durable reservation. A card cannot be started
 // through the handback path or fall back to an ordinary prompt.
 enum Reservation<'a> {
+    Trigger(&'a crate::triggers::Trigger),
     Routine(&'a crate::routines::Routine, &'a str, i64),
     Delivery(&'a str),
     Card(&'a crate::app::AppState, &'a str),
@@ -644,6 +645,13 @@ impl Pipeline {
                 if !crate::threads::lab::automation::after_pause(&outbox.store).await {
                     return Err(NotRun::Gone);
                 }
+            }
+        }
+        // An event can wait behind a busy agent or maintenance. Check its
+        // current owner and source after that wait, immediately before start.
+        if let Some(Reservation::Trigger(prior)) = reservation {
+            if turn.kind != Kind::Trigger || !crate::triggers::still_allowed(&self.config.get(), agent, prior) {
+                return Err(NotRun::Gone);
             }
         }
         if let Some(Reservation::Card(state, id)) = reservation {
@@ -906,6 +914,10 @@ impl Pipeline {
     /// `run`, with `started` told the run's id as soon as Hermes took the turn (card_place.rs: an answer told once).
     pub async fn run_then(&self, turn: &Turn, started: impl FnOnce(&str)) -> Result<Ran, NotRun> {
         self.run_with(turn, started, None).await
+    }
+
+    pub(crate) async fn run_trigger(&self, turn: &Turn, prior: &crate::triggers::Trigger) -> Result<Ran, NotRun> {
+        self.run_with(turn, |_| {}, Some(Reservation::Trigger(prior))).await
     }
 
     pub(crate) async fn run_routine(

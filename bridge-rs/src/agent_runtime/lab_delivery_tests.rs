@@ -1087,3 +1087,97 @@ async fn native_routine_reserved_write_failure_requires_exact_proof() {
         assert_eq!(script.requests.lock().unwrap().len(), 1, "{case}");
     }
 }
+
+#[tokio::test]
+#[ignore = "requires the isolated lab bridge"]
+async fn lab_delivery_trigger_alert_waits_for_readable_registry() {
+    use crate::{background_turn::{lab_delivery::resume, Delivery}, outbox::OutboxService, triggers, tts::TtsService};
+    use std::fs;
+    assert_eq!(std::env::var("BIPAGENTS_LAB_REFONTE").as_deref(), Ok("1"));
+    for case in ["allowed", "deleted", "disabled", "owner", "awaiting", "expired", "mailbox"] {
+        let place = ReplyPlace::new().await;
+        place.config.update(|cfg| cfg.outbox.audio_max_chars = 0);
+        let (mut pipe, store, _threads) = place.delivery().await;
+        let tts = TtsService::new(reqwest::Client::new(), "", Default::default());
+        pipe.outbox = Some(Arc::new(OutboxService::new(
+            place.config.clone(), store.clone(), Arc::new(tts), pipe.push.clone().unwrap(),
+        )));
+        let cfg = place.config.get();
+        let fields = triggers::Fields {
+            name: Some("Courses".into()), kind: Some("link".into()), prompt: Some("Note.".into()), ..Default::default()
+        };
+        let trigger = triggers::create(&cfg, "bip", &fields, "person").unwrap();
+        let path = std::path::PathBuf::from(cfg.data_dir()).join("triggers.json");
+        let saved = fs::read(&path).unwrap();
+        let work = Delivery {
+            agent: place.agent.clone(), session: "api_uid".into(), key: format!("trigger:{}:run_a", trigger.id),
+            title: "Test".into(), text: "Voici le résultat.".into(), as_written: false,
+            seen: false, run_id: Some("run_a".into()), notify: true, files: vec![],
+        };
+        for sql in [
+            "CREATE TABLE claims(id TEXT)",
+            "CREATE TRIGGER audit AFTER UPDATE OF push ON notifications WHEN NEW.push='lab:attempted'
+             BEGIN INSERT INTO claims VALUES(NEW.id); END",
+        ] {
+            store.run(sql, vec![]).await.unwrap();
+        }
+        // Break the registry at publication. Neither this live attempt nor
+        // recovery may convert a read error into a final refusal.
+        fs::write(&path, b"{").unwrap();
+        assert!(pipe.deliver(&work).await);
+        let receipt = "SELECT n.id,n.message_id,n.read_at,n.push,d.work_key,d.generation,o.text,
+                       (SELECT count(*) FROM claims WHERE id=n.id) AS claimed
+                       FROM notifications n JOIN lab_deliveries d ON d.notification_id=n.id
+                       JOIN outbox o ON o.id=n.ref_id AND o.ntfy_id=d.work_key
+                       WHERE d.phase='published' AND d.pending IS NULL";
+        let mut expected = store.run(receipt, vec![]).await.unwrap();
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0]["push"], "lab:ready");
+        assert_eq!(expected[0]["claimed"], 0);
+        pipe.hermes = place.restarted().hermes;
+        for bytes in [b"\xff".as_slice(), b"{}", br#"{"triggers":false}"#] {
+            fs::write(&path, bytes).unwrap();
+            resume(&pipe, &place.agent).await.unwrap();
+            assert_eq!(store.run(receipt, vec![]).await.unwrap(), expected);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        fs::remove_file(&path).unwrap();
+        resume(&pipe, &place.agent).await.unwrap();
+        assert_eq!(store.run(receipt, vec![]).await.unwrap(), expected);
+        assert!(!path.exists());
+        let mut recovered: Value = serde_json::from_slice(&saved).unwrap();
+        let t = &mut recovered["triggers"][0];
+        match case {
+            "allowed" => {}
+            "deleted" => recovered["triggers"] = json!([]),
+            "owner" => t["agent"] = json!("other"),
+            "disabled" => t["enabled"] = json!(false),
+            "awaiting" => t["card"] = json!({"id":"approval"}),
+            "expired" => t["ends"] = json!(1.0),
+            "mailbox" => {
+                t["kind"] = json!("mail");
+                t["mail"] = json!({"account":"absent"});
+            }
+            _ => unreachable!(),
+        }
+        fs::write(&path, serde_json::to_vec(&recovered).unwrap()).unwrap();
+        for sql in [
+            "UPDATE lab_migration SET phase='maintenance'",
+            "UPDATE lab_migration SET phase='active',generation=generation+1",
+        ] {
+            store.run(sql, vec![]).await.unwrap();
+            resume(&pipe, &place.agent).await.unwrap();
+            assert_eq!(store.run(receipt, vec![]).await.unwrap(), expected);
+        }
+        store.run("UPDATE lab_migration SET generation=generation-1", vec![]).await.unwrap();
+        let (a, b) = tokio::join!(resume(&pipe, &place.agent), resume(&pipe, &place.agent));
+        a.unwrap();
+        b.unwrap();
+        fs::write(&path, saved).unwrap();
+        resume(&pipe, &place.agent).await.unwrap();
+        let allowed = case == "allowed";
+        expected[0].insert("push".into(), json!(if allowed { "skipped:no_device" } else { "skipped:invalid" }));
+        expected[0].insert("claimed".into(), json!(usize::from(allowed)));
+        assert_eq!(store.run(receipt, vec![]).await.unwrap(), expected, "{case}");
+    }
+}

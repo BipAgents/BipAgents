@@ -1,0 +1,215 @@
+use super::*;
+use std::fs;
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+fn fixture() -> (tempfile::TempDir, Config) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Config::with_key("test");
+    c.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+    c.agents.insert("vie".into(), AgentConfig { name: "vie".into(), ..Default::default() });
+    (dir, c)
+}
+
+fn add(c: &Config, by: &str) -> Result<Trigger, String> {
+    let fields = Fields {
+        name: Some("Note".into()), kind: Some(LINK.into()), prompt: Some("Note.".into()), ..Default::default()
+    };
+    create(c, "vie", &fields, by)
+}
+
+#[test]
+fn first_use_is_not_a_deletion_or_a_write_permission_for_edits() {
+    let (_dir, c) = fixture();
+    assert!(snapshot(&c).unwrap().triggers.is_empty());
+    assert!(alert_allowed(&c, "vie", "g").is_err());
+    let refused: io::Result<()> = try_change(&c, |_| panic!("missing registry"));
+    assert!(refused.is_err());
+    assert!(!remove(&c, "g"));
+    assert!(enqueue(&c, "g", Event::default()).is_err());
+    assert!(!path(&c).exists());
+    let made = add(&c, "person").unwrap();
+    assert_eq!(fs::metadata(path(&c)).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(alert_allowed(&c, "vie", &made.id).unwrap());
+    assert!(remove(&c, &made.id));
+    assert!(!alert_allowed(&c, "vie", &made.id).unwrap());
+}
+
+#[test]
+fn unreadable_or_ambiguous_registry_never_runs_the_edit() {
+    let (dir, c) = fixture();
+    let file = path(&c);
+    for bytes in [
+        b"".as_slice(), b"{", b"\xff", b"{}", b"[[]]", br#"{"triggers":false}"#,
+        br#"{"triggers":[["g","vie"]]}"#, br#"{"triggers":[{}]}"#, br#"{"triggers":[],"triggers":[]}"#,
+        br#"{"triggers":[{"id":"g","agent":"a"},{"id":"g","agent":"b"}]}"#,
+    ] {
+        fs::write(&file, bytes).unwrap();
+        let inode = fs::metadata(&file).unwrap().ino();
+        let refused: io::Result<()> = try_change(&c, |_| panic!("edited {bytes:?}"));
+        assert!(refused.is_err());
+        assert_eq!(add(&c, "person").unwrap_err(), UNAVAILABLE);
+        assert!(alert_allowed(&c, "vie", "g").is_err());
+        assert!(headers_only_session(&c, "vie", "s") && outside_session(&c, "vie", "s"));
+        assert!(crate::triggers_mail::mail_scope(&c, "box").is_err());
+        assert!(crate::triggers_mail::offer_checked(&c, "box", &Event::default()).is_err());
+        assert_eq!(fs::metadata(&file).unwrap().ino(), inode);
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+    }
+    fs::remove_file(&file).unwrap();
+    let target = dir.path().join("target");
+    symlink(&target, &file).unwrap();
+    assert!(add(&c, "person").is_err() && file.is_symlink() && !target.exists());
+    fs::write(&target, br#"{"triggers":[]}"#).unwrap();
+    assert!(add(&c, "person").is_err() && file.is_symlink());
+    assert_eq!(fs::read(&target).unwrap(), br#"{"triggers":[]}"#);
+}
+
+#[test]
+fn failed_read_after_metadata_preserves_queue_and_quota() {
+    let (_dir, c) = fixture();
+    let t = add(&c, "person").unwrap();
+    let event = Event { kind: LINK.into(), text: "once".into(), ..Default::default() };
+    let before = fs::read(path(&c)).unwrap();
+    FAIL_READ.set(true);
+    assert_eq!(add(&c, "person").unwrap_err(), UNAVAILABLE);
+    FAIL_READ.set(true);
+    assert_eq!(enqueue_checked(&c, &t.id, event.clone(), Some(&t)).unwrap_err(), UNAVAILABLE);
+    assert!(!HOOK_CALLS.lock().unwrap().contains_key(&t.id));
+    assert_eq!(fs::read(path(&c)).unwrap(), before);
+    crate::profile_files::FAIL_FILE_SYNC.set(true);
+    assert_eq!(enqueue_checked(&c, &t.id, event.clone(), Some(&t)).unwrap_err(), UNAVAILABLE);
+    assert!(!HOOK_CALLS.lock().unwrap().contains_key(&t.id));
+    let rotated = rotate(&c, &t.id).unwrap();
+    assert!(enqueue_checked(&c, &t.id, event.clone(), Some(&t)).is_err());
+    assert!(!HOOK_CALLS.lock().unwrap().contains_key(&t.id));
+    assert_eq!(enqueue_checked(&c, &t.id, event, Some(&rotated)), Ok(true));
+    assert_eq!(get(&c, &t.id).unwrap().events_total, 1);
+}
+
+#[test]
+fn older_rows_keep_defaults_and_refusals_keep_the_exact_file() {
+    let (_dir, c) = fixture();
+    let text = r#" { "version":9, "triggers": [{"id":"g","agent":"vie","kind":"mail","name":"Note","enabled":true,"future":42,
+        "prompt":"Note.","mail":{"account":"old"},"pending":[{"id":"before","text":"old"}],"seen":["first"]}] }"#;
+    fs::write(path(&c), text).unwrap();
+    let inode = fs::metadata(path(&c)).unwrap().ino();
+    let old = existing(&c).unwrap().triggers.remove(0);
+    assert_eq!(old.pending[0].tries, 0);
+    assert!(!old.pending[0].bulk && old.ends.is_none());
+    let bad = Fields { name: Some("partial".into()), prompt: Some(String::new()), ..Default::default() };
+    assert!(update(&c, "g", &bad).is_err());
+    assert!(!remove(&c, "missing"));
+    assert!(rotate(&c, "g").is_none());
+    assert_eq!(fs::metadata(path(&c)).unwrap().ino(), inode);
+    assert_eq!(fs::read_to_string(path(&c)).unwrap(), text);
+    add(&c, "person").unwrap();
+    assert_eq!(get(&c, "g").unwrap(), old);
+    let restored: Value = serde_json::from_slice(&fs::read(path(&c)).unwrap()).unwrap();
+    assert_eq!(restored["version"], 9);
+    assert_eq!(restored["triggers"][0]["future"], 42);
+}
+
+#[test]
+fn file_sync_failure_never_confirms_or_emits_a_card() {
+    use crate::profile_files::FAIL_FILE_SYNC;
+    let (dir, c) = fixture();
+    let t = add(&c, "person").unwrap();
+    let proposed = add(&c, "agent").unwrap();
+    let card = proposed.card.unwrap().id;
+    let before = fs::read(path(&c)).unwrap();
+    let args = json!({"action":"create","kind":"link","name":"Other","prompt":"Note."});
+    FAIL_FILE_SYNC.set(true);
+    let (reply, notice) = call(&c, "vie", args.as_object().unwrap(), false);
+    assert_eq!(reply["isError"], true);
+    assert!(notice.is_none() && crate::approval_level::lines(&c, Some("vie"), 10).is_empty());
+    FAIL_FILE_SYNC.set(true);
+    assert!(try_answer(&c, "vie", &card, true).is_err());
+    FAIL_FILE_SYNC.set(true);
+    assert!(answer(&c, "vie", &card, false).is_none());
+    FAIL_FILE_SYNC.set(true);
+    assert!(!remove(&c, &t.id));
+    FAIL_FILE_SYNC.set(true);
+    assert!(rotate(&c, &t.id).is_none());
+    FAIL_FILE_SYNC.set(true);
+    assert_eq!(enqueue(&c, &t.id, Event::default()).unwrap_err(), UNAVAILABLE);
+    FAIL_FILE_SYNC.set(true);
+    let edit = Fields { enabled: Some(false), ..Default::default() };
+    assert_eq!(update(&c, &t.id, &edit).unwrap_err(), UNAVAILABLE);
+    assert_eq!(fs::read(path(&c)).unwrap(), before);
+    assert!(!fs::read_dir(dir.path()).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().contains("bipagents-tmp")));
+}
+
+#[test]
+fn directory_sync_failure_reports_one_visible_change_without_replay() {
+    use crate::profile_files::FAIL_FOLDER_SYNC;
+    let (_dir, c) = fixture();
+    FAIL_FOLDER_SYNC.set(true);
+    assert_eq!(add(&c, "person").unwrap_err(), UNCERTAIN);
+    let store = existing(&c).unwrap();
+    assert_eq!(store.triggers.len(), 1);
+    let t = &store.triggers[0];
+    let mut calls = 0;
+    FAIL_FOLDER_SYNC.set(true);
+    let err = try_change(&c, |s| {
+        calls += 1;
+        s.triggers[0].events_total += 1;
+    }).unwrap_err();
+    assert!(crate::routines::unconfirmed_rename(&err));
+    assert_eq!(storage_http(err).status.as_u16(), 503);
+    assert_eq!((calls, get(&c, &t.id).unwrap().events_total), (1, 1));
+    FAIL_FOLDER_SYNC.set(true);
+    assert_eq!(enqueue(&c, &t.id, Event::default()).unwrap_err(), UNCERTAIN);
+    assert_eq!(get(&c, &t.id).unwrap().pending.len(), 1);
+}
+
+#[test]
+fn a_failed_or_revoked_retry_cannot_report_requeue() {
+    let (_dir, c) = fixture();
+    let t = add(&c, "person").unwrap();
+    let items = [Event { id: "queued".into(), ..Default::default() }];
+    crate::profile_files::FAIL_FILE_SYNC.set(true);
+    assert!(put_back(&c, &t, &items, 0, "offline").is_none());
+    update(&c, &t.id, &Fields { enabled: Some(false), ..Default::default() }).unwrap();
+    assert!(put_back(&c, &t, &items, 0, "offline").is_none());
+    assert!(!still_allowed(&c, c.agent(Some("vie")).unwrap(), &t));
+    assert!(get(&c, &t.id).unwrap().pending.is_empty());
+}
+
+#[test]
+fn revoked_mailbox_never_reactivates_by_card_or_patch() {
+    let (_dir, c) = fixture();
+    let t = Trigger {
+        id: "g".into(), agent: "vie".into(), kind: MAIL.into(),
+        mail: Some(MailFilter { account: "revoked".into(), ..Default::default() }),
+        card: Some(Card { id: "consent".into(), ..Default::default() }),
+        ..Default::default()
+    };
+    change(&c, |s| s.triggers.push(t));
+    let before = fs::read(path(&c)).unwrap();
+    assert_eq!(try_answer(&c, "vie", "consent", true).unwrap_err().status.as_u16(), 409);
+    assert!(update(&c, "g", &Fields { enabled: Some(true), ..Default::default() }).is_err());
+    assert_eq!(fs::read(path(&c)).unwrap(), before);
+    assert_eq!(answer(&c, "vie", "consent", false), Some(false));
+}
+
+#[test]
+fn no_start_receipt_on_failed_or_unconfirmed_claim() {
+    let (_dir, c) = fixture();
+    let made = add(&c, "person").unwrap();
+    enqueue(&c, &made.id, Event::default()).unwrap();
+    let t = get(&c, &made.id).unwrap();
+    let before = fs::read(path(&c)).unwrap();
+    FAIL_READ.set(true);
+    assert!(claim(&c, &t, &t.pending).is_err());
+    crate::profile_files::FAIL_FILE_SYNC.set(true);
+    assert!(claim(&c, &t, &t.pending).is_err());
+    assert_eq!(fs::read(path(&c)).unwrap(), before);
+    crate::profile_files::FAIL_FOLDER_SYNC.set(true);
+    let error = claim(&c, &t, &t.pending).unwrap_err();
+    assert!(crate::routines::unconfirmed_rename(&error));
+    let visible = get(&c, &made.id).unwrap();
+    assert!(visible.pending.is_empty() && visible.runs.is_empty() && visible.session.is_empty());
+    assert_eq!(visible.fired.len(), 1);
+    assert!(!claim(&c, &t, &t.pending).unwrap());
+    assert_eq!(get(&c, &made.id).unwrap(), visible);
+}

@@ -717,7 +717,7 @@ fn alert_allowed(p: &Pipeline, agent: &AgentConfig, key: &str) -> Result<bool> {
         // Only a readable registry can confirm deletion. On error leave the alert ready.
         "routine" => routines::existing(&cfg)?.routines.iter().find(|r| r.id == id)
             .is_some_and(|r| r.agent == *name && r.enabled && !r.muted && !r.awaits_start),
-        "trigger" => crate::triggers::get(&cfg, id).is_some_and(|t| t.agent == *name && t.enabled),
+        "trigger" => crate::triggers::alert_allowed(&cfg, name, id)?,
         _ => false,
     })
 }
