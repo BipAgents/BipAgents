@@ -262,6 +262,31 @@ pub fn has_rules(config: &Config, account: &str) -> bool {
     load(config).rules.iter().any(|r| r.account == account)
 }
 
+// Cursor reset is destructive. Unlike discovery, require a readable rules
+// list (or first use) and exclude concurrent rule activation until reset.
+pub(crate) fn without_rule(config: &Config, account: &str, reset: impl FnOnce()) {
+    #[derive(Deserialize)]
+    struct Registry {
+        rules: Vec<Rule>,
+    }
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let file = store_path(config);
+    match std::fs::symlink_metadata(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(m) if m.is_file() => {
+            let Ok(text) = std::fs::read_to_string(file) else { return };
+            let Ok(store) = serde_json::from_str::<Registry>(&text) else { return };
+            if !text.trim_start().starts_with('{')
+                || store.rules.iter().any(|r| r.account.trim().is_empty() || r.account == account)
+            {
+                return;
+            }
+        }
+        _ => return,
+    }
+    reset();
+}
+
 /// (mailbox, agent) of every rule whose agent still exists (triggers_mail.rs: the mailboxes to watch).
 pub fn watched(config: &Config) -> Vec<(String, String)> {
     load(config)

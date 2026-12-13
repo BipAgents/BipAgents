@@ -53,7 +53,29 @@ pub struct Cursor {
     pub last_uid: u64,
 }
 
-static CURSORS: Mutex<()> = Mutex::new(());
+// An old session may still hold its private UID after the last watch left.
+// Track each session, including overlaps, under the cursor writer lock.
+type Inbox = (PathBuf, String);
+static CURSORS: Mutex<Vec<Inbox>> = Mutex::new(Vec::new());
+
+struct OpenInbox(Inbox);
+
+impl OpenInbox {
+    fn register(config: &Config, id: &str) -> Self {
+        let key = (cursors_path(config), id.to_string());
+        CURSORS.lock().unwrap_or_else(|e| e.into_inner()).push(key.clone());
+        Self(key)
+    }
+}
+
+impl Drop for OpenInbox {
+    fn drop(&mut self) {
+        let mut open = CURSORS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = open.iter().position(|key| key == &self.0) {
+            open.swap_remove(i);
+        }
+    }
+}
 
 fn cursors_path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join("triggers-mail.json")
@@ -85,15 +107,29 @@ fn write_cursors(config: &Config, all: &HashMap<String, Cursor>) {
     }
 }
 
-/// Where `account`'s inbox was left forgotten: its next connection starts from its newest message. For a watch that
-/// must read nothing from before it was turned on (plans/sources.rs `watch_on`, review C5), when nothing watches that
-/// mailbox now (its cursor is where an earlier watch left it, maybe weeks ago).
-pub fn forget_cursor(config: &Config, account: &str) {
-    let _held = CURSORS.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = load_cursors(config);
-    if all.remove(account).is_some() {
-        write_cursors(config, &all);
-    }
+// Called with the trigger writer lock held, after validating the new
+// replies watch. Lock order: triggers, mail rules, cursors.
+pub(crate) fn forget_if_idle(config: &Config, account: &str) {
+    crate::mail_rules::without_rule(config, account, || {
+        let open = CURSORS.lock().unwrap_or_else(|e| e.into_inner());
+        if open.contains(&(cursors_path(config), account.to_string())) {
+            return;
+        }
+        // A reset rewrites the whole map. Do not silently fill missing
+        // fields or strip another account's unknown fields on the way.
+        let path = cursors_path(config);
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            return;
+        }
+        let Ok(bytes) = std::fs::read(path) else { return };
+        let Ok(mut all) = serde_json::from_slice::<HashMap<String, Cursor>>(&bytes) else { return };
+        if serde_json::from_slice::<Value>(&bytes).ok() != serde_json::to_value(&all).ok() {
+            return;
+        }
+        if all.remove(account).is_some() {
+            write_cursors(config, &all);
+        }
+    });
 }
 
 /// The mailboxes some active e-mail routine needs (id → account, password included), each only for agents it is
@@ -254,6 +290,7 @@ fn session(shared: &crate::config::SharedConfig, id: &str, account: &Dict, stop:
     if !crate::threads::lab::automation::open(config) {
         return Ended::Stopped;
     }
+    let _inbox = OpenInbox::register(config, id);
     let mut conn = match mailbox::connect(account) {
         Ok(c) => c,
         Err(e) => return Ended::Failed(e.0),
@@ -442,12 +479,15 @@ pub async fn supervisor(state: AppState) {
 }
 
 #[cfg(test)]
+mod registration_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
 
     /// A small IMAP server with IDLE: one message at first, a second told while idling.
-    fn serve(one_batch: bool) -> (u16, std::sync::mpsc::Sender<()>) {
+    pub(super) fn serve(one_batch: bool) -> (u16, std::sync::mpsc::Sender<()>) {
         serve_batch(one_batch, None)
     }
 
