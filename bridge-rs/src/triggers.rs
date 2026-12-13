@@ -50,6 +50,7 @@
 //! No Python counterpart.
 
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
@@ -265,6 +266,9 @@ pub struct Trigger {
     /// plan, plans.rs).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ends: Option<f64>,
+    /// Retain fields written by a later bridge on an unrelated edit.
+    #[serde(flatten)]
+    pub other: Dict,
 }
 
 /// Its frame as the apps read it (task_frame.rs, contracts/task-frame `fields`): who it is for, how it ends, where it
@@ -292,10 +296,11 @@ pub fn frame_view(config: &Config, t: &Trigger) -> Value {
     })
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Store {
     pub triggers: Vec<Trigger>,
+    #[serde(flatten)]
+    pub other: Dict,
 }
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -308,28 +313,106 @@ fn path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join("triggers.json")
 }
 
-pub fn load(config: &Config) -> Store {
-    std::fs::read_to_string(path(config)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
-}
-
-/// A change to the store, saved whole (0600), one at a time.
-pub fn change<T>(config: &Config, f: impl FnOnce(&mut Store) -> T) -> T {
-    change_saved(config, f).0
-}
-
-fn change_saved<T>(config: &Config, f: impl FnOnce(&mut Store) -> T) -> (T, std::io::Result<()>) {
-    let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut store = load(config);
-    let out = f(&mut store);
+// Only an absent directory entry allows first use. Never follow a link or
+// turn a failed open (including NotFound after metadata) into an empty store.
+fn try_load(config: &Config) -> io::Result<Option<Store>> {
     let file = path(config);
-    let saved = (|| {
-        if let Some(dir) = file.parent() {
-            std::fs::create_dir_all(dir)?;
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid trigger registry");
+    match std::fs::symlink_metadata(&file) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(m) if !m.is_file() => return Err(invalid()),
+        Ok(_) => {}
+    }
+    #[cfg(test)]
+    if FAIL_READ.replace(false) {
+        return Err(io::Error::from(io::ErrorKind::NotFound));
+    }
+    let text = std::fs::read_to_string(file)?;
+    // Serde accepts positional arrays for structs. Require the registry
+    // object and its triggers field, keeping older triggers' field defaults.
+    if !text.trim_start().starts_with('{') {
+        return Err(invalid());
+    }
+    let store: Store = serde_json::from_str(&text).map_err(|_| invalid())?;
+    let mut ids = HashSet::new();
+    for t in &store.triggers {
+        if t.id.trim().is_empty() || t.agent.trim().is_empty() || !ids.insert(&t.id) {
+            return Err(invalid());
         }
-        let body = serde_json::to_vec(&store).map_err(std::io::Error::other)?;
-        crate::profile_files::write_atomic_with(&file, &body, 0o600)
-    })();
-    (out, saved)
+    }
+    Ok(Some(store))
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn existing(config: &Config) -> io::Result<Store> {
+    try_load(config)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing trigger registry"))
+}
+
+pub(crate) fn snapshot(config: &Config) -> io::Result<Store> {
+    Ok(try_load(config)?.unwrap_or_default())
+}
+
+/// Legacy read-only projections without an error channel.
+pub fn load(config: &Config) -> Store {
+    snapshot(config).unwrap_or_else(|e| {
+        tracing::warn!(target: "bipbridge::triggers", error = %e, "trigger registry unavailable");
+        Store::default()
+    })
+}
+
+const UNAVAILABLE: &str = "Trigger storage unavailable. Check the registry before trying again.";
+const UNCERTAIN: &str = "Trigger change visible, durability uncertain. Check the registry and do not repeat the action.";
+const MISSING: &str = "no such routine";
+
+pub(crate) fn storage_error(e: io::Error) -> String {
+    if crate::routines::unconfirmed_rename(&e) { UNCERTAIN.into() } else { UNAVAILABLE.into() }
+}
+
+pub(crate) fn storage_http(e: io::Error) -> HttpError {
+    HttpError::new(503, storage_error(e))
+}
+
+fn edit_http(status: u16, why: String) -> HttpError {
+    let code = match why.as_str() {
+        UNAVAILABLE | UNCERTAIN => 503,
+        MISSING => 404,
+        LIMIT => 429,
+        _ => status,
+    };
+    HttpError::new(code, why)
+}
+
+// A closure only stages changes. Release its result after a confirmed
+// replacement, or without touching the file for a no-op or refused edit.
+fn change_saved<T>(config: &Config, create: bool, f: impl FnOnce(&mut Store) -> T) -> io::Result<T> {
+    let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let before = if create { snapshot(config)? } else { existing(config)? };
+    let mut store = before.clone();
+    let out = f(&mut store);
+    if store != before {
+        let body = serde_json::to_vec(&store).map_err(io::Error::other)?;
+        crate::profile_files::write_registry(&path(config), &body)?;
+    }
+    Ok(out)
+}
+
+/// Stage a change only on a readable, existing registry. Use the returned
+/// value for follow-up effects only after the write has succeeded.
+pub fn try_change<T>(config: &Config, f: impl FnOnce(&mut Store) -> T) -> io::Result<T> {
+    change_saved(config, false, f).inspect_err(|e| {
+        tracing::warn!(target: "bipbridge::triggers", error = %e, "trigger change unconfirmed");
+    })
+}
+
+// Test fixtures also seed a brand new store with synthetic watches.
+#[cfg(test)]
+pub(crate) fn change<T>(config: &Config, f: impl FnOnce(&mut Store) -> T) -> T {
+    change_saved(config, true, f).unwrap()
 }
 
 pub fn get(config: &Config, id: &str) -> Option<Trigger> {
@@ -357,8 +440,12 @@ fn new_token() -> String {
 
 /// The trigger whose link carries `token` (compared in constant time with every link's).
 pub fn by_token(config: &Config, token: &str) -> Option<Trigger> {
+    find_token(snapshot(config).ok()?, token)
+}
+
+fn find_token(store: Store, token: &str) -> Option<Trigger> {
     let mut found = None;
-    for t in load(config).triggers {
+    for t in store.triggers {
         if t.kind == LINK && !t.token.is_empty() && crate::auth::constant_time_eq(t.token.as_bytes(), token.as_bytes()) {
             found = Some(t);
         }
@@ -408,13 +495,13 @@ pub fn replies_watch(t: &Trigger) -> bool {
 /// never the e-mail (agent_tools.rs refuses the mailbox's tools there).
 pub fn headers_only_session(config: &Config, agent: &str, session: &str) -> bool {
     !session.is_empty()
-        && load(config).triggers.iter().any(|t| t.agent == agent && t.session == session && headers_only(t))
+        && snapshot(config).map_or(true, |s| s.triggers.iter().any(|t| t.agent == agent && t.session == session && headers_only(t)))
 }
 
 /// `session` is the conversation of one of `agent`'s routines started by an e-mail or a link: its turns read a message
 /// from outside (an offer made there is said so: plans/offers.rs).
 pub fn outside_session(config: &Config, agent: &str, session: &str) -> bool {
-    !session.is_empty() && load(config).triggers.iter().any(|t| t.agent == agent && t.session == session)
+    !session.is_empty() && snapshot(config).map_or(true, |s| s.triggers.iter().any(|t| t.agent == agent && t.session == session))
 }
 
 /// The address of a From line, lowercased (« TAP <Info@FlyTap.com> » → « info@flytap.com »); None without one.
@@ -462,12 +549,27 @@ pub fn seen_key(event: &Event) -> String {
 }
 
 /// Queues `event` for trigger `id`. Ok(false): seen before (a message already queued or run). Err: plain words.
-pub fn enqueue(config: &Config, id: &str, mut event: Event) -> Result<bool, String> {
+pub fn enqueue(config: &Config, id: &str, event: Event) -> Result<bool, String> {
+    enqueue_checked(config, id, event, None)
+}
+
+const LIMIT: &str = "too many calls, try again in a minute";
+
+pub(crate) fn enqueue_checked(config: &Config, id: &str, mut event: Event, expected: Option<&Trigger>) -> Result<bool, String> {
     let max = config.triggers.pending_max;
-    let (result, saved) = change_saved(config, |store| {
+    // Keep the rate check and the confirmed call together. No counter
+    // change on a refused read, a revoked secret or a failed file sync.
+    let mut calls = (event.kind == LINK).then(|| HOOK_CALLS.lock().unwrap_or_else(|e| e.into_inner()));
+    let now = py::time_time();
+    let result = try_change(config, |store| {
         let Some(t) = store.triggers.iter_mut().find(|t| t.id == id) else { return Err("no such routine".into()) };
-        if !t.enabled {
+        if expected.is_some_and(|prior| !same_source(t, prior)) || !authorized(config, t) {
             return Err("this routine is paused".into());
+        }
+        if calls.as_ref().and_then(|all| all.get(id)).is_some_and(|times| {
+            times.iter().filter(|at| now - **at < 60.0).count() >= config.triggers.hook_per_minute
+        }) {
+            return Err(LIMIT.into());
         }
         let key = seen_key(&event);
         if !key.is_empty() {
@@ -492,8 +594,12 @@ pub fn enqueue(config: &Config, id: &str, mut event: Event) -> Result<bool, Stri
             t.dropped += extra as u64;
         }
         Ok(true)
-    });
-    saved.map_err(|err| err.to_string())?;
+    }).map_err(storage_error)?;
+    if let Some(all) = calls.as_mut().filter(|_| matches!(result, Ok(true))) {
+        let times = all.entry(id.to_string()).or_default();
+        times.retain(|at| now - *at < 60.0);
+        times.push(now);
+    }
     result
 }
 
@@ -772,10 +878,6 @@ pub fn create_in(config: &Config, agent: &str, f: &Fields, by: &str, asked: bool
         by: by.to_string(),
         ..Trigger::default()
     };
-    apply(config, &mut t, f)?;
-    if kind == LINK {
-        t.token = new_token();
-    }
     if by == "person" || by == crate::plans::MAKER || by == REPLIES || asked {
         // the person's own, a plan's e-mail watch (the person said « Prévoir » to the plan's card, plans.rs), or a
         // replies-due watch (their « Oui » to its consent card, plans/sources.rs): no end of its own, never stopped
@@ -784,61 +886,66 @@ pub fn create_in(config: &Config, agent: &str, f: &Fields, by: &str, asked: bool
     } else {
         t.card = Some(Card { id: py::token_hex(6), at: now });
     }
-    change(config, |store| {
+    change_saved(config, true, |store| {
         if store.triggers.iter().filter(|o| o.agent == agent).count() >= MAX_PER_AGENT {
             return Err(format!("{MAX_PER_AGENT} routines of this kind already: remove one first"));
         }
+        apply(config, &mut t, f)?;
+        if kind == LINK {
+            t.token = new_token();
+        }
         store.triggers.push(t.clone());
         Ok(())
-    })?;
+    }).map_err(storage_error)??;
     tracing::info!(target: "bipbridge::triggers", agent, trigger = %t.id, kind = %t.kind, by, "routine trigger made");
     Ok(t)
 }
 
 pub fn update(config: &Config, id: &str, f: &Fields) -> Result<Trigger, String> {
-    let before = get(config, id).ok_or_else(|| "no such routine".to_string())?;
-    let mut t = before.clone();
-    // a replies-due watch is the bridge's: only paused or resumed (its words and its mailbox stay)
-    if !replies_watch(&before) {
-        apply(config, &mut t, f)?;
-    }
-    if let Some(on) = f.enabled {
-        t.enabled = on;
-        if on {
-            t.card = None; // the person's « on » is their OK
+    try_change(config, |store| {
+        let slot = store.triggers.iter_mut().find(|t| t.id == id).ok_or_else(|| MISSING.to_string())?;
+        // Validate on a copy: a later field can fail after an earlier one changed.
+        let mut t = slot.clone();
+        if !replies_watch(&t) {
+            apply(config, &mut t, f)?;
         }
-    }
-    t.updated = py::time_time();
-    let saved = t.clone();
-    change(config, |store| {
-        if let Some(slot) = store.triggers.iter_mut().find(|o| o.id == id) {
-            // the runtime moved meanwhile (events, runs): only the person's fields are taken
-            slot.name = saved.name.clone();
-            slot.prompt = saved.prompt.clone();
-            slot.mail = saved.mail.clone();
-            slot.enabled = saved.enabled;
-            slot.card = saved.card.clone();
-            slot.budget_tokens = saved.budget_tokens;
-            slot.updated = saved.updated;
-            if !saved.enabled {
-                slot.pending.clear();
+        if let Some(on) = f.enabled {
+            t.enabled = on;
+            if on {
+                if !source_allowed(config, &t) {
+                    return Err("this agent no longer has access to this trigger".into());
+                }
+                t.card = None;
             }
         }
-    });
-    get(config, id).ok_or_else(|| "no such routine".to_string())
+        if !t.enabled {
+            t.pending.clear();
+        }
+        t.updated = py::time_time();
+        *slot = t.clone();
+        Ok(t)
+    }).map_err(storage_error)?
 }
 
 pub fn remove(config: &Config, id: &str) -> bool {
-    change(config, |store| {
+    try_remove(config, id, None).unwrap_or(false)
+}
+
+fn try_remove(config: &Config, id: &str, agent: Option<&str>) -> io::Result<bool> {
+    try_change(config, |store| {
         let before = store.triggers.len();
-        store.triggers.retain(|t| t.id != id);
+        store.triggers.retain(|t| t.id != id || agent.is_some_and(|a| a != t.agent));
         before != store.triggers.len()
     })
 }
 
 /// « Changer le lien »: a new token, the old one refused from now on.
 pub fn rotate(config: &Config, id: &str) -> Option<Trigger> {
-    change(config, |store| {
+    try_rotate(config, id).ok().flatten()
+}
+
+fn try_rotate(config: &Config, id: &str) -> io::Result<Option<Trigger>> {
+    try_change(config, |store| {
         let t = store.triggers.iter_mut().find(|t| t.id == id && t.kind == LINK)?;
         t.token = new_token();
         t.updated = py::time_time();
@@ -934,7 +1041,7 @@ pub fn pending_items(config: &Config, agent: Option<&str>) -> Vec<Dict> {
 /// Mailbox `account` gone (an Outlook account disconnected, outlook.rs): its e-mail routines turned off (kept, shown
 /// paused, their waiting mails dropped), those still waiting for the person's OK forgotten as on « Non ». The number.
 pub fn mailbox_gone(config: &Config, account: &str) -> usize {
-    let n = change(config, |store| {
+    let n = try_change(config, |store| {
         let on = |t: &Trigger| t.kind == MAIL && t.mail.as_ref().is_some_and(|m| m.account == account);
         let before = store.triggers.len();
         store.triggers.retain(|t| !(on(t) && t.card.is_some() && !t.enabled));
@@ -946,7 +1053,7 @@ pub fn mailbox_gone(config: &Config, account: &str) -> usize {
             t.updated = py::time_time();
         }
         n
-    });
+    }).unwrap_or(0);
     if n > 0 {
         tracing::info!(target: "bipbridge::triggers", account, n, "a gone mailbox's routines turned off");
     }
@@ -955,22 +1062,30 @@ pub fn mailbox_gone(config: &Config, account: &str) -> usize {
 
 /// The person answered card `card_id`: on (« Oui »), or the proposal forgotten. None: no such card.
 pub fn answer(config: &Config, agent: &str, card_id: &str, allow: bool) -> Option<bool> {
-    let found = change(config, |store| {
-        let i = store.triggers.iter().position(|t| t.agent == agent && t.card.as_ref().is_some_and(|c| c.id == card_id))?;
+    try_answer(config, agent, card_id, allow).ok().flatten()
+}
+
+pub(crate) fn try_answer(config: &Config, agent: &str, card_id: &str, allow: bool) -> ApiResult<Option<bool>> {
+    let found = try_change(config, |store| {
+        let Some(i) = store.triggers.iter().position(|t| t.agent == agent && t.card.as_ref().is_some_and(|c| c.id == card_id))
+        else { return Ok(None) };
         if allow {
             let t = &mut store.triggers[i];
+            if !source_allowed(config, t) {
+                return Err(HttpError::new(409, "this agent no longer has access to this trigger"));
+            }
             t.card = None;
             t.enabled = true;
             t.updated = py::time_time();
         } else {
             store.triggers.remove(i);
         }
-        Some(allow)
-    });
+        Ok(Some(allow))
+    }).map_err(storage_http)??;
     if found.is_some() {
         tracing::info!(target: "bipbridge::triggers", agent, card = card_id, allow, "routine trigger card answered");
     }
-    found
+    Ok(found)
 }
 
 // --- running -------------------------------------------------------------------------------------------------------------
@@ -1016,7 +1131,8 @@ pub async fn scheduler(state: AppState) {
             continue; // the month's credit used: the events wait
         }
         let now = py::time_time();
-        for t in load(&config).triggers {
+        let Ok(store) = snapshot(&config) else { continue };
+        for t in store.triggers {
             if !due(&t, &config.triggers, now) || config.agent(Some(&t.agent)).is_none() {
                 continue;
             }
@@ -1032,28 +1148,62 @@ pub async fn scheduler(state: AppState) {
     }
 }
 
+fn active(t: &Trigger) -> bool {
+    t.enabled && t.card.is_none() && !replies_watch(t) && t.ends.is_none_or(|end| py::time_time() <= end)
+}
+
+fn same_source(t: &Trigger, prior: &Trigger) -> bool {
+    t.id == prior.id && t.agent == prior.agent && t.kind == prior.kind && t.by == prior.by
+        && t.mail == prior.mail && t.token == prior.token
+}
+
+fn authorized(config: &Config, t: &Trigger) -> bool {
+    active(t) && source_allowed(config, t)
+}
+
+fn source_allowed(config: &Config, t: &Trigger) -> bool {
+    match t.kind.as_str() {
+        LINK => true,
+        MAIL => t.mail.as_ref().is_some_and(|m| reads_mailbox(config, &t.agent, &m.account)),
+        _ => false,
+    }
+}
+
+// A published alert already has a producer. A missing file proves nothing
+// about its deletion, whereas a readable registry can revoke it.
+pub(crate) fn alert_allowed(config: &Config, agent: &str, id: &str) -> io::Result<bool> {
+    Ok(existing(config)?.triggers.iter().find(|t| t.id == id)
+        .is_some_and(|t| t.agent == agent && authorized(config, t)))
+}
+
+pub(crate) fn still_allowed(config: &Config, agent: &AgentConfig, prior: &Trigger) -> bool {
+    config.agent(Some(&prior.agent)) == Some(agent)
+        && existing(config).is_ok_and(|s| s.triggers.iter().any(|t| same_source(t, prior) && authorized(config, t)))
+}
+
 /// The trigger's conversation of the day (made when missing).
-async fn session_of(pipeline: &Pipeline, agent: &AgentConfig, t: &Trigger) -> Option<String> {
+async fn session_of(pipeline: &Pipeline, agent: &AgentConfig, t: &Trigger) -> io::Result<Option<String>> {
     let config = pipeline.config.get();
     let today = crate::handback::today(&config);
     let day = today.format("%Y-%m-%d").to_string();
     let kept = if t.session_day == day { t.session.as_str() } else { "" };
-    let id = pipeline.work_session_hidden(agent, &session_title(&t.name, today), kept, "trigger").await.ok()?;
+    let Ok(id) = pipeline.work_session_hidden(agent, &session_title(&t.name, today), kept, "trigger").await else {
+        return Ok(None);
+    };
     if id != t.session {
-        let (tid, sid) = (t.id.clone(), id.clone());
-        change(&config, |store| {
-            if let Some(slot) = store.triggers.iter_mut().find(|o| o.id == tid) {
-                slot.session = sid;
-                slot.session_day = day;
-            }
-        });
+        try_change(&config, |store| {
+            let slot = store.triggers.iter_mut().find(|o| same_source(o, t) && active(o))?;
+            slot.session.clone_from(&id);
+            slot.session_day = day;
+            Some(())
+        })?.ok_or_else(|| io::Error::other("trigger revoked"))?;
     }
-    Some(id)
+    Ok(Some(id))
 }
 
-fn record(config: &Config, id: &str, run: RunRecord) {
-    change(config, |store| {
-        if let Some(t) = store.triggers.iter_mut().find(|t| t.id == id) {
+fn record(config: &Config, prior: &Trigger, run: RunRecord) {
+    let _ = try_change(config, |store| {
+        if let Some(t) = store.triggers.iter_mut().find(|t| same_source(t, prior)) {
             t.runs.push(run);
             let extra = t.runs.len().saturating_sub(RUNS_KEPT);
             t.runs.drain(..extra);
@@ -1063,7 +1213,7 @@ fn record(config: &Config, id: &str, run: RunRecord) {
 
 /// A run that did not start: its events back at the head of the queue for the next round (its run still counted
 /// against the limits), each `START_TRIES` times at most; the run's line says what became of them.
-fn put_back(config: &Config, id: &str, events: &[Event], dropped: u64, why: &str) -> String {
+fn put_back(config: &Config, prior: &Trigger, events: &[Event], dropped: u64, why: &str) -> Option<String> {
     let max = config.triggers.pending_max;
     let (again, given_up): (Vec<Event>, Vec<Event>) = events
         .iter()
@@ -1071,78 +1221,80 @@ fn put_back(config: &Config, id: &str, events: &[Event], dropped: u64, why: &str
         .map(|e| Event { tries: e.tries + 1, ..e })
         .partition(|e| e.tries < START_TRIES);
     let kept = again.len();
-    change(config, |store| {
-        if let Some(slot) = store.triggers.iter_mut().find(|o| o.id == id) {
-            let later = std::mem::take(&mut slot.pending);
-            slot.pending = again.into_iter().chain(later).collect();
-            slot.dropped += dropped;
-            if slot.pending.len() > max {
-                let extra = slot.pending.len() - max;
-                slot.pending.drain(..extra);
-                slot.dropped += extra as u64;
-            }
+    try_change(config, |store| {
+        let slot = store.triggers.iter_mut().find(|o| same_source(o, prior) && authorized(config, o))?;
+        let later = std::mem::take(&mut slot.pending);
+        slot.pending = again.into_iter().chain(later).collect();
+        slot.dropped += dropped;
+        if slot.pending.len() > max {
+            let extra = slot.pending.len() - max;
+            slot.pending.drain(..extra);
+            slot.dropped += extra as u64;
         }
-    });
-    match (kept, given_up.len()) {
+        Some(())
+    }).ok()??;
+    Some(match (kept, given_up.len()) {
         (_, 0) => format!("{why}: tried again at the next round"),
         (0, n) => format!("{why}: {n} not handled after {START_TRIES} tries"),
         (_, n) => format!("{why}: tried again at the next round, {n} not handled after {START_TRIES} tries"),
-    }
+    })
+}
+
+// Only a confirmed claim lets the caller open a session and start a turn.
+// A later arrival can extend the batch, but cannot change the claimed prefix.
+fn claim(config: &Config, prior: &Trigger, events: &[Event]) -> io::Result<bool> {
+    try_change(config, |store| {
+        let Some(slot) = store.triggers.iter_mut().find(|t| same_source(t, prior) && active(t)) else {
+            return false;
+        };
+        if events.is_empty() || !slot.pending.starts_with(events) || slot.dropped != prior.dropped {
+            return false;
+        }
+        slot.pending.drain(..events.len());
+        slot.dropped = 0;
+        let now = py::time_time();
+        slot.fired.retain(|at| now - *at < 86_400.0);
+        slot.fired.push(now);
+        true
+    })
 }
 
 /// One run of trigger `id` on the events waiting (the first `events_per_run`).
 pub async fn fire(state: &AppState, id: &str) {
     let config = state.config();
-    let Some(t) = get(&config, id) else { return };
+    let Ok(store) = existing(&config) else { return };
+    let Some(t) = store.triggers.into_iter().find(|t| t.id == id) else { return };
     let Some(agent) = config.agent(Some(&t.agent)).cloned() else { return };
-    if !t.enabled || crate::threads::lab::automation::admit(state, &agent).await.is_err() {
+    if !active(&t) || t.pending.is_empty() || crate::threads::lab::automation::admit(state, &agent).await.is_err() {
         return;
     }
-    // its agent lost the mailbox since the mails were queued (review perso D1): they never reach its model
-    if let Some(m) = t.mail.as_ref().filter(|_| t.kind == MAIL) {
-        if !t.pending.is_empty() && !reads_mailbox(&config, &t.agent, &m.account) {
-            let dropped = t.pending.len();
-            change(&config, |store| {
-                if let Some(slot) = store.triggers.iter_mut().find(|o| o.id == id) {
+    // Its agent may have lost the mailbox since these messages were queued.
+    if !source_allowed(&config, &t) {
+        if t.kind == MAIL {
+            let _ = try_change(&config, |store| {
+                if let Some(slot) = store.triggers.iter_mut().find(|o| **o == t) {
                     slot.pending.clear();
                 }
             });
-            tracing::info!(target: "bipbridge::triggers", agent = %t.agent, trigger = id, dropped,
-                "e-mails dropped: the agent no longer reads this mailbox");
-            return;
         }
+        return;
     }
     let settings = config.triggers.clone();
     let events: Vec<Event> = t.pending.iter().take(settings.events_per_run).cloned().collect();
     if events.is_empty() {
         return;
     }
-    let taken: HashSet<String> = events.iter().map(|e| e.id.clone()).collect();
     let dropped = t.dropped;
-    // taken now (and counted against the limits); a run that cannot start puts them back (`put_back`), a few times
-    let claimed = change_saved(&config, |store| {
-        if let Some(slot) = store.triggers.iter_mut().find(|o| o.id == id && o.enabled && o.agent == t.agent) {
-            if !slot.pending.starts_with(&events) {
-                return false;
-            }
-            slot.pending.retain(|e| !taken.contains(&e.id));
-            slot.dropped = 0;
-            let now = py::time_time();
-            slot.fired.retain(|at| now - *at < 86_400.0);
-            slot.fired.push(now);
-            return true;
-        }
-        false
-    });
-    if !matches!(claimed, (true, Ok(()))) {
+    if !matches!(claim(&config, &t, &events), Ok(true)) {
         return;
     }
     let at = py::time_time();
     let pipeline = Pipeline::of(state);
-    let Some(session) = session_of(&pipeline, &agent, &t).await else {
+    let Ok(session) = session_of(&pipeline, &agent, &t).await else { return };
+    let Some(session) = session else {
         tracing::warn!(target: "bipbridge::triggers", agent = %agent.name, trigger = id, "no conversation could be opened");
-        let message = put_back(&config, id, &events, dropped, "no conversation");
-        record(&config, id, RunRecord { at, ok: false, events: events.len(), tokens: 0, message });
+        let Some(message) = put_back(&state.config(), &t, &events, dropped, "no conversation") else { return };
+        record(&config, &t, RunRecord { at, ok: false, events: events.len(), tokens: 0, message });
         return;
     };
     tracing::info!(target: "bipbridge::triggers", agent = %agent.name, trigger = id, events = events.len(), "routine triggered");
@@ -1150,16 +1302,20 @@ pub async fn fire(state: &AppState, id: &str) {
     turn.budget = Some(t.budget_tokens);
     turn.max_seconds = settings.turn_max_seconds;
     turn.busy_wait = settings.busy_wait_seconds;
-    let turn = match pipeline.run(&turn).await {
+    let turn = match pipeline.run_trigger(&turn, &t).await {
         Ok(ran) => ran,
         Err(why) => {
             tracing::warn!(target: "bipbridge::triggers", agent = %agent.name, trigger = id, why = %why, "routine run not started");
-            let message = put_back(&config, id, &events, dropped, &why.to_string());
-            record(&config, id, RunRecord { at, ok: false, events: events.len(), tokens: 0, message });
+            let current = state.config();
+            if current.agent(Some(&t.agent)) != Some(&agent) {
+                return;
+            }
+            let Some(message) = put_back(&current, &t, &events, dropped, &why.to_string()) else { return };
+            record(&config, &t, RunRecord { at, ok: false, events: events.len(), tokens: 0, message });
             return;
         }
     };
-    if !crate::threads::lab::automation::after_pause(&state.store).await {
+    if !crate::threads::lab::automation::after_pause(&state.store).await || !still_allowed(&state.config(), &agent, &t) {
         return;
     }
     let ok = turn.status == "completed" || turn.status == "gone";
@@ -1187,7 +1343,7 @@ pub async fn fire(state: &AppState, id: &str) {
         }
     }
     tracing::info!(target: "bipbridge::triggers", agent = %agent.name, trigger = id, status = %turn.status, tokens = turn.tokens, outcome = %message, "routine run ended");
-    record(&config, id, RunRecord { at, ok, events: events.len(), tokens: turn.tokens, message });
+    record(&config, &t, RunRecord { at, ok, events: events.len(), tokens: turn.tokens, message });
 }
 
 // --- the link ------------------------------------------------------------------------------------------------------------
@@ -1215,18 +1371,6 @@ pub fn body_text(content_type: &str, body: &[u8]) -> Result<String, &'static str
     Err("send text, JSON or a form")
 }
 
-/// A call of the link counted; false: over `per_minute`.
-fn hook_allowed(id: &str, per_minute: usize, now: f64) -> bool {
-    let mut calls = HOOK_CALLS.lock().unwrap_or_else(|e| e.into_inner());
-    let list = calls.entry(id.to_string()).or_default();
-    list.retain(|at| now - *at < 60.0);
-    if list.len() >= per_minute {
-        return false;
-    }
-    list.push(now);
-    true
-}
-
 async fn hook_route(
     State(state): State<AppState>,
     ClientAddr(address): ClientAddr,
@@ -1239,12 +1383,16 @@ async fn hook_route(
     }
     let config = state.config();
     let token = token.trim();
-    let found = if token.len() >= 32 && token.len() <= 128 { by_token(&config, token) } else { None };
+    let found = if token.len() >= 32 && token.len() <= 128 {
+        find_token(snapshot(&config).map_err(storage_http)?, token)
+    } else {
+        None
+    };
     let Some(t) = found else {
         state.guard.fail(address.as_deref(), "routine link");
         return Err(HttpError::new(404, "not found"));
     };
-    if !t.enabled || config.agent(Some(&t.agent)).is_none() {
+    if !active(&t) || config.agent(Some(&t.agent)).is_none() {
         return Err(HttpError::new(409, "this routine is paused"));
     }
     crate::threads::lab::automation::ready_for_link(&state.store).await?;
@@ -1253,41 +1401,39 @@ async fn hook_route(
     }
     let content_type = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let text = body_text(&content_type, &body).map_err(|why| HttpError::new(415, why))?;
-    if !hook_allowed(&t.id, config.triggers.hook_per_minute, py::time_time()) {
-        return Err(HttpError::new(429, "too many calls, try again in a minute"));
-    }
     let event = Event {
         kind: LINK.into(),
         text,
         content_type: tk::head(&content_type, 100).to_string(),
         ..Event::default()
     };
-    let (c, id) = (config.clone(), t.id.clone());
-    let queued = tokio::task::spawn_blocking(move || enqueue(&c, &id, event)).await.map_err(anyhow::Error::from)?;
+    let prior = t.clone();
+    let queued = tokio::task::spawn_blocking(move || enqueue_checked(&config, &prior.id, event, Some(&prior)))
+        .await.map_err(anyhow::Error::from)?;
     match queued {
         Ok(_) => {
             tracing::info!(target: "bipbridge::triggers", agent = %t.agent, trigger = %t.id, "routine link called");
             Ok(web::json_response(202, &json!({"ok": true})))
         }
-        Err(why) => Err(HttpError::new(409, why)),
+        Err(why) => Err(edit_http(409, why)),
     }
 }
 
 // --- the app's routes ----------------------------------------------------------------------------------------------------
 
-fn listed(config: &Config, agent: Option<&str>) -> Vec<Value> {
-    load(config)
+fn listed(config: &Config, agent: Option<&str>) -> io::Result<Vec<Value>> {
+    Ok(snapshot(config)?
         .triggers
         .iter()
         .filter(|t| agent.is_none_or(|a| a == t.agent) && config.agent(Some(&t.agent)).is_some())
         .map(|t| view(config, t))
-        .collect()
+        .collect())
 }
 
 async fn list_route(State(state): State<AppState>, q: QueryMap) -> ApiResult<Response> {
     let config = state.config();
     let agent = web::query_str(&q, "agent", false, Some(200))?.filter(|a| !a.is_empty());
-    Ok(web::ok(json!({"items": listed(&config, agent.as_deref())})))
+    Ok(web::ok(json!({"items": listed(&config, agent.as_deref()).map_err(storage_http)?})))
 }
 
 fn json_body(body: &Bytes) -> Result<Fields, HttpError> {
@@ -1306,7 +1452,7 @@ async fn create_route(
     let made = tokio::task::spawn_blocking(move || create(&c, &agent.name, &fields, "person"))
         .await
         .map_err(anyhow::Error::from)?
-        .map_err(|why| HttpError::new(400, why))?;
+        .map_err(|why| edit_http(400, why))?;
     Ok(web::ok(view(&config, &made)))
 }
 
@@ -1314,21 +1460,16 @@ async fn update_route(State(state): State<AppState>, UrlPath(id): UrlPath<String
     let config = state.config();
     let fields = json_body(&body)?;
     let c = config.clone();
-    let changed = tokio::task::spawn_blocking(move || {
-        if get(&c, &id).is_none() {
-            return Err((404, "no such routine".to_string()));
-        }
-        update(&c, &id, &fields).map_err(|why| (400, why))
-    })
-    .await
-    .map_err(anyhow::Error::from)?
-    .map_err(|(code, why)| HttpError::new(code, why))?;
+    let changed = tokio::task::spawn_blocking(move || update(&c, &id, &fields))
+        .await.map_err(anyhow::Error::from)?.map_err(|why| edit_http(400, why))?;
     Ok(web::ok(view(&config, &changed)))
 }
 
 async fn delete_route(State(state): State<AppState>, UrlPath(id): UrlPath<String>) -> ApiResult<Response> {
     let config = state.config();
-    if !tokio::task::spawn_blocking(move || remove(&config, &id)).await.map_err(anyhow::Error::from)? {
+    if !tokio::task::spawn_blocking(move || try_remove(&config, &id, None))
+        .await.map_err(anyhow::Error::from)?.map_err(storage_http)?
+    {
         return Err(HttpError::new(404, "no such routine"));
     }
     Ok(web::ok(json!({"ok": true})))
@@ -1337,9 +1478,10 @@ async fn delete_route(State(state): State<AppState>, UrlPath(id): UrlPath<String
 async fn rotate_route(State(state): State<AppState>, UrlPath(id): UrlPath<String>) -> ApiResult<Response> {
     let config = state.config();
     let c = config.clone();
-    let t = tokio::task::spawn_blocking(move || rotate(&c, &id))
+    let t = tokio::task::spawn_blocking(move || try_rotate(&c, &id))
         .await
         .map_err(anyhow::Error::from)?
+        .map_err(storage_http)?
         .ok_or_else(|| HttpError::new(404, "no such routine with a link"))?;
     tracing::info!(target: "bipbridge::triggers", agent = %t.agent, trigger = %t.id, "routine link changed");
     Ok(web::ok(view(&config, &t)))
@@ -1351,7 +1493,8 @@ async fn run_route(State(state): State<AppState>, UrlPath(id): UrlPath<String>, 
         .ok()
         .and_then(|v| v.get("text").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_default();
-    let Some(t) = get(&config, &id) else { return Err(HttpError::new(404, "no such routine")) };
+    let t = existing(&config).map_err(storage_http)?.triggers.into_iter().find(|t| t.id == id)
+        .ok_or_else(|| HttpError::new(404, MISSING))?;
     crate::threads::lab::automation::ready(&state.store).await?;
     if replies_watch(&t) {
         // it runs no turn: nothing to try
@@ -1363,12 +1506,10 @@ async fn run_route(State(state): State<AppState>, UrlPath(id): UrlPath<String>, 
         at: py::time_time() - config.triggers.batch_seconds,
         ..Event::default()
     };
-    let c = config.clone();
-    let tid = t.id.clone();
-    tokio::task::spawn_blocking(move || enqueue(&c, &tid, event))
+    tokio::task::spawn_blocking(move || enqueue_checked(&config, &id, event, Some(&t)))
         .await
         .map_err(anyhow::Error::from)?
-        .map_err(|why| HttpError::new(409, why))?;
+        .map_err(|why| edit_http(409, why))?;
     Ok(web::ok(json!({"ok": true})))
 }
 
@@ -1448,9 +1589,13 @@ fn account_named(config: &Config, agent: &str, name: &str) -> Result<String, Str
 /// result and, for a proposal, the card to push.
 pub fn call(config: &Config, agent: &str, arguments: &Dict, asked: bool) -> (Dict, Option<(String, String)>) {
     let action = arg(arguments, "action").to_lowercase();
+    let mine = match snapshot(config) {
+        Ok(s) => s.triggers.into_iter().filter(|t| t.agent == agent).collect::<Vec<_>>(),
+        Err(e) => return (tool_text(&storage_error(e), true), None),
+    };
     match action.as_str() {
         "list" => {
-            let rows: Vec<Value> = of_agent(config, agent)
+            let rows: Vec<Value> = mine
                 .iter()
                 .map(|t| json!({"name": t.name, "kind": t.kind, "state": state_of(t), "when": when_text(crate::names::person_lang(config, Some(agent)), t),
                                 "prompt": tk::head(&t.prompt, 300), "runs": t.runs.len()}))
@@ -1462,11 +1607,15 @@ pub fn call(config: &Config, agent: &str, arguments: &Dict, asked: bool) -> (Dic
         }
         "delete" => {
             let name = arg(arguments, "name").to_lowercase();
-            let found = of_agent(config, agent).into_iter().find(|t| t.name.to_lowercase() == name || t.id == name);
-            match found {
-                Some(t) if remove(config, &t.id) => (tool_text(&format!("« {} » is removed.", t.name), false), None),
-                _ => (tool_text("You have no such routine (list shows them).", true), None),
+            let found = mine.into_iter().find(|t| t.name.to_lowercase() == name || t.id == name);
+            if let Some(t) = found {
+                match try_remove(config, &t.id, Some(agent)) {
+                    Ok(true) => return (tool_text(&format!("« {} » is removed.", t.name), false), None),
+                    Err(e) => return (tool_text(&storage_error(e), true), None),
+                    Ok(false) => {}
+                }
             }
+            (tool_text("You have no such routine (list shows them).", true), None)
         }
         "create" => {
             let kind = arg(arguments, "kind").to_lowercase();
@@ -1484,7 +1633,7 @@ pub fn call(config: &Config, agent: &str, arguments: &Dict, asked: bool) -> (Dic
                 fields.mail =
                     Some(MailFilter { account, from: arg(arguments, "from"), words: arg(arguments, "words") });
             }
-            if of_agent(config, agent).iter().any(|t| t.card.is_some() && !t.enabled && t.name == arg(arguments, "name")) {
+            if mine.iter().any(|t| t.card.is_some() && !t.enabled && t.name == arg(arguments, "name")) {
                 return (tool_text("This routine already waits for your person's OK in the app.", false), None);
             }
             match create_in(config, agent, &fields, "agent", asked) {
@@ -1697,18 +1846,18 @@ mod tests {
         let taken = get(&config, &t.id).unwrap().pending;
         change(&config, |store| store.triggers[0].pending.clear());
         enqueue(&config, &t.id, mail_event("<2@x>", "a")).unwrap(); // came while the run was starting
-        let said = put_back(&config, &t.id, &taken, 0, "the agent refused");
+        let said = put_back(&config, &t, &taken, 0, "the agent refused").unwrap();
         assert_eq!(said, "the agent refused: tried again at the next round");
         let pending = get(&config, &t.id).unwrap().pending;
         assert_eq!(pending.iter().map(|e| (e.message_id.as_str(), e.tries)).collect::<Vec<_>>(), [("<1@x>", 1), ("<2@x>", 0)]);
         // the third failure gives it up, and says so
         let first = vec![pending[0].clone()];
         change(&config, |store| store.triggers[0].pending.remove(0));
-        let again = put_back(&config, &t.id, &first, 0, "no conversation");
+        let again = put_back(&config, &t, &first, 0, "no conversation").unwrap();
         assert!(again.ends_with("tried again at the next round"));
         let first = vec![get(&config, &t.id).unwrap().pending.remove(0)];
         change(&config, |store| store.triggers[0].pending.remove(0));
-        assert_eq!(put_back(&config, &t.id, &first, 0, "no conversation"), "no conversation: 1 not handled after 3 tries");
+        assert_eq!(put_back(&config, &t, &first, 0, "no conversation").unwrap(), "no conversation: 1 not handled after 3 tries");
         assert_eq!(get(&config, &t.id).unwrap().pending.len(), 1);
     }
 
@@ -1741,12 +1890,18 @@ mod tests {
 
     #[test]
     fn hook_rate_per_minute() {
-        let now = 1000.0;
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = config_in(dir.path());
+        c.triggers.hook_per_minute = 3;
+        let f = Fields { name: Some("R".into()), prompt: Some("p".into()), kind: Some(LINK.into()), ..Default::default() };
+        let t = create(&c, "vie", &f, "person").unwrap();
+        let hook = || enqueue(&c, &t.id, Event { kind: LINK.into(), ..Default::default() });
         for _ in 0..3 {
-            assert!(hook_allowed("rate-test", 3, now));
+            assert_eq!(hook(), Ok(true));
         }
-        assert!(!hook_allowed("rate-test", 3, now + 1.0));
-        assert!(hook_allowed("rate-test", 3, now + 61.0));
+        assert_eq!(hook().unwrap_err(), LIMIT);
+        HOOK_CALLS.lock().unwrap().get_mut(&t.id).unwrap()[0] -= 61.0;
+        assert_eq!(hook(), Ok(true));
     }
 
     #[test]
@@ -1812,3 +1967,7 @@ mod tests {
         assert!(turn_text(&theirs, &theirs.pending, 0).contains("Le corps du message"));
     }
 }
+
+#[cfg(test)]
+#[path = "trigger_registry_tests.rs"]
+mod registry_tests;

@@ -158,23 +158,20 @@ fn newest_uid(conn: &mut Connection) -> Result<u64, String> {
     Ok(best)
 }
 
-/// Whether some active e-mail routine of this mailbox wants its new messages.
-pub(crate) fn has_routines(config: &Config, account: &str) -> bool {
-    triggers::load(config)
-        .triggers
-        .iter()
-        .any(|t| t.enabled && t.kind == MAIL && t.mail.as_ref().is_some_and(|m| m.account == account))
-}
-
-/// Whether some active e-mail routine of this mailbox reads its messages' text: a plan's watch reads their headers
-/// only (triggers.rs `headers_only`), so a mailbox watched only for plans has no message read whole.
-pub(crate) fn reads_text(config: &Config, account: &str) -> bool {
-    triggers::load(config).triggers.iter().any(|t| {
-        t.enabled
-            && t.kind == MAIL
-            && t.mail.as_ref().is_some_and(|m| m.account == account)
-            && !triggers::headers_only(t)
-    })
+// Read both decisions from one registry. A failed read cannot authorize
+// advancing the mailbox cursor as if no trigger needed these messages.
+pub(crate) fn mail_scope(config: &Config, account: &str) -> Result<(bool, bool), String> {
+    let store = triggers::snapshot(config).map_err(triggers::storage_error)?;
+    let mut any = false;
+    for t in &store.triggers {
+        if t.enabled && t.kind == MAIL && t.mail.as_ref().is_some_and(|m| m.account == account) {
+            any = true;
+            if !triggers::headers_only(t) {
+                return Ok((true, true));
+            }
+        }
+    }
+    Ok((any, false))
 }
 
 /// What a plan's watch fetches of a new message: these headers, never its text.
@@ -293,8 +290,7 @@ fn session(config: &Config, id: &str, account: &Dict, stop: &AtomicBool, tx: &Un
                 return Ok(());
             }
             // a mailbox watched only for its rules: no message read whole
-            let routines = !uids.is_empty() && has_routines(config, id);
-            let text = routines && reads_text(config, id);
+            let (routines, text) = if uids.is_empty() { (false, false) } else { mail_scope(config, id)? };
             for &uid in &uids {
                 if routines {
                     if let Some(event) = read_one(&mut conn, id, uid, text)? {
@@ -375,7 +371,7 @@ pub fn offer(config: &Config, account: &str, event: &Event) -> usize {
 
 pub(crate) fn offer_checked(config: &Config, account: &str, event: &Event) -> Result<usize, String> {
     let mut queued = 0;
-    for t in triggers::load(config).triggers {
+    for t in triggers::snapshot(config).map_err(triggers::storage_error)?.triggers {
         let Some(filter) = t.mail.as_ref().filter(|m| m.account == account) else { continue };
         if !t.enabled || t.kind != MAIL {
             continue;
@@ -399,7 +395,7 @@ pub(crate) fn offer_checked(config: &Config, account: &str, event: &Event) -> Re
         }
         // a plan's watch keeps the headers only (triggers.rs `headers_only`)
         let kept = if triggers::headers_only(&t) { triggers::headers_of(event) } else { event.clone() };
-        match triggers::enqueue(config, &t.id, kept) {
+        match triggers::enqueue_checked(config, &t.id, kept, Some(&t)) {
             Ok(true) => {
                 queued += 1;
                 tracing::info!(target: "bipbridge::triggers", agent = %t.agent, trigger = %t.id, "e-mail queued for a routine");
