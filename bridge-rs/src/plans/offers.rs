@@ -1467,6 +1467,8 @@ pub enum NotDone {
     Passed,
     /// A fault here (the reminder not saved, the phone's queue not written).
     Mine,
+    /// The reminder is visible, but its durability could not be confirmed.
+    Uncertain,
     /// Its calendar is not given to the agent in writing any more.
     NoAccess,
     /// The calendar did not take it (Google Calendar refused or did not answer).
@@ -1506,6 +1508,12 @@ pub fn done_line(lang: &str, offer: &Offer, person: Tz, outcome: Result<Done, No
             let why = match why {
                 NotDone::Passed => t.why_passed,
                 NotDone::Mine => t.why_mine,
+                NotDone::Uncertain => return Some(match t.lang {
+                    "fr" => "Enregistrement du rappel incertain. Vérifie tes rappels avant de le recréer.",
+                    "de" => "Speichern unbestätigt. Prüfe deine Erinnerungen, bevor du sie erneut anlegst.",
+                    "es" => "No se pudo confirmar el guardado. Revisa tus recordatorios antes de volver a crearlo.",
+                    _ => "Saving the reminder is unconfirmed. Check your reminders before creating it again.",
+                }.into()),
                 NotDone::NoAccess => t.why_no_access,
                 NotDone::Calendar => t.why_calendar,
                 NotDone::Phone => t.why_phone,
@@ -2972,10 +2980,11 @@ fn reminder(config: &Config, offer: &Offer, origin: Option<&str>) -> Result<Stri
             Ok(made.id)
         }
         Err(why) => {
-            tracing::warn!(target: "bipbridge::offers", agent = %offer.agent, offer = %offer.id, why = ?why, "reminder not set");
+            tracing::warn!(target: "bipbridge::offers", agent = %offer.agent, offer = %offer.id, why = ?why, "reminder not confirmed");
             Err(match why {
                 crate::routines::NotAdded::Passed => NotDone::Passed,
                 crate::routines::NotAdded::NotSaved(_) => NotDone::Mine,
+                crate::routines::NotAdded::Uncertain => NotDone::Uncertain,
             })
         }
     }
@@ -3228,11 +3237,13 @@ pub async fn at_moment(state: &AppState, agent: &AgentConfig, r: &crate::routine
                                "moment's offer held by the caps, its plan over by tomorrow: not placed");
                 return Some("offer held: plan over".into());
             };
-            let _ = crate::routines::update(&config, &r.id, |x| {
+            let Ok(Some(_)) = crate::routines::update(&config, &r.id, |x| {
                 x.schedule = crate::routines::Schedule::Once { at: next };
                 x.repeat = Some(1);
                 Ok(())
-            });
+            }) else {
+                return Some("offer held: reschedule unconfirmed".into());
+            };
             tracing::info!(target: "bipbridge::offers", agent = %agent.name, plan = %plan.id, why = %why, next,
                            "moment's offer held by the caps: tomorrow at its time");
             return Some("offer held: tomorrow".into());

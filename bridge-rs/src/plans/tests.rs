@@ -106,7 +106,7 @@ fn moments_keep_their_zone_when_the_person_travels() {
     let config = config_in(dir.path());
     let now = py::time_time();
     let r = crate::routines::create_said(&config, "vie", "x", crate::routines::Schedule::Once { at: now + 3600.0 },
-                                         "Hop.", false, "p1", None, Some(1), now);
+                                         "Hop.", false, "p1", None, Some(1), now).unwrap();
     crate::dates::change(&config, |p| p.routines = "America/New_York".into()).unwrap();
     assert_eq!(crate::routines::get(&config, &r.id).unwrap().next_run, Some(now + 3600.0));
 }
@@ -325,8 +325,8 @@ fn a_moved_event_shifts_the_moments_and_a_cancelled_event_removes_the_plan() {
     let config = config_in(dir.path());
     let now = py::time_time();
     let r = crate::routines::create_said(&config, "vie", "x", crate::routines::Schedule::Once { at: now + 600.0 },
-                                         "Hop.", true, "p1", None, Some(1), now);
-    crate::routines::shift_once(&config, &r.id, 3600.0);
+                                         "Hop.", true, "p1", None, Some(1), now).unwrap();
+    crate::routines::shift_once(&config, &r.id, 3600.0).unwrap();
     let moved = crate::routines::get(&config, &r.id).unwrap();
     assert_eq!(moved.next_run, Some(now + 4200.0));
     assert!(matches!(moved.schedule, crate::routines::Schedule::Once { at } if at == now + 4200.0));

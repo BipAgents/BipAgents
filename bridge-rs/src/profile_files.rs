@@ -374,6 +374,22 @@ fn write_keeping_owner(
     })
 }
 
+/// Only the routine registry requires a confirmed rename. Other writers keep best-effort directory sync.
+pub(crate) fn write_registry(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_impl(path, bytes, 0o600, |_| Ok(()), true)
+}
+
+#[derive(Debug)]
+pub(crate) struct UnconfirmedRename(std::io::Error);
+
+impl std::fmt::Display for UnconfirmedRename {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "registry renamed, durability uncertain (directory sync failed: {})", self.0)
+    }
+}
+
+impl std::error::Error for UnconfirmedRename {}
+
 /// [`write_atomic_with`], `before_rename` run on the temporary file once written and synced (an error: nothing
 /// renamed, the temporary file removed).
 fn write_atomic_then(
@@ -382,6 +398,16 @@ fn write_atomic_then(
     mode: u32,
     before_rename: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
+    write_atomic_impl(path, bytes, mode, before_rename, false)
+}
+
+fn write_atomic_impl(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    before_rename: impl FnOnce(&Path) -> std::io::Result<()>,
+    strict: bool,
+) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let folder = folder_of(path);
@@ -389,22 +415,36 @@ fn write_atomic_then(
     let mut name = std::ffi::OsString::from(".");
     name.push(path.file_name().unwrap_or_default());
     name.push(".bipagents-tmp");
+    // Never truncate an old temporary link to the live registry, or unlink a file we didn't create.
+    if strict {
+        name.push(crate::py::uuid4_hex());
+    }
     let temporary = path.with_file_name(name);
+    let mut created = false;
     let written = (|| {
-        let mut fh =
-            std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(&temporary)?;
+        let mut fh = std::fs::OpenOptions::new()
+            .write(true).create(true).create_new(strict).truncate(true).mode(mode).open(&temporary)?;
+        created = true;
         fh.set_permissions(std::fs::Permissions::from_mode(mode))?; // whatever the umask
         fh.write_all(bytes)?;
+        #[cfg(test)]
+        if strict && FAIL_FILE_SYNC.replace(false) {
+            return Err(std::io::Error::other("injected registry file sync failure"));
+        }
         fh.sync_all()?;
         drop(fh);
         before_rename(&temporary)?;
         std::fs::rename(&temporary, path)
     })();
-    if written.is_err() {
+    if written.is_err() && (!strict || created) {
         let _ = std::fs::remove_file(&temporary);
     }
     written?;
-    let _ = sync_folder(&folder);
+    let synced = sync_folder(&folder);
+    if strict {
+        // Already visible. Never undo, unlink or repeat this write after an unconfirmed rename.
+        synced.map_err(|e| std::io::Error::other(UnconfirmedRename(e)))?;
+    }
     Ok(())
 }
 
@@ -418,6 +458,7 @@ fn sync_folder(folder: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static FAIL_FILE_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static FAIL_FOLDER_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

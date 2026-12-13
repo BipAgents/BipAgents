@@ -2626,8 +2626,10 @@ async fn mcp_call(
         };
         // (owner 10/12: in the person's own chat turn that read no page, no card; anywhere else « La démarrer ? »)
         let page = turn_run.as_deref().is_some_and(|run| state.hub.read_a_page(&agent.name, run));
-        let called =
-            crate::routines::call_in_turn(&state.config(), &agent.name, &arguments, origin.as_deref(), asked, page, turn_run.as_deref());
+        let called = crate::routines::call_for_household(
+            &state.config(), &agent.name, &arguments, origin.as_deref(), asked, page, turn_run.as_deref(),
+            member.as_ref().map(|m| m.household.as_str()),
+        );
         let mut result = called.result;
         if let Some(id) = called.run {
             let state = state.clone();
@@ -2636,13 +2638,6 @@ async fn mcp_call(
         if let Some((routine, done)) = &called.notice {
             // its pause or delete, one line in the Boîte, not pushed (audit PI-6 O3)
             crate::routines::tell_done(&state, &agent, routine, *done, origin.as_deref()).await;
-        }
-        // made or changed in a family member's turn (or its card): hers (her reports for everyone, her health filed),
-        // else nobody's words alone (routines.rs `asker`)
-        match (&called.touched, &member) {
-            (Some((id, made)), Some(m)) => crate::routines::set_by(&state.config(), &agent.name, id, &m.household, *made),
-            (Some((id, _)), None) => crate::routines::drop_asker(&state.config(), &agent.name, id),
-            _ => {}
         }
         if let Some((line, card)) = called.card {
             // its card, made outside the person's own turn (owner 10/12: « Une routine qui vient d'une page doit être

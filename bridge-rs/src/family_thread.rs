@@ -941,16 +941,11 @@ mod tests {
         );
         std::fs::create_dir_all(config.data_dir()).unwrap();
         // the routine tool's call as agent_tools.rs makes it (owner 10/12: made or changed at once, no card): in a
-        // member's own turn (`set_by`), else (`drop_asker`); the routine's id
+        // member's own turn, including ownership in the same registry write.
         let call = |arguments: Value, member: Option<&str>| -> String {
             let Value::Object(arguments) = arguments else { panic!("an object") };
-            let called = routines::call_in_turn(&config, "cuisine", &arguments, None, true, false, None);
-            let (id, made) = called.touched.clone().unwrap_or_else(|| panic!("a routine: {:?}", called.result));
-            match member {
-                Some(household) => routines::set_by(&config, "cuisine", &id, household, made),
-                None => routines::drop_asker(&config, "cuisine", &id),
-            }
-            id
+            let called = routines::call_for_household(&config, "cuisine", &arguments, None, true, false, None, member);
+            called.touched.clone().unwrap_or_else(|| panic!("a routine: {:?}", called.result)).0
         };
         let make = |name: &str, words: &str, member: Option<&str>| {
             call(json!({"action": "create", "name": name, "schedule": "every day at 7:00", "prompt": words}), member);

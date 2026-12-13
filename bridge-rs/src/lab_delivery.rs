@@ -471,7 +471,7 @@ fn bound_routine(
     db: &rusqlite::Connection,
 ) -> Result<Option<RoutineProof>> {
     let id = key.strip_prefix("routine:").and_then(|s| s.split_once(':')).context("invalid work key")?.0;
-    let book = routines::load(&p.config.get());
+    let book = routines::existing(&p.config.get())?;
     let Some(r) = book.routines.iter().find(|r| r.id == id) else { return Ok(None) };
     if !private(p, agent) || p.hub.as_ref().and_then(|h| h.brake_said(&agent.name, run)).is_some()
         || r.agent != agent.name || !r.enabled || r.muted || r.awaits_start || r.by.is_some() || r.asker.is_some()
@@ -1016,7 +1016,7 @@ pub(crate) async fn reconcile_routine(
     p: &Pipeline, agent: &AgentConfig, id: &str, failed: Option<&super::Ran>,
 ) -> Result<()> {
     let cfg = p.config.get();
-    let mut book = routines::load(&cfg);
+    let mut book = routines::existing(&cfg)?;
     let Some(a) = book.attempts.remove(id) else {
         ensure!(failed.is_none(), "missing failed routine attempt");
         return Ok(());

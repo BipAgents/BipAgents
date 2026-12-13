@@ -285,6 +285,11 @@ pub fn change<T>(config: &Config, f: impl FnOnce(&mut Store) -> T) -> T {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = load(config);
     let out = f(&mut store);
+    save_held(config, store);
+    out
+}
+
+fn save_held(config: &Config, mut store: Store) {
     let now = py::time_time();
     store.declined.retain(|d| now - d.at < DECLINED_DAYS * 86400.0);
     store.made.retain(|m| now - m.at < 2.0 * 86400.0);
@@ -293,7 +298,6 @@ pub fn change<T>(config: &Config, f: impl FnOnce(&mut Store) -> T) -> T {
     if let Err(e) = crate::profile_files::write_atomic_with(&file, body.as_bytes(), 0o600) {
         tracing::warn!(file = %file.display(), error = %e, "plans not saved");
     }
-    out
 }
 
 pub fn get(config: &Config, id: &str) -> Option<Plan> {
@@ -1772,9 +1776,10 @@ pub async fn approve(state: &AppState, agent: &AgentConfig, id: &str, choice: &s
     skip.extend(untimed.iter().map(|(id, _)| id.clone()));
     let (c, name, plan_id, kept_skip) = (config.clone(), agent.name.clone(), id.to_string(), skip.clone());
     let answered =
-        tokio::task::spawn_blocking(move || answer(&c, &name, &plan_id, yes, &kept_skip, &origin, py::time_time()))
+        tokio::task::spawn_blocking(move || try_answer(&c, &name, &plan_id, yes, &kept_skip, &origin, py::time_time()))
             .await
-            .map_err(anyhow::Error::from)?;
+            .map_err(anyhow::Error::from)?
+            .map_err(crate::routines::storage_http)?;
     match answered {
         Some(Answer::Set { kept, of, passed, watch }) => {
             // what the card announced and couldn't be set up: one line each, no model
@@ -1801,26 +1806,39 @@ pub async fn approve(state: &AppState, agent: &AgentConfig, id: &str, choice: &s
 /// The answer kept: « Prévoir » makes the routines (and the trigger) and sets the plan; « Non merci » forgets it, its
 /// title's print kept.
 pub fn answer(config: &Config, agent: &str, id: &str, yes: bool, skip: &[String], origin: &str, now: f64) -> Option<Answer> {
-    let taken = change(config, |store| {
-        let at = store.plans.iter().position(|p| p.agent == agent && p.id == id && p.state == WAITING)?;
+    try_answer(config, agent, id, yes, skip, origin, now).ok().flatten()
+}
+
+fn try_answer(
+    config: &Config, agent: &str, id: &str, yes: bool, skip: &[String], origin: &str, now: f64,
+) -> std::io::Result<Option<Answer>> {
+    // Serialize competing answers. Prepare all the moments in a single registry write before
+    // accepting the plan or installing its watch. A failure leaves the waiting card alone.
+    let (plan, offered, kept, passed) = {
+        let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = load(config);
+        let Some(at) = store.plans.iter().position(|p| p.agent == agent && p.id == id && p.state == WAITING) else {
+            return Ok(None);
+        };
         if !yes {
             let plan = store.plans.remove(at);
             store.declined.push(Print { agent: plan.agent.clone(), print: print_of(&plan.agent, &plan.title), at: now });
-            return Some(Some(plan));
+            save_held(config, store);
+            drop(guard);
+            offers::withdraw_plan(config, &plan.id);
+            tracing::info!(target: "bipbridge::plans", agent, plan = id, "plan declined");
+            return Ok(Some(Answer::Declined));
         }
         let plan = &mut store.plans[at];
-        plan.state = SET.into();
         plan.origin = origin.to_string();
-        Some(Some(plan.clone()))
-    })?;
-    let plan = taken?;
-    if !yes {
-        // its offers shown on its card go with it (plans/offers.rs)
-        offers::withdraw_plan(config, &plan.id);
-        tracing::info!(target: "bipbridge::plans", agent, plan = id, "plan declined");
-        return Some(Answer::Declined);
-    }
-    let (made, kept, passed) = set_up(config, &plan, skip, now);
+        let (ids, offered, kept, passed) = set_up(config, plan, skip, now)?;
+        plan.state = SET.into();
+        plan.routines = ids;
+        let accepted = plan.clone();
+        save_held(config, store);
+        (accepted, offered, kept, passed)
+    };
+    let trigger = (!plan.watch.is_empty()).then(|| watch_trigger(config, &plan)).flatten();
     let of = plan.moments.len();
     let ends = match &plan.repeat {
         Some(r) => first_midnight(r, crate::routines::zone(config)) + f64::from(r.weeks) * 7.0 * 86400.0 + END_AFTER_SECONDS,
@@ -1828,27 +1846,24 @@ pub fn answer(config: &Config, agent: &str, id: &str, yes: bool, skip: &[String]
     };
     change(config, |store| {
         if let Some(p) = store.plans.iter_mut().find(|p| p.id == plan.id) {
-            p.routines = made.0.clone();
-            p.trigger = made.1.clone();
+            p.trigger = trigger.clone();
             p.ends = ends;
-            for (moment, routine) in &made.2 {
+            for (moment, routine) in &offered {
                 if let Some(m) = p.moments.iter_mut().find(|m| &m.id == moment) {
                     m.routine = Some(routine.clone());
                 }
             }
         }
     });
-    let watch = (!plan.watch.is_empty()).then_some(made.1.is_some());
+    let watch = (!plan.watch.is_empty()).then_some(trigger.is_some());
     tracing::info!(target: "bipbridge::plans", agent, plan = id, kept, passed, ?watch, "plan set");
-    Some(Answer::Set { kept, of, passed, watch })
+    Ok(Some(Answer::Set { kept, of, passed, watch }))
 }
 
-/// The routines, the trigger and the moments that offer (their moment and routine ids) of a plan set up.
-type SetUp = (Vec<String>, Option<String>, Vec<(String, String)>);
+/// Routine ids, links for moments that offer, and the counts kept and passed.
+type SetUp = (Vec<String>, Vec<(String, String)>, usize, usize);
 
-/// « Prévoir »: each moment kept a routine (a habit, its routines on a clock), the watch its trigger. ((routines,
-/// trigger, moments that offer), kept, passed)
-fn set_up(config: &Config, plan: &Plan, skip: &[String], now: f64) -> (SetUp, usize, usize) {
+fn set_up(config: &Config, plan: &Plan, skip: &[String], now: f64) -> std::io::Result<SetUp> {
     let mut routines = Vec::new();
     let mut offered = Vec::new();
     let (mut kept, mut passed) = (0, 0);
@@ -1861,19 +1876,19 @@ fn set_up(config: &Config, plan: &Plan, skip: &[String], now: f64) -> (SetUp, us
         if let Some(r) = &plan.repeat {
             let after = first_midnight(r, crate::routines::zone(config)).max(now) - 1.0;
             for (expr, runs) in habit_schedules(r, approx_shift(&plan.id)) {
-                let made = crate::routines::create_said(
+                let made = crate::routines::said(
                     config,
                     &plan.agent,
                     &name,
                     crate::routines::Schedule::Cron { expr },
                     &m.say,
                     m.urgent,
-                    &plan.id,
+                    Some(&plan.id),
                     origin,
                     Some(runs),
                     after,
                 );
-                routines.push(made.id);
+                routines.push(made);
             }
             kept += 1;
             continue;
@@ -1885,14 +1900,14 @@ fn set_up(config: &Config, plan: &Plan, skip: &[String], now: f64) -> (SetUp, us
         // a moment that offers: its routine carries its line on the card, its card placed at its time
         // (plans/offers.rs `at_moment`), never a turn
         let words = if m.offer.is_some() { &m.what } else { &m.say };
-        let made = crate::routines::create_said(
+        let made = crate::routines::said(
             config,
             &plan.agent,
             &name,
             crate::routines::Schedule::Once { at: m.at },
             words,
             m.urgent,
-            &plan.id,
+            Some(&plan.id),
             origin,
             Some(1),
             now,
@@ -1900,11 +1915,12 @@ fn set_up(config: &Config, plan: &Plan, skip: &[String], now: f64) -> (SetUp, us
         if m.offer.is_some() {
             offered.push((m.id.clone(), made.id.clone()));
         }
-        routines.push(made.id);
+        routines.push(made);
         kept += 1;
     }
-    let trigger = (!plan.watch.is_empty()).then(|| watch_trigger(config, plan)).flatten();
-    ((routines, trigger, offered), kept, passed)
+    let ids = routines.iter().map(|r| r.id.clone()).collect();
+    crate::routines::insert_plan(config, &plan.id, routines)?;
+    Ok((ids, offered, kept, passed))
 }
 
 /// The senders' e-mails watched: an e-mail trigger on their domains, on at once (the person said « Prévoir »).
@@ -1939,15 +1955,19 @@ fn watch_trigger(config: &Config, plan: &Plan) -> Option<String> {
 
 /// A plan gone, however (its event cancelled, its end, « Initiative » off): its routines, its trigger and its offers
 /// still waiting with it (review R5), counted for nothing.
-fn remove(config: &Config, plan: &Plan) {
-    offers::withdraw_plan(config, &plan.id);
-    for id in &plan.routines {
-        crate::routines::delete(config, id);
+fn remove(config: &Config, plan: &Plan) -> bool {
+    if !plan.routines.is_empty() && crate::routines::change(config, |book| {
+        book.routines.retain(|r| !plan.routines.contains(&r.id));
+        book.attempts.retain(|id, _| !plan.routines.contains(id));
+    }).is_err() {
+        return false;
     }
+    offers::withdraw_plan(config, &plan.id);
     if let Some(t) = &plan.trigger {
         crate::triggers::remove(config, t);
     }
     change(config, |store| store.plans.retain(|p| p.id != plan.id));
+    true
 }
 
 // -- what it watches, and its end --------------------------------------------------------------------------------------
@@ -2069,7 +2089,8 @@ async fn tell(state: &AppState, plan: &Plan, text: String) {
 }
 
 /// The plan's moments moved by `delta` (its routines with them), its event's start now `start`.
-fn shift(config: &Config, plan: &Plan, start: f64, delta: f64) {
+fn shift(config: &Config, plan: &Plan, start: f64, delta: f64) -> std::io::Result<()> {
+    crate::routines::shift_moments(config, &plan.routines, delta)?;
     change(config, |store| {
         if let Some(p) = store.plans.iter_mut().find(|p| p.id == plan.id) {
             for m in p.moments.iter_mut() {
@@ -2086,9 +2107,7 @@ fn shift(config: &Config, plan: &Plan, start: f64, delta: f64) {
             }
         }
     });
-    for id in &plan.routines {
-        crate::routines::shift_once(config, id, delta);
-    }
+    Ok(())
 }
 
 /// One look: plans at their end, cards whose moments all passed, the phone events moved or cancelled.
@@ -2112,17 +2131,23 @@ pub async fn tick(state: &AppState) {
         let withdrawn = plan.state == WAITING && !crate::agent_proactive::proposes(&config, &plan.agent);
         // A plan can outlive its nominal end during maintenance. Keep
         // approved moments through their last pending occurrence.
-        if over && crate::threads::lab::enabled() && plan.routines.iter().any(|id| {
-            crate::routines::is_running(id) || crate::routines::get(&config, id).is_some_and(|r| {
-                crate::routines::due(&r, now) || crate::routines::retry_due(&r, now)
-            })
-        }) {
-            continue;
+        if over && crate::threads::lab::enabled() && !plan.routines.is_empty() {
+            let Ok(book) = crate::routines::existing(&config) else { continue };
+            if plan.routines.iter().any(|id| {
+                crate::routines::is_running(id) || book.attempts.contains_key(id)
+                    || book.routines.iter().find(|r| &r.id == id).is_some_and(|r| {
+                        crate::routines::due(r, now) || crate::routines::retry_due(r, now)
+                    })
+            }) {
+                continue;
+            }
         }
         if over || lapsed || withdrawn {
-            tracing::info!(target: "bipbridge::plans", agent = %plan.agent, plan = %plan.id, over, lapsed, withdrawn,
-                           "plan gone");
-            remove(&config, plan);
+            if remove(&config, plan) {
+                tracing::info!(target: "bipbridge::plans", agent = %plan.agent, plan = %plan.id, over, lapsed, withdrawn,
+                               "plan gone");
+            }
+            // Also exclude failed removals from calendar actions during this tick.
             gone.push(plan.id.clone());
         }
     }
@@ -2158,14 +2183,14 @@ async fn apply_news(state: &AppState, plan: &Plan, news: EventNews, person: Tz) 
     match news {
         EventNews::Same => {}
         EventNews::Moved { start, delta } => {
-            shift(&config, plan, start, delta);
+            if shift(&config, plan, start, delta).is_err() { return }
             tracing::info!(target: "bipbridge::plans", plan = %plan.id, delta, "plan's event moved");
             if plan.state == SET {
                 tell(state, plan, moved_line(lang, &plan.title, start, person)).await;
             }
         }
         EventNews::Cancelled => {
-            remove(&config, plan);
+            if !remove(&config, plan) { return }
             tracing::info!(target: "bipbridge::plans", plan = %plan.id, "plan's event cancelled");
             if plan.state == SET {
                 tell(state, plan, cancelled_line(lang, &plan.title)).await;
