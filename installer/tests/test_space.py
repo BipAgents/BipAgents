@@ -1,6 +1,7 @@
 """Offline space enable and rollback with a simulated user manager and bridge.
 Only previously active producers resume, and only if the directory switch is safe."""
 import json
+import sqlite3
 import subprocess
 from pathlib import Path
 
@@ -384,7 +385,7 @@ def _encrypted(m):
 
 
 @pytest.mark.parametrize("failure", ["stop", "bridge", "partial", "none"])
-def test_rollback_uses_the_same_barrier_and_will_not_resume_a_partial_switch(manager, failure, capsys):
+def test_rollback_is_refused_before_the_barrier_even_with_a_legacy_bridge(manager, failure, capsys):
     m = manager
     root = _encrypted(m)
     m.add(TIMER)
@@ -397,28 +398,90 @@ def test_rollback_uses_the_same_barrier_and_will_not_resume_a_partial_switch(man
         m.hook = lambda op, names: subprocess.CompletedProcess([], 1, "", "") if op == "stop" else None
     if failure == "bridge":
         m.bridge_code = 1
-
-    def copying():
-        assert not m.units[PROJECT] and not m.units[BRIDGE] and not m.units[TIMER]
-        assert m.units["bipagents-space-open.service"]
-        if failure == "partial":
-            (root / "rollback" / "state").rename(m.base / "state")
-            raise OSError("interrupted")
-
     if failure == "partial":
         (root / "rollback" / "state").mkdir()
-    m.at_copy = copying
-    assert space.main(["rollback"]) == int(failure != "none")
-    assert len(m.migrations) == int(failure != "stop")
-    assert gate.exists() == (failure != "none") and personal.exists()
-    assert m.units["bipagents-space-open.service"]
-    if failure == "partial":
-        assert not m.units[BRIDGE] and not m.units[TIMER]
-        assert list(space.units_dir().glob("*.d/" + HOLD))
-        assert "blocked" in capsys.readouterr().out
-    else:
-        assert m.units == before
-        assert not list(space.units_dir().glob("*.d/" + HOLD))
+        (root / "open" / space.MARKER).unlink()
+        (root / "locked.json").write_text("{}")
+    assert space.main(["rollback"]) == 1
+    assert m.calls == [] and m.units == before
+    assert gate.exists() and personal.exists() and (root / "rollback").is_dir()
+    assert not list(space.units_dir().glob("*.d/" + HOLD))
+    assert "rollback refused" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("case", ["same-size", "added", "deleted", "wal", "closed", "ambiguous", "invalid"])
+def test_late_rollback_leaves_current_and_kept_data_intact(manager, case):
+    m = manager
+    root = _encrypted(m)
+    old = root / "rollback" / "memory"
+    old.write_bytes(b"past")
+    current = root / "open" / "memory"
+    current.write_bytes(old.read_bytes())
+    (root / "cipher").mkdir()
+    (root / "cipher" / "block").write_bytes(b"ciphertext")
+    (root / "share").write_bytes(b"test share")
+    link = m.base / ".hermes"
+    link.symlink_to(root / "open")
+    if case == "same-size":
+        current.write_bytes(b"live")
+    elif case == "added":
+        (root / "open" / "new").write_bytes(b"new")
+    elif case == "deleted":
+        current.unlink()
+    elif case == "closed":
+        (root / "open").rename(root / "cipher" / "store")
+        (root / "open").mkdir()
+        (root / "locked.json").write_text("{}")
+    elif case == "ambiguous":
+        (root / "space.json").write_text('{"enabled":true,"rollback":"elsewhere"}')
+    elif case == "invalid":
+        (root / "space.json").write_text("{")
+
+    def snapshot():
+        return {p: p.read_bytes() if p.is_file() else None for p in root.rglob("*")}
+
+    writer = None
+    try:
+        if case == "wal":
+            writer = sqlite3.connect(root / "open" / "bridge.db")
+            assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+            writer.executescript("CREATE TABLE notes(body TEXT); INSERT INTO notes VALUES ('new');")
+            assert (root / "open" / "bridge.db-wal").stat().st_size > 0
+        before = snapshot()
+        assert space.main(["rollback"]) == 1
+        assert space._migrate("rollback", m.run, m.said.append) == 1
+        assert m.calls == []
+        assert link.readlink() == root / "open" and snapshot() == before
+        if writer is not None:
+            assert writer.execute("SELECT body FROM notes").fetchall() == [("new",)]
+    finally:
+        if writer is not None:
+            writer.close()
+
+
+@pytest.mark.parametrize("left", ["cipher", "share", "locked.json", "rollback", "open/" + space.MARKER])
+def test_failed_undo_keeps_writers_blocked_even_if_settings_are_off(manager, left):
+    m = manager
+
+    def interrupted():
+        root = m.base / space.SPACE
+        (root / "space.json").write_text('{"enabled":false}')
+        (root / "open" / space.MARKER).unlink()
+        (root / left).symlink_to(root / "missing")
+        raise OSError("undo failed")
+
+    m.at_copy = interrupted
+    assert m.encrypt() == 1
+    assert not m.units[BRIDGE] and not m.units[GATEWAY]
+    assert list(space.units_dir().glob("*.d/" + HOLD))
+    assert "blocked" in m.said[-1]
+
+
+def test_keep_is_explicit_and_never_promises_a_restore(manager):
+    m = manager
+    assert space.encrypt(None, keep_rollback=True, runner=m.run, say=m.said.append) == 0
+    assert "--keep-rollback" in m.migrations[0]
+    assert "Rollback is disabled" in m.said[-1] and "finish" in m.said[-1]
 
 
 @pytest.mark.parametrize("case", ["already-on", "coexist", "custom", "unreadable", "personal-rollback"])
