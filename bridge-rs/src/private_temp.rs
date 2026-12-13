@@ -334,11 +334,12 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "requires installer Python environment and an isolated loopback"]
     fn restored_roots_reopen_and_rollback() {
-        struct Synthetic;
+        struct Synthetic(std::sync::atomic::AtomicBool);
         #[async_trait::async_trait]
         impl space::ShareSource for Synthetic {
             async fn share(&self) -> Result<zeroize::Zeroizing<Vec<u8>>, space::ShareError> {
-                Ok(zeroize::Zeroizing::new(vec![7; 32]))
+                let first = self.0.swap(false, std::sync::atomic::Ordering::SeqCst);
+                Ok(zeroize::Zeroizing::new(vec![if first { 9 } else { 7 }; 32]))
             }
         }
 
@@ -379,7 +380,19 @@ pub(crate) mod tests {
             tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
                 let dir = data.join("space");
                 let fake = space::FakeMounter;
-                space::enable(&options, &dir, &Synthetic, &fake, &exec).await.unwrap();
+                // First fail the reopen inside enable. This is the only safe restore window.
+                let source = Synthetic(std::sync::atomic::AtomicBool::new(true));
+                let error = space::enable(&options, &dir, &source, &fake, &exec).await.unwrap_err();
+                assert!(format!("{error:#}").contains("encryption undone"));
+                assert_eq!(fs::read_to_string(&config).unwrap(), original);
+                let stale = Place::new(dir.join("open/data"), &dir);
+                assert!(Folder::upload(&stale).is_err() && Folder::page(&stale).is_err());
+                let plain = Place::of(&load());
+                assert_eq!(plain.data, data);
+                assert!(Folder::upload(&plain).unwrap().is_none());
+                python("from pathlib import Path\nfrom bipinstall import backup\nassert backup._check_staging(Path.home(), backup.STAGE) is None");
+
+                space::enable(&options, &dir, &source, &fake, &exec).await.unwrap();
                 let mut s = space::Space::load(&dir).unwrap().unwrap();
                 let service = fs::read(dir.join("keyservice.json")).unwrap();
                 python(r#"from pathlib import Path
@@ -392,7 +405,7 @@ restore_from(layout(base.parent / "source", "custom.db"), base)"#);
                 space::lock(&s, &fake, &exec).await.unwrap();
                 assert!(Folder::upload(&before).is_err() && Folder::page(&before).is_err());
                 assert!(!config.exists());
-                space::unlock(&s, &Synthetic, &fake).await.unwrap();
+                space::unlock(&s, &source, &fake).await.unwrap();
                 s.clear_locked(); // as in the unlock command
                 let restored = load();
                 assert_eq!(Path::new(&restored.outbox.db_path), before.data.join("custom.db"));
@@ -409,13 +422,14 @@ restore_from(layout(base.parent / "source", "custom.db"), base)"#);
                 check(Place::of(&restored));
                 python("from pathlib import Path\nfrom bipinstall import backup\nassert backup.back_to_fresh(Path.home())");
                 check(Place::of(&load()));
-                space::rollback(&mut s, &fake, &exec).await.unwrap();
-                assert_eq!(fs::read_to_string(config).unwrap(), original);
-                assert!(Folder::upload(&before).is_err() && Folder::page(&before).is_err());
-                let plain = Place::of(&crate::config::load_config(Some(&options.config_path)).unwrap());
-                assert_eq!(plain.data, data);
-                assert!(Folder::upload(&plain).unwrap().is_none());
-                python("from pathlib import Path\nfrom bipinstall import backup\nassert backup._check_staging(Path.home(), backup.STAGE) is None");
+                let fresh = fs::read(&config).unwrap();
+                assert!(space::rollback(&mut s, &fake, &exec).await.is_err());
+                assert_eq!(fs::read(&config).unwrap(), fresh);
+                assert_eq!(fs::read_to_string(s.rollback_dir().join("config/bridge.toml")).unwrap(), original);
+                assert!(s.settings.enabled && s.is_open());
+                assert_eq!(Place::of(&load()), before);
+                assert!(Folder::upload(&before).unwrap().is_some());
+                python("from pathlib import Path\nfrom bipinstall import backup\nassert backup._check_staging(Path.home(), backup.STAGE) is not None");
             });
         });
     }

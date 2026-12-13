@@ -6,7 +6,7 @@ another provider). After a reboot the bridge fetches it and opens the folder by 
 it (a drop-in each: `ConditionPathExists` on the open folder's marker) and the bridge starts them once it is open.
 
     bipagents encrypt [--yes] [--keep-rollback] [--allow-other]     encrypt now (the agents stop for a minute or so)
-    bipagents encrypt status | unlock | lock | rollback | finish    the bridge's `space` command
+    bipagents encrypt status | unlock | lock | finish    the bridge's `space` command
 
 The key service: --key-service URL (or $BIPAGENTS_KEYS_URL) and this place's own key-service token
 ($BIPAGENTS_KEYS_TOKEN, else keys.json's); a server of the offer has both from its setup (keys.json: the address,
@@ -156,7 +156,7 @@ def _manager(runner, *args: str) -> str:
     return result.stdout
 
 
-def _inventory(runner, *, encrypted: bool) -> List[str]:
+def _inventory(runner) -> List[str]:
     # Also look at loaded units: generated services and even a deleted unit file
     # can still be running. Never pass a pattern to stop/start.
     found = {BRIDGE, *gated_units()}
@@ -174,9 +174,7 @@ def _inventory(runner, *, encrypted: bool) -> List[str]:
             raise MigrationError("cannot read the user service inventory")
         name = fields[0]
         if name == MOUNTER:
-            if not encrypted or _manager(runner, "show", "--property=Transient", name).strip() != "Transient=yes":
-                raise MigrationError(f"unexpected mount service: {name}")
-            continue
+            raise MigrationError(f"unexpected mount service: {name}")
         if name in TIMERS or any(fnmatchcase(name, pattern) for pattern in GATED):
             found.add(name)
     for name in found:
@@ -288,71 +286,58 @@ def _settings(root: Path) -> dict:
     return settings
 
 
-def _originals(root: Path) -> set:
-    """Rollback renames whole entries from these two directories. A failed
-    rollback may already have moved some of them, even with enabled still true."""
-    kept = root / "rollback"
-    if kept.is_symlink() or (kept / "data").is_symlink():
-        raise MigrationError("unsafe rollback directory")
-    entries = set(kept.iterdir())
-    if kept / "data" in entries:
-        entries.update((kept / "data").iterdir())
-    return entries
+ROLLBACK_REFUSED = ("Space rollback refused. The originals may be stale. "
+                    "Restoring them could lose new files or bring back deleted data.")
+
+
+def _migration_leftovers(root: Path) -> bool:
+    # Do not mistake a dangling link or a failed stat for a clean undo.
+    for path in (root / "rollback", root / "cipher", root / "share", root / "locked.json", root / "open" / MARKER):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        return True
+    return False
 
 
 def _migrate(action: str, runner, say, keys=None, keep_rollback=False, allow_other=False) -> int:
-    """Run enable or rollback under a verified stop, preserving the initial active set."""
+    """Only enable can undo its own switch, while the verified stop still holds."""
+    if action != "enable":
+        say(ui.sad(ROLLBACK_REFUSED))
+        return 1
     from .vault_keys import space_dir
     root = space_dir()
     config = home() / ".config/bipagents/bridge.toml"
-    enable = action == "enable"
     holds, gates, resume = [], [], []
     attempted = completed = False
     errors = []
     try:
         settings = _settings(root)
-        if settings["enabled"] == enable:
-            raise MigrationError(f"space already {'encrypted' if enable else 'unencrypted'}")
-        kept = root / "rollback"
-        if enable:
-            if kept.exists() or (root / "cipher").exists():
-                raise MigrationError("check the previous space migration before retrying")
-        else:
-            if settings.get("rollback") != str(kept):
-                raise MigrationError("no managed rollback available")
-            originals = _originals(root)
-        units = _inventory(runner, encrypted=not enable)
+        if settings["enabled"]:
+            raise MigrationError("space already encrypted")
+        if settings.get("rollback") is not None or _migration_leftovers(root):
+            raise MigrationError("check the previous space migration before retrying")
+        units = _inventory(runner)
         gated = [u for u in units if u != BRIDGE and u not in TIMERS]
-        if not enable and (not isinstance(settings.get("units"), list)
-                           or any(u not in started_units(gated) for u in settings["units"])):
-            raise MigrationError("unknown service in saved space settings")
         active = [u for u in units if _active(runner, u)]
         command = bridge_command() + ["space", action, "--config", str(config)]
-        if enable:
-            for unit in started_units(active):
-                command += ["--unit", unit]
-            if keep_rollback:
-                command.append("--keep-rollback")
-            if allow_other:
-                command.append("--allow-other")
+        for unit in started_units(active):
+            command += ["--unit", unit]
+        if keep_rollback:
+            command.append("--keep-rollback")
+        if allow_other:
+            command.append("--allow-other")
 
         # The marker is present *during* the copy. A second, always false
         # condition blocks starts through both the copy and the reopen check.
         for unit in units:
             _add_guard(unit, HOLD, "[Unit]\nConditionPathExists=!/\n", holds)
-        if enable:
-            write_drop_ins(gated, root, created=gates)
-        else:
-            for unit in gated:
-                path = units_dir() / f"{unit}.d" / DROP_IN
-                if path.parent.is_symlink() or path.is_symlink():
-                    raise MigrationError(f"unsafe service gate: {path}")
-                if path.is_file() and path.read_text() == drop_in(root):
-                    gates.append(path)
+        write_drop_ins(gated, root, created=gates)
         _manager(runner, "daemon-reload")
         changed = []
         for unit in units:
-            running = _active(runner, unit, held=True, gated=enable and unit in gated)
+            running = _active(runner, unit, held=True, gated=unit in gated)
             if running != (unit in active):
                 changed.append(unit)
                 if not running:
@@ -365,9 +350,9 @@ def _migrate(action: str, runner, say, keys=None, keep_rollback=False, allow_oth
                 resume.extend(group)
                 _manager(runner, "stop", *group)
         for unit in units:
-            if _active(runner, unit, held=True, gated=enable and unit in gated):
+            if _active(runner, unit, held=True, gated=unit in gated):
                 raise MigrationError(f"service still running: {unit}")
-        if (_inventory(runner, encrypted=not enable) != units or _personal(config)
+        if (_inventory(runner) != units or _personal(config)
                 or _settings(root) != settings):
             raise MigrationError("service inventory or space configuration changed")
 
@@ -376,36 +361,31 @@ def _migrate(action: str, runner, say, keys=None, keep_rollback=False, allow_oth
         if result.returncode:
             # Its diagnostic may claim an undo even when the undo itself failed.
             raise MigrationError(f"bridge {action} failed (exit {result.returncode})")
-        expected = "on" if enable else "off"
         reply = json.loads(result.stdout)
-        if (not isinstance(reply, dict) or reply.get("state") != expected or _settings(root)["enabled"] != enable
-                or (enable and not (root / "open" / MARKER).is_file())):
+        if (not isinstance(reply, dict) or reply.get("state") != "on" or not _settings(root)["enabled"]
+                or not (root / "open" / MARKER).is_file()):
             raise MigrationError(f"bridge did not confirm {action}")
         completed = True
     except (MigrationError, OSError, ValueError, subprocess.SubprocessError) as exc:
         errors.append(str(exc))
     finally:
-        if holds or (enable and gates):
+        if holds or gates:
             # Rust's own undo can fail. Don't resume writers on a partial switch.
             uncertain = False
             if attempted and not completed:
                 try:
-                    uncertain = (_settings(root)["enabled"] == enable or
-                                 (kept.exists() if enable else _originals(root) != originals))
+                    after = _settings(root)
+                    uncertain = after["enabled"] or after.get("rollback") is not None or _migration_leftovers(root)
                 except (MigrationError, OSError, ValueError):
                     uncertain = True
             if uncertain:
                 errors.append(f"check space and services before removing {HOLD}, writers left blocked")
             else:
-                # Undo only gates we created, or remove verified gates on rollback success.
-                remove = gates if (enable and not completed) or (not enable and completed) else []
-                errors.extend(_release(holds + remove, runner, resume, units))
+                errors.extend(_release(holds + ([] if completed else gates), runner, resume, units))
     if errors:
         message = f"Space {action} completed, service recovery failed" if completed else f"Space {action} failed"
         say(ui.sad(message + ": " + "; ".join(errors)))
         return 1
-    if not enable:
-        say(result.stdout.strip())
     return 0
 
 
@@ -427,8 +407,8 @@ def encrypt(url: Optional[str], keep_rollback: bool = False, allow_other: bool =
         return 1
     say(ui.done("Your space is encrypted."))
     if keep_rollback:
-        say(ui.note("The unencrypted copy is kept: `bipagents encrypt finish` deletes it, "
-                    "`bipagents encrypt rollback` puts it back."))
+        say(ui.note("The unencrypted originals are kept. Rollback is disabled. "
+                    "After verification, `bipagents encrypt finish` deletes the originals."))
     return 0
 
 
@@ -438,9 +418,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     if argv and argv[0] in ("status", "unlock", "lock", "rollback", "finish"):
         action = argv[0]
         if action == "rollback":
-            if _personal(home() / ".config/bipagents/bridge.toml"):
-                print(ui.sad("Cannot verify a managed Hermes home for space rollback."))
-                return 1
             return _migrate(action, run, print)
         result = run(bridge_command() + ["space", action, "--config", str(home() / ".config" / "bipagents" / "bridge.toml")],
                      env={"BRIDGE_CONFIG": str(home() / ".config" / "bipagents" / "bridge.toml")})
@@ -452,12 +429,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--key-service", help="the key service's address (default: from the offer's setup)")
     parser.add_argument("--yes", action="store_true", help="no question")
     parser.add_argument("--keep-rollback", action="store_true",
-                        help="keep the unencrypted copy until `bipagents encrypt finish`")
+                        help="keep unencrypted originals until `bipagents encrypt finish` (rollback disabled)")
     parser.add_argument("--allow-other", action="store_true",
                         help="let the agents' browser containers (other user ids) read the open folder "
                              "(needs user_allow_other in /etc/fuse.conf)")
     args = parser.parse_args(argv)
     print(EXPLAIN)
+    if args.keep_rollback:
+        print(ui.note("This will retain unencrypted originals. Rollback is disabled."))
     if not args.yes:
         answer = input("\nEncrypt now? [y/N] ").strip().lower()
         if answer not in ("y", "yes", "o", "oui"):

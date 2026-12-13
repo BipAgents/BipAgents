@@ -26,6 +26,7 @@
 //!
 //!     bipbridge space status | enable | unlock | lock | rollback | finish     (`bipagents encrypt` runs these)
 
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -121,7 +122,7 @@ pub struct Settings {
     pub door: Door,
     pub items: Vec<Item>,
     pub data: Option<DataMove>,
-    /// The unencrypted originals, kept until the first unlock worked (`space enable` checks it at once).
+    /// Location of retained plaintext originals. Never authorizes a later restore.
     pub rollback: Option<String>,
     pub enabled_at: f64,
 }
@@ -494,7 +495,7 @@ impl Mounter for Gocryptfs {
     async fn unmount(&self, mount: &Path) -> Result<()> {
         let program = which("fusermount3").or_else(|| which("fusermount")).unwrap_or_else(|| "fusermount3".into());
         let output = tokio::process::Command::new(&program).arg("-u").arg(mount).output().await?;
-        if !output.status.success() && mount.join(MARKER).exists() {
+        if !output.status.success() {
             bail!("can't close the folder (still in use?): {}", tail(&output));
         }
         Ok(())
@@ -554,7 +555,7 @@ pub async fn unlock(space: &Space, source: &dyn ShareSource, mounter: &dyn Mount
     std::fs::create_dir_all(space.mount())?;
     mounter.mount(&space.cipher(), &space.mount(), &pass, space.settings.allow_other).await?;
     if !space.is_open() {
-        let _ = mounter.unmount(&space.mount()).await;
+        mounter.unmount(&space.mount()).await.context("missing marker and failed to close the folder")?;
         bail!("the folder opened without its marker");
     }
     Ok(())
@@ -593,7 +594,7 @@ pub async fn stop_units(space: &Space, exec: &Exec) -> Result<()> {
     exec(args).await
 }
 
-/// The agents' services stopped, the folder closed (`space lock`; also before a rollback).
+/// The agents' services stopped, the folder closed (`space lock`).
 pub async fn lock(space: &Space, mounter: &dyn Mounter, exec: &Exec) -> Result<()> {
     stop_units(space, exec).await?;
     if space.is_open() {
@@ -1072,59 +1073,113 @@ fn symlink(target: &Path, link: &Path) -> Result<()> {
     std::os::unix::fs::symlink(target, link).with_context(|| format!("can't link {}", link.display()))
 }
 
-/// Puts the originals back from `rollback/` (links removed, the folder closed): the space as before `enable`.
-pub async fn rollback(space: &mut Space, mounter: &dyn Mounter, exec: &Exec) -> Result<()> {
-    let Some(kept) = space.settings.rollback.clone() else { bail!("no unencrypted copy is kept: nothing to put back") };
-    let kept = PathBuf::from(kept);
-    let _ = stop_units(space, exec).await;
-    for item in &space.settings.items {
-        let path = Path::new(&item.path);
-        let original = kept.join(&item.name);
-        if !original.exists() {
-            continue;
-        }
-        if std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
-            std::fs::remove_file(path)?;
-        }
-        std::fs::rename(&original, path)?;
+const ROLLBACK_REFUSED: &str =
+    "rollback refused: the originals may be stale; restoring them could lose new files or bring back deleted data";
+
+/// Compatibility entry point. Even a freshly loaded, closed space cannot prove that no writer has resumed.
+pub async fn rollback(_space: &mut Space, _mounter: &dyn Mounter, _exec: &Exec) -> Result<()> {
+    bail!("{ROLLBACK_REFUSED}")
+}
+
+/// Only the running enable owns this list. Never reconstruct it from space.json or a directory scan.
+struct Moved {
+    path: PathBuf,
+    saved: PathBuf,
+    identity: (u64, u64),
+    link: Option<PathBuf>,
+}
+
+fn set_aside(moved: &mut Vec<Moved>, path: &Path, saved: PathBuf, target: &Path) -> Result<()> {
+    let original = std::fs::symlink_metadata(path)?;
+    std::fs::rename(path, &saved)?;
+    moved.push(Moved { path: path.to_owned(), saved, identity: (original.dev(), original.ino()), link: None });
+    if original.is_dir() {
+        symlink(target, path)?;
+        moved.last_mut().unwrap().link = Some(target.to_owned());
     }
-    if let Some(data) = &space.settings.data {
-        for entry in &data.entries {
-            let path = Path::new(&data.old).join(entry);
-            let original = kept.join("data").join(entry);
-            if !original.exists() && std::fs::symlink_metadata(&original).is_err() {
-                continue;
-            }
-            if std::fs::symlink_metadata(&path).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
-                std::fs::remove_file(&path)?;
-            }
-            std::fs::rename(&original, &path)?;
-        }
+    Ok(())
+}
+
+fn require_closed(space: &Space) -> Result<()> {
+    if mount_point_active(&space.mount()) || std::fs::read_dir(space.mount())?.next().is_some() {
+        bail!("cannot confirm that the folder closed");
     }
+    Ok(())
+}
+
+fn remove_cipher(space: &Space) -> Result<()> {
+    require_closed(space)?;
+    std::fs::remove_dir_all(space.cipher())?;
+    std::fs::remove_file(space.dir.join("share"))?;
+    Ok(())
+}
+
+/// The caller still holds the migration guards. Check every moved path before restoring the first one.
+async fn undo_switch(space: &mut Space, moved: &[Moved], mounter: &dyn Mounter, exec: &Exec) -> Result<()> {
+    stop_units(space, exec).await.context("could not stop services for rollback")?;
     if space.is_open() {
         mounter.unmount(&space.mount()).await?;
     }
-    let _ = std::fs::remove_dir_all(&kept);
-    let _ = std::fs::remove_dir_all(space.cipher());
-    let _ = std::fs::remove_file(space.dir.join("share"));
+    require_closed(space)?;
+    for entry in moved {
+        let saved =
+            std::fs::symlink_metadata(&entry.saved).with_context(|| format!("missing {}", entry.saved.display()))?;
+        if (saved.dev(), saved.ino()) != entry.identity {
+            bail!("original replaced at {}", entry.saved.display());
+        }
+        if let Some(target) = &entry.link {
+            if std::fs::read_link(&entry.path)? != *target {
+                bail!("unexpected link at {}", entry.path.display());
+            }
+        } else {
+            match std::fs::symlink_metadata(&entry.path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+                Ok(_) => bail!("refusing to overwrite {}", entry.path.display()),
+            }
+        }
+    }
+    for entry in moved.iter().rev() {
+        if entry.link.is_some() {
+            std::fs::remove_file(&entry.path)?;
+        }
+        std::fs::rename(&entry.saved, &entry.path)?;
+    }
+    // Never recursively discard an unexpected original, even after a partial switch.
+    let kept = space.rollback_dir();
+    match std::fs::remove_dir(kept.join("data")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    std::fs::remove_dir(kept)?;
     space.settings.enabled = false;
     space.settings.rollback = None;
-    space.clear_locked();
     space.save()?;
-    Ok(())
+    remove_cipher(space)
+}
+
+fn enable_error(cause: anyhow::Error, undo: Result<()>) -> anyhow::Error {
+    match undo {
+        Ok(()) => cause.context("encryption undone, original paths restored"),
+        Err(e) => cause.context(format!("rollback failed: {e:#}. Keep writers stopped and inspect the space")),
+    }
 }
 
 /// The unencrypted originals deleted (`space finish`). Deleted, not wiped: on an SSD or a provider's volume, their
 /// blocks may stay readable until overwritten (the design note says so).
 pub fn finish(space: &mut Space) -> Result<()> {
-    if let Some(kept) = space.settings.rollback.take() {
-        std::fs::remove_dir_all(&kept).or_else(|e| {
+    if let Some(kept) = &space.settings.rollback {
+        if !space.settings.enabled || Path::new(kept) != space.rollback_dir() {
+            bail!("unexpected location or state for retained originals");
+        }
+        std::fs::remove_dir_all(space.rollback_dir()).or_else(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 Ok(())
             } else {
                 Err(e)
             }
         })?;
+        space.settings.rollback = None;
         space.save()?;
     }
     Ok(())
@@ -1134,7 +1189,7 @@ pub fn finish(space: &mut Space) -> Result<()> {
 /// the other share from the key service (the place enrolled), this server's made, the folder made and opened, each
 /// folder copied in and checked, the originals set aside and replaced by links, the config pointed inside; then the
 /// folder closed and opened again from scratch (the key service asked again) before the originals are deleted.
-/// Any failure before the end puts everything back as it was.
+/// Only switch and verification failures can trigger an automatic restore, before returning to the caller.
 pub async fn enable(
     opts: &EnableOptions,
     dir: &Path,
@@ -1145,6 +1200,9 @@ pub async fn enable(
     if let Some(existing) = Space::load(dir)? {
         if existing.settings.enabled {
             bail!("this space is already encrypted");
+        }
+        if existing.settings.rollback.is_some() {
+            bail!("inspect the previous space migration before retrying");
         }
     }
     mounter.check()?;
@@ -1191,8 +1249,14 @@ pub async fn enable(
     space.settings.backend = opts.backend.clone();
     space.settings.allow_other = opts.allow_other;
     space.settings.units = opts.units.clone();
-    if space.cipher().exists() || space.rollback_dir().exists() {
-        bail!("{} holds a cipher or rollback folder from an earlier try: look at it, then remove it", dir.display());
+    for path in
+        [space.cipher(), space.rollback_dir(), dir.join("share"), dir.join("locked.json"), space.mount().join(MARKER)]
+    {
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+            Ok(_) => bail!("inspect {} from an earlier migration before retrying", path.display()),
+        }
     }
     let service_share = source.share().await.map_err(|e| anyhow!("{e}"))?;
     let server_share = new_share();
@@ -1204,22 +1268,16 @@ pub async fn enable(
     // 1. The folder, empty, opened.
     py::makedirs(&space.cipher().to_string_lossy(), 0o700)?;
     std::fs::create_dir_all(space.mount())?;
-    let undo_cipher = |space: &Space| {
-        let _ = std::fs::remove_dir_all(space.cipher());
-        let _ = std::fs::remove_file(space.dir.join("share"));
-    };
     if let Err(e) = mounter.init(&space.cipher(), &pass).await {
-        undo_cipher(&space);
-        return Err(e);
+        return Err(enable_error(e, remove_cipher(&space)));
     }
     if let Err(e) = mounter.mount(&space.cipher(), &space.mount(), &pass, opts.allow_other).await {
-        undo_cipher(&space);
-        return Err(e);
+        return Err(enable_error(e, remove_cipher(&space)));
     }
-    std::fs::write(space.mount().join(MARKER), b"BipAgents: this folder is the encrypted space, open.\n")?;
 
     // 2. Copies, checked.
     let copied = async {
+        std::fs::write(space.mount().join(MARKER), b"BipAgents: this folder is the encrypted space, open.\n")?;
         for item in &items {
             copy_tree(Path::new(&item.path), &space.mount().join(&item.name)).await?;
             let (a, b) = (tally(Path::new(&item.path)), tally(&space.mount().join(&item.name)));
@@ -1250,34 +1308,29 @@ pub async fn enable(
     }
     .await;
     if let Err(e) = copied {
-        let _ = mounter.unmount(&space.mount()).await;
-        undo_cipher(&space);
-        return Err(e);
+        let undo = mounter.unmount(&space.mount()).await.and_then(|_| remove_cipher(&space));
+        return Err(enable_error(e, undo));
     }
 
     // 3. The switch: originals aside, links in their place, the config pointed inside.
     let kept = space.rollback_dir();
-    py::makedirs(&kept.to_string_lossy(), 0o700)?;
+    std::fs::DirBuilder::new().mode(0o700).create(&kept)?;
     space.settings.items = items.clone();
     space.settings.data = data.clone();
     space.settings.rollback = Some(kept.to_string_lossy().into());
     space.settings.enabled = true;
     space.settings.enabled_at = now();
-    space.save()?;
+    let mut moved = Vec::new();
     let switched = async {
+        space.save()?;
         for item in &items {
-            std::fs::rename(&item.path, kept.join(&item.name))?;
-            symlink(&space.mount().join(&item.name), Path::new(&item.path))?;
+            set_aside(&mut moved, Path::new(&item.path), kept.join(&item.name), &space.mount().join(&item.name))?;
         }
         if let Some(d) = &data {
-            std::fs::create_dir_all(kept.join("data"))?;
+            std::fs::create_dir(kept.join("data"))?;
             for entry in &d.entries {
                 let path = Path::new(&d.old).join(entry);
-                let is_dir = std::fs::symlink_metadata(&path).map(|m| m.is_dir()).unwrap_or(false);
-                std::fs::rename(&path, kept.join("data").join(entry))?;
-                if is_dir {
-                    symlink(&space.mount().join("data").join(entry), &path)?;
-                }
+                set_aside(&mut moved, &path, kept.join("data").join(entry), &space.mount().join("data").join(entry))?;
             }
             let config_file = Path::new(&py::expand(&opts.config_path)).to_path_buf();
             std::fs::metadata(&config_file)?;
@@ -1307,8 +1360,7 @@ pub async fn enable(
     }
     .await;
     if let Err(e) = switched {
-        let _ = rollback(&mut space, mounter, exec).await;
-        return Err(e.context("encryption undone, everything is as before"));
+        return Err(enable_error(e, undo_switch(&mut space, &moved, mounter, exec).await));
     }
 
     // 4. Closed, then opened again from scratch: the key service and this server's share give the same key.
@@ -1359,8 +1411,7 @@ pub async fn enable(
     }
     .await;
     if let Err(e) = checked {
-        let _ = rollback(&mut space, mounter, exec).await;
-        return Err(e.context("encryption undone, everything is as before"));
+        return Err(enable_error(e, undo_switch(&mut space, &moved, mounter, exec).await));
     }
     if !opts.keep_rollback {
         finish(&mut space)?;
@@ -1391,7 +1442,7 @@ const USAGE: &str = "usage: bipbridge space {status|enable|unlock|lock|rollback|
              $BIPAGENTS_KEYS_SIGNATURE (never on the command line)
   unlock     open it now (the key service asked) and start its services
   lock       stop its services and close it
-  rollback   put the unencrypted originals back (only while they are kept: --keep-rollback)
+  rollback   refused after enable, even with --keep-rollback (retains plaintext for inspection only)
   finish     delete the unencrypted originals now
 ";
 
@@ -1484,12 +1535,7 @@ pub fn cli(argv: &[String]) -> i32 {
                 lock(&space, mounter(&space.settings.backend)?.as_ref(), &systemctl()).await?;
                 Ok(space.status())
             }
-            "rollback" => {
-                let mut space = Space::load(&dir)?.ok_or_else(|| anyhow!("this space is not encrypted"))?;
-                let backend = space.settings.backend.clone();
-                rollback(&mut space, mounter(&backend)?.as_ref(), &systemctl()).await?;
-                Ok(space.status())
-            }
+            "rollback" => bail!("{ROLLBACK_REFUSED}"),
             "finish" => {
                 let mut space = Space::load(&dir)?.ok_or_else(|| anyhow!("this space is not encrypted"))?;
                 finish(&mut space)?;
