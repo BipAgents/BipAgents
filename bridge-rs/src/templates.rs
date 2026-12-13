@@ -957,7 +957,7 @@ pub async fn import(state: &AppState, body: &Value) -> ApiResult<Value> {
             routines_out.push(json!({"job": r.id, "name": r.name, "display": crate::routines::shown_in(&words, r, zone),
                                      "on": false}));
         }
-        crate::routines::change(&config, |b| b.routines.extend(made));
+        crate::routines::insert(&config, made).map_err(crate::routines::storage_http)?;
         let _ = remember_routines(&config, &agent.name, &ids);
     }
 
@@ -1116,7 +1116,7 @@ async fn routine_switch(
         r.enabled = on;
         Ok(())
     })
-    .map_err(|e| HttpError::new(422, e))?
+    .map_err(crate::routines::edit_http)?
     .is_some();
     crate::routines::withdraw(&config, dropped);
     if !found {

@@ -1609,9 +1609,10 @@ pub(crate) async fn routine_card(state: &AppState, agent: &AgentConfig, id: &str
         return Err(HttpError::new(422, "choice: once or deny"));
     }
     let (config, name, id, given) = (state.config(), agent.name.clone(), id.to_string(), choice.clone());
-    let answered = tokio::task::spawn_blocking(move || crate::routines::answer(&config, &name, &id, &given))
+    let answered = tokio::task::spawn_blocking(move || crate::routines::try_answer(&config, &name, &id, &given))
         .await
-        .map_err(anyhow::Error::from)?;
+        .map_err(anyhow::Error::from)?
+        .map_err(crate::routines::storage_http)?;
     if let Some(r) = answered.as_ref().filter(|r| crate::routines::lapsed(r)) {
         // a one-time routine started after its time: not run, one line in the Boîte (O-5)
         crate::routines::tell_done(state, agent, r, crate::routines::Done::Lapsed, None).await;

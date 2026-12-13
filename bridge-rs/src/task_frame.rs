@@ -1006,8 +1006,12 @@ pub struct Settled {
 /// The person answered card `fix_id` of `agent` (`yes`: « Réparer » / « Garder »): its task changed as the answer says;
 /// None: no such card. « Réparer »'s turn is the caller's (`approve`).
 pub fn settle(config: &Config, agent: &str, fix_id: &str, yes: bool) -> Option<Settled> {
+    try_settle(config, agent, fix_id, yes).ok().flatten()
+}
+
+fn settle_routine(config: &Config, agent: &str, fix_id: &str, yes: bool) -> std::io::Result<Option<Settled>> {
     let (zone, now) = (routines::zone(config), py::time_time());
-    let shared = routines::change(config, |b| {
+    routines::change(config, |b| {
         // the common card of an agent whose AI didn't answer: its routines on again (« Réessayer »), or left paused
         let mut first = None;
         for r in b
@@ -1026,12 +1030,9 @@ pub fn settle(config: &Config, agent: &str, fix_id: &str, yes: bool) -> Option<S
             }
             first.get_or_insert_with(|| r.id.clone());
         }
-        first.map(|id| Settled { task: Task::Routine, id, variant: AI.into(), yes })
-    });
-    if shared.is_some() {
-        return shared;
-    }
-    let found = routines::change(config, |b| {
+        if let Some(id) = first {
+            return Some(Settled { task: Task::Routine, id, variant: AI.into(), yes });
+        }
         let r = b.routines.iter_mut().find(|r| r.agent == agent && r.frame.fix.as_ref().is_some_and(|f| f.id == fix_id))?;
         let fix = r.frame.fix.take()?;
         match (fix.variant.as_str(), yes) {
@@ -1051,11 +1052,17 @@ pub fn settle(config: &Config, agent: &str, fix_id: &str, yes: bool) -> Option<S
             }
         }
         Some(Settled { task: Task::Routine, id: r.id.clone(), variant: fix.variant, yes })
-    });
-    if found.is_some() {
-        return found;
+    })
+}
+
+fn try_settle(config: &Config, agent: &str, fix_id: &str, yes: bool) -> std::io::Result<Option<Settled>> {
+    // Watchers can exist before the first routine. Never create an empty registry for them.
+    if routines::try_load(config)?.is_some() {
+        if let Some(found) = settle_routine(config, agent, fix_id, yes)? {
+            return Ok(Some(found));
+        }
     }
-    connectors::change(config, |store| {
+    Ok(connectors::change(config, |store| {
         let conn = store.agents.get_mut(agent)?.iter_mut().find(|c| c.frame.fix.as_ref().is_some_and(|f| f.id == fix_id))?;
         let fix = conn.frame.fix.take()?;
         match (fix.variant.as_str(), yes) {
@@ -1084,7 +1091,7 @@ pub fn settle(config: &Config, agent: &str, fix_id: &str, yes: bool) -> Option<S
     .or_else(|| {
         crate::plans::sources::settle_keep(config, agent, fix_id, yes)
             .map(|account| Settled { task: Task::Watcher, id: account, variant: KEEP.into(), yes })
-    })
+    }))
 }
 
 /// `POST /v1/approve` for a card `bip-fix-<id>`: « Réparer » / « Garder » (once, repair, keep; session and always mean
@@ -1100,7 +1107,8 @@ pub async fn approve(state: &AppState, agent: &AgentConfig, id: &str, choice: &s
         return Err(HttpError::new(422, "choice: once or deny"));
     }
     let (config, name, fix) = (state.config(), agent.name.clone(), id.to_string());
-    let settled = tokio::task::spawn_blocking(move || settle(&config, &name, &fix, yes)).await.map_err(anyhow::Error::from)?;
+    let settled = tokio::task::spawn_blocking(move || try_settle(&config, &name, &fix, yes))
+        .await.map_err(anyhow::Error::from)?.map_err(routines::storage_http)?;
     let Some(settled) = settled else { return Err(HttpError::new(404, "no such request (answered already?)")) };
     tracing::info!(target: "bipbridge::task_frame", agent = %agent.name, task = settled.task.key(), id = %settled.id,
                    variant = %settled.variant, yes, "task frame card answered");
@@ -1256,9 +1264,10 @@ pub fn due(config: &Config, now: f64) -> Vec<Due> {
                 || routine_overdue(r, now) != Overdue::Wait)
     });
     if routine_work {
-        let mut gone: Vec<Routine> = Vec::new();
-        let mut withdrawn: Vec<String> = Vec::new();
-        routines::change(config, |b| {
+        let saved = routines::change(config, |b| {
+            let mut gone: Vec<Routine> = Vec::new();
+            let mut withdrawn: Vec<String> = Vec::new();
+            let mut out = Vec::new();
             for r in b.routines.iter_mut().filter(|r| !routines::is_running(&r.id)) {
                 if crate::threads::lab::enabled() && b.attempts.contains_key(&r.id) {
                     continue; // even the final occurrence may still have a receipt to settle
@@ -1297,8 +1306,6 @@ pub fn due(config: &Config, now: f64) -> Vec<Due> {
                         withdrawn.extend(r.frame.fix.take().map(|f| f.id));
                         (r.frame.until, r.frame.default_end, r.frame.keep_asked, r.frame.reminded) =
                             (None, false, false, false);
-                        tracing::info!(target: "bipbridge::task_frame", agent = %r.agent, routine = %r.id,
-                                       "default end unanswered twice: on until its person stops it");
                     }
                 }
                 if routine_asks_keep(r, now) {
@@ -1309,7 +1316,11 @@ pub fn due(config: &Config, now: f64) -> Vec<Due> {
                 }
             }
             b.routines.retain(|r| !gone.iter().any(|g| g.id == r.id));
+            (gone, withdrawn, out)
         });
+        // Discard staged notices and withdrawals on any error, including an unconfirmed rename.
+        let (gone, mut withdrawn, notices) = saved.unwrap_or_default();
+        out.extend(notices);
         for r in &gone {
             // its cards with it
             withdrawn.extend(r.frame.fix.as_ref().map(|f| f.id.clone()));

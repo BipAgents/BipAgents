@@ -106,7 +106,7 @@ fn moments_keep_their_zone_when_the_person_travels() {
     let config = config_in(dir.path());
     let now = py::time_time();
     let r = crate::routines::create_said(&config, "vie", "x", crate::routines::Schedule::Once { at: now + 3600.0 },
-                                         "Hop.", false, "p1", None, Some(1), now);
+                                         "Hop.", false, "p1", None, Some(1), now).unwrap();
     crate::dates::change(&config, |p| p.routines = "America/New_York".into()).unwrap();
     assert_eq!(crate::routines::get(&config, &r.id).unwrap().next_run, Some(now + 3600.0));
 }
@@ -255,6 +255,33 @@ fn a_plan_is_one_card_and_nothing_runs_before_yes() {
 }
 
 #[test]
+fn registry_failure_keeps_the_plan_waiting_and_does_not_duplicate_visible_moments() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(dir.path());
+    let now = py::time_time();
+    let mut plan = lisbon().plan;
+    for (i, m) in plan.moments.iter_mut().enumerate() {
+        m.at = now + 3600.0 * (i as f64 + 1.0);
+    }
+    change(&config, |s| s.plans.push(plan.clone()));
+    let waiting = get(&config, &plan.id).unwrap();
+    let file = dir.path().join("routines.json");
+    std::fs::write(&file, "{").unwrap();
+    let accept = || try_answer(&config, "vie", &plan.id, true, &[], "api_s", now);
+    assert!(accept().is_err());
+    assert_eq!(get(&config, &plan.id).unwrap(), waiting);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{");
+    std::fs::remove_file(&file).unwrap();
+    crate::profile_files::FAIL_FOLDER_SYNC.set(true);
+    assert!(accept().is_err());
+    assert_eq!(get(&config, &plan.id).unwrap(), waiting);
+    let visible = crate::routines::existing(&config).unwrap().routines;
+    assert_eq!(visible.len(), plan.moments.len());
+    assert!(accept().is_err());
+    assert_eq!(crate::routines::existing(&config).unwrap().routines, visible);
+}
+
+#[test]
 fn yes_makes_once_routines_and_none_calls_the_model() {
     let dir = tempfile::tempdir().unwrap();
     let config = config_in(dir.path());
@@ -325,8 +352,8 @@ fn a_moved_event_shifts_the_moments_and_a_cancelled_event_removes_the_plan() {
     let config = config_in(dir.path());
     let now = py::time_time();
     let r = crate::routines::create_said(&config, "vie", "x", crate::routines::Schedule::Once { at: now + 600.0 },
-                                         "Hop.", true, "p1", None, Some(1), now);
-    crate::routines::shift_once(&config, &r.id, 3600.0);
+                                         "Hop.", true, "p1", None, Some(1), now).unwrap();
+    crate::routines::shift_once(&config, &r.id, 3600.0).unwrap();
     let moved = crate::routines::get(&config, &r.id).unwrap();
     assert_eq!(moved.next_run, Some(now + 4200.0));
     assert!(matches!(moved.schedule, crate::routines::Schedule::Once { at } if at == now + 4200.0));

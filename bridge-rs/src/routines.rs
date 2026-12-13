@@ -43,6 +43,7 @@
 //!
 //! No Python counterpart.
 
+use std::io;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
@@ -135,7 +136,7 @@ pub struct Routine {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
     /// The family member whose own words made it (her household): set only by its creation card made in her own turn
-    /// (`set_card_by`), cleared for good as soon as anyone else proposes a change or a resume for it (another member,
+    /// (`call_for_household`), cleared for good as soon as anyone else proposes a change or a resume for it (another member,
     /// its creator, the agent on its own) or its creator edits its words. Unlike `by` (whose cards they are, which can
     /// move), only this says whose health its runs note (family_thread::routine_member; review of
     /// carnet-health-file-apart, 05/12): none, the health is not filed.
@@ -201,9 +202,8 @@ fn yes() -> bool {
     true
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Book {
-    #[serde(default)]
     pub routines: Vec<Routine>,
     #[serde(default)]
     pub migrated: Vec<String>,
@@ -229,13 +229,62 @@ fn path(config: &Config) -> std::path::PathBuf {
     std::path::Path::new(&config.data_dir()).join("routines.json")
 }
 
-pub fn load(config: &Config) -> Book {
-    let mut book: Book =
-        std::fs::read_to_string(path(config)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+#[cfg(test)]
+thread_local! {
+    static FAIL_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_ENCODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DIET_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn read_registry(file: &std::path::Path) -> std::io::Result<String> {
+    #[cfg(test)]
+    if FAIL_READ.replace(false) {
+        return Err(std::io::Error::other("injected registry read failure"));
+    }
+    std::fs::read_to_string(file)
+}
+
+fn encode_registry(book: &Book) -> serde_json::Result<String> {
+    #[cfg(test)]
+    if FAIL_ENCODE.replace(false) {
+        return Err(serde_json::Error::io(std::io::Error::other("injected serialization failure")));
+    }
+    serde_json::to_string_pretty(book)
+}
+
+/// Only a missing directory entry can mean first use. A dangling link, a non-file or a
+/// failed read (even NotFound after metadata succeeded) is never an empty registry.
+pub(crate) fn try_load(config: &Config) -> io::Result<Option<Book>> {
+    let file = path(config);
+    match std::fs::symlink_metadata(&file) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(m) if !m.is_file() => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid registry file")),
+        Ok(_) => {}
+    }
+    let text = read_registry(&file)?;
+    // Serde also accepts positional arrays for structs. The registry must be an object with routines.
+    if !text.trim_start().starts_with('{') {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid registry document"));
+    }
+    let mut book: Book = serde_json::from_str(&text)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     for r in book.routines.iter_mut().filter(|r| !r.notify) {
         (r.muted, r.notify) = (true, true);
     }
-    book
+    Ok(Some(book))
+}
+
+/// Legacy read-only projections have no error channel. Never use this fallback for a write or receipt.
+pub fn load(config: &Config) -> Book {
+    try_load(config).unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "routine registry unavailable");
+        None
+    }).unwrap_or_default()
+}
+
+pub(crate) fn existing(config: &Config) -> io::Result<Book> {
+    try_load(config)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing routine registry"))
 }
 
 /// Whether `session` is a hidden routine session of `agent`: Hermes cron / local routine ids
@@ -250,19 +299,11 @@ pub(crate) fn is_routine_session(config: &Config, agent: &str, session: &str) ->
     if session.starts_with("cron_") || session.starts_with("local-") {
         return true;
     }
-    let file = path(config);
-    let raw = match std::fs::read_to_string(&file) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+    let book = match try_load(config) {
+        Ok(Some(book)) => book,
+        Ok(None) => return false,
         Err(err) => {
-            tracing::warn!(file = %file.display(), error = %err, "routines.json unreadable: treating session as routine");
-            return true;
-        }
-    };
-    let book: Book = match serde_json::from_str(&raw) {
-        Ok(book) => book,
-        Err(err) => {
-            tracing::warn!(file = %file.display(), error = %err, "routines.json corrupt: treating session as routine");
+            tracing::warn!(error = %err, "routines.json unavailable: treating session as routine");
             return true;
         }
     };
@@ -277,43 +318,94 @@ pub fn enabled(config: &Config, agent: &str) -> bool {
 
 /// The 1.1 tile's switches, dropped once (tool_access.rs `at_start`): whether there were any.
 pub fn forget_switches(config: &Config) -> bool {
-    if load(config).off.is_empty() {
+    if !matches!(try_load(config), Ok(Some(b)) if !b.off.is_empty()) {
         return false;
     }
-    change(config, |b| b.off.clear()); // (`off` is never written again)
-    true
+    change(config, |b| !std::mem::take(&mut b.off).is_empty()).unwrap_or(false)
 }
 
-/// Read, change, write (0600), under one lock. An agent that gets its first routine, or loses its last one, gets
-/// `routine_schedule` in view or back behind the search (`in_view`, tool_diet.rs).
-pub fn change<T>(config: &Config, f: impl FnOnce(&mut Book) -> T) -> T {
-    let (out, saved) = change_saved(config, f);
-    if let Err(e) = saved {
-        tracing::warn!(file = %path(config).display(), error = %e, "routines not saved");
+const UNAVAILABLE: &str = "Routine storage unavailable. Check the registry before trying again.";
+const UNCERTAIN: &str = "Routine change visible, durability uncertain. Check the registry and do not repeat the action.";
+
+/// True when the replacement is visible but the rename may not survive a crash.
+/// Never reapply the closure or restore a previous snapshot in response.
+pub fn unconfirmed_rename(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|cause| cause.is::<crate::profile_files::UnconfirmedRename>())
+}
+
+fn storage_error(e: io::Error) -> String {
+    if unconfirmed_rename(&e) {
+        UNCERTAIN.into()
+    } else {
+        UNAVAILABLE.into()
     }
-    out
 }
 
-/// `change`, with whether the book was saved: what the person is told is done must be (plans/offers.rs: « ✓ Rappel
-/// mis »).
-pub fn try_change<T>(config: &Config, f: impl FnOnce(&mut Book) -> T) -> std::io::Result<T> {
-    let (out, saved) = change_saved(config, f);
-    saved.map(|()| out)
+pub(crate) fn storage_http(e: io::Error) -> HttpError {
+    HttpError::new(503, storage_error(e))
 }
 
-fn change_saved<T>(config: &Config, f: impl FnOnce(&mut Book) -> T) -> (T, std::io::Result<()>) {
-    let (out, saved, flipped) = {
+pub(crate) fn edit_http(message: String) -> HttpError {
+    let status = if message == UNAVAILABLE || message == UNCERTAIN { 503 } else { 422 };
+    HttpError::new(status, message)
+}
+
+/// Modify an existing registry. The closure must only stage data, never perform external effects.
+/// Its result is released only after the rename has been confirmed, or for an unchanged book.
+pub fn change<T>(config: &Config, f: impl FnOnce(&mut Book) -> T) -> io::Result<T> {
+    change_saved(config, false, f)
+}
+
+pub use self::change as try_change;
+
+/// Only real insertions and the first migration may initialize a missing registry.
+pub(crate) fn insert(config: &Config, routines: Vec<Routine>) -> io::Result<()> {
+    if routines.is_empty() {
+        return Ok(());
+    }
+    change_saved(config, true, |b| b.routines.extend(routines))
+}
+
+/// A previous unconfirmed rename may have left these moments visible and the plan waiting.
+/// Do not create a second batch on another answer.
+pub(crate) fn insert_plan(config: &Config, plan: &str, routines: Vec<Routine>) -> io::Result<()> {
+    if routines.is_empty() {
+        return Ok(());
+    }
+    change_saved(config, true, |b| {
+        if b.routines.iter().any(|r| r.plan.as_deref() == Some(plan)) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "plan routines already present"));
+        }
+        b.routines.extend(routines);
+        Ok(())
+    })?
+}
+
+fn change_saved<T>(config: &Config, create: bool, f: impl FnOnce(&mut Book) -> T) -> io::Result<T> {
+    let result = (|| -> io::Result<(T, Vec<String>)> {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut book = load(config);
-        let before = with_routines(&book);
+        let before = match try_load(config)? {
+            Some(book) => book,
+            None if create => Book::default(),
+            None => return Err(io::Error::new(io::ErrorKind::NotFound, "missing routine registry")),
+        };
+        let mut book = before.clone();
         let out = f(&mut book);
-        let body = serde_json::to_string_pretty(&book).unwrap_or_default();
-        let saved = crate::profile_files::write_atomic_with(&path(config), body.as_bytes(), 0o600);
-        let after = with_routines(&book);
-        (out, saved, before.symmetric_difference(&after).cloned().collect::<Vec<_>>())
-    };
-    follow_diet(config, flipped);
-    (out, saved)
+        if book == before {
+            return Ok((out, Vec::new()));
+        }
+        let body = encode_registry(&book).map_err(io::Error::other)?;
+        crate::profile_files::write_registry(&path(config), body.as_bytes())?;
+        let flipped = with_routines(&before).symmetric_difference(&with_routines(&book)).cloned().collect();
+        Ok((out, flipped))
+    })();
+    let (out, flipped) = result.inspect_err(|e| {
+        tracing::warn!(file = %path(config).display(), error = %e, "routine change unconfirmed");
+    })?;
+    if !flipped.is_empty() {
+        follow_diet(config, flipped);
+    }
+    Ok(out)
 }
 
 /// The agents with a routine of their own (not a plan's moment): `routine_schedule` in their view
@@ -338,6 +430,8 @@ pub fn in_view(config: &Config, agent: &str) -> bool {
 /// an agent whose Hermes profile this bridge serves (`shares::profile_dir`, as tool_diet.rs `current`): never a folder
 /// guessed under `~/.hermes` (review: a test's agent named like a real one).
 fn follow_diet(config: &Config, names: Vec<String>) {
+    #[cfg(test)]
+    DIET_CALLS.set(DIET_CALLS.get() + 1);
     let agents: Vec<AgentConfig> = names
         .iter()
         .filter_map(|n| config.agent(Some(n.as_str())).cloned())
@@ -711,6 +805,22 @@ pub fn create_framed(
     by: Maker,
     ask: &Ask,
 ) -> Result<Routine, String> {
+    let routine = build_framed(config, agent, name, schedule, prompt, origin, by, ask)?;
+    insert(config, vec![routine.clone()]).map_err(storage_error)?;
+    Ok(routine)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_framed(
+    config: &Config,
+    agent: &str,
+    name: &str,
+    schedule: &str,
+    prompt: &str,
+    origin: Option<&str>,
+    by: Maker,
+    ask: &Ask,
+) -> Result<Routine, String> {
     let (name, prompt) = (name.trim(), prompt.trim());
     if prompt.is_empty() {
         return Err("a routine needs what to do (its prompt)".into());
@@ -766,7 +876,6 @@ pub fn create_framed(
         }
     }
     routine.next_run = if waits { None } else { first };
-    change(config, |b| b.routines.push(routine.clone()));
     Ok(routine)
 }
 
@@ -834,10 +943,10 @@ pub fn create_said(
     origin: Option<&str>,
     repeat: Option<u32>,
     after: f64,
-) -> Routine {
+) -> io::Result<Routine> {
     let routine = said(config, agent, name, schedule, say, urgent, Some(plan), origin, repeat, after);
-    change(config, |b| b.routines.push(routine.clone()));
-    routine
+    insert(config, vec![routine.clone()])?;
+    Ok(routine)
 }
 
 /// Why a said routine was not added (`add_said`).
@@ -847,6 +956,8 @@ pub enum NotAdded {
     Passed,
     /// The routines' file could not be written.
     NotSaved(String),
+    /// The new file is visible but its directory sync failed. Do not repeat the reminder.
+    Uncertain,
 }
 
 /// A routine said as written (`create_said`'s), not added yet; `plan` None: none (a reminder of its own).
@@ -901,7 +1012,9 @@ pub fn add_said(config: &Config, routine: &Routine) -> Result<(), NotAdded> {
     if routine.enabled && routine.next_run.is_none() {
         return Err(NotAdded::Passed);
     }
-    try_change(config, |b| b.routines.push(routine.clone())).map_err(|e| NotAdded::NotSaved(e.to_string()))
+    insert(config, vec![routine.clone()]).map_err(|e| {
+        if unconfirmed_rename(&e) { NotAdded::Uncertain } else { NotAdded::NotSaved(e.to_string()) }
+    })
 }
 
 /// A schedule as a card says it in `lang` (« Le dimanche vers 19 h »), « vers » when `approx`: a smart offer's
@@ -915,15 +1028,22 @@ pub fn schedule_words(schedule: &Schedule, approx: bool, zone: Tz, lang: &str) -
 }
 
 /// A one-time routine moved by `delta` seconds (a plan's appointment moved, plans.rs).
-pub fn shift_once(config: &Config, id: &str, delta: f64) {
+pub fn shift_once(config: &Config, id: &str, delta: f64) -> io::Result<()> {
+    shift_moments(config, &[id.to_owned()], delta)
+}
+
+pub(crate) fn shift_moments(config: &Config, ids: &[String], delta: f64) -> io::Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
     change(config, |b| {
-        if let Some(r) = b.routines.iter_mut().find(|r| r.id == id) {
+        for r in b.routines.iter_mut().filter(|r| ids.contains(&r.id)) {
             if let Schedule::Once { at } = r.schedule {
                 r.schedule = Schedule::Once { at: at + delta };
                 r.next_run = r.next_run.map(|t| t + delta);
             }
         }
-    });
+    })
 }
 
 /// Changes one routine (None: unknown); its next run computed again when its schedule or state changes.
@@ -931,8 +1051,12 @@ pub fn update(config: &Config, id: &str, edit: impl FnOnce(&mut Routine) -> Resu
     let zone = zone(config);
     change(config, |b| {
         let Some(r) = b.routines.iter_mut().find(|r| r.id == id) else { return Ok(None) };
+        let original = r.clone();
         let before = (r.schedule.clone(), r.enabled);
-        edit(r)?;
+        if let Err(e) = edit(r) {
+            *r = original;
+            return Err(e);
+        }
         if (r.schedule.clone(), r.enabled) != before {
             r.next_run = if r.enabled { next_run_of(r, py::time_time(), zone) } else { None };
         }
@@ -941,15 +1065,18 @@ pub fn update(config: &Config, id: &str, edit: impl FnOnce(&mut Routine) -> Resu
             r.frame.retry_at = None;
         }
         Ok(Some(r.clone()))
-    })
+    }).map_err(storage_error)?
 }
 
 pub fn delete(config: &Config, id: &str) -> bool {
+    take_routine(config, id).is_ok_and(|r| r.is_some())
+}
+
+fn take_routine(config: &Config, id: &str) -> io::Result<Option<Routine>> {
     change(config, |b| {
-        let n = b.routines.len();
-        b.routines.retain(|r| r.id != id);
+        let at = b.routines.iter().position(|r| r.id == id)?;
         b.attempts.remove(id);
-        b.routines.len() != n
+        Some(b.routines.remove(at))
     })
 }
 
@@ -1164,31 +1291,6 @@ pub fn card_by(config: &Config, agent: &str, card_id: &str) -> Option<String> {
             r.card.as_ref().is_some_and(|c| c.id == card_id) || r.change.as_ref().is_some_and(|c| c.card.id == card_id)
         })
         .and_then(|r| r.by)
-}
-
-/// Routine `id`, just made (`made`) or changed by its agent in a family member's own turn, is `household`'s: she asked
-/// for it. Made: her own words, she is its `asker`; another's change: it no longer is anybody's (`asker`).
-pub fn set_by(config: &Config, agent: &str, id: &str, household: &str, made: bool) {
-    change(config, |b| {
-        if let Some(r) = b.routines.iter_mut().find(|r| r.agent == agent && r.id == id) {
-            r.by = Some(household.to_string());
-            if made {
-                r.asker = Some(household.to_string());
-            } else if r.asker.as_deref() != Some(household) {
-                r.asker = None;
-            }
-        }
-    });
-}
-
-/// Routine `id` made or changed outside a family member's own turn (her creator's turn, the agent's own): its words are
-/// no longer only hers, it is nobody's (`asker`).
-pub fn drop_asker(config: &Config, agent: &str, id: &str) {
-    change(config, |b| {
-        if let Some(r) = b.routines.iter_mut().find(|r| r.agent == agent && r.id == id && r.asker.is_some()) {
-            r.asker = None;
-        }
-    });
 }
 
 fn items_of(config: &Config, agent: Option<&str>, keep: impl Fn(&Routine) -> bool) -> Vec<Dict> {
@@ -1612,6 +1714,10 @@ pub fn lapsed(r: &Routine) -> bool {
 /// The person answered card `card_id` with `choice` (above). The routine as it is now (a refused one made by its
 /// agent: as it was, now deleted), None: no such card.
 pub fn answer(config: &Config, agent: &str, card_id: &str, choice: &str) -> Option<Routine> {
+    try_answer(config, agent, card_id, choice).ok().flatten()
+}
+
+pub(crate) fn try_answer(config: &Config, agent: &str, card_id: &str, choice: &str) -> io::Result<Option<Routine>> {
     let zone = zone(config);
     let muted = silent_for(choice);
     let mut withdrawn = None;
@@ -1632,7 +1738,6 @@ pub fn answer(config: &Config, agent: &str, card_id: &str, choice: &str) -> Opti
             if let Some(ch) = r.change.take() {
                 settle_change(r, ch, yes, zone);
             }
-            tracing::info!(target: "bipbridge::routines", agent, routine = %r.id, yes, "routine proposal answered");
             return Some(r.clone());
         }
         let at = b.routines.iter().position(|r| r.agent == agent && r.card.as_ref().is_some_and(|c| c.id == card_id))?;
@@ -1674,12 +1779,12 @@ pub fn answer(config: &Config, agent: &str, card_id: &str, choice: &str) -> Opti
         }
         r.card = None;
         Some(r.clone())
-    });
+    })?;
     withdraw(config, withdrawn);
     if let Some(r) = &found {
         tracing::info!(target: "bipbridge::routines", agent, card = card_id, choice = %choice, muted = r.muted, "routine card answered");
     }
-    found
+    Ok(found)
 }
 
 // -- the clock ----------------------------------------------------------------------------------------------------------
@@ -1713,8 +1818,18 @@ pub async fn scheduler(state: AppState) {
             tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
         }
-        let migrated: Vec<String> =
-            if migrates_jobs(&config) { load(&config).migrated } else { config.agents.keys().cloned().collect() };
+        let migrated: Vec<String> = if migrates_jobs(&config) {
+            match try_load(&config) {
+                Ok(book) => book.map(|b| b.migrated).unwrap_or_default(),
+                Err(e) => {
+                    tracing::warn!(error = %e, "routine migration deferred");
+                    tokio::time::sleep(Duration::from_secs(TICK_SECONDS)).await;
+                    continue;
+                }
+            }
+        } else {
+            config.agents.keys().cloned().collect()
+        };
         for agent in config.agents.values().filter(|a| !migrated.contains(&a.name)) {
             // a Hermes that doesn't answer is asked again every few minutes, not at every tick
             let last = TRIED.lock().unwrap_or_else(|e| e.into_inner()).insert(agent.name.clone(), py::time_time());
@@ -1734,7 +1849,10 @@ pub async fn scheduler(state: AppState) {
         let now = py::time_time();
         let credit = crate::credit::now_at(None).paused();
         let zone = zone(&config);
-        let book = load(&config);
+        let Ok(Some(book)) = try_load(&config) else {
+            tokio::time::sleep(Duration::from_secs(TICK_SECONDS)).await;
+            continue;
+        };
         for r in book.routines {
             // A consumed occurrence may have no next deadline at all. Never
             // let the clock overwrite its session while checking the receipt.
@@ -1765,11 +1883,11 @@ pub async fn scheduler(state: AppState) {
             if via == Via::Retry && ((credit && r.say.is_none()) || missed_retry) {
                 // the month's credit used: no retry (its notice waits for the next run); missed while the bridge was
                 // down: not run late, its failure told now (review C3 b)
-                let _ = update(&config, &r.id, |x| {
+                let saved = update(&config, &r.id, |x| {
                     x.frame.retry_at = None;
                     Ok(())
                 });
-                if missed_retry && !r.muted {
+                if matches!(saved, Ok(Some(_))) && missed_retry && !r.muted {
                     let (state, r) = (state.clone(), r.clone());
                     tokio::spawn(async move { tell_missed_retry(&state, &r).await });
                 }
@@ -1851,7 +1969,9 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
         None
     };
     let config = state.config();
-    let Some(r) = get(&config, id) else { return };
+    let Ok(book) = existing(&config) else { return };
+    let pending = book.attempts.contains_key(id);
+    let Some(r) = book.routines.into_iter().find(|r| r.id == id) else { return };
     if moved.as_ref().is_some_and(|(owner, _)| r.agent != *owner) {
         return;
     }
@@ -1866,7 +1986,7 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
         return;
     }
     // A restart may expose a published report before the first clock tick.
-    let r = if pilot && via == Via::Asked && load(&config).attempts.contains_key(id) {
+    let r = if pilot && via == Via::Asked && pending {
         if let Err(err) = lab_delivery::recover_routine(&pipeline, &agent, id).await {
             tracing::warn!(routine=%id, error=%err, "routine recovery deferred");
             return;
@@ -1927,11 +2047,11 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
             Some(placed) => placed,
             None => say(state, &pipeline, &agent, &r, words, now).await.to_string(),
         };
-        tracing::info!(target: "bipbridge::routines", agent = %agent.name, routine = %r.id, status = %status, "plan moment said");
-        let _ = update(&config, id, |x| {
+        let Ok(Some(_)) = update(&config, id, |x| {
             x.last_status = status.clone();
             Ok(())
-        });
+        }) else { return };
+        tracing::info!(target: "bipbridge::routines", agent = %agent.name, routine = %r.id, status = %status, "plan moment said");
         return;
     }
     let when = zone.timestamp_opt(now as i64, 0).single().map(|d| d.format("%-d/%-m %H:%M").to_string());
@@ -1965,10 +2085,10 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
             ran_in = session.clone();
             // Record `last_session` before running so post-SSE expiry or bridge restarts mid-run still recognise it
             // as a hidden routine session (`is_routine_session`).
-            let _ = update(&config, id, |x| {
+            let Ok(Some(_)) = update(&config, id, |x| {
                 x.last_session = ran_in.clone();
                 Ok(())
-            });
+            }) else { return };
             // the run in its own hidden thread, never at the tip of the conversation the routine was made in
             let origin = json!({"kind": "routine", "routine": r.id});
             let thread = crate::threads::threads_of(state).adopt(&agent, &session, &title, "routine", origin).await;
@@ -1996,6 +2116,9 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
                     failure = Some((Ended::NotStarted, not_started(), ran_in.clone()));
                     why.to_string()
                 }
+                // A failed started() may already have published the attempt. Leave it to receipt
+                // recovery, never turn an uncertain start into a retry or retire the attempt here.
+                (Some(_), Ok(ran)) if ran.error == "request_storage_failed" => return,
                 (Some(generation), Ok(ran)) if matches!(ran.status.as_str(), "completed" | "gone") => {
                     match lab_delivery::finish_report(&pipeline, &agent, &r, &ran, generation).await {
                         Ok("not delivered") => {
@@ -2067,6 +2190,7 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
     match failure {
         // (counted from its end, not its start: a run cut after 30 min is tried again 15 min later, review C3 a)
         Some((why, run, session)) => match failed_as(&config, id, why, ai, py::time_time(), can_retry) {
+            None => return,
             // its agent's common card waits already: nothing more (Alex 24/11)
             Some(crate::task_frame::After::Joined) => status.push_str(", paused"),
             // tried again in silence in 15 minutes (task_frame.rs)
@@ -2103,7 +2227,8 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
         },
         None if counted => {
             // it worked: the count starts again (its card stays while it is paused: review C4)
-            if let Some(gone) = succeeded(&config, id) {
+            let Ok(gone) = try_succeeded(&config, id) else { return };
+            if let Some(gone) = gone {
                 crate::task_frame::withdraw(&config, &gone);
             }
         }
@@ -2124,7 +2249,7 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
         true
     });
     if !matches!(saved, Ok(true)) {
-        tracing::warn!(routine=%r.id, "routine status not saved");
+        tracing::warn!(routine=%r.id, "routine status unconfirmed");
         return;
     }
     tracing::info!(target: "bipbridge::routines", agent = %agent.name, routine = %r.id, status = %status, ?via, "routine ran");
@@ -2153,11 +2278,11 @@ pub fn failed_as(
     let mut after = None;
     let mut replaced = None;
     // its agent's common card waiting, if any
-    let agent = get(config, id).map(|r| r.agent).unwrap_or_default();
-    let common = all(config, Some(agent.as_str()))
-        .into_iter()
-        .find_map(|r| r.frame.fix.filter(|f| f.variant == AI && r.by.is_none()));
-    let _ = update(config, id, |r| {
+    let book = existing(config).ok()?;
+    let agent = &book.routines.iter().find(|r| r.id == id)?.agent;
+    let common = book.routines.iter().filter(|r| &r.agent == agent && r.by.is_none())
+        .find_map(|r| r.frame.fix.as_ref().filter(|f| f.variant == AI));
+    update(config, id, |r| {
         let mut step = crate::task_frame::after_failure(&mut r.frame, now, scheduled, r.next_run);
         let ai = ai && r.by.is_none();
         r.frame.reason = if ai { AI } else { reason_of(why) }.into();
@@ -2167,7 +2292,7 @@ pub fn failed_as(
                 r.frame.keep_asked = false;
             }
             (r.enabled, r.frame.retry_at) = (false, None);
-            r.frame.fix = Some(match &common {
+            r.frame.fix = Some(match common {
                 Some(f) => {
                     step = After::Joined;
                     f.clone()
@@ -2187,7 +2312,7 @@ pub fn failed_as(
         }
         after = Some(step);
         Ok(())
-    });
+    }).ok()??;
     if let Some(old) = replaced {
         // a « Garder ? » waiting gives way to « Réparer / Arrêter »
         crate::task_frame::withdraw(config, &old);
@@ -2232,8 +2357,12 @@ pub(crate) fn count_storage_failure(r: &mut Routine) -> Option<String> {
 /// withdraw); paused with its card, the card stays, and « Réparer » answered too: only the person's answer takes them
 /// (review C4).
 pub fn succeeded(config: &Config, id: &str) -> Option<String> {
+    try_succeeded(config, id).ok().flatten()
+}
+
+fn try_succeeded(config: &Config, id: &str) -> Result<Option<String>, String> {
     let mut gone = None;
-    let _ = update(config, id, |x| {
+    update(config, id, |x| {
         if x.enabled {
             gone = x.frame.fix.as_ref().filter(|f| f.variant == crate::task_frame::REPAIR).map(|f| f.id.clone());
             crate::task_frame::after_success(&mut x.frame);
@@ -2241,8 +2370,8 @@ pub fn succeeded(config: &Config, id: &str) -> Option<String> {
             crate::task_frame::after_success_paused(&mut x.frame);
         }
         Ok(())
-    });
-    gone
+    })?.ok_or_else(|| "routine gone".to_string())?;
+    Ok(gone)
 }
 
 /// « Réparer » of routine `id` could not run or said nothing (review C5): « Réparer » undone, the card again (its
@@ -2319,10 +2448,10 @@ pub async fn repair(state: &AppState, agent: &AgentConfig, id: &str) {
             return;
         }
     };
-    let _ = update(&config, id, |x| {
+    let Ok(Some(_)) = update(&config, id, |x| {
         x.last_session = session.clone();
         Ok(())
-    });
+    }) else { return };
     let origin = json!({"kind": "routine", "routine": r.id});
     let thread = crate::threads::threads_of(state).adopt(agent, &session, &title, "routine", origin).await;
     let mut turn = Turn::new(agent, Kind::Routine, thread.as_deref().unwrap_or(&session), repair_note(&r));
@@ -2338,10 +2467,10 @@ pub async fn repair(state: &AppState, agent: &AgentConfig, id: &str) {
         Err(why) => why.to_string(),
     };
     tracing::info!(target: "bipbridge::routines", agent = %agent.name, routine = %r.id, status = %status, "routine repair turn");
-    let _ = update(&config, id, |x| {
+    let Ok(Some(_)) = update(&config, id, |x| {
         x.last_session = session;
         Ok(())
-    });
+    }) else { return };
     if status != "sent" {
         repair_said_nothing(state, agent, id).await;
     }
@@ -2722,11 +2851,18 @@ pub async fn migrate(state: &AppState, agent: &AgentConfig) {
         });
     }
     let ids: Vec<String> = kept.iter().map(|r| r.id.clone()).collect();
-    change(&config, |b| {
+    let saved = change_saved(&config, true, |b| {
+        if b.migrated.contains(&agent.name) || ids.iter().any(|id| b.attempts.contains_key(id)) {
+            return false;
+        }
         b.routines.retain(|r| !(r.agent == agent.name && ids.contains(&r.id)));
         b.routines.extend(kept);
         b.migrated.push(agent.name.clone());
+        true
     });
+    if !matches!(saved, Ok(true)) {
+        return;
+    }
     for id in &ids {
         if let Err(e) = state.hermes.delete_routine(agent, id).await {
             tracing::warn!(target: "bipbridge::routines", agent = %agent.name, job = %id, error = %e, "Hermes job not deleted: it may run once more");
@@ -2774,7 +2910,7 @@ fn arg(arguments: &Dict, key: &str) -> String {
 pub struct Called {
     pub result: Dict,
     pub run: Option<String>,
-    /// The routine this call made (true) or changed (false): whose it is in a family's conversation (`set_by`).
+    /// The routine this call made (true) or changed (false): whose it is in a family's conversation (`call_for_household`).
     pub touched: Option<(String, bool)>,
     /// Its card, made outside the person's own turn (a routine to start, a proposal): (its sentence, its card id, the
     /// push's reference).
@@ -2915,10 +3051,30 @@ pub fn call_in_turn(
     page: bool,
     run: Option<&str>,
 ) -> Called {
+    call_for_household(config, agent, arguments, origin, asked, page, run, None)
+}
+
+// Save family ownership and the approved words in the same rename. A second write could leave
+// a member's routine attributed to someone else after a failed read or sync.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn call_for_household(
+    config: &Config,
+    agent: &str,
+    arguments: &Dict,
+    origin: Option<&str>,
+    asked: bool,
+    page: bool,
+    run: Option<&str>,
+    household: Option<&str>,
+) -> Called {
+    let failed = |message: &str| Called { result: tool_text(message, true), ..Called::default() };
     let zone = zone(config);
     // in its person's own chat, from no page: at once, no card (owner 10/12)
     let chat = asked && !page;
-    let mine = all(config, Some(agent));
+    let mine: Vec<_> = match try_load(config) {
+        Ok(book) => book.into_iter().flat_map(|b| b.routines).filter(|r| r.agent == agent).collect(),
+        Err(e) => return failed(&storage_error(e)),
+    };
     let name = arg(arguments, "name");
     let named = mine.iter().find(|r| r.name.eq_ignore_ascii_case(&name) || r.id == name).cloned();
     let said = |r: &Routine| {
@@ -2947,13 +3103,21 @@ name for this one.",
                 })
                 .and_then(|name| {
                     let ask = Ask { page, ..ask_of(arguments, zone, asked)? };
-                    create_framed(config, agent, &name, &arg(arguments, "schedule"), &prompt, origin, by, &ask)
+                    let mut r = build_framed(config, agent, &name, &arg(arguments, "schedule"), &prompt, origin, by, &ask)?;
+                    r.by = household.map(str::to_owned);
+                    r.asker = r.by.clone();
+                    insert(config, vec![r.clone()]).map_err(storage_error)?;
+                    Ok(r)
                 });
             match made {
                 Ok(r) if r.card.is_some() && crate::offer_ideas::started_by_yes(config, agent, &r, run) => {
                     // the routine a smart offer's card showed (its rhythm, its end): the person's « Oui » was its start
                     let card_id = r.card.as_ref().map(|c| c.id.clone()).unwrap_or_default();
-                    let started = answer(config, agent, &card_id, "once").unwrap_or(r);
+                    let started = match try_answer(config, agent, &card_id, "once") {
+                        Ok(Some(started)) => started,
+                        Ok(None) => return failed("Routine created, start not confirmed."),
+                        Err(e) => return failed(&storage_error(e)),
+                    };
                     touched = Some(started.id.clone());
                     (format!("Routine made and started: « {} ». Your person's « Oui » to your offer, which showed its \
 rhythm and its end, was its start: no card.", started.name), false, None)
@@ -3016,7 +3180,11 @@ it does and when (they can pause or delete it on its page).", r.name), false, No
         }
         (_, None) => (format!("No routine named « {name} » (list shows yours)."), true, None),
         ("delete", Some(r)) => {
-            delete(config, &r.id);
+            let r = match take_routine(config, &r.id) {
+                Ok(Some(removed)) => removed,
+                Ok(None) => return failed("That routine is gone."),
+                Err(e) => return failed(&storage_error(e)),
+            };
             notice = Some((r.clone(), Done::Deleted));
             // its cards gone with it
             for c in r.card.iter().chain(r.change.as_ref().map(|c| &c.card)) {
@@ -3047,7 +3215,7 @@ turns it back on.",
             (text, true, None)
         }
         // the approved words only, a proposal never (PI-6)
-        ("run", Some(r)) => (format!("Routine « {} » starts now.", r.name), false, Some(r.id)),
+        ("run", Some(r)) => (format!("Start requested for routine « {} ».", r.name), false, Some(r.id)),
         ("update", Some(_)) if too_long(&runnable(&arg(arguments, "prompt"))).is_some() => {
             (too_long(&runnable(&arg(arguments, "prompt"))).unwrap_or_default(), true, None)
         }
@@ -3153,9 +3321,19 @@ turns it back on.",
                         }
                     }
                 }
+                if applied.is_some() || asked_card.is_some() {
+                    if let Some(household) = household {
+                        x.by = Some(household.to_owned());
+                    }
+                    if x.asker.as_deref() != household {
+                        x.asker = None;
+                    }
+                }
                 Ok(())
             });
-            withdraw(config, dropped);
+            if matches!(&done, Ok(Some(_))) {
+                withdraw(config, dropped);
+            }
             match (done, applied) {
                 (Ok(Some(x)), _) if asked_card.is_some() => {
                     withdraw(config, asked_card.flatten()); // the newer card asks
@@ -3227,7 +3405,9 @@ fn job(config: &Config, r: &Routine) -> Response {
 async fn listing(State(state): State<AppState>, UrlPath(agent): UrlPath<String>) -> ApiResult<Response> {
     let config = state.config();
     let agent = agent_of(&state, &agent)?;
-    Ok(web::ok(json!({"jobs": list(&config, Some(&agent.name)).iter().map(|r| view_of(&config, r)).collect::<Vec<_>>()})))
+    let jobs: Vec<_> = try_load(&config).map_err(storage_http)?.into_iter().flat_map(|b| b.routines)
+        .filter(|r| r.agent == agent.name).map(|r| view_of(&config, &r)).collect();
+    Ok(web::ok(json!({"jobs": jobs})))
 }
 
 async fn create_route(State(state): State<AppState>, UrlPath(agent): UrlPath<String>, body: Bytes) -> ApiResult<Response> {
@@ -3237,7 +3417,7 @@ async fn create_route(State(state): State<AppState>, UrlPath(agent): UrlPath<Str
     // the person chose in the form; an app from before 6/11 sends no `muted`: not silent, as before
     let by = Maker::Person { muted: b.muted.unwrap_or(false) };
     let r = create(&config, &agent.name, b.name.as_deref().unwrap_or(""), b.schedule.as_deref().unwrap_or(""), b.prompt.as_deref().unwrap_or(""), None, by)
-        .map_err(|e| HttpError::new(422, e))?;
+        .map_err(edit_http)?;
     Ok(job(&config, &r))
 }
 
@@ -3249,12 +3429,9 @@ async fn patch_route(State(state): State<AppState>, UrlPath(id): UrlPath<String>
         dropped = person_edit(r, b, zone)?;
         Ok(())
     });
+    let r = done.map_err(edit_http)?.ok_or_else(HttpError::not_found)?;
     withdraw(&config, dropped);
-    match done {
-        Ok(Some(r)) => Ok(job(&config, &r)),
-        Ok(None) => Err(HttpError::not_found()),
-        Err(e) => Err(HttpError::new(422, e)),
-    }
+    Ok(job(&config, &r))
 }
 
 /// The person's edit on the routine's page (`PATCH`): their words win, an agent's proposal waiting is dropped (the card
@@ -3302,20 +3479,14 @@ fn person_switch(r: &mut Routine, on: bool) -> Option<String> {
 
 async fn delete_route(State(state): State<AppState>, UrlPath(id): UrlPath<String>) -> ApiResult<Response> {
     let config = state.config();
-    if let Some(r) = get(&config, &id) {
-        // its cards gone with it
-        for card in r.card.iter().chain(r.change.as_ref().map(|c| &c.card)) {
-            crate::card_place::taken(&config, &format!("{RUN_PREFIX}{}", card.id));
-        }
-        if let Some(fix) = &r.frame.fix {
-            crate::task_frame::release(&config, &fix.id, &r.id);
-        }
+    let r = take_routine(&config, &id).map_err(storage_http)?.ok_or_else(HttpError::not_found)?;
+    for card in r.card.iter().chain(r.change.as_ref().map(|c| &c.card)) {
+        crate::card_place::taken(&config, &format!("{RUN_PREFIX}{}", card.id));
     }
-    if delete(&config, &id) {
-        Ok(web::ok(json!({"ok": true})))
-    } else {
-        Err(HttpError::not_found())
+    if let Some(fix) = &r.frame.fix {
+        crate::task_frame::release(&config, &fix.id, &r.id);
     }
+    Ok(web::ok(json!({"ok": true})))
 }
 
 /// The person's « Reprendre » or « Lancer maintenant » on a routine its agent made that they never started (owner's
@@ -3331,18 +3502,17 @@ pub fn answer_first(lang: &str) -> &'static str {
 
 async fn action_route(State(state): State<AppState>, UrlPath((id, action)): UrlPath<(String, String)>) -> ApiResult<Response> {
     let config = state.config();
-    if matches!(action.as_str(), "resume" | "run") {
-        if let Some(r) = get(&config, &id).filter(waits_for_ok) {
-            let lang = crate::names::names(&crate::names::agent_language(&config, &r.agent)).lang;
-            return Err(HttpError::new(409, answer_first(lang)));
-        }
+    let current = try_load(&config).map_err(storage_http)?
+        .and_then(|b| b.routines.into_iter().find(|r| r.id == id)).ok_or_else(HttpError::not_found)?;
+    if matches!(action.as_str(), "resume" | "run") && waits_for_ok(&current) {
+        let lang = crate::names::names(&crate::names::agent_language(&config, &current.agent)).lang;
+        return Err(HttpError::new(409, answer_first(lang)));
     }
     let enabled = match action.as_str() {
         "pause" => false,
         "resume" => true,
         "run" => {
-            let routine = get(&config, &id).ok_or_else(HttpError::not_found)?;
-            let agent = agent_of(&state, &routine.agent)?;
+            let agent = agent_of(&state, &current.agent)?;
             crate::threads::lab::automation::check(&state, &agent).await?;
             let (state, id) = (state.clone(), id.clone());
             tokio::spawn(async move { fire(&state, &id).await });
@@ -3361,7 +3531,7 @@ async fn action_route(State(state): State<AppState>, UrlPath((id, action)): UrlP
         }
         Ok(())
     })
-    .map_err(|e| HttpError::new(422, e))?
+    .map_err(edit_http)?
     .ok_or_else(HttpError::not_found)?;
     withdraw(&config, dropped);
     if let Some(fix) = fix {
@@ -3378,8 +3548,8 @@ async fn mutes(State(state): State<AppState>, q: QueryMap) -> ApiResult<Response
     if let Some(a) = &agent {
         agent_of(&state, a)?;
     }
-    let rows: Vec<Value> = list(&config, agent.as_deref())
-        .iter()
+    let rows: Vec<Value> = try_load(&config).map_err(storage_http)?.into_iter().flat_map(|b| b.routines)
+        .filter(|r| agent.as_ref().is_none_or(|a| a == &r.agent))
         .map(|r| json!({"agent": r.agent, "job": r.id, "name": r.name, "notify": !r.muted, "last_seen": iso(r.last_run, Tz::UTC)}))
         .collect();
     Ok(web::ok(json!({"jobs": rows})))
@@ -3389,13 +3559,12 @@ async fn mutes(State(state): State<AppState>, q: QueryMap) -> ApiResult<Response
 async fn set_mute(State(state): State<AppState>, UrlPath((agent, id)): UrlPath<(String, String)>, body: Bytes) -> ApiResult<Response> {
     let config = state.config();
     agent_of(&state, &agent)?;
-    get(&config, &id).ok_or_else(|| HttpError::new(404, "unknown job"))?;
     let notify = parsed(&body)?.notify.ok_or_else(|| HttpError::new(422, "notify is required"))?;
     let r = update(&config, &id, |r| {
         r.muted = !notify;
         Ok(())
     })
-    .map_err(|e| HttpError::new(422, e))?
+    .map_err(edit_http)?
     .ok_or_else(|| HttpError::new(404, "unknown job"))?;
     Ok(web::ok(json!({"agent": r.agent, "job": r.id, "notify": !r.muted})))
 }
@@ -3408,6 +3577,10 @@ pub fn router() -> Router<AppState> {
         .route("/cron-jobs", get_route(mutes))
         .route("/cron-jobs/{agent}/{job}", put(set_mute))
 }
+
+#[cfg(test)]
+#[path = "routine_registry_tests.rs"]
+mod registry_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3549,7 +3722,7 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
     fn said(config: &Config) -> Routine {
         let now = py::time_time();
         create_said(config, "vie", "Lisbonne · Enregistrement", Schedule::Once { at: now + 3600.0 },
-                    "L’enregistrement est ouvert.", false, "p1", None, Some(1), now)
+                    "L’enregistrement est ouvert.", false, "p1", None, Some(1), now).unwrap()
     }
 
     /// Review 1 of plans (R7): a plan's moment says the person's own words once they edit it.
