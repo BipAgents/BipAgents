@@ -6,6 +6,7 @@ ownership. No live SQLite connection is ever opened against the source.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import sqlite3
 import stat
@@ -79,7 +80,56 @@ def _copy(tree, path, target, has_wal):
         inv._check(db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0), "journal")
 
 
-def _prepare(home, scratch, stack):
+def _profile_plan(tree, roots):
+    # Include the gateway even if its own optional state.db does not exist.
+    # No bridge credentials, vault, environment, executable skills or prompt caches.
+    def walk(folder):
+        for name in sorted(tree.children(folder)):
+            path = folder / name
+            info = tree.info(path)
+            inv._check(info, "changed")
+            if stat.S_ISDIR(info.st_mode):
+                yield from walk(path)
+            else:
+                yield path
+
+    for store, _, _ in inv._stores(roots):
+        folder = store.parent
+        for name in ("config.yaml", "SOUL.md"):
+            path = folder / name
+            info = tree.info(path)
+            if info:
+                inv._check(stat.S_ISREG(info.st_mode), "profile-config")
+                yield path
+        for name in ("memories", "knowledge", "uploads"):
+            yield from walk(folder / name)
+
+
+def _digest(stream, size, output=None):
+    digest = hashlib.sha256()
+    remaining = size
+    while remaining:
+        chunk = stream.read(min(remaining, 1024 * 1024))
+        inv._check(chunk, "changed")
+        if output is not None:
+            output.write(chunk)
+        digest.update(chunk)
+        remaining -= len(chunk)
+    inv._check(not stream.read(1), "changed")
+    return digest.digest()
+
+
+def _copy_profile_file(tree, path, target):
+    target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with tree.open_regular(path) as (source, info):
+        mode = info.st_mode & 0o600
+        inv._check(mode & 0o400, "file-mode")
+        with os.fdopen(os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode), "wb") as out:
+            digest = _digest(source, info.st_size, out)
+        return mode, info.st_size, digest
+
+
+def _prepare(home, scratch, stack, include_profile_files):
     inv._check(scratch.is_absolute() and scratch.resolve(strict=True) == scratch
                and not scratch.is_relative_to(home), "staging")
     parent = scratch.stat()
@@ -90,24 +140,30 @@ def _prepare(home, scratch, stack):
     inv._check(doc is not None, "personal-hermes")
     roots = inv._layout(tree, doc)
     plan = _plan(tree, roots)
+    files = list(_profile_plan(tree, roots)) if include_profile_files else []
     root = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=scratch)))
     for path, has_wal in plan:
         _copy(tree, path, root / path, has_wal)
+    copies = {path: _copy_profile_file(tree, path, root / path) for path in files}
     # Reopen the standalone images through the original cold reader. This
     # independently checks integrity, ownership and inter-database references.
     restored = inv._Tree(root, stack)
     sources = inv._observe(restored, doc, roots)
+    for path, (mode, size, digest) in copies.items():
+        with restored.open_regular(path) as (stream, info):
+            inv._check(stat.S_IMODE(info.st_mode) == mode and info.st_size == size
+                       and _digest(stream, size) == digest, "file-verification")
     restored.recheck()
     tree.recheck()
     return Snapshot(root, inv.Inventory("managed", None, sources))
 
 
 @contextmanager
-def snapshot_databases(home: Path, scratch: Path):
+def snapshot_databases(home: Path, scratch: Path, *, include_profile_files: bool = False):
     """Expose disposable standalone databases only after the entire set passes."""
     with ExitStack() as stack:
         try:
-            snapshot = _prepare(home, scratch, stack)
+            snapshot = _prepare(home, scratch, stack, include_profile_files)
         except inv._Refusal as exc:
             raise SnapshotError(exc.args[0]) from None
         except sqlite3.Error:

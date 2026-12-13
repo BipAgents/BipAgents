@@ -102,15 +102,21 @@ class _Tree:
         _check(self.seen.setdefault(path, stamp) == stamp, "changed")
         return info
 
-    def read(self, path, limit=1024 * 1024):
+    @contextmanager
+    def open_regular(self, path):
         info = self.info(path)
         _check(info and stat.S_ISREG(info.st_mode), "missing-file")
-        _check(0 < info.st_size <= limit, "file-size")
         fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.dirs[path.parent])
         with os.fdopen(fd, "rb") as stream:
             _check(_stamp(info) == _stamp(os.fstat(fd)), "changed")
+            yield stream, info
+            _check(_stamp(info) == _stamp(os.fstat(fd)), "changed")
+
+    def read(self, path, limit=1024 * 1024):
+        with self.open_regular(path) as (stream, info):
+            _check(0 < info.st_size <= limit, "file-size")
             data = stream.read(info.st_size + 1)
-            _check(len(data) == info.st_size and _stamp(info) == _stamp(os.fstat(fd)), "changed")
+            _check(len(data) == info.st_size, "changed")
             return data
 
     def children(self, path):
