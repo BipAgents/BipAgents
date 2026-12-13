@@ -555,10 +555,10 @@ def ensure_searxng_service(
     unit_path.write_text(unit_text, encoding="utf-8")
     ctl = ["systemctl"] if system_service else ["systemctl", "--user"]
     exec_cmd(ctl + ["daemon-reload"])
-    exec_cmd(ctl + ["enable", "--now", SERVICE_NAME])
-    exec_cmd(ctl + ["restart", SERVICE_NAME])
-
     try:
+        # A notify unit can fail at startup, before the HTTP check, e.g. if the port is taken.
+        exec_cmd(ctl + ["enable", "--now", SERVICE_NAME]).check_returncode()
+        exec_cmd(ctl + ["restart", SERVICE_NAME]).check_returncode()
         if verifier is None:
             wait_searxng_ready(base_url, deadline_seconds=25.0)
         result = verify(base_url)
@@ -572,7 +572,7 @@ def ensure_searxng_service(
             if prev_runner is not None:
                 (install_dir / "run_json_only.py").write_text(prev_runner, encoding="utf-8")
             exec_cmd(ctl + ["daemon-reload"])
-            exec_cmd(ctl + ["restart", SERVICE_NAME])
+            exec_cmd(ctl + ["restart", SERVICE_NAME]).check_returncode()
             return {"status": "rolled_back", "image": target_image, "error": str(exc)}
         # Fresh install failed: do not leave a crash-looping unit behind.
         try:
