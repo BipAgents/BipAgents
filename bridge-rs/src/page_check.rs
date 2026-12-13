@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -27,6 +27,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::config::Config;
+use crate::private_temp::Folder;
+use crate::sealed_keys::Place;
 
 /// The script the checked copy carries first in its head.
 pub const SCRIPT: &str = include_str!("../assets/page_check.js");
@@ -211,6 +213,10 @@ fn chrome_flags(profile: &Path, url: &str) -> Vec<String> {
 
 /// The command for `runner`, the check's folder `dir` (the frame and the page in `dir/c`, the profile `dir`).
 pub fn command(runner: &Runner, dir: &Path, name: &str) -> Command {
+    browser_command(runner, dir, name, false)
+}
+
+fn browser_command(runner: &Runner, dir: &Path, name: &str, protected: bool) -> Command {
     let url = format!("file://{}/c/f.html", dir.display());
     match runner {
         Runner::Binary(binary) => {
@@ -227,6 +233,10 @@ pub fn command(runner: &Runner, dir: &Path, name: &str) -> Command {
             // Chromium (places install it: installer/cloud/user-data.yaml, Hermes' sandboxes need it too)
             c.args(["run", "--rm", "--init", "--pull=never", "--name", name, "--network", "none", "--cap-drop", "ALL"]);
             c.args(["--security-opt", "no-new-privileges", "--memory", "1g", "--shm-size", "256m", "-e", "HOME=/tmp"]);
+            if protected {
+                // Keep the profile out of the image's writable layer, separate from the read-only pages.
+                c.args(["--tmpfs", "/tmp:rw,nosuid,nodev,size=256m,mode=1777"]);
+            }
             if podman {
                 // the image runs as its user bip (1000): the host user is them (as browsers.rs)
                 c.args(["--userns", "keep-id:uid=1000,gid=1000", "--timeout", &hard]);
@@ -347,21 +357,36 @@ impl Drop for Slot {
     }
 }
 
-/// The check's own folder: a new random name made by this call alone (never one that exists: another account on the
-/// same server could have made it in the shared temporary folder), readable by the bridge's account only (review
-/// 20/11). Its files are made new inside it, so nothing there is anyone else's. The bridge's pid first: what a check
-/// left running (its profile, its container) says which bridge or test it is of (30/11), the random part stays.
-pub fn private_folder() -> std::io::Result<(PathBuf, String)> {
-    use std::os::unix::fs::DirBuilderExt;
-    let name = format!("bip-page-check-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
-    let dir = std::env::temp_dir().join(&name);
-    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    Ok((dir, name))
+fn write_pages(folder: &Folder, locked: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    if !folder.protected() {
+        // Keep the original umask and container permissions on unencrypted installations.
+        let pages = folder.path.join("c");
+        std::fs::create_dir(&pages)?;
+        std::fs::create_dir(folder.path.join("empty"))?;
+        let write = |name, text: String| {
+            std::fs::OpenOptions::new().write(true).create_new(true).open(pages.join(name))?.write_all(text.as_bytes())
+        };
+        write("p.html", checked_copy(locked, &token))?;
+        return write("f.html", frame(&token));
+    }
+    folder.dir.mkdir("c".as_ref(), 0o700)?;
+    folder.dir.mkdir("empty".as_ref(), 0o700)?;
+    let pages = folder.dir.sub(Path::new("c"))?;
+    pages.write_file("p.html".as_ref(), 0o600, None, |f| f.write_all(checked_copy(locked, &token).as_bytes()))?;
+    pages.write_file("f.html".as_ref(), 0o600, None, |f| f.write_all(frame(&token).as_bytes()))
 }
 
-fn write_new(path: &Path, text: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    std::fs::OpenOptions::new().write(true).create_new(true).open(path)?.write_all(text.as_bytes())
+fn launch(runner: &Runner, folder: &Folder) -> Command {
+    let mut c = guarded(&browser_command(runner, &folder.path, &folder.name, folder.protected()));
+    if folder.protected() && matches!(runner, Runner::Binary(_)) {
+        // Set these on the guard itself, which forwards argv only. Never change the bridge's environment.
+        for key in ["HOME", "TMPDIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"] {
+            c.env(key, &folder.path);
+        }
+    }
+    c
 }
 
 /// The check of a page as kept (`locked`). None: not checked (no Chromium, busy, too slow, the page broke it).
@@ -376,9 +401,10 @@ pub fn check(config: &Config, locked: &str) -> Option<Vec<Found>> {
         return None;
     };
     let started = Instant::now();
-    let (dir, name) = private_folder().ok()?;
-    let result = run(&runner, &dir, &name, locked);
-    let _ = std::fs::remove_dir_all(&dir);
+    let place = Place::of(config);
+    let folder = Folder::page(&place).ok()?;
+    let result = run_within(&runner, &folder, locked, DEADLINE);
+    drop(folder);
     let ms = started.elapsed().as_millis() as u64;
     let pause = |why: &str| {
         tracing::info!(ms = ms, runner = %key, "page layout check: {why}, not tried again for a while");
@@ -396,7 +422,7 @@ pub fn check(config: &Config, locked: &str) -> Option<Vec<Found>> {
             // each page waiting for nothing)? A page with nothing in it tells, in the background: only a slow browser
             // pauses the check
             tracing::info!(ms = ms, "page layout check: too slow, skipped");
-            probe(runner.clone(), key.clone());
+            probe(runner.clone(), key.clone(), place);
             None
         }
         Err(Skip::Page) => {
@@ -413,7 +439,7 @@ pub fn check(config: &Config, locked: &str) -> Option<Vec<Found>> {
 
 /// After a check too slow: the browser checked on an empty page, off the person's turn; late or silent there too, the
 /// check pauses for every page a while.
-fn probe(runner: Runner, key: String) {
+fn probe(runner: Runner, key: String, place: Place) {
     use std::sync::atomic::Ordering;
     if PROBING.swap(true, Ordering::SeqCst) {
         return;
@@ -421,11 +447,10 @@ fn probe(runner: Runner, key: String) {
     std::thread::spawn(move || {
         // one of the browsers at once too (relecture 3, f2): none free, no probe this time
         let Some(_slot) = Slot::take() else { return PROBING.store(false, Ordering::SeqCst) };
-        let late = match private_folder() {
-            Ok((dir, name)) => {
+        let late = match Folder::page(&place) {
+            Ok(folder) => {
                 // twice the time a page gets: a busy moment is not a slow browser
-                let result = run_within(&runner, &dir, &name, PROBE_PAGE, DEADLINE * 2);
-                let _ = std::fs::remove_dir_all(&dir);
+                let result = run_within(&runner, &folder, PROBE_PAGE, DEADLINE * 2);
                 matches!(result, Err(Skip::Slow) | Err(Skip::Broken))
             }
             Err(_) => false,
@@ -448,19 +473,10 @@ enum Skip {
     Broken,
 }
 
-fn run(runner: &Runner, dir: &Path, name: &str, locked: &str) -> Result<Vec<Found>, Skip> {
-    run_within(runner, dir, name, locked, DEADLINE)
-}
-
-fn run_within(runner: &Runner, dir: &Path, name: &str, locked: &str, deadline: Duration) -> Result<Vec<Found>, Skip> {
-    let pages: PathBuf = dir.join("c");
-    let token = uuid::Uuid::new_v4().simple().to_string();
-    let written = std::fs::create_dir(&pages)
-        .and_then(|_| std::fs::create_dir(dir.join("empty")))
-        .and_then(|_| write_new(&pages.join("p.html"), &checked_copy(locked, &token)))
-        .and_then(|_| write_new(&pages.join("f.html"), &frame(&token)));
-    written.map_err(|_| Skip::Broken)?;
-    let mut child = guarded(&command(runner, dir, name))
+fn run_within(runner: &Runner, folder: &Folder, locked: &str, deadline: Duration) -> Result<Vec<Found>, Skip> {
+    let name = folder.name.as_str();
+    write_pages(folder, locked).map_err(|_| Skip::Broken)?;
+    let mut child = launch(runner, folder)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -664,6 +680,30 @@ each: @media (prefers-color-scheme:dark), or the kit's variables, which follow)"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_temp_page_and_profile_are_isolated_without_launching_a_browser() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::private_temp::tests::isolated(|place| {
+            let folder = Folder::page(&place).unwrap();
+            let path = folder.path.clone();
+            assert!(path.starts_with(place.space.join("open/.bridge-tmp")));
+            write_pages(&folder, "<html><head></head><body>test-page</body></html>").unwrap();
+            assert!(std::fs::read_to_string(path.join("c/p.html")).unwrap().contains("test-page"));
+            for file in ["c/p.html", "c/f.html"] {
+                assert_eq!(path.join(file).metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            }
+            let host = launch(&Runner::Binary("fake".into()), &folder);
+            for key in ["TMPDIR", "HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"] {
+                assert!(host.get_envs().any(|(k, v)| k == key && v == Some(path.as_os_str())));
+            }
+            let image = launch(&Runner::Image { engine: "podman".into(), image: "fake".into() }, &folder);
+            let args = image.get_args().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ");
+            assert!(args.contains("--tmpfs /tmp:") && args.contains("/c:ro,Z") && args.contains("--network none"));
+            drop(folder);
+            assert!(!path.exists());
+        });
+    }
 
     fn found(width: u32) -> Found {
         Found { width, page: width, ..Default::default() }
@@ -1103,11 +1143,11 @@ textContent=\"<div class='row'>Sam doit 12 €</div>\";Bip.store.add(\"depenses\
         let runner = runner(&config).expect("a browser");
         let timed = |html: &str| {
             let (locked, _) = crate::pages::lock_with(html, "Accueil", None);
-            let (dir, name) = private_folder().unwrap();
+            let folder = Folder::page(&Place::of(&config)).unwrap();
             let started = Instant::now();
-            let result = run_within(&runner, &dir, &name, &locked, DEADLINE * 6);
+            let result = run_within(&runner, &folder, &locked, DEADLINE * 6);
             let took = started.elapsed();
-            let _ = std::fs::remove_dir_all(&dir);
+            drop(folder);
             (result.is_ok(), took)
         };
         for open in
@@ -1239,11 +1279,11 @@ border:1px solid #999\">✓</span> Payé</p>";
         // twice a plain page's time, or more) or no report still fails.
         let runner = runner(&config).expect("a browser");
         let timed = |locked: &str| {
-            let (dir, name) = private_folder().unwrap();
+            let folder = Folder::page(&Place::of(&config)).unwrap();
             let started = Instant::now();
-            let result = run_within(&runner, &dir, &name, locked, DEADLINE * 6);
+            let result = run_within(&runner, &folder, locked, DEADLINE * 6);
             let took = started.elapsed();
-            let _ = std::fs::remove_dir_all(&dir);
+            drop(folder);
             (result.ok(), took)
         };
         let (plain, _) = crate::pages::lock_with("<html lang=\"fr\"><h1>Budget</h1><p>Bonjour</p>", "Budget", Some("finance"));

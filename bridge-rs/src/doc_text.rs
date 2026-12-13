@@ -33,15 +33,31 @@ fn extension(name: &str) -> String {
 
 /// The kinds read, by extension (or the MIME type for a PDF or a text).
 pub fn document_text(path: &Path, name: &str, mime: &str) -> Read {
+    extract(path, name, mime, |p| std::fs::read(p).ok(), |p, ext| text_file(p, ext, mime))
+}
+
+/// Drive already owns the download. Move it into the bounded reader without a disk round trip.
+pub(crate) fn document_bytes(bytes: Vec<u8>, name: &str, mime: &str) -> Read {
+    extract(bytes, name, mime, Some, |bytes, ext| {
+        text_bytes(&bytes[..bytes.len().min(TEXT_FILE_MAX as usize)], ext, mime)
+    })
+}
+
+fn extract<T>(
+    source: T,
+    name: &str,
+    mime: &str,
+    read: impl FnOnce(T) -> Option<Vec<u8>>,
+    text: impl FnOnce(T, &str) -> Read,
+) -> Read {
     let ext = extension(name);
-    let bytes = || std::fs::read(path).ok();
     let found = match ext.as_str() {
-        _ if ext == "pdf" || mime == "application/pdf" => bytes().map(|b| bounded(move || pdf(&b))),
-        "docx" | "docm" | "dotx" => bytes().map(|b| bounded(move || docx(&b))),
-        "pptx" | "pptm" | "ppsx" => bytes().map(|b| bounded(move || pptx(&b))),
-        "odt" | "odp" | "ott" => bytes().map(|b| bounded(move || odf(&b))),
-        "xlsx" | "xlsm" | "xls" | "xlsb" | "ods" => bytes().map(|b| bounded(move || sheets(b))),
-        _ if is_text(&ext, mime) => return text_file(path, &ext, mime),
+        _ if ext == "pdf" || mime == "application/pdf" => read(source).map(|b| bounded(move || pdf(&b))),
+        "docx" | "docm" | "dotx" => read(source).map(|b| bounded(move || docx(&b))),
+        "pptx" | "pptm" | "ppsx" => read(source).map(|b| bounded(move || pptx(&b))),
+        "odt" | "odp" | "ott" => read(source).map(|b| bounded(move || odf(&b))),
+        "xlsx" | "xlsm" | "xls" | "xlsb" | "ods" => read(source).map(|b| bounded(move || sheets(b))),
+        _ if is_text(&ext, mime) => return text(source, &ext),
         _ => return Read::Unreadable,
     };
     match found.flatten() {
@@ -63,7 +79,11 @@ fn text_file(path: &Path, ext: &str, mime: &str) -> Read {
     if file.take(TEXT_FILE_MAX).read_to_end(&mut bytes).is_err() {
         return Read::Unreadable;
     }
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    text_bytes(&bytes, ext, mime)
+}
+
+fn text_bytes(bytes: &[u8], ext: &str, mime: &str) -> Read {
+    let text = String::from_utf8_lossy(bytes).into_owned();
     let text =
         if ["html", "htm"].contains(&ext) || mime == "text/html" { crate::mailbox::html_text(&text) } else { text };
     if text.trim().is_empty() {
