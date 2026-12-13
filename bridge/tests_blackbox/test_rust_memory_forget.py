@@ -10,6 +10,34 @@ from test_rust_agent_122_parity import MockOpenAI, _setup_rust_bridge
 from test_threads_send import page, send
 
 
+def _persistent_messages(messages):
+    """Only for position and prefix checks. Keep every request intact for leak checks."""
+    # The model can receive one extra clock line if the minute changes during a turn.
+    tail = messages[-1]
+    content = tail.get("content")
+    if (set(tail) == {"role", "content"} and tail["role"] == "user" and isinstance(content, str)
+            and content.startswith("<!--bip:now ") and " (UTC" in content
+            and content.endswith("-->") and content.count("-->") == 1 and "\n" not in content):
+        return messages[:-1]
+    return messages
+
+
+def test_clock_tail_does_not_hide_memory_notes():
+    line = "<!--bip:now dimanche 13 décembre 2026, 14:02, Europe/Paris (UTC+01:00)-->"
+    clock = {"role": "user", "content": line}
+    for role in ("user", "tool"):
+        current = {"role": role, "content": line + "\nNote mémoire"}
+        request = [current, clock]
+        assert _persistent_messages(request) == [current]
+        assert request == [current, clock]
+        assert _persistent_messages([current]) == [current]
+    for content in (line + " texte", line + "\n", line + line, [line]):
+        current = {"role": "user", "content": content}
+        assert _persistent_messages([current]) == [current]
+    tool = dict(clock, role="tool")
+    assert _persistent_messages([tool]) == [tool]
+
+
 @pytest.mark.parametrize("kind", ["user", "notes"])
 @pytest.mark.parametrize("operation", ["remove", "replace", "external", "tool", "wrapped"])
 def test_removed_memory_is_not_sent_again(bridges, kind, operation):
@@ -82,7 +110,7 @@ def test_removed_memory_is_not_sent_again(bridges, kind, operation):
             assert added in source.read_text()
         else:
             update([old, added])
-        added_once = ask("additional")[0]["messages"]
+        added_once = _persistent_messages(ask("additional")[0]["messages"])
         assert added_once[0] == system and added in str(added_once[-1])
         update([old, added, extra])
         added_twice = ask("another")[0]["messages"]
@@ -93,7 +121,7 @@ def test_removed_memory_is_not_sent_again(bridges, kind, operation):
         if operation in ("tool", "wrapped"):
             action = via_tool([{"action": "remove", "old_text": x} for x in (old, added)])
             first, second = ask("forget")
-            assert old in str(first) and "op(s) applied" in str(second["messages"][-1])
+            assert old in str(first) and "op(s) applied" in str(_persistent_messages(second["messages"])[-1])
             checked.append(("same_turn", second))
         else:
             update([extra, fresh] if operation == "replace" else [extra])
@@ -236,7 +264,7 @@ def test_daily_memory_cache_ignores_old_temporary_name(bridges, obstacle):
         source.write_text(keep + "\n§\n" + added)
         after = ask("revoke")
         assert old not in str(after) and keep in str(after[0])
-        assert added not in str(after[0]) and added in str(after[-1])
+        assert added not in str(after[0]) and added in str(_persistent_messages(after)[-1])
         saved = json.loads(snapshot.read_bytes())
         assert saved["user"] == [keep] and saved["memory"] == ["Autre929"]
         assert (snapshot.stat().st_mode & 0o777) == 0o600
@@ -340,7 +368,9 @@ def test_memory_keeps_useful_calls_and_errors_until_revoked(bridges, wrapper):
         stored = ask("stored", {"action": "add", "content": old})
         assert old in source.read_text()
         full = ask("full", {"action": "add", "content": refused})
-        assert "exceeds character limit" in full[-1]["content"] and old in full[-1]["content"]
+        prefix = _persistent_messages(full)
+        result = prefix[-1]["content"]
+        assert "exceeds character limit" in result and old in result
         unchanged = ask("retry")
         assert "AutreSouvenir12" in str(unchanged)
         replaced = ask("replaced", {"action": "replace", "old_text": old, "content": new})
@@ -350,7 +380,7 @@ def test_memory_keeps_useful_calls_and_errors_until_revoked(bridges, wrapper):
         checks = {
             "accepted": functions(stored) == calls[:1],
             "refused": functions(full) == calls[:2],
-            "prefix": unchanged[:len(full)] == full,
+            "prefix": unchanged[:len(prefix)] == prefix,
             "kept_error": all("exceeds character limit" in str(m) and refused in str(m) for m in (replaced, final)),
             "kept_new": all(new in str(functions(m)) for m in (replaced, final)),
             "revoked": all(old not in str(m) for m in (replaced, final)),
@@ -406,7 +436,7 @@ def test_shared_user_cache_and_pending_news_after_restart(bridges, fakes, remove
                               and any(c.get("stream") for c in model.calls[start:])
                               and page(b, thread, agent="budget")["pending"]["run"] is None, timeout=15)
             streams = [c["messages"] for c in model.calls[start:] if c.get("stream")]
-            assert len(streams) == 1 and text in str(streams[0][-1])
+            assert len(streams) == 1 and text in str(_persistent_messages(streams[0])[-1])
             assert "Active profile: `budget`" in str(streams[0][0])
             return streams[0]
 
@@ -425,6 +455,7 @@ def test_shared_user_cache_and_pending_news_after_restart(bridges, fakes, remove
         try:
             warm = ask("warm", prior)
             assert old in str(warm[0]) and old not in str(warm[1:])
+            warm = _persistent_messages(warm)
             assert not queue.exists()
         finally:
             held.rename(queue)
@@ -457,7 +488,7 @@ def test_shared_user_cache_and_pending_news_after_restart(bridges, fakes, remove
         assert receipt("warm") == previous and not model.calls[start:]
         after = ask("resume", "Bonjour QX75")
         assert after[1:len(warm)] == warm[1:] and keep in str(after[0])
-        note = after[-1]["content"].split("<!--bip:carnet\n", 1)[1].split("-->", 1)[0]
+        note = _persistent_messages(after)[-1]["content"].split("<!--bip:carnet\n", 1)[1].split("-->", 1)[0]
         assert independent in note and (old in note) == (not remove)
         assert not pending()
         assert json.loads(snapshot.read_bytes()) == {**cached, "user": expected}
@@ -467,7 +498,7 @@ def test_shared_user_cache_and_pending_news_after_restart(bridges, fakes, remove
             assert after[:len(warm)] == warm and snapshot.read_bytes() == original
             assert snapshot.stat().st_ino == identity.st_ino and snapshot.stat().st_mtime_ns == identity.st_mtime_ns
         again = ask("again", "Bonjour QX76")
-        assert again[0] == after[0] and "<!--bip:carnet" not in str(again[-1])
+        assert again[0] == after[0] and "<!--bip:carnet" not in str(_persistent_messages(again)[-1])
         if remove:
             assert old not in str(model.calls[start:]) and old.encode() not in snapshot.read_bytes()
         assert all(user_md(home, a) == expected for a in ("wellness", "budget"))
