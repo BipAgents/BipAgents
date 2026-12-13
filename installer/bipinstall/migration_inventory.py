@@ -381,20 +381,23 @@ def _state(db, bridge, agent):
     return version, counts
 
 
+def _stores(roots):
+    for root, names in roots.items():
+        kind = "hub" if root == _HUB else "project"
+        # A gateway may never have opened a store. A named profile must have one.
+        yield root / "state.db", kind + "_gateway", None
+        for agent in sorted(names):
+            yield root / "profiles" / agent / "state.db", kind, agent
+
+
 def _observe(tree, doc, roots):
     sources = []
     with _database(tree, _DATA / "bridge.db") as (bridge, evidence):
         sources.append(Source("bridge", *evidence, None, _bridge(bridge, doc["agents"])))
-        for root, names in roots.items():
-            kind = "hub" if root == _HUB else "project"
-            # The gateway itself has no configured agent. It may never have
-            # opened a store. A named profile without its store always blocks.
-            for agent in [None, *sorted(names)]:
-                folder = root if agent is None else root / "profiles" / agent
-                with _database(tree, folder / "state.db", optional=agent is None) as (db, evidence):
-                    if db is not None:
-                        role = kind + "_gateway" if agent is None else kind
-                        sources.append(Source(role, *evidence, *_state(db, bridge, agent)))
+        for path, role, agent in _stores(roots):
+            with _database(tree, path, optional=agent is None) as (db, evidence):
+                if db is not None:
+                    sources.append(Source(role, *evidence, *_state(db, bridge, agent)))
     return tuple(sources)
 
 
