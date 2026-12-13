@@ -306,7 +306,23 @@ pub fn routine_item(agent: &str, job: &Dict, lang: &str) -> Option<Value> {
                 Value::Null
             } else {
                 let why = text_of(job.get("last_error"));
-                json!(if why.is_empty() {
+                json!(if why.is_empty() && status == "dispatch unconfirmed" {
+                    crate::approval_text::pick(
+                        lang,
+                        "Démarrage incertain. Vérifie le résultat avant de relancer la routine.",
+                        "Start unconfirmed. Check the result before running the routine again.",
+                        "Start unbestätigt. Prüfe das Ergebnis vor einem neuen Versuch.",
+                        "Inicio sin confirmar. Comprueba el resultado antes de repetir la rutina.",
+                    ).to_string()
+                } else if why.is_empty() && status == "start refused" {
+                    crate::approval_text::pick(
+                        lang,
+                        "Le démarrage de la routine a été refusé.",
+                        "The routine could not start.",
+                        "Die Routine konnte nicht starten.",
+                        "No se pudo iniciar la rutina.",
+                    ).to_string()
+                } else if why.is_empty() {
                     crate::approval_text::pick(
                         lang,
                         "Le dernier passage n'a pas abouti.",

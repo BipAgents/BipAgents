@@ -2062,7 +2062,7 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
     // Explicit runs retain their historical timing. A plan saying its
     // approved words has no worker and starts at the claim itself.
     let words = r.say.as_deref().filter(|w| !w.trim().is_empty());
-    let clock = if pilot && via != Via::Asked && words.is_none() {
+    let clock_generation = if pilot && via != Via::Asked && words.is_none() {
         if pending || r.say.is_some() || crate::place_move::moving(&config) {
             return;
         }
@@ -2070,10 +2070,11 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
         if protocol.is_some_and(|g| g != generation) {
             return;
         }
-        Some(lab_delivery::ClockStart::new(via, generation))
+        Some(generation)
     } else {
         None
     };
+    let clock = clock_generation.map(|generation| lab_delivery::ClockStart::new(via, generation));
     let retry = via == Via::Retry;
     let mut started_at = now;
     let mut next = match r.repeat {
@@ -2186,9 +2187,17 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
                 &pipeline, &agent, &r, thread.as_deref().unwrap_or(&session), &session, protocol, clock.as_ref(),
             ).await;
             if let Some(clock) = &clock {
-                // Neither a runtime handle nor a visible but unconfirmed
-                // rename proves a start. Leave any receipt to recovery.
-                let (Ok(_), Some(times)) = (&result, clock.confirmed()) else { return };
+                // No dispatch was authorized without a confirmed clock write.
+                let Some(times) = clock.confirmed() else { return };
+                if let Err(why) = &result {
+                    // A tagged start belongs to receipt recovery. For an untagged
+                    // request, a lost response must never produce a second POST.
+                    if let (None, Some(generation)) = (protocol, clock_generation) {
+                        let stamp = DispatchStamp { via, times, generation };
+                        dispatch_failed(state, &pipeline, &agent, &r, stamp, why).await;
+                    }
+                    return;
+                }
                 (started_at, next) = times;
             }
             if !crate::threads::lab::automation::after_pause(&state.store).await {
@@ -2451,6 +2460,114 @@ fn pause_for_repair(r: &mut Routine, now: f64) -> Option<String> {
         ..Fix::default()
     });
     replaced
+}
+
+#[derive(Clone, Copy)]
+struct DispatchStamp {
+    via: Via,
+    times: (f64, Option<f64>),
+    generation: i64,
+}
+
+// Only an explicit refusal is counted as a failure. A busy session is
+// distinguishable from a conflict on an already accepted request.
+fn dispatch_refused(why: &crate::background_turn::NotRun) -> bool {
+    use crate::background_turn::NotRun;
+    use crate::hermes::HermesError;
+    match why {
+        NotRun::Gone | NotRun::Busy
+        | NotRun::Refused(HermesError::Http { status: 400 | 401 | 403 | 422 | 423 | 429, .. }) => true,
+        NotRun::Refused(HermesError::Http { status: 409, body }) => body.starts_with("session_busy:"),
+        _ => false,
+    }
+}
+
+// Compare the whole claimed row, including the fresh session, owner and
+// notification preference. The status change consumes this failure once.
+fn settle_dispatch(
+    config: &Config, prepared: &Routine, stamp: DispatchStamp, refused: bool,
+) -> io::Result<Option<(Routine, Option<String>)>> {
+    let mut expected = prepared.clone();
+    if stamp.via == Via::Schedule {
+        expected.repeat = expected.repeat.map(|n| n.saturating_sub(1));
+    }
+    expected.last_run = Some(stamp.times.0);
+    expected.next_run = stamp.times.1;
+    expected.frame.retry_at = None;
+    expected.last_status = "start unconfirmed".into();
+    try_change(config, |book| {
+        if book.attempts.contains_key(&expected.id) || stamp.via == Via::Asked {
+            return None;
+        }
+        let r = book.routines.iter_mut().find(|r| r.id == expected.id)?;
+        if *r != expected {
+            return None;
+        }
+        let mut replaced = None;
+        if refused {
+            r.last_status = "start refused".into();
+            let now = py::time_time();
+            r.frame.reason = reason_of(Ended::NotStarted).into();
+            if crate::task_frame::after_failure(&mut r.frame, now, false, r.next_run) == crate::task_frame::After::Repair {
+                r.next_run = None;
+                replaced = pause_for_repair(r, now);
+            }
+        } else {
+            r.last_status = "dispatch unconfirmed".into();
+        }
+        Some((r.clone(), replaced))
+    })
+}
+
+async fn dispatch_failed(
+    state: &AppState, pipeline: &Pipeline, agent: &AgentConfig, r: &Routine, stamp: DispatchStamp,
+    why: &crate::background_turn::NotRun,
+) {
+    use crate::threads::lab;
+    if !lab::automation::after_pause(&state.store).await
+        || lab::writable(&state.store).await.ok() != Some(stamp.generation)
+        || lab::automation::check(state, agent).await.is_err()
+    {
+        return;
+    }
+    let config = state.config();
+    if config.agent(Some(&r.agent)) != Some(agent) {
+        return;
+    }
+    let refused = dispatch_refused(why);
+    let Ok(Some((saved, replaced))) = settle_dispatch(&config, r, stamp, refused) else { return };
+    if let Some(old) = replaced {
+        crate::task_frame::withdraw(&config, &old);
+    }
+    if saved.muted || lab::writable(&state.store).await.ok() != Some(stamp.generation)
+        || state.config().agent(Some(&r.agent)) != Some(agent)
+        || get(&config, &r.id).as_ref() != Some(&saved)
+    {
+        return;
+    }
+    let lang = crate::handback::language_of(&config, agent);
+    if let Some(fix) = saved.frame.fix.as_ref().filter(|f| f.variant == crate::task_frame::REPAIR && refused) {
+        let who = flat(&shown_agent(&config, &agent.name), NAME_MAX);
+        let line = crate::task_frame::fix_title(&lang, crate::task_frame::Task::Routine, &who, &flat(&r.name, NAME_MAX));
+        let run = format!("{}{}", crate::task_frame::RUN_PREFIX, fix.id);
+        crate::task_frame::raise(state, agent, &run, &line, true).await;
+        return;
+    }
+    let text = if refused {
+        crate::approval_text::pick(&lang,
+            "Le démarrage de cette routine a été refusé. Cet essai ne sera pas relancé.",
+            "The routine could not start. This attempt will not be retried.",
+            "Die Routine konnte nicht starten. Dieser Versuch wird nicht wiederholt.",
+            "No se pudo iniciar la rutina. Este intento no se repetirá.")
+    } else {
+        crate::approval_text::pick(&lang,
+            "Le démarrage de cette routine reste incertain. Vérifie le résultat avant de la relancer.",
+            "The routine may have started. Check the result before running it again.",
+            "Die Routine wurde möglicherweise gestartet. Prüfe das Ergebnis vor einem neuen Versuch.",
+            "Es posible que la rutina se haya iniciado. Comprueba el resultado antes de repetirla.")
+    };
+    let run = format!("dispatch-{:016x}", stamp.times.0.to_bits());
+    let _ = tell_ended(state, pipeline, agent, &saved, &run, &saved.last_session, text).await;
 }
 
 // Count once, in the same book write that retires the attempt. Its tools
@@ -4103,6 +4220,54 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
         let now = py::time_time();
         create_said(config, "vie", "Lisbonne · Enregistrement", Schedule::Once { at: now + 3600.0 },
                     "L’enregistrement est ouvert.", false, "p1", None, Some(1), now).unwrap()
+    }
+
+    #[test]
+    fn compatibility_refusal_is_distinct_from_a_missing_answer() {
+        use crate::background_turn::NotRun;
+        use crate::hermes::HermesError;
+        assert!(dispatch_refused(&NotRun::Gone));
+        for code in [400, 401, 403, 422, 423, 429] {
+            assert!(dispatch_refused(&NotRun::Refused(HermesError::http(code, ""))));
+        }
+        for code in [408, 409, 500, 502, 503, 504] {
+            assert!(!dispatch_refused(&NotRun::Refused(HermesError::http(code, ""))));
+        }
+        assert!(!dispatch_refused(&NotRun::Refused(HermesError::ReadTimeout)));
+        assert!(!dispatch_refused(&NotRun::Refused(HermesError::Decode("bad reply".into()))));
+    }
+
+    #[test]
+    fn compatibility_clock_counts_refusals_once_and_never_queues_a_replay() {
+        for via in [Via::Schedule, Via::Retry] {
+            for (refused, previous) in [(true, 0), (true, 2), (false, 0), (false, 2)] {
+                let dir = tempfile::tempdir().unwrap();
+                let c = config_in(&dir);
+                let mut r = said(&c);
+                r.say = None;
+                r.plan = None;
+                r.schedule = Schedule::Interval { minutes: 60 };
+                r.last_session = "fresh".into();
+                r.next_run = Some(if via == Via::Retry { py::time_time() + 3600.0 } else { py::time_time() - 1.0 });
+                r.repeat = Some(3);
+                r.frame.failures = previous;
+                r.frame.retry_at = (via == Via::Retry).then_some(py::time_time() - 1.0);
+                try_change(&c, |book| book.routines[0] = r.clone()).unwrap();
+                let times = claim_clock(&c, &r, via, None).unwrap().unwrap();
+                let stamp = DispatchStamp { via, times, generation: 1 };
+                let mut other = r.clone();
+                other.muted = !r.muted;
+                assert!(settle_dispatch(&c, &other, stamp, refused).unwrap().is_none());
+                let (saved, _) = settle_dispatch(&c, &r, stamp, refused).unwrap().unwrap();
+                assert_eq!(saved.repeat, Some(if via == Via::Retry { 3 } else { 2 }));
+                assert_eq!(saved.frame.failures, previous + if refused { 1 } else { 0 });
+                assert_eq!(saved.frame.fix.is_some(), refused && previous == 2);
+                assert!(saved.frame.retry_at.is_none());
+                assert_eq!(saved.last_status, if refused { "start refused" } else { "dispatch unconfirmed" });
+                assert!(settle_dispatch(&c, &r, stamp, refused).unwrap().is_none());
+                assert_eq!(get(&c, &r.id).unwrap(), saved);
+            }
+        }
     }
 
     /// Review 1 of plans (R7): a plan's moment says the person's own words once they edit it.
