@@ -184,16 +184,43 @@ impl Mailboxes {
         if !self.path.exists() {
             return Ok(Vec::new());
         }
+        Ok(match self.read_document()? {
+            Value::Array(items) => items.into_iter().filter_map(|v| v.as_object().cloned()).collect(),
+            _ => Vec::new(),
+        })
+    }
+
+    fn read_document(&self) -> anyhow::Result<Value> {
         let token = std::fs::read(&self.path)?;
         let plain = self
             .fernet()?
             .decrypt(String::from_utf8_lossy(&token).trim())
             .map_err(|_| MailError("the mailboxes can't be decrypted with their key".into()))?;
-        let data: Value = serde_json::from_slice(&plain)?;
-        Ok(match data {
-            Value::Array(items) => items.into_iter().filter_map(|v| v.as_object().cloned()).collect(),
-            _ => Vec::new(),
-        })
+        Ok(serde_json::from_slice(&plain)?)
+    }
+
+    // An existing trigger needs evidence of removal. A missing file, an
+    // ambiguous account or a malformed grant cannot establish that removal.
+    pub(crate) fn watch_access(&self, agent: &str, account: &str) -> anyhow::Result<bool> {
+        let data = self.read_document()?;
+        let rows = data.as_array().ok_or_else(|| anyhow::anyhow!("invalid mailbox registry"))?;
+        let mut allowed = None;
+        let mut unidentified = false;
+        for row in rows {
+            let Some(id) = row.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
+                unidentified = true;
+                continue;
+            };
+            if id != account {
+                continue;
+            }
+            anyhow::ensure!(allowed.is_none(), "ambiguous mailbox");
+            let agents = row.get("agents").and_then(Value::as_array).ok_or_else(|| anyhow::anyhow!("invalid mailbox grant"))?;
+            anyhow::ensure!(agents.iter().all(Value::is_string), "invalid mailbox grant");
+            allowed = Some(agents.iter().any(|a| a.as_str() == Some(agent)));
+        }
+        anyhow::ensure!(allowed.is_some() || !unidentified, "missing mailbox id");
+        Ok(allowed.unwrap_or(false))
     }
 
     pub fn write(&self, accounts: &[Dict]) -> anyhow::Result<()> {

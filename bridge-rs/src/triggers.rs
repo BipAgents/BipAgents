@@ -832,10 +832,18 @@ pub struct Fields {
 /// routine fires: an agent that lost the mailbox (isolated, shared with a relative, linked with another household, the
 /// tool « limité » without it) gets no more of its mails.
 pub fn reads_mailbox(config: &Config, agent: &str, account: &str) -> bool {
-    let Some(found) = config.agent(Some(agent)) else { return false };
-    !crate::agent_shared_memory::isolated_now(config, found)
-        && !crate::tool_access::faces_others(config, agent)
-        && check_account(config, agent, account).is_ok()
+    checked_mailbox(config, agent, account).unwrap_or(false)
+}
+
+fn checked_mailbox(config: &Config, agent: &str, account: &str) -> io::Result<bool> {
+    let Some(found) = config.agent(Some(agent)) else { return Ok(false) };
+    if let Some(n) = crate::outlook::key_account(account) {
+        return crate::outlook::watch_access(config, agent, n).map_err(io::Error::other);
+    }
+    if crate::agent_shared_memory::isolated_now(config, found) || crate::tool_access::faces_others(config, agent) {
+        return Ok(false);
+    }
+    crate::mailbox::of(config).watch_access(agent, account).map_err(io::Error::other)
 }
 
 /// The mailbox `account` exists and `agent` may read it. Err: plain words.
@@ -1307,14 +1315,16 @@ fn source_allowed(config: &Config, t: &Trigger) -> bool {
 }
 
 fn checked_source(config: &Config, t: &Trigger) -> io::Result<bool> {
-    if plan_watch(t) && !crate::plans::watch_ready(config, t)? {
+    let plan = if plan_watch(t) { crate::plans::watch_ready(config, t) } else { Ok(true) };
+    if matches!(plan, Ok(false)) {
         return Ok(false);
     }
-    Ok(match t.kind.as_str() {
-        LINK => true,
-        MAIL => t.mail.as_ref().is_some_and(|m| reads_mailbox(config, &t.agent, &m.account)),
-        _ => false,
-    })
+    // Even during a plan move a readable mailbox can revoke the grant.
+    match (t.kind.as_str(), &t.mail) {
+        (LINK, _) => plan,
+        (MAIL, Some(m)) if checked_mailbox(config, &t.agent, &m.account)? => plan,
+        _ => Ok(false),
+    }
 }
 
 // Both normal and stopped deliveries use the producer from the claimed snapshot.
@@ -1345,6 +1355,9 @@ pub(crate) fn still_allowed(config: &Config, agent: &AgentConfig, prior: &Trigge
 /// The trigger's conversation of the day (made when missing).
 async fn session_of(pipeline: &Pipeline, agent: &AgentConfig, t: &Trigger) -> io::Result<Option<String>> {
     let config = pipeline.config.get();
+    if t.kind == MAIL && !still_allowed(&config, agent, t) {
+        return Err(io::Error::other("mail authorization unavailable"));
+    }
     let today = crate::handback::today(&config);
     let day = today.format("%Y-%m-%d").to_string();
     let kept = if t.session_day == day { t.session.as_str() } else { "" };
@@ -1375,15 +1388,28 @@ fn record(config: &Config, prior: &Trigger, run: RunRecord) {
 /// A run that did not start: its events back at the head of the queue for the next round (its run still counted
 /// against the limits), each `START_TRIES` times at most; the run's line says what became of them.
 fn put_back(config: &Config, prior: &Trigger, events: &[Event], dropped: u64, why: &str) -> Option<String> {
+    restore(config, prior, events, dropped, Some(why))
+}
+
+// None: the session check failed before any turn. Waiting for proof is
+// not a failed start. A later claim must prove every right again.
+fn restore(config: &Config, prior: &Trigger, events: &[Event], dropped: u64, why: Option<&str>) -> Option<String> {
     let max = config.triggers.pending_max;
-    let (again, given_up): (Vec<Event>, Vec<Event>) = events
-        .iter()
-        .cloned()
-        .map(|e| Event { tries: e.tries + 1, ..e })
-        .partition(|e| e.tries < START_TRIES);
-    let kept = again.len();
     try_change(config, |store| {
-        let slot = store.triggers.iter_mut().find(|o| same_source(o, prior) && authorized(config, o))?;
+        let slot = store.triggers.iter_mut().find(|o| same_source(o, prior) && active(o))?;
+        let failure = match checked_source(config, slot) {
+            Ok(false) => return None,
+            Ok(true) => why,
+            Err(_) => None,
+        };
+        let mut again = events.to_vec();
+        if failure.is_some() {
+            for event in &mut again {
+                event.tries = event.tries.saturating_add(1);
+            }
+            again.retain(|e| e.tries < START_TRIES);
+        }
+        let kept = again.len();
         let later = std::mem::take(&mut slot.pending);
         slot.pending = again.into_iter().chain(later).collect();
         slot.dropped += dropped;
@@ -1392,13 +1418,42 @@ fn put_back(config: &Config, prior: &Trigger, events: &[Event], dropped: u64, wh
             slot.pending.drain(..extra);
             slot.dropped += extra as u64;
         }
-        Some(())
-    }).ok()??;
-    Some(match (kept, given_up.len()) {
-        (_, 0) => format!("{why}: tried again at the next round"),
-        (0, n) => format!("{why}: {n} not handled after {START_TRIES} tries"),
-        (_, n) => format!("{why}: tried again at the next round, {n} not handled after {START_TRIES} tries"),
-    })
+        Some(match (failure, kept, events.len() - kept) {
+            (None, _, _) => "waiting for mail authorization or session storage".into(),
+            (Some(why), _, 0) => format!("{why}: tried again at the next round"),
+            (Some(why), 0, n) => format!("{why}: {n} not handled after {START_TRIES} tries"),
+            (Some(why), _, n) => format!("{why}: tried again at the next round, {n} not handled after {START_TRIES} tries"),
+        })
+    }).ok()?
+}
+
+fn session_or_retry(
+    current: &Config, agent: &AgentConfig, t: &Trigger, events: &[Event], at: f64, result: io::Result<Option<String>>,
+) -> Option<String> {
+    let why = match result {
+        Ok(Some(id)) => return Some(id),
+        Ok(None) => Some("no conversation"),
+        Err(_) if t.kind == MAIL => None,
+        Err(_) => return None,
+    };
+    if current.agent(Some(&t.agent)) != Some(agent) {
+        return None;
+    }
+    tracing::warn!(target: "bipbridge::triggers", agent = %agent.name, trigger = %t.id, "no confirmed conversation");
+    let message = restore(current, t, events, t.dropped, why)?;
+    record(current, t, RunRecord { at, ok: false, events: events.len(), tokens: 0, message });
+    None
+}
+
+// A lost response, missing run id or queued 503 can hide an accepted
+// turn. A new fire would generate a different idempotency key.
+fn retryable_start(why: &crate::background_turn::NotRun) -> bool {
+    use crate::background_turn::NotRun;
+    match why {
+        NotRun::Busy | NotRun::Credit | NotRun::Gone => true,
+        NotRun::Refused(crate::hermes::HermesError::Http { status: 409, body }) => body.starts_with("session_busy:"),
+        NotRun::Refused(e) => matches!(e.status(), Some(400 | 401 | 403 | 422 | 423 | 429)),
+    }
 }
 
 // Only a confirmed claim lets the caller open a session and start a turn.
@@ -1452,13 +1507,8 @@ pub async fn fire(state: &AppState, id: &str) {
     }
     let at = py::time_time();
     let pipeline = Pipeline::of(state);
-    let Ok(session) = session_of(&pipeline, &agent, &t).await else { return };
-    let Some(session) = session else {
-        tracing::warn!(target: "bipbridge::triggers", agent = %agent.name, trigger = id, "no conversation could be opened");
-        let Some(message) = put_back(&state.config(), &t, &events, dropped, "no conversation") else { return };
-        record(&config, &t, RunRecord { at, ok: false, events: events.len(), tokens: 0, message });
-        return;
-    };
+    let session = session_of(&pipeline, &agent, &t).await;
+    let Some(session) = session_or_retry(&state.config(), &agent, &t, &events, at, session) else { return };
     tracing::info!(target: "bipbridge::triggers", agent = %agent.name, trigger = id, events = events.len(), "routine triggered");
     let mut turn = Turn::new(&agent, Kind::Trigger, &session, turn_text(&t, &events, dropped));
     turn.budget = Some(t.budget_tokens);
@@ -1467,6 +1517,13 @@ pub async fn fire(state: &AppState, id: &str) {
     let turn = match pipeline.run_trigger(&turn, &t).await {
         Ok(ran) => ran,
         Err(why) => {
+            if !retryable_start(&why) {
+                tracing::warn!(target: "bipbridge::triggers", agent = %agent.name, trigger = id, "routine start unconfirmed");
+                record(&config, &t, RunRecord {
+                    at, ok: false, events: events.len(), tokens: 0, message: "start unconfirmed, not retried".into(),
+                });
+                return;
+            }
             tracing::warn!(target: "bipbridge::triggers", agent = %agent.name, trigger = id, why = %why, "routine run not started");
             let current = state.config();
             if current.agent(Some(&t.agent)) != Some(&agent) {
@@ -2138,3 +2195,6 @@ mod registry_tests;
 
 #[cfg(test)]
 mod plan_watch_tests;
+
+#[cfg(test)]
+mod mail_retry_tests;
