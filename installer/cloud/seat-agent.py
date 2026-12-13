@@ -450,6 +450,8 @@ def refresh_tools(repo=SHARED_REPO, lib=LIB):
     already runs that checkout's own code (shared_hermes build), so nothing new is trusted. The new agent runs from
     the next round."""
     for name in TOOLS:
+        if name == "seat-agent.py" and MIGRATION_SEATS != frozenset():
+            continue  # another seat's ordinary rollback must not replace this guard
         source, target = os.path.join(repo, "installer", "cloud", name), os.path.join(lib, name)
         try:
             with open(source, "rb") as fh:
@@ -1868,6 +1870,87 @@ def rust_switch_beat_fields(home, now=None):
     return out
 
 
+# Offline pilot only. Provision the candidate list in root's local CONF
+# before starting this agent. Never from a beat or a place. A candidate
+# needs a private, empty "ordinary-N" file to remain on the historical path.
+# Removing it is one-way. No permit creation or release in the agent.
+MIGRATION_SEATS = frozenset()
+MIGRATION_REGISTRY = "/var/lib/bipagents/migration-holds"
+
+
+def migration_seats(conf):
+    seats = conf.get("migration_candidates", [])
+    if not isinstance(seats, list) or any(type(n) is not int or not 1 <= n <= MAX_SEATS for n in seats):
+        log("invalid local migration candidates: holding orders, continuing health checks")
+        return None  # unknown scope, no admission
+    return frozenset(seats)
+
+
+@contextlib.contextmanager
+def _migration_registry(*, enrolling=False):
+    import fcntl
+    parent, leaf = os.path.split(MIGRATION_REGISTRY)
+    base = home_folder("/", parent.lstrip("/"))
+    try:
+        info = os.fstat(base)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise PermissionError("unsafe migration registry parent")
+        fd = os.open(leaf, NO_LINK_DIR, dir_fd=base)
+    finally:
+        os.close(base)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or stat_mod.S_IMODE(info.st_mode) != 0o700:
+            raise PermissionError("unsafe migration registry")
+        mode = fcntl.LOCK_EX if enrolling else fcntl.LOCK_SH
+        fcntl.flock(fd, mode | fcntl.LOCK_NB)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _ordinary_permit(fd, number):
+    name = "ordinary-%d" % number
+    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    if (not stat_mod.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
+            or info.st_size or stat_mod.S_IMODE(info.st_mode) != 0o600):
+        raise PermissionError("unsafe ordinary seat permit")
+    return name
+
+
+def hold_for_migration(number):
+    """Lab supervisor only, before prepare. Any error stops enrolment.
+    Never restore the permit on failure, clean rollback, reboot or seat reuse.
+    """
+    if type(number) is not int or not MIGRATION_SEATS or number not in MIGRATION_SEATS:
+        raise ValueError("not a migration candidate")
+    with _migration_registry(enrolling=True) as fd:
+        os.unlink(_ordinary_permit(fd, number), dir_fd=fd)
+        os.fsync(fd)
+
+
+@contextlib.contextmanager
+def ordinary_seat(number):
+    """Hold admission through the operation. No SQLite inspection as root
+    or race between reading a clean marker and freezing a generation.
+    """
+    if MIGRATION_SEATS is None:
+        yield False
+        return
+    if number not in MIGRATION_SEATS:
+        yield True
+        return
+    with contextlib.ExitStack() as stack:
+        try:
+            fd = stack.enter_context(_migration_registry())
+            _ordinary_permit(fd, number)
+        except OSError:
+            log("place %d held: migration protected or status unknown" % number)
+            yield False
+        else:
+            yield True
+
+
 RUST_ROLLBACK_RETRY_MAX = 3
 RUST_ROLLBACK_RETRY_COOLDOWN = 3600
 
@@ -1885,32 +1968,35 @@ def retry_stuck_rust_rollbacks(runner=subprocess.run, repo=SHARED_REPO, now=None
         except KeyError:
             continue
         home = entry.pw_dir
-        rec = _rust_switch_record(home)
-        if rec.get("state") != "failed" or rec.get("phase") != "rollback" or rec.get("rolled_back") is True:
-            continue
-        retries = int(rec.get("rollback_retries") or 0)
-        retry_at = float(rec.get("rollback_retry_at") or 0)
-        if retries >= RUST_ROLLBACK_RETRY_MAX and (now_ts - retry_at) < RUST_ROLLBACK_RETRY_COOLDOWN:
-            continue
-        if _rust_switch_lock_held(home):
-            continue
-        # Prefer the place's own checkout installer before SHARED_REPO so each seat runs its own version's rollback.
-        inst_path = os.path.join(home, "BipAgents", "installer")
-        if not os.path.isdir(inst_path):
-            inst_path = os.path.join(repo, "installer")
-        uid = entry.pw_uid
-        log("place %d (%s): retrying stuck Rust rollback to Hermes" % (number, user))
-        try:
-            res = runner(
-                ["sudo", "-iu", user, "env", "XDG_RUNTIME_DIR=/run/user/%d" % uid,
-                 "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%d/bus" % uid,
-                 "PYTHONPATH=" + inst_path, "python3", "-m", "bipinstall.migrations", "--retry-rust-rollback"],
-                capture_output=True, text=True, timeout=45,
-            )
-            retried.append((number, getattr(res, "returncode", 0)))
-        except (OSError, subprocess.SubprocessError) as exc:
-            log("place %d (%s): stuck Rust rollback retry failed: %s" % (number, user, exc))
-            retried.append((number, -1))
+        with ordinary_seat(number) as allowed:
+            if not allowed:
+                continue
+            rec = _rust_switch_record(home)
+            if rec.get("state") != "failed" or rec.get("phase") != "rollback" or rec.get("rolled_back") is True:
+                continue
+            retries = int(rec.get("rollback_retries") or 0)
+            retry_at = float(rec.get("rollback_retry_at") or 0)
+            if retries >= RUST_ROLLBACK_RETRY_MAX and (now_ts - retry_at) < RUST_ROLLBACK_RETRY_COOLDOWN:
+                continue
+            if _rust_switch_lock_held(home):
+                continue
+            # Prefer this place's own installer for rollback.
+            inst_path = os.path.join(home, "BipAgents", "installer")
+            if not os.path.isdir(inst_path):
+                inst_path = os.path.join(repo, "installer")
+            uid = entry.pw_uid
+            log("place %d (%s): retrying stuck Rust rollback to Hermes" % (number, user))
+            try:
+                res = runner(
+                    ["sudo", "-iu", user, "env", "XDG_RUNTIME_DIR=/run/user/%d" % uid,
+                     "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%d/bus" % uid,
+                     "PYTHONPATH=" + inst_path, "python3", "-m", "bipinstall.migrations", "--retry-rust-rollback"],
+                    capture_output=True, text=True, timeout=45,
+                )
+                retried.append((number, getattr(res, "returncode", 0)))
+            except (OSError, subprocess.SubprocessError) as exc:
+                log("place %d (%s): stuck Rust rollback retry failed: %s" % (number, user, exc))
+                retried.append((number, -1))
     return retried
 
 
@@ -3606,6 +3692,11 @@ def update_order(number, commit, moves=MOVES, home=None, updater=None, repo=None
     it applies if the move fails or is called off); for the stopped copy a completed move left, dropped (True: an
     update would start it again beside the place that moved). Held too while the server's first place check runs
     (first_check_runs). Else done. True when the order is done with."""
+    with ordinary_seat(number) as allowed:
+        return allowed and _ordinary_update_order(number, commit, moves, home, updater, repo, pretest, first_check)
+
+
+def _ordinary_update_order(number, commit, moves, home, updater, repo, pretest, first_check):
     try:
         first = (first_check or first_check_runs)()
     except Exception:   # never an update's loss
@@ -4263,7 +4354,33 @@ class Beating(object):
         return False
 
 
+def _other_order(body, order):
+    """Non-update orders also include reinstalling or moving the account."""
+    if body["action"] in MOVE_ACTIONS:
+        try:
+            move(body)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            log("move order %s stopped: %s" % (order.get("id"), exc))
+    elif body["action"] == "remove":
+        try:
+            remove(int(body["seat"]), body)
+        except OSError as exc:
+            log("removing place %s stopped: %s" % (body["seat"], exc))
+    elif body["action"] == "vault_keys":
+        if not vault_order_round(body, order["id"]):
+            return False   # not the night yet, or the server just hardened
+    elif body["action"] == "reopen":
+        try:
+            reopen(int(body["seat"]), body["pair"])
+        except OSError as exc:
+            log("reopening place %s stopped: %s" % (body["seat"], exc))
+    else:
+        reset(int(body["seat"]), body["setup"])
+    return True
+
+
 def main(argv=()):
+    global MIGRATION_SEATS
     if "--sample" in argv:
         return sample()
     if "--own-disk" in argv:   # add-seat.sh and user-data.yaml, before a place's install: its own 5 GB disk
@@ -4302,6 +4419,7 @@ def main(argv=()):
         return 0
     if "--rebooting" in argv:
         return rebooting(conf)
+    MIGRATION_SEATS = migration_seats(conf)
     started = time.time()
     metadata_block()
     try:
@@ -4363,27 +4481,11 @@ def main(argv=()):
                     if body.get("pretest") is True:
                         where["pretest"] = True
                     if not update_order(int(body["seat"]), body["commit"], **where):
-                        continue   # held while the place moves: neither noted nor told done
-                elif body["action"] in MOVE_ACTIONS:
-                    try:
-                        move(body)
-                    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                        log("move order %s stopped: %s" % (order.get("id"), exc))
-                elif body["action"] == "remove":
-                    try:
-                        remove(int(body["seat"]), body)
-                    except OSError as exc:
-                        log("removing place %s stopped: %s" % (body["seat"], exc))
-                elif body["action"] == "vault_keys":
-                    if not vault_order_round(body, order["id"]):
-                        continue   # not the night yet, or the server just hardened: sealed at a later round
-                elif body["action"] == "reopen":
-                    try:
-                        reopen(int(body["seat"]), body["pair"])
-                    except OSError as exc:
-                        log("reopening place %s stopped: %s" % (body["seat"], exc))
+                        continue   # held: neither noted nor told done
                 else:
-                    reset(int(body["seat"]), body["setup"])
+                    with ordinary_seat(int(body["seat"])) as allowed:
+                        if not allowed or not _other_order(body, order):
+                            continue
                 os.makedirs(os.path.dirname(DONE), exist_ok=True)
                 with open(DONE, "a") as fh:
                     fh.write("%d\n" % int(order["id"]))
