@@ -18,7 +18,7 @@ fn job(id: &str) -> HermesTransfer {
         "id":id, "agent":"a", "name":"clock", "prompt":"same",
         "schedule":{"kind":"once","at":100.0}, "next_run":100.0, "muted":true
     })).unwrap();
-    HermesTransfer { routine, source: format!("source-{id}"), deleting: false }
+    HermesTransfer { routine, source: format!("source-{id}"), deleting: false, scope: None, acknowledged: false }
 }
 
 async fn forbidden() -> bool {
