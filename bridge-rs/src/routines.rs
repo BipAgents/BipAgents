@@ -1770,6 +1770,14 @@ pub async fn fire(state: &AppState, id: &str) {
 /// made in (else the main one). A run that fails is counted (task_frame.rs): a scheduled one's first failure tried
 /// again in silence 15 minutes later, then today's notice, and after 3 in a row the card « Réparer / Arrêter ».
 pub async fn fire_via(state: &AppState, id: &str, via: Via) {
+    // Outside the pilot each accepted manual request is a separate run.
+    // Wait for the previous one instead of silently dropping a second 200.
+    // The pilot coalesces overlapping starts under the claim below.
+    let _serial = if crate::threads::lab::enabled() {
+        None
+    } else {
+        Some(crate::threads::lab::gate(&format!("routine/{id}")).await)
+    };
     // Clock, move catch-up, HTTP and MCP share one claim. Re-read the
     // occurrence after taking it, including when a previous run just ended.
     if !RUNNING.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_owned()) {
