@@ -72,8 +72,8 @@ fn decode(phase: Phase, status: u16, body: &[u8]) -> Option<Value> {
 
 async fn read(state: &AppState, agent: &AgentConfig, phase: Phase) -> Option<Value> {
     if state.hermes.is_rust_agent(agent) {
-        // Preserve the native discovery result. Never use it as remote proof.
-        return (phase == Phase::Discovery).then(|| Value::Array(Vec::new()));
+        // A native engine has no remote inventory, even for discovery.
+        return None;
     }
     if phase != Phase::Confirmation {
         crate::cloud_setup::wait_ready(&agent.name).await;

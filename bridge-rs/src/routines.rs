@@ -2791,7 +2791,14 @@ struct HermesTransfer {
     routine: Routine,
     source: String,
     deleting: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    acknowledged: bool,
 }
+
+#[path = "routine_transfer_review.rs"]
+mod review;
 
 // DELETE interpolates the id as one path segment. Never trim, escape or
 // choose between two rows (including a malformed row with the same id).
@@ -2834,7 +2841,7 @@ async fn transfer_job(
     verify: impl std::future::Future<Output = bool>,
     remove: impl std::future::Future<Output = bool>,
 ) -> io::Result<bool> {
-    if transfer.deleting {
+    if transfer.deleting || transfer.acknowledged {
         return Ok(false);
     }
     let r = &transfer.routine;
@@ -2843,7 +2850,9 @@ async fn transfer_job(
             return false;
         }
         if let Some(old) = b.transfers.iter_mut().find(|t| t.routine.id == r.id) {
-            if old.deleting || old.routine.agent != r.agent || old.source != transfer.source {
+            if old.deleting || old.acknowledged || old.routine.agent != r.agent || old.source != transfer.source
+                || (old.scope.is_some() && old.scope != transfer.scope)
+            {
                 return false;
             }
             *old = transfer.clone();
@@ -2990,19 +2999,42 @@ pub async fn migrate(state: &AppState, agent: &AgentConfig) {
     let config = state.config();
     let current = || {
         let now = state.config();
-        migrates_jobs(&now) && path(&now) == path(&config) && now.agent(Some(&agent.name)) == Some(agent)
-            && !now.agents.values().any(|other| other.name != agent.name && other.hermes_url == agent.hermes_url)
+        !state.hermes.is_rust_agent(agent) && path(&now) == path(&config) && review::owns_route(&now, agent)
     };
     if !current() || crate::threads::lab::automation::check(state, agent).await.is_err() {
         return;
     }
-    let Some(jobs) = inventory::jobs(state, agent, inventory::Phase::Discovery).await else { return };
+    let Ok(book) = try_load(&config) else { return };
+    let book = book.unwrap_or_default();
+    if book.migrated.contains(&agent.name) {
+        return;
+    }
+    // Reuse the one discovery GET for suspended transfers. Only a genuinely
+    // initial scan may accept an old gateway without a jobs route (404).
+    let phase = if book.transfers.iter().any(|t| t.routine.agent == agent.name) {
+        inventory::Phase::Recheck
+    } else {
+        inventory::Phase::Discovery
+    };
+    let Some(jobs) = inventory::jobs(state, agent, phase).await else { return };
+    if crate::threads::lab::automation::check(state, agent).await.is_err() || !current() {
+        return;
+    }
+    review::observe(&book, agent, &jobs);
+    // A row observed under an existing claim cannot become a fresh transfer
+    // in this scan, even if the registry changes while we await another job.
+    let reserved: std::collections::HashSet<_> = book.transfers.into_iter()
+        .filter(|t| t.deleting || t.acknowledged).map(|t| t.routine.id).collect();
     let zone = zone(&config);
     let Ok(rows) = state.store.cron_jobs(Some(&agent.name)).await else { return };
     let mut moved = 0;
     let mut complete = true;
     for job in &jobs {
         let Some(id) = job.get("id").and_then(Value::as_str) else { return };
+        if reserved.contains(id) {
+            complete = false;
+            continue;
+        }
         if unique_job(&jobs, id).is_none() {
             complete = false;
             tracing::warn!(agent = %agent.name, "unsafe or ambiguous Hermes job id, left at source");
@@ -3061,26 +3093,32 @@ pub async fn migrate(state: &AppState, agent: &AgentConfig) {
             frame: Default::default(),
         };
         let Some(source) = source_stamp(agent, job) else { return };
-        let transfer = HermesTransfer { routine, source, deleting: false };
+        let Some(scope) = review::scope(agent, id, &source) else { return };
+        let transfer = HermesTransfer { routine, source, deleting: false, scope: Some(scope), acknowledged: false };
         let verify = async {
-            if !current() || state.hermes.is_rust_agent(agent) {
+            if !current() {
                 return false;
             }
             let Some(fresh) = inventory::jobs(state, agent, inventory::Phase::Recheck).await else { return false };
-            unique_job(&fresh, id) == Some(job)
+            unique_job(&fresh, id) == Some(job) && current()
                 && crate::threads::lab::automation::admit(state, agent).await.is_ok()
-                && current() && !state.hermes.is_rust_agent(agent)
+                && current()
         };
+        let mut claimed = transfer.clone();
+        claimed.deleting = true;
         let remove = async {
-            if !current() || state.hermes.is_rust_agent(agent)
-                || state.hermes.delete_routine(agent, id).await.is_err()
-            {
+            if !current() || state.hermes.delete_routine(agent, id).await.is_err() {
                 return false;
             }
             // A positive receipt alone cannot establish that the source clock is gone.
-            current() && inventory::removed_from_hermes(state, agent, id).await == Some(true)
-                && crate::threads::lab::automation::check(state, agent).await.is_ok()
-                && current() && !state.hermes.is_rust_agent(agent)
+            let absent = current() && inventory::removed_from_hermes(state, agent, id).await == Some(true);
+            if crate::threads::lab::automation::check(state, agent).await.is_err() || !current() {
+                return false;
+            }
+            if !absent {
+                let _ = review::note_receipt(&config, &claimed);
+            }
+            absent
         };
         match transfer_job(&config, transfer, verify, remove).await {
             Ok(true) => moved += 1,
@@ -3091,7 +3129,9 @@ pub async fn migrate(state: &AppState, agent: &AgentConfig) {
             Err(_) => return,
         }
     }
-    if complete && current() && matches!(finish_migration(&config, &agent.name), Ok(true)) {
+    if complete && crate::threads::lab::automation::check(state, agent).await.is_ok()
+        && current() && matches!(finish_migration(&config, &agent.name), Ok(true))
+    {
         tracing::info!(target: "bipbridge::routines", agent = %agent.name, routines = moved, "routines moved from Hermes to the bridge");
     }
 }
