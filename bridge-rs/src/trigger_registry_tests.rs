@@ -262,3 +262,38 @@ fn duplicate_mail_reference_also_requires_confirmation_after_dequeue() {
     assert!(stored.pending.is_empty());
     assert_eq!(stored.events_total, 1);
 }
+
+#[test]
+#[ignore = "requires BIPAGENTS_LAB_REFONTE=1"]
+fn mail_cursor_cannot_advance_past_a_duplicate_whose_directory_sync_failed() {
+    use crate::profile_files::FAIL_FOLDER_SYNC;
+    assert!(crate::threads::lab::enabled());
+    let (_dir, c) = fixture();
+    let account: Dict = serde_json::from_value(json!({"id":"a","label":"Test","agents":["vie"]})).unwrap();
+    crate::mailbox::of(&c).write(&[account]).unwrap();
+    change(&c, |store| store.triggers.push(Trigger {
+        id: "g1".into(), agent: "vie".into(), name: "Test".into(), prompt: "Test.".into(),
+        kind: MAIL.into(), enabled: true, by: "person".into(),
+        mail: Some(MailFilter { account: "a".into(), from: "sender.example".into(), words: String::new() }),
+        ..Default::default()
+    }));
+    assert!(reads_mailbox(&c, "vie", "a"));
+    let event = Event {
+        kind: MAIL.into(), message_id: "<mail-1@sender.example>".into(),
+        from: "a@sender.example".into(), mail_ref: "a|INBOX|1".into(), ..Default::default()
+    };
+    let offer = || crate::triggers_mail::offer_checked(&c, "a", &event);
+    for _ in 0..2 {
+        FAIL_FOLDER_SYNC.set(true);
+        assert_eq!(offer().unwrap_err(), UNCERTAIN);
+        assert!(!FAIL_FOLDER_SYNC.replace(false));
+        let stored = get(&c, "g1").unwrap();
+        assert_eq!(stored.events_total, 1);
+        assert_eq!(stored.pending.len(), 1);
+    }
+    assert_eq!(offer(), Ok(0));
+    let stored = get(&c, "g1").unwrap();
+    assert_eq!(stored.events_total, 1);
+    assert_eq!(stored.pending.len(), 1);
+    assert_eq!(stored.pending[0].mail_ref, event.mail_ref);
+}
