@@ -152,6 +152,7 @@ async fn enable_moves_everything_personal_inside_and_keeps_the_door_outside() {
     let s = Space::load(&h.space).unwrap().unwrap();
     assert!(s.settings.enabled && s.is_open());
     assert_eq!(s.settings.rollback, None, "the originals go once opening again worked");
+    assert!(!read(&h.space.join("space.json")).contains("device-keys.json"));
     assert!(!h.space.join("rollback").exists());
     // the key service was asked twice: to enrol, then to open again from scratch
     assert_eq!(*service.asked.lock().unwrap(), 2);

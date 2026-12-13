@@ -1316,7 +1316,8 @@ pub async fn enable(
     let kept = space.rollback_dir();
     std::fs::DirBuilder::new().mode(0o700).create(&kept)?;
     space.settings.items = items.clone();
-    space.settings.data = data.clone();
+    // Keep individual file names in memory only. The live switch has its own
+    // undo list, and a later rollback is forbidden. space.json is plaintext.
     space.settings.rollback = Some(kept.to_string_lossy().into());
     space.settings.enabled = true;
     space.settings.enabled_at = now();
