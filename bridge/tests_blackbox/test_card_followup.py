@@ -188,3 +188,58 @@ def test_share_starting_after_a_failure_keeps_one_notice_for_the_owner(bridges, 
             assert db.execute("SELECT COUNT(*) FROM outbox WHERE ntfy_id=?", (key,)).fetchone()[0] == int(receipt)
         received = b.get("/v1/threads/main/timeline", headers=AUTH, params=SHARED)
         assert received.status_code == 200 and "card_unconfirmed" not in received.text
+
+
+def test_an_accepted_card_turn_with_a_truncated_receipt_does_not_restart(bridges, fakes):
+    """Hermes accepted the POST. Losing the body must not create another turn or mail action."""
+    import asyncio
+    from starlette.responses import StreamingResponse
+
+    gate = threading.Event()
+    run, session = "run_ack_probe", "api_ack_probe"
+    b, card = card_in_a_turn(bridges, fakes, session, run, [
+        sse("tool.completed", run_id=run, tool=MAIL_TOOL), gate,
+        sse("run.completed", run_id=run, output="Valide la carte.")])
+    original = fakes.hermes.override
+    keys = []
+    accepted = []
+
+    async def observe(request):
+        if request.method == "POST" and request.path.endswith("/v1/runs") and b"<!--bip:card" in request.body:
+            keys.append(request.header("idempotency-key"))
+            response = await fakes.hermes.handle(request)
+            accepted.append(response.status_code)
+            if len(keys) == 1:
+                async def truncated():
+                    yield b'{"run_id":"'
+                    await asyncio.sleep(0.25)
+
+                return StreamingResponse(truncated(), status_code=202, headers={"content-length": "128"})
+            return response
+        result = original(request) if original else None
+        return await result if asyncio.iscoroutine(result) else result
+
+    def notices():
+        with closing(b.db()) as db:
+            return list(db.execute("SELECT ntfy_id FROM outbox WHERE agent='coach' AND session_id=? "
+                                   "AND ntfy_id LIKE 'handback:card-unconfirmed-%'", (session,)))
+
+    fakes.hermes.override = observe
+    try:
+        allow_card(b, card)
+        assert not mail_cards(b)
+        assert not keys and not notices()
+    finally:
+        gate.set()
+    assert wait_until(lambda: bool(accepted), timeout=25)
+    assert wait_until(lambda: len(keys) > 1 or notices(), timeout=20)
+    assert accepted == [202]
+    assert len(keys) == 1 and keys[0]
+    assert len(resumed(fakes, session)) == 1
+    [notice] = notices()
+    b.stop()
+    b.start(write=False)
+    time.sleep(5)
+    assert len(keys) == 1 and len(resumed(fakes, session)) == 1
+    assert [r[0] for r in notices()] == [notice[0]]
+    assert sum(c.upper().startswith("UID MOVE ") for c in fakes.imap.commands) == 1
