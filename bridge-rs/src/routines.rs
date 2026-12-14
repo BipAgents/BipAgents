@@ -4247,6 +4247,27 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
         assert!(!dispatch_refused(&NotRun::Refused(HermesError::Decode("bad reply".into()))));
     }
 
+    #[tokio::test]
+    async fn compatibility_connection_refused_before_any_submission_is_a_failure() {
+        use crate::background_turn::NotRun;
+        use crate::hermes::{HermesClient, HermesError};
+        // Keep the port bound but never listen. No race with another test
+        // acquiring a just-released port, and no proxy or external endpoint.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let agent = AgentConfig {
+            name: "compat-no-listener".into(),
+            hermes_url: format!("http://{}", socket.local_addr().unwrap()),
+            ..Default::default()
+        };
+        let client = HermesClient::new(reqwest::Client::builder().no_proxy().build().unwrap());
+        let clock = lab_delivery::ClockStart::new(Via::Schedule, 1);
+        let err = client.start_compat_routine(&agent, "probe", "local", None, &clock.dispatch_uncertain)
+            .await.unwrap_err();
+        assert!(matches!(&err, HermesError::Transport(e) if e.is_connect() && !e.is_timeout()));
+        assert!(confirmed_refusal(&clock, &NotRun::Refused(err)));
+    }
+
     #[test]
     fn compatibility_lost_reply_outweighs_a_later_rejection_for_this_turn_only() {
         use crate::background_turn::NotRun;
