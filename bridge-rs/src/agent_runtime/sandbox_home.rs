@@ -56,18 +56,22 @@ pub(super) fn prepare(config: &Config, p: &LoadedProfile) -> io::Result<Option<H
     if config.agents.values().any(|a| a.name != p.agent_name && resolve_profile_dir(config, a).0 == *profile) {
         return Err(io::Error::other("shared agent profile"));
     }
+    // shares::set_holder_arg adds one read-only /lecture holder. Only the exact
+    // argument for this place and agent is trusted, never a prefix or a mode override.
+    let holder = crate::shares::holder_arg(config, &p.agent_name);
+    let mut have_holder = false;
     if p.terminal.docker_volumes.iter().any(|spec| {
         let target = spec.split(':').nth(1).unwrap_or(spec);
         let path = Path::new(target);
         path == Path::new("/")
             || path.starts_with("/root")
             || path.components().any(|c| c == std::path::Component::ParentDir)
-    }) || p
-        .terminal
-        .docker_extra_args
-        .iter()
-        .any(|s| s.starts_with("--mount") || s.starts_with("--volume") || s.starts_with("-v") || s.contains("/root"))
-    {
+    }) || p.terminal.docker_extra_args.iter().any(|arg| {
+        if arg == &holder {
+            return std::mem::replace(&mut have_holder, true);
+        }
+        arg.starts_with("--mount") || arg.starts_with("--volume") || arg.starts_with("-v") || arg.contains("/root")
+    }) {
         return Err(io::Error::other("conflicting sandbox home mount"));
     }
     let parent = Dir::open_exact(profile)?;
@@ -134,6 +138,51 @@ mod tests {
         let profile = load_profile(&cfg, &AgentConfig { name: "bip".into(), ..Default::default() });
         fs::create_dir_all(&profile.terminal.cwd).unwrap();
         (tmp, cfg, profile)
+    }
+
+    #[test]
+    fn managed_reader_accepts_its_own_holder_and_keeps_its_home() {
+        let (_tmp, cfg, p) = place();
+        let initial = prepare(&cfg, &p).unwrap().unwrap();
+        fs::write(initial.path.join("private"), b"mine").unwrap();
+        fs::write(p.profile_dir.join("config.yaml"), "terminal:\n  docker_extra_args: ['--network=none']\n").unwrap();
+        crate::shares::set_holder_arg(&cfg, "bip", &p.profile_dir, true).unwrap();
+        let reader = load_profile(&cfg, &AgentConfig { name: "bip".into(), ..Default::default() });
+        let holder = crate::shares::holder_arg(&cfg, "bip");
+        assert_eq!(reader.terminal.docker_extra_args, ["--network=none", holder.as_str()]);
+        let after = prepare(&cfg, &reader).unwrap().unwrap();
+        assert_eq!(initial.identity, after.identity);
+        assert_eq!(fs::read(after.path.join("private")).unwrap(), b"mine");
+        assert_eq!(after.mount(false).unwrap(), format!("{}:/root:rw", initial.path.display()));
+    }
+
+    #[test]
+    fn holder_exception_never_extends_to_a_different_mount() {
+        let (_tmp, cfg, mut p) = place();
+        let holder = crate::shares::holder_arg(&cfg, "bip");
+        let mut other = cfg.clone();
+        other.outbox.db_path = p.hub_dir.join("other/data.db").display().to_string();
+        let foreign = crate::shares::holder_arg(&other, "bip");
+        assert_ne!(holder, foreign);
+        for bad in [
+            crate::shares::holder_arg(&cfg, "other"),
+            foreign,
+            format!("{holder}:rw"),
+            format!("{holder}-other"),
+            "--volumes-from=foreign".into(),
+            "--volumes-from".into(),
+            "--mount=type=bind,src=/tmp,dst=/root".into(),
+            "--volume=elsewhere:/root/cache".into(),
+            "-vother:/root".into(),
+            "--tmpfs=/root".into(),
+        ] {
+            p.terminal.docker_extra_args = vec![bad.clone()];
+            assert!(prepare(&cfg, &p).is_err(), "{bad}");
+            p.terminal.docker_extra_args.push(holder.clone());
+            assert!(prepare(&cfg, &p).is_err(), "{bad}");
+        }
+        p.terminal.docker_extra_args = vec![holder.clone(), holder];
+        assert!(prepare(&cfg, &p).is_err());
     }
 
     #[test]
