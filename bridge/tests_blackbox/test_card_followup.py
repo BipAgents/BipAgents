@@ -69,3 +69,75 @@ def test_card_followup_is_accounted_for(bridges, fakes, reject):
     assert posts == [session] and len(resumed(fakes, session)) == int(not reject)
     assert moved()
     assert sum(c.upper().startswith("UID MOVE ") for c in fakes.imap.commands) == 1
+
+
+@pytest.mark.parametrize("unknown", [False, True], ids=["reading-share", "unreadable-grants"])
+def test_failed_followup_on_a_nonprivate_agent_is_local_and_never_resent(bridges, fakes, unknown):
+    import json
+    gate = threading.Event()
+    run, session = "run_local_notice", "api_local_notice"
+    b, card = card_in_a_turn(bridges, fakes, session, run, [
+        sse("tool.completed", run_id=run, tool=MAIL_TOOL), gate,
+        sse("run.completed", run_id=run, output="Valide la carte.")])
+    posts = []
+    original = fakes.hermes.override
+    registry = b.state_dir / "read-shares.json"
+
+    def refuse(request):
+        if request.method == "POST" and request.path.endswith("/v1/runs") and b"<!--bip:card" in request.body:
+            posts.append(request.json()["session_id"])
+            return JSONResponse({"error": {"message": "gone"}}, status_code=410)
+        return original(request) if original else None
+
+    try:
+        fakes.hermes.override = refuse
+        thread = thread_of(b, session, agent="coach")
+        allow_card(b, card)
+        assert wait_until(lambda: fakes.imap.message_ids("Trash") == ["<r1@banque.example>"], timeout=20)
+        assert not posts
+        registry.write_text("{" if unknown else json.dumps(
+            {"shares": {"probe": {"agent": "coach", "ends": time.time() + 3600}}}))
+    finally:
+        gate.set()
+
+    def local():
+        return [r for r in page(b, thread, "coach")["items"]
+                if r.get("kind") == "notice" and r["notice"]["code"] == "card_unconfirmed"]
+
+    def no_outbox():
+        with closing(b.db()) as db:
+            assert not db.execute("SELECT id FROM outbox WHERE ntfy_id LIKE 'handback:card-unconfirmed-%'").fetchall()
+
+    assert wait_until(local, timeout=30)
+    [notice] = local()
+    assert notice["notice"]["text"] and "banque.example" not in json.dumps(notice)
+    assert card["run_id"] not in json.dumps(notice)
+    no_outbox()
+    b.stop()
+    registry.unlink()
+    b.start(write=False)
+    time.sleep(4)
+    assert local() == [notice]
+    no_outbox()
+    assert posts == [session] and not resumed(fakes, session)
+    assert sum(c.upper().startswith("UID MOVE ") for c in fakes.imap.commands) == 1
+
+
+def test_an_owner_notice_never_reaches_a_read_only_household(bridges, fakes):
+    import json
+    from bbkit.common import AUTH
+    from test_shared_agents import SHARED, SESSION, alex_and_marie, share
+    a, b = alex_and_marie(bridges, fakes)
+    share(a, b)
+    assert b.post("/v1/shared-agents/cuisine__alex/add", headers=AUTH).status_code == 200
+    now = time.time()
+    notice = {"key": "handback:card-unconfirmed-" + "ab" * 32, "session": SESSION, "at": now + 5,
+              "owner_only": True, "notify": False, "next": 0.0}
+    (a.state_dir / "card-places.json").write_text(json.dumps({
+        "bip-mail-probe": {"agent": "cuisine", "session": SESSION, "report": SESSION, "at": now, "followup": notice}}))
+    own = page(a, "main", "cuisine")["items"]
+    [item] = [row for row in own if (row.get("notice") or {}).get("code") == "card_unconfirmed"]
+    received = b.get("/v1/threads/main/timeline", headers=AUTH, params=SHARED)
+    assert received.status_code == 200 and received.json()["items"]
+    assert item["id"] not in received.text and "card_unconfirmed" not in received.text
+    assert item["notice"]["text"] not in json.dumps(received.json(), ensure_ascii=False)

@@ -1174,7 +1174,7 @@ async fn settle(state: &AppState) {
     let mut groups = HashSet::new();
     for p in places.values() {
         let Some(n) = p.followup.as_ref() else { continue };
-        if now >= n.next && groups.insert((&p.agent, &n.key)) {
+        if !n.owner_only && now >= n.next && groups.insert((&p.agent, &n.key)) {
             send_notice(state, &p.agent, n.clone(), now);
         }
     }
@@ -1371,6 +1371,32 @@ pub struct Followup {
     notify: bool,
     at: f64,
     next: f64,
+    // Render on the owner route only. Never hand this entry to the
+    // outbox, other households, project readers, the model or push.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    owner_only: bool,
+}
+
+/// A shared agent has no private outbox. Its owner still sees what happened
+/// under the recorded card, without making this notice part of the shared feed.
+pub(crate) fn owner_notices(
+    config: &Config, name: &str, sessions: &[String], main: bool, lang: &str,
+) -> Vec<(String, f64, String, &'static str)> {
+    let sessions = sessions.iter().map(String::as_str).collect();
+    let mut keys = HashSet::new();
+    let mut notices = Vec::new();
+    for place in load(config).into_values() {
+        let Some(n) = place.followup.as_ref() else { continue };
+        if !n.owner_only || place.agent != name || !place.shows_in(&sessions, main) || !keys.insert(n.key.clone()) {
+            continue;
+        }
+        let Some(hash) = n.key.strip_prefix("handback:card-unconfirmed-") else { continue };
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        notices.push((format!("n_{hash}"), n.at, place.report.unwrap_or_default(), missing_followup(lang)));
+    }
+    notices
 }
 
 fn private_recipient(config: &Config, name: &str) -> bool {
@@ -1387,6 +1413,7 @@ fn queue_followup(config: &Config, name: &str, cards: &[&str], conversation: &st
         notify,
         at: py::time_time(),
         next: 0.0,
+        owner_only: !private_recipient(config, name),
     };
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = load(config);
@@ -1537,7 +1564,8 @@ async fn resume_turn(state: &AppState, agent: &AgentConfig, conversation: &str, 
         }
         Err(why) => {
             tracing::info!(agent = %agent.name, why = %why, "resumed turn not run");
-            if !private_recipient(&config, &agent.name) {
+            // The common family thread can contain another person's answers.
+            if matches!(crate::family_agent::family_for_delivery(&config, &agent.name), Ok(true)) {
                 cards.iter().for_each(|card| forget(&config, card));
                 return;
             }
@@ -1545,6 +1573,17 @@ async fn resume_turn(state: &AppState, agent: &AgentConfig, conversation: &str, 
             let notify = routine.as_ref().is_none_or(|r| !r.muted);
             if let Err(err) = queue_followup(&config, &agent.name, &cards, conversation, notify) {
                 tracing::warn!(agent = %agent.name, error = %err, "card notice not recorded");
+                return;
+            }
+            // Wake only the local view that showed the card. The job or
+            // routine which asked it may be in a different, hidden session.
+            let places = load(&config);
+            let mut reports = HashSet::new();
+            for card in &cards {
+                let Some(place) = places.get(*card) else { continue };
+                if place.followup.as_ref().is_some_and(|n| n.owner_only) && reports.insert(place.report.clone()) {
+                    crate::threads::threads_of(state).touch(&agent.name, place.report.as_deref(), "answered").await;
+                }
             }
         }
     }
@@ -1595,6 +1634,38 @@ mod tests {
             assert!(p.followup.is_none() && p.decided.is_none());
             assert!(!claim(&reopen, card));
         }
+    }
+
+    #[test]
+    fn shared_followup_stays_on_the_owner_page_even_after_the_share_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(dir.path());
+        let registry = dir.path().join("read-shares.json");
+        std::fs::write(&registry, r#"{"shares":{"x":{"agent":"vie","ends":9999999999}}}"#).unwrap();
+        assert!(!private_recipient(&config, "vie"));
+        let cards = ["bip-mail-one", "bip-mail-two"];
+        for card in cards {
+            let place = Place { agent: "vie".into(), report: Some("shown".into()), session: Some("hidden".into()),
+                decided: Some(decision(5., 2)), ..Place::default() };
+            keep(&config, card, place).unwrap();
+            assert!(claim(&config, card));
+        }
+        queue_followup(&config, "vie", &cards, "hidden", true).unwrap();
+        std::fs::remove_file(registry).unwrap();
+        let config = config_in(dir.path());
+        assert!(private_recipient(&config, "vie"));
+        for card in cards {
+            let saved = of(&config, card).unwrap();
+            assert!(saved.decided.is_none() && saved.followup.unwrap().owner_only);
+            assert!(!claim(&config, card));
+        }
+        let sessions = ["shown".into()];
+        let local = owner_notices(&config, "vie", &sessions, false, "fr");
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].3, missing_followup("fr"));
+        assert!(owner_notices(&config, "vie", &["hidden".into()], false, "fr").is_empty());
+        assert!(owner_notices(&config, "vie", &[], true, "fr").is_empty());
+        assert!(owner_notices(&config, "other", &sessions, true, "fr").is_empty());
     }
 
     #[test]

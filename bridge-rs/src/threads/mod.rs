@@ -195,6 +195,7 @@ pub fn work_kind(title: Option<&str>) -> Option<&'static str> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Projection {
     Items,
+    OwnerPage,
     SyncWindow,
     Attachment,
 }
@@ -998,7 +999,11 @@ impl Threads {
         // no reply; the code word beside real words: those words only (27/11: every conversation, main included)
         timeline::quiet(&mut items, thread.kind == "main");
         let mut extra = self.boite(agent, thread, segments).await?;
-        extra.extend(self.kept(agent, segments).await?);
+        // Shared feeds, family reads, agent history and attachment routes
+        // all use Items or Attachment. Only local app pages opt in.
+        let owner = matches!(projection, Projection::OwnerPage | Projection::SyncWindow)
+            .then(|| (thread.kind == "main", lang.clone()));
+        extra.extend(self.kept(agent, segments, owner).await?);
         reusable = reusable && extra.is_empty();
         let mut items = timeline::merge(items, extra);
         // a family agent's common conversation shows the messages waiting there among its items too (each with who
@@ -1234,12 +1239,20 @@ impl Threads {
 
     /// What the bridge keeps for the thread besides Hermes: the approvals answered (approvals_log.rs: Hermes' history
     /// has none) and the Live calls' records (live_calls.rs), each an item at its time.
-    async fn kept(&self, agent: &AgentConfig, segments: &[Segment]) -> anyhow::Result<Vec<Item>> {
+    async fn kept(&self, agent: &AgentConfig, segments: &[Segment], owner: Option<(bool, String)>) -> anyhow::Result<Vec<Item>> {
         let (config, name) = (self.config.get(), agent.name.clone());
         let sessions: Vec<String> = segments.iter().map(|s| s.session_id.clone()).collect();
         let calls = self.briefs.as_ref().map(|b| crate::live_calls::LiveCalls::of(b));
         let found = tokio::task::spawn_blocking(move || {
             let mut out = Vec::new();
+            if let Some((main, lang)) = owner {
+                for (id, at, segment, text) in crate::card_place::owner_notices(&config, &name, &sessions, main, &lang) {
+                    let mut body = serde_json::Map::new();
+                    body.insert("kind".into(), json!("notice"));
+                    body.insert("notice".into(), json!({"code": "card_unconfirmed", "text": text}));
+                    out.push((id, at, segment, body));
+                }
+            }
             for session in &sessions {
                 for entry in crate::approvals_log::list(&config, &name, Some(session)) {
                     if !answered_line_shown(&entry) {
@@ -1796,7 +1809,7 @@ async fn local_page(
     } else {
         let segments = threads.line(&agent, &thread).await.map_err(unavailable)?;
         let thread = threads.get(&thread.id).await?.unwrap_or(thread);
-        let projection = if sync { Projection::SyncWindow } else { Projection::Items };
+        let projection = if sync { Projection::SyncWindow } else { Projection::OwnerPage };
         let (items, tip, language) = threads
             .items_and_tip(&agent, &thread, &segments, projection)
             .await
