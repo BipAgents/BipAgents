@@ -111,39 +111,24 @@ pub const AFTER_CHARS: usize = 2000;
 pub const AFTER_TURN_SECONDS: f64 = 1200.0;
 
 /// A call under way.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct OpenCall {
     pub agent: String,
     pub session: String,
     pub live_session: String,
     pub started_at: f64,
     /// What the agent noted to make once the call ends (`after_call`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
 }
 
-impl OpenCall {
-    fn of(value: &Value) -> Option<OpenCall> {
-        Some(OpenCall {
-            agent: value.get("agent")?.as_str()?.to_string(),
-            session: value.get("session")?.as_str()?.to_string(),
-            live_session: value.get("live_session")?.as_str()?.to_string(),
-            started_at: value.get("started_at")?.as_f64()?,
-            after: value
-                .get("after")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                .unwrap_or_default(),
-        })
-    }
-
-    fn json(&self) -> Value {
-        let mut value = json!({"agent": self.agent, "session": self.session, "live_session": self.live_session,
-                               "started_at": self.started_at});
-        if !self.after.is_empty() {
-            value["after"] = json!(self.after);
-        }
-        value
-    }
+/// Entries being closed are recoverable by a later hang-up or the idle sweep.
+/// They must never be selected as the current call for a new tool request.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct OpenBook {
+    calls: Vec<OpenCall>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    closing: Vec<OpenCall>,
 }
 
 /// The calls' files, beside the briefs' folder.
@@ -184,41 +169,99 @@ impl LiveCalls {
         }
     }
 
-    /// The calls under way.
-    pub fn open_calls(&self) -> Vec<OpenCall> {
-        let _guard = lock(&FILE_LOCK);
-        Self::read_list(&self.open_path(), "calls").iter().filter_map(OpenCall::of).collect()
+    // All mutations hold FILE_LOCK across the read and the rename. A failed
+    // read must never turn a different call's notes into an empty book.
+    fn book(&self) -> std::io::Result<OpenBook> {
+        let bytes = match std::fs::read(self.open_path()) {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(OpenBook::default()),
+            Err(e) => return Err(e),
+        };
+        let book: OpenBook = serde_json::from_slice(&bytes)?;
+        let mut keys = HashSet::new();
+        for c in book.calls.iter().chain(&book.closing) {
+            if !keys.insert((&c.agent, &c.live_session)) {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+        }
+        Ok(book)
     }
 
-    fn save_open(&self, calls: &[OpenCall]) -> std::io::Result<()> {
+    fn snapshot(&self) -> OpenBook {
+        let _guard = lock(&FILE_LOCK);
+        self.book().unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "live calls unavailable");
+            OpenBook::default()
+        })
+    }
+
+    pub fn open_calls(&self) -> Vec<OpenCall> {
+        self.snapshot().calls
+    }
+
+    fn save_open(&self, book: &OpenBook) -> std::io::Result<()> {
         let path = self.open_path();
-        if calls.is_empty() {
-            return match std::fs::remove_file(&path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            };
+        if book.calls.is_empty() && book.closing.is_empty() {
+            return std::fs::remove_file(path);
         }
-        self.write(&path, &json!({"calls": calls.iter().map(OpenCall::json).collect::<Vec<_>>()}))
+        self.write(&path, &serde_json::to_value(book)?)
     }
 
     /// A call started (again: its start kept).
     pub fn note_start(&self, call: OpenCall) -> std::io::Result<()> {
         let _guard = lock(&FILE_LOCK);
-        let mut calls: Vec<OpenCall> =
-            Self::read_list(&self.open_path(), "calls").iter().filter_map(OpenCall::of).collect();
-        if calls.iter().any(|c| c.agent == call.agent && c.live_session == call.live_session) {
+        let mut book = self.book()?;
+        if book.calls.iter().chain(&book.closing).any(|c| c.agent == call.agent && c.live_session == call.live_session) {
             return Ok(());
         }
-        calls.push(call);
-        self.save_open(&calls)
+        book.calls.push(call);
+        self.save_open(&book)
+    }
+
+    /// Keep a recorded task on disk across the last turn and fallible reads.
+    fn begin_end(&self, agent: &str, live: &str, session: &str) -> std::io::Result<Option<OpenCall>> {
+        let _guard = lock(&FILE_LOCK);
+        let mut book = self.book()?;
+        let matches = |c: &OpenCall| c.agent == agent && c.live_session == live;
+        if let Some(c) = book.closing.iter().find(|c| matches(c)) {
+            if c.session != session {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            return Ok(Some(c.clone()));
+        }
+        let Some(index) = book.calls.iter().position(matches) else { return Ok(None) };
+        let call = book.calls.remove(index);
+        if call.session != session {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        if !call.after.is_empty() {
+            book.closing.push(call.clone());
+        }
+        self.save_open(&book)?;
+        Ok(Some(call))
+    }
+
+    /// Consume exactly this snapshot before any dispatch. Missing or changed
+    /// entries never authorize another start, nor does a failed write.
+    fn finish_end(&self, opened: Option<OpenCall>) -> std::io::Result<Vec<String>> {
+        let Some(call) = opened.filter(|c| !c.after.is_empty()) else { return Ok(Vec::new()) };
+        let _guard = lock(&FILE_LOCK);
+        let mut book = self.book()?;
+        let Some(i) = book.closing.iter().position(|c| c == &call) else { return Ok(Vec::new()) };
+        book.closing.remove(i);
+        self.save_open(&book)?;
+        Ok(call.after)
     }
 
     /// `what` noted for after the agent's call under way: the one in `live_session` if it is open, else its latest.
     /// Err: no call under way for that agent (a call without a conversation isn't kept), or `AFTER_MAX` noted already.
     pub fn note_after(&self, agent: &str, live_session: Option<&str>, what: &str) -> Result<OpenCall, &'static str> {
         let _guard = lock(&FILE_LOCK);
-        let mut calls: Vec<OpenCall> =
-            Self::read_list(&self.open_path(), "calls").iter().filter_map(OpenCall::of).collect();
+        let mut book = self.book().map_err(|_| "not saved")?;
+        if book.closing.iter().any(|c| c.agent == agent && Some(c.live_session.as_str()) == live_session) {
+            return Err("no call under way");
+        }
+        let calls = &mut book.calls;
         let index = live_session
             .and_then(|live| calls.iter().position(|c| c.agent == agent && c.live_session == live))
             .or_else(|| {
@@ -233,19 +276,24 @@ impl LiveCalls {
         }
         call.after.push(pystr::head(what.trim(), AFTER_CHARS));
         let noted = call.clone();
-        self.save_open(&calls).map_err(|_| "not saved")?;
+        self.save_open(&book).map_err(|_| "not saved")?;
         Ok(noted)
     }
 
     /// The call under way, no longer (None: it was not noted).
     pub fn take_open(&self, agent: &str, live_session: &str) -> Option<OpenCall> {
         let _guard = lock(&FILE_LOCK);
-        let mut calls: Vec<OpenCall> =
-            Self::read_list(&self.open_path(), "calls").iter().filter_map(OpenCall::of).collect();
-        let index = calls.iter().position(|c| c.agent == agent && c.live_session == live_session)?;
-        let call = calls.remove(index);
-        if let Err(err) = self.save_open(&calls) {
+        let mut book = self.book().ok()?;
+        let matches = |c: &OpenCall| c.agent == agent && c.live_session == live_session;
+        let call = if let Some(i) = book.calls.iter().position(matches) {
+            book.calls.remove(i)
+        } else {
+            let i = book.closing.iter().position(matches)?;
+            book.closing.remove(i)
+        };
+        if let Err(err) = self.save_open(&book) {
             tracing::warn!(error = %err, "live calls under way not saved");
+            return None;
         }
         Some(call)
     }
@@ -492,7 +540,7 @@ async fn end_inner(state: &AppState, ending: &Ending) -> anyhow::Result<Option<V
     let agent = &ending.agent;
     let lang = crate::handback::language_of(&state.config(), agent);
     let calls = LiveCalls::of(&state.briefs);
-    let opened = calls.take_open(&agent.name, &ending.live_session);
+    let opened = calls.begin_end(&agent.name, &ending.live_session, &ending.session)?;
     let started_hermes = match state.hermes.session(agent, &ending.live_session).await {
         Ok(s) => crate::live_brief::seconds(s.get("started_at")),
         Err(_) => None,
@@ -549,6 +597,7 @@ async fn end_inner(state: &AppState, ending: &Ending) -> anyhow::Result<Option<V
         Ok(m) => m,
         Err(HermesError::Http { status: 404 | 410, .. }) => {
             forget_said(&agent.name, &ending.live_session);
+            calls.finish_end(opened)?;
             return Ok(None); // the call's session is gone
         }
         Err(err) => return Err(err.into()),
@@ -559,6 +608,7 @@ async fn end_inner(state: &AppState, ending: &Ending) -> anyhow::Result<Option<V
     // Hermes' own halt as the agent's last words (« I stopped retrying… »): the plain line the call said (hermes_halts.rs)
     let lines = halts_in_plain_words(lines, &lang);
     if !lines.iter().any(|(role, _)| role == "user") && media.is_empty() {
+        calls.finish_end(opened)?;
         return Ok(None); // the person said nothing (as the apps did: no recap then)
     }
     let config = state.config();
@@ -579,7 +629,8 @@ async fn end_inner(state: &AppState, ending: &Ending) -> anyhow::Result<Option<V
     tracing::info!(agent = %agent.name, lines = lines.len(), media = media.len(), late = late, by = ending.ended_by,
                    "live call put in its conversation");
     // What the agent noted to make once the call ended: one background turn in the conversation, now.
-    if let Some(after) = opened.as_ref().map(|o| o.after.clone()).filter(|a| !a.is_empty()) {
+    let after = calls.finish_end(opened)?;
+    if !after.is_empty() {
         let (state, agent, session, live) =
             (state.clone(), agent.clone(), ending.session.clone(), ending.live_session.clone());
         let transcript = crate::live_brief::transcript(&lines, crate::live_brief::MESSAGE_CHARS);
@@ -608,7 +659,8 @@ pub async fn end_idle(state: &AppState, now: f64) -> usize {
     let calls = LiveCalls::of(&state.briefs);
     let config = state.config();
     let mut ended = 0;
-    for call in calls.open_calls() {
+    let book = calls.snapshot();
+    for call in book.calls.into_iter().chain(book.closing) {
         let Some(agent) = config.agents.values().find(|a| a.name == call.agent).cloned() else {
             calls.take_open(&call.agent, &call.live_session); // the agent is gone
             continue;
@@ -812,6 +864,53 @@ async fn make_after_call(state: &AppState, agent: &AgentConfig, session: &str, l
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_notes_survive_reopen_and_are_consumed_once_in_the_right_thread() {
+        let folder = tempfile::tempdir().unwrap();
+        let reopen = || LiveCalls::new(folder.path().to_str().unwrap());
+        let calls = reopen();
+        let call = |live: &str| OpenCall {
+            agent: "vie".into(), session: "s1".into(), live_session: live.into(), started_at: 12.25, after: vec![],
+        };
+        calls.note_start(call("first")).unwrap();
+        calls.note_after("vie", None, "links").unwrap();
+        assert!(calls.begin_end("vie", "first", "s2").is_err());
+        let original = calls.begin_end("vie", "first", "s1").unwrap();
+        assert!(calls.open_calls().is_empty());
+        let restarted = reopen();
+        restarted.note_start(call("first")).unwrap();
+        restarted.note_start(call("other")).unwrap();
+        assert!(restarted.begin_end("vie", "first", "s2").is_err());
+        assert!(restarted.note_after("vie", Some("first"), "late").is_err());
+        let other = restarted.note_after("vie", None, "audio").unwrap();
+        assert_eq!(other.live_session, "other");
+        assert_eq!(other.after, ["audio"]);
+        let retry = restarted.begin_end("vie", "first", "s1").unwrap();
+        assert_eq!(retry, original);
+        assert_eq!(restarted.finish_end(retry).unwrap(), ["links"]);
+        assert!(calls.finish_end(original).unwrap().is_empty());
+        assert_eq!(calls.open_calls(), [other]);
+    }
+
+    #[test]
+    fn a_broken_book_cannot_authorize_dispatch_or_be_overwritten() {
+        let folder = tempfile::tempdir().unwrap();
+        let calls = LiveCalls::new(folder.path().to_str().unwrap());
+        let call = OpenCall {
+            agent: "vie".into(), session: "s1".into(), live_session: "live".into(), started_at: 1.0, after: vec![],
+        };
+        calls.note_start(call.clone()).unwrap();
+        calls.note_after("vie", None, "links").unwrap();
+        let pending = calls.begin_end("vie", "live", "s1").unwrap();
+        let saved = std::fs::read(calls.open_path()).unwrap();
+        std::fs::write(calls.open_path(), b"{").unwrap();
+        assert!(calls.finish_end(pending.clone()).is_err());
+        assert!(calls.note_start(call).is_err());
+        assert_eq!(std::fs::read(calls.open_path()).unwrap(), b"{");
+        std::fs::write(calls.open_path(), saved).unwrap();
+        assert_eq!(calls.finish_end(pending).unwrap(), ["links"]);
+    }
 
     #[test]
     fn things_noted_for_after_a_call() {
