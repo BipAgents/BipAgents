@@ -162,7 +162,7 @@ pub const AROUND_A_WORD: &str =
 
 /// A page read refused during the brake's rescue turn.
 pub const RESCUE_REFUSED: &str = "Refused: you were stopped for going round in circles, so your browser reads no page \
-in this turn. Tell your person in one short sentence what blocks you and what you need.";
+in this turn. Answer your person now with what you already have. In one short sentence, say what blocks you and what you need.";
 
 // --- a bot check that still blocks: the person's hand (antibot-guard, 22/11) --------------------------------------
 //
@@ -2516,8 +2516,21 @@ const CONSENT_JS: &str = include_str!("../assets/browser_consent.js");
 const ACTION_STATE: &str = include_str!("../assets/browser_state.js");
 const COOKIE_HINT: &str = "A cookie banner may be blocking this page. Dismiss it first: reject optional cookies or \
 choose necessary only in settings. Never accept terms or a purchase.";
-const WAIT_SUGGESTIONS: &str = "document.activeElement?.matches('input[role=combobox],input[aria-autocomplete]') && \
-![...document.querySelectorAll('[role=option]')].some(e => e.getClientRects().length)";
+// Autocomplete widgets often replace the entire list after each keystroke. A
+// visible entry must survive the last response before it can safely be clicked.
+const WAIT_SUGGESTIONS: &str = r#"(() => {
+    if (!document.activeElement?.matches('input[role=combobox],input[aria-autocomplete]')) return false;
+    const option = [...document.querySelectorAll('[role=option]')].find(e => e.getClientRects().length);
+    if (!option) { delete globalThis.__bipSuggestion; return true; }
+    const last = globalThis.__bipSuggestion, now = performance.now();
+    if (last?.element.deref() !== option) {
+        globalThis.__bipSuggestion = {element:new WeakRef(option), at:now};
+        return true;
+    }
+    if (now - last.at < 125) return true;
+    delete globalThis.__bipSuggestion;
+    return false;
+})()"#;
 
 fn actions_schema() -> Value {
     json!({
@@ -6311,6 +6324,11 @@ impl Proxy {
             || (self.devtools_port().is_some()
                 && matches!(
                     tool,
+                    "get_page_content" | "click_element" | "type_text" | "select_option" | "take_screenshot"
+                ))
+            || (self.managed_chrome()
+                && matches!(
+                    tool,
                     "execute_script"
                         | "press_key"
                         | "paste_text"
@@ -6323,11 +6341,6 @@ impl Proxy {
                         | "reload_page"
                         | "scroll_page"
                         | "wait_for_element"
-                        | "get_page_content"
-                        | "click_element"
-                        | "type_text"
-                        | "select_option"
-                        | "take_screenshot"
                 ));
         let had_any_id = params
             .and_then(|p| p.get("arguments"))
