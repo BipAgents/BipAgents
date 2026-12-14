@@ -135,7 +135,9 @@ impl View {
                     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == *size)
                 })
         });
-        let kept = threads.kept(agent, &self.segments).await;
+        // An owner-only follow-up can appear without advancing either SQLite clock.
+        let local = Some((self.thread.kind == "main", self.language.clone()));
+        let kept = threads.kept(agent, &self.segments, local).await;
         external.await.unwrap_or(false) && kept.is_ok_and(|rows| rows.is_empty())
     }
 

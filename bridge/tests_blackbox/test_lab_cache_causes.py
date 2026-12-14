@@ -269,3 +269,26 @@ def test_persistent_hidden_lookalike_is_observed(ready):
     changed = resume(b, path, initial)
     assert changed["version"] == initial["version"] + 11 and not changed.get("unchanged")
     assert changed["history_cursor"] != initial["history_cursor"] and changed["order"] == initial["order"]
+
+
+def test_private_card_notice_invalidates_an_unchanged_owner_window(ready):
+    b, _, path, profile = ready
+    initial = get(b, path, tz=ZONE)
+    exact(resume(b, path, initial), initial)
+    with closing(sqlite3.connect(profile)) as db:
+        sid, = db.execute("SELECT DISTINCT session_id FROM messages").fetchone()
+
+    # No SQLite change, no pending approval, no action and no outbox entry.
+    # Two placements in the same decision group must add only one line.
+    now = time.time()
+    notice = dict(key="handback:card-unconfirmed-" + "cd" * 32, owner_only=True,
+                  session=sid, notify=False, at=now, next=0.0)
+    place = dict(agent=AGENT, session=sid, report=sid, at=now, followup=notice)
+    (b.state_dir / "card-places.json").write_text(json.dumps({
+        "bip-mail-one": place, "bip-mail-two": place}))
+    changed = resume(b, path, initial)
+    assert not changed.get("unchanged")
+    [line] = [row for row in changed["items"] if (row.get("notice") or {}).get("code") == "card_unconfirmed"]
+    assert line["kind"] == "notice" and line["notice"]["text"]
+    assert changed["order"].count(line["id"]) == 1
+    exact(resume(b, path, changed), changed)
