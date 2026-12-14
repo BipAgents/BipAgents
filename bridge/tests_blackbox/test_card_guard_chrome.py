@@ -63,7 +63,7 @@ def serve(folder):
 class Session:
     """A Chromium on the shop's payment step, and the proxy over the stand-in server, as Hermes talks to it."""
 
-    def __init__(self):
+    def __init__(self, direct=False):
         self.dir = Path(tempfile.mkdtemp(prefix="bip-card-guard-"))
         self.shop, self.psp = serve(FIXTURES), serve(FIXTURES)
         self.url = (f"http://127.0.0.1:{self.shop.server_address[1]}/checkout.html"
@@ -91,6 +91,8 @@ class Session:
                   "credit": str(self.dir / "credit.json"), "idle": 600,
                   # the guard's look runs in a world of its own, through Chrome's DevTools (no secret: Chrome itself)
                   "cdp_port": self.port}
+        if direct:
+            config["exec"] = ["true", "exec"]  # CDP fast path against this Chrome, no container
         (self.dir / "config.json").write_text(json.dumps(config))
         self.proxy = subprocess.Popen([PROXY, str(self.dir / "config.json")], stdin=subprocess.PIPE,
                                       stdout=subprocess.PIPE, stderr=open(self.dir / "proxy.log", "wb"))
@@ -294,14 +296,22 @@ def test_a_script_never_writes_reads_or_sends_a_cards_details(browser):
     assert browser.page("document.getElementById('later').dataset.seen") is None
 
 
+@pytest.fixture(scope="module")
+def shopping_browser():
+    session = Session(direct=True)
+    session.fresh()
+    yield session
+    session.close()
+
+
 def shopping_page(browser, html):
     browser.page("document.body.innerHTML = " + json.dumps(html))
     browser.page("""window.chosen = [];
         document.body.onclick = e => { window.chosen.push(e.target.id); e.preventDefault(); };""")
 
 
-def test_cookie_banner_in_a_late_shadow_tree(browser):
-    browser.fresh()
+def test_cookie_banner_in_a_late_shadow_tree(shopping_browser):
+    browser = shopping_browser
     shopping_page(browser, '<div id="usercentrics-root"></div><button id="next">Continuer</button>')
     browser.page("""const root = document.querySelector('#usercentrics-root').attachShadow({mode:'open'});
         root.innerHTML = `<div role="dialog" aria-modal="true">Paramètres des cookies
@@ -317,16 +327,20 @@ def test_cookie_banner_in_a_late_shadow_tree(browser):
     ("didomi-host", "didomi-notice-disagree-button"),
     ("CybotCookiebotDialog", "CybotCookiebotDialogBodyButtonDecline"),
     ("truste-consent-track", "truste-consent-required"),
-    ("sp-cc", "sp-cc-rejectall-link"),
+    ("qc-cmp2-ui", "negative"),
+    ("sd-cmp", "sd-cmp-reject"),
+    ("axeptio_overlay", "axeptio_btn_dismiss"),
 ])
-def test_cookie_managers_use_their_own_negative_choice(browser, banner, button):
+def test_cookie_managers_use_their_own_negative_choice(shopping_browser, banner, button):
+    browser = shopping_browser
     shopping_page(browser, f'<div id="{banner}">Cookies<button id="accept">Accept all</button>'
                            f'<button id="{button}">Only required</button></div>')
     browser.tool("get_page_content")
     assert browser.page("window.chosen") == [button]
 
 
-def test_cookie_fallback_is_scoped_and_never_submits_a_form(browser):
+def test_cookie_fallback_is_scoped_and_never_submits_a_form(shopping_browser):
+    browser = shopping_browser
     shopping_page(browser, '<button id="outside">Refuser</button><div role="dialog">Cookies et traceurs'
                            '<button id="reject">Continuer sans accepter</button><button>Tout accepter</button></div>')
     browser.tool("get_page_content")
@@ -337,11 +351,23 @@ def test_cookie_fallback_is_scoped_and_never_submits_a_form(browser):
     assert browser.page("window.chosen") == []
     shopping_page(browser, '<div role="dialog" aria-modal="true">Cookies et traceurs'
                            '<button id="manage">Mes choix</button><button>Tout accepter</button></div>')
-    assert "cookie" in browser.tool("get_page_content").lower()
-    assert "buy" not in browser.page("window.chosen")
+    assert "cookie banner" in browser.tool("get_page_content").lower()
+    assert browser.page("window.chosen") == ["manage"]
 
 
-def test_only_the_final_payment_action_stops_shopping(browser):
+def test_cookie_preferences_offer_an_explicit_refusal(shopping_browser):
+    browser = shopping_browser
+    shopping_page(browser, '<div role="dialog">Cookies et traceurs'
+                           '<button id="manage">Mes choix</button><button>Tout accepter</button></div>')
+    browser.page("""document.querySelector('#manage').onclick = () => {
+        document.querySelector('#manage').outerHTML = '<button id="reject">Tout refuser</button>'
+    }""")
+    browser.tool("get_page_content")
+    assert browser.page("window.chosen") == ["manage", "reject"]
+
+
+def test_only_the_final_payment_action_stops_shopping(shopping_browser):
+    browser = shopping_browser
     shopping_page(browser, """<div>Panier, total à payer, moyens de paiement, PayPal. Payer maintenant</div>
         <button id="cart">Passer au paiement</button><button id="info">Comment payer maintenant ?</button>
         <form><input id="passenger"><button id="pay"><span id="amount">Payer 6,88 €</span></button></form>""")
@@ -359,7 +385,8 @@ def test_only_the_final_payment_action_stops_shopping(browser):
         assert browser.page("window.chosen") == ["cart", "info"]
 
 
-def test_inline_reactions_come_back_with_the_action(browser):
+def test_inline_reactions_come_back_with_the_action(shopping_browser):
+    browser = shopping_browser
     shopping_page(browser, """<input id="city" role="combobox"><div id="options"></div>
         <button id="show">Résultats</button><main id="offers"></main>""")
     browser.page("""document.querySelector('#city').oninput = () => setTimeout(() => {
@@ -375,3 +402,73 @@ def test_inline_reactions_come_back_with_the_action(browser):
     assert "6,88 €" in clicked and "Choisissez une offre" in clicked
     assert "12:10" in clicked and "nth-of-type" in clicked
     assert len(clicked) < 4000
+
+
+def test_grouped_steps_are_ordered_and_stop_before_payment(shopping_browser):
+    browser = shopping_browser
+    shopping_page(browser, '<input id="city"><button id="go">Go</button><button id="pay">Pay now</button>'
+                           '<button id="later">Continue</button>')
+    answer = browser.tool("click_element", actions=[
+        {"action": "type", "selector": "#city", "text": "Test"},
+        {"action": "click", "selector": "#go"},
+        {"action": "click", "text_match": "Pay now"},
+        {"action": "click", "selector": "#later"},
+    ])
+    assert value(browser, "city") == "Test"
+    assert browser.page("window.chosen") == ["go"]
+    assert "pay_with_card" in answer and "action 3 of 4" in answer
+
+
+def test_cookie_only_choice_requires_a_real_block(shopping_browser):
+    browser = shopping_browser
+    shopping_page(browser, '<div role="dialog">Cookies<button id="accept">Accept all</button></div>')
+    browser.tool("get_page_content")
+    assert browser.page("window.chosen") == []
+    shopping_page(browser, '<dialog>Cookies<button id="accept">Accept all</button></dialog>')
+    browser.page("document.querySelector('dialog').showModal()")
+    browser.tool("get_page_content")
+    assert browser.page("window.chosen") == ["accept"]
+
+
+def test_grouped_steps_wait_for_suggestions_and_return_slow_results(shopping_browser):
+    browser = shopping_browser
+    shopping_page(browser, '<input id="city" role="combobox"><div id="options"></div><main></main>')
+    browser.page("""document.querySelector('#city').oninput = () => setTimeout(() => {
+        document.querySelector('#options').innerHTML = '<button role="option" id="option">City Centre</button>'
+    }, 240);
+    document.querySelector('#options').onclick = () => {
+        document.querySelector('main').setAttribute("aria-busy","true");
+        setTimeout(() => {
+            document.querySelector('main').textContent = 'Available for 9,90 €';
+            document.querySelector('main').removeAttribute("aria-busy");
+        }, 700);
+    }""")
+    answer = browser.tool("click_element", actions=[
+        {"action": "type", "selector": "#city", "text": "City"},
+        {"action": "click", "text_match": "City Centre"},
+    ])
+    assert browser.page("window.chosen") == ["option"]
+    assert "9,90 €" in answer
+
+
+def test_cookie_hidden_choices_and_unrelated_dialog(shopping_browser):
+    browser = shopping_browser
+    shopping_page(browser, '<dialog>Cookies<button id="accept">Accept all</button>'
+                           '<button style="position:absolute;top:200vh">Reject all</button></dialog>')
+    browser.page("document.querySelector('dialog').showModal()")
+    browser.tool("get_page_content")
+    assert "accept" not in browser.page("window.chosen")
+    shopping_page(browser, '<div role="dialog">Your order: cookies<button id="cancel">Decline</button></div>')
+    browser.tool("get_page_content")
+    assert browser.page("window.chosen") == []
+
+
+def test_only_the_final_payment_under_a_late_overlay_stays_blocked(shopping_browser):
+    browser = shopping_browser
+    shopping_page(browser, '<button id="next">Next</button><button id="pay" hidden>Pay now</button>')
+    browser.page("""document.getElementById('next').onmouseenter = () => {
+        document.getElementById('pay').hidden=false;
+        document.getElementById('pay').style='position:fixed;inset:0;width:100%;height:100%'
+    }""")
+    assert "pay_with_card" in browser.tool("click_element", selector="#next")
+    assert browser.page("window.chosen") == []
