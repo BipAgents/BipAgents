@@ -632,11 +632,12 @@ enum RunOrigin<'a> {
     Guest(&'a [String]),
     // Shared only with the waiter of this automatic compatibility turn.
     Routine(&'a std::sync::atomic::AtomicBool),
+    Card(&'a std::sync::atomic::AtomicBool),
 }
 
 impl RunOrigin<'_> {
     fn check_destination(&self, requested: &str, observed: Option<&reqwest::Url>) {
-        if let Self::Routine(_) = self {
+        if let Self::Routine(_) | Self::Card(_) = self {
             // reqwest normalizes the host and removes a default port.
             // Compare parsed URLs if their spellings differ.
             let Some(actual) = observed else {
@@ -650,7 +651,7 @@ impl RunOrigin<'_> {
     }
 
     fn mark_uncertain(&self) {
-        if let Self::Routine(flag) = self {
+        if let Self::Routine(flag) | Self::Card(flag) = self {
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -1413,6 +1414,30 @@ impl HermesClient {
         uncertain: &std::sync::atomic::AtomicBool,
     ) -> Result<String, HermesError> {
         self.start_run_body(agent, Value::String(text.to_owned()), session_id, None, model_options, RunOrigin::Routine(uncertain)).await
+    }
+
+    /// A late failure may hide a successful admission. Only a direct connection
+    /// failure before any uncertain attempt can safely get a new key from settle.
+    pub(crate) async fn start_card_followup(
+        &self,
+        agent: &AgentConfig,
+        text: &str,
+        session_id: &str,
+        model_options: Option<Value>,
+    ) -> Result<String, HermesError> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let uncertain = AtomicBool::new(false);
+        let result = self.start_run_body(
+            agent, Value::String(text.to_owned()), session_id, None, model_options, RunOrigin::Card(&uncertain),
+        ).await;
+        match result {
+            Err(HermesError::Transport(e)) if !e.is_connect() || e.is_timeout() || uncertain.load(Ordering::Relaxed) => {
+                // No usable receipt. The existing terminal notice tells the owner,
+                // without claiming that the approved action itself failed.
+                Err(HermesError::Decode("card follow-up acknowledgement unavailable".into()))
+            }
+            other => other,
+        }
     }
 
     async fn start_run_body(

@@ -700,6 +700,8 @@ impl Pipeline {
                 None,
                 Some(crate::agent_runtime::LabStart::Bound(run)),
             )
+        } else if turn.kind == Kind::Card {
+            self.hermes.start_card_followup(agent, &text, &session, turn.options.clone()).await
         } else {
             self.hermes.start_run_with(agent, &text, &session, None, turn.options.clone()).await
         };
