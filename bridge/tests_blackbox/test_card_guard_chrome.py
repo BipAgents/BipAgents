@@ -546,3 +546,20 @@ def test_grouped_steps_stop_on_the_first_absent_target(shopping_browser):
     ])
     assert browser.page("window.chosen") == []
     assert "action 1 of 2" in answer and "Go" in answer
+
+
+def test_grouped_steps_ignore_empty_top_level_selector_and_wait_for_fresh_results(shopping_browser):
+    browser = shopping_browser
+    shopping_page(browser, '<input id="city" role="combobox" aria-controls="list">'
+                           '<div id="list" role="listbox"><button role="option" id="old">Another city</button></div>')
+    browser.page("""document.querySelector('#city').oninput = () => {
+        clearTimeout(window.updateList);
+        window.updateList = setTimeout(() => {
+            document.querySelector('#list').innerHTML = '<button role="option" id="new">New city</button>';
+        }, 330);
+    }""")
+    answer = browser.tool("click_element", selector="", text_match="", actions=[
+        {"action": "type", "selector": "#city", "text": "New"},
+    ])
+    assert "New city" in answer and "Another city" not in answer, answer
+    assert browser.page("window.chosen") == []
