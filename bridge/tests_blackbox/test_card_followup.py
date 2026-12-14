@@ -141,3 +141,44 @@ def test_an_owner_notice_never_reaches_a_read_only_household(bridges, fakes):
     assert received.status_code == 200 and received.json()["items"]
     assert item["id"] not in received.text and "card_unconfirmed" not in received.text
     assert item["notice"]["text"] not in json.dumps(received.json(), ensure_ascii=False)
+
+
+@pytest.mark.parametrize("receipt", [False, True], ids=["before-first-send", "lost-receipt"])
+def test_share_starting_after_a_failure_keeps_one_notice_for_the_owner(bridges, fakes, receipt):
+    import json
+    from bbkit.common import AUTH
+    from test_shared_agents import SHARED, SESSION, alex_and_marie, share
+    a, b = alex_and_marie(bridges, fakes)
+    share(a, b)
+    assert b.post("/v1/shared-agents/cuisine__alex/add", headers=AUTH).status_code == 200
+    a.stop()
+    # Persisted, originally private, group. The bridge now restarts with a reader.
+    key = "handback:card-unconfirmed-" + "ea" * 32
+    now = time.time()
+    notice = dict(key=key, session=SESSION, at=now, notify=False, next=0.0)
+    place = dict(agent="cuisine", session=SESSION, report=SESSION, at=now, followup=notice)
+    registry = a.state_dir / "card-places.json"
+    registry.write_text(json.dumps({"bip-mail-one": place, "bip-mail-two": place}))
+    if receipt:
+        with closing(a.db()) as db, db:
+            db.execute("INSERT INTO outbox(id,agent,ntfy_id,text,created_at,session_id) VALUES(?,?,?,?,?,?)",
+                       ("prior_notice", "cuisine", key, "Already stored.", "2026-01-10T00:00:00Z", SESSION))
+    a.start(write=False)
+
+    def transitioned():
+        stored = json.loads(registry.read_text())
+        rows = [stored[name].get("followup") for name in ("bip-mail-one", "bip-mail-two")]
+        return all(not n for n in rows) if receipt else all(n and n.get("owner_only") for n in rows)
+
+    assert wait_until(transitioned, timeout=20)
+    for check_restart in (False, True):
+        if check_restart:
+            a.stop()
+            a.start(write=False)
+        own = page(a, "main", "cuisine")["items"]
+        notices = [r for r in own if (r.get("notice") or {}).get("code") == "card_unconfirmed"]
+        assert len(notices) == int(not receipt)
+        with closing(a.db()) as db:
+            assert db.execute("SELECT COUNT(*) FROM outbox WHERE ntfy_id=?", (key,)).fetchone()[0] == int(receipt)
+        received = b.get("/v1/threads/main/timeline", headers=AUTH, params=SHARED)
+        assert received.status_code == 200 and "card_unconfirmed" not in received.text

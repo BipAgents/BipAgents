@@ -1437,12 +1437,18 @@ fn queue_followup(config: &Config, name: &str, cards: &[&str], conversation: &st
 // One timed claim across all cards. The watcher can retry only this notice
 // after a crash. A lost acknowledgement reuses the same outbox key.
 fn advance_notice(config: &Config, name: &str, notice: &Followup, next: Option<f64>) -> std::io::Result<bool> {
+    replace_notice(config, name, notice, next.map(|next| Followup { next, ..notice.clone() }))
+}
+
+fn replace_notice(
+    config: &Config, name: &str, notice: &Followup, replacement: Option<Followup>,
+) -> std::io::Result<bool> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = load(config);
     let mut changed = false;
     for p in all.values_mut().filter(|p| p.agent == name) {
         if p.followup.as_ref() == Some(notice) {
-            p.followup = next.map(|next| Followup { next, ..notice.clone() });
+            p.followup.clone_from(&replacement);
             changed = true;
         }
     }
@@ -1455,12 +1461,6 @@ fn advance_notice(config: &Config, name: &str, notice: &Followup, next: Option<f
 fn send_notice(state: &AppState, name: &str, mut pending: Followup, now: f64) {
     use crate::background_turn::{Delivery, Pipeline};
     let config = state.config();
-    if now - pending.at > STALE_DAYS * 86400.0 {
-        if let Err(err) = advance_notice(&config, name, &pending, None) {
-            tracing::warn!(error = %err, "expired card notice not cleared");
-        }
-        return;
-    }
     let next = now + 60.0;
     if !matches!(advance_notice(&config, name, &pending, Some(next)), Ok(true)) {
         return;
@@ -1470,7 +1470,43 @@ fn send_notice(state: &AppState, name: &str, mut pending: Followup, now: f64) {
     let state = state.clone();
     tokio::spawn(async move {
         let config = state.config();
-        if config.agent(Some(&agent.name)) != Some(&agent) || !private_recipient(&config, &agent.name) {
+        if config.agent(Some(&agent.name)) != Some(&agent) {
+            return;
+        }
+        // A share may have started while the bridge was down. A lost
+        // acknowledgement must not cause a second line to be projected.
+        if !private_recipient(&config, &agent.name) {
+            let Ok(rows) = state.store.run(
+                "SELECT 1 FROM outbox WHERE agent=? AND ntfy_id=? LIMIT 1",
+                vec![agent.name.clone().into(), pending.key.clone().into()],
+            ).await else {
+                return; // still pending, check again after the lease
+            };
+            let local = rows.is_empty();
+            let replacement = local.then(|| Followup {
+                owner_only: true, notify: false, next: 0.0, ..pending.clone()
+            });
+            match replace_notice(&config, &agent.name, &pending, replacement) {
+                Ok(true) if local => {
+                    let mut reports = HashSet::new();
+                    for place in load(&config).into_values() {
+                        if place.agent == agent.name
+                            && place.followup.as_ref().is_some_and(|n| n.owner_only && n.key == pending.key)
+                            && reports.insert(place.report.clone())
+                        {
+                            crate::threads::threads_of(&state).touch(&agent.name, place.report.as_deref(), "answered").await;
+                        }
+                    }
+                }
+                Err(err) => tracing::warn!(error = %err, "card notice change not recorded"),
+                _ => {}
+            }
+            return;
+        }
+        if now - pending.at > STALE_DAYS * 86400.0 {
+            if let Err(err) = advance_notice(&config, &agent.name, &pending, None) {
+                tracing::warn!(error = %err, "expired card notice not cleared");
+            }
             return;
         }
         let lang = crate::handback::language_of(&config, &agent);
