@@ -1322,6 +1322,30 @@ fn resume(state: &AppState, card: &str, place: &Place, decision: &Decision) {
     });
 }
 
+// A card can already have taken effect (e.g. moving mail) even though
+// the next turn never produced a receipt. A notice is not a new task.
+fn missing_followup(lang: &str) -> &'static str {
+    match lang {
+        "fr" => "Ta réponse à la carte est enregistrée. Je n’ai pas pu confirmer la suite. Vérifie le résultat avant de répéter l’action.",
+        "de" => "Deine Antwort auf die Karte ist gespeichert. Ich konnte die Fortsetzung nicht bestätigen. Prüfe das Ergebnis, bevor du die Aktion wiederholst.",
+        "es" => "Tu respuesta a la tarjeta se ha guardado. No he podido confirmar la continuación. Comprueba el resultado antes de repetir la acción.",
+        "nl" => "Je antwoord op de kaart is opgeslagen. Ik kon het vervolg niet bevestigen. Controleer het resultaat voordat je de actie herhaalt.",
+        _ => "Your response to the card was recorded. I couldn’t confirm the next step. Check the result before repeating the action.",
+    }
+}
+
+fn followup_key(conversation: &str, cards: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut ids = cards.to_vec();
+    ids.sort_unstable();
+    let mut hash = Sha256::new();
+    for part in std::iter::once(conversation).chain(ids) {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    format!("handback:card-unconfirmed-{}", hex::encode(hash.finalize()))
+}
+
 async fn resume_turn(state: &AppState, agent: &AgentConfig, conversation: &str, decisions: &Decisions) {
     use crate::background_turn::{Delivery, Kind, Pipeline, Turn};
     let pipeline = Pipeline::of(state);
@@ -1390,7 +1414,28 @@ async fn resume_turn(state: &AppState, agent: &AgentConfig, conversation: &str, 
         }
         Err(why) => {
             tracing::info!(agent = %agent.name, why = %why, "resumed turn not run");
+            // Settle before any await. The follow-up must never cause the
+            // approved operation to be replayed, even if delivery fails.
             cards.iter().for_each(|card| forget(&config, card));
+            if crate::family_thread::is_common(&config, &agent.name) {
+                return;
+            }
+            let lang = crate::handback::language_of(&config, agent);
+            let notice = Delivery {
+                agent: agent.clone(),
+                session: if conversation == "main" { String::new() } else { conversation.to_owned() },
+                key: followup_key(conversation, &cards),
+                title: if agent.display_name.is_empty() { agent.name.clone() } else { agent.display_name.clone() },
+                text: missing_followup(&lang).into(),
+                as_written: false,
+                seen: true, // never feed the notice back to the model as unfinished work
+                run_id: None,
+                notify: routine.as_ref().is_none_or(|r| !r.muted),
+                files: Vec::new(),
+            };
+            if !pipeline.deliver(&notice).await {
+                tracing::warn!(agent = %agent.name, "card follow-up notice not delivered");
+            }
         }
     }
 }
@@ -1408,6 +1453,19 @@ fn again(why: &crate::background_turn::NotRun) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_followup_notice_per_conversation_and_group() {
+        let key = followup_key("s1", &["first", "second"]);
+        assert_eq!(key, followup_key("s1", &["second", "first"]));
+        assert_ne!(key, followup_key("s2", &["first", "second"]));
+        assert_ne!(key, followup_key("s1", &["firstsecond"]));
+        assert_ne!(key, followup_key("s1", &["first"]));
+        assert!(!key.contains("first"));
+        assert_eq!(missing_followup("unknown"), missing_followup("en"));
+        let lines: HashSet<_> = ["fr", "en", "de", "es", "nl"].map(missing_followup).into_iter().collect();
+        assert_eq!(lines.len(), 5);
+    }
 
     #[test]
     fn a_card_shows_where_it_was_asked_and_where_that_reports() {
