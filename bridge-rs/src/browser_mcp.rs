@@ -8119,6 +8119,16 @@ pub fn main(args: Vec<String>) -> i32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_denial_has_no_challenge_to_hand_to_the_person() {
+        let wall = r#"{"title":"Attention Required! | Cloudflare","body":"Sorry, you have been blocked\nYou are unable to access shop.example"}"#;
+        assert!(matches!(probe_verdict(wall), Some(Verdict::Banned(_))));
+        let widget = r#"{"title":"Attention Required! | Cloudflare","body":"Check you are human"}"#;
+        assert!(matches!(probe_verdict(widget), Some(Verdict::Blocking(_))));
+        let article = r#"{"title":"Support","body":"Sorry, you have been blocked. You are unable to access a page"}"#;
+        assert_eq!(probe_verdict(article), Some(Verdict::Clear));
+    }
+
     /// Review 09/12: the quick check's refusals, an address's or a typed secret's, are the proxy's own (no failed call
     /// counted, and a refused address never becomes the page the agent is on).
     #[test]
