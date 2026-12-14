@@ -845,6 +845,9 @@ impl RustAgentRuntime {
         if ok {
             let mut db_paths: Vec<std::path::PathBuf> = Vec::new();
             for agent in cfg.agents.values() {
+                if crate::threads::activation::read_only(&agent.name) {
+                    continue;
+                }
                 if crate::agent_tools::tools_for(&cfg, agent).is_empty() {
                     ok = false;
                     break;

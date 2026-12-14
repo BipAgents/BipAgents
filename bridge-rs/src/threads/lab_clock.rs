@@ -260,7 +260,10 @@ async fn observe(threads: &Threads, agent: &AgentConfig, history: bool) -> ApiRe
                 .optional()?;
             other.is_some() && other == generation
         } else {
-            generation == Some(0) && !exists("lab_repair_keys")?
+            (generation == Some(0) || super::activation::ordinary(&owner.name))
+                && !exists("lab_repair_keys")?
+                && !exists("conversation_profile")?
+                && !exists("lab_profile_origin")?
         };
         let proof = match schema {
             Some(schema) => lab_history::read(&db, &path, &account, &owner, &config, (schema, bridge), tick)?,

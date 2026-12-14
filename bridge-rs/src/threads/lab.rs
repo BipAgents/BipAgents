@@ -27,6 +27,8 @@ pub(crate) fn enabled() -> bool {
 // because ordinary readers and private delivery have different error handling.
 pub(crate) fn managed_runtime(config: &crate::config::Config, agent: &AgentConfig) -> bool {
     enabled()
+        && !super::activation::read_only(&agent.name)
+        && !super::activation::ordinary(&agent.name)
         && crate::agent_runtime::is_enabled(Some(config), &agent.name)
         && !config.hermes.coexist_hermes
         && !crate::agent_restart::existing_hermes(config)
@@ -131,6 +133,7 @@ pub(crate) async fn writable_profile(state: &AppState, agent: &AgentConfig) -> A
 }
 
 pub(crate) async fn writable_threads(threads: &super::Threads, agent: &AgentConfig) -> ApiResult<i64> {
+    super::activation::check(&agent.name)?;
     lab_clock::read(threads, agent)
         .await
         .map_err(|_| locked())?

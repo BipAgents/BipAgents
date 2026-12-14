@@ -8,14 +8,43 @@ use crate::config::{load_config, Config};
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use serde::Serialize;
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
-static SERVING: AtomicBool = AtomicBool::new(false);
+// One serving place per process. Only anomalies and known legacy profiles
+// need an exception. A private profile created while serving still has to
+// complete the normal native registration before it becomes writable.
+#[derive(Default, Debug)]
+struct Profiles {
+    ordinary: BTreeSet<String>,
+    blocked: BTreeSet<String>,
+    changed: bool,
+}
+
+static SERVING: OnceLock<Profiles> = OnceLock::new();
 
 pub(crate) fn serving() -> bool {
-    SERVING.load(Ordering::Acquire)
+    SERVING.get().is_some()
+}
+
+pub(crate) fn read_only(name: &str) -> bool {
+    SERVING.get().is_some_and(|p| p.blocked.contains(name))
+}
+
+pub(crate) fn ordinary(name: &str) -> bool {
+    SERVING.get().is_some_and(|p| p.ordinary.contains(name))
+}
+
+pub(crate) fn check(name: &str) -> crate::web::ApiResult<()> {
+    if read_only(name) {
+        return Err(crate::web::HttpError::new(
+            423,
+            "This agent is read-only. Its conversation data could not be verified.",
+        ));
+    }
+    Ok(())
 }
 
 const BRIDGE: &[&str] = &[
@@ -163,20 +192,30 @@ pub(crate) fn start(cfg: &Config) -> Result<Option<File>> {
     if !cfg.cloud || std::env::var("BIPAGENTS_LAB_REFONTE").as_deref() == Ok("1") {
         return Ok(None);
     }
+    let (guard, profiles) = startup(cfg)?;
+    if let Some(profiles) = profiles {
+        for name in &profiles.blocked {
+            tracing::error!(agent = %name, "Conversation profile could not be verified. This agent alone is read-only.");
+        }
+        SERVING.set(profiles).map_err(|_| anyhow::anyhow!("already serving"))?;
+    }
+    Ok(Some(guard))
+}
+
+fn startup(cfg: &Config) -> Result<(File, Option<Profiles>)> {
     let guard = lock(cfg, false)?;
-    match observed(cfg)?.state.as_str() {
-        "inactive" | "rolled_back" => {}
+    let modes = match observed(cfg)?.state.as_str() {
+        "inactive" | "rolled_back" => None,
         "active" => {
             ensure_managed(cfg)?;
             let db = migration_bridge(cfg, false)?;
             let s = current(&db)?;
             ensure!(s.state == "active", "place changed");
-            verify_active(cfg, &db, &s)?;
-            SERVING.store(true, Ordering::Release);
+            Some(inspect(cfg, &db, &s)?)
         }
         _ => bail!("interrupted migration, resume it before starting the bridge"),
-    }
-    Ok(Some(guard))
+    };
+    Ok((guard, modes))
 }
 
 pub(crate) fn allow_engine_rollback(cfg: &Config) -> Result<Option<File>> {
@@ -202,46 +241,85 @@ fn inventory(cfg: &Config) -> Result<String> {
     Ok(serde_json::to_string(&names)?)
 }
 
-fn verify_active(cfg: &Config, db: &Connection, s: &Status) -> Result<bool> {
-    let mut changed = s.dirty;
+// The place ledger remains mandatory. A profile is enrolled either by
+// the original migration or by a native birth receipt. A missing file or
+// marker must NEVER turn either kind into an ordinary, writable profile.
+fn inspect(cfg: &Config, db: &Connection, s: &Status) -> Result<Profiles> {
     let before: String = db.query_row("SELECT agents FROM conversation_release WHERE id=1", [], |r| r.get(0))?;
-    changed |= before != inventory(cfg)?;
+    let original: BTreeSet<String> = serde_json::from_str(&before)?;
+    ensure!(serde_json::to_string(&original)? == before, "invalid initial inventory");
+    let mut modes = Profiles { changed: s.dirty || before != inventory(cfg)?, ..Default::default() };
     for agent in cfg.agents.values() {
-        let root = delivery_root(cfg, agent)?;
-        let pin = StateFile::pin(&root, false)?;
-        changed |= pin.read_verified(|p| {
-            let modified = dirty(p, s.generation)?;
-            // A generation is shared by the entire place. It cannot
-            // distinguish two agents whose directories were exchanged.
-            if table(p, "conversation_profile")? {
-                ensure!(
-                    p.query_row("SELECT agent FROM conversation_profile WHERE id=1", [], |r| r.get::<_, String>(0))?
-                        == agent.name,
-                    "profile mismatch"
-                );
-            } else {
-                // Agents created after activation have a birth receipt
-                // in the profile and a matching registration in bridge.db.
-                let origin: String = p.query_row(
-                    "SELECT origin FROM lab_profile_origin WHERE singleton=1 AND agent=? AND born=?",
-                    params![agent.name, s.generation],
-                    |r| r.get(0),
-                )?;
-                ensure!(
-                    modified
-                        && db.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM lab_native_profiles
-                    WHERE agent=? AND origin=? AND born=?)",
-                            params![agent.name, origin, s.generation],
-                            |r| r.get::<_, bool>(0)
-                        )?,
-                    "profile registration mismatch"
-                );
+        let name = &agent.name;
+        let native: bool =
+            db.query_row("SELECT EXISTS(SELECT 1 FROM lab_native_profiles WHERE agent=?)", [name], |r| r.get(0))?;
+        let initial = original.contains(name);
+        let enrolled = initial || native;
+        let verify = || -> Result<bool> {
+            let root = delivery_root(cfg, agent)?;
+            if !enrolled
+                && root.join("state.db").symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                ensure!(!has_history(db, name)?, "missing history");
+                return Ok(false);
             }
-            Ok(modified)
-        })?;
+            StateFile::pin(&root, false)?.read_verified(|p| {
+                if !enrolled {
+                    // A family, project or ordinary import created after activation.
+                    // Never downgrade an orphaned enrollment to the legacy path.
+                    ensure!(
+                        !table(p, "conversation_profile")?
+                            && !table(p, "lab_profile_origin")?
+                            && !table(p, "lab_migration")?
+                            && !table(p, "lab_repair_keys")?,
+                        "unregistered migration"
+                    );
+                    return Ok(false);
+                }
+                let modified = dirty(p, s.generation)?;
+                if initial {
+                    ensure!(
+                        !native
+                            && p.query_row("SELECT agent FROM conversation_profile WHERE id=1", [], |r| r
+                                .get::<_, String>(0))?
+                                == *name,
+                        "profile mismatch"
+                    );
+                } else {
+                    let origin: String = p.query_row(
+                        "SELECT origin FROM lab_profile_origin WHERE singleton=1 AND agent=? AND born=?",
+                        params![name, s.generation],
+                        |r| r.get(0),
+                    )?;
+                    ensure!(modified && db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM lab_native_profiles WHERE agent=? AND origin=? AND born=?)",
+                        params![name, origin, s.generation], |r| r.get::<_, bool>(0))?,
+                        "profile registration mismatch");
+                }
+                Ok(modified)
+            })
+        };
+        match verify() {
+            Ok(modified) => {
+                modes.changed |= modified;
+                if !enrolled {
+                    modes.ordinary.insert(name.clone());
+                }
+            }
+            Err(_) => {
+                modes.changed = true;
+                modes.blocked.insert(name.clone());
+            }
+        }
     }
-    Ok(changed)
+    Ok(modes)
+}
+
+// A migration/repair command may not certify a degraded place.
+fn verify_active(cfg: &Config, db: &Connection, s: &Status) -> Result<bool> {
+    let modes = inspect(cfg, db, s)?;
+    ensure!(modes.blocked.is_empty(), "profile verification failed");
+    Ok(modes.changed)
 }
 
 fn install_tracking(db: &Connection, generation: i64, tables: &[&str]) -> Result<()> {
@@ -472,7 +550,7 @@ fn run(args: &[String]) -> Result<Status> {
         let mut s = observed(&cfg)?;
         if s.state == "active" {
             let db = migration_bridge(&cfg, false)?;
-            s.dirty = verify_active(&cfg, &db, &s)?;
+            s.dirty = inspect(&cfg, &db, &s)?.changed;
         }
         return Ok(s);
     }
@@ -626,7 +704,9 @@ mod tests {
         let (cfg, mut db) = place(root.path());
         activate(&cfg, &mut db).unwrap();
         profile(root.path(), "rose").execute("UPDATE lab_migration SET generation=generation+1", []).unwrap();
-        assert!(start(&cfg).is_err());
+        let modes = startup(&cfg).unwrap().1.unwrap();
+        assert_eq!(modes.blocked, BTreeSet::from(["rose".into()]));
+        assert!(modes.changed && modes.ordinary.is_empty());
         assert!(rollback(&cfg, &mut db).is_err());
         assert!(activate(&cfg, &mut db).is_err());
         assert_eq!(current(&db).unwrap().state, "active");
@@ -659,8 +739,45 @@ mod tests {
         std::fs::rename(dir.join("tmp"), dir.join("lilas")).unwrap();
         let s = current(&db).unwrap();
         assert!(verify_active(&cfg, &db, &s).is_err());
-        assert!(start(&cfg).is_err());
+        let modes = startup(&cfg).unwrap().1.unwrap();
+        assert_eq!(modes.blocked, BTreeSet::from(["rose".into(), "lilas".into()]));
+        assert!(modes.changed && modes.ordinary.is_empty());
         assert!(activate(&cfg, &mut db).is_err());
         assert!(rollback(&cfg, &mut db).is_err());
+    }
+
+    #[test]
+    fn ordinary_and_unused_profiles_added_after_activation_do_not_block_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut cfg, mut db) = place(root.path());
+        activate(&cfg, &mut db).unwrap();
+        for name in ["famille", "projet", "neuf"] {
+            std::fs::create_dir(root.path().join("hub/profiles").join(name)).unwrap();
+            cfg.agents.insert(name.into(), AgentConfig { name: name.into(), ..Default::default() });
+            if name != "neuf" {
+                StateDb::initialize_schema(&profile(root.path(), name), false).unwrap();
+            }
+        }
+        let modes = startup(&cfg).unwrap().1.unwrap();
+        assert!(modes.blocked.is_empty());
+        assert_eq!(modes.ordinary, BTreeSet::from(["famille".into(), "projet".into(), "neuf".into()]));
+        let s = current(&db).unwrap();
+        assert!(verify_active(&cfg, &db, &s).unwrap());
+        assert!(!root.path().join("hub/profiles/neuf/state.db").exists());
+        assert!(rollback(&cfg, &mut db).is_err());
+    }
+
+    #[test]
+    fn missing_enrolled_profile_does_not_block_restart_or_get_recreated() {
+        let root = tempfile::tempdir().unwrap();
+        let (cfg, mut db) = place(root.path());
+        activate(&cfg, &mut db).unwrap();
+        let file = root.path().join("hub/profiles/rose/state.db");
+        std::fs::remove_file(&file).unwrap();
+        let modes = startup(&cfg).unwrap().1.unwrap();
+        assert_eq!(modes.blocked, BTreeSet::from(["rose".into()]));
+        assert!(modes.changed && modes.ordinary.is_empty());
+        assert!(rollback(&cfg, &mut db).is_err());
+        assert!(!file.exists());
     }
 }

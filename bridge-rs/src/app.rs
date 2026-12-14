@@ -729,6 +729,9 @@ async fn list_agents(State(state): State<AppState>, headers: HeaderMap) -> ApiRe
             // Clients may only use this for the visible, private main
             // thread. Missing or unreadable sharing state never opts in.
             if crate::threads::activation::serving() {
+                if crate::threads::activation::read_only(&a.name) {
+                    row["conversation_read_only"] = json!(true);
+                }
                 row["conversation_changes"] = json!(
                     crate::threads::lab::managed_profile(&config, a)
                     && state.hermes.is_rust_agent(a)

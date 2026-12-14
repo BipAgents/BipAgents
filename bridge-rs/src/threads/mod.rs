@@ -511,6 +511,10 @@ impl Threads {
     pub async fn main(&self, agent: &AgentConfig) -> anyhow::Result<Thread> {
         let found = |rows: Vec<crate::store::Row>| rows.first().map(Thread::of);
         let sql = "SELECT * FROM threads WHERE agent = ? AND kind = 'main'";
+        if activation::read_only(&agent.name) {
+            return found(self.store.run(sql, vec![text(&agent.name)]).await?)
+                .ok_or_else(|| anyhow::anyhow!("read-only profile"));
+        }
         if let Some(main) = found(self.store.run(sql, vec![text(&agent.name)]).await?) {
             if !self.segments(&main.id).await?.is_empty() {
                 return Ok(main);
@@ -1546,6 +1550,7 @@ async fn link(
 ) -> ApiResult<Response> {
     let threads = threads_of(&state);
     let (agent, thread) = threads.named_exact(agent_param_of(&state, body.agent.as_deref())?.as_ref(), &id).await?;
+    activation::check(&agent.name)?;
     threads.link(&agent, &thread, &body.session_id).await?;
     let thread = threads.get(&thread.id).await?.unwrap_or(thread);
     Ok(web::ok(served(&threads, &agent, &thread, true).await.map_err(unavailable)?))
@@ -1580,6 +1585,7 @@ async fn rename(
 ) -> ApiResult<Response> {
     let threads = threads_of(&state);
     let (agent, thread) = threads.named_exact(agent_param_of(&state, body.agent.as_deref())?.as_ref(), &id).await?;
+    activation::check(&agent.name)?;
     let title = body.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
     threads
         .store
@@ -1618,6 +1624,7 @@ async fn delete_thread(
     }
     let threads = threads_of(&state);
     let (agent, thread) = threads.named_exact(agent_param(&state, &q)?.as_ref(), &id).await?;
+    activation::check(&agent.name)?;
     if thread.kind == "main" && crate::family_thread::is_common(&state.config(), &agent.name) {
         return Err(HttpError::new(409, "the family's conversation is everyone's: it can't be deleted"));
     }
@@ -2647,6 +2654,7 @@ async fn send_route(
         return relayed;
     }
     let agent = crate::app::agent_or_404(&state.config(), body.agent.as_deref())?;
+    activation::check(&agent.name)?;
     // Resolving the main alias may create its row on an imported account.
     // Refuse before that write hits a freeze trigger. identify checks again
     // under the send gate once the actual thread is known.

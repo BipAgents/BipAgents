@@ -421,6 +421,11 @@ impl StateDb {
         config: &crate::config::Config,
         agent: &crate::config::AgentConfig,
     ) -> rusqlite::Result<Self> {
+        // Never bootstrap a missing enrolled database, nor open another
+        // agent's history after its identity check has failed.
+        if crate::threads::activation::read_only(&agent.name) {
+            return Err(Self::profile_error(anyhow::anyhow!("conversation profile unavailable")));
+        }
         let file = if crate::threads::lab::managed_profile(config, agent) && !crate::profile_files::hands_off(profile_dir) {
             Some(StateFile::for_agent(config, agent, profile_dir).map_err(Self::profile_error)?)
         } else {
