@@ -59,8 +59,31 @@ pub(crate) fn reserve_profile_ids(config: &Config, taken: &mut Vec<String>) -> R
     for name in statement.query_map([], |row| row.get::<_, String>(0))? {
         taken.push(name?);
     }
+    if table(&db, "conversation_retired")? {
+        let mut retired = db.prepare("SELECT agent FROM conversation_retired")?;
+        for name in retired.query_map([], |row| row.get::<_, String>(0))? {
+            taken.push(name?);
+        }
+    }
     taken.extend(profiles.ordinary.iter().cloned());
     taken.extend(profiles.blocked.iter().cloned());
+    Ok(())
+}
+
+// A project or family agent created after activation may have neither a birth
+// receipt nor a conversation yet. Retire its id before removing its directory.
+// On interruption the existing agent remains usable, only reuse is forbidden.
+pub(crate) fn retire(config: &Config, name: &str) -> Result<()> {
+    let mut db = migration_bridge(config, true)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let status = current(&tx)?;
+    ensure!(status.state == "active", "conversation migration unavailable");
+    if !table(&tx, "conversation_retired")? {
+        tx.execute_batch("CREATE TABLE conversation_retired(agent TEXT PRIMARY KEY NOT NULL)")?;
+        track(&tx, "conversation_retired", status.generation)?;
+    }
+    tx.execute("INSERT INTO conversation_retired(agent) VALUES(?) ON CONFLICT DO NOTHING", [name])?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -707,6 +730,58 @@ mod tests {
         cfg.agents.insert(agent.name.clone(), agent);
         assert!(cfg.agent(Some("rose")).is_none());
         assert_eq!(crate::guide::find_agent(&cfg, "ROSE").unwrap().name, "rose-2");
+    }
+
+    #[tokio::test]
+    async fn a_recreated_agent_keeps_its_label_even_when_it_leaves_a_room() {
+        if isolated() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let (mut cfg, mut db) = place(root.path());
+        activate(&cfg, &mut db).unwrap();
+        drop(db);
+        let _guard = start(&cfg).unwrap();
+        let id = "jardin-2";
+        let agent = crate::agents_admin::hub_agent(&cfg, id, "Jardin", "fixture");
+        std::fs::create_dir_all(root.path().join("hub/profiles").join(id)).unwrap();
+        cfg.agents.insert(id.into(), agent.clone());
+        let room = crate::rooms::Room {
+            id: "g000000000001".into(),
+            title: "Sorties".into(),
+            participants: vec!["lilas".into(), id.into()],
+            ..Default::default()
+        };
+        crate::rooms::save(&cfg, &room).unwrap();
+        assert_eq!(crate::routines::shown_agent(&cfg, id), "Jardin");
+        assert_eq!(crate::agent_files::recipient(&cfg, "@Jardin").unwrap().name, id);
+        let shared = crate::config::SharedConfig::new(cfg);
+        let pushes = crate::push::PushService::new(
+            shared.clone(),
+            crate::store::Store::open(&shared.get().outbox.db_path).unwrap(),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(pushes.context(id).title, "Jardin");
+        let run: crate::agents_admin::Run = std::sync::Arc::new(|_, _| Box::pin(async { Ok(String::new()) }));
+        crate::agents_admin::delete_agent(&shared, &agent, &run).await.unwrap();
+        let mut cfg = shared.get().as_ref().clone();
+        assert!(crate::guide::find_agent(&cfg, "Jardin").is_none());
+        let mut taken = Vec::new();
+        reserve_profile_ids(&cfg, &mut taken).unwrap();
+        assert!(taken.iter().any(|name| name == id));
+        assert!(current(&migration_bridge(&cfg, false).unwrap()).unwrap().dirty);
+        let next = crate::agents_admin::hub_agent(&cfg, "jardin-3", "Jardin", "fixture");
+        cfg.agents.insert(next.name.clone(), next);
+        let room = crate::rooms::load(&cfg, &room.id).unwrap();
+        let data = crate::rooms::room_view(&cfg, &room, None);
+        let member = &data["participants"][1];
+        assert_eq!(member["gone"], true);
+        assert_eq!(member["id"], id);
+        assert_eq!(member["name"], "Jardin");
+        assert_eq!(crate::rooms::names_of(&cfg, &room)[1].1, "Jardin");
+        assert_eq!(crate::guide::find_agent(&cfg, "Jardin").unwrap().name, "jardin-3");
     }
 
     #[test]

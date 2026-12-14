@@ -166,6 +166,12 @@ def test_deleted_enrolment_does_not_follow_the_display_name(place, fakes, kind):
         rows = listed(b)
         assert "jardin" not in rows and "jardin-2" not in rows
         assert rows["jardin-3"]["name"] == "Jardin" and rows["jardin-3"]["conversation_changes"] is True
+        previous = b.get("/v1/threads?kind=room", headers=AUTH).json()["threads"]
+        saved, = [t["room"] for t in previous if t["room"]["id"] == room.json()["id"]]
+        departed = saved["participants"][1]
+        assert departed["id"] == "jardin-2" and departed["name"] == "Jardin" and departed["gone"] is True
+        assert b.get("/v1/agents/jardin-2/routines", headers=AUTH).status_code == 404
+        assert b.get("/v1/agents/jardin-3/routines", headers=AUTH).status_code == 200
     still_available(b, thread, history)
     b.stop()
     assert status(b, "active")["generation"] == generation
