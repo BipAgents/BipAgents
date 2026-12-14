@@ -1373,10 +1373,16 @@ fn active(t: &Trigger) -> bool {
     t.enabled && t.card.is_none() && !replies_watch(t) && t.ends.is_none_or(|end| py::time_time() <= end)
 }
 
-fn same_source(t: &Trigger, prior: &Trigger) -> bool {
+// Rotation revokes future calls and stale start reservations. Events already
+// accepted belong to the same queue, including a batch waiting for a session.
+fn same_queue(t: &Trigger, prior: &Trigger) -> bool {
     t.id == prior.id && t.agent == prior.agent && t.kind == prior.kind && t.by == prior.by
-        && t.mail == prior.mail && t.mail_epoch == prior.mail_epoch && t.token == prior.token
+        && t.mail == prior.mail && t.mail_epoch == prior.mail_epoch && (t.kind == LINK || t.token == prior.token)
         && t.watch_plan == prior.watch_plan
+}
+
+fn same_source(t: &Trigger, prior: &Trigger) -> bool {
+    same_queue(t, prior) && t.token == prior.token
 }
 
 fn authorized(config: &Config, t: &Trigger) -> bool {
@@ -1458,7 +1464,7 @@ fn append_run(t: &mut Trigger, run: RunRecord) {
 
 fn record(config: &Config, prior: &Trigger, run: RunRecord) {
     let _ = try_change(config, |store| {
-        if let Some(t) = store.triggers.iter_mut().find(|t| same_source(t, prior) && t.mail_claim == prior.mail_claim) {
+        if let Some(t) = store.triggers.iter_mut().find(|t| same_queue(t, prior) && t.mail_claim == prior.mail_claim) {
             t.mail_claim = None;
             append_run(t, run);
         }
@@ -1570,7 +1576,7 @@ fn put_back(config: &Config, prior: &Trigger, events: &[Event], dropped: u64, wh
 fn restore(config: &Config, prior: &Trigger, events: &[Event], dropped: u64, why: Option<&str>) -> Option<String> {
     let max = config.triggers.pending_max;
     try_change(config, |store| {
-        let slot = store.triggers.iter_mut().find(|o| same_source(o, prior) && active(o))?;
+        let slot = store.triggers.iter_mut().find(|o| same_queue(o, prior) && active(o))?;
         if slot.kind == MAIL {
             let ours = match &prior.mail_claim {
                 None => holds_mail(config, slot, events, dropped),
@@ -1612,7 +1618,7 @@ fn session_or_retry(
         Ok(Some(id)) => return Some(id),
         Ok(None) => Some("no conversation"),
         Err(_) if t.kind == MAIL => None,
-        Err(_) => return None,
+        Err(_) => Some("no confirmed conversation"),
     };
     if current.agent(Some(&t.agent)) != Some(agent) {
         return None;
