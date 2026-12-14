@@ -1708,6 +1708,7 @@ impl RustAgentRuntime {
             expanded.to_mut().push(finish);
         }
         let mut tool_failed = false;
+        let mut used_browser = false;
 
         // Build OpenAI messages array from system prompt + active history + current user message.
         let project_context = |built: &prompt::BuiltPrompt, user: Value, removed: &mut memory_context::Removed| {
@@ -1916,7 +1917,10 @@ impl RustAgentRuntime {
                 &toolset.all_names,
                 Some((dump_dir.as_path(), session_id.as_str())),
                 Some(stream_interrupt),
-                || self.clock_update(&profile, &anchor),
+                || reply_hint(
+                    self.clock_update(&profile, &anchor),
+                    !routine && !guest_turn && (used_browser || tool_failed),
+                ),
                 |delta| {
                     let mut d = Map::new();
                     d.insert("delta".into(), json!(delta));
@@ -2139,6 +2143,11 @@ impl RustAgentRuntime {
             // non-interactive calls are requested in the same turn (matching `# Parallel tool calls`!).
             let mut frame = None;
             let can_parallelize = parallel_batch(&resp.tool_calls);
+            if !used_browser {
+                used_browser = resp.tool_calls.iter().any(|tc| {
+                    crate::runs::browser_tool(&effective_tool_name(&tc.name, &tc.arguments))
+                });
+            }
 
             if can_parallelize {
                 if handle.cancelled.load(Ordering::SeqCst) {
@@ -2353,7 +2362,8 @@ impl RustAgentRuntime {
         handle.set_terminal(
             "completed",
             if final_output.is_empty() {
-                "J'ai atteint la limite d'étapes pour ce tour. Dis-moi si tu veux que je continue.".into()
+                let lang = crate::handback::language_for_text(&cfg, &agent, &display_user_text);
+                crate::handback::stopped_template(&lang, "steps", &[])
             } else {
                 final_output
             },
@@ -3140,6 +3150,20 @@ fn wrapped_batch_width(set: &tools::ResolvedToolset, calls: &[Value]) -> usize {
     } else {
         1
     }
+}
+
+/// Keep the failure format close to the latest observation. The request tail shares the
+/// clock slot, never changes history or the cached prefix and never starts another turn.
+fn reply_hint(clock: Option<String>, may_be_blocked: bool) -> Option<String> {
+    const BRIEF: &str = "[System: If you cannot complete the request, reply ONLY with what blocks you and what you \
+        need in one plain sentence under 20 words. No recap or extra details.]";
+    if !may_be_blocked {
+        return clock;
+    }
+    Some(match clock {
+        Some(line) => format!("{line}\n{BRIEF}"),
+        None => BRIEF.to_owned(),
+    })
 }
 
 fn parallel_batch(calls: &[llm::ToolCall]) -> bool {

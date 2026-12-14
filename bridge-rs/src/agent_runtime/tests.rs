@@ -5681,7 +5681,9 @@ async fn reply_uid_actual_step_limit_keeps_the_notice_and_file_in_the_outbox() {
     assert!(source.contains("max_turns: 12"));
     std::fs::write(&config, source.replace("max_turns: 12", "max_turns: 1")).unwrap();
     let (run, end) = place.turn().await;
-    assert!(end["output"].as_str().unwrap().contains("limite d'étapes"), "{end}");
+    let output = end["output"].as_str().unwrap();
+    assert_eq!(output.matches('.').count(), 1, "{end}");
+    assert!(!output.contains("Dis-moi") && output.split_whitespace().count() <= 20, "{end}");
     let count: i64 = rusqlite::Connection::open(place.db.path())
         .unwrap()
         .query_row(
@@ -6014,5 +6016,29 @@ fn navigation_parallel_wrapped_reads_preserve_order_for_writes_and_unknown_tools
     assert_eq!(width(&["web_search"; 30]), 4);
     for other in ["terminal", "todo_list", "unknown", "tool_call", "memory"] {
         assert_eq!(width(&["web_search", other]), 1);
+    }
+}
+
+#[test]
+fn navigation_reply_hint_is_transient_and_preserves_the_clock_and_cache_prefix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "glm-5.3-flash");
+    let profile = load_profile(&cfg, &agent);
+    let clock = "<!--bip:now later-->";
+    assert_eq!(super::reply_hint(None, false), None);
+    assert_eq!(super::reply_hint(Some(clock.into()), false).as_deref(), Some(clock));
+    let history = vec![json!({"role":"system","content":"rules"}), json!({"role":"tool","content":"result"})];
+    for update in [None, Some(clock.to_string())] {
+        let options = super::llm::CallOptions {
+            extra_user_hint: super::reply_hint(update.clone(), true),
+            ..Default::default()
+        };
+        let request = super::llm::build_payload(&profile.model, &history, &[], &options);
+        let wire = request["messages"].as_array().unwrap();
+        assert_eq!(&wire[..history.len()], history.as_slice());
+        assert_eq!(wire.len(), history.len() + 1);
+        let hint = wire.last().unwrap()["content"].as_str().unwrap();
+        assert!(hint.contains("one plain sentence") && hint.contains("what you need"));
+        assert_eq!(hint.contains(clock), update.is_some());
     }
 }

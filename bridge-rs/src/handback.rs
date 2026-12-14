@@ -730,16 +730,20 @@ plain words. {BLOCKED_RULE} No list, no tools, no question about going on, no am
 /// missing account, an outage or a request for the person, or echo a partial report as success.
 pub fn stopped_template(lang: &str, why: &str, links: &[String]) -> String {
     let mut out = match (lang, why) {
+        ("fr", "steps") => "J’ai atteint la limite d’étapes avant de pouvoir vérifier le résultat.",
         ("fr", "loop") => "Mes essais n’ont pas abouti et il me faut une autre façon de continuer.",
         ("fr", "time") => "Je n’ai pas eu assez de temps pour aller au bout.",
         ("fr", "limit") => "J’ai dû m’arrêter avant de pouvoir vérifier le résultat.",
         ("fr", _) => "Le travail s’est interrompu avant que je puisse vérifier le résultat.",
+        ("de", "steps") => "Ich habe die Schrittgrenze erreicht, bevor ich das Ergebnis prüfen konnte.",
         ("de", "loop") => "Ich kam nicht weiter und brauche einen anderen Weg.",
         ("de", "time") => "Mir blieb zu wenig Zeit, um fertig zu werden.",
         ("de", _) => "Ich musste aufhören, bevor ich das Ergebnis prüfen konnte.",
+        ("es", "steps") => "Llegué al límite de pasos antes de poder comprobar el resultado.",
         ("es", "loop") => "Mis intentos no dieron resultado y necesito otra forma de avanzar.",
         ("es", "time") => "No tuve tiempo suficiente para terminar.",
         ("es", _) => "Tuve que parar antes de poder comprobar el resultado.",
+        (_, "steps") => "I reached the step limit before I could check the result.",
         (_, "loop") => "My attempts stopped making progress and I need another way forward.",
         (_, "time") => "I ran out of time before I could finish.",
         _ => "Work stopped before I could check the result.",
