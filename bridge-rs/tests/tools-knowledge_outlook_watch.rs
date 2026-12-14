@@ -133,7 +133,7 @@ async fn a_standing_rule_files_new_outlook_mail() {
 }
 
 #[tokio::test]
-async fn outlook_cursor_waits_for_the_plan_registry_then_queues_headers_once() {
+async fn outlook_queues_headers_once_while_the_plan_registry_is_unreadable() {
     use bipbridge::{outlook_watch::look_at, plans, triggers};
     let (url, graph) = fake_graph().await;
     let dir = tempfile::tempdir().unwrap();
@@ -160,10 +160,14 @@ async fn outlook_cursor_waits_for_the_plan_registry_then_queues_headers_once() {
     let gate = message("gate", "inbox-id", ("TAP", "x@flytap.com"), "Gate", "2026-11-21", json!({}));
     graph.lock().unwrap().messages.insert("gate".into(), gate);
     std::fs::write(&file, "{").unwrap();
-    assert!(look_at(&config, 1).await.is_err());
-    assert_eq!(triggers::get(&config, "g").unwrap().events_total, 0);
-    std::fs::write(file, plan).unwrap();
+    assert_eq!(bipbridge::outlook_watch::watched(&config), [1]);
     assert_eq!(look_at(&config, 1).await.unwrap(), 1);
+    let waiting = triggers::get(&config, "g").unwrap();
+    assert!(!waiting.enabled);
+    assert_eq!(waiting.pending.len(), 1);
+    assert!(waiting.pending[0].text.is_empty());
+    std::fs::write(file, plan).unwrap();
+    assert!(triggers::get(&config, "g").unwrap().enabled);
     assert_eq!(look_at(&config, 1).await.unwrap(), 0);
     let t = triggers::get(&config, "g").unwrap();
     assert_eq!((t.events_total, t.pending.len()), (1, 1));
@@ -282,10 +286,14 @@ async fn outlook_skips_only_the_unreadable_body_and_reports_it_once() {
         graph.lock().unwrap().messages.insert(id.into(), mail);
     }
     graph.lock().unwrap().unavailable_body = Some("bad".into());
-    for _ in 1..triggers::START_TRIES {
+    for _ in 0..=triggers::START_TRIES {
         assert!(look_at(&config, 1).await.is_err());
         assert!(triggers::get(&config, &t.id).unwrap().runs.is_empty());
     }
+    let saved = bipbridge::outlook::read_file(&config, "watch.json").unwrap();
+    let mut watch: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    watch["1"]["failed_since"]["bad"] = json!(bipbridge::py::time_time() - 901.0);
+    bipbridge::outlook::write_file(&config, "watch.json", &serde_json::to_vec(&watch).unwrap()).unwrap();
     assert_eq!(look_at(&config, 1).await.unwrap(), 2);
     assert_eq!(look_at(&config, 1).await.unwrap(), 0);
     let stored = triggers::get(&config, &t.id).unwrap();
@@ -293,6 +301,6 @@ async fn outlook_skips_only_the_unreadable_body_and_reports_it_once() {
     assert_eq!(stored.pending[0].subject, "next");
     assert_eq!(stored.runs.len(), 1);
     assert!(!stored.runs[0].ok);
-    let number = bipbridge::outlook::short_id(&config, 1, "bad");
-    assert!(stored.runs[0].message.contains(&number.to_string()));
+    assert!(stored.runs[0].message.to_lowercase().contains("e-mail"));
+    assert!(!stored.runs[0].message.contains(|ch: char| ch.is_ascii_digit()));
 }

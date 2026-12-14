@@ -16,7 +16,7 @@ fn run(c: &Config, id: &str) {
 }
 
 #[test]
-fn replies_can_advance_during_a_move_without_reading_for_the_plan() {
+fn replies_advance_during_a_move_then_deliver_the_plan_headers_once() {
     let (dir, c, p, t) = accepted();
     seed(&c);
     let path = dir.path().join("plans.json");
@@ -27,18 +27,24 @@ fn replies_can_advance_during_a_move_without_reading_for_the_plan() {
     });
     std::fs::write(&path, plans.to_string()).unwrap();
     assert_eq!(crate::plans::load(&c).plans.len(), 1);
-    assert!(!needed(&c).contains_key("a"));
-    assert!(mail_scope(&c, "a").is_err());
+    assert!(needed(&c).contains_key("a"));
+    assert_eq!(mail_scope(&c, "a"), Ok((true, false)));
     let before = std::fs::read(cursors_path(&c)).unwrap();
     watch_on(&c, "vie", "a").unwrap();
     assert_eq!(std::fs::read(cursors_path(&c)).unwrap(), before);
     assert_eq!(mail_scope(&c, "a"), Ok((true, false)));
     run(&c, "a");
     assert_eq!(cursor(&c, "a").unwrap().last_uid, 7);
-    assert_eq!(triggers::get(&c, &t.id).unwrap().events_total, 0);
+    let waiting = triggers::get(&c, &t.id).unwrap();
+    assert!(!waiting.enabled);
+    assert_eq!(waiting.pending.len(), 1);
+    assert!(waiting.pending[0].text.is_empty());
     std::fs::write(path, original).unwrap();
     run(&c, "a");
-    assert_eq!(triggers::get(&c, &t.id).unwrap().events_total, 0);
+    let resumed = triggers::get(&c, &t.id).unwrap();
+    assert!(resumed.enabled);
+    assert_eq!(resumed.events_total, 1);
+    assert_eq!(resumed.pending, waiting.pending);
     assert_eq!(cursor(&c, "b").unwrap().last_uid, 3);
 }
 
@@ -48,7 +54,7 @@ fn replies_keep_the_cursor_on_registry_errors() {
         let (dir, c, _, _) = accepted();
         seed(&c);
         std::fs::write(dir.path().join(file), "{").unwrap();
-        assert!(mail_scope(&c, "a").is_err());
+        assert_eq!(mail_scope(&c, "a").is_err(), file == "triggers.json");
         assert_eq!(watch_on(&c, "vie", "a").is_ok(), file == "plans.json");
         assert_eq!(cursor(&c, "a").unwrap().last_uid, 6);
     }
@@ -202,18 +208,21 @@ fn first_registration_cannot_prove_an_existing_uid_abandoned() {
 }
 
 #[test]
-fn filing_rules_continue_without_reading_for_an_unverifiable_plan() {
+fn filing_rules_continue_and_the_suspended_plan_keeps_only_headers() {
     let (dir, c, _p, t) = accepted();
     seed(&c);
     std::fs::write(dir.path().join("plans.json"), "{").unwrap();
     let rules = json!({"rules":[{"id":"r","agent":"vie","account":"a","folder":"INBOX"}]});
     std::fs::write(dir.path().join("mail/rules.json"), rules.to_string()).unwrap();
-    assert_eq!(mail_scope(&c, "a"), Ok((false, false)));
+    assert_eq!(mail_scope(&c, "a"), Ok((true, false)));
     let (tx, rx) = std::sync::mpsc::channel();
     let (port, _news) = tests::serve_batch(true, Some(tx));
     let shared = crate::config::SharedConfig::new(c.clone());
     session(&shared, "a", &tests::test_account(port), &AtomicBool::new(false));
     assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["7:8"]);
     assert_eq!(cursor(&c, "a").unwrap().last_uid, 8);
-    assert_eq!(triggers::get(&c, &t.id).unwrap().events_total, 0);
+    let waiting = triggers::get(&c, &t.id).unwrap();
+    assert!(!waiting.enabled);
+    assert_eq!(waiting.pending.len(), 2);
+    assert!(waiting.pending.iter().all(|e| e.text.is_empty()));
 }

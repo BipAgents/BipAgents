@@ -583,6 +583,7 @@ mod tests {
     enum Fetch {
         Normal,
         RefuseMessage,
+        DisconnectAfterRefusal,
         Gone,
         RefuseHeaders,
         RefuseFirstHeader,
@@ -650,7 +651,11 @@ mod tests {
                     sock.write_all(b"* 1 FETCH (UID 7 FLAGS ())\r\n* 2 FETCH (UID 8 FLAGS ())\r\n").unwrap();
                 } else if upper == "UID FETCH 8 (UID FLAGS)" {
                     sock.write_all(b"* 2 FETCH (UID 8 FLAGS ())\r\n").unwrap();
-                } else if upper.starts_with("UID FETCH 7 ") && matches!(fetch, Fetch::RefuseMessage | Fetch::Gone) {
+                } else if upper.starts_with("UID FETCH 8 ") && matches!(fetch, Fetch::DisconnectAfterRefusal) {
+                    return;
+                } else if upper.starts_with("UID FETCH 7 ")
+                    && matches!(fetch, Fetch::RefuseMessage | Fetch::DisconnectAfterRefusal | Fetch::Gone)
+                {
                     let status = if matches!(fetch, Fetch::Gone) { "OK" } else { "NO" };
                     sock.write_all(format!("{tag} {status} no message data\r\n").as_bytes()).unwrap();
                     continue;
@@ -857,20 +862,109 @@ mod tests {
         conn.logout().unwrap();
     }
 
+    // Move just the persisted clock, so reconnects exercise the actual retry state.
+    fn age_refusal(config: &Config, clock: &str, uid: &str) {
+        let path = cursors_path(config);
+        let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        saved["a"][clock][uid] = json!(py::time_time() - 901.0);
+        std::fs::write(path, saved.to_string()).unwrap();
+    }
+
+    fn inbox_rule(config: &Config, skipped: &[u64]) {
+        let rules = json!({"rules":[{
+            "id":"r", "agent":"vie", "account":"a", "folder":"INBOX", "skipped":skipped,
+            "matcher":{"from":"nobody@example.org"}
+        }]});
+        std::fs::write(PathBuf::from(config.data_dir()).join("mail/rules.json"), rules.to_string()).unwrap();
+    }
+
     #[test]
     fn regression_a_refused_message_does_not_block_the_inbox_forever() {
         let (_dir, config, _plan, t) = crate::plans::watch_tests::accepted();
         save_cursor(&config, "a", &Cursor { validity: 3, last_uid: 6 });
-        for attempt in 1..=10 {
+        for _ in 0..10 {
             fetch_once(&config, Fetch::RefuseMessage);
-            let skipped = attempt >= triggers::START_TRIES;
-            assert_eq!(cursor(&config, "a").unwrap().last_uid, if skipped { 7 } else { 6 });
-            assert_eq!(triggers::get(&config, &t.id).unwrap().runs.len(), usize::from(skipped));
+            assert_eq!(cursor(&config, "a").unwrap().last_uid, 6);
+            assert!(triggers::get(&config, &t.id).unwrap().runs.is_empty());
         }
+        age_refusal(&config, "messages_since", "7");
+        fetch_once(&config, Fetch::RefuseMessage);
+        assert_eq!(cursor(&config, "a").unwrap().last_uid, 7);
         let stored = triggers::get(&config, &t.id).unwrap();
+        assert_eq!(stored.runs.len(), 1);
         assert!(!stored.runs[0].ok);
-        assert!(stored.runs[0].message.contains('7'));
         assert!(stored.pending.is_empty());
+    }
+
+    #[test]
+    fn temporary_refusals_do_not_lose_an_email_or_trigger_a_notice() {
+        let (_dir, c, _plan, t) = crate::plans::watch_tests::accepted();
+        save_cursor(&c, "a", &Cursor { validity: 3, last_uid: 6 });
+        for _ in 0..4 {
+            fetch_once(&c, Fetch::RefuseMessage);
+        }
+        fetch_once(&c, Fetch::Normal);
+        let stored = triggers::get(&c, &t.id).unwrap();
+        assert_eq!(stored.pending.len(), 1);
+        assert!(stored.runs.is_empty());
+    }
+
+    #[test]
+    fn a_later_disconnect_does_not_repeat_the_skip_notice() {
+        let (_dir, c, _plan, t) = crate::plans::watch_tests::accepted();
+        inbox_rule(&c, &[]);
+        save_cursor(&c, "a", &Cursor { validity: 3, last_uid: 6 });
+        fetch_once(&c, Fetch::RefuseMessage);
+        age_refusal(&c, "messages_since", "7");
+        fetch_once(&c, Fetch::RefuseMessage);
+        assert!(triggers::get(&c, &t.id).unwrap().runs.is_empty());
+        fetch_once(&c, Fetch::DisconnectAfterRefusal);
+        assert_eq!(cursor(&c, "a").unwrap().last_uid, 6);
+        assert_eq!(triggers::get(&c, &t.id).unwrap().runs.len(), 1);
+        fetch_once(&c, Fetch::RefuseMessage);
+        assert_eq!(cursor(&c, "a").unwrap().last_uid, 8);
+        let stored = triggers::get(&c, &t.id).unwrap();
+        assert_eq!(stored.runs.len(), 1);
+        assert_eq!(stored.pending[0].mail_ref, "a|INBOX|8");
+    }
+
+    #[test]
+    fn a_clean_header_batch_clears_the_previous_filing_notice() {
+        let (_dir, c, _plan, t) = crate::plans::watch_tests::accepted();
+        assert!(triggers::remove(&c, &t.id));
+        inbox_rule(&c, &[5]);
+        save_cursor(&c, "a", &Cursor { validity: 3, last_uid: 6 });
+        fetch_once(&c, Fetch::ReturnHeaders);
+        assert!(crate::mail_rules::rules_of(&c, None)[0].skipped.is_empty());
+    }
+
+    #[test]
+    fn skipped_email_notices_use_plain_words_without_internal_numbers() {
+        let (_dir, c, _plan, t) = crate::plans::watch_tests::accepted();
+        inbox_rule(&c, &[987654]);
+        triggers::report_skipped_mail(&c, "a", 987654).unwrap();
+        let rule = &crate::mail_rules::rules_of(&c, None)[0];
+        let line = crate::mail_rules::view(&c, rule)["line"].as_str().unwrap().to_string();
+        let run = triggers::get(&c, &t.id).unwrap().runs.remove(0);
+        for text in [line, run.message] {
+            assert!(text.to_lowercase().contains("e-mail"), "{text}");
+            assert!(!text.contains("987654"), "{text}");
+        }
+    }
+
+    #[test]
+    fn brief_header_refusals_do_not_skip_filing() {
+        let (_dir, c, _plan, t) = crate::plans::watch_tests::accepted();
+        assert!(triggers::remove(&c, &t.id));
+        inbox_rule(&c, &[]);
+        save_cursor(&c, "a", &Cursor { validity: 3, last_uid: 6 });
+        for _ in 0..4 {
+            fetch_once(&c, Fetch::RefuseFirstHeader);
+            assert_eq!(cursor(&c, "a").unwrap().last_uid, 6);
+        }
+        fetch_once(&c, Fetch::ReturnHeaders);
+        assert_eq!(cursor(&c, "a").unwrap().last_uid, 8);
+        assert!(crate::mail_rules::rules_of(&c, None)[0].skipped.is_empty());
     }
 
     #[test]
@@ -887,12 +981,13 @@ mod tests {
             assert_eq!(fetch_once(&config, Fetch::RefuseFirstHeader).1, ["7:8"]);
             assert_eq!(cursor(&config, "a").unwrap().last_uid, 6);
         }
+        age_refusal(&config, "headers_since", "7");
         let (port, _news) = serve(true);
         mailbox::of(&config).write(&[test_account(port)]).unwrap();
         assert_eq!(fetch_once(&config, Fetch::RefuseFirstHeader).1, ["7", "8"]);
         assert_eq!(cursor(&config, "a").unwrap().last_uid, 8);
         let rule = &crate::mail_rules::rules_of(&config, None)[0];
         assert_eq!(rule.filed_ids, ["<b@x>"]);
-        assert!(crate::mail_rules::view(&config, rule)["line"].as_str().unwrap().contains('7'));
+        assert_eq!(rule.skipped, [7]);
     }
 }

@@ -392,7 +392,7 @@ fn new_mail() -> Event {
 }
 
 #[test]
-fn mail_cursor_waits_for_a_move_and_retries_once() {
+fn mail_during_a_move_queues_only_matching_headers_until_the_plan_resumes() {
     use crate::triggers_mail::{mail_scope, offer_checked};
     let (_dir, c, p, t) = accepted();
     let mail = new_mail();
@@ -404,15 +404,20 @@ fn mail_cursor_waits_for_a_move_and_retries_once() {
     }).unwrap();
     assert!(!triggers::get(&c, &t.id).unwrap().enabled);
     assert!(!triggers::load(&c).triggers[0].enabled);
-    assert!(crate::triggers_mail::needed(&c).is_empty());
-    assert!(offer_checked(&c, "a", &mail).is_err()); // move started after scope
-    assert!(mail_scope(&c, "a").is_err());
-    assert_eq!(triggers::try_change(&c, |s| s.triggers.clone()).unwrap(), vec![t.clone()]);
-
+    assert!(crate::triggers_mail::needed(&c).contains_key("a"));
+    assert_eq!(mail_scope(&c, "a"), Ok((true, false)));
+    let unrelated = Event { from: "TAP <x@flytap.com.other>".into(), ..mail.clone() };
+    assert_eq!(offer_checked(&c, "a", &unrelated), Ok(0));
+    assert_eq!(offer_checked(&c, "a", &mail), Ok(1));
+    let waiting = triggers::get(&c, &t.id).unwrap();
+    assert!(!waiting.enabled && !triggers::due(&waiting, &c.triggers, py::time_time() + 300.0));
+    assert_eq!(waiting.pending.len(), 1);
+    assert!(waiting.pending[0].text.is_empty());
+    assert!(!triggers::still_allowed(&c, c.agent(Some("vie")).unwrap(), &t));
     try_change(&c, |s| s.moving.clear()).unwrap();
     assert_eq!(mail_scope(&c, "a"), Ok((true, false)));
-    assert_eq!(offer_checked(&c, "a", &mail), Ok(1));
     assert_eq!(offer_checked(&c, "a", &mail), Ok(0));
+    assert!(triggers::due(&triggers::get(&c, &t.id).unwrap(), &c.triggers, py::time_time() + 300.0));
     let stored = triggers::get(&c, &t.id).unwrap();
     assert_eq!((stored.events_total, stored.pending.len()), (1, 1));
     assert_eq!(stored.pending[0].from, "x@flytap.com");
@@ -445,9 +450,10 @@ fn unreadable_plans_suspend_only_plan_watches() {
     let bytes = std::fs::read(&file).unwrap();
     std::fs::write(&file, "{").unwrap();
     assert_eq!(mail_scope(&c, "a"), Ok((true, true)));
-    assert_eq!(offer_checked(&c, "a", &new_mail()), Ok(1));
+    assert_eq!(offer_checked(&c, "a", &new_mail()), Ok(2));
     assert_eq!(triggers::get(&c, "a").unwrap().events_total, 1);
     assert!(!triggers::get(&c, &t.id).unwrap().enabled);
+    assert!(triggers::get(&c, &t.id).unwrap().pending[0].text.is_empty());
     std::fs::remove_file(&file).unwrap();
     assert_eq!(mail_scope(&c, "a"), Ok((true, true)));
     assert_eq!(offer_checked(&c, "a", &new_mail()), Ok(0));
@@ -457,7 +463,7 @@ fn unreadable_plans_suspend_only_plan_watches() {
     assert_eq!(mail_scope(&c, "unused"), Ok((false, false)));
     std::fs::write(file, bytes).unwrap();
     assert_eq!(mail_scope(&c, "a"), Ok((true, true)));
-    assert_eq!(offer_checked(&c, "a", &new_mail()), Ok(1));
+    assert!(triggers::get(&c, &t.id).unwrap().enabled);
     assert_eq!(offer_checked(&c, "a", &new_mail()), Ok(0));
     assert_eq!(triggers::get(&c, "a").unwrap().pending[0].text, "private");
     assert!(triggers::get(&c, &t.id).unwrap().pending[0].text.is_empty());
@@ -543,7 +549,10 @@ fn regression_pending_move_blocks_only_the_plan_watch() {
         });
     });
     assert_eq!(crate::triggers_mail::mail_scope(&c, "a"), Ok((true, true)));
-    assert_eq!(crate::triggers_mail::offer_checked(&c, "a", &new_mail()), Ok(1));
+    assert_eq!(crate::triggers_mail::offer_checked(&c, "a", &new_mail()), Ok(2));
     assert_eq!(triggers::get(&c, &other.id).unwrap().pending.len(), 1);
-    assert_eq!(triggers::get(&c, &t.id).unwrap().events_total, 0);
+    let waiting = triggers::get(&c, &t.id).unwrap();
+    assert!(!waiting.enabled);
+    assert_eq!(waiting.pending.len(), 1);
+    assert!(waiting.pending[0].text.is_empty());
 }
