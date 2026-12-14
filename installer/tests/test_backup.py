@@ -375,3 +375,84 @@ def test_installed_backups_move_to_their_slice_at_the_update(tmp_path, monkeypat
     assert "Slice=bipagents_backup.slice" in (units / "bipagents-backup-check.service").read_text()
     assert migrations.BACKUP_SLICE in migrations.BRIDGE_ONLY
     assert migrations.backup_slice(runner, tmp_path / "none") == "no backups here"
+
+
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("export", [False, True])
+def test_locked_agent_wal_never_replaces_a_good_copy(tmp_path, monkeypatch, shared, export):
+    from contextlib import closing
+    from bipinstall import moving
+
+    home, db = a_place(tmp_path)
+    db.close()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(moving, "SQLITE_BUSY_WAIT", 0.1)
+    monkeypatch.setattr(backup, "room_mb", lambda: None)
+    repo = LockedRepository()
+    monkeypatch.setattr(backup, "restic", repo)
+    backup.configure(str(tmp_path / "repo"), "token-of-this-place")
+    (home / ".config/bipagents/setup.json").unlink()
+    inv = moving.read_inventory(home / ".config/bipagents/bridge.toml", home)
+    root = inv.data_dir / "shares/bip" if shared else inv.hermes_home / "profiles/bip/workspace"
+    root.mkdir(parents=True)
+    path = root / "notes.sqlite"
+    output = tmp_path / "export.bipagents"
+    with closing(sqlite3.connect(path)) as writer:
+        assert writer.execute("PRAGMA locking_mode=EXCLUSIVE").fetchone() == ("exclusive",)
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY)")
+        writer.execute("INSERT INTO notes VALUES (1)")
+        writer.commit()
+        assert writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+    if export:
+        moving.export(inv, output, "test-only", None)
+        previous = output.read_bytes()
+    else:
+        first = backup.run(home, now=T)
+        assert first["last_ok"] == T
+        before = (home / backup.CHECK).read_bytes()
+        repo.calls.clear()
+    with closing(sqlite3.connect(path)) as writer:
+        assert writer.execute("PRAGMA locking_mode=EXCLUSIVE").fetchone() == ("exclusive",)
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("INSERT INTO notes VALUES (2)")
+        writer.commit()
+        assert path.with_name(path.name + "-wal").stat().st_size > 0
+        assert writer.execute("SELECT COUNT(*) FROM notes").fetchone() == (2,)
+        if export:
+            with pytest.raises(moving.SealedError, match="consistent SQLite"):
+                moving.export(inv, output, "test-only", None)
+            assert output.read_bytes() == previous
+            assert not list(tmp_path.glob("*.part")) and not list(tmp_path.glob(".bip-export-*"))
+        else:
+            with pytest.raises(backup.BackupError, match="consistent SQLite"):
+                backup.run(home, now=T + 60)
+            assert "backup" not in repo.calls
+            failed = backup.read_json(home / backup.STATE)
+            assert failed["last_ok"] == T and failed["snapshot"] == first["snapshot"]
+            assert failed["failed_at"] == T + 60 and path.name not in failed["last_error"]
+            assert (home / backup.CHECK).read_bytes() == before
+            assert not list((home / backup.STAGE).rglob("*.part"))
+            assert not backup.decide(T + 61, True, T, T, failed["failed_at"])[0]
+            assert backup.decide(T + 60 + backup.RETRY, True, T, T, failed["failed_at"])[0]
+    if export:
+        moving.export(inv, output, "test-only", None)
+        tar, _, handle = moving.open_archive(output, "test-only")
+        restored = tmp_path / "restored.sqlite"
+        with handle, tar:
+            for member in tar:
+                if member.name.endswith("/notes.sqlite"):
+                    assert not restored.exists()
+                    restored.write_bytes(tar.extractfile(member).read())
+    else:
+        retry = T + 60 + backup.RETRY
+        result = backup.run(home, now=retry)
+        assert result["last_ok"] == retry and "last_error" not in result
+        assert repo.calls.count("backup") == 1
+        restored = home / backup.STAGE / "sqlite" / str(path).lstrip("/")
+        assert os.fsencode(restored) in (home / backup.STAGE / "files").read_bytes().split(b"\0")
+    assert restored.is_file()
+    with closing(sqlite3.connect(restored)) as copy:
+        assert copy.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert copy.execute("SELECT id FROM notes ORDER BY id").fetchall() == [(1,), (2,)]
