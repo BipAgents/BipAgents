@@ -635,6 +635,20 @@ enum RunOrigin<'a> {
 }
 
 impl RunOrigin<'_> {
+    fn check_destination(&self, requested: &str, observed: Option<&reqwest::Url>) {
+        if let Self::Routine(_) = self {
+            // reqwest normalizes the host and removes a default port.
+            // Compare parsed URLs if their spellings differ.
+            let Some(actual) = observed else {
+                self.mark_uncertain();
+                return;
+            };
+            if actual.as_str() != requested && reqwest::Url::parse(requested).as_ref().ok() != Some(actual) {
+                self.mark_uncertain();
+            }
+        }
+    }
+
     fn mark_uncertain(&self) {
         if let Self::Routine(flag) = self {
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1457,8 +1471,8 @@ impl HermesClient {
                 Err(exc) if exc.is_connect() || attempt >= START_ATTEMPTS => {
                     // A connection error at another URL after redirection
                     // says nothing about the initial POST.
-                    if exc.is_connect() && exc.url().map(|u| u.as_str()) != Some(url.as_str()) {
-                        origin.mark_uncertain();
+                    if exc.is_connect() {
+                        origin.check_destination(&url, exc.url());
                     }
                     return Err(exc.into());
                 }
@@ -1467,9 +1481,7 @@ impl HermesClient {
                     1.0
                 }
                 Ok(resp) => {
-                    if resp.url().as_str() != url.as_str() {
-                        origin.mark_uncertain();
-                    }
+                    origin.check_destination(&url, Some(resp.url()));
                     let status = resp.status().as_u16();
                     let retry = retry_after(status, resp.headers());
                     let queued = admission_queued(status, resp.headers());
@@ -1681,6 +1693,23 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compatibility_normalization_is_not_a_redirect() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let destination = reqwest::Url::parse("http://localhost/v1/runs").unwrap();
+        let uncertain = AtomicBool::new(false);
+        let origin = RunOrigin::Routine(&uncertain);
+        origin.check_destination("http://LOCALHOST:80/v1/runs", Some(&destination));
+        assert!(!uncertain.load(Ordering::Relaxed));
+        origin.check_destination("http://localhost:9000/v1/runs", Some(&destination));
+        assert!(uncertain.load(Ordering::Relaxed));
+        origin.check_destination(destination.as_str(), Some(&destination));
+        assert!(uncertain.load(Ordering::Relaxed));
+        let unknown = AtomicBool::new(false);
+        RunOrigin::Routine(&unknown).check_destination(destination.as_str(), None);
+        assert!(unknown.load(Ordering::Relaxed));
+    }
 
     fn parse(text: &str) -> Vec<SSEEvent> {
         let mut p = SSEParser::new();
