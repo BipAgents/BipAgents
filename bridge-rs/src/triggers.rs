@@ -595,11 +595,20 @@ pub fn takes(t: &Trigger, filter: &MailFilter, event: &Event) -> bool {
 
 /// The key a message is seen once by.
 pub fn seen_key(event: &Event) -> String {
-    if !event.message_id.trim().is_empty() {
-        event.message_id.trim().to_string()
-    } else {
-        event.mail_ref.clone()
-    }
+    message_key(event).to_owned()
+}
+
+fn message_key(event: &Event) -> &str {
+    let id = event.message_id.trim();
+    if id.is_empty() { &event.mail_ref } else { id }
+}
+
+// The pending queue can exceed SEEN_KEPT. A held prefix can also
+// survive while the rest of the queue turns over.
+fn queued_mail(t: &Trigger, key: &str) -> bool {
+    t.kind == MAIL && (t.pending.iter().any(|e| message_key(e) == key)
+        || matches!(&t.mail_claim, Some(MailClaim::Held { events, .. })
+            if events.iter().any(|e| message_key(e) == key)))
 }
 
 /// Queues `event` for trigger `id`. Ok(false): seen before (a message already queued or run). Err: plain words.
@@ -629,7 +638,7 @@ pub(crate) fn enqueue_checked(config: &Config, id: &str, mut event: Event, expec
         }
         let key = seen_key(&event);
         if !key.is_empty() {
-            if t.seen.contains(&key) {
+            if t.seen.contains(&key) || queued_mail(t, &key) {
                 // A failed sync after rename leaves the key visible. The caller
                 // can advance its mailbox cursor only after the queue is durable.
                 crate::profile_files::confirm_registry(&path(config)).map_err(storage_error)?;
