@@ -756,6 +756,8 @@ fn an_earlier_bridge_block_gets_the_rule_about_what_agents_read() {
     render_souls(&c);
     let soul = read_soul(&c, &agent).unwrap();
     assert!(soul.starts_with("Tu es Vie, ma personnalité à moi.") && soul.contains(souls::CONTENT_RULE));
+    assert_eq!(soul.matches(souls::REPLY_LANGUAGE_RULE).count(), 1);
+    assert_eq!(souls::split_language(&soul).1.as_deref(), Some("fr"));
     assert!(soul.contains("write in French.") && soul.matches(souls::BLOCK_START).count() == 1);
     assert_eq!(soul.matches(souls::STYLE_RULE).count(), 1); // short answers (2026-10-30), without recreating it
     render_souls(&c);
@@ -766,6 +768,7 @@ fn an_earlier_bridge_block_gets_the_rule_about_what_agents_read() {
     render_souls(&c);
     let healed = read_soul(&c, &agent).unwrap();
     assert!(healed.starts_with("Fait à la main, sans bloc.\n\n") && healed.contains(souls::PLAIN_RULE));
+    assert_eq!(healed.matches(souls::REPLY_LANGUAGE_RULE).count(), 1);
     render_souls(&c);
     assert_eq!(read_soul(&c, &agent).unwrap(), healed);
     hand_soul(&folder, "");

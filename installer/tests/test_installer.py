@@ -359,6 +359,9 @@ def test_the_agents_get_their_language_from_the_app(monkeypatch, tmp_path, capsy
     assert souls_written["lea"].startswith("You are Lea, your user's everyday agent.")
     assert souls_written["fern"].startswith("You are Fern") and "watches my plants" in souls_written["fern"]
     assert "answer in the language your person writes in" in souls_written["fern"] and "Tu " not in souls_written["fern"]
+    # The bridge adds its rules to plain templates on first render. Only custom profiles start with a block.
+    assert "requested language or translation in the current message" in souls_written["fern"]
+    assert "entire reply, including after every tool call" in souls_written["fern"]
 
 
 def test_a_kyutai_server_is_a_voice_model_like_any_other(monkeypatch, tmp_path, capsys):
