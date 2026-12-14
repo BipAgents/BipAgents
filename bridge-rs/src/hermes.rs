@@ -630,14 +630,28 @@ pub fn with_closed_delegation(config: &crate::config::Config, agent: &AgentConfi
 enum RunOrigin<'a> {
     Ordinary,
     Guest(&'a [String]),
+    AfterCall(&'a crate::live_calls::LiveCalls, &'a crate::live_calls::ClosingCall, &'a std::sync::atomic::AtomicBool),
     // Shared only with the waiter of this automatic compatibility turn.
     Routine(&'a std::sync::atomic::AtomicBool),
     Card(&'a std::sync::atomic::AtomicBool),
 }
 
 impl RunOrigin<'_> {
+    // All readiness waits precede this point. A restart during any of them
+    // leaves the call recoverable. Never retry a possibly admitted turn
+    // from a second hang-up, even if its acknowledgement was lost.
+    fn claim_call(&self) -> Result<(), HermesError> {
+        if let Self::AfterCall(calls, call, restore) = self {
+            if !calls.finish_end(Some(call)).map_err(|e| HermesError::Decode(e.to_string()))? {
+                return Err(HermesError::http(410, "Live call already closed"));
+            }
+            restore.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     fn check_destination(&self, requested: &str, observed: Option<&reqwest::Url>) {
-        if let Self::Routine(_) | Self::Card(_) = self {
+        if let Self::Routine(_) | Self::Card(_) | Self::AfterCall(..) = self {
             // reqwest normalizes the host and removes a default port.
             // Compare parsed URLs if their spellings differ.
             let Some(actual) = observed else {
@@ -653,6 +667,8 @@ impl RunOrigin<'_> {
     fn mark_uncertain(&self) {
         if let Self::Routine(flag) | Self::Card(flag) = self {
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        } else if let Self::AfterCall(_, _, restore) = self {
+            restore.store(false, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -1405,6 +1421,23 @@ impl HermesClient {
         self.start_run_body(agent, input, session_id, instructions, None, RunOrigin::Guest(tools)).await
     }
 
+    pub(crate) async fn start_after_call(
+        &self, agent: &AgentConfig, text: &str, session: &str, options: Option<Value>,
+        calls: &crate::live_calls::LiveCalls, call: &crate::live_calls::ClosingCall,
+    ) -> Result<String, HermesError> {
+        // The claim arms restoration. Any possible admission disarms it for
+        // good, even if a later HTTP attempt gets an explicit refusal.
+        let restore = std::sync::atomic::AtomicBool::new(false);
+        let origin = RunOrigin::AfterCall(calls, call, &restore);
+        let result = self.start_run_body(agent, Value::String(text.to_owned()), session, None, options, origin).await;
+        if result.is_err() && restore.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Err(err) = calls.defer(call, true) {
+                tracing::warn!(agent = %agent.name, error = %err, "after the call: could not restore rejected start");
+            }
+        }
+        result
+    }
+
     pub(crate) async fn start_compat_routine(
         &self,
         agent: &AgentConfig,
@@ -1456,6 +1489,7 @@ impl HermesClient {
         if let Some(rt) = self.rust_for(agent) {
             let opts = self.turn_options(agent, model_options);
             let gt = guest_tools.map(guest_turn);
+            origin.claim_call()?;
             return rt.start_run(agent, input, session_id, instructions, opts, gt);
         }
         turn_ready(agent).await;
@@ -1476,13 +1510,25 @@ impl HermesClient {
         let body = Value::Object(body);
         // One key for every try: Hermes reserves it before the turn starts, and a try it already took answers its run
         // (202, `Idempotency-Replayed`) instead of starting another.
-        let key = format!("bip-{}", crate::py::token_urlsafe(24));
+        let key = match &origin {
+            RunOrigin::AfterCall(_, call, _) => {
+                use sha2::{Digest, Sha256};
+                let id = format!("{}\0{}", call.agent, call.live_session);
+                format!("bip-live-{:x}", Sha256::digest(id))
+            }
+            _ => format!("bip-{}", crate::py::token_urlsafe(24)),
+        };
         let url = format!("{}/v1/runs", agent.hermes_url);
         let (mut attempt, mut healed) = (1, false);
         // the hub's tries apart: a full hub (429) clears as soon as one of its runs ends, never a reason to stop early
         let mut busy = 0;
+        let mut first = true;
         let data = loop {
             ready(agent).await;
+            if first {
+                origin.claim_call()?;
+                first = false;
+            }
             let sent = self
                 .client
                 .post(&url)
@@ -1510,6 +1556,10 @@ impl HermesClient {
                     let status = resp.status().as_u16();
                     let retry = retry_after(status, resp.headers());
                     let queued = admission_queued(status, resp.headers());
+                    if matches!(&origin, RunOrigin::AfterCall(..)) && (queued || resp.status().is_success()) {
+                        // An unreadable acknowledgement is still an admission.
+                        origin.mark_uncertain();
+                    }
                     let text = resp.text().await?;
                     if [200, 201, 202].contains(&status) {
                         break serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({}));

@@ -260,7 +260,7 @@ pub enum Kind {
     Watcher,
     /// A routine on a clock (routines.rs).
     Routine,
-    /// What the agent noted in a voice call to make once it ended (live_calls.rs `after_call`).
+    /// Review and fulfill what the agent promised in a voice call (live_calls.rs).
     AfterCall,
     /// A card answered that the turn which asked it ended without knowing (card_place.rs `settle`): the agent goes on.
     Card,
@@ -474,6 +474,7 @@ pub struct Delivery {
 // through the handback path or fall back to an ordinary prompt.
 enum Reservation<'a> {
     Trigger(&'a crate::triggers::Trigger),
+    AfterCall(&'a crate::live_calls::LiveCalls, &'a crate::live_calls::ClosingCall),
     Routine(&'a crate::routines::Routine, &'a str, Option<i64>, Option<&'a lab_delivery::ClockStart>),
     Delivery(&'a str),
     Card(&'a crate::app::AppState, &'a str),
@@ -700,6 +701,11 @@ impl Pipeline {
                 None,
                 Some(crate::agent_runtime::LabStart::Bound(run)),
             )
+        } else if let Some(Reservation::AfterCall(calls, call)) = reservation {
+            if turn.kind != Kind::AfterCall || call.agent != agent.name || call.session != turn.thread {
+                return Err(NotRun::Gone);
+            }
+            self.hermes.start_after_call(agent, &text, &session, turn.options.clone(), calls, call).await
         } else if turn.kind == Kind::Card {
             self.hermes.start_card_followup(agent, &text, &session, turn.options.clone()).await
         } else {
@@ -928,6 +934,12 @@ impl Pipeline {
     /// `run`, with `started` told the run's id as soon as Hermes took the turn (card_place.rs: an answer told once).
     pub async fn run_then(&self, turn: &Turn, started: impl FnOnce(&str)) -> Result<Ran, NotRun> {
         self.run_with(turn, started, None).await
+    }
+
+    pub(crate) async fn run_after_call(
+        &self, turn: &Turn, calls: &crate::live_calls::LiveCalls, call: &crate::live_calls::ClosingCall,
+    ) -> Result<Ran, NotRun> {
+        self.run_with(turn, |_| {}, Some(Reservation::AfterCall(calls, call))).await
     }
 
     pub(crate) async fn run_trigger(&self, turn: &Turn, prior: &crate::triggers::Trigger) -> Result<Ran, NotRun> {
