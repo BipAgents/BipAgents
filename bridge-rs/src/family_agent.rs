@@ -442,9 +442,14 @@ fn release_restored(config: &Config, agent: &str, chosen: Option<&[String]>) -> 
     save(&path, &book)
 }
 
+struct MembershipChange {
+    reviewed: bool,
+    released: anyhow::Result<()>,
+}
+
 /// Check and consume the owner's response under the same lock as the membership write.
 /// No stale form, automatic settings update or second confirmation can release a pending review.
-fn set_members(config: &Config, agent: &str, body: &Dict, chosen: Option<&[String]>) -> Result<bool, HttpError> {
+fn set_members(config: &Config, agent: &str, body: &Dict, chosen: Option<&[String]>) -> Result<MembershipChange, HttpError> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = state_path(config);
     let mut data = load(&path);
@@ -491,9 +496,7 @@ fn set_members(config: &Config, agent: &str, body: &Dict, chosen: Option<&[Strin
     save(&path, &data).map_err(|_| HttpError::new(500, "family membership not saved"))?;
     // Still holding LOCK. Never publish before the membership is durable. A
     // failed release can be retried by saving the current selection again.
-    release_restored(config, agent, chosen)
-        .map_err(|_| HttpError::new(500, "membership saved but some restored items remain private"))?;
-    Ok(pending)
+    Ok(MembershipChange { reviewed: pending, released: release_restored(config, agent, chosen) })
 }
 
 /// The agent deleted (or its creation failed): it is no family agent here any more. The family Carnet is kept (a new
@@ -1655,7 +1658,7 @@ async fn put_members(
     }
     let chosen = chosen_members(&config, body.get("members"))?;
     let before = crate::agent_shares::shared_with(&config, &agent.name);
-    let reviewed = set_members(&config, &agent.name, &body, chosen.as_deref())?;
+    let change = set_members(&config, &agent.name, &body, chosen.as_deref())?;
     let config = state.config();
     let after = crate::agent_shares::shared_with(&config, &agent.name);
     let gone: Vec<String> = before.iter().filter(|h| !after.contains(h)).cloned().collect();
@@ -1664,7 +1667,10 @@ async fn put_members(
         // their kept searches in the family Carnet, when they are in none of its agents now (review 1 of S6, R3)
         crate::family_carnet::prune_kept(&config);
     }
-    tell_households(&state, &agent, true, reviewed).await;
+    // A failed release cannot undo the saved selection. Finish the removal
+    // and inform the households before reporting the partial failure.
+    tell_households(&state, &agent, true, change.reviewed).await;
+    change.released.map_err(|_| HttpError::new(500, "membership saved but some restored items remain private"))?;
     tracing::info!(agent = %agent.name, everyone = chosen.is_none(), members = after.len(), "family agent: its members changed");
     Ok(web::ok(own_view(&config, &agent)))
 }

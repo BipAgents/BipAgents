@@ -259,3 +259,36 @@ def test_private_searches_take_no_shared_slots_or_priority_over_new_choices(brid
     assert [r["q"] for r in found["kept"]] == words[:-1] + ["jardin"]
     assert "private_kept" not in found and "restored_author" not in json.dumps(found)
     assert [r["q"] for r in read(a)["private_kept"]] == [s["q"] for s in saved if s["q"] != "jardin"]
+
+
+def test_saving_members_still_retires_removed_files_if_search_release_fails(bridges, fakes):
+    import time
+    a, b, c = family(bridges, fakes)
+    a.stop()
+    (a.data / "family-agent.json").write_text(json.dumps({
+        "agent": "famille", "members": {"famille": ["paul"]}, "members_version": {"famille": SECOND}}))
+    folder = a.data / "shared-files/famille"
+    folder.mkdir(parents=True, exist_ok=True)
+    key = "123456789abc"
+    name = key + "-example.pdf"
+    doc = folder / name
+    doc.write_bytes(FILE)
+    entry = {"file": name, "name": "example.pdf", "mime": "application/pdf", "size": len(FILE),
+             "sent": True, "household": "paul", "at": time.time(), "kind": "document"}
+    (a.data / "shared-files.json").write_text(json.dumps({"agents": {"famille": {key: entry}}}))
+    held = {"q": "saved", "by_household": "paul", "id": "k000001", "restored_author": "b" * 64}
+    book = a.data / "family-notebook.json"
+    book.write_text(json.dumps({"kept": {}, "kept_private": [held]}))
+    a.start()
+    assert linked(a, c, "files/" + key).content == FILE
+    assert linked(a, b).status_code == 404
+    choice = edit(a, ["marie"])
+    assert a.put(MEMBERS, headers=AUTH, json=choice).status_code == 500
+    assert a.put(MEMBERS, headers=AUTH, json=choice).status_code == 409
+    a.stop()
+    assert not doc.exists()
+    assert json.loads(book.read_text())["kept_private"] == [held]
+    a.start()
+    assert linked(a, c).status_code == 404
+    assert linked(a, b).json()["files"] == []
+    assert linked(a, b, "files/" + key).status_code == 404
