@@ -176,7 +176,7 @@ def _change(runner, home: Path, config: Path, action: str) -> dict:
     return after
 
 
-def activate_if_managed(runner, home: Path, config: Path) -> None:
+def activate_if_managed(runner, home: Path, config: Path, *, upgrading=False) -> None:
     if runner.dry or os.environ.get("BIPAGENTS_KEEP_HERMES") == "1":
         return
     doc = _settings(config)
@@ -192,6 +192,13 @@ def activate_if_managed(runner, home: Path, config: Path) -> None:
     if tuple(map(int, match.groups())) < (1, 3):
         return
     switch = migrations._read_rust_switch_state(home)
+    # On a 1.2 seat the first account update precedes server-wide search
+    # provisioning. Keep Hermes for this wave only. run_steps has reported
+    # the deferred switch and the next update must still attempt it.
+    if (upgrading and switch.get("state") == "failed" and switch.get("phase") == "search"
+            and not doc.get("hermes", {}).get("rust_agent") and migrations.RUST_AGENT not in migrations.done()
+            and _status(runner, home, config)["state"] == "inactive"):
+        return
     if switch.get("state") == "rolled_back" and not doc.get("hermes", {}).get("rust_agent"):
         return
     if (doc.get("hermes", {}).get("rust_agent") is not True or switch.get("state") != "ok"

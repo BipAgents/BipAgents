@@ -437,7 +437,7 @@ def _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config)
             say(format_migration_step(step_status, line))
         if apply_hermes:
             from . import conversations
-            conversations.activate_if_managed(runner, Path.home(), config)
+            conversations.activate_if_managed(runner, Path.home(), config, upgrading=True)
     else:
         say(ui.note("No BipAgents install of its own in this account."))
 

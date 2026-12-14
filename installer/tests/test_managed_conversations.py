@@ -319,3 +319,32 @@ def test_do_not_flip_if_operator_intent_cannot_be_recorded(place, monkeypatch):
     monkeypatch.setattr(migrations, "_write_rust_switch_state", lambda *a, **k: None)
     assert p.rollback("--hermes") == 1
     assert not p.calls and bridgeconf.rust_agent_enabled(p.config)
+
+
+def test_first_wave_waits_for_server_search_then_activates(place):
+    p = place
+    migrations.unmark([migrations.RUST_AGENT])
+    bridgeconf.set_rust_agent(p.config, False)
+    migrations._write_rust_switch_state(p.home, "failed", phase="search")
+    with pytest.raises(migrations.NotYet):
+        p.activate()  # a fresh install has no second pass
+    conv.activate_if_managed(p.runner, p.home, p.config, upgrading=True)
+    assert not p.calls and p.status["state"] == "inactive"
+    bridgeconf.set_rust_agent(p.config, True)
+    migrations._write_rust_switch_state(p.home, "ok", finalized=True)
+    migrations.mark([migrations.RUST_AGENT], p.runner)
+    conv.activate_if_managed(p.runner, p.home, p.config, upgrading=True)
+    assert p.calls == ["drain", "stop", "activate", "start"]
+
+
+@pytest.mark.parametrize("reason", ["verify", "rolling_back", "preparing", "active"])
+def test_failed_engine_is_not_a_search_deferral(place, reason):
+    p = place
+    migrations.unmark([migrations.RUST_AGENT])
+    bridgeconf.set_rust_agent(p.config, False)
+    migrations._write_rust_switch_state(p.home, "failed", phase="verify" if reason == "verify" else "search")
+    if reason != "verify":
+        p.status.update(state=reason, generation=123)
+    with pytest.raises(migrations.NotYet):
+        conv.activate_if_managed(p.runner, p.home, p.config, upgrading=True)
+    assert not p.calls
