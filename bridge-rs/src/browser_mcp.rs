@@ -1886,7 +1886,7 @@ const other = !frame && !card && !!el.attributes && otherOf(el); \
 if (!card && !takesKeys(el)) {{ const f = deepFocus(document); if (f && f !== el) {{ \
 card = (f.tagName === 'IFRAME' || f.tagName === 'FRAME') ? (payFrame(f) ? 'frame' : '') : (f.attributes ? cardOf(f) : ''); }} }} \
 const btnWords = ((link || el).innerText || el.value || '').trim().slice(0, 120); \
-return JSON.stringify({{found: true, password: password, terms: terms.slice(0, 300), card: card, other: other, send: send, enter: enter, \
+return JSON.stringify({{found: true, readOnly: !!el.readOnly, password: password, terms: terms.slice(0, 300), card: card, other: other, send: send, enter: enter, \
 payment: finalPayment(el), enterPayment: enterPayment(el), text: btnWords, url: location.href, ref: document.referrer, dest: (el.form ? sendTo(el.form, null) : '')}}); }})()"
     )
 }
@@ -2750,7 +2750,7 @@ if (['password', 'hidden', 'submit', 'button', 'image', 'reset'].includes(tp)) c
 const sel = e.id ? '#' + CSS.escape(e.id) : (e.getAttribute('name') ? e.tagName.toLowerCase() + '[name=\"' + e.getAttribute('name') + '\"]' : ''); \
 if (!sel) continue; \
 const lbl = f([...(e.labels || [])].map(l => l.innerText).join(' ') || e.getAttribute('aria-label') || e.getAttribute('placeholder') || e.getAttribute('name') || '').slice(0, 40); \
-let desc = sel + ' (' + tp + (lbl ? ', ' + lbl : '') + ')'; \
+let desc = sel + ' (' + tp + (e.readOnly ? ', read-only: click to choose' : '') + (lbl ? ', ' + lbl : '') + ')'; \
 if (e.tagName === 'SELECT') {{ const opts = [...e.options].map(o => f(o.text)).filter(Boolean).slice(0, 8); if (opts.length) desc += ' [' + opts.join(', ') + ']'; }} \
 fields.push(desc); }} \
 if (fields.length > 0) {{ const aseen = new Set(); for (const e of b.querySelectorAll('button, input[type=submit], \
@@ -4094,14 +4094,36 @@ impl Proxy {
         }
     }
 
-    /// Fast 2 ms tab resolution over loopback CDP when Chrome has exactly one real page tab.
-    async fn cdp_sole_tab(&self) -> Option<String> {
+    /// A link may open a foreground tab while the former one stays on an interstitial.
+    /// Use the same isolated-world test for guards and actions. With multiple visible
+    /// windows, missing frames or a failed probe, leave the choice to the server.
+    async fn cdp_current_tab(&self) -> Option<String> {
         if self.host_held() {
             return None;
         }
         let mut cdp = self.cdp_connect().await?;
         let tabs = crate::card_fill::tab_targets(&mut cdp).await.ok()?;
-        (tabs.len() == 1).then(|| tabs[0].clone())
+        if tabs.len() == 1 {
+            return tabs.into_iter().next();
+        }
+        if !self.managed_chrome() || tabs.len() > 12 {
+            return None;
+        }
+        let mut visible = None;
+        for tab in tabs {
+            let attached =
+                cdp.call("Target.attachToTarget", json!({"targetId": tab, "flatten": true}), None).await.ok()?;
+            let session = attached["sessionId"].as_str()?;
+            let tree = cdp.call("Page.getFrameTree", json!({}), Some(session)).await.ok()?;
+            let frame = tree.pointer("/frameTree/frame/id")?.as_str()?;
+            let ctx = isolated_world(&mut cdp, session, frame, "bipagents-guard").await?;
+            match cdp.evaluate(session, ctx, "document.visibilityState").await.ok()?.as_str()? {
+                "visible" if visible.is_none() => visible = Some(tab),
+                "hidden" => {}
+                _ => return None,
+            }
+        }
+        visible
     }
 
     /// Attach a fresh CDP connection to the active tab without creating a throw-away isolated world on the old page.
@@ -4118,7 +4140,7 @@ impl Proxy {
                     let created = cdp.call("Target.createTarget", json!({"url": "about:blank"}), None).await.ok()?;
                     created.get("targetId").and_then(Value::as_str)?.to_string()
                 } else {
-                    self.ask_active_tab(instance).await?
+                    self.active_tab(instance).await?
                 };
                 *self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()) = Some((instance.to_string(), t.clone()));
                 t
@@ -4554,6 +4576,9 @@ impl Proxy {
                 }
                 if target.get("password").and_then(Value::as_bool) == Some(true) {
                     return Some(refused(PASSWORD_REFUSED));
+                }
+                if target["readOnly"] == true {
+                    return Some(refused("Not typed: this field is read-only. Click it and choose an option."));
                 }
                 last_enter_host =
                     target.get("enter").and_then(Value::as_str).map(str::to_string).filter(|s| !s.trim().is_empty());
@@ -5707,10 +5732,12 @@ impl Proxy {
         let result: Result<(), String> = async {
             if calling && self.cdp_capable(&tool, params.as_ref()) {
                 self.ensure_chrome().await?;
-                // review of the combination (07/12, blocker): with several tabs, which one the call acts on is the
-                // real server's to say (`ask_active_tab`), and so are the guard's looks: its server started first,
-                // never a guard that can't look and lets the call through
-                if self.cdp_sole_tab().await.is_none() {
+                // Cache one selection for the action and all its guards. If Chrome
+                // cannot identify the visible tab, start the fallback before any guard.
+                if let Some(tab) = self.cdp_current_tab().await {
+                    let instance = self.effective_instance(params.as_ref().and_then(|p| p.get("arguments")).and_then(Value::as_object));
+                    *self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()) = Some((instance, tab));
+                } else {
                     self.ensure_server().await?;
                 }
             } else {
@@ -6260,6 +6287,7 @@ impl Proxy {
             && (missed || answer.get("result").is_some_and(|r| r["isError"] != true))
         {
             if tool != "navigate" && loads_a_page(tool) {
+                *self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 pending = self.cookie_pending(&instance).await;
             }
             if let Some((mut cdp, _, session, _, ctx)) = self.cdp_attach_active(&instance).await {
@@ -6995,7 +7023,7 @@ impl Proxy {
         if let Some((_, tab)) = seen.filter(|(of, _)| of == instance) {
             return Some(tab);
         }
-        let tab = match self.cdp_sole_tab().await {
+        let tab = match self.cdp_current_tab().await {
             Some(tab) => tab,
             None => self.ask_active_tab(instance).await?,
         };
@@ -7935,7 +7963,7 @@ impl Proxy {
                 // Fast preheat (~1.0 s): boot container + Chrome directly and warm the active tab target cache
                 // so the first CDP navigate arrives with Chrome and its tab already ready.
                 if self.ensure_chrome().await.is_ok() {
-                    if let Some(tab) = self.cdp_sole_tab().await {
+                    if let Some(tab) = self.cdp_current_tab().await {
                         *self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(("bip-cdp".to_string(), tab));
                     }
                     true

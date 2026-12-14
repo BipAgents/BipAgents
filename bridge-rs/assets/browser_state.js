@@ -60,6 +60,7 @@
   for (const {e,name,field,context} of rows.sort((a,b) => a.score-b.score)) {
     const ref = field || labels.get(name)>1 || context ? selector(e) : '';
     const status = e.disabled || e.getAttribute('aria-disabled')==='true' ? ' disabled' :
+      e.readOnly ? ' read-only: click to choose' :
       e.checked || e.getAttribute('aria-selected')==='true' ? ' selected' :
       field && !e.matches('[type=checkbox],[type=radio],[type=password]') && !!e.value ? ' filled' : '';
     lines.push((ref ? ref+' ' : '') + name + status + (context ? ' — '+context : ''));
