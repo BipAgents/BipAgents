@@ -877,6 +877,18 @@ fn has_routines(config: &Config) -> bool {
 /// After a change: the agents' profiles rewritten now, their gateways restarted in the background when needed, their
 /// dates line refreshed (a new country brings other holidays).
 fn applied(state: &AppState, config: &Config, person: &Person) {
+    // Update the next launch without interrupting an active tab, a handover or a payment.
+    let mut reload = false;
+    for agent in config.agents.values() {
+        if agent.host_home.as_deref().is_none_or(str::is_empty) {
+            reload |= crate::browsers::refresh_downloads(config, &agent.name);
+        }
+    }
+    if reload {
+        state.spawn(async {
+            let _ = tokio::process::Command::new("systemctl").args(["--user", "daemon-reload"]).status().await;
+        });
+    }
     let changed = write_profiles(config, person);
     refresh_conversations(state, state.config(), refresh_souls(config));
     if !changed.is_empty() {

@@ -582,10 +582,44 @@ pub fn with_success_status(text: &str) -> Option<String> {
 const SUCCESS_EXIT: &str = "SuccessExitStatus=143";
 
 /// A unit written before: the downloads policy's mounts and `SuccessExitStatus` (None: nothing to change).
-fn unit_refreshed(text: &str, place: &Path) -> Option<String> {
+fn unit_refreshed(config: &Config, text: &str, place: &Path) -> Option<String> {
     let mounted = with_policy_mounts(text, place);
     let base = mounted.as_deref().unwrap_or(text);
-    with_success_status(base).or(mounted)
+    let fixed = with_success_status(base).or(mounted);
+    let base = fixed.as_deref().unwrap_or(text);
+    let Some(line) = base.lines().find(|line| line.starts_with("ExecStart=") && line.contains("STEALTH_BROWSER_ARGS="))
+    else {
+        return fixed;
+    };
+    let Some(mut args) = shlex::split(&line["ExecStart=".len()..]) else { return fixed };
+    let (lang, tz) = browser_locale(config);
+    // Only the environment of the generated command changes. Keep the existing proxy and mounts.
+    for arg in &mut args {
+        if let Some(flags) = arg.strip_prefix("STEALTH_BROWSER_ARGS=") {
+            let mut out = Vec::new();
+            for flag in flags.split(';') {
+                if flag.starts_with("--accept-lang=") {
+                    out.extend(language_flags(&lang));
+                } else if !flag.starts_with("--lang=") {
+                    out.push(flag.to_owned());
+                }
+            }
+            *arg = format!("STEALTH_BROWSER_ARGS={}", out.join(";"));
+        } else if arg.starts_with("TZ=") {
+            *arg = format!("TZ={tz}");
+        } else if arg.starts_with("STEALTH_TIMEZONE=") {
+            *arg = format!("STEALTH_TIMEZONE={tz}");
+        } else if arg.starts_with("LANG=") {
+            *arg = format!("LANG={}.UTF-8", lang.replace('-', "_"));
+        } else if arg.starts_with("LANGUAGE=") {
+            *arg = format!("LANGUAGE={}:{}", lang.replace('-', "_"), first_part(&lang));
+        }
+    }
+    let updated = format!("ExecStart={}", pyx::shlex_join(&args));
+    if updated != line {
+        return Some(base.replacen(line, &updated, 1));
+    }
+    fixed
 }
 
 /// An agent's browser set up before the downloads policy (or before `SuccessExitStatus`): the policy written, its unit
@@ -602,14 +636,14 @@ pub fn refresh_downloads(config: &Config, agent: &str) -> bool {
     }
     let mut changed = false;
     let unit = Host::real(config).unit_path(agent);
-    if let Some(text) = std::fs::read_to_string(&unit).ok().and_then(|t| unit_refreshed(&t, &place)) {
+    if let Some(text) = std::fs::read_to_string(&unit).ok().and_then(|t| unit_refreshed(config, &t, &place)) {
         // whole or not at all (a cut while writing would leave a unit half written)
         changed = crate::profile_files::write_atomic_keeping_owner(&unit, text.as_bytes()).is_ok();
     }
     // one writer of mcp.json at a time (`edit_proxy_settings`: the phone exit's and the guard's keys are written too)
     let _ = edit_proxy_settings(config, agent, |settings| {
         let text = settings.get("unit").and_then(|u| u.get("text")).and_then(Value::as_str).map(str::to_string);
-        let Some(patched) = text.and_then(|t| unit_refreshed(&t, &place)) else { return false };
+        let Some(patched) = text.and_then(|t| unit_refreshed(config, &t, &place)) else { return false };
         match settings.get_mut("unit") {
             Some(Value::Object(unit)) => {
                 unit.insert("text".into(), json!(patched));
@@ -1629,43 +1663,29 @@ pub fn pick_ports(config: &Config, is_free: &dyn Fn(u16) -> bool) -> Result<Inde
     Err(BrowserError("no free port for a new browser".into()))
 }
 
-/// `locale.getlocale()[0]`: the locale the environment sets for character types.
-fn getlocale() -> Option<String> {
-    for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
-        if let Ok(value) = std::env::var(name) {
-            if !value.is_empty() {
-                let base = value.split('.').next().unwrap_or("").split('@').next().unwrap_or("").to_string();
-                return if base == "C" || base == "POSIX" || base.is_empty() { None } else { Some(base) };
-            }
-        }
-    }
-    None
-}
-
-fn language(config: &Config) -> String {
-    if !config.browser.language.is_empty() {
-        return config.browser.language.clone();
-    }
-    let found =
-        std::env::var("LANG").ok().filter(|l| !l.is_empty()).or_else(getlocale).unwrap_or_else(|| "en_US".into());
-    let found = found.split('.').next().unwrap_or("").to_string();
-    if found != "C" && found != "POSIX" {
-        found.replace('_', "-")
+/// The phone identifies a language and region separately. Keep an explicit browser override.
+fn browser_locale(config: &Config) -> (String, String) {
+    let person = crate::dates::load(config);
+    let lang = if config.browser.language.is_empty() {
+        let code = crate::notebook::language(config);
+        let region = person.country_code().filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_alphabetic()));
+        let default = match code.as_str() {
+            "fr" => "FR",
+            "es" => "ES",
+            "de" => "DE",
+            "nl" => "NL",
+            _ => "US",
+        };
+        format!("{code}-{}", region.as_deref().unwrap_or(default))
     } else {
-        "en-US".into()
-    }
+        config.browser.language.replace('_', "-")
+    };
+    let zone = if config.browser.timezone.is_empty() { person.zone_name() } else { config.browser.timezone.clone() };
+    (lang, zone)
 }
 
-fn timezone(config: &Config) -> String {
-    if !config.browser.timezone.is_empty() {
-        return config.browser.timezone.clone();
-    }
-    if let Ok(link) = std::fs::read_link("/etc/localtime") {
-        if let Some((_, zone)) = link.to_string_lossy().split_once("zoneinfo/") {
-            return zone.to_string();
-        }
-    }
-    std::env::var("TZ").unwrap_or_else(|_| "UTC".into())
+fn language_flags(lang: &str) -> [String; 2] {
+    [format!("--lang={lang}"), format!("--accept-lang={lang},{}", first_part(lang))]
 }
 
 fn first_part(lang: &str) -> &str {
@@ -1694,9 +1714,9 @@ pub fn run_args(
     egress: Option<&(String, String)>,
 ) -> Vec<String> {
     let place = folder(config, agent);
-    let lang = language(config);
-    let mut flags =
-        vec![format!("--accept-lang={lang},{}", first_part(&lang)), WEBRTC_FLAG.to_string(), OPTIONAL_OFF.to_string()];
+    let (lang, tz) = browser_locale(config);
+    let mut flags = language_flags(&lang).to_vec();
+    flags.extend([WEBRTC_FLAG.to_string(), OPTIONAL_OFF.to_string()]);
     if let Some((_, proxy)) = egress {
         flags.push(proxy.clone());
     }
@@ -1719,7 +1739,6 @@ pub fn run_args(
         "--disable-back-forward-cache",
     ];
     let browser_args: Vec<String> = base.iter().map(|s| s.to_string()).chain(flags).collect();
-    let tz = timezone(config);
     let port = |name: &str| ports.get(name).copied().unwrap_or(0);
     let mut args: Vec<String> = vec![
         engine.into(),

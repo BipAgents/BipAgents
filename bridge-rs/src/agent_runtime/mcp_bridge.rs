@@ -198,25 +198,21 @@ impl McpBridge {
             }
         }
         // Fallback minimal stealth browser tool schemas when no cache file exists yet (no `execute_script` in fallback!).
-        let fallback = [
-            ("navigate", "Open a URL in the visible browser.", json!({"type":"object","properties":{"url":{"type":"string"}},"required":["url"]})),
-            ("get_page_content", "Read the visible readable text of the current page.", json!({"type":"object","properties":{}})),
-            ("click_element", "Click an element on the page by CSS selector or text.", json!({"type":"object","properties":{"selector":{"type":"string"},"text":{"type":"string"}}})),
-            ("type_text", "Type text into an input field.", json!({"type":"object","properties":{"selector":{"type":"string"},"text":{"type":"string"}},"required":["text"]})),
-            ("take_screenshot", "Take a screenshot of the current browser tab.", json!({"type":"object","properties":{}})),
-            ("go_back", "Go back to the previous page.", json!({"type":"object","properties":{}})),
-        ];
-        fallback
-            .into_iter()
-            .map(|(t, d, s)| ToolDef {
-                name: format!("mcp__{}__{}", spec.name, t),
-                description: d.into(),
-                input_schema: s,
-                source: ToolSource::StealthBrowser { tool_name: t.into() },
-                untrusted: spec.untrusted,
-                read_only_hint: matches!(t, "get_page_content" | "take_screenshot"),
-            })
-            .collect()
+        let mut fallback = json!({"tools": [
+            {"name":"navigate", "description":"Open a URL in the visible browser.",
+             "inputSchema":{"type":"object","properties":{"url":{"type":"string"},"instance_id":{"type":"string"}},"required":["url"]}},
+            {"name":"get_page_content", "description":"Read the visible page.", "annotations":{"readOnlyHint":true}},
+            {"name":"click_element", "description":"Click a control or run a sequence of actions.",
+             "inputSchema":{"type":"object","properties":{"selector":{"type":"string"},"text_match":{"type":"string"}}}},
+            {"name":"type_text", "description":"Type into a field.",
+             "inputSchema":{"type":"object","properties":{"selector":{"type":"string"},"text":{"type":"string"}}}},
+            {"name":"select_option", "description":"Choose from a list.",
+             "inputSchema":{"type":"object","properties":{"selector":{"type":"string"},"text":{"type":"string"}}}},
+            {"name":"take_screenshot", "description":"Capture the current tab.", "annotations":{"readOnlyHint":true}},
+            {"name":"go_back", "description":"Go back to the previous page."}
+        ]});
+        crate::browser_mcp::tame_tool_list(&mut fallback);
+        Self::parse_tool_list(fallback["tools"].as_array().unwrap(), spec, None, true)
     }
 
     fn parse_tool_list(

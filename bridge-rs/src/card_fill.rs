@@ -359,12 +359,35 @@ pub struct Cdp {
     ws: Ws,
     next: u64,
     events: VecDeque<Value>,
+    // Optional on the short-lived navigation connection only. Never retain headers, URLs or bodies.
+    requests: Option<Box<Loading>>,
+
     /// While the bridge reloads or leaves the payment page: a page's « leave this page? » is answered yes (a person
     /// who reloads would answer it too), so it can't hold the reload or the blank page up.
     leave: bool,
 }
 
+#[derive(Default)]
+struct Loading {
+    pending: std::collections::HashSet<String>,
+    last: Option<std::time::Instant>,
+}
+
 impl Cdp {
+    pub(crate) async fn watch_loading(&mut self, session: &str) {
+        if self.requests.is_none()
+            && self.call("Network.enable", json!({"maxPostDataSize": 0}), Some(session)).await.is_ok()
+        {
+            self.requests = Some(Box::default());
+        }
+    }
+
+    pub(crate) fn loading(&self) -> bool {
+        self.requests
+            .as_ref()
+            .is_some_and(|r| !r.pending.is_empty() || r.last.is_some_and(|t| t.elapsed() < Duration::from_millis(70)))
+    }
+
     /// Chrome's DevTools on 127.0.0.1:`port` (the browser container's relay, browser/devtools_relay.py); `hold`: the
     /// token of the payment holding the browser (the relay lets only this connection through meanwhile).
     pub async fn connect(port: u16, hold: Option<&str>) -> Result<Cdp, FillError> {
@@ -417,7 +440,7 @@ impl Cdp {
             .await
             .map_err(|_| FillError::Unreachable)?
             .map_err(|_| FillError::Unreachable)?;
-        Ok(Cdp { ws, next: 0, events: VecDeque::new(), leave: false })
+        Ok(Cdp { ws, next: 0, events: VecDeque::new(), requests: None, leave: false })
     }
 
     /// An event read while waiting: a « leave this page? » answered when `leave`, everything else kept for `frames`.
@@ -435,6 +458,24 @@ impl Cdp {
                 self.ws.send(WsMessage::text(answer.to_string())).await.map_err(|_| FillError::Unreachable)?;
             }
             return Ok(());
+        }
+        if let Some(r) = self.requests.as_mut() {
+            if let Some(id) = event.pointer("/params/requestId").and_then(Value::as_str) {
+                match method {
+                    "Network.requestWillBeSent"
+                        if matches!(
+                            event.pointer("/params/type").and_then(Value::as_str),
+                            Some("Document" | "XHR" | "Fetch")
+                        ) && r.pending.len() < 256 =>
+                    {
+                        r.pending.insert(id.to_owned());
+                    }
+                    "Network.loadingFinished" | "Network.loadingFailed" if r.pending.remove(id) => {
+                        r.last = Some(std::time::Instant::now());
+                    }
+                    _ => {}
+                }
+            }
         }
         if method.starts_with("Target.") {
             self.events.push_back(event);
