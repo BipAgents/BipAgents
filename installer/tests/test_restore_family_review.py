@@ -1,0 +1,126 @@
+"""Only outage recovery suspends the family agents' memberships."""
+import json
+import re
+
+import pytest
+
+from bipinstall import backup
+from test_restore_family_pool_documents import Snapshot, make_home, T
+from test_space_roots import layout, restore_from
+
+
+def check_state(path):
+    state = json.loads(path.read_text())
+    assert state["members"] == {"famille": [], "budget": [], "alone": []}
+    reviews = state["members_review"]
+    assert set(reviews) == {"famille", "budget"}
+    assert len(set(reviews.values())) == 2
+    assert all(re.fullmatch("[0-9a-f]{32}", value) for value in reviews.values())
+    assert state["common"] == {"famille": 10, "budget": 42}
+    assert path.stat().st_mode & 0o777 == 0o600
+    return reviews
+
+
+def sample(data):
+    state = {"agent": "famille", "agents": ["famille", "budget", "alone"],
+             "members": {"budget": ["guest"], "alone": []}, "common": {"famille": 10, "budget": 42}}
+    (data / "family-agent.json").write_text(json.dumps(state))
+    (data / "family-notebook.json").write_text('{"pages":["demo"]}')
+    return state
+
+
+def test_private_before_the_first_copy_and_after_settle(tmp_path, monkeypatch):
+    monkeypatch.setattr(backup, "restic", Snapshot(tmp_path / "snapshot"))
+    monkeypatch.delenv("BIPAGENTS_SPACE_DIR", raising=False)
+    old = make_home(tmp_path, "old", 8673, 445, "203.0.113.5", 9620)
+    original = sample(old / "data")
+    monkeypatch.setenv("HOME", str(old))
+    key = backup.configure(str(tmp_path / "repo"), "synthetic-old-seat-token")["password"]
+    backup.run(old, now=T)
+    new = make_home(tmp_path, "new", 8643, 443, "198.51.100.7", 9600)
+    (new / ".config" / "bipagents" / "setup.json").write_text('{"pair": "demo"}')
+    monkeypatch.setenv("HOME", str(new))
+    backup.configure(str(tmp_path / "repo"), "synthetic-new-seat-token")
+    fetched = backup.fetch(new, key)
+    seen = []
+    copy = backup._copy
+
+    def observe(src, dst, *args, **kwargs):
+        if dst == new / "data/family-agent.json":
+            seen.append(check_state(src))
+        return copy(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(backup, "_copy", observe)
+    backup.put_back(fetched, new, tmp_path / "checkout", "198.51.100.7")
+    assert seen == [check_state(new / "data/family-agent.json")]
+    assert (new / "data/family-notebook.json").read_bytes() == (old / "data/family-notebook.json").read_bytes()
+    assert json.loads((old / "data/family-agent.json").read_text()) == original
+
+
+def test_the_encrypted_layout_uses_the_same_private_restore(tmp_path, monkeypatch):
+    monkeypatch.delenv("BIPAGENTS_SPACE_DIR", raising=False)
+    base = tmp_path / "target"
+    monkeypatch.setenv("HOME", str(base))
+    target = layout(base, None)
+    source = layout(tmp_path / "source", None)
+    original = sample(source.data_dir)
+    restore_from(source, base)
+    check_state(target.data_dir / "family-agent.json")
+    assert json.loads((source.data_dir / "family-agent.json").read_text()) == original
+
+
+def test_legacy_and_repeated_restores_never_reuse_the_confirmation(tmp_path):
+    path = tmp_path / "family-agent.json"
+    path.write_text('{"agent":"famille"}')
+    backup._private_family_restore(tmp_path, tmp_path)
+    one = json.loads(path.read_text())
+    assert one["members"] == {"famille": []}
+    backup._private_family_restore(tmp_path, tmp_path)
+    two = json.loads(path.read_text())
+    assert one["members_review"]["famille"] != two["members_review"]["famille"]
+
+
+def test_no_owned_agent_is_untouched(tmp_path):
+    path = tmp_path / "family-agent.json"
+    backup._private_family_restore(tmp_path, tmp_path)
+    assert not path.exists()
+    path.write_text('{"checked":1.0}')
+    backup._private_family_restore(tmp_path, tmp_path)
+    assert path.read_text() == '{"checked":1.0}'
+
+
+@pytest.mark.parametrize("bad", ['{', '[]', '{"agent":9}', '{"agents":"a"}', '{"agent":"a","members":1}'])
+def test_unreadable_membership_aborts_before_release(tmp_path, bad):
+    path = tmp_path / "family-agent.json"
+    path.write_text(bad)
+    with pytest.raises(backup.BackupError):
+        backup._private_family_restore(tmp_path, tmp_path)
+    assert path.read_text() == bad
+
+
+def test_restore_never_follows_a_membership_link(tmp_path):
+    outside = tmp_path / "outside"
+    outside.write_text('{"agent":"a"}')
+    (tmp_path / "family-agent.json").symlink_to(outside)
+    with pytest.raises(backup.BackupError):
+        backup._private_family_restore(tmp_path, tmp_path)
+    assert outside.read_text() == '{"agent":"a"}'
+
+
+def test_planned_move_keeps_the_stopped_sources_members(tmp_path, monkeypatch):
+    # placemove.finish enters settle directly, without restoring a snapshot.
+    import shutil
+    monkeypatch.delenv("BIPAGENTS_SPACE_DIR", raising=False)
+    old = make_home(tmp_path, "old", 8673, 445, "203.0.113.5", 9620)
+    original = sample(old / "data")
+    new = make_home(tmp_path, "new", 8643, 443, "198.51.100.7", 9600)
+    monkeypatch.setenv("HOME", str(new))
+    fresh = backup.fresh_state(new)
+    roots = {"config": str(old / backup.CONFIG_DIR), "data": str(old / "data"), "hermes": str(old / ".hermes")}
+    info = {"roots": roots, "source": {"home": str(old), "repo": str(old / "repo")},
+            "ports": {"hub": 8672, "bridge": 8673}}
+    for folder in (backup.CONFIG_DIR, "data", ".hermes"):
+        shutil.copytree(old / folder, new / folder, dirs_exist_ok=True)
+    backup.settle(info, new, tmp_path / "checkout", "198.51.100.7", fresh)
+    assert json.loads((new / "data/family-agent.json").read_text()) == original
+    assert (new / ".hermes/.env").read_text() == "API_SERVER_PORT=8642\n"
