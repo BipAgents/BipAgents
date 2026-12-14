@@ -527,3 +527,23 @@ fn mail_cursor_ignores_disabled_watches_and_respects_revoked_access() {
     assert!(offer_checked(&c, "a", &new_mail()).is_err());
     assert_eq!(mail_scope(&c, "a"), Ok((false, false))); // rules alone need no registry
 }
+
+#[test]
+fn regression_pending_move_blocks_only_the_plan_watch() {
+    let (_dir, c, p, t) = accepted();
+    let fields = triggers::Fields {
+        name: Some("Invoices".into()), prompt: Some("File invoices.".into()), kind: Some(triggers::MAIL.into()),
+        mail: Some(triggers::MailFilter { account: "a".into(), ..Default::default() }),
+        ..Default::default()
+    };
+    let other = triggers::create(&c, "vie", &fields, "person").unwrap();
+    change(&c, |s| {
+        s.moving.insert(p.id.clone(), PendingMove {
+            event: EventRef::default(), registry_start: 10.0, target: 20.0, before: Clocks::new(),
+        });
+    });
+    assert_eq!(crate::triggers_mail::mail_scope(&c, "a"), Ok((true, true)));
+    assert_eq!(crate::triggers_mail::offer_checked(&c, "a", &new_mail()), Ok(1));
+    assert_eq!(triggers::get(&c, &other.id).unwrap().pending.len(), 1);
+    assert_eq!(triggers::get(&c, &t.id).unwrap().events_total, 0);
+}

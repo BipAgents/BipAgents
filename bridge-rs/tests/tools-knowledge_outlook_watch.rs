@@ -258,3 +258,36 @@ async fn outlook_body_failure_retries_filters_and_rules_without_blocking_another
     assert_eq!(writes(&graph).len(), 1);
     assert_eq!(graph.lock().unwrap().messages["retry"]["isRead"], true);
 }
+
+#[tokio::test]
+async fn outlook_skips_only_the_unreadable_body_and_reports_it_once() {
+    use bipbridge::{outlook_watch::look_at, triggers};
+    let (url, graph) = fake_graph().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_for(dir.path(), &url, true);
+    let app = common::TestApp::new(config.clone());
+    let (k, v) = auth();
+    assert_eq!(connect(&app, &[(k, v.as_str())], "good").await.0, 200);
+    let fields = serde_json::from_value(json!({
+        "name":"Offers", "prompt":"Check", "kind":"mail", "mail":{"account":"outlook-1"}
+    })).unwrap();
+    let t = triggers::create(&config, "coach", &fields, "person").unwrap();
+    assert_eq!(look_at(&config, 1).await.unwrap(), 0);
+    for (id, day) in [("bad", "2026-11-21"), ("next", "2026-11-22")] {
+        let mail = message(id, "inbox-id", ("Shop", "offers@shop.example"), id, day, json!({}));
+        graph.lock().unwrap().messages.insert(id.into(), mail);
+    }
+    graph.lock().unwrap().unavailable_body = Some("bad".into());
+    for _ in 1..triggers::START_TRIES {
+        assert!(look_at(&config, 1).await.is_err());
+        assert!(triggers::get(&config, &t.id).unwrap().runs.is_empty());
+    }
+    assert_eq!(look_at(&config, 1).await.unwrap(), 2);
+    assert_eq!(look_at(&config, 1).await.unwrap(), 0);
+    let stored = triggers::get(&config, &t.id).unwrap();
+    assert_eq!(stored.pending.len(), 1);
+    assert_eq!(stored.pending[0].subject, "next");
+    assert_eq!(stored.runs.len(), 1);
+    assert!(!stored.runs[0].ok);
+    assert!(stored.runs[0].message.contains("bad"));
+}

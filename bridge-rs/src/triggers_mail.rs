@@ -500,6 +500,7 @@ mod tests {
         RefuseMessage,
         Gone,
         RefuseHeaders,
+        RefuseFirstHeader,
         ReturnHeaders,
     }
 
@@ -541,12 +542,18 @@ mod tests {
                 } else if upper.starts_with("UID FETCH") && upper.contains("RFC822.SIZE") {
                     // Record the header set requested for filing. No message is moved by the fake server.
                     rules.as_ref().unwrap().send(rest.split_whitespace().nth(2).unwrap().to_string()).unwrap();
-                    if matches!(fetch, Fetch::RefuseHeaders) {
+                    let requested = rest.split_whitespace().nth(2).unwrap();
+                    if matches!(fetch, Fetch::RefuseHeaders)
+                        || matches!(fetch, Fetch::RefuseFirstHeader) && requested.starts_with('7')
+                    {
                         sock.write_all(format!("{tag} NO headers unavailable\r\n").as_bytes()).unwrap();
                         continue;
                     }
-                    if matches!(fetch, Fetch::ReturnHeaders) {
+                    if matches!(fetch, Fetch::ReturnHeaders | Fetch::RefuseFirstHeader) {
                         for (i, (uid, raw)) in messages.iter().enumerate() {
+                            if requested != "7:8" && requested != uid.to_string() {
+                                continue;
+                            }
                             let headers = &raw[..raw.find("\r\n\r\n").unwrap() + 4];
                             let line = format!("* {} FETCH (UID {uid} FLAGS () BODY[HEADER] {{{}}}\r\n{headers})\r\n",
                                                i + 1, headers.len());
@@ -556,6 +563,8 @@ mod tests {
                 } else if upper == "UID FETCH 7:8 (UID FLAGS)" {
                     // The filing connection rechecks flags before marking either message read.
                     sock.write_all(b"* 1 FETCH (UID 7 FLAGS ())\r\n* 2 FETCH (UID 8 FLAGS ())\r\n").unwrap();
+                } else if upper == "UID FETCH 8 (UID FLAGS)" {
+                    sock.write_all(b"* 2 FETCH (UID 8 FLAGS ())\r\n").unwrap();
                 } else if upper.starts_with("UID FETCH 7 ") && matches!(fetch, Fetch::RefuseMessage | Fetch::Gone) {
                     let status = if matches!(fetch, Fetch::Gone) { "OK" } else { "NO" };
                     sock.write_all(format!("{tag} {status} no message data\r\n").as_bytes()).unwrap();
@@ -761,5 +770,44 @@ mod tests {
         let stop = AtomicBool::new(true);
         assert!(!conn.idle(Duration::from_secs(60), &|| stop.load(Ordering::Relaxed)).unwrap());
         conn.logout().unwrap();
+    }
+
+    #[test]
+    fn regression_a_refused_message_does_not_block_the_inbox_forever() {
+        let (_dir, config, _plan, t) = crate::plans::watch_tests::accepted();
+        save_cursor(&config, "a", &Cursor { validity: 3, last_uid: 6 });
+        for attempt in 1..=10 {
+            fetch_once(&config, Fetch::RefuseMessage);
+            let skipped = attempt >= triggers::START_TRIES;
+            assert_eq!(cursor(&config, "a").unwrap().last_uid, if skipped { 7 } else { 6 });
+            assert_eq!(triggers::get(&config, &t.id).unwrap().runs.len(), usize::from(skipped));
+        }
+        let stored = triggers::get(&config, &t.id).unwrap();
+        assert!(!stored.runs[0].ok);
+        assert!(stored.runs[0].message.contains('7'));
+        assert!(stored.pending.is_empty());
+    }
+
+    #[test]
+    fn refusing_one_header_still_files_the_next_uid_with_only_rules() {
+        let (_dir, config, _plan, t) = crate::plans::watch_tests::accepted();
+        assert!(triggers::remove(&config, &t.id));
+        let rules = json!({"rules":[{
+            "id":"fetch", "agent":"vie", "account":"a", "folder":"INBOX",
+            "matcher":{"from":"x@flytap.com"}, "mark_read":true
+        }]});
+        std::fs::write(PathBuf::from(config.data_dir()).join("mail/rules.json"), rules.to_string()).unwrap();
+        save_cursor(&config, "a", &Cursor { validity: 3, last_uid: 6 });
+        for _ in 1..triggers::START_TRIES {
+            assert_eq!(fetch_once(&config, Fetch::RefuseFirstHeader).1, ["7:8"]);
+            assert_eq!(cursor(&config, "a").unwrap().last_uid, 6);
+        }
+        let (port, _news) = serve(true);
+        mailbox::of(&config).write(&[test_account(port)]).unwrap();
+        assert_eq!(fetch_once(&config, Fetch::RefuseFirstHeader).1, ["7", "8"]);
+        assert_eq!(cursor(&config, "a").unwrap().last_uid, 8);
+        let rule = &crate::mail_rules::rules_of(&config, None)[0];
+        assert_eq!(rule.filed_ids, ["<b@x>"]);
+        assert!(crate::mail_rules::view(&config, rule)["line"].as_str().unwrap().contains('7'));
     }
 }

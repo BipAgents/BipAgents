@@ -321,3 +321,17 @@ fn pending_mail_outlives_the_recent_key_window() {
 fn held_mail_by_reference_outlives_the_recent_key_window() {
     replay_after_seen_eviction(true);
 }
+
+#[test]
+fn regression_held_mail_survives_a_cosmetic_agent_change() {
+    let (_dir, mut c, _p, t) = accepted();
+    let prior = take(&c, &t);
+    let held = raw(&c, &t);
+    assert!(matches!(held.mail_claim, Some(MailClaim::Held { .. })));
+    c.agents.get_mut("vie").unwrap().color = Some("#123456".into());
+    assert!(recover_mail(&c, &held).unwrap());
+    let back = raw(&c, &t);
+    assert!(back.mail_claim.is_none());
+    assert_eq!(back.pending, prior.pending);
+    assert!(back.runs.is_empty());
+}
