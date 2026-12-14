@@ -388,14 +388,28 @@ pub(crate) fn snapshot(config: &Config) -> io::Result<Store> {
 pub(crate) fn mail_watches(config: &Config, account: &str, for_offer: bool) -> io::Result<Vec<Trigger>> {
     let store = if for_offer { existing(config)? } else { try_load(config)?.unwrap_or_default() };
     let mut watches = Vec::new();
+    let mut suspended = None;
     for t in store.triggers {
         if t.kind != MAIL || t.mail.as_ref().is_none_or(|m| m.account != account) {
             continue;
         }
         // Replies go to plans/sources, never to the turn queue.
         let eligible = if replies_watch(&t) { t.enabled && !plan_watch(&t) } else { active(&t) };
-        if eligible && checked_source(config, &t)? {
-            watches.push(t);
+        if !eligible {
+            continue;
+        }
+        match checked_source(config, &t) {
+            Ok(true) => watches.push(t),
+            Ok(false) => {}
+            Err(e) if e.get_ref().is_some_and(|cause| cause.is::<crate::plans::SuspendedWatch>()) => suspended = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    // With no other consumer, keep the old checkpoint for the plan. A
+    // suspended watch must never stop another routine or the filing rules.
+    if let Some(e) = suspended {
+        if watches.is_empty() && !crate::mail_rules::has_rules(config, account) {
+            return Err(e);
         }
     }
     Ok(watches)

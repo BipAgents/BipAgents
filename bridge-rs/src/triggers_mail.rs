@@ -491,7 +491,7 @@ mod tests {
         serve_batch(one_batch, None)
     }
 
-    fn serve_batch(one_batch: bool, rules: Option<std::sync::mpsc::Sender<String>>) -> (u16, std::sync::mpsc::Sender<()>) {
+    pub(super) fn serve_batch(one_batch: bool, rules: Option<std::sync::mpsc::Sender<String>>) -> (u16, std::sync::mpsc::Sender<()>) {
         serve_fetch(one_batch, rules, Fetch::Normal)
     }
 
@@ -604,7 +604,7 @@ mod tests {
         (port, tx)
     }
 
-    fn test_account(port: u16) -> Dict {
+    pub(super) fn test_account(port: u16) -> Dict {
         serde_json::from_value(json!({
             "id":"a", "agents":["vie"], "host":"127.0.0.1", "port":port,
             "starttls":true, "username":"test", "password":"test"

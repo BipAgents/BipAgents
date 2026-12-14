@@ -16,7 +16,7 @@ fn run(c: &Config, id: &str) {
 }
 
 #[test]
-fn replies_keep_the_plan_cursor_during_a_move_then_deliver_once() {
+fn replies_can_advance_during_a_move_without_reading_for_the_plan() {
     let (dir, c, p, t) = accepted();
     seed(&c);
     let path = dir.path().join("plans.json");
@@ -32,16 +32,13 @@ fn replies_keep_the_plan_cursor_during_a_move_then_deliver_once() {
     let before = std::fs::read(cursors_path(&c)).unwrap();
     watch_on(&c, "vie", "a").unwrap();
     assert_eq!(std::fs::read(cursors_path(&c)).unwrap(), before);
+    assert_eq!(mail_scope(&c, "a"), Ok((true, false)));
     run(&c, "a");
-    assert_eq!(cursor(&c, "a").unwrap().last_uid, 6);
+    assert_eq!(cursor(&c, "a").unwrap().last_uid, 7);
     assert_eq!(triggers::get(&c, &t.id).unwrap().events_total, 0);
     std::fs::write(path, original).unwrap();
     run(&c, "a");
-    run(&c, "a");
-    let stored = triggers::get(&c, &t.id).unwrap();
-    assert_eq!((stored.events_total, stored.pending.len()), (1, 1));
-    assert_eq!(stored.pending[0].mail_ref, "a|INBOX|7");
-    assert_eq!(cursor(&c, "a").unwrap().last_uid, 7);
+    assert_eq!(triggers::get(&c, &t.id).unwrap().events_total, 0);
     assert_eq!(cursor(&c, "b").unwrap().last_uid, 3);
 }
 
@@ -202,4 +199,21 @@ fn first_registration_cannot_prove_an_existing_uid_abandoned() {
         watch_on(&c, "vie", "a").unwrap();
         assert_eq!(cursor(&c, "a").map(|x| x.last_uid), old_cursor.then_some(6));
     }
+}
+
+#[test]
+fn filing_rules_continue_without_reading_for_an_unverifiable_plan() {
+    let (dir, c, _p, t) = accepted();
+    seed(&c);
+    std::fs::write(dir.path().join("plans.json"), "{").unwrap();
+    let rules = json!({"rules":[{"id":"r","agent":"vie","account":"a","folder":"INBOX"}]});
+    std::fs::write(dir.path().join("mail/rules.json"), rules.to_string()).unwrap();
+    assert_eq!(mail_scope(&c, "a"), Ok((false, false)));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (port, _news) = tests::serve_batch(true, Some(tx));
+    let shared = crate::config::SharedConfig::new(c.clone());
+    session(&shared, "a", &tests::test_account(port), &AtomicBool::new(false));
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["7:8"]);
+    assert_eq!(cursor(&c, "a").unwrap().last_uid, 8);
+    assert_eq!(triggers::get(&c, &t.id).unwrap().events_total, 0);
 }

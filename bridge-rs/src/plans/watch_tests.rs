@@ -426,7 +426,7 @@ fn mail_cursor_waits_for_a_move_and_retries_once() {
 }
 
 #[test]
-fn mail_cursor_checks_all_watches_of_just_this_account_before_offering() {
+fn unreadable_plans_suspend_only_plan_watches() {
     use crate::triggers_mail::{mail_scope, offer_checked};
     let (dir, c, _p, t) = accepted();
     let accounts = serde_json::from_value::<Vec<Dict>>(json!([
@@ -444,20 +444,20 @@ fn mail_cursor_checks_all_watches_of_just_this_account_before_offering() {
     let file = dir.path().join("plans.json");
     let bytes = std::fs::read(&file).unwrap();
     std::fs::write(&file, "{").unwrap();
-    assert!(mail_scope(&c, "a").is_err());
-    assert!(offer_checked(&c, "a", &new_mail()).is_err());
-    assert_eq!(triggers::get(&c, "a").unwrap().events_total, 0);
+    assert_eq!(mail_scope(&c, "a"), Ok((true, true)));
+    assert_eq!(offer_checked(&c, "a", &new_mail()), Ok(1));
+    assert_eq!(triggers::get(&c, "a").unwrap().events_total, 1);
     assert!(!triggers::get(&c, &t.id).unwrap().enabled);
     std::fs::remove_file(&file).unwrap();
-    assert!(mail_scope(&c, "a").is_err());
-    assert!(offer_checked(&c, "a", &new_mail()).is_err());
+    assert_eq!(mail_scope(&c, "a"), Ok((true, true)));
+    assert_eq!(offer_checked(&c, "a", &new_mail()), Ok(0));
     assert_eq!(mail_scope(&c, "b"), Ok((true, true)));
     let other = Event { mail_ref: "b|INBOX|8".into(), ..new_mail() };
     assert_eq!(offer_checked(&c, "b", &other), Ok(1));
     assert_eq!(mail_scope(&c, "unused"), Ok((false, false)));
     std::fs::write(file, bytes).unwrap();
     assert_eq!(mail_scope(&c, "a"), Ok((true, true)));
-    assert_eq!(offer_checked(&c, "a", &new_mail()), Ok(2));
+    assert_eq!(offer_checked(&c, "a", &new_mail()), Ok(1));
     assert_eq!(offer_checked(&c, "a", &new_mail()), Ok(0));
     assert_eq!(triggers::get(&c, "a").unwrap().pending[0].text, "private");
     assert!(triggers::get(&c, &t.id).unwrap().pending[0].text.is_empty());
