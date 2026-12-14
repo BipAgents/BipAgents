@@ -2,8 +2,10 @@
 Only the test build understands stdin commands or connects to a local stand-in site."""
 import json
 import os
+import socket
 import subprocess
 import weakref
+from contextlib import ExitStack
 from types import SimpleNamespace
 
 
@@ -21,6 +23,8 @@ def stop(proc):
 
 
 class Relay:
+    socket = socket
+
     def __init__(self):
         self.proc = subprocess.Popen(command(), env=dict(os.environ, EGRESS_FIXTURE="1"), text=True,
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -40,6 +44,32 @@ class Relay:
             if line.startswith("RESULT "):
                 return json.loads(line[7:])
         raise RuntimeError(f"Rust fixture exited ({self.proc.poll()}) during {args[0]}")
+
+    def refresh_browser_neighbors(self):
+        # Rust supplies the socket options, local address, payload and peers. Return each
+        # result to the Rust loop, including the first simulated unreachable browser.
+        with ExitStack() as stack:
+            print("NEIGHBORS", file=self.proc.stdin, flush=True)
+            for line in self.proc.stdout:
+                if line.startswith("RESULT "):
+                    return
+                if not line.startswith("SOCKET "):
+                    continue
+                op, data, target = json.loads(line[7:])
+                try:
+                    if op == "bind":
+                        sock = stack.enter_context(self.socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                        sock.bind(tuple(data))
+                        sock.setsockopt(*target)
+                        sock.setblocking(False)
+                    else:
+                        assert op == "sendto"
+                        sock.sendto(bytes(data), tuple(target))
+                except OSError:
+                    print("error", file=self.proc.stdin, flush=True)
+                else:
+                    print("ok", file=self.proc.stdin, flush=True)
+        raise RuntimeError("Rust fixture exited during neighbor announcement")
 
     def __getattr__(self, name):
         if name in ("who", "limit", "public", "blocked_name", "danger_name", "suspect_name", "never", "phone_exit",

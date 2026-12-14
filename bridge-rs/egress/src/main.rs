@@ -17,7 +17,7 @@ use reasons::*;
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
-    io,
+    io::{self, Write},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -36,7 +36,8 @@ const MAX_OPEN_TOTAL: usize = 384;
 fn log(verdict: &str, method: &str, target: &str, agent: Option<&str>) {
     let who = agent.map(|a| format!(" [{a}]")).unwrap_or_default();
     let target: String = target.chars().take(200).collect();
-    println!("{} {verdict}{who} {method} {target}", chrono::Local::now().format("%Y-%m-%dT%H:%M:%S"));
+    let _ =
+        writeln!(io::stdout(), "{} {verdict}{who} {method} {target}", chrono::Local::now().format("%Y-%m-%dT%H:%M:%S"));
 }
 
 #[derive(Default)]
@@ -48,6 +49,17 @@ struct State {
     fixture: tests::Fixture,
 }
 type Shared = Rc<RefCell<State>>;
+
+struct ClientSlot {
+    state: Shared,
+    peer: String,
+}
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        self.state.borrow_mut().release(&self.peer);
+    }
+}
 
 impl State {
     fn save(&mut self) {
@@ -206,15 +218,22 @@ async fn pump(
     mut reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
     size: usize,
+    draining: &Cell<bool>,
     mut take: impl FnMut(usize) -> bool,
 ) -> io::Result<()> {
     let mut buffer = vec![0; size];
     loop {
         let n = reader.read(&mut buffer).await?;
-        if n == 0 || !take(n) {
+        if n == 0 {
             return Ok(());
         }
+        if !take(n) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         writer.write_all(&buffer[..n]).await?;
+        if draining.get() {
+            return Ok(());
+        }
     }
 }
 
@@ -261,19 +280,39 @@ async fn tunnel(
     let size = state.borrow().fixture.buffer;
     #[cfg(test)]
     let observation = tests::observe(state, &r.host);
+    let draining = Cell::new(false);
+    let down = pump(sr, cw, size, &draining, |n| {
+        #[cfg(test)]
+        observation.record(n);
+        g.receiving(&mut state.borrow_mut(), n as u64)
+    });
+    tokio::pin!(down);
     tokio::select! {
-        _ = pump(cr, sw, size, |n| g.sending(&mut state.borrow_mut(), &r.host, n as u64).is_ok()) => (),
-        _ = pump(sr, cw, size, |n| {
-            #[cfg(test)]
-            observation.record(n);
-            g.receiving(&mut state.borrow_mut(), n as u64)
-        }) => (),
+        result = pump(cr, sw, size, &draining, |n| g.sending(&mut state.borrow_mut(), &r.host, n as u64).is_ok()) => {
+            // On a clean client FIN, finish at most one in-flight reply. Never wait for
+            // an idle site or a stalled client indefinitely, or drain after a quota cut.
+            if result.is_ok() {
+                draining.set(true);
+                let _ = timeout(Duration::from_millis(10), down).await;
+            }
+        },
+        _ = &mut down => (),
         _ = switched(state, &r.host, &g) => (),
     }
     if !g.connector {
         r.log(&format!("closed up={} down={} secs={}", g.up.get(), g.down.get(), started.elapsed().as_secs()), agent);
     }
     Ok(())
+}
+
+fn error_text(e: &io::Error, fallback: &str) -> String {
+    let kind = match e.kind() {
+        io::ErrorKind::ConnectionRefused => "ConnectionRefusedError",
+        io::ErrorKind::TimedOut => "TimeoutError",
+        io::ErrorKind::InvalidInput => "ValueError",
+        _ => fallback,
+    };
+    format!("{kind}: {:.120}", e.to_string())
 }
 
 async fn direct(r: &Request, agent: Option<&str>) -> Result<TcpStream, (u16, &'static str)> {
@@ -284,18 +323,13 @@ async fn direct(r: &Request, agent: Option<&str>) -> Result<TcpStream, (u16, &'s
             return Err((403, PRIVATE));
         }
         Err(e) => {
-            log(&format!("name-not-found (gaierror: {e:.120})"), "RESOLVE", &r.host, None);
+            log(&format!("name-not-found ({})", error_text(&e, "gaierror")), "RESOLVE", &r.host, None);
             r.log("failed (name not found)", agent);
             return Err((502, "Bad Gateway (site name not found)"));
         }
     };
     addresses.connect().await.map_err(|e| {
-        let kind = match e.kind() {
-            io::ErrorKind::ConnectionRefused => "ConnectionRefusedError",
-            io::ErrorKind::TimedOut => "TimeoutError",
-            _ => "OSError",
-        };
-        r.log(&format!("failed ({kind}: {e:.120})"), agent);
+        r.log(&format!("failed ({})", error_text(&e, "OSError")), agent);
         (502, "Bad Gateway (site unreachable)")
     })
 }
@@ -433,10 +467,9 @@ async fn run(listener: TcpListener, state: Shared) -> io::Result<()> {
                     let _ = timeout(Duration::from_millis(100), answer(&mut client, 429, TOO_MANY_OPEN)).await;
                     continue;
                 }
-                let state = state.clone();
+                let slot = ClientSlot { state: state.clone(), peer };
                 tokio::task::spawn_local(async move {
-                    let _ = handle(&state, client, &peer).await;
-                    state.borrow_mut().release(&peer);
+                    let _ = handle(&slot.state, client, &slot.peer).await;
                 });
             }
         }

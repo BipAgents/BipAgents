@@ -38,6 +38,28 @@ impl Drop for Observation {
 
 // The original pytest suite also inspects and mutates in-process state. This driver is compiled
 // only into the Rust test executable. No control socket or DNS override exists in production.
+fn mock_neighbors(lines: &mut impl Iterator<Item = String>) {
+    // Let pytest's mock socket decide whether each operation succeeded before continuing.
+    let lines = RefCell::new(lines);
+    let call = |args: Value| {
+        println!("SOCKET {args}");
+        match lines.borrow_mut().next().as_deref() {
+            Some("ok") => Ok(()),
+            _ => Err(io::Error::other("mock socket error")),
+        }
+    };
+    let mut config = Config::from_env();
+    config.refresh();
+    config.announce_with(|addr, option| {
+        call(json!(["bind", addr, option]))?;
+        Ok(|bytes: &[u8], peer| {
+            call(json!(["sendto", bytes, peer]))?;
+            Ok(bytes.len())
+        })
+    });
+    println!("RESULT null");
+}
+
 #[test]
 fn python_driver() {
     if std::env::var_os("EGRESS_FIXTURE").is_none() {
@@ -57,8 +79,11 @@ fn python_driver() {
         let shared = Rc::new(RefCell::new(s));
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         std::thread::spawn(move || {
-            for line in io::stdin().lock().lines().map_while(Result::ok) {
-                if tx.blocking_send(line).is_err() {
+            let mut lines = io::stdin().lock().lines().map_while(Result::ok);
+            while let Some(line) = lines.next() {
+                if line == "NEIGHBORS" {
+                    mock_neighbors(&mut lines);
+                } else if tx.blocking_send(line).is_err() {
                     break;
                 }
             }
@@ -384,6 +409,63 @@ async fn one_client_cannot_hold_the_proxys_memory() {
     assert!(read_head(&mut BufReader::new(&bytes[..])).await.is_err());
 }
 #[test]
+fn ports_use_only_digits_and_colonless_headers_keep_their_filter() {
+    for target in ["host.example:+443", "[host.example]:+443"] {
+        let r = Request::parse(format!("CONNECT {target} HTTP/1.1\r\nX-Bare\r\n\r\n").as_bytes()).unwrap();
+        assert!(!state().config.allowed(&r.host, r.port, r.wanted, Some("vie"), Network::default()));
+    }
+    let r = Request::parse(
+        b"GET http://host.example/ HTTP/1.1\r\nX-Bare\r\nProxy-Authorization\r\nProxy-Connection\r\nHost\r\n\r\n",
+    )
+    .unwrap();
+    assert_eq!(r.head, b"GET / HTTP/1.1\r\nHost: host.example\r\nX-Bare\r\n\r\n");
+}
+
+#[test]
+fn network_errors_keep_their_class_and_at_most_120_characters() {
+    let e = io::Error::other("é".repeat(150));
+    assert_eq!(error_text(&e, "gaierror"), format!("gaierror: {}", "é".repeat(120)));
+    assert!(error_text(&io::ErrorKind::TimedOut.into(), "gaierror").starts_with("TimeoutError: "));
+}
+
+#[test]
+fn unwinding_releases_the_client_slot() {
+    let shared = Rc::new(RefCell::new(state()));
+    assert!(shared.borrow_mut().acquire("peer"));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _slot = ClientSlot { state: shared.clone(), peer: "peer".into() };
+        panic!("client task failed");
+    }));
+    assert!(result.is_err());
+    assert!(shared.borrow().open.is_empty());
+}
+
+#[tokio::test]
+async fn client_fin_preserves_the_pending_reply_and_closes_an_idle_site() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let relay = listener.accept().await.unwrap().0;
+    let (mut site, upstream) = duplex(64);
+    let shared = Rc::new(RefCell::new(state()));
+    let relay = tunnel(&shared, BufReader::new(relay), upstream, request(SITE), Guard::default());
+    let exchange = async {
+        let mut reply = Vec::new();
+        let mut client = BufReader::new(&mut client);
+        read_head(&mut client).await.unwrap();
+        client.shutdown().await.unwrap();
+        tokio::task::yield_now().await;
+        site.write_all(b"SITE:").await.unwrap();
+        client.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, b"SITE:");
+    };
+    timeout(Duration::from_secs(1), async {
+        let (result, ()) = tokio::join!(relay, exchange);
+        result.unwrap();
+    })
+    .await
+    .unwrap();
+}
+#[test]
 fn a_restart_keeps_the_counts() {
     let dir = tempdir().unwrap();
     let mut s = state();
@@ -407,7 +489,8 @@ async fn a_flooding_site_with_a_non_reading_client_stays_bounded() {
     let (mut site, rx) = duplex(1);
     let (tx, _client) = duplex(1);
     let seen = Cell::new(0);
-    let copy = pump(rx, tx, WRITE_BUFFER, |n| {
+    let draining = Cell::new(false);
+    let copy = pump(rx, tx, WRITE_BUFFER, &draining, |n| {
         seen.set(seen.get() + n);
         true
     });

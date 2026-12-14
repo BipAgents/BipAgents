@@ -38,11 +38,13 @@ pub async fn read_head<R: AsyncRead + Unpin>(reader: &mut BufReader<R>) -> io::R
 }
 
 fn authority(s: &str, default: u16) -> (&str, u16) {
+    // Rust accepts a leading '+' for unsigned integers. The proxy requires decimal digits only.
+    let port = |p: &str| if p.bytes().all(|b| b.is_ascii_digit()) { p.parse().unwrap_or(0) } else { 0 };
     if let Some(ip) = s.strip_prefix('[') {
         let (host, tail) = ip.split_once(']').unwrap_or((ip, ""));
-        return (host, tail.strip_prefix(':').map_or(default, |p| p.parse().unwrap_or(0)));
+        return (host, tail.strip_prefix(':').map_or(default, port));
     }
-    s.rsplit_once(':').map_or((s, default), |(host, p)| (host, p.parse().unwrap_or(0)))
+    s.rsplit_once(':').map_or((s, default), |(host, p)| (host, port(p)))
 }
 
 impl Request {
@@ -74,7 +76,7 @@ impl Request {
             if line.contains(['\n', '\r', '\0']) {
                 return None;
             }
-            let (key, value) = line.split_once(':')?;
+            let (key, value) = line.split_once(':').unwrap_or((line, ""));
             match key.trim().to_ascii_lowercase().as_str() {
                 "proxy-authorization" => {
                     auth.get_or_insert_with(|| value.to_owned());

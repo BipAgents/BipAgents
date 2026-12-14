@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     env, fs,
-    io::Write,
+    io::{self, Write},
     net::{IpAddr, Ipv4Addr, UdpSocket},
     os::{
         fd::AsRawFd,
@@ -228,24 +228,34 @@ impl Config {
 
     // A replacement keeps its IP but changes MAC. Trigger ARP on this link only.
     pub fn refresh_neighbors(&self) {
-        for local in self.browsers.iter().filter_map(|s| s.parse::<Ipv4Addr>().ok()) {
-            let Ok(socket) = UdpSocket::bind((local, 0)) else { continue };
-            let on: libc::c_int = 1;
+        self.announce_with(|addr, (level, option, on)| {
+            let socket = UdpSocket::bind(addr)?;
             // SAFETY: socket owns a valid descriptor and on lives across setsockopt.
             let rc = unsafe {
                 libc::setsockopt(
                     socket.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_DONTROUTE,
+                    level,
+                    option,
                     std::ptr::from_ref(&on).cast(),
                     std::mem::size_of_val(&on) as _,
                 )
             };
-            if rc != 0 || socket.set_nonblocking(true).is_err() {
-                continue;
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
             }
+            socket.set_nonblocking(true)?;
+            Ok(move |bytes: &[u8], peer| socket.send_to(bytes, peer))
+        });
+    }
+
+    pub fn announce_with<F>(&self, mut bind: impl FnMut((Ipv4Addr, u16), (i32, i32, i32)) -> io::Result<F>)
+    where
+        F: FnMut(&[u8], (Ipv4Addr, u16)) -> io::Result<usize>,
+    {
+        for local in self.browsers.iter().filter_map(|s| s.parse::<Ipv4Addr>().ok()) {
+            let Ok(mut send) = bind((local, 0), (libc::SOL_SOCKET, libc::SO_DONTROUTE, 1)) else { continue };
             for peer in self.neighbors(local) {
-                let _ = socket.send_to(&[], (peer, 9));
+                let _ = send(&[], (peer, 9));
             }
         }
     }
