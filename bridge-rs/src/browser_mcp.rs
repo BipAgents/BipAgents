@@ -293,6 +293,14 @@ pub fn probe_verdict(text: &str) -> Option<Verdict> {
     let has = |mark: &str| marks.iter().any(|m| m == mark);
     let title = look.get("title").and_then(Value::as_str).unwrap_or("");
     let body = look.get("body").and_then(Value::as_str).unwrap_or("");
+    // The provider uses the same title for two distinct pages. A denied connection
+    // has no verification to complete. Let the existing refusal path report it now.
+    if title == "Attention Required! | Cloudflare"
+        && body.contains("Sorry, you have been blocked")
+        && body.contains("You are unable to access")
+    {
+        return Some(Verdict::Banned("Cloudflare challenge"));
+    }
     // a whole page standing in for the site's
     if has("cf_chl_opt") || has("cf-chl-widget") || CLOUDFLARE_TITLES.iter().any(|t| title.contains(t)) {
         return Some(Verdict::Blocking("Cloudflare challenge"));
