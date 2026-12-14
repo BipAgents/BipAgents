@@ -9,7 +9,7 @@ app: GET /v1/backup). The guichet only stores what it can't read; restic sends w
     ~/.config/bipagents/backup.json         {url, token, password} (chmod 600): the guichet's address and this
                                             place's token (from its setup), the key
     ~/.local/state/bipagents/backup.json    {last_ok, last_error, snapshot, files, bytes, pruned}: the seat agent
-                                            tells the guichet `last_ok` only
+                                            tells the guichet the time and a raw-copy warning, never paths
     ~/.local/state/bipagents/backup-check.json  the timer's looks: what the place looked like at its last backup that
                                             worked (`backed`), at the last look, when it last changed, and when a look
                                             last found it all in that backup (`current_at`, also told the guichet)
@@ -23,10 +23,10 @@ back up at once. One backup at a time per server, all places together (`one_at_a
 
 Nothing is backed up before the app has claimed the place (nothing of anyone is here yet). SQLite databases are
 copied consistently first (a gateway may be writing), into the stage folder, and the copies go instead of the live
-files; a failed copy defers the backup except for running browsers. A locked browser file goes as it is after 2 s, its others at
-once (never waited for: the server's lock). Each day, the history is thinned: everything of the last two hours, then
-every hour for two days, every day for a month, every week for three months. A place moved after an outage gets the
-same repository and its phone gives it the key back (restore)."""
+files. Only a locked database defers the backup, for at most half an hour. A locked browser file goes as it is
+after 2 s, its others at once (never waited for: the server's lock). Each day, the history is thinned: everything of
+the last two hours, then every hour for two days, every day for a month, every week for three months. A place moved
+after an outage gets the same repository and its phone gives it the key back (restore)."""
 from __future__ import annotations
 
 import contextlib
@@ -279,6 +279,11 @@ def _signature(path: Path) -> List[int]:
     return found
 
 
+def sqlite_path(path: Path, stage: Path) -> Path:
+    """Never duplicate the source path under the stage: SQLite's VFS often stops at 512 bytes."""
+    return stage / "sqlite" / hashlib.sha256(os.fsencode(path)).hexdigest()
+
+
 def sqlite_copy(path: Path, stage: Path, seen: Dict[str, List[int]]) -> Optional[Path]:
     """A consistent copy of a database in the stage (SQLite's backup), made again only when it changed. None when it
     can't be read, or its program keeps it locked (a running Chrome: moving.sqlite_backup gives up within seconds,
@@ -290,16 +295,26 @@ def _staged(path: Path, stage: Path, seen: Dict[str, List[int]], attempt: bool =
     """`sqlite_copy`, and whether its program keeps the database locked. Without `attempt`, only the copy made before
     when the database hasn't changed since (its browser's other databases are locked: not tried)."""
     from .moving import COPIED, LOCKED, sqlite_backup
-    target = stage / "sqlite" / str(path).lstrip("/")
-    if not target.parent.resolve().is_relative_to(stage.resolve()) or target.is_symlink():
+    target = sqlite_path(path, stage)
+    if target.parent.is_symlink() or target.is_symlink():
         raise BackupError("Database outside the backup staging folder.")
     signature = _signature(path)
-    if target.exists() and seen.get(str(path)) == signature:
-        return target, False
+    if seen.get(str(path)) == signature:
+        if target.is_file():
+            return target, False
+        # Reuse a previous release's cache without retaining two copies on a small disk.
+        previous = target.parent / str(path).lstrip("/")
+        try:
+            if (previous.is_file() and not previous.is_symlink()
+                    and previous.parent.resolve().is_relative_to(target.parent.resolve())):
+                os.replace(previous, target)
+                return target, False
+        except OSError:
+            pass  # the old path can exceed the filesystem's limit
     if not attempt:
         return None, False
     target.parent.mkdir(parents=True, exist_ok=True)
-    partial = target.with_name(target.name + ".part")
+    partial = target.with_suffix(".part")
     partial.unlink(missing_ok=True)
     done = sqlite_backup(path, partial)
     if done != COPIED:
@@ -310,12 +325,15 @@ def _staged(path: Path, stage: Path, seen: Dict[str, List[int]], attempt: bool =
     return target, False
 
 
-def files(inv, stage: Path, seen: Dict[str, List[int]]) -> Iterator[Path]:
+def files(inv, stage: Path, seen: Dict[str, List[int]], *, locks=None,
+          sqlite_paths: Optional[Dict[str, str]] = None) -> Iterator[Path]:
     """What goes: moving.py's roots, minus what it skips (caches, runtimes, sockets), the databases' copies instead
     of the databases, the agents' own podman volumes as `podman volume export` writes them (volumes.py: counted in
     the place's used space like the rest), and the manifest."""
     from . import moving, volumes
     inv = quick(inv)
+    if locks is None:
+        locks = moving.SqliteLocks()
     # A running Chrome keeps all its profile's databases locked (18 of 21 with Chromium 156): once one is found
     # locked, its others aren't tried (2 s each, the server's backup lock held), they go as they are.
     running: set = set()
@@ -339,9 +357,12 @@ def files(inv, stage: Path, seen: Dict[str, List[int]]) -> Iterator[Path]:
                 copied, locked = _staged(path, stage, seen, attempt=profile is None or profile not in running)
                 if locked and profile is not None:
                     running.add(profile)
-                # The inventory omits WAL and rollback journals. Never publish a live agent database alone.
-                if copied is None and profile is None:
-                    raise BackupError(moving.SQLITE_COPY_ERROR)
+                if locked and profile is None:
+                    if not locks.allow_raw(path):
+                        raise BackupError(moving.SQLITE_COPY_ERROR)
+                    yield from moving.live_journals(path)
+                if copied and sqlite_paths is not None:
+                    sqlite_paths[copied.name] = str(path)
                 yield copied or path
             else:
                 yield path
@@ -760,9 +781,15 @@ def run(base: Optional[Path] = None, config: Optional[Path] = None, now: Optiona
         manifest["stage"] = str(stage)
         from . import volumes
         manifest["volumes"] = volumes.kept(inv.data_dir)
-        write_private(stage / "manifest.json", manifest)
+        manifest["sqlite_paths"] = {}
         found = fingerprint(inv, base)   # before the files go: a change while they do calls for another backup
-        listed = list(files(inv, stage, seen))
+        locks = moving.SqliteLocks(now, state.get("sqlite_locked_since"))
+        try:
+            listed = list(files(inv, stage, seen, locks=locks, sqlite_paths=manifest["sqlite_paths"]))
+        finally:
+            if locks.since is not None:
+                state["sqlite_locked_since"] = locks.since
+        write_private(stage / "manifest.json", manifest)
         write_private(stage / "seen.json", seen)
         listing = stage / "files"
         with open(listing, "wb") as fh:
@@ -781,9 +808,16 @@ def run(base: Optional[Path] = None, config: Optional[Path] = None, now: Optiona
                       "files": summary.get("total_files_processed"),
                       "bytes": (backed + runtimes) if isinstance(backed, int) else backed,
                       "backed_bytes": backed, "runtime_bytes": runtimes, "added": summary.get("data_added")})
-        state.pop("last_error", None)
+        if locks.warning:
+            state["last_error"] = locks.warning
+            state["sqlite_raw"] = True
+        else:
+            for field in ("last_error", "sqlite_locked_since", "sqlite_raw"):
+                state.pop(field, None)
         looked = read_json(base / CHECK)
-        looked["backed"] = {"sum": found["sum"], "areas": found["areas"], "at": now}
+        # A raw copy may lack the latest writes. Keep trying even if releasing
+        # the lock changes neither the file nor its journal.
+        looked["backed"] = {"sum": None if locks.warning else found["sum"], "areas": found["areas"], "at": now}
         write_private(base / CHECK, looked)
         # Recorded at once, before the thinning: on 02/12 a thinning whose process was stopped with the look's lost
         # the backup that had worked (the state was written at the end), so the guichet's backup_at stayed old and
@@ -1295,6 +1329,27 @@ def _private_family_restore(fetched: Path, data: Path) -> None:
         raise BackupError("Cannot restore family membership privately.") from exc
 
 
+def _database_copies(root: Path, info: Dict) -> Iterator[Tuple[Path, str]]:
+    """Resolve the current snapshot's hashes, or the mirrored paths in earlier snapshots."""
+    if "sqlite_paths" not in info:
+        if root.is_dir():
+            for copy in root.rglob("*"):
+                if copy.is_file():
+                    yield copy, "/" + str(copy.relative_to(root))
+        return
+    paths = info["sqlite_paths"]
+    if not isinstance(paths, dict) or root.is_symlink():
+        raise BackupError("Invalid database list in backup manifest.")
+    for digest, source in paths.items():
+        if (not isinstance(source, str) or not Path(source).is_absolute() or ".." in Path(source).parts
+                or not any(Path(source).is_relative_to(folder) for folder in info["roots"].values())):
+            raise BackupError("Invalid database path in backup manifest.")
+        copy = sqlite_path(Path(source), root.parent)
+        if copy.name != digest or copy.is_symlink() or not copy.is_file():
+            raise BackupError("Missing or invalid database copy in backup.")
+        yield copy, source
+
+
 def put_back(fetched: Path, base: Path, repo: Path, address: Optional[str]) -> Dict:
     """The backup's files in this account, over the fresh install, then its settings moved to this place: home and
     local ports (each port once: two blocks may overlap); this place's own door, address, browser ports, setup files
@@ -1309,6 +1364,8 @@ def put_back(fetched: Path, base: Path, repo: Path, address: Optional[str]) -> D
     destinations = {}
     if mount is not None:
         destinations = _restore_space_roots(base, mount, info, target, fetched)
+    sqlite_root = _inside(fetched, info.get("stage") or str(stage)) / "sqlite"
+    copies = list(_database_copies(sqlite_root, info))
     fresh_sealed = vault_keys.sealed(data_dir)
     came = info["roots"].get("data")
     backup_data = _inside(fetched, came) if came else None
@@ -1331,23 +1388,19 @@ def put_back(fetched: Path, base: Path, repo: Path, address: Optional[str]) -> D
             _copy(source, destinations.get(dst, dst), own)
     if backup_data is not None:
         info["reseal"] = vault_layout(backup_data, moving.rehome(came, info, target), fresh_sealed, base)
-    sqlite_root = _inside(fetched, info.get("stage") or str(stage)) / "sqlite"
-    if sqlite_root.is_dir():
-        for copy in sqlite_root.rglob("*"):
-            if not copy.is_file():
-                continue
-            dest = moving.rehome("/" + str(copy.relative_to(sqlite_root)), info, target)
-            if mount is not None:
-                # The SQLite copies are stored separately from the root trees.
-                # A nested link must not send a database or its journals outside.
-                parent = dest.parent.resolve()
-                if (parent / dest.name).is_relative_to(mount / "config" / space.KEYS.name):
-                    raise BackupError("Unexpected enrolment database in the encrypted space.")
-                if copy.is_symlink() or not any(parent.is_relative_to(dst.resolve()) for dst in destinations.values()):
-                    raise BackupError("Database outside the encrypted space.")
-            for sidecar in ("-wal", "-shm", "-journal"):
-                dest.with_name(dest.name + sidecar).unlink(missing_ok=True)
-            _copy(copy, dest)
+    for copy, source in copies:
+        dest = moving.rehome(source, info, target)
+        if mount is not None:
+            # The SQLite copies are stored separately from the root trees.
+            # A nested link must not send a database or its journals outside.
+            parent = dest.parent.resolve()
+            if (parent / dest.name).is_relative_to(mount / "config" / space.KEYS.name):
+                raise BackupError("Unexpected enrolment database in the encrypted space.")
+            if copy.is_symlink() or not any(parent.is_relative_to(dst.resolve()) for dst in destinations.values()):
+                raise BackupError("Database outside the encrypted space.")
+        for sidecar in ("-wal", "-shm", "-journal"):
+            dest.with_name(dest.name + sidecar).unlink(missing_ok=True)
+        _copy(copy, dest)
     # The agents' own podman volumes, under their names (volumes.py).
     from . import volumes
     exported = _inside(fetched, info.get("stage") or str(stage)) / "volumes"

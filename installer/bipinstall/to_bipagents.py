@@ -433,19 +433,22 @@ def back_up(p: Plan, config: Optional[Path], record: Path, runner: hermes.Runner
                      "settings": snapshot(homes), "messages": conversations(homes)}
     write_journal(folder, journal)
     # 1. the person's data (moving.py's inventory: what `bipagents export` takes, without code or caches)
-    from .moving import Inventory, Tally, add_tree
+    from .moving import Inventory, Tally, add_tree, archive_locks
     toml: Dict = {}
     if config and config.is_file():
         import tomllib
         toml = tomllib.loads(config.read_text(encoding="utf-8"))
     toml.setdefault("hermes", {}).setdefault("home", p.hermes_home)
     inv = Inventory(config or Path.home() / ".config" / "bipagents" / "bridge.toml", toml, Path.home())
-    tally = Tally()
     roots = {f"home-{i}": Path(path) for i, (_, path) in enumerate(p.homes)}
-    with tempfile.TemporaryDirectory(prefix="bipagents-move-") as scratch, \
+    with archive_locks(inv.home, "hermes-update") as locks, \
+            tempfile.TemporaryDirectory(prefix="bipagents-move-") as scratch, \
             tarfile.open(folder / DATA, "w:gz", compresslevel=1) as tar:
+        tally = Tally(locks=locks)
         for name, root in roots.items():
             add_tree(tar, inv, name, root, tally, Path(scratch))
+    if locks.warning:
+        runner.log.append("SQLite remained locked: the backup contains a raw copy.")
     (folder / DATA).chmod(0o600)
     journal["data"] = {name: str(root) for name, root in roots.items()}
     runner.log.append(f"backed up {tally.files} files ({gb(tally.size)}) into {folder / DATA}")

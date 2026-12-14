@@ -184,7 +184,7 @@ def test_snapshot_refuses_a_redirect_below_the_stage(layout):
     base, _, _ = layout
     stage = base / backup.STAGE
     (stage / "sqlite").mkdir(parents=True)
-    (stage / "sqlite/profiles").symlink_to(base)
+    backup.sqlite_path(Path("profiles/synthetic/state.db"), stage).symlink_to(base / "outside")
     with pytest.raises(backup.BackupError, match="staging folder"):
         backup.sqlite_copy(Path("profiles/synthetic/state.db"), stage, {})
     assert not (base / "synthetic").exists()

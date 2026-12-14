@@ -4,6 +4,7 @@ import shutil
 import sqlite3
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 
@@ -61,7 +62,7 @@ def test_a_paired_place_is_backed_up_encrypted_without_caches(tmp_path, monkeypa
     assert str(home / ".hermes" / "memories" / "MEMORY.md") in listed
     assert str(home / "data" / "agent-pages" / "vie" / "courses.store.json") in listed   # a page's store too
     assert str(home / "cache") not in listed and "big.bin" not in listed               # caches stay
-    copy = str(home / backup.STAGE / "sqlite" / str(home / ".hermes" / "state.db").lstrip("/"))
+    copy = str(backup.sqlite_path(home / ".hermes" / "state.db", home / backup.STAGE))
     assert copy in listed and f"\n{home / '.hermes' / 'state.db'}\n" not in listed     # the copy, not the live file
     out = tmp_path / "restored"
     subprocess.run(["restic", "restore", "latest", "--target", str(out)], env=env, check=True, capture_output=True)
@@ -450,9 +451,138 @@ def test_locked_agent_wal_never_replaces_a_good_copy(tmp_path, monkeypatch, shar
         result = backup.run(home, now=retry)
         assert result["last_ok"] == retry and "last_error" not in result
         assert repo.calls.count("backup") == 1
-        restored = home / backup.STAGE / "sqlite" / str(path).lstrip("/")
+        restored = backup.sqlite_path(path, home / backup.STAGE)
         assert os.fsencode(restored) in (home / backup.STAGE / "files").read_bytes().split(b"\0")
     assert restored.is_file()
     with closing(sqlite3.connect(restored)) as copy:
         assert copy.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert copy.execute("SELECT id FROM notes ORDER BY id").fetchall() == [(1,), (2,)]
+
+
+@pytest.fixture
+def paired_place(tmp_path, monkeypatch):
+    from bipinstall import moving
+    home, db = a_place(tmp_path)
+    db.close()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(backup, "room_mb", lambda: None)
+    monkeypatch.setattr(backup, "restic", LockedRepository())
+    backup.configure(str(tmp_path / "repo"), "token-of-this-place")
+    (home / ".config/bipagents/setup.json").unlink()
+    return moving.read_inventory(home / ".config/bipagents/bridge.toml", home)
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_sqlite_header_alone_cannot_block_a_place(paired_place, tmp_path, shared):
+    from bipinstall import moving
+    inv = paired_place
+    folder = inv.data_dir / "shared-files/famille" if shared else inv.hermes_home / "profiles/bip/workspace"
+    folder.mkdir(parents=True)
+    file = folder / "facture.pdf"
+    contents = b"SQLite format 3\0" + b"\xff" * 84 + b"not a database"
+    file.write_bytes(contents)
+    for now in (T, T + 3600):
+        assert backup.run(inv.home, now=now)["last_ok"] == now
+        assert os.fsencode(file) in (inv.home / backup.STAGE / "files").read_bytes().split(b"\0")
+    out = tmp_path / "out.bipagents"
+    moving.export(inv, out, "test-only", None)
+    tar, _, handle = moving.open_archive(out, "test-only")
+    with handle, tar:
+        member = next(m for m in tar if m.name.endswith("/facture.pdf"))
+        assert tar.extractfile(member).read() == contents
+
+
+def test_deep_database_uses_a_short_sqlite_target_and_keeps_committed_wal(paired_place, tmp_path):
+    from contextlib import closing
+    home = paired_place.home
+    deep = paired_place.hermes_home / "profiles/bip/workspace/project"
+    while len(os.fsencode(deep)) < 415:
+        deep /= "subfolder"
+    deep.mkdir(parents=True)
+    path = deep / "fixture.sqlite"
+    stage = home / backup.STAGE
+    archived = backup.sqlite_path(path, stage)
+    assert len(os.fsencode(stage / "sqlite" / str(path).lstrip("/"))) > 512
+    assert len(os.fsencode(archived)) < 512
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("CREATE TABLE t(v)")
+        db.execute("INSERT INTO t VALUES (1)")
+        db.commit()
+        assert backup.run(home, now=T)["last_ok"] == T
+        assert os.fsencode(archived) in (stage / "files").read_bytes().split(b"\0")
+        assert backup.read_json(stage / "manifest.json")["sqlite_paths"][archived.name] == str(path)
+        with closing(sqlite3.connect(archived)) as copy:
+            assert copy.execute("SELECT v FROM t").fetchall() == [(1,)]
+
+
+def test_persistent_lock_sends_raw_with_warning_then_retries(paired_place, monkeypatch):
+    from bipinstall import moving
+    home = paired_place.home
+    path = paired_place.hermes_home / "state.db"
+    stage = home / backup.STAGE
+    assert backup.run(home, now=T)["last_ok"] == T
+    monkeypatch.setattr(moving, "SQLITE_BUSY_WAIT", 0.05)
+    holder = sqlite3.connect(path)
+    try:
+        holder.execute("PRAGMA locking_mode=EXCLUSIVE")
+        holder.execute("INSERT INTO messages VALUES ('second')")
+        holder.commit()
+        for delta in (0, backup.RETRY):
+            with pytest.raises(backup.BackupError):
+                backup.run(home, now=T + 1 + delta)
+            assert backup.read_json(home / backup.STATE)["sqlite_locked_since"] == T + 1
+        state = backup.run(home, now=T + 1 + moving.SQLITE_DEFER)
+        assert state["sqlite_raw"] and ".hermes" in state["last_error"]
+        assert state["last_ok"] == T + 1 + moving.SQLITE_DEFER
+        listed = (stage / "files").read_bytes().split(b"\0")
+        assert os.fsencode(path) in listed and os.fsencode(path) + b"-wal" in listed
+        assert backup.read_json(home / backup.CHECK)["backed"]["sum"] is None
+    finally:
+        holder.close()
+    state = backup.run(home, now=T + 3600)
+    assert not {"sqlite_raw", "last_error", "sqlite_locked_since"}.intersection(state)
+    assert os.fsencode(path) not in (stage / "files").read_bytes().split(b"\0")
+
+
+def test_database_paths_accept_older_snapshots_and_validate_hashed_ones(tmp_path):
+    root = tmp_path / "sqlite"
+    source = "/home/bip/data/bridge.db"
+    old = root / source.lstrip("/")
+    old.parent.mkdir(parents=True)
+    old.write_bytes(b"old")
+    info = {"roots": {"data": "/home/bip/data"}}
+    assert list(backup._database_copies(root, info)) == [(old, source)]
+    current = backup.sqlite_path(Path(source), tmp_path)
+    old.rename(current)
+    info["sqlite_paths"] = {current.name: source}
+    assert list(backup._database_copies(root, info)) == [(current, source)]
+    for bad in ("/other/data.db", "/home/bip/data/../settings", "/home/bip/data/another.db"):
+        info["sqlite_paths"] = {current.name: bad}
+        with pytest.raises(backup.BackupError):
+            list(backup._database_copies(root, info))
+    info["sqlite_paths"] = {current.name: source}
+    current.unlink()
+    with pytest.raises(backup.BackupError):
+        list(backup._database_copies(root, info))
+
+
+def test_database_beyond_sqlites_source_path_limit_travels_as_is(paired_place, tmp_path):
+    from bipinstall import moving
+    home = paired_place.home
+    deep = paired_place.hermes_home / "profiles/bip/workspace"
+    while len(os.fsencode(deep)) < 535:
+        deep /= "subfolder"
+    deep.mkdir(parents=True)
+    file = deep / "fixture.sqlite"
+    shutil.copyfile(paired_place.hermes_home / "state.db", file)
+    assert backup.run(home, now=T)["last_ok"] == T
+    listed = (home / backup.STAGE / "files").read_bytes().split(b"\0")
+    # SQLite builds with a larger pathname limit may make a consistent copy.
+    assert os.fsencode(file) in listed or os.fsencode(backup.sqlite_path(file, home / backup.STAGE)) in listed
+    out = tmp_path / "out.bipagents"
+    moving.export(paired_place, out, "test-only", None)
+    tar, _, handle = moving.open_archive(out, "test-only")
+    with handle, tar:
+        member = next(m for m in tar if m.name.endswith("/fixture.sqlite"))
+        assert member.size == file.stat().st_size

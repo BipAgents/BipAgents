@@ -303,6 +303,9 @@ def test_the_seat_agent_s_heartbeat_says_only_states_a_version_a_time_and_number
                                     "backup": 1790000000.5, "locked": None},
                               "2": {"up": False, "hermes": False, "asleep": True, "version": None, "backup": None,
                                     "locked": "key service unreachable", "used": 1789990000}}
+    (home / agent.BACKUP_STATE).write_text('{"sqlite_raw":true,"last_error":"private directory"}')
+    assert agent.health()["1"]["backup_warning"] == "sqlite_locked"
+    assert "private directory" not in str(agent.health())
     monkeypatch.undo()
     assert agent.door_open(port) is True
     listening.close()

@@ -36,6 +36,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
@@ -330,11 +331,62 @@ def manifest(inv: Inventory, machine: Any) -> Dict[str, Any]:
 
 # -- export -----------------------------------------------------------------------------------------------------------
 
+SQLITE_DEFER = 30 * 60
+
+
+@dataclass
+class SqliteLocks:
+    """One deadline for the whole operation, even if a different database blocks the next attempt."""
+    now: float = field(default_factory=lambda: time.time())
+    since: Optional[float] = None
+    warning: str = ""
+
+    def allow_raw(self, path: Path) -> bool:
+        if not isinstance(self.since, (float, int)) or not 0 <= self.since <= self.now:
+            self.since = self.now
+        if self.now - self.since < SQLITE_DEFER:
+            return False
+        self.warning = (f"Base verrouillée dans le dossier « {path.parent.name} ». "
+                        "Copie brute effectuée, les dernières modifications peuvent manquer.")
+        return True
+
+
+@contextlib.contextmanager
+def archive_locks(home: Path, operation: str) -> Iterator[SqliteLocks]:
+    """Remember the first refusal across CLI invocations. No private filename in the marker."""
+    marker = home / ".local/state/bipagents" / f"{operation}-sqlite.locked"
+    locks = SqliteLocks()
+    try:
+        locks.since = marker.lstat().st_mtime
+    except FileNotFoundError:
+        pass
+    try:
+        yield locks
+    except SqliteCopyError:
+        if locks.since == locks.now:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.unlink(missing_ok=True)
+            marker.touch(mode=0o600, exist_ok=False)
+        raise
+    else:
+        if locks.since is not None and not locks.warning:
+            marker.unlink(missing_ok=True)
+
+
+def live_journals(path: Path) -> Iterator[Path]:
+    """Best effort when a long lock forces a raw copy. The WAL can contain committed rows."""
+    for suffix in ("-wal", "-journal"):
+        journal = path.with_name(path.name + suffix)
+        if not journal.is_symlink() and journal.is_file():
+            yield journal
+
+
 @dataclass
 class Tally:
     files: int = 0
     size: int = 0
     skipped: List[str] = field(default_factory=list)
+    locks: SqliteLocks = field(default_factory=SqliteLocks)
 
 
 def _info(tar: tarfile.TarFile, path: Path, arcname: str) -> tarfile.TarInfo:
@@ -364,7 +416,7 @@ class _Locked(Exception):
 def _give_up_when_busy(status: int, remaining: int, total: int) -> None:
     """Connection.backup's progress, called after each step: a busy one (SQLite already waited SQLITE_BUSY_WAIT)
     stops the copy."""
-    if status in _BUSY:
+    if status & 0xff in _BUSY:
         raise _Locked()
 
 
@@ -387,8 +439,8 @@ def sqlite_backup(path: Path, target: Path) -> str:
         return COPIED
     except _Locked:
         return LOCKED
-    except sqlite3.Error:
-        return UNREADABLE
+    except sqlite3.Error as exc:
+        return LOCKED if getattr(exc, "sqlite_errorcode", 0) & 0xff in _BUSY else UNREADABLE
     finally:
         for db in (source, copy):
             if db is not None:
@@ -539,8 +591,18 @@ def add_tree(tar: tarfile.TarFile, inv: Inventory, name: str, root: Path, tally:
             source: Optional[Path] = path
             if _is_sqlite(path):
                 copy, state = _sqlite_try(path, scratch)
-                if copy is None and browser_profile(inv, path) is None:
-                    raise SqliteCopyError(path, state)
+                if state == LOCKED and browser_profile(inv, path) is None:
+                    if not tally.locks.allow_raw(path):
+                        raise SqliteCopyError(path, state)
+                    for journal in live_journals(path):
+                        try:
+                            with journal.open("rb") as stream:
+                                entry = _info(tar, journal, arcname + journal.name[len(path.name):])
+                                tar.addfile(entry, stream)
+                                tally.files += 1
+                                tally.size += entry.size
+                        except FileNotFoundError:
+                            pass  # checkpointed and removed since the lock check
                 source = copy or path
             if source.stat().st_size <= SMALL:
                 data = source.read_bytes()
@@ -595,10 +657,10 @@ def export(inv: Inventory, out: Path, passphrase: str, machine: Any,
             raise SealedError(f"the vault's keys can't be exported now ({exc}): the vault is closed or being sealed; "
                               "try again in a few minutes") from exc
     left_out = _sealed_left_out(inv)
-    tally = Tally()
     out.parent.mkdir(parents=True, exist_ok=True)
-    with _pending_export(out) as raw, tempfile.TemporaryDirectory() as scratch:
-        writer = SealedWriter(raw, passphrase)
+    with archive_locks(inv.home, "export") as locks, _pending_export(out) as raw, \
+            tempfile.TemporaryDirectory() as scratch, SealedWriter(raw, passphrase) as writer:
+        tally = Tally(locks=locks)
         with tarfile.open(fileobj=writer, mode="w|gz", format=tarfile.PAX_FORMAT) as tar:
             data = json.dumps(info, indent=2).encode()
             entry = tarfile.TarInfo(MANIFEST)
@@ -620,7 +682,8 @@ def export(inv: Inventory, out: Path, passphrase: str, machine: Any,
             entry = tarfile.TarInfo(SUMMARY)
             entry.size, entry.mode = len(data), 0o600
             tar.addfile(entry, io.BytesIO(data))
-        writer.close()
+    if locks.warning:
+        say(locks.warning)
     return info, tally
 
 
