@@ -83,6 +83,9 @@ pub struct Place {
     /// The person's answer, not told to the agent yet (`settle` resumes it once the asking turn is over).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided: Option<Decision>,
+    /// A terminal failure leaves only a system notice to deliver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub followup: Option<Followup>,
     /// The tool call that waited for it (`ask_secret`, `connector_register`) returned the answer to its turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub taken: bool,
@@ -737,6 +740,7 @@ pub async fn watch(state: AppState) {
             let Some(agent) = config.agent(Some(&place.agent)).cloned() else { continue };
             if unseen
                 && (place.decided.is_some()
+                    || place.followup.is_some()
                     || place.taken
                     || decision_since(&config, &agent.name, run, started.max(place.at - 1.0)).is_none())
             {
@@ -937,7 +941,11 @@ fn decide(state: &AppState, run_id: &str, place: &Place, choice: &str) {
     let decision =
         Decision { choice: choice.to_string(), at: py::time_time(), followed_since, calls, resuming: None, held: false };
     let config = state.config();
-    if update(&config, run_id, |p| p.decided = Some(decision.clone())).is_none() {
+    if update(&config, run_id, |p| {
+        if p.followup.is_none() {
+            p.decided = Some(decision.clone());
+        }
+    }).is_none() {
         // its place dropped meanwhile (`watch` read it before): kept again
         if let Err(err) = keep(&config, run_id, Place { decided: Some(decision), ..place.clone() }) {
             tracing::warn!(run_id, error = %err, "card answer not kept");
@@ -1162,7 +1170,15 @@ async fn turn_now(state: &AppState, card: &str, place: &Place, decision: &Decisi
 async fn settle(state: &AppState) {
     let config = state.config();
     let now = py::time_time();
-    let open: Vec<(String, Place, Decision)> = load(&config)
+    let places = load(&config);
+    let mut groups = HashSet::new();
+    for p in places.values() {
+        let Some(n) = p.followup.as_ref() else { continue };
+        if now >= n.next && groups.insert((&p.agent, &n.key)) {
+            send_notice(state, &p.agent, n.clone(), now);
+        }
+    }
+    let open: Vec<(String, Place, Decision)> = places
         .into_iter()
         .filter_map(|(run, place)| place.decided.clone().map(|d| (run, place, d)))
         .collect();
@@ -1346,6 +1362,113 @@ fn followup_key(conversation: &str, cards: &[&str]) -> String {
     format!("handback:card-unconfirmed-{}", hex::encode(hash.finalize()))
 }
 
+/// Only a delivery receipt may retire this notice. No decision or tool
+/// payload travels with it. All members of the group use the same outbox id.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Followup {
+    key: String,
+    session: String,
+    notify: bool,
+    at: f64,
+    next: f64,
+}
+
+fn private_recipient(config: &Config, name: &str) -> bool {
+    matches!(crate::family_agent::family_for_delivery(config, name), Ok(false))
+        && matches!(crate::project_agent::project_for_delivery(config, name), Ok(false))
+        && matches!(crate::agent_shares::shared_for_delivery(config, name), Ok(false))
+        && matches!(crate::read_shares::shared_for_delivery(config, name), Ok(false))
+}
+
+fn queue_followup(config: &Config, name: &str, cards: &[&str], conversation: &str, notify: bool) -> std::io::Result<()> {
+    let notice = Followup {
+        key: followup_key(conversation, cards),
+        session: if conversation == "main" { String::new() } else { conversation.to_owned() },
+        notify,
+        at: py::time_time(),
+        next: 0.0,
+    };
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = load(config);
+    let mut changed = false;
+    for card in cards {
+        let Some(p) = all.get_mut(*card) else { continue };
+        if p.agent == name && p.decided.as_ref().and_then(|d| d.resuming.as_deref()) == Some(BOOT.as_str()) {
+            p.decided = None;
+            if !p.taken {
+                p.followup = Some(notice.clone());
+            }
+            changed = true;
+        }
+    }
+    if !changed {
+        return Err(std::io::ErrorKind::NotFound.into());
+    }
+    save(config, &all)
+}
+
+// One timed claim across all cards. The watcher can retry only this notice
+// after a crash. A lost acknowledgement reuses the same outbox key.
+fn advance_notice(config: &Config, name: &str, notice: &Followup, next: Option<f64>) -> std::io::Result<bool> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = load(config);
+    let mut changed = false;
+    for p in all.values_mut().filter(|p| p.agent == name) {
+        if p.followup.as_ref() == Some(notice) {
+            p.followup = next.map(|next| Followup { next, ..notice.clone() });
+            changed = true;
+        }
+    }
+    if changed {
+        save(config, &all)?;
+    }
+    Ok(changed)
+}
+
+fn send_notice(state: &AppState, name: &str, mut pending: Followup, now: f64) {
+    use crate::background_turn::{Delivery, Pipeline};
+    let config = state.config();
+    if now - pending.at > STALE_DAYS * 86400.0 {
+        if let Err(err) = advance_notice(&config, name, &pending, None) {
+            tracing::warn!(error = %err, "expired card notice not cleared");
+        }
+        return;
+    }
+    let next = now + 60.0;
+    if !matches!(advance_notice(&config, name, &pending, Some(next)), Ok(true)) {
+        return;
+    }
+    pending.next = next;
+    let Some(agent) = config.agent(Some(name)).filter(|a| a.name == name).cloned() else { return };
+    let state = state.clone();
+    tokio::spawn(async move {
+        let config = state.config();
+        if config.agent(Some(&agent.name)) != Some(&agent) || !private_recipient(&config, &agent.name) {
+            return;
+        }
+        let lang = crate::handback::language_of(&config, &agent);
+        let notice = Delivery {
+            agent: agent.clone(),
+            session: pending.session.clone(),
+            key: pending.key.clone(),
+            title: if agent.display_name.is_empty() { agent.name.clone() } else { agent.display_name.clone() },
+            text: missing_followup(&lang).into(),
+            as_written: false,
+            seen: true,
+            run_id: None,
+            notify: pending.notify,
+            files: Vec::new(),
+        };
+        if Pipeline::of(&state).deliver(&notice).await {
+            if let Err(err) = advance_notice(&config, &agent.name, &pending, None) {
+                tracing::warn!(error = %err, "card notice receipt not kept");
+            }
+        } else {
+            tracing::warn!(agent = %agent.name, "card follow-up notice pending");
+        }
+    });
+}
+
 async fn resume_turn(state: &AppState, agent: &AgentConfig, conversation: &str, decisions: &Decisions) {
     use crate::background_turn::{Delivery, Kind, Pipeline, Turn};
     let pipeline = Pipeline::of(state);
@@ -1414,27 +1537,14 @@ async fn resume_turn(state: &AppState, agent: &AgentConfig, conversation: &str, 
         }
         Err(why) => {
             tracing::info!(agent = %agent.name, why = %why, "resumed turn not run");
-            // Settle before any await. The follow-up must never cause the
-            // approved operation to be replayed, even if delivery fails.
-            cards.iter().for_each(|card| forget(&config, card));
-            if crate::family_thread::is_common(&config, &agent.name) {
+            if !private_recipient(&config, &agent.name) {
+                cards.iter().for_each(|card| forget(&config, card));
                 return;
             }
-            let lang = crate::handback::language_of(&config, agent);
-            let notice = Delivery {
-                agent: agent.clone(),
-                session: if conversation == "main" { String::new() } else { conversation.to_owned() },
-                key: followup_key(conversation, &cards),
-                title: if agent.display_name.is_empty() { agent.name.clone() } else { agent.display_name.clone() },
-                text: missing_followup(&lang).into(),
-                as_written: false,
-                seen: true, // never feed the notice back to the model as unfinished work
-                run_id: None,
-                notify: routine.as_ref().is_none_or(|r| !r.muted),
-                files: Vec::new(),
-            };
-            if !pipeline.deliver(&notice).await {
-                tracing::warn!(agent = %agent.name, "card follow-up notice not delivered");
+            // Replace the entire group's decisions with the notice in a single rename.
+            let notify = routine.as_ref().is_none_or(|r| !r.muted);
+            if let Err(err) = queue_followup(&config, &agent.name, &cards, conversation, notify) {
+                tracing::warn!(agent = %agent.name, error = %err, "card notice not recorded");
             }
         }
     }
@@ -1453,6 +1563,39 @@ fn again(why: &crate::background_turn::NotRun) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_terminal_followup_only_retries_the_notice_even_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(dir.path());
+        let cards = ["bip-site-a", "bip-site-b"];
+        for card in cards {
+            let place = Place { agent: "vie".into(), decided: Some(decision(5.0, 2)), ..Place::default() };
+            keep(&config, card, place).unwrap();
+            assert!(claim(&config, card));
+        }
+        queue_followup(&config, "vie", &cards, "s1", false).unwrap();
+        let reopen = config_in(dir.path());
+        let pending = of(&reopen, cards[0]).unwrap().followup.unwrap();
+        assert_eq!(pending.key, followup_key("s1", &cards));
+        assert_eq!(pending.session, "s1");
+        assert!(!pending.notify);
+        for card in cards {
+            assert_eq!(of(&reopen, card).unwrap().followup.as_ref(), Some(&pending));
+            assert!(!claim(&reopen, card));
+        }
+        assert!(!advance_notice(&reopen, "other", &pending, None).unwrap());
+        assert!(advance_notice(&reopen, "vie", &pending, Some(100.0)).unwrap());
+        assert!(!advance_notice(&config, "vie", &pending, None).unwrap());
+        let retry = of(&config, cards[1]).unwrap().followup.unwrap();
+        assert_eq!(retry.key, pending.key);
+        assert!(advance_notice(&config, "vie", &retry, None).unwrap());
+        for card in cards {
+            let p = of(&reopen, card).unwrap();
+            assert!(p.followup.is_none() && p.decided.is_none());
+            assert!(!claim(&reopen, card));
+        }
+    }
 
     #[test]
     fn one_followup_notice_per_conversation_and_group() {
