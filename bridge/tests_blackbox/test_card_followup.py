@@ -152,6 +152,12 @@ def test_share_starting_after_a_failure_keeps_one_notice_for_the_owner(bridges, 
     share(a, b)
     assert b.post("/v1/shared-agents/cuisine__alex/add", headers=AUTH).status_code == 200
     a.stop()
+    # The simple household fixture does not run card_place::watch. Enable
+    # management on the owner only, preserving both agents and their URLs.
+    from conftest import managed_install
+    managed_install(a, fakes, agents=())
+    a.write_config()
+    assert a.config["hermes"]["hub_url"] and a.config["hermes"]["bin"]
     # Persisted, originally private, group. The bridge now restarts with a reader.
     key = "handback:card-unconfirmed-" + "ea" * 32
     now = time.time()
