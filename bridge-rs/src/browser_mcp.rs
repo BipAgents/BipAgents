@@ -2519,8 +2519,13 @@ choose necessary only in settings. Never accept terms or a purchase.";
 // Autocomplete widgets often replace the entire list after each keystroke. A
 // visible entry must survive the last response before it can safely be clicked.
 const WAIT_SUGGESTIONS: &str = r#"(() => {
-    if (!document.activeElement?.matches('input[role=combobox],input[aria-autocomplete]')) return false;
-    const option = [...document.querySelectorAll('[role=option]')].find(e => e.getClientRects().length);
+    const input = document.activeElement;
+    if (!input?.matches('input[role=combobox],input[aria-autocomplete]')) return false;
+    const list = document.getElementById(input.getAttribute('aria-controls')) || document;
+    const normalize = s => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toLowerCase();
+    const query = normalize(input.value);
+    const option = [...list.querySelectorAll('[role=option]')].find(e =>
+        e.getClientRects().length && normalize(e.innerText || e.getAttribute('aria-label') || '').includes(query));
     if (!option) { delete globalThis.__bipSuggestion; return true; }
     const last = globalThis.__bipSuggestion, now = performance.now();
     if (last?.element.deref() !== option) {
@@ -6113,7 +6118,12 @@ impl Proxy {
             {
                 return Ok(refused("Put follow-up clicks inside actions, without then_click."));
             }
-            if tool == "navigate" || fields.contains_key("selector") || fields.contains_key("text_match") {
+            // Some models emit both optional keys with empty strings on every call.
+            if tool == "navigate"
+                || ["selector", "text_match"]
+                    .iter()
+                    .any(|key| fields.get(*key).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()))
+            {
                 calls.push(first);
             }
         }
@@ -6121,6 +6131,10 @@ impl Proxy {
         let instance = self.effective_instance(args);
         for step in steps {
             let Some(mut action) = step.as_object().cloned() else { return Ok(refused("Expected an action object.")) };
+            action.retain(|key, value| {
+                !matches!(key.as_str(), "selector" | "text_match" | "text")
+                    || !value.as_str().is_some_and(|s| s.trim().is_empty())
+            });
             let name = match action.remove("action").as_ref().and_then(Value::as_str) {
                 Some("click") if action.contains_key("selector") || action.contains_key("text_match") => {
                     "click_element"

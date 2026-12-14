@@ -83,13 +83,17 @@ def test_rv5_an_iban_and_a_social_security_number_are_typed_and_read_as_they_are
     kept = browser.page("document.getElementById('nir').value")
     if kept != NIR:
         problems.append(f"NIR field holds {kept!r}; the agent read {said!r}")
-    # (hotfix v2: a script runs only as a read V8 proves, and it won't call getElementById one: querySelector)
+    # V8 used to reject getElementById as potentially mutating. Recent Chrome
+    # accepts a plain read. Both must still reject an actual DOM write.
     said = browser.tool("execute_script", script="document.querySelector('#rib').innerText")
     if IBAN not in said:
         problems.append(f"the page's IBAN read as {said!r}")
     said = browser.tool("execute_script", script="document.getElementById('rib').innerText")
-    if not said.startswith("Not done: this script changes the page") or "querySelector" not in said:
-        problems.append(f"getElementById not refused with its way out: {said!r}")
+    if IBAN not in said and not (said.startswith("Not done: this script changes the page") and "querySelector" in said):
+        problems.append(f"getElementById neither read nor safely refused: {said!r}")
+    said = browser.tool("execute_script", script="document.getElementById('rib').innerText = 'changed'")
+    if "Not done:" not in said or IBAN not in browser.page("document.getElementById('rib').innerText"):
+        problems.append(f"a script was allowed to change the page: {said!r}")
     assert not problems, "\n".join(problems)
 
 
