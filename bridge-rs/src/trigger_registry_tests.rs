@@ -245,8 +245,22 @@ mod mailbox_change {
         let a = get(&c, &t.id).unwrap();
         assert!(claim(&c, &a, &a.pending).unwrap());
         assert!(alert_allowed(&c, "vie", &a.id).unwrap());
-        let b = update(&c, &a.id, &mailbox("b")).unwrap();
+        let held = get(&c, &a.id).unwrap();
+        assert!(matches!(&held.mail_claim, Some(MailClaim::Held { .. })));
+        assert!(update(&c, &a.id, &mailbox("b")).unwrap_err().contains("pending messages"));
+        assert_eq!(get(&c, &a.id).unwrap(), held);
+        assert!(alert_allowed(&c, "vie", &a.id).unwrap());
+        // Restore an active watch with its own authority before revoking A.
+        let paused = update(&c, &a.id, &Fields { enabled: Some(false), ..mailbox("b") }).unwrap();
+        assert!(!paused.enabled && paused.mail_claim.is_none() && paused.pending.is_empty());
+        let b = update(&c, &a.id, &Fields { enabled: Some(true), ..Default::default() }).unwrap();
+        assert!(active(&b));
+        assert_ne!(b.mail_epoch, a.mail_epoch);
+        let current = format!("{}@{}", b.id, b.mail_epoch.as_deref().unwrap());
+        assert!(alert_allowed(&c, "vie", &current).unwrap());
+        assert!(!alert_allowed(&c, "vie", &a.id).unwrap());
         grant(&c, false);
+        assert!(alert_allowed(&c, "vie", &current).unwrap());
         assert!(reads_mailbox(&c, "vie", "b") && !reads_mailbox(&c, "vie", "a"));
         assert_eq!(mailbox_gone(&c, "a"), 0);
         FAIL_READ.set(true);
