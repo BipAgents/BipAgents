@@ -485,19 +485,47 @@ def test_search_migration_preserves_custom_endpoints_and_an_adopted_profile(tmp_
     assert env.read_text() == f"SEARXNG_URL={legacy}\n"
 
 
-def test_cloud_search_outage_defers_the_switch_but_keeps_hermes_claimable(tmp_path, monkeypatch, capsys):
-    from bipinstall import __main__ as cli, hermes, stack, cloud
+@pytest.mark.parametrize("bridge_ok, encryption_ok", [(False, True), (True, False), (True, True)])
+def test_cloud_search_outage_defers_only_the_switch(tmp_path, monkeypatch, bridge_ok, encryption_ok):
+    from bipinstall import __main__ as cli, cloud, hermes, migrations, shared_images, space, stack, upgrade
 
-    inst = stack.Install(repo=ROOT, home=tmp_path, ports=stack.Ports(8640), tailnet_name=None,
-                         lan_address=None, model=None, cloud=True)
-    progress = cloud.Progress(tmp_path / "progress.json")
-    monkeypatch.setattr(cli, "PROGRESS", progress)
-    monkeypatch.setattr(cli, "tidy", lambda _: None)
-    for healthy in (False, True):
-        monkeypatch.setattr(cli, "wait_for", lambda *_: healthy)
-        status = cli.checks_and_end(inst, hermes.Runner(), SimpleNamespace(dry_run=False), iter([5]), 5,
-                                    False, search_ok=False, search_error="offline")
-        assert status == (0 if healthy else 1)
-        # No early pairing before cloud_install has encrypted the place and attempted the migration.
-        assert not json.loads(progress.path.read_text())["done"]
-        assert "Keeping Hermes" in capsys.readouterr().out
+    config = tmp_path / ".config/bipagents"
+    progress = config / "setup-progress.json"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    monkeypatch.setattr(cli, "PROGRESS", None)
+    monkeypatch.setattr(cloud, "read", lambda _: cloud.CloudSetup(pair="a" * 43, keys={"test": True}))
+    monkeypatch.setattr(cloud, "public_address", lambda: "198.51.100.1")
+    monkeypatch.setattr(cli, "pick_block", lambda **kw: stack.Ports(8640))
+    monkeypatch.setattr(hermes, "sandbox_runtime", lambda: "podman")
+    monkeypatch.setattr(cli, "wait_for", lambda *_: bridge_ok)
+    for module, methods in ((cli, ["gateway_service", "compress_memory", "tidy"]),
+                            (hermes, ["install", "apply_patches", "setup_hub"]),
+                            (migrations, ["mark", "sandboxes_at_gateway_start", "installs_off_at_gateway"]),
+                            (shared_images, ["use_shared"]), (upgrade, ["install_command"])):
+        for method in methods:
+            monkeypatch.setattr(module, method, lambda *a, **kw: None)
+
+    def finish(inst, machine, runner, args, steps, total, sandbox):
+        assert total == 5
+        return cli.checks_and_end(inst, runner, args, iter([total]), total, False,
+                                  search_ok=False, search_error="offline")
+
+    def encrypt(*args, **kwargs):
+        assert not json.loads(progress.read_text())["done"]
+        return 0 if encryption_ok else 1
+
+    def pending(*args, **kwargs):
+        assert bridge_ok and encryption_ok and not json.loads(progress.read_text())["done"]
+        return ["search pending"]
+
+    monkeypatch.setattr(cli, "finish", finish)
+    monkeypatch.setattr(space, "encrypt", encrypt)
+    monkeypatch.setattr(migrations, "run", pending)
+    args = SimpleNamespace(cloud="cloud.json", languages="fr", ports=None, push_service=None, dry_run=False)
+    machine = SimpleNamespace(cloud="test", memory_gib=4)
+    status = cli.cloud_install(args, hermes.Runner(), machine)
+    ready = bridge_ok and encryption_ok
+    assert (status == 0) == ready
+    assert json.loads(progress.read_text())["done"] == ready
+    assert json.loads((config / "setup.json").read_text())["pair"] == "a" * 43
