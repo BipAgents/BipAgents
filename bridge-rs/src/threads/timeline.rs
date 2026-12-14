@@ -1263,6 +1263,8 @@ pub struct Want {
     pub limit: usize,
     pub before: Option<String>,
     pub after: Option<String>,
+    /// A rewritten history can reuse a position for another item. Older phones send only the position.
+    pub join_id: Option<String>,
     pub around: Option<String>,
     pub before_count: usize,
     /// None: everything after the anchor.
@@ -1283,10 +1285,10 @@ pub const OLDER_PAGE: usize = 50;
 pub const COPY_KEEP: usize = 2 * LATEST_PAGE;
 
 /// The index of the first item at or after a cursor's position (the item itself, or where it was).
-fn at_cursor(items: &[Item], cursor: &str) -> (usize, bool) {
+fn at_cursor(items: &[Item], cursor: &str, join_id: Option<&str>) -> (usize, bool) {
     let pos = cursor_pos(cursor).unwrap_or((0, 0, 0));
     match items.iter().position(|it| it.pos >= pos) {
-        Some(i) => (i, items[i].pos == pos),
+        Some(i) => (i, items[i].pos == pos && join_id.is_none_or(|id| id == items[i].id.as_str())),
         None => (items.len(), false),
     }
 }
@@ -1323,7 +1325,7 @@ fn bounds(items: &[Item], want: &Want) -> Bounds {
             None => latest(size(LATEST_PAGE)),
         }
     } else if let Some(after) = &want.after {
-        let (i, found) = at_cursor(items, after);
+        let (i, found) = at_cursor(items, after, want.join_id.as_deref());
         let start = if found { i + 1 } else { i };
         let limit = size(CATCH_UP_PAGE);
         if want.chosen && (!found || n.saturating_sub(start) > limit) {
@@ -1339,7 +1341,7 @@ fn bounds(items: &[Item], want: &Want) -> Bounds {
             (start.min(n), (start + limit).min(n), None, false, found.then(|| after.clone()))
         }
     } else if let Some(before) = &want.before {
-        let (i, found) = at_cursor(items, before);
+        let (i, found) = at_cursor(items, before, want.join_id.as_deref());
         if want.chosen && !found {
             latest(LATEST_PAGE)
         } else {
