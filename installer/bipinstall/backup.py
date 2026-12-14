@@ -1143,6 +1143,60 @@ def _restore_space_roots(base: Path, mount: Path, info: Dict, target, fetched: P
     return mapped
 
 
+def _private_family_restore(fetched: Path, data: Path) -> None:
+    """Prepare only the disposable restore tree. No grant in a snapshot proves current membership.
+    Never copy an old, permissive family-agent.json into the new place, even briefly. A planned
+    move calls settle directly and keeps the memberships from its stopped source.
+    """
+    import tempfile
+
+    path = data / "family-agent.json"
+    try:
+        relative = data.relative_to(fetched)
+        if ".." in relative.parts or data.resolve() != fetched.resolve() / relative or path.is_symlink():
+            raise ValueError
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return
+        if not path.is_file():
+            raise ValueError
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(state, dict) or not isinstance(state.get("agents", []), list):
+            raise ValueError
+        agents = list(state.get("agents", []))
+        if "agent" in state:  # Older states named only the first agent.
+            agents.append(state["agent"])
+        if not agents:
+            return  # A reader's cache or a pending handover, no family agent owned here.
+        if not all(isinstance(a, str) and a.strip() for a in agents):
+            raise ValueError
+        members = state.setdefault("members", {})
+        pending = state.get("members_review", {})
+        if not isinstance(members, dict) or not isinstance(pending, dict):
+            raise ValueError
+        review = {}
+        for agent in dict.fromkeys(agents):
+            if members.get(agent) != [] or agent in pending:
+                review[agent] = secrets.token_hex(16)
+            members[agent] = []  # Explicitly private, including on an older bridge. Missing means all.
+        if review:
+            state["members_review"] = review
+        else:
+            state.pop("members_review", None)
+        with tempfile.NamedTemporaryFile(dir=data, mode="w", encoding="utf-8", delete=False) as out:
+            try:
+                json.dump(state, out, ensure_ascii=False, allow_nan=False)
+                out.flush()
+                os.fsync(out.fileno())
+                out.close()
+                os.replace(out.name, path)
+            finally:
+                Path(out.name).unlink(missing_ok=True)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise BackupError("Cannot restore family membership privately.") from exc
+
+
 def put_back(fetched: Path, base: Path, repo: Path, address: Optional[str]) -> Dict:
     """The backup's files in this account, over the fresh install, then its settings moved to this place: home and
     local ports (each port once: two blocks may overlap); this place's own door, address, browser ports, setup files
@@ -1160,6 +1214,8 @@ def put_back(fetched: Path, base: Path, repo: Path, address: Optional[str]) -> D
     fresh_sealed = vault_keys.sealed(data_dir)
     came = info["roots"].get("data")
     backup_data = _inside(fetched, came) if came else None
+    if backup_data is not None:
+        _private_family_restore(fetched, backup_data)
 
     def own(dst: Path) -> bool:
         """This server's own: its bridge binaries (a backup from before 19/11 holds the dead place's), what the

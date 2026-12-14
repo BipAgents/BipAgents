@@ -348,10 +348,73 @@ pub fn mark_common(config: &Config, agent: &str) -> anyhow::Result<()> {
 /// The households a family agent is for: None for the whole family (the linked households, new ones included), else
 /// only those (Alex 12/11: « pour toute la famille ou seulement certains membres », chosen by its creator).
 pub fn members(config: &Config, agent: &str) -> Option<Vec<String>> {
-    match read(&state_path(config)).get("members").and_then(|m| m.get(agent)) {
-        Some(Value::Array(items)) => Some(items.iter().map(py::py_str).filter(|h| !h.is_empty()).collect()),
-        _ => None,
+    let data = read(&state_path(config));
+    if !owns_in(&data).iter().any(|a| a == agent) {
+        return Some(Vec::new());
     }
+    members_in(&data, agent)
+}
+
+fn members_in(data: &Dict, agent: &str) -> Option<Vec<String>> {
+    // The marker is authoritative even if another writer left an old members list beside it.
+    if review_pending(data, agent) {
+        return Some(Vec::new());
+    }
+    match data.get("members") {
+        None => None,
+        Some(Value::Object(all)) => match all.get(agent) {
+            None => None,
+            Some(Value::Array(items)) => Some(items.iter().filter_map(Value::as_str)
+                .filter(|id| !id.is_empty()).map(str::to_owned).collect()),
+            Some(_) => Some(Vec::new()),
+        },
+        Some(_) => Some(Vec::new()),
+    }
+}
+
+fn review_pending(data: &Dict, agent: &str) -> bool {
+    data.get("members_review").is_some_and(|reviews| reviews.as_object().is_none_or(|all| all.contains_key(agent)))
+}
+
+fn review_id<'a>(data: &'a Dict, agent: &str) -> Option<&'a str> {
+    data.get("members_review")?.get(agent)?.as_str().filter(|id| {
+        id.len() == 32 && id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    })
+}
+
+/// Check and consume the owner's response under the same lock as the membership write.
+/// No stale form, automatic settings update or second confirmation can release a pending review.
+fn set_members(config: &Config, agent: &str, body: &Dict, chosen: Option<&[String]>) -> Result<bool, HttpError> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = state_path(config);
+    let mut data = load(&path);
+    if !owns_in(&data).iter().any(|a| a == agent) {
+        return Err(HttpError::new(409, "family agent unavailable"));
+    }
+    let pending = review_pending(&data, agent);
+    if pending {
+        let expected = review_id(&data, agent);
+        if expected.is_none() || body.get("members_review").and_then(Value::as_str) != expected || chosen.is_none() {
+            return Err(HttpError::new(409, "confirm the members of this restored family agent"));
+        }
+        let explicit = body.get("members").and_then(Value::as_array);
+        if !explicit.is_some_and(|ids| ids.iter().all(Value::is_string)) {
+            return Err(HttpError::new(422, "choose each member explicitly"));
+        }
+        object_mut(&mut data, "members_review").shift_remove(agent);
+    } else if body.contains_key("members_review") {
+        return Err(HttpError::new(409, "family membership review has changed"));
+    }
+    match chosen {
+        Some(list) => {
+            object_mut(&mut data, "members").insert(agent.to_owned(), json!(list));
+        }
+        None => {
+            object_mut(&mut data, "members").shift_remove(agent);
+        }
+    }
+    save(&path, &data).map_err(|_| HttpError::new(500, "family membership not saved"))?;
+    Ok(pending)
 }
 
 /// The agent deleted (or its creation failed): it is no family agent here any more. The family Carnet is kept (a new
@@ -374,7 +437,7 @@ pub fn forget(config: &Config, agent: &str) {
             }
         }
         data.insert("agents".into(), json!(rest));
-        for key in ["since", "members", "common"] {
+        for key in ["since", "members", "common", "members_review"] {
             object_mut(data, key).shift_remove(agent);
         }
     });
@@ -1182,11 +1245,15 @@ fn own_view(config: &Config, agent: &AgentConfig) -> Value {
     let data = read(&state_path(config));
     let since = data.get("since").and_then(|s| s.get(&agent.name)).cloned();
     let created = since.or_else(|| data.get("created").cloned()).unwrap_or(json!(0));
-    let chosen = members(config, &agent.name);
+    let chosen = members_in(&data, &agent.name);
     let linked = linked_members(config, chosen.as_deref());
-    json!({"id": agent.name, "agent": agent.name, "name": agent.display_name, "category": agent.category,
+    let mut view = json!({"id": agent.name, "agent": agent.name, "name": agent.display_name, "category": agent.category,
            "color": agent.color, "mine": true, "owner": "", "new": false, "since": created,
-           "everyone": chosen.is_none(), "members": linked})
+           "everyone": chosen.is_none(), "members": linked});
+    if let Some(review) = review_id(&data, &agent.name) {
+        view["members_review"] = json!(review);
+    }
+    view
 }
 
 fn member_view(id: &str, entry: &Value) -> Value {
@@ -1289,11 +1356,18 @@ pub fn deleted(state: &AppState, agent: &AgentConfig) {
 /// Tells the linked households the family's agent is there (their apps show it at once), or gone: its members that
 /// it is there, the others (left out by its creator) that it is not, or no longer.
 async fn tell_all(state: &AppState, agent: &AgentConfig, shared: bool) {
+    tell_households(state, agent, shared, false).await;
+}
+
+async fn tell_households(state: &AppState, agent: &AgentConfig, shared: bool, confirmed_only: bool) {
     let config = state.config();
     let inside = crate::agent_shares::shared_with(&config, &agent.name);
     for h in households(&config).public() {
         let household = h.get("id").map(py::py_str).unwrap_or_default();
         let shared = shared && inside.contains(&household);
+        if confirmed_only && !shared {
+            continue; // Do not announce a restored agent to a household its owner did not select.
+        }
         let Some(entry) = state.households.get(&household) else { continue };
         let url = crate::family_relay::reach_url(&entry);
         let key = entry.get("key_out").map(py::py_str).unwrap_or_default();
@@ -1477,14 +1551,7 @@ async fn put_members(
     }
     let chosen = chosen_members(&config, body.get("members"))?;
     let before = crate::agent_shares::shared_with(&config, &agent.name);
-    update(&state_path(&config), |data| match &chosen {
-        Some(list) => {
-            object_mut(data, "members").insert(agent.name.clone(), json!(list));
-        }
-        None => {
-            object_mut(data, "members").shift_remove(&agent.name);
-        }
-    })?;
+    let reviewed = set_members(&config, &agent.name, &body, chosen.as_deref())?;
     let config = state.config();
     let after = crate::agent_shares::shared_with(&config, &agent.name);
     let gone: Vec<String> = before.iter().filter(|h| !after.contains(h)).cloned().collect();
@@ -1493,7 +1560,7 @@ async fn put_members(
         // their kept searches in the family Carnet, when they are in none of its agents now (review 1 of S6, R3)
         crate::family_carnet::prune_kept(&config);
     }
-    tell_all(&state, &agent, true).await;
+    tell_households(&state, &agent, true, reviewed).await;
     tracing::info!(agent = %agent.name, everyone = chosen.is_none(), members = after.len(), "family agent: its members changed");
     Ok(web::ok(own_view(&config, &agent)))
 }
