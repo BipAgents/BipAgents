@@ -21,6 +21,10 @@ def owner_views(a):
     return {entry["id"]: entry for entry in view.json()["agents"]}
 
 
+def edit(a, members):
+    return {"members": members, "members_version": owner_views(a)["famille"]["members_version"]}
+
+
 def linked(a, guest, path="files"):
     key = json.loads((guest.data / "households.json").read_text())["households"]["alex"]["key_out"]
     return httpx.get(f"{a.url}/family/s/famille/{path}", headers={"Authorization": f"Bearer {key}"}, timeout=30)
@@ -93,7 +97,18 @@ def test_each_agent_needs_its_own_choice_and_an_empty_list_keeps_everyone_out(br
     assert not private.json()["everyone"] and not any(m["in"] for m in private.json()["members"])
     pending(owner_views(a)["budget"], SECOND)
     assert linked(a, b).status_code == linked(a, c).status_code == 404
-    assert a.put(MEMBERS, headers=AUTH, json={"members": ["paul"]}).status_code == 200
+    stale = edit(a, None)
+    assert stale["members_version"] == private.json()["members_version"]
+    for change in ({"members": None}, {"members": ["marie"]}, {"members": None, "members_version": SECOND}):
+        assert a.put(MEMBERS, headers=AUTH, json=change).status_code == 409
+        assert linked(a, b).status_code == linked(a, c).status_code == 404
+    assert a.put(MEMBERS, headers=AUTH, json=edit(a, ["paul"])).status_code == 200
+    a.stop()
+    a.start()
+    assert a.put(MEMBERS, headers=AUTH, json=stale).status_code == 409
+    assert linked(a, b).status_code == 404 and linked(a, c).status_code == 200
+    assert a.put(MEMBERS, headers=AUTH, json=edit(a, None)).status_code == 200
+    assert linked(a, b).status_code == 200
     pending(owner_views(a)["budget"], SECOND)
 
 
@@ -193,14 +208,14 @@ def test_restored_author_content_is_private_even_after_another_member_is_confirm
         assert "old-link" not in result.text and "restored_author" not in result.text
         return [x["q"] for x in result.json()["kept"]]
     assert guest() == []
-    assert a.put(MEMBERS, headers=AUTH, json={"members": ["paul", "marie"]}).status_code == 200
+    assert a.put(MEMBERS, headers=AUTH, json=edit(a, ["paul", "marie"])).status_code == 200
     assert guest() == ["private-search"]
     assert "private_after_restore" not in listed(a, "/v1/agents/famille/shared-files")[0]
     assert "private_after_restore" not in linked(a, b).json()["files"][0]
     assert linked(a, b, "files/" + key).content == FILE
     assert "example.pdf" in text_of(call(a, tool, {}))
     assert "Demo" in text_of(call(a, tool, {"path": "/famille/" + name}))
-    assert a.put(MEMBERS, headers=AUTH, json={"members": ["marie"]}).status_code == 200
+    assert a.put(MEMBERS, headers=AUTH, json=edit(a, ["marie"])).status_code == 200
     assert linked(a, b, "files/" + key).status_code == 404
     assert guest() == []
     assert [k["q"] for k in a.get(endpoint, headers=AUTH).json()["private_kept"]] == ["old-link"]
@@ -232,14 +247,14 @@ def test_private_searches_take_no_shared_slots_or_priority_over_new_choices(brid
         assert added.status_code == 200 and "private_kept" not in added.json()
     assert b.post(endpoint, headers=AUTH, json={"q": "septième"}).status_code == 409
     choose = {"members": ["marie", "paul"]}
-    assert a.put(MEMBERS, headers=AUTH, json=choose).status_code == 200
+    assert a.put(MEMBERS, headers=AUTH, json=edit(a, choose["members"])).status_code == 200
     current = read(b)["kept"]
     assert [r["q"] for r in current] == words
     assert len(read(a)["private_kept"]) == 6
     assert b.delete(endpoint, headers=AUTH, params={"id": current[-1]["id"]}).status_code == 200
     assert len(read(b)["kept"]) == 5
     # A fresh owner action is required, never a relative's deletion alone.
-    assert a.put(MEMBERS, headers=AUTH, json=choose).status_code == 200
+    assert a.put(MEMBERS, headers=AUTH, json=edit(a, choose["members"])).status_code == 200
     found = read(b)
     assert [r["q"] for r in found["kept"]] == words[:-1] + ["jardin"]
     assert "private_kept" not in found and "restored_author" not in json.dumps(found)

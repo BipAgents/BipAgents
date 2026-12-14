@@ -377,7 +377,11 @@ fn review_pending(data: &Dict, agent: &str) -> bool {
 }
 
 fn review_id<'a>(data: &'a Dict, agent: &str) -> Option<&'a str> {
-    data.get("members_review")?.get(agent)?.as_str().filter(|id| {
+    member_stamp(data, "members_review", agent)
+}
+
+fn member_stamp<'a>(data: &'a Dict, field: &str, agent: &str) -> Option<&'a str> {
+    data.get(field)?.get(agent)?.as_str().filter(|id| {
         id.len() == 32 && id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
     })
 }
@@ -448,6 +452,18 @@ fn set_members(config: &Config, agent: &str, body: &Dict, chosen: Option<&[Strin
         return Err(HttpError::new(409, "family agent unavailable"));
     }
     let pending = review_pending(&data, agent);
+    // A settings form can outlive a restore, even after another phone has
+    // confirmed the new selection. Bind every later edit to what was read.
+    let versioned = data.get("members_version")
+        .is_some_and(|v| v.as_object().is_none_or(|all| all.contains_key(agent)));
+    if versioned && !pending {
+        let version = member_stamp(&data, "members_version", agent);
+        if version.is_none() || version != body.get("members_version").and_then(Value::as_str) {
+            return Err(HttpError::new(409, "refresh family membership before editing"));
+        }
+    } else if body.contains_key("members_version") {
+        return Err(HttpError::new(409, "family membership has changed"));
+    }
     if pending {
         let expected = review_id(&data, agent);
         if expected.is_none() || body.get("members_review").and_then(Value::as_str) != expected || chosen.is_none() {
@@ -460,6 +476,9 @@ fn set_members(config: &Config, agent: &str, body: &Dict, chosen: Option<&[Strin
         object_mut(&mut data, "members_review").shift_remove(agent);
     } else if body.contains_key("members_review") {
         return Err(HttpError::new(409, "family membership review has changed"));
+    }
+    if pending || versioned {
+        object_mut(&mut data, "members_version").insert(agent.to_owned(), json!(py::token_hex(16)));
     }
     match chosen {
         Some(list) => {
@@ -497,7 +516,7 @@ pub fn forget(config: &Config, agent: &str) {
             }
         }
         data.insert("agents".into(), json!(rest));
-        for key in ["since", "members", "common", "members_review"] {
+        for key in ["since", "members", "common", "members_review", "members_version"] {
             object_mut(data, key).shift_remove(agent);
         }
     });
@@ -1335,6 +1354,8 @@ fn own_view(config: &Config, agent: &AgentConfig) -> Value {
            "everyone": chosen.is_none(), "members": linked});
     if let Some(review) = review_id(&data, &agent.name) {
         view["members_review"] = json!(review);
+    } else if let Some(version) = member_stamp(&data, "members_version", &agent.name) {
+        view["members_version"] = json!(version);
     }
     view
 }

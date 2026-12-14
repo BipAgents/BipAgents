@@ -14,6 +14,8 @@ def check_state(path):
     assert state["members"] == {"famille": [], "budget": [], "alone": []}
     reviews = state["members_review"]
     assert set(reviews) == {"famille", "budget"}
+    assert set(state["members_version"]) == {"alone"}
+    assert re.fullmatch("[0-9a-f]{32}", state["members_version"]["alone"])
     assert len(set(reviews.values())) == 2
     assert all(re.fullmatch("[0-9a-f]{32}", value) for value in reviews.values())
     assert state["common"] == {"famille": 10, "budget": 42}
@@ -233,3 +235,15 @@ def test_family_notebook_is_content_not_a_setting(tmp_path):
         path.write_text('{"q":"/home/previous/project"}')
     assert list(moving.settings_files([tmp_path])) == [settings]
     assert list(moving.settings_files([book, settings])) == [settings]
+
+
+def test_a_private_agent_never_reuses_a_pre_restore_edit_version(tmp_path):
+    path = tmp_path / "family-agent.json"
+    old = "a0" * 16
+    path.write_text(json.dumps({"agent": "famille", "members": {"famille": []}, "members_version": {"famille": old}}))
+    for _ in range(2):
+        backup._private_family_restore(tmp_path, tmp_path)
+        data = json.loads(path.read_text())
+        assert data["members"] == {"famille": []} and "members_review" not in data
+        assert data["members_version"]["famille"] != old
+        old = data["members_version"]["famille"]

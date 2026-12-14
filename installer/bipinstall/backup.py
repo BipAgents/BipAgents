@@ -1223,6 +1223,8 @@ def _private_family_restore(fetched: Path, data: Path) -> None:
             if members.get(agent) != [] or agent in pending:
                 review[agent] = secrets.token_hex(16)
             members[agent] = []  # Explicitly private, including on an older bridge. Missing means all.
+        # Renew even an already private choice. Old screens must not widen it.
+        state["members_version"] = {a: secrets.token_hex(16) for a in agents if a not in review}
         if review:
             state["members_review"] = review
         else:
