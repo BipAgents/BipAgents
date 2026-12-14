@@ -681,9 +681,12 @@ impl Pipeline {
             if turn.kind != Kind::Routine || session != expected {
                 return Err(NotRun::Gone);
             }
-            clock.ok_or(NotRun::Gone)?.commit(self, agent, r, None).await
+            let clock = clock.ok_or(NotRun::Gone)?;
+            clock.commit(self, agent, r, None).await
                 .map_err(|e| NotRun::Refused(HermesError::Decode(e.to_string())))?;
-            self.hermes.start_run_with(agent, &text, &session, None, turn.options.clone()).await
+            self.hermes.start_compat_routine(
+                agent, &text, &session, turn.options.clone(), &clock.dispatch_uncertain,
+            ).await
         } else if let Some(Reservation::Delivery(key)) = reservation {
             let run = lab_delivery::bind(self, agent, key, &session).await
                 .map_err(|e| NotRun::Refused(HermesError::Decode(e.to_string())))?;

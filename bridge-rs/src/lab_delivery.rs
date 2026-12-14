@@ -912,6 +912,7 @@ pub(crate) struct ClockStart {
     via: routines::Via,
     generation: i64,
     confirmed: std::sync::Arc<std::sync::OnceLock<(f64, Option<f64>)>>,
+    pub(crate) dispatch_uncertain: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     pub(crate) fail_folder_sync: bool,
 }
@@ -919,7 +920,7 @@ pub(crate) struct ClockStart {
 impl ClockStart {
     pub(crate) fn new(via: routines::Via, generation: i64) -> Self {
         Self {
-            via, generation, confirmed: Default::default(),
+            via, generation, confirmed: Default::default(), dispatch_uncertain: Default::default(),
             #[cfg(test)]
             fail_folder_sync: false,
         }

@@ -2194,7 +2194,8 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
                     // request, a lost response must never produce a second POST.
                     if let (None, Some(generation)) = (protocol, clock_generation) {
                         let stamp = DispatchStamp { via, times, generation };
-                        dispatch_failed(state, &pipeline, &agent, &r, stamp, why).await;
+                        let refused = confirmed_refusal(clock, why);
+                        dispatch_failed(state, &pipeline, &agent, &r, stamp, refused).await;
                     }
                     return;
                 }
@@ -2469,14 +2470,19 @@ struct DispatchStamp {
     generation: i64,
 }
 
-// Only an explicit refusal is counted as a failure. A busy session is
-// distinguishable from a conflict on an already accepted request.
+fn confirmed_refusal(clock: &lab_delivery::ClockStart, why: &crate::background_turn::NotRun) -> bool {
+    !clock.dispatch_uncertain.load(std::sync::atomic::Ordering::Relaxed) && dispatch_refused(why)
+}
+
+// A connection failure before submission or an explicit refusal counts.
+// A busy session is distinguishable from a conflict on an already accepted request.
 fn dispatch_refused(why: &crate::background_turn::NotRun) -> bool {
     use crate::background_turn::NotRun;
     use crate::hermes::HermesError;
     match why {
         NotRun::Gone | NotRun::Busy
         | NotRun::Refused(HermesError::Http { status: 400 | 401 | 403 | 422 | 423 | 429, .. }) => true,
+        NotRun::Refused(HermesError::Transport(error)) => error.is_connect() && !error.is_timeout(),
         NotRun::Refused(HermesError::Http { status: 409, body }) => body.starts_with("session_busy:"),
         _ => false,
     }
@@ -2521,7 +2527,7 @@ fn settle_dispatch(
 
 async fn dispatch_failed(
     state: &AppState, pipeline: &Pipeline, agent: &AgentConfig, r: &Routine, stamp: DispatchStamp,
-    why: &crate::background_turn::NotRun,
+    refused: bool,
 ) {
     use crate::threads::lab;
     if !lab::automation::after_pause(&state.store).await
@@ -2534,12 +2540,11 @@ async fn dispatch_failed(
     if config.agent(Some(&r.agent)) != Some(agent) {
         return;
     }
-    let refused = dispatch_refused(why);
     let Ok(Some((saved, replaced))) = settle_dispatch(&config, r, stamp, refused) else { return };
     if let Some(old) = replaced {
         crate::task_frame::withdraw(&config, &old);
     }
-    if saved.muted || lab::writable(&state.store).await.ok() != Some(stamp.generation)
+    if lab::writable(&state.store).await.ok() != Some(stamp.generation)
         || state.config().agent(Some(&r.agent)) != Some(agent)
         || get(&config, &r.id).as_ref() != Some(&saved)
     {
@@ -2551,6 +2556,11 @@ async fn dispatch_failed(
         let line = crate::task_frame::fix_title(&lang, crate::task_frame::Task::Routine, &who, &flat(&r.name, NAME_MAX));
         let run = format!("{}{}", crate::task_frame::RUN_PREFIX, fix.id);
         crate::task_frame::raise(state, agent, &run, &line, true).await;
+        return;
+    }
+    // A repair card requires a decision even for a muted routine. Only
+    // ordinary end-of-run notices follow the notification preference.
+    if saved.muted {
         return;
     }
     let text = if refused {
@@ -4235,6 +4245,21 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
         }
         assert!(!dispatch_refused(&NotRun::Refused(HermesError::ReadTimeout)));
         assert!(!dispatch_refused(&NotRun::Refused(HermesError::Decode("bad reply".into()))));
+    }
+
+    #[test]
+    fn compatibility_lost_reply_outweighs_a_later_rejection_for_this_turn_only() {
+        use crate::background_turn::NotRun;
+        use crate::hermes::HermesError;
+        let clock = lab_delivery::ClockStart::new(Via::Schedule, 1);
+        let waiter = clock.clone();
+        let other = lab_delivery::ClockStart::new(Via::Schedule, 1);
+        assert!(confirmed_refusal(&waiter, &NotRun::Gone));
+        clock.dispatch_uncertain.store(true, std::sync::atomic::Ordering::Relaxed);
+        for why in [NotRun::Gone, NotRun::Refused(HermesError::http(429, "")), NotRun::Busy] {
+            assert!(!confirmed_refusal(&waiter, &why));
+            assert!(confirmed_refusal(&other, &why));
+        }
     }
 
     #[test]

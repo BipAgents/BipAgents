@@ -627,6 +627,21 @@ pub fn with_closed_delegation(config: &crate::config::Config, agent: &AgentConfi
     Some(Value::Object(options))
 }
 
+enum RunOrigin<'a> {
+    Ordinary,
+    Guest(&'a [String]),
+    // Shared only with the waiter of this automatic compatibility turn.
+    Routine(&'a std::sync::atomic::AtomicBool),
+}
+
+impl RunOrigin<'_> {
+    fn mark_uncertain(&self) {
+        if let Self::Routine(flag) = self {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct HermesClient {
     pub client: reqwest::Client,
@@ -1313,7 +1328,7 @@ impl HermesClient {
         instructions: Option<&str>,
         model_options: Option<Value>,
     ) -> Result<String, HermesError> {
-        self.start_run_body(agent, Value::String(text.to_string()), session_id, instructions, model_options, None).await
+        self.start_run_body(agent, Value::String(text.to_string()), session_id, instructions, model_options, RunOrigin::Ordinary).await
     }
 
     /// [`Self::start_run`] with an `input` as Hermes takes it: a string, or a list of messages (photos: one user message
@@ -1327,7 +1342,7 @@ impl HermesClient {
         instructions: Option<&str>,
         model_options: Option<Value>,
     ) -> Result<String, HermesError> {
-        self.start_run_body(agent, input, session_id, instructions, model_options, None).await
+        self.start_run_body(agent, input, session_id, instructions, model_options, RunOrigin::Ordinary).await
     }
 
     pub(crate) async fn start_request(
@@ -1372,7 +1387,18 @@ impl HermesClient {
         instructions: Option<&str>,
         tools: &[String],
     ) -> Result<String, HermesError> {
-        self.start_run_body(agent, input, session_id, instructions, None, Some(tools)).await
+        self.start_run_body(agent, input, session_id, instructions, None, RunOrigin::Guest(tools)).await
+    }
+
+    pub(crate) async fn start_compat_routine(
+        &self,
+        agent: &AgentConfig,
+        text: &str,
+        session_id: &str,
+        model_options: Option<Value>,
+        uncertain: &std::sync::atomic::AtomicBool,
+    ) -> Result<String, HermesError> {
+        self.start_run_body(agent, Value::String(text.to_owned()), session_id, None, model_options, RunOrigin::Routine(uncertain)).await
     }
 
     async fn start_run_body(
@@ -1382,8 +1408,12 @@ impl HermesClient {
         session_id: &str,
         instructions: Option<&str>,
         model_options: Option<Value>,
-        guest_tools: Option<&[String]>,
+        origin: RunOrigin<'_>,
     ) -> Result<String, HermesError> {
+        let guest_tools = match &origin {
+            RunOrigin::Guest(tools) => Some(*tools),
+            _ => None,
+        };
         if let Some(rt) = self.rust_for(agent) {
             let opts = self.turn_options(agent, model_options);
             let gt = guest_tools.map(guest_turn);
@@ -1424,13 +1454,22 @@ impl HermesClient {
                 .send()
                 .await;
             let wait = match sent {
-                // refused outright: Hermes is down, nothing reached it
-                Err(exc) if exc.is_connect() || attempt >= START_ATTEMPTS => return Err(exc.into()),
+                Err(exc) if exc.is_connect() || attempt >= START_ATTEMPTS => {
+                    // A connection error at another URL after redirection
+                    // says nothing about the initial POST.
+                    if exc.is_connect() && exc.url().map(|u| u.as_str()) != Some(url.as_str()) {
+                        origin.mark_uncertain();
+                    }
+                    return Err(exc.into());
+                }
                 Err(exc) => {
                     tracing::info!(agent = %agent.name, error = httpx_error_name(&exc), "run start lost, tried again");
                     1.0
                 }
                 Ok(resp) => {
+                    if resp.url().as_str() != url.as_str() {
+                        origin.mark_uncertain();
+                    }
                     let status = resp.status().as_u16();
                     let retry = retry_after(status, resp.headers());
                     let queued = admission_queued(status, resp.headers());
@@ -1470,6 +1509,10 @@ impl HermesClient {
                     }
                 }
             };
+            // Only a lost reply or retryable 503 reaches this point.
+            // A later rejection cannot rule out an earlier admission.
+            // Explicit busy and stale-epoch refusals continue above.
+            origin.mark_uncertain();
             attempt += 1;
             tokio::time::sleep(Duration::from_secs_f64(wait)).await;
         };
