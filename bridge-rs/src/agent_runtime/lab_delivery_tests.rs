@@ -1907,3 +1907,55 @@ async fn routine_clock_native_start_requires_proof() {
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "requires the isolated lab bridge"]
+async fn replaced_generation_releases_routine_attempt() {
+    use crate::{background_turn::lab_delivery, routines};
+    let ReportFixture { place, script, pipe, store, threads: _threads, r, session, thread, generation } =
+        scripted_report(vec![finish_call(), finish_call()], false, false).await;
+    let cfg = place.config.get();
+    let db = rusqlite::Connection::open(place.db.path()).unwrap();
+    // Interrupt the model call before completion.
+    db.execute_batch(
+        "CREATE TRIGGER cut BEFORE UPDATE OF display_kind ON messages
+        BEGIN SELECT RAISE(ABORT,'cut before completion'); END",
+    )
+    .unwrap();
+    let ran = routines::run_report(&pipe, &place.agent, &r, &thread, &session, Some(generation)).await.unwrap();
+    assert_eq!(routines::load(&cfg).attempts[&r.id].run, ran.run_id);
+    db.execute_batch("DROP TRIGGER cut").unwrap();
+    // Repair advances both databases to the next generation.
+    let next = generation + 1;
+    store.run(&format!("UPDATE lab_migration SET generation={next}, phase='active'"), vec![]).await.unwrap();
+    let has_table: bool = db
+        .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lab_migration')", [], |x| {
+            x.get(0)
+        })
+        .unwrap();
+    if has_table {
+        db.execute(&format!("UPDATE lab_migration SET generation={next}, phase='active'"), []).unwrap();
+    } else {
+        db.execute_batch(&format!(
+            "CREATE TABLE lab_migration(singleton INTEGER PRIMARY KEY, phase TEXT NOT NULL, generation INTEGER NOT NULL,
+             dirty INTEGER NOT NULL DEFAULT 0); INSERT INTO lab_migration VALUES(1,'active',{next},0)"))
+            .unwrap();
+    }
+    // Make the next occurrence due.
+    let state = crate::app::AppState(Arc::new(crate::app::Services::new((*cfg).clone()).unwrap()));
+    crate::threads::threads_of(&state);
+    routines::update(&cfg, &r.id, |x| {
+        x.next_run = Some(crate::py::time_time() - 300.0);
+        Ok(())
+    })
+    .unwrap();
+    for _ in 0..3 {
+        // Recover before dispatch, just like the scheduler.
+        let _ = lab_delivery::recover_routine(&pipe, &place.agent, &r.id).await;
+        routines::fire_via(&state, &r.id, routines::Via::Schedule).await;
+    }
+    let book = routines::load(&cfg);
+    assert!(!book.attempts.contains_key(&r.id), "stale attempt from generation {generation}");
+    assert_eq!(script.requests.lock().unwrap().len(), 2, "the next occurrence did not run");
+    state.stop().await;
+}
