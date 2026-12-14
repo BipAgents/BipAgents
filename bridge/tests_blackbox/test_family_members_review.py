@@ -117,3 +117,29 @@ def test_a_room_and_the_family_notebook_follow_the_same_explicit_choice(bridges,
     assert access(c) == (200, 422)
     assert access(b) == (404, 404)
     assert not fakes.hermes.started
+
+
+def test_invalid_confirmation_is_renewed_for_the_owner_without_opening_access(bridges, fakes):
+    a, b, c = several_agents(bridges, fakes)
+    path = a.state_dir / "family-agent.json"
+    for broken in ({"famille": "expired", "budget": SECOND}, "damaged"):
+        a.stop()
+        path.write_text(json.dumps({"agent": "famille", "agents": ["famille", "budget"],
+                                    "members_review": broken, "members": {"famille": ["marie"]}}))
+        a.start()
+        assert linked(a, b).status_code == 404
+        assert a.put(MEMBERS, headers=AUTH, json={"members": ["marie"], "members_review": "expired"}).status_code == 409
+        views = owner_views(a)
+        key = views["famille"]["members_review"]
+        other = views["budget"]["members_review"]
+        assert len(key) == 32 and key != other
+        if isinstance(broken, dict):
+            assert other == SECOND
+        pending(views["famille"], key)
+        pending(views["budget"], other)
+        a.stop()
+        a.start()
+        pending(owner_views(a)["famille"], key)
+        assert a.put(MEMBERS, headers=AUTH, json={"members": [], "members_review": key}).status_code == 200
+        assert linked(a, b).status_code == linked(a, c).status_code == 404
+        pending(owner_views(a)["budget"], other)

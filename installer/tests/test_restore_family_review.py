@@ -149,3 +149,15 @@ def test_plain_restore_uses_the_folder_of_the_bridge_database(tmp_path, monkeypa
     assert str(new / folder / "bridge.db") in (new / backup.CONFIG_DIR / "bridge.toml").read_text()
     assert (new / "data/family-agent.json").read_bytes() == decoy.read_bytes()
     assert json.loads((old / folder / "family-agent.json").read_text()) == original
+
+
+def test_empty_legacy_first_agent_does_not_hide_a_second_agent(tmp_path):
+    path = tmp_path / "family-agent.json"
+    path.write_text('{"agent":"","agents":["","budget"]}')
+    backup._private_family_restore(tmp_path, tmp_path)
+    state = json.loads(path.read_text())
+    assert state["members"] == {"budget": []}
+    assert set(state["members_review"]) == {"budget"}
+    path.write_text('{"agent":""}')
+    backup._private_family_restore(tmp_path, tmp_path)
+    assert path.read_text() == '{"agent":""}'

@@ -1196,6 +1196,8 @@ def _private_family_restore(fetched: Path, data: Path) -> None:
         agents = list(state.get("agents", []))
         if "agent" in state:  # Older states named only the first agent.
             agents.append(state["agent"])
+        # As in the bridge's owns_in, a legacy empty name is not an owned agent.
+        agents = [a for a in agents if a != ""]
         if not agents:
             return  # A reader's cache or a pending handover, no family agent owned here.
         if not all(isinstance(a, str) and a.strip() for a in agents):

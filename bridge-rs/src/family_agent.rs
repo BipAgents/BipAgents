@@ -1241,8 +1241,31 @@ pub async fn refresh(state: &AppState, force: bool) {
 
 // -- the views --------------------------------------------------------------------------------------------------------
 
+/// The owner can still review a private agent after a damaged confirmation value. With a
+/// malformed map all agents were closed, so repair all of them before changing the map's shape.
+fn owner_state(config: &Config) -> Dict {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = state_path(config);
+    let mut data = load(&path);
+    let damaged: Vec<_> = owns_in(&data).into_iter()
+        .filter(|id| review_pending(&data, id) && review_id(&data, id).is_none())
+        .collect();
+    if damaged.is_empty() {
+        return data;
+    }
+    for id in damaged {
+        object_mut(&mut data, "members").insert(id.clone(), json!([]));
+        object_mut(&mut data, "members_review").insert(id, json!(py::token_hex(16)));
+    }
+    if save(&path, &data).is_err() {
+        tracing::warn!("family agent: could not renew membership review");
+        return load(&path);
+    }
+    data
+}
+
 fn own_view(config: &Config, agent: &AgentConfig) -> Value {
-    let data = read(&state_path(config));
+    let data = owner_state(config);
     let since = data.get("since").and_then(|s| s.get(&agent.name)).cloned();
     let created = since.or_else(|| data.get("created").cloned()).unwrap_or(json!(0));
     let chosen = members_in(&data, &agent.name);
