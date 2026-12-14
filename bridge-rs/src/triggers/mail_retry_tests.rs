@@ -172,7 +172,9 @@ fn session_error_cannot_restore_over_pause_switch_or_revocation_during_plan_outa
         let (dir, c, _p, t) = accepted();
         let prior = take(&c, &t);
         let boxes = crate::mailbox::of(&c);
-        fs::write(dir.path().join("plans.json"), "{").unwrap();
+        let plan = dir.path().join("plans.json");
+        let original = fs::read(&plan).unwrap();
+        fs::write(&plan, "{").unwrap();
         match case {
             "pause" => {
                 update(&c, &t.id, &Fields { enabled: Some(false), ..Default::default() }).unwrap();
@@ -182,10 +184,30 @@ fn session_error_cannot_restore_over_pause_switch_or_revocation_during_plan_outa
                     {"id":"a","agents":["vie"]}, {"id":"b","agents":["vie"]}
                 ])).unwrap();
                 boxes.write(&accounts).unwrap();
+                let held = raw(&c, &t);
+                let edit: Fields = serde_json::from_value(json!({"mail":{"account":"b"}})).unwrap();
+                assert!(update(&c, &t.id, &edit).unwrap_err().contains("pending messages"));
+                assert_eq!(raw(&c, &t), held);
+                // Only an explicit pause may discard a recoverable claim.
+                update(&c, &t.id, &Fields { enabled: Some(false), ..Default::default() }).unwrap();
                 for account in ["b", "a"] {
                     let edit: Fields = serde_json::from_value(json!({"mail":{"account":account}})).unwrap();
                     update(&c, &t.id, &edit).unwrap();
+                    let switched = raw(&c, &t);
+                    assert_eq!(switched.mail.as_ref().unwrap().account, account);
+                    assert!(!switched.enabled);
                 }
+                // Restore an active watch on A. A mere pause must not be
+                // the reason a stale session cannot return the old mail.
+                let on = Fields { enabled: Some(true), ..Default::default() };
+                assert!(update(&c, &t.id, &on).is_err());
+                fs::write(&plan, &original).unwrap();
+                let back = update(&c, &t.id, &on).unwrap();
+                assert!(active(&back));
+                assert_ne!(back.mail_epoch, prior.mail_epoch);
+                assert!(back.mail_claim.is_none() && back.pending.is_empty());
+                fs::write(&plan, "{").unwrap();
+                assert!(crate::plans::watch_ready(&c, &back).is_err());
             }
             "revoke" => boxes.write(&[]).unwrap(),
             _ => change(&c, |s| s.triggers.clear()),
