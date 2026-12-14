@@ -124,3 +124,28 @@ def test_planned_move_keeps_the_stopped_sources_members(tmp_path, monkeypatch):
     backup.settle(info, new, tmp_path / "checkout", "198.51.100.7", fresh)
     assert json.loads((new / "data/family-agent.json").read_text()) == original
     assert (new / ".hermes/.env").read_text() == "API_SERVER_PORT=8642\n"
+
+
+@pytest.mark.parametrize("folder", ["data/nested", "outbox"])
+def test_plain_restore_uses_the_folder_of_the_bridge_database(tmp_path, monkeypatch, folder):
+    monkeypatch.setattr(backup, "restic", Snapshot(tmp_path / "snapshot"))
+    monkeypatch.delenv("BIPAGENTS_SPACE_DIR", raising=False)
+    old = make_home(tmp_path, "old", 8673, 445, "203.0.113.5", 9620)
+    config = old / backup.CONFIG_DIR / "bridge.toml"
+    config.write_text(config.read_text() + f'\n[outbox]\ndb_path = "{old / folder}/bridge.db"\n')
+    (old / folder).mkdir()
+    original = sample(old / folder)
+    decoy = old / "data/family-agent.json"
+    decoy.write_text("not the bridge registry")
+    monkeypatch.setenv("HOME", str(old))
+    key = backup.configure(str(tmp_path / "repo"), "synthetic-old-seat-token")["password"]
+    backup.run(old, now=T)
+    new = make_home(tmp_path, "new", 8643, 443, "198.51.100.7", 9600)
+    (new / backup.CONFIG_DIR / "setup.json").write_text('{"pair": "demo"}')
+    monkeypatch.setenv("HOME", str(new))
+    backup.configure(str(tmp_path / "repo"), "synthetic-new-seat-token")
+    backup.put_back(backup.fetch(new, key), new, tmp_path / "checkout", "198.51.100.7")
+    check_state(new / folder / "family-agent.json")
+    assert str(new / folder / "bridge.db") in (new / backup.CONFIG_DIR / "bridge.toml").read_text()
+    assert (new / "data/family-agent.json").read_bytes() == decoy.read_bytes()
+    assert json.loads((old / folder / "family-agent.json").read_text()) == original

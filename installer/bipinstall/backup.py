@@ -1143,6 +1143,35 @@ def _restore_space_roots(base: Path, mount: Path, info: Dict, target, fetched: P
     return mapped
 
 
+def _family_restore_root(fetched: Path, info: Dict) -> Path:
+    """The bridge keeps family-agent.json beside its database. On unsealed installations
+    outbox.db_path may name a subfolder or another archived root instead of data_dir."""
+    from . import moving
+    roots = info["roots"]
+    try:
+        home = Path(info["source"]["home"])
+        config = _inside(fetched, roots["config"]) / "bridge.toml"
+        if config.is_symlink() or config.resolve() != fetched.resolve() / config.relative_to(fetched):
+            raise ValueError
+        outbox = moving.read_inventory(config, home).toml.get("outbox", {})
+        if "db_path" not in outbox:
+            return _inside(fetched, roots["data"])
+        db = outbox["db_path"]
+        if not isinstance(db, str):
+            raise ValueError
+        for prefix in ("~/", "$HOME/", "${HOME}/"):
+            if db.startswith(prefix):
+                db = str(home) + "/" + db[len(prefix):]
+                break
+        folder = Path(db).parent
+        if ("$" in db or not folder.is_absolute() or ".." in Path(db).parts or not Path(db).name
+                or not any(folder.is_relative_to(Path(root)) for root in roots.values())):
+            raise ValueError
+        return _inside(fetched, str(folder))
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+        raise BackupError("Cannot locate the family registry in this backup.") from exc
+
+
 def _private_family_restore(fetched: Path, data: Path) -> None:
     """Prepare only the disposable restore tree. No grant in a snapshot proves current membership.
     Never copy an old, permissive family-agent.json into the new place, even briefly. A planned
@@ -1214,8 +1243,7 @@ def put_back(fetched: Path, base: Path, repo: Path, address: Optional[str]) -> D
     fresh_sealed = vault_keys.sealed(data_dir)
     came = info["roots"].get("data")
     backup_data = _inside(fetched, came) if came else None
-    if backup_data is not None:
-        _private_family_restore(fetched, backup_data)
+    _private_family_restore(fetched, _family_restore_root(fetched, info))
 
     def own(dst: Path) -> bool:
         """This server's own: its bridge binaries (a backup from before 19/11 holds the dead place's), what the
