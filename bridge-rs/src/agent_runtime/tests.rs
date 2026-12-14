@@ -5841,7 +5841,7 @@ fn navigation_blocker_is_explained_once_even_on_rescue_and_handback() {
         handback::note("task", "Order", "", &["/bipagents/pages/test/p.html".into()]),
         loop_brake::rescue_input(&loop_brake::Over::PageReads, "fr"),
     ] {
-        for rule in ["one short sentence", "what is missing", "never guess", "do not repeat"] {
+        for rule in ["one short sentence", "what is missing", "never guess", "do not repeat", "20 words", "No recap"] {
             assert!(text.contains(rule), "{rule} missing from {text}");
         }
         assert!(!text.contains("propose one or two concrete ways"));

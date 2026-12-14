@@ -72,9 +72,11 @@ pub const LINKS_MAX: usize = 6;
 
 /// Shared by the native prompt, the brake and both kinds of task report. A finished run may still
 /// have failed to reach the person's goal.
-pub const BLOCKED_RULE: &str = "If you cannot finish, give just one short sentence in plain words in the person's \
-language explaining what blocked you and what is missing to continue. Use only observed facts, never guess a \
-cause or claim success, and do not repeat yourself or a notice the person already saw. No technical details.";
+pub const BLOCKED_RULE: &str = "When blocked, the entire reply is one short sentence (at most 20 words) in the \
+person's language. Say what blocked you and what is missing to continue, in everyday words. For example, only if \
+sign-in is required: « Le site demande que tu te connectes pour continuer. » No recap, list, heading, technical \
+detail or second sentence, even for partial results. Use observed facts only, never guess or claim success, and \
+do not repeat a notice the person already saw.";
 
 /// What the agent is told for its turn, inside the note (not as run instructions: those change the system prompt and
 /// the conversation's prompt cache with it). Since 04/12 (Alex on 1.2: « les rapports, que ça ne se mette pas dans un
