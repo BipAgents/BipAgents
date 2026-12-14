@@ -653,16 +653,27 @@ pub async fn sync(state: &AppState, id: &str, notify: bool) -> Result<Option<Val
     if status != 200 {
         return Err(refused(status, &remote));
     }
-    let epoch = remote["epoch"].as_i64().unwrap_or(1);
-    let mut first = share.get("sent").is_none();
+    let epoch = remote["epoch"]
+        .as_i64()
+        .filter(|e| *e > 0)
+        .ok_or_else(|| HttpError::new(502, "missing read share epoch"))?;
     if share["epoch"].as_i64() != Some(epoch) || content_key(&share).is_none() {
-        // a viewer was removed (or the first time): a new key, everything sent again under it
+        // A restored copy can predate a removal. Never replace items or consume actions
+        // under a different key from the one already held by the remaining phones.
+        let empty_epoch = remote["bytes"].as_i64() == Some(0)
+            && remote["viewers"].as_array().is_some_and(|all| all.iter().all(|v| v["keyed"].as_bool() == Some(false)));
+        if !empty_epoch || share["epoch"].as_i64().is_some_and(|local| local > epoch) {
+            return Err(HttpError::new(409, "read share key unavailable for this epoch"));
+        }
         share["epoch"] = json!(epoch);
         share["key"] = json!(STD.encode(random_bytes::<32>()));
-        share["sent"] = json!({});
-        share["photos"] = json!({}); // read again: sealed under the new key
-        first = true;
+        share.as_object_mut().expect("a share").remove("sent");
+        share["photos"] = json!({});
+        // The guichet can commit PUT /keys even if its reply never reaches us. A retry
+        // after restart must still have this exact key, and no items marked as sent.
+        put_share(&config, id, Some(share.clone())).map_err(|e| HttpError::new(500, e.to_string()))?;
     }
+    let first = share.get("sent").is_none();
     let key = content_key(&share).expect("just made");
     let secrets: HashMap<String, (String, Vec<u8>)> = share
         .get("invites")
@@ -992,7 +1003,13 @@ async fn create(State(state): State<AppState>, body: Bytes) -> ApiResult<Respons
         share["thread"] = json!(true);
         share.as_object_mut().expect("an object").remove("session");
     }
-    put_share(&config, &id, Some(share)).map_err(|e| HttpError::new(500, e.to_string()))?;
+    {
+        let _one = SYNCING.lock().await;
+        if share_of(&config, &id).is_some() {
+            return Err(HttpError::new(409, "this share already exists"));
+        }
+        put_share(&config, &id, Some(share)).map_err(|e| HttpError::new(500, e.to_string()))?;
+    }
     match sync(&state, &id, false).await {
         Ok(Some(share)) => Ok(web::ok(view(&share))),
         Ok(None) => Err(HttpError::new(404, "the guichet doesn't know this share")),
