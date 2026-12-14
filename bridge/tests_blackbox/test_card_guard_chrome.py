@@ -472,3 +472,21 @@ def test_only_the_final_payment_under_a_late_overlay_stays_blocked(shopping_brow
     }""")
     assert "pay_with_card" in browser.tool("click_element", selector="#next")
     assert browser.page("window.chosen") == []
+
+
+def test_inline_reactions_survive_screenshot_text_projection(shopping_browser):
+    browser = shopping_browser
+    shopping_page(browser, '<main><button>Continue for 12,40 €</button><div role="alert">Pick a date</div></main>')
+    # The agent's text-only route turns the image block into a placeholder.
+    text = browser.tool("take_screenshot")
+    assert "12,40 €" in text and "Pick a date" in text
+
+
+def test_only_the_final_payment_excludes_method_tabs(shopping_browser):
+    browser = shopping_browser
+    shopping_page(browser, '<button id="choice" role="tab">Payer par carte</button>'
+                           '<button id="choice2" aria-expanded="false">Pay by card</button>'
+                           '<button id="finish">Confirmer et payer 12,40 €</button>')
+    for item in ["#choice", "#choice2", "#finish"]:
+        browser.tool("click_element", selector=item)
+    assert browser.page("window.chosen") == ["choice", "choice2"]
