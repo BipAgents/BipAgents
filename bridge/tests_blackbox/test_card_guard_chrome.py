@@ -624,7 +624,7 @@ def test_inline_reactions_detect_sign_in_with_a_text_identity_field(shopping_bro
 
 def test_navigation_returns_a_short_summary_with_choices_and_prices(shopping_browser, tmp_path):
     browser = shopping_browser
-    page = ('<main><h1>Fares</h1>' + 'Long description ' * 350 +
+    page = ('<meta charset="utf-8"><main><h1>Fares</h1>' + 'Long description ' * 350 +
             '<label>Town<input id="town"></label><div role="alert">Pick a town</div>'
             '<section>12,40 € <button>Choose</button></section>'
             '<section>14,90 € <button>Choose</button></section></main>')

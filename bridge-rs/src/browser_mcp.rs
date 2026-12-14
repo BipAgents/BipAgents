@@ -2554,24 +2554,21 @@ pub const READABLE_CHARS: usize = 15_000;
 /// the site answers: under 0.18 s (the combination's), a checkout step answered in 300 ms came back as « the page stayed
 /// » with the old page's text (review 08/12).
 const AFTER_CLICK_QUIET: f64 = 0.4;
-/// Readable text budget for a single CDP `navigate` (about 1,200 tokens, with continuation hint for longer pages).
-pub const NAVIGATE_READABLE_CHARS: usize = 4_500;
-/// Readable text budget per page when `navigate` returns 2 pages in one call via `then_click` (~700 tokens/page).
-pub const COMPOUND_READABLE_CHARS: usize = 2_500;
+/// A short introduction alongside the current controls, prices and alerts.
+pub const NAVIGATE_READABLE_CHARS: usize = 1_000;
+/// Readable text budget per page when `navigate` returns 2 pages in one call via `then_click` before the final controls.
+pub const COMPOUND_READABLE_CHARS: usize = 800;
 /// Links and buttons listed after a page's text, at most.
 pub const READABLE_LINKS: usize = 40;
 
 /// Added to `navigate`'s description (nav-speed, 2/12): its answer carries the page's text.
-pub const NAVIGATE_GIVES_TEXT: &str = "Its answer ends with the loaded page's readable text (title, address, main \
-content, then its links and buttons), as get_page_content gives it: read the page there, no get_page_content right \
-after a navigate.";
+pub const NAVIGATE_GIVES_TEXT: &str = "Returns a short page summary with controls, prices and alerts. Use actions for known steps. Skip get_page_content after a navigate.";
 /// Added to `navigate`'s description (google-speed-wiki, 7/12): optional screenshot and follow-up click in one call.
 pub const NAVIGATE_COMPOUND: &str = "IMPORTANT — combine steps in one call: if the user also asks for a screenshot \
 of this page, pass screenshot=true; if the user also asks to click a named link or button on this page, pass \
 then_click=\"<visible text>\" (runs after the screenshot and returns both pages' readable text in this single call).";
 /// Added to `click_element`'s description (google-speed-wiki, 7/12): returns page text on navigation.
-pub const CLICK_GIVES_TEXT: &str = "Returns current controls and, on navigation, the page text \
-(as get_page_content gives it): no get_page_content needed after it. Pass text_match to click a visible link or \
+pub const CLICK_GIVES_TEXT: &str = "Returns current controls and a short summary on navigation. Skip get_page_content after it. Pass text_match to click a visible link or \
 button directly by its visible text, then_click=[\"<next button>\"] to chain a radio/option and its submit button in \
 ONE call (e.g. Guest Checkout then Continue), and screenshot=true if you also need a screenshot. When opening a page \
 with navigate and you already know the link/button text to click, pass then_click to navigate instead.";
@@ -2802,7 +2799,11 @@ a word, in place of `word`: {AROUND_A_WORD}]",
         .unwrap_or_default();
     if !links.is_empty() {
         out.push_str("\n\nLinks and buttons: ");
-        out.push_str(&links[..links.len().min(if limit < READABLE_CHARS { 12 } else { READABLE_LINKS })].join(" | "));
+        out.push_str(&links[..links.len().min(if limit < READABLE_CHARS { 4 } else { READABLE_LINKS })].join(" | "));
+    }
+    // The final control list gives labelled fields and buttons once. Keep the full page reader intact.
+    if limit < READABLE_CHARS {
+        return Some(out);
     }
     let fields: Vec<&str> = page
         .get("fields")
@@ -6279,7 +6280,7 @@ impl Proxy {
         let mut pending = inspect && self.cookie_pending(&instance).await;
         let mut answer = Box::pin(self.call_single(tool, params)).await?;
         let missed = answer.get("result").is_some_and(|r| r["content"][0]["text"] == MISSED_CONTROL);
-        let report_controls = action && (report || missed);
+        let report_controls = (action || tool == "navigate") && (report || missed);
         if (inspect || tool == "navigate" && self.devtools_port().is_some())
             && !self.host_held()
             && !self.in_flight_cancelled()

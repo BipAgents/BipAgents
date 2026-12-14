@@ -9,10 +9,16 @@
   // A sign-in link in the header is optional. Only report an actual, visible
   // credential step with its own heading and no way to continue as a guest.
   const main = modal || scope.querySelector('main,[role=main]') || scope;
-  const heading = [...main.querySelectorAll('h1,[role=heading],h2')].find(shown);
-  const title = clean(heading?.innerText);
+  const identity = [...main.querySelectorAll('input')].find(e => {
+    if (!shown(e)) return false;
+    if (e.matches('[type=email],[type=password],[autocomplete~=username],[autocomplete~=current-password]')) return true;
+    if (!['text','tel'].includes(e.type)) return false;
+    const hint = [e.labels?.[0]?.innerText,e.placeholder,e.getAttribute('aria-label'),e.inputMode].join(' ');
+    return /\b(?:e-?mail|identifiant|adresse électronique|téléphone|phone|mobile|username)\b/i.test(hint);
+  });
+  const title = clean([...main.querySelectorAll('h1,[role=heading],h2')].find(shown)?.innerText);
   const login = /^(?:connexion|connectez-vous|se connecter|identifiez-vous|sign in|log in|anmelden)(?: ou (?:creez|créez) un compte| pour continuer| to continue| or create (?:an )?account)?[.!]?$/i.test(title) &&
-    [...main.querySelectorAll('input[type=email],input[type=password],input[autocomplete=username],input[autocomplete=current-password]')].some(shown) &&
+    !!identity &&
     !/sans compte|sans (?:me |se |vous )?connecter|invit[ée]|as (?:a )?guest|without (?:an account|signing in)|als gast/i.test(scope.innerText);
   if (!includeControls) return {login, text:''};
   const money = /(?:\d[.,]\d\d\s*(?:[€$£]|EUR|USD|GBP)|[€$£]\s*\d)/i;
@@ -37,6 +43,7 @@
     const field = e.matches('input,textarea,select,[role=combobox]');
     const option = e.matches('[role=option],[role=gridcell]');
     const name = clean(e.getAttribute('aria-label') || e.labels?.[0]?.innerText ||
+      (e.matches('input[type=submit],input[type=button]') ? e.value : '') ||
       (field ? e.placeholder || e.name || e.type : e.innerText || e.title)).slice(0,70);
     if (!name) continue;
     let context = '';
