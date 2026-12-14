@@ -238,7 +238,8 @@ async fn idle_recovers_a_closing_call_only_in_the_original_conversation() {
     assert_eq!(end_idle(&s.app.app.state, now).await, 0);
     assert!(path.exists());
     assert_eq!(end_idle(&s.app.app.state, now + IDLE_SECONDS).await, 1);
-    assert!(!path.exists());
+    // The closing entry is now consumed by the background turn at dispatch.
+    wait_for(&s.app, "api_main", |_| !path.exists()).await;
     let records = records_of(&s.app, "api_main").await;
     assert_eq!(records.len(), 1);
     assert_eq!(records[0]["ended_by"], "idle");

@@ -336,7 +336,7 @@ def test_a_written_turn_keeps_every_tool(bridges, fakes):
 def test_what_the_agent_noted_in_a_call_is_made_once_it_ends(bridge, fakes):
     """4/11: in a call the agent notes what to make (`after_call`, live_calls.rs) instead of making it while the person
     waits; once the call is in its conversation, ONE background turn there asks it to make what was noted (its reply and
-    files delivered as a message). A call that noted nothing: no turn."""
+    files delivered as a message). A call with no promise: a silent turn."""
     from bbkit.mcp import call, give_token, text_of
     hermes = fakes.hermes
     hermes.rounds = 1
@@ -363,11 +363,13 @@ def test_what_the_agent_noted_in_a_call_is_made_once_it_ends(bridge, fakes):
     assert turn["session_id"] == "s1"   # in the call's conversation, not the call's own session
     assert "prononce « Hermès » lentement" in turn["input"] and "Comment on prononce Hermès ?" in turn["input"]
     assert not turn.get("instructions")   # the rules in the message: the prompt cache stays the conversation's
-    # a second call that noted nothing: no turn after it
+    # A second call with no promise: the same decision turn, no delivery.
+    assert wait_until(lambda: bridge.logged("after the call: made"), timeout=20)
+    hermes.run_output = "[SILENT]"
     other = bridge.post("/v1/live/calls/start", headers=AUTH, json={"agent": "wellness", "session": "s1"}).json()["live_session"]
     hermes.messages[("", other)] = [{"role": "user", "content": "Merci !"}, {"role": "assistant", "content": "Avec plaisir."}]
     bridge.post("/v1/live/calls", headers=AUTH, json={"agent": "wellness", "session": "s1", "live_session": other})
     calls_file = bridge.state_dir / "live-calls" / "wellness" / "s1.json"
     assert wait_until(lambda: calls_file.exists() and other in calls_file.read_text(), timeout=20)
-    time.sleep(3)
-    assert len(after_turns()) == 1
+    assert wait_until(lambda: bridge.logged("after the call: silent"), timeout=20)
+    assert len(after_turns()) == 2 and len(bridge.logged("after the call: made")) == 1

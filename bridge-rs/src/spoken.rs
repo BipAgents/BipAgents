@@ -357,8 +357,7 @@ fn named<'a>(text: &str, rest: &'a str) -> Option<Option<(usize, &'a str)>> {
 pub fn radio_rule(lang: &str, live: bool) -> String {
     let [three, eight, date, round, again] = examples(lang);
     let show = if live {
-        "note it with the after_call tool (it lands in the conversation when the call ends; all you write here is \
-said aloud)"
+        "use after_call before promising it, wait for « Noted » (all you write here is said aloud)"
     } else {
         "keep it in your written reply with its hidden spoken version"
     };

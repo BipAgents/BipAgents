@@ -1,13 +1,12 @@
 """1.3, a Live call's « je t'envoie les liens après l'appel » (Alex 10/12: said, then nothing in the conversation).
 
-What is owed after a call is what the agent noted with `after_call` DURING the call, and nothing else: the bridge reads
-no promise in a call's words (a text starts nothing, and passes no approval). So the tool's contract, over HTTP only
-(live_calls.rs `after_call_tool`, `after_call_answer`):
+One turn of the original conversation reviews the transcript and any notes together.
+The bridge never decides from the words whether there was a promise.
 
 - its description takes a written answer, links and a search too, and says to call it before the promise;
 - only a thing kept answers « Noted » (the receipt the apps' call rules name, LiveLines `speakRule` / `SPEAK_RULE`);
   every other answer opens as a refusal does (« Not … », tool_answers.rs) and keeps nothing;
-- what is kept is made in ONE turn of the conversation once the call ends; words alone: no turn.
+- a silent answer leaves no message or notification.
 
 The fake agent server says what the test scripts: nothing here decides what a model will do with these words.
 """
@@ -141,24 +140,124 @@ def test_only_a_thing_kept_answers_noted(call_ready):
     assert kept(bridge, live) is None                        # taken with the call: not there to be made again
 
 
-def test_words_alone_start_nothing(call_ready):
-    """« Je t'envoie les liens après l'appel », `after_call` never called: the words stay words (the call's record),
-    nothing is kept, and the bridge starts no turn from them. The promise is the tool's, not the text's."""
+def test_empty_call_never_starts_a_turn(call_ready):
     bridge, hermes = call_ready
     live = start(bridge)
-    said(hermes, live, ASKED, PROMISED)
-    assert kept(bridge, live) == []
+    said(hermes, live)
     hang_up(bridge, live)
-    landed(bridge, live)
-    time.sleep(4)
-    assert after_turns(hermes) == [] and turns_in(hermes) == []
-    assert kept(bridge, live) is None
-    # a later call of the same conversation that notes one thing: that thing alone, the earlier words start nothing
-    other = start(bridge)
-    assert text_of(call(bridge, "after_call", {"what": WHAT})).startswith(NOTED)
-    said(hermes, other, "Et les liens ?", "C'est noté pour après l'appel.")
-    hang_up(bridge, other)
-    assert wait_until(lambda: after_turns(hermes), timeout=20)
-    time.sleep(4)
-    turn, = after_turns(hermes)
-    assert WHAT in turn["input"] and len(turns_in(hermes)) == 1
+    assert wait_until(lambda: not (bridge.state_dir / "live-calls" / "open.json").exists())
+    hang_up(bridge, live)
+    time.sleep(1)
+    assert not turns_in(hermes)
+
+
+@pytest.mark.parametrize("reply,noted,restart", [
+    (PROMISED, False, False),
+    (PROMISED, True, False),
+    (PROMISED, False, True),
+    ("Je ne t'enverrai rien.", False, False),
+    ("Il fait beau.", False, False),
+    ("Paul a dit « Je t'envoie les liens après l'appel ».", False, False),
+    ("Si tu confirmes, je t'enverrai les liens.", False, False),
+])
+def test_one_review_in_the_original_conversation(bridge, fakes, monkeypatch, reply, noted, restart):
+    """Simulate Hermes persisting the hidden input and final reply, including silence, on completion."""
+    from test_notifications_journal import journal
+    from test_threads import get, texts
+    from test_threads_more import main_session
+
+    give_token(bridge)
+    main_session(fakes, [{"role": "user", "content": "Bonjour"}])
+    hermes = fakes.hermes
+    hermes.rounds = 1
+    links = ["https://velos-un.invalid", "https://velos-deux.invalid"]
+    owed = reply == PROMISED
+    hermes.run_output = "\n".join(links) if owed else "[SILENT]"
+    original = hermes._runs
+
+    async def persist(seen, agent, parts, method):
+        response = await original(seen, agent, parts, method)
+        if method == "GET" and len(parts) == 3 and response.status_code == 200:
+            result = json.loads(response.body)
+            if result.get("status") == "completed" and result.get("output"):
+                run = hermes.started[parts[2]]
+                session = run["session_id"]
+                hermes.messages[agent, session].extend([
+                    {"role": "user", "content": run["input"]},
+                    {"role": "assistant", "content": result["output"]},
+                ])
+                hermes.sessions[agent][session]["message_count"] += 2
+        return response
+
+    monkeypatch.setattr(hermes, "_runs", persist)
+
+    def timeline():
+        return get(bridge, "/v1/threads/main/timeline", agent="wellness")
+
+    before = timeline()
+    sid = "api_main"
+    live = start(bridge, sid)
+    if noted:
+        hermes.start_busy = 1  # retry a rejected start with the same idempotency key
+        assert not call(bridge, "after_call", {"what": WHAT})["isError"]
+    if restart:
+        from test_live_after_recovery import hang_up as end_running, records
+        said(hermes, live, ASKED)
+        end_running(bridge, live, sid, run_id="run_l1")
+        assert wait_until(lambda: any(r["working"] for r in records(bridge, live, sid)), timeout=20)
+        bridge.restart()
+    said(hermes, live, ASKED, reply)
+    hermes.messages["", live].insert(1, {"role": "tool", "content": "private tool payload"})
+    hang_up(bridge, live, sid)
+    landed(bridge, live, sid)
+    expected = "after the call: made" if owed else "after the call: silent"
+    assert wait_until(lambda: bridge.logged(expected), timeout=20)
+    if restart:
+        bridge.restart()
+    hang_up(bridge, live, sid)
+    time.sleep(1)
+    turn, = turns_in(hermes, sid)
+    assert after_turns(hermes) == [turn] and turn["status"] == "completed"
+    attempts = hermes.seen("/v1/runs", "POST")
+    keys = [r.header("Idempotency-Key") for r in attempts]
+    assert len(keys) == 1 + int(noted) and len(set(keys)) == 1 and keys[0].startswith("bip-live-")
+    prompt = turn["input"]
+    assert reply in prompt and ASKED in prompt and prompt.count(WHAT) == int(noted)
+    assert "[SILENT]" in prompt and "private tool payload" not in prompt
+    assert "mcp__bipagents__after_call" in turn["model_options"]["closed_tools"]
+    after = timeline()
+    assert after["thread"]["id"] == before["thread"]["id"]
+    shown = "\n".join(t or "" for t in texts(after))
+    assert "[SILENT]" not in shown and "bip:after-call" not in shown
+    assert all(shown.count(link) == int(owed) for link in links)
+    assert len(journal(bridge)) == int(owed)
+    assert all(n["c"] == before["thread"]["id"] for n in journal(bridge))
+
+
+def test_repeated_ends_waiting_for_a_busy_conversation_share_one_reservation(call_ready):
+    import threading
+    from bbkit.common import sse
+    from bbkit.fakes import CLOSE
+
+    bridge, hermes = call_ready
+    release = threading.Event()
+    hermes.runs["busy"] = [sse("run.started", run_id="busy"), release,
+                           sse("run.completed", run_id="busy", output="OK"), CLOSE]
+    try:
+        watched = bridge.post("/v1/watch", headers=AUTH,
+                              json={"agent": "wellness", "run_id": "busy", "session_id": "s1"})
+        assert watched.status_code == 200 and wait_until(lambda: hermes.event_requests)
+        live = start(bridge)
+        said(hermes, live, ASKED, PROMISED)
+        hang_up(bridge, live)
+        assert wait_until(lambda: bridge.logged("live call put in its conversation"))
+        hang_up(bridge, live)
+        assert wait_until(lambda: len(bridge.logged("live call put in its conversation")) == 2)
+        assert not after_turns(hermes)
+        book = json.loads((bridge.state_dir / "live-calls" / "open.json").read_text())
+        assert [c["live_session"] for c in book["closing"]] == [live]
+    finally:
+        release.set()
+    assert wait_until(lambda: bridge.logged("after the call: made"), timeout=20)
+    time.sleep(3)
+    assert len(after_turns(hermes)) == 1

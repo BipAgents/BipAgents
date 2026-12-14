@@ -630,12 +630,25 @@ pub fn with_closed_delegation(config: &crate::config::Config, agent: &AgentConfi
 enum RunOrigin<'a> {
     Ordinary,
     Guest(&'a [String]),
+    AfterCall(&'a crate::live_calls::LiveCalls, &'a crate::live_calls::OpenCall),
     // Shared only with the waiter of this automatic compatibility turn.
     Routine(&'a std::sync::atomic::AtomicBool),
     Card(&'a std::sync::atomic::AtomicBool),
 }
 
 impl RunOrigin<'_> {
+    // All readiness waits precede this point. A restart during any of them
+    // leaves the call recoverable. Never retry a possibly admitted turn
+    // from a second hang-up, even if its acknowledgement was lost.
+    fn claim_call(&self) -> Result<(), HermesError> {
+        if let Self::AfterCall(calls, call) = self {
+            if !calls.finish_end(Some(call)).map_err(|e| HermesError::Decode(e.to_string()))? {
+                return Err(HermesError::http(410, "Live call already closed"));
+            }
+        }
+        Ok(())
+    }
+
     fn check_destination(&self, requested: &str, observed: Option<&reqwest::Url>) {
         if let Self::Routine(_) | Self::Card(_) = self {
             // reqwest normalizes the host and removes a default port.
@@ -1405,6 +1418,13 @@ impl HermesClient {
         self.start_run_body(agent, input, session_id, instructions, None, RunOrigin::Guest(tools)).await
     }
 
+    pub(crate) async fn start_after_call(
+        &self, agent: &AgentConfig, text: &str, session: &str, options: Option<Value>,
+        calls: &crate::live_calls::LiveCalls, call: &crate::live_calls::OpenCall,
+    ) -> Result<String, HermesError> {
+        self.start_run_body(agent, Value::String(text.to_owned()), session, None, options, RunOrigin::AfterCall(calls, call)).await
+    }
+
     pub(crate) async fn start_compat_routine(
         &self,
         agent: &AgentConfig,
@@ -1456,6 +1476,7 @@ impl HermesClient {
         if let Some(rt) = self.rust_for(agent) {
             let opts = self.turn_options(agent, model_options);
             let gt = guest_tools.map(guest_turn);
+            origin.claim_call()?;
             return rt.start_run(agent, input, session_id, instructions, opts, gt);
         }
         turn_ready(agent).await;
@@ -1476,13 +1497,25 @@ impl HermesClient {
         let body = Value::Object(body);
         // One key for every try: Hermes reserves it before the turn starts, and a try it already took answers its run
         // (202, `Idempotency-Replayed`) instead of starting another.
-        let key = format!("bip-{}", crate::py::token_urlsafe(24));
+        let key = match &origin {
+            RunOrigin::AfterCall(_, call) => {
+                use sha2::{Digest, Sha256};
+                let id = format!("{}\0{}", call.agent, call.live_session);
+                format!("bip-live-{:x}", Sha256::digest(id))
+            }
+            _ => format!("bip-{}", crate::py::token_urlsafe(24)),
+        };
         let url = format!("{}/v1/runs", agent.hermes_url);
         let (mut attempt, mut healed) = (1, false);
         // the hub's tries apart: a full hub (429) clears as soon as one of its runs ends, never a reason to stop early
         let mut busy = 0;
+        let mut first = true;
         let data = loop {
             ready(agent).await;
+            if first {
+                origin.claim_call()?;
+                first = false;
+            }
             let sent = self
                 .client
                 .post(&url)
