@@ -30,6 +30,7 @@ after an outage gets the same repository and its phone gives it the key back (re
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import copy
 import hashlib
 import json
@@ -984,7 +985,7 @@ def fetch(base: Path, key: str) -> Path:
         from . import moving
         try:
             info, _ = _manifest(target)
-            destination = moving.Target(home=base, repo=moving.REPO, tailnet_name=None, lan_address=None)
+            destination = _place_target(base, moving.REPO, None)
             _restore_space_roots(base, mount, info, destination, target)
         except Exception:
             shutil.rmtree(target, ignore_errors=True)
@@ -1350,6 +1351,13 @@ def _database_copies(root: Path, info: Dict) -> Iterator[Tuple[Path, str]]:
         yield copy, source
 
 
+def _place_target(base: Path, repo: Path, address: Optional[str]):
+    """Use the destination's runtime. Without one, adjust_bridge must still disable isolation."""
+    from . import hermes, moving
+    return moving.Target(home=base, repo=repo, tailnet_name=None, lan_address=address,
+                         sandbox=hermes.sandbox_runtime())
+
+
 def put_back(fetched: Path, base: Path, repo: Path, address: Optional[str]) -> Dict:
     """The backup's files in this account, over the fresh install, then its settings moved to this place: home and
     local ports (each port once: two blocks may overlap); this place's own door, address, browser ports, setup files
@@ -1358,7 +1366,7 @@ def put_back(fetched: Path, base: Path, repo: Path, address: Optional[str]) -> D
     mount = _check_staging(base, RESTORE_TMP)
     info, stage = _manifest(fetched)
     fresh = fresh_state(base)
-    target = moving.Target(home=base, repo=repo, tailnet_name=None, lan_address=address)
+    target = _place_target(base, repo, address)
     binaries = moving.own_binaries(base)
     data_dir = moving.read_inventory(base / CONFIG_DIR / "bridge.toml", base).data_dir
     destinations = {}
@@ -1430,7 +1438,7 @@ def settle(info: Dict, base: Path, repo: Path, address: Optional[str], fresh: Di
     config = base / ".config" / "bipagents" / "bridge.toml"
     new_ports = fresh["ports"]
     own_backup = fresh.get("backup") or {}
-    target = moving.Target(home=base, repo=repo, tailnet_name=None, lan_address=address)
+    target = _place_target(base, repo, address)
     old_toml = tomllib.loads(config.read_text(encoding="utf-8"))
     mapping = {int(info["ports"][k]): int(new_ports[k]) for k in ("hub", "bridge", "desk")
                if k in info["ports"] and int(info["ports"][k]) != int(new_ports[k])}
@@ -1439,8 +1447,7 @@ def settle(info: Dict, base: Path, repo: Path, address: Optional[str], fresh: Di
     settings_paths = moving.settings_files(roots)
     if mount is not None:
         settings_paths = (path for path in settings_paths if path != base / space.KEYS)
-    moving.rewrite(settings_paths, moving.replacements(info, moving.Target(
-        home=base, repo=repo, tailnet_name=None, lan_address=address, ports=marks)),
+    moving.rewrite(settings_paths, moving.replacements(info, dataclasses.replace(target, ports=marks)),
         [(re.compile(re.escape(mark)), str(mapping[old])) for old, mark in marks.items()])
     moving.adjust_bridge(config, info, target, old_toml)
     # Nothing that would run outside the sandbox comes back (an import made before 27/11 kept a profile's code:

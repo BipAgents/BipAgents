@@ -490,3 +490,81 @@ def test_a_failed_sealing_leaves_the_pre_update_backups_as_they_are(tmp_path, mo
     _pre_update_zip(hub, {"vault/vault.key": "hub-key-before"})
     status, calls, said = _enrolling(tmp_path, monkeypatch, 1)
     assert status == 1 and zipfile.ZipFile(hub).namelist() == ["vault/vault.key"], "today's layout: nothing to hide"
+
+
+def _transfer_isolated_place(tmp_path, monkeypatch, route, sandbox, port):
+    import shutil
+    import tomllib
+    from bipinstall import migrations
+
+    old = offer_place(tmp_path / "old" / "bip3", sealed_keys=False)
+    new = offer_place(tmp_path / "new" / "bip", sealed_keys=False)
+    monkeypatch.setenv("HOME", str(new.home))
+    monkeypatch.setattr(hermes, "sandbox_runtime", lambda: sandbox)
+    monkeypatch.setattr(migrations, "run", lambda runner: [])
+    for place in (old, new):
+        # Start with empty stores, not the opaque test bytes used to check key transfers.
+        for folder in ("vault", "mail"):
+            shutil.rmtree(place.data / folder)
+        text = place.config.read_text().replace("port = 8643", f"port = {port}")
+        text = text.replace("[hermes]", "[hermes]\nisolated = true")
+        text = text.replace("[agents.vie]", "[agents.vie]\nsandboxed = true")
+        write(place.config, text.encode())
+    if route == "restore":
+        backup.put_back(_fetched(old, tmp_path, "fetched"), new.home, tmp_path / "checkout", None)
+    else:
+        runner = hermes.Runner(dry=True)
+        placemove.prepare(runner, new.home)
+        _moved_over(old, new)
+        placemove.finish(runner, new.home, tmp_path / "checkout")
+    config = tomllib.loads(new.config.read_text())
+    assert config["hermes"]["isolated"] is bool(sandbox)
+    assert config["agents"]["vie"]["sandboxed"] is bool(sandbox)
+    return new
+
+
+@pytest.mark.parametrize("route", ["restore", "move"])
+@pytest.mark.parametrize("sandbox", [None, "/usr/bin/podman"])
+def test_isolation_depends_on_the_destination(tmp_path, monkeypatch, runtime, route, sandbox):
+    _transfer_isolated_place(tmp_path, monkeypatch, route, sandbox, 8643)
+
+
+@pytest.mark.linux
+@pytest.mark.bridge_build
+@pytest.mark.parametrize("route", ["restore", "move"])
+def test_transferred_place_can_write_its_vault(tmp_path, monkeypatch, runtime, route):
+    import socket
+    import subprocess
+    import time
+    import httpx
+
+    binary = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "bridge-rs" / "target") / "release" / "bipbridge"
+    if not binary.is_file():
+        pytest.skip(f"no bridge build at {binary}")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    new = _transfer_isolated_place(tmp_path, monkeypatch, route, "/usr/bin/podman", port)
+    env = {"HOME": str(new.home), "XDG_RUNTIME_DIR": str(runtime), "PATH": "/usr/bin:/bin"}
+    with subprocess.Popen([str(binary), "--config", str(new.config), "serve"], cwd=new.home, env=env) as proc:
+        try:
+            with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False,
+                              headers={"Authorization": "Bearer k"}) as client:
+                deadline = time.monotonic() + 30
+                while True:
+                    try:
+                        assert client.get("/v1/vault").json()["protected"]
+                        break
+                    except httpx.ConnectError:
+                        assert proc.poll() is None and time.monotonic() < deadline
+                        time.sleep(0.1)
+                made = client.post("/v1/vault", json={"label": "Train", "site": "test.invalid",
+                                                      "identifier": "test@example.org", "password": "test-only"})
+                assert made.status_code == 201, made.text
+                assert made.json()["id"] in {i["id"] for i in client.get("/v1/vault").json()["items"]}
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
