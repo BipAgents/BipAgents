@@ -371,8 +371,8 @@ fn existing(config: &Config) -> io::Result<Store> {
 }
 
 pub(crate) fn snapshot(config: &Config) -> io::Result<Store> {
-    // Discovery and display may hide an uncertain watch. Cursor decisions may not.
-    // Keep the row for session restrictions, but never project an orphan as active.
+    // Keep the row for session restrictions, but never project an orphan
+    // or a suspended watch as ready to run.
     let mut store = try_load(config)?.unwrap_or_default();
     for t in &mut store.triggers {
         if plan_watch(t) && t.enabled {
@@ -382,34 +382,39 @@ pub(crate) fn snapshot(config: &Config) -> io::Result<Store> {
     Ok(store)
 }
 
+// A suspended plan can still collect matching headers. checked_source
+// checks the mailbox grant even when the plan itself cannot be verified.
+// Never use this exception for claiming or running the queued batch.
+fn can_collect(config: &Config, t: &Trigger) -> io::Result<bool> {
+    match checked_source(config, t) {
+        Err(e) if t.kind == MAIL && t.by == crate::plans::MAKER
+            && e.get_ref().is_some_and(|cause| cause.is::<crate::plans::SuspendedWatch>()) => Ok(true),
+        result => result,
+    }
+}
+
+/// Mailbox discovery must keep polling even when only a suspended plan needs the inbox.
+pub(crate) fn watched_mailboxes(config: &Config) -> impl Iterator<Item = (String, String)> + '_ {
+    try_load(config).ok().flatten().unwrap_or_default().triggers.into_iter()
+        .filter(|t| t.kind == MAIL && t.enabled)
+        .filter(|t| !plan_watch(t) || (active(t) && can_collect(config, t).unwrap_or(false)))
+        .filter_map(|t| t.mail.map(|m| (m.account, t.agent)))
+}
+
 // Validate the whole account before reading a body or offering to any routine.
 // A rules-only mailbox can start without a registry. Once scope found a watch,
 // a vanished file cannot establish that the watch was removed.
 pub(crate) fn mail_watches(config: &Config, account: &str, for_offer: bool) -> io::Result<Vec<Trigger>> {
     let store = if for_offer { existing(config)? } else { try_load(config)?.unwrap_or_default() };
     let mut watches = Vec::new();
-    let mut suspended = None;
     for t in store.triggers {
         if t.kind != MAIL || t.mail.as_ref().is_none_or(|m| m.account != account) {
             continue;
         }
         // Replies go to plans/sources, never to the turn queue.
         let eligible = if replies_watch(&t) { t.enabled && !plan_watch(&t) } else { active(&t) };
-        if !eligible {
-            continue;
-        }
-        match checked_source(config, &t) {
-            Ok(true) => watches.push(t),
-            Ok(false) => {}
-            Err(e) if e.get_ref().is_some_and(|cause| cause.is::<crate::plans::SuspendedWatch>()) => suspended = Some(e),
-            Err(e) => return Err(e),
-        }
-    }
-    // With no other consumer, keep the old checkpoint for the plan. A
-    // suspended watch must never stop another routine or the filing rules.
-    if let Some(e) = suspended {
-        if watches.is_empty() && !crate::mail_rules::has_rules(config, account) {
-            return Err(e);
+        if eligible && can_collect(config, &t)? {
+            watches.push(t);
         }
     }
     Ok(watches)
@@ -640,9 +645,13 @@ pub(crate) fn enqueue_checked(config: &Config, id: &str, mut event: Event, expec
     let now = py::time_time();
     let result = try_change(config, |store| {
         let Some(t) = store.triggers.iter_mut().find(|t| t.id == id) else { return Err("no such routine".into()) };
-        if expected.is_some_and(|prior| !same_source(t, prior)) || !active(t)
-            || !checked_source(config, t).map_err(storage_error)?
-        {
+        if expected.is_some_and(|prior| !same_source(t, prior)) || !active(t) {
+            return Err("this routine is paused".into());
+        }
+        let plan_headers = expected.is_some() && plan_watch(t) && event.kind == MAIL
+            && event.text.is_empty() && t.mail.as_ref().is_some_and(|m| takes(t, m, &event));
+        let allowed = if plan_headers { can_collect(config, t) } else { checked_source(config, t) };
+        if !allowed.map_err(storage_error)? {
             return Err("this routine is paused".into());
         }
         if calls.as_ref().and_then(|all| all.get(id)).is_some_and(|times| {

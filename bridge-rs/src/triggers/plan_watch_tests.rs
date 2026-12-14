@@ -161,3 +161,36 @@ fn replies_edits_never_report_success_for_ignored_changes() {
     assert_eq!(resumed.prompt, watch.prompt);
     assert_eq!(get(&c, &plan.id).unwrap(), plan);
 }
+
+#[test]
+fn suspended_mail_requires_a_grant_and_waits_for_a_verified_owner_before_claim() {
+    use crate::triggers_mail::offer_checked;
+    let (dir, c, _p, t) = accepted();
+    let file = dir.path().join("plans.json");
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::write(&file, "{").unwrap();
+    let mail = Event {
+        kind: MAIL.into(), from: "TAP <x@flytap.com>".into(), message_id: "one".into(),
+        text: "private".into(), ..Default::default()
+    };
+    assert!(enqueue_checked(&c, &t.id, mail.clone(), Some(&t)).is_err());
+    assert!(enqueue(&c, &t.id, headers_of(&mail)).is_err());
+    let other = Event { from: "x@unknown.example".into(), ..headers_of(&mail) };
+    assert!(enqueue_checked(&c, &t.id, other, Some(&t)).is_err());
+    assert_eq!(offer_checked(&c, "a", &mail), Ok(1));
+    let waiting = existing(&c).unwrap().triggers.remove(0);
+    assert_eq!(waiting.pending.len(), 1);
+    assert!(waiting.pending[0].text.is_empty());
+    assert!(!claim(&c, &waiting, &waiting.pending).unwrap());
+
+    let accounts = crate::mailbox::of(&c).read().unwrap();
+    crate::mailbox::of(&c).write(&[]).unwrap();
+    let next = Event { message_id: "two".into(), ..mail };
+    assert_eq!(offer_checked(&c, "a", &next), Ok(0));
+    std::fs::write(file, bytes).unwrap();
+    assert!(!claim(&c, &waiting, &waiting.pending).unwrap());
+    crate::mailbox::of(&c).write(&accounts).unwrap();
+    assert!(claim(&c, &waiting, &waiting.pending).unwrap());
+    assert!(!claim(&c, &waiting, &waiting.pending).unwrap());
+    assert!(get(&c, &t.id).unwrap().pending.is_empty());
+}

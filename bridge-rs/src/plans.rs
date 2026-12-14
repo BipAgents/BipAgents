@@ -2098,7 +2098,8 @@ pub(crate) struct SuspendedWatch(io::Error);
 
 // May run under the trigger lock. Read the atomic file without taking LOCK:
 // plan writers take LOCK first. An unreadable registry cannot revoke a queued
-// alert definitively, nor can it authorize a read or a turn.
+// alert definitively or authorize a turn. A granted inbox may still
+// queue matching headers for later verification.
 pub(crate) fn watch_ready(config: &Config, t: &crate::triggers::Trigger) -> io::Result<bool> {
     let store = read_existing(config)
         .and_then(|store| store.ok_or_else(|| io::Error::other("missing plans registry")))

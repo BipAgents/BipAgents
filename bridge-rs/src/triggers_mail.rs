@@ -153,11 +153,8 @@ pub(crate) fn forget_if_idle(config: &Config, account: &str) {
 /// The mailboxes some active e-mail routine needs (id → account, password included), each only for agents it is
 /// given to.
 pub fn needed(config: &Config) -> HashMap<String, Dict> {
-    let wanted: Vec<(String, String)> = triggers::load(config)
-        .triggers
-        .into_iter()
-        .filter(|t| t.enabled && t.kind == MAIL && config.agent(Some(&t.agent)).is_some())
-        .filter_map(|t| t.mail.map(|m| (m.account, t.agent)))
+    let wanted: Vec<(String, String)> = triggers::watched_mailboxes(config)
+        .filter(|(_, agent)| config.agent(Some(agent)).is_some())
         .chain(crate::mail_rules::watched(config)) // the standing mail rules' mailboxes too (mail_rules.rs)
         .collect();
     if wanted.is_empty() {

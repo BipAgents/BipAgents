@@ -88,11 +88,7 @@ pub fn watched(config: &Config) -> Vec<AccountId> {
     if !config.outlook.enabled {
         return Vec::new();
     }
-    let wanted = triggers::load(config)
-        .triggers
-        .into_iter()
-        .filter(|t| t.enabled && t.kind == MAIL)
-        .filter_map(|t| t.mail.map(|m| (m.account, t.agent)))
+    let wanted = triggers::watched_mailboxes(config)
         .chain(crate::mail_rules::watched(config));
     let mut out: Vec<AccountId> = Vec::new();
     for (key, agent) in wanted {
