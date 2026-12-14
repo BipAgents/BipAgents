@@ -1012,7 +1012,10 @@ impl Pipeline {
                 line.last().map(|s| s.session_id.clone()).unwrap_or(own)
             }
         };
-        Some(Delivery { session, as_written: false, seen: false, ..d.clone() })
+        // A system notice on a failed card continuation never becomes
+        // new work for the model when a hidden session is redirected.
+        let seen = d.seen && d.key.starts_with("handback:card-unconfirmed-");
+        Some(Delivery { session, as_written: false, seen, ..d.clone() })
     }
 
     /// A Boîte message posted in a conversation under the agent's name: kept for the person's next message there
