@@ -1100,9 +1100,33 @@ async def keep_usage():
         write_usage()
 
 
+def refresh_browser_neighbors():
+    """A replacement keeps its IP but gets a new MAC. Chrome's container may still use the old MAC for
+    tens of seconds. An empty datagram to the local discard port makes Linux ask each browser for its
+    address by ARP, updating the browser's entry for us too. No raw socket or network capability needed."""
+    for local in BROWSERS:
+        try:
+            network = ipaddress.IPv4Interface(local + "/24").network
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_DONTROUTE, 1)
+                sock.bind((local, 0))
+                sock.setblocking(False)
+                for address in load_policy()["browsers"]:
+                    try:
+                        peer = ipaddress.IPv4Address(address)
+                        # Only assigned browser slots on this link (send_guard.rs browser_ip), never a name.
+                        if peer in network and 10 <= peer.packed[-1] <= 250:
+                            sock.sendto(b"", (str(peer), 9))
+                    except (ValueError, OSError):
+                        continue
+        except (ValueError, OSError):
+            pass  # best effort: never prevent the listener from starting
+
+
 async def main():
     load_counts()
     server = await start()
+    refresh_browser_neighbors()
     print(f"agents' proxy on :{PORT}, registries: {', '.join(sorted(REGISTRIES))}; agents from "
           f"{POLICY or 'nowhere'}; open, known-bad sites refused", flush=True)
     loop = asyncio.get_running_loop()
