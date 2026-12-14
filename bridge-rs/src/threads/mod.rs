@@ -1710,6 +1710,7 @@ pub fn want_of(q: &QueryMap) -> ApiResult<Want> {
         limit: number(q, "limit", LIMIT_DEFAULT)?.clamp(1, LIMIT_MAX),
         before: q.get("before").filter(|v| !v.is_empty()).map(str::to_string),
         after: q.get("after").filter(|v| !v.is_empty()).map(str::to_string),
+        join_id: q.get("join_id").filter(|v| !v.is_empty()).map(str::to_string),
         around: q.get("around").filter(|v| !v.is_empty()).map(str::to_string),
         before_count: number(q, "before_count", 20)?.min(LIMIT_MAX),
         after_count: match q.get("after_count") {

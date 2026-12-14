@@ -233,6 +233,7 @@ GET /v1/threads/{thread}/timeline?agent=<id>
       [&limit=50]                 the latest `limit` items (default 50, at most 500)
       [&before=<cursor>]          the `limit` items before the cursor (older page)
       [&after=<cursor>]           every item after the cursor, at most `limit` (catch-up; `more_after` says if cut)
+      [&join_id=<item id>]        the held item at the before or after cursor (optional)
       [&around=<item id>[&before_count=20][&after_count=all|N]]
                                   the item, `before_count` items before it and `after_count` after (default all:
                                   a notification or a search hit opens the conversation there with everything after)
@@ -265,9 +266,10 @@ Answer:
 
 - `items` are ordered as the conversation reads: segments in order, Hermes rows in their display order, the bridge's
   own items (Boîte messages) placed by time among them.
-- A **cursor** is opaque to the apps (today `<segment position>.<row order>.<item id>`). The apps keep the `last`
-  cursor of what they have and ask `after=` on each `thread` event. An item that moved or vanished (a restore, a
-  rewind) still pages correctly: the cursor's position is used when its item is gone.
+- A **cursor** is opaque to the apps (today `<segment position>.<row order>.<sub-position>`). The apps keep the `last`
+  cursor of what they have and ask `after=` on each `thread` event. For both `before` and `after`, the apps send
+  the held item's `join_id`. If a different item now occupies that position, a phone-sized request (no `limit`)
+  gets a fresh window with `reset`. Older phones still page by position alone.
 - `anchor` is the `around` item when it was found (else null and the latest page is given).
 - **Where a waiting card goes** (thin apps, brick 5): each row of `pending.approvals` / `pending.questions` (any
   waiting row with a time) carries `after`: the id of the last item that draws something **in the turn it was asked
