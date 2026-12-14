@@ -2136,6 +2136,18 @@ Object.getOwnPropertyDescriptor(proto, 'value').set.call(e, v); e.dispatchEvent(
 /// After it, with what `guard_before` answered: a password field holding text it didn't hold before (not a value the
 /// page already had: a field drawn again) is emptied; a terms box ticked is unticked. How many of each.
 pub fn guard_after(before: &Value) -> String {
+    guard_after_action(before, false)
+}
+
+// A click may load a completely new document with its own hidden item identifiers.
+// Keep clearing suspicious values, but do not claim the agent typed the new page's
+// metadata. A missing loader id, a same-document change, a named card field or a
+// payment form keeps the normal refusal. Typing always uses the stricter path.
+fn guard_after_click(before: &Value, from: &str, to: &str) -> String {
+    guard_after_action(before, !from.is_empty() && !to.is_empty() && from != to)
+}
+
+fn guard_after_action(before: &Value, new_document: bool) -> String {
     let before = serde_json::to_string(before).unwrap_or_else(|_| "{}".into());
     let cards = card_js();
     format!(
@@ -2145,7 +2157,9 @@ fields.forEach(({{e, k}}) => {{ const v = valueOf(e); const c = cardOf(e, ctxOf(
 if (!c && (select || !holdsCard(v) || isOther(e) || vaultTyped(e, v))) return; const had = k in C ? C[k] : null; \
 if (select) {{ if (had === null ? e.selectedIndex <= 0 : had === v) return; e.selectedIndex = had === null ? 0 : parseInt(had.slice(1), 10); \
 e.dispatchEvent(new Event('change', {{bubbles: true}})); cards++; return; }} \
-if (!v || had === h(v)) return; setv(e, ''); cards++; }}); \
+if (!v || had === h(v)) return; \
+const metadata = {new_document} && e.type === 'hidden' && !kindOf(e, true) && !ctxOf(e); \
+setv(e, ''); if (!metadata || e.value) cards++; }}); \
 const set = (e, v) => Object.getOwnPropertyDescriptor(e.ownerDocument.defaultView.HTMLInputElement.prototype, 'value').set.call(e, v); \
 const pw = B.pw || {{}}, known = B.known || [], boxes = B.boxes || []; let passwords = 0, terms = 0; \
 inputs.forEach(({{e, k}}) => {{ \
@@ -4967,8 +4981,9 @@ impl Proxy {
                         if let Some(ctx) = isolated_world(&mut cdp, &session, frame, "bipagents-guard").await {
                             concealed = self.cdp_conceal_fast(&mut cdp, &session, ctx, &tree, instance).await;
                             if let Some(b) = before {
-                                if let Ok(Value::String(raw_after)) =
-                                    cdp.evaluate(&session, ctx, &guard_after(b)).await
+                                if let Ok(Value::String(raw_after)) = cdp
+                                    .evaluate(&session, ctx, &guard_after_click(b, &prev_loader, &after_loader))
+                                    .await
                                 {
                                     if let Ok(rep) = serde_json::from_str::<Value>(&raw_after) {
                                         let cnt = |k: &str| rep.get(k).and_then(Value::as_u64).unwrap_or(0);
@@ -5215,7 +5230,7 @@ impl Proxy {
                             // Post-click guard_after (undone)
                             if let Some(b) = &before {
                                 if let Ok(Value::String(raw_after)) =
-                                    cdp.evaluate(&session, ctx2, &guard_after(b)).await
+                                    cdp.evaluate(&session, ctx2, &guard_after_click(b, &p1_loader, &after_loader)).await
                                 {
                                     if let Ok(rep) = serde_json::from_str::<Value>(&raw_after) {
                                         let cnt = |k: &str| rep.get(k).and_then(Value::as_u64).unwrap_or(0);
