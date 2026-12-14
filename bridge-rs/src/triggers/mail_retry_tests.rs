@@ -276,3 +276,48 @@ fn an_unidentified_row_cannot_prove_removal_or_block_an_identified_neighbor() {
     assert!(checked_source(&c, &t).is_err());
     assert!(reads_mailbox(&c, "vie", "b"));
 }
+
+fn replay_after_seen_eviction(held: bool) {
+    let (_dir, mut c, _p, t) = accepted();
+    c.triggers.pending_max = SEEN_KEPT + 2;
+    let mut original = mail("first");
+    if held {
+        original.message_id.clear();
+        original.mail_ref = "a|INBOX|7".into();
+    }
+    assert!(enqueue(&c, &t.id, original.clone()).unwrap());
+    if held {
+        let prior = raw(&c, &t);
+        assert!(claim(&c, &prior, &prior.pending).unwrap());
+    }
+    // Seed later arrivals in one write. The next real enqueue evicts
+    // the first key from the history, but the original is still live.
+    change(&c, |s| {
+        let slot = s.triggers.iter_mut().find(|row| row.id == t.id).unwrap();
+        for n in 1..SEEN_KEPT {
+            let mut later = mail(&format!("later-{n}"));
+            later.id = format!("event-{n}");
+            later.at = n as f64;
+            slot.seen.push(seen_key(&later));
+            slot.pending.push(later);
+            slot.events_total += 1;
+        }
+    });
+    assert!(enqueue(&c, &t.id, mail("new")).unwrap());
+    let before = raw(&c, &t);
+    assert!(!before.seen.contains(&seen_key(&original)));
+    assert_eq!(before.mail_claim.is_some(), held);
+    assert!(!enqueue(&c, &t.id, original).unwrap());
+    assert_eq!(raw(&c, &t), before);
+    assert!(enqueue(&c, &t.id, mail("other")).unwrap());
+}
+
+#[test]
+fn pending_mail_outlives_the_recent_key_window() {
+    replay_after_seen_eviction(false);
+}
+
+#[test]
+fn held_mail_by_reference_outlives_the_recent_key_window() {
+    replay_after_seen_eviction(true);
+}
