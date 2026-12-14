@@ -221,16 +221,30 @@ class EvidenceTests(unittest.TestCase):
         self.assertFalse(self.control.exists())
 
     def test_byte_identical_substitution_and_moved_target(self):
-        reference = self.publish()
-        moved = self.root / "moved"
-        self.target.rename(moved)
-        self.refused(self.read, "A", 1, moved)
-        self.target.symlink_to(moved)
-        self.refused(self.read)
-        self.target.unlink()
-        shutil.copytree(moved, self.target)
+        # ext4 can immediately reuse the inode of the deleted snapshot root.
+        # Keep it allocated until the replacement exists so this case really
+        # reaches the independent identity check, even on a fresh filesystem.
+        with restore.prepare_restore(self.home, self.root) as (snapshot, reference):
+            result = proof.restore_with_evidence(snapshot, reference, self.target, account="A",
+                                                 generation=1, authority=self.manager)
+            self.assertEqual(result, reference.inventory)
+            moved = self.root / "moved"
+            self.target.rename(moved)
+            self.refused(self.read, "A", 1, moved)
+            self.target.symlink_to(moved)
+            self.refused(self.read)
+            self.target.unlink()
+            shutil.copytree(moved, self.target)
+            info = self.target.lstat()
+            self.assertNotEqual((info.st_dev, info.st_ino), reference.snapshot_stamp[:2])
+        self.assertFalse(snapshot.root.exists())
         self.assertEqual(restore.verify_restoration(self.target, reference), reference.inventory)
         self.child("read", 41)
+
+    def test_the_snapshot_itself_is_never_an_independent_restore(self):
+        with restore.prepare_restore(self.home, self.root) as (snapshot, reference):
+            with self.assertRaisesRegex(restore.RestoreError, "^overlap$"):
+                restore.verify_restoration(snapshot.root, reference)
 
     def test_same_bytes_new_inode_inside_tree(self):
         reference = self.publish()
