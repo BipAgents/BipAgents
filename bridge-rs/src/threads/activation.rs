@@ -209,7 +209,37 @@ fn verify_active(cfg: &Config, db: &Connection, s: &Status) -> Result<bool> {
     for agent in cfg.agents.values() {
         let root = delivery_root(cfg, agent)?;
         let pin = StateFile::pin(&root, false)?;
-        changed |= pin.read_verified(|p| dirty(p, s.generation))?;
+        changed |= pin.read_verified(|p| {
+            let modified = dirty(p, s.generation)?;
+            // A generation is shared by the entire place. It cannot
+            // distinguish two agents whose directories were exchanged.
+            if table(p, "conversation_profile")? {
+                ensure!(
+                    p.query_row("SELECT agent FROM conversation_profile WHERE id=1", [], |r| r.get::<_, String>(0))?
+                        == agent.name,
+                    "profile mismatch"
+                );
+            } else {
+                // Agents created after activation have a birth receipt
+                // in the profile and a matching registration in bridge.db.
+                let origin: String = p.query_row(
+                    "SELECT origin FROM lab_profile_origin WHERE singleton=1 AND agent=? AND born=?",
+                    params![agent.name, s.generation],
+                    |r| r.get(0),
+                )?;
+                ensure!(
+                    modified
+                        && db.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM lab_native_profiles
+                    WHERE agent=? AND origin=? AND born=?)",
+                            params![agent.name, origin, s.generation],
+                            |r| r.get::<_, bool>(0)
+                        )?,
+                    "profile registration mismatch"
+                );
+            }
+            Ok(modified)
+        })?;
     }
     Ok(changed)
 }
@@ -616,5 +646,21 @@ mod tests {
         rollback(&cfg, &mut db).unwrap();
         assert_eq!(current(&db).unwrap().state, "rolled_back");
         assert!(allow_engine_rollback(&cfg).is_ok());
+    }
+
+    #[test]
+    fn same_generation_does_not_authorize_another_agents_history() {
+        let root = tempfile::tempdir().unwrap();
+        let (cfg, mut db) = place(root.path());
+        activate(&cfg, &mut db).unwrap();
+        let dir = root.path().join("hub/profiles");
+        std::fs::rename(dir.join("rose"), dir.join("tmp")).unwrap();
+        std::fs::rename(dir.join("lilas"), dir.join("rose")).unwrap();
+        std::fs::rename(dir.join("tmp"), dir.join("lilas")).unwrap();
+        let s = current(&db).unwrap();
+        assert!(verify_active(&cfg, &db, &s).is_err());
+        assert!(start(&cfg).is_err());
+        assert!(activate(&cfg, &mut db).is_err());
+        assert!(rollback(&cfg, &mut db).is_err());
     }
 }
