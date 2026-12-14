@@ -213,6 +213,9 @@ def as_account(account: str, command: str) -> str:
 COMMAND_HELP = """BipAgents, in this account:
   bipagents update           bring it up to date (only what changed restarts)
   bipagents update --check   only say what is new
+  bipagents conversations status
+  bipagents conversations rollback [--hermes]
+                             restore the previous timeline before any write (also the engine with --hermes)
   bipagents qr [ACCOUNT]     show the code to scan in the app again (ACCOUNT: another install, with sudo)
   bipagents voice            connect your own voice model (a TTS server on the network)
   bipagents hermes-auto-update on|off
@@ -432,6 +435,9 @@ def _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config)
         apply_hermes = own_hermes() and not coexist_on
         for step_status, line in migrations.run_steps(runner, own_hermes=apply_hermes):
             say(format_migration_step(step_status, line))
+        if apply_hermes:
+            from . import conversations
+            conversations.activate_if_managed(runner, Path.home(), config)
     else:
         say(ui.note("No BipAgents install of its own in this account."))
 

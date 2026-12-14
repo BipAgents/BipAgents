@@ -355,6 +355,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         return archive_main(argv[1:])
     if argv and argv[0] == "approvals":   # what the agents asked, and the answers (the bridge's logs, read only)
         return approvals_main(argv[1:])
+    if argv and argv[0] == "conversations":
+        from . import conversations
+        return conversations.main(argv[1:])
     if argv and argv[0] == "switch-rust":   # 1.3: explicit Rust switch (with `--keep-hermes` cohabitation mode)
         return switch_rust_main(argv[1:])
     parser =argparse.ArgumentParser(prog="bipinstall", description="Install BipAgents for this account "
@@ -567,8 +570,15 @@ def cloud_install(args, runner: hermes.Runner, machine: Machine) -> int:
         vault_keys.enable(setup.vault_keys, say=say)
     # B2: switch to Rust ONLY AFTER space encryption and vault sealing so a switch issue can never leave a place unencrypted.
     if status == 0 and not runner.dry:
-        for line in migrations.run(runner, inst.home, own_hermes=True):
-            say(ui.done(line))
+        from . import conversations
+        try:
+            with migrations.update_lock(inst.home):
+                for line in migrations.run(runner, inst.home, own_hermes=True):
+                    say(ui.done(line))
+                conversations.activate_if_managed(runner, inst.home, config_dir / "bridge.toml")
+        except migrations.NotYet as exc:
+            say(ui.fail(str(exc)))
+            return 1
     return status
 
 
