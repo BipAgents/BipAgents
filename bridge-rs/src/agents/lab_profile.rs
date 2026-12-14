@@ -343,6 +343,15 @@ pub(crate) fn delivery_root(config: &Config, agent: &AgentConfig) -> Result<Path
     Ok(roots.profile(&agent.name)?.real_path()?)
 }
 
+pub(crate) fn migration_bridge(config: &Config, write: bool) -> Result<Connection> {
+    let roots = Roots::resolve(config)?;
+    if write {
+        roots.open_bridge()
+    } else {
+        checked_handle(&roots.bridge, roots.file, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    }
+}
+
 fn making(dir: &Dir) -> Result<bool> {
     Ok(optional(dir.stat(super::MAKING_MARK.as_ref()))?
         .is_some_and(|s| s.kind == crate::beneath::Kind::File && s.nlink == 1))
@@ -680,7 +689,7 @@ fn initialize(db: &mut Connection, agent: &str, origin: &str, generation: i64) -
 }
 
 // Same key encoding and OLD + NEW semantics as migration.py::track.
-fn track(db: &Connection, table: &str, generation: i64) -> Result<()> {
+pub(crate) fn track(db: &Connection, table: &str, generation: i64) -> Result<()> {
     let mut stmt = db.prepare("SELECT name FROM pragma_table_info(?) WHERE pk>0 ORDER BY pk")?;
     let fields = stmt.query_map([table], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     ensure!(!fields.is_empty(), "missing profile key");

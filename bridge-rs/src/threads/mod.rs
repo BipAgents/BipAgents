@@ -30,6 +30,7 @@
 
 pub mod follow;
 mod instant;
+pub(crate) mod activation;
 pub(crate) mod lab;
 mod lab_cache;
 pub(crate) mod lab_clock;

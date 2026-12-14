@@ -20,7 +20,7 @@ pub(crate) mod dispatch;
 pub(crate) mod automation;
 
 pub(crate) fn enabled() -> bool {
-    std::env::var("BIPAGENTS_LAB_REFONTE").as_deref() == Ok("1")
+    super::activation::serving() || std::env::var("BIPAGENTS_LAB_REFONTE").as_deref() == Ok("1")
 }
 
 // Check installation and engine first. Sharing is a separate decision
@@ -57,6 +57,7 @@ pub(crate) fn init(conn: &Connection) -> anyhow::Result<()> {
     tx.execute_batch(include_str!("lab_dispatch.sql"))?;
     lab_clock::bridge(&tx)?;
     if fresh {
+        anyhow::ensure!(!super::activation::serving(), "missing conversation migration");
         tx.execute("INSERT INTO lab_migration(singleton,phase,generation) VALUES(1,'active',0)", [])?;
     }
     tx.commit()?;
