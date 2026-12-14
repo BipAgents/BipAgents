@@ -608,3 +608,35 @@ def test_inline_reactions_follow_the_visible_tab(shopping_browser):
             assert "Second page" in browser.tool("get_page_content")
         finally:
             command("Target.closeTarget", targetId=tab)
+
+
+def test_inline_reactions_detect_sign_in_with_a_text_identity_field(shopping_browser):
+    browser = shopping_browser
+    form = ('<main><h1>Identifiez-vous ou créez un compte</h1>'
+            '<form><label>Téléphone ou adresse e-mail<input type="text"></label></form></main>')
+    shopping_page(browser, form)
+    assert browser.call("get_page_content").get("_meta", {}).get("browser_blocker") == "login"
+    shopping_page(browser, form.replace("Téléphone ou adresse e-mail", "Rechercher"))
+    assert not browser.call("get_page_content").get("_meta", {}).get("browser_blocker")
+    shopping_page(browser, form.replace("</main>", "<a href='#'>Continuer en tant qu’invité</a></main>"))
+    assert not browser.call("get_page_content").get("_meta", {}).get("browser_blocker")
+
+
+def test_navigation_returns_a_short_summary_with_choices_and_prices(shopping_browser, tmp_path):
+    browser = shopping_browser
+    page = ('<main><h1>Fares</h1>' + 'Long description ' * 350 +
+            '<label>Town<input id="town"></label><div role="alert">Pick a town</div>'
+            '<section>12,40 € <button>Choose</button></section>'
+            '<section>14,90 € <button>Choose</button></section></main>')
+    (tmp_path / "offers.html").write_text(page, encoding="utf-8")
+    shop = serve(tmp_path)
+    try:
+        text = browser.tool("navigate", url=f"http://127.0.0.1:{shop.server_address[1]}/offers.html")
+        assert len(text) < 4000, len(text)
+        assert "#town" in text and "Alert: Pick a town" in text and "12,40" in text
+        assert "section:nth-of-type(2)>button" in text
+        assert len(browser.tool("get_page_content")) > 5000
+    finally:
+        shop.shutdown()
+        shop.server_close()
+        browser.fresh()
