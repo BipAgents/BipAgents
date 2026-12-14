@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 struct Hermes {
     reads: usize,
     posts: Vec<String>,
-    refuse: bool,
+    refuse: Option<StatusCode>,
     missing_run_id: bool,
     /// id -> (row, messages)
     sessions: std::collections::HashMap<String, (Value, Vec<Value>)>,
@@ -41,8 +41,8 @@ async fn handle(State(fake): State<Fake>, request: Request) -> Response {
     match parts.as_slice() {
         ["v1", "runs"] if request.method() == "POST" => {
             h.posts.push(request.headers()["idempotency-key"].to_str().unwrap().to_owned());
-            if h.refuse {
-                return StatusCode::CONFLICT.into_response();
+            if let Some(status) = h.refuse {
+                return status.into_response();
             }
             let ack = if h.missing_run_id { json!({}) } else { json!({"run_id": "after"}) };
             (StatusCode::ACCEPTED, Json(ack)).into_response()
@@ -312,7 +312,7 @@ async fn rejected_starts_retry_only_dispatch_with_increasing_delays() {
     let s = setup().await;
     let now = time_time();
     let path = idle_closing(&s, now);
-    s.fake.lock().unwrap().refuse = true;
+    s.fake.lock().unwrap().refuse = Some(StatusCode::CONFLICT);
     assert_eq!(end_idle(&s.app.app.state, now).await, 1);
     let pending = || std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
     for attempt in 1..=2 {
@@ -321,7 +321,7 @@ async fn rejected_starts_retry_only_dispatch_with_increasing_delays() {
         assert!(due >= now + 60.0 * f64::from(attempt));
         assert_eq!(end_idle(&s.app.app.state, due - 1.0).await, 0);
         assert_eq!(s.fake.lock().unwrap().posts.len(), attempt as usize);
-        s.fake.lock().unwrap().refuse = attempt == 1;
+        s.fake.lock().unwrap().refuse = (attempt == 1).then_some(StatusCode::CONFLICT);
         assert_eq!(end_idle(&s.app.app.state, due + 1.0).await, 0);
     }
     wait_for(&s.app, "api_main", |_| s.fake.lock().unwrap().posts.len() == 3).await;
@@ -329,6 +329,26 @@ async fn rejected_starts_retry_only_dispatch_with_increasing_delays() {
     let h = s.fake.lock().unwrap();
     assert_eq!(h.reads, 1);
     assert!(h.posts.iter().all(|key| key == &h.posts[0]));
+}
+
+#[tokio::test]
+async fn a_conversation_deleted_during_backoff_stops_the_sweeps() {
+    let s = setup().await;
+    let now = time_time();
+    let path = idle_closing(&s, now);
+    s.fake.lock().unwrap().refuse = Some(StatusCode::CONFLICT);
+    assert_eq!(end_idle(&s.app.app.state, now).await, 1);
+    wait_for(&s.app, "api_main", |_| {
+        std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .is_some_and(|b| b["closing"][0]["attempts"] == 1)
+    }).await;
+    s.fake.lock().unwrap().refuse = Some(StatusCode::GONE);
+    assert_eq!(end_idle(&s.app.app.state, now + 600.0).await, 0);
+    wait_for(&s.app, "api_main", |_| s.fake.lock().unwrap().posts.len() == 2).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!path.exists());
+    assert_eq!(end_idle(&s.app.app.state, now + 3600.0).await, 0);
+    assert_eq!(s.fake.lock().unwrap().posts.len(), 2);
 }
 
 #[tokio::test]

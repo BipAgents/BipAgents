@@ -711,12 +711,9 @@ impl Pipeline {
         } else {
             self.hermes.start_run_with(agent, &text, &session, None, turn.options.clone()).await
         };
-        let run_id = started.map_err(
-            |e| match e {
-                HermesError::Http { status: 404 | 410, .. } => NotRun::Gone,
-                e => NotRun::Refused(e),
-            },
-        )?;
+        let run_id = started.map_err(|e| {
+            if e.start_session_gone(turn.kind == Kind::AfterCall) { NotRun::Gone } else { NotRun::Refused(e) }
+        })?;
         self.follow(agent, turn.kind, &run_id, &session, turn.budget);
         tracing::info!(target: "bipbridge::background_turn", agent = %agent.name, kind = turn.kind.as_str(),
             run_id = %run_id, session = %session, "background turn started");
