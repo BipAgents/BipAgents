@@ -9,6 +9,19 @@ import pytest
 from release_signing import Key
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _migration_permissions(request):
+    """Cold migration fixtures model a managed installation, including its creation mask."""
+    if not request.path.name.startswith("test_migration_"):
+        yield
+        return
+    previous = os.umask(0o022)
+    try:
+        yield
+    finally:
+        os.umask(previous)
+
+
 _BLOCKED_HOST_SERVICES = frozenset({"launchctl", "systemctl"})
 
 
