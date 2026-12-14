@@ -374,8 +374,10 @@ pub fn build_prompt(
              Keep it here. Long work still goes to start_task. \
              Use navigate directly and continue in the same tab. Prefer the site's own links and forms over \
              guessed URLs. Use the state returned by each action before reading again. Group known independent \
-             inputs with fields and use then_click when the next target is already known. Wait for dependent \
-             options. A separate fetch cannot see the live tab's selections or cart."
+             inputs with fields and use then_click for a known button. For several steps use ONE click_element \
+             call with actions, e.g. [{\"action\":\"type\",\"selector\":\"#city\",\"text\":\"Paris\"},\
+             {\"action\":\"click\",\"text_match\":\"Paris\"}]. It waits for suggestions and stops on a miss. \
+             Check the requested date, time and total before you report success. A separate fetch cannot see the cart."
                 .to_owned(),
         );
     }

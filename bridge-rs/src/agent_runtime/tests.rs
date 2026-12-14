@@ -5820,6 +5820,7 @@ fn navigation_guidance_keeps_short_actions_inline_and_uses_page_state() {
         "short interactive",
         "fields",
         "then_click",
+        "call with actions",
         "site's own links",
         "same tab",
         "one action for todo_list and start_task",
@@ -5972,6 +5973,10 @@ async fn navigation_cold_catalog_exposes_grouped_fields_and_guardrails() {
         assert!(typing.input_schema["properties"][field].is_object(), "{field}");
     }
     assert!(typing.description.to_lowercase().contains("password"));
+    for tool in ["navigate", "click_element"] {
+        let def = defs.iter().find(|t| t.name == format!("mcp__stealth__{tool}")).unwrap();
+        assert_eq!(def.input_schema["properties"]["actions"]["type"], "array");
+    }
 
     let bridge = crate::agent_tools::tools_for_at(&cfg, &agent, false);
     let names = bridge.iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
@@ -6051,6 +6056,7 @@ fn navigation_progress_never_prompts_the_model_to_stop() {
     assert!(!needs_blocker_hint("mcp__stealth__click_element", false, "Done"));
     assert!(!needs_blocker_hint(nav, false, "Product details: Stopped: a bot check"));
     assert!(needs_blocker_hint(nav, false, crate::browser_mcp::CHECK_STOP_START));
+    assert!(needs_blocker_hint(nav, false, "[Browser blocked: sign-in required]"));
     assert!(needs_blocker_hint(nav, false, crate::browser_mcp::CHECK_REFUSED_START));
     assert!(needs_blocker_hint("read_file", true, "file missing"));
     assert!(!needs_blocker_hint("read_file", false, crate::browser_mcp::CHECK_STOP_START));

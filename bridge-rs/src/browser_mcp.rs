@@ -598,6 +598,7 @@ Payments go only through pay_with_card: your person confirms in the app with « 
 fill this form, stop and hand the payment over with hand_over_payment (« Panier prêt »): your person pays themselves, \
 on their phone or by taking over your browser in the app. Nothing was typed.";
 
+const MISSED_CONTROL: &str = "Not clicked: no visible control matched. Use the current controls below.";
 const PAYMENT_JS: &str = include_str!("../assets/browser_payment.js");
 const PAYMENT_REFUSED: &str = "Not done: this control confirms a payment. Stop here. Only pay_with_card with the \
 person's confirmation or hand_over_payment can finish checkout.";
@@ -4282,7 +4283,7 @@ impl Proxy {
             "(() => {{ {LABEL_JS}{send}\
               const sel = {sel_json}.trim(); const txt = {txt_json}.trim(); \
               const norm = s => (s || '').replace(/\\s+/g, ' ').trim(); \
-              const vis = e => {{ if (!e || !e.getClientRects || !e.getClientRects().length) return false; \
+              const vis = e => {{ if (!e?.getClientRects?.().length || e.closest('[inert],[aria-hidden=true]')) return false; \
                 const s = getComputedStyle(e); return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0'; }}; \
               let el = null; \
               if (txt) {{ \
@@ -4307,13 +4308,16 @@ impl Proxy {
                   for (const l of labelsOf(e)) {{ const s = scoreOne(l); if (s > base) base = s; }} \
                   if (!base) return 0; \
                   if (main && main.contains(e)) base += 15; \
+                  if (e.closest('[role=option],[role=listbox],[role=gridcell]')) base += 120; \
+                  if (e.closest('dialog:modal,[aria-modal=true]')) base += 180; \
+                  if (e.disabled || e.getAttribute('aria-disabled') === 'true') return 0; \
                   const h = e.tagName === 'A' ? (e.getAttribute('href') || '') : ''; \
                   if (h && !h.startsWith('#') && !h.startsWith('javascript')) base += 10; \
                   return base; \
                 }}; \
                 const pick = list => {{ let best = 0, out = null; for (const c of list) {{ if (!vis(c)) continue; const sc = score(c); if (sc > best) {{ best = sc; out = c; }} }} return out; }}; \
                 if (sel) {{ try {{ el = pick(document.querySelectorAll(sel)); }} catch (e) {{}} }} \
-                if (!el) el = pick(document.querySelectorAll('a[href], button, [role=button], [role=link], [role=option], input[type=submit], input[type=button], label, [data-option-label], .swatch-option')); \
+                if (!sel) el = pick(document.querySelectorAll('a[href], button, [role=button], [role=link], [role=option], [role=gridcell], input[type=submit], input[type=button], label, [data-option-label], .swatch-option')); \
               }} else if (sel) {{ \
                 try {{ \
                   if (/^\\(*\\//.test(sel)) {{ \
@@ -4335,7 +4339,7 @@ impl Proxy {
                   }} \
                 }} \
               }} \
-              if (!el) return JSON.stringify({{found: false}}); \
+              if (!el) return JSON.stringify({{found: false, absent:true}}); \
               const holder = el.tagName === 'LABEL' ? el : (el.closest && el.closest('label')); \
               const tgt = (el.tagName !== 'INPUT' && !(el.closest && el.closest('a, button')) && holder && holder.control) ? holder.control : el; \
               const tp = ((tgt.getAttribute && tgt.getAttribute('type')) || '').toLowerCase(); \
@@ -4366,21 +4370,27 @@ impl Proxy {
             log("cdp click: no world of the guard's own, the click is left to the server");
             return Ok(false);
         };
-        let Ok(eval) = cdp
-            .call(
-                "Runtime.evaluate",
-                json!({"expression": locate, "contextId": ctx, "returnByValue": true, "awaitPromise": false}),
-                Some(session),
-            )
-            .await
-        else {
-            return Ok(false);
+        // A missing control can be a pending suggestion. Retry the lookup, never
+        // the actual gesture. A confirmed miss should not start a second server
+        // with different selector semantics and click an unrelated control.
+        let started = tokio::time::Instant::now();
+        let info = loop {
+            let Ok(Value::String(raw)) = cdp.evaluate(session, ctx, &locate).await else { return Ok(false) };
+            let Ok(info) = serde_json::from_str::<Value>(&raw) else { return Ok(false) };
+            if info["found"] == true {
+                break info;
+            }
+            if info["absent"] != true {
+                return Ok(false);
+            }
+            if started.elapsed() >= Duration::from_millis(450) {
+                return Err(MISSED_CONTROL.into());
+            }
+            if self.host_held() || self.in_flight_cancelled() {
+                return Err(STOPPED_MID_CALL.into());
+            }
+            tokio::time::sleep(Duration::from_millis(55)).await;
         };
-        let Some(raw) = eval.pointer("/result/value").and_then(Value::as_str) else { return Ok(false) };
-        let Ok(info) = serde_json::from_str::<Value>(raw) else { return Ok(false) };
-        if info.get("found").and_then(Value::as_bool) != Some(true) {
-            return Ok(false);
-        }
         if info["payment"] == true {
             return Err(PAYMENT_REFUSED.into());
         }
@@ -6205,12 +6215,13 @@ impl Proxy {
         let instance = self.effective_instance(args);
         let mut pending = inspect && self.cookie_pending(&instance).await;
         let mut answer = Box::pin(self.call_single(tool, params)).await?;
-        let report_controls = action && report;
+        let missed = answer.get("result").is_some_and(|r| r["content"][0]["text"] == MISSED_CONTROL);
+        let report_controls = action && (report || missed);
         if (inspect || tool == "navigate" && self.devtools_port().is_some())
             && !self.host_held()
             && !self.in_flight_cancelled()
             && !own_refusal(&answer)
-            && answer.get("result").is_some_and(|r| r["isError"] != true)
+            && (missed || answer.get("result").is_some_and(|r| r["isError"] != true))
         {
             if tool != "navigate" && loads_a_page(tool) {
                 pending = self.cookie_pending(&instance).await;
