@@ -563,3 +563,13 @@ def test_grouped_steps_ignore_empty_top_level_selector_and_wait_for_fresh_result
     ])
     assert "New city" in answer and "Another city" not in answer, answer
     assert browser.page("window.chosen") == []
+
+
+def test_grouped_steps_prefer_the_matching_option_heading_to_a_narrower_choice(shopping_browser):
+    browser = shopping_browser
+    shopping_page(browser, '<input id="city" role="combobox"><div role="listbox">'
+                           '<div id="all" role="option"><div>City</div><div>All locations in the region</div></div>'
+                           '<div id="station" role="option">City East</div></div>')
+    browser.page("document.getElementById('all').onclick=()=>window.allLocations=true")
+    browser.tool("click_element", text_match="City")
+    assert browser.page("window.allLocations") is True
