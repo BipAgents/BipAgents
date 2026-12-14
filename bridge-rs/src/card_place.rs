@@ -109,6 +109,9 @@ pub struct Decision {
     /// The bridge process that started its resumed turn (`BOOT`): another one's means the bridge restarted meanwhile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resuming: Option<String>,
+    /// Saved immediately before dispatch. A different boot may only tell the owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sending: Option<Followup>,
     /// « Je le taperai moi-même » (secrets.rs, 17/11): the person was seen holding the agent's browser since; the agent
     /// goes on once they hand it back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -939,10 +942,10 @@ fn decide(state: &AppState, run_id: &str, place: &Place, choice: &str) {
     });
     let (followed_since, calls) = followed.unwrap_or_default();
     let decision =
-        Decision { choice: choice.to_string(), at: py::time_time(), followed_since, calls, resuming: None, held: false };
+        Decision { choice: choice.to_string(), at: py::time_time(), followed_since, calls, resuming: None, sending: None, held: false };
     let config = state.config();
     if update(&config, run_id, |p| {
-        if p.followup.is_none() {
+        if p.followup.is_none() && p.decided.is_none() {
             p.decided = Some(decision.clone());
         }
     }).is_none() {
@@ -1186,6 +1189,14 @@ async fn settle(state: &AppState) {
         if decision.resuming.as_deref() == Some(BOOT.as_str()) {
             continue; // its turn starting
         }
+        if let Some(notice) = &decision.sending {
+            // Recover the entire group together. Never regroup these decisions
+            // with later answers, even if publishing the notice fails.
+            if let Err(error) = recover_sending(&config, &place.agent, notice) {
+                tracing::warn!(%error, "card dispatch recovery deferred");
+            }
+            continue;
+        }
         if place.taken || now - decision.at > STALE_DAYS * 86400.0 {
             forget(&config, &card);
             continue;
@@ -1222,7 +1233,7 @@ async fn settle(state: &AppState) {
 /// Card `card`'s answer, not told yet, taken by this process to tell it (false: told, taken by a call, or being told).
 fn claim(config: &Config, card: &str) -> bool {
     update(config, card, |p| match p.decided.as_mut() {
-        Some(d) if !p.taken && d.resuming.as_deref() != Some(BOOT.as_str()) => {
+        Some(d) if !p.taken && d.sending.is_none() && d.resuming.as_deref() != Some(BOOT.as_str()) => {
             d.resuming = Some(BOOT.clone());
             true
         }
@@ -1406,15 +1417,57 @@ fn private_recipient(config: &Config, name: &str) -> bool {
         && matches!(crate::read_shares::shared_for_delivery(config, name), Ok(false))
 }
 
-fn queue_followup(config: &Config, name: &str, cards: &[&str], conversation: &str, notify: bool) -> std::io::Result<()> {
-    let notice = Followup {
+fn followup_notice(config: &Config, name: &str, cards: &[&str], conversation: &str, notify: bool) -> Followup {
+    Followup {
         key: followup_key(conversation, cards),
         session: if conversation == "main" { String::new() } else { conversation.to_owned() },
         notify,
         at: py::time_time(),
         next: 0.0,
         owner_only: !private_recipient(config, name),
-    };
+    }
+}
+
+pub(crate) fn mark_sending(
+    config: &Config, name: &str, cards: &[&str], conversation: &str, notify: bool,
+) -> std::io::Result<()> {
+    let notice = followup_notice(config, name, cards, conversation, notify);
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = load(config);
+    for card in cards {
+        let decision = all.get_mut(*card).filter(|p| p.agent == name && !p.taken && p.followup.is_none())
+            .and_then(|p| p.decided.as_mut())
+            .filter(|d| d.resuming.as_deref() == Some(BOOT.as_str()) && d.sending.is_none())
+            .ok_or(std::io::ErrorKind::NotFound)?;
+        decision.sending = Some(notice.clone());
+    }
+    crate::profile_files::write_registry(&path(config), &serde_json::to_vec(&all)?)
+}
+
+fn recover_sending(config: &Config, name: &str, notice: &Followup) -> std::io::Result<()> {
+    let family = matches!(crate::family_agent::family_for_delivery(config, name), Ok(true));
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = load(config);
+    let mut changed = false;
+    for place in all.values_mut().filter(|p| p.agent == name) {
+        if place.decided.as_ref().is_some_and(|d| d.sending.as_ref() == Some(notice)
+            && d.resuming.as_deref() != Some(BOOT.as_str()))
+        {
+            place.decided = None;
+            if !place.taken && !family {
+                place.followup = Some(notice.clone());
+            }
+            changed = true;
+        }
+    }
+    if changed {
+        save(config, &all)?;
+    }
+    Ok(())
+}
+
+fn queue_followup(config: &Config, name: &str, cards: &[&str], conversation: &str, notify: bool) -> std::io::Result<()> {
+    let notice = followup_notice(config, name, cards, conversation, notify);
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = load(config);
     let mut changed = false;
@@ -1557,7 +1610,8 @@ async fn resume_turn(state: &AppState, agent: &AgentConfig, conversation: &str, 
         .and_then(|card| card.strip_prefix(crate::held_approvals::RUN_PREFIX))
         .filter(|id| id.starts_with("h13_"))
         .map(|id| (state, id));
-    match pipeline.run_then_held(&turn, started, held).await {
+    let notify = routine.as_ref().is_none_or(|r| !r.muted);
+    match pipeline.run_then_held(&turn, started, held, &cards, notify).await {
         Ok(ran) if ran.answered() && !crate::background_turn::is_silent(&ran.text) && routine.is_some() => {
             if let Some(r) = &routine {
                 let sent = crate::routines::deliver_resumed(state, &pipeline, agent, r, &ran).await;
@@ -1594,6 +1648,7 @@ async fn resume_turn(state: &AppState, agent: &AgentConfig, conversation: &str, 
                 update(&config, card, |p| {
                     if let Some(d) = p.decided.as_mut() {
                         d.resuming = None;
+                        d.sending = None;
                     }
                 });
             }
@@ -1606,7 +1661,6 @@ async fn resume_turn(state: &AppState, agent: &AgentConfig, conversation: &str, 
                 return;
             }
             // Replace the entire group's decisions with the notice in a single rename.
-            let notify = routine.as_ref().is_none_or(|r| !r.muted);
             if let Err(err) = queue_followup(&config, &agent.name, &cards, conversation, notify) {
                 tracing::warn!(agent = %agent.name, error = %err, "card notice not recorded");
                 return;
@@ -1800,7 +1854,7 @@ mod tests {
     }
 
     fn decision(followed_since: f64, calls: u32) -> Decision {
-        Decision { choice: "once".into(), at: 10.0, followed_since, calls, resuming: None, held: false }
+        Decision { choice: "once".into(), at: 10.0, followed_since, calls, resuming: None, sending: None, held: false }
     }
 
     fn told_by_now(card: &str, recent: &VecDeque<String>, calls: u32, followed_since: f64, d: &Decision) -> bool {
