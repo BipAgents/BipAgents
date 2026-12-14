@@ -1,11 +1,20 @@
 // Short action result. Never read field values, hidden markup or arbitrary attributes.
-(() => {
+(includeControls => {
   const clean = s => (s || '').replace(/\s+/g,' ').trim();
   const shown = e => !e.closest('[inert],[aria-hidden=true]') && e.getClientRects().length &&
     e.checkVisibility({opacityProperty:true,visibilityProperty:true});
   const modal = [...document.querySelectorAll('dialog:modal,[aria-modal=true]')].find(shown);
   const scope = modal || document.body;
-  if (!scope) return '';
+  if (!scope) return {login:false, text:''};
+  // A sign-in link in the header is optional. Only report an actual, visible
+  // credential step with its own heading and no way to continue as a guest.
+  const main = modal || scope.querySelector('main,[role=main]') || scope;
+  const heading = [...main.querySelectorAll('h1,[role=heading],h2')].find(shown);
+  const title = clean(heading?.innerText);
+  const login = /^(?:connexion|connectez-vous|se connecter|identifiez-vous|sign in|log in|anmelden)(?: ou (?:creez|créez) un compte| pour continuer| to continue| or create (?:an )?account)?[.!]?$/i.test(title) &&
+    [...main.querySelectorAll('input[type=email],input[type=password],input[autocomplete=username],input[autocomplete=current-password]')].some(shown) &&
+    !/sans compte|sans (?:me |se |vous )?connecter|invit[ée]|as (?:a )?guest|without (?:an account|signing in)|als gast/i.test(scope.innerText);
+  if (!includeControls) return {login, text:''};
   const money = /(?:\d[.,]\d\d\s*(?:[€$£]|EUR|USD|GBP)|[€$£]\s*\d)/i;
   const selector = e => {
     const path = [];
@@ -51,12 +60,12 @@
   for (const {e,name,field,context} of rows.sort((a,b) => a.score-b.score)) {
     const ref = field || labels.get(name)>1 || context ? selector(e) : '';
     const status = e.disabled || e.getAttribute('aria-disabled')==='true' ? ' disabled' :
-      e.checked || e.getAttribute('aria-selected')==='true' ? ' selected' : '';
+      e.checked || e.getAttribute('aria-selected')==='true' ? ' selected' :
+      field && !e.matches('[type=checkbox],[type=radio],[type=password]') && !!e.value ? ' filled' : '';
     lines.push((ref ? ref+' ' : '') + name + status + (context ? ' — '+context : ''));
     if (lines.length >= 32 || lines.join('\n').length >= 2750) break;
   }
-  const content = modal || scope.querySelector('main,[role=main]') || scope;
-  const prices = (content.innerText || '').split('\n').filter(t => money.test(t)).slice(0,16).map(clean);
+  const prices = (main.innerText || '').split('\n').filter(t => money.test(t)).slice(0,16).map(clean);
   if (prices.length) lines.unshift('Prices: '+prices.join(' | ').slice(0,300));
-  return lines.join('\n').slice(0,3100);
-})()
+  return {login, text:lines.join('\n').slice(0,3100)};
+})

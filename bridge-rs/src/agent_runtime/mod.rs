@@ -3154,7 +3154,8 @@ fn wrapped_batch_width(set: &tools::ResolvedToolset, calls: &[Value]) -> usize {
 /// terminal checks as text rather than MCP errors. Only recognize its own leading markers.
 fn needs_blocker_hint(name: &str, is_error: bool, output: &str) -> bool {
     is_error
-        || ((output.starts_with(crate::browser_mcp::CHECK_STOP_START)
+        || ((output.starts_with(crate::browser_mcp::BLOCKER_PREFIX)
+            || output.starts_with(crate::browser_mcp::CHECK_STOP_START)
             || output.starts_with(crate::browser_mcp::CHECK_REFUSED_START))
             && crate::runs::browser_tool(name))
 }

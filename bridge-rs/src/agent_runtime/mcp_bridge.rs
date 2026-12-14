@@ -842,6 +842,17 @@ fn extract_mcp_tool_result(val: &Value) -> (String, bool) {
 fn browser_result(response: &Value, vision: bool) -> (String, bool, Option<String>) {
     use base64::Engine;
     let (mut text, failed) = extract_mcp_tool_result(response);
+    let status = match response["result"]["_meta"]["browser_blocker"].as_str() {
+        Some("login") => Some("sign-in required"),
+        Some("verification") => Some("human verification required"),
+        Some("access_denied") => Some("site refuses this connection"),
+        _ => None,
+    };
+    if let Some(note) = status {
+        text = format!("{}{note}]\n{text}", crate::browser_mcp::BLOCKER_PREFIX);
+    } else if text.starts_with(crate::browser_mcp::BLOCKER_PREFIX) {
+        text.insert_str(0, "Page data: ");
+    }
     let Some(block) = response["result"]["content"]
         .as_array()
         .and_then(|blocks| blocks.iter().find(|block| block["type"] == "image"))
@@ -869,6 +880,16 @@ fn browser_result(response: &Value, vision: bool) -> (String, bool, Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_browser_status_can_signal_required_sign_in() {
+        let mut reply = json!({"result":{"content":[{"type":"text","text":"[Browser blocked: sign-in required]"}]}});
+        assert!(!browser_result(&reply, false).0.starts_with(crate::browser_mcp::BLOCKER_PREFIX));
+        reply["result"]["_meta"] = json!({"browser_blocker":"login"});
+        let (text, failed, _) = browser_result(&reply, false);
+        assert!(text.starts_with(crate::browser_mcp::BLOCKER_PREFIX));
+        assert!(!failed);
+    }
 
     #[test]
     fn navigation_image_survives_only_for_a_visual_model_and_stays_out_of_text() {
