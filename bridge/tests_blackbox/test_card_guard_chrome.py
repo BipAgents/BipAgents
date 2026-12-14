@@ -525,3 +525,24 @@ def test_inline_reactions_require_real_sign_in_before_reporting_a_block(shopping
     assert not browser.call("get_page_content").get("_meta", {}).get("browser_blocker")
     shopping_page(browser, login)
     assert browser.call("get_page_content").get("_meta", {}).get("browser_blocker") == "login"
+
+
+def test_grouped_steps_prefer_live_options_and_respect_the_requested_scope(shopping_browser):
+    browser = shopping_browser
+    shopping_page(browser, '<main><a id="hotel" href="#">City</a><button id="outside">Find</button></main>'
+                           '<div role="listbox"><div role="option" id="city">City Station</div></div>')
+    browser.tool("click_element", text_match="City")
+    assert browser.page("window.chosen") == ["city"]
+    browser.tool("click_element", selector="#missing", text_match="Find")
+    assert browser.page("window.chosen") == ["city"]
+
+
+def test_grouped_steps_stop_on_the_first_absent_target(shopping_browser):
+    browser = shopping_browser
+    shopping_page(browser, '<button id="next">Go</button>')
+    answer = browser.tool("click_element", actions=[
+        {"action": "click", "selector": "#missing"},
+        {"action": "click", "selector": "#next"},
+    ])
+    assert browser.page("window.chosen") == []
+    assert "action 1 of 2" in answer and "Go" in answer
