@@ -203,3 +203,33 @@ def test_restored_authors_refuse_indirect_metadata(tmp_path, filename):
     with pytest.raises(backup.BackupError):
         backup._private_family_restore(tmp_path, tmp_path)
     assert original.read_text() == "{}"
+
+
+@pytest.mark.parametrize("registry", [None, '{"checked":1.0}', '{"agents":[],"members":{}}'])
+def test_private_search_survives_the_last_family_agent(tmp_path, registry):
+    import hashlib
+    path = tmp_path / "family-agent.json"
+    if registry is not None:
+        path.write_text(registry)
+    (tmp_path / "households.json").write_text(json.dumps({"households": {"guest": {"key_in": "original"}}}))
+    book = tmp_path / "family-notebook.json"
+    mine = {"by_household": "~self", "q": "owner"}
+    guest = {"by_household": "guest", "q": "guest"}
+    book.write_text(json.dumps({"kept": [mine, guest], "pages": ["demo"]}))
+    for _ in range(2):
+        backup._private_family_restore(tmp_path, tmp_path)
+        assert not path.exists() if registry is None else path.read_text() == registry
+        assert json.loads(book.read_text()) == {
+            "kept": [mine], "pages": ["demo"],
+            "kept_private": [dict(guest, restored_author=hashlib.sha256(b"original").hexdigest())]}
+        (tmp_path / "households.json").write_text("{}")
+
+
+def test_family_notebook_is_content_not_a_setting(tmp_path):
+    from bipinstall import moving
+    book = tmp_path / "family-notebook.json"
+    settings = tmp_path / "sandbox.json"
+    for path in (book, settings):
+        path.write_text('{"q":"/home/previous/project"}')
+    assert list(moving.settings_files([tmp_path])) == [settings]
+    assert list(moving.settings_files([book, settings])) == [settings]

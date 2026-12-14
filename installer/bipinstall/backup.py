@@ -1184,13 +1184,22 @@ def _private_family_restore(fetched: Path, data: Path) -> None:
         relative = data.relative_to(fetched)
         if ".." in relative.parts or data.resolve() != fetched.resolve() / relative or path.is_symlink():
             raise ValueError
-        try:
-            path.lstat()
-        except FileNotFoundError:
-            return
-        if not path.is_file():
-            raise ValueError
-        state = json.loads(path.read_text(encoding="utf-8"))
+        def metadata(name):
+            source = data / name
+            if source.is_symlink():
+                raise ValueError
+            try:
+                source.lstat()
+            except FileNotFoundError:
+                return {}
+            if not source.is_file():
+                raise ValueError
+            record = json.loads(source.read_text(encoding="utf-8"))
+            if not isinstance(record, dict):
+                raise ValueError
+            return record
+
+        state = metadata(path.name)
         if not isinstance(state, dict) or not isinstance(state.get("agents", []), list):
             raise ValueError
         agents = list(state.get("agents", []))
@@ -1198,8 +1207,11 @@ def _private_family_restore(fetched: Path, data: Path) -> None:
             agents.append(state["agent"])
         # As in the bridge's owns_in, a legacy empty name is not an owned agent.
         agents = [a for a in agents if a != ""]
-        if not agents:
-            return  # A reader's cache or a pending handover, no family agent owned here.
+        # The family notebook can outlive the last owned agent. Protect it even
+        # without an ownership record, leaving any reader cache byte-for-byte intact.
+        book = metadata("family-notebook.json")
+        if not agents and "kept" not in book:
+            return
         if not all(isinstance(a, str) and a.strip() for a in agents):
             raise ValueError
         members = state.setdefault("members", {})
@@ -1226,21 +1238,6 @@ def _private_family_restore(fetched: Path, data: Path) -> None:
                 finally:
                     Path(out.name).unlink(missing_ok=True)
 
-        def metadata(name):
-            source = data / name
-            if source.is_symlink():
-                raise ValueError
-            try:
-                source.lstat()
-            except FileNotFoundError:
-                return {}
-            if not source.is_file():
-                raise ValueError
-            record = json.loads(source.read_text(encoding="utf-8"))
-            if not isinstance(record, dict):
-                raise ValueError
-            return record
-
         # A household id is a name slug. A later link with the same name must not
         # release this author's files or searches. Never replace an earlier seal.
         import hashlib
@@ -1255,7 +1252,7 @@ def _private_family_restore(fetched: Path, data: Path) -> None:
                 entry["restored_author"] = (hashlib.sha256(key.encode()).hexdigest()
                                             if isinstance(key, str) and key else "")
 
-        index = metadata("shared-files.json")
+        index = metadata("shared-files.json") if agents else {}
         pools = index.get("agents", {})
         if not isinstance(pools, dict):
             raise ValueError
@@ -1272,7 +1269,6 @@ def _private_family_restore(fetched: Path, data: Path) -> None:
                     hold(entry, author if isinstance(author, str) else "")
                     changed = True
 
-        book = metadata("family-notebook.json")
         active, private = book.get("kept", []), book.get("kept_private", [])
         if not isinstance(active, list) or not isinstance(private, list):
             raise ValueError
@@ -1291,7 +1287,8 @@ def _private_family_restore(fetched: Path, data: Path) -> None:
         if len(own) != len(active):
             book.update(kept=own, kept_private=private)
             replace(data / "family-notebook.json", book)
-        replace(path, state)
+        if agents:
+            replace(path, state)
     except (OSError, ValueError, RuntimeError) as exc:
         raise BackupError("Cannot restore family membership privately.") from exc
 

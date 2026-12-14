@@ -897,6 +897,8 @@ def settings_files(roots: List[Path]) -> Iterator[Path]:
     """The settings among the restored files: not conversations, files, memories or browser profiles."""
     for root in roots:
         if root.is_file():
+            if root.name == "family-notebook.json":
+                continue
             if root.suffix in TEXT_SUFFIXES or root.name in TEXT_NAMES:
                 yield root
             continue
@@ -904,6 +906,8 @@ def settings_files(roots: List[Path]) -> Iterator[Path]:
             here = Path(folder)
             dirs[:] = [d for d in dirs if d not in NOT_SETTINGS]
             for name in files:
+                if name == "family-notebook.json":
+                    continue  # search text, including private restored searches
                 path = here / name
                 if (path.suffix in TEXT_SUFFIXES or name in TEXT_NAMES) and not path.is_symlink():
                     try:
