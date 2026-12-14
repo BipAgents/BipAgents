@@ -171,6 +171,8 @@ def test_restored_author_content_is_private_even_after_another_member_is_confirm
     tool = "read_sent_file"
     def owner_only():
         give_token(a, "famille", TOKEN)
+        [file] = listed(a, "/v1/agents/famille/shared-files")
+        assert file["private_after_restore"] is True and "restored_author" not in file
         owner = a.get(endpoint, headers=AUTH).json()
         assert [x["q"] for x in owner["private_kept"]] == ["private-search", "old-link"]
         assert owner["kept"] == [] and "restored_author" not in json.dumps(owner)
@@ -193,6 +195,8 @@ def test_restored_author_content_is_private_even_after_another_member_is_confirm
     assert guest() == []
     assert a.put(MEMBERS, headers=AUTH, json={"members": ["paul", "marie"]}).status_code == 200
     assert guest() == ["private-search"]
+    assert "private_after_restore" not in listed(a, "/v1/agents/famille/shared-files")[0]
+    assert "private_after_restore" not in linked(a, b).json()["files"][0]
     assert linked(a, b, "files/" + key).content == FILE
     assert "example.pdf" in text_of(call(a, tool, {}))
     assert "Demo" in text_of(call(a, tool, {"path": "/famille/" + name}))

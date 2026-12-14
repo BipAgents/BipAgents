@@ -585,9 +585,13 @@ fn listed(config: &Config, agent: &str, household: &str, url: impl Fn(&str) -> S
     files
         .into_iter()
         .map(|(key, e)| {
-            json!({"id": key, "name": e.get("name"), "mime": e.get("mime"), "size": e.get("size"), "kind": e.get("kind"),
+            let mut row = json!({"id": key, "name": e.get("name"), "mime": e.get("mime"), "size": e.get("size"), "kind": e.get("kind"),
                    "at": e.get("at"), "from": e.get("person"), "mine": str_of(&e, "household") == household,
-                   "url": url(&key)})
+                   "url": url(&key)});
+            if household == OWNER && private(&e) {
+                row["private_after_restore"] = json!(true);
+            }
+            row
         })
         .collect()
 }
