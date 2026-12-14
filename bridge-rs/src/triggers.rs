@@ -1476,6 +1476,24 @@ fn append_run(t: &mut Trigger, run: RunRecord) {
     t.runs.drain(..extra);
 }
 
+// A failed read is not a turn. In particular it must never release the
+// claim of a different batch already running on this watch.
+pub(crate) fn report_skipped_mail(config: &Config, account: &str, number: u64) -> Result<(), String> {
+    let watches = mail_watches(config, account, true).map_err(storage_error)?;
+    try_change(config, |store| {
+        for watch in watches {
+            let Some(t) = store.triggers.iter_mut().find(|t| same_source(t, &watch) && t.enabled) else { continue };
+            let message = match crate::names::person_lang(config, Some(&t.agent)) {
+                "fr" => format!("Mail n° {number} ignoré après {START_TRIES} essais de lecture."),
+                "de" => format!("E-Mail Nr. {number} nach {START_TRIES} Leseversuchen übersprungen."),
+                "es" => format!("Correo n.º {number} omitido tras {START_TRIES} intentos de lectura."),
+                _ => format!("Skipped email #{number} after {START_TRIES} attempts to read it."),
+            };
+            append_run(t, RunRecord { at: py::time_time(), ok: false, events: 1, tokens: 0, message });
+        }
+    }).map_err(storage_error)
+}
+
 fn record(config: &Config, prior: &Trigger, run: RunRecord) {
     let _ = try_change(config, |store| {
         if let Some(t) = store.triggers.iter_mut().find(|t| same_queue(t, prior) && t.mail_claim == prior.mail_claim) {

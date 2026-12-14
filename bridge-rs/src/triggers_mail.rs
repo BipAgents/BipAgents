@@ -81,23 +81,41 @@ fn cursors_path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join("triggers-mail.json")
 }
 
-fn load_cursors(config: &Config) -> HashMap<String, Cursor> {
+// Failure counts travel with the last acknowledged UID, including across
+// reconnects and restarts. Never charge transport or storage failures.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Checkpoint {
+    #[serde(flatten)]
+    at: Cursor,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    messages: HashMap<u64, u32>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    headers: HashMap<u64, u32>,
+}
+
+fn load_cursors(config: &Config) -> HashMap<String, Checkpoint> {
     std::fs::read_to_string(cursors_path(config)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
 pub fn cursor(config: &Config, account: &str) -> Option<Cursor> {
-    load_cursors(config).remove(account)
+    load_cursors(config).remove(account).map(|saved| saved.at)
 }
 
+#[cfg(test)]
 fn save_cursor(config: &Config, account: &str, cursor: &Cursor) {
+    save_checkpoint(config, account, &Checkpoint { at: cursor.clone(), ..Default::default() });
+}
+
+fn save_checkpoint(config: &Config, account: &str, saved: &Checkpoint) {
     let _held = CURSORS.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = load_cursors(config);
-    all.insert(account.to_string(), cursor.clone());
+    all.insert(account.to_string(), saved.clone());
     write_cursors(config, &all);
 }
 
 /// (under `CURSORS`)
-fn write_cursors(config: &Config, all: &HashMap<String, Cursor>) {
+fn write_cursors(config: &Config, all: &HashMap<String, Checkpoint>) {
     let file = cursors_path(config);
     if let Ok(body) = serde_json::to_vec(all) {
         let tmp = file.with_extension("part");
@@ -122,7 +140,7 @@ pub(crate) fn forget_if_idle(config: &Config, account: &str) {
             return;
         }
         let Ok(bytes) = std::fs::read(path) else { return };
-        let Ok(mut all) = serde_json::from_slice::<HashMap<String, Cursor>>(&bytes) else { return };
+        let Ok(mut all) = serde_json::from_slice::<HashMap<String, Checkpoint>>(&bytes) else { return };
         if serde_json::from_slice::<Value>(&bytes).ok() != serde_json::to_value(&all).ok() {
             return;
         }
@@ -217,14 +235,20 @@ pub fn bulk_of(get: impl Fn(&str) -> Option<String>) -> bool {
         || (!auto.is_empty() && auto != "no")
 }
 
+#[derive(Debug)]
+enum FetchError {
+    Transport(String),
+    Refused,
+}
+
 /// New messages' headers (mail_rules.rs: sender, list, flags, Message-ID), never their text.
-fn headers_of(conn: &mut Connection, uids: &[u64]) -> Result<Vec<crate::mail_tidy::Row>, String> {
+fn headers_of(conn: &mut Connection, uids: &[u64]) -> Result<Vec<crate::mail_tidy::Row>, FetchError> {
     let small: Vec<u32> = uids.iter().filter_map(|u| u32::try_from(*u).ok()).collect();
     let (status, data) = conn
         .uid("FETCH", &[&crate::mail_tidy::uid_set(&small), crate::mail_tidy::FETCH_ITEMS])
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| FetchError::Transport(e.to_string()))?;
     if status != "OK" {
-        return Err("the header fetch was refused".into());
+        return Err(FetchError::Refused);
     }
     Ok(crate::mail_tidy::parse_fetch(&data))
 }
@@ -243,12 +267,12 @@ fn new_uids(conn: &mut Connection, last: u64) -> Result<Vec<u64>, String> {
 }
 
 /// One message read (its first bytes; `text` false: its headers only), as an event. None: gone meanwhile.
-fn read_one(conn: &mut Connection, account: &str, uid: u64, text: bool) -> Result<Option<Event>, String> {
+fn read_one(conn: &mut Connection, account: &str, uid: u64, text: bool) -> Result<Option<Event>, FetchError> {
     let items = if text { format!("(BODY.PEEK[]<0.{FETCH_BYTES}>)") } else { HEADERS_ONLY.to_string() };
-    let (status, data) = conn.uid("FETCH", &[&uid.to_string(), &items]).map_err(|e| e.to_string())?;
+    let (status, data) = conn.uid("FETCH", &[&uid.to_string(), &items]).map_err(|e| FetchError::Transport(e.to_string()))?;
     // Only a successful FETCH without a message can consume a vanished UID.
     if status != "OK" {
-        return Err("the message fetch was refused".into());
+        return Err(FetchError::Refused);
     }
     let Some(raw) = data.iter().find_map(Data::literal).filter(|r| !r.is_empty()) else { return Ok(None) };
     let (message, text, files) = mailbox::message_text(raw);
@@ -268,6 +292,40 @@ fn read_one(conn: &mut Connection, account: &str, uid: u64, text: bool) -> Resul
         bulk: bulk_of(|k| message.get(k)),
         ..Event::default()
     }))
+}
+
+// Keep the fast batch path. Before giving up on any UID, try it on
+// its own: a refused set says nothing about the other messages.
+fn filing_headers(
+    config: &Config, id: &str, conn: &mut Connection, uids: &[u64], saved: &mut Checkpoint,
+) -> Result<Vec<crate::mail_tidy::Row>, String> {
+    let split = saved.headers.values().any(|n| *n >= triggers::START_TRIES - 1);
+    let mut rows = Vec::new();
+    let mut skipped = Vec::new();
+    for group in uids.chunks(if split { 1 } else { uids.len() }) {
+        match headers_of(conn, group) {
+            Ok(batch) => rows.extend(batch),
+            Err(FetchError::Transport(why)) => return Err(why),
+            Err(FetchError::Refused) => {
+                if !crate::threads::lab::automation::open(config) {
+                    return Err("mail watch paused".into());
+                }
+                for uid in group {
+                    let tries = saved.headers.entry(*uid).or_default();
+                    *tries = tries.saturating_add(1);
+                }
+                if group.len() > 1 || saved.headers[&group[0]] < triggers::START_TRIES {
+                    save_checkpoint(config, id, saved);
+                    return Err("the header fetch was refused".into());
+                }
+                skipped.push(group[0]);
+            }
+        }
+    }
+    if !skipped.is_empty() {
+        crate::mail_rules::report_skipped(config, id, &skipped).map_err(|e| e.to_string())?;
+    }
+    Ok(rows)
 }
 
 fn sleep_unless(stop: &AtomicBool, seconds: f64) {
@@ -301,15 +359,17 @@ fn session(shared: &crate::config::SharedConfig, id: &str, account: &Dict, stop:
             return Err("no inbox".into());
         }
         let validity = conn.uid_validity().unwrap_or(0);
-        let mut at = match cursor(config, id) {
-            Some(c) if c.validity == validity => c,
+        let mut saved = match load_cursors(config).remove(id) {
+            Some(c) if c.at.validity == validity => c,
             _ => {
-                let fresh = Cursor { validity, last_uid: newest_uid(&mut conn)? };
+                let fresh = Checkpoint {
+                    at: Cursor { validity, last_uid: newest_uid(&mut conn)? }, ..Default::default()
+                };
                 if !crate::threads::lab::automation::open(config) {
                     return Ok(());
                 }
-                save_cursor(config, id, &fresh);
-                tracing::info!(target: "bipbridge::triggers", account = id, uid = fresh.last_uid, "mailbox watched from its newest message");
+                save_checkpoint(config, id, &fresh);
+                tracing::info!(target: "bipbridge::triggers", account = id, uid = fresh.at.last_uid, "mailbox watched from its newest message");
                 fresh
             }
         };
@@ -320,7 +380,7 @@ fn session(shared: &crate::config::SharedConfig, id: &str, account: &Dict, stop:
             if stop.load(Ordering::Relaxed) || !crate::threads::lab::automation::open(config) {
                 return Ok(());
             }
-            let uids: Vec<u64> = new_uids(&mut conn, at.last_uid)?.into_iter().take(PER_LOOK).collect();
+            let uids: Vec<u64> = new_uids(&mut conn, saved.at.last_uid)?.into_iter().take(PER_LOOK).collect();
             if !uids.is_empty() && !crate::threads::lab::automation::open(config) {
                 return Ok(());
             }
@@ -329,36 +389,61 @@ fn session(shared: &crate::config::SharedConfig, id: &str, account: &Dict, stop:
             // A rule consumes the entire batch. Never checkpoint a prefix that
             // has reached the watches but has not reached the filing step.
             let file_batch = !uids.is_empty() && crate::mail_rules::has_rules(config, id);
+            saved.messages.retain(|uid, _| uids.contains(uid));
+            saved.headers.retain(|uid, _| uids.contains(uid));
             for &uid in &uids {
-                if routines {
-                    if let Some(event) = read_one(&mut conn, id, uid, text)? {
-                        // This worker already blocks. Recheck current rights and wait
-                        // for the durable offer before acknowledging the UID in either mode.
-                        let current = shared.get();
-                        if !crate::threads::lab::automation::open(&current) {
-                            return Ok(());
+                if routines && saved.messages.get(&uid).copied().unwrap_or(0) < triggers::START_TRIES {
+                    let result = read_one(&mut conn, id, uid, text);
+                    let current = shared.get();
+                    if !crate::threads::lab::automation::open(&current) {
+                        return Ok(());
+                    }
+                    match result {
+                        Ok(event) => {
+                            saved.messages.remove(&uid);
+                            if let Some(event) = event {
+                                offer_checked(&current, id, &event)?;
+                            }
                         }
-                        offer_checked(&current, id, &event)?;
+                        Err(FetchError::Transport(why)) => return Err(why),
+                        Err(FetchError::Refused) => {
+                            let tries = saved.messages.entry(uid).or_default();
+                            *tries += 1;
+                            if *tries < triggers::START_TRIES {
+                                save_checkpoint(config, id, &saved);
+                                return Err("the message fetch was refused".into());
+                            }
+                            triggers::report_skipped_mail(&current, id, uid)?;
+                        }
                     }
                 }
-                at.last_uid = uid;
                 if !file_batch && !crate::threads::lab::enabled() {
-                    save_cursor(config, id, &at);
+                    saved.at.last_uid = uid;
+                    saved.messages.remove(&uid);
+                    save_checkpoint(config, id, &saved);
                 }
             }
-            // then the standing rules file them (their headers only, another connection: mail_rules.rs)
-            if file_batch {
-                let rows = headers_of(&mut conn, &uids)?;
+            if let Some(&last) = uids.last() {
+                let rows = if file_batch {
+                    Some(filing_headers(config, id, &mut conn, &uids, &mut saved)?)
+                } else {
+                    None
+                };
                 if !crate::threads::lab::automation::open(config) {
                     return Ok(());
                 }
-                if !crate::threads::lab::enabled() {
-                    save_cursor(config, id, &at);
+                saved.at.last_uid = last;
+                saved.messages.clear();
+                saved.headers.clear();
+                if file_batch && !crate::threads::lab::enabled() {
+                    save_checkpoint(config, id, &saved);
                 }
-                crate::mail_rules::sort_new(config, id, &rows, &mailbox::default_connect());
-            }
-            if !uids.is_empty() && crate::threads::lab::enabled() {
-                save_cursor(config, id, &at);
+                if let Some(rows) = rows {
+                    crate::mail_rules::sort_new(config, id, &rows, &mailbox::default_connect());
+                }
+                if crate::threads::lab::enabled() {
+                    save_checkpoint(config, id, &saved);
+                }
             }
             if idle {
                 conn.idle(Duration::from_secs_f64(settings.idle_minutes * 60.0), &|| stop.load(Ordering::Relaxed))

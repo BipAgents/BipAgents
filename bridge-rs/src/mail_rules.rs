@@ -177,6 +177,9 @@ pub struct Rule {
     pub last: Option<Run>,
     pub filed_ids: Vec<String>,
     pub error: String,
+    /// Last unreadable inbox headers. Filing the healthy rows must not clear this notice.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<u64>,
 }
 
 /// What a rule filed, for the weekly line.
@@ -444,13 +447,32 @@ pub fn pending_items(config: &Config, agent: Option<&str>) -> Vec<Dict> {
     cards_of(config, agent).iter().map(|c| item_of(config, c)).collect()
 }
 
+pub(crate) fn report_skipped(config: &Config, account: &str, uids: &[u64]) -> std::io::Result<()> {
+    change(config, |s| {
+        for rule in s.rules.iter_mut().filter(|r| r.account == account) {
+            rule.skipped = uids.to_vec();
+        }
+    })
+}
+
 /// The app's row: one plain line, the counters, what can be done.
 pub fn view(config: &Config, rule: &Rule) -> Value {
     let lang = mail_tidy::language(config, &rule.agent);
     let undo = rule.last.as_ref().filter(|r| !r.undone && r.count > 0);
+    let mut description = line(&lang, rule, true);
+    if !rule.skipped.is_empty() {
+        let ids = crate::mail_tidy::uid_set(&rule.skipped.iter().map(|n| *n as u32).collect::<Vec<_>>());
+        let notice = match lang.as_str() {
+            "fr" => format!("Rangement impossible pour le courrier n° {ids}."),
+            "de" => format!("E-Mail Nr. {ids} konnte nicht sortiert werden."),
+            "es" => format!("No se pudo clasificar el correo n.º {ids}."),
+            _ => format!("Could not file email #{ids}."),
+        };
+        description = format!("{notice} {description}");
+    }
     json!({
         "id": rule.id, "agent": rule.agent, "account": rule.account, "mailbox": rule.mailbox, "folder": rule.folder,
-        "line": line(&lang, rule, true), "action": action_word(rule), "dest": rule.dest,
+        "line": description, "action": action_word(rule), "dest": rule.dest,
         "from": rule.matcher.from, "domain": rule.matcher.domain, "list_id": rule.matcher.list_id,
         "applied": rule.applied, "runs": rule.runs, "last_at": if rule.last_at > 0.0 { json!(rule.last_at) } else { Value::Null },
         "created_at": rule.at, "can_undo": undo.is_some(), "last_count": undo.map(|r| r.count).unwrap_or(0),

@@ -230,14 +230,18 @@ async fn outlook_body_failure_retries_filters_and_rules_without_blocking_another
 
     let result = outlook_watch::look_at(&config, 1).await;
     assert_eq!(reads(), 1);
-    assert_eq!(first_cursor(), before);
+    assert_eq!(first_cursor()["after"], before["after"]);
+    assert_eq!(first_cursor()["seen"], before["seen"]);
+    assert_eq!(first_cursor()["failed"]["retry"], 1);
     assert!(result.is_err());
     let prefix = triggers::get(&config, &first_id).unwrap();
     assert_eq!((prefix.events_total, prefix.pending.len()), (1, 1));
     assert_eq!(prefix.pending[0].text, "Voucher A");
     assert_eq!(outlook_watch::look(state).await, 1);
     assert_eq!(reads(), 2);
-    assert_eq!(first_cursor(), before);
+    assert_eq!(first_cursor()["after"], before["after"]);
+    assert_eq!(first_cursor()["seen"], before["seen"]);
+    assert_eq!(first_cursor()["failed"]["retry"], 2);
     assert_eq!(triggers::get(&config, &first_id).unwrap(), prefix);
     let other = triggers::get(&config, &other_id).unwrap();
     assert_eq!((other.events_total, other.pending.len()), (1, 1));
@@ -289,5 +293,6 @@ async fn outlook_skips_only_the_unreadable_body_and_reports_it_once() {
     assert_eq!(stored.pending[0].subject, "next");
     assert_eq!(stored.runs.len(), 1);
     assert!(!stored.runs[0].ok);
-    assert!(stored.runs[0].message.contains("bad"));
+    let number = bipbridge::outlook::short_id(&config, 1, "bad");
+    assert!(stored.runs[0].message.contains(&number.to_string()));
 }

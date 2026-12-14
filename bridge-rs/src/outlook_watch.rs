@@ -30,7 +30,7 @@ use serde_json::Value;
 
 use crate::app::AppState;
 use crate::config::Config;
-use crate::drives::Api;
+use crate::drives::{Api, Fault};
 use crate::outlook::{self, AccountId, PREFER_IMMUTABLE};
 use crate::outlook_mail;
 use crate::triggers::{self, Event, MAIL};
@@ -53,6 +53,8 @@ const SELECT: &str = "id,subject,from,receivedDateTime,internetMessageId,isRead,
 pub struct Cursor {
     pub after: String,
     pub seen: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    failed: BTreeMap<String, u32>,
 }
 
 static FILE: Mutex<()> = Mutex::new(());
@@ -112,14 +114,14 @@ fn text(v: &Value, key: &str) -> String {
 
 /// A new mail as a routine's event: its text (the first `FETCH_BYTES`, Graph's text body, the attachments named) only
 /// when `whole`, else its headers.
-async fn event_of(config: &Config, account: AccountId, api: &Api, v: &Value, whole: bool) -> Result<Event, String> {
+async fn event_of(config: &Config, account: AccountId, api: &Api, v: &Value, whole: bool) -> Result<Event, Fault> {
     let id = text(v, "id");
     let mut body = String::new();
     if whole {
         let url = format!("{}/me/messages/{id}", outlook::base(api));
         let prefer = [PREFER_IMMUTABLE, "outlook.body-content-type=\"text\""];
         // A word filter may match only the body. Retry the batch before recording these ids as seen.
-        let m = outlook::fetch(api, &url, &[("$select", "body".to_string())], &prefer).await.map_err(|f| outlook::words(&f))?;
+        let m = outlook::fetch(api, &url, &[("$select", "body".to_string())], &prefer).await?;
         let content = m.pointer("/body/content").and_then(Value::as_str).unwrap_or("");
         body = if m.pointer("/body/contentType").and_then(Value::as_str) == Some("html") {
             crate::mailbox::html_text(content)
@@ -169,8 +171,8 @@ pub async fn look_at(config: &Config, account: AccountId) -> Result<usize, Strin
         let page = outlook::fetch(&api, &url, &newest, &[PREFER_IMMUTABLE]).await.map_err(|f| outlook::words(&f))?;
         let first = page.get("value").and_then(Value::as_array).and_then(|a| a.first()).cloned();
         let cursor = match first {
-            Some(m) => Cursor { after: text(&m, "receivedDateTime"), seen: vec![text(&m, "id")] },
-            None => Cursor { after: stamp(chrono::Utc::now()), seen: Vec::new() },
+            Some(m) => Cursor { after: text(&m, "receivedDateTime"), seen: vec![text(&m, "id")], ..Default::default() },
+            None => Cursor { after: stamp(chrono::Utc::now()), ..Default::default() },
         };
         if !crate::threads::lab::automation::open(config) {
             return Ok(0);
@@ -203,6 +205,53 @@ pub async fn look_at(config: &Config, account: AccountId) -> Result<usize, Strin
         }
         page = outlook::fetch(&api, &next, &[], &[PREFER_IMMUTABLE]).await.map_err(|f| outlook::words(&f))?;
     }
+    if !crate::threads::lab::automation::open(config) {
+        return Ok(0);
+    }
+    if !new.is_empty() {
+        let key = outlook::mailbox_key(account);
+        let (c, k) = (config.clone(), key.clone());
+        let (routines, whole) = tokio::task::spawn_blocking(move || crate::triggers_mail::mail_scope(&c, &k))
+            .await.map_err(|err| err.to_string())??;
+        if routines {
+            cursor.failed.retain(|id, _| new.iter().any(|m| m["id"] == *id));
+            for m in &new {
+                let id = text(m, "id");
+                if cursor.failed.get(&id).copied().unwrap_or(0) >= triggers::START_TRIES {
+                    continue;
+                }
+                let result = event_of(config, account, &api, m, whole).await;
+                if !crate::threads::lab::automation::open(config) {
+                    return Ok(0);
+                }
+                let (c, k) = (config.clone(), key.clone());
+                match result {
+                    Ok(event) => {
+                        cursor.failed.remove(&id);
+                        tokio::task::spawn_blocking(move || crate::triggers_mail::offer_checked(&c, &k, &event))
+                            .await.map_err(|err| err.to_string())??;
+                    }
+                    // An account, network or throttling error must not consume a message.
+                    Err(f @ (Fault::Expired | Fault::MissingScope | Fault::Unreachable | Fault::RateLimited(_))) => {
+                        return Err(outlook::words(&f));
+                    }
+                    Err(f) => {
+                        let tries = cursor.failed.entry(id.clone()).or_default();
+                        *tries += 1;
+                        if *tries < triggers::START_TRIES {
+                            save(config, account, Some(&cursor));
+                            return Err(outlook::words(&f));
+                        }
+                        let number = outlook::short_id(config, account, &id);
+                        tokio::task::spawn_blocking(move || triggers::report_skipped_mail(&c, &k, number))
+                            .await.map_err(|err| err.to_string())??;
+                        save(config, account, Some(&cursor));
+                    }
+                }
+            }
+        }
+    }
+    cursor.failed.clear();
     // where it is left: the newest stamp read, the ids of the last minutes
     if let Some(newest) = items.iter().map(|m| text(m, "receivedDateTime")).max() {
         if newest > cursor.after {
@@ -219,28 +268,9 @@ pub async fn look_at(config: &Config, account: AccountId) -> Result<usize, Strin
     seen.extend(older);
     seen.truncate(SEEN_MAX);
     cursor.seen = seen;
-    if !crate::threads::lab::automation::open(config) {
-        return Ok(0);
-    }
     if new.is_empty() {
         save(config, account, Some(&cursor));
         return Ok(0);
-    }
-    let key = outlook::mailbox_key(account);
-    // its routines first (a mailbox watched only for its rules: no mail read whole), then its rules
-    let (c, k) = (config.clone(), key.clone());
-    let (routines, whole) = tokio::task::spawn_blocking(move || crate::triggers_mail::mail_scope(&c, &k))
-        .await.map_err(|err| err.to_string())??;
-    if routines {
-        for m in &new {
-            let event = event_of(config, account, &api, m, whole).await?;
-            if !crate::threads::lab::automation::open(config) {
-                return Ok(0);
-            }
-            let (c, k) = (config.clone(), key.clone());
-            tokio::task::spawn_blocking(move || crate::triggers_mail::offer_checked(&c, &k, &event))
-                .await.map_err(|err| err.to_string())??;
-        }
     }
     // Keep the ordinary checkpoint before rules, but only after every
     // offer has succeeded. On error both modes retry the same Graph ids.
