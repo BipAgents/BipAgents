@@ -20,6 +20,7 @@ from pathlib import Path
 from bipinstall import backup, moving
 
 T = 1_790_000_000.0
+HELD = Path("shared-held/famille__demo/eeeeeeeeeeee-note.txt")
 POOL_LIST = "bbbbbbbbbbbb-liste.txt"
 POOL_CARD = "cccccccccccc-fiche.json"
 POOL_SCAN_TEXT = "dddddddddddd.txt"
@@ -106,6 +107,9 @@ def lay(home, data, port):
     (data / "shares" / "wellness" / "ancien.txt").write_text(f"jour,valeur\n0,{home}/ancien\n")
     (data / "sandbox.json").write_text(json.dumps({"shares": {"wellness": {"folder": str(home / SHARE_VOLUME),
                                                                             "mirrored": 1789999000}}}))
+    # A relative's upload is held until the message carrying it is sent.
+    (data / HELD).parent.mkdir(parents=True)
+    (data / HELD).write_bytes(sent[POOL_LIST])
     return sent
 
 
@@ -137,6 +141,7 @@ def test_a_document_of_the_family_pool_is_restored_byte_for_byte_and_the_setting
     assert info["roots"]["data"] == str(old / "data")
 
     # the documents: every one, to the byte (the dead account's path and its ports still in them)
+    assert (new / "data" / HELD).read_bytes() == sent[POOL_LIST]
     came = pool_now(new / "data")
     assert came == sent, "a restore rewrote a file of the family's pool as if it were a setting"
     assert str(old).encode() in came[POOL_LIST] and b"127.0.0.1:8673/page" in came[POOL_LIST]
@@ -175,6 +180,7 @@ def test_a_move_rewrites_the_settings_and_none_of_the_pool_s_documents(tmp_path)
     assert settings == [".hermes/.env", "data/sandbox.json", "data/shared-files.json"], settings
     changed = moving.rewrite(moving.settings_files(roots), found)
     assert changed == 2, changed                       # sandbox.json and .env; the pool's list names no path
+    assert (data / HELD).read_bytes() == sent[POOL_LIST]
     assert pool_now(data) == sent
     assert {oct(path.stat().st_mode & 0o777) for path in (data / "shared-files" / "famille").iterdir()} == {"0o600"}
     volume = json.loads((data / "sandbox.json").read_text())["shares"]["wellness"]["folder"]
