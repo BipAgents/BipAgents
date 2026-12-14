@@ -496,6 +496,16 @@ mod tests {
     }
 
     #[test]
+    fn a_full_calendar_date_is_not_the_month_and_year_of_a_card() {
+        for label in ["Aller (JJ/MM/AAAA)", "Retour éventuel (JJ/MM/AAAA)", "Return DD / MM / YYYY", "TT/MM/JJJJ"] {
+            assert_eq!(card_field(label, false), None, "{label}");
+        }
+        for label in ["MM / YY", "MM/AAAA", "cc-exp JJ/MM/AAAA", "Expiry date DD/MM/YYYY", "DD/MM/YYYY MM/AA"] {
+            assert_eq!(card_field(label, false), Some("exp"), "{label}");
+        }
+    }
+
+    #[test]
     fn a_card_field_is_named_in_four_languages() {
         for (words, kind) in [
             ("cc-number", "number"),

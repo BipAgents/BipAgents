@@ -490,3 +490,19 @@ def test_only_the_final_payment_excludes_method_tabs(shopping_browser):
     for item in ["#choice", "#choice2", "#finish"]:
         browser.tool("click_element", selector=item)
     assert browser.page("window.chosen") == ["choice", "choice2"]
+
+
+def test_only_the_final_payment_distinguishes_travel_dates_from_expiry(shopping_browser):
+    browser = shopping_browser
+    shopping_page(browser, '<label>Aller (JJ/MM/AAAA)<input id="start"></label>'
+                           '<label>Return (DD / MM / YYYY)<input id="end"></label>'
+                           '<button id="open">Choose dates</button>')
+    for element in ("start", "end"):
+        text = browser.tool("type_text", selector="#" + element, text="17/12/2026")
+        assert "pay_with_card" not in text, text
+        assert value(browser, element) == "17/12/2026"
+    shopping_page(browser, '<input id="expiry" placeholder="MM/AAAA">'
+                           '<input id="explicit" autocomplete="cc-exp" placeholder="JJ/MM/AAAA">')
+    for element in ("expiry", "explicit"):
+        assert "pay_with_card" in browser.tool("type_text", selector="#" + element, text="12/30")
+        assert value(browser, element) == ""
