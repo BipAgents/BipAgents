@@ -924,6 +924,49 @@ later: make it now with your tools, or start it in the background (start_task) a
     }
 }
 
+/// The most of a call's words the after-call turn reads.
+const CLOSING_CHARS: usize = 12_000;
+
+/// A call's words (`live_brief::transcript`: one line each, « - The person: » or « - You: ») within `budget`
+/// characters. Every line of the agent's stays: its promises, made anywhere in the call, are what the turn owes. The
+/// person's then fill what is left, nearest the call's start and end first; each run left out is « […] ». Only when
+/// the agent's own lines are over the budget are its first and last words kept.
+fn closing_words(transcript: &str, budget: usize) -> String {
+    use crate::tools_knowledge::{head, tail_from};
+    let len = |s: &str| s.chars().count();
+    if len(transcript) <= budget {
+        return transcript.to_string();
+    }
+    let lines: Vec<&str> = transcript.lines().collect();
+    let theirs = |l: &str| l.starts_with("- The person: ");
+    let mut keep: Vec<bool> = lines.iter().map(|l| !theirs(l)).collect();
+    let agents = keep.iter().filter(|k| **k).count();
+    // each kept line and each « […] » (at most one per gap between the agent's lines) with its new line
+    let mut used: usize = lines.iter().filter(|l| !theirs(l)).map(|l| len(l) + 1).sum::<usize>() + 4 * (agents + 1);
+    if used > budget {
+        let own = lines.iter().copied().filter(|l| !theirs(l)).collect::<Vec<_>>().join("\n");
+        let half = budget.saturating_sub(20) / 2;
+        return format!("{}\n[…]\n{}", head(&own, half), tail_from(&own, len(&own).saturating_sub(half)));
+    }
+    let mut order: Vec<usize> = (0..lines.len()).filter(|&i| theirs(lines[i])).collect();
+    order.sort_by_key(|&i| i.min(lines.len() - 1 - i));
+    for i in order {
+        if used + len(lines[i]) < budget {
+            used += len(lines[i]) + 1;
+            keep[i] = true;
+        }
+    }
+    let mut out: Vec<&str> = Vec::new();
+    for (line, kept) in lines.iter().zip(&keep) {
+        if *kept {
+            out.push(line);
+        } else if out.last() != Some(&"[…]") {
+            out.push("[…]");
+        }
+    }
+    out.join("\n")
+}
+
 /// What the after-call turn reads: a hidden note (the apps leave it out of the conversation).
 pub fn after_call_prompt(after: &[String], transcript: &str) -> String {
     let mut things = Vec::new();
@@ -934,13 +977,7 @@ pub fn after_call_prompt(after: &[String], transcript: &str) -> String {
         }
     }
     let notes = if things.is_empty() { "(none)".into() } else { things.join("\n") };
-    use crate::tools_knowledge::{head, in_note, tail_from};
-    let size = transcript.chars().count();
-    let call = if size > 12_000 {
-        in_note(&format!("{}\n[… omitted …]\n{}", head(transcript, 5990), tail_from(transcript, size - 5990)))
-    } else {
-        in_note(transcript)
-    };
+    let call = crate::tools_knowledge::in_note(&closing_words(transcript, CLOSING_CHARS));
     let silent = crate::background_turn::SILENT_RULE;
     format!(
         "<!--bip:after-call\nApp note: your call just ended. The notes below are pending, not separate jobs. Include any other \
@@ -1055,6 +1092,27 @@ async fn make_after_call(state: &AppState, agent: &AgentConfig, calls: &LiveCall
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_promise_in_the_middle_of_a_long_call_is_kept() {
+        let person = |n: usize| ("user".to_string(), format!("phrase {n} {}", "bla ".repeat(150)));
+        let mut lines: Vec<(String, String)> = (0..40).map(person).collect();
+        lines.insert(20, ("assistant".into(), "Je t’envoie les liens des deux loueurs après l’appel.".into()));
+        lines.push(("assistant".into(), "Au revoir.".into()));
+        let transcript = crate::live_brief::transcript(&lines, LINE_CHARS);
+        assert!(transcript.chars().count() > CLOSING_CHARS);
+        let words = closing_words(&transcript, CLOSING_CHARS);
+        assert!(words.chars().count() <= CLOSING_CHARS, "{}", words.chars().count());
+        assert!(words.contains("Je t’envoie les liens des deux loueurs") && words.ends_with("- You: Au revoir."));
+        assert!(words.starts_with("- The person: phrase 0 ") && words.contains("[…]"));
+        assert!(!words.contains("phrase 19 ") && words.contains("phrase 39 "), "the middle of the person's words goes first");
+    }
+
+    #[test]
+    fn a_short_call_is_read_whole() {
+        let t = "- The person: Bonjour\n- You: Je t’envoie ça après.";
+        assert_eq!(closing_words(t, CLOSING_CHARS), t);
+    }
 
     #[test]
     fn closing_transcript_keeps_both_ends_within_the_character_budget() {
