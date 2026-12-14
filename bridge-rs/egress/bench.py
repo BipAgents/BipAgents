@@ -124,12 +124,21 @@ async def main():
     parser.add_argument("--count", type=int, default=3000)
     parser.add_argument("--rounds", type=int, default=3)
     args = parser.parse_args()
+    # New namespaces for each sample. Reusing the same client and upstream port ranges
+    # across rounds left thousands of sockets in TIME_WAIT and distorted the last round.
     if "BENCH_PARENT_NS" not in os.environ:
-        os.environ["BENCH_PARENT_NS"] = str(os.stat("/proc/self/ns/net").st_ino)
-        os.execvp("unshare", ["unshare", "-Urnm", sys.executable, *sys.argv])
+        order = ["python", "rust"]
+        for i in range(1, args.rounds + 1):
+            for label in order:
+                env = dict(os.environ, BENCH_PARENT_NS=str(os.stat("/proc/self/ns/net").st_ino),
+                           BENCH_PARENT_MNT=str(os.stat("/proc/self/ns/mnt").st_ino), BENCH_RELAY=label, BENCH_RUN=str(i))
+                subprocess.run(["unshare", "-Urnm", sys.executable, *sys.argv], env=env, check=True)
+            order.reverse()
+        return
     if (os.environ["BENCH_PARENT_NS"] == str(os.stat("/proc/self/ns/net").st_ino)
+            or os.environ["BENCH_PARENT_MNT"] == str(os.stat("/proc/self/ns/mnt").st_ino)
             or len(Path("/proc/net/dev").read_text().splitlines()) != 3):
-        raise RuntimeError("expected an isolated network namespace")
+        raise RuntimeError("expected private network and mount namespaces")
     subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
     subprocess.run(["ip", "addr", "add", SITE + "/32", "dev", "lo"], check=True)
     with tempfile.TemporaryDirectory() as tmp:
@@ -137,15 +146,12 @@ async def main():
         hosts = folder / "hosts"
         hosts.write_text(f"{SITE} site.example\n")
         subprocess.run(["mount", "--bind", str(hosts), "/etc/hosts"], check=True)
-        commands = [("python", [sys.executable, "-u", str(HERE.parent/"assets/sandbox/egress_proxy.py")]),
-                    ("rust", [str(args.binary.resolve())])]
+        label = os.environ["BENCH_RELAY"]
+        command = ([sys.executable, "-u", str(HERE.parent / "assets/sandbox/egress_proxy.py")]
+                   if label == "python" else [str(args.binary.resolve())])
         async with await asyncio.start_server(echo, SITE, 443):
-            for i in range(args.rounds):
-                for label, command in commands:
-                    print(f"Starting {label} round {i+1}", file=sys.stderr, flush=True)
-                    result = await run(command, folder, args.count, hosts)
-                    print(json.dumps(dict(relay=label, run=i+1, **result)), flush=True)
-                commands.reverse()
+            result = await run(command, folder, args.count, hosts)
+            print(json.dumps(dict(relay=label, run=int(os.environ["BENCH_RUN"]), **result)), flush=True)
 
 
 if __name__ == "__main__":
