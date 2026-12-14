@@ -334,6 +334,34 @@ def manifest(inv: Inventory, machine: Any) -> Dict[str, Any]:
 SQLITE_DEFER = 30 * 60
 
 
+def _busy_file_notice(inv: Inventory, path: Path, automatic: bool) -> str:
+    """The claim stores the place's language in the notebook (cloud_setup.rs).
+    Never show a storage path to the person or promise an automatic export."""
+    try:
+        state = json.loads((inv.data_dir / "notebook/state.json").read_text(encoding="utf-8"))
+        language = state.get("language") if isinstance(state, dict) else None
+    except (OSError, ValueError, RecursionError):
+        language = None
+    if not isinstance(language, str) or not language:
+        language = ((inv.toml.get("browser") or {}).get("language") or inv.toml.get("language")
+                    or os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG", ""))
+    messages = {
+        "fr": ("Sauvegarde peut-être incomplète. On réessaie.", "Export peut-être incomplet. Relance l’export."),
+        "en": ("Backup may be incomplete. We’ll try again.", "Export may be incomplete. Export again."),
+        "de": ("Sicherung eventuell unvollständig. Wir versuchen es erneut.",
+               "Export eventuell unvollständig. Starte ihn erneut."),
+        "es": ("La copia puede estar incompleta. Lo intentaremos de nuevo.",
+               "La exportación puede estar incompleta. Vuelve a exportar."),
+    }
+    message = messages.get(str(language)[:2].lower(), messages["en"])[0 if automatic else 1]
+    parts = _relative(path, inv.hermes_home / "profiles")
+    if parts:
+        name = inv.agents().get(parts[0], {}).get("display_name")
+        if isinstance(name, str) and name.strip():
+            return f"{' '.join(name.split())[:20]} — {message}"
+    return message
+
+
 @dataclass
 class SqliteLocks:
     """One deadline for the whole operation, even if a different database blocks the next attempt."""
@@ -341,13 +369,13 @@ class SqliteLocks:
     since: Optional[float] = None
     warning: str = ""
 
-    def allow_raw(self, path: Path) -> bool:
+    def allow_raw(self, path: Path, inv: Inventory, *, automatic: bool) -> bool:
         if not isinstance(self.since, (float, int)) or not 0 <= self.since <= self.now:
             self.since = self.now
         if self.now - self.since < SQLITE_DEFER:
             return False
-        self.warning = (f"Base verrouillée dans le dossier « {path.parent.name} ». "
-                        "Copie brute effectuée, les dernières modifications peuvent manquer.")
+        if not self.warning:
+            self.warning = _busy_file_notice(inv, path, automatic)
         return True
 
 
@@ -592,7 +620,7 @@ def add_tree(tar: tarfile.TarFile, inv: Inventory, name: str, root: Path, tally:
             if _is_sqlite(path):
                 copy, state = _sqlite_try(path, scratch)
                 if state == LOCKED and browser_profile(inv, path) is None:
-                    if not tally.locks.allow_raw(path):
+                    if not tally.locks.allow_raw(path, inv, automatic=False):
                         raise SqliteCopyError(path, state)
                     for journal in live_journals(path):
                         try:

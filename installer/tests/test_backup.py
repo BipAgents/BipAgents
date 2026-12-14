@@ -4,6 +4,7 @@ import shutil
 import sqlite3
 import subprocess
 import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -66,8 +67,11 @@ def test_a_paired_place_is_backed_up_encrypted_without_caches(tmp_path, monkeypa
     assert copy in listed and f"\n{home / '.hermes' / 'state.db'}\n" not in listed     # the copy, not the live file
     out = tmp_path / "restored"
     subprocess.run(["restic", "restore", "latest", "--target", str(out)], env=env, check=True, capture_output=True)
-    restored = sqlite3.connect(out / copy.lstrip("/"))
-    assert [r[0] for r in restored.execute("SELECT text FROM messages")] == ["bonjour", "au revoir"]
+    # Restic repeats the absolute source path under out. Open the restored bytes
+    # under a short name so a long pytest temp directory fits SQLite's limit.
+    short = (out / copy.lstrip("/")).replace(tmp_path / "restored.db")
+    with closing(sqlite3.connect(short)) as restored:
+        assert [r[0] for r in restored.execute("SELECT text FROM messages")] == ["bonjour", "au revoir"]
     assert (out / str(home / ".hermes" / "memories" / "MEMORY.md").lstrip("/")).read_text() == "Alex aime le thé.\n"
     manifest = json.loads((out / str(home / backup.STAGE / "manifest.json").lstrip("/")).read_text())
     assert manifest["roots"]["hermes"] == str(home / ".hermes") and manifest["stage"] == str(home / backup.STAGE)
@@ -381,7 +385,6 @@ def test_installed_backups_move_to_their_slice_at_the_update(tmp_path, monkeypat
 @pytest.mark.parametrize("shared", [False, True])
 @pytest.mark.parametrize("export", [False, True])
 def test_locked_agent_wal_never_replaces_a_good_copy(tmp_path, monkeypatch, shared, export):
-    from contextlib import closing
     from bipinstall import moving
 
     home, db = a_place(tmp_path)
@@ -493,7 +496,6 @@ def test_sqlite_header_alone_cannot_block_a_place(paired_place, tmp_path, shared
 
 
 def test_deep_database_uses_a_short_sqlite_target_and_keeps_committed_wal(paired_place, tmp_path):
-    from contextlib import closing
     home = paired_place.home
     deep = paired_place.hermes_home / "profiles/bip/workspace/project"
     while len(os.fsencode(deep)) < 415:
@@ -519,6 +521,7 @@ def test_deep_database_uses_a_short_sqlite_target_and_keeps_committed_wal(paired
 def test_persistent_lock_sends_raw_with_warning_then_retries(paired_place, monkeypatch):
     from bipinstall import moving
     home = paired_place.home
+    monkeypatch.setenv("LC_ALL", "C")
     path = paired_place.hermes_home / "state.db"
     stage = home / backup.STAGE
     assert backup.run(home, now=T)["last_ok"] == T
@@ -533,7 +536,7 @@ def test_persistent_lock_sends_raw_with_warning_then_retries(paired_place, monke
                 backup.run(home, now=T + 1 + delta)
             assert backup.read_json(home / backup.STATE)["sqlite_locked_since"] == T + 1
         state = backup.run(home, now=T + 1 + moving.SQLITE_DEFER)
-        assert state["sqlite_raw"] and ".hermes" in state["last_error"]
+        assert state["sqlite_raw"] and state["last_error"] == "Backup may be incomplete. We’ll try again."
         assert state["last_ok"] == T + 1 + moving.SQLITE_DEFER
         listed = (stage / "files").read_bytes().split(b"\0")
         assert os.fsencode(path) in listed and os.fsencode(path) + b"-wal" in listed
@@ -586,3 +589,91 @@ def test_database_beyond_sqlites_source_path_limit_travels_as_is(paired_place, t
     with handle, tar:
         member = next(m for m in tar if m.name.endswith("/fixture.sqlite"))
         assert member.size == file.stat().st_size
+
+
+def test_legacy_mirrors_survive_until_the_first_complete_snapshot(paired_place, monkeypatch, tmp_path):
+    inv = paired_place
+    stage = inv.home / backup.STAGE
+    source = inv.hermes_home / "state.db"
+    previous = stage / "sqlite" / str(source).lstrip("/")
+    previous.parent.mkdir(parents=True)
+    shutil.copyfile(source, previous)
+    old = previous.read_bytes()
+    signature = backup._signature(source)
+    backup.write_private(stage / "seen.json", {str(source): signature})
+    # Cleanup must never enter a directory through a symlink.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep").write_bytes(b"untouched")
+    previous.with_name("nested").symlink_to(outside, target_is_directory=True)
+    with closing(sqlite3.connect(source)) as db:
+        db.execute("INSERT INTO messages VALUES ('changed since the upgrade')")
+        db.commit()
+
+    real = backup.restic
+    for status in (1, 3):
+        def incomplete(args, env, timeout=3600):
+            done = real(args, env, timeout)
+            if args[0] == "backup":
+                done.returncode = status
+            return done
+        monkeypatch.setattr(backup, "restic", incomplete)
+        if status == 1:
+            with pytest.raises(backup.BackupError):
+                backup.run(inv.home, now=T)
+        else:
+            backup.run(inv.home, now=T + 1)
+        assert previous.read_bytes() == old
+        # A previous installer must not mistake the old copy for the updated one.
+        assert backup.read_json(stage / "seen.json").get(str(source)) != backup._signature(source)
+
+    monkeypatch.setattr(backup, "restic", real)
+    assert backup.run(inv.home, now=T + 2)["snapshot"]
+    assert not previous.exists()
+    assert (outside / "keep").read_bytes() == b"untouched"
+    with closing(sqlite3.connect(backup.sqlite_path(source, stage))) as db:
+        assert db.execute("SELECT text FROM messages ORDER BY rowid DESC").fetchone() == ("changed since the upgrade",)
+
+
+@pytest.mark.parametrize("language,expected", [
+    ("fr", "Sauvegarde peut-être incomplète. On réessaie."),
+    ("en", "Backup may be incomplete. We’ll try again."),
+    ("de", "Sicherung eventuell unvollständig. Wir versuchen es erneut."),
+    ("es", "La copia puede estar incompleta. Lo intentaremos de nuevo."),
+])
+def test_busy_backup_uses_the_places_language_and_the_bips_name(paired_place, monkeypatch, language, expected):
+    from bipinstall import moving
+    inv = paired_place
+    with inv.config.open("a") as f:
+        f.write('\n[agents.daily]\ndisplay_name = "Vie"\n')
+    backup.write_private(inv.data_dir / "notebook/state.json", {"language": language})
+    monkeypatch.setenv("LANG", "es_ES.UTF-8")
+    db = inv.hermes_home / "profiles/daily/workspace/private/state.db"
+    db.parent.mkdir(parents=True)
+    shutil.copyfile(inv.hermes_home / "state.db", db)
+    monkeypatch.setattr(moving, "sqlite_backup", lambda path, target: moving.LOCKED if path == db else moving.UNREADABLE)
+    backup.write_private(inv.home / backup.STATE, {"sqlite_locked_since": T - moving.SQLITE_DEFER})
+    warning = backup.run(inv.home, now=T)["last_error"]
+    assert warning == f"Vie — {expected}"
+    assert len(warning.splitlines()) == 1 and len(warning) < 80
+
+
+def test_complete_snapshot_releases_changed_and_obsolete_mirrors(paired_place):
+    inv = paired_place
+    stage = inv.home / backup.STAGE
+    source = inv.hermes_home / "state.db"
+    previous = stage / "sqlite" / str(source).lstrip("/")
+    previous.parent.mkdir(parents=True)
+    previous.write_bytes(b"old")
+    orphan = previous.with_name("removed.db")
+    orphan.write_bytes(b"removed")
+    stable = source.with_name("unchanged.db")
+    shutil.copyfile(source, stable)
+    mirror = previous.with_name(stable.name)
+    shutil.copyfile(stable, mirror)
+    inode = mirror.stat().st_ino
+    backup.write_private(stage / "seen.json", {str(source): [1, 2, 3, 4], str(stable): backup._signature(stable)})
+    assert backup.run(inv.home, now=T)["snapshot"]
+    assert backup.sqlite_path(source, stage).is_file()
+    assert backup.sqlite_path(stable, stage).stat().st_ino == inode
+    assert not previous.exists() and not orphan.exists() and not mirror.exists()

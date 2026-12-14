@@ -336,7 +336,8 @@ def test_unreadable_header_does_not_stop_the_hermes_update_backup(hermes_alone):
         assert tar.extractfile(member).read() == hermes_alone.db.read_bytes()
 
 
-def test_long_lock_does_not_stop_exports_forever(install, tmp_path, capsys):
+def test_long_lock_does_not_stop_exports_forever(install, tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("LC_ALL", "fr_FR.UTF-8")
     inv = moving.read_inventory(install.config, install.home)
     out = tmp_path / "out.bipagents"
     with closing(lock(install.db)):
@@ -346,6 +347,6 @@ def test_long_lock_does_not_stop_exports_forever(install, tmp_path, capsys):
         os.utime(marker, (1, 1))
         moving.export(inv, out, "test-only", install.machine)
         assert exported(out, "test-only", PRIVATE, tmp_path / "raw").read_bytes() == install.db.read_bytes()
-        assert "workspace" in capsys.readouterr().out
+        assert "Export peut-être incomplet. Relance l’export." in capsys.readouterr().out
     moving.export(inv, out, "test-only", install.machine)
     assert not marker.exists()

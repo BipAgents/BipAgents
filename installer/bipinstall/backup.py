@@ -30,8 +30,8 @@ after an outage gets the same repository and its phone gives it the key back (re
 from __future__ import annotations
 
 import contextlib
-import dataclasses
 import copy
+import dataclasses
 import hashlib
 import json
 import os
@@ -300,15 +300,19 @@ def _staged(path: Path, stage: Path, seen: Dict[str, List[int]], attempt: bool =
     if target.parent.is_symlink() or target.is_symlink():
         raise BackupError("Database outside the backup staging folder.")
     signature = _signature(path)
-    if seen.get(str(path)) == signature:
-        if target.is_file():
-            return target, False
-        # Reuse a previous release's cache without retaining two copies on a small disk.
+    # Separate signatures: on rollback the old installer must never trust an
+    # outdated mirror because we recorded a new signature for its hashed copy.
+    if seen.get(target.name) == signature and target.is_file():
+        return target, False
+    if seen.get(str(path)) == signature and not target.exists():
+        # Keep the old name until Restic confirms the snapshot, without copying
+        # the bytes. Both installers replace cache files atomically.
         previous = target.parent / str(path).lstrip("/")
         try:
             if (previous.is_file() and not previous.is_symlink()
                     and previous.parent.resolve().is_relative_to(target.parent.resolve())):
-                os.replace(previous, target)
+                os.link(previous, target, follow_symlinks=False)
+                seen[target.name] = signature
                 return target, False
         except OSError:
             pass  # the old path can exceed the filesystem's limit
@@ -322,8 +326,27 @@ def _staged(path: Path, stage: Path, seen: Dict[str, List[int]], attempt: bool =
         partial.unlink(missing_ok=True)
         return None, done == LOCKED
     os.replace(partial, target)
-    seen[str(path)] = signature
+    seen[target.name] = signature
     return target, False
+
+
+def _discard_legacy_mirrors(stage: Path) -> None:
+    """Only legacy mirrors have directories here. The flat copies stay in use.
+    Never follow links, or fail a completed backup over cache maintenance."""
+    import shutil
+    try:
+        fd = os.open(stage / "sqlite", os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return
+    try:
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    shutil.rmtree(entry.name, dir_fd=fd, ignore_errors=True)
+    except OSError:
+        pass  # retry on the next complete snapshot
+    finally:
+        os.close(fd)
 
 
 def files(inv, stage: Path, seen: Dict[str, List[int]], *, locks=None,
@@ -359,7 +382,7 @@ def files(inv, stage: Path, seen: Dict[str, List[int]], *, locks=None,
                 if locked and profile is not None:
                     running.add(profile)
                 if locked and profile is None:
-                    if not locks.allow_raw(path):
+                    if not locks.allow_raw(path, inv, automatic=True):
                         raise BackupError(moving.SQLITE_COPY_ERROR)
                     yield from moving.live_journals(path)
                 if copied and sqlite_paths is not None:
@@ -801,6 +824,10 @@ def run(base: Optional[Path] = None, config: Optional[Path] = None, now: Optiona
         if done.returncode not in (0, 3):   # 3: some files couldn't be read (written by a sandbox): the rest is kept
             raise BackupError("the backup failed: " + _short(done.stderr))
         summary = _summary(done.stdout)
+        # Keep rollback copies through failed, partial or still-locked backups.
+        # The old installer can regenerate its cache from the live databases.
+        if done.returncode == 0 and summary.get("snapshot_id") and not locks.warning:
+            _discard_legacy_mirrors(stage)
         runtimes = personal_runtime_bytes(inv, base)
         backed = summary.get("total_bytes_processed")
         # The place's used space (the bridge's /v1/backup used_bytes, against its 5 GB): what was backed up, and
