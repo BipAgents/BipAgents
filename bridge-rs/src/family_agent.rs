@@ -405,27 +405,36 @@ fn release_restored(config: &Config, agent: &str, chosen: Option<&[String]>) -> 
     // counted, handed over, or addressed by the family's edit and deletion routes.
     let path = notebook_path(config);
     let mut book = load(&path);
-    let Some(Value::Array(private)) = book.get_mut("kept_private") else { return Ok(()) };
-    let mut released = Vec::new();
-    private.retain(|entry| {
-        if allowed(entry, "by_household") {
-            if let Some(mut item) = entry.as_object().cloned() {
-                item.shift_remove("restored_author");
-                released.push(Value::Object(item));
-                return false;
-            }
-        }
-        true
-    });
-    if released.is_empty() {
-        return Ok(());
-    }
-    if private.is_empty() {
-        book.shift_remove("kept_private");
-    }
+    let Some(Value::Array(mut private)) = book.shift_remove("kept_private") else { return Ok(()) };
     anyhow::ensure!(book.get("kept").is_none_or(Value::is_array));
     let active = array_mut(&mut book, "kept");
-    active.extend(released);
+    let before = active.len();
+    private.retain(|entry| {
+        // Never displace a newer choice. Overflow and conflicts stay with the
+        // owner until another explicit membership save can release them.
+        if active.len() >= crate::family_carnet::KEPT_MAX || !allowed(entry, "by_household") {
+            return true;
+        }
+        let Some(mut item) = entry.as_object().cloned() else { return true };
+        let Some(q) = entry.get("q").and_then(Value::as_str) else { return true };
+        let words = crate::notebook::fold(q);
+        let category = |k: &Value| str_of(k, "category");
+        if words.trim().is_empty() || str_of(entry, "id").is_empty() || active.iter().any(|k| {
+            k.get("id") == entry.get("id")
+                || (crate::notebook::fold(&str_of(k, "q")) == words && category(k) == category(entry))
+        }) {
+            return true;
+        }
+        item.shift_remove("restored_author");
+        active.push(Value::Object(item));
+        false
+    });
+    if active.len() == before {
+        return Ok(());
+    }
+    if !private.is_empty() {
+        book.insert("kept_private".into(), Value::Array(private));
+    }
     save(&path, &book)
 }
 

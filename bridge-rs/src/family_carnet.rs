@@ -1036,12 +1036,11 @@ fn chars(text: &str, most: usize) -> String {
     text.chars().take(most).collect()
 }
 
-fn write_kept(config: &Config, change: impl FnOnce(&mut Vec<Dict>, usize) -> Result<(), Refused>) -> Result<(), Refused> {
+fn write_kept(config: &Config, change: impl FnOnce(&mut Vec<Dict>) -> Result<(), Refused>) -> Result<(), Refused> {
     let done = crate::family_agent::change_data(config, |data| {
         let mut all = kept_all(data);
-        // Reserve slots so confirming authors cannot overflow the six-search limit.
-        let reserved = data.get("kept_private").and_then(Value::as_array).map_or(0, Vec::len);
-        let out = change(&mut all, reserved);
+        // The size of the owner's private archive must not affect a relative's quota.
+        let out = change(&mut all);
         if out.is_ok() {
             data.insert("kept".into(), json!(all));
         }
@@ -1065,7 +1064,7 @@ pub fn keep(config: &Config, q: &str, title: Option<&str>, category: Option<&str
     if index::reference(&q) || index::reference(&title) {
         return Err(Refused::NumberRefused);
     }
-    write_kept(config, |all, reserved| {
+    write_kept(config, |all| {
         let same = |k: &Dict| {
             fold(&tk::str_or_empty(k.get("q"))) == fold(&q)
                 && k.get("category").and_then(Value::as_str).filter(|c| !c.is_empty()) == category
@@ -1073,7 +1072,7 @@ pub fn keep(config: &Config, q: &str, title: Option<&str>, category: Option<&str
         if all.iter().any(same) {
             return Ok(());
         }
-        if all.len() + reserved >= KEPT_MAX {
+        if all.len() >= KEPT_MAX {
             return Err(Refused::KeptFull);
         }
         let k = json!({"id": format!("k{}", py::token_hex(3)), "q": q, "title": title, "category": category,
@@ -1089,7 +1088,7 @@ pub fn rename_kept(config: &Config, id: &str, title: &str) -> Result<(), Refused
     if index::reference(&title) {
         return Err(Refused::NumberRefused);
     }
-    write_kept(config, |all, _| {
+    write_kept(config, |all| {
         let k = all.iter_mut().find(|k| tk::str_or_empty(k.get("id")) == id).ok_or(Refused::KeptUnknown)?;
         let title = if title.is_empty() { tk::str_or_empty(k.get("q")) } else { title };
         k.insert("title".into(), json!(title));
@@ -1099,7 +1098,7 @@ pub fn rename_kept(config: &Config, id: &str, title: &str) -> Result<(), Refused
 
 /// A kept search deleted.
 pub fn drop_kept(config: &Config, id: &str) -> Result<(), Refused> {
-    write_kept(config, |all, _| {
+    write_kept(config, |all| {
         let at = all.iter().position(|k| tk::str_or_empty(k.get("id")) == id).ok_or(Refused::KeptUnknown)?;
         all.remove(at);
         Ok(())

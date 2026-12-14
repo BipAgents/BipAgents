@@ -204,3 +204,43 @@ def test_restored_author_content_is_private_even_after_another_member_is_confirm
     assert linked(a, b, "files/" + key).status_code == 404
     assert guest() == []
     assert [k["q"] for k in a.get(endpoint, headers=AUTH).json()["private_kept"]] == ["old-link"]
+
+
+def test_private_searches_take_no_shared_slots_or_priority_over_new_choices(bridges, fakes):
+    import hashlib
+    a, b, _ = family(bridges, fakes)
+    a.stop()
+    links = json.loads((a.data / "households.json").read_text())["households"]
+    seal = hashlib.sha256(links["paul"]["key_in"].encode()).hexdigest()
+    (a.data / "family-agent.json").write_text(json.dumps({
+        "agent": "famille", "members": {"famille": []}, "members_review": {"famille": REVIEW}}))
+    saved = [dict(id=f"k{i:06x}", q=q, title="restored-only", by_household="paul", restored_author=seal)
+             for i, q in enumerate(("Courses", "jardin", "école", "menu", "sorties", "travaux"))]
+    (a.data / "family-notebook.json").write_text(json.dumps({"kept_private": saved}))
+    a.start()
+    endpoint = "/v1/family-agent/notebook/kept"
+    assert a.put(MEMBERS, headers=AUTH, json={"members": ["marie"], "members_review": REVIEW}).status_code == 200
+    def read(who):
+        result = who.get(endpoint, headers=AUTH)
+        assert result.status_code == 200
+        return result.json()
+
+    assert read(b)["kept"] == []
+    words = ["courses", "lait", "vacances", "rentrée", "piscine", "réunion"]
+    for word in words:
+        added = b.post(endpoint, headers=AUTH, json={"q": word})
+        assert added.status_code == 200 and "private_kept" not in added.json()
+    assert b.post(endpoint, headers=AUTH, json={"q": "septième"}).status_code == 409
+    choose = {"members": ["marie", "paul"]}
+    assert a.put(MEMBERS, headers=AUTH, json=choose).status_code == 200
+    current = read(b)["kept"]
+    assert [r["q"] for r in current] == words
+    assert len(read(a)["private_kept"]) == 6
+    assert b.delete(endpoint, headers=AUTH, params={"id": current[-1]["id"]}).status_code == 200
+    assert len(read(b)["kept"]) == 5
+    # A fresh owner action is required, never a relative's deletion alone.
+    assert a.put(MEMBERS, headers=AUTH, json=choose).status_code == 200
+    found = read(b)
+    assert [r["q"] for r in found["kept"]] == words[:-1] + ["jardin"]
+    assert "private_kept" not in found and "restored_author" not in json.dumps(found)
+    assert [r["q"] for r in read(a)["private_kept"]] == [s["q"] for s in saved if s["q"] != "jardin"]
