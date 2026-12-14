@@ -95,3 +95,25 @@ def test_each_agent_needs_its_own_choice_and_an_empty_list_keeps_everyone_out(br
     assert linked(a, b).status_code == linked(a, c).status_code == 404
     assert a.put(MEMBERS, headers=AUTH, json={"members": ["paul"]}).status_code == 200
     pending(owner_views(a)["budget"], SECOND)
+
+
+def test_a_room_and_the_family_notebook_follow_the_same_explicit_choice(bridges, fakes):
+    a, b, c = family(bridges, fakes)
+    a.stop()
+    (a.state_dir / "family-agent.json").write_text(json.dumps({
+        "agent": "famille", "members": {"famille": []}, "members_review": {"famille": REVIEW}}))
+    a.start()
+
+    def access(guest):
+        key = json.loads((guest.data / "households.json").read_text())["households"]["alex"]["key_out"]
+        headers = {"Authorization": f"Bearer {key}"}
+        notebook = httpx.get(f"{a.url}/family/fa/notebook", headers=headers, timeout=30)
+        # An empty body can reach room validation only after the membership check. No real turn.
+        room = httpx.post(f"{a.url}/family/r/famille/turn", json={}, headers=headers, timeout=30)
+        return notebook.status_code, room.status_code
+
+    assert access(b) == access(c) == (404, 404)
+    assert a.put(MEMBERS, headers=AUTH, json={"members": ["paul"], "members_review": REVIEW}).status_code == 200
+    assert access(c) == (200, 422)
+    assert access(b) == (404, 404)
+    assert not fakes.hermes.started

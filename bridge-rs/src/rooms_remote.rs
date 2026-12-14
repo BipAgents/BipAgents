@@ -269,6 +269,9 @@ fn guest_agent(state: &AppState, headers: &HeaderMap, agent: &str) -> ApiResult<
     let config = state.config();
     let agent = config.agent(Some(agent)).cloned().ok_or_else(|| HttpError::new(404, "not found"))?;
     let family = crate::family_agent::is_family(&config, &agent.name);
+    if family && !crate::agent_shares::shared_with(&config, &agent.name).contains(&household) {
+        return Err(HttpError::new(404, "not found"));
+    }
     let (world, rules) = (crate::rules::World::of(&config, false), crate::rules::load(&config));
     if !family && !crate::rules::opens_to(&world, &rules, &household, &agent.name) {
         tracing::info!(household = %household, agent = %agent.name, "rooms: a relative's discussion refused");

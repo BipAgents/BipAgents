@@ -1812,7 +1812,15 @@ pub fn household_router() -> Router<AppState> {
         .merge(crate::family_carnet::household_router())
 }
 
-/// A household unlinked by this person (peers.rs): if this place holds the family's agent, that member gets a copy of
+// peers::unlink has already removed the link. Look at the actual selection for each agent,
+// not shared_with (which only returns linked households) or the first agent of the place.
+fn handover_agent(data: &Dict, household: &str) -> Option<String> {
+    owns_in(data).into_iter().find(|id| {
+        members_in(data, id).is_none_or(|selected| selected.iter().any(|member| member == household))
+    })
+}
+
+/// A household unlinked by this person (peers.rs): if it was a member of a family agent, it gets a copy of
 /// what is the family's (its name, personality, Carnet) so it is never lost silently. `entry`: the household as it was.
 pub fn after_unlink(state: &AppState, household: &str, entry: Option<Dict>) {
     let config = state.config();
@@ -1823,12 +1831,11 @@ pub fn after_unlink(state: &AppState, household: &str, entry: Option<Dict>) {
     }
     // a member leaving the household that holds her family Carnet: her kept searches there went before the link did
     // (peers.rs `unlink`, family_carnet::before_unlink: review 1 of S6 R3, review 2 R2)
-    if own_agent(&config).is_none() {
-        return;
-    }
-    let (Some(agent), Some(entry)) = (own_agent(&config), entry) else { return };
-    let soul = crate::agents_admin::editable_soul(&config, &agent).unwrap_or_default();
-    let lang = tk::str_or_empty(read(&state_path(&config)).get("lang"));
+    let data = read(&state_path(&config));
+    let Some(id) = handover_agent(&data, household) else { return };
+    let (Some(agent), Some(entry)) = (config.agent(Some(&id)), entry) else { return };
+    let soul = crate::agents_admin::editable_soul(&config, agent).unwrap_or_default();
+    let lang = tk::str_or_empty(data.get("lang"));
     let body = json!({"from": state.households.name(), "name": agent.display_name, "soul": soul, "lang": lang,
                       "notebook": handed_notebook(&config, household)});
     // that member's kept searches leave this place's family Carnet with her (review 1 of S6, R3)
@@ -1861,6 +1868,20 @@ mod tests {
 
     fn body(v: Value) -> Dict {
         v.as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn only_a_confirmed_member_can_take_a_copy_on_unlink() {
+        let data = body(json!({"agents":["first", "other"],
+            "members_review":{"first":"0123456789abcdef0123456789abcdef"},
+            "members":{"first":["a"], "other":["b"]}}));
+        assert_eq!(handover_agent(&data, "a"), None);
+        assert_eq!(handover_agent(&data, "b").as_deref(), Some("other"));
+        assert_eq!(handover_agent(&data, "c"), None);
+        let private = body(json!({"agent":"first", "members":{"first":[]}}));
+        assert_eq!(handover_agent(&private, "a"), None);
+        let old = body(json!({"agent":"first"}));
+        assert_eq!(handover_agent(&old, "a").as_deref(), Some("first"));
     }
 
     /// The family's credit per member (`/v1/family-agent/usage`, « Alex 50 % · Marie 50 % »): a member's turn is
