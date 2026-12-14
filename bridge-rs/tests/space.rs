@@ -949,3 +949,57 @@ async fn finish_rechecks_local_keys_and_rejects_replayed_or_partial_inventories(
     std::fs::remove_file(partial.rollback_dir().join("data/bridge.db")).unwrap();
     finish_refused(&h);
 }
+
+#[tokio::test]
+async fn space_without_receipt_can_still_be_finished_after_a_full_reopen() {
+    let _guard = SERIAL.lock().await;
+    let h = home();
+    let service = Service::new();
+    let (exec, _) = recorder();
+    space::enable(&options(&h, true), &h.space, &*service, &space::FakeMounter, &exec).await.unwrap();
+    // As a 1.2 bridge left it, or a failed save right after the check: the same switch, no receipt.
+    let path = h.space.join("space.json");
+    let mut legacy: Value = serde_json::from_str(&read(&path)).unwrap();
+    assert!(legacy.as_object_mut().unwrap().remove("reopen_proof").is_some());
+    std::fs::write(&path, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+    let mut s = Space::load(&h.space).unwrap().unwrap();
+    assert!(s.settings.rollback.is_some() && s.settings.reopen_proof.is_none());
+    let old = s.rollback_dir().join("hermes/profiles/vie/SOUL.md");
+    let live = s.mount().join("hermes/profiles/vie/SOUL.md");
+    std::fs::write(&live, "new content").unwrap();
+    assert!(space::finish(&mut s).is_err());
+    let archive = space::verify(&mut s, h.config.to_str().unwrap(), &*service, &space::FakeMounter, &exec).await.unwrap();
+    let copy = archive.join("hermes/profiles/vie/SOUL.md");
+    assert_eq!(read(&copy), read(&old));
+    std::fs::write(&copy, "changed").unwrap();
+    assert!(space::finish(&mut s).is_err());
+    assert_eq!(read(&old), "Tu es Vie.");
+    std::fs::write(&copy, read(&old)).unwrap();
+    let mut s = Space::load(&h.space).unwrap().unwrap();
+    space::finish(&mut s).unwrap();
+    assert_eq!(read(&copy), "Tu es Vie.");
+    assert_eq!(read(&live), "new content");
+    assert!(!s.rollback_dir().exists() && s.settings.rollback.is_none());
+}
+
+#[tokio::test]
+async fn legacy_text_marker_requires_a_real_reopen_before_cleanup() {
+    let _guard = SERIAL.lock().await;
+    let h = home();
+    let service = Service::new();
+    let (exec, _) = recorder();
+    space::enable(&options(&h, true), &h.space, &*service, &space::FakeMounter, &exec).await.unwrap();
+    let mut s = Space::load(&h.space).unwrap().unwrap();
+    s.settings.reopen_proof = None;
+    s.save().unwrap();
+    std::fs::write(s.mount().join(space::MARKER), "BipAgents: this folder is the encrypted space, open.\n").unwrap();
+    service.script.lock().unwrap().push("other");
+    let config = h.config.to_str().unwrap();
+    assert!(space::verify(&mut s, config, &*service, &space::FakeMounter, &exec).await.is_err());
+    assert!(!s.is_open() && s.rollback_dir().exists());
+    space::unlock(&s, &*service, &space::FakeMounter).await.unwrap();
+    assert!(space::finish(&mut s).is_err());
+    space::verify(&mut s, config, &*service, &space::FakeMounter, &exec).await.unwrap();
+    space::finish(&mut s).unwrap();
+    assert!(!s.rollback_dir().exists());
+}

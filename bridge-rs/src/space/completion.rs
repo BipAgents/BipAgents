@@ -1,4 +1,4 @@
-//! Only enable can issue a receipt, after checking the same view on both sides
+//! Enable and explicit verification can issue a receipt, after checking the same view on both sides
 //! of the unmount. This is a local consistency check, not a signature. The
 //! private control folder and retained originals must remain under our control.
 use super::{Moved, Settings, Space, MARKER};
@@ -26,6 +26,8 @@ pub(super) struct Marker {
     pub generation: String,
     pub config: String,
     pub old_data: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<String>,
 }
 
 pub(super) fn exclusive(dir: &Path) -> Result<Dir> {
@@ -203,6 +205,10 @@ fn view(space: &Space, root: &Dir) -> Result<(Dir, Vec<u8>)> {
 
 fn routes(space: &Space, root: &Dir, open: &Dir, bytes: &[u8], retained: bool) -> Result<()> {
     let marker: Marker = serde_json::from_slice(bytes)?;
+    if let Some(digest) = &marker.archive {
+        let copy = open.sub_one(archive_name(digest).as_ref())?;
+        ensure!(logical_digest(&copy)? == *digest, "encrypted archive changed");
+    }
     for item in &space.settings.items {
         open.sub_one(item.name.as_ref())?;
         ensure!(std::fs::read_link(&item.path)? == space.mount().join(&item.name), "space link changed");
@@ -253,6 +259,102 @@ pub(super) fn observe(space: &Space, root: &Dir, expected: &[u8], moved: &[Moved
     Ok((ReopenProof { originals, binding }, hex::encode(live.finalize())))
 }
 
+fn logical_digest(dir: &Dir) -> Result<String> {
+    let mut hash = Sha256::new();
+    inventory(dir, dir.stat_self()?.dev, 0, false, &mut hash)?;
+    Ok(hex::encode(hash.finalize()))
+}
+
+fn archive_name(digest: &str) -> String {
+    format!(".bipagents-originals-{digest}")
+}
+
+// An old switch has no trusted move list. Preserve *all* retained bytes,
+// including files edited or deleted from the live view since the switch.
+// The marker binds the archive to the receipt, so finish rechecks it too.
+pub async fn verify(
+    space: &mut Space,
+    config: &str,
+    source: &dyn super::ShareSource,
+    mounter: &dyn super::Mounter,
+    exec: &super::Exec,
+) -> Result<std::path::PathBuf> {
+    let root = exclusive(&space.dir)?;
+    current(&root, &space.settings)?;
+    ensure!(
+        space.settings.enabled
+            && space.settings.v == 1
+            && space.settings.reopen_proof.is_none()
+            && space.settings.rollback.as_deref().map(Path::new) == Some(space.rollback_dir().as_path()),
+        "expected unverified retained originals"
+    );
+    let (open, bytes) = view(space, &root)?;
+    let mut marker: Marker = if bytes == b"BipAgents: this folder is the encrypted space, open.\n" {
+        let old = crate::config::load_config(Some(config))?;
+        let old_data = if !absent(&root.sub_one("rollback".as_ref())?, "data")? {
+            let item = space.settings.items.iter().find(|item| item.name == "config").context("missing config")?;
+            let relative = Path::new(config).strip_prefix(&item.path)?;
+            let original = space.rollback_dir().join("config").join(relative);
+            Some(crate::config::load_config(Some(original.to_str().context("invalid config path")?))?.data_dir())
+        } else {
+            None
+        };
+        ensure!(old.port == space.settings.door.port, "space door changed");
+        Marker { generation: crate::py::token_urlsafe(32), config: config.into(), old_data, archive: None }
+    } else {
+        serde_json::from_slice(&bytes)?
+    };
+    routes(space, &root, &open, &serde_json::to_vec(&marker)?, true)?;
+    let config = crate::config::load_config(Some(&marker.config))?;
+    let addr = std::net::SocketAddr::new(config.host.parse().unwrap_or([127, 0, 0, 1].into()), config.port);
+    ensure!(
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500)).is_err(),
+        "stop the bridge first"
+    );
+    super::stop_units(space, exec).await?;
+    let (originals, _) = originals(space, &root)?;
+    let digest = logical_digest(&root.sub_one("rollback".as_ref())?)?;
+    let name = archive_name(&digest);
+    let archive = space.mount().join(&name);
+    if absent(&open, &name)? {
+        let temp = format!(".copy-{}", crate::py::token_hex(16));
+        super::copy_tree(&space.rollback_dir(), &space.mount().join(&temp)).await?;
+        ensure!(logical_digest(&open.sub_one(temp.as_ref())?)? == digest, "incomplete encrypted copy");
+        open.rename_new(temp.as_ref(), name.as_ref())?;
+    }
+    marker.archive = Some(digest.clone());
+    let expected = serde_json::to_vec(&marker)?;
+    routes(space, &root, &open, &expected, true)?;
+    open.write_file(MARKER.as_ref(), 0o600, None, |f| {
+        f.write_all(&expected)?;
+        f.sync_all()
+    })?;
+    drop(open);
+    let check = || -> Result<_> {
+        current(&root, &space.settings)?;
+        let (live, bytes) = view(space, &root)?;
+        ensure!(bytes == expected, "space marker changed");
+        routes(space, &root, &live, &bytes, true)?;
+        ensure!(self::originals(space, &root)?.0 == originals, "originals changed");
+        ensure!(logical_digest(&root.sub_one("rollback".as_ref())?)? == digest, "archive no longer matches originals");
+        Ok((binding(space, &root, &bytes, &originals)?, logical_digest(&live)?))
+    };
+    let before = check()?;
+    mounter.unmount(&space.mount()).await?;
+    super::require_closed(space)?;
+    super::open_closed(space, source, mounter).await?;
+    ensure!(check()? == before, "space changed during verification");
+    let mut settings = space.settings.clone();
+    settings.reopen_proof = Some(ReopenProof { originals, binding: before.0 });
+    root.write_file("space.json".as_ref(), 0o600, None, |f| {
+        f.write_all(&serde_json::to_vec_pretty(&settings)?)?;
+        f.sync_all()
+    })?;
+    space.settings = settings;
+    space.clear_locked();
+    Ok(archive)
+}
+
 /// Discard only the verified plaintext originals. This does not wipe disk blocks.
 pub fn finish(space: &mut Space) -> Result<()> {
     let root = exclusive(&space.dir)?;
@@ -268,8 +370,11 @@ pub(super) fn finish_locked(space: &mut Space, root: &Dir) -> Result<()> {
         space.settings.enabled && space.settings.v == 1 && Path::new(kept) == space.rollback_dir(),
         "unexpected location or state for retained originals"
     );
-    let proof =
-        space.settings.reopen_proof.as_ref().context("reopening not verified; preserve originals for inspection")?;
+    let proof = space
+        .settings
+        .reopen_proof
+        .as_ref()
+        .context("reopening not verified; stop the bridge and run space verify first")?;
     current(root, &space.settings)?;
     let (open, bytes) = view(space, root)?;
     ensure!(binding(space, root, &bytes, &proof.originals)? == proof.binding, "stale reopening receipt");
