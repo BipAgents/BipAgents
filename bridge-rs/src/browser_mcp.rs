@@ -4885,6 +4885,10 @@ impl Proxy {
         let nav = cdp.call("Page.navigate", json!({"url": url}), Some(&session)).await.ok()?;
         if let Some(err) = nav.get("errorText").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             log(&format!("navigate (cdp): {err}"));
+            if err == "net::ERR_PROXY_CONNECTION_FAILED" {
+                return Some(refused("Your browser could not reach its local network relay. The requested site was not \
+                    reached. Tell your person that browsing is temporarily unavailable. Do not bypass the relay."));
+            }
             return None; // let stealth-mcp handle/report cleanly
         }
         let (final_url, p1_loader) =
