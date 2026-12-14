@@ -220,6 +220,32 @@ async fn a_turn_hermes_keeps_no_run_for_is_read_from_its_messages() {
 }
 
 #[tokio::test]
+async fn idle_recovers_a_closing_call_only_in_the_original_conversation() {
+    let s = setup().await;
+    let now = time_time();
+    let name = s.app.app.state.config().agent(Some("Wellness")).unwrap().name.clone();
+    let calls = LiveCalls::of(&s.app.app.state.briefs);
+    let at = now - IDLE_SECONDS - 400.0;
+    let saved = json!({"calls": [], "closing": [{
+        "agent": name, "session": "api_main", "live_session": "live1", "started_at": at, "after": ["two links"]
+    }]});
+    std::fs::create_dir_all(&calls.folder).unwrap();
+    let path = std::path::Path::new(&calls.folder).join("open.json");
+    std::fs::write(&path, saved.to_string()).unwrap();
+    assert!(calls.open_calls().is_empty());
+    assert!(calls.note_after(&name, None, "another task").is_err());
+    s.fake.lock().unwrap().sessions.insert("live1".into(), call(at, now - 30.0, said()));
+    assert_eq!(end_idle(&s.app.app.state, now).await, 0);
+    assert!(path.exists());
+    assert_eq!(end_idle(&s.app.app.state, now + IDLE_SECONDS).await, 1);
+    assert!(!path.exists());
+    let records = records_of(&s.app, "api_main").await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["ended_by"], "idle");
+    assert_eq!(end_idle(&s.app.app.state, now + IDLE_SECONDS).await, 0);
+}
+
+#[tokio::test]
 async fn a_call_the_app_never_ended_lands_after_a_quiet_while() {
     let s = setup().await;
     let now = time_time();

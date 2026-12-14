@@ -143,6 +143,12 @@ def test_a_thing_noted_is_still_made_when_the_end_failed_first(call_ready):
          "an end that failed: `take_open` removed the call and its `after` first (live_calls.rs end_inner), the "
          "second end finds nothing noted")
     assert len(after_turns(hermes)) == 1
+    [turn] = after_turns(hermes)
+    assert turn["session_id"] == "s1" and WHAT in turn["input"]
+    hang_up(bridge, live)
+    time.sleep(4)
+    assert after_turns(hermes) == [turn]
+    assert len(records(bridge, live)) == 1
 
 
 @pytest.mark.slow
@@ -163,3 +169,9 @@ def test_a_thing_noted_is_still_made_when_the_bridge_restarts_while_the_end_wait
     owed(wait_until(lambda: after_turns(hermes), timeout=20),
          "a restart while the end waited for the call's last turn: what was noted was only in memory by then")
     assert len(after_turns(hermes)) == 1
+    [turn] = after_turns(hermes)
+    assert turn["session_id"] == "s1" and WHAT in turn["input"]
+    hang_up(bridge, live)
+    time.sleep(4)
+    assert after_turns(hermes) == [turn]
+    assert len(records(bridge, live)) == 1

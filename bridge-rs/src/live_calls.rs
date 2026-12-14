@@ -231,7 +231,7 @@ impl LiveCalls {
         }
         let Some(index) = book.calls.iter().position(matches) else { return Ok(None) };
         let call = book.calls.remove(index);
-        if call.session != session {
+        if !call.after.is_empty() && call.session != session {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
         if !call.after.is_empty() {
@@ -654,6 +654,16 @@ async fn told(state: &AppState, ending: &Ending) {
     crate::threads::threads_of(state).touch(&ending.agent.name, Some(&ending.session), "call").await;
 }
 
+// Do not discard notes while another end is waiting for the last turn.
+// Hold the same reservation lock across the check and removal.
+fn discard_idle(state: &AppState, calls: &LiveCalls, call: &OpenCall) {
+    let key = (state.briefs.folder.clone(), call.agent.clone(), call.live_session.clone());
+    let ending = lock(&ENDING);
+    if !ending.contains(&key) {
+        calls.take_open(&call.agent, &call.live_session);
+    }
+}
+
 /// The calls nothing happened in for `IDLE_SECONDS` (the app quit, the phone off): ended here. Returns how many.
 pub async fn end_idle(state: &AppState, now: f64) -> usize {
     let calls = LiveCalls::of(&state.briefs);
@@ -662,11 +672,11 @@ pub async fn end_idle(state: &AppState, now: f64) -> usize {
     let book = calls.snapshot();
     for call in book.calls.into_iter().chain(book.closing) {
         let Some(agent) = config.agents.values().find(|a| a.name == call.agent).cloned() else {
-            calls.take_open(&call.agent, &call.live_session); // the agent is gone
+            discard_idle(state, &calls, &call); // the agent is gone
             continue;
         };
         if now - call.started_at > OPEN_KEPT_SECONDS {
-            calls.take_open(&call.agent, &call.live_session);
+            discard_idle(state, &calls, &call);
             continue;
         }
         if state.hub.session_busy(&agent.name, &call.live_session) {
@@ -675,7 +685,7 @@ pub async fn end_idle(state: &AppState, now: f64) -> usize {
         let last = match state.hermes.session(&agent, &call.live_session).await {
             Ok(session) => crate::live_brief::seconds(session.get("last_active")).unwrap_or(call.started_at),
             Err(HermesError::Http { status: 404 | 410, .. }) => {
-                calls.take_open(&call.agent, &call.live_session);
+                discard_idle(state, &calls, &call);
                 continue;
             }
             Err(_) => continue, // Hermes down: later
@@ -755,6 +765,10 @@ pub fn after_call(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> Di
                 false,
             )
         }
+        Err("not saved") => crate::tools_knowledge::tool_text(
+            "I could not save the request. Tell the person it is unconfirmed. Do not promise or start the work twice.",
+            true,
+        ),
         Err("full") => crate::tools_knowledge::tool_text(
             &format!("{AFTER_MAX} things are noted for after this call already: put this one with one of them."),
             true,
