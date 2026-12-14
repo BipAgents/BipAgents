@@ -384,6 +384,18 @@ def sqlite_backup(path: Path, target: Path) -> str:
                 db.close()
 
 
+SQLITE_COPY_ERROR = "Could not make a consistent SQLite copy. Retry when the database is available."
+
+
+def browser_profile(inv: Inventory, path: Path) -> Optional[Path]:
+    """The agent's browser profile (`<browsers>/<agent>/profile`) a file is in, else None."""
+    try:
+        parts = path.relative_to(inv.browsers_root).parts
+    except ValueError:
+        return None
+    return inv.browsers_root / parts[0] / "profile" if len(parts) >= 3 and parts[1] == "profile" else None
+
+
 def _sqlite_copy(path: Path, folder: Path) -> Optional[Path]:
     """A consistent copy of a SQLite database, even while a gateway writes to it (`sqlite_backup`); None when it
     can't be read or stays locked by its program (a running Chrome): the file as it is."""
@@ -480,7 +492,10 @@ def add_tree(tar: tarfile.TarFile, inv: Inventory, name: str, root: Path, tally:
             info = _info(tar, path, arcname)
             source: Optional[Path] = path
             if _is_sqlite(path):
-                source = _sqlite_copy(path, scratch) or path
+                copy = _sqlite_copy(path, scratch)
+                if copy is None and browser_profile(inv, path) is None:
+                    raise SealedError(SQLITE_COPY_ERROR)
+                source = copy or path
             if source.stat().st_size <= SMALL:
                 data = source.read_bytes()
                 info.size = len(data)
@@ -510,6 +525,17 @@ def _sealed_left_out(inv: Inventory) -> Callable[[Path], bool]:
     return left_out
 
 
+@contextlib.contextmanager
+def _pending_export(out: Path) -> Iterator[Any]:
+    """Publish only a closed archive. An interrupted copy leaves the previous export intact."""
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix=".bip-export-") as directory:
+        partial = Path(directory) / "export.part"
+        with partial.open("xb") as raw:
+            os.fchmod(raw.fileno(), 0o600)
+            yield raw
+        os.replace(partial, out)
+
+
 def export(inv: Inventory, out: Path, passphrase: str, machine: Any,
            extra: Optional[Dict[str, Any]] = None) -> Tuple[Dict[str, Any], Tally]:
     """`extra`: more in the manifest (an export for a place says so: to_place.py)."""
@@ -525,9 +551,7 @@ def export(inv: Inventory, out: Path, passphrase: str, machine: Any,
     left_out = _sealed_left_out(inv)
     tally = Tally()
     out.parent.mkdir(parents=True, exist_ok=True)
-    partial = out.with_name(out.name + ".part")
-    with open(partial, "wb") as raw, tempfile.TemporaryDirectory() as scratch:
-        os.chmod(partial, 0o600)
+    with _pending_export(out) as raw, tempfile.TemporaryDirectory() as scratch:
         writer = SealedWriter(raw, passphrase)
         with tarfile.open(fileobj=writer, mode="w|gz", format=tarfile.PAX_FORMAT) as tar:
             data = json.dumps(info, indent=2).encode()
@@ -551,7 +575,6 @@ def export(inv: Inventory, out: Path, passphrase: str, machine: Any,
             entry.size, entry.mode = len(data), 0o600
             tar.addfile(entry, io.BytesIO(data))
         writer.close()
-    os.replace(partial, out)
     return info, tally
 
 

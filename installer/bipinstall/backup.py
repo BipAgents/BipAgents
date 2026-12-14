@@ -23,7 +23,7 @@ back up at once. One backup at a time per server, all places together (`one_at_a
 
 Nothing is backed up before the app has claimed the place (nothing of anyone is here yet). SQLite databases are
 copied consistently first (a gateway may be writing), into the stage folder, and the copies go instead of the live
-files; one its program keeps locked (a running Chrome) goes as it is after 2 s, and that browser's other ones at
+files; a failed copy defers the backup except for running browsers. A locked browser file goes as it is after 2 s, its others at
 once (never waited for: the server's lock). Each day, the history is thinned: everything of the last two hours, then
 every hour for two days, every day for a month, every week for three months. A place moved after an outage gets the
 same repository and its phone gives it the key back (restore)."""
@@ -282,7 +282,7 @@ def _signature(path: Path) -> List[int]:
 def sqlite_copy(path: Path, stage: Path, seen: Dict[str, List[int]]) -> Optional[Path]:
     """A consistent copy of a database in the stage (SQLite's backup), made again only when it changed. None when it
     can't be read, or its program keeps it locked (a running Chrome: moving.sqlite_backup gives up within seconds,
-    never holding the server's backup lock): then the file goes as it is."""
+    never holding the server's backup lock): the caller decides whether to defer."""
     return _staged(path, stage, seen)[0]
 
 
@@ -310,20 +310,11 @@ def _staged(path: Path, stage: Path, seen: Dict[str, List[int]], attempt: bool =
     return target, False
 
 
-def _browser_profile(inv, path: Path) -> Optional[Path]:
-    """The agent's browser profile (`<browsers>/<agent>/profile`) a file is in, else None."""
-    try:
-        parts = path.relative_to(inv.browsers_root).parts
-    except ValueError:
-        return None
-    return inv.browsers_root / parts[0] / "profile" if len(parts) >= 3 and parts[1] == "profile" else None
-
-
 def files(inv, stage: Path, seen: Dict[str, List[int]]) -> Iterator[Path]:
     """What goes: moving.py's roots, minus what it skips (caches, runtimes, sockets), the databases' copies instead
     of the databases, the agents' own podman volumes as `podman volume export` writes them (volumes.py: counted in
     the place's used space like the rest), and the manifest."""
-    from . import volumes
+    from . import moving, volumes
     inv = quick(inv)
     # A running Chrome keeps all its profile's databases locked (18 of 21 with Chromium 156): once one is found
     # locked, its others aren't tried (2 s each, the server's backup lock held), they go as they are.
@@ -344,10 +335,13 @@ def files(inv, stage: Path, seen: Dict[str, List[int]]) -> Iterator[Path]:
             if not path.is_file():
                 continue   # sockets, pipes
             if _is_sqlite(path):
-                profile = _browser_profile(inv, path)
+                profile = moving.browser_profile(inv, path)
                 copied, locked = _staged(path, stage, seen, attempt=profile is None or profile not in running)
                 if locked and profile is not None:
                     running.add(profile)
+                # The inventory omits WAL and rollback journals. Never publish a live agent database alone.
+                if copied is None and profile is None:
+                    raise BackupError(moving.SQLITE_COPY_ERROR)
                 yield copied or path
             else:
                 yield path
