@@ -222,6 +222,18 @@ async fn outbox_and_cron_jobs() {
     assert_eq!(resp.json(), json!({"agent": "wellness", "job": j1, "notify": false}));
     let resp = app.send_json("PUT", "/v1/cron-jobs/wellness/nope", &h, &json!({"notify": "yes"})).await;
     assert_eq!((resp.status, resp.json()), (StatusCode::NOT_FOUND, json!({"detail": "unknown job"})));
+    let path = std::path::Path::new(&config.data_dir()).join("routines.json");
+    let before = std::fs::read(&path).unwrap();
+    let route = format!("/v1/cron-jobs/wellness/{j1}");
+    for body in [json!({"notify": "yes"}), json!({})] {
+        assert_eq!(app.send_json("PUT", &route, &h, &body).await.status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    std::fs::write(&path, b"{").unwrap();
+    for body in [json!({"notify": true}), json!({"notify": "yes"})] {
+        assert_eq!(app.send_json("PUT", &route, &h, &body).await.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{");
+    }
 }
 
 async fn fake_hermes() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {

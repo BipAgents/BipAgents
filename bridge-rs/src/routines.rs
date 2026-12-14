@@ -4065,15 +4065,18 @@ async fn mutes(State(state): State<AppState>, q: QueryMap) -> ApiResult<Response
 /// The Boîte's « stop notifying » on a report (`notify: false`): the routine muted, as its page's switch does.
 async fn set_mute(State(state): State<AppState>, UrlPath((agent, id)): UrlPath<(String, String)>, body: Bytes) -> ApiResult<Response> {
     let config = state.config();
-    agent_of(&state, &agent)?;
-    let notify = parsed(&body)?.notify.ok_or_else(|| HttpError::new(422, "notify is required"))?;
-    let r = update(&config, &id, |r| {
+    let agent = agent_of(&state, &agent)?;
+    // Parse outside the lock, but report a body error only for a job owned by this agent.
+    let request = parsed(&body);
+    let notify = change(&config, |book| -> ApiResult<bool> {
+        let r = book.routines.iter_mut().find(|r| r.id == id && r.agent == agent.name)
+            .ok_or_else(|| HttpError::new(404, "unknown job"))?;
+        let notify = request?.notify.ok_or_else(|| HttpError::new(422, "notify is required"))?;
         r.muted = !notify;
-        Ok(())
+        Ok(notify)
     })
-    .map_err(edit_http)?
-    .ok_or_else(|| HttpError::new(404, "unknown job"))?;
-    Ok(web::ok(json!({"agent": r.agent, "job": r.id, "notify": !r.muted})))
+    .map_err(storage_http)??;
+    Ok(web::ok(json!({"agent": agent.name, "job": id, "notify": notify})))
 }
 
 pub fn router() -> Router<AppState> {
