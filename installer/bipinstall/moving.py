@@ -100,7 +100,8 @@ SPARES_FILE = "spare-agents.json"
 # <data>/shared-files/<agent>/: a relative's document, written again by a restore or a move when it held this
 # account's path or a local port, before 14/12). Its list beside it, <data>/shared-files.json, is a setting still.
 NOT_SETTINGS = {"profile", "uploads", "media", "audio", "agent-audio", "image_store", "image_cache", "audio_cache",
-                "shares", "shared-files", "shared-held", "sessions", "output", "skills", "memories"}
+                "shares", "shared-files", "shared-held", "sessions", "output", "skills", "memories",
+                "sandboxes", "workspace"}
 
 
 def say(text: str = "") -> None:
@@ -108,6 +109,44 @@ def say(text: str = "") -> None:
 
 
 # -- what an install is made of ---------------------------------------------------------------------------------------
+
+def _sandbox_content(root: Path, parts: Tuple[str, ...], profile: str) -> bool:
+    """The private /root and /workspace of this profile only. Hermes uses
+    profile_<name>-<12 hex>, the native runtime can also create profile_<name>.
+    Leave probes, runtime files, other tasks and links out of the archive.
+    Do not let an empty excluded sandbox create a new restored folder.
+    """
+    def own_task(name: str) -> bool:
+        return bool(re.fullmatch(r"profile_" + re.escape(profile) + r"(?:-[0-9a-fA-F]{12})?", name))
+
+    def folder(path: Path) -> bool:
+        return not path.is_symlink() and path.is_dir()
+
+    if parts and parts[0] != "docker":
+        return False
+    if len(parts) >= 2 and not own_task(parts[1]):
+        return False
+    if len(parts) >= 3 and parts[2] not in ("home", "workspace"):
+        return False
+    if len(parts) >= 4 and parts[2] == "home" and parts[3] in (".hermes", ".cache", ".ssh", ".gnupg"):
+        return False
+    path = root.joinpath(*parts)
+    if len(parts) < 3:
+        docker = root / "docker"
+        if not folder(root) or not folder(docker):
+            return False
+        try:
+            tasks = [path] if len(parts) == 2 else docker.iterdir()
+            return any(own_task(t.name) and folder(t) and (folder(t / "home") or folder(t / "workspace"))
+                       for t in tasks)
+        except OSError:
+            return False
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) or (len(parts) > 3 and stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+
 
 @dataclass
 class Inventory:
@@ -206,6 +245,10 @@ class Inventory:
                 continue
             if name.startswith(HERMES_SET_ASIDE) and (len(parts) == 1 or (len(parts) == 3 and parts[0] == "profiles")):
                 return True   # a Hermes copy set aside by a cut-off swap (its key in it): erased by the bridge
+            if parts and parts[0] == "sandboxes":
+                return not _sandbox_content(home / "sandboxes", parts[1:], "default")
+            if len(parts) >= 3 and parts[0] == "profiles" and parts[2] == "sandboxes":
+                return parts[1] in self.spares() or not _sandbox_content(home.joinpath(*parts[:3]), parts[3:], parts[1])
             if parts and parts[0] in HERMES_SKIP_ROOT:
                 return True
             if len(parts) >= 3 and parts[0] == "profiles" and parts[2] in HERMES_SKIP_PROFILE:
@@ -513,8 +556,10 @@ def add_tree(tar: tarfile.TarFile, inv: Inventory, name: str, root: Path, tally:
         for folder, dirs, files in os.walk(root, followlinks=False):
             here = Path(folder)
             # before `skipped`, which leaves such links out of backups and moves (the bridge rebuilds them there)
-            memory = {d: target for d in dirs if not d.startswith(vault_keys.SET_ASIDE)
-                      and (target := _in_memory(here / d)) is not None} if from_memory else {}
+            # Never dereference a link planted by an agent in a persistent sandbox.
+            may_have_vault = from_memory and "sandboxes" not in here.relative_to(root).parts
+            memory = {d: target for d in dirs if d != "sandboxes" and not d.startswith(vault_keys.SET_ASIDE)
+                      and (target := _in_memory(here / d)) is not None} if may_have_vault else {}
             copies += [(here / d, memory[d]) for d in sorted(memory)]
             dirs[:] = sorted(d for d in dirs if d not in memory and kept(here / d))
             entries += [(here / d, arc(here / d, root, name)) for d in dirs]
