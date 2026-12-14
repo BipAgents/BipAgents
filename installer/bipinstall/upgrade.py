@@ -430,6 +430,7 @@ def _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config)
             commands.append("bipagents update   # later, when the agents are not browsing")
 
     # 3. Settings a fresh install now makes.
+    activation_failed = False
     if config:
         coexist_on = bridgeconf.coexist_hermes_enabled(config)
         apply_hermes = own_hermes() and not coexist_on
@@ -437,7 +438,15 @@ def _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config)
             say(format_migration_step(step_status, line))
         if apply_hermes:
             from . import conversations
-            conversations.activate_if_managed(runner, Path.home(), config, upgrading=True)
+            # Exit 75 belongs to update.lock. Even a failed activation must
+            # leave shared Hermes, search, fixes and housekeeping reachable.
+            try:
+                conversations.activate_if_managed(runner, Path.home(), config, upgrading=True)
+            except conversations.Deferred as exc:
+                say(ui.note(f"Conversations deferred. {exc}"))
+            except migrations.NotYet as exc:
+                say(ui.fail(f"Conversation activation failed. {exc}"))
+                activation_failed = True
     else:
         say(ui.note("No BipAgents install of its own in this account."))
 
@@ -533,4 +542,4 @@ def _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config)
         say("\nCommands it would run:")
         for line in runner.log:
             say(f"  $ {line}")
-    return 0
+    return 70 if activation_failed else 0  # EX_SOFTWARE, reported as failure by the seat agent

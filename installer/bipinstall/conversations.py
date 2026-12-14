@@ -15,6 +15,14 @@ import httpx
 from . import account, bridgeconf, drain, hermes, migrations, rustbridge, space
 
 
+class Deferred(migrations.NotYet):
+    """The old state is known safe and an update can retry later."""
+
+
+class _Refused(migrations.NotYet):
+    """The bridge command ran but did not complete successfully."""
+
+
 def _settings(config: Path) -> dict:
     try:
         return bridgeconf.tomllib.loads(config.read_text(encoding="utf-8"))
@@ -48,7 +56,8 @@ def _command(runner, home: Path, config: Path, action: str) -> str:
         return runner.run(cli + ["conversations", action, "--config", str(config)], check=True)
     except (OSError, RuntimeError) as exc:
         # CLI failures may carry paths from the account. Never forward their contents.
-        raise migrations.NotYet(f"Conversation {action} failed. Check the bridge before continuing.") from exc
+        failure = _Refused if action == "activate" and isinstance(exc, RuntimeError) else migrations.NotYet
+        raise failure(f"Conversation {action} failed. Check the bridge before continuing.") from exc
 
 
 def _status(runner, home: Path, config: Path) -> dict:
@@ -109,8 +118,12 @@ def _quiet(config: Path) -> None:
         with httpx.Client(timeout=seconds + 60, trust_env=False) as client:
             response = client.post(f"{base}/v1/update/drain", headers={"Authorization": f"Bearer {key}"},
                                    json={"seconds": seconds, "what": "bridge"})
-            if response.status_code == 200 and response.json().get("drained") is True:
-                return
+            if response.status_code == 200:
+                drained = response.json().get("drained")
+                if drained is True:
+                    return
+                if drained is False:
+                    raise Deferred("A turn is still running. Try again when idle.")
     except (OSError, ValueError, AttributeError, httpx.HTTPError):
         pass
     raise migrations.NotYet("Cannot confirm that bridge turns have ended. Try again when idle.")
@@ -192,19 +205,31 @@ def activate_if_managed(runner, home: Path, config: Path, *, upgrading=False) ->
     if tuple(map(int, match.groups())) < (1, 3):
         return
     switch = migrations._read_rust_switch_state(home)
-    # On a 1.2 seat the first account update precedes server-wide search
-    # provisioning. Keep Hermes for this wave only. run_steps has reported
-    # the deferred switch and the next update must still attempt it.
-    if (upgrading and switch.get("state") == "failed" and switch.get("phase") == "search"
-            and not doc.get("hermes", {}).get("rust_agent") and migrations.RUST_AGENT not in migrations.done()
+    # A failed switch can leave Hermes serving this wave. Do not mask an
+    # incomplete rollback, contradictory journals or an unreadable database.
+    phase = switch.get("phase")
+    if (upgrading and switch.get("state") == "failed" and phase in ("search", "backup", "verify")
+            and (phase != "verify" or switch.get("rolled_back") is True)
+            and doc.get("hermes", {}).get("rust_agent", False) is False
+            and migrations.RUST_AGENT not in migrations.done()
             and _status(runner, home, config)["state"] == "inactive"):
-        return
+        if phase == "search":
+            return  # run_steps already reported provisioning of server-wide search
+        raise Deferred(f"Rust switch failed during {phase}. Keeping Hermes until a later update.")
     if switch.get("state") == "rolled_back" and not doc.get("hermes", {}).get("rust_agent"):
         return
     if (doc.get("hermes", {}).get("rust_agent") is not True or switch.get("state") != "ok"
             or switch.get("rolled_back") or migrations.RUST_AGENT not in migrations.done()):
-        raise migrations.NotYet("Conversations deferred. The Rust engine switch must be verified first.")
-    _change(runner, home, config, "activate")
+        raise migrations.NotYet("The Rust engine switch must be verified first.")
+    try:
+        _change(runner, home, config, "activate")
+    except _Refused as exc:
+        # A profile outside the supported layout can block preflight. Only
+        # defer a refused activation if the old timeline is still usable.
+        if not upgrading or _status(runner, home, config)["state"] != "inactive":
+            raise
+        _wait_for_rust(config)
+        raise Deferred("The bridge refused activation. The previous timeline is still active.") from exc
 
 
 def main(argv: list[str]) -> int:

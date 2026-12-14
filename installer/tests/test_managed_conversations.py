@@ -78,6 +78,7 @@ def place(tmp_path, monkeypatch):
 
     monkeypatch.setattr(hermes.Runner, "run", cli)
     monkeypatch.setattr(conv, "_system", system)
+    p.quiet = conv._quiet
     monkeypatch.setattr(conv, "_quiet", lambda _: p.calls.append("drain"))
     monkeypatch.setattr(conv, "_wait_for_rust", lambda _: None)
     monkeypatch.setattr(drain, "done", lambda *_: p.calls.append("resume"))
@@ -119,9 +120,13 @@ def test_new_place_after_encryption_sealing_and_engine_verification(place, monke
     assert p.calls == ["encrypt", "seal", "verified", "drain", "stop", "activate", "start"]
 
 
-def test_update_reaches_activation_and_returns_temporary_failure_if_refused(place, monkeypatch):
+@pytest.fixture
+def updating(place, monkeypatch):
+    from bipinstall import shared_hermes
+
     p = place
-    p.refuse = True
+    p.tail = []
+    monkeypatch.setattr(drain, "_budget", None)
     monkeypatch.setenv("BIPAGENTS_BEFORE", "same")
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(p.home))
     monkeypatch.delenv("BIPAGENTS_PULL_FAILED", raising=False)
@@ -129,8 +134,91 @@ def test_update_reaches_activation_and_returns_temporary_failure_if_refused(plac
     monkeypatch.setattr(upgrade, "pocket_restart", lambda: None)
     monkeypatch.setattr(rustbridge, "missed", lambda _: False)
     monkeypatch.setattr(migrations, "run_steps", lambda runner, own_hermes: p.calls.append("verified") or [])
-    assert upgrade.main(["--auto"]) == 75
-    assert p.calls == ["verified", "drain", "stop", "activate", "start"]
+    monkeypatch.setattr(migrations, "is_place", lambda _: True)
+    monkeypatch.setattr(shared_hermes, "root", lambda: p.home)
+    monkeypatch.setattr(shared_hermes, "follow", lambda runner: p.tail.append("shared"))
+    monkeypatch.setattr(search, "follow_pinned_searxng_result",
+                        lambda *a, **k: p.tail.append("search") or {"status": "unchanged"})
+    monkeypatch.setattr(search, "configure_hermes_local_search", lambda *a, **k: p.tail.append("configure"))
+    monkeypatch.setattr(upgrade, "install_command", lambda runner: p.tail.append("command"))
+    monkeypatch.setattr(installer, "tidy", lambda runner: p.tail.append("tidy"))
+    return p
+
+
+@pytest.mark.parametrize("phase,attempts", [("verify", 1), ("backup", 1), ("verify", 3)])
+def test_failed_switch_leaves_hermes_maintained_and_retries_next_update(updating, capsys, phase, attempts):
+    p = updating
+    bridgeconf.set_rust_agent(p.config, False)
+    migrations.unmark([migrations.RUST_AGENT])
+    migrations._write_rust_switch_state(p.home, "failed", phase=phase, rolled_back=phase == "verify",
+                                        attempts=attempts)
+    assert upgrade.main(["--auto"]) == 0
+    assert p.tail == ["shared", "search", "configure", "command", "tidy"]
+    assert p.calls == ["verified"]
+    assert migrations.RUST_AGENT not in migrations.done()
+    assert not bridgeconf.rust_agent_enabled(p.config)
+    output = capsys.readouterr().out
+    assert "Conversations deferred" in output and phase in output
+    bridgeconf.set_rust_agent(p.config, True)
+    migrations.mark([migrations.RUST_AGENT], p.runner)
+    migrations._write_rust_switch_state(p.home, "ok", finalized=True)
+    assert upgrade.main(["--auto"]) == 0
+    assert p.calls == ["verified", "verified", "drain", "stop", "activate", "start"]
+
+
+def test_update_reports_refusal_without_exposing_cli_details_and_checks_restart(updating, capsys, monkeypatch):
+    p = updating
+    p.refuse = True
+    monkeypatch.setattr(conv, "_wait_for_rust", lambda _: p.calls.append("health"))
+    assert upgrade.main(["--auto"]) == 0
+    assert p.calls == ["verified", "health", "drain", "stop", "activate", "start", "health"]
+    assert p.status["state"] == "inactive"
+    assert p.tail == ["search", "command", "tidy"]
+    output = capsys.readouterr().out
+    assert "Conversations deferred" in output and "private diagnostic" not in output
+
+
+def test_busy_drain_defers_activation_and_keeps_update_tail(updating, monkeypatch, capsys):
+    p = updating
+
+    def busy(request):
+        assert request.url.path == "/v1/update/drain"
+        return conv.httpx.Response(200, json={"drained": False, "turns": 1})
+
+    client = conv.httpx.Client
+    monkeypatch.setattr(conv.httpx, "Client", lambda **kw: client(transport=conv.httpx.MockTransport(busy), **kw))
+    monkeypatch.setattr(conv, "_quiet", p.quiet)
+    assert upgrade.main(["--auto"]) == 0
+    assert p.calls == ["verified", "resume"]
+    assert p.tail == ["search", "command", "tidy"]
+    assert "A turn is still running" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("reason", ["inconsistent", "half_migrated", "start", "health", "rollback"])
+def test_failed_activation_is_not_lock_contention_and_keeps_update_tail(updating, monkeypatch, capsys, reason):
+    p = updating
+    if reason == "inconsistent":
+        p.status.update(state="active", generation=0)
+    if reason == "half_migrated":
+        p.status.update(state="preparing", generation=6)
+        p.refuse = True
+    if reason == "start":
+        system = conv._system
+        monkeypatch.setattr(conv, "_system", lambda args:
+                            SimpleNamespace(returncode=1) if args[2] == "start" else system(args))
+    if reason == "health":
+        def check(_):
+            if "start" in p.calls:
+                raise migrations.NotYet("Restart failed.")
+        monkeypatch.setattr(conv, "_wait_for_rust", check)
+    if reason == "rollback":
+        migrations._write_rust_switch_state(p.home, "failed", phase="rollback")
+    assert upgrade.main(["--auto"]) == 70
+    assert p.tail == ["search", "command", "tidy"]
+    output = capsys.readouterr().out
+    assert "Conversation activation failed" in output and "private diagnostic" not in output
+    if reason in ("inconsistent", "rollback"):
+        assert p.calls == ["verified"]
 
 
 @pytest.mark.parametrize("old_state", ["inactive", "preparing"])
@@ -348,3 +436,46 @@ def test_failed_engine_is_not_a_search_deferral(place, reason):
     with pytest.raises(migrations.NotYet):
         conv.activate_if_managed(p.runner, p.home, p.config, upgrading=True)
     assert not p.calls
+
+
+def test_deferred_backup_keeps_local_hermes_updates_and_fixes(updating, monkeypatch):
+    from bipinstall import hermes_auto, shared_hermes, update
+
+    p = updating
+    bridgeconf.set_rust_agent(p.config, False)
+    migrations.unmark([migrations.RUST_AGENT])
+    migrations._write_rust_switch_state(p.home, "failed", phase="backup")
+    monkeypatch.setattr(migrations, "is_place", lambda _: False)
+    monkeypatch.setattr(shared_hermes, "root", lambda: None)
+    monkeypatch.setattr(upgrade, "runs_bipagents", lambda _: True)
+    monkeypatch.setattr(hermes, "hermes_bin", lambda: str(p.config))
+    monkeypatch.setattr(hermes_auto, "enabled", lambda: True)
+    monkeypatch.setattr(hermes_auto, "follow", lambda *args: p.tail.append("auto"))
+    monkeypatch.setattr(upgrade, "head", lambda: "new")
+    monkeypatch.setattr(upgrade, "git", lambda *args: SimpleNamespace(stdout="hermes/patches/fix.patch"))
+    monkeypatch.setattr(update, "main", lambda args: p.tail.append(args[0]))
+    assert upgrade.main(["--auto"]) == 0
+    assert p.tail == ["auto", "search", "configure", "--fixes-only", "command"]
+
+
+def test_seat_agent_reports_activation_failure_as_error_not_lock(updating, monkeypatch):
+    import io
+    from test_coexist_and_d1_n15 import _seat_agent
+
+    p = updating
+    p.status.update(state="active", generation=0)
+    code = upgrade.main(["--auto"])
+    assert code == 70
+    seat = _seat_agent()
+    logs = []
+    monkeypatch.setattr(seat, "log", logs.append)
+    monkeypatch.setattr(seat, "pwd", SimpleNamespace(getpwnam=lambda _: SimpleNamespace(pw_dir=str(p.home), pw_uid=555)))
+    monkeypatch.setattr(seat, "shared_revision_allowed", lambda: False)
+    monkeypatch.setattr(seat, "read_json", lambda _: {})
+    monkeypatch.setattr(seat, "own_disk", lambda *args: None)
+    monkeypatch.setattr(seat, "forget_cards_seen", lambda _: None)
+    monkeypatch.setattr(seat, "open", lambda *args: io.StringIO(), raising=False)
+    monkeypatch.setattr(seat, "subprocess", SimpleNamespace(run=lambda *a, **k: SimpleNamespace(returncode=code)))
+    seat.update(1, "a" * 40)
+    assert any("update exited 70" in line for line in logs)
+    assert all("update busy" not in line for line in logs)
