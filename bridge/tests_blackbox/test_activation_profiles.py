@@ -117,3 +117,55 @@ def test_an_enrolled_broken_profile_cannot_write_or_block_its_neighbour(place, f
             assert db.execute("SELECT COUNT(*) FROM messages").fetchone() == count
     else:
         assert not db_path.exists()
+
+
+@pytest.mark.parametrize("kind", ["family", "project", "private"])
+def test_deleted_enrolment_does_not_follow_the_display_name(place, fakes, kind):
+    b, model = place
+    home = managed(b, model, fakes, ("jardin",))
+    thread, history = old_thread(b)
+    generation = activate(b)
+    b.start(write=False)
+    assert listed(b)["jardin"]["name"] == "Jardin"
+    assert b.delete("/v1/agents/jardin", headers=AUTH).status_code == 204
+    assert "jardin" not in listed(b)
+    assert not (home / "profiles/jardin").exists()
+
+    route, extra = {
+        "family": ("family-agent", {}),
+        "project": ("project-agents", {"ends": time.time() + 10 * 86400}),
+        "private": ("agents", {"kind": "daily"}),
+    }[kind]
+    body = {"name": "Jardin", "lang": "fr", **extra}
+    made = b.post("/v1/" + route, headers=AUTH, json=body)
+    assert made.status_code == 201, made.text
+
+    def replacement():
+        rows = listed(b)
+        assert "jardin" not in rows
+        assert [key for key, row in rows.items() if row["name"] == "Jardin"] == ["jardin-2"]
+        row = rows["jardin-2"]
+        assert not row.get("conversation_read_only")
+        assert row["conversation_changes"] is (kind == "private")
+        assert row["family"] is (kind == "family")
+        assert (row["project"] is not None) is (kind == "project")
+
+    replacement()
+    b.restart(write=False)
+    replacement()
+    if kind == "private":
+        room = b.post("/v1/rooms", headers=AUTH, json={"participants": [AGENT, "jardin-2"]})
+        assert room.status_code == 200, room.text
+        participant = room.json()["participants"][1]
+        assert participant["id"] == "jardin-2" and participant["name"] == "Jardin"
+        assert "Jardin" in room.json()["title"] and "-2" not in room.json()["title"]
+        # A later native birth has an immutable receipt even after another deletion.
+        assert b.delete("/v1/agents/jardin-2", headers=AUTH).status_code == 204
+        assert b.post("/v1/agents", headers=AUTH, json=body).status_code == 201
+        b.restart(write=False)
+        rows = listed(b)
+        assert "jardin" not in rows and "jardin-2" not in rows
+        assert rows["jardin-3"]["name"] == "Jardin" and rows["jardin-3"]["conversation_changes"] is True
+    still_available(b, thread, history)
+    b.stop()
+    assert status(b, "active")["generation"] == generation

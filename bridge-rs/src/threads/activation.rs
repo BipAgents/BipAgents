@@ -37,13 +37,30 @@ pub(crate) fn ordinary(name: &str) -> bool {
     SERVING.get().is_some_and(|p| p.ordinary.contains(name))
 }
 
+pub(crate) const READ_ONLY_MESSAGE: &str = "This agent is read-only. Its conversation data could not be verified.";
+
 pub(crate) fn check(name: &str) -> crate::web::ApiResult<()> {
     if read_only(name) {
-        return Err(crate::web::HttpError::new(
-            423,
-            "This agent is read-only. Its conversation data could not be verified.",
-        ));
+        return Err(crate::web::HttpError::new(423, READ_ONLY_MESSAGE));
     }
+    Ok(())
+}
+
+// The creation planner may reuse the display name but never the previous owner's id.
+// Read birth receipts on each creation: private agents can be born and deleted
+// without restarting the bridge. Failure to read the ledger stops only creation.
+pub(crate) fn reserve_profile_ids(config: &Config, taken: &mut Vec<String>) -> Result<()> {
+    let Some(profiles) = SERVING.get() else { return Ok(()) };
+    let db = migration_bridge(config, false)?;
+    let names: String =
+        db.query_row("SELECT agents FROM conversation_release WHERE id=1 AND state='active'", [], |r| r.get(0))?;
+    taken.extend(serde_json::from_str::<Vec<String>>(&names)?);
+    let mut statement = db.prepare("SELECT agent FROM lab_native_profiles UNION SELECT agent FROM threads")?;
+    for name in statement.query_map([], |row| row.get::<_, String>(0))? {
+        taken.push(name?);
+    }
+    taken.extend(profiles.ordinary.iter().cloned());
+    taken.extend(profiles.blocked.iter().cloned());
     Ok(())
 }
 
@@ -609,6 +626,87 @@ mod tests {
 
     fn profile(dir: &Path, name: &str) -> Connection {
         Connection::open(dir.join("hub/profiles").join(name).join("state.db")).unwrap()
+    }
+
+    // Serving state belongs to one bridge process and must not affect neighbouring tests.
+    fn isolated() -> bool {
+        const MARK: &str = "BIP_TEST_ACTIVATION_CHILD";
+        let thread = std::thread::current();
+        let name = thread.name().unwrap();
+        if std::env::var(MARK).as_deref() == Ok(name) {
+            return false;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(MARK, name)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
+    #[tokio::test]
+    async fn indirect_turns_cannot_break_the_neighbours_engine_health() {
+        if isolated() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let (cfg, mut db) = place(root.path());
+        activate(&cfg, &mut db).unwrap();
+        drop(db);
+        let path = root.path().join("hub/profiles/rose/state.db");
+        std::fs::remove_file(&path).unwrap();
+        let _guard = start(&cfg).unwrap();
+        assert!(read_only("rose") && !read_only("lilas"));
+        let rt = std::sync::Arc::new(crate::agent_runtime::RustAgentRuntime::new(
+            reqwest::Client::new(),
+            crate::config::SharedConfig::new(cfg.clone()),
+        ));
+        assert!(rt.health_lightweight().await.0);
+        let attempts: Vec<_> = (0..3)
+            .map(|i| {
+                rt.start_run(&cfg.agents["rose"], serde_json::json!("Bonjour"), &format!("room-{i}"), None, None, None)
+            })
+            .collect();
+        assert!(
+            attempts.iter().all(|r| matches!(r, Err(crate::hermes::HermesError::Http { status: 423, .. }))),
+            "unexpected admissions: {attempts:?}"
+        );
+        assert!(rt.health_lightweight().await.0);
+        assert!(!rt.has_active_engine_failure_at(crate::py::time_time()));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn deleted_profiles_keep_their_ids_but_not_their_display_names() {
+        if isolated() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let (mut cfg, mut db) = place(root.path());
+        activate(&cfg, &mut db).unwrap();
+        drop(db);
+        let _guard = start(&cfg).unwrap();
+        cfg.agents.shift_remove("rose").unwrap();
+        std::fs::remove_dir_all(root.path().join("hub/profiles/rose")).unwrap();
+        let request = crate::agents_admin::NewAgent {
+            name: "Rose".into(),
+            kind: Some("daily".into()),
+            lang: Some("fr".into()),
+            ..Default::default()
+        };
+        let plan = crate::agents_admin::plan_agent(&cfg, &request).unwrap();
+        assert_eq!(plan.name, "Rose");
+        assert_eq!(plan.profile, "rose-2");
+        let agent = crate::agents_admin::hub_agent(&cfg, &plan.profile, &plan.name, "fixture");
+        assert_eq!(crate::agent_files::shown(&agent), "Rose");
+        cfg.agents.insert(agent.name.clone(), agent);
+        assert!(cfg.agent(Some("rose")).is_none());
+        assert_eq!(crate::guide::find_agent(&cfg, "ROSE").unwrap().name, "rose-2");
     }
 
     #[test]

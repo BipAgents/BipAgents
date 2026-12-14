@@ -694,7 +694,9 @@ pub fn plan_agent(config: &Config, body: &NewAgent) -> anyhow::Result<PlannedAge
     } else {
         return Err(AgentError("a kind or a custom description is needed".into()).into());
     };
-    let profile = crate::souls::profile_name(&name, &taken_profiles(config));
+    let mut taken = taken_profiles(config);
+    crate::threads::activation::reserve_profile_ids(config, &mut taken)?;
+    let profile = crate::souls::profile_name(&name, &taken);
     Ok(PlannedAgent { profile, name, soul, description })
 }
 

@@ -1173,6 +1173,11 @@ impl RustAgentRuntime {
         guest_turn_raw: Option<Value>,
         tag: Option<LabStart>,
     ) -> Result<String, HermesError> {
+        // A quarantined profile is an admission refusal, never an engine failure.
+        // This path is also used by rooms and agent-to-agent requests.
+        if crate::threads::activation::read_only(&agent.name) {
+            return Err(HermesError::http(423, crate::threads::activation::READ_ONLY_MESSAGE));
+        }
         // Patch 0018: fail-closed 400 validation of `guest_turn` before accepting run.
         let guest_allow = parse_guest_turn(guest_turn_raw.as_ref()).map_err(|e| HermesError::http(400, e))?;
 
