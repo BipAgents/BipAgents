@@ -335,3 +335,21 @@ fn regression_held_mail_survives_a_cosmetic_agent_change() {
     assert_eq!(back.pending, prior.pending);
     assert!(back.runs.is_empty());
 }
+
+#[test]
+fn a_pre_upgrade_mail_claim_still_checks_the_original_agent() {
+    for changed in [false, true] {
+        let (_dir, mut c, _p, t) = accepted();
+        let prior = take(&c, &t);
+        let old = mail_digest(&t, &prior.pending, 0, c.agent(Some("vie")).unwrap()).unwrap();
+        change(&c, |store| {
+            let Some(MailClaim::Held { binding, .. }) = &mut store.triggers[0].mail_claim else { panic!() };
+            *binding = old;
+        });
+        if changed {
+            c.agents.get_mut("vie").unwrap().hermes_url = "other".into();
+        }
+        assert!(recover_mail(&c, &raw(&c, &t)).unwrap());
+        assert_eq!(raw(&c, &t).pending.is_empty(), changed);
+    }
+}

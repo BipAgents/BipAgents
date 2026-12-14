@@ -1471,20 +1471,37 @@ fn record(config: &Config, prior: &Trigger, run: RunRecord) {
     });
 }
 
-// Bind the exact prefix to the source (including A -> B -> A) and to the
-// AgentConfig compared by still_allowed, without persisting its credentials.
+// Bind the prefix to its mailbox epoch and the agent's execution identity.
+// Appearance, voice and writing preferences do not change who receives mail.
+// Mailbox and plan grants are checked separately at recovery and start.
 fn mail_binding(config: &Config, t: &Trigger, events: &[Event], dropped: u64) -> Option<String> {
+    let a = config.agent(Some(&t.agent))?;
+    let identity = (
+        &a.name, &a.hermes_url, &a.hermes_key, &a.hermes_home, &a.host_home, &a.space, a.isolated, a.sandboxed,
+    );
+    mail_digest(t, events, dropped, identity).map(|hash| format!("v2:{hash}"))
+}
+
+fn mail_digest(t: &Trigger, events: &[Event], dropped: u64, identity: impl Serialize) -> Option<String> {
     use sha2::{Digest, Sha256};
-    let agent = config.agent(Some(&t.agent))?;
     let bytes = serde_json::to_vec(&(
-        &t.id, &t.agent, &t.kind, &t.by, &t.mail, &t.mail_epoch, &t.token, &t.watch_plan, agent, events, dropped,
+        &t.id, &t.agent, &t.kind, &t.by, &t.mail, &t.mail_epoch, &t.token, &t.watch_plan, identity, events, dropped,
     )).ok()?;
     Some(hex::encode(Sha256::digest(bytes)))
 }
 
 fn holds_mail(config: &Config, t: &Trigger, events: &[Event], dropped: u64) -> bool {
-    matches!(&t.mail_claim, Some(MailClaim::Held { binding, events: held, dropped: lost })
-        if held.as_slice() == events && *lost == dropped && mail_binding(config, t, events, dropped).as_ref() == Some(binding))
+    let Some(MailClaim::Held { binding, events: held, dropped: lost }) = &t.mail_claim else { return false };
+    if held != events || *lost != dropped {
+        return false;
+    }
+    let expected = if binding.starts_with("v2:") {
+        mail_binding(config, t, events, dropped)
+    } else {
+        // A claim written before the upgrade must still prove its original binding.
+        config.agent(Some(&t.agent)).and_then(|a| mail_digest(t, events, dropped, a))
+    };
+    expected.as_ref() == Some(binding)
 }
 
 // No turn, alert or delivery from recovery. On a pause or source change the
