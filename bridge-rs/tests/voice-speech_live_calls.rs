@@ -18,6 +18,10 @@ use serde_json::{json, Value};
 
 #[derive(Default)]
 struct Hermes {
+    reads: usize,
+    posts: Vec<String>,
+    refuse: bool,
+    missing_run_id: bool,
     /// id -> (row, messages)
     sessions: std::collections::HashMap<String, (Value, Vec<Value>)>,
     /// run id -> status
@@ -30,8 +34,19 @@ async fn handle(State(fake): State<Fake>, request: Request) -> Response {
     assert_eq!(request.headers()["authorization"], format!("Bearer {HERMES_KEY}"));
     let path = request.uri().path().trim_matches('/').to_string();
     let parts: Vec<&str> = path.split('/').collect();
-    let h = fake.lock().unwrap();
+    let mut h = fake.lock().unwrap();
+    if matches!(parts.as_slice(), ["api", "sessions", "live1", "messages"]) {
+        h.reads += 1;
+    }
     match parts.as_slice() {
+        ["v1", "runs"] if request.method() == "POST" => {
+            h.posts.push(request.headers()["idempotency-key"].to_str().unwrap().to_owned());
+            if h.refuse {
+                return StatusCode::CONFLICT.into_response();
+            }
+            let ack = if h.missing_run_id { json!({}) } else { json!({"run_id": "after"}) };
+            (StatusCode::ACCEPTED, Json(ack)).into_response()
+        }
         ["api", "sessions"] if request.method() == "POST" => Json(json!({"session": {"id": "live1"}})).into_response(), // the call's session
         ["api", "sessions", id] => match h.sessions.get(*id) {
             Some((row, _)) => Json(json!({"session": row})).into_response(),
@@ -217,6 +232,117 @@ async fn a_turn_hermes_keeps_no_run_for_is_read_from_its_messages() {
     let record = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap();
     assert_eq!(record["late"], true);
     assert_eq!(record["lines"].as_array().unwrap().len(), 3);
+}
+
+fn idle_closing(s: &Setup, now: f64) -> std::path::PathBuf {
+    let calls = LiveCalls::of(&s.app.app.state.briefs);
+    let at = now - IDLE_SECONDS - 400.0;
+    let name = s.app.app.state.config().agent(Some("Wellness")).unwrap().name.clone();
+    let saved = json!({"calls": [], "closing": [{
+        "agent": name, "session": "api_main", "live_session": "live1", "started_at": at, "after": []
+    }]});
+    std::fs::create_dir_all(&calls.folder).unwrap();
+    let path = std::path::Path::new(&calls.folder).join("open.json");
+    std::fs::write(&path, saved.to_string()).unwrap();
+    s.fake.lock().unwrap().sessions.insert("live1".into(), call(at, now - IDLE_SECONDS - 30.0, said()));
+    path
+}
+
+#[tokio::test]
+async fn credit_used_up_every_sweep_ends_the_call_again() {
+    // Credit is process-wide. Never write the caller's file or affect sibling tests.
+    let Some(home) = std::env::var_os("LIVE_CREDIT_TEST_HOME") else {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "credit_used_up_every_sweep_ends_the_call_again", "--nocapture"])
+            .env("HOME", home.path())
+            .env("LIVE_CREDIT_TEST_HOME", home.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+    assert_eq!(bipbridge::credit::home(), std::path::PathBuf::from(home));
+    let credit = bipbridge::credit::file_of(&bipbridge::credit::home());
+    std::fs::create_dir_all(credit.parent().unwrap()).unwrap();
+    std::fs::write(credit, json!({"state": "full", "resumes": 4.0e9}).to_string()).unwrap();
+    let s = setup().await;
+    let now = time_time();
+    let path = idle_closing(&s, now);
+    let mut ends = Vec::new();
+    for i in 0..4 {
+        ends.push(end_idle(&s.app.app.state, now + f64::from(i) * 60.0).await);
+        if i == 0 {
+            wait_for(&s.app, "api_main", |_| !path.exists()).await;
+        }
+    }
+    let h = s.fake.lock().unwrap();
+    println!("ends per sweep {ends:?}, live reads {}, posts {}, entry kept {}", h.reads, h.posts.len(), path.exists());
+    assert_eq!(ends, [1, 0, 0, 0]);
+    assert_eq!(h.reads, 1);
+    assert!(h.posts.is_empty() && !path.exists());
+}
+
+#[tokio::test]
+async fn restart_after_recording_dispatches_from_the_record_even_if_the_live_session_is_gone() {
+    let s = setup().await;
+    let now = time_time();
+    let path = idle_closing(&s, now);
+    let agent = s.app.app.state.config().agent(Some("Wellness")).unwrap().clone();
+    let calls = LiveCalls::of(&s.app.app.state.briefs);
+    let record = json!({
+        "id": "live1", "working": false, "ended_by": "app", "media": [],
+        "lines": [{"role": "user", "text": "Links?"}, {"role": "assistant", "text": "I'll send them."}]
+    });
+    calls.keep(&agent.name, "api_main", record.clone()).unwrap();
+    s.fake.lock().unwrap().sessions.remove("live1");
+    for i in 0..3 {
+        assert_eq!(end_idle(&s.app.app.state, now + 60.0 * f64::from(i)).await, 0);
+    }
+    wait_for(&s.app, "api_main", |_| !s.fake.lock().unwrap().posts.is_empty()).await;
+    assert!(!path.exists());
+    assert_eq!(calls.record(&agent.name, "api_main", "live1"), Some(record));
+    let h = s.fake.lock().unwrap();
+    assert_eq!(h.reads, 0);
+    assert_eq!(h.posts.len(), 1);
+}
+
+#[tokio::test]
+async fn rejected_starts_retry_only_dispatch_with_increasing_delays() {
+    let s = setup().await;
+    let now = time_time();
+    let path = idle_closing(&s, now);
+    s.fake.lock().unwrap().refuse = true;
+    assert_eq!(end_idle(&s.app.app.state, now).await, 1);
+    let pending = || std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    for attempt in 1..=2 {
+        wait_for(&s.app, "api_main", |_| pending().is_some_and(|b| b["closing"][0]["attempts"] == attempt)).await;
+        let due = pending().unwrap()["closing"][0]["retry_at"].as_f64().unwrap();
+        assert!(due >= now + 60.0 * f64::from(attempt));
+        assert_eq!(end_idle(&s.app.app.state, due - 1.0).await, 0);
+        assert_eq!(s.fake.lock().unwrap().posts.len(), attempt as usize);
+        s.fake.lock().unwrap().refuse = attempt == 1;
+        assert_eq!(end_idle(&s.app.app.state, due + 1.0).await, 0);
+    }
+    wait_for(&s.app, "api_main", |_| s.fake.lock().unwrap().posts.len() == 3).await;
+    assert!(!path.exists());
+    let h = s.fake.lock().unwrap();
+    assert_eq!(h.reads, 1);
+    assert!(h.posts.iter().all(|key| key == &h.posts[0]));
+}
+
+#[tokio::test]
+async fn accepted_without_run_id_never_reopens_the_call() {
+    let s = setup().await;
+    let now = time_time();
+    let path = idle_closing(&s, now);
+    s.fake.lock().unwrap().missing_run_id = true;
+    assert_eq!(end_idle(&s.app.app.state, now).await, 1);
+    wait_for(&s.app, "api_main", |_| !s.fake.lock().unwrap().posts.is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(end_idle(&s.app.app.state, now + 3600.0).await, 0);
+    assert!(!path.exists());
+    assert_eq!(s.fake.lock().unwrap().posts.len(), 1);
 }
 
 #[tokio::test]

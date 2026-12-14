@@ -474,7 +474,7 @@ pub struct Delivery {
 // through the handback path or fall back to an ordinary prompt.
 enum Reservation<'a> {
     Trigger(&'a crate::triggers::Trigger),
-    AfterCall(&'a crate::live_calls::LiveCalls, &'a crate::live_calls::OpenCall),
+    AfterCall(&'a crate::live_calls::LiveCalls, &'a crate::live_calls::ClosingCall),
     Routine(&'a crate::routines::Routine, &'a str, Option<i64>, Option<&'a lab_delivery::ClockStart>),
     Delivery(&'a str),
     Card(&'a crate::app::AppState, &'a str),
@@ -937,7 +937,7 @@ impl Pipeline {
     }
 
     pub(crate) async fn run_after_call(
-        &self, turn: &Turn, calls: &crate::live_calls::LiveCalls, call: &crate::live_calls::OpenCall,
+        &self, turn: &Turn, calls: &crate::live_calls::LiveCalls, call: &crate::live_calls::ClosingCall,
     ) -> Result<Ran, NotRun> {
         self.run_with(turn, |_| {}, Some(Reservation::AfterCall(calls, call))).await
     }

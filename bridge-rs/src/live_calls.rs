@@ -64,7 +64,9 @@ pub const RECAP_CHARS: usize = 2500;
 
 static FILE_LOCK: Mutex<()> = Mutex::new(());
 /// The calls being ended now (data folder, agent, live session): one end at a time per call.
-static ENDING: LazyLock<Mutex<HashSet<(String, String, String)>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+type CallKey = (String, String, String);
+static DISPATCHING: LazyLock<Mutex<HashSet<CallKey>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static ENDING: LazyLock<Mutex<HashSet<CallKey>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
 /// What the brake said out loud in a call's turns (live_turns.rs `LiveBrake`), by (agent, call session): (when, line).
 /// Hermes keeps none of it (its stopped turn ends on its own words, or none), so the call's record would not hold what
@@ -123,13 +125,38 @@ pub struct OpenCall {
     pub after: Vec<String>,
 }
 
+/// Older closing entries have no retry metadata and are immediately eligible.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ClosingCall {
+    #[serde(flatten)]
+    call: OpenCall,
+    #[serde(default)]
+    attempts: u32,
+    #[serde(default)]
+    retry_at: f64,
+}
+
+impl std::ops::Deref for ClosingCall {
+    type Target = OpenCall;
+
+    fn deref(&self) -> &OpenCall {
+        &self.call
+    }
+}
+
 /// Entries being closed are recoverable by a later hang-up or the idle sweep.
 /// They must never be selected as the current call for a new tool request.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct OpenBook {
     calls: Vec<OpenCall>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    closing: Vec<OpenCall>,
+    closing: Vec<ClosingCall>,
+}
+
+impl OpenBook {
+    fn all(&self) -> impl Iterator<Item = &OpenCall> {
+        self.calls.iter().chain(self.closing.iter().map(|c| &c.call))
+    }
 }
 
 /// The calls' files, beside the briefs' folder.
@@ -180,7 +207,7 @@ impl LiveCalls {
         };
         let book: OpenBook = serde_json::from_slice(&bytes)?;
         let mut keys = HashSet::new();
-        for c in book.calls.iter().chain(&book.closing) {
+        for c in book.all() {
             if !keys.insert((&c.agent, &c.live_session)) {
                 return Err(std::io::ErrorKind::InvalidData.into());
             }
@@ -212,7 +239,7 @@ impl LiveCalls {
     pub fn note_start(&self, call: OpenCall) -> std::io::Result<()> {
         let _guard = lock(&FILE_LOCK);
         let mut book = self.book()?;
-        if book.calls.iter().chain(&book.closing).any(|c| c.agent == call.agent && c.live_session == call.live_session) {
+        if book.all().any(|c| c.agent == call.agent && c.live_session == call.live_session) {
             return Ok(());
         }
         book.calls.push(call);
@@ -220,7 +247,7 @@ impl LiveCalls {
     }
 
     /// Keep even an unnoted call on disk across the last turn and fallible reads.
-    fn begin_end(&self, agent: &str, live: &str, session: &str) -> std::io::Result<Option<OpenCall>> {
+    fn begin_end(&self, agent: &str, live: &str, session: &str) -> std::io::Result<Option<ClosingCall>> {
         let _guard = lock(&FILE_LOCK);
         let mut book = self.book()?;
         let matches = |c: &OpenCall| c.agent == agent && c.live_session == live;
@@ -235,6 +262,7 @@ impl LiveCalls {
         if call.session != session {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
+        let call = ClosingCall { call, attempts: 0, retry_at: 0.0 };
         book.closing.push(call.clone());
         self.save_open(&book)?;
         Ok(Some(call))
@@ -242,7 +270,7 @@ impl LiveCalls {
 
     /// Consume exactly this snapshot before any dispatch. Missing or changed
     /// entries never authorize another start, nor does a failed write.
-    pub(crate) fn finish_end(&self, opened: Option<&OpenCall>) -> std::io::Result<bool> {
+    pub(crate) fn finish_end(&self, opened: Option<&ClosingCall>) -> std::io::Result<bool> {
         let Some(call) = opened else { return Ok(false) };
         let _guard = lock(&FILE_LOCK);
         let mut book = self.book()?;
@@ -250,6 +278,26 @@ impl LiveCalls {
         book.closing.remove(i);
         self.save_open(&book)?;
         Ok(true)
+    }
+
+    /// A busy conversation still owns its entry. Only a proven refusal may
+    /// restore a consumed one. Never overwrite another attempt or a newer call.
+    pub(crate) fn defer(&self, call: &ClosingCall, consumed: bool) -> std::io::Result<()> {
+        let _guard = lock(&FILE_LOCK);
+        let mut book = self.book()?;
+        let mut retry = call.clone();
+        retry.retry_at = py::time_time() + 60.0 * f64::from(1u32 << call.attempts.min(6));
+        retry.attempts = call.attempts.saturating_add(1);
+        if consumed {
+            if book.all().any(|c| c.agent == call.agent && c.live_session == call.live_session) {
+                return Ok(());
+            }
+            book.closing.push(retry);
+        } else {
+            let Some(entry) = book.closing.iter_mut().find(|c| **c == *call) else { return Ok(()) };
+            *entry = retry;
+        }
+        self.save_open(&book)
     }
 
     /// `what` noted for after the agent's call under way: the one in `live_session` if it is open, else its latest.
@@ -287,8 +335,8 @@ impl LiveCalls {
         let call = if let Some(i) = book.calls.iter().position(matches) {
             book.calls.remove(i)
         } else {
-            let i = book.closing.iter().position(matches)?;
-            book.closing.remove(i)
+            let i = book.closing.iter().position(|c| matches(c))?;
+            book.closing.remove(i).call
         };
         if let Err(err) = self.save_open(&book) {
             tracing::warn!(error = %err, "live calls under way not saved");
@@ -524,7 +572,14 @@ pub async fn end_call(state: &AppState, ending: Ending) -> Option<Value> {
     if !lock(&ENDING).insert(key.clone()) {
         return None;
     }
-    let result = end_inner(state, &ending).await;
+    let calls = LiveCalls::of(&state.briefs);
+    let earlier = calls.record(&ending.agent.name, &ending.session, &ending.live_session);
+    let result = if earlier.as_ref().is_some_and(|r| r["working"] == false) {
+        tracing::info!(agent = %ending.agent.name, "live call already recorded");
+        Ok(earlier)
+    } else {
+        end_inner(state, &ending, earlier).await
+    };
     lock(&ENDING).remove(&key);
     match result {
         Ok(record) => record,
@@ -535,7 +590,7 @@ pub async fn end_call(state: &AppState, ending: Ending) -> Option<Value> {
     }
 }
 
-async fn end_inner(state: &AppState, ending: &Ending) -> anyhow::Result<Option<Value>> {
+async fn end_inner(state: &AppState, ending: &Ending, earlier: Option<Value>) -> anyhow::Result<Option<Value>> {
     let agent = &ending.agent;
     let lang = crate::handback::language_of(&state.config(), agent);
     let calls = LiveCalls::of(&state.briefs);
@@ -549,7 +604,6 @@ async fn end_inner(state: &AppState, ending: &Ending) -> anyhow::Result<Option<V
         .into_iter()
         .flatten()
         .fold(ending.ended_at, f64::min);
-    let earlier = calls.record(&agent.name, &ending.session, &ending.live_session);
     let recapped = earlier.as_ref().and_then(|r| r.get("recapped")).and_then(Value::as_u64).unwrap_or(0) as usize;
     let build = |lines: &[(String, String)], media: &[String], working: bool, late: bool, recapped: usize| {
         json!({
@@ -627,17 +681,8 @@ async fn end_inner(state: &AppState, ending: &Ending) -> anyhow::Result<Option<V
     .await??;
     tracing::info!(agent = %agent.name, lines = lines.len(), media = media.len(), late = late, by = ending.ended_by,
                    "live call put in its conversation");
-    // A replay can refresh the record, but only a registered call can start a turn.
-    // Keep the reservation through the wait for the conversation to become idle.
-    if lines.is_empty() {
-        calls.finish_end(opened.as_ref())?;
-    } else if let Some(call) = opened {
-        let (state, agent) = (state.clone(), agent.clone());
-        let mut transcript = crate::live_brief::transcript(&lines, LINE_CHARS);
-        if !media.is_empty() {
-            transcript.push_str(&format!("\nAlready delivered: {}", media.join(", ")));
-        }
-        tokio::spawn(async move { make_after_call(&state, &agent, &calls, &call, &transcript).await });
+    if let Some(call) = opened {
+        dispatch(state, agent, call, &record)?;
     }
 
     // Its end told, like a background task's: the answer that came after the hang-up, or what was made while nobody
@@ -649,6 +694,42 @@ async fn end_inner(state: &AppState, ending: &Ending) -> anyhow::Result<Option<V
         state.push.notify_reply(&agent.name, &key, &answer, Some(&ending.session)).await;
     }
     Ok(Some(record))
+}
+
+/// Keep just one waiter per Live session, including while its conversation is busy.
+struct DispatchGuard(CallKey);
+
+impl Drop for DispatchGuard {
+    fn drop(&mut self) {
+        lock(&DISPATCHING).remove(&self.0);
+    }
+}
+
+fn dispatch(state: &AppState, agent: &AgentConfig, call: ClosingCall, record: &Value) -> std::io::Result<()> {
+    let key = (state.briefs.folder.clone(), call.agent.clone(), call.live_session.clone());
+    if !lock(&DISPATCHING).insert(key.clone()) {
+        return Ok(());
+    }
+    let guard = DispatchGuard(key);
+    let calls = LiveCalls::of(&state.briefs);
+    let lines: Vec<_> = record["lines"].as_array().into_iter().flatten()
+        .filter_map(|line| Some((line["role"].as_str()?.to_owned(), line["text"].as_str()?.to_owned())))
+        .collect();
+    if lines.is_empty() {
+        calls.finish_end(Some(&call))?;
+        return Ok(());
+    }
+    let mut transcript = crate::live_brief::transcript(&lines, LINE_CHARS);
+    let media: Vec<_> = record["media"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !media.is_empty() {
+        transcript.push_str(&format!("\nAlready delivered: {}", media.join(", ")));
+    }
+    let (state, agent) = (state.clone(), agent.clone());
+    tokio::spawn(async move {
+        let _guard = guard;
+        make_after_call(&state, &agent, &calls, &call, &transcript).await;
+    });
+    Ok(())
 }
 
 /// The conversation's open screens told a call item is there or changed (its thread's `thread` event: they ask
@@ -673,14 +754,33 @@ pub async fn end_idle(state: &AppState, now: f64) -> usize {
     let config = state.config();
     let mut ended = 0;
     let book = calls.snapshot();
-    for call in book.calls.into_iter().chain(book.closing) {
+    let open = book.calls.iter().map(|call| (call, None));
+    for (call, closing) in open.chain(book.closing.iter().map(|c| (&c.call, Some(c)))) {
         let Some(agent) = config.agents.values().find(|a| a.name == call.agent).cloned() else {
-            discard_idle(state, &calls, &call); // the agent is gone
+            discard_idle(state, &calls, call); // the agent is gone
             continue;
         };
         if now - call.started_at > OPEN_KEPT_SECONDS {
-            discard_idle(state, &calls, &call);
+            discard_idle(state, &calls, call);
             continue;
+        }
+        if let Some(entry) = closing {
+            if entry.retry_at > now {
+                continue;
+            }
+            let record = calls.record(&call.agent, &call.session, &call.live_session);
+            if let Some(record) = record.filter(|r| r["working"] == false) {
+                let key = (state.briefs.folder.clone(), call.agent.clone(), call.live_session.clone());
+                if !lock(&ENDING).contains(&key) {
+                    if let Err(err) = dispatch(state, &agent, entry.clone(), &record) {
+                        tracing::warn!(agent = %agent.name, error = %err, "after the call: dispatch failed");
+                    }
+                }
+                continue;
+            }
+            if entry.attempts > 0 {
+                continue; // a missing or evicted record must never cause a second end
+            }
         }
         if state.hub.session_busy(&agent.name, &call.live_session) {
             continue;
@@ -688,7 +788,7 @@ pub async fn end_idle(state: &AppState, now: f64) -> usize {
         let last = match state.hermes.session(&agent, &call.live_session).await {
             Ok(session) => crate::live_brief::seconds(session.get("last_active")).unwrap_or(call.started_at),
             Err(HermesError::Http { status: 404 | 410, .. }) => {
-                discard_idle(state, &calls, &call);
+                discard_idle(state, &calls, call);
                 continue;
             }
             Err(_) => continue, // Hermes down: later
@@ -834,7 +934,13 @@ pub fn after_call_prompt(after: &[String], transcript: &str) -> String {
         }
     }
     let notes = if things.is_empty() { "(none)".into() } else { things.join("\n") };
-    let call = crate::tools_knowledge::in_note(transcript);
+    use crate::tools_knowledge::{head, in_note, tail_from};
+    let size = transcript.chars().count();
+    let call = if size > 12_000 {
+        in_note(&format!("{}\n[… omitted …]\n{}", head(transcript, 5990), tail_from(transcript, size - 5990)))
+    } else {
+        in_note(transcript)
+    };
     let silent = crate::background_turn::SILENT_RULE;
     format!(
         "<!--bip:after-call\nApp note: your call just ended. The notes below are pending, not separate jobs. Include any other \
@@ -899,15 +1005,15 @@ fn after_call_delivery(
 }
 
 /// The after-call turn in the call's conversation, its reply and files delivered there (pushed).
-async fn make_after_call(state: &AppState, agent: &AgentConfig, calls: &LiveCalls, call: &OpenCall, transcript: &str) {
-    use crate::background_turn::{Kind, Pipeline, Turn};
+async fn make_after_call(state: &AppState, agent: &AgentConfig, calls: &LiveCalls, call: &ClosingCall, transcript: &str) {
+    use crate::background_turn::{Kind, NotRun, Pipeline, Turn};
     let pipeline = Pipeline::of(state);
     let config = state.config();
     let (session, live) = (&call.session, &call.live_session);
     let mut turn = Turn::new(agent, Kind::AfterCall, session, after_call_prompt(&call.after, transcript));
     turn.max_seconds = AFTER_TURN_SECONDS;
     turn.budget = Some(crate::jobs::limit_tokens(&config));
-    let mut options = crate::agents_admin::quick_turn_options(&config, agent);
+    let mut options = crate::agents_admin::task_turn_options(&config, agent).unwrap_or_else(|| json!({}));
     options["closed_tools"] = json!(["mcp__bipagents__after_call"]);
     turn.options = Some(options);
     match pipeline.run_after_call(&turn, calls, call).await {
@@ -931,13 +1037,33 @@ async fn make_after_call(state: &AppState, agent: &AgentConfig, calls: &LiveCall
                 }
             }
         }
-        Err(why) => tracing::warn!(agent = %agent.name, session = %session, why = %why, "after the call: not run"),
+        Err(why) => {
+            tracing::warn!(agent = %agent.name, session = %session, why = %why, "after the call: not run");
+            let saved = match why {
+                NotRun::Credit => calls.finish_end(Some(call)).map(|_| ()),
+                // A failed claim still owns its entry. A proven rejection was
+                // already restored by start_after_call with a new generation.
+                NotRun::Busy | NotRun::Gone | NotRun::Refused(_) => calls.defer(call, false),
+            };
+            if let Err(err) = saved {
+                tracing::warn!(agent = %agent.name, error = %err, "after the call: could not save disposition");
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_transcript_keeps_both_ends_within_the_character_budget() {
+        let text = format!("first {}middle{} last", "é".repeat(6500), "🦊".repeat(6500));
+        let prompt = after_call_prompt(&["pending".into()], &text);
+        let call = prompt.split_once("Transcript:\n").unwrap().1.strip_suffix("\n-->").unwrap();
+        assert!(call.starts_with("first ") && call.ends_with(" last"));
+        assert!(!call.contains("middle") && call.chars().count() <= 12_000);
+    }
 
     #[test]
     fn closing_notes_survive_reopen_and_are_consumed_once_in_the_right_thread() {

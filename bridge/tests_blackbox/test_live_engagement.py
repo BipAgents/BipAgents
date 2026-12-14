@@ -234,6 +234,27 @@ def test_one_review_in_the_original_conversation(bridge, fakes, monkeypatch, rep
     assert all(n["c"] == before["thread"]["id"] for n in journal(bridge))
 
 
+@pytest.mark.parametrize("model,level,expected", [
+    ("glm-5.3-flash", "low", {"enabled": True, "effort": "medium"}),
+    ("glm-5.3-flash", "high", None),
+    ("other", "high", None),
+])
+def test_noted_work_keeps_task_reasoning_and_closes_after_call(call_ready, model, level, expected):
+    bridge, hermes = call_ready
+    folder = bridge.home / ".hermes" / "profiles" / "wellness"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "config.yaml").write_text(f"model:\n  provider: custom\n  default: {model}\n"
+                                         f"  base_url: https://api.eurouter.ai/api/v1\nagent:\n  reasoning_effort: {level}\n")
+    live = start(bridge)
+    assert not call(bridge, "after_call", {"what": WHAT})["isError"]
+    said(hermes, live, ASKED, PROMISED)
+    hang_up(bridge, live)
+    assert wait_until(lambda: bridge.logged("after the call: made"), timeout=20)
+    turn, = after_turns(hermes)
+    assert turn["model_options"].get("reasoning") == expected
+    assert "mcp__bipagents__after_call" in turn["model_options"]["closed_tools"]
+
+
 def test_repeated_ends_waiting_for_a_busy_conversation_share_one_reservation(call_ready):
     import threading
     from bbkit.common import sse
@@ -252,7 +273,8 @@ def test_repeated_ends_waiting_for_a_busy_conversation_share_one_reservation(cal
         hang_up(bridge, live)
         assert wait_until(lambda: bridge.logged("live call put in its conversation"))
         hang_up(bridge, live)
-        assert wait_until(lambda: len(bridge.logged("live call put in its conversation")) == 2)
+        assert wait_until(lambda: bridge.logged("live call already recorded"))
+        assert len(bridge.logged("live call put in its conversation")) == 1
         assert not after_turns(hermes)
         book = json.loads((bridge.state_dir / "live-calls" / "open.json").read_text())
         assert [c["live_session"] for c in book["closing"]] == [live]
