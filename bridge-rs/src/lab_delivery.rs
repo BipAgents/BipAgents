@@ -1425,6 +1425,7 @@ pub(crate) async fn reconcile_routine(
     };
     ensure!(check_routine(p, agent, &r, &a.session, a.generation).await? == a.thread, "routine thread changed");
     let mut replaced = None;
+    let mut paused = false;
     ensure!(routines::try_change(&cfg, |book| {
         if book.attempts.get(id) != Some(&a) {
             return false;
@@ -1436,6 +1437,7 @@ pub(crate) async fn reconcile_routine(
         }
         if sealed {
             replaced = routines::count_storage_failure(current);
+            paused = r.enabled && !current.enabled;
         }
         current.last_status = status.into();
         book.attempts.remove(id);
@@ -1443,6 +1445,16 @@ pub(crate) async fn reconcile_routine(
     })?, "routine changed during recovery");
     if let Some(old) = replaced {
         crate::task_frame::withdraw(&cfg, &old);
+    }
+    if paused {
+        // The failed delivery must stay sealed. Use the activity log only.
+        crate::approval_level::record(&cfg, crate::approval_level::Line {
+            agent: r.agent.clone(),
+            kind: "routine_change".into(),
+            summary: routines::paused_line(&cfg, agent, &r),
+            session_id: (!r.origin.is_empty()).then(|| r.origin.clone()),
+            ..Default::default()
+        });
     }
     Ok(())
 }

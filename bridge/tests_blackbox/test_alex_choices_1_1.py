@@ -92,7 +92,7 @@ def test_1_its_agent_alone_never_removes_a_watcher(bridges, fakes):
 
 # -- 2. one card per agent when its AI doesn't answer --------------------------------------------------------------------
 
-def test_2_an_agent_whose_ai_does_not_answer_has_one_card_for_its_routines(bridges, fakes):
+def test_2_silent_ai_pauses_each_routine_without_cards(bridges, fakes):
     bridge = started(with_device(bridges))
     hermes = fakes.hermes
     hermes.add_session("api_main", [{"role": "user", "content": "Bonjour"}], title="Bot Chat")
@@ -110,24 +110,12 @@ def test_2_an_agent_whose_ai_does_not_answer_has_one_card_for_its_routines(bridg
             assert wait_until(lambda: len(hermes.started) == n and routine(bridge, ids[name]).get("last_status")
                               and jobs(bridge)[name]["state"] != "running"
                               and jobs(bridge)[name]["failures"] == (n - 1) % 3 + 1, timeout=60), jobs(bridge)
-    assert wait_until(lambda: cards(bridge, "bip-fix-"), timeout=20)
-    time.sleep(1.0)
-    [card] = cards(bridge, "bip-fix-")
-    fix = card["bip_fix"]
-    assert (fix["variant"], fix["kind"], fix["routines"]) == ("ai", "agent_ai", ["Courriels", "Météo"]), fix
-    assert fix["title"] == "Wellness · its AI isn't answering" and fix["buttons"] == ["Try again", "Stop"]
-    assert fix["after"] == ["Its routines start again", "Stopped, on their page"], fix  # Alex 25/11, tf2-carte-ia-apres
-    assert card["bip_summary"] == ("Wellness's AI isn't answering: its routines couldn't run (“Courriels”, “Météo”). "
-                                   "Try again? (No: they stop.)")
-    assert card["choices"] == ["once", "deny"]
+    assert not cards(bridge, "bip-fix-")
+    assert not [p for p in fakes.apns.payloads() if "bip-fix-" in json.dumps(p)]
     for name in ("Courriels", "Météo"):
         job = jobs(bridge)[name]
-        assert (job["state"], job["fix"]) == ("paused", card["run_id"]), job
-    assert wait_until(lambda: pushed_with(fakes, card["run_id"]), timeout=20)
-    assert len(pushed_with(fakes, card["run_id"])) == 1
-    # « Réessayer »: both on again, no turn
-    assert approve(bridge, card, "once").status_code == 200
-    for name in ("Courriels", "Météo"):
+        assert (job["state"], job["fix"]) == ("paused", None), job
+        assert bridge.post(f"/v1/routines/{ids[name]}/resume", headers=AUTH).status_code == 200
         job = jobs(bridge)[name]
         assert (job["state"], job["enabled"], job["failures"], job["fix"]) == ("scheduled", True, 0, None), job
     assert cards(bridge, "bip-fix-") == [] and repair_runs(fakes) == []

@@ -283,7 +283,7 @@ def broken(journey, watcher):
     return card
 
 
-def test_j69_repair_or_stop_a_broken_watcher_told_before_it_stops_and_one_card_when_its_ai_is_silent(journey, fakes):
+def test_j69_repair_or_stop_a_broken_watcher_told_before_it_stops_and_no_routine_card_when_its_ai_is_silent(journey, fakes):
     # a phone to push to (an iPhone of the test's: APNs' fake)
     assert journey.bridge.post("/v1/devices", headers=AUTH, json={"token": "e" * 64, "environment": "sandbox",
                                                                   "agent_ids": [AGENT]}).status_code == 200
@@ -324,7 +324,7 @@ def test_j69_repair_or_stop_a_broken_watcher_told_before_it_stops_and_one_card_w
     rows = [i for i in autonomous(journey) if i["id"] == f"watcher:{AGENT}:{watched['creneau']['id']}"]
     assert rows and rows[0]["state"] == "paused", rows
     assert len(journey.model.inputs) == asked and not fix_cards(journey)
-    # Vie's AI doesn't answer: its routines fail, ONE card « son IA ne répond pas » for them, « Réessayer »: no turn
+    # A silent AI pauses routines individually, without a card.
     ids = {}
     for name in ("Courriels", "Météo"):
         made = journey.bridge.post(f"/v1/agents/{AGENT}/routines", headers=AUTH,
@@ -339,14 +339,10 @@ def test_j69_repair_or_stop_a_broken_watcher_told_before_it_stops_and_one_card_w
             assert journey.bridge.post(f"/v1/routines/{ids[name]}/run", headers=AUTH).status_code == 200
             assert wait_until(lambda: jobs()[name]["state"] != "running" and jobs()[name]["failures"] == n
                               or jobs()[name].get("fix"), timeout=60), jobs()[name]
-    assert wait_until(lambda: [c for c in fix_cards(journey) if c["bip_fix"].get("variant") == "ai"], timeout=30)
-    [ai] = fix_cards(journey)
-    assert (ai["bip_fix"]["kind"], sorted(ai["bip_fix"]["routines"])) == ("agent_ai", ["Courriels", "Météo"]), ai
-    assert "Vie" in ai["bip_fix"]["title"] and "IA" in ai["bip_fix"]["title"], ai["bip_fix"]["title"]
-    assert not generic_problems(ai), generic_problems(ai)
+    assert not fix_cards(journey)
     for name in ("Courriels", "Météo"):
-        assert (jobs()[name]["state"], jobs()[name]["fix"]) == ("paused", ai["run_id"]), jobs()[name]
-    approve(journey, ai, "once")
+        assert (jobs()[name]["state"], jobs()[name]["fix"]) == ("paused", None), jobs()[name]
+        assert journey.bridge.post(f"/v1/routines/{ids[name]}/resume", headers=AUTH).status_code == 200
     for name in ("Courriels", "Météo"):
         assert (jobs()[name]["state"], jobs()[name]["failures"], jobs()[name]["fix"]) == ("scheduled", 0, None), jobs()[name]
     assert not fix_cards(journey)

@@ -16,16 +16,10 @@
 //! (routines.rs `repeat_sentence`). The agent's routines run « vers » their time: a stable shift of −10 to +10 minutes
 //! drawn from their id (`approx_seconds`); the person's stay exact.
 //!
-//! What fails is repaired in its frame or stopped with a word. A routine's scheduled run that fails a first time is
-//! tried again in silence `RETRY_SECONDS` later; failed again, today's notice; `FAILURES_MAX` failed runs in a row: it
-//! is paused, and the card « Réparer / Arrêter » asks (`bip-fix-<id>`, kind `task_fix`, critical: « Réparer » starts a
-//! paid turn). A watcher « en panne » asks the same card in place of the bridge's line, with no model call before
-//! « Réparer ». « Réparer » is ONE turn of its agent in its conversation, with what failed: it can change something only
-//! through the existing cards (routine_schedule's proposals, connector_update). « Arrêter » pauses, never deletes. A
-//! card nobody answers for `NO_ANSWER_DAYS`: gone, the task paused, one line; a watcher's is asked again `WARN_DAYS`
-//! before, pushed, saying the day it stops (Alex 24/11: a watcher never stops without a card saying so first). An
-//! agent whose AI doesn't answer (`ai_silent`) has ONE card for its routines stopped by it (`AI`: « Réessayer /
-//! Arrêter », Alex 24/11 B), not one per routine; it waits for its answer, its routines paused.
+//! A scheduled routine may retry a safe first failure after `RETRY_SECONDS`.
+//! Further failures are reported. At `FAILURES_MAX`, pause with a quiet line.
+//! Existing routine repair and AI cards from older bridges remain answerable.
+//! Watchers still ask before a repair and warn before stopping on timeout.
 //!
 //! Kept with each one, in today's files: `routines.json` (each routine's `frame`, `approx`), `connectors.json` (a
 //! watcher's `watch.until`, `watch.once`, `watch.default_end` and its connector's `frame`), `triggers.json` (`ends`).
@@ -221,10 +215,8 @@ pub enum After {
     Retry(f64),
     /// Today's notice.
     Tell,
-    /// Paused, the card « Réparer / Arrêter » (or its agent's common card `AI`, made now).
-    Repair,
-    /// Paused, joined to its agent's common card `AI` already waiting: nothing more to place nor push.
-    Joined,
+    /// Paused after repeated failures.
+    Pause,
 }
 
 /// A run failed at `now` (`scheduled`: by its clock, not « Lancer maintenant » nor its retry; `next`: its next run):
@@ -235,8 +227,8 @@ pub fn after_failure(frame: &mut Frame, now: f64, scheduled: bool, next: Option<
         frame.failing_since = now;
     }
     frame.retry_at = None;
-    if frame.failures >= FAILURES_MAX && frame.fix.as_ref().is_none_or(|f| f.variant == KEEP) {
-        return After::Repair;
+    if frame.failures == FAILURES_MAX && frame.fix.as_ref().is_none_or(|f| f.variant == KEEP) {
+        return After::Pause;
     }
     let retry = now + RETRY_SECONDS;
     if scheduled && frame.failures == 1 && next.is_none_or(|n| retry < n) {
@@ -1197,6 +1189,7 @@ fn watch_overdue(conn: &connectors::Connector, now: f64) -> Overdue {
 
 fn routine_asks_keep(r: &Routine, now: f64) -> bool {
     r.frame.default_end
+        && r.frame.failures < FAILURES_MAX
         && !r.frame.keep_asked
         && r.frame.fix.is_none()
         && !r.awaits_start

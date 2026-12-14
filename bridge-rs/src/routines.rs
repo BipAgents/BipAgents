@@ -1686,35 +1686,42 @@ fn after_catch_up(r: &Routine, now: f64, zone: Tz) -> Option<f64> {
 pub(crate) fn claim_clock(
     config: &Config, expected: &Routine, via: Via, attempt: Option<lab_delivery::RoutineAttempt>,
 ) -> io::Result<Option<(f64, Option<f64>)>> {
-    let zone = zone(config);
     try_change(config, |book| {
-        let id = &expected.id;
-        let mut matches = book.routines.iter_mut().filter(|x| &x.id == id);
-        let x = matches.next()?;
-        let now = py::time_time();
-        if matches.next().is_some() || *x != *expected || book.attempts.contains_key(id)
-            || (via == Via::Schedule && x.repeat == Some(0)) || x.say.is_some()
-            || via == Via::Asked || clock_start(x, now) != Some(via) || x.awaits_start
-            || crate::place_move::moving(config) || !crate::plans::moment_ready(config, x)
-        {
-            return None;
-        }
-        if via == Via::Schedule {
-            x.next_run = if x.repeat.is_some_and(|n| n <= 1) { None } else { after_catch_up(x, now, zone) };
-            x.repeat = x.repeat.map(|n| n.saturating_sub(1));
-        }
-        x.last_run = Some(now);
-        x.frame.retry_at = None;
+        let x = advance_due(config, book, expected, via)?;
+        let times = (x.last_run?, x.next_run);
         if let Some(attempt) = attempt {
             x.last_status.clear();
-            book.attempts.insert(id.clone(), attempt);
+            book.attempts.insert(expected.id.clone(), attempt);
         } else {
             // Compatibility dispatch has no native receipt. An ambiguous
             // handoff must stay consumed, including an unconfirmed rename.
             x.last_status = "start unconfirmed".into();
         }
-        Some((now, x.next_run))
+        Some(times)
     })
+}
+
+// Preparation can fail before there is a session to bind. Consume and count
+// that failure under the same deadline, move, plan and edit guards as a start.
+fn advance_due<'a>(config: &Config, book: &'a mut Book, expected: &Routine, via: Via) -> Option<&'a mut Routine> {
+    let id = &expected.id;
+    let mut matches = book.routines.iter_mut().filter(|x| &x.id == id);
+    let x = matches.next()?;
+    let now = py::time_time();
+    if matches.next().is_some() || *x != *expected || book.attempts.contains_key(id)
+        || (via == Via::Schedule && x.repeat == Some(0)) || x.say.is_some()
+        || via == Via::Asked || clock_start(x, now) != Some(via) || x.awaits_start
+        || crate::place_move::moving(config) || !crate::plans::moment_ready(config, x)
+    {
+        return None;
+    }
+    if via == Via::Schedule {
+        x.next_run = if x.repeat.is_some_and(|n| n <= 1) { None } else { after_catch_up(x, now, zone(config)) };
+        x.repeat = x.repeat.map(|n| n.saturating_sub(1));
+    }
+    x.last_run = Some(now);
+    x.frame.retry_at = None;
+    Some(x)
 }
 
 /// Silent for this answer? `notify`/`once` → told each time, `silent`/`deny` (and other refusals) → silent.
@@ -2146,11 +2153,13 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
         pipeline.work_session(&agent, &title, "").await
     };
     let mut status = match session {
-        Err(e) if clock.is_some() => {
-            tracing::warn!(routine=%id, error=%e, "routine preparation deferred");
-            return;
-        }
         Err(e) => {
+            if let Some(generation) = clock_generation {
+                tracing::warn!(routine=%id, error=%e, "routine preparation failed");
+                let stamp = DispatchStamp { via, times: None, generation };
+                dispatch_failed(state, &pipeline, &agent, &r, stamp, true).await;
+                return;
+            }
             failure = Some((Ended::NotStarted, not_started(), String::new()));
             format!("no conversation ({e})")
         }
@@ -2180,7 +2189,9 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
             // the run in its own hidden thread, never at the tip of the conversation the routine was made in
             let origin = json!({"kind": "routine", "routine": r.id});
             let thread = crate::threads::threads_of(state).adopt(&agent, &session, &title, "routine", origin).await;
-            if clock.is_some() && thread.is_none() {
+            if let Some(generation) = clock_generation.filter(|_| thread.is_none()) {
+                let stamp = DispatchStamp { via, times: None, generation };
+                dispatch_failed(state, &pipeline, &agent, &r, stamp, true).await;
                 return;
             }
             let result = run_report_with_clock(
@@ -2193,7 +2204,7 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
                     // A tagged start belongs to receipt recovery. For an untagged
                     // request, a lost response must never produce a second POST.
                     if let (None, Some(generation)) = (protocol, clock_generation) {
-                        let stamp = DispatchStamp { via, times, generation };
+                        let stamp = DispatchStamp { via, times: Some(times), generation };
                         let refused = confirmed_refusal(clock, why);
                         dispatch_failed(state, &pipeline, &agent, &r, stamp, refused).await;
                     }
@@ -2310,24 +2321,11 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
         // (counted from its end, not its start: a run cut after 30 min is tried again 15 min later, review C3 a)
         Some((why, run, session)) => match failed_as(&config, id, why, ai, py::time_time(), can_retry) {
             None => return,
-            // its agent's common card waits already: nothing more (Alex 24/11)
-            Some(crate::task_frame::After::Joined) => status.push_str(", paused"),
             // tried again in silence in 15 minutes (task_frame.rs)
             Some(crate::task_frame::After::Retry(_)) => status.push_str(", retry"),
-            // 3 in a row: paused, the card « Réparer / Arrêter » (no model call before « Réparer »)
-            Some(crate::task_frame::After::Repair) => {
+            Some(crate::task_frame::After::Pause) => {
                 status.push_str(", paused");
-                if let Some(fix) = get(&config, id).and_then(|x| x.frame.fix) {
-                    let lang = crate::task_frame::lang_of_agent(&config, &agent.name);
-                    let (who, name) = (flat(&shown_agent(&config, &agent.name), NAME_MAX), flat(&r.name, NAME_MAX));
-                    let line = if fix.variant == crate::task_frame::AI {
-                        crate::task_frame::ai_title(lang, &who)
-                    } else {
-                        crate::task_frame::fix_title(lang, crate::task_frame::Task::Routine, &who, &name)
-                    };
-                    let run_id = format!("{}{}", crate::task_frame::RUN_PREFIX, fix.id);
-                    crate::task_frame::raise(state, &agent, &run_id, &line, true).await;
-                }
+                tell_paused(state, &agent, &r).await;
             }
             // muted: the person asked to hear nothing
             _ if r.muted => {}
@@ -2379,15 +2377,13 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
 }
 
 /// Routine `id`'s run failed at `now` (`scheduled`: by its clock): counted in its frame (task_frame.rs), and what
-/// follows: a silent retry, today's notice, or (3 in a row) paused with the card « Réparer / Arrêter ». None: no such
+/// follows: a silent retry, today's notice, or (3 in a row) paused with a quiet line. None: no such
 /// routine.
 pub fn failed(config: &Config, id: &str, why: Ended, now: f64, scheduled: bool) -> Option<crate::task_frame::After> {
     failed_as(config, id, why, false, now, scheduled)
 }
 
-/// `failed`, `ai`: its agent's AI didn't answer (task_frame.rs `ai_silent`): at the 3rd in a row, its agent's ONE card
-/// `AI` (made, or joined when one waits), not a card of its own (Alex 24/11, tf-carte-commune-ia-eteinte B). A family
-/// member's routine keeps its own card (hers to answer: review C7).
+/// Record the cause for the routine page, including a silent AI.
 pub fn failed_as(
     config: &Config,
     id: &str,
@@ -2396,77 +2392,36 @@ pub fn failed_as(
     now: f64,
     scheduled: bool,
 ) -> Option<crate::task_frame::After> {
-    use crate::task_frame::{After, Fix, AI};
     let mut after = None;
     let mut replaced = None;
-    // its agent's common card waiting, if any
-    let book = existing(config).ok()?;
-    let agent = &book.routines.iter().find(|r| r.id == id)?.agent;
-    let common = book.routines.iter().filter(|r| &r.agent == agent && r.by.is_none())
-        .find_map(|r| r.frame.fix.as_ref().filter(|f| f.variant == AI));
     update(config, id, |r| {
-        let mut step = crate::task_frame::after_failure(&mut r.frame, now, scheduled, r.next_run);
-        let ai = ai && r.by.is_none();
-        r.frame.reason = if ai { AI } else { reason_of(why) }.into();
-        if step == After::Repair && ai {
-            replaced = r.frame.fix.take().map(|f| f.id);
-            if replaced.is_some() {
-                r.frame.keep_asked = false;
-            }
-            (r.enabled, r.frame.retry_at) = (false, None);
-            r.frame.fix = Some(match common {
-                Some(f) => {
-                    step = After::Joined;
-                    f.clone()
-                }
-                None => Fix {
-                    id: py::token_hex(6),
-                    at: now,
-                    variant: AI.into(),
-                    since: r.frame.failing_since,
-                    failures: r.frame.failures,
-                    reason: AI.into(),
-                    ..Fix::default()
-                },
-            });
-        } else if step == After::Repair {
-            replaced = pause_for_repair(r, now);
+        let step = crate::task_frame::after_failure(&mut r.frame, now, scheduled, r.next_run);
+        r.frame.reason = if ai && r.by.is_none() { crate::task_frame::AI } else { reason_of(why) }.into();
+        if step == crate::task_frame::After::Pause {
+            replaced = pause_failed(r);
         }
         after = Some(step);
         Ok(())
     }).ok()??;
     if let Some(old) = replaced {
-        // a « Garder ? » waiting gives way to « Réparer / Arrêter »
         crate::task_frame::withdraw(config, &old);
     }
     after
 }
 
-fn pause_for_repair(r: &mut Routine, now: f64) -> Option<String> {
-    use crate::task_frame::{Fix, REPAIR};
-    let replaced = r.frame.fix.take().map(|f| f.id);
-    if replaced.is_some() {
-        // its « Garder ? » given way: asked again once it is answered (review C6)
-        r.frame.keep_asked = false;
-    }
+fn pause_failed(r: &mut Routine) -> Option<String> {
     r.enabled = false;
+    r.next_run = None;
     r.frame.retry_at = None;
-    r.frame.fix = Some(Fix {
-        id: py::token_hex(6),
-        at: now,
-        variant: REPAIR.into(),
-        since: r.frame.failing_since,
-        failures: r.frame.failures,
-        reason: r.frame.reason.clone(),
-        ..Fix::default()
-    });
-    replaced
+    let old = r.frame.fix.take()?;
+    r.frame.keep_asked = false;
+    Some(old.id)
 }
 
 #[derive(Clone, Copy)]
 struct DispatchStamp {
     via: Via,
-    times: (f64, Option<f64>),
+    times: Option<(f64, Option<f64>)>,
     generation: i64,
 }
 
@@ -2483,7 +2438,10 @@ fn dispatch_refused(why: &crate::background_turn::NotRun) -> bool {
         NotRun::Gone | NotRun::Busy
         | NotRun::Refused(HermesError::Http { status: 400 | 401 | 403 | 422 | 423 | 429, .. }) => true,
         NotRun::Refused(HermesError::Transport(error)) => error.is_connect() && !error.is_timeout(),
-        NotRun::Refused(HermesError::Http { status: 409, body }) => body.starts_with("session_busy:"),
+        NotRun::Refused(HermesError::Http { status: 409, body }) => body.starts_with("session_busy:")
+            || serde_json::from_str::<Value>(body).is_ok_and(|v| {
+                v["error"]["code"] == "not_found" && v["error"]["message"] == "Session not found"
+            }),
         _ => false,
     }
 }
@@ -2493,30 +2451,31 @@ fn dispatch_refused(why: &crate::background_turn::NotRun) -> bool {
 fn settle_dispatch(
     config: &Config, prepared: &Routine, stamp: DispatchStamp, refused: bool,
 ) -> io::Result<Option<(Routine, Option<String>)>> {
-    let mut expected = prepared.clone();
-    if stamp.via == Via::Schedule {
-        expected.repeat = expected.repeat.map(|n| n.saturating_sub(1));
-    }
-    expected.last_run = Some(stamp.times.0);
-    expected.next_run = stamp.times.1;
-    expected.frame.retry_at = None;
-    expected.last_status = "start unconfirmed".into();
     try_change(config, |book| {
-        if book.attempts.contains_key(&expected.id) || stamp.via == Via::Asked {
-            return None;
-        }
-        let r = book.routines.iter_mut().find(|r| r.id == expected.id)?;
-        if *r != expected {
-            return None;
-        }
+        let r = if let Some((started, next)) = stamp.times {
+            let mut expected = prepared.clone();
+            if stamp.via == Via::Schedule {
+                expected.repeat = expected.repeat.map(|n| n.saturating_sub(1));
+            }
+            expected.last_run = Some(started);
+            expected.next_run = next;
+            expected.frame.retry_at = None;
+            expected.last_status = "start unconfirmed".into();
+            if book.attempts.contains_key(&expected.id) || stamp.via == Via::Asked {
+                return None;
+            }
+            book.routines.iter_mut().find(|r| **r == expected)?
+        } else {
+            advance_due(config, book, prepared, stamp.via)?
+        };
         let mut replaced = None;
         if refused {
-            r.last_status = "start refused".into();
+            r.last_status = if stamp.times.is_some() { "start refused" } else { "no conversation" }.into();
             let now = py::time_time();
             r.frame.reason = reason_of(Ended::NotStarted).into();
-            if crate::task_frame::after_failure(&mut r.frame, now, false, r.next_run) == crate::task_frame::After::Repair {
-                r.next_run = None;
-                replaced = pause_for_repair(r, now);
+            let scheduled = stamp.via == Via::Schedule;
+            if crate::task_frame::after_failure(&mut r.frame, now, scheduled, r.next_run) == crate::task_frame::After::Pause {
+                replaced = pause_failed(r);
             }
         } else {
             r.last_status = "dispatch unconfirmed".into();
@@ -2551,15 +2510,18 @@ async fn dispatch_failed(
         return;
     }
     let lang = crate::handback::language_of(&config, agent);
-    if let Some(fix) = saved.frame.fix.as_ref().filter(|f| f.variant == crate::task_frame::REPAIR && refused) {
-        let who = flat(&shown_agent(&config, &agent.name), NAME_MAX);
-        let line = crate::task_frame::fix_title(&lang, crate::task_frame::Task::Routine, &who, &flat(&r.name, NAME_MAX));
-        let run = format!("{}{}", crate::task_frame::RUN_PREFIX, fix.id);
-        crate::task_frame::raise(state, agent, &run, &line, true).await;
+    if refused && !saved.enabled {
+        tell_paused(state, agent, &saved).await;
         return;
     }
-    // A repair card requires a decision even for a muted routine. Only
-    // ordinary end-of-run notices follow the notification preference.
+    if saved.frame.retry_at.is_some() {
+        return;
+    }
+    if stamp.times.is_none() {
+        let text = ended_notice(&saved.name, Ended::NotStarted, None, zone(&config), &lang);
+        tell_line(state, agent, &saved.id, &text).await;
+        return;
+    }
     if saved.muted {
         return;
     }
@@ -2576,8 +2538,25 @@ async fn dispatch_failed(
             "Die Routine wurde möglicherweise gestartet. Prüfe das Ergebnis vor einem neuen Versuch.",
             "Es posible que la rutina se haya iniciado. Comprueba el resultado antes de repetirla.")
     };
-    let run = format!("dispatch-{:016x}", stamp.times.0.to_bits());
+    let Some((started, _)) = stamp.times else { return };
+    let run = format!("dispatch-{:016x}", started.to_bits());
     let _ = tell_ended(state, pipeline, agent, &saved, &run, &saved.last_session, text).await;
+}
+
+async fn tell_paused(state: &AppState, agent: &AgentConfig, r: &Routine) {
+    let text = paused_line(&state.config(), agent, r);
+    tell_line(state, agent, &r.id, &text).await;
+}
+
+pub(crate) fn paused_line(config: &Config, agent: &AgentConfig, r: &Routine) -> String {
+    let name = flat(&r.name, NAME_MAX);
+    match crate::handback::language_of(config, agent).as_str() {
+        "fr" => format!("La routine « {name} » est en pause après 3 échecs."),
+        "de" => format!("Die Routine „{name}“ pausiert nach 3 Fehlversuchen."),
+        "es" => format!("La rutina «{name}» está en pausa tras 3 fallos."),
+        "nl" => format!("De routine ‘{name}’ is gepauzeerd na 3 mislukte pogingen."),
+        _ => format!("The routine “{name}” is paused after 3 failures."),
+    }
 }
 
 // Count once, in the same book write that retires the attempt. Its tools
@@ -2585,9 +2564,8 @@ async fn dispatch_failed(
 pub(crate) fn count_storage_failure(r: &mut Routine) -> Option<String> {
     let now = py::time_time();
     r.frame.reason = reason_of(Ended::Failed).into();
-    if crate::task_frame::after_failure(&mut r.frame, now, false, r.next_run) == crate::task_frame::After::Repair {
-        r.next_run = None;
-        return pause_for_repair(r, now);
+    if crate::task_frame::after_failure(&mut r.frame, now, false, r.next_run) == crate::task_frame::After::Pause {
+        return pause_failed(r);
     }
     None
 }
@@ -2613,29 +2591,12 @@ fn try_succeeded(config: &Config, id: &str) -> Result<Option<String>, String> {
     Ok(gone)
 }
 
-/// « Réparer » of routine `id` could not run or said nothing (review C5): « Réparer » undone, the card again (its
-/// failures as they were). The line to tell, in its agent's language; None: no such routine.
-pub fn repair_failed(config: &Config, id: &str, now: f64) -> Option<String> {
-    use crate::task_frame::{Fix, REPAIR};
+/// A legacy repair failed. Leave the routine paused without opening another card.
+pub fn repair_failed(config: &Config, id: &str) -> Option<String> {
     let r = update(config, id, |r| {
         r.frame.repairing = false;
-        if r.frame.fix.is_none() {
-            let reason = if r.frame.reason.is_empty() { "failed".to_string() } else { r.frame.reason.clone() };
-            let since = if r.frame.failing_since > 0.0 { r.frame.failing_since } else { now };
-            r.frame.fix = Some(Fix {
-                id: py::token_hex(6),
-                at: now,
-                variant: REPAIR.into(),
-                since,
-                failures: r.frame.failures.max(crate::task_frame::FAILURES_MAX),
-                reason,
-                ..Fix::default()
-            });
-        }
         Ok(())
-    })
-    .ok()
-    .flatten()?;
+    }).ok()??;
     let lang = crate::task_frame::lang_of_agent(config, &r.agent);
     Some(crate::task_frame::repair_failed_line(lang, crate::task_frame::Task::Routine, &flat(&r.name, NAME_MAX)))
 }
@@ -2715,20 +2676,9 @@ pub async fn repair(state: &AppState, agent: &AgentConfig, id: &str) {
     }
 }
 
-/// « Réparer » without a word (no conversation, a failed turn, the month's credit, nothing said or not delivered): one
-/// line, no model, and the card again (review C5).
 async fn repair_said_nothing(state: &AppState, agent: &AgentConfig, id: &str) {
-    let config = state.config();
-    let Some(text) = repair_failed(&config, id, py::time_time()) else { return };
+    let Some(text) = repair_failed(&state.config(), id) else { return };
     tell_line(state, agent, id, &text).await;
-    if let Some(r) = get(&config, id) {
-        if let Some(fix) = &r.frame.fix {
-            let lang = crate::task_frame::lang_of_agent(&config, &agent.name);
-            let (who, name) = (flat(&shown_agent(&config, &agent.name), NAME_MAX), flat(&r.name, NAME_MAX));
-            let line = crate::task_frame::fix_title(lang, crate::task_frame::Task::Routine, &who, &name);
-            crate::task_frame::raise(state, agent, &format!("{}{}", crate::task_frame::RUN_PREFIX, fix.id), &line, true).await;
-        }
-    }
 }
 
 /// A first failure whose retry was missed (the bridge down): today's notice, in the bridge's words, now.
@@ -4264,6 +4214,10 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
         };
         let client = HermesClient::new(reqwest::Client::builder().no_proxy().build().unwrap());
         let clock = lab_delivery::ClockStart::new(Via::Schedule, 1);
+        // Darwin drops SYNs on a bound, non-listening socket. Close it
+        // immediately before connecting to exercise ECONNREFUSED there too.
+        #[cfg(target_os = "macos")]
+        drop(socket);
         let err = client.start_compat_routine(&agent, "probe", "local", None, &clock.dispatch_uncertain)
             .await.unwrap_err();
         assert!(matches!(&err, HermesError::Transport(e) if e.is_connect() && !e.is_timeout()));
@@ -4286,7 +4240,7 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
     }
 
     #[test]
-    fn compatibility_clock_counts_refusals_once_and_never_queues_a_replay() {
+    fn compatibility_clock_retries_only_the_first_proven_refusal() {
         for via in [Via::Schedule, Via::Retry] {
             for (refused, previous) in [(true, 0), (true, 2), (false, 0), (false, 2)] {
                 let dir = tempfile::tempdir().unwrap();
@@ -4302,15 +4256,16 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
                 r.frame.retry_at = (via == Via::Retry).then_some(py::time_time() - 1.0);
                 try_change(&c, |book| book.routines[0] = r.clone()).unwrap();
                 let times = claim_clock(&c, &r, via, None).unwrap().unwrap();
-                let stamp = DispatchStamp { via, times, generation: 1 };
+                let stamp = DispatchStamp { via, times: Some(times), generation: 1 };
                 let mut other = r.clone();
                 other.muted = !r.muted;
                 assert!(settle_dispatch(&c, &other, stamp, refused).unwrap().is_none());
                 let (saved, _) = settle_dispatch(&c, &r, stamp, refused).unwrap().unwrap();
                 assert_eq!(saved.repeat, Some(if via == Via::Retry { 3 } else { 2 }));
                 assert_eq!(saved.frame.failures, previous + if refused { 1 } else { 0 });
-                assert_eq!(saved.frame.fix.is_some(), refused && previous == 2);
-                assert!(saved.frame.retry_at.is_none());
+                assert!(saved.frame.fix.is_none());
+                assert_eq!(saved.enabled, !(refused && previous == 2));
+                assert_eq!(saved.frame.retry_at.is_some(), refused && previous == 0 && via == Via::Schedule);
                 assert_eq!(saved.last_status, if refused { "start refused" } else { "dispatch unconfirmed" });
                 assert!(settle_dispatch(&c, &r, stamp, refused).unwrap().is_none());
                 assert_eq!(get(&c, &r.id).unwrap(), saved);

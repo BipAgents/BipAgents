@@ -1267,7 +1267,7 @@ async fn native_routine_reserved_write_failure_requires_exact_proof() {
             assert!(after.frame.retry_at.is_none());
             if case == "third" {
                 assert!(!after.enabled && after.next_run.is_none());
-                assert_eq!(after.frame.fix.unwrap().variant, crate::task_frame::REPAIR);
+                assert!(after.frame.fix.is_none());
             } else {
                 assert!(after.enabled);
                 assert_eq!(after.next_run, before.next_run);
