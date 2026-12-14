@@ -912,6 +912,7 @@ def _run(args, config: Optional[Path], agents: List[Dict[str, str]], applied: Li
         from .update import report
         return report(agents, check_agents(agents, expect_clarify=expect_clarify)) if agents else True
 
+    from .moving import SqliteCopyError
     journal: Dict = {}
     # Persist only a code for automatic failures. Exception text may include private data.
     stage = "backup"
@@ -963,11 +964,18 @@ def _run(args, config: Optional[Path], agents: List[Dict[str, str]], applied: Li
         if out_of_reach:
             raise MoveFailed("the vault of " + ", ".join(out_of_reach) + " is out of reach after the update")
         say(ui.done("Your agents' vault answers."))
-    except (MoveFailed, RuntimeError, OSError, subprocess.SubprocessError, KeyboardInterrupt, Stopped) as exc:
-        if getattr(args, "auto", False):
-            args.failed_reason = "interrupted" if isinstance(exc, (KeyboardInterrupt, Stopped)) else stage
+    except (MoveFailed, SqliteCopyError, RuntimeError, OSError, subprocess.SubprocessError, KeyboardInterrupt,
+            Stopped) as exc:
+        # A database the backup can't copy whole (the gateways still run at step 1): nothing is updated over a
+        # backup that lacks it. By itself, its name stays out of the service's log and of the stored reason.
+        auto = bool(getattr(args, "auto", False))
+        refused = isinstance(exc, SqliteCopyError)
+        if auto:
+            args.failed_reason = ("interrupted" if isinstance(exc, (KeyboardInterrupt, Stopped))
+                                  else f"{stage}_{exc.code}" if refused else stage)
         reason = ("stopped by hand (Ctrl-C)" if isinstance(exc, KeyboardInterrupt)
-                  else "stopped (the machine or the update was stopped)" if isinstance(exc, Stopped) else str(exc))
+                  else "stopped (the machine or the update was stopped)" if isinstance(exc, Stopped)
+                  else f"{exc.detail(named=not auto)}. {exc.advice}" if refused else str(exc))
         with contextlib.suppress(ValueError):
             signal.signal(signal.SIGTERM, signal.SIG_IGN)   # the way back isn't cut in turn (a cut one: next time)
         say(ui.sad(f"The update didn't go through: {reason}"))
