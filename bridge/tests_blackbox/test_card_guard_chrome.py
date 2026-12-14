@@ -506,3 +506,22 @@ def test_only_the_final_payment_distinguishes_travel_dates_from_expiry(shopping_
     for element in ("expiry", "explicit"):
         assert "pay_with_card" in browser.tool("type_text", selector="#" + element, text="12/30")
         assert value(browser, element) == ""
+
+
+def test_inline_reactions_indicate_progress_without_field_values(shopping_browser):
+    browser = shopping_browser
+    shopping_page(browser, '<input id="city" placeholder="Origin"><input id="second" placeholder="Destination">')
+    text = browser.tool("type_text", selector="#city", text="PrivateTown")
+    assert "Origin filled" in text and "Destination filled" not in text
+    assert "PrivateTown" not in text.split("Current controls")[-1]
+
+
+def test_inline_reactions_require_real_sign_in_before_reporting_a_block(shopping_browser):
+    browser = shopping_browser
+    login = '<main><h1>Connexion</h1><form><input type="email"><button>Continuer</button></form></main>'
+    shopping_page(browser, '<main><a href="/login">Se connecter</a>Connexion requise pour le suivi</main>')
+    assert not browser.call("get_page_content").get("_meta", {}).get("browser_blocker")
+    shopping_page(browser, login.replace('</main>', '<button>Continuer sans compte</button></main>'))
+    assert not browser.call("get_page_content").get("_meta", {}).get("browser_blocker")
+    shopping_page(browser, login)
+    assert browser.call("get_page_content").get("_meta", {}).get("browser_blocker") == "login"
