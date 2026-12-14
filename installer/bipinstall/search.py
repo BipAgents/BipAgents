@@ -506,6 +506,17 @@ def ensure_searxng_service(
     """Install or update `bipagents-search.service` to the pinned digest, rolling back if FR+EN check fails."""
     rt = runtime or shutil.which("podman") or "/usr/bin/podman"
     exec_cmd = run_cmd or (lambda argv: subprocess.run(argv, check=True, capture_output=True, text=True))
+
+    if system_service:
+        from .shared_hermes import offer_server
+        if offer_server():
+            # Debian 13: ufw's FORWARD DROP still applies after netavark accepts a packet.
+            # Repair existing hosts too, before checking even an unchanged unit. Keep the
+            # root bridge isolated from host loopback and allow only DNS and HTTPS out.
+            for protocol, ports in (("udp", "53"), ("tcp", "53,443")):
+                exec_cmd(["ufw", "route", "allow", "in", "on", "podman0", "proto", protocol,
+                          "from", "10.88.0.0/16", "to", "any", "port", ports])
+
     def verify(url):
         check = verifier or verify_searxng_endpoint
         if system_service:

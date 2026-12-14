@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -482,3 +483,21 @@ def test_search_migration_preserves_custom_endpoints_and_an_adopted_profile(tmp_
     (config_dir / "existing-hermes.json").write_text('{"preexisting":true}')
     assert search.configure_hermes_local_search(tmp_path, port=9206) == 0
     assert env.read_text() == f"SEARXNG_URL={legacy}\n"
+
+
+def test_cloud_search_outage_defers_the_switch_but_keeps_hermes_claimable(tmp_path, monkeypatch, capsys):
+    from bipinstall import __main__ as cli, hermes, stack, cloud
+
+    inst = stack.Install(repo=ROOT, home=tmp_path, ports=stack.Ports(8640), tailnet_name=None,
+                         lan_address=None, model=None, cloud=True)
+    progress = cloud.Progress(tmp_path / "progress.json")
+    monkeypatch.setattr(cli, "PROGRESS", progress)
+    monkeypatch.setattr(cli, "tidy", lambda _: None)
+    for healthy in (False, True):
+        monkeypatch.setattr(cli, "wait_for", lambda *_: healthy)
+        status = cli.checks_and_end(inst, hermes.Runner(), SimpleNamespace(dry_run=False), iter([5]), 5,
+                                    False, search_ok=False, search_error="offline")
+        assert status == (0 if healthy else 1)
+        # No early pairing before cloud_install has encrypted the place and attempted the migration.
+        assert not json.loads(progress.path.read_text())["done"]
+        assert "Keeping Hermes" in capsys.readouterr().out

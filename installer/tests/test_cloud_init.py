@@ -58,6 +58,7 @@ def test_the_user_data_the_apps_send_sets_up_the_server_and_runs_the_cloud_insta
     assert commands.index(checkout) == commands.index(clone) + 1 and commands.index(checkout) < commands.index(shared)
     assert install.count("| bash -s -- --cloud") == 1
     assert {"zstd", "python3-yaml"} <= set(data["packages"])
+    assert install.endswith("|| exit 1")  # keep the setup for a retry if the installer failed
     assert commands.index(install) < next(i for i, c in enumerate(commands) if c.startswith("shred"))
     assert commands.index("loginctl enable-linger bip") < commands.index(install)
     # Compressed memory ahead of the swap file, its module installed when the kernel keeps it apart (never failing

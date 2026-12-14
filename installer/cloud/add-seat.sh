@@ -83,7 +83,7 @@ if [ -n "$version" ]; then
     installer="https://raw.githubusercontent.com/${slug%.git}/$version/install.sh"
 fi
 sudo -iu "$user" bash -c "curl -fsSL $installer | ${pin}bash -s -- --cloud $setup" \
-    > "/var/log/bipagents-install$n.log" 2>&1
+    > "/var/log/bipagents-install$n.log" 2>&1 || exit 1
 echo "$(date -u +%FT%TZ) place $n install done" >> /var/log/bipagents-timeline.log
 # The installer kept the secret for the bridge (deleted once the app has paired); this copy goes.
 shred -u "$setup" 2>/dev/null || rm -f "$setup"
