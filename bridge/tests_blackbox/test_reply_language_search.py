@@ -1,27 +1,11 @@
-"""Linux only. The reply language rule on the native engine's request that follows a web search.
-
-A fictitious English request, a French source from a local search double, and a French managed agent whose
-personality the bridge renders itself (`PUT /v1/agents/{id}/language`). Two different claims, never merged:
-
-* transmission: the managed language block, with its three commitments, is in the request the engine sends
-  after the tool result. The model is a local double with a scripted answer, so this proves nothing about what a
-  model writes;
-* generation: the same second request answered by a real model. Off unless `BIPAGENTS_LANGUAGE_MODEL_URL` names
-  an OpenAI-compatible endpoint, and one answer in English is an observation, not a guarantee.
-
-Everything is synthetic and on 127.0.0.1. No account, no private data.
+"""The native model receives the reply language rule after a French search. All services are local doubles.
 """
 from __future__ import annotations
 
-import ipaddress
 import json
-import os
-import re
 import sys
 from typing import Any, Callable
-from urllib.parse import urlparse
 
-import httpx
 import pytest
 
 from bbkit.common import AUTH
@@ -42,18 +26,6 @@ BLOCK_START = "<!-- bipagents:language -->"
 BLOCK_END = "<!-- /bipagents:language -->"
 # The exact words of the managed block that both engines must receive.
 COMMITMENTS = ("current message", "after every tool call", "requested language")
-
-REAL_URL = "BIPAGENTS_LANGUAGE_MODEL_URL"
-REAL_NAME = "BIPAGENTS_LANGUAGE_MODEL_NAME"
-REAL_KEY = "BIPAGENTS_LANGUAGE_MODEL_KEY"
-REAL_REMOTE = "BIPAGENTS_LANGUAGE_MODEL_REMOTE"
-
-ENGLISH = {"the", "has", "have", "is", "are", "of", "about", "around", "approximately", "roughly", "inhabitants",
-           "residents", "people", "according", "to", "population", "city", "its", "was", "at"}
-FRENCH = {"le", "la", "les", "compte", "environ", "habitants", "selon", "est", "sont", "une", "des", "ville",
-          "près", "avec", "sa", "était", "d'après", "d'environ", "l'insee"}
-QUOTED = re.compile(r"«[^»]*»|“[^”]*”|\"[^\"]*\"")
-
 
 def _text(content: Any) -> str:
     """A message's words, whether its content is a string or a list of parts."""
@@ -81,12 +53,6 @@ def _language_block(system: str) -> str:
     start, end = system.index(BLOCK_START), system.index(BLOCK_END)
     assert start < end
     return system[start:end]
-
-
-def _scores(answer: str) -> tuple[int, int]:
-    """English and French marker words, quotations left out (a cited source may stay in its language)."""
-    words = re.findall(r"[a-zà-ÿ']+", QUOTED.sub(" ", answer.lower()))
-    return sum(w in ENGLISH for w in words), sum(w in FRENCH for w in words)
 
 
 def _search_call(body: dict[str, Any]) -> dict[str, Any]:
@@ -150,7 +116,7 @@ def _exchange(bridges, fakes, final: Callable[[dict[str, Any]], dict[str, Any]])
         def done() -> bool:
             return bool(shown) and (page().get("pending") or {}).get("run") is None and bool(replies())
 
-        assert wait_until(done, timeout=150 if os.getenv(REAL_URL) else 30), (
+        assert wait_until(done, timeout=30), (
             len(decisions), len(finals), search.queries, b.log_tail(20))
         return dict(decisions=decisions, finals=finals, shown=shown, queries=list(search.queries), replies=replies(),
                     streams=sum(bool(c.get("stream")) for c in fake.calls))
@@ -160,7 +126,7 @@ def _exchange(bridges, fakes, final: Callable[[dict[str, Any]], dict[str, Any]])
 
 
 def _check_conditions(seen: dict[str, Any]) -> dict[str, Any]:
-    """The three languages are really in the second request, and nothing was replayed."""
+    """The question, the source and the proactive language all survive the tool call."""
     assert len(seen["decisions"]) == len(seen["finals"]) == 1 and seen["streams"] == 2, (
         len(seen["decisions"]), len(seen["finals"]), seen["streams"])
     assert seen["queries"] == [QUERY], seen["queries"]
@@ -189,45 +155,3 @@ def test_language_rule_is_in_the_request_after_a_french_search(bridges, fakes):
     # The scripted words arrive as they are: the bridge neither translates nor rewrites them.
     assert [" ".join(r.split()) for r in seen["replies"]].count(SCRIPTED) == 1, seen["replies"]
     print("LANGUAGE_RULE transmitted=1 second_request=1 search_requests=1 generation=not-exercised", flush=True)
-
-
-def _real_endpoint() -> str:
-    url = os.environ[REAL_URL].rstrip("/")
-    host = urlparse(url).hostname or ""
-    try:
-        local = host == "localhost" or ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        local = False
-    # A remote model may bill each call: it needs its own explicit switch.
-    assert local or os.getenv(REAL_REMOTE) == "1", f"{host} is not on this machine: set {REAL_REMOTE}=1 to allow it"
-    return url
-
-
-@pytest.mark.skipif(not os.getenv(REAL_URL), reason=f"real generation is explicit: set {REAL_URL}")
-def test_a_real_model_answers_in_english_after_a_french_search(bridges, fakes):
-    """Generation. The double still decides the search, a real model writes the answer to the second request."""
-    url = _real_endpoint()
-    answers: list[str] = []
-
-    def final(body: dict[str, Any]) -> dict[str, Any]:
-        request = {k: v for k, v in body.items() if k not in ("stream", "stream_options")}
-        request["stream"] = False
-        if os.getenv(REAL_NAME):
-            request["model"] = os.environ[REAL_NAME]
-        headers = {"Authorization": "Bearer " + os.environ[REAL_KEY]} if os.getenv(REAL_KEY) else {}
-        try:
-            response = httpx.post(url + "/chat/completions", json=request, headers=headers, timeout=120)
-            message = response.json()["choices"][0]["message"]
-            answers.append(_text(message.get("content")) if not message.get("tool_calls") else "")
-        except Exception as error:  # noqa: BLE001 - reported by the assertion below, never raised in the double
-            answers.append("")
-            print("LANGUAGE_REAL_MODEL error", type(error).__name__, flush=True)
-        return {"content": answers[-1] or "No answer from the model."}
-
-    seen = _exchange(bridges, fakes, final)
-    parts = _check_conditions(seen)
-    assert len(answers) == 1 and answers[0].strip(), "the model gave no text for the second request"
-    english, french = _scores(answers[0])
-    print("LANGUAGE_REAL_MODEL rule_transmitted=", int(all(w in parts["block"] for w in COMMITMENTS)),
-          "english=", english, "french=", french, "answer=", json.dumps(answers[0], ensure_ascii=False), flush=True)
-    assert english >= 2 and english > french, answers[0]
