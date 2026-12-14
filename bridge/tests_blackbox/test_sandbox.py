@@ -169,7 +169,10 @@ def test_an_isolated_sandbox_mounts_no_folder_and_reaches_only_the_registries(br
     allow = next(a for a in run if a.startswith("BIP_ALLOW="))
     assert "pypi.org" in allow and "files.pythonhosted.org" in allow and "registry.npmjs.org" in allow
     assert "github.com" not in allow
-    assert run[run.index("--entrypoint") + 1] == "python3" and "docker.io/nousresearch/hermes-sandbox:desktop" in run
+    assert run[run.index("--entrypoint") + 1] == "/bip/policy/bip-egress" and "docker.io/nousresearch/hermes-sandbox:desktop" in run
+    relay = bridge.state_dir / "sandbox-proxy" / "policy" / "bip-egress"
+    assert os.access(relay, os.X_OK) and relay.read_bytes()[:4] == b"\x7fELF"
+    assert "bipagents.egress=" + hashlib.sha256(relay.read_bytes()).hexdigest() in run
     assert run[run.index("--user") + 1] == "0:0"
     # its own resolv.conf: this machine's resolvers, never a loopback stub nor the internal networks' (aibox 2026-10-28)
     resolv = bridge.state_dir / "sandbox-proxy" / "resolv.conf"
@@ -636,6 +639,15 @@ asyncio.run(proxy.main())
 """
 
 
+def local_proxy(env):
+    # The Rust test executable has the same local stand-in as LOCAL_SITES. The production
+    # binary never accepts a test destination or a private DNS answer.
+    if driver := os.environ.get("EGRESS_TEST_BIN"):
+        env["EGRESS_FIXTURE"] = "1"
+        return [driver, "--exact", "tests::python_driver", "--nocapture"]
+    return [sys.executable, "-I", "-u", "-c", LOCAL_SITES, str(PROXY_SCRIPT)]
+
+
 class Site(threading.Thread):
     """A site: reads what comes (counted), answers a GET with `serve` bytes."""
 
@@ -726,7 +738,7 @@ def test_the_real_proxy_passes_any_upload_with_no_card_and_refuses_a_known_bad_s
     digest = lambda n: int.from_bytes(hashlib.sha256(n.encode()).digest()[:8], "big")  # noqa: E731
     (proxy_dir / "policy" / "danger.bin").write_bytes(b"".join(d.to_bytes(8, "big") for d in sorted(
         digest(n) for n in ("paypa1-login.example", "scam.example.net"))))
-    proc = subprocess.Popen([sys.executable, "-I", "-u", "-c", LOCAL_SITES, str(PROXY_SCRIPT)], env=env,
+    proc = subprocess.Popen(local_proxy(env), env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
         def up():
@@ -752,7 +764,7 @@ def test_the_real_proxy_passes_any_upload_with_no_card_and_refuses_a_known_bad_s
         proc.kill()
         proc.wait()
         env["TEST_SITE_PORT"] = str(reader.port)
-        proc = subprocess.Popen([sys.executable, "-I", "-u", "-c", LOCAL_SITES, str(PROXY_SCRIPT)], env=env,
+        proc = subprocess.Popen(local_proxy(env), env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         assert wait_until(up, timeout=10)
         status, got = through(port, "files.example.net", token, hello + record(23, 300), wait_answer=5 * 1024 * 1024)
@@ -787,7 +799,7 @@ def test_a_sandbox_the_proxy_does_not_know_yet_is_asked_about_and_an_old_token_o
     env = {"BIP_POLICY": str(proxy_dir / "policy" / "sites.json"), "BIP_REPORTS": str(proxy_dir / "reports" / "sends.jsonl"),
            "BIP_PORT": str(port), "BIP_ALLOW": "pypi.org", "TEST_SITE_PORT": str(site.port), "PATH": "/usr/bin:/bin",
            "BIP_SANDBOXES": "127.0.0.1", "BIP_WHO_WAIT": "1"}
-    proc = subprocess.Popen([sys.executable, "-I", "-u", "-c", LOCAL_SITES, str(PROXY_SCRIPT)], env=env,
+    proc = subprocess.Popen(local_proxy(env), env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
         def up():
@@ -808,7 +820,7 @@ def test_a_sandbox_the_proxy_does_not_know_yet_is_asked_about_and_an_old_token_o
         env["BIP_WHO_WAIT"] = "15"
         proc.kill()
         proc.wait()
-        proc = subprocess.Popen([sys.executable, "-I", "-u", "-c", LOCAL_SITES, str(PROXY_SCRIPT)], env=env,
+        proc = subprocess.Popen(local_proxy(env), env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         assert wait_until(up, timeout=10)
         status, _ = through(port, "www.example-news.fr", None, hello)

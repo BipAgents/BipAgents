@@ -1,0 +1,14 @@
+# Build from bridge-rs/. Export the static Linux program for the bridge to mount
+# read-only in the configured sandbox image (also when Podman runs in a VM).
+FROM rust:1-trixie AS build
+ARG ARCH=x86_64
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src/bot_hosts.rs src/
+COPY egress egress/
+RUN target="${ARCH}-unknown-linux-musl" && rustup target add "$target" \
+    && RUSTFLAGS="-C linker=rust-lld" nice -n 19 cargo build -j 8 --locked --release -p bip-egress --target "$target" \
+    && cp "target/$target/release/bip-egress" /bip-egress
+FROM scratch
+COPY --from=build /bip-egress /bip-egress
+ENTRYPOINT ["/bip-egress"]

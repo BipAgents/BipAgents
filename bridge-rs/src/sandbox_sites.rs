@@ -1,6 +1,6 @@
 //! The agents' proxy's policy (bridge side): who each sandbox and browser is, the connectors' own entries, the limits,
 //! the phone exit's sites. An isolated sandbox (sandbox.rs) reaches the internet only through the proxy
-//! `bipagents-egress` (assets/sandbox/egress_proxy.py), which knows each sandbox by its address on the sandboxes'
+//! `bipagents-egress` (egress/src/main.rs), which knows each sandbox by its address on the sandboxes'
 //! network (the policy's `sandboxes`, from podman: `refresh_sandboxes`) and the agent's visible browser by its address
 //! on the browsers' network (send_guard.rs), so it knows which agent asks. Until 22/11 each sandbox's proxy variables
 //! carried its own credentials; they carry none now: the token stays here, its digest in the proxy's file.
@@ -122,7 +122,7 @@ pub fn load(config: &Config) -> Store {
     std::fs::read_to_string(store_path(config)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
-fn write_private(path: &Path, body: &[u8], mode: u32) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, body: &[u8], mode: u32) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(dir) = path.parent() {

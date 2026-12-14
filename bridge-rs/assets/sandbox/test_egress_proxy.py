@@ -16,6 +16,9 @@ from pathlib import Path
 import pytest
 
 HERE = Path(__file__).parent
+RUST = os.environ.get("EGRESS_TEST_BIN")
+if RUST:
+    import rust_fixture
 
 
 def load(tmp_path, monkeypatch, agents=None, limits=None, browsers=None, env=None, sandboxes=None):
@@ -36,6 +39,8 @@ def load(tmp_path, monkeypatch, agents=None, limits=None, browsers=None, env=Non
         monkeypatch.delenv(name, raising=False)
     for name, value in (env or {}).items():
         monkeypatch.setenv(name, value)
+    if RUST:
+        return rust_fixture.Relay(), policy, reports
     spec = importlib.util.spec_from_file_location(f"egress_{id(tmp_path)}", HERE / "egress_proxy.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -164,6 +169,8 @@ async def through(proxy, monkeypatch, site, steps):
     async def connect(addresses, port):
         return await asyncio.open_connection(addresses[0], up_port)
 
+    if RUST:
+        proxy.site = up_port
     monkeypatch.setattr(proxy, "resolve", resolve)
     monkeypatch.setattr(proxy, "connect", connect)
     server = await proxy.start("127.0.0.1", 0)
@@ -296,7 +303,10 @@ def test_registries_take_installs_not_uploads(tmp_path, monkeypatch):
     # another sandbox (another address) has its own; the day's ceiling says « tomorrow »
     assert proxy.registry_over(("budget", "@10.233.80.9")) is None
     assert proxy.registry_over(("vie", "@127.0.0.1")) == "hour"
-    proxy._registries["@127.0.0.1"][3] = proxy.LIMITS["registry_day"]
+    if RUST:
+        proxy.call("day_limit", "@127.0.0.1")
+    else:
+        proxy._registries["@127.0.0.1"][3] = proxy.LIMITS["registry_day"]
     assert proxy.registry_over(("@127.0.0.1",)) == "day"
 
 def test_an_install_stays_far_below_the_registries_ceiling(tmp_path, monkeypatch):
@@ -401,7 +411,10 @@ def test_a_restart_keeps_the_counts(tmp_path, monkeypatch):
     assert (tmp_path / "counts.json").exists()
     again, _, _ = load(tmp_path, monkeypatch, AGENTS, LIMITS)          # a new process: nothing in memory
     assert again.day_of("vie")["sent"] == 0
-    again._days.clear()
+    if RUST:
+        again.call("clear_days")
+    else:
+        again._days.clear()
     again.load_counts()
     after = again.day_of("vie")
     for name in ("sent", "received", "connections"):
@@ -434,7 +447,10 @@ def test_a_flooding_site_with_a_non_reading_client_stays_bounded(tmp_path, monke
         writer.write(record(22, 517) + record(23, 300))
         await writer.drain()
         await asyncio.sleep(1.0)                                            # never read from `reader`
-        buffered = [t[3].transport.get_write_buffer_size() for t in proxy._open_tunnels if t[1] == "stream.example.net"]
+        if RUST:
+            buffered = [size for host, size in proxy.call("active") if host == "stream.example.net"]
+        else:
+            buffered = [t[3].transport.get_write_buffer_size() for t in proxy._open_tunnels if t[1] == "stream.example.net"]
         writer.close()
         return status, buffered
 
@@ -472,14 +488,20 @@ def test_counts_are_written_only_when_they_moved_and_saved_with_a_tunnel(tmp_pat
     proxy, _, _ = load(tmp_path, monkeypatch, AGENTS, LIMITS)
     counts = tmp_path / "counts.json"
     proxy._open_tunnels.append(["vie", "x.example.net", False, _FakeWriter(), _FakeWriter()])
-    proxy.day_of("vie")["sent"] = 100
+    if RUST:
+        proxy.call("sent", "vie", 100)
+    else:
+        proxy.day_of("vie")["sent"] = 100
     proxy.save_counts()
     assert json.loads(counts.read_text())["days"]["vie"]["sent"] == 100
     inode = counts.stat().st_ino
     proxy.save_counts()
     proxy.save_counts()
     assert counts.stat().st_ino == inode                                   # nothing moved: not rewritten
-    proxy.day_of("vie")["sent"] = 200
+    if RUST:
+        proxy.call("sent", "vie", 200)
+    else:
+        proxy.day_of("vie")["sent"] = 200
     proxy.save_counts()
     assert json.loads(counts.read_text())["days"]["vie"]["sent"] == 200
 
@@ -518,7 +540,11 @@ def test_sigterm_with_a_tunnel_open_saves_and_stops(tmp_path):
     env = {"BIP_POLICY": str(policy), "BIP_REPORTS": str(tmp_path / "reports.jsonl"),
            "BIP_USAGE": str(tmp_path / "usage.json"), "BIP_PORT": str(port), "BIP_ALLOW": "pypi.org",
            "TEST_SITE_PORT": str(hold.getsockname()[1]), "PATH": "/usr/bin:/bin"}
-    proc = subprocess.Popen([sys.executable, "-I", "-u", "-c", STOPPABLE, str(HERE / "egress_proxy.py")], env=env,
+    command = [sys.executable, "-I", "-u", "-c", STOPPABLE, str(HERE / "egress_proxy.py")]
+    if RUST:
+        command = rust_fixture.command()
+        env["EGRESS_FIXTURE"] = "1"
+    proc = subprocess.Popen(command, env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
         for _ in range(100):

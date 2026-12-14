@@ -141,3 +141,8 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+
+[workspace]
+members = ["egress"]
+default-members = [".", "egress"]
+resolver = "2"

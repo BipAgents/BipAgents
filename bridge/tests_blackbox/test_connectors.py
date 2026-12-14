@@ -387,7 +387,9 @@ def start_proxy(tmp, policy, strict):
     port = free_port()
     env = {"BIP_POLICY": str(tmp / "policy.json"), "BIP_PORT": str(port), "BIP_ALLOW": "pypi.org",
            "BIP_STRICT": "127.0.0.1" if strict else "", "BIP_REPORTS": str(tmp / "reports.jsonl"), "PATH": "/usr/bin:/bin"}
-    proc = subprocess.Popen([sys.executable, "-I", "-u", str(PROXY_SCRIPT)], env=env, stdout=subprocess.PIPE,
+    binary = os.environ.get("BIP_EGRESS_BIN")
+    command = [binary] if binary else [sys.executable, "-I", "-u", str(PROXY_SCRIPT)]
+    proc = subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT)
 
     def up():

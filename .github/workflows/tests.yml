@@ -34,6 +34,11 @@ jobs:
       - name: Build the bridge
         working-directory: bridge-rs
         run: cargo build --release --locked
+      - name: Compare both egress relays and select Rust for the black-box suite
+        working-directory: bridge-rs
+        run: |
+          bash egress/parity.sh
+          echo "BIP_EGRESS_BIN=$PWD/target/release/bip-egress" >> "$GITHUB_ENV"
       - name: Installer
         run: PYTHONPATH=installer python -m pytest -q installer/tests
       - name: Styled documents skills (their scripts against the agents' sandbox image's pinned libraries)
