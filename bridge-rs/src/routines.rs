@@ -3258,14 +3258,13 @@ pub async fn migrate(state: &AppState, agent: &AgentConfig) {
     if crate::threads::lab::automation::check(state, agent).await.is_err() || !current() {
         return;
     }
-    review::observe(&book, agent, &jobs);
+    let Ok(mut moved) = review::reconcile(&config, &book, agent, &jobs) else { return };
     // A row observed under an existing claim cannot become a fresh transfer
     // in this scan, even if the registry changes while we await another job.
     let reserved: std::collections::HashSet<_> = book.transfers.into_iter()
         .filter(|t| t.deleting || t.acknowledged).map(|t| t.routine.id).collect();
     let zone = zone(&config);
     let Ok(rows) = state.store.cron_jobs(Some(&agent.name)).await else { return };
-    let mut moved = 0;
     let mut complete = true;
     for job in &jobs {
         let Some(id) = job.get("id").and_then(Value::as_str) else { return };
