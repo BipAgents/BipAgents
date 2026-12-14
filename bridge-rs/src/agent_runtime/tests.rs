@@ -5802,3 +5802,217 @@ fn model_usage_keeps_the_session_and_logs_a_broken_breakdown() {
 }
 
 mod local_time;
+
+#[test]
+fn navigation_guidance_keeps_short_actions_inline_and_uses_page_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "glm-5.3-flash");
+    let mut profile = load_profile(&cfg, &agent);
+    let mut browser = profile.mcp_servers[0].clone();
+    browser.name = "stealth".into();
+    profile.mcp_servers.push(browser);
+    profile.soul = format!("{}\n{}", crate::souls::LONG_WORK_RULE, crate::souls::STEPS_RULE);
+    let system = build_prompt(&profile, None, false, &HashSet::new()).system_prompt;
+    assert!(!system.contains("Keep calling tools until:"));
+    for rule in [
+        "short interactive",
+        "fields",
+        "then_click",
+        "site's own links",
+        "same tab",
+        "one action for todo_list and start_task",
+    ] {
+        assert!(system.contains(rule), "{rule}");
+    }
+    assert!(!crate::tool_diet::BROWSER_DIRECT.contains(&"spawn_browser"));
+    assert!(crate::tool_diet::BROWSER_DIRECT.contains(&"navigate"));
+}
+
+#[test]
+fn navigation_blocker_is_explained_once_even_on_rescue_and_handback() {
+    use crate::{handback, loop_brake};
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "glm-5.3-flash");
+    let profile = load_profile(&cfg, &agent);
+    for text in [
+        build_prompt(&profile, None, false, &HashSet::new()).system_prompt,
+        handback::stopped_note("Order", "loop", "", &[]),
+        handback::note("task", "Order", "A login is required.", &[]),
+        handback::note("task", "Order", "", &["/bipagents/pages/test/p.html".into()]),
+        loop_brake::rescue_input(&loop_brake::Over::PageReads, "fr"),
+    ] {
+        for rule in ["one short sentence", "what is missing", "never guess", "do not repeat"] {
+            assert!(text.contains(rule), "{rule} missing from {text}");
+        }
+        assert!(!text.contains("propose one or two concrete ways"));
+    }
+}
+
+#[test]
+fn navigation_catalog_keeps_actions_and_search_without_changing_permissions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "glm-5.3-flash");
+    let mut profile = load_profile(&cfg, &agent);
+    let mut defs = Vec::new();
+    for name in [
+        "mcp__stealth__navigate",
+        "mcp__stealth__type_text",
+        "mcp__bipagents__start_task",
+        "mcp__bipagents_pay__pay_with_card",
+        "mcp__bipagents_vault__vault_login",
+        "mcp__bipagents__mail_search",
+        "web_search",
+        "terminal",
+        "clarify",
+        "skill_manage",
+    ] {
+        if name != "skill_manage" {
+            profile.defer_rules.push(format!("!{name}"));
+        }
+        defs.push(ToolDef {
+            name: name.into(),
+            description: format!("{name} {}", "description ".repeat(80)),
+            input_schema: json!({"type":"object"}),
+            source: ToolSource::Builtin,
+            untrusted: false,
+            read_only_hint: false,
+        });
+    }
+    let resolve = |words| super::tools::resolve_for_turn(&profile, defs.clone(), None, &HashSet::new(), words);
+    let full = resolve("Organise mon courrier");
+    let web = resolve("Utilise ton navigateur pour remplir ce formulaire");
+    let visible = |name: &str| web.direct_schemas.iter().any(|s| s["function"]["name"] == name);
+    for name in [
+        "mcp__stealth__navigate",
+        "mcp__stealth__type_text",
+        "mcp__bipagents__start_task",
+        "mcp__bipagents_pay__pay_with_card",
+        "mcp__bipagents_vault__vault_login",
+        "tool_call",
+        "tool_search",
+        "tool_describe",
+        "clarify",
+    ] {
+        assert!(visible(name), "{name}");
+    }
+    assert_eq!(web.all_names, full.all_names);
+    assert!(!visible("mcp__bipagents__mail_search"));
+    assert!(run_tool_search(&web, "mail").contains("mail_search"));
+    assert!(
+        serde_json::to_vec(&web.direct_schemas).unwrap().len()
+            < serde_json::to_vec(&full.direct_schemas).unwrap().len()
+    );
+    assert_eq!(web.direct_schemas, resolve("Open the browser").direct_schemas);
+    let guest = super::tools::resolve_for_turn(
+        &profile,
+        defs,
+        Some(&HashSet::from(["web_search".into()])),
+        &HashSet::new(),
+        "browser",
+    );
+    assert_eq!(guest.all_names, HashSet::from(["web_search".into()]));
+}
+
+#[test]
+fn navigation_failure_fallback_is_one_sentence_with_no_duplicate_result() {
+    for lang in ["fr", "en", "de", "es"] {
+        for why in ["loop", "limit", "time", "failed", "interrupted"] {
+            let text = crate::handback::stopped_template(lang, why, &["/envoi/test.pdf".into()]);
+            let line = text.lines().next().unwrap();
+            assert_eq!(line.matches('.').count(), 1, "{line}");
+            assert!(line.chars().count() < 100 && !line.contains("HTTP"), "{line}");
+            assert!(text.ends_with("\nMEDIA:/envoi/test.pdf"));
+        }
+    }
+}
+
+#[test]
+fn navigation_warnings_do_not_send_a_checkout_to_other_sources() {
+    use crate::loop_brake::Warning;
+    for warning in [Warning::PageReads(10, 15), Warning::Browser(26, 40)] {
+        let text = warning.text();
+        assert!(!text.contains("another source") && !text.contains("another tool"), "{text}");
+        assert!(text.contains("current page"));
+    }
+    let tools = vec!["mcp__stealth__navigate".to_string()];
+    assert!(crate::go_on::nudge(&tools, "Le site demande une connexion pour afficher les prix.", Vec::new).is_none());
+}
+
+#[test]
+fn navigation_handoff_waits_for_preceding_actions_but_independent_reads_overlap() {
+    let call = |name: &str, args: Value| super::llm::ToolCall {
+        id: "x".into(),
+        name: name.into(),
+        arguments: args.to_string(),
+    };
+    let click = call("mcp__stealth__click_element", json!({}));
+    let start = call("mcp__bipagents__start_task", json!({}));
+    assert!(!super::parallel_batch(&[click.clone(), start]));
+    let wrapped = call("tool_call", json!({"calls":[{"name":"mcp__bipagents__start_task"}]}));
+    assert!(!super::parallel_batch(&[click, wrapped]));
+    assert!(super::parallel_batch(&[call("web_search", json!({})), call("read_file", json!({}))]));
+}
+
+#[tokio::test]
+async fn navigation_cold_catalog_exposes_grouped_fields_and_guardrails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "glm-5.3-flash");
+    let mut profile = load_profile(&cfg, &agent);
+    let mut spec = profile.mcp_servers[0].clone();
+    spec.name = "stealth".into();
+    let path = tmp.path().join("mcp.json");
+    std::fs::write(&path, "{}").unwrap();
+    spec.args = vec![path.display().to_string()];
+    profile.mcp_servers = vec![spec];
+    let mut defs = super::mcp_bridge::McpBridge::new().list_tools(&reqwest::Client::new(), &profile).await;
+    let typing = defs.iter().find(|t| t.name == "mcp__stealth__type_text").unwrap();
+    for field in ["fields", "then_click"] {
+        assert!(typing.input_schema["properties"][field].is_object(), "{field}");
+    }
+    assert!(typing.description.to_lowercase().contains("password"));
+
+    let bridge = crate::agent_tools::tools_for_at(&cfg, &agent, false);
+    let names = bridge.iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    profile.defer_rules = crate::tool_diet::diet("daily", &names, true, false, false).defer;
+    defs.extend(super::builtin_tools::builtin_tool_defs(&profile));
+    defs.extend(bridge.iter().map(|item| ToolDef {
+        name: format!("mcp__bipagents__{}", item["name"].as_str().unwrap()),
+        description: item["description"].as_str().unwrap_or_default().into(),
+        input_schema: item["inputSchema"].clone(),
+        source: ToolSource::Builtin,
+        untrusted: false,
+        read_only_hint: false,
+    }));
+    let resolve = |words| super::tools::resolve_for_turn(&profile, defs.clone(), None, &HashSet::new(), words);
+    let full = resolve("");
+    let web = resolve("Open the browser");
+    let size = |set: &super::tools::ResolvedToolset| serde_json::to_vec(&set.direct_schemas).unwrap().len();
+    eprintln!(
+        "Catalogue: {} -> {} bytes, {} -> {} direct schemas, {} tools",
+        size(&full),
+        size(&web),
+        full.direct_schemas.len(),
+        web.direct_schemas.len(),
+        web.all_names.len()
+    );
+    assert_eq!(web.all_names, full.all_names);
+    assert!(size(&web) < size(&full));
+}
+
+#[test]
+fn navigation_parallel_wrapped_reads_preserve_order_for_writes_and_unknown_tools() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "glm-5.3-flash");
+    let profile = load_profile(&cfg, &agent);
+    let defs = super::builtin_tools::builtin_tool_defs(&profile);
+    let set = super::tools::resolve_toolset(&profile, defs, None, &HashSet::new());
+    let width = |names: &[&str]| {
+        let calls = names.iter().map(|name| json!({"name":name})).collect::<Vec<_>>();
+        super::wrapped_batch_width(&set, &calls)
+    };
+    assert_eq!(width(&["web_search", "web_extract"]), 2);
+    assert_eq!(width(&["web_search"; 30]), 4);
+    for other in ["terminal", "todo_list", "unknown", "tool_call", "memory"] {
+        assert_eq!(width(&["web_search", other]), 1);
+    }
+}

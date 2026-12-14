@@ -1562,6 +1562,63 @@ impl RunHub {
         })
     }
 
+    /// Only a live, identified conversation can pass its tab to a task. Keep the actual URL and
+    /// form values in Chrome. Never turn page text, query strings or typed secrets into instructions.
+    pub(crate) fn browser_handoff(&self, agent: &str, run: &str, session: &str) -> Option<String> {
+        if session.is_empty() || !self.persons_own_turn(agent, run) {
+            return None;
+        }
+        let sub = self.subscription(agent, run)?;
+        let st = lock(&sub.state);
+        if st.hidden_thread || st.session_id.as_deref() != Some(session) || st.finished || st.braked {
+            return None;
+        }
+        let mut steps = Vec::new();
+        'events: for (i, event) in st.backlog.iter().enumerate().rev() {
+            if event.r#type != "tool.completed" || crate::loop_brake::completed_with_error(&event.data) {
+                continue;
+            }
+            let tool = crate::loop_brake::event_tool(&event.data);
+            let names = if tool == "tool_call" {
+                // A completion's preview is untrusted output. Look up names only on the matching request.
+                let Some(id) = event.data.get("tool_call_id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let Some(start) = st.backlog.range(..i).rev().find(|e| {
+                    e.r#type == "tool.started"
+                        && e.data.get("tool_call_id").and_then(Value::as_str) == Some(id)
+                        && crate::loop_brake::event_tool(&e.data) == "tool_call"
+                }) else {
+                    continue;
+                };
+                wrapped_full_names(&start.data)
+            } else {
+                vec![tool]
+            };
+            for tool in names.into_iter().rev() {
+                let name = tool.strip_prefix("mcp__stealth__").or_else(|| tool.strip_prefix("mcp_stealth_"));
+                match name {
+                    Some("close_instance" | "close_tab") => break 'events,
+                    Some(
+                        name @ ("navigate" | "type_text" | "click_element" | "select_option" | "press_key"
+                        | "switch_tab" | "go_back" | "scroll_page" | "get_page_content" | "take_screenshot"),
+                    ) => {
+                        steps.push(name.to_owned());
+                        if steps.len() == 16 {
+                            break 'events;
+                        }
+                    }
+                    None if steps.is_empty() && !matches!(tool.as_str(), "todo_list" | "vision_analyze") => {
+                        break 'events
+                    }
+                    _ => {}
+                }
+            }
+        }
+        steps.reverse();
+        (!steps.is_empty()).then(|| steps.join(", "))
+    }
+
     /// A run of the agent that called its browser's tools goes on now: its browser restarted meanwhile is said to it
     /// (browser_watchdog.rs).
     pub fn browser_run(&self, agent: &str) -> bool {
@@ -3026,7 +3083,7 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
     /// conversation turn the brake stopped is followed, at its end, by ONE short turn of the same agent in the same
     /// conversation, told out of sight why it was stopped and to answer with what it has (`rescue_input`). Its events
     /// go on in this run's stream, after a `loop_rescue_started` notice that carries its run id (the app following
-    /// this run sees the agent's reply come under the brake's short line), and its end is this run's end (the
+    /// this run sees the agent's reply in place of the brake's fallback), and its end is this run's end (the
     /// « reply ready » push, when nobody looks, is its reply). It has tight limits (`rescue_limits`), the stopped
     /// tool refused, and is never rescued itself. When it can't start, is stopped too, fails, runs past
     /// `rescue_seconds` or says nothing: a `loop_rescue_failed` notice with what the person can do, and this run's
@@ -3231,21 +3288,20 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         }
     }
 
-    /// The rescue turn couldn't help: the person reads what they can do (`loop_rescue_failed`, under the brake's short
-    /// line), and gets it pushed when nobody looks.
+    /// The rescue turn couldn't help: the person reads one fallback sentence (`loop_rescue_failed`), and gets it pushed when nobody looks.
     fn loop_rescue_failed(&self, sub: &RunSubscription, over: &crate::loop_brake::Over, lang: &str) {
         let mut data = Map::new();
         data.insert("type".into(), json!(NOTICE));
         data.insert("code".into(), json!("loop_rescue_failed"));
         data.insert("reason".into(), json!(crate::loop_brake::reason(over)));
-        data.insert("text".into(), json!(crate::loop_brake::notice_tail(over, lang)));
+        data.insert("text".into(), json!(crate::loop_brake::notice_head(over, lang)));
         let raw = crate::py::Dumps::new().unicode().dumps(&Value::Object(data.clone()));
         self.forward(sub, &SSEEvent::new(NOTICE, data, raw));
         let mut st = lock(&sub.state);
         let unseen = st.followers() == 0 && st.watched && st.end_push;
         if let (true, Some(push)) = (unseen, self.push.clone()) {
             st.end_push = false;
-            let text = crate::loop_brake::notice_text(over, lang);
+            let text = crate::loop_brake::notice_head(over, lang);
             let (agent, run_id, session) = (sub.agent.name.clone(), sub.run_id.clone(), st.session_id.clone());
             self.spawn(async move {
                 push.notify_reply(&agent, &run_id, &text, session.as_deref()).await;
@@ -4763,10 +4819,14 @@ pub fn tools_called(backlog: &VecDeque<SSEEvent>) -> Vec<String> {
 /// (`{"calls": [{"name": …}]}` or `{"name": …}`, like vault_line.rs `wrapped_call` and steps.rs `action_of`), or
 /// from its preview, perhaps cut short (each `"name": "…"` in it).
 pub fn wrapped_names(data: &serde_json::Map<String, Value>) -> Vec<String> {
+    wrapped_full_names(data).iter().map(|name| crate::loop_brake::bare(name).to_string()).collect()
+}
+
+fn wrapped_full_names(data: &serde_json::Map<String, Value>) -> Vec<String> {
     static NAME: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r#""name"\s*:\s*"([^"\\]+)""#).expect("name pattern"));
     let Some(text) = crate::loop_brake::event_signature(data) else { return Vec::new() };
-    let names: Vec<String> = match serde_json::from_str::<Value>(&text) {
+    match serde_json::from_str::<Value>(&text) {
         Ok(args) => match args.get("calls").and_then(Value::as_array) {
             Some(calls) => {
                 calls.iter().filter_map(|call| call.get("name").and_then(Value::as_str)).map(str::to_string).collect()
@@ -4774,8 +4834,7 @@ pub fn wrapped_names(data: &serde_json::Map<String, Value>) -> Vec<String> {
             None => args.get("name").and_then(Value::as_str).map(str::to_string).into_iter().collect(),
         },
         Err(_) => NAME.captures_iter(&text).map(|found| found[1].to_string()).collect(),
-    };
-    names.iter().map(|name| crate::loop_brake::bare(name).to_string()).collect()
+    }
 }
 
 /// What the apps are offered of Hermes' choices for an approval: never its « Oui, pour cette conversation » (`session`)
@@ -5832,6 +5891,36 @@ mod tests {
         assert_eq!(last.len(), 3);
         assert_eq!(last[2].data["steps"]["items"][0]["text"], "Mon plan");
         assert_eq!(lock(&sub.state).steps.as_ref().unwrap()["items"][0]["text"], "Mon plan");
+    }
+
+    #[test]
+    fn navigation_handoff_is_bound_to_the_person_and_only_completed_actions() {
+        let hub = RunHub::new(HermesClient::new(reqwest::Client::new()), None, 7200, None);
+        let agent = AgentConfig { name: "daily".into(), ..Default::default() };
+        let sub = Arc::new(RunSubscription::new(agent, "parent"));
+        lock(&hub.inner).subs.insert(sub.key(), sub.clone());
+        lock(&sub.state).session_id = Some("own".into());
+        let push = |kind: &str, data: Value| {
+            lock(&sub.state).backlog.push_back(SSEEvent::new(kind, data.as_object().unwrap().clone(), "{}"));
+        };
+        let steps = || hub.browser_handoff("daily", "parent", "own");
+        push("tool.completed", json!({"tool":"mcp__stealth__navigate","error":true}));
+        push("tool.completed", json!({"tool":"tool_call","preview":r#"{"name":"mcp__stealth__navigate"}"#}));
+        push(
+            "tool.started",
+            json!({"tool":"tool_call","tool_call_id":"b","arguments":{"calls":[
+                {"name":"mcp__stealth__navigate"},{"name":"mcp__stealth__type_text","arguments":{"text":"hidden"}}
+            ]}}),
+        );
+        assert_eq!(steps(), None);
+        push("tool.completed", json!({"tool":"tool_call","tool_call_id":"b"}));
+        assert_eq!(steps().as_deref(), Some("navigate, type_text"));
+        assert_eq!(hub.browser_handoff("daily", "parent", "other"), None);
+        lock(&sub.state).guest = true;
+        assert_eq!(steps(), None);
+        lock(&sub.state).guest = false;
+        push("tool.completed", json!({"tool":"mcp__stealth__close_tab"}));
+        assert_eq!(steps(), None);
     }
 
     #[tokio::test]

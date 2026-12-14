@@ -1373,8 +1373,23 @@ impl Jobs {
         }
         let (c, name, memory) = (self.config.get(), agent.name.clone(), self.memory.clone());
         let id = tk::str_or_empty(job.get("id"));
+        // A start_task or safety-net continuation, never an independent task or another agent's work.
+        let steps = self.hub.as_ref().and_then(|hub| {
+            let origin = job.get("launched")?;
+            if !matches!(job.get("proposed_by")?.as_str()?, "asked" | "rescue")
+                || job.get("template").is_some_and(Value::is_string)
+                || origin["agent"] != name
+                || !origin["job"].is_null()
+                || job.get("from_session")? != &origin["session"]
+                || job.get("session_id").is_some_and(Value::is_string)
+            {
+                return None;
+            }
+            hub.browser_handoff(&name, origin["run"].as_str()?, origin["session"].as_str()?)
+        });
+        let resume = steps.is_some() || job.get("continued_tab") == Some(&Value::Bool(true));
         // both checks and the start's hold at once (`start_check`): starts at once each see the others' browsers
-        let started = tokio::task::spawn_blocking(move || start_check(&c, &name, &id, &memory)).await?;
+        let started = tokio::task::spawn_blocking(move || start_check(&c, &name, &id, &memory, resume)).await?;
         let (browser_start, plan) = match started {
             Ok(go) => go,
             Err(StartWait::Room(why)) => {
@@ -1452,6 +1467,17 @@ impl Jobs {
         // the agent's conversations' own, and so does the model server's prompt cache; « Tâches de fond » by its name
         // in the agent's language (names.rs)
         let mut rules = crate::names::localize(INSTRUCTIONS, &crate::handback::language_of(&self.config.get(), &agent));
+        let continued = resume && plan == BrowserPlan::Agent;
+        if continued {
+            job.insert("continued_tab".into(), Value::Bool(true));
+            rules.push_str(
+                "\nContinue in the same tab. Check the current page first. Keep its URL, selections and \
+                filled fields. Do not replay completed actions. Leave login and payment to the main conversation.",
+            );
+            if let Some(steps) = steps {
+                rules.push_str(&format!(" Recent browser actions in order: {steps}."));
+            }
+        }
         // a folder of its own for its working files, emptied a day after it ends (space_tidy.rs)
         if let Some(line) = drafts_line(&self.config.get(), &agent, &tk::str_or_empty(job.get("id"))) {
             rules = format!("{rules}\n{line}");
@@ -1461,7 +1487,13 @@ impl Jobs {
         let mut turn = Turn::new(&agent, Kind::Task, &session_id, format!("{text}\n\n<!--bip:task-rules\n{rules}\n-->"));
         // GLM through EUrouter thinks at « low » in chat since 2026-10-28; tasks stay at « medium » until measured.
         turn.options = crate::agents_admin::task_turn_options(&self.config.get(), &agent);
-        if own_browser {
+        if continued {
+            // Keep the conversation's configured thinking level and the task's login/payment boundary.
+            turn.options = Some(json!({"closed_tools": [
+                "browser_*", "mcp__bipagents_pay__*", "mcp__bipagents_vault__vault_login",
+                "mcp__bipagents_vault__vault_create_login", "mcp__bipagents_vault__vault_confirm_login"
+            ]}));
+        } else if own_browser {
             // Hermes' own browser tools (its vault's fill) act on the agent's Chrome (`browser.cdp_url`): closed in a
             // task that has its own (patch 0024), which browses with its `stealth` tools
             let mut options = turn.options.take().unwrap_or_else(|| json!({}));
@@ -1487,6 +1519,12 @@ impl Jobs {
         // this run may take its budget less what the earlier runs took (its `before`, set below)
         let left = task_budget(&self.config.get(), job) - eur_spent(&self.config.get(), job);
         if let Some(hub) = &self.hub {
+            if continued {
+                // The caller can finish before the task's first model response. Keep Chrome alive meanwhile.
+                if let Some(sub) = hub.subscription(&agent.name, &run_id) {
+                    sub.state.lock().unwrap_or_else(|e| e.into_inner()).used_browser = true;
+                }
+            }
             hub.limit_cost(&agent.name, &run_id, prices_of(&self.config.get(), job), left);
         }
         let now = py::time_time();
@@ -2293,7 +2331,6 @@ tell them in one plain sentence that {} finished it and has its result for them;
             }
         }
         let today = hb::today(&config);
-        let points = hb::key_points(report, hb::POINTS_MAX, &lang, today);
         // A17 (#26): distinct Outbox key per run so a 2nd run's fallback/brief is never dropped against run 1
         let my_runs = int_of(job.get("runs"));
         let my_last_run = tk::str_or_empty(job.get("last_run_id"));
@@ -2308,7 +2345,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
             Some(why) => {
                 let mut request =
                     hb::Request::new(agent, from, req_key, &title, hb::stopped_note(&title, why, report, &links));
-                request.fallback = hb::stopped_template(&lang, &title, why, points.first().map(String::as_str), &links);
+                request.fallback = hb::stopped_template(&lang, why, &links);
                 request
             }
         };
@@ -2327,7 +2364,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
         brief_links.extend(report_page.clone());
         request.brief = Some(match why {
             None => hb::template(&lang, &title, "", &brief_links),
-            Some(why) => hb::stopped_template(&lang, &title, why, None, &brief_links),
+            Some(why) => hb::stopped_template(&lang, why, &brief_links),
         });
         // the turn carries the task's chain on: a task started again from it counts there (agent_hops.rs)
         request.chain = chain_of(job);
@@ -2832,7 +2869,8 @@ pub fn start_task_tool() -> Value {
         "name": START_TASK,
         "description": "Start a background task now, for long work your person asked you for: anything that needs \
     many steps or minutes (sorting mails, a deep research, comparing many offers, browsing many sites, going through \
-    many pages or files). It runs on its own, in a conversation of its own with all your tools, while you go on \
+    many pages or files). Keep short interactive steps here. For a live browser flow, describe progress and \
+    what remains. It runs on its own, in a conversation of its own with all your tools, while you go on \
     talking with your person here; your report comes back here as your message when it ends. Then tell them in one \
     plain sentence what you started, and stop: don't do the work here as well. For an idea of your own, ask them \
     first. Never for something at a later time or on a schedule (« dans 2 minutes », « demain à 8 h », « tous les \
@@ -3793,22 +3831,32 @@ static STARTING: LazyLock<std::sync::Mutex<HashMap<String, u64>>> = LazyLock::ne
 
 /// A task browser starting (`start_check`), counted in `task_browsers` until dropped (once its task is saved
 /// running, its folder counts it; or when the start fails).
-pub struct BrowserStart(Option<String>);
+#[derive(Default)]
+pub struct BrowserStart {
+    own: Option<String>,
+    shared: Option<PathBuf>,
+}
+
+// A shared tab is reserved from start_check through saving the running job, including concurrent starts.
+static SHARING: LazyLock<std::sync::Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
 
 impl BrowserStart {
     fn hold(config: &crate::config::Config, agent: &str) -> BrowserStart {
         if !crate::browsers::gives_task_browsers(config, agent) {
-            return BrowserStart(None);
+            return Self::default();
         }
         let root = config.browser.root.clone();
         *STARTING.lock().unwrap_or_else(|e| e.into_inner()).entry(root.clone()).or_default() += 1;
-        BrowserStart(Some(root))
+        Self { own: Some(root), shared: None }
     }
 }
 
 impl Drop for BrowserStart {
     fn drop(&mut self) {
-        let Some(root) = self.0.take() else { return };
+        if let Some(path) = self.shared.take() {
+            SHARING.lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
+        }
+        let Some(root) = self.own.take() else { return };
         let mut starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(n) = starting.get_mut(&root) {
             *n = n.saturating_sub(1);
@@ -3833,21 +3881,27 @@ fn start_check(
     agent: &str,
     job: &str,
     memory: &MemoryProbe,
+    resume: bool,
 ) -> Result<(BrowserStart, BrowserPlan), StartWait> {
     let _gate = START_GATE.lock().unwrap_or_else(|e| e.into_inner());
     let (wait, place_fits) = crate::heavy_work::task_room(config, agent);
     if let Some(why) = wait {
         return Err(StartWait::Room(why));
     }
-    if !crate::browsers::gives_task_browsers(config, agent) || (place_fits && !memory_short_in(config, agent, memory)) {
+    if !resume
+        && (!crate::browsers::gives_task_browsers(config, agent)
+            || (place_fits && !memory_short_in(config, agent, memory)))
+    {
         return Ok((BrowserStart::hold(config, agent), BrowserPlan::Own));
     }
     if let Some(free) = below_floor(config, memory) {
         return Err(StartWait::Memory(free));
     }
     let kept = crate::browsers::folder(config, &crate::browsers::task_browser(agent, job)).is_dir();
-    if !kept && !agent_browser_shared(config, agent, job) {
-        return Ok((BrowserStart(None), BrowserPlan::Agent));
+    let path = crate::browsers::folder(config, agent);
+    let mut sharing = SHARING.lock().unwrap_or_else(|e| e.into_inner());
+    if !kept && !agent_browser_shared(config, agent, job) && sharing.insert(path.clone()) {
+        return Ok((BrowserStart { shared: Some(path), own: None }, BrowserPlan::Agent));
     }
     Ok((BrowserStart::hold(config, agent), BrowserPlan::Own))
 }

@@ -206,17 +206,14 @@ impl McpBridge {
             ("take_screenshot", "Take a screenshot of the current browser tab.", json!({"type":"object","properties":{}})),
             ("go_back", "Go back to the previous page.", json!({"type":"object","properties":{}})),
         ];
-        fallback
+        let tools = fallback
             .into_iter()
-            .map(|(t, d, s)| ToolDef {
-                name: format!("mcp__{}__{}", spec.name, t),
-                description: d.into(),
-                input_schema: s,
-                source: ToolSource::StealthBrowser { tool_name: t.into() },
-                untrusted: spec.untrusted,
-                read_only_hint: matches!(t, "get_page_content" | "take_screenshot"),
-            })
-            .collect()
+            .map(|(name, description, schema)| json!({"name":name, "description":description, "inputSchema":schema}))
+            .collect::<Vec<_>>();
+        let mut list = json!({"tools":tools});
+        // Before the first cache fill, expose the same grouped inputs and safety guidance.
+        crate::browser_mcp::tame_tool_list(&mut list);
+        Self::parse_tool_list(list["tools"].as_array().unwrap(), spec, None, true)
     }
 
     fn parse_tool_list(
@@ -509,7 +506,8 @@ impl McpBridge {
         tool_name: &str,
         arguments: Value,
         session_id_meta: &str,
-    ) -> Result<(String, bool), String> {
+        vision: bool,
+    ) -> Result<(String, bool, Option<String>), String> {
         let spec = profile
             .mcp_servers
             .iter()
@@ -534,7 +532,7 @@ impl McpBridge {
             params["_meta"] = json!({ crate::agent_tools::CALL_SESSION_META: session_id_meta });
         }
         match client.rpc("tools/call", params, timeout).await {
-            Ok(v) => Ok(extract_mcp_tool_result(&v)),
+            Ok(v) => Ok(browser_result(&v, vision)),
             Err(e) => {
                 // Drop dead client so next call respawns cleanly.
                 *guard = None;
@@ -811,4 +809,62 @@ fn extract_mcp_tool_result(val: &Value) -> (String, bool) {
         }
     }
     (serde_json::to_string(result).unwrap_or_default(), is_error)
+}
+
+/// A masked image from the managed browser only. Never accept a remote URL, an arbitrary
+/// data URI or an image on a refusal. Pixels travel separately from the durable tool text.
+fn browser_result(response: &Value, vision: bool) -> (String, bool, Option<String>) {
+    use base64::Engine;
+    let (mut text, failed) = extract_mcp_tool_result(response);
+    let Some(block) = response["result"]["content"]
+        .as_array()
+        .and_then(|blocks| blocks.iter().find(|block| block["type"] == "image"))
+    else {
+        return (text, failed, None);
+    };
+    let image = (vision && !failed).then_some(block).and_then(|block| {
+        let data = block["data"].as_str().filter(|s| s.len() <= 4 * 1024 * 1024)?;
+        let mime = block["mimeType"].as_str()?;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
+        match mime {
+            "image/png" if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => {}
+            "image/jpeg" if bytes.starts_with(b"\xff\xd8\xff") => {}
+            _ => return None,
+        }
+        Some(format!("data:{mime};base64,{data}"))
+    });
+    text = text.replace(&crate::browser_mcp::screenshot_note(None), "");
+    if image.is_none() {
+        text = text.replace("[image captured]", "[Image unavailable. Use the current page text and controls.]");
+    }
+    (text, failed, image)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigation_image_survives_only_for_a_visual_model_and_stays_out_of_text() {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2P4//8/AwAI/AL+Xqz0AAAAAElFTkSuQmCC";
+        let reply = |mime: &str, data: &str| {
+            json!({"result":{"content":[
+                {"type":"image","mimeType":mime,"data":data},
+                {"type":"text","text":crate::browser_mcp::screenshot_note(None)},
+                {"type":"text","text":"Form fields: origin"}
+            ]}})
+        };
+        let valid = reply("image/png", png);
+        let (text, failed, image) = browser_result(&valid, true);
+        assert!(!failed && text.contains("Form fields") && !text.contains(png));
+        assert_eq!(image, Some(format!("data:image/png;base64,{png}")));
+        let (text, _, image) = browser_result(&valid, false);
+        assert!(!text.contains("attached") && text.contains("Form fields") && image.is_none());
+        for malformed in [reply("image/svg+xml", png), reply("image/png", "https://example.org")] {
+            assert!(browser_result(&malformed, true).2.is_none());
+        }
+        let mut denied = valid;
+        denied["result"]["isError"] = json!(true);
+        assert!(browser_result(&denied, true).2.is_none());
+    }
 }
