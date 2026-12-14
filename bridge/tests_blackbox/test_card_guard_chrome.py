@@ -573,3 +573,38 @@ def test_grouped_steps_prefer_the_matching_option_heading_to_a_narrower_choice(s
     browser.page("document.getElementById('all').onclick=()=>window.allLocations=true")
     browser.tool("click_element", text_match="City")
     assert browser.page("window.allLocations") is True
+
+
+def test_grouped_steps_stop_when_a_date_requires_the_picker(shopping_browser):
+    browser = shopping_browser
+    shopping_page(browser, '<input id="date" readonly placeholder="Date"><button id="go">Go</button>')
+    assert "read-only" in browser.tool("get_page_content")
+    answer = browser.tool("click_element", actions=[
+        {"action": "type", "selector": "#date", "text": "17/12/2026"},
+        {"action": "click", "selector": "#go"},
+    ])
+    assert "read-only" in answer and "action 1 of 2" in answer
+    assert browser.page("window.chosen") == []
+
+
+def test_inline_reactions_follow_the_visible_tab(shopping_browser):
+    browser = shopping_browser
+    shopping_page(browser, '<button id="old">First page</button>')
+    endpoint = httpx.get(f"http://127.0.0.1:{browser.port}/json/version").json()["webSocketDebuggerUrl"]
+    with connect(endpoint) as ws:
+        def command(method, **params):
+            ws.send(json.dumps(dict(id=1, method=method, params=params)))
+            while True:
+                answer = json.loads(ws.recv(timeout=5))
+                if answer.get("id") == 1:
+                    return answer["result"]
+        tab = command("Target.createTarget", url="data:text/html,<main>Second page</main>")["targetId"]
+        try:
+            command("Target.activateTarget", targetId=tab)
+            end = time.monotonic() + 3
+            while time.monotonic() < end and not browser.page("document.hidden"):
+                time.sleep(.02)
+            assert browser.page("document.hidden")
+            assert "Second page" in browser.tool("get_page_content")
+        finally:
+            command("Target.closeTarget", targetId=tab)
