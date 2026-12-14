@@ -442,7 +442,8 @@ fn the_tools_version_is_the_pythons() {
     // (create_page's, tell_family's, rename_self's, the Carnet's page; fix-offers-grounded, 2026-12-06), then app_help,
     // the app's help (its topics in its schema: a topic added or renamed changes it too; app-help, 2026-12-07), then
     // app_help's optional `screen` (the button under the reply, agent-opens-screen, 2026-12-09), then tell_person, tell_task
-    // and stop_task (tasks without a sub-conversation, 2026-12-09).
+    // and stop_task (tasks without a sub-conversation, 2026-12-09), then after_call for a written answer, links or a
+    // search too, called before the promise and announced only on its « Noted » (1.3, 2026-12-14).
     let expected = include_str!("golden/agent_tools_version.txt").trim();
     assert_eq!(agent_tools::tools_version(), expected);
 }
