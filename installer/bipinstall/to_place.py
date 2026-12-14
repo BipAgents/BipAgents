@@ -317,6 +317,11 @@ def send_main(argv: List[str]) -> int:
         if found:
             moving.resume(runner, home)
             say(ui.note("Nothing was sent: your agents run here again."))
+        if isinstance(exc, moving.SqliteCopyError):   # which database, and why: this terminal is the person's own
+            say(ui.fail(exc.told()))
+            if not found:
+                say(ui.note("Nothing was sent: your place is as it was."))
+            return 1
         say(ui.fail(str(exc)[0].upper() + str(exc)[1:] + "."))
         return 1
     finally:

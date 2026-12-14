@@ -364,12 +364,19 @@ def _give_up_when_busy(status: int, remaining: int, total: int) -> None:
         raise _Locked()
 
 
+def sqlite_uri(path: Path) -> str:
+    """The read-only URI of a database: its absolute path, percent-encoded (`as_uri`). Written as it is, a `?` or a
+    `#` in a name cut the path there (the copy was then of another database when one had the name before it, else
+    refused), and a `%` followed by two hexadecimal digits was read as another character."""
+    return Path(os.path.abspath(path)).as_uri() + "?mode=ro"
+
+
 def sqlite_backup(path: Path, target: Path) -> str:
     """A consistent copy of a SQLite database into `target` (SQLite's backup), even while a gateway writes to it:
     COPIED; LOCKED when its program keeps it locked (SQLITE_BUSY_WAIT waited); UNREADABLE when it can't be read."""
     source = copy = None
     try:
-        source = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=SQLITE_BUSY_WAIT)
+        source = sqlite3.connect(sqlite_uri(path), uri=True, timeout=SQLITE_BUSY_WAIT)
         copy = sqlite3.connect(target)
         with copy:
             source.backup(copy, progress=_give_up_when_busy)
@@ -387,6 +394,35 @@ def sqlite_backup(path: Path, target: Path) -> str:
 SQLITE_COPY_ERROR = "Could not make a consistent SQLite copy. Retry when the database is available."
 
 
+class SqliteCopyError(SealedError):
+    """A database that can't be copied whole: what is being made (an export, the backup before an update of Hermes)
+    stops there. Its text (`str`) and its `code` name nothing of the person's, they may be kept or sent (a state
+    file, a service's log); `told()` names the database, for the person's own terminal only."""
+
+    def __init__(self, path: Path, state: str) -> None:
+        super().__init__(SQLITE_COPY_ERROR)
+        self.path, self.state = path, state
+
+    @property
+    def code(self) -> str:
+        return "sqlite_locked" if self.state == LOCKED else "sqlite_unreadable"
+
+    def detail(self, named: bool = True) -> str:
+        what = f"the database {self.path}" if named else "one of your agents' databases"
+        why = ("a program keeps it locked" if self.state == LOCKED
+               else "it can't be read as a SQLite database")
+        return f"{what} couldn't be copied whole ({why})"
+
+    @property
+    def advice(self) -> str:
+        return ("Close the program that uses it, then run this again." if self.state == LOCKED
+                else "Look at this file, then run this again.")
+
+    def told(self, named: bool = True) -> str:
+        detail = self.detail(named)
+        return f"{detail[0].upper()}{detail[1:]}. {self.advice}"
+
+
 def browser_profile(inv: Inventory, path: Path) -> Optional[Path]:
     """The agent's browser profile (`<browsers>/<agent>/profile`) a file is in, else None."""
     try:
@@ -399,12 +435,18 @@ def browser_profile(inv: Inventory, path: Path) -> Optional[Path]:
 def _sqlite_copy(path: Path, folder: Path) -> Optional[Path]:
     """A consistent copy of a SQLite database, even while a gateway writes to it (`sqlite_backup`); None when it
     can't be read or stays locked by its program (a running Chrome): the file as it is."""
+    return _sqlite_try(path, folder)[0]
+
+
+def _sqlite_try(path: Path, folder: Path) -> Tuple[Optional[Path], str]:
+    """`_sqlite_copy`, and what `sqlite_backup` said (why there is no copy)."""
     target = folder / "copy.db"
     target.unlink(missing_ok=True)
-    if sqlite_backup(path, target) == COPIED:
-        return target
+    state = sqlite_backup(path, target)
+    if state == COPIED:
+        return target, state
     target.unlink(missing_ok=True)
-    return None
+    return None, state
 
 
 def _is_sqlite(path: Path) -> bool:
@@ -492,9 +534,9 @@ def add_tree(tar: tarfile.TarFile, inv: Inventory, name: str, root: Path, tally:
             info = _info(tar, path, arcname)
             source: Optional[Path] = path
             if _is_sqlite(path):
-                copy = _sqlite_copy(path, scratch)
+                copy, state = _sqlite_try(path, scratch)
                 if copy is None and browser_profile(inv, path) is None:
-                    raise SealedError(SQLITE_COPY_ERROR)
+                    raise SqliteCopyError(path, state)
                 source = copy or path
             if source.stat().st_size <= SMALL:
                 data = source.read_bytes()
@@ -1259,8 +1301,18 @@ def export_main(argv: List[str]) -> int:
         say("Stopping this install while it is copied (it moves)…")
         stop(runner, found, home)
     say("Copying your agents, their memory, files and settings (encrypted)…")
+    kept = out.is_file()
     try:
         info, tally = export(inv, out, passphrase, machine)
+    except SealedError as exc:   # refused (a database that can't be copied whole, the vault's keys): said, no trace
+        if found:
+            resume(runner, home)
+            say(ui.note("Export failed: this install runs again here."))
+        text = str(exc)
+        say(ui.fail(exc.told() if isinstance(exc, SqliteCopyError)
+                    else text[:1].upper() + text[1:] + ("" if text.endswith(".") else ".")))
+        say(f"No export was written: {out} is as it was before." if kept else "No export was written.")
+        return 1
     except BaseException:
         if found:
             resume(runner, home)
