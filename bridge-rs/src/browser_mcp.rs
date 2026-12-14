@@ -3920,6 +3920,10 @@ impl Proxy {
         tokio::time::timeout(Duration::from_secs(3), connecting).await.ok()?.ok()
     }
 
+    fn managed_chrome(&self) -> bool {
+        self.devtools_port().is_some() && self.container_prefix().is_some_and(|p| p.iter().any(|a| a == "exec"))
+    }
+
     fn effective_instance(&self, args: Option<&Dict>) -> String {
         if let Some(id) = args
             .and_then(|a| a.get("instance_id"))
@@ -3927,8 +3931,12 @@ impl Proxy {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            *self.last_instance.lock().unwrap_or_else(|e| e.into_inner()) = Some(id.to_string());
-            return id.to_string();
+            // The one managed browser's real id comes only from its own server. A guessed
+            // model argument must not overwrite it for later calls, even during a guard probe.
+            if !self.managed_chrome() {
+                *self.last_instance.lock().unwrap_or_else(|e| e.into_inner()) = Some(id.to_string());
+                return id.to_string();
+            }
         }
         if self.devtools_port().is_none() {
             return String::new();
@@ -3942,16 +3950,17 @@ impl Proxy {
 
     /// True when this tool call can execute directly against Chrome DevTools without booting Python stealth-browser-mcp.
     fn cdp_capable(&self, tool: &str, params: Option<&Value>) -> bool {
-        if self.devtools_port().is_none()
-            || self.host_held()
-            || !self.container_prefix().is_some_and(|p| p.iter().any(|a| a == "exec"))
-        {
+        if !self.managed_chrome() || self.host_held() {
             return false;
         }
         let args = params.and_then(|p| p.get("arguments")).and_then(Value::as_object);
         match tool {
-            "navigate" => true,
-            "get_page_content" => !crate::py::truthy(args.and_then(|a| a.get("include_frames")).unwrap_or(&Value::Null)),
+            // execute_script is already V8 read-only, including its guards. Starting the
+            // Python server before this direct read used to cost an extra cold launch.
+            "navigate" | "execute_script" => true,
+            "get_page_content" => {
+                !crate::py::truthy(args.and_then(|a| a.get("include_frames")).unwrap_or(&Value::Null))
+            }
             "take_screenshot" => {
                 !crate::py::truthy(args.and_then(|a| a.get("full_page")).unwrap_or(&Value::Null))
                     && args.and_then(|a| a.get("element_selector")).and_then(Value::as_str).is_none_or(|s| s.trim().is_empty())
@@ -6055,12 +6064,18 @@ impl Proxy {
         let mut first = params.cloned().unwrap_or_default();
         if let Some(fields) = first["arguments"].as_object_mut() {
             fields.remove("actions");
+            if !steps.is_empty()
+                && (parse_then_click(fields).is_some()
+                    || fields.get("then_click").and_then(Value::as_array).is_some_and(|v| !v.is_empty()))
+            {
+                return Ok(refused("Put follow-up clicks inside actions, without then_click."));
+            }
             if tool == "navigate" || fields.contains_key("selector") || fields.contains_key("text_match") {
                 calls.push(first);
             }
         }
         let has_initial_action = !calls.is_empty();
-        let instance = self.action_instance(args);
+        let instance = self.effective_instance(args);
         for step in steps {
             let Some(mut action) = step.as_object().cloned() else { return Ok(refused("Expected an action object.")) };
             let name = match action.remove("action").as_ref().and_then(Value::as_str) {
@@ -6165,20 +6180,14 @@ impl Proxy {
         true
     }
 
-    fn action_instance(&self, args: Option<&Dict>) -> String {
-        args.and_then(|a| a.get("instance_id"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| self.effective_instance(None))
-    }
-
     async fn single_action(self: &Arc<Self>, tool: &str, params: Option<&Value>, report: bool) -> Result<Dict, String> {
         let args = params.and_then(|p| p.get("arguments")).and_then(Value::as_object);
-        let action = matches!(tool, "type_text" | "select_option" | "click_element" | "press_key" | "paste_text");
-        let inspect =
-            self.devtools_port().is_some() && (action || matches!(tool, "get_page_content" | "take_screenshot"));
-        let instance = self.action_instance(args);
+        let action = matches!(
+            tool,
+            "type_text" | "select_option" | "click_element" | "press_key" | "paste_text" | "take_screenshot"
+        );
+        let inspect = self.devtools_port().is_some() && (action || tool == "get_page_content");
+        let instance = self.effective_instance(args);
         let mut pending = inspect && self.cookie_pending(&instance).await;
         let mut answer = Box::pin(self.call_single(tool, params)).await?;
         if (report || tool == "type_text")
@@ -6244,6 +6253,7 @@ impl Proxy {
             .clone()
             .filter(|id| id != "bip-cdp");
         let given = match given {
+            Some(id) if self.managed_chrome() && Some(id) != known_real.as_deref() => None,
             Some(id)
                 if self.devtools_port().is_some()
                     && !self.cdp_capable(tool, params)
@@ -6266,7 +6276,23 @@ impl Proxy {
             || (self.devtools_port().is_some()
                 && matches!(
                     tool,
-                    "get_page_content" | "click_element" | "type_text" | "select_option" | "take_screenshot"
+                    "execute_script"
+                        | "press_key"
+                        | "paste_text"
+                        | "query_elements"
+                        | "get_element_state"
+                        | "get_active_tab"
+                        | "list_tabs"
+                        | "go_back"
+                        | "go_forward"
+                        | "reload_page"
+                        | "scroll_page"
+                        | "wait_for_element"
+                        | "get_page_content"
+                        | "click_element"
+                        | "type_text"
+                        | "select_option"
+                        | "take_screenshot"
                 ));
         let had_any_id = params
             .and_then(|p| p.get("arguments"))
@@ -7640,6 +7666,11 @@ impl Proxy {
     }
 
     async fn start_server(self: &Arc<Self>) -> Result<(), String> {
+        // The MCP server owns its instance ids. Its replacement attaches to the still-running
+        // Chrome and cannot resolve an id minted by a previous process.
+        if self.managed_chrome() {
+            *self.last_instance.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
         let started = crate::py::monotonic();
         if write_unit(&self.config)? {
             // its first use: the container's unit was only written now

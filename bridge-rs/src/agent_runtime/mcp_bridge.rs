@@ -262,12 +262,45 @@ impl McpBridge {
             .collect()
     }
 
+    fn browser_slot(&self, agent: &str) -> Arc<AsyncMutex<Option<LazyStdioClient>>> {
+        let mut map = self.stealth_clients.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(agent.to_owned()).or_insert_with(|| Arc::new(AsyncMutex::new(None))).clone()
+    }
+
+    /// The bridge has explicitly requested a warm browser for this message. The first turn
+    /// has no stdio child yet to watch the marker. Start that same client while the model
+    /// reads the prompt. A simultaneous tool call takes the same lock and uses the same tab.
+    fn start_requested_browser(&self, agent: &str, spec: &McpServerSpec) {
+        let Some(config) = spec.args.first() else { return };
+        let path = Path::new(config);
+        if !path.ends_with("mcp.json")
+            || !spec.command.as_deref().is_some_and(|p| Path::new(p).ends_with("bip-browser-mcp"))
+        {
+            return;
+        }
+        let marker = path.with_file_name(crate::browser_mcp::PREHEAT_FILE);
+        if std::fs::read_to_string(&marker).as_deref().ok() != Some(crate::browser_mcp::PREHEAT_STARTING) {
+            return;
+        }
+        let slot = self.browser_slot(agent);
+        let spec = spec.clone();
+        tokio::spawn(async move {
+            let mut guard = slot.lock().await;
+            if guard.is_none()
+                && std::fs::read_to_string(marker).as_deref().ok() == Some(crate::browser_mcp::PREHEAT_STARTING)
+            {
+                *guard = LazyStdioClient::spawn(&spec).await.ok();
+            }
+        });
+    }
+
     /// Lists all MCP tools available to `profile` (in-process `oneshot` for bridge servers, cached for `stealth` so
     /// 0 child processes spawn at idle, HTTP JSON-RPC for external servers).
     pub async fn list_tools(&self, http: &reqwest::Client, profile: &LoadedProfile) -> Vec<ToolDef> {
         let mut all = Vec::new();
         for spec in &profile.mcp_servers {
             if spec.name == "stealth" {
+                self.start_requested_browser(&profile.agent_name, spec);
                 all.extend(Self::cached_stealth_tools(spec));
                 continue;
             }
@@ -512,13 +545,7 @@ impl McpBridge {
             .find(|s| s.name == "stealth")
             .ok_or("stealth browser MCP not configured for this agent")?;
 
-        let slot = {
-            let mut map = self.stealth_clients.lock().unwrap_or_else(|e| e.into_inner());
-            map.entry(profile.agent_name.clone())
-                .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
-                .clone()
-        };
-
+        let slot = self.browser_slot(&profile.agent_name);
         let mut guard = slot.lock().await;
         if guard.is_none() {
             *guard = Some(LazyStdioClient::spawn(spec).await?);

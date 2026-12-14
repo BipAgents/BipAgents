@@ -29,7 +29,7 @@
   let pending = false;
   for (const root of roots) {
     for (const e of root.querySelectorAll('*')) {
-      if (e.shadowRoot && roots.length < 48) roots.push(e.shadowRoot);
+      if (e.shadowRoot && (roots.length < 48 || (roots.length < 64 && e.matches(managers)))) roots.push(e.shadowRoot);
       if (!e.shadowRoot && !e.childElementCount && e.id && e.matches(managers) && visible(e)) pending = true;
       if (e.tagName === 'IFRAME' && visible(e) && roots.length < 48) {
         try {
