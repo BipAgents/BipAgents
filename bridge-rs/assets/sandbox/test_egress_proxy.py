@@ -945,3 +945,19 @@ def test_a_site_switched_to_the_phone_closes_its_direct_tunnels(tmp_path, monkey
     rewrite(AGENTS, 2_000_000)
     proxy.switch_tunnels()
     assert phone[0].closed and not other[0].closed
+
+
+def test_replacement_announces_itself_only_to_local_browsers(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock, call
+
+    browsers = {ip: "vie" for ip in ("10.233.82.10", "10.233.82.250", "10.233.81.10", "10.233.82.255",
+                                     "10.233.82.1", "127.0.0.1", "example.org", "::1")}
+    proxy, _, _ = load(tmp_path, monkeypatch, AGENTS, browsers=browsers, env={"BIP_BROWSERS": "10.233.82.2"})
+    factory = MagicMock()
+    monkeypatch.setattr(proxy.socket, "socket", factory)
+    sock = factory.return_value.__enter__.return_value
+    sock.sendto.side_effect = [OSError("unreachable"), None]
+    proxy.refresh_browser_neighbors()
+    sock.bind.assert_called_once_with(("10.233.82.2", 0))
+    sock.setsockopt.assert_called_once_with(proxy.socket.SOL_SOCKET, proxy.socket.SO_DONTROUTE, 1)
+    assert sock.sendto.call_args_list == [call(b"", ("10.233.82.10", 9)), call(b"", ("10.233.82.250", 9))]
