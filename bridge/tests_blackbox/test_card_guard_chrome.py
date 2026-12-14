@@ -640,3 +640,30 @@ def test_navigation_returns_a_short_summary_with_choices_and_prices(shopping_bro
         shop.shutdown()
         shop.server_close()
         browser.fresh()
+
+
+def test_hidden_metadata_on_a_new_document_is_not_a_card_entry(shopping_browser, tmp_path):
+    browser = shopping_browser
+    # Deliberately use the synthetic Luhn fixture from this file, never a real payment instrument.
+    (tmp_path / "list.html").write_text('<a id="open" href="/product.html">Open item</a>')
+    (tmp_path / "product.html").write_text(
+        '<main>Notebook<form><input type="hidden" name="reference" value="4242424242424242"></form>'
+        '<button id="change" onclick="document.querySelector(\'input\').value=\'4242424242424242\'">Change</button>'
+        '<input id="number" autocomplete="cc-number" form="other"><form id="other"></form></main>')
+    shop = serve(tmp_path)
+    try:
+        url = f"http://127.0.0.1:{shop.server_address[1]}/list.html"
+        browser.tool("navigate", url=url)
+        text = browser.tool("click_element", selector="#open")
+        assert "Notebook" in text and "pay_with_card" not in text, text
+        assert browser.page("document.querySelector('input').value") == ""
+        assert CARD_UNDONE in browser.tool("click_element", selector="#change")
+        assert browser.page("document.querySelector('input').value") == ""
+        assert "pay_with_card" in browser.tool("type_text", selector="#number", text="4")
+        assert value(browser, "number") == ""
+        text = browser.tool("navigate", url=url, then_click="Open item")
+        assert "Notebook" in text and "pay_with_card" not in text
+    finally:
+        shop.shutdown()
+        shop.server_close()
+        browser.fresh()
