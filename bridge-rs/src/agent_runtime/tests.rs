@@ -6042,3 +6042,16 @@ fn navigation_reply_hint_is_transient_and_preserves_the_clock_and_cache_prefix()
         assert_eq!(hint.contains(clock), update.is_some());
     }
 }
+
+#[test]
+fn navigation_progress_never_prompts_the_model_to_stop() {
+    use super::needs_blocker_hint;
+    let nav = "mcp__stealth__navigate";
+    assert!(!needs_blocker_hint(nav, false, "Page ready"));
+    assert!(!needs_blocker_hint("mcp__stealth__click_element", false, "Done"));
+    assert!(!needs_blocker_hint(nav, false, "Product details: Stopped: a bot check"));
+    assert!(needs_blocker_hint(nav, false, crate::browser_mcp::CHECK_STOP_START));
+    assert!(needs_blocker_hint(nav, false, crate::browser_mcp::CHECK_REFUSED_START));
+    assert!(needs_blocker_hint("read_file", true, "file missing"));
+    assert!(!needs_blocker_hint("read_file", false, crate::browser_mcp::CHECK_STOP_START));
+}

@@ -1708,7 +1708,7 @@ impl RustAgentRuntime {
             expanded.to_mut().push(finish);
         }
         let mut tool_failed = false;
-        let mut used_browser = false;
+        let mut blocked_last_batch = false;
 
         // Build OpenAI messages array from system prompt + active history + current user message.
         let project_context = |built: &prompt::BuiltPrompt, user: Value, removed: &mut memory_context::Removed| {
@@ -1919,7 +1919,7 @@ impl RustAgentRuntime {
                 Some(stream_interrupt),
                 || reply_hint(
                     self.clock_update(&profile, &anchor),
-                    !routine && !guest_turn && (used_browser || tool_failed),
+                    !routine && !guest_turn && blocked_last_batch,
                 ),
                 |delta| {
                     let mut d = Map::new();
@@ -2143,11 +2143,7 @@ impl RustAgentRuntime {
             // non-interactive calls are requested in the same turn (matching `# Parallel tool calls`!).
             let mut frame = None;
             let can_parallelize = parallel_batch(&resp.tool_calls);
-            if !used_browser {
-                used_browser = resp.tool_calls.iter().any(|tc| {
-                    crate::runs::browser_tool(&effective_tool_name(&tc.name, &tc.arguments))
-                });
-            }
+            blocked_last_batch = false;
 
             if can_parallelize {
                 if handle.cancelled.load(Ordering::SeqCst) {
@@ -2186,6 +2182,7 @@ impl RustAgentRuntime {
                 let live_cfg = self.config.get();
                 let fresh_secrets = browser_vault::collect_all_vault_secrets(&live_cfg, &profile);
                 for (tc, (raw_output, is_err, extra)) in resp.tool_calls.iter().zip(results) {
+                    blocked_last_batch |= needs_blocker_hint(&tc.name, is_err, &raw_output);
                     let scrubbed_output = scrub_vault_secrets(&raw_output, &fresh_secrets);
                     let preview: String = scrubbed_output.chars().take(400).collect();
                     let clean_output = if should_wrap_untrusted(&toolset, &tc.name, &tc.arguments) {
@@ -2282,6 +2279,7 @@ impl RustAgentRuntime {
                     // created mid-turn (e.g. account creation) are scrubbed immediately!
                     let live_cfg = self.config.get();
                     let fresh_secrets = browser_vault::collect_all_vault_secrets(&live_cfg, &profile);
+                    blocked_last_batch |= needs_blocker_hint(&tc.name, is_err, &raw_output);
                     let scrubbed_output = scrub_vault_secrets(&raw_output, &fresh_secrets);
                     let preview: String = scrubbed_output.chars().take(400).collect();
 
@@ -3150,6 +3148,15 @@ fn wrapped_batch_width(set: &tools::ResolvedToolset, calls: &[Value]) -> usize {
     } else {
         1
     }
+}
+
+/// A normal browser result must not invite the model to stop. The browser reports some
+/// terminal checks as text rather than MCP errors. Only recognize its own leading markers.
+fn needs_blocker_hint(name: &str, is_error: bool, output: &str) -> bool {
+    is_error
+        || ((output.starts_with(crate::browser_mcp::CHECK_STOP_START)
+            || output.starts_with(crate::browser_mcp::CHECK_REFUSED_START))
+            && crate::runs::browser_tool(name))
 }
 
 /// Keep the failure format close to the latest observation. The request tail shares the
