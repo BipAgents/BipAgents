@@ -95,6 +95,11 @@ impl Item {
         cursor_of(self.pos)
     }
 
+    /// The id the phones see (`to_json`): a body's own `id` (a Carnet card's) wins.
+    pub fn served_id(&self) -> &str {
+        self.body.get("id").and_then(Value::as_str).unwrap_or(&self.id)
+    }
+
     pub fn kind(&self) -> &str {
         self.body.get("kind").and_then(Value::as_str).unwrap_or("")
     }
@@ -1295,7 +1300,8 @@ fn at_cursor(items: &[Item], cursor: &str, join_id: Option<&str>) -> (usize, boo
     }
     match join_id {
         None => (i, true),
-        Some(id) => match items[i..].iter().take_while(|it| it.pos == pos).position(|it| it.id == id) {
+        // the id as served (`to_json`: a Carnet card's own `id` stands for the item's)
+        Some(id) => match items[i..].iter().take_while(|it| it.pos == pos).position(|it| it.served_id() == id) {
             Some(k) => (i + k, true),
             None => (i, false),
         },
@@ -1335,7 +1341,8 @@ fn bounds(items: &[Item], want: &Want) -> Bounds {
         }
     } else if let Some(after) = &want.after {
         let (i, found) = at_cursor(items, after, want.join_id.as_deref());
-        let start = if found { i + 1 } else { i };
+        // the apps join a catch-up after the first item they hold at the cursor: the others at that position come again
+        let start = if found { at_cursor(items, after, None).0 + 1 } else { i };
         let limit = size(CATCH_UP_PAGE);
         if want.chosen && (!found || n.saturating_sub(start) > limit) {
             // the phone's last item gone (a rewind), or too much since: the latest page, as the window
@@ -2804,7 +2811,7 @@ mod shared_position {
         let card = all[5].clone();
         let p = page(all.clone(), &chosen(Want { after: Some(card.cursor()), join_id: Some(card.id.clone()), ..Default::default() }));
         assert!(!p.reset, "{:?}", ids(&p));
-        assert_eq!(ids(&p), ["m_5", "m_6"]);
+        assert_eq!(ids(&p), ["t1.ask_1", "m_5", "m_6"]);
     }
 
     #[test]
@@ -2834,5 +2841,36 @@ mod shared_position {
                 assert_eq!((ids(&with), with.reset, with.joins.clone()), (ids(&old), old.reset, old.joins.clone()));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod served_card_id {
+    use super::*;
+    use serde_json::json;
+    fn it(id: &str, pos: (u32, i64, u32), body: Value) -> Item {
+        Item { id: id.into(), pos, at: 1000.0 + pos.1 as f64, turn: "m_3".into(), segment: "s1".into(), row: pos.1, body: body.as_object().cloned().unwrap() }
+    }
+    fn served(p: &Page) -> Vec<String> { p.items.iter().map(|i| i.to_json("t", false)["id"].as_str().unwrap().to_string()).collect() }
+    fn real() -> Vec<Item> {
+        let mut all: Vec<Item> = (1..=3).map(|n| it(&format!("m_{n}"), (0, n, 0), json!({"kind": "message", "role": "agent"}))).collect();
+        all.push(it("m_3.carnet", (0, 3, 1), json!({"kind": "carnet_line"})));
+        all.push(it("m_3.bip-ask-1", (0, 3, 1), json!({"kind": "carnet_card", "card": "ask", "id": "bip-ask-1"})));
+        all
+    }
+    #[test]
+    fn served_card_id_joins_after_and_before() {
+        let mut all = real();
+        assert_eq!(all[4].to_json("t", false)["id"], "bip-ask-1");
+        let w = Want { chosen: true, after: Some(all[4].cursor()), join_id: Some("bip-ask-1".into()), ..Default::default() };
+        let p = page(all.clone(), &w);
+        assert!(!p.reset, "{:?}", served(&p));
+        assert_eq!(served(&p), ["bip-ask-1"]);
+        all.push(it("m_4", (0, 4, 0), json!({"kind": "message", "role": "agent"})));
+        let p = page(all.clone(), &w);
+        assert_eq!((p.reset, served(&p)), (false, vec!["bip-ask-1".to_string(), "m_4".to_string()]));
+        let w = Want { chosen: true, before: Some(all[4].cursor()), join_id: Some("bip-ask-1".into()), ..Default::default() };
+        let p = page(all.clone(), &w);
+        assert_eq!((p.reset, served(&p)), (false, vec!["m_1".to_string(), "m_2".to_string(), "m_3".to_string(), "m_3.carnet".to_string()]));
     }
 }
