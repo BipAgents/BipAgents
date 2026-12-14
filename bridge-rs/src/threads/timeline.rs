@@ -984,8 +984,16 @@ pub fn merge(items: Vec<Item>, mut boite: Vec<Item>) -> Vec<Item> {
     let mut extra = boite.into_iter().peekable();
     let mut last = (0u32, 0i64);
     let mut sub = 100u32;
-    for item in items {
-        while extra.peek().is_some_and(|b| b.at < item.at) {
+    // Display order can differ from timestamp order after a rewrite. Insert an extra only
+    // when no later row in display order still precedes it in time.
+    let mut earliest = Vec::with_capacity(items.len());
+    let mut at = f64::INFINITY;
+    for item in items.iter().rev() {
+        at = at.min(item.at);
+        earliest.push(at);
+    }
+    for (item, first_remaining) in items.into_iter().zip(earliest.into_iter().rev()) {
+        while extra.peek().is_some_and(|b| b.at < first_remaining) {
             let mut b = extra.next().expect("peeked");
             b.pos = (last.0, last.1, sub);
             sub += 1;
