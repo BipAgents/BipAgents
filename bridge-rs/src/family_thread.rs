@@ -329,13 +329,15 @@ pub fn with_by(items: &mut [Item], viewer: &str, creator: &str, former: &Former)
 /// out.
 fn pooled_attachments(config: &Config, agent: &str, attachments: Option<Value>) -> Vec<Value> {
     let Some(Value::Array(all)) = attachments else { return Vec::new() };
-    let pool = crate::shared_files::files_of(config, agent);
+    let pool = crate::shared_files::shared_entries(config, agent);
     let pages = format!("{}/{agent}/", crate::pages::PREFIX);
     all.into_iter()
         .filter_map(|mut a| {
             let path = str_of(&a, "path");
             let page = path.strip_prefix(&pages).is_some_and(|p| p.ends_with(".html") && !p.contains('/'));
-            if !page && !crate::shared_files::is_pool_path(&path) {
+            if let Some((file, key)) = crate::shared_files::parse_seen(&path) {
+                pool.get(&key).filter(|e| str_of(e, "file") == file)?;
+            } else if !page {
                 let file = pool.values().find(|e| !path.is_empty() && str_of(e, "own_copy") == path)?;
                 a["path"] = json!(crate::shared_files::seen_path(&str_of(file, "file")));
             }

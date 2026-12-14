@@ -161,3 +161,45 @@ def test_empty_legacy_first_agent_does_not_hide_a_second_agent(tmp_path):
     path.write_text('{"agent":""}')
     backup._private_family_restore(tmp_path, tmp_path)
     assert path.read_text() == '{"agent":""}'
+
+
+def test_restored_authors_stay_private_across_two_recoveries(tmp_path):
+    import hashlib
+    sample(tmp_path)
+    index = tmp_path / "shared-files.json"
+    notebook = tmp_path / "family-notebook.json"
+    links = tmp_path / "households.json"
+    links.write_text(json.dumps({"households": {"guest": {"key_in": "original"}}}))
+    guest = {"sent": True, "household": "guest"}
+    mine = {"sent": True, "household": ""}
+    pool = {"mine": mine, "guest": guest, "unknown": {"sent": True}, "draft": {"sent": False, "household": "guest"}}
+    index.write_text(json.dumps({"agents": {"famille": pool, "project": {"file": guest}}}))
+    searches = [{"q": "owner", "by_household": "~self"}, {"q": "guest", "by_household": "guest"}, {"q": "legacy"}]
+    notebook.write_text(json.dumps({"kept": searches, "pages": ["demo"]}))
+    for _ in range(2):
+        backup._private_family_restore(tmp_path, tmp_path)
+        restored = json.loads(index.read_text())["agents"]
+        seal = hashlib.sha256(b"original").hexdigest()
+        assert restored["famille"]["guest"] == dict(guest, restored_author=seal)
+        assert restored["famille"]["mine"] == mine
+        assert restored["famille"]["draft"] == pool["draft"]
+        assert restored["famille"]["unknown"]["restored_author"] == ""
+        assert restored["project"] == {"file": guest}
+        assert json.loads(notebook.read_text()) == {
+            "pages": ["demo"], "kept": searches[:1],
+            "kept_private": [dict(searches[1], restored_author=seal), dict(searches[2], restored_author="")]}
+        assert all(p.stat().st_mode & 0o777 == 0o600 for p in (index, notebook))
+        links.write_text(json.dumps({"households": {"guest": {"key_in": "new"}}}))
+
+
+@pytest.mark.parametrize("filename", ["households.json", "family-notebook.json", "shared-files.json"])
+def test_restored_authors_refuse_indirect_metadata(tmp_path, filename):
+    sample(tmp_path)
+    original = tmp_path / "external"
+    original.write_text("{}")
+    path = tmp_path / filename
+    path.unlink(missing_ok=True)
+    path.symlink_to(original)
+    with pytest.raises(backup.BackupError):
+        backup._private_family_restore(tmp_path, tmp_path)
+    assert original.read_text() == "{}"

@@ -382,6 +382,53 @@ fn review_id<'a>(data: &'a Dict, agent: &str) -> Option<&'a str> {
     })
 }
 
+/// Only an owner decision can release restored material. Match the original link as
+/// well as its slug. A missing link, or a new household of the same name, never matches.
+fn release_restored(config: &Config, agent: &str, chosen: Option<&[String]>) -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let links = households(config).load();
+    let allowed = |item: &Value, field: &str| {
+        let id = str_of(item, field);
+        if id.is_empty() || chosen.is_some_and(|ids| !ids.contains(&id)) {
+            return false;
+        }
+        let Some(key) = links.get("households").and_then(|all| all.get(&id))
+            .and_then(|link| link.get("key_in")).and_then(Value::as_str).filter(|s| !s.is_empty())
+        else { return false };
+        let seal = hex::encode(Sha256::digest(key.as_bytes()));
+        item.get("restored_author").and_then(Value::as_str) == Some(seal.as_str())
+    };
+    crate::shared_files::release_restored(config, agent, |item| allowed(item, "household"))?;
+
+    // The notebook is common to the family's agents. Only active searches are
+    // counted, handed over, or addressed by the family's edit and deletion routes.
+    let path = notebook_path(config);
+    let mut book = load(&path);
+    let Some(Value::Array(private)) = book.get_mut("kept_private") else { return Ok(()) };
+    let mut released = Vec::new();
+    private.retain(|entry| {
+        if allowed(entry, "by_household") {
+            if let Some(mut item) = entry.as_object().cloned() {
+                item.shift_remove("restored_author");
+                released.push(Value::Object(item));
+                return false;
+            }
+        }
+        true
+    });
+    if released.is_empty() {
+        return Ok(());
+    }
+    if private.is_empty() {
+        book.shift_remove("kept_private");
+    }
+    anyhow::ensure!(book.get("kept").is_none_or(Value::is_array));
+    let active = array_mut(&mut book, "kept");
+    active.extend(released);
+    save(&path, &book)
+}
+
 /// Check and consume the owner's response under the same lock as the membership write.
 /// No stale form, automatic settings update or second confirmation can release a pending review.
 fn set_members(config: &Config, agent: &str, body: &Dict, chosen: Option<&[String]>) -> Result<bool, HttpError> {
@@ -414,6 +461,10 @@ fn set_members(config: &Config, agent: &str, body: &Dict, chosen: Option<&[Strin
         }
     }
     save(&path, &data).map_err(|_| HttpError::new(500, "family membership not saved"))?;
+    // Still holding LOCK. Never publish before the membership is durable. A
+    // failed release can be retried by saving the current selection again.
+    release_restored(config, agent, chosen)
+        .map_err(|_| HttpError::new(500, "membership saved but some restored items remain private"))?;
     Ok(pending)
 }
 

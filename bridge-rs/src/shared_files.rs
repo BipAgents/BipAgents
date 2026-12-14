@@ -146,11 +146,6 @@ fn stored_key(file: &str) -> Option<String> {
     ok.then(|| file[..12].to_string())
 }
 
-/// Whether `path` is a file of a pool (the attachments a relative's timeline keeps).
-pub fn is_pool_path(path: &str) -> bool {
-    parse_seen(path).is_some()
-}
-
 fn make_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new().recursive(true).mode(DIR_MODE).create(dir)
 }
@@ -224,6 +219,38 @@ pub fn files_of(config: &Config, agent: &str) -> Map<String, Value> {
     load(&index_path(config)).get(agent).and_then(Value::as_object).cloned().unwrap_or_default()
 }
 
+/// A restored file belongs to the owner alone until the original sender is confirmed.
+/// Keep the full index for the owner's phone and the disk sweep, including OCR sidecars.
+fn private(entry: &Value) -> bool {
+    entry.get("restored_author").is_some()
+}
+
+pub(crate) fn shared_entries(config: &Config, agent: &str) -> Map<String, Value> {
+    let mut entries = files_of(config, agent);
+    entries.retain(|_, entry| !private(entry));
+    entries
+}
+
+pub(crate) fn release_restored(config: &Config, agent: &str, allowed: impl Fn(&Value) -> bool) -> anyhow::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = index_path(config);
+    let mut agents = load(&path);
+    let Some(Value::Object(pool)) = agents.get_mut(agent) else { return Ok(()) };
+    let mut changed = false;
+    for entry in pool.values_mut() {
+        if private(entry) && allowed(entry) {
+            if let Some(item) = entry.as_object_mut() {
+                item.shift_remove("restored_author");
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        save(&path, &agents)?;
+    }
+    Ok(())
+}
+
 fn remove_files(config: &Config, agent: &str, entries: &[Value]) {
     let dir = pool_dir(config, agent);
     for e in entries {
@@ -259,7 +286,7 @@ pub fn forget_agent(config: &Config, agent: &str) {
 /// The households `agent` is no longer shared with: their files gone.
 pub fn forget_households(config: &Config, agent: &str, gone: &[String]) {
     if !gone.is_empty() {
-        forget_where(config, agent, |e| !gone.contains(&str_of(e, "household")));
+        forget_where(config, agent, |e| private(e) || !gone.contains(&str_of(e, "household")));
     }
 }
 
@@ -548,8 +575,9 @@ pub fn share_made(config: &Config, agent: &str, path: &str, title: Option<&str>)
 /// The pool's files that went (the latest first), as the apps list them: `mine` for those `household` sent, `url`
 /// made by `url`.
 fn listed(config: &Config, agent: &str, household: &str, url: impl Fn(&str) -> String) -> Vec<Value> {
+    let index = if household == OWNER { files_of(config, agent) } else { shared_entries(config, agent) };
     let mut files: Vec<(String, Value)> =
-        files_of(config, agent).into_iter().filter(|(_, e)| e.get("sent") == Some(&Value::Bool(true))).collect();
+        index.into_iter().filter(|(_, e)| e.get("sent") == Some(&Value::Bool(true))).collect();
     files.sort_by(|a, b| {
         let at = |e: &Value| e.get("at").and_then(Value::as_f64).unwrap_or(0.0);
         at(&b.1).total_cmp(&at(&a.1))
@@ -565,11 +593,12 @@ fn listed(config: &Config, agent: &str, household: &str, url: impl Fn(&str) -> S
 }
 
 /// One sent file of the pool, as a response (its name, its type, the apps' cache marks).
-async fn file_response(config: &Config, agent: &str, key: &str, headers: &HeaderMap) -> ApiResult<Response> {
+async fn file_response(config: &Config, agent: &str, key: &str, headers: &HeaderMap, owner: bool) -> ApiResult<Response> {
     let entry = KEY
         .is_match(key)
         .then(|| files_of(config, agent).get(key).cloned())
         .flatten()
+        .filter(|e| owner || !private(e))
         .filter(|e| e.get("sent") == Some(&Value::Bool(true)))
         .ok_or_else(HttpError::not_found)?;
     let path = pool_dir(config, agent).join(str_of(&entry, "file"));
@@ -588,7 +617,7 @@ async fn file_response(config: &Config, agent: &str, key: &str, headers: &Header
 /// Deleting one of the pool's files: only by the household that sent it.
 fn delete_one(config: &Config, agent: &str, household: &str, key: &str) -> ApiResult<()> {
     let removed = update(config, agent, |files| match files.get(key) {
-        Some(e) if str_of(e, "household") == household => files.shift_remove(key),
+        Some(e) if !private(e) && str_of(e, "household") == household => files.shift_remove(key),
         _ => None,
     })?;
     let entry = removed.ok_or_else(|| HttpError::new(404, "no such file of yours"))?;
@@ -613,7 +642,7 @@ async fn served_file(
     UrlPath((agent, key)): UrlPath<(String, String)>,
 ) -> ApiResult<Response> {
     let (_, agent) = shares::shared_agent(&state, &headers, &agent)?;
-    file_response(&state.config(), &agent.name, &key, &headers).await
+    file_response(&state.config(), &agent.name, &key, &headers, false).await
 }
 
 async fn served_delete(
@@ -633,7 +662,7 @@ async fn served_forget(
     UrlPath(agent): UrlPath<String>,
 ) -> ApiResult<Response> {
     let (household, agent) = shares::shared_agent(&state, &headers, &agent)?;
-    let removed = forget_where(&state.config(), &agent.name, |e| str_of(e, "household") != household);
+    let removed = forget_where(&state.config(), &agent.name, |e| private(e) || str_of(e, "household") != household);
     tracing::info!(agent = %agent.name, household = %household, removed = removed, "shared agent: a relative's files erased");
     Ok(web::ok(json!({"ok": true, "removed": removed})))
 }
@@ -671,7 +700,7 @@ async fn own_file(
     UrlPath((agent, key)): UrlPath<(String, String)>,
 ) -> ApiResult<Response> {
     let agent = own_agent(&state, &agent)?;
-    file_response(&state.config(), &agent.name, &key, &headers).await
+    file_response(&state.config(), &agent.name, &key, &headers, true).await
 }
 
 async fn own_delete(
@@ -703,7 +732,7 @@ fn list_text(config: &Config, agent: &str) -> String {
     if all.is_empty() {
         return "Nobody has sent you a file yet.".into();
     }
-    let files = files_of(config, agent);
+    let files = shared_entries(config, agent);
     let lines: Vec<String> = all
         .iter()
         .take(LIST_MAX)
@@ -743,7 +772,7 @@ pub async fn read_call(state: &AppState, agent: &str, arguments: &Dict) -> Dict 
     if given.is_empty() {
         return tk::tool_text(&list_text(&config, agent), false);
     }
-    let files = files_of(&config, agent);
+    let files = shared_entries(&config, agent);
     // by its pool path, or (one of its owner's) by the path of his own upload
     let found = match parse_seen(&given) {
         Some((file, key)) => files.get(&key).filter(|e| str_of(e, "file") == file).map(|e| (key, e.clone())),
@@ -1160,7 +1189,7 @@ pub fn purge(config: &Config, at: f64) -> usize {
         let stays = |e: &Value| {
             let age = at - e.get("at").and_then(Value::as_f64).unwrap_or(0.0);
             let household = str_of(e, "household");
-            (household == OWNER || shared.contains(&household))
+            (private(e) || household == OWNER || shared.contains(&household))
                 && !(e.get("sent") != Some(&Value::Bool(true)) && age > UNCLAIMED_SECONDS)
                 && !(kept_days > 0 && age > kept_days as f64 * 86_400.0)
                 && !(str_of(e, "kind") == "image" && age > crate::files_kept::PHOTO_DAYS * 86_400.0)
@@ -1265,6 +1294,30 @@ mod tests {
         assert_eq!(files_of(&config, "maison").keys().collect::<Vec<_>>(), ["0123456789ac"]);
         forget_agent(&config, "maison");
         assert!(files_of(&config, "maison").is_empty() && !pool.exists());
+    }
+
+    #[test]
+    fn restored_files_survive_membership_cleanup_but_only_the_owner_can_read_them() {
+        let (dir, mut config) = config();
+        config.agents.insert("maison".into(), AgentConfig { name: "maison".into(), ..AgentConfig::default() });
+        std::fs::write(dir.path().join("family-agent.json"), r#"{"agent":"maison","members":{"maison":[]}}"#).unwrap();
+        let folder = pool_dir(&config, "maison");
+        make_dir(&folder).unwrap();
+        let name = "0123456789ab-f.pdf";
+        let key = "0123456789ab";
+        std::fs::write(folder.join(name), b"%PDF").unwrap();
+        std::fs::write(folder.join(format!("{key}.txt")), b"OCR").unwrap();
+        update(&config, "maison", |files| {
+            files.insert(key.into(), json!({"file": name, "name":"f.pdf", "sent":true, "at":100.,
+                "household":"marie", "restored_author":"unknown"}));
+        }).unwrap();
+        forget_households(&config, "maison", &["marie".into()]);
+        purge(&config, 200.);
+        assert!(folder.join(name).exists() && folder.join(format!("{key}.txt")).exists());
+        assert_eq!(listed(&config, "maison", OWNER, str::to_owned).len(), 1);
+        assert!(listed(&config, "maison", "paul", str::to_owned).is_empty());
+        assert!(!list_text(&config, "maison").contains("f.pdf"));
+        assert!(delete_one(&config, "maison", "marie", key).is_err());
     }
 
     #[test]

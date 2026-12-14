@@ -1215,15 +1215,83 @@ def _private_family_restore(fetched: Path, data: Path) -> None:
             state["members_review"] = review
         else:
             state.pop("members_review", None)
-        with tempfile.NamedTemporaryFile(dir=data, mode="w", encoding="utf-8", delete=False) as out:
+        def replace(destination, record):
+            with tempfile.NamedTemporaryFile(dir=data, mode="w", encoding="utf-8", delete=False) as out:
+                try:
+                    json.dump(record, out, ensure_ascii=False, allow_nan=False)
+                    out.flush()
+                    os.fsync(out.fileno())
+                    out.close()
+                    os.replace(out.name, destination)
+                finally:
+                    Path(out.name).unlink(missing_ok=True)
+
+        def metadata(name):
+            source = data / name
+            if source.is_symlink():
+                raise ValueError
             try:
-                json.dump(state, out, ensure_ascii=False, allow_nan=False)
-                out.flush()
-                os.fsync(out.fileno())
-                out.close()
-                os.replace(out.name, path)
-            finally:
-                Path(out.name).unlink(missing_ok=True)
+                source.lstat()
+            except FileNotFoundError:
+                return {}
+            if not source.is_file():
+                raise ValueError
+            record = json.loads(source.read_text(encoding="utf-8"))
+            if not isinstance(record, dict):
+                raise ValueError
+            return record
+
+        # A household id is a name slug. A later link with the same name must not
+        # release this author's files or searches. Never replace an earlier seal.
+        import hashlib
+        links = metadata("households.json").get("households", {})
+        if not isinstance(links, dict):
+            raise ValueError
+
+        def hold(entry, author):
+            if "restored_author" not in entry:
+                link = links.get(author)
+                key = link.get("key_in") if isinstance(link, dict) else None
+                entry["restored_author"] = (hashlib.sha256(key.encode()).hexdigest()
+                                            if isinstance(key, str) and key else "")
+
+        index = metadata("shared-files.json")
+        pools = index.get("agents", {})
+        if not isinstance(pools, dict):
+            raise ValueError
+        changed = False
+        for agent in set(agents):
+            pool = pools.get(agent, {})
+            if not isinstance(pool, dict):
+                raise ValueError
+            for entry in pool.values():
+                if not isinstance(entry, dict):
+                    raise ValueError
+                if entry.get("sent") is True and entry.get("household") != "":
+                    author = entry.get("household")
+                    hold(entry, author if isinstance(author, str) else "")
+                    changed = True
+
+        book = metadata("family-notebook.json")
+        active, private = book.get("kept", []), book.get("kept_private", [])
+        if not isinstance(active, list) or not isinstance(private, list):
+            raise ValueError
+        own = []
+        for search in active:
+            if not isinstance(search, dict):
+                raise ValueError
+            author = search.get("by_household")
+            if author == "~self":
+                own.append(search)
+            else:
+                hold(search, author if isinstance(author, str) else "")
+                private.append(search)
+        if changed:
+            replace(data / "shared-files.json", index)
+        if len(own) != len(active):
+            book.update(kept=own, kept_private=private)
+            replace(data / "family-notebook.json", book)
+        replace(path, state)
     except (OSError, ValueError, RuntimeError) as exc:
         raise BackupError("Cannot restore family membership privately.") from exc
 

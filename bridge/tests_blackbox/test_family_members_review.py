@@ -143,3 +143,60 @@ def test_invalid_confirmation_is_renewed_for_the_owner_without_opening_access(br
         assert a.put(MEMBERS, headers=AUTH, json={"members": [], "members_review": key}).status_code == 200
         assert linked(a, b).status_code == linked(a, c).status_code == 404
         pending(owner_views(a)["budget"], other)
+
+
+def test_restored_author_content_is_private_even_after_another_member_is_confirmed(bridges, fakes):
+    import hashlib
+    from bbkit.mcp import TOKEN, call, give_token, not_done, text_of
+    a, b, c = family(bridges, fakes)
+    a.stop()
+    links = json.loads((a.data / "households.json").read_text())["households"]
+    seal = hashlib.sha256(links["paul"]["key_in"].encode()).hexdigest()
+    (a.data / "family-agent.json").write_text(json.dumps({
+        "agent": "famille", "members": {"famille": []}, "members_review": {"famille": REVIEW}}))
+    folder = a.data / "shared-files/famille"
+    folder.mkdir(parents=True, exist_ok=True)
+    key = "123456789abc"
+    name = key + "-example.pdf"
+    (folder / name).write_bytes(FILE)
+    import time
+    entry = {"file": name, "name": "example.pdf", "mime": "application/pdf", "size": len(FILE),
+             "sent": True, "household": "paul", "at": time.time(), "kind": "document", "restored_author": seal}
+    (a.data / "shared-files.json").write_text(json.dumps({"agents": {"famille": {key: entry}}}))
+    held = {"q": "private-search", "title": "demo", "id": "k000001", "by_household": "paul", "restored_author": seal}
+    stale = dict(held, q="old-link", id="k000002", restored_author="b" * 64)
+    (a.data / "family-notebook.json").write_text(json.dumps({"kept_private": [held, stale]}))
+    a.start()
+    endpoint = "/v1/family-agent/notebook/kept"
+    tool = "read_sent_file"
+    def owner_only():
+        give_token(a, "famille", TOKEN)
+        owner = a.get(endpoint, headers=AUTH).json()
+        assert [x["q"] for x in owner["private_kept"]] == ["private-search", "old-link"]
+        assert owner["kept"] == [] and "restored_author" not in json.dumps(owner)
+        assert a.get("/v1/agents/famille/shared-files/" + key, headers=AUTH).content == FILE
+        assert "example.pdf" not in text_of(call(a, tool, {}))
+        assert not_done(call(a, tool, {"path": "/famille/" + name}))
+    owner_only()
+    assert a.put(MEMBERS, headers=AUTH, json={"members": ["marie"], "members_review": REVIEW}).status_code == 200
+    a.stop()
+    a.start()
+    owner_only()
+    assert linked(a, b).json()["files"] == []
+    assert linked(a, b, "files/" + key).status_code == 404
+    assert linked(a, c, "files/" + key).status_code == 404
+    def guest():
+        result = b.get(endpoint, headers=AUTH)
+        assert result.status_code == 200 and "private_kept" not in result.json()
+        assert "old-link" not in result.text and "restored_author" not in result.text
+        return [x["q"] for x in result.json()["kept"]]
+    assert guest() == []
+    assert a.put(MEMBERS, headers=AUTH, json={"members": ["paul", "marie"]}).status_code == 200
+    assert guest() == ["private-search"]
+    assert linked(a, b, "files/" + key).content == FILE
+    assert "example.pdf" in text_of(call(a, tool, {}))
+    assert "Demo" in text_of(call(a, tool, {"path": "/famille/" + name}))
+    assert a.put(MEMBERS, headers=AUTH, json={"members": ["marie"]}).status_code == 200
+    assert linked(a, b, "files/" + key).status_code == 404
+    assert guest() == []
+    assert [k["q"] for k in a.get(endpoint, headers=AUTH).json()["private_kept"]] == ["old-link"]
