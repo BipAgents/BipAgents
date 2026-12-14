@@ -1,18 +1,6 @@
-//! A bot check that still blocks an agent's visible browser, told to its person (antibot-guard, 22/11;
-//! passation-pro/briefs/enquete-antibot-1122.md). The browser's proxy (browser_mcp.rs `hand_over`) writes
-//! `challenge.json` beside the browser's `busy` file (`{agent, site, kind, at}`) and its call waits for the person's
-//! hand; this loop turns each note into ONE Boîte line with a push, in the agent's language: « Une vérification
-//! anti-robots bloque decathlon.fr. Prends la main dans le Bureau de Quotidien pour la passer, puis rends-la :
-//! Quotidien reprendra. », at most once per browser and site in `KEEP_SECONDS` (again at once after the person
-//! passed it: `passed_by_hand`). The person takes the hand from the
-//! conversation's browser card or the Bureau (« Prendre la main »), the existing way; nothing new to answer.
-//!
-//! Only the agents' own browsers: a task's own browser stops at once (nobody takes it over), its report says it.
-//!
-//! Review 1 (22/11): where the phone exit can carry the site, the line offers the person's phone beside the hand
-//! (`phone_line`, Alex's request, its wording proposed to him); and when the agent stopped waiting for the hand (its
-//! wait is bounded by Hermes' time), one more line, without a push, says so (`stopped_line`): « reprendra » was only
-//! true while it waited.
+//! When a visible browser needs a person's help, turn its challenge note into a single
+//! message in the right conversation. A timeout later updates the person without a push.
+//! If both notes arrive in one poll, only send the current state.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -33,71 +21,41 @@ const NOTE_MAX: u64 = 4096;
 /// The Boîte line's title and words, in `lang` (« fr », « en », « de », « es »; another: English).
 pub fn line(lang: &str, agent: &str, site: &str) -> (&'static str, String) {
     match crate::names::names(lang).lang {
-        "fr" => (
-            "Vérification anti-robots",
-            format!(
-                "Une vérification anti-robots bloque {site}. Prends la main dans le Bureau de {agent} pour la passer, \
-                 puis rends-la : {agent} reprendra."
-            ),
-        ),
-        "de" => (
-            "Bot-Prüfung",
-            format!(
-                "Eine Bot-Prüfung blockiert {site}. Übernimm den Desktop von {agent}, um sie zu bestehen, und gib ihn \
-                 dann zurück: {agent} macht weiter."
-            ),
-        ),
-        "es" => (
-            "Verificación antibots",
-            format!(
-                "Una verificación antibots bloquea {site}. Toma el control del Escritorio de {agent} para pasarla y \
-                 luego devuélvelo: {agent} seguirá."
-            ),
-        ),
-        _ => (
-            "Bot check",
-            format!(
-                "A bot check is blocking {site}. Take over {agent}'s Desktop to pass it, then hand it back: {agent} will \
-                 carry on."
-            ),
-        ),
+        "fr" => ("Vérification anti-robots", format!(
+            "Pour continuer sur {site}, passe la vérification dans le Bureau de {agent} puis rends la main."
+        )),
+        "de" => ("Bot-Prüfung", format!(
+            "Um auf {site} fortzufahren, löse die Prüfung auf dem Desktop von {agent} und gib die Steuerung zurück."
+        )),
+        "es" => ("Verificación antibots", format!(
+            "Para seguir en {site}, completa la verificación en el Escritorio de {agent} y devuelve el control."
+        )),
+        _ => ("Bot check", format!(
+            "To continue on {site}, complete the check on {agent}’s Desktop and hand back control."
+        )),
     }
 }
 
-/// `line` when the person's phone can carry the site too (the phone exit, Alex 22/11: offered beside the hand).
-/// Proposed to Alex (review 1 of antibot-guard), shown only where the phone exit is on.
+/// Offer the phone only when its connection is available.
 pub fn phone_line(lang: &str, agent: &str, site: &str) -> (&'static str, String) {
     let title = line(lang, agent, site).0;
     let text = match crate::names::names(lang).lang {
-        "fr" => format!(
-            "Une vérification anti-robots bloque {site}. Prends la main dans le Bureau de {agent} pour la passer, ou \
-             fais passer {site} par la connexion de ton téléphone : {agent} reprendra."
-        ),
-        "de" => format!(
-            "Eine Bot-Prüfung blockiert {site}. Übernimm den Desktop von {agent}, um sie zu bestehen, oder leite \
-             {site} über die Verbindung deines Telefons: {agent} macht weiter."
-        ),
-        "es" => format!(
-            "Una verificación antibots bloquea {site}. Toma el control del Escritorio de {agent} para pasarla, o haz \
-             pasar {site} por la conexión de tu teléfono: {agent} seguirá."
-        ),
-        _ => format!(
-            "A bot check is blocking {site}. Take over {agent}'s Desktop to pass it, or let {site} go through your \
-             phone's connection: {agent} will carry on."
-        ),
+        "fr" => format!("Pour continuer sur {site}, passe la vérification dans le Bureau de {agent} ou utilise la connexion de ton téléphone."),
+        "de" => format!("Um auf {site} fortzufahren, löse die Prüfung auf dem Desktop von {agent} oder nutze die Verbindung deines Handys."),
+        "es" => format!("Para seguir en {site}, completa la verificación en el Escritorio de {agent} o usa la conexión del teléfono."),
+        _ => format!("To continue on {site}, complete the check on {agent}’s Desktop or use your phone's connection."),
     };
     (title, text)
 }
 
-/// The agent stopped waiting for the person's hand (`hand_over`'s wait is bounded by Hermes' time): « reprendra » is
-/// no longer true, the person tells it to go on (review 1 of antibot-guard). No push: the first line had one.
+/// The person needs to explicitly resume the work after the wait has ended.
 pub fn stopped_line(lang: &str, agent: &str, site: &str) -> (&'static str, String) {
     let title = line(lang, agent, site).0;
     let text = match crate::names::names(lang).lang {
-        "fr" => format!("{agent} n'attend plus pour {site} : passe la vérification quand tu veux, puis dis-lui de reprendre."),
-        "de" => format!("{agent} wartet nicht mehr auf {site}: Bestehe die Prüfung, wann du willst, und sag {agent} dann, dass es weitermachen soll."),
-        "es" => format!("{agent} ya no espera por {site}: pasa la verificación cuando quieras y luego dile que siga."),
-        _ => format!("{agent} stopped waiting for {site}: pass the check whenever you like, then tell {agent} to carry on."),
+        "fr" => format!("Le travail s’est arrêté, passe la vérification sur {site} puis demande à {agent} de reprendre."),
+        "de" => format!("{agent} wartet nicht mehr auf die Prüfung auf {site}, bitte starte die Aufgabe danach erneut."),
+        "es" => format!("{agent} dejó de esperar la verificación en {site}, pídele que siga cuando la completes."),
+        _ => format!("{agent} stopped waiting for the check on {site}, so ask it to resume once you complete it."),
     };
     (title, text)
 }
@@ -130,7 +88,8 @@ pub fn take(config: &Config, seen: &mut HashMap<(String, String), f64>, now: f64
 /// is offered too), then, once the agent stopped waiting, `stopped_line` without a push.
 pub fn take_lines(config: &Config, seen: &mut HashMap<(String, String), f64>, now: f64) -> Vec<Told> {
     seen.retain(|_, at| now - *at < KEEP_SECONDS);
-    let mut out = Vec::new();
+    let mut out: Vec<Told> = Vec::new();
+    let mut pending = HashMap::<(String, String), usize>::new();
     // the first note of each agent's browser, then the one saying it stopped waiting (a file of its own: review 2)
     // each agent's own browser, then its background tasks' own (`<agent>--<task>`, Alex 09/12: a task's check is
     // the person's to pass too, told where the task was asked — its agent's main conversation when from there —, never
@@ -180,6 +139,17 @@ pub fn take_lines(config: &Config, seen: &mut HashMap<(String, String), f64>, no
             .split_once("--")
             .and_then(|(_, job)| crate::jobs::load(config, job))
             .and_then(|job| job.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string));
+        // CHECK_FILE precedes CHECK_STOPPED_FILE. Never push a stale request for the
+        // person's hand if the same browser has already stopped waiting for this site.
+        let check = (browser, site);
+        if stopped {
+            if let Some(index) = pending.remove(&check) {
+                out[index].message.text = text;
+                continue;
+            }
+        } else {
+            pending.insert(check, out.len());
+        }
         out.push(Told {
             agent: agent.name.clone(),
             message: BoiteMessage { title: Some(title.to_string()), session_id, ..BoiteMessage::new(text) },
@@ -263,6 +233,18 @@ mod tests {
     }
 
     #[test]
+    fn one_short_sentence_for_a_blocked_page_in_every_language() {
+        for lang in ["fr", "en", "de", "es"] {
+            for make in [line, phone_line, stopped_line] {
+                let (_, text) = make(lang, "Bip", "site.test");
+                assert_eq!(text.matches("site.test").count(), 1, "{text}");
+                assert!(text.contains("Bip") && text.chars().count() <= 135, "{text}");
+                assert_eq!(text.replace("site.test", "").matches(['.', '!', '?', ':']).count(), 1, "{text}");
+            }
+        }
+    }
+
+    #[test]
     fn one_line_per_agent_and_site_then_none_for_half_an_hour() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path(), "fr");
@@ -275,8 +257,7 @@ mod tests {
         assert_eq!(message.title.as_deref(), Some("Vérification anti-robots"));
         assert_eq!(
             message.text,
-            "Une vérification anti-robots bloque decathlon.fr. Prends la main dans le Bureau de Quotidien pour la \
-             passer, puis rends-la : Quotidien reprendra."
+            "Pour continuer sur decathlon.fr, passe la vérification dans le Bureau de Quotidien puis rends la main."
         );
         assert!(!path.exists(), "taken once");
         // the same site again within half an hour: nothing; another site: its line
@@ -338,11 +319,10 @@ mod tests {
         assert_eq!(title, "Bot check");
         assert_eq!(
             text,
-            "A bot check is blocking decathlon.fr. Take over Daily's Desktop to pass it, then hand it back: Daily will \
-             carry on."
+            "To continue on decathlon.fr, complete the check on Daily’s Desktop and hand back control."
         );
-        assert!(line("de", "Daily", "x.de").1.starts_with("Eine Bot-Prüfung blockiert x.de."));
-        assert!(line("es", "Daily", "x.es").1.starts_with("Una verificación antibots bloquea x.es."));
+        assert!(line("de", "Daily", "x.de").1.starts_with("Um auf x.de fortzufahren"));
+        assert!(line("es", "Daily", "x.es").1.starts_with("Para seguir en x.es"));
         assert_eq!(line("it", "Daily", "x.it").0, "Bot check");
     }
 
@@ -368,11 +348,9 @@ mod tests {
         assert!(lines[0].push);
         assert_eq!(
             lines[0].message.text,
-            "Une vérification anti-robots bloque decathlon.fr. Prends la main dans le Bureau de Quotidien pour la \
-             passer, ou fais passer decathlon.fr par la connexion de ton téléphone : Quotidien reprendra."
+            "Pour continuer sur decathlon.fr, passe la vérification dans le Bureau de Quotidien ou utilise la connexion de ton téléphone."
         );
-        // the wait over, nobody came: one more line, no push; once. Its own file (review 2): both lines when both
-        // notes wait for the bridge
+        // A later timeout is a new state, without another push.
         let stopped_path = folder.join(crate::browser_mcp::CHECK_STOPPED_FILE);
         let write = |phone: bool, stopped: bool| {
             let body = json!({"agent": "daily", "site": "decathlon.fr", "kind": "reCAPTCHA", "at": 1.0,
@@ -385,7 +363,7 @@ mod tests {
         assert!(!lines[0].push);
         assert_eq!(
             lines[0].message.text,
-            "Quotidien n'attend plus pour decathlon.fr : passe la vérification quand tu veux, puis dis-lui de reprendre."
+            "Le travail s’est arrêté, passe la vérification sur decathlon.fr puis demande à Quotidien de reprendre."
         );
         write(true, true);
         assert!(take_lines(&config, &mut seen, 1601.0).is_empty());
@@ -393,8 +371,9 @@ mod tests {
         write(false, false);
         write(false, true);
         let both = take_lines(&config, &mut fresh, 5000.0);
-        assert_eq!(both.iter().map(|t| t.push).collect::<Vec<_>>(), vec![true, false]);
-        assert!(stopped_line("en", "Daily", "x.com").1.starts_with("Daily stopped waiting for x.com"));
+        assert_eq!(both.iter().map(|t| t.push).collect::<Vec<_>>(), vec![true]);
+        assert_eq!(both[0].message.text, stopped_line("fr", "Quotidien", "decathlon.fr").1);
+        assert!(stopped_line("en", "Daily", "x.com").1.starts_with("Daily stopped waiting for the check on x.com"));
         assert!(phone_line("en", "Daily", "x.com").1.contains("phone's connection"));
     }
 
