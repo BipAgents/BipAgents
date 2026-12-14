@@ -292,3 +292,86 @@ def test_a_script_never_writes_reads_or_sends_a_cards_details(browser):
                                                  "return document.title; })()")
     assert said.startswith(SCRIPT_CHANGES_PAGE_REFUSED), said
     assert browser.page("document.getElementById('later').dataset.seen") is None
+
+
+def shopping_page(browser, html):
+    browser.page("document.body.innerHTML = " + json.dumps(html))
+    browser.page("""window.chosen = [];
+        document.body.onclick = e => { window.chosen.push(e.target.id); e.preventDefault(); };""")
+
+
+def test_cookie_banner_in_a_late_shadow_tree(browser):
+    browser.fresh()
+    shopping_page(browser, '<div id="usercentrics-root"></div><button id="next">Continuer</button>')
+    browser.page("""const root = document.querySelector('#usercentrics-root').attachShadow({mode:'open'});
+        root.innerHTML = `<div role="dialog" aria-modal="true">Paramètres des cookies
+            <button data-testid="uc-accept-all-button">Accepter tout</button>
+            <button data-testid="uc-deny-all-button">Refuser</button></div>`;
+        root.onclick = e => {window.decision=e.target.textContent;root.innerHTML=''}""")
+    browser.tool("get_page_content")
+    assert browser.page("window.decision") == "Refuser"
+
+
+@pytest.mark.parametrize("banner,button", [
+    ("onetrust-banner-sdk", "onetrust-reject-all-handler"),
+    ("didomi-host", "didomi-notice-disagree-button"),
+    ("CybotCookiebotDialog", "CybotCookiebotDialogBodyButtonDecline"),
+    ("truste-consent-track", "truste-consent-required"),
+    ("sp-cc", "sp-cc-rejectall-link"),
+])
+def test_cookie_managers_use_their_own_negative_choice(browser, banner, button):
+    shopping_page(browser, f'<div id="{banner}">Cookies<button id="accept">Accept all</button>'
+                           f'<button id="{button}">Only required</button></div>')
+    browser.tool("get_page_content")
+    assert browser.page("window.chosen") == [button]
+
+
+def test_cookie_fallback_is_scoped_and_never_submits_a_form(browser):
+    shopping_page(browser, '<button id="outside">Refuser</button><div role="dialog">Cookies et traceurs'
+                           '<button id="reject">Continuer sans accepter</button><button>Tout accepter</button></div>')
+    browser.tool("get_page_content")
+    assert browser.page("window.chosen") == ["reject"]
+    shopping_page(browser, '<form><div role="dialog" aria-modal="true">Cookies'
+                           '<button id="buy">Accepter tout</button></div></form>')
+    browser.tool("get_page_content")
+    assert browser.page("window.chosen") == []
+    shopping_page(browser, '<div role="dialog" aria-modal="true">Cookies et traceurs'
+                           '<button id="manage">Mes choix</button><button>Tout accepter</button></div>')
+    assert "cookie" in browser.tool("get_page_content").lower()
+    assert "buy" not in browser.page("window.chosen")
+
+
+def test_only_the_final_payment_action_stops_shopping(browser):
+    shopping_page(browser, """<div>Panier, total à payer, moyens de paiement, PayPal. Payer maintenant</div>
+        <button id="cart">Passer au paiement</button><button id="info">Comment payer maintenant ?</button>
+        <form><input id="passenger"><button id="pay"><span id="amount">Payer 6,88 €</span></button></form>""")
+    for selector in ("#cart", "#info"):
+        browser.tool("click_element", selector=selector)
+    assert browser.page("window.chosen") == ["cart", "info"]
+    for tool, args in [
+        ("click_element", {"selector": "#amount"}),
+        ("click_element", {"text_match": "Payer 6,88 €"}),
+        ("press_key", {"selector": "#passenger", "key": "Enter"}),
+        ("type_text", {"selector": "#passenger", "text": "Test", "then_click": "#pay"}),
+    ]:
+        answer = browser.tool(tool, **args)
+        assert "pay_with_card" in answer and "hand_over_payment" in answer, answer
+        assert browser.page("window.chosen") == ["cart", "info"]
+
+
+def test_inline_reactions_come_back_with_the_action(browser):
+    shopping_page(browser, """<input id="city" role="combobox"><div id="options"></div>
+        <button id="show">Résultats</button><main id="offers"></main>""")
+    browser.page("""document.querySelector('#city').oninput = () => setTimeout(() => {
+        document.querySelector('#options').innerHTML = '<div role="option">Grenoble Gare</div>'}, 160);
+        document.querySelector('#show').onclick = () => {
+          document.querySelector('#offers').innerHTML =
+            '<div>09:10 12,40 € <button>Continuer</button></div>' +
+            '<div>12:10 6,88 € <button>Continuer</button></div>' +
+            '<div role="alert">Choisissez une offre</div>'}""")
+    typed = browser.tool("type_text", selector="#city", text="Grenoble")
+    assert "Grenoble Gare" in typed
+    clicked = browser.tool("click_element", selector="#show")
+    assert "6,88 €" in clicked and "Choisissez une offre" in clicked
+    assert "12:10" in clicked and "nth-of-type" in clicked
+    assert len(clicked) < 4000
