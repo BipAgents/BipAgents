@@ -58,7 +58,7 @@ def test_a_key_handed_out_before_a_lost_receipt_still_opens_the_first_item_after
         guichet.stop()
 
 
-def test_a_stale_snapshot_must_not_overwrite_the_copy_still_readable_by_a_viewer(bridge, fakes):
+def test_a_legacy_snapshot_only_asks_to_reconfirm_current_viewers(bridge, fakes):
     guichet = FakeGuichet().start()
     try:
         phone = setup_share(bridge, fakes, guichet)
@@ -71,14 +71,28 @@ def test_a_stale_snapshot_must_not_overwrite_the_copy_still_readable_by_a_viewer
         encrypted = guichet.items["m-1"]["data"]
         assert open_item(key, encrypted)["text"] == "Maps?"
         bridge.stop()
-        path.write_bytes(previous)
+        legacy = json.loads(previous)
+        del legacy["shares"][SHARE]["epoch_seed"]
+        path.write_text(json.dumps(legacy))
         mark = len(guichet.requests)
         bridge.start()
         res = bridge.post(f"{ROUTE}/sync", headers=AUTH)
-        assert res.status_code == 409 and "key unavailable" in res.text
+        assert res.status_code == 200, res.text
+        [viewer] = res.json()["viewers"]
+        assert (viewer["id"], viewer["state"]) == ("2", "reconfirm")
+        assert res.json()["count"] == 1
+        assert bridge.post(f"{ROUTE}/sync", headers=AUTH).json() == res.json()
         assert not any(r.method != "GET" for r in guichet.requests[mark:])
         assert guichet.items["m-1"]["data"] == encrypted
-        assert path.read_bytes() == previous
+        assert open_item(key, encrypted)["text"] == "Maps?"
+        assert bridge.delete(f"{ROUTE}/viewers/2", headers=AUTH).status_code == 200
+        link = bridge.post(f"{ROUTE}/invites", headers=AUTH, json={"name": "Viewer 2"}).json()["link"]
+        invited = Phone(link)
+        guichet.redeem(invited.invite, invited.public, invited.proof(), "3")
+        [fresh] = bridge.post(f"{ROUTE}/sync", headers=AUTH).json()["viewers"]
+        assert (fresh["id"], fresh["state"]) == ("3", "ok")
+        new_key = invited.unwrap(guichet.viewers[0]["wrapped"], SHARE, guichet.epoch)
+        assert new_key != key and open_item(new_key, guichet.items["m-1"]["data"])["text"] == "Maps?"
     finally:
         guichet.stop()
 

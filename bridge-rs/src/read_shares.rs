@@ -15,12 +15,12 @@
 //! « quand Alex demande, tout est permis »; shared_pages.rs), the app adds `instructions` (this view's) to the run so
 //! the agent keeps private things out unless asked, and a page made there is marked as the group's (no « Partager »).
 //!
-//! `<data>/read-shares.json` (0600): each share's guichet, writer token, content key, invitations' secrets.
+//! `<data>/read-shares.json` (0600): each share's guichet, writer token, private epoch seed, content key, invitations' secrets.
 //!
 //! No Python counterpart.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
@@ -176,13 +176,11 @@ fn load(path: &PathBuf) -> Dict {
     data
 }
 
-fn save(path: &PathBuf, data: &Dict) -> anyhow::Result<()> {
+fn save(path: &Path, data: &Dict) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
-    py::write_with_mode(&tmp.to_string_lossy(), Value::Object(data.clone()).to_string().as_bytes(), 0o600)?;
-    std::fs::rename(&tmp, path)?;
+    crate::profile_files::write_registry(path, &serde_json::to_vec(data)?)?;
     Ok(())
 }
 
@@ -210,6 +208,28 @@ fn put_share(config: &Config, id: &str, share: Option<Value>) -> anyhow::Result<
 
 fn content_key(share: &Value) -> Option<[u8; 32]> {
     STD.decode(s(share, "key")).ok().and_then(|k| <[u8; 32]>::try_from(k.as_slice()).ok())
+}
+
+// A distinct owner-only secret, never wrapped for a phone or sent to the
+// guichet. Knowing even all previous content keys cannot open a later epoch.
+fn epoch_key(seed: &[u8; 32], id: &str, epoch: i64) -> [u8; 32] {
+    hmac(seed, &[b"bipagents-read-share-epoch-v1", id.as_bytes(), &epoch.to_be_bytes()])
+        .finalize().into_bytes().into()
+}
+
+// An upgraded share may still use the random key of an older bridge.
+// Bind its new seed to that key locally without changing any viewer's key.
+fn legacy_seed_tag(seed: &[u8; 32], id: &str, epoch: i64, key: &[u8; 32]) -> String {
+    STD.encode(hmac(seed, &[b"bipagents-read-share-legacy-v1", id.as_bytes(), &epoch.to_be_bytes(), key])
+        .finalize().into_bytes())
+}
+
+fn verified_seed(share: &Value, id: &str) -> Option<[u8; 32]> {
+    let seed = STD.decode(s(share, "epoch_seed")).ok()?.try_into().ok()?;
+    let epoch = share["epoch"].as_i64()?;
+    let key = content_key(share)?;
+    (epoch > 0 && (epoch_key(&seed, id, epoch) == key
+        || share["legacy_seed_tag"] == legacy_seed_tag(&seed, id, epoch, &key))).then_some(seed)
 }
 
 /// Whether a share is of an agent's whole thread (a project agent's, project_agent.rs) rather than one conversation.
@@ -629,6 +649,51 @@ async fn messages_of(
     Some(all)
 }
 
+fn update_people(
+    state: &AppState, share: &mut Value, remote: &Value, viewers: &[Value], wraps: &[Value], reconfirm: bool,
+) {
+    let id = s(share, "id");
+    // the viewers as the owner's app shows them
+    let people_before = (share.get("viewers").cloned(), share.get("invites_open").cloned());
+    share["viewers"] = json!(viewers
+        .iter()
+        .map(|v| {
+            let state = if reconfirm {
+                "reconfirm"
+            } else if v["keyed"].as_bool() == Some(true) || wraps.iter().any(|w| w["viewer"] == v["viewer"]) {
+                "ok"
+            } else if share["refused"].as_array().is_some_and(|r| r.contains(&v["viewer"])) {
+                "refused"
+            } else {
+                "waiting"
+            };
+            json!({"id": v["viewer"], "name": v["name"], "joined": v["joined"], "state": state})
+        })
+        .collect::<Vec<_>>());
+    let open: Vec<Value> = remote["invites"]
+        .as_array()
+        .map(|all| {
+            all.iter()
+                .filter(|i| i["used"].is_null() && i["expires"].as_f64().unwrap_or(0.0) > now())
+                .map(|i| json!({"invite": i["invite"], "name": i["name"], "expires": i["expires"]}))
+                .collect()
+        })
+        .unwrap_or_default();
+    share["invites_open"] = json!(open);
+    if let Some(ends) = remote["ends"].as_f64() {
+        share["ends"] = json!(ends);
+    }
+    if people_before != (share.get("viewers").cloned(), share.get("invites_open").cloned()) {
+        // someone joined, left or was invited: the owner's open conversation reads the share again (a hint only)
+        let agent = s(share, "agent");
+        // `seen`: the friends keyed (a hint about a friend coming in tells itself from an invitation's, same count)
+        let count = view(share)["count"].clone();
+        let seen = share["viewers"].as_array().map(|v| v.iter().filter(|x| x["state"] == "ok").count()).unwrap_or(0);
+        crate::threads::threads_of(state)
+            .publish(&agent, "share", json!({"agent": agent, "share": id, "count": count, "seen": seen}));
+    }
+}
+
 /// Brings one share up to date: new viewers keyed (their proof checked), a new key after a removal, new or changed
 /// items sent (`notify`: viewers told of new messages). The share as kept then; None when it is gone (stopped, ended).
 pub async fn sync(state: &AppState, id: &str, notify: bool) -> Result<Option<Value>, HttpError> {
@@ -657,16 +722,32 @@ pub async fn sync(state: &AppState, id: &str, notify: bool) -> Result<Option<Val
         .as_i64()
         .filter(|e| *e > 0)
         .ok_or_else(|| HttpError::new(502, "missing read share epoch"))?;
+    let viewers = remote["viewers"].as_array().ok_or_else(|| HttpError::new(502, "missing read share viewers"))?;
+    if remote["share"] != id || share["epoch"].as_i64().is_some_and(|local| local > epoch) {
+        return Err(HttpError::new(409, "read share authority changed"));
+    }
     if share["epoch"].as_i64() != Some(epoch) || content_key(&share).is_none() {
-        // A restored copy can predate a removal. Never replace items or consume actions
-        // under a different key from the one already held by the remaining phones.
         let empty_epoch = remote["bytes"].as_i64() == Some(0)
-            && remote["viewers"].as_array().is_some_and(|all| all.iter().all(|v| v["keyed"].as_bool() == Some(false)));
-        if !empty_epoch || share["epoch"].as_i64().is_some_and(|local| local > epoch) {
-            return Err(HttpError::new(409, "read share key unavailable for this epoch"));
-        }
+            && viewers.iter().all(|v| v["keyed"].as_bool() == Some(false));
+        let seed = match verified_seed(&share, id) {
+            Some(seed) => seed,
+            None if empty_epoch => random_bytes::<32>(),
+            None if share["epoch"].as_i64().is_none() => {
+                return Err(HttpError::new(409, "read share key unavailable for this epoch"));
+            }
+            None => {
+                // Older backups cannot reconstruct random keys already handed
+                // out. Show only current viewers, without touching their copy,
+                // consuming pending actions or silently removing anyone.
+                update_people(state, &mut share, &remote, viewers, &[], true);
+                put_share(&config, id, Some(share.clone())).map_err(|e| HttpError::new(500, e.to_string()))?;
+                return Ok(Some(share));
+            }
+        };
+        share.as_object_mut().expect("a share").remove("legacy_seed_tag");
+        share["epoch_seed"] = json!(STD.encode(seed));
         share["epoch"] = json!(epoch);
-        share["key"] = json!(STD.encode(random_bytes::<32>()));
+        share["key"] = json!(STD.encode(epoch_key(&seed, id, epoch)));
         share.as_object_mut().expect("a share").remove("sent");
         share["photos"] = json!({});
         // The guichet can commit PUT /keys even if its reply never reaches us. A retry
@@ -675,6 +756,12 @@ pub async fn sync(state: &AppState, id: &str, notify: bool) -> Result<Option<Val
     }
     let first = share.get("sent").is_none();
     let key = content_key(&share).expect("just made");
+    if share.get("epoch_seed").is_none() {
+        let seed = random_bytes::<32>();
+        share["epoch_seed"] = json!(STD.encode(seed));
+        share["legacy_seed_tag"] = json!(legacy_seed_tag(&seed, id, epoch, &key));
+        put_share(&config, id, Some(share.clone())).map_err(|e| HttpError::new(500, e.to_string()))?;
+    }
     let secrets: HashMap<String, (String, Vec<u8>)> = share
         .get("invites")
         .and_then(Value::as_object)
@@ -686,8 +773,7 @@ pub async fn sync(state: &AppState, id: &str, notify: bool) -> Result<Option<Val
         .unwrap_or_default();
     let mut refused_ones: Vec<Value> = share.get("refused").and_then(Value::as_array).cloned().unwrap_or_default();
     let mut wraps = Vec::new();
-    let viewers: Vec<Value> = remote["viewers"].as_array().cloned().unwrap_or_default();
-    for v in &viewers {
+    for v in viewers {
         if v["keyed"].as_bool() == Some(true) {
             continue;
         }
@@ -713,7 +799,7 @@ pub async fn sync(state: &AppState, id: &str, notify: bool) -> Result<Option<Val
     if is_thread(&share) {
         // the friends' votes and ticks waiting at the guichet (friends_cards.rs), and what they typed in the pages
         // that remember (page_store.rs): applied before the items go
-        crate::friends_cards::take_actions(state, &share, epoch, &key, &viewers, &secrets).await;
+        crate::friends_cards::take_actions(state, &share, epoch, &key, viewers, &secrets).await;
     }
     if !wraps.is_empty() {
         let (status, body) =
@@ -724,43 +810,7 @@ pub async fn sync(state: &AppState, id: &str, notify: bool) -> Result<Option<Val
             return Err(refused(status, &body));
         }
     }
-    // the viewers as the owner's app shows them
-    let people_before = (share.get("viewers").cloned(), share.get("invites_open").cloned());
-    share["viewers"] = json!(viewers
-        .iter()
-        .map(|v| {
-            let state = if v["keyed"].as_bool() == Some(true) || wraps.iter().any(|w| w["viewer"] == v["viewer"]) {
-                "ok"
-            } else if share["refused"].as_array().is_some_and(|r| r.contains(&v["viewer"])) {
-                "refused"
-            } else {
-                "waiting"
-            };
-            json!({"id": v["viewer"], "name": v["name"], "joined": v["joined"], "state": state})
-        })
-        .collect::<Vec<_>>());
-    let open: Vec<Value> = remote["invites"]
-        .as_array()
-        .map(|all| {
-            all.iter()
-                .filter(|i| i["used"].is_null() && i["expires"].as_f64().unwrap_or(0.0) > now())
-                .map(|i| json!({"invite": i["invite"], "name": i["name"], "expires": i["expires"]}))
-                .collect()
-        })
-        .unwrap_or_default();
-    share["invites_open"] = json!(open);
-    if let Some(ends) = remote["ends"].as_f64() {
-        share["ends"] = json!(ends);
-    }
-    if people_before != (share.get("viewers").cloned(), share.get("invites_open").cloned()) {
-        // someone joined, left or was invited: the owner's open conversation reads the share again (a hint only)
-        let agent = s(&share, "agent");
-        // `seen`: the friends keyed (a hint about a friend coming in tells itself from an invitation's, same count)
-        let count = view(&share)["count"].clone();
-        let seen = share["viewers"].as_array().map(|v| v.iter().filter(|x| x["state"] == "ok").count()).unwrap_or(0);
-        crate::threads::threads_of(state)
-            .publish(&agent, "share", json!({"agent": agent, "share": id, "count": count, "seen": seen}));
-    }
+    update_people(state, &mut share, &remote, viewers, &wraps, false);
     // the items: what changed since last time
     let messages = match config.agent(Some(&s(&share, "agent"))) {
         Some(agent) => messages_of(state, agent, &share, false).await,
