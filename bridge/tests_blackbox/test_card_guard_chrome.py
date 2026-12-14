@@ -317,7 +317,7 @@ def test_cookie_banner_in_a_late_shadow_tree(shopping_browser):
         root.innerHTML = `<div role="dialog" aria-modal="true">Paramètres des cookies
             <button data-testid="uc-accept-all-button">Accepter tout</button>
             <button data-testid="uc-deny-all-button">Refuser</button></div>`;
-        root.onclick = e => {window.decision=e.target.textContent;root.innerHTML=''}""")
+        root.addEventListener('click', e => {window.decision=e.target.textContent;root.innerHTML=''})""")
     browser.tool("get_page_content")
     assert browser.page("window.decision") == "Refuser"
 

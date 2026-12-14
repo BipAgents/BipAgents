@@ -56,7 +56,8 @@
     }
     for (const panel of panels) {
       const known = panel.matches?.(managers) || panel.host?.matches(managers);
-      const words = norm(panel.innerText ?? panel.textContent);
+      // innerText joins adjacent inline buttons to the preceding word on compact banners.
+      const words = norm([...(panel.childNodes || [])].map(e => e.innerText ?? e.textContent).join(' '));
       if ((!known && !cookies.test(words)) || words.length > 12000) continue;
       const all = [...panel.querySelectorAll('button,[role=button],a,input[type=button],input[type=submit]')];
       const controls = all.filter(visible);
