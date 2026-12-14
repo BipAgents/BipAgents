@@ -16,8 +16,8 @@
 //! - Per mailbox, listed on the agent's page (`GET /v1/mail/rules?agent=`), each with its counters (filed N times, the
 //!   last at), « Arrêter » (`DELETE /v1/mail/rules/{id}`), the undo of its last run (`POST /v1/mail/rules/{id}/undo`).
 //!   The agent also has `mail_bulk(action: rules | stop_rule | undo_rule, rule_id)`.
-//! - Once a week, a line in the agent's Boîte (no push): « Rangé cette semaine : 14 mails de hetzner.com → Serveurs,
-//!   6 mails de stripe.com → Factures. »
+//! - Once a week, a line in the agent's Boîte (no push): « Rangé cette semaine : 14 e-mails de hetzner.com → Serveurs,
+//!   6 e-mails de stripe.com → Factures. »
 //!
 //!     data_dir/mail/rules.json (0600)   the cards, the rules, what they filed (35 days), the digests sent
 //!
@@ -310,7 +310,7 @@ fn who(lang: &str, m: &Match) -> String {
     m.label()
 }
 
-/// « Les mails de hetzner.com vont dans « Serveurs », marqués comme lus » (`capital` false: « les mails … »).
+/// « Les e-mails de hetzner.com vont dans « Serveurs », marqués comme lus » (`capital` false: « les e-mails … »).
 pub fn line(lang: &str, rule: &Rule, capital: bool) -> String {
     let w = who(lang, &rule.matcher);
     let mr = rule.mark_read;
@@ -324,7 +324,7 @@ pub fn line(lang: &str, rule: &Rule, capital: bool) -> String {
                 Some(Action::Trash) => "vont à la corbeille".into(),
                 _ => "sont marqués comme lus".into(),
             };
-            format!("les mails de {w} {what}")
+            format!("les e-mails de {w} {what}")
         }
         "de" => {
             let what = match &rule.action {
@@ -335,7 +335,7 @@ pub fn line(lang: &str, rule: &Rule, capital: bool) -> String {
                 Some(Action::Trash) => "kommen in den Papierkorb".into(),
                 _ => "werden als gelesen markiert".into(),
             };
-            format!("die Mails von {w} {what}")
+            format!("die E-Mails von {w} {what}")
         }
         "es" => {
             let what = match &rule.action {
@@ -346,7 +346,7 @@ pub fn line(lang: &str, rule: &Rule, capital: bool) -> String {
                 Some(Action::Trash) => "van a la papelera".into(),
                 _ => "se marcan como leídos".into(),
             };
-            format!("los correos de {w} {what}")
+            format!("los e-mails de {w} {what}")
         }
         _ => {
             let what = match &rule.action {
@@ -368,7 +368,7 @@ pub fn line(lang: &str, rule: &Rule, capital: bool) -> String {
     }
 }
 
-/// The card's sentence: « Coach propose une règle : désormais, les mails de hetzner.com vont dans « Serveurs » — 14
+/// The card's sentence: « Coach propose une règle : désormais, les e-mails de hetzner.com vont dans « Serveurs » — 14
 /// déjà là ».
 pub fn sentence(lang: &str, agent: &str, rule: &Rule) -> String {
     let start = match lang {
@@ -448,11 +448,38 @@ pub fn pending_items(config: &Config, agent: Option<&str>) -> Vec<Dict> {
 }
 
 pub(crate) fn report_skipped(config: &Config, account: &str, uids: &[u64]) -> std::io::Result<()> {
-    change(config, |s| {
-        for rule in s.rules.iter_mut().filter(|r| r.account == account) {
-            rule.skipped = uids.to_vec();
-        }
-    })
+    // A clean batch clears the previous notice. Avoid rewriting the rules
+    // file on every successful pass or overwriting an unreadable registry.
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let file = store_path(config);
+    let mut store: Store = serde_json::from_slice(&std::fs::read(&file)?)?;
+    let mut changed = false;
+    for rule in store.rules.iter_mut().filter(|r| r.account == account && r.skipped != uids) {
+        rule.skipped = uids.to_vec();
+        changed = true;
+    }
+    if changed {
+        crate::profile_files::write_registry(&file, &serde_json::to_vec(&store)?)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn skipped_notice(lang: &str, count: usize) -> &'static str {
+    if count == 1 {
+        crate::approval_text::pick(lang,
+            "Un e-mail n’a pas pu être rangé.",
+            "One e-mail could not be filed.",
+            "Eine E-Mail konnte nicht einsortiert werden.",
+            "No se pudo clasificar un e-mail.",
+        )
+    } else {
+        crate::approval_text::pick(lang,
+            "Certains e-mails n’ont pas pu être rangés.",
+            "Some e-mails could not be filed.",
+            "Einige E-Mails konnten nicht einsortiert werden.",
+            "No se pudieron clasificar algunos e-mails.",
+        )
+    }
 }
 
 /// The app's row: one plain line, the counters, what can be done.
@@ -461,13 +488,7 @@ pub fn view(config: &Config, rule: &Rule) -> Value {
     let undo = rule.last.as_ref().filter(|r| !r.undone && r.count > 0);
     let mut description = line(&lang, rule, true);
     if !rule.skipped.is_empty() {
-        let ids = crate::mail_tidy::uid_set(&rule.skipped.iter().map(|n| *n as u32).collect::<Vec<_>>());
-        let notice = match lang.as_str() {
-            "fr" => format!("Rangement impossible pour le courrier n° {ids}."),
-            "de" => format!("E-Mail Nr. {ids} konnte nicht sortiert werden."),
-            "es" => format!("No se pudo clasificar el correo n.º {ids}."),
-            _ => format!("Could not file email #{ids}."),
-        };
+        let notice = skipped_notice(&lang, rule.skipped.len());
         description = format!("{notice} {description}");
     }
     json!({
@@ -1021,7 +1042,7 @@ fn dest_word(lang: &str, f: &Filed) -> String {
     }
 }
 
-/// « Rangé cette semaine : 14 mails de hetzner.com → Serveurs, 6 mails de stripe.com → Factures. » None: nothing filed.
+/// « Rangé cette semaine : 14 e-mails de hetzner.com → Serveurs, 6 e-mails de stripe.com → Factures. » None: nothing filed.
 pub fn digest_text(lang: &str, filed: &[Filed]) -> Option<String> {
     let mut sums: BTreeMap<(String, String), usize> = BTreeMap::new();
     for f in filed.iter().filter(|f| f.count > 0) {
@@ -1036,9 +1057,9 @@ pub fn digest_text(lang: &str, filed: &[Filed]) -> Option<String> {
         .iter()
         .take(6)
         .map(|((label, dest), n)| match lang {
-            "fr" => format!("{n} mails de {label} → {dest}"),
-            "de" => format!("{n} Mails von {label} → {dest}"),
-            "es" => format!("{n} correos de {label} → {dest}"),
+            "fr" => format!("{n} e-mails de {label} → {dest}"),
+            "de" => format!("{n} E-Mails von {label} → {dest}"),
+            "es" => format!("{n} e-mails de {label} → {dest}"),
             _ => format!("{n} e-mails from {label} → {dest}"),
         })
         .collect();
@@ -1353,17 +1374,17 @@ mod tests {
             existing: 14,
             ..Rule::default()
         };
-        assert_eq!(line("fr", &rule, true), "Les mails de hetzner.com vont dans « Serveurs », marqués comme lus");
+        assert_eq!(line("fr", &rule, true), "Les e-mails de hetzner.com vont dans « Serveurs », marqués comme lus");
         assert_eq!(
             sentence("fr", "Coach", &rule),
-            "Coach propose une règle : désormais, les mails de hetzner.com vont dans « Serveurs », marqués comme lus — 14 déjà là"
+            "Coach propose une règle : désormais, les e-mails de hetzner.com vont dans « Serveurs », marqués comme lus — 14 déjà là"
         );
         assert_eq!(line("en", &rule, true), "E-mails from hetzner.com go to “Serveurs”, marked as read");
         let trash = Rule { action: Some(Action::Trash), mark_read: false, ..rule.clone() };
         assert!(sentence("fr", "Coach", &trash).contains("vont à la corbeille"));
         assert!(detail("fr", &trash).contains("corbeille"));
         let read = Rule { action: None, matcher: Match { list_id: "news.shop.example".into(), ..Match::default() }, ..rule };
-        assert_eq!(line("fr", &read, true), "Les mails de la liste news.shop.example sont marqués comme lus");
+        assert_eq!(line("fr", &read, true), "Les e-mails de la liste news.shop.example sont marqués comme lus");
         assert_eq!(action_word(&read), "mark_read");
     }
 
@@ -1384,7 +1405,7 @@ mod tests {
         ];
         assert_eq!(
             digest_text("fr", &filed).unwrap(),
-            "Rangé cette semaine : 14 mails de hetzner.com → Serveurs, 6 mails de stripe.com → Factures."
+            "Rangé cette semaine : 14 e-mails de hetzner.com → Serveurs, 6 e-mails de stripe.com → Factures."
         );
         assert!(digest_text("fr", &[]).is_none());
         let many: Vec<Filed> = (0..8).map(|i| f(&format!("s{i}.example"), "archive", "", 8 - i)).collect();
@@ -1422,7 +1443,7 @@ mod tests {
         assert!(take_digest(&config, "coach", "fr", monday_early).is_none());
         let (id, text) = take_digest(&config, "coach", "fr", monday).unwrap();
         assert_eq!(id, monday.format("mail-rules-week:coach:%G-W%V").to_string());
-        assert_eq!(text, "Rangé cette semaine : 3 mails de hetzner.com → Serveurs.");
+        assert_eq!(text, "Rangé cette semaine : 3 e-mails de hetzner.com → Serveurs.");
         assert!(take_digest(&config, "coach", "fr", monday + chrono::Duration::hours(30)).is_none(), "once a week");
         // the next week: nothing filed since, nothing said
         assert!(take_digest(&config, "coach", "fr", monday + chrono::Duration::days(7)).is_none());

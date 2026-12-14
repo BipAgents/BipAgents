@@ -91,7 +91,20 @@ struct Checkpoint {
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     messages: HashMap<u64, u32>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
+    messages_since: HashMap<u64, f64>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
     headers: HashMap<u64, u32>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    headers_since: HashMap<u64, f64>,
+}
+
+// START_TRIES in a saved message counter means the notice was already
+// recorded. Keep the counter below that marker while waiting out an outage.
+// A legacy counter with no date starts its grace period on the next refusal.
+pub(crate) fn skip_refused(tries: &mut u32, first: f64, now: f64) -> bool {
+    let limit = if now - first >= BACKOFF_MAX { triggers::START_TRIES } else { triggers::START_TRIES - 1 };
+    *tries = tries.saturating_add(1).min(limit);
+    *tries == triggers::START_TRIES
 }
 
 fn load_cursors(config: &Config) -> HashMap<String, Checkpoint> {
@@ -307,9 +320,10 @@ fn filing_headers(
                 if !crate::threads::lab::automation::open(config) {
                     return Err("mail watch paused".into());
                 }
+                let now = py::time_time();
                 for uid in group {
-                    let tries = saved.headers.entry(*uid).or_default();
-                    *tries = tries.saturating_add(1);
+                    let first = *saved.headers_since.entry(*uid).or_insert(now);
+                    skip_refused(saved.headers.entry(*uid).or_default(), first, now);
                 }
                 if group.len() > 1 || saved.headers[&group[0]] < triggers::START_TRIES {
                     save_checkpoint(config, id, saved);
@@ -319,9 +333,7 @@ fn filing_headers(
             }
         }
     }
-    if !skipped.is_empty() {
-        crate::mail_rules::report_skipped(config, id, &skipped).map_err(|e| e.to_string())?;
-    }
+    crate::mail_rules::report_skipped(config, id, &skipped).map_err(|e| e.to_string())?;
     Ok(rows)
 }
 
@@ -387,7 +399,9 @@ fn session(shared: &crate::config::SharedConfig, id: &str, account: &Dict, stop:
             // has reached the watches but has not reached the filing step.
             let file_batch = !uids.is_empty() && crate::mail_rules::has_rules(config, id);
             saved.messages.retain(|uid, _| uids.contains(uid));
+            saved.messages_since.retain(|uid, _| uids.contains(uid));
             saved.headers.retain(|uid, _| uids.contains(uid));
+            saved.headers_since.retain(|uid, _| uids.contains(uid));
             for &uid in &uids {
                 if routines && saved.messages.get(&uid).copied().unwrap_or(0) < triggers::START_TRIES {
                     let result = read_one(&mut conn, id, uid, text);
@@ -398,25 +412,29 @@ fn session(shared: &crate::config::SharedConfig, id: &str, account: &Dict, stop:
                     match result {
                         Ok(event) => {
                             saved.messages.remove(&uid);
+                            saved.messages_since.remove(&uid);
                             if let Some(event) = event {
                                 offer_checked(&current, id, &event)?;
                             }
                         }
                         Err(FetchError::Transport(why)) => return Err(why),
                         Err(FetchError::Refused) => {
-                            let tries = saved.messages.entry(uid).or_default();
-                            *tries += 1;
-                            if *tries < triggers::START_TRIES {
+                            let now = py::time_time();
+                            let first = *saved.messages_since.entry(uid).or_insert(now);
+                            if !skip_refused(saved.messages.entry(uid).or_default(), first, now) {
                                 save_checkpoint(config, id, &saved);
                                 return Err("the message fetch was refused".into());
                             }
-                            triggers::report_skipped_mail(&current, id, uid)?;
+                            triggers::report_skipped_mail(&current, id, &format!("{validity}:{uid}"))?;
+                            // A later failure may replay the whole batch from the old UID.
+                            save_checkpoint(config, id, &saved);
                         }
                     }
                 }
                 if !file_batch && !crate::threads::lab::enabled() {
                     saved.at.last_uid = uid;
                     saved.messages.remove(&uid);
+                    saved.messages_since.remove(&uid);
                     save_checkpoint(config, id, &saved);
                 }
             }
@@ -431,7 +449,9 @@ fn session(shared: &crate::config::SharedConfig, id: &str, account: &Dict, stop:
                 }
                 saved.at.last_uid = last;
                 saved.messages.clear();
+                saved.messages_since.clear();
                 saved.headers.clear();
+                saved.headers_since.clear();
                 if file_batch && !crate::threads::lab::enabled() {
                     save_checkpoint(config, id, &saved);
                 }
@@ -859,6 +879,15 @@ mod tests {
         conn.logout().unwrap();
     }
 
+    #[test]
+    fn skipping_requires_both_three_refusals_and_fifteen_minutes() {
+        let mut tries = 0;
+        assert!(!skip_refused(&mut tries, 10.0, 10.0));
+        assert!(!skip_refused(&mut tries, 10.0, 910.0));
+        assert!(!skip_refused(&mut tries, 10.0, 909.99));
+        assert!(skip_refused(&mut tries, 10.0, 910.0));
+    }
+
     // Move just the persisted clock, so reconnects exercise the actual retry state.
     fn age_refusal(config: &Config, clock: &str, uid: &str) {
         let path = cursors_path(config);
@@ -939,13 +968,28 @@ mod tests {
     fn skipped_email_notices_use_plain_words_without_internal_numbers() {
         let (_dir, c, _plan, t) = crate::plans::watch_tests::accepted();
         inbox_rule(&c, &[987654]);
-        triggers::report_skipped_mail(&c, "a", 987654).unwrap();
+        // Retry the same notice after an interrupted cursor write.
+        for _ in 0..2 {
+            triggers::report_skipped_mail(&c, "a", "3:987654").unwrap();
+        }
+        assert_eq!(triggers::get(&c, &t.id).unwrap().runs.len(), 1);
         let rule = &crate::mail_rules::rules_of(&c, None)[0];
         let line = crate::mail_rules::view(&c, rule)["line"].as_str().unwrap().to_string();
         let run = triggers::get(&c, &t.id).unwrap().runs.remove(0);
         for text in [line, run.message] {
             assert!(text.to_lowercase().contains("e-mail"), "{text}");
             assert!(!text.contains("987654"), "{text}");
+        }
+    }
+
+    #[test]
+    fn all_skip_notices_are_short_and_use_the_same_noun() {
+        for lang in ["fr", "en", "de", "es"] {
+            for message in [triggers::skipped_notice(lang), crate::mail_rules::skipped_notice(lang, 1),
+                crate::mail_rules::skipped_notice(lang, 2)] {
+                assert!(message.to_lowercase().contains("e-mail"), "{message}");
+                assert!(message.chars().count() < 60 && !message.contains(|c: char| c.is_ascii_digit()), "{message}");
+            }
         }
     }
 

@@ -55,6 +55,8 @@ pub struct Cursor {
     pub seen: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     failed: BTreeMap<String, u32>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    failed_since: BTreeMap<String, f64>,
 }
 
 static FILE: Mutex<()> = Mutex::new(());
@@ -211,6 +213,7 @@ pub async fn look_at(config: &Config, account: AccountId) -> Result<usize, Strin
             .await.map_err(|err| err.to_string())??;
         if routines {
             cursor.failed.retain(|id, _| new.iter().any(|m| m["id"] == *id));
+            cursor.failed_since.retain(|id, _| cursor.failed.contains_key(id));
             for m in &new {
                 let id = text(m, "id");
                 if cursor.failed.get(&id).copied().unwrap_or(0) >= triggers::START_TRIES {
@@ -224,6 +227,7 @@ pub async fn look_at(config: &Config, account: AccountId) -> Result<usize, Strin
                 match result {
                     Ok(event) => {
                         cursor.failed.remove(&id);
+                        cursor.failed_since.remove(&id);
                         tokio::task::spawn_blocking(move || crate::triggers_mail::offer_checked(&c, &k, &event))
                             .await.map_err(|err| err.to_string())??;
                     }
@@ -232,14 +236,14 @@ pub async fn look_at(config: &Config, account: AccountId) -> Result<usize, Strin
                         return Err(outlook::words(&f));
                     }
                     Err(f) => {
+                        let now = crate::py::time_time();
+                        let first = *cursor.failed_since.entry(id.clone()).or_insert(now);
                         let tries = cursor.failed.entry(id.clone()).or_default();
-                        *tries += 1;
-                        if *tries < triggers::START_TRIES {
+                        if !crate::triggers_mail::skip_refused(tries, first, now) {
                             save(config, account, Some(&cursor));
                             return Err(outlook::words(&f));
                         }
-                        let number = outlook::short_id(config, account, &id);
-                        tokio::task::spawn_blocking(move || triggers::report_skipped_mail(&c, &k, number))
+                        tokio::task::spawn_blocking(move || triggers::report_skipped_mail(&c, &k, &id))
                             .await.map_err(|err| err.to_string())??;
                         save(config, account, Some(&cursor));
                     }
@@ -248,6 +252,7 @@ pub async fn look_at(config: &Config, account: AccountId) -> Result<usize, Strin
         }
     }
     cursor.failed.clear();
+    cursor.failed_since.clear();
     // where it is left: the newest stamp read, the ids of the last minutes
     if let Some(newest) = items.iter().map(|m| text(m, "receivedDateTime")).max() {
         if newest > cursor.after {
