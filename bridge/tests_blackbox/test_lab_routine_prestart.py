@@ -21,7 +21,7 @@ def prepare(bridges, fake, case):
     pilot(b)
     if case == "invalid-input":
         root = b.get("/v1/threads/main", headers=AUTH, params={"agent": "wellness"}).json()["id"]
-        assert send(b, root, "warm-up", "Bonjour").status_code == 200
+        assert send(b, root, "warm-up1", "Bonjour").status_code == 200
         idle(b, root)
     response = b.post("/v1/agents/wellness/routines", headers=AUTH,
                       json={"name": "Bilan", "schedule": "every 2h", "prompt": "Bilan 749."})
