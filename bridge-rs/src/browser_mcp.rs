@@ -4318,6 +4318,7 @@ impl Proxy {
                 const labelsOf = e => {{ \
                   const out = []; \
                   const push = v => {{ const n = norm(v); if (n) out.push(n); }}; \
+                  if (e.matches('[role=option]')) push((e.innerText || '').split('\\n')[0]); \
                   push(e.innerText); push(e.value); push(e.getAttribute('aria-label')); push(e.getAttribute('title')); \
                   const img = e.querySelector && e.querySelector('img[alt]'); if (img) push(img.getAttribute('alt')); \
                   return out; \

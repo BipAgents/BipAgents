@@ -377,6 +377,7 @@ pub fn build_prompt(
              inputs with fields and use then_click for a known button. For several steps use ONE click_element \
              call with actions, e.g. [{\"action\":\"type\",\"selector\":\"#city\",\"text\":\"Paris\"},\
              {\"action\":\"click\",\"text_match\":\"Paris\"}]. It waits for suggestions and stops on a miss. \
+             For a whole city choose the city entry to include all stops. \
              Check the requested date, time and total before you report success. A separate fetch cannot see the cart."
                 .to_owned(),
         );
