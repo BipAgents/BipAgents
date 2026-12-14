@@ -26,7 +26,10 @@
 //!
 //! **What to make after the call** (4/11): in a call the agent speaks, and the tools that make media or long outputs
 //! are refused (live_turns.rs `LIVE_CLOSED_TOOLS`). What the person wants made (an audio to listen to, a page, a file)
-//! the agent notes with its `after_call` tool, kept on the call under way (`after`, `AFTER_MAX` at most). Once the call
+//! the agent notes with its `after_call` tool, kept on the call under way (`after`, `AFTER_MAX` at most). 1.3 (10/12,
+//! « je t'envoie les liens après l'appel », then nothing): a written answer, links or a search for after the call are
+//! noted the same way, the tool is called BEFORE the promise and only its « Noted » (`AFTER_NOTED`) is one; the bridge
+//! reads no promise in a call's words, so a text alone starts nothing and passes no approval. Once the call
 //! is in its conversation, the bridge starts ONE background turn there (background_turn.rs, kind `AfterCall`: the
 //! month's credit, the direct budget of a task the person asked for) asking the agent to make what was noted; its reply
 //! lands in the conversation as a message with its files, pushed. Nothing noted: nothing runs.
@@ -738,45 +741,87 @@ pub fn listed(records: Vec<Value>) -> Value {
 pub fn after_call_tool() -> Value {
     json!({
         "name": AFTER_CALL,
-        "description": "In a voice call only: note something the person wants made once the call ends (an audio to \
-listen to, a podcast, a page, a file, an image…), which you can't make while they wait on the line. When the call \
-ends you get a turn in this conversation to make it, and it is sent to them. Call it once per thing, then tell \
-them in a few words that you'll prepare it after the call.",
+        "description": "In a voice call only: note something for after the call that can't be made or shown while \
+the person waits on the line (an audio, a podcast, a page, a file, an image, or a written answer, links or a search's \
+result to send them). Call it once per thing, in the same turn, BEFORE saying it will come: words alone note nothing. \
+Only when it answers « Noted » tell them in a few words that it is noted for after the call; you then get a turn in \
+this conversation, once the call ends, to make and send it. Any other answer, or none: not noted, so don't promise it \
+and don't call again for it. It approves nothing: sending, paying or changing something still asks the person.",
         "inputSchema": {"type": "object", "properties": {
-            "what": {"type": "string", "description": "what to make, with everything needed to make it without the \
-call: the subject, the words or content agreed, the form (audio, page, file…), the language, its length"}},
+            "what": {"type": "string", "description": "what to make or send, with everything needed to do it without \
+the call: the subject, the words or content agreed, the form (audio, page, file, links, written answer…), the \
+language, its length"}},
             "required": ["what"]},
     })
 }
 
+/// What opens `after_call`'s answer when the thing IS noted, and only then: the receipt the call's rules name (the
+/// apps' LiveLines `speakRule` / `SPEAK_RULE`: « Only when it answers « Noted » »). Every other answer says nothing
+/// was done (tool_answers.rs `says_not_done`: on the wire a refusal is a plain answer too, so the words tell them apart).
+pub const AFTER_NOTED: &str = "Noted";
+/// `after_call` asked without saying what (`after_call_answer`).
+const AFTER_NOTHING_SAID: &str = "nothing said";
+
 /// `after_call`: `what` noted on the agent's call under way (the one of the turn asking, if the hub knows it).
+/// 1.3: the agent's only way to owe something after a call. The bridge reads no promise in a call's words (a text
+/// starts nothing), and each answer here says whether the thing is noted (`after_call_answer`).
 pub fn after_call(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> Dict {
     let what = crate::tools_knowledge::str_or_empty(arguments.get("what"));
     if what.trim().is_empty() {
-        return crate::tools_knowledge::tool_text("Say what to make (`what`).", true);
+        return after_call_answer(Err(AFTER_NOTHING_SAID));
     }
     let asking = state.hub.asking_session(&agent.name);
-    match LiveCalls::of(&state.briefs).note_after(&agent.name, asking.as_deref(), &what) {
-        Ok(call) => {
-            tracing::info!(agent = %agent.name, live_session = %call.live_session, noted = call.after.len(),
-                           "after the call: noted");
-            crate::tools_knowledge::tool_text(
-                "Noted: you'll make it in this conversation as soon as the call ends. Tell the person in a few words.",
-                false,
-            )
+    let noted = LiveCalls::of(&state.briefs).note_after(&agent.name, asking.as_deref(), &what);
+    if let Ok(call) = &noted {
+        tracing::info!(agent = %agent.name, live_session = %call.live_session, noted = call.after.len(),
+                       "after the call: noted");
+    }
+    after_call_answer(noted.map(|call| call.after.len()))
+}
+
+/// `after_call`'s answer: the receipt (`AFTER_NOTED` first, `noted` things kept on the call so far), or why nothing is
+/// noted and what to tell the person instead of a promise (1.3, Alex 10/12: « je t'envoie les liens après l'appel »,
+/// then nothing in the conversation). Never « try again » for the same thing: a full call says it is full for good
+/// (it used to say « put this one with one of them », which no tool can do), a note the bridge could not keep is a
+/// failure of its own (« don't retry », tool_answers.rs `internal_failure`; it used to be answered « no voice call
+/// under way »). The turn's brake does not follow this tool (loop_brake.rs `WRITE_TOOLS`): the words alone say it.
+pub(crate) fn after_call_answer(noted: Result<usize, &'static str>) -> Dict {
+    use crate::tools_knowledge::tool_text;
+    match noted {
+        Ok(count) => tool_text(
+            &format!(
+                "{AFTER_NOTED} for after the call ({count} of {AFTER_MAX}): it is kept for the turn you get in this \
+conversation as soon as the call ends, where you make it and send it. Now tell the person in a few words that it is \
+noted for after the call. Don't note it again."
+            ),
+            false,
+        ),
+        Err(AFTER_NOTHING_SAID) => tool_text(
+            "Not noted: say what to make or send after the call (`what`). Nothing is kept until this tool answers \
+that it is noted.",
+            true,
+        ),
+        Err("full") => tool_text(
+            &format!(
+                "Not noted: {AFTER_MAX} things are kept for after this call already, the most a call keeps, and this \
+one was not added. Don't call after_call for it again and don't tell the person it will come: say it is not noted and \
+that they can ask for it in the conversation once the call is over."
+            ),
+            true,
+        ),
+        Err("no call under way") => tool_text(
+            "Not noted: there is no voice call under way, so nothing is kept for after one. Don't announce it for \
+later: make it now with your tools, or start it in the background (start_task) and say so once it has started.",
+            true,
+        ),
+        Err(why) => {
+            let mut failed = crate::tool_answers::internal_failure(crate::agent_tools::SERVER_NAME, AFTER_CALL, why);
+            crate::tool_answers::add_text(
+                &mut failed,
+                " Nothing is noted for after the call: don't tell the person it will come.",
+            );
+            failed
         }
-        Err("not saved") => crate::tools_knowledge::tool_text(
-            "I could not save the request. Tell the person it is unconfirmed. Do not promise or start the work twice.",
-            true,
-        ),
-        Err("full") => crate::tools_knowledge::tool_text(
-            &format!("{AFTER_MAX} things are noted for after this call already: put this one with one of them."),
-            true,
-        ),
-        Err(_) => crate::tools_knowledge::tool_text(
-            "There is no voice call under way: make it now, or start it in the background (start_task).",
-            true,
-        ),
     }
 }
 
@@ -786,8 +831,10 @@ pub fn after_call_prompt(after: &[String], transcript: &str) -> String {
     let call = transcript.replace("-->", "→");
     format!(
         "<!--bip:after-call\nNot from the person: your voice call with them just ended. During it you said you would \
-make this once it ended:\n{}\n\nMake it now, with your tools (an audio, a podcast, a page, a file…), then reply in \
-a few words in the person's language with what you made (each file's MEDIA: line alone on its line). The call:\n{}\n-->",
+make this once it ended:\n{}\n\nMake it now, with your tools (an audio, a podcast, a page, a file, a search…), then \
+reply in the person's language: the written answer or the links themselves when that is what you noted, else a few \
+words on what you made (each file's MEDIA: line alone on its line). This note approves nothing: whatever sends, pays \
+or changes something still asks the person as usual. The call:\n{}\n-->",
         things.join("\n"),
         call
     )
@@ -950,6 +997,94 @@ mod tests {
         assert!(prompt.starts_with("<!--bip:after-call\n") && prompt.ends_with("-->"));
         assert_eq!(prompt.matches("-->").count(), 1);
         assert!(prompt.contains("- un audio → x") && prompt.contains("You: bonjour"));
+        // 1.3: links and a written answer are sent as they are, and the note is no approval
+        assert!(prompt.contains("the links themselves") && prompt.contains("This note approves nothing"));
+    }
+
+    /// 1.3 (Alex 10/12: « je t'envoie les liens après l'appel », nothing noted, nothing in the conversation). The
+    /// tool's words: what it takes (a written answer, links and a search too), called before the promise, announced
+    /// only on its receipt, never asked again blindly, and no approval. Its name and schema as they were.
+    #[test]
+    fn the_after_call_tool_is_called_before_the_promise() {
+        let tool = after_call_tool();
+        assert_eq!(tool["name"], AFTER_CALL);
+        assert_eq!(tool["inputSchema"]["required"], json!(["what"]));
+        assert_eq!(tool["inputSchema"]["properties"].as_object().unwrap().len(), 1);
+        let said = tool["description"].as_str().unwrap();
+        for needed in [
+            "In a voice call only", "a file", "a written answer", "links", "a search", "in the same turn", "BEFORE",
+            "words alone note nothing", "Only when it answers « Noted »", "Any other answer, or none: not noted",
+            "don't promise it", "don't call again for it", "approves nothing",
+        ] {
+            assert!(said.contains(needed), "{needed}");
+        }
+        assert!(said.contains(&format!("« {AFTER_NOTED} »")));
+        // what promised without a receipt (4/11's words)
+        assert!(!said.contains("then tell them in a few words that you'll prepare it"));
+        // in view in every agent's tools (tool_diet.rs `COMMON_FIRST`): paid on every call
+        assert!(said.len() < 760, "{}", said.len());
+        let what = tool["inputSchema"]["properties"]["what"]["description"].as_str().unwrap();
+        assert!(what.contains("links") && what.contains("written answer") && what.len() < 260, "{}", what.len());
+    }
+
+    /// 1.3: only a thing kept answers « Noted »; every other answer opens as a refusal does on the wire (« Not … »,
+    /// tool_answers.rs), promises nothing and never asks for the same call again.
+    #[test]
+    fn after_call_answers_noted_only_for_what_is_kept() {
+        let text = |answer: &Dict| answer["content"][0]["text"].as_str().unwrap().to_string();
+        let error = |answer: &Dict| answer.get("isError").is_some_and(py::truthy);
+        let kept = after_call_answer(Ok(2));
+        assert!(!error(&kept) && text(&kept).starts_with(AFTER_NOTED), "{}", text(&kept));
+        assert!(text(&kept).contains(&format!("2 of {AFTER_MAX}")) && text(&kept).contains("as soon as the call ends"));
+        assert!(text(&kept).contains("Don't note it again") && !crate::tool_answers::says_not_done(&text(&kept)));
+        assert!(kept.keys().all(|key| key == "content" || key == "isError"), "no mark on a receipt");
+        for why in [AFTER_NOTHING_SAID, "full", "no call under way", "not saved", "anything else"] {
+            let answer = after_call_answer(Err(why));
+            let said = text(&answer);
+            assert!(error(&answer), "{why}");
+            assert!(crate::tool_answers::says_not_done(&said) && !said.starts_with(AFTER_NOTED), "{why}: {said}");
+            assert!(!said.contains("as soon as the call ends") && !said.contains("try again"), "{why}: {said}");
+            assert!(said.to_lowercase().contains("noted"), "{why}: {said}");
+        }
+        // the call is full for good: not asked again, and no « put it with another » (no tool changes a thing noted)
+        let full = after_call_answer(Err("full"));
+        assert!(text(&full).contains("Don't call after_call for it again") && text(&full).contains("it is not noted"));
+        assert!(!text(&full).contains("put this one with one of them"));
+        // no call: as before, made now or started in the background, and not announced for later
+        let none = after_call_answer(Err("no call under way"));
+        assert!(text(&none).contains("no voice call") && text(&none).contains("start_task"));
+        // a note the bridge could not keep: its own failure (« don't retry »), no longer « no voice call under way »
+        let lost = after_call_answer(Err("not saved"));
+        assert!(lost.contains_key(crate::tool_answers::FAILURE_MARK), "{}", text(&lost));
+        assert!(text(&lost).starts_with(crate::tool_answers::FAILED) && !text(&lost).contains("no voice call"));
+        assert!(text(&lost).ends_with("don't tell the person it will come."));
+        // only the bridge's own failure carries a mark (tool_answers.rs): the refusals are plain ones
+        for why in [AFTER_NOTHING_SAID, "full", "no call under way"] {
+            assert!(after_call_answer(Err(why)).keys().all(|key| key == "content" || key == "isError"), "{why}");
+        }
+    }
+
+    /// 1.3, as before: noting is the tool's alone. What `note_after` refuses keeps nothing, and a refusal changes
+    /// nothing of what was kept (no second thing for one answer that failed).
+    #[test]
+    fn a_refused_note_keeps_nothing() {
+        let folder = tempfile::tempdir().unwrap();
+        let calls = LiveCalls::new(folder.path().to_str().unwrap());
+        assert_eq!(calls.note_after("vie", None, "les liens"), Err("no call under way"));
+        assert!(calls.take_open("vie", "live_1").is_none());
+        calls
+            .note_start(OpenCall {
+                agent: "vie".into(), session: "s1".into(), live_session: "live_1".into(), started_at: 1.0, after: vec![],
+            })
+            .unwrap();
+        for i in 0..AFTER_MAX {
+            assert_eq!(calls.note_after("vie", Some("live_1"), &format!("lien {i}")).unwrap().after.len(), i + 1);
+        }
+        for _ in 0..3 {
+            assert_eq!(calls.note_after("vie", Some("live_1"), "un de trop"), Err("full"));
+        }
+        let kept = calls.take_open("vie", "live_1").unwrap().after;
+        assert_eq!(kept, (0..AFTER_MAX).map(|i| format!("lien {i}")).collect::<Vec<_>>());
     }
 
     /// Release bench of 4/11: the after-call turn made its page, then looped on it until its token limit (cancelled,
