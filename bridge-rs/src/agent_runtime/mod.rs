@@ -16,6 +16,7 @@ pub mod profile;
 pub mod prompt;
 pub mod provider_auth;
 pub mod sandbox_exec;
+mod sandbox_home;
 mod skill_files;
 pub mod state_db;
 pub mod tools;

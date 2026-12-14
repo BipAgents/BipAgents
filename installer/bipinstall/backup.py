@@ -489,11 +489,13 @@ def stat_walk(inv, root: Path, rules: bool = True) -> Iterator[Tuple[str, str, o
             except OSError:
                 pass
             continue
+        # Sandbox inventory also checks task names, file types and links.
+        in_sandbox = "/sandboxes/" in folder + "/"
         with listing:
             for entry in listing:
                 name = entry.name
                 checked = name[:-4] if name.endswith("-wal") else name
-                if rules and maybe(checked) and inv.skipped(Path(folder) / checked):
+                if rules and (in_sandbox or maybe(checked)) and inv.skipped(Path(folder) / checked):
                     continue
                 try:
                     if entry.is_dir(follow_symlinks=False):

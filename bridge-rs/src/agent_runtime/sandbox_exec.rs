@@ -570,7 +570,7 @@ fn workspace_contains_mount(workspace: &Path, mounts: &[u8]) -> bool {
 /// :Z changes inodes recursively. A file with an additional name outside this
 /// tree would change there too. Count just multiply linked files, allowing
 /// copies linked entirely inside the workspace. Never follow symbolic links.
-fn check_workspace_tree(workspace: &Path) -> std::io::Result<()> {
+pub(super) fn check_workspace_tree(workspace: &Path) -> std::io::Result<()> {
     use crate::beneath::{Dir, Kind, MAX_DEPTH};
     use std::{collections::HashMap, io};
     fn visit(dir: &Dir, dev: u64, depth: usize, links: &mut HashMap<(u64, u64), u64>) -> io::Result<()> {
@@ -591,7 +591,7 @@ fn check_workspace_tree(workspace: &Path) -> std::io::Result<()> {
         Ok(())
     }
     let dir = Dir::open_exact(workspace)?;
-    if workspace_contains_mount(&dir.real_path()?, &std::fs::read("/proc/self/mountinfo")?) {
+    if cfg!(target_os = "linux") && workspace_contains_mount(&dir.real_path()?, &std::fs::read("/proc/self/mountinfo")?) {
         return Err(io::Error::other("mount in workspace"));
     }
     let mut links = HashMap::new();
@@ -632,11 +632,22 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
         None if selinux => r#" (not (index .Config.Labels "bipagents.workspace"))"#.to_owned(),
         None => String::new(),
     };
+    let home = if cfg!(target_os = "linux") {
+        super::sandbox_home::prepare(config, profile).map_err(|e| format!("terminal: invalid sandbox home: {e}"))?
+    } else {
+        None
+    };
+    // Never delete an older Rust container to add a mount. Its writable layer
+    // might hold the only copy of a file under /root. Preserve it for recovery.
+    let same_home = match &home {
+        Some(h) => format!(r#"(and .Config.Labels (eq (index .Config.Labels "bipagents.home") "{}"))"#, h.identity),
+        None => r#"(not (and .Config.Labels (index .Config.Labels "bipagents.home")))"#.to_owned(),
+    };
     // A legacy Docker container can have no label map at all.
     let format = concat!(
-        r#"{{if and .Config.Labels (eq (index .Config.Labels "bipagents.skills") "VERSION")CHECK}}"#,
+        r#"{{if not HOME}}home-conflict{{else if and .Config.Labels (eq (index .Config.Labels "bipagents.skills") "VERSION")CHECK}}"#,
         "{{.State.Status}}{{else}}stale{{end}} {{.ID}}"
-    ).replace("VERSION", &version).replace("CHECK", &check);
+    ).replace("HOME", &same_home).replace("VERSION", &version).replace("CHECK", &check);
     let format = if is_docker(bin) { format.replace(".ID", ".Id") } else { format };
     let inspect = tokio::time::timeout(
         Duration::from_secs(5),
@@ -651,6 +662,9 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
     if inspect.status.success() {
         let text = String::from_utf8_lossy(&inspect.stdout);
         let (state, id) = text.trim().split_once(' ').ok_or("terminal: invalid sandbox status")?;
+        if state == "home-conflict" {
+            return Err("terminal: previous sandbox preserved. Recover its /root before replacing the container.".into());
+        }
         if state == "running" {
             return Ok(id.to_owned());
         }
@@ -717,6 +731,12 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
     }
     if profile.outbox_alias() {
         start.args(["-v", &format!("{}:/envoi:{workspace_access}", profile.terminal.cwd.display())]);
+    }
+    if let Some(home) = home {
+        let identity = format!("bipagents.home={}", home.identity);
+        let volume = tokio::task::spawn_blocking(move || home.mount(selinux)).await
+            .map_err(|e| e.to_string())?.map_err(|e| format!("terminal: unsafe sandbox home: {e}"))?;
+        start.args(["--label", &identity, "-v", &volume]);
     }
     start.args(["-w", "/workspace"]);
     let target = super::skill_files::MOUNT;
