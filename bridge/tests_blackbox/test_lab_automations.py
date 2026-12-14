@@ -1,4 +1,5 @@
 """HTTP neighbours of the native RV13 probes. Real clocks and isolated local fakes."""
+from contextlib import closing
 import json
 import time
 
@@ -12,7 +13,7 @@ from test_rust_agent_122_parity import MockOpenAI, _setup_rust_bridge
 
 
 def phase(bridge, value):
-    with bridge.db() as db:
+    with closing(bridge.db()) as db, db:
         assert db.execute("UPDATE lab_migration SET phase=? WHERE singleton=1", (value,)).rowcount == 1
 
 
@@ -79,7 +80,7 @@ def test_link_maintenance_requires_an_explicit_retry(bridges, fakes):
         return stat.st_ino, stat.st_mtime_ns, queue.read_bytes()
 
     def marker():
-        with b.db() as db:
+        with closing(b.db()) as db, db:
             return db.execute("SELECT phase,generation,dirty FROM lab_migration").fetchone()
 
     before, frozen = queue_state(), marker()
@@ -223,7 +224,7 @@ def test_long_pause_keeps_explicit_silence(bridges, paused, retry):
         time.sleep(22)
         request, = requests
         assert any(t["function"]["name"] == "finish_silently" for t in request["tools"])
-        with b.db() as db:
+        with closing(b.db()) as db, db:
             assert not db.execute("SELECT * FROM outbox").fetchall()
             assert not db.execute("SELECT * FROM lab_deliveries").fetchall()
         assert not journal(b)

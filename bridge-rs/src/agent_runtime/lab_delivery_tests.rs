@@ -1287,7 +1287,7 @@ async fn lab_delivery_trigger_alert_waits_for_readable_registry() {
     use crate::{background_turn::{lab_delivery::resume, Delivery}, outbox::OutboxService, triggers, tts::TtsService};
     use std::fs;
     assert_eq!(std::env::var("BIPAGENTS_LAB_REFONTE").as_deref(), Ok("1"));
-    for case in ["allowed", "deleted", "disabled", "owner", "awaiting", "expired", "mailbox", "reassigned", "return_after_share_outage"] {
+    for case in ["allowed", "deleted", "disabled", "owner", "awaiting", "expired", "mailbox", "missing_registry", "reassigned", "return_after_share_outage"] {
         let place = ReplyPlace::new().await;
         place.config.update(|cfg| cfg.outbox.audio_max_chars = 0);
         let (mut pipe, store, _threads) = place.delivery().await;
@@ -1360,7 +1360,7 @@ async fn lab_delivery_trigger_alert_waits_for_readable_registry() {
             "disabled" => t["enabled"] = json!(false),
             "awaiting" => t["card"] = json!({"id":"approval"}),
             "expired" => t["ends"] = json!(1.0),
-            "mailbox" => {
+            "mailbox" | "missing_registry" => {
                 t["kind"] = json!("mail");
                 t["mail"] = json!({"account":"absent"});
             }
@@ -1404,14 +1404,25 @@ async fn lab_delivery_trigger_alert_waits_for_readable_registry() {
         let (a, b) = tokio::join!(resume(&pipe, &place.agent), resume(&pipe, &place.agent));
         a.unwrap();
         b.unwrap();
-        if matches!(case, "reassigned" | "return_after_share_outage") {
+        if matches!(case, "mailbox" | "missing_registry") {
+            // Missing mailbox registry: neither recovery may claim or discard the alert.
+            assert_eq!(store.run(receipt, vec![]).await.unwrap(), expected, "{case}");
+            if case == "mailbox" {
+                // A readable registry with no matching grant is a definitive refusal.
+                grant(true);
+                assert!(triggers::reads_mailbox(&cfg, "bip", "a"));
+                assert!(!triggers::reads_mailbox(&cfg, "bip", "absent"));
+                resume(&pipe, &place.agent).await.unwrap();
+            }
+        }
+        if matches!(case, "mailbox" | "reassigned" | "return_after_share_outage") {
             let after = store.run(receipt, vec![]).await.unwrap();
             assert_eq!(after[0]["push"], "skipped:invalid");
             assert_eq!(after[0]["claimed"], 0);
         }
         fs::write(&path, saved).unwrap();
         resume(&pipe, &place.agent).await.unwrap();
-        let allowed = case == "allowed";
+        let allowed = matches!(case, "allowed" | "missing_registry");
         expected[0].insert("push".into(), json!(if allowed { "skipped:no_device" } else { "skipped:invalid" }));
         expected[0].insert("claimed".into(), json!(usize::from(allowed)));
         assert_eq!(store.run(receipt, vec![]).await.unwrap(), expected, "{case}");

@@ -1,4 +1,5 @@
 """One recent occurrence per recurring routine after downtime, across restarts."""
+from contextlib import closing
 import json
 import threading
 import time
@@ -44,7 +45,7 @@ def test_latest_only(bridges, case):
             return [r for r in json.loads(path.read_text())["routines"] if r["id"] in ids]
 
         def reports():
-            with b.db() as db:
+            with closing(b.db()) as db:
                 return sorted(row[0] for row in db.execute("SELECT ntfy_id FROM outbox"))
 
         book = json.loads(path.read_text())
