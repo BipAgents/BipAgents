@@ -95,8 +95,12 @@ HERMES_SET_ASIDE = (".vault-disk-", ".vault-link-")
 SEALED_MARKS = ("keys.sealed.json", ".keys-migration/journal.json")
 # The bridge's spare agents (bridge-rs/src/agent_pool.rs POOL_FILE), next to bridge.toml.
 SPARES_FILE = "spare-agents.json"
+# Folders whose files are a person's or an agent's own, never settings (settings_files), whatever their suffix. Among
+# them the pool of the files sent to a shared agent, the family's included (bridge-rs/src/shared_files.rs,
+# <data>/shared-files/<agent>/: a relative's document, written again by a restore or a move when it held this
+# account's path or a local port, before 14/12). Its list beside it, <data>/shared-files.json, is a setting still.
 NOT_SETTINGS = {"profile", "uploads", "media", "audio", "agent-audio", "image_store", "image_cache", "audio_cache",
-                "shares", "sessions", "output", "skills", "memories"}
+                "shares", "shared-files", "sessions", "output", "skills", "memories"}
 
 
 def say(text: str = "") -> None:
