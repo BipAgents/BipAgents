@@ -236,6 +236,28 @@ async fn outbox_and_cron_jobs() {
     }
 }
 
+#[tokio::test]
+async fn cron_notify_is_scoped_to_the_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut dict = config_dict(dir.path(), &Urls::default());
+    let other = dict["agents"]["Wellness"].clone();
+    dict["agents"]["Coach"] = other;
+    let app = TestApp::new(bipbridge::config::parse_config(&dict, None).unwrap());
+    let config = app.app.state.config();
+    let (k, v) = auth();
+    let h = [(k, v.as_str())];
+    let id = bipbridge::routines::create(&config, "wellness", "Matin", "0 7 * * *", "Le point du matin", None, bipbridge::routines::Maker::Person { muted: false }).unwrap().id;
+    let path = std::path::Path::new(&config.data_dir()).join("routines.json");
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(app.get("/v1/cron-jobs?agent=coach", &h).await.status, StatusCode::OK);
+    let route = format!("/v1/cron-jobs/coach/{id}");
+    for body in [json!({"notify": false}), json!({"notify": "yes"})] {
+        let resp = app.send_json("PUT", &route, &h, &body).await;
+        assert_eq!((resp.status, resp.json()), (StatusCode::NOT_FOUND, json!({"detail": "unknown job"})));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}
+
 async fn fake_hermes() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let log = seen.clone();
