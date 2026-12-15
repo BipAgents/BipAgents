@@ -36,7 +36,8 @@ BRIDGE_ARGS = ("--start-maximized;--no-first-run;--no-default-browser-check;--di
                "--ignore-gpu-blocklist;--test-type;--hide-crash-restore-bubble;--disable-back-forward-cache;"
                "--accept-lang=fr-FR,fr;--force-webrtc-ip-handling-policy=disable_non_proxied_udp;"
                "--disable-features=IsolateOrigins,site-per-process,OptimizationGuideModelDownloading,"
-               "OptimizationHintsFetching,OptimizationTargetPrediction,OptimizationHints")
+               "OptimizationHintsFetching,OptimizationTargetPrediction,OptimizationHints;"
+               "--disable-gpu-compositing")
 
 
 def read(name: str) -> str:
@@ -411,7 +412,9 @@ def no_popup_page(container: str, started: str) -> None:
     time.sleep(2)   # the popup page, when there is one, comes a moment after the first tab
     # Chrome reads only the last --disable-features: ours, whatever a distribution's wrapper puts first (Fedora's
     # chromium-browser on ARM puts its own).
-    switches = [a for a in chrome_command_line(container) if a.startswith("--disable-features=")]
+    command = chrome_command_line(container)
+    assert command.count("--disable-gpu-compositing") == 1 and "--disable-gpu" not in command, started
+    switches = [a for a in command if a.startswith("--disable-features=")]
     assert switches, started
     last = set(switches[-1].split("=", 1)[1].split(","))
     assert {"WebUIOmniboxPopup", "WebUIOmniboxAimPopup", "OptimizationHints", "IsolateOrigins"} <= last, (
