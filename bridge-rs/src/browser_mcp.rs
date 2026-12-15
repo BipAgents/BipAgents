@@ -2567,11 +2567,8 @@ fn actions_schema() -> Value {
 
 /// How much of a page's readable text one `get_page_content` gives (about 4,000 tokens): the rest by slices.
 pub const READABLE_CHARS: usize = 15_000;
-/// After a click, how long with no new document before it is taken as one that loads no page (the real server's way
-/// waited 400 ms). A click or a form sent starts a page that the old one still shows (`readyState` « complete ») until
-/// the site answers: under 0.18 s (the combination's), a checkout step answered in 300 ms came back as « the page stayed
-/// » with the old page's text (review 08/12).
-const AFTER_CLICK_QUIET: f64 = 0.4;
+/// After a click, how long with no DOM change or gesture-triggered request before treating it as non-navigating.
+const AFTER_CLICK_QUIET: f64 = 0.25;
 /// A short introduction alongside the current controls, prices and alerts.
 pub const NAVIGATE_READABLE_CHARS: usize = 1_000;
 /// Readable text budget per page when `navigate` returns 2 pages in one call via `then_click` before the final controls.
@@ -3570,11 +3567,79 @@ struct BrowserTab {
     url: Arc<Mutex<String>>,
 }
 
+struct CallCdp {
+    cdp: crate::card_fill::Cdp,
+    tab: String,
+    session: String,
+    frame: String,
+    loader: String,
+    guard_ctx: i64,
+    child_sessions: Vec<String>,
+}
+
+struct CloseCallCdp<'a>(&'a Proxy);
+
+impl Drop for CloseCallCdp<'_> {
+    fn drop(&mut self) {
+        self.0.call_cdp.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
+#[derive(Default)]
+struct CallTimings {
+    pre_check: u64,
+    chrome: u64,
+    cookie_pre: u64,
+    conceal_pre: u64,
+    guard: u64,
+    before: u64,
+    action: u64,
+    settle: u64,
+    conceal_post: u64,
+    after: u64,
+    cookie_post: u64,
+    state: u64,
+    probe: u64,
+}
+
+impl CallTimings {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn summary(&self, tool: &str, total_ms: u64) -> String {
+        format!(
+            "timing {tool}: total={total_ms}ms pre={}ms chrome={}ms ck1={}ms ccl1={}ms grd={}ms bef={}ms act={}ms stl={}ms ccl2={}ms aft={}ms ck2={}ms st={}ms prb={}ms",
+            self.pre_check,
+            self.chrome,
+            self.cookie_pre,
+            self.conceal_pre,
+            self.guard,
+            self.before,
+            self.action,
+            self.settle,
+            self.conceal_post,
+            self.after,
+            self.cookie_post,
+            self.state,
+            self.probe,
+        )
+    }
+}
+
+fn elapsed_ms(since: std::time::Instant) -> u64 {
+    since.elapsed().as_millis() as u64
+}
+
 pub struct Proxy {
     foreground_tab: Arc<BrowserTab>,
     tabs: Arc<Mutex<HashMap<String, Arc<BrowserTab>>>>,
     workers: Mutex<HashMap<String, Arc<Proxy>>>,
     pin_target: Option<String>,
+    /// Single DevTools session reused across all guards and actions of one in-flight call (closed on call exit).
+    call_cdp: Mutex<Option<CallCdp>>,
+    /// Per-phase millisecond timings for the current call (logged at completion).
+    call_timings: Mutex<CallTimings>,
     pub config: Dict,
     pub idle: f64,
     /// Seconds after the end of the run that used it (the `ended` file, beside `busy` unless set); 0: never sooner.
@@ -3687,6 +3752,8 @@ impl Proxy {
             tabs: Arc::default(),
             workers: Mutex::default(),
             pin_target: None,
+            call_cdp: Mutex::new(None),
+            call_timings: Mutex::new(CallTimings::default()),
             config,
             idle,
             after_run,
@@ -3935,6 +4002,237 @@ impl Proxy {
         }
     }
 
+    fn add_timing(&self, f: impl FnOnce(&mut CallTimings)) {
+        f(&mut self.call_timings.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    fn release_call_cdp(&self, slot: CallCdp) {
+        if !self.host_held() {
+            *self.call_cdp.lock().unwrap_or_else(|e| e.into_inner()) = Some(slot);
+        }
+    }
+
+    /// Acquire the single per-call CDP session (reusing the open WebSocket + isolated world across all
+    /// guards, actions and post-checks of this call, and reconnecting cleanly if closed or switched).
+    async fn acquire_call_cdp(&self, instance: &str) -> Option<CallCdp> {
+        if self.host_held() {
+            self.call_cdp.lock().unwrap_or_else(|e| e.into_inner()).take();
+            return None;
+        }
+        let wanted = self.pin_target.clone().or_else(|| {
+            self.tab_seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .filter(|(of, _)| of == instance)
+                .map(|(_, t)| t.clone())
+        });
+        let existing = self.call_cdp.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut existing) = existing {
+            let tab_matches = match &wanted {
+                Some(t) => existing.tab == *t,
+                None => {
+                    // tab_seen was cleared (e.g. after loads_a_page): verify on the open socket without a new WS.
+                    if let Ok(tabs) = crate::card_fill::tab_targets(&mut existing.cdp).await {
+                        if tabs.len() == 1 && tabs[0] == existing.tab {
+                            *self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some((instance.to_string(), existing.tab.clone()));
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+            };
+            if tab_matches {
+                return Some(existing);
+            }
+            // Tab changed: keep the same WebSocket if still alive and attach to the new tab!
+            if let Some(new_tab) = match &wanted {
+                Some(t) => Some(t.clone()),
+                None => self.active_tab_on(&mut existing.cdp, instance).await,
+            } {
+                if let Some(attached) = Self::attach_session_on(existing.cdp, new_tab).await {
+                    return Some(attached);
+                }
+            }
+        }
+        let mut cdp = self.cdp_connect().await?;
+        let tab = match wanted {
+            Some(t) => t,
+            None => self.active_tab_on(&mut cdp, instance).await?,
+        };
+        *self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()) = Some((instance.to_string(), tab.clone()));
+        Self::attach_session_on(cdp, tab).await
+    }
+
+    async fn active_tab_on(&self, cdp: &mut crate::card_fill::Cdp, instance: &str) -> Option<String> {
+        if let Some(id) = &self.pin_target {
+            return Some(id.clone());
+        }
+        let tabs = crate::card_fill::tab_targets(cdp).await.ok()?;
+        if tabs.len() == 1 {
+            return tabs.into_iter().next();
+        }
+        if tabs.is_empty() {
+            let created = cdp.call("Target.createTarget", json!({"url": "about:blank"}), None).await.ok()?;
+            return created.get("targetId").and_then(Value::as_str).map(str::to_string);
+        }
+        if self.managed_chrome() && tabs.len() <= 12 {
+            let mut visible = None;
+            let mut ambiguous = false;
+            for tab in tabs {
+                let Ok(attached) =
+                    cdp.call("Target.attachToTarget", json!({"targetId": tab, "flatten": true}), None).await
+                else {
+                    ambiguous = true;
+                    break;
+                };
+                let Some(session) = attached["sessionId"].as_str() else {
+                    ambiguous = true;
+                    break;
+                };
+                let Ok(tree) = cdp.call("Page.getFrameTree", json!({}), Some(session)).await else {
+                    ambiguous = true;
+                    break;
+                };
+                let Some(frame) = tree.pointer("/frameTree/frame/id").and_then(Value::as_str) else {
+                    ambiguous = true;
+                    break;
+                };
+                let Some(ctx) = isolated_world(cdp, session, frame, "bipagents-guard").await else {
+                    ambiguous = true;
+                    break;
+                };
+                match cdp.evaluate(session, ctx, "document.visibilityState").await.ok().and_then(|v| v.as_str().map(str::to_string)).as_deref() {
+                    Some("visible") if visible.is_none() => visible = Some(tab),
+                    Some("hidden") => {}
+                    _ => {
+                        ambiguous = true;
+                        break;
+                    }
+                }
+            }
+            if !ambiguous {
+                if let Some(tab) = visible {
+                    return Some(tab);
+                }
+            }
+        }
+        self.ask_active_tab(instance).await
+    }
+
+    async fn attach_session_on(mut cdp: crate::card_fill::Cdp, tab: String) -> Option<CallCdp> {
+        let attached = cdp.call("Target.attachToTarget", json!({"targetId": tab, "flatten": true}), None).await.ok()?;
+        let session = attached.get("sessionId").and_then(Value::as_str)?.to_string();
+        let tree = cdp.call("Page.getFrameTree", json!({}), Some(&session)).await.ok()?;
+        let frame = tree.pointer("/frameTree/frame/id").and_then(Value::as_str)?.to_string();
+        let loader = tree.pointer("/frameTree/frame/loaderId").and_then(Value::as_str).unwrap_or("").to_string();
+        let guard_ctx = isolated_world(&mut cdp, &session, &frame, "bipagents-guard").await?;
+        Some(CallCdp { cdp, tab, session, frame, loader, guard_ctx, child_sessions: Vec::new() })
+    }
+
+    async fn refresh_call_cdp(slot: &mut CallCdp) -> Option<Value> {
+        let tree = slot.cdp.call("Page.getFrameTree", json!({}), Some(&slot.session)).await.ok()?;
+        let frame = tree.pointer("/frameTree/frame/id").and_then(Value::as_str)?.to_string();
+        let loader = tree.pointer("/frameTree/frame/loaderId").and_then(Value::as_str).unwrap_or("").to_string();
+        let ctx = isolated_world(&mut slot.cdp, &slot.session, &frame, "bipagents-guard").await?;
+        slot.frame = frame;
+        slot.loader = loader;
+        slot.guard_ctx = ctx;
+        Some(tree)
+    }
+
+    /// Evaluate `script` in the guard's isolated world on `slot`, refreshing the world once if a navigation
+    /// invalidated the previous execution context.
+    async fn eval_guard(slot: &mut CallCdp, script: &str) -> Result<Value, crate::card_fill::FillError> {
+        match slot.cdp.evaluate(&slot.session, slot.guard_ctx, script).await {
+            Ok(v) => Ok(v),
+            Err(_) => {
+                let _ = Self::refresh_call_cdp(slot).await;
+                slot.cdp.evaluate(&slot.session, slot.guard_ctx, script).await
+            }
+        }
+    }
+
+    /// Conceal protected fields in the main frame and every child/OOPIF frame on the ALREADY-OPEN `slot`,
+    /// pipelining all child frames concurrently in 2 round-trips instead of serializing them.
+    async fn conceal_on_cdp(&self, slot: &mut CallCdp, known_tree: Option<&Value>) -> bool {
+        let script = conceal_script(&self.secrets_now());
+        if let Ok(Value::String(text)) = Self::eval_guard(slot, &script).await {
+            if let Ok(look) = serde_json::from_str::<Value>(&text) {
+                self.learn(&look);
+            }
+        } else {
+            return false;
+        }
+        let owned_tree;
+        let tree = match known_tree {
+            Some(t) => t,
+            None => {
+                let Ok(t) = slot.cdp.call("Page.getFrameTree", json!({}), Some(&slot.session)).await else {
+                    return true;
+                };
+                owned_tree = t;
+                &owned_tree
+            }
+        };
+        let has_child_frames = tree
+            .pointer("/frameTree/childFrames")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let has_oopif = !has_child_frames
+            && slot
+                .cdp
+                .call("Target.getTargets", json!({}), None)
+                .await
+                .ok()
+                .and_then(|v| v.get("targetInfos").and_then(Value::as_array).cloned())
+                .is_some_and(|infos| infos.iter().any(|t| t.get("type").and_then(Value::as_str) == Some("iframe")));
+        if !has_child_frames && !has_oopif {
+            return true;
+        }
+        let child_frames = slot.cdp.child_frame_targets(&slot.session, tree, &mut slot.child_sessions).await;
+        if child_frames.is_empty() {
+            return true;
+        }
+        let world_calls: Vec<(&str, Value, Option<&str>)> = child_frames
+            .iter()
+            .map(|(sess, fid)| {
+                (
+                    "Page.createIsolatedWorld",
+                    json!({"frameId": fid, "worldName": "bipagents-guard", "grantUniveralAccess": false}),
+                    Some(sess.as_str()),
+                )
+            })
+            .collect();
+        let Ok(worlds) = slot.cdp.call_batch(&world_calls, Duration::from_millis(300)).await else {
+            return true;
+        };
+        let mut eval_calls: Vec<(&str, Value, Option<&str>)> = Vec::new();
+        for ((sess, _), world_res) in child_frames.iter().zip(worlds.iter()) {
+            if let Some(ctx) = world_res.as_ref().and_then(|v| v.get("executionContextId")).and_then(Value::as_i64) {
+                eval_calls.push((
+                    "Runtime.evaluate",
+                    json!({"expression": &script, "contextId": ctx, "returnByValue": true, "awaitPromise": false}),
+                    Some(sess.as_str()),
+                ));
+            }
+        }
+        if let Ok(results) = slot.cdp.call_batch(&eval_calls, Duration::from_millis(300)).await {
+            for res in results.into_iter().flatten() {
+                if let Some(text) = res.pointer("/result/value").and_then(Value::as_str) {
+                    if let Ok(look) = serde_json::from_str::<Value>(text) {
+                        self.learn(&look);
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// The page's protected fields out of sight in every frame of the agent's tab, other sites' frames included, each in
     /// a world of its own (`conceal_script`), through DevTools: the agent's script never reaches another site's frame,
     /// but its screenshot shows it (review of vault-no-readback, V7: a partner's code shown by its eye). What each frame
@@ -3943,33 +4241,15 @@ impl Proxy {
     /// one, the production flags (`--disable-features=IsolateOrigins,site-per-process`) notwithstanding (checked on
     /// 16/11). False when DevTools can't be reached.
     async fn conceal_frames(&self, instance: &str) -> bool {
-        let Some(port) = self.devtools_port() else {
+        if self.devtools_port().is_none() {
             return false;
-        };
-        let secret = self
-            .config
-            .get("cdp_secret_file")
-            .and_then(Value::as_str)
-            .filter(|p| !p.is_empty())
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let connecting = crate::card_fill::Cdp::connect_with(port as u16, secret, None);
-        let Ok(Ok(cdp)) = tokio::time::timeout(Duration::from_secs(5), connecting).await else { return false };
-        let Some(tab) = self.active_tab(instance).await else { return false };
-        let Ok(mut page) = crate::card_fill::Page::attach_with(cdp, &tab).await else { return false };
-        let Ok(frames) = page.frames_waiting(Duration::ZERO).await else { return false };
-        let script = conceal_script(&self.secrets_now());
-        for frame in frames {
-            let world = isolated_world(&mut page.cdp, &frame.session, &frame.id, "bipagents-guard").await;
-            let Some(context) = world else { continue };
-            if let Ok(Value::String(text)) = page.cdp.evaluate(&frame.session, context, &script).await {
-                if let Ok(look) = serde_json::from_str::<Value>(&text) {
-                    self.learn(&look);
-                }
-            }
         }
-        true
+        let Some(mut slot) = self.acquire_call_cdp(instance).await else { return false };
+        let ok = self.conceal_on_cdp(&mut slot, None).await;
+        if ok {
+            self.release_call_cdp(slot);
+        }
+        ok
     }
 
     /// The browser's DevTools port, when this proxy has one (`cdp_port`).
@@ -4075,12 +4355,20 @@ impl Proxy {
 
     /// Launch Chrome in the agent's container without waiting for Python stealth-browser-mcp (~1.2 s vs ~5.5 s).
     async fn ensure_chrome(self: &Arc<Self>) -> Result<(), String> {
-        if self.chrome_answers().await {
+        if self.call_cdp.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
             return Ok(());
         }
+        let secret = self.cdp_secret();
+        if let Some(port) = self.devtools_port() {
+            if crate::card_fill::Cdp::version_ready(port as u16, secret.as_deref(), None).await {
+                return Ok(());
+            }
+        }
         let _switching = self.switching.lock().await;
-        if self.chrome_answers().await {
-            return Ok(());
+        if let Some(port) = self.devtools_port() {
+            if crate::card_fill::Cdp::version_ready(port as u16, secret.as_deref(), None).await {
+                return Ok(());
+            }
         }
         let started = crate::py::monotonic();
         if write_unit(&self.config)? {
@@ -4127,7 +4415,11 @@ impl Proxy {
         }
         let chrome_wait = patience.min(12.0);
         loop {
-            if self.chrome_answers().await {
+            let ready = match self.devtools_port() {
+                Some(port) => crate::card_fill::Cdp::version_ready(port as u16, secret.as_deref(), None).await,
+                None => false,
+            };
+            if ready {
                 self.touch();
                 log(&format!("chrome ready in {:.2} s", crate::py::monotonic() - started));
                 return Ok(());
@@ -4199,19 +4491,9 @@ impl Proxy {
         Some((cdp, tab, session))
     }
 
-    /// Attach a fresh CDP connection to the active tab and create the guard's isolated world in one go.
-    async fn cdp_attach_active(&self, instance: &str) -> Option<(crate::card_fill::Cdp, String, String, String, i64)> {
-        let (mut cdp, tab, session) = self.cdp_attach_tab(instance).await?;
-        let tree = cdp.call("Page.getFrameTree", json!({}), Some(&session)).await.ok()?;
-        let frame = tree.pointer("/frameTree/frame/id").and_then(Value::as_str)?.to_string();
-        let ctx = isolated_world(&mut cdp, &session, &frame, "bipagents-guard").await?;
-        Some((cdp, tab, session, frame, ctx))
-    }
-
-    /// Poll document.readyState and loaderId directly over CDP (25 ms intervals, no blind 400 ms sleep).
-    /// When `want_complete` is false (text-only read without screenshot), accepts `interactive` once the body has
-    /// rendered text (> 80 chars). When `want_complete` is true (screenshot), also accepts `interactive` once every
-    /// visible above-the-fold `<img>` is loaded (so cold HTTP caches don't block 1.5-2 s on off-screen images).
+    /// Poll document.readyState, gesture-triggered network requests, and DOM stability over CDP.
+    /// Ready-not-loaded: stops as soon as the page is interactive, requests triggered by this gesture finish
+    /// (ignoring stale/long beacons > 1.2 s), and the DOM stays calm for 90 ms.
     async fn cdp_wait_settled(
         &self,
         cdp: &mut crate::card_fill::Cdp,
@@ -4222,6 +4504,7 @@ impl Proxy {
         want_complete: bool,
     ) -> (String, String) {
         let started = crate::py::monotonic();
+        let t0 = std::time::Instant::now();
         let mut saw_nav = !after_click;
         let mut cur_url = prev_url.to_string();
         let mut cur_loader = prev_loader.to_string();
@@ -4244,13 +4527,16 @@ impl Proxy {
             "({expr}) + ':' + (document.querySelector('main[aria-busy=true], [role=main][aria-busy=true], \
              [role=listbox][aria-busy=true], [role=progressbar]:not([aria-hidden=true])')?.getClientRects().length || 0) + ':' + \
              (() => {{const root=document.querySelector('main,[role=main]')||document.body; \
-             if(!root || root.querySelector('input:not([type=hidden]),textarea,select,[role=combobox]'))return 0; \
+             if(!root || root.querySelector('input:not([type=hidden]):not([disabled]),textarea,select,[role=combobox]'))return 0; \
              return Number([...root.querySelectorAll('div:empty,section:empty,form:empty')].slice(0,100).some(e=>{{ \
                 const r=e.getBoundingClientRect();return r.width>240 && r.height>70 && r.top<innerHeight && r.bottom>0; \
-             }}));}})()"
+             }}));}})() + ':' + \
+             (document.querySelectorAll('button,[role=button],input:not([type=hidden]),[role=option],[role=gridcell],dialog:modal,[aria-modal=true]').length)"
         );
-        let mut previous_len = None;
+        let mut previous_sig: Option<(usize, usize)> = None;
         let mut changed_at = None;
+        let nav_cap = SETTLE_SECONDS.min(3.5);
+        let click_cap = 1.2_f64;
         loop {
             if let Ok(tree) = cdp.call("Page.getFrameTree", json!({}), Some(session)).await {
                 if let Some(u) = tree.pointer("/frameTree/frame/url").and_then(Value::as_str) {
@@ -4276,6 +4562,7 @@ impl Proxy {
             let imgs_ok = parts.next() == Some("1");
             let busy = parts.next().is_some_and(|n| n != "0");
             let empty_panel = parts.next() == Some("1");
+            let controls = parts.next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
             let changed = cur_loader != prev_loader || cur_url != prev_url;
             if changed || (state != "complete" && !state.is_empty()) {
                 saw_nav = true;
@@ -4283,63 +4570,37 @@ impl Proxy {
             let elapsed = crate::py::monotonic() - started;
             let ready = state == "complete"
                 || (state == "interactive" && body_len > 80 && (!want_complete || (imgs_ok && elapsed >= 0.12)));
-            if previous_len.replace(body_len).is_some_and(|n| n != body_len) {
+            let sig = (body_len, controls);
+            if previous_sig.replace(sig).is_some_and(|prev| prev != sig) {
                 changed_at = Some(elapsed);
             }
-            // An unchanged document can still be waiting for a search response. A long-running
-            // analytics request must not keep the browser waiting once useful content is present.
-            let quiet = !busy && !cdp.loading() && changed_at.is_none_or(|t| elapsed - t > 0.07);
-            // The navigation shell can be complete while its first interactive panel is empty.
-            // Stop as soon as the controls mount, even if analytics are still loading.
-            if (quiet || elapsed >= 1.5) && (after_click || !empty_panel || elapsed >= 2.4) {
-                if saw_nav && ready && (changed || elapsed >= 0.25) {
+            let dom_calm = changed_at.is_none_or(|t| elapsed - t >= 0.09);
+            let quiet = !busy && !cdp.loading() && dom_calm;
+            if saw_nav {
+                // Navigation or navigating click: accept interactive once requests calm and any empty mount finishes.
+                if (quiet || elapsed >= 1.5) && (!empty_panel || elapsed >= 3.2) && ready && (changed || elapsed >= 0.20)
+                {
                     break;
                 }
-                if after_click && !saw_nav && (elapsed >= AFTER_CLICK_QUIET || changed_at.is_some()) {
+                if elapsed >= nav_cap {
                     break;
                 }
-            }
-            if elapsed >= SETTLE_SECONDS {
-                break;
+            } else {
+                // Non-navigating click: leave promptly once gesture-triggered requests finish and DOM is calm.
+                let no_nav_ready = changed_at.is_some() || elapsed >= AFTER_CLICK_QUIET;
+                if quiet && no_nav_ready {
+                    break;
+                }
+                let cap = if busy { 2.5 } else { click_cap };
+                if elapsed >= cap {
+                    break;
+                }
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        self.add_timing(|t| t.settle += elapsed_ms(t0));
         log(&format!("page settled in {:.2} s (cdp)", crate::py::monotonic() - started));
         (cur_url, cur_loader)
-    }
-
-    /// Mask password fields on the already-open CDP connection when the page has no child/OOPIF iframes (2 ms vs a
-    /// full extra WebSocket round-trip); falls back to `conceal_frames` whenever any iframe is present.
-    async fn cdp_conceal_fast(
-        &self,
-        cdp: &mut crate::card_fill::Cdp,
-        session: &str,
-        ctx: i64,
-        tree: &Value,
-        instance: &str,
-    ) -> bool {
-        let has_child_frames = tree
-            .pointer("/frameTree/childFrames")
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty());
-        let has_oopif = !has_child_frames
-            && cdp
-                .call("Target.getTargets", json!({}), None)
-                .await
-                .ok()
-                .and_then(|v| v.get("targetInfos").and_then(Value::as_array).cloned())
-                .is_some_and(|infos| infos.iter().any(|t| t.get("type").and_then(Value::as_str) == Some("iframe")));
-        if has_child_frames || has_oopif {
-            return self.conceal_frames(instance).await;
-        }
-        let script = conceal_script(&self.secrets_now());
-        if let Ok(Value::String(text)) = cdp.evaluate(session, ctx, &script).await {
-            if let Ok(look) = serde_json::from_str::<Value>(&text) {
-                self.learn(&look);
-            }
-            return true;
-        }
-        false
     }
 
     /// Capture scaled viewport JPEG directly over CDP (after conceal_frames has masked all frames).
@@ -4376,6 +4637,7 @@ impl Proxy {
         &self,
         cdp: &mut crate::card_fill::Cdp,
         session: &str,
+        known_ctx: Option<i64>,
         selector: Option<&str>,
         text_match: Option<&str>,
     ) -> Result<bool, String> {
@@ -4465,11 +4727,17 @@ impl Proxy {
         );
         // in a world of the guard's own, never the page's, whose scripts may change what its checks call (Google
         // review #24: a page's `RegExp.prototype.test` hid a terms box)
-        let tree = cdp.call("Page.getFrameTree", json!({}), Some(session)).await.ok();
-        let frame = tree.as_ref().and_then(|t| t.pointer("/frameTree/frame/id")).and_then(Value::as_str).map(str::to_string);
-        let ctx = match frame {
-            Some(frame) => isolated_world(cdp, session, &frame, "bipagents-guard").await,
-            None => None,
+        let ctx = match known_ctx {
+            Some(c) => Some(c),
+            None => {
+                let tree = cdp.call("Page.getFrameTree", json!({}), Some(session)).await.ok();
+                let frame =
+                    tree.as_ref().and_then(|t| t.pointer("/frameTree/frame/id")).and_then(Value::as_str).map(str::to_string);
+                match frame {
+                    Some(frame) => isolated_world(cdp, session, &frame, "bipagents-guard").await,
+                    None => None,
+                }
+            }
         };
         let Some(ctx) = ctx else {
             log("cdp click: no world of the guard's own, the click is left to the server");
@@ -4529,6 +4797,7 @@ impl Proxy {
             Ok(Value::String(s)) if s == "payment" => return Err(PAYMENT_REFUSED.into()),
             _ => return Err("The control moved or is covered. Check the current page before retrying.".into()),
         }
+        cdp.reset_loading();
         if cdp
             .call(
                 "Input.dispatchMouseEvent",
@@ -4587,7 +4856,11 @@ impl Proxy {
         }
         let press_enter = crate::py::truthy(args.get("press_enter").unwrap_or(&Value::Null));
         let then_click = parse_then_click(args);
-        let (mut cdp, _tab, session, _frame, ctx) = self.cdp_attach_active(instance).await?;
+        let t_act = std::time::Instant::now();
+        let mut slot = self.acquire_call_cdp(instance).await?;
+        let session = slot.session.clone();
+        let ctx = slot.guard_ctx;
+        let cdp = &mut slot.cdp;
         let mut filled = Vec::new();
         let mut errors = Vec::new();
         let mut last_enter_host: Option<String> = None;
@@ -4690,7 +4963,7 @@ impl Proxy {
                         )
                         .await;
                 }
-                if !cdp_type_human(&mut cdp, &session, t).await {
+                if !cdp_type_human(cdp, &session, t).await {
                     errors.push(format!("{sel}: typing stopped (the browser stopped answering)"));
                     break;
                 }
@@ -4828,7 +5101,7 @@ impl Proxy {
                     msg.push_str("\n\n");
                     msg.push_str(&text);
                 } else {
-                    match self.cdp_find_and_click(&mut cdp, &session, sel_opt, txt_opt).await {
+                    match self.cdp_find_and_click(cdp, &session, Some(ctx), sel_opt, txt_opt).await {
                         Err(refusal_msg) => {
                             msg.push_str("\n\n");
                             msg.push_str(&refusal_msg);
@@ -4870,6 +5143,8 @@ impl Proxy {
                 msg.push_str("\n\n");
                 msg.push_str(&text);
             } else {
+                cdp.watch_loading(&session).await;
+                cdp.reset_loading();
                 let _ = cdp
                     .call(
                         "Input.dispatchKeyEvent",
@@ -4887,48 +5162,52 @@ impl Proxy {
                 did_submit = true;
             }
         }
+        self.add_timing(|t| t.action += elapsed_ms(t_act));
         if did_submit {
             let (after_url, _after_loader) =
-                self.cdp_wait_settled(&mut cdp, &session, &prev_loader, &prev_url, true, false).await;
+                self.cdp_wait_settled(&mut slot.cdp, &session, &prev_loader, &prev_url, true, false).await;
             if after_url.starts_with("http") {
                 *self.last_url.lock().unwrap_or_else(|e| e.into_inner()) = after_url.clone();
             }
-            if let Ok(tree2) = cdp.call("Page.getFrameTree", json!({}), Some(&session)).await {
-                if let Some(frame2) = tree2.pointer("/frameTree/frame/id").and_then(Value::as_str) {
-                    if let Some(ctx2) = isolated_world(&mut cdp, &session, frame2, "bipagents-guard").await {
-                        let _ = self.cdp_conceal_fast(&mut cdp, &session, ctx2, &tree2, instance).await;
-                        if let Some(b) = before {
-                            if let Ok(Value::String(raw_after)) = cdp.evaluate(&session, ctx2, &guard_after(b)).await {
-                                if let Ok(rep) = serde_json::from_str::<Value>(&raw_after) {
-                                    let cnt = |k: &str| rep.get(k).and_then(Value::as_u64).unwrap_or(0);
-                                    if cnt("cards") > 0 {
-                                        return Some(refused(CARD_UNDONE));
-                                    } else if cnt("passwords") > 0 {
-                                        return Some(refused(PASSWORD_UNDONE));
-                                    } else if cnt("terms") > 0 {
-                                        return Some(refused(TERMS_UNDONE));
-                                    }
-                                }
-                            }
-                        }
-                        if let Ok(read2) = cdp.evaluate(&session, ctx2, &readable_script(0, NAVIGATE_READABLE_CHARS)).await {
-                            if let Some(text2) = readable_text(&read2, 0, NAVIGATE_READABLE_CHARS) {
-                                let shown = cdp
-                                    .evaluate(&session, ctx2, &shows_password_with(&text2, &self.secrets_now()))
-                                    .await
-                                    .ok();
-                                if matches!(&shown, Some(Value::Bool(true)))
-                                    || matches!(&shown, Some(Value::String(t)) if t == "true")
-                                {
-                                    return Some(refused(PASSWORD_SHOWN));
-                                }
-                                msg.push_str(&format!("\n\n{PAGE_TEXT_HEAD}\n{text2}"));
+            if let Some(tree2) = Self::refresh_call_cdp(&mut slot).await {
+                let t_ccl = std::time::Instant::now();
+                let _ = self.conceal_on_cdp(&mut slot, Some(&tree2)).await;
+                self.add_timing(|t| t.conceal_post += elapsed_ms(t_ccl));
+                if let Some(b) = before {
+                    let t_aft = std::time::Instant::now();
+                    if let Ok(Value::String(raw_after)) = Self::eval_guard(&mut slot, &guard_after(b)).await {
+                        self.add_timing(|t| t.after += elapsed_ms(t_aft));
+                        if let Ok(rep) = serde_json::from_str::<Value>(&raw_after) {
+                            let cnt = |k: &str| rep.get(k).and_then(Value::as_u64).unwrap_or(0);
+                            if cnt("cards") > 0 {
+                                self.release_call_cdp(slot);
+                                return Some(refused(CARD_UNDONE));
+                            } else if cnt("passwords") > 0 {
+                                self.release_call_cdp(slot);
+                                return Some(refused(PASSWORD_UNDONE));
+                            } else if cnt("terms") > 0 {
+                                self.release_call_cdp(slot);
+                                return Some(refused(TERMS_UNDONE));
                             }
                         }
                     }
                 }
+                if let Ok(read2) = Self::eval_guard(&mut slot, &readable_script(0, NAVIGATE_READABLE_CHARS)).await {
+                    if let Some(text2) = readable_text(&read2, 0, NAVIGATE_READABLE_CHARS) {
+                        let shown =
+                            Self::eval_guard(&mut slot, &shows_password_with(&text2, &self.secrets_now())).await.ok();
+                        if matches!(&shown, Some(Value::Bool(true)))
+                            || matches!(&shown, Some(Value::String(t)) if t == "true")
+                        {
+                            self.release_call_cdp(slot);
+                            return Some(refused(PASSWORD_SHOWN));
+                        }
+                        msg.push_str(&format!("\n\n{PAGE_TEXT_HEAD}\n{text2}"));
+                    }
+                }
             }
         }
+        self.release_call_cdp(slot);
         json!({
             "jsonrpc": "2.0",
             "result": {
@@ -4960,8 +5239,9 @@ impl Proxy {
             Some(Value::String(s)) if !s.trim().is_empty() => vec![s.trim().to_string()],
             _ => Vec::new(),
         };
-        let (mut cdp, _tab, session) = self.cdp_attach_tab(instance).await?;
-        let prev = cdp.call("Page.getFrameTree", json!({}), Some(&session)).await.ok();
+        let mut slot = self.acquire_call_cdp(instance).await?;
+        let session = slot.session.clone();
+        let prev = slot.cdp.call("Page.getFrameTree", json!({}), Some(&session)).await.ok();
         let prev_loader = prev
             .as_ref()
             .and_then(|t| t.pointer("/frameTree/frame/loaderId").and_then(Value::as_str))
@@ -4972,36 +5252,52 @@ impl Proxy {
             .and_then(|t| t.pointer("/frameTree/frame/url").and_then(Value::as_str))
             .unwrap_or("")
             .to_string();
-        match self.cdp_find_and_click(&mut cdp, &session, selector, text_match).await {
-            Err(refusal_msg) => Some(refused(&refusal_msg)),
+        let t_act = std::time::Instant::now();
+        let clicked = self.cdp_find_and_click(&mut slot.cdp, &session, Some(slot.guard_ctx), selector, text_match).await;
+        self.add_timing(|t| t.action += elapsed_ms(t_act));
+        match clicked {
+            Err(refusal_msg) => {
+                self.release_call_cdp(slot);
+                Some(refused(&refusal_msg))
+            }
             Ok(true) => {
                 let mut step_notes = vec!["Clicked element.".to_string()];
                 let mut cur_loader = prev_loader.clone();
                 let mut cur_url = prev_url.clone();
                 for next_txt in &follow_clicks {
                     if holds {
+                        self.release_call_cdp(slot);
                         return Some(refused(TEXT_MATCH_REFUSED));
                     }
-                    let (u, l) = self.cdp_wait_settled(&mut cdp, &session, &cur_loader, &cur_url, true, false).await;
+                    let (u, l) = self.cdp_wait_settled(&mut slot.cdp, &session, &cur_loader, &cur_url, true, false).await;
+                    if l != cur_loader || u != cur_url {
+                        let _ = Self::refresh_call_cdp(&mut slot).await;
+                    }
                     cur_url = u;
                     cur_loader = l;
                     human_pause(HUMAN_STEP_MIN_MS, HUMAN_STEP_MAX_MS).await;
                     if self.in_flight_cancelled() {
                         // the person's stop between two gestures of one composed call: none after it (review of the combination 07/12)
                         log("composed call stopped between two gestures");
+                        self.release_call_cdp(slot);
                         return Some(refused(STOPPED_MID_CALL));
                     }
                     let looks_sel = next_txt.starts_with('#')
                         || next_txt.starts_with('.')
                         || next_txt.starts_with('[')
                         || next_txt.contains('>');
+                    let t_sub = std::time::Instant::now();
                     let res = if looks_sel {
-                        self.cdp_find_and_click(&mut cdp, &session, Some(next_txt), None).await
+                        self.cdp_find_and_click(&mut slot.cdp, &session, Some(slot.guard_ctx), Some(next_txt), None).await
                     } else {
-                        self.cdp_find_and_click(&mut cdp, &session, None, Some(next_txt)).await
+                        self.cdp_find_and_click(&mut slot.cdp, &session, Some(slot.guard_ctx), None, Some(next_txt)).await
                     };
+                    self.add_timing(|t| t.action += elapsed_ms(t_sub));
                     match res {
-                        Err(refusal_msg) => return Some(refused(&refusal_msg)),
+                        Err(refusal_msg) => {
+                            self.release_call_cdp(slot);
+                            return Some(refused(&refusal_msg));
+                        }
                         Ok(true) => step_notes.push(format!("Clicked « {next_txt} ».")),
                         Ok(false) => {
                             step_notes.push(format!("Follow-up « {next_txt} » not found."));
@@ -5010,66 +5306,71 @@ impl Proxy {
                     }
                 }
                 let (after_url, after_loader) =
-                    self.cdp_wait_settled(&mut cdp, &session, &prev_loader, &prev_url, true, want_shot).await;
+                    self.cdp_wait_settled(&mut slot.cdp, &session, &prev_loader, &prev_url, true, want_shot).await;
                 if after_url.starts_with("http") {
                     *self.last_url.lock().unwrap_or_else(|e| e.into_inner()) = after_url.clone();
                 }
                 let mut content = vec![json!({"type": "text", "text": step_notes.join(" ")})];
                 let navigated = after_url != prev_url || after_loader != prev_loader;
                 let mut concealed = false;
-                if let Ok(tree) = cdp.call("Page.getFrameTree", json!({}), Some(&session)).await {
-                    if let Some(frame) = tree.pointer("/frameTree/frame/id").and_then(Value::as_str) {
-                        if let Some(ctx) = isolated_world(&mut cdp, &session, frame, "bipagents-guard").await {
-                            concealed = self.cdp_conceal_fast(&mut cdp, &session, ctx, &tree, instance).await;
-                            if let Some(b) = before {
-                                if let Ok(Value::String(raw_after)) = cdp
-                                    .evaluate(&session, ctx, &guard_after_click(b, &prev_loader, &after_loader))
-                                    .await
-                                {
-                                    if let Ok(rep) = serde_json::from_str::<Value>(&raw_after) {
-                                        let cnt = |k: &str| rep.get(k).and_then(Value::as_u64).unwrap_or(0);
-                                        if cnt("cards") > 0 {
-                                            return Some(refused(CARD_UNDONE));
-                                        } else if cnt("passwords") > 0 {
-                                            return Some(refused(PASSWORD_UNDONE));
-                                        } else if cnt("terms") > 0 {
-                                            return Some(refused(TERMS_UNDONE));
-                                        }
-                                    }
+                let tree_opt = if navigated {
+                    Self::refresh_call_cdp(&mut slot).await
+                } else {
+                    slot.cdp.call("Page.getFrameTree", json!({}), Some(&session)).await.ok()
+                };
+                if let Some(tree) = tree_opt {
+                    let t_ccl = std::time::Instant::now();
+                    concealed = self.conceal_on_cdp(&mut slot, Some(&tree)).await;
+                    self.add_timing(|t| t.conceal_post += elapsed_ms(t_ccl));
+                    if let Some(b) = before {
+                        let t_aft = std::time::Instant::now();
+                        if let Ok(Value::String(raw_after)) =
+                            Self::eval_guard(&mut slot, &guard_after_click(b, &prev_loader, &after_loader)).await
+                        {
+                            self.add_timing(|t| t.after += elapsed_ms(t_aft));
+                            if let Ok(rep) = serde_json::from_str::<Value>(&raw_after) {
+                                let cnt = |k: &str| rep.get(k).and_then(Value::as_u64).unwrap_or(0);
+                                if cnt("cards") > 0 {
+                                    self.release_call_cdp(slot);
+                                    return Some(refused(CARD_UNDONE));
+                                } else if cnt("passwords") > 0 {
+                                    self.release_call_cdp(slot);
+                                    return Some(refused(PASSWORD_UNDONE));
+                                } else if cnt("terms") > 0 {
+                                    self.release_call_cdp(slot);
+                                    return Some(refused(TERMS_UNDONE));
                                 }
                             }
-                            if navigated {
-                                if let Ok(read_val) =
-                                    cdp.evaluate(&session, ctx, &readable_script(0, NAVIGATE_READABLE_CHARS)).await
+                        }
+                    }
+                    if navigated {
+                        if let Ok(read_val) =
+                            Self::eval_guard(&mut slot, &readable_script(0, NAVIGATE_READABLE_CHARS)).await
+                        {
+                            if let Some(text) = readable_text(&read_val, 0, NAVIGATE_READABLE_CHARS) {
+                                let shown =
+                                    Self::eval_guard(&mut slot, &shows_password_with(&text, &self.secrets_now()))
+                                        .await
+                                        .ok();
+                                if matches!(&shown, Some(Value::Bool(true)))
+                                    || matches!(&shown, Some(Value::String(t)) if t == "true")
                                 {
-                                    if let Some(text) = readable_text(&read_val, 0, NAVIGATE_READABLE_CHARS) {
-                                        let shown = cdp
-                                            .evaluate(
-                                                &session,
-                                                ctx,
-                                                &shows_password_with(&text, &self.secrets_now()),
-                                            )
-                                            .await
-                                            .ok();
-                                        if matches!(&shown, Some(Value::Bool(true)))
-                                            || matches!(&shown, Some(Value::String(t)) if t == "true")
-                                        {
-                                            log("click_element (cdp): an answer held a password: not passed on");
-                                            return Some(refused(PASSWORD_SHOWN));
-                                        }
-                                        content.push(json!({"type": "text", "text": format!("{PAGE_TEXT_HEAD}\n{text}")}));
-                                    }
+                                    log("click_element (cdp): an answer held a password: not passed on");
+                                    self.release_call_cdp(slot);
+                                    return Some(refused(PASSWORD_SHOWN));
                                 }
+                                content.push(json!({"type": "text", "text": format!("{PAGE_TEXT_HEAD}\n{text}")}));
                             }
                         }
                     }
                 }
                 if want_shot && concealed {
-                    if let Some(b64) = self.cdp_capture_jpeg(&mut cdp, &session).await {
+                    if let Some(b64) = self.cdp_capture_jpeg(&mut slot.cdp, &session).await {
                         content.insert(0, json!({"type": "image", "data": b64, "mimeType": "image/jpeg"}));
                         content.insert(1, json!({"type": "text", "text": screenshot_note(None)}));
                     }
                 }
+                self.release_call_cdp(slot);
                 json!({
                     "jsonrpc": "2.0",
                     "result": {
@@ -5080,7 +5381,10 @@ impl Proxy {
                 .as_object()
                 .cloned()
             }
-            Ok(false) => None,
+            Ok(false) => {
+                self.release_call_cdp(slot);
+                None
+            }
         }
     }
 
@@ -5109,8 +5413,9 @@ impl Proxy {
         let want_shot = crate::py::truthy(args.get("screenshot").unwrap_or(&Value::Null));
         let then_click = parse_then_click(args);
         let char_budget = if then_click.is_some() { COMPOUND_READABLE_CHARS } else { NAVIGATE_READABLE_CHARS };
-        let (mut cdp, _tab, session) = self.cdp_attach_tab(instance).await?;
-        let prev = cdp.call("Page.getFrameTree", json!({}), Some(&session)).await.ok();
+        let mut slot = self.acquire_call_cdp(instance).await?;
+        let session = slot.session.clone();
+        let prev = slot.cdp.call("Page.getFrameTree", json!({}), Some(&session)).await.ok();
         let prev_loader = prev
             .as_ref()
             .and_then(|t| t.pointer("/frameTree/frame/loaderId").and_then(Value::as_str))
@@ -5121,30 +5426,41 @@ impl Proxy {
             .and_then(|t| t.pointer("/frameTree/frame/url").and_then(Value::as_str))
             .unwrap_or("")
             .to_string();
-        cdp.watch_loading(&session).await;
-        let nav = cdp.call("Page.navigate", json!({"url": url}), Some(&session)).await.ok()?;
+        let t_act = std::time::Instant::now();
+        slot.cdp.watch_loading(&session).await;
+        slot.cdp.reset_loading();
+        let nav = slot.cdp.call("Page.navigate", json!({"url": url}), Some(&session)).await.ok()?;
+        self.add_timing(|t| t.action += elapsed_ms(t_act));
         if let Some(err) = nav.get("errorText").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             log(&format!("navigate (cdp): {err}"));
+            self.release_call_cdp(slot);
             if err == "net::ERR_PROXY_CONNECTION_FAILED" {
                 return Some(refused(RELAY_FAILED));
             }
             return None; // let stealth-mcp handle/report cleanly
         }
         let (final_url, p1_loader) =
-            self.cdp_wait_settled(&mut cdp, &session, &prev_loader, &prev_url, false, want_shot).await;
+            self.cdp_wait_settled(&mut slot.cdp, &session, &prev_loader, &prev_url, false, want_shot).await;
         if final_url.starts_with("http") {
             *self.last_url.lock().unwrap_or_else(|e| e.into_inner()) = final_url.clone();
         }
-        let tree = cdp.call("Page.getFrameTree", json!({}), Some(&session)).await.ok()?;
-        let frame = tree.pointer("/frameTree/frame/id").and_then(Value::as_str)?.to_string();
-        let ctx = isolated_world(&mut cdp, &session, &frame, "bipagents-guard").await?;
+        let tree = Self::refresh_call_cdp(&mut slot).await?;
+        let t_ck = std::time::Instant::now();
+        self.release_call_cdp(slot);
         let pending = self.cookie_pending(instance).await;
-        let frames_concealed = self.cdp_conceal_fast(&mut cdp, &session, ctx, &tree, instance).await;
+        self.add_timing(|t| t.cookie_post += elapsed_ms(t_ck));
+        let mut slot = self.acquire_call_cdp(instance).await?;
+        let t_ccl = std::time::Instant::now();
+        let frames_concealed = self.conceal_on_cdp(&mut slot, Some(&tree)).await;
+        self.add_timing(|t| t.conceal_post += elapsed_ms(t_ccl));
         if !frames_concealed {
+            self.release_call_cdp(slot);
             self.conceal(instance).await;
+            slot = self.acquire_call_cdp(instance).await?;
         }
-        let read_val = cdp.evaluate(&session, ctx, &readable_script(0, char_budget)).await.ok()?;
+        let read_val = Self::eval_guard(&mut slot, &readable_script(0, char_budget)).await.ok()?;
         if let Some(error) = navigation_error(&read_val) {
+            self.release_call_cdp(slot);
             return Some(error);
         }
         let text = readable_text(&read_val, 0, char_budget).unwrap_or_else(|| "(empty page)".to_string());
@@ -5169,16 +5485,17 @@ impl Proxy {
         }
         // Check password non-leakage on page 1
         let answer_str = serde_json::to_string(&response).unwrap_or_default();
-        let shown = cdp.evaluate(&session, ctx, &shows_password_with(&answer_str, &self.secrets_now())).await.ok();
+        let shown = Self::eval_guard(&mut slot, &shows_password_with(&answer_str, &self.secrets_now())).await.ok();
         if matches!(&shown, Some(Value::Bool(true))) || matches!(&shown, Some(Value::String(t)) if t == "true") {
             log("navigate (cdp): an answer held a password: not passed on");
+            self.release_call_cdp(slot);
             return Some(refused(PASSWORD_SHOWN));
         }
         // a bot check on the page before then_click: no click, the page's answer given back as it is; what the check
         // asks (the person's hand, up to ten minutes) is the call's `page_lines`, after its time bound (`bounded`),
         // as for a navigate without then_click (Google review #12: here, inside it, the person's hand was cut at 115 s)
         if let Some(click_txt) = then_click.as_deref() {
-            let probe_raw = cdp.evaluate(&session, ctx, &check_probe_script(Acted::Nothing)).await.ok();
+            let probe_raw = Self::eval_guard(&mut slot, &check_probe_script(Acted::Nothing)).await.ok();
             let verdict = probe_raw.and_then(|v| match v {
                 Value::String(s) => probe_verdict(&s),
                 _ => None,
@@ -5186,12 +5503,13 @@ impl Proxy {
             if matches!(verdict, Some(Verdict::Blocking(_) | Verdict::Banned(_))) {
                 log("navigate (cdp): a bot check on the page, then_click not done");
                 add_line(&mut response, &format!("Note: then_click « {click_txt} » was not done: the page holds a bot check."));
+                self.release_call_cdp(slot);
                 return Some(response);
             }
         }
         if want_shot {
             if frames_concealed {
-                if let Some(b64) = self.cdp_capture_jpeg(&mut cdp, &session).await {
+                if let Some(b64) = self.cdp_capture_jpeg(&mut slot.cdp, &session).await {
                     if let Some(Value::Array(c)) = response.get_mut("result").and_then(|r| r.get_mut("content")) {
                         c.insert(0, json!({"type": "image", "data": b64, "mimeType": "image/jpeg"}));
                         c.insert(1, json!({"type": "text", "text": screenshot_note(None)}));
@@ -5203,8 +5521,7 @@ impl Proxy {
         }
         if let Some(click_txt) = then_click {
             // the quick check of the form it sends (send_check.rs), on the already-open isolated world
-            let text_hosts: Vec<String> = cdp
-                .evaluate(&session, ctx, &text_target_script(&click_txt, &self.vault_typed_now()))
+            let text_hosts: Vec<String> = Self::eval_guard(&mut slot, &text_target_script(&click_txt, &self.vault_typed_now()))
                 .await
                 .ok()
                 .and_then(|v| match v {
@@ -5218,11 +5535,11 @@ impl Proxy {
                 if let Some(Value::Array(c)) = response.get_mut("result").and_then(|r| r.get_mut("content")) {
                     c.push(json!({"type": "text", "text": text}));
                 }
+                self.release_call_cdp(slot);
                 return Some(response);
             }
             // Pre-click guard_before + TEXT_MATCH_REFUSED when a password is on page 1
-            let before = cdp
-                .evaluate(&session, ctx, &guard_before_in(&self.vault_typed_now(), &self.secrets_now()))
+            let before = Self::eval_guard(&mut slot, &guard_before_in(&self.vault_typed_now(), &self.secrets_now()))
                 .await
                 .ok()
                 .and_then(|v| match v {
@@ -5242,6 +5559,7 @@ impl Proxy {
                 if let Some(Value::Array(c)) = response.get_mut("result").and_then(|r| r.get_mut("content")) {
                     c.push(json!({"type": "text", "text": TEXT_MATCH_REFUSED}));
                 }
+                self.release_call_cdp(slot);
                 return Some(response);
             }
             // Wait a short human pause after page 1 settled before clicking the link/button
@@ -5249,74 +5567,74 @@ impl Proxy {
             if self.in_flight_cancelled() {
                 // the person's stop between two gestures of one composed call: none after it (review of the combination 07/12)
                 log("composed call stopped between two gestures");
+                self.release_call_cdp(slot);
                 return Some(refused(STOPPED_MID_CALL));
             }
-            match self.cdp_find_and_click(&mut cdp, &session, None, Some(&click_txt)).await {
+            match self.cdp_find_and_click(&mut slot.cdp, &session, Some(slot.guard_ctx), None, Some(&click_txt)).await {
                 Err(refusal_msg) => {
                     if let Some(Value::Array(c)) = response.get_mut("result").and_then(|r| r.get_mut("content")) {
                         c.push(json!({"type": "text", "text": refusal_msg}));
                     }
+                    self.release_call_cdp(slot);
                     return Some(response);
                 }
                 Ok(true) => {
-                let (after_url, after_loader) =
-                    self.cdp_wait_settled(&mut cdp, &session, &p1_loader, &page_url, true, false).await;
-                if after_url.starts_with("http") {
-                    *self.last_url.lock().unwrap_or_else(|e| e.into_inner()) = after_url.clone();
-                }
-                if let Ok(tree2) = cdp.call("Page.getFrameTree", json!({}), Some(&session)).await {
-                    if let Some(frame2) = tree2.pointer("/frameTree/frame/id").and_then(Value::as_str) {
-                        if let Some(ctx2) = isolated_world(&mut cdp, &session, frame2, "bipagents-guard").await {
-                            let _ = self.cdp_conceal_fast(&mut cdp, &session, ctx2, &tree2, instance).await;
-                            // Post-click guard_after (undone)
-                            if let Some(b) = &before {
-                                if let Ok(Value::String(raw_after)) =
-                                    cdp.evaluate(&session, ctx2, &guard_after_click(b, &p1_loader, &after_loader)).await
-                                {
-                                    if let Ok(rep) = serde_json::from_str::<Value>(&raw_after) {
-                                        let cnt = |k: &str| rep.get(k).and_then(Value::as_u64).unwrap_or(0);
-                                        let undone_msg = if cnt("cards") > 0 {
-                                            Some(CARD_UNDONE)
-                                        } else if cnt("passwords") > 0 {
-                                            Some(PASSWORD_UNDONE)
-                                        } else if cnt("terms") > 0 {
-                                            Some(TERMS_UNDONE)
-                                        } else {
-                                            None
-                                        };
-                                        if let Some(msg) = undone_msg {
-                                            return Some(refused(msg));
-                                        }
+                    let (after_url, after_loader) =
+                        self.cdp_wait_settled(&mut slot.cdp, &session, &p1_loader, &page_url, true, false).await;
+                    if after_url.starts_with("http") {
+                        *self.last_url.lock().unwrap_or_else(|e| e.into_inner()) = after_url.clone();
+                    }
+                    if let Some(tree2) = Self::refresh_call_cdp(&mut slot).await {
+                        let _ = self.conceal_on_cdp(&mut slot, Some(&tree2)).await;
+                        // Post-click guard_after (undone)
+                        if let Some(b) = &before {
+                            if let Ok(Value::String(raw_after)) =
+                                Self::eval_guard(&mut slot, &guard_after_click(b, &p1_loader, &after_loader)).await
+                            {
+                                if let Ok(rep) = serde_json::from_str::<Value>(&raw_after) {
+                                    let cnt = |k: &str| rep.get(k).and_then(Value::as_u64).unwrap_or(0);
+                                    let undone_msg = if cnt("cards") > 0 {
+                                        Some(CARD_UNDONE)
+                                    } else if cnt("passwords") > 0 {
+                                        Some(PASSWORD_UNDONE)
+                                    } else if cnt("terms") > 0 {
+                                        Some(TERMS_UNDONE)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(msg) = undone_msg {
+                                        self.release_call_cdp(slot);
+                                        return Some(refused(msg));
                                     }
                                 }
                             }
-                            if let Ok(read2) = cdp.evaluate(&session, ctx2, &readable_script(0, char_budget)).await {
-                                if let Some(text2) = readable_text(&read2, 0, char_budget) {
-                                    let shown2 = cdp
-                                        .evaluate(&session, ctx2, &shows_password_with(&text2, &self.secrets_now()))
+                        }
+                        if let Ok(read2) = Self::eval_guard(&mut slot, &readable_script(0, char_budget)).await {
+                            if let Some(text2) = readable_text(&read2, 0, char_budget) {
+                                let shown2 =
+                                    Self::eval_guard(&mut slot, &shows_password_with(&text2, &self.secrets_now()))
                                         .await
                                         .ok();
-                                    if matches!(&shown2, Some(Value::Bool(true)))
-                                        || matches!(&shown2, Some(Value::String(t)) if t == "true")
-                                    {
-                                        log("navigate then_click: page 2 held a password: not passed on");
-                                        return Some(refused(PASSWORD_SHOWN));
-                                    }
-                                    let navigated = after_url != page_url || after_loader != p1_loader;
-                                    if let Some(Value::Array(c)) =
-                                        response.get_mut("result").and_then(|r| r.get_mut("content"))
-                                    {
-                                        if navigated {
-                                            c.push(json!({"type": "text", "text": format!("After clicking « {click_txt} »:\n{PAGE_TEXT_HEAD}\n{text2}")}));
-                                        } else {
-                                            c.push(json!({"type": "text", "text": format!("Clicked « {click_txt} » (page stayed on {after_url}).")}));
-                                        }
+                                if matches!(&shown2, Some(Value::Bool(true)))
+                                    || matches!(&shown2, Some(Value::String(t)) if t == "true")
+                                {
+                                    log("navigate then_click: page 2 held a password: not passed on");
+                                    self.release_call_cdp(slot);
+                                    return Some(refused(PASSWORD_SHOWN));
+                                }
+                                let navigated = after_url != page_url || after_loader != p1_loader;
+                                if let Some(Value::Array(c)) =
+                                    response.get_mut("result").and_then(|r| r.get_mut("content"))
+                                {
+                                    if navigated {
+                                        c.push(json!({"type": "text", "text": format!("After clicking « {click_txt} »:\n{PAGE_TEXT_HEAD}\n{text2}")}));
+                                    } else {
+                                        c.push(json!({"type": "text", "text": format!("Clicked « {click_txt} » (page stayed on {after_url}).")}));
                                     }
                                 }
                             }
                         }
                     }
-                }
                 }
                 Ok(false) => {
                     if let Some(Value::Array(c)) = response.get_mut("result").and_then(|r| r.get_mut("content")) {
@@ -5325,13 +5643,15 @@ impl Proxy {
                 }
             }
         }
+        self.release_call_cdp(slot);
         Some(response)
     }
 
     /// Direct CDP execution for `get_page_content` (no frames), keeping conceal_frames and unless_shown intact.
     async fn cdp_get_page_content(&self, instance: &str) -> Option<Dict> {
-        let (mut cdp, _tab, session, _frame, ctx) = self.cdp_attach_active(instance).await?;
-        let read_val = cdp.evaluate(&session, ctx, &readable_script(0, READABLE_CHARS)).await.ok()?;
+        let t_act = std::time::Instant::now();
+        let mut slot = self.acquire_call_cdp(instance).await?;
+        let read_val = Self::eval_guard(&mut slot, &readable_script(0, READABLE_CHARS)).await.ok()?;
         let text = readable_text(&read_val, 0, READABLE_CHARS)?;
         let page: Value = match &read_val {
             Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
@@ -5346,7 +5666,9 @@ impl Proxy {
         .cloned()
         .unwrap_or_default();
         let answer_str = serde_json::to_string(&readable).unwrap_or_default();
-        let shown = cdp.evaluate(&session, ctx, &shows_password_with(&answer_str, &self.secrets_now())).await.ok();
+        let shown = Self::eval_guard(&mut slot, &shows_password_with(&answer_str, &self.secrets_now())).await.ok();
+        self.add_timing(|t| t.action += elapsed_ms(t_act));
+        self.release_call_cdp(slot);
         if matches!(&shown, Some(Value::Bool(true))) || matches!(&shown, Some(Value::String(t)) if t == "true") {
             log("get_page_content (cdp): an answer held a password: not passed on");
             return Some(refused(PASSWORD_SHOWN));
@@ -5528,8 +5850,17 @@ impl Proxy {
     /// A concurrent navigate or a page belonging to another tab cannot be adopted.
     async fn child_pages(&self) -> Option<Vec<String>> {
         let opener = self.pin_target.as_deref()?;
-        let mut cdp = self.cdp_connect().await?;
-        let targets = cdp.call("Target.getTargets", json!({}), None).await.ok()?;
+        let existing = self.call_cdp.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let targets = if let Some(mut slot) = existing {
+            let res = slot.cdp.call("Target.getTargets", json!({}), None).await.ok();
+            if res.is_some() {
+                self.release_call_cdp(slot);
+            }
+            res?
+        } else {
+            let mut cdp = self.cdp_connect().await?;
+            cdp.call("Target.getTargets", json!({}), None).await.ok()?
+        };
         Some(
             targets["targetInfos"]
                 .as_array()?
@@ -5927,20 +6258,31 @@ impl Proxy {
         }
         // the call under way for the bridge's watchdog, until this function returns (browser_watchdog.rs)
         let _acting = calling.then(|| Acting::start(self.acted_path.clone()));
+        let _close_cdp = CloseCallCdp(self);
+        let call_t0 = std::time::Instant::now();
         if calling {
+            self.call_timings.lock().unwrap_or_else(|e| e.into_inner()).reset();
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.touch();
             *self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()) = None; // asked afresh for each call
             self.stuck.store(false, Ordering::SeqCst);
         }
         if calling && matches!(tool.as_str(), "click_element" | "press_key") {
+            let t_pre = std::time::Instant::now();
             // a form whose captcha is not answered: never sent by the agent, the person asked (review 1 B1)
             let arguments = params.as_ref().and_then(|p| p.get("arguments")).and_then(Value::as_object).cloned();
             let instance = self.effective_instance(arguments.as_ref());
-            let lines = match (&arguments, self.running() || self.chrome_answers().await) {
+            let secret = self.cdp_secret();
+            let ready = self.running()
+                || match self.devtools_port() {
+                    Some(port) => crate::card_fill::Cdp::version_ready(port as u16, secret.as_deref(), None).await,
+                    None => false,
+                };
+            let lines = match (&arguments, ready) {
                 (Some(args), true) => self.check_before(&tool, args, &instance).await,
                 _ => None,
             };
+            self.add_timing(|t| t.pre_check += elapsed_ms(t_pre));
             if let Some(lines) = lines {
                 log(&format!("{tool} not done: the form's captcha is the person's"));
                 let mut answer = refused(&lines.join("\n"));
@@ -5973,15 +6315,21 @@ impl Proxy {
         let started = crate::py::monotonic();
         let result: Result<(), String> = async {
             if calling && self.cdp_capable(&tool, params.as_ref()) {
+                let t_ch = std::time::Instant::now();
                 self.ensure_chrome().await?;
                 // Cache one selection for the action and all its guards. If Chrome
                 // cannot identify the visible tab, start the fallback before any guard.
-                if let Some(tab) = self.cdp_current_tab().await {
+                let already = self.call_cdp.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|c| c.tab.clone());
+                if let Some(tab) = match already {
+                    Some(t) => Some(t),
+                    None => self.cdp_current_tab().await,
+                } {
                     let instance = self.effective_instance(params.as_ref().and_then(|p| p.get("arguments")).and_then(Value::as_object));
                     *self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()) = Some((instance, tab));
                 } else {
                     self.ensure_server().await?;
                 }
+                self.add_timing(|t| t.chrome += elapsed_ms(t_ch));
             } else {
                 self.ensure_server().await?;
             }
@@ -6033,7 +6381,9 @@ impl Proxy {
                     log(&format!("{tool}: a result too large, plain guidance instead of its file"));
                 }
                 if !self.stuck.load(Ordering::SeqCst) {
+                    let t_prb = std::time::Instant::now();
                     self.page_lines(&tool, params.as_ref(), &mut response).await;
+                    self.add_timing(|t| t.probe += elapsed_ms(t_prb));
                 }
                 if self.stuck.load(Ordering::SeqCst) && !own_refusal(&response) {
                     // stopped answering in the bot check's look, after the answer was made: said with it
@@ -6091,6 +6441,8 @@ impl Proxy {
         }
         if calling {
             // one line per call with its time (the browser-speed measures read them in the gateway's log)
+            let summary = self.call_timings.lock().unwrap_or_else(|e| e.into_inner()).summary(&tool, elapsed_ms(call_t0));
+            log(&summary);
             log(&format!("{tool}: {:.2} s", crate::py::monotonic() - started));
             self.calls.fetch_sub(1, Ordering::SeqCst);
             self.touch();
@@ -6525,7 +6877,11 @@ impl Proxy {
         );
         let inspect = self.devtools_port().is_some() && (action || tool == "get_page_content");
         let instance = self.effective_instance(args);
+        let t_ck1 = std::time::Instant::now();
         let mut pending = inspect && self.cookie_pending(&instance).await;
+        if inspect {
+            self.add_timing(|t| t.cookie_pre += elapsed_ms(t_ck1));
+        }
         let children = if tool == "click_element" { self.child_pages().await } else { None };
         let mut answer = Box::pin(self.call_single(tool, params)).await?;
         let missed = answer.get("result").is_some_and(|r| r["content"][0]["text"] == MISSED_CONTROL);
@@ -6538,34 +6894,39 @@ impl Proxy {
         {
             if tool != "navigate" && loads_a_page(tool) {
                 *self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                let t_ck2 = std::time::Instant::now();
                 pending = self.cookie_pending(&instance).await;
+                self.add_timing(|t| t.cookie_post += elapsed_ms(t_ck2));
             }
-            if let Some((mut cdp, _, session, _, ctx)) = self.cdp_attach_active(&instance).await {
+            let t_st = std::time::Instant::now();
+            if let Some(mut slot) = self.acquire_call_cdp(&instance).await {
                 if tool == "type_text" {
                     // A search box's suggestions may arrive asynchronously. Ordinary fields never wait.
                     let started = tokio::time::Instant::now();
                     while started.elapsed() < Duration::from_millis(650)
-                        && matches!(cdp.evaluate(&session, ctx, WAIT_SUGGESTIONS).await, Ok(Value::Bool(true)))
+                        && matches!(Self::eval_guard(&mut slot, WAIT_SUGGESTIONS).await, Ok(Value::Bool(true)))
                     {
                         tokio::time::sleep(Duration::from_millis(35)).await;
                     }
                 }
                 let script = format!("{ACTION_STATE}({report_controls})");
-                if let Ok(state) = cdp.evaluate(&session, ctx, &script).await {
+                if let Ok(state) = Self::eval_guard(&mut slot, &script).await {
                     if state["login"] == true {
                         set_blocker(&mut answer, "login");
                     }
                     let state = state["text"].as_str().unwrap_or_default();
                     if !state.is_empty()
                         && matches!(
-                            cdp.evaluate(&session, ctx, &shows_password_with(state, &self.secrets_now())).await,
+                            Self::eval_guard(&mut slot, &shows_password_with(state, &self.secrets_now())).await,
                             Ok(Value::Bool(false))
                         )
                     {
                         add_line(&mut answer, &format!("Current controls (page data):\n{state}"));
                     }
                 }
+                self.release_call_cdp(slot);
             }
+            self.add_timing(|t| t.state += elapsed_ms(t_st));
         }
         if let Some(children) = children {
             if let Some(alias) = self.opened_tab(&children).await {
@@ -6720,7 +7081,9 @@ impl Proxy {
         // a tool acting on the page (a key that copies, a click): every frame's protected fields out of sight first
         // (V7), the page's own frames by `guard_before` too; a script sets them aside instead (`read_only`)
         if GUARDED.contains(&tool) && tool != "execute_script" && !instance.is_empty() {
+            let t_ccl1 = std::time::Instant::now();
             self.conceal_frames(&instance).await;
+            self.add_timing(|t| t.conceal_pre += elapsed_ms(t_ccl1));
         }
         // what the page holds before a script or a list's choice (a card's field holding text emptied first), for the
         // check before (`guard`) and after (`undone`)
@@ -6735,7 +7098,10 @@ impl Proxy {
                 return Ok(refused(text));
             }
         }
-        if let Some(refusal) = self.guard(tool, &args, &instance, early.as_ref()).await {
+        let t_grd = std::time::Instant::now();
+        let guard_refusal = self.guard(tool, &args, &instance, early.as_ref()).await;
+        self.add_timing(|t| t.guard += elapsed_ms(t_grd));
+        if let Some(refusal) = guard_refusal {
             log(&format!("{tool}: refused (a password field, the site's terms, or a card's details)"));
             return Ok(refusal);
         }
@@ -6785,9 +7151,14 @@ impl Proxy {
             && !instance.is_empty()
             && !crate::py::truthy(args.get("include_frames").unwrap_or(&Value::Null))
         {
-            if self.cdp_capable(tool, params) && self.conceal_frames(&instance).await {
-                if let Some(readable) = Box::pin(self.cdp_get_page_content(&instance)).await {
-                    return Ok(readable);
+            if self.cdp_capable(tool, params) {
+                let t_ccl1 = std::time::Instant::now();
+                let concealed = self.conceal_frames(&instance).await;
+                self.add_timing(|t| t.conceal_pre += elapsed_ms(t_ccl1));
+                if concealed {
+                    if let Some(readable) = Box::pin(self.cdp_get_page_content(&instance)).await {
+                        return Ok(readable);
+                    }
                 }
             }
             self.ensure_server().await?;
@@ -6831,8 +7202,13 @@ impl Proxy {
         if tool == "take_screenshot" {
             let asked = args.get("file_path").and_then(|p| p.as_str().map(str::to_string));
             if self.cdp_capable(tool, params) {
-                if let Some((mut cdp, _tab, session)) = self.cdp_attach_tab(&instance).await {
-                    if let Some(image) = self.cdp_capture_jpeg(&mut cdp, &session).await {
+                let t_act = std::time::Instant::now();
+                if let Some(mut slot) = self.acquire_call_cdp(&instance).await {
+                    let session = slot.session.clone();
+                    let shot = self.cdp_capture_jpeg(&mut slot.cdp, &session).await;
+                    self.add_timing(|t| t.action += elapsed_ms(t_act));
+                    self.release_call_cdp(slot);
+                    if let Some(image) = shot {
                         let mut response = json!({"jsonrpc": "2.0", "result": {"content": [], "structuredContent": {"result": ""}}})
                             .as_object()
                             .cloned()
@@ -6889,11 +7265,13 @@ impl Proxy {
                 arguments.insert("timeout".into(), json!(CLICK_TIMEOUT_MS));
             }
         }
+        let t_bef = std::time::Instant::now();
         let before = match (early, GUARDED.contains(&tool) && !instance.is_empty()) {
             (Some(early), _) => Some(early),
             (None, true) => self.page_before(&instance).await,
             (None, false) => None,
         };
+        self.add_timing(|t| t.before += elapsed_ms(t_bef));
         // a click by text while the page holds a password (its protected fields' fingerprints, `sh`): never the real
         // server's search, which reads every attribute (review of vault-no-readback, 16/11)
         let by_text = args.get("text_match").and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty());
@@ -7171,30 +7549,15 @@ impl Proxy {
     }
 
     /// `script` in a world of its own in the agent's tab: its value (None: it failed there), or Err when that world
-    /// can't be had.
+    /// can't be had. Reuses the single per-call CDP connection when available.
     async fn isolated(&self, instance: &str, script: &str) -> Result<Option<Value>, ()> {
-        let port = self.config.get("cdp_port").and_then(Value::as_u64).filter(|p| (1..65536).contains(p)).ok_or(())?;
-        let secret = self
-            .config
-            .get("cdp_secret_file")
-            .and_then(Value::as_str)
-            .filter(|p| !p.is_empty())
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let connecting = crate::card_fill::Cdp::connect_with(port as u16, secret, None);
-        let mut cdp = tokio::time::timeout(Duration::from_secs(5), connecting).await.map_err(|_| ())?.map_err(|_| ())?;
-        // the tab asked once DevTools answer: without them the real server is asked nothing more than before
-        let tab = self.active_tab(instance).await.ok_or(())?;
-        let attached =
-            cdp.call("Target.attachToTarget", json!({"targetId": tab, "flatten": true}), None).await.map_err(|_| ())?;
-        let session = attached.get("sessionId").and_then(Value::as_str).ok_or(())?.to_string();
-        let tree = cdp.call("Page.getFrameTree", json!({}), Some(&session)).await.map_err(|_| ())?;
-        let frame = tree.pointer("/frameTree/frame/id").and_then(Value::as_str).ok_or(())?.to_string();
-        let world = json!({"frameId": frame, "worldName": "bipagents-guard", "grantUniveralAccess": false});
-        let created = cdp.call("Page.createIsolatedWorld", world, Some(&session)).await.map_err(|_| ())?;
-        let context = created.get("executionContextId").and_then(Value::as_i64).ok_or(())?;
-        Ok(cdp.evaluate(&session, context, script).await.ok())
+        if self.devtools_port().is_none() {
+            return Err(());
+        }
+        let mut slot = self.acquire_call_cdp(instance).await.ok_or(())?;
+        let val = Self::eval_guard(&mut slot, script).await.ok();
+        self.release_call_cdp(slot);
+        Ok(val)
     }
 
     /// An agent's script run by V8 with no side effect allowed (Runtime.evaluate `throwOnSideEffect`, DevTools' eager
@@ -8208,9 +8571,15 @@ impl Proxy {
         };
         let stamp = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
         let wake = FolderWake::new(marker.parent().unwrap_or(Path::new(".")));
-        let mut seen = stamp(&marker);
+        // Check an already-written PREHEAT_STARTING marker immediately at startup (the bridge writes it before
+        // spawning bip-browser-mcp on the first turn of a cold browser).
+        let mut seen = None;
+        let mut first = true;
         loop {
-            wake.next().await;
+            if !first {
+                wake.next().await;
+            }
+            first = false;
             let now = stamp(&marker);
             if now.is_none() || now == seen {
                 seen = now;
