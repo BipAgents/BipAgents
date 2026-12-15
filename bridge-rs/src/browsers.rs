@@ -1429,7 +1429,7 @@ async fn preheat_boot_container(config: Config, agent: String, cdp: u16) {
     }
     let open_cmd = format!(
         "i=0; while [ ! -e /tmp/.X11-unix/X99 ] && [ \"$i\" -lt 250 ]; do sleep 0.03; i=$((i+1)); done; \
-         pgrep -f -- \"--remote-debugging-port=\" >/dev/null 2>&1 && exit 0; exec {OPEN_BROWSER}"
+         (pgrep -x chrome >/dev/null 2>&1 || pgrep -x chromium >/dev/null 2>&1) && exit 0; exec {OPEN_BROWSER}"
     );
     let launch = vec![engine, "exec".into(), "-d".into(), unit, "sh".into(), "-c".into(), open_cmd];
     let launch_deadline = started + 10.0;

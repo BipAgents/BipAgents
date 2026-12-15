@@ -4636,7 +4636,7 @@ impl Proxy {
             open.push("-c".to_string());
             open.push(format!(
                 "i=0; while [ ! -e /tmp/.X11-unix/X99 ] && [ \"$i\" -lt 250 ]; do sleep 0.03; i=$((i+1)); done; \
-                 pgrep -f -- \"--remote-debugging-port=\" >/dev/null 2>&1 && exit 0; exec {}",
+                 (pgrep -x chrome >/dev/null 2>&1 || pgrep -x chromium >/dev/null 2>&1) && exit 0; exec {}",
                 crate::browsers::OPEN_BROWSER
             ));
             let launch_deadline = started + patience.min(10.0);
