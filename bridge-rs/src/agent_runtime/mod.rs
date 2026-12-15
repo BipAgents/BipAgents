@@ -16,6 +16,7 @@ pub mod profile;
 pub mod prompt;
 pub mod provider_auth;
 pub mod sandbox_exec;
+mod sandbox_home;
 mod skill_files;
 pub mod state_db;
 pub mod tools;
@@ -844,6 +845,9 @@ impl RustAgentRuntime {
         if ok {
             let mut db_paths: Vec<std::path::PathBuf> = Vec::new();
             for agent in cfg.agents.values() {
+                if crate::threads::activation::read_only(&agent.name) {
+                    continue;
+                }
                 if crate::agent_tools::tools_for(&cfg, agent).is_empty() {
                     ok = false;
                     break;
@@ -1169,6 +1173,11 @@ impl RustAgentRuntime {
         guest_turn_raw: Option<Value>,
         tag: Option<LabStart>,
     ) -> Result<String, HermesError> {
+        // A quarantined profile is an admission refusal, never an engine failure.
+        // This path is also used by rooms and agent-to-agent requests.
+        if crate::threads::activation::read_only(&agent.name) {
+            return Err(HermesError::http(423, crate::threads::activation::READ_ONLY_MESSAGE));
+        }
         // Patch 0018: fail-closed 400 validation of `guest_turn` before accepting run.
         let guest_allow = parse_guest_turn(guest_turn_raw.as_ref()).map_err(|e| HermesError::http(400, e))?;
 

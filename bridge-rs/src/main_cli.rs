@@ -232,6 +232,9 @@ pub fn main(argv: Vec<String>) -> i32 {
     if argv.first().map(String::as_str) == Some("vault-keys") {
         return crate::sealed_keys::cli(&argv[1..]);
     }
+    if argv.first().map(String::as_str) == Some("conversations") {
+        return crate::threads::activation::cli(&argv[1..]);
+    }
     // `bipbridge rust-migrate …`: zero-loss pre-switch backup, vault copy merge, and rollback.
     if argv.first().map(String::as_str) == Some("rust-migrate") {
         return crate::agent_runtime::migrate::cli(&argv[1..]);
@@ -841,6 +844,13 @@ fn exit_after(after: Duration) {
 /// over HTTPS: one process and one set of services; the door starts once the main server runs, and stops with it.
 /// uvicorn's own log lines, with their `color_message`, as the Python bridge writes them.
 pub async fn serve(config: Config) -> i32 {
+    let _conversation_guard = match crate::threads::activation::start(&config) {
+        Ok(guard) => guard,
+        Err(e) => {
+            tracing::error!(error = %e, "Conversation activation incomplete. Bridge startup refused.");
+            return 3;
+        }
+    };
     let pid = std::process::id();
     tracing::info!(target: UVICORN, color_message = "Started server process [\u{1b}[36m%d\u{1b}[0m]", "Started server process [{pid}]");
     tracing::info!(target: UVICORN, "Waiting for application startup.");

@@ -726,6 +726,21 @@ async fn list_agents(State(state): State<AppState>, headers: HeaderMap) -> ApiRe
                 "project": crate::project_agent::listing_mark(&config, &a.name),
                 "requested": guide.requested.get(&a.name),
             });
+            // Clients may only use this for the visible, private main
+            // thread. Missing or unreadable sharing state never opts in.
+            if crate::threads::activation::serving() {
+                if crate::threads::activation::read_only(&a.name) {
+                    row["conversation_read_only"] = json!(true);
+                }
+                row["conversation_changes"] = json!(
+                    crate::threads::lab::managed_profile(&config, a)
+                    && state.hermes.is_rust_agent(a)
+                    && matches!(crate::family_agent::family_for_delivery(&config, &a.name), Ok(false))
+                    && matches!(crate::project_agent::project_for_delivery(&config, &a.name), Ok(false))
+                    && matches!(crate::agent_shares::shared_for_delivery(&config, &a.name), Ok(false))
+                    && matches!(crate::read_shares::shared_for_delivery(&config, &a.name), Ok(false))
+                );
+            }
             if let Some(receipt) = receipts.get(&a.name) {
                 row["lab_form_receipt"] = json!(receipt);
             }

@@ -118,13 +118,17 @@ pub(super) fn bridge(db: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+pub(super) fn register_profile(db: &Connection) -> rusqlite::Result<()> {
+    install(db, &["messages", "sessions"])?;
+    lab_history::install(db)
+}
+
 pub(crate) fn profile(db: &Connection) -> rusqlite::Result<()> {
     if lab::enabled() {
         // Installation always writes. Reserve the writer before reading the schema so
         // concurrent profile opens can wait instead of racing to upgrade a read transaction.
         let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
-        install(&tx, &["messages", "sessions"])?;
-        lab_history::install(&tx)?;
+        register_profile(&tx)?;
         tx.commit()?;
     }
     Ok(())
@@ -256,7 +260,10 @@ async fn observe(threads: &Threads, agent: &AgentConfig, history: bool) -> ApiRe
                 .optional()?;
             other.is_some() && other == generation
         } else {
-            generation == Some(0) && !exists("lab_repair_keys")?
+            (generation == Some(0) || super::activation::ordinary(&owner.name))
+                && !exists("lab_repair_keys")?
+                && !exists("conversation_profile")?
+                && !exists("lab_profile_origin")?
         };
         let proof = match schema {
             Some(schema) => lab_history::read(&db, &path, &account, &owner, &config, (schema, bridge), tick)?,

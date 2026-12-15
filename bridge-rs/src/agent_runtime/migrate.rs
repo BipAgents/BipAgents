@@ -236,6 +236,7 @@ fn prune_old_backups(backups_dir: &Path, keep: usize) {
 /// Flips `[hermes] rust_agent = false` IN-PLACE in `bridge.toml` without overwriting agents or settings added
 /// since the switch (High #9). Works even after temporary pre-switch backups have been purged (D5).
 pub fn rollback_latest_backup(config: &Config, bridge_toml: &Path) -> Result<PathBuf, String> {
+    let _guard = crate::threads::activation::allow_engine_rollback(config).map_err(|e| e.to_string())?;
     let backups_dir = PathBuf::from(config.data_dir()).join("backups");
     let latest = std::fs::read_dir(&backups_dir)
         .ok()

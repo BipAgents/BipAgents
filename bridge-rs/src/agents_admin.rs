@@ -694,7 +694,9 @@ pub fn plan_agent(config: &Config, body: &NewAgent) -> anyhow::Result<PlannedAge
     } else {
         return Err(AgentError("a kind or a custom description is needed".into()).into());
     };
-    let profile = crate::souls::profile_name(&name, &taken_profiles(config));
+    let mut taken = taken_profiles(config);
+    crate::threads::activation::reserve_profile_ids(config, &mut taken)?;
+    let profile = crate::souls::profile_name(&name, &taken);
     Ok(PlannedAgent { profile, name, soul, description })
 }
 
@@ -3201,6 +3203,10 @@ pub async fn set_health_categories(
 /// handles go in the route, as in Python.)
 pub async fn delete_agent(shared: &SharedConfig, agent: &AgentConfig, run: &Run) -> anyhow::Result<()> {
     let config = shared.get();
+    if crate::threads::activation::serving() {
+        crate::threads::activation::retire(&config, &agent.name)?;
+        crate::rooms::remember_departure(&config, agent)?;
+    }
     if agent.space.as_deref().is_some_and(|s| !s.is_empty()) {
         crate::spaces::Spaces::new(run.clone()).remove(&config, agent).await?;
     } else if config.hermes.rust_agent {

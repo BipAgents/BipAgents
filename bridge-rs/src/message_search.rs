@@ -82,6 +82,9 @@ async fn search_route(State(state): State<AppState>, q: QueryMap) -> ApiResult<R
 
 /// The agent's Hermes store when this bridge knows its profile folder and the store is there.
 pub fn store_path(config: &Config, agent: &str) -> Option<PathBuf> {
+    if crate::threads::activation::read_only(agent) {
+        return None;
+    }
     let agent = crate::agents_admin::editable(config, agent).ok()?;
     let path = crate::agents_admin::profile_folder(config, &agent).join("state.db");
     path.is_file().then_some(path)

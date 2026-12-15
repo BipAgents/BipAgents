@@ -352,6 +352,9 @@ pub struct Room {
     /// Relatives' agents taking part (phase 2, rooms_remote.rs): their id → their name (« Cuisine (Léa) »).
     #[serde(default)]
     pub guests: BTreeMap<String, String>,
+    /// Display only. A former local participant never becomes a guest or an eligible recipient.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub former_names: BTreeMap<String, String>,
     /// Agent → the last message it was told of in a note of its one-to-one conversation (rooms_memory.rs).
     #[serde(default)]
     pub told: BTreeMap<String, u64>,
@@ -2500,6 +2503,17 @@ pub fn recent_handoffs(room: &Room) -> Value {
     Value::Array(out)
 }
 
+pub(crate) fn remember_departure(config: &Config, agent: &AgentConfig) -> anyhow::Result<()> {
+    for room in all(config).into_iter().filter(|r| r.participants.contains(&agent.name)) {
+        change(config, &room.id, |r| {
+            if r.participants.contains(&agent.name) {
+                r.former_names.insert(agent.name.clone(), agent.display_name.clone());
+            }
+        })?;
+    }
+    Ok(())
+}
+
 fn participant_view(config: &Config, room: &Room, id: &str) -> Value {
     if config.agent(Some(id)).is_none() && crate::households::split(id).is_some() {
         return crate::rooms_remote::participant_view(config, id, room.guests.get(id).map(String::as_str));
@@ -2507,7 +2521,8 @@ fn participant_view(config: &Config, room: &Room, id: &str) -> Value {
     match config.agent(Some(id)) {
         Some(agent) => json!({"id": agent.name, "name": agent.display_name, "category": agent.category,
                               "color": agent.color, "gone": false}),
-        None => json!({"id": id, "name": id, "category": null, "color": null, "gone": true}),
+        None => json!({"id": id, "name": room.former_names.get(id).map(String::as_str).unwrap_or(id),
+                       "category": null, "color": null, "gone": true}),
     }
 }
 
@@ -2520,6 +2535,7 @@ pub fn names_of(config: &Config, room: &Room) -> Vec<(String, String)> {
                 .agent(Some(p))
                 .map(|a| a.display_name.clone())
                 .or_else(|| room.guests.get(p).cloned())
+                .or_else(|| room.former_names.get(p).cloned())
                 .unwrap_or(p.clone());
             (p.clone(), name)
         })
@@ -2847,6 +2863,7 @@ async fn update(
         if let Some(participants) = participants {
             // the turns of the agents taken out go too (the one going on ends by itself)
             room.queue.retain(|t| participants.contains(&t.agent));
+            room.former_names.retain(|id, _| participants.contains(id));
             room.participants = participants;
         }
         if let Some(mode) = mode {

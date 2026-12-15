@@ -1084,6 +1084,8 @@ def switch_to_rust_agent(runner: hermes.Runner, home: Path) -> str:
 
     with update_lock(home):
         prev = _read_rust_switch_state(home)
+        if prev.get("state") in ("rolling_back", "rolled_back"):
+            raise NotYet("The operator requested a return to Hermes. Automatic Rust switch disabled.")
         rel_key = _release_cap_key()
         prev_attempts = int(prev.get("attempts") or 0) if (prev.get("bridge_release") or "") == rel_key else 0
         prev_at = int(prev.get("at") or 0)
@@ -1211,6 +1213,8 @@ def switch_to_rust_agent(runner: hermes.Runner, home: Path) -> str:
                     attempts=prev_attempts + 1,
                     bridge_release=rel_key,
                 )
+                if not rb_ok:
+                    raise NotYet(f"rollback to Hermes could not be confirmed ({clean})") from exc
                 raise NotYet(f"rolled back to Hermes ({clean})") from exc
         finally:
             drain.done()
@@ -1318,17 +1322,39 @@ def rollback_rust_agent(
     configure_search: Optional[bool] = None,
     search_port: Optional[int] = None,
 ) -> str:
-    """Real, non-destructive, unbreakable rollback from Rust agent runtime back to Hermes Gateway (B2 + N3 + N15):
-    NEVER raises an exception even under disk-full (`ENOSPC`) — every step runs inside its own `try/except`:
-    1. Flips `rust_agent = false` FIRST atomically (`bipbridge rust-migrate --rollback`, falling back to
-       `bridgeconf.set_rust_agent(False)` whenever `rust_agent` is still True on disk) so TWO engines NEVER run
-       side-by-side on `state.db`!
-    2. Unmarks `RUST_AGENT` in `migrations.json`,
-    3. ONLY once `rust_agent` is confirmed False on disk: re-enables and starts ALL Hermes 0.23.6 gateways
-       (`hermes-gateway.service`, `bipagents-hermes.service`, spaces / macOS `.disabled-for-rust` LaunchAgents);
-       if flipping failed (e.g. ENOSPC), keeps Hermes gateways stopped until `retry_stuck_rust_rollback` succeeds,
-    4. Configures Hermes to use local SearXNG with zero keyless fallback,
-    5. Restarts `bipbridge` (only once flipped)."""
+    """Distinguish an operator rollback from recovery of an unsuccessful automatic switch."""
+    from . import conversations
+    config = home / ".config/bipagents/bridge.toml"
+    if runner.dry or not config.is_file():
+        return _rollback_engine(runner, home, configure_search, search_port)
+    try:
+        with update_lock(home):
+            offline = conversations.before_engine_rollback(runner, home, config)
+            previous = _read_rust_switch_state(home)
+            # A failed switch uses its own retry/backoff journal. Only an intentional return
+            # from a working engine must survive the next release and an interrupted rollback.
+            manual = previous.get("state") in ("ok", "rolling_back", "rolled_back") or offline
+            if manual:
+                _write_rust_switch_state(home, "rolling_back", phase="operator")
+                if _read_rust_switch_state(home).get("state") != "rolling_back":
+                    return "Cannot record the requested engine rollback. No engine changed."
+            guard = conversations.stopped(config) if offline else contextlib.nullcontext()
+            with guard:
+                result = _rollback_engine(runner, home, configure_search, search_port, offline=offline)
+            if manual and conversations._settings(config).get("hermes", {}).get("rust_agent") is False:
+                _write_rust_switch_state(home, "rolled_back", phase="operator", rolled_back=True)
+                if _read_rust_switch_state(home).get("state") != "rolled_back":
+                    return "Hermes restored. Cannot confirm the rollback journal."
+            return result
+    except NotYet as exc:
+        return f"Engine rollback blocked. {exc}"
+    except Exception:
+        return "Engine rollback not confirmed. Check the bridge and the switch journal."
+
+
+def _rollback_engine(runner, home: Path, configure_search, search_port, *, offline=False) -> str:
+    """Restore the gateways only after verifying the engine on disk. A migrated place
+    requires a successful CLI rollback under bridge exclusion, even on disk-full errors."""
     import platform
     from . import bridgeconf, rustbridge, search as local_search
 
@@ -1347,14 +1373,22 @@ def rollback_rust_agent(
             if cli:
                 runner.run(cli + ["rust-migrate", "--rollback", "--config", str(config)], check=True)
         except Exception:
-            pass
-        # Always check on disk — if CLI failed OR exited 0 without flipping `bridge.toml`, run Python fallback (N15).
+            if offline:
+                raise NotYet("The bridge refused the engine rollback.") from None
+        # Never treat a missing, invalid or overridden config as a verified flip after migration.
+        if offline:
+            from .conversations import _settings
+            if _settings(config).get("hermes", {}).get("rust_agent") is not False:
+                raise NotYet("The bridge did not confirm the engine rollback.")
+        # N15 fallback is only for legacy places and failed initial switches.
         try:
             still_rust = bridgeconf.rust_agent_enabled(config)
         except Exception as exc:
             still_rust = True
             warnings.append(f"read bridge.toml: {exc}")
         if still_rust:
+            if offline:
+                raise NotYet("The Rust engine is still enabled.")
             try:
                 bridgeconf.set_rust_agent(config, False)
             except Exception as exc:
@@ -1441,7 +1475,7 @@ def rollback_rust_agent(
             warnings.append(f"hermes search config: {exc}")
 
     # 5. Restart bridge so it talks to Hermes again (only when flip succeeded or dry)
-    if not runner.dry and flipped_to_hermes:
+    if not runner.dry and flipped_to_hermes and not offline:
         try:
             rustbridge.restart(home)
         except Exception as exc:
@@ -1703,6 +1737,9 @@ def run_steps(
     warned_hermes_only = False
     for mid, apply in MIGRATIONS:
         if mid not in pending():
+            continue
+        if mid == RUST_AGENT and _read_rust_switch_state(home).get("state") == "rolled_back":
+            steps.append(("skipped", "Hermes retained after operator rollback."))
             continue
         # B-n2 + C-n5: in cohabitation mode, NEVER propose or apply Hermes-only migrations (even if
         # `--apply-to-my-hermes` was passed!) and NEVER print the repeated Hermes-only notice.

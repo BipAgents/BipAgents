@@ -20,13 +20,15 @@ pub(crate) mod dispatch;
 pub(crate) mod automation;
 
 pub(crate) fn enabled() -> bool {
-    std::env::var("BIPAGENTS_LAB_REFONTE").as_deref() == Ok("1")
+    super::activation::serving() || std::env::var("BIPAGENTS_LAB_REFONTE").as_deref() == Ok("1")
 }
 
 // Check installation and engine first. Sharing is a separate decision
 // because ordinary readers and private delivery have different error handling.
 pub(crate) fn managed_runtime(config: &crate::config::Config, agent: &AgentConfig) -> bool {
     enabled()
+        && !super::activation::read_only(&agent.name)
+        && !super::activation::ordinary(&agent.name)
         && crate::agent_runtime::is_enabled(Some(config), &agent.name)
         && !config.hermes.coexist_hermes
         && !crate::agent_restart::existing_hermes(config)
@@ -57,6 +59,7 @@ pub(crate) fn init(conn: &Connection) -> anyhow::Result<()> {
     tx.execute_batch(include_str!("lab_dispatch.sql"))?;
     lab_clock::bridge(&tx)?;
     if fresh {
+        anyhow::ensure!(!super::activation::serving(), "missing conversation migration");
         tx.execute("INSERT INTO lab_migration(singleton,phase,generation) VALUES(1,'active',0)", [])?;
     }
     tx.commit()?;
@@ -130,6 +133,7 @@ pub(crate) async fn writable_profile(state: &AppState, agent: &AgentConfig) -> A
 }
 
 pub(crate) async fn writable_threads(threads: &super::Threads, agent: &AgentConfig) -> ApiResult<i64> {
+    super::activation::check(&agent.name)?;
     lab_clock::read(threads, agent)
         .await
         .map_err(|_| locked())?

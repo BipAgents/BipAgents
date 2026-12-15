@@ -691,6 +691,7 @@ pub fn lost(item: &Item) -> bool {
 /// queue or in a turn going on is refused (409), and nothing of Hermes' (a message sent, its reply) is ever touched.
 /// Its rows go (`thread_sends`, its line said at once `thread_instant`), the phones are told (a `thread` hint, `forgot`).
 pub async fn forget(state: &AppState, agent: &AgentConfig, thread: &Thread, client_id: &str) -> ApiResult<Value> {
+    super::activation::check(&agent.name)?;
     // Serialize the decision with a retry on another device and with /changes.
     let lab = if super::lab::scope(state, agent, thread) {
         let guard = super::lab::gate(&agent.name).await;
@@ -912,6 +913,7 @@ fn said_for_ack(words: &str, attachments: &[Attachment]) -> String {
 
 /// `POST /v1/threads/{thread}/messages`.
 pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>, body: NewMessage) -> ApiResult<Value> {
+    super::activation::check(&agent.name)?;
     let threads = threads_of(state);
     let (_guard, mut receipt) = if let Some(target) = thread.as_ref().filter(|t| super::lab::scope(state, agent, t)) {
         let guard = super::lab::gate(&agent.name).await;
