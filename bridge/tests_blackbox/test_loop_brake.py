@@ -32,7 +32,8 @@ def test_a_turn_going_round_in_circles_is_stopped_and_said(bridges, fakes):
     assert names.index("bridge.notice") == 11, "right after the 11th call of the same tool"
     notice = events[11][1]
     assert notice["code"] == "loop_stopped" and notice["reason"] == "same tool too many times (calendar_add)"
-    assert "agenda" in notice["text"] or "calendar" in notice["text"]
+    fallback = failed_rescue(events)
+    assert "agenda" in fallback or "calendar" in fallback
     assert [d.get("code") for n, d in events if n == "bridge.notice"].count("loop_stopped") == 1
     assert wait_until(lambda: fakes.hermes.seen("/v1/runs/run_loop/stop", "POST"))
     assert not [s for s in fakes.hermes.steers if "[bipagents:handoff]" in s["body"]["input"]], "not as long work"
@@ -154,7 +155,10 @@ def test_a_page_the_browser_cant_read_ends_on_a_plain_line_before_hermes_cap(bri
     assert [data.get("tool") for name, data in events[:at]].count(read) == 16, "right after the 16th page read"
     notice = events[at][1]
     assert notice["reason"] == "the browser read the page too many times"
-    assert "lire cette page" in notice["text"] or "read this page" in notice["text"]
+    assert failed_rescue(events) in (
+        "Je n’ai pas pu lire cette page et il me faut un autre accès à son contenu.",
+        "I couldn’t read this page and need another way to access its content.",
+    )
     assert wait_until(lambda: fakes.hermes.seen("/v1/runs/r1/stop", "POST"))
 
 
@@ -229,6 +233,15 @@ def notices(events):
     return [data for name, data in events if name == "bridge.notice"]
 
 
+def failed_rescue(events):
+    # The stop signal closes the old turn. Only a silent rescue needs a visible fallback.
+    said = notices(events)
+    assert [n["code"] for n in said] == ["loop_stopped", "loop_rescue_started", "loop_rescue_failed"]
+    assert said[0]["rescue"] is True and said[0]["text"] == ""
+    assert [n["text"] for n in said if n.get("text")] == [said[2]["text"]]
+    return said[2]["text"]
+
+
 def test_the_mornings_diagnosis_is_not_stopped_any_more(bridges, fakes):
     bridge = bridges.new().start()
     tools = [(SEARCH, NIGHT), ("skill_view", "cronjob"), (SEARCH, NIGHT), ("read_file", "jobs.json"), (SEARCH, NIGHT)]
@@ -239,7 +252,7 @@ def test_the_mornings_diagnosis_is_not_stopped_any_more(bridges, fakes):
     assert not fakes.hermes.seen("/v1/runs/run_vie/stop", "POST")
 
 
-def test_a_stopped_turn_ends_on_the_agents_own_reply_after_the_brakes_line(bridges, fakes):
+def test_a_stopped_turn_ends_on_the_agents_own_reply_without_a_second_explanation(bridges, fakes):
     bridge = bridges.new().start()
     fakes.hermes.runs["run_vie"] = diagnosis("run_vie", 5)
     # the rescue turn the bridge starts (the fake's first POST /v1/runs)
@@ -252,9 +265,7 @@ def test_a_stopped_turn_ends_on_the_agents_own_reply_after_the_brakes_line(bridg
     assert [n["code"] for n in said] == ["loop_stopped", "loop_rescue_started"]
     stopped = said[0]
     assert stopped["reason"] == "same call repeated (session_search)" and stopped["rescue"] is True
-    assert stopped["text"] in ("Je me suis arrêté : je relançais la même recherche dans nos anciennes discussions.",
-                               "I stopped: I kept repeating the same search in our past conversations.")
-    assert SEARCH not in stopped["text"], "never a tool's name"
+    assert stopped["text"] == "" and not said[1].get("text")
     assert said[1]["run_id"] == "r1"
     names = [name for name, _ in events]
     # the stream ends on the rescue turn's reply, not on the stopped run's cancellation
@@ -275,16 +286,16 @@ def test_a_stopped_turn_ends_on_the_agents_own_reply_after_the_brakes_line(bridg
     assert again[-1][0] == "run.completed"
 
 
-def test_a_stopped_turn_shows_only_the_brakes_line_in_the_timeline(bridges, fakes):
+def test_a_successful_rescue_shows_only_the_agents_reply_in_the_timeline(bridges, fakes):
     """Alex 4/11 (release blocker): the rescue turn's input, stored with the time line in front of its mark, showed
-    as his own bubble with the agent's English instruction. The timeline serves the brake's plain line only."""
+    as his own bubble with the agent's English instruction. Only the reply belongs in the timeline."""
     bridge = bridges.new().start()
     fakes.hermes.runs["run_vie"] = diagnosis("run_vie", 5)
     reply = "Je n'ai pas trouvé l'erreur. Veux-tu que je regarde les journaux du serveur ?"
     fakes.hermes.runs["r1"] = [sse("message.delta", run_id="r1", delta=reply),
                                sse("run.completed", run_id="r1", output=reply)]
     events = follow(bridge, "run_vie")
-    line = notices(events)[0]["text"]
+    assert notices(events)[0]["text"] == ""
     sent = fakes.hermes.started["r1"]["input"]
     stored = sent if sent.startswith("<!--bip:now") else f"<!--bip:now mardi 4 novembre, 10 h 12-->\n{sent}"
     fakes.hermes.add_session("api_c", [
@@ -299,12 +310,7 @@ def test_a_stopped_turn_shows_only_the_brakes_line_in_the_timeline(bridges, fake
     page = bridge.get(f"/v1/threads/{thread['thread']['id']}/timeline", headers=AUTH, params={"agent": "wellness"})
     assert page.status_code == 200, page.text
     shown = [(i["kind"], i.get("role"), i.get("text") or i.get("notice", {}).get("text")) for i in page.json()["items"]]
-    # the brake's line in the timeline: the head of the stream's (`notice_head`), in the agent's language
-    head = shown[1][2] if len(shown) == 3 else None
-    assert head and line.startswith(head), (shown, line)
-    assert shown == [("message", "person", "Pourquoi le job de nuit échoue ?"), ("notice", None, head),
-                     ("message", "agent", reply)], shown
-    assert page.json()["items"][1]["notice"]["code"] == "loop_rescue"
+    assert shown == [("message", "person", "Pourquoi le job de nuit échoue ?"), ("message", "agent", reply)], shown
     assert "bipagents:" not in page.text and "A note from the app" not in page.text and "<!--" not in page.text
 
 
@@ -315,9 +321,10 @@ def test_a_rescue_turn_that_loops_is_not_rescued_again(bridges, fakes):
     fakes.hermes.runs["r1"] = ([sse("tool.started", run_id="r1", tool=SEARCH, preview=f"{NIGHT} {i}") for i in range(4)]
                                + [sse("run.cancelled", run_id="r1")])
     events = follow(bridge, "run_vie")
-    said = notices(events)
-    assert [n["code"] for n in said] == ["loop_stopped", "loop_rescue_started", "loop_rescue_failed"]
-    assert said[2]["text"] in ("Dis-moi si tu veux que je réessaie autrement.", "Tell me if you want me to try another way.")
+    assert failed_rescue(events) in (
+        "Je me suis arrêté : je relançais la même recherche dans nos anciennes discussions.",
+        "I stopped: I kept repeating the same search in our past conversations.",
+    )
     assert events[-1][0] == "run.cancelled" and events[-1][1]["run_id"] == "run_vie"
     assert wait_until(lambda: fakes.hermes.seen("/v1/runs/r1/stop", "POST"))
     assert list(fakes.hermes.started) == ["r1"], "never a rescue of the rescue"
