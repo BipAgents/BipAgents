@@ -2,8 +2,11 @@
 pub mod catalog;
 pub mod shape;
 
-/// Reserved for a future, independently reviewed contribution mechanism.
-pub trait Contribution: Send + Sync {}
+// Group experiments have no production transport or scheduler.
+#[cfg(test)]
+mod group;
+#[cfg(test)]
+mod mix;
 
 use crate::profile_files;
 use serde::{Deserialize, Serialize};
