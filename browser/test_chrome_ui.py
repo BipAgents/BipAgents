@@ -36,7 +36,8 @@ BRIDGE_ARGS = ("--start-maximized;--no-first-run;--no-default-browser-check;--di
                "--ignore-gpu-blocklist;--test-type;--hide-crash-restore-bubble;--disable-back-forward-cache;"
                "--accept-lang=fr-FR,fr;--force-webrtc-ip-handling-policy=disable_non_proxied_udp;"
                "--disable-features=IsolateOrigins,site-per-process,OptimizationGuideModelDownloading,"
-               "OptimizationHintsFetching,OptimizationTargetPrediction,OptimizationHints")
+               "OptimizationHintsFetching,OptimizationTargetPrediction,OptimizationHints;"
+               "--disable-gpu-compositing")
 
 
 def read(name: str) -> str:
@@ -224,7 +225,7 @@ def free_port() -> int:
         return sock.getsockname()[1]
 
 
-def launched_with(tmp_path, *args, browser_args="") -> list:
+def launched_with(tmp_path, *args, browser_args="", vulkan=None, probe=False) -> list:
     """The command line open_browser.sh gives Chrome (a script printing its arguments, one per line)."""
     bin_dir, profile, out = tmp_path / "bin", tmp_path / "profile", tmp_path / "args"
     bin_dir.mkdir(exist_ok=True)
@@ -236,8 +237,34 @@ def launched_with(tmp_path, *args, browser_args="") -> list:
     script.write_text(read("open_browser.sh").replace("/tmp/open-browser.log", str(tmp_path / "chrome.log")))
     env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "BIP_TEST_ARGS": str(out), "STEALTH_CDP_PORT": str(free_port()),
            "STEALTH_USER_DATA_DIR": str(profile), "STEALTH_BROWSER_ARGS": browser_args}
+    if probe:
+        env["BIP_PROBE_VULKAN"] = "1"
+    if vulkan is not None:
+        info = bin_dir / "vulkaninfo"
+        info.write_text("#!/bin/sh\n" + vulkan + "\n")
+        info.chmod(0o755)
     subprocess.run(["sh", str(script), *args], env=env, check=True, timeout=30)
     return out.read_text().splitlines()
+
+
+@pytest.mark.parametrize("devices,expected", [
+    ("deviceName = llvmpipe (LLVM 20.1.8, 256 bits)", True),
+    ("deviceName = SwiftShader Device (Subzero)", True),
+    ("deviceName = AMD Radeon", False),
+    ("deviceName = llvmpipe\ndeviceName = Intel Graphics", False),
+    ("deviceName = Intel Graphics\ndeviceName = llvmpipe", False),
+    ("driverName = llvmpipe", False),
+    ("", False),
+])
+def test_compositing_with_a_render_node(tmp_path, devices, expected):
+    info = f"echo '{devices}'"
+    flag = "--disable-gpu-compositing"
+    for args in ([], ["--use-angle=vulkan", "--no-sandbox"]):
+        flags = launched_with(tmp_path, *args, browser_args="--use-angle=vulkan", vulkan=info, probe=True)
+        assert flags.count(flag) == int(expected)
+        assert "--disable-gpu" not in flags
+    assert flag not in launched_with(tmp_path, vulkan=info)
+    assert flag not in launched_with(tmp_path, vulkan=info + "; exit 1", probe=True)
 
 
 def features_off(args: list) -> list:
@@ -385,7 +412,9 @@ def no_popup_page(container: str, started: str) -> None:
     time.sleep(2)   # the popup page, when there is one, comes a moment after the first tab
     # Chrome reads only the last --disable-features: ours, whatever a distribution's wrapper puts first (Fedora's
     # chromium-browser on ARM puts its own).
-    switches = [a for a in chrome_command_line(container) if a.startswith("--disable-features=")]
+    command = chrome_command_line(container)
+    assert command.count("--disable-gpu-compositing") == 1 and "--disable-gpu" not in command, started
+    switches = [a for a in command if a.startswith("--disable-features=")]
     assert switches, started
     last = set(switches[-1].split("=", 1)[1].split(","))
     assert {"WebUIOmniboxPopup", "WebUIOmniboxAimPopup", "OptimizationHints", "IsolateOrigins"} <= last, (

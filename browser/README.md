@@ -53,6 +53,13 @@ With a GPU (`/dev/dri`), Chrome renders with it; otherwise in software. `[browse
 `idle_minutes` (10), `language` (e.g. `fr-FR`), `timezone`, `gpu = "none"`, `first_port` (9600) and `runtime` (`podman`
 or `docker`).
 
+By default, the bridge adds `--disable-gpu-compositing` when it passes no render device to Chrome.
+With a device, the browser image checks the Vulkan devices available to ANGLE. It adds the flag only if
+all reported devices are llvmpipe or SwiftShader. A failed or inconclusive check leaves Chrome's flags alone.
+WebGL remains available on supported drivers. To restore Chrome's original settings, set
+`software_compositing = false` under `[browser]` and restart the bridge. The change takes effect when the
+browser container next starts. A running browser keeps its session.
+
 ## Staying up to date
 
 Chrome gets security fixes every week or two, and an image keeps the Chrome it was built with. So each install that

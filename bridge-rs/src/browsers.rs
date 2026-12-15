@@ -581,16 +581,56 @@ pub fn with_success_status(text: &str) -> Option<String> {
 /// success, not « failed » (27/11, Alex's aibox: every browser unit failed with `ExecMainStatus=143`).
 const SUCCESS_EXIT: &str = "SuccessExitStatus=143";
 
-/// A unit written before: the downloads policy's mounts and `SuccessExitStatus` (None: nothing to change).
-fn unit_refreshed(text: &str, place: &Path) -> Option<String> {
-    let mounted = with_policy_mounts(text, place);
-    let base = mounted.as_deref().unwrap_or(text);
-    with_success_status(base).or(mounted)
+const SOFTWARE_COMPOSITING: &str = "--disable-gpu-compositing";
+const PROBE_VULKAN: &str = "BIP_PROBE_VULKAN=1";
+
+/// Without a device in the container, Chrome can only emulate a GPU. With a device, let the
+/// launcher check what ANGLE can actually use inside the container (drivers, permissions).
+fn configure_compositing(args: &mut Vec<String>, enabled: bool) {
+    let Some(index) = args.iter().position(|a| a.starts_with("STEALTH_BROWSER_ARGS=")) else { return };
+    let gpu = args.windows(2).any(|pair| pair == ["--device", "/dev/dri"]);
+    let flags = &mut args[index];
+    let disable = enabled && !gpu;
+    if disable != flags.split(';').any(|f| f == SOFTWARE_COMPOSITING) {
+        if disable {
+            flags.push(';');
+            flags.push_str(SOFTWARE_COMPOSITING);
+        } else {
+            *flags = flags.split(';').filter(|f| *f != SOFTWARE_COMPOSITING).collect::<Vec<_>>().join(";");
+        }
+    }
+    let probe = args.windows(2).position(|pair| pair == ["-e", PROBE_VULKAN]);
+    match (enabled && gpu, probe) {
+        (true, None) => {
+            args.splice(index + 1..index + 1, ["-e".into(), PROBE_VULKAN.into()]);
+        }
+        (false, Some(i)) => {
+            args.drain(i..i + 2);
+        }
+        _ => {}
+    }
 }
 
-/// An agent's browser set up before the downloads policy (or before `SuccessExitStatus`): the policy written, its unit
-/// (and the one its MCP proxy writes at first use) given the mounts and the line. The running container keeps its own until it stops (unused); the next
-/// start has them. Whether a unit file changed (systemd must reload).
+/// Update only bridge-generated command lines. Preserve hand-edited units and unrelated settings.
+fn with_compositing(text: &str, enabled: bool) -> Option<String> {
+    let line = text.lines().find_map(|line| line.strip_prefix("ExecStart="))?;
+    let mut args = shlex::split(line)?;
+    if pyx::shlex_join(&args) != line {
+        return None;
+    }
+    configure_compositing(&mut args, enabled);
+    let updated = pyx::shlex_join(&args);
+    (updated != line).then(|| text.replacen(&format!("ExecStart={line}"), &format!("ExecStart={updated}"), 1))
+}
+
+fn unit_refreshed(text: &str, place: &Path, enabled: bool) -> Option<String> {
+    let mounted = with_policy_mounts(text, place);
+    let status = with_success_status(mounted.as_deref().unwrap_or(text)).or(mounted);
+    with_compositing(status.as_deref().unwrap_or(text), enabled).or(status)
+}
+
+/// Refresh the installed unit and the one the MCP proxy writes at first use. A running
+/// container keeps its settings until it stops. Return whether systemd needs to reload.
 pub fn refresh_downloads(config: &Config, agent: &str) -> bool {
     let place = folder(config, agent);
     if !place.is_dir() {
@@ -602,14 +642,19 @@ pub fn refresh_downloads(config: &Config, agent: &str) -> bool {
     }
     let mut changed = false;
     let unit = Host::real(config).unit_path(agent);
-    if let Some(text) = std::fs::read_to_string(&unit).ok().and_then(|t| unit_refreshed(&t, &place)) {
+    if let Some(text) = std::fs::read_to_string(&unit)
+        .ok()
+        .and_then(|t| unit_refreshed(&t, &place, config.browser.software_compositing))
+    {
         // whole or not at all (a cut while writing would leave a unit half written)
         changed = crate::profile_files::write_atomic_keeping_owner(&unit, text.as_bytes()).is_ok();
     }
     // one writer of mcp.json at a time (`edit_proxy_settings`: the phone exit's and the guard's keys are written too)
     let _ = edit_proxy_settings(config, agent, |settings| {
         let text = settings.get("unit").and_then(|u| u.get("text")).and_then(Value::as_str).map(str::to_string);
-        let Some(patched) = text.and_then(|t| unit_refreshed(&t, &place)) else { return false };
+        let Some(patched) = text.and_then(|t| unit_refreshed(&t, &place, config.browser.software_compositing)) else {
+            return false;
+        };
         match settings.get_mut("unit") {
             Some(Value::Object(unit)) => {
                 unit.insert("text".into(), json!(patched));
@@ -619,7 +664,7 @@ pub fn refresh_downloads(config: &Config, agent: &str) -> bool {
         }
     });
     if changed {
-        tracing::info!(agent = %agent, "browser: downloads go to its profile from its next start");
+        tracing::info!(agent = %agent, "browser settings updated for the next start");
     }
     changed
 }
@@ -1788,6 +1833,7 @@ pub fn run_args(
     if let Some((network, _)) = egress {
         args.extend(["--network".to_string(), network.clone()]);
     }
+    configure_compositing(&mut args, config.browser.software_compositing);
     args.push(config.browser.image.clone());
     args
 }
@@ -2396,6 +2442,23 @@ pub async fn remove_with(host: &Host, config: &Config, agent: &str, run: &Run) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compositing_follows_the_device_passed_to_chrome_and_rolls_back() {
+        for gpu in [false, true] {
+            let mut args = vec!["podman".into(), "run".into(), "-e".into(), "STEALTH_BROWSER_ARGS=--a;--b".into()];
+            if gpu {
+                args.extend(["--device".into(), "/dev/dri".into()]);
+            }
+            args.push("image".into());
+            let old = systemd_unit("bench", "podman", &args);
+            let new = with_compositing(&old, true).unwrap();
+            assert_eq!(new.contains(SOFTWARE_COMPOSITING), !gpu);
+            assert_eq!(new.contains(PROBE_VULKAN), gpu);
+            assert!(with_compositing(&new, true).is_none());
+            assert_eq!(with_compositing(&new, false), Some(old));
+        }
+    }
 
     /// nav-speed (3/12): what wakes the browser before the model's first call (`preheat`), and what never does.
     #[test]

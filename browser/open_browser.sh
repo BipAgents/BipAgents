@@ -76,4 +76,26 @@ for arg do
 done
 add_features WebUIOmniboxPopup,WebUIOmniboxAimPopup
 set -- "$@" "--disable-features=$features"
+# With /dev/dri the bridge requests ANGLE over Vulkan. A render node alone does not mean
+# the container has a working hardware driver. Keep Chrome's defaults on a mixed or unknown
+# device list, including a failed probe. Never disable WebGL or the GPU process.
+software_vulkan() {
+    summary=$(LC_ALL=C timeout -k 1 2 vulkaninfo --summary 2>/dev/null) || return 1
+    found=false
+    while IFS= read -r line; do
+        case "$line" in
+            *deviceName*=*)
+                case "${line#*=}" in
+                    *llvmpipe*|*SwiftShader*|*swiftshader*) found=true ;;
+                    *) return 1 ;;
+                esac ;;
+        esac
+    done <<EOF
+$summary
+EOF
+    "$found"
+}
+if [ "${BIP_PROBE_VULKAN:-}" = 1 ] && software_vulkan; then
+    set -- "$@" --disable-gpu-compositing
+fi
 exec "$chrome" "$@" >/tmp/open-browser.log 2>&1
