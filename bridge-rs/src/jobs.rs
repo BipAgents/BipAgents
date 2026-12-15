@@ -1376,14 +1376,15 @@ impl Jobs {
         rules = format!("{rules}\n{}", crate::key_comments::RULE);
         let mut turn = Turn::new(&agent, Kind::Task, &session_id, format!("{text}\n\n<!--bip:task-rules\n{rules}\n-->"));
         // GLM through EUrouter thinks at « low » in chat since 2026-10-28; tasks stay at « medium » until measured.
-        turn.options = crate::agents_admin::task_turn_options(&self.config.get(), &agent);
+        let mut options = crate::agents_admin::task_turn_options(&self.config.get(), &agent).unwrap_or_else(|| json!({}));
+        // Hermes patch 0038 stops pre-dispatch refusals before another model call.
+        options["bip_task"] = json!(true);
         if own_browser {
             // Hermes' own browser tools (its vault's fill) act on the agent's Chrome (`browser.cdp_url`): closed in a
             // task that has its own (patch 0024), which browses with its `stealth` tools
-            let mut options = turn.options.take().unwrap_or_else(|| json!({}));
             options["closed_tools"] = json!(["browser_*"]);
-            turn.options = Some(options);
         }
+        turn.options = Some(options);
         turn.busy_wait = 0.0; // its own conversation: a route never waits here
         let run_id = match pipeline.start(&turn).await {
             Ok((run_id, _)) => run_id,
@@ -1754,7 +1755,14 @@ impl Jobs {
         let capped = (status != "completed" && self.capped(agent, &run_id)).then(|| json!(LIMIT_REASON));
         // the brake stopped it (the same tool again and again): « loop », and what it found told (never silence)
         let braked = (status != "completed").then(|| self.braked(agent, &run_id)).flatten();
-        let looped = braked.is_some().then(|| json!("loop"));
+        // This is a controlled end, so the Runs API reports "completed". Never infer it from model text.
+        let refusal = usage.as_ref().and_then(|u| u.get("bip_task_refusals")).and_then(Value::as_str)
+            .filter(|kind| matches!(*kind, "page" | "done" | "blocked"));
+        job.remove("refusal_loop");
+        if let Some(kind) = refusal {
+            job.insert("refusal_loop".into(), json!(kind));
+        }
+        let looped = (braked.is_some() || refusal.is_some()).then(|| json!("loop"));
         let stopping = job.get("stopping").filter(|v| py::truthy(v)).cloned().or(capped).or(looped);
         let interrupted = ["cancelled", "canceled", "interrupted"].contains(&status.as_str());
         let reason = match &stopping {
@@ -1772,7 +1780,8 @@ impl Jobs {
             job.insert("state".into(), json!("done"));
             job.insert("reason".into(), json!(reason));
             job.insert("finished".into(), json!(now));
-            full = found_so_far(job, &output);
+            // The controlled halt's boilerplate is not a finding. Keep only completed steps.
+            full = found_so_far(job, if refusal.is_some() { "" } else { &output });
             // D2: keep partial findings on disk so a restart before `hand_back` still tells them
             if reason != STOPPED_REASON {
                 let report = tk::head(&full, REPORT_CHARS).to_string();
@@ -1995,6 +2004,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
             (_, None) => format!("{shown} finished what I asked."),
         };
         request.since = job.get("created").and_then(Value::as_f64);
+        request.template_only = why == Some("loop") && job.contains_key("refusal_loop");
         request.chain = chain_of(job);
         let outcome = hb::deliver(handback, &request).await;
         tracing::info!(agent = %agent.name, asker = %asker.name, job = %id, by_agent = outcome.by_agent, kept, "a started task's report told to the agent that asked");
@@ -2117,7 +2127,13 @@ tell them in one plain sentence that {} finished it and has its result for them;
             Some(why) => {
                 let mut request =
                     hb::Request::new(agent, from, req_key, &title, hb::stopped_note(&title, why, report, &links));
-                request.fallback = hb::stopped_template(&lang, &title, why, points.first().map(String::as_str), &links);
+                let found = points.first().map(String::as_str);
+                if let Some(kind) = job.get("refusal_loop").and_then(Value::as_str).filter(|_| why == "loop") {
+                    request.template_only = true;
+                    request.fallback = hb::refusal_template(&lang, kind, found, &links);
+                } else {
+                    request.fallback = hb::stopped_template(&lang, &title, why, found, &links);
+                }
                 request
             }
         };
@@ -4577,6 +4593,35 @@ mod tests {
         let mut told = failed.clone();
         told.insert("handed_back".into(), json!({"by_agent": true, "at": 405.0}));
         assert!(!at_work_now(&told, 410.0), "failed task already handed back should not stay at work");
+    }
+
+    #[tokio::test]
+    async fn a_controlled_refusal_keeps_completed_steps_instead_of_the_harness_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        let agent = AgentConfig { name: "daily".into(), hermes_url: "http://127.0.0.1:1".into(), ..Default::default() };
+        config.agents.insert(agent.name.clone(), agent.clone());
+        let mut job = a_task("t0000000000f8", "daily", "running", json!({
+            "run_id":"r1", "session_id":"s1",
+            "steps":{"items":[{"text":"Search", "status":"done", "result":"Five listings found"},
+                              {"text":"Get links", "status":"active"}]}
+        }));
+        save(&config, &job).unwrap();
+        let jobs = Jobs::new(SharedConfig::new(config.clone()), HermesClient::new(reqwest::Client::new()), None, None, None);
+        jobs.ended(&agent, &mut job, End {
+            status: "completed".into(), output: "Tell me how to proceed".into(),
+            usage: Some(json!({"input_tokens":800, "output_tokens":80, "bip_task_refusals":"page"})),
+            ..End::default()
+        }).await;
+        let saved = load(&config, "t0000000000f8").unwrap();
+        assert_eq!(saved["state"], "done");
+        assert_eq!(saved["reason"], "loop");
+        assert_eq!(saved["refusal_loop"], "page");
+        assert_eq!(saved["report"], "- Search: Five listings found");
+        assert_eq!(saved["hand_back_due"], true);
+        let line = crate::handback::refusal_template("en", "page", Some("Five listings found."), &[]);
+        assert_eq!(line, "Five listings found — the same request was then refused repeatedly.");
     }
 
     /// D2 (#9/#10): partial `output` of a failed or interrupted task is saved into `job["report"]` so a restart

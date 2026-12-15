@@ -610,6 +610,28 @@ pub fn stopped_template(lang: &str, title: &str, why: &str, found: Option<&str>,
     out
 }
 
+/// A short, local hand-back. No raw tool output, guardrail diagnostics or suggestion to retry.
+pub fn refusal_template(lang: &str, kind: &str, found: Option<&str>, links: &[String]) -> String {
+    let (page, done, empty, blocked) = match lang {
+        "fr" => ("J’ai pu lire la page", "La première action a abouti", "Je n’ai rien pu confirmer",
+                 "la même demande a ensuite été refusée plusieurs fois"),
+        "de" => ("Ich konnte die Seite lesen", "Der erste Schritt war erfolgreich", "Ich konnte nichts bestätigen",
+                 "dieselbe Anfrage wurde danach mehrfach abgelehnt"),
+        "es" => ("Pude leer la página", "El primer paso funcionó", "No pude confirmar nada",
+                 "la misma petición fue rechazada varias veces"),
+        _ => ("I could read the page", "The first step worked", "I could not confirm anything",
+              "the same request was then refused repeatedly"),
+    };
+    let default = match kind { "page" => page, "done" => done, _ => empty };
+    let point = found.map(str::trim).unwrap_or("").trim_end_matches(['.', '!', '?', '…']);
+    let lead = if point.is_empty() { default.to_string() } else { cut(&tk::squeeze(point), 120) };
+    let mut line = format!("{lead} — {blocked}.");
+    for link in links {
+        line.push_str(&format!("\nMEDIA:{link}"));
+    }
+    line
+}
+
 /// The report joined to the conversation's next message when the agent could not write (the template went out).
 pub fn recap(title: &str, report: &str) -> String {
     let (title, report) = (tk::in_note_line(title), tk::in_note(&cut(tk::strip(report), NOTE_CHARS)));
@@ -635,6 +657,8 @@ pub struct Request {
     /// Tokens left in the work's budget, maybe below zero (None: no budget of its own, a sub-agent's report).
     pub budget: Option<i64>,
     pub fallback: String,
+    /// A controlled stop must never fund a new model turn, even after a delivery retry.
+    pub template_only: bool,
     /// Kept for the conversation's next message when the agent could not write (a task's report).
     pub recap: Option<String>,
     /// Where the templated message goes when `session` is gone (a task: its own conversation).
@@ -664,6 +688,7 @@ impl Request {
             links: Vec::new(),
             budget: None,
             fallback: String::new(),
+            template_only: false,
             recap: None,
             fallback_session: None,
             turn_max: 360.0,
@@ -788,7 +813,9 @@ pub async fn deliver(pipeline: &Pipeline, request: &Request) -> Outcome {
     // what the person sent after the work started, read once the conversation is free (the turn that answers it
     // ended): only then does the note grow
     let mut newer = Newer::default();
-    let idle = if request.session.is_empty() {
+    let idle = if request.template_only {
+        Err("repeated tool refusals".to_string())
+    } else if request.session.is_empty() {
         // A16 (#27.1): main conversation still empty (no Hermes session yet): deliver template directly via Boîte
         Err("empty main conversation".to_string())
     } else {
