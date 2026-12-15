@@ -18,7 +18,8 @@
 //!
 //! A scheduled routine may retry a safe first failure after `RETRY_SECONDS`.
 //! Further failures are reported. At `FAILURES_MAX`, pause with a quiet line.
-//! Existing routine repair and AI cards from older bridges remain answerable.
+//! When the agent's AI is unreachable, its paused routines share one agent card.
+//! Existing routine repair cards from older bridges remain answerable.
 //! Watchers still ask before a repair and warn before stopping on timeout.
 //!
 //! Kept with each one, in today's files: `routines.json` (each routine's `frame`, `approx`), `connectors.json` (a
@@ -209,7 +210,7 @@ pub fn approx_seconds(id: &str) -> f64 {
 }
 
 /// What a failed run leads to.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum After {
     /// Tried again then, in silence.
     Retry(f64),
@@ -217,6 +218,10 @@ pub enum After {
     Tell,
     /// Paused after repeated failures.
     Pause,
+    /// First routine paused by this agent's AI outage. Notify once.
+    AiAlert(String),
+    /// Another routine on the same pending card.
+    JoinedAi,
 }
 
 /// A run failed at `now` (`scheduled`: by its clock, not « Lancer maintenant » nor its retry; `next`: its next run):

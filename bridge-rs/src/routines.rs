@@ -2323,6 +2323,17 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
             None => return,
             // tried again in silence in 15 minutes (task_frame.rs)
             Some(crate::task_frame::After::Retry(_)) => status.push_str(", retry"),
+            Some(crate::task_frame::After::AiAlert(id)) => {
+                status.push_str(", paused");
+                let lang = crate::task_frame::lang_of_agent(&config, &agent.name);
+                let line = crate::task_frame::ai_title(lang, &flat(&shown_agent(&config, &agent.name), NAME_MAX));
+                let run_id = format!("{}{}", crate::task_frame::RUN_PREFIX, id);
+                crate::task_frame::raise(state, &agent, &run_id, &line, true).await;
+            }
+            Some(crate::task_frame::After::JoinedAi) => {
+                status.push_str(", paused");
+                crate::threads::threads_of(state).touch(&agent.name, None, "card").await;
+            }
             Some(crate::task_frame::After::Pause) => {
                 status.push_str(", paused");
                 tell_paused(state, &agent, &r).await;
@@ -2392,21 +2403,47 @@ pub fn failed_as(
     now: f64,
     scheduled: bool,
 ) -> Option<crate::task_frame::After> {
-    let mut after = None;
-    let mut replaced = None;
-    update(config, id, |r| {
+    use crate::task_frame::{After, Fix, AI};
+    let (step, replaced) = change(config, |book| {
+        let index = book.routines.iter().position(|r| r.id == id)?;
+        let r = &mut book.routines[index];
         let step = crate::task_frame::after_failure(&mut r.frame, now, scheduled, r.next_run);
-        r.frame.reason = if ai && r.by.is_none() { crate::task_frame::AI } else { reason_of(why) }.into();
-        if step == crate::task_frame::After::Pause {
-            replaced = pause_failed(r);
+        let ai = ai && r.by.is_none();
+        r.frame.reason = if ai { AI } else { reason_of(why) }.into();
+        if step != After::Pause {
+            return Some((step, None));
         }
-        after = Some(step);
-        Ok(())
+        let replaced = pause_failed(r);
+        if !ai {
+            return Some((step, replaced));
+        }
+        // Look up and attach the card in the same registry edit, even if two runs finish together.
+        let agent = r.agent.clone();
+        let shared = book.routines.iter()
+            .filter(|other| other.agent == agent && other.by.is_none())
+            .find_map(|other| other.frame.fix.as_ref().filter(|fix| fix.variant == AI))
+            .cloned();
+        let frame = &mut book.routines[index].frame;
+        if let Some(fix) = shared {
+            frame.fix = Some(fix);
+            return Some((After::JoinedAi, replaced));
+        }
+        let id = py::token_hex(6);
+        frame.fix = Some(Fix {
+            id: id.clone(),
+            at: now,
+            variant: AI.into(),
+            since: frame.failing_since,
+            failures: frame.failures,
+            reason: AI.into(),
+            ..Fix::default()
+        });
+        Some((After::AiAlert(id), replaced))
     }).ok()??;
     if let Some(old) = replaced {
         crate::task_frame::withdraw(config, &old);
     }
-    after
+    Some(step)
 }
 
 fn pause_failed(r: &mut Routine) -> Option<String> {
