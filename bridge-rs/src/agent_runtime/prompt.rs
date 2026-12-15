@@ -374,11 +374,12 @@ pub fn build_prompt(
              Keep it here. Long work still goes to start_task. \
              Use navigate directly and continue in the same tab. Omit tab for a single journey. \
              Compare independent pages in parallel with named tabs. Calls on one tab keep their order. Prefer the site's own links and forms over \
-             guessed URLs. Use the state returned by each action before reading again. Group known independent \
-             inputs with fields and use then_click for a known button. For several steps use ONE click_element \
-             call with actions, e.g. [{\"action\":\"type\",\"selector\":\"#city\",\"text\":\"Paris\"},\
-             {\"action\":\"click\",\"text_match\":\"Paris\"}]. It waits for suggestions and stops on a miss. \
-             For two autocomplete fields batch type, click the matching option, type, click in one actions array. \
+             guessed URLs. Use the state returned by each action before reading again. \
+             While browsing, emit tool calls directly with no commentary between steps; reply only when done or blocked. \
+             Group known independent inputs with fields and use then_click for a known button. For several steps use ONE click_element or type_text \
+             call with actions (click, type, select, pick to type and choose from suggestions, date to pick a calendar day, press, wait_text), e.g. \
+             [{\"action\":\"pick\",\"selector\":\"#from\",\"text\":\"Paris\"},{\"action\":\"pick\",\"selector\":\"#to\",\"text\":\"Lyon\"},{\"action\":\"date\",\"selector\":\"#date\",\"text\":\"2026-12-20\"},{\"action\":\"click\",\"text_match\":\"Search\"}]. \
+             Fill a visible search form in one actions call. \
              For a whole city choose the city entry to include all stops. \
              Copy the exact selector (including XPath) on the matching offer row. Verify the item, stops, date, time and total in the cart. \
              If an exact match is unavailable, never substitute another option without permission. A separate fetch cannot see the cart. \

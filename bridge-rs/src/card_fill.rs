@@ -356,7 +356,7 @@ impl CardValues {
 
 /// A DevTools connection to the agent's browser (the browser endpoint, sessions flattened).
 pub struct Cdp {
-    ws: Ws,
+    ws: Box<Ws>,
     next: u64,
     events: VecDeque<Value>,
     // Optional on the short-lived navigation connection only. Never retain headers, URLs or bodies.
@@ -369,7 +369,8 @@ pub struct Cdp {
 
 #[derive(Default)]
 struct Loading {
-    pending: std::collections::HashSet<String>,
+    /// Active requests: `(started_at, is_document)`. Document navigations are never aged out early.
+    pending: std::collections::HashMap<String, (std::time::Instant, bool)>,
     last: Option<std::time::Instant>,
 }
 
@@ -382,10 +383,47 @@ impl Cdp {
         }
     }
 
+    /// Clear requests started before the upcoming gesture so stale background beacons never stall settle.
+    pub(crate) fn reset_loading(&mut self) {
+        if let Some(r) = self.requests.as_mut() {
+            r.pending.clear();
+            r.last = None;
+        }
+    }
+
     pub(crate) fn loading(&self) -> bool {
-        self.requests
-            .as_ref()
-            .is_some_and(|r| !r.pending.is_empty() || r.last.is_some_and(|t| t.elapsed() < Duration::from_millis(70)))
+        const MAX_TRACKED_AGE: Duration = Duration::from_millis(1500);
+        self.requests.as_ref().is_some_and(|r| {
+            r.pending
+                .values()
+                .any(|(started, is_document)| *is_document || started.elapsed() < MAX_TRACKED_AGE)
+                || r.last.is_some_and(|t| t.elapsed() < Duration::from_millis(80))
+        })
+    }
+
+    /// Fast HTTP-only check that Chrome's DevTools endpoint answers with a browser WebSocket URL.
+    pub(crate) async fn version_ready(port: u16, secret: Option<&str>, hold: Option<&str>) -> bool {
+        static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .pool_max_idle_per_host(0)
+                .timeout(Duration::from_secs(2))
+                .build()
+                .expect("loopback CDP version client")
+        });
+        let mut asking = HTTP.get(format!("http://127.0.0.1:{port}/json/version"));
+        if let Some(secret) = secret {
+            asking = asking.header(crate::browsers::CDP_HEADER, secret);
+        }
+        if let Some(token) = hold {
+            asking = asking.header(HOLD_HEADER, token);
+        }
+        let Ok(resp) = asking.send().await else { return false };
+        let Ok(version) = resp.json::<Value>().await else { return false };
+        version
+            .get("webSocketDebuggerUrl")
+            .and_then(Value::as_str)
+            .is_some_and(|u| u.contains("/devtools/"))
     }
 
     /// Chrome's DevTools on 127.0.0.1:`port` (the browser container's relay, browser/devtools_relay.py); `hold`: the
@@ -440,7 +478,7 @@ impl Cdp {
             .await
             .map_err(|_| FillError::Unreachable)?
             .map_err(|_| FillError::Unreachable)?;
-        Ok(Cdp { ws, next: 0, events: VecDeque::new(), requests: None, leave: false })
+        Ok(Cdp { ws: Box::new(ws), next: 0, events: VecDeque::new(), requests: None, leave: false })
     }
 
     /// An event read while waiting: a « leave this page? » answered when `leave`, everything else kept for `frames`.
@@ -468,9 +506,10 @@ impl Cdp {
                             Some("Document" | "XHR" | "Fetch")
                         ) && r.pending.len() < 256 =>
                     {
-                        r.pending.insert(id.to_owned());
+                        let is_doc = event.pointer("/params/type").and_then(Value::as_str) == Some("Document");
+                        r.pending.insert(id.to_owned(), (std::time::Instant::now(), is_doc));
                     }
-                    "Network.loadingFinished" | "Network.loadingFailed" if r.pending.remove(id) => {
+                    "Network.loadingFinished" | "Network.loadingFailed" if r.pending.remove(id).is_some() => {
                         r.last = Some(std::time::Instant::now());
                     }
                     _ => {}
@@ -619,6 +658,94 @@ impl Cdp {
             }
         }
         Ok(())
+    }
+
+    /// Pipeline multiple CDP commands over the same WebSocket and collect all replies within `timeout`.
+    pub(crate) async fn call_batch(
+        &mut self,
+        calls: &[(&str, Value, Option<&str>)],
+        timeout: Duration,
+    ) -> Result<Vec<Option<Value>>, FillError> {
+        if calls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut by_id = std::collections::HashMap::with_capacity(calls.len());
+        let mut out = vec![None; calls.len()];
+        for (idx, (method, params, session)) in calls.iter().enumerate() {
+            let id = self.send_command(method, params.clone(), *session).await?;
+            by_id.insert(id, idx);
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        while !by_id.is_empty() {
+            let Some(answer) = self.read_one(deadline).await? else { break };
+            if let Some(id) = answer.get("id").and_then(Value::as_u64) {
+                if let Some(idx) = by_id.remove(&id) {
+                    if answer.get("error").is_none() {
+                        out[idx] = Some(answer.get("result").cloned().unwrap_or(json!({})));
+                    }
+                }
+                continue;
+            }
+            if answer.get("method").is_some() {
+                self.note(answer).await?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Discover all child frames (same-process and out-of-process iframes) on an already-attached session.
+    pub(crate) async fn child_frame_targets(
+        &mut self,
+        main_session: &str,
+        main_tree: &Value,
+        known_children: &mut Vec<String>,
+    ) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut frames = Vec::new();
+        frames_of(main_tree.get("frameTree").unwrap_or(&Value::Null), None, None, &mut frames);
+        for (id, _url, parent) in frames {
+            if parent.is_some() {
+                out.push((main_session.to_string(), id));
+            }
+        }
+        let mut sessions = vec![main_session.to_string()];
+        sessions.extend(known_children.iter().cloned());
+        let mut index = 0;
+        let auto = json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true});
+        while index < sessions.len() && index < MAX_SESSIONS {
+            let session = sessions[index].clone();
+            index += 1;
+            if index > 1 {
+                let Ok(tree) = self.call("Page.getFrameTree", json!({}), Some(&session)).await else {
+                    continue;
+                };
+                let mut sub = Vec::new();
+                frames_of(tree.get("frameTree").unwrap_or(&Value::Null), None, None, &mut sub);
+                for (id, _, _) in sub {
+                    out.push((session.clone(), id));
+                }
+            }
+            if self.call("Target.setAutoAttach", auto.clone(), Some(&session)).await.is_err() {
+                continue;
+            }
+            let _ = self.drain(Duration::ZERO).await;
+            while let Some(event) = self.events.pop_front() {
+                if event.get("method").and_then(Value::as_str) != Some("Target.attachedToTarget") {
+                    continue;
+                }
+                let params = event.get("params").cloned().unwrap_or(Value::Null);
+                let kind = params.get("targetInfo").and_then(|t| t.get("type")).and_then(Value::as_str);
+                if let (Some("iframe"), Some(child)) = (kind, params.get("sessionId").and_then(Value::as_str)) {
+                    if !sessions.iter().any(|s| s == child) {
+                        sessions.push(child.to_string());
+                        if !known_children.iter().any(|s| s == child) {
+                            known_children.push(child.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// An expression's value in a world (`context`) of a session.

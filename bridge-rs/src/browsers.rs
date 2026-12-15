@@ -1426,6 +1426,15 @@ pub fn preheat(config: &Config, agent: &str, words: &str) {
         if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(15)).is_err() {
             if std::fs::write(place.join(PREHEATED_FILE), PREHEAT_STARTING).is_ok() {
                 tracing::info!(agent = %agent, "browser preheat asked (fast)");
+                // In 1.3 (`mcp_bridge.rs` LazyStdioClient), `bip-browser-mcp` is spawned lazily on the
+                // first tool call, so boot the container and Chrome immediately in the background here
+                // to overlap startup with the model's first turn.
+                let (config, agent) = (config.clone(), agent.to_string());
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        preheat_boot_container(config, agent, cdp).await;
+                    });
+                }
             }
             return;
         }
@@ -1442,6 +1451,81 @@ pub fn preheat(config: &Config, agent: &str, words: &str) {
             tracing::info!(agent = %agent, "browser preheat asked");
         }
     });
+}
+
+/// Start the agent's browser container and detached Chrome in the background when `preheat()` fires,
+/// respecting `preheat_over()` if the turn finishes without ever using the browser.
+async fn preheat_boot_container(config: Config, agent: String, cdp: u16) {
+    let host = Host::real(&config);
+    let Some(engine) = host.runtime.clone() else { return };
+    let started = crate::py::monotonic();
+    let started_wall = crate::py::time_time();
+    let place = folder(&config, &agent);
+    let marker = place.join(PREHEATED_FILE);
+    let unit = container(&agent);
+    if (host.exec)(vec!["systemctl".into(), "--user".into(), "start".into(), unit.clone()]).await != 0 {
+        let _ = std::fs::remove_file(&marker);
+        return;
+    }
+    let open_cmd = format!(
+        "i=0; while [ ! -e /tmp/.X11-unix/X99 ] && [ \"$i\" -lt 250 ]; do sleep 0.03; i=$((i+1)); done; \
+         flock -n /tmp/open-browser.lock {OPEN_BROWSER} || exit 0"
+    );
+    let launch = vec![engine, "exec".into(), "-d".into(), unit, "sh".into(), "-c".into(), open_cmd];
+    let stop_if_unused = |place: &Path, started_wall: f64| {
+        let acted_since = std::fs::metadata(place.join(crate::browser_mcp::ACTED_FILE))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs_f64())
+            .is_some_and(|t| t >= started_wall - 1.0);
+        !watched_within(&agent, crate::browser_watchdog::WATCHED_SECONDS)
+            && hold_token(&config, &agent).is_none()
+            && !acted_since
+    };
+    let launch_deadline = started + 10.0;
+    while (host.exec)(launch.clone()).await != 0 {
+        if crate::py::monotonic() > launch_deadline {
+            let _ = std::fs::remove_file(&marker);
+            if stop_if_unused(&place, started_wall) {
+                tracing::info!(agent = %agent, "browser preheat launch timed out while unused: stopped");
+                stop_unit(&host, &agent).await;
+            }
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+    }
+    let secret = std::fs::read_to_string(place.join(CDP_SECRET))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let ready_deadline = started + 12.0;
+    let mut ready = false;
+    while crate::py::monotonic() < ready_deadline {
+        if crate::card_fill::Cdp::version_ready(cdp, secret.as_deref(), None).await {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+    if !ready {
+        let _ = std::fs::remove_file(&marker);
+        if stop_if_unused(&place, started_wall) {
+            tracing::info!(agent = %agent, "browser preheat not ready in time while unused: stopped");
+            stop_unit(&host, &agent).await;
+        }
+        return;
+    }
+    if !marker.exists() {
+        // The turn ended without calling the browser (`preheat_over` removed the marker while starting).
+        if stop_if_unused(&place, started_wall) {
+            tracing::info!(agent = %agent, "browser preheated for a turn already over without it: stopped");
+            stop_unit(&host, &agent).await;
+        }
+        return;
+    }
+    let _ = std::fs::write(&marker, format!("{:.0}", crate::py::time_time()));
+    tracing::info!(agent = %agent, seconds = format_args!("{:.1}", crate::py::monotonic() - started), "browser preheated (direct)");
 }
 
 /// The turn a preheat was for ended (`used`: it called the browser), and no other turn of the agent uses it: the

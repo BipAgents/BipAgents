@@ -58,46 +58,134 @@
     if (!name) continue;
     let context = '';
     if (!field && !option) {
-      for (let n=e.parentElement, i=0; n && n !== scope && i<6; n=n.parentElement,i++) {
-        if (n.querySelector('input,textarea,select,[role=combobox]')) break;
+      for (let n=e.parentElement, i=0; n && n !== scope && n !== main && i<10; n=n.parentElement,i++) {
+        if (n.querySelector('input:not([type=hidden]),textarea,select,[role=combobox]')) break;
         const words = clean(n.innerText);
-        if (words.length > 600) break;
+        if (words.length > 900) break;
+        if (n.querySelectorAll('button,[role=button],a[href]').length > 8) break;
         if (money.test(words)) {
           const seen=new Set([name]);
           const parts=(n.innerText || '').split('\n').map(clean).filter(Boolean);
-          // Keep the offer's times and stops together. Visually hidden labels
-          // and visible values can repeat the same text on accessible pages.
-          context=parts.filter((word,i) => {
-            if (seen.has(word) || parts[i+1] && word.endsWith(': '+parts[i+1])) return false;
+          // Keep the offer's times, stops and price together without repeated screen-reader labels.
+          const uniq=parts.filter((word,idx) => {
+            if (seen.has(word) || parts[idx+1] && word.endsWith(': '+parts[idx+1])) return false;
             seen.add(word);
             return true;
-          }).join(' ').slice(0,130);
+          });
+          context=uniq.join(' ').slice(0,150);
+          if (!money.test(context)) {
+            const p = uniq.find(w => money.test(w));
+            if (p) context = (context.slice(0,120) + ' ' + p).trim();
+          }
           break;
         }
       }
     }
     labels.set(name,1+(labels.get(name)||0));
     const secondary = !!e.closest('header,footer,nav,[role=navigation]');
-    rows.push({e,name,field,context,score:option ? (e.disabled ? 5 : 0) : field ? 1 : secondary ? 5 : context && money.test(name) ? 1.5 : context ? 2 : e.tagName==='A' ? 4 : 3});
+    const cta = /^(?:continuer|continue|choisir|choose|s[eé]lectionner|select|r[eé]server|book|ajouter(?:\s+au\s+panier)?|add\s+to\s+(?:cart|bag|basket)|acheter|buy|voir(?:\s+l['’]offre)?|suivant|next|valider|confirm|weiter|ausw[aä]hlen|buchen|elegir|seleccionar|reservar|kiezen|doorgaan)$/i;
+    const score = option ? (e.disabled ? 5 : 0) :
+      field ? 1 :
+      secondary ? 5 :
+      context && cta.test(name) ? 1.2 :
+      context && money.test(name) ? 1.5 :
+      context ? 2.5 :
+      e.tagName==='A' ? 4 : 3;
+    rows.push({e,name,field,option,context,secondary,score});
     if (rows.length >= 350) break;
   }
-  const lines = [];
-  if (modal) lines.push('Modal: '+clean(modal.innerText).slice(0,380));
-  for (const error of scope.querySelectorAll('[role=alert],[aria-live=assertive]')) {
-    if (shown(error) && clean(error.innerText)) lines.push('Alert: '+clean(error.innerText).slice(0,180));
-    if (lines.length > 4) break;
-  }
-  for (const {e,name,field,context} of rows.sort((a,b) => a.score-b.score)) {
+
+  // Track changes against the previous view of this tab in the guard's isolated world.
+  const prev = globalThis.__bipPrevState;
+  const curUrl = location.href;
+  const sameUrl = !!prev && prev.url === curUrl;
+  const curKeys = new Set();
+  const rendered = [];
+  for (const r of rows) {
+    const {e,name,field,context,secondary} = r;
     let ref = field || labels.get(name)>1 || context || (e.id && e.tagName!=='A') ? selector(e) : '';
     if (!field && (context || labels.get(name)>1) && (!ref || ref.length>55)) ref=indexed(e) || ref;
     const status = e.disabled || e.getAttribute('aria-disabled')==='true' ? ' disabled' :
       e.readOnly ? ' read-only: click to choose' :
       e.checked || e.getAttribute('aria-selected')==='true' ? ' selected' :
       field && !e.matches('[type=checkbox],[type=radio],[type=password]') && !!e.value ? ' filled' : '';
-    lines.push((ref ? ref+' ' : '') + name + status + (context ? ' — '+context : ''));
-    if (lines.length >= 32 || lines.join('\n').length >= 2750) break;
+    const key = (ref || name) + '|' + name + '|' + status + '|' + context.slice(0,40);
+    curKeys.add(key);
+    const isNew = sameUrl && !prev.keys.has(key);
+    const line = (isNew ? '* ' : '') + (ref ? ref+' ' : '') + name + status + (context ? ' — '+context : '');
+    // Slightly prioritize newly appeared non-secondary controls so opened dialogs/lists/CTAs surface immediately.
+    const sortScore = isNew && !secondary && r.score > 0 ? Math.max(0.5, r.score - 0.8) : r.score;
+    rendered.push({line, isNew, secondary, sortScore});
   }
-  const prices = [...new Set((main.innerText || '').split('\n').filter(t => money.test(t)).map(clean))].slice(0,16);
-  if (prices.length) lines.unshift('Prices: '+prices.join(' | ').slice(0,300));
-  return {login, text:lines.join('\n').slice(0,3100)};
+
+  const alerts = [];
+  if (modal) alerts.push('Modal: '+clean(modal.innerText).slice(0,380));
+  for (const error of scope.querySelectorAll('[role=alert],[aria-live=assertive]')) {
+    if (shown(error) && clean(error.innerText)) alerts.push('Alert: '+clean(error.innerText).slice(0,180));
+    if (alerts.length > 4) break;
+  }
+  const alertKey = alerts.join('|');
+  const bodyLen = (document.body?.innerText || '').length;
+
+  let added = 0, removed = 0;
+  if (sameUrl) {
+    for (const k of curKeys) if (!prev.keys.has(k)) added++;
+    for (const k of prev.keys) if (!curKeys.has(k)) removed++;
+  }
+  globalThis.__bipPrevState = {url: curUrl, keys: curKeys, modal: !!modal, alertKey, bodyLen};
+
+  const head = [];
+  if (!sameUrl) {
+    const t = clean(document.title).slice(0,80);
+    head.push('Page: ' + (t ? t + ' | ' : '') + curUrl.slice(0,160));
+  } else if (modal && !prev.modal) {
+    head.push('Changed: dialog opened (+' + added + ' new (*))');
+  } else if (added > 0 || removed > 0) {
+    head.push('Changed: +' + added + ' new (*), -' + removed + ' gone');
+  } else if (alertKey !== prev.alertKey) {
+    head.push('Changed: alert updated');
+  } else if (Math.abs(bodyLen - prev.bodyLen) > 20) {
+    head.push('Changed: page text updated');
+  } else {
+    head.push('Changed: no visible control change');
+  }
+  const prices = [...new Set((main.innerText || '').split('\n').filter(t => money.test(t)).map(clean))].slice(0,18);
+  if (prices.length) head.push('Prices: '+prices.join(' | ').slice(0,340));
+  head.push(...alerts);
+
+  rendered.sort((a,b) => a.sortScore - b.sortScore);
+  const maxLines = 44, maxChars = 3400;
+  const allLines = rendered.map(r => r.line);
+  const body = [];
+  const headChars = head.join('\n').length + 1;
+  const availChars = Math.max(800, maxChars - headChars);
+  if (allLines.length <= maxLines && allLines.join('\n').length <= availChars) {
+    body.push(...allLines);
+  } else {
+    // Keep 80% head + 20% tail (preferring primary/bottom non-secondary controls so submit/continue buttons stay visible).
+    const headBudget = Math.floor(availChars * 0.78);
+    const tailBudget = Math.floor(availChars * 0.20);
+    const headLines = [];
+    let used = 0;
+    for (const l of allLines) {
+      if (headLines.length >= 34 || used + l.length + 1 > headBudget) break;
+      headLines.push(l);
+      used += l.length + 1;
+    }
+    const rest = rendered.slice(headLines.length);
+    const tailPool = rest.filter(r => !r.secondary).length ? rest.filter(r => !r.secondary) : rest;
+    const tailLines = [];
+    let tUsed = 0;
+    for (let i = tailPool.length - 1; i >= 0; i--) {
+      const l = tailPool[i].line;
+      if (tailLines.length >= 8 || tUsed + l.length + 1 > tailBudget) break;
+      tailLines.unshift(l);
+      tUsed += l.length + 1;
+    }
+    const omitted = Math.max(0, allLines.length - headLines.length - tailLines.length);
+    body.push(...headLines);
+    if (omitted > 0) body.push('... (' + omitted + ' controls omitted) ...');
+    body.push(...tailLines);
+  }
+  return {login, text: [...head, ...body].join('\n').slice(0,3800)};
 })
