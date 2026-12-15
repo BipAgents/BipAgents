@@ -10,7 +10,8 @@ fn approve(dir: &std::path::Path) -> usize {
     let key = Ed25519KeyPair::from_seed_unchecked(&[8; 32]).unwrap();
     let pin = hex::encode(key.public_key().as_ref());
     fs::write(dir.join("feed.json"), json!({"url":"https://example.net/list","public_key":pin}).to_string()).unwrap();
-    install(dir, &signed(&key, 1, "@www.example.org\n@example.org\n"), &pin).unwrap();
+    let text = format!("{}\n@www.example.org\n@example.org\n", bipbridge::site_memory::shape::vocabulary());
+    install(dir, &signed(&key, 1, &text), &pin).unwrap();
     fs::read_dir(dir).unwrap().count()
 }
 
@@ -260,12 +261,17 @@ for line in sys.stdin:
 #[test]
 fn signed_vocabulary_only_on_public_landings_and_existing_hints_even_when_signed_in() {
     let dir = tempdir().unwrap();
-    approve(dir.path());
+    let key = Ed25519KeyPair::from_seed_unchecked(&[8; 32]).unwrap();
+    let pin = hex::encode(key.public_key().as_ref());
+    fs::write(dir.path().join("feed.json"), json!({"url":"https://example.net/list","public_key":pin}).to_string())
+        .unwrap();
+    install(dir.path(), &signed(&key, 1, "@example.org\n"), &pin).unwrap();
     let mut m = Memory::new(dir.path().into());
     let mut home = landing("example.org");
     home["declared"] = json!(["/search", "q"]);
     assert!(m.observe(&home, true).is_none());
-    let key = Ed25519KeyPair::from_seed_unchecked(&[8; 32]).unwrap();
+    m.observe(&results("example.org"), true);
+    assert!(m.observe(&home, true).is_none());
     let text = format!("{}\n@example.org\n", bipbridge::site_memory::shape::vocabulary());
     install(dir.path(), &signed(&key, 2, &text), &hex::encode(key.public_key().as_ref())).unwrap();
     assert!(m.observe(&home, true).unwrap().ends_with("/search?q={text}"));
@@ -362,4 +368,63 @@ mod review {
         let mut m = Memory::new(dir.path().into());
         assert!(m.observe(&landing("example.org", true), true).unwrap().ends_with("/search?q={text}"));
     }
+}
+
+#[test]
+fn signed_seed_restores_the_verified_cross_host_template_and_scoped_declarations() {
+    let dir = tempdir().unwrap();
+    let mut m = Memory::new(dir.path().into());
+    let line = m.observe(&landing("www.flixbus.fr"), true).unwrap();
+    assert_eq!(line, "Optional search hint: https://shop.flixbus.fr/search?_locale={locale}&adult={n}&arrivalCity={id}&arrivalCountryCode={country}&departureCity={id}&departureCountryCode={country}&rideDate={dd.mm.yyyy}&route={text}");
+    assert!(line.len() <= 240);
+    assert!(m.observe(&landing("shop.flixbus.fr"), true).is_none());
+    assert!(m.observe(&landing("www.flixbus.com"), true).is_none());
+    for (host, path, key) in [
+        ("www.marmiton.org", "/recettes/recherche.aspx", "aqt"),
+        ("www.backmarket.fr", "/fr-fr/search", "q"),
+        ("fr.wikipedia.org", "/w/index.php", "search"),
+    ] {
+        let mut home = landing(host);
+        assert!(m.observe(&home, true).is_none());
+        home["declared"] = json!([path, key]);
+        assert_eq!(
+            m.observe(&home, true).unwrap(),
+            format!("Optional search hint: https://{host}{path}?{key}={{text}}")
+        );
+        home["host"] = json!("www.amazon.fr");
+        assert!(m.observe(&home, true).is_none());
+    }
+}
+
+#[test]
+fn only_signed_updates_change_words_and_withdrawals_invalidate_local_copies() {
+    use bipbridge::site_memory::shape;
+    let dir = tempdir().unwrap();
+    approve(dir.path());
+    let key = Ed25519KeyPair::from_seed_unchecked(&[8; 32]).unwrap();
+    let pin = hex::encode(key.public_key().as_ref());
+    let base = format!("{}\n@example.org\n@www.example.org\n", shape::vocabulary());
+    let update = format!("{base}+example.org /catalog/list.aspx needle:term travelDay:date\n");
+    let mut home = landing("example.org");
+    home["declared"] = json!(["/catalog/list.aspx", "needle"]);
+    let mut m = Memory::new(dir.path().into());
+    assert!(m.observe(&home, true).is_none());
+    let mut corrupt = signed(&key, 2, &update);
+    corrupt[7] ^= 1;
+    assert!(install(dir.path(), &corrupt, &pin).is_err());
+    assert!(m.observe(&home, true).is_none());
+    assert!(install(dir.path(), &signed(&key, 2, &update), &pin).unwrap());
+    assert!(m.observe(&home, true).unwrap().ends_with("/catalog/list.aspx?needle={text}"));
+    let mut wrong = home.clone();
+    wrong["host"] = json!("www.example.org");
+    assert!(m.observe(&wrong, true).is_none());
+    let mut page = results("example.org");
+    page["path"] = json!("/catalog/list.aspx");
+    page["keys"] = json!(["needle", "travelDay:yyyy-mm-dd"]);
+    m.observe(&page, true);
+    let mut m = Memory::new(dir.path().into());
+    assert!(m.observe(&landing("example.org"), true).unwrap().ends_with("needle={text}&travelDay={yyyy-mm-dd}"));
+    assert!(install(dir.path(), &signed(&key, 3, &base), &pin).unwrap());
+    assert!(m.observe(&home, true).is_none());
+    assert!(Memory::new(dir.path().into()).observe(&home, true).is_none());
 }

@@ -1,0 +1,1 @@
+www.flixbus.fr shop.flixbus.fr /search _locale adult arrivalCity arrivalCountryCode departureCity departureCountryCode rideDate:dd.mm.yyyy route

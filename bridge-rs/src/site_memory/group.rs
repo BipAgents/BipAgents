@@ -20,16 +20,17 @@ pub struct Policy {
     pub version: u16,
     pub sites: Vec<String>,
     pub published: BTreeSet<String>,
+    pub words: shape::Vocabulary,
 }
 
 impl Policy {
     pub fn synthetic(published: &str) -> Result<Self> {
-        Self::new("www.example.org", published)
+        Self::new("www.example.org", published, shape::Vocabulary::default())
     }
-    pub fn reviewed(published: &str) -> Result<Self> {
-        Self::new(include_str!("site-shareable.txt"), published)
+    pub fn reviewed(published: &str, words: shape::Vocabulary) -> Result<Self> {
+        Self::new(include_str!("site-shareable.txt"), published, words)
     }
-    fn new(list: &str, published: &str) -> Result<Self> {
+    fn new(list: &str, published: &str, words: shape::Vocabulary) -> Result<Self> {
         let sites = list.lines().map(String::from).collect::<Vec<_>>();
         ensure!(
             sites.len() <= 40_000
@@ -38,16 +39,18 @@ impl Policy {
             "invalid sites"
         );
         let published = published.lines().map(String::from).collect::<BTreeSet<_>>();
-        ensure!(published.iter().all(|line| shape::row(line).is_some()), "invalid catalog");
-        Ok(Self { version: VERSION, sites, published })
+        ensure!(published.iter().all(|line| words.row(line).is_some()), "invalid catalog");
+        Ok(Self { version: VERSION, sites, published, words })
     }
     pub fn fingerprint(&self) -> Key {
         let mut h = Sha256::new();
         h.update(b"Bip/site-mix/policy");
         h.update(self.version.to_be_bytes());
-        for value in
-            [shape::vocabulary(), self.sites.join("\n"), self.published.iter().cloned().collect::<Vec<_>>().join("\n")]
-        {
+        for value in [
+            self.words.manifest(),
+            self.sites.join("\n"),
+            self.published.iter().cloned().collect::<Vec<_>>().join("\n"),
+        ] {
             h.update((value.len() as u64).to_be_bytes());
             h.update(value.as_bytes());
         }
@@ -61,7 +64,7 @@ impl Policy {
         if self.published.contains(line) != broken {
             return None;
         }
-        let mut record = shape::encode(&self.hosts(), line)?;
+        let mut record = self.words.encode(&self.hosts(), line)?;
         if broken {
             record[4] |= 128
         }
@@ -75,7 +78,7 @@ impl Policy {
         let mut cell: Key = data.try_into().ok()?;
         let broken = cell[4] & 128 != 0;
         cell[4] &= 127;
-        let line = shape::decode(&self.hosts(), cell.get(..5 + 2 * cell[4] as usize)?)?;
+        let line = self.words.decode(&self.hosts(), cell.get(..5 + 2 * cell[4] as usize)?)?;
         (self.cell(&line, broken)? == data).then_some((line, broken))
     }
 }

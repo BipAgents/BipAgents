@@ -24,7 +24,7 @@ function read(status, path, text, guest = false) {
     forms: [],
   };
   const performance = { getEntriesByType: () => [{ responseStatus: status }] };
-  const result = runInNewContext(source, { URL, URLSearchParams, location, document, performance });
+  const result = runInNewContext(source, { URL, URLSearchParams, location, document, performance, signedDateFields: ["when"] });
   return JSON.parse(JSON.stringify(result));
 }
 
@@ -45,4 +45,10 @@ test('only a guest home page supplies a search declaration', () => {
   assert.deepEqual(read(200, '/', 'Sign out', true), {
     guest: false, host: 'www.example.org', path: '/', keys: [], status: 200,
   });
+});
+
+test('only signed field names can produce date annotations', () => {
+  assert.deepEqual(read(404, '/search?q=x&when=18.12.2026', 'Sign out').keys, ['q', 'when:dd.mm.yyyy']);
+  assert.deepEqual(read(404, '/search?q=x&other=18.12.2026', 'Sign out').keys, ['q', 'other']);
+  assert.equal(read(404, '/search?q=x&when%3Add.mm.yyyy=x', 'Sign out'), null);
 });

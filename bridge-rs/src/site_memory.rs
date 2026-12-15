@@ -13,7 +13,7 @@ use crate::profile_files;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use shape::{hint, host_root, shape, valid_shape};
+use shape::host_root;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -72,8 +72,9 @@ impl Memory {
             return None;
         }
         let expected = serde_json::to_string(host).ok()?;
+        let dates = serde_json::to_string(&self.catalog.scope(host).dates()).ok()?;
         Some(format!(
-            "(() => {{ const check=JSON.parse({guard}); check.siteMemory=location.hostname==={expected}?{}:null; return JSON.stringify(check); }})()",
+            "(() => {{ const signedDateFields={dates}; const check=JSON.parse({guard}); check.siteMemory=location.hostname==={expected}?{}:null; return JSON.stringify(check); }})()",
             include_str!("site_memory/probe.js")
         ))
     }
@@ -87,7 +88,9 @@ impl Memory {
 
     fn suggestion(&mut self, host: &str) -> Option<(String, String)> {
         let local = self.local(host);
-        if let Some(route) = local.route.clone().filter(|s| valid_shape(s)) {
+        if let Some(route) =
+            local.route.clone().filter(|s| self.catalog.has_dictionary() && self.catalog.scope(host).valid(s))
+        {
             return Some((host.into(), route));
         }
         let (target, route) = self.catalog.lookup(&self.folder, host)?;
@@ -133,14 +136,14 @@ impl Memory {
             self.offered = None;
             return None;
         }
-        if let Some(route) = shape(&page.path, page.keys.iter().map(String::as_str)) {
+        if let Some(route) = self.catalog.scope(host).shape(&page.path, page.keys.iter().map(String::as_str)) {
             let attempted = self.offered.as_ref().filter(|(_, t, r)| t == host && r == &route).cloned();
             // A redirect to a different shape is not proof of the offered route. Re-reading
             // that document must not teach it either.
             if self.offered.is_some() && attempted.is_none() {
                 return None;
             }
-            if page.guest && page.status == 200 && page.results && !page.empty {
+            if self.catalog.has_dictionary() && page.guest && page.status == 200 && page.results && !page.empty {
                 self.offered = None;
                 let _ = self.update(host, host, &route, true);
                 if let Some((source, _, _)) = attempted.filter(|(source, _, _)| source != host) {
@@ -170,13 +173,13 @@ impl Memory {
                 return None;
             }
             let (path, name) = page.declared?;
-            let route = self.catalog.declared(&path, &name)?;
+            let route = self.catalog.declared(host, &path, &name)?;
             if self.local(host).blocked(host, &route) {
                 return None;
             }
             Some((host.clone(), route))
         })?;
-        let line = hint(&target, &route)?;
+        let line = self.catalog.scope(&target).hint(&target, &route)?;
         self.offered = Some((host.clone(), target, route));
         Some(line)
     }

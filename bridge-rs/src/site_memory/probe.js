@@ -51,7 +51,8 @@
     }
     if (!guest && ![400,404,410,422].includes(status)) return null;
     const keys = [...new URLSearchParams(location.search)].map(([key, value]) => {
-      if (!/^(date|departureDate|returnDate|checkin|checkout)$/.test(key)) return key;
+      if (!/^[a-zA-Z_]{1,32}$/.test(key)) return null;
+      if (!signedDateFields.includes(key)) return key;
       if (/^\d{4}-\d\d-\d\d$/.test(value)) return key + ':yyyy-mm-dd';
       if (Number(value.slice(0, 2)) > 12) {
         if (/^\d\d\.\d\d\.\d{4}$/.test(value)) return key + ':dd.mm.yyyy';
@@ -59,7 +60,7 @@
       }
       return key;
     });
-    if (keys.length > 64 || keys.some(k => /token|auth|session|password|payment|account|email|address/i.test(k))) return null;
+    if (keys.length > 64 || keys.some(k => !k || /token|auth|session|password|payment|account|email|address/i.test(k))) return null;
     const page = {guest, host:location.hostname, path:location.pathname, keys, status};
     page.empty = /\b(no results|aucun résultat|keine ergebnisse|sin resultados)\b/i.test(body);
     if (status !== 200) return page;

@@ -515,7 +515,8 @@ fn a9_coin_and_slot_draw_match_a_seeded_reference() {
 #[ignore = "manual timing comparison with 40,000 synthetic sites"]
 fn a10_timing_note_versus_no_note() -> Result<()> {
     let sites: Vec<String> = (0..40_000).map(|i| format!("www.s{i:05}.org")).collect();
-    let mut lab = lab_n(8, Policy { version: 1, sites: sites.clone(), published: BTreeSet::new() });
+    let mut lab =
+        lab_n(8, Policy { version: 1, sites: sites.clone(), published: BTreeSet::new(), words: Default::default() });
     let dir = lab.clients[0].0.path().to_owned();
     for pending in [1usize, 128] {
         transaction(&dir, |j| {

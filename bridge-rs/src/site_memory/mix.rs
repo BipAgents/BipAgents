@@ -70,7 +70,7 @@ fn remember(dir: &Path, today: Day, directory: &Directory, issuer: &VerifyingKey
 }
 
 fn site_id(line: &str) -> Option<String> {
-    let (source, _, _) = super::shape::row(line)?;
+    let (source, _) = line.split_once(' ')?;
     let site = super::shape::host_root(source)?;
     Some(hex::encode(Sha256::digest(site)))
 }
@@ -96,6 +96,13 @@ fn archive(dir: &Path, today: Day, roster: &Roster) -> Result<()> {
 const MAX_SPENT: usize = 40_000;
 
 fn queue(dir: &Path, line: &str, broken: bool) -> Result<()> {
+    enqueue(dir, &super::shape::Vocabulary::default(), line, broken)
+}
+
+fn enqueue(dir: &Path, words: &super::shape::Vocabulary, line: &str, broken: bool) -> Result<()> {
+    if words.row(line).is_none() {
+        return Ok(());
+    }
     transaction(dir, |j| {
         if j.enabled
             && j.attempted.len() < MAX_SPENT
@@ -381,9 +388,31 @@ fn sixteen_places_empty_blocks_coin_and_revocation() -> Result<()> {
 
 #[test]
 fn public_sites_are_compiled_separately_from_test_fixtures() {
-    let policy = Policy::reviewed("").unwrap();
+    let policy = Policy::reviewed("", Default::default()).unwrap();
     assert!(policy.cell(NOTE, false).is_none());
     assert!(policy.cell("shop.alexdupont.fr shop.alexdupont.fr /search q", false).is_none());
 }
 
 mod regression;
+
+#[test]
+fn reviewed_cells_use_the_verified_dictionary_and_no_unlisted_words() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let catalog = super::catalog::Catalog::load(dir.path());
+    let line = include_str!("../../assets/site-memory.txt").trim();
+    let policy = Policy::reviewed(line, catalog.words().clone())?;
+    let block = policy.cell(line, true).unwrap();
+    assert_eq!(block.len(), WIDTH);
+    assert_eq!(block[4] & 127, 8);
+    assert!(policy.cell(line, false).is_none());
+    let unknown = format!("{line} unseen");
+    assert!(policy.cell(&unknown, false).is_none());
+    let other = Policy::reviewed("", Default::default())?;
+    let same_list = Policy::reviewed("", catalog.words().clone())?;
+    assert_ne!(other.fingerprint(), same_list.fingerprint());
+    assert!(other.cell(line, false).is_none());
+    enable(dir.path(), true)?;
+    enqueue(dir.path(), &policy.words, &unknown, false)?;
+    assert!(transaction(dir.path(), |j| Ok(j.pending.is_empty()))?);
+    Ok(())
+}

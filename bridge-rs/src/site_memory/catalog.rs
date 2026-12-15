@@ -1,5 +1,5 @@
 //! One fixed HTTPS resource per installation. Signature covers magic, sequence and gzip bytes.
-use super::shape::{self, host_root, row};
+use super::shape::{self, host_root, Vocabulary};
 use crate::profile_files;
 use flate2::read::GzDecoder;
 use ring::signature::{UnparsedPublicKey, ED25519};
@@ -17,7 +17,7 @@ const MAX_TEXT: u64 = 4_000_000;
 const BUNDLE: &str = "catalog.v1";
 // This pin authenticates the bundled, offline bench snapshot only. It never authorizes a network update.
 const SEED: &[u8] = include_bytes!("../../assets/site-memory.v1");
-const SEED_PIN: &str = "466bfe16bd33e507a46cf2664a16b38030033dbf5bee15757d48ea4db14d7151";
+const SEED_PIN: &str = "9d648edd6f624e1c8d2724e23df0ce573452f94dbe7d6eb126e2dd5c4f16e7d7";
 
 #[derive(Deserialize)]
 struct Feed {
@@ -31,6 +31,7 @@ fn settings(dir: &Path) -> Option<Feed> {
 #[derive(Default)]
 struct Index {
     vocabulary: bool,
+    words: Vocabulary,
     approved: HashSet<String>,
     routes: HashMap<String, (String, String)>,
 }
@@ -53,19 +54,25 @@ fn parse(text: &str) -> Option<Index> {
     }
     let mut hosts = index.approved.iter().map(String::as_str).collect::<Vec<_>>();
     hosts.sort_unstable();
+    if index.vocabulary {
+        for line in text.lines().filter(|l| l.starts_with('+')) {
+            // Unknown extension syntax affects only the unsupported host.
+            let _ = index.words.add(line, &hosts);
+        }
+    }
     for line in text.lines() {
         let decoded;
         let line = if let Some(record) = line.strip_prefix('~') {
             if !index.vocabulary || record.len() > 50 {
                 continue;
             }
-            let Some(value) = hex::decode(record).ok().and_then(|b| shape::decode(&hosts, &b)) else { continue };
+            let Some(value) = hex::decode(record).ok().and_then(|b| index.words.decode(&hosts, &b)) else { continue };
             decoded = value;
             &decoded
         } else {
             line
         };
-        let Some((source, target, route)) = row(line) else { continue };
+        let Some((source, target, route)) = index.words.row(line) else { continue };
         if !index.approved.contains(source) || !index.approved.contains(target) {
             continue;
         }
@@ -113,9 +120,19 @@ impl Catalog {
             .unwrap_or_default();
         Self { seen, index }
     }
-    pub fn declared(&self, path: &str, name: &str) -> Option<String> {
+    pub fn scope(&self, host: &str) -> &shape::Scope {
+        self.index.words.scope(host)
+    }
+    pub fn has_dictionary(&self) -> bool {
+        self.index.vocabulary
+    }
+    pub fn declared(&self, host: &str, path: &str, name: &str) -> Option<String> {
         self.index.vocabulary.then_some(())?;
-        shape::declared(path, name)
+        self.scope(host).declared(path, name)
+    }
+    #[cfg(test)]
+    pub(super) fn words(&self) -> &Vocabulary {
+        &self.index.words
     }
     pub fn approved(&mut self, dir: &Path, host: &str) -> bool {
         if modified(dir) != self.seen {
@@ -178,14 +195,18 @@ mod tests {
         let pin = SEED_PIN;
         let bytes = SEED;
         let (version, index) = verified(bytes, pin).unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
         assert!(index.vocabulary);
         assert_eq!(index.routes.len(), include_str!("../../assets/site-memory.txt").lines().count());
         for line in include_str!("../../assets/site-memory.txt").lines() {
-            let (source, target, route) = row(line).unwrap();
+            let (source, target, route) = index.words.row(line).unwrap();
             assert_eq!(index.routes[source], (target.to_owned(), route.to_owned()));
         }
-        assert_eq!(index.approved.len(), 8);
+        assert_eq!(index.approved.len(), include_str!("../../assets/site-hosts.txt").lines().count());
+        assert_eq!(
+            index.words.manifest(),
+            format!("{}\n{}", shape::vocabulary(), include_str!("../../assets/site-vocabulary.txt").trim_end())
+        );
         assert!(verified(bytes, &"00".repeat(32)).is_none());
     }
     #[test]
