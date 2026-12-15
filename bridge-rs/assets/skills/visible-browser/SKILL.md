@@ -33,6 +33,8 @@ only comes back when the person writes again, so for them the work just stops. W
 many pages), start a background task (`start_task`) that browses instead, and tell the person in one sentence.
 
 ## 2. Browse
+- A site search hint is optional. Use its template only with known values for every placeholder, then check
+  the results. Never guess a search URL or an identifier. Without a usable hint, follow the site's form or links.
 - `navigate` answers once the page has loaded, with the page's readable text: read it there, without a pause of your
   own and without `get_page_content`. Pass `screenshot: true` if you also need a screenshot of that page, and
   `then_click` (the visible text of a link or button on that page) when you already know what to click next — both

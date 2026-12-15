@@ -1,0 +1,36 @@
+# Public route extraction
+
+Run this offline in the bridge-rs directory, on the bench holding the reviewed captures.
+
+    cargo run --locked --manifest-path tools/site-notes/Cargo.toml -- /bench/captures/*.json > candidates.txt
+
+Only successful, price-checked runs with no exclusion, a matching public screen and a reviewed host pair qualify. The extractor reads the guest part of the trace only. It stops before login, contact, payment, denial or a challenge. The output has no identifiers or query values. Review the small candidate file, never transfer the captures. For each candidate confirm that the shape works with synthetic inputs in a clean guest session before adding it to the publisher's reviewed set. When candidates disagree, resolve the conflict on the bench. The offline signer refuses duplicate source hosts.
+
+The three source files in assets are the starter host set `site-hosts.txt`, reviewed dictionary extensions `site-vocabulary.txt` and published templates `site-memory.txt`. Only the signed artifact is trusted by the running browser. Maintain the same copies on the offline signer. An approved host is an exact HTTPS hostname, including its prefix. Never approve a tenant, personal site or sensitive service. Use common, public services whose search page works without an account. No per-site behavior belongs in the extractor.
+
+On a place the browser reads the common site-memory directory next to the bridge database. A SHA-256 filename is only a local index. Protect this directory as browsing history. The browser never uploads a route. The optional updater downloads the entire signed catalog once daily after the operator provisions feed.json with the HTTPS URL and Ed25519 public key pin. Never put signing keys here.
+
+Use `python3 tools/site-notes/opensearch.py HOST FILE.xml` only on the bench, with a saved descriptor reviewed for that exact public host. The script never fetches a URL. Its output is untrusted until checked by the offline publisher's grammar and bench gate. On the fast path only an already loaded declaration can suggest an address, and only with the dictionary from a signed catalog. At runtime reject an entire route if a field is unknown or repeated. Never cache identifiers. The offline extractor may omit noisy capture parameters to propose a candidate. Only two independently verified guest searches of the exact resulting URL can authorize publication.
+
+## Adding reviewed words
+
+Use a single data row per approved target in `site-vocabulary.txt`. For example, `+www.example.org /catalog/list.aspx needle:term when:date` admits a host-specific search name and date field on that path. The path is relative to the HTTPS origin. No query string, fragment, parameter value, free-form placeholder, script or selector is allowed. A `term` is a search input. The roles `fromId` and `toId` form an identifier pair. Other supported roles are `text`, `n`, `country`, `locale` and `date`. The bridge only formats a date with a recognized layout and never receives the actual date from the isolated probe. Host-specific indices are resolved against the target, including for a cross-host route on one registrable domain.
+
+An offline reviewer must check each word and exact host before signing. Neither a page nor a submitted record can extend the dictionary. A replacement signed catalog can add or remove words without a bridge release. Revalidate stored routes before suggesting them. The signed vocabulary and the separate sharing allowlist serve different purposes. New dictionary entries do not enroll a site in sharing.
+
+Run `node --test tools/site-notes/probe.test.mjs` to check the probe against synthetic documents without a browser.
+
+Regenerate the public sharing list with `python3 tools/site-notes/common_sites.py > src/site_memory/site-shareable.txt`. The two-column source is a human-reviewed subset of common services in the public shopping bench. Do not rank it with personal visits. Review every hostname for popularity, public ownership, lack of tenants and absence of sensitive categories. Only travel and retail are admitted. Treat any mixed-use or disputed service as excluded. A new list requires a new reviewed build. No runtime override exists.
+
+## Public group assignment for the synthetic experiment
+
+A participant records each durable mixing key on first sight in a signed enrollment snapshot, using its own UTC day (complete days since the Unix epoch). Never use account keys or the offline catalog signing key for this. A separate directory issuer signs both the daily directory and each roster. Every participant requires the exact set of keys it has known for at least 30 days. Inconsistent views stop the experiment.
+
+1. Sort the eligible 32-byte keys in unsigned lexicographic order, with no duplicates. Hash the ASCII bytes of `Bip/site-mix/directory`, the version (u16), UTC day (u64), key count (u64), and the concatenated keys using SHA-256. All integers use big-endian encoding. Sign this digest with Ed25519.
+2. For each key hash the ASCII bytes of `Bip/site-mix/rank`, the directory digest and the key using SHA-256. Sort by this digest, breaking ties by key. No signature, daily key, activity measurement or issuer nonce contributes to the order.
+3. For N below 8, skip the day. Otherwise split the order into C = ceil(N / 32) consecutive groups. Give each floor(N / C) members and assign one extra member to each of the first N mod C groups. Sort each resulting group by durable key for the roster. Every client verifies the directory and recomputes membership before making masks. The directory digest is also in the mask context. Missing members never cause reassignment.
+4. An honest place spends an entire registrable domain on the first attempt, including a request to retest it. Before releasing a block, synchronize the new journal file, rename it and synchronize its directory. A failed confirmation loses the attempt. Never evict spent entries. Consent withdrawal erases pending rows and preserves spent fingerprints to prevent retries. Treat the latter as private history. Keep roster proofs separately for 90 days, pruning on the next round.
+
+This rule is predictable. It cannot stop biased initial enrollment, divergent views, strategic aborts or collusion. There is no guarantee of anonymity when only one member is active. The server sees all members and can infer activity from other services. An incomplete announcement set currently aborts all groups. The server's round seal is volatile and restoring an old local journal can undo its protection.
+
+Keep this code test-only. A transport design must schedule daily enrollment and fixed-size submissions independently of browsing and processing time, including on idle days. Authenticate submissions over the participant's authenticated connection to avoid transferable signed evidence if all masks become known. The harness uses signed blocks to test authentication in the absence of that connection. The boxed ephemeral secret and the derived stream key are wiped on drop. Temporary copies and internal HKDF state may remain in memory. All participants learn the directory size. Enrollment changes and secure recovery need a separate design before any real use.
