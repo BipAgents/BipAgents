@@ -1,10 +1,22 @@
 //! V1 wire grammar. All free text stops here. Only reviewed public hosts enter a catalog.
 use std::collections::BTreeSet;
 
-const PATHS: &[&str] =
-    &["/search", "/s", "/results", "/search/results", "/recherche", "/suche", "/buscar", "/find", "/"];
+const PATHS: &[&str] = &[
+    "/search",
+    "/s",
+    "/results",
+    "/search/results",
+    "/recherche",
+    "/suche",
+    "/buscar",
+    "/find",
+    "/",
+    "/fr-fr/search",
+    "/w/index.php",
+    "/recettes/recherche.aspx",
+];
 const TERMS: &[&str] =
-    &["q", "query", "search", "term", "keyword", "keywords", "text", "destination", "where", "location", "city"];
+    &["q", "query", "search", "term", "keyword", "keywords", "text", "destination", "where", "location", "city", "aqt"];
 const PAIRS: &[(&str, &str)] = &[
     ("from", "to"),
     ("origin", "destination"),
@@ -107,22 +119,118 @@ pub fn row(s: &str) -> Option<(&str, &str, &str)> {
     Some((source, target, route))
 }
 
+const PREFIXES: &[&str] = &["", "www.", "shop.", "search.", "booking.", "store.", "m."];
+const TYPES: &[&str] = &["text", "id", "n", "country", "locale", "date", "yyyy-mm-dd", "dd.mm.yyyy", "dd/mm/yyyy"];
+
+fn kind(name: &str) -> &'static str {
+    match name {
+        "arrivalCity" | "departureCity" | "fromCity" | "toCity" => "id",
+        "guests" | "adults" | "adult" | "children" | "rooms" => "n",
+        "arrivalCountryCode" | "departureCountryCode" => "country",
+        "lang" | "_locale" => "locale",
+        k if DATES.contains(&k) => "date",
+        _ => "text",
+    }
+}
+
+fn fields() -> &'static [&'static str] {
+    static ALL: std::sync::OnceLock<Vec<&str>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        TERMS
+            .iter()
+            .chain(OPTIONS)
+            .copied()
+            .chain(PAIRS.iter().flat_map(|&(a, b)| [a, b]))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    })
+}
+
+/// Canonical dictionary included in the offline signature. Reject an unknown dictionary for fast hints.
+pub fn vocabulary() -> String {
+    let names = fields().iter().map(|name| format!("{name}:{}", kind(name))).collect::<Vec<_>>().join(",");
+    format!("!1 {} {} {} {}", PREFIXES.join(","), PATHS.join(","), TYPES.join(","), names)
+}
+
+pub fn declared(path: &str, key: &str) -> Option<String> {
+    TERMS.contains(&key).then_some(())?;
+    shape(path, std::iter::once(key))
+}
+
+fn index(list: &[&str], item: &str) -> Option<u8> {
+    list.iter().position(|v| *v == item)?.try_into().ok()
+}
+
+/// Two-byte source index, target prefix, path, count and up to ten (name, type) pairs.
+pub fn encode(hosts: &[&str], line: &str) -> Option<Vec<u8>> {
+    let (source, target, route) = row(line)?;
+    let source_index: u16 = hosts.binary_search(&source).ok()?.try_into().ok()?;
+    hosts.binary_search(&target).ok()?;
+    let (path, names) = route.split_once(' ')?;
+    let mut bytes = source_index.to_be_bytes().to_vec();
+    bytes.extend([
+        index(PREFIXES, target.strip_suffix(host_root(source)?)?)?,
+        index(PATHS, path)?,
+        names.split(' ').count() as u8,
+    ]);
+    for name in names.split(' ') {
+        let (key, ty) = name.split_once(':').unwrap_or((name, kind(name)));
+        bytes.extend([index(fields(), key)?, index(TYPES, ty)?]);
+    }
+    Some(bytes)
+}
+
+pub fn decode(hosts: &[&str], bytes: &[u8]) -> Option<String> {
+    if !(7..=25).contains(&bytes.len()) || bytes.len() != 5 + 2 * bytes[4] as usize {
+        return None;
+    }
+    let source = hosts.get(u16::from_be_bytes([bytes[0], bytes[1]]) as usize)?;
+    let prefix = PREFIXES.get(bytes[2] as usize)?;
+    let path = PATHS.get(bytes[3] as usize)?;
+    let mut line = format!("{source} {prefix}{} {path}", host_root(source)?);
+    for pair in bytes[5..].chunks_exact(2) {
+        let name = fields().get(pair[0] as usize)?;
+        let ty = TYPES.get(pair[1] as usize)?;
+        line.push(' ');
+        line.push_str(name);
+        if *ty != kind(name) {
+            line.push(':');
+            line.push_str(ty);
+        }
+    }
+    (encode(hosts, &line)? == bytes).then_some(line)
+}
+
 pub fn hint(target: &str, route: &str) -> Option<String> {
     let (path, names) = route.split_once(' ')?;
     let params = names
         .split(' ')
         .map(|s| {
             let key = s.split(':').next().unwrap_or_default();
-            format!("{key}={{{s}}}")
+            let ty = s.split_once(':').map_or_else(|| kind(key), |(_, format)| format);
+            format!("{key}={{{ty}}}")
         })
         .collect::<Vec<_>>()
         .join("&");
-    Some(format!("Optional search hint: https://{target}{path}?{params}"))
+    let line = format!("Optional search hint: https://{target}{path}?{params}");
+    (line.len() <= 240).then_some(line)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_round_trip() {
+        let hosts = ["shop.example.org", "www.example.org"];
+        let line = "www.example.org shop.example.org /search _locale adult arrivalCity arrivalCountryCode departureCity departureCountryCode rideDate:dd.mm.yyyy route";
+        let mut bytes = encode(&hosts, line).unwrap();
+        assert_eq!(bytes.len(), 21);
+        assert_eq!(decode(&hosts, &bytes).unwrap(), line);
+        bytes[6] = 255;
+        assert!(decode(&hosts, &bytes).is_none());
+        assert!(decode(&hosts, &[0; 26]).is_none());
+    }
     #[test]
     fn shapes_have_no_free_text() {
         assert_eq!(

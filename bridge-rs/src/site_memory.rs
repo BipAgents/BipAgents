@@ -47,18 +47,26 @@ struct Page {
     results: bool,
     #[serde(default)]
     empty: bool,
+    declared: Option<(String, String)>,
+    cities: Option<[(String, String); 2]>,
 }
 
 pub struct Memory {
     folder: PathBuf,
     catalog: catalog::Catalog,
+    // Never serialized. This cache disappears when the browser process exits.
+    cities: std::collections::HashMap<(String, String), uuid::Uuid>,
     // Source and suggested shape, never the filled URL.
     offered: Option<(String, String, String)>,
 }
 
 impl Memory {
     pub fn new(folder: PathBuf) -> Self {
-        Self { catalog: catalog::Catalog::load(&folder), folder, offered: None }
+        Self { catalog: catalog::Catalog::load(&folder), folder, cities: Default::default(), offered: None }
+    }
+
+    pub fn city_id(&self, host: &str, city: &str) -> Option<uuid::Uuid> {
+        self.cities.get(&(host.to_owned(), city.to_lowercase())).copied()
     }
 
     fn file(&self, host: &str) -> PathBuf {
@@ -116,7 +124,7 @@ impl Memory {
             self.offered = None;
             return None;
         };
-        if !page.guest {
+        if !page.guest && (page.path != "/" || !page.keys.is_empty()) {
             self.offered = None;
             return None;
         }
@@ -136,6 +144,18 @@ impl Memory {
             if page.status == 200 && page.results && !page.empty {
                 self.offered = None;
                 let _ = self.update(host, host, &route, true);
+                if let Some(pairs) = page.cities {
+                    for (city, id) in pairs {
+                        if self.cities.len() < 128
+                            && city.len() <= 96
+                            && city.chars().all(|c| c.is_alphabetic() || c == ' ')
+                        {
+                            if let Ok(id) = uuid::Uuid::parse_str(&id) {
+                                self.cities.insert((host.clone(), city.to_lowercase()), id);
+                            }
+                        }
+                    }
+                }
                 if let Some((source, _, _)) = attempted.filter(|(source, _, _)| source != host) {
                     // A working cross-host catalog hint clears any previous miss.
                     let _ = self.reset_miss(&source);
@@ -158,7 +178,17 @@ impl Memory {
         if page.path != "/" || !page.keys.is_empty() || page.status != 200 {
             return None;
         }
-        let (target, route) = self.suggestion(host)?;
+        let (target, route) = self.suggestion(host).or_else(|| {
+            if !page.guest {
+                return None;
+            }
+            let (path, name) = page.declared?;
+            let route = self.catalog.declared(&path, &name)?;
+            if self.local(host).suppressed == Some(digest(&format!("{host} {route}"))) {
+                return None;
+            }
+            Some((host.clone(), route))
+        })?;
         let line = hint(&target, &route)?;
         self.offered = Some((host.clone(), target, route));
         Some(line)

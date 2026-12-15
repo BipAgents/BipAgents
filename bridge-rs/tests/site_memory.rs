@@ -40,7 +40,7 @@ fn public_results_survive_restart_only_for_the_exact_host_and_disappear_after_tw
     }
     assert!(memory.observe(&landing(host), false).is_none());
     let line = memory.observe(&landing(host), true).unwrap();
-    assert_eq!(line, "Optional search hint: https://www.example.org/search?date={date:dd.mm.yyyy}&q={q}");
+    assert_eq!(line, "Optional search hint: https://www.example.org/search?date={dd.mm.yyyy}&q={text}");
     for file in fs::read_dir(dir.path()).unwrap().flatten() {
         if file.file_name().len() != 64 {
             continue;
@@ -116,9 +116,9 @@ fn updates_are_whole_signed_monotonic_and_suppressed_after_two_failures() {
     assert!(install(dir.path(), &bytes, &pin).is_err());
     assert!(install(dir.path(), &signed(&key, 3, "example.net evil.org /search q"), &pin).is_err());
     let home = landing("www.example.org");
-    assert!(memory.observe(&landing("example.net"), true).unwrap().ends_with("/s?term={term}"));
+    assert!(memory.observe(&landing("example.net"), true).unwrap().ends_with("/s?term={text}"));
     for _ in 0..2 {
-        assert!(memory.observe(&home, true).unwrap().ends_with("shop.example.org/search?q={q}"));
+        assert!(memory.observe(&home, true).unwrap().ends_with("shop.example.org/search?q={text}"));
         memory
             .observe(&json!({"host":"shop.example.org","path":"/search","keys":["q"],"status":410,"guest":true}), true);
     }
@@ -254,4 +254,31 @@ for line in sys.stdin:
     drop(input);
     assert!(child.wait().await.unwrap().success());
     server.abort();
+}
+
+#[test]
+fn signed_vocabulary_only_on_public_landings_and_existing_hints_even_when_signed_in() {
+    let dir = tempdir().unwrap();
+    approve(dir.path());
+    let mut m = Memory::new(dir.path().into());
+    let mut home = landing("example.org");
+    home["declared"] = json!(["/search", "q"]);
+    assert!(m.observe(&home, true).is_none());
+    let key = Ed25519KeyPair::from_seed_unchecked(&[8; 32]).unwrap();
+    let text = format!("{}\n@example.org\n", bipbridge::site_memory::shape::vocabulary());
+    install(dir.path(), &signed(&key, 2, &text), &hex::encode(key.public_key().as_ref())).unwrap();
+    assert!(m.observe(&home, true).unwrap().ends_with("/search?q={text}"));
+    home["declared"] = json!(["/search", "q=Alice"]);
+    assert!(m.observe(&home, true).is_none());
+    home["declared"] = json!(["/orders", "q"]);
+    assert!(m.observe(&home, true).is_none());
+    let mut page = results("example.org");
+    page["cities"] =
+        json!([["First", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"], ["Second", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"]]);
+    m.observe(&page, false);
+    assert!(m.city_id("example.org", "first").is_some());
+    let mut m = Memory::new(dir.path().into());
+    assert!(m.city_id("example.org", "first").is_none());
+    home["guest"] = json!(false);
+    assert!(m.observe(&home, true).unwrap().ends_with("q={text}"));
 }

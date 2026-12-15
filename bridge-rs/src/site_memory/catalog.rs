@@ -1,5 +1,5 @@
 //! One fixed HTTPS resource per installation. Signature covers magic, sequence and gzip bytes.
-use super::shape::{host_root, row};
+use super::shape::{self, host_root, row};
 use crate::profile_files;
 use flate2::read::GzDecoder;
 use ring::signature::{UnparsedPublicKey, ED25519};
@@ -28,35 +28,48 @@ fn settings(dir: &Path) -> Option<Feed> {
 
 #[derive(Default)]
 struct Index {
+    vocabulary: bool,
     approved: HashSet<String>,
     routes: HashMap<String, (String, String)>,
 }
 fn parse(text: &str) -> Option<Index> {
     let mut index = Index::default();
+    let vocabulary = shape::vocabulary();
     for line in text.lines() {
-        if let Some(host) = line.strip_prefix('@') {
-            host_root(host)?;
-            if index.approved.len() >= 40000 || !index.approved.insert(host.to_owned()) {
+        if line == vocabulary {
+            index.vocabulary = true;
+        }
+        if let Some(host) = line.strip_prefix('@').filter(|h| host_root(h).is_some()) {
+            index.approved.insert(host.to_owned());
+            if index.approved.len() > 40_000 {
                 return None;
             }
-            continue;
-        }
-        // Future catalog entries can use a vocabulary this bridge does not yet know.
-        // Never expose those entries or discard the rest of a valid signed update.
-        let Some((source, target, route)) = row(line) else { continue };
-        if index.routes.len() >= 20_000 || index.routes.insert(source.into(), (target.into(), route.into())).is_some() {
-            return None;
         }
     }
     if !text.is_empty() && index.approved.is_empty() {
         return None;
     }
-    if index
-        .routes
-        .iter()
-        .any(|(source, (target, _))| !index.approved.contains(source) || !index.approved.contains(target))
-    {
-        return None;
+    let mut hosts = index.approved.iter().map(String::as_str).collect::<Vec<_>>();
+    hosts.sort_unstable();
+    for line in text.lines() {
+        let decoded;
+        let line = if let Some(record) = line.strip_prefix('~') {
+            if !index.vocabulary || record.len() > 50 {
+                continue;
+            }
+            let Some(value) = hex::decode(record).ok().and_then(|b| shape::decode(&hosts, &b)) else { continue };
+            decoded = value;
+            &decoded
+        } else {
+            line
+        };
+        let Some((source, target, route)) = row(line) else { continue };
+        if !index.approved.contains(source) || !index.approved.contains(target) {
+            continue;
+        }
+        if index.routes.insert(source.into(), (target.into(), route.into())).is_some() || index.routes.len() > 20_000 {
+            return None;
+        }
     }
     Some(index)
 }
@@ -100,6 +113,10 @@ impl Catalog {
                 parse(&(approved + SEED)).expect("valid published seed")
             });
         Self { seen, index }
+    }
+    pub fn declared(&self, path: &str, name: &str) -> Option<String> {
+        self.index.vocabulary.then_some(())?;
+        shape::declared(path, name)
     }
     pub fn approved(&mut self, dir: &Path, host: &str) -> bool {
         if modified(dir) != self.seen {
@@ -159,10 +176,11 @@ mod tests {
     #[test]
     fn offline_publisher_interoperates_with_the_bridge() {
         // A disposable test key signed this sample using the separate offline guichet CLI.
-        let pin = "54e28c5e743511a0e4bdd330058cce53b64a9c29849bd3368c9913ff7e021e22";
+        let pin = "67c8b925eeb56b8b64c8943a4f255675eabb481048aca828acc76f417ae4ab0f";
         let bytes = include_bytes!("../../tests/fixtures/site-memory/catalog.v1");
         let (version, index) = verified(bytes, pin).unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
+        assert!(index.vocabulary);
         assert_eq!(index.routes.len(), 1);
         assert_eq!(index.approved.len(), 8);
         assert!(verified(bytes, &"00".repeat(32)).is_none());
@@ -179,7 +197,7 @@ mod tests {
 
     #[test]
     fn reject_unreviewed_hosts_even_if_syntactically_valid() {
-        assert!(parse("@www.example.org\nshop.alexdupont.fr shop.alexdupont.fr /search q").is_none());
-        assert!(parse("@www.example.org\nwww.example.org shop.example.org /search q").is_none());
+        assert!(parse("@www.example.org\nshop.alexdupont.fr shop.alexdupont.fr /search q").unwrap().routes.is_empty());
+        assert!(parse("@www.example.org\nwww.example.org shop.example.org /search q").unwrap().routes.is_empty());
     }
 }
