@@ -27,7 +27,10 @@ from bbkit.servers import free_port, wait_until
 
 NUMBER = "4242424242424242"   # Visa's published test number
 CODE = "737"
-CARD = {"kind": "card", "label": "Petits achats", "number": "4242 4242 4242 4242", "expiry": "12/30",
+# The bridge checks expiry against the current UTC month.
+EXPIRY_YEAR = time.gmtime().tm_year + 1
+EXPIRY = f"12/{EXPIRY_YEAR % 100:02d}"
+CARD = {"kind": "card", "label": "Petits achats", "number": "4242 4242 4242 4242", "expiry": EXPIRY,
         "name": "Alex Martin", "postal_code": "75011", "sites": ["shop.example"], "agents": ["vie"]}
 TOKEN = "agent-token-for-vie-0123456789abcdef"
 PAY = "/v1/agent-tools/pay"
@@ -397,7 +400,7 @@ def test_cards_wait_for_the_persons_switch_and_never_keep_the_code(bridges, fake
     made = bridge.post("/v1/vault", headers=AUTH, json=CARD)
     assert made.status_code == 201, made.text
     item = made.json()
-    assert item["card"] == {"last4": "4242", "brand": "visa", "exp_month": 12, "exp_year": 2030, "single_use": False,
+    assert item["card"] == {"last4": "4242", "brand": "visa", "exp_month": 12, "exp_year": EXPIRY_YEAR, "single_use": False,
                             "used": False, "sites": ["shop.example"], "spent": {}, "payments": []}
     assert item["agents"] == ["vie"] and NUMBER not in made.text
     assert bridge.commands.of("podman") == []                     # never written into the agent's own vault
@@ -406,7 +409,7 @@ def test_cards_wait_for_the_persons_switch_and_never_keep_the_code(bridges, fake
     folder = bridge.state_dir / "vault"
     assert NUMBER.encode() not in (folder / "vault.json.enc").read_bytes()
     records = json.loads(Fernet((folder / "vault.key").read_bytes().strip()).decrypt((folder / "vault.json.enc").read_bytes()))
-    assert records[0]["secret"] == {"number": NUMBER, "exp_month": 12, "exp_year": 2030, "name": "Alex Martin",
+    assert records[0]["secret"] == {"number": NUMBER, "exp_month": 12, "exp_year": EXPIRY_YEAR, "name": "Alex Martin",
                                     "postal_code": "75011"}
     assert records[0]["agents"] == {"vie": "bridge"}
     # Suspended: no new card, nothing paid; the cards kept stay editable.
@@ -464,7 +467,7 @@ def test_a_payment_approved_is_typed_on_the_real_site_then_the_bridge_clicks(bri
                             r"with the card's security code\.", asked)
         # Typed where each field lives: the provider's frame (its own session) and the page.
         assert chrome.typed == [("F-main", "name", "Alex Martin"), ("F-psp", "number", NUMBER),
-                                ("F-psp", "exp", "12/30"), ("F-psp", "csc", CODE)]
+                                ("F-psp", "exp", EXPIRY), ("F-psp", "csc", CODE)]
         text = result["content"][0]["text"]
         assert "paused" in text and "confirm_payment" in text and NUMBER not in text and CODE not in text
         # The browser is held: the flag reads « card <token> », and the bridge shows the token to DevTools.
@@ -598,7 +601,7 @@ def test_a_single_use_card_waits_for_its_new_numbers(bridges, fakes):
         assert bridge.get("/v1/vault", headers=AUTH).json()["items"][0]["card"]["used"] is True
         again = tool(bridge, "pay_with_card", ARGS)
         assert not_done(again) and "already used" in again["content"][0]["text"]
-        renewed = bridge.patch(f"/v1/vault/{item['id']}", headers=AUTH, json={"number": "4000056655665556", "expiry": "11/31"})
+        renewed = bridge.patch(f"/v1/vault/{item['id']}", headers=AUTH, json={"number": "4000056655665556", "expiry": f"11/{(EXPIRY_YEAR + 1) % 100:02d}"})
         assert renewed.json()["card"]["used"] is False and renewed.json()["card"]["last4"] == "5556"
     finally:
         chrome.stop()
@@ -710,7 +713,7 @@ def test_typing_waits_until_the_card_form_has_finished_appearing(bridges, fakes)
         assert result["isError"] is False, result
         assert chrome.looks >= 3   # number alone, then all three, then the same again
         assert chrome.typed == [("F-main", "name", "Alex Martin"), ("F-psp", "number", NUMBER),
-                                ("F-psp", "exp", "12/30"), ("F-psp", "csc", CODE)]
+                                ("F-psp", "exp", EXPIRY), ("F-psp", "csc", CODE)]
         assert "were not found" not in result["content"][0]["text"]
     finally:
         chrome.stop()
@@ -827,7 +830,7 @@ PHONE_A, PHONE_B = "phone-a-0123456789", "phone-b-0123456789"
 PHONE_CARD = {"kind": "card", "label": "Petits achats", "last4": "4242", "brand": "visa", "device_id": PHONE_A,
               "device_name": "iPhone d'Alex", "cap_eur": 20, "virtual_card": True, "sites": ["shop.example"],
               "agents": ["vie"]}
-FROM_PHONE_A = {"code": CODE, "device_id": PHONE_A, "number": "4242 4242 4242 4242", "exp_month": 12, "exp_year": 2030,
+FROM_PHONE_A = {"code": CODE, "device_id": PHONE_A, "number": "4242 4242 4242 4242", "exp_month": 12, "exp_year": EXPIRY_YEAR,
                 "name": "Alex Martin"}
 
 
@@ -876,7 +879,7 @@ def test_on_a_place_of_the_offer_only_when_switched_on_and_the_number_stays_on_t
         overview = turn_on(bridge)
         assert overview["numbers_on_phone"] is True and overview["cap_max_eur"] == 1000
         # Never a number to keep here, and a capped virtual card only.
-        with_number = bridge.post("/v1/vault", headers=AUTH, json={**PHONE_CARD, "number": NUMBER, "expiry": "12/30"})
+        with_number = bridge.post("/v1/vault", headers=AUTH, json={**PHONE_CARD, "number": NUMBER, "expiry": EXPIRY})
         assert with_number.status_code == 400 and "stays on your phone" in with_number.json()["detail"]
         no_cap = bridge.post("/v1/vault", headers=AUTH, json={k: v for k, v in PHONE_CARD.items() if k != "cap_eur"})
         assert no_cap.status_code == 400 and no_cap.json() == {"detail": "a cap in euros is required"}
@@ -897,7 +900,7 @@ def test_on_a_place_of_the_offer_only_when_switched_on_and_the_number_stays_on_t
         # From its phone, with its numbers: typed once, then gone.
         result, _, answers = pay_from_phone(bridge, ARGS, [FROM_PHONE_A])
         assert answers == [(204, "")] and result["isError"] is False, result
-        assert ("F-psp", "number", NUMBER) in chrome.typed and ("F-psp", "exp", "12/30") in chrome.typed
+        assert ("F-psp", "number", NUMBER) in chrome.typed and ("F-psp", "exp", EXPIRY) in chrome.typed
         assert tool(bridge, "confirm_payment", {"button": "Payer 12,50 €"})["isError"] is False
         assert bridge.get("/v1/vault", headers=AUTH).json()["items"][0]["card"]["spent"] == {"EUR": 1250}
         # The cap is for each payment (Alex 18/11): a second 12.50 goes through, 25 € in all over a 20 € cap.
