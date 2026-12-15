@@ -52,7 +52,8 @@ fn public_results_survive_restart_only_for_the_exact_host_and_disappear_after_tw
     }
     let mut empty = results(host);
     empty["empty"] = json!(true);
-    for _ in 0..2 {
+    for status in [200, 404, 404] {
+        empty["status"] = json!(status);
         memory.observe(&empty, true);
         assert_eq!(memory.observe(&landing(host), true), Some(line.clone()));
     }

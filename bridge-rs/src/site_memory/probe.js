@@ -61,12 +61,12 @@
     });
     if (keys.length > 64 || keys.some(k => /token|auth|session|password|payment|account|email|address/i.test(k))) return null;
     const page = {guest:true, host:location.hostname, path:location.pathname, keys, status};
+    page.empty = /\b(no results|aucun résultat|keine ergebnisse|sin resultados)\b/i.test(body);
     if (status !== 200) return page;
     const scope = document.querySelector('main,[role=main]') || document.body;
     const text = scope.innerText;
     const results = scope.querySelectorAll('[itemtype$="/Product"],[itemtype$="/Offer"],[data-testid*="result-item"],[class~="result"],[class~="search-result"],[role=listitem],article');
     const listed = Array.from(results).filter(el => el.getClientRects().length && el.querySelector('a[href],button')).length;
-    page.empty = /\b(no results|aucun résultat|keine ergebnisse|sin resultados)\b/i.test(body);
     page.results = !page.empty && listed >= 2 &&
       /\b(results?|résultats?|ergebnisse|resultados)\b|[€£$]\s*\d|\d\s*[€£$]/i.test(text);
     if (page.results) {

@@ -15,7 +15,9 @@ use std::{
 const MAX_BYTES: usize = 1_000_000;
 const MAX_TEXT: u64 = 4_000_000;
 const BUNDLE: &str = "catalog.v1";
-const SEED: &str = include_str!("../../assets/site-memory.txt");
+// This pin authenticates the bundled, offline bench snapshot only. It never authorizes a network update.
+const SEED: &[u8] = include_bytes!("../../assets/site-memory.v1");
+const SEED_PIN: &str = "67c8b925eeb56b8b64c8943a4f255675eabb481048aca828acc76f417ae4ab0f";
 
 #[derive(Deserialize)]
 struct Feed {
@@ -106,12 +108,9 @@ impl Catalog {
         let seen = modified(dir);
         let index = settings(dir)
             .and_then(|feed| verified(&fs::read(dir.join(BUNDLE)).ok()?, &feed.public_key))
+            .or_else(|| verified(SEED, SEED_PIN))
             .map(|(_, i)| i)
-            .unwrap_or_else(|| {
-                let approved =
-                    include_str!("../../assets/site-hosts.txt").lines().map(|h| format!("@{h}\n")).collect::<String>();
-                parse(&(approved + SEED)).expect("valid published seed")
-            });
+            .unwrap_or_default();
         Self { seen, index }
     }
     pub fn declared(&self, path: &str, name: &str) -> Option<String> {
@@ -176,12 +175,16 @@ mod tests {
     #[test]
     fn offline_publisher_interoperates_with_the_bridge() {
         // A disposable test key signed this sample using the separate offline guichet CLI.
-        let pin = "67c8b925eeb56b8b64c8943a4f255675eabb481048aca828acc76f417ae4ab0f";
-        let bytes = include_bytes!("../../tests/fixtures/site-memory/catalog.v1");
+        let pin = SEED_PIN;
+        let bytes = SEED;
         let (version, index) = verified(bytes, pin).unwrap();
         assert_eq!(version, 2);
         assert!(index.vocabulary);
         assert_eq!(index.routes.len(), 1);
+        for line in include_str!("../../assets/site-memory.txt").lines() {
+            let (source, target, route) = row(line).unwrap();
+            assert_eq!(index.routes[source], (target.to_owned(), route.to_owned()));
+        }
         assert_eq!(index.approved.len(), 8);
         assert!(verified(bytes, &"00".repeat(32)).is_none());
     }

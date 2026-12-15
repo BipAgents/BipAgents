@@ -2247,6 +2247,7 @@ pub(crate) fn assemble(state: &AppState) -> Router {
         .merge(crate::routines::router())
         .merge(crate::approval_level::router())
         .merge(crate::fast_browser::router())
+        .merge(crate::site_memory::settings::router())
         .merge(crate::handover::app_router())
         .merge(crate::link_wallet::app_router())
         .merge(crate::place_backup::router())
