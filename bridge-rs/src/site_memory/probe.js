@@ -54,10 +54,12 @@
       if (!/^[a-zA-Z_]{1,32}$/.test(key)) return null;
       if (!signedDateFields.includes(key)) return key;
       if (/^\d{4}-\d\d-\d\d$/.test(value)) return key + ':yyyy-mm-dd';
-      if (Number(value.slice(0, 2)) > 12) {
-        if (/^\d\d\.\d\d\.\d{4}$/.test(value)) return key + ':dd.mm.yyyy';
-        if (/^\d\d\/\d\d\/\d{4}$/.test(value)) return key + ':dd/mm/yyyy';
-      }
+      // An early day is ambiguous unless this exact path and field already
+      // have a signed layout. Never infer a new layout from such a date.
+      const known = signedPair && location.pathname === signedPair[0] ? signedPair[3] : null;
+      const clear = Number(value.slice(0, 2)) > 12;
+      if ((clear || known === key + ':dd.mm.yyyy') && /^\d\d\.\d\d\.\d{4}$/.test(value)) return key + ':dd.mm.yyyy';
+      if ((clear || known === key + ':dd/mm/yyyy') && /^\d\d\/\d\d\/\d{4}$/.test(value)) return key + ':dd/mm/yyyy';
       return key;
     });
     if (keys.length > 64 || keys.some(k => !k || /token|auth|session|password|payment|account|email|address/i.test(k))) return null;
@@ -70,6 +72,13 @@
     const listed = Array.from(results).filter(el => el.getClientRects().length && el.querySelector('a[href],button')).length;
     page.results = !page.empty && listed >= 2 &&
       /\b(results?|résultats?|ergebnisse|resultados)\b|[€£$]\s*\d|\d\s*[€£$]/i.test(text);
+    if (page.results && guest && signedPair && location.pathname === signedPair[0]) {
+      const params = new URLSearchParams(location.search);
+      const ids = signedPair.slice(1,3).map(key => params.getAll(key));
+      if (ids.every(values => values.length === 1 && /^(?:[0-9]{1,12}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/.test(values[0]))) {
+        page.codes = ids.map(values => values[0]);
+      }
+    }
     return page;
   } catch (_) { return null; }
 })()

@@ -1,5 +1,6 @@
 //! One fixed HTTPS resource per installation. Signature covers magic, sequence and gzip bytes.
 use super::shape::{self, host_root, Vocabulary};
+use super::values::Table;
 use crate::profile_files;
 use flate2::read::GzDecoder;
 use ring::signature::{UnparsedPublicKey, ED25519};
@@ -17,7 +18,7 @@ const MAX_TEXT: u64 = 4_000_000;
 const BUNDLE: &str = "catalog.v1";
 // This pin authenticates the bundled, offline bench snapshot only. It never authorizes a network update.
 const SEED: &[u8] = include_bytes!("../../assets/site-memory.v1");
-const SEED_PIN: &str = "9d648edd6f624e1c8d2724e23df0ce573452f94dbe7d6eb126e2dd5c4f16e7d7";
+const SEED_PIN: &str = "f4b93530a0a8c62e4e92d5c7b80d859fc07973a775b1acf050653f05c55086b2";
 
 #[derive(Deserialize)]
 struct Feed {
@@ -33,6 +34,8 @@ struct Index {
     vocabulary: bool,
     words: Vocabulary,
     approved: HashSet<String>,
+    values: HashMap<String, String>,
+    tables: HashMap<String, Table>,
     routes: HashMap<String, (String, String)>,
 }
 fn parse(text: &str) -> Option<Index> {
@@ -80,6 +83,29 @@ fn parse(text: &str) -> Option<Index> {
             return None;
         }
     }
+    if index.vocabulary {
+        // An unsupported or ambiguous value disables only its target table.
+        // Never keep an arbitrary first match for a duplicated public name.
+        let mut rejected = HashSet::new();
+        for row in text.lines().filter(|l| l.starts_with('=')) {
+            let Some((host, _)) = row[1..].split_once(' ') else { continue };
+            if index.approved.contains(host)
+                && !rejected.contains(host)
+                && index.tables.entry(host.into()).or_default().add(row, host).is_none()
+            {
+                rejected.insert(host);
+                index.tables.remove(host);
+            }
+        }
+    }
+    for (target, route) in index.routes.values() {
+        if index.tables.contains_key(target)
+            && super::values::fields(index.words.scope(target), route).is_some()
+            && index.values.insert(target.clone(), route.clone()).is_some_and(|r| r != *route)
+        {
+            return None;
+        }
+    }
     Some(index)
 }
 
@@ -122,6 +148,19 @@ impl Catalog {
     }
     pub fn scope(&self, host: &str) -> &shape::Scope {
         self.index.words.scope(host)
+    }
+    pub fn value_route(&self, host: &str) -> Option<&String> {
+        self.index.values.get(host)
+    }
+    pub fn pair(&self, host: &str) -> Option<[&str; 4]> {
+        let route = self.value_route(host)?;
+        let fields = super::values::fields(self.scope(host), route)?;
+        let (path, names) = route.split_once(' ')?;
+        let date = names.split(' ').find(|word| word.contains(':')).unwrap_or_default();
+        Some([path, fields["fromId"], fields["toId"], date])
+    }
+    pub fn table(&self, host: &str) -> Option<&Table> {
+        self.index.tables.get(host)
     }
     pub fn has_dictionary(&self) -> bool {
         self.index.vocabulary
@@ -195,7 +234,7 @@ mod tests {
         let pin = SEED_PIN;
         let bytes = SEED;
         let (version, index) = verified(bytes, pin).unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         assert!(index.vocabulary);
         assert_eq!(index.routes.len(), include_str!("../../assets/site-memory.txt").lines().count());
         for line in include_str!("../../assets/site-memory.txt").lines() {

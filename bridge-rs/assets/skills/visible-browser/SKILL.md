@@ -33,6 +33,10 @@ only comes back when the person writes again, so for them the work just stops. W
 many pages), start a background task (`start_task`) that browses instead, and tell the person in one sentence.
 
 ## 2. Browse
+- For a one-way trip with adults only, include optional `public_trip` in the home-page `navigate` call
+  when you know the public city or station names (`from`, `to`), `date` (YYYY-MM-DD) and `adults` (1–9).
+  Never pass personal addresses. If the reply has a complete optional URL, you may open it and verify the
+  cities, date and passengers. Otherwise use the form.
 - A site search hint is optional. Use its template only with known values for every placeholder, then check
   the results. Never guess a search URL or an identifier. Without a usable hint, follow the site's form or links.
 - `navigate` answers once the page has loaded, with the page's readable text: read it there, without a pause of your

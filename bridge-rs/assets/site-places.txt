@@ -1,0 +1,5 @@
+shop.flixbus.fr shared Grenoble
+shop.flixbus.fr shared Lille
+shop.flixbus.fr shared Lyon
+shop.flixbus.fr local Marseille
+shop.flixbus.fr shared Paris

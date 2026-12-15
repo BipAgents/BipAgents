@@ -65,7 +65,7 @@ fn fields() -> &'static [&'static str] {
 /// Canonical dictionary included in the offline signature. Reject an unknown dictionary for fast hints.
 pub fn vocabulary() -> String {
     let names = fields().iter().map(|name| format!("{name}:{}", common_kind(name))).collect::<Vec<_>>().join(",");
-    format!("!2 {} {} {} {}", PREFIXES.join(","), PATHS.join(","), TYPES.join(","), names)
+    format!("!3 {} {} {} {}", PREFIXES.join(","), PATHS.join(","), TYPES.join(","), names)
 }
 
 // Offline-reviewed data only. The bridge constructs this table after signature verification.
@@ -115,7 +115,21 @@ impl Vocabulary {
             if !(1..=32).contains(&key.len())
                 || !key.bytes().all(|c| c.is_ascii_alphabetic() || c == b'_')
                 || !safe_word(key)
-                || !matches!(role, "term" | "text" | "fromId" | "toId" | "n" | "locale" | "country" | "date")
+                || !matches!(
+                    role,
+                    "term"
+                        | "text"
+                        | "fromId"
+                        | "toId"
+                        | "n"
+                        | "locale"
+                        | "country"
+                        | "date"
+                        | "fromCountry"
+                        | "toCountry"
+                        | "pair"
+                        | "adults"
+                )
                 || (fields().contains(&key) && !(TERMS.contains(&key) && role == "term"))
                 || scope.fields.insert(key.into(), role.into()).is_some()
                 || scope.fields.len() > 32
@@ -165,6 +179,17 @@ impl Vocabulary {
 }
 
 impl Scope {
+    pub fn role(&self, key: &str) -> Option<&str> {
+        match key {
+            "fromCity" => Some("fromId"),
+            "toCity" => Some("toId"),
+            "adults" => Some("adults"),
+            "lang" => Some("locale"),
+            key if DATES.contains(&key) => Some("date"),
+            _ => self.fields.get(key).map(String::as_str),
+        }
+    }
+
     fn kind(&self, key: &str) -> Option<&str> {
         if fields().contains(&key) {
             return Some(common_kind(key));
@@ -172,6 +197,9 @@ impl Scope {
         Some(match self.fields.get(key)?.as_str() {
             "term" => "text",
             "fromId" | "toId" => "id",
+            "fromCountry" | "toCountry" => "country",
+            "pair" => "text",
+            "adults" => "n",
             ty => ty,
         })
     }
@@ -246,6 +274,9 @@ impl Scope {
         for word in names.split(' ') {
             let key = word.split(':').next()?;
             let ty = word.split_once(':').map_or(self.kind(key)?, |(_, fmt)| fmt);
+            if ty == "id" {
+                return None; // Never invite a model to guess a public code.
+            }
             params.push(format!("{key}={{{ty}}}"));
         }
         let line = format!("Optional search hint: https://{target}{path}?{}", params.join("&"));
