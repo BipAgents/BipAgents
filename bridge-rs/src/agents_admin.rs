@@ -2486,8 +2486,10 @@ pub(crate) fn flash_background_options(config: &Config, agent: &AgentConfig) -> 
 /// (`gateway/platforms/api_server_request_options.py`); to a custom server « enabled: false » goes out as
 /// `reasoning_effort: none`, « effort: low » as `reasoning_effort: low`.
 pub fn quick_turn_options(config: &Config, agent: &AgentConfig) -> Value {
+    // DeepSeek Flash keeps GLM's floor, unless the person turned thinking off for this Bip: Flash follows « none ».
+    let off = chosen_thinking(&profile_folder(config, agent)).as_deref() == Some("none");
     let floor = load_or_empty(&profile_config_path(config, agent))
-        .is_ok_and(|d| thinking_floor(&d) || flash_profile(&d));
+        .is_ok_and(|d| thinking_floor(&d) || (flash_profile(&d) && !off));
     if floor {
         json!({"reasoning": {"enabled": true, "effort": GLM_THINKING}})
     } else {
