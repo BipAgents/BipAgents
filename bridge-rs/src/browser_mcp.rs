@@ -4007,6 +4007,7 @@ impl Proxy {
                 tokio::time::sleep(Duration::from_millis(35)).await;
             }
         }
+        crate::sandbox::request_browser_check();
         let chrome_wait = patience.min(12.0);
         loop {
             if self.chrome_answers().await {
@@ -5616,10 +5617,7 @@ impl Proxy {
                 self.request(&method, params.as_ref()).await?
             };
             if calling && relay_failure(&response) {
-                if let Ok(socket) = std::os::unix::net::UnixDatagram::unbound() {
-                    let _ = socket.set_nonblocking(true);
-                    let _ = socket.send_to(b"!", crate::sandbox::egress_socket());
-                }
+                crate::sandbox::request_browser_check();
             }
             if method == "tools/list" {
                 if let Some(result) = response.get_mut("result") {
@@ -7397,6 +7395,7 @@ impl Proxy {
             }
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
+        crate::sandbox::request_browser_check();
         // Start Chrome in parallel with Python stealth-browser-mcp so Chrome is already answering when spawn_browser runs
         if let Some(mut open) = self.container_prefix().filter(|p| !p.is_empty()) {
             if !self.chrome_answers().await {

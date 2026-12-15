@@ -42,8 +42,8 @@ pub(super) async fn orphan(config: &Config, run: &Run, podman: &str, error: &str
 
 /// A browser blocked before exec never appears in podman ps. Only consider a restarting
 /// unit, its own recent Podman error, its configured address, and a confirmed missing owner.
-pub(super) async fn blocked_browser(config: &Config, run: &Run, podman: &str) -> Option<String> {
-    if !crate::send_guard::browser_routed(config) || config.agents.is_empty() {
+pub(super) async fn blocked_browser(config: &Config, run: &Run, podman: &str) -> Option<(String, bool)> {
+    if config.agents.is_empty() {
         return None;
     }
     let units = run(
@@ -83,7 +83,7 @@ pub(super) async fn blocked_browser(config: &Config, run: &Run, podman: &str) ->
                 "--no-pager",
                 "-o",
                 "cat",
-                "-n1",
+                "-n2",
                 "--grep=^Error: IPAM error: requested ip address ",
                 "_COMM=podman",
             ]),
@@ -93,27 +93,51 @@ pub(super) async fn blocked_browser(config: &Config, run: &Run, podman: &str) ->
         else {
             continue;
         };
-        if let Some((address, id)) = conflict(&log) {
-            if address == ip && absent(run, podman, id).await {
-                return Some(name.to_string());
+        // systemd retries after ten seconds. Podman sometimes releases the lease
+        // on that retry. Require two fresh failures for the very same address and
+        // owner, then confirm the unit has not since recovered.
+        let mut errors = log.lines().rev().filter_map(conflict);
+        if let Some((address, id)) = errors.next() {
+            if address == ip {
+                let repeated = errors.next() == Some((address, id));
+                let restarting =
+                    run(args(&["systemctl", "--user", "show", unit, "-p", "ActiveState", "--value"]), BTreeMap::new())
+                        .await;
+                if restarting.is_ok_and(|s| matches!(s.trim(), "activating" | "failed")) {
+                    return Some((name.to_string(), repeated && absent(run, podman, id).await));
+                }
             }
         }
     }
     None
 }
 
-pub(super) async fn rebuild(
-    config: &Config,
-    run: &Run,
-    podman: &str,
-    network: &str,
-    blocked: Option<String>,
-) -> Result<(), String> {
+pub(super) async fn rebuild(config: &Config, run: &Run, podman: &str, network: &str) -> Result<(), String> {
     tracing::warn!(target: "bipbridge::sandbox", network, "rebuilding dedicated egress network");
     run(args(&[podman, "rm", "-f", "--ignore", PROXY]), BTreeMap::new()).await.map_err(|_| "could not remove relay")?;
     if network != BROWSER_NETWORK {
         return rebuild_internal(config, run, podman, network).await;
     }
+    rebuild_browsers(config, run, podman, None, None).await
+}
+
+pub(super) async fn attach_browser_relay(run: &Run, podman: &str, ip: &str) -> Result<(), String> {
+    run(args(&[podman, "network", "connect", "--ip", ip, BROWSER_NETWORK, PROXY]), BTreeMap::new())
+        .await
+        .map(|_| ())
+        .map_err(|_| "browser relay interface not restored".into())
+}
+
+/// With a healthy shared relay, detach just its browser interface. Restore that
+/// interface even if another member prevented network removal.
+pub(super) async fn rebuild_browsers(
+    config: &Config,
+    run: &Run,
+    podman: &str,
+    blocked: Option<String>,
+    live_relay: Option<&str>,
+) -> Result<(), String> {
+    let network = BROWSER_NETWORK;
     // Browser units use --rm, persist their profiles separately, and publish local ports.
     // Start the same units even if the network was still in use and Podman refused removal.
     let mut names = browsers(run, podman).await?;
@@ -127,9 +151,17 @@ pub(super) async fn rebuild(
         cmd.extend(names.iter().map(|name| format!("{name}.service")));
         run(cmd, BTreeMap::new())
     };
-    let result = async {
+    let mut reconnect = false;
+    let mut result = async {
         if !names.is_empty() {
             units("stop").await.map_err(|_| "could not stop browsers")?;
+        }
+        if live_relay.is_some() {
+            // Debian's netavark can fail removing Aardvark entries *after*
+            // detaching this interface. Always try to restore it. Unforced rm
+            // below is the authority on whether the network is actually free.
+            reconnect = true;
+            let _ = run(args(&[podman, "network", "disconnect", network, PROXY]), BTreeMap::new()).await;
         }
         run(args(&[podman, "network", "rm", network]), BTreeMap::new())
             .await
@@ -137,6 +169,11 @@ pub(super) async fn rebuild(
         ensure_browser_network(config, run, podman).await
     }
     .await;
+    if let Some(ip) = live_relay.filter(|_| reconnect) {
+        if let Err(why) = attach_browser_relay(run, podman, ip).await {
+            result = Err(why);
+        }
+    }
     if !names.is_empty() && units("start").await.is_err() && result.is_ok() {
         return Err("could not restart browsers".into());
     }
@@ -202,6 +239,69 @@ async fn rebuild_internal(config: &Config, run: &Run, podman: &str, network: &st
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn a_partial_browser_disconnect_always_restores_the_live_relay() {
+        let config = Config::with_key("k".repeat(32));
+        for busy in [false, true] {
+            let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let saved = calls.clone();
+            let run: Run = Arc::new(move |args, _| {
+                saved.lock().unwrap().push(args.clone());
+                Box::pin(async move {
+                    if args[1..3] == ["network", "disconnect"] {
+                        anyhow::bail!("netavark: remove aardvark entries: IO error");
+                    }
+                    if busy && args[1..3] == ["network", "rm"] {
+                        anyhow::bail!("network still in use");
+                    }
+                    Ok(String::new())
+                })
+            });
+            assert_eq!(rebuild_browsers(&config, &run, "podman", None, Some("10.233.82.2")).await.is_err(), busy);
+            let calls = calls.lock().unwrap();
+            assert!(calls.iter().all(|a| a[1] != "rm" && !a.iter().any(|v| v == "--force")));
+            assert_eq!(
+                calls.last().unwrap()[1..],
+                ["network", "connect", "--ip", "10.233.82.2", BROWSER_NETWORK, PROXY]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_lease_requires_repeated_failures_and_a_still_blocked_unit() {
+        let home = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k".repeat(32));
+        config.sandbox.subnet = "10.233.80.0/24".into();
+        config.browser.root = home.path().to_string_lossy().into_owned();
+        config.agents.insert("test".into(), Default::default());
+        let dir = home.path().join("test");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("ports.json"), format!(r#"{{"cdp":{}}}"#, config.browser.first_port)).unwrap();
+        for (copies, state, exists, expected) in [
+            (1, "activating", false, Some(false)),
+            (2, "active", false, None),
+            (2, "activating", true, Some(false)),
+            (2, "activating", false, Some(true)),
+        ] {
+            let run: Run = Arc::new(move |args, _| {
+                Box::pin(async move {
+                    let owner = "a".repeat(64);
+                    let message = format!("Error: IPAM error: requested ip address 10.233.82.10 is already allocated to container ID {owner}\n");
+                    Ok(match args[0].as_str() {
+                        "systemctl" if args[2] == "list-units" => {
+                            "bipagents-browser-test.service loaded activating".to_string()
+                        }
+                        "systemctl" => state.to_string(),
+                        "journalctl" => message.repeat(copies),
+                        "podman" if exists => owner,
+                        _ => String::new(),
+                    })
+                })
+            });
+            assert_eq!(blocked_browser(&config, &run, "podman").await.map(|(_, confirmed)| confirmed), expected);
+        }
+    }
 
     #[tokio::test]
     async fn only_missing_owners_of_our_static_addresses_allow_rebuilding() {

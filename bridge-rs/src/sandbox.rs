@@ -346,10 +346,14 @@ fn forget_state(config: &Config, agent: &str) {
 // --- the network ---------------------------------------------------------------------------------------------------
 
 /// The proxy's URL, or why the sandboxes have no network; and when that was found.
-type NetState = Option<(Instant, Result<String, String>)>;
+#[derive(Default)]
+struct NetState {
+    cache: Option<(Instant, Result<String, String>)>,
+    relay: watch::Budget,
+    browsers: watch::Budget,
+}
 
-/// The sandboxes' network as last set up.
-static NET: LazyLock<tokio::sync::Mutex<NetState>> = LazyLock::new(|| tokio::sync::Mutex::new(None));
+static NET: LazyLock<tokio::sync::Mutex<NetState>> = LazyLock::new(Default::default);
 
 fn args(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
@@ -533,21 +537,29 @@ pub fn in_own_scope(command: Vec<String>, systemd_service: bool, systemd_run: Op
     }
 }
 
-/// The listener and its clients must both answer. Only the listener needs time to bind.
-/// Invalid HTTP stays local, even on a place without DNS or any site permission.
+/// Invalid HTTP stays local. A missing browser interface is reported separately
+/// from the two listeners that serve the sandbox and connector networks.
 const PROBE: &str = r#"import os, socket, sys, time
-client = len(sys.argv) > 1
-host = sys.argv[1] if client else os.getenv("BIP_BROWSERS") or os.environ["BIP_SANDBOXES"]
-for attempt in range(2 if client else 6):
-    try:
-        with socket.create_connection((host, int(sys.argv[2] if client else os.environ["BIP_PORT"])), timeout=1) as sock:
-            sock.sendall(b"PING\r\n\r\n")
-            if sock.makefile("rb").readline(128).startswith((b"HTTP/1.1 400 ", b"HTTP/1.1 429 ")):
-                break
-    except OSError:
-        pass
-    time.sleep(.2)
+def answers(host, port, attempts):
+    for attempt in range(attempts):
+        try:
+            with socket.create_connection((host, port), timeout=1) as sock:
+                sock.sendall(b"PING\r\n\r\n")
+                if sock.makefile("rb").readline(128).startswith((b"HTTP/1.1 400 ", b"HTTP/1.1 429 ")):
+                    return True
+        except OSError:
+            pass
+        time.sleep(.2)
+    return False
+
+if len(sys.argv) > 1:
+    ready = answers(sys.argv[1], int(sys.argv[2]), 2)
 else:
+    port = int(os.environ["BIP_PORT"])
+    ready = all(answers(os.environ[key], port, 6) for key in ("BIP_SANDBOXES", "BIP_STRICT"))
+    if ready and os.getenv("BIP_BROWSERS") and not answers(os.environ["BIP_BROWSERS"], port, 2):
+        print("browser interface unavailable")
+if not ready:
     raise SystemExit("egress listener did not answer")
 "#;
 
@@ -565,69 +577,28 @@ async fn browsers(run: &Run, podman: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// Check every running browser, including one detached from its network. With none running,
-/// use the locally installed proxy image on the browser network, without starting Chrome.
-async fn browser_path(config: &Config, run: &Run, podman: &str) -> Result<(), String> {
-    let ip = crate::send_guard::browser_proxy_ip(&config.sandbox.subnet).ok_or("no valid browser subnet")?;
-    let probe = args(&["-S", "-c", PROBE, &ip, &PROXY_PORT.to_string()]);
-    let mut names = browsers(run, podman).await?;
-    if names.is_empty() {
-        let mut cmd = args(&[
-            podman,
-            "run",
-            "--rm",
-            "--pull=never",
-            "--network",
-            // Reserve .3 for the probe. Dynamic allocation can take a browser's static address.
-            &format!("{}:ip={}.3", crate::send_guard::BROWSER_NETWORK, ip.rsplit_once('.').unwrap().0),
-            "--cap-drop=ALL",
-            "--security-opt=no-new-privileges",
-            "--read-only",
-            "--entrypoint",
-            "python3",
-            &proxy_image(config),
-        ]);
-        cmd.extend(probe);
-        return run(cmd, BTreeMap::new()).await.map(|_| ()).map_err(|e| format!("browser probe failed: {e}"));
-    }
-    while let Some(name) = names.pop() {
-        let mut cmd = args(&[podman, "exec", &name, "python3"]);
-        cmd.extend_from_slice(&probe);
-        if let Err(e) = run(cmd, BTreeMap::new()).await {
-            // An idle browser may have stopped between ps and exec.
-            if browsers(run, podman).await?.contains(&name) {
-                return Err(format!("browser probe failed: {e}"));
-            }
-        }
-    }
-    Ok(())
-}
-
 #[derive(Default)]
 struct Reachability {
     relay: Option<bool>,
     browser: Option<bool>,
+    detached: bool,
     last: Option<&'static str>,
 }
 
 impl Reachability {
-    async fn check(&mut self, config: &Config, run: &Run, podman: &str) -> Result<(), String> {
+    async fn shared(&mut self, run: &Run, podman: &str) -> Result<(), String> {
         let local = run(args(&[podman, "exec", PROXY, "python3", "-S", "-c", PROBE]), BTreeMap::new()).await;
         self.relay = Some(local.is_ok());
-        self.browser = None;
-        if let Err(e) = local {
-            self.last = Some("listener");
-            return Err(format!("egress proxy not answering: {}", crate::agents_admin::tail(&e.to_string(), 200)));
-        }
-        if crate::send_guard::browser_routed(config) {
-            let client = browser_path(config, run, podman).await;
-            self.browser = Some(client.is_ok());
-            if client.is_err() {
-                self.last = Some("browser");
+        match local {
+            Ok(output) => {
+                self.detached = output.trim() == "browser interface unavailable";
+                Ok(())
             }
-            client?;
+            Err(e) => {
+                self.last = Some("listener");
+                Err(format!("egress proxy not answering: {}", crate::agents_admin::tail(&e.to_string(), 200)))
+            }
         }
-        Ok(())
     }
 
     fn publish(&self, config: &Config, ready: bool) {
@@ -651,6 +622,7 @@ impl Reachability {
 }
 
 mod ipam;
+mod watch;
 
 /// The proxy running now was started with `spec` and its monitor is alive (which restarts it if it falls): kept as it
 /// is, so a bridge restart never cuts the sandboxes' connections.
@@ -686,13 +658,28 @@ fn stuck_mount_point(error: &str) -> Option<String> {
     (layer.len() == 64 && layer.bytes().all(|b| b.is_ascii_hexdigit())).then(|| path.to_string())
 }
 
-async fn set_up_network(config: &Config, run: &Run, podman: &str, health: &mut Reachability) -> Result<String, String> {
+async fn set_up_network(
+    config: &Config,
+    run: &Run,
+    podman: &str,
+    health: &mut Reachability,
+    budget: &mut watch::Budget,
+) -> Result<String, String> {
     let ip = proxy_ip(&config.sandbox.subnet).ok_or("no valid [sandbox] subnet")?;
     let none = BTreeMap::new();
     if run(args(&[podman, "network", "exists", NETWORK]), none.clone()).await.is_err() {
         run(
             // no resolver of its own: the sandboxes have none (`--dns=127.0.0.1`), the proxy gets this machine's
-            args(&[podman, "network", "create", "--internal", "--disable-dns", "--subnet", &config.sandbox.subnet, NETWORK]),
+            args(&[
+                podman,
+                "network",
+                "create",
+                "--internal",
+                "--disable-dns",
+                "--subnet",
+                &config.sandbox.subnet,
+                NETWORK,
+            ]),
             none.clone(),
         )
         .await
@@ -701,13 +688,22 @@ async fn set_up_network(config: &Config, run: &Run, podman: &str, health: &mut R
     }
     let connectors = connector_subnet(&config.sandbox.subnet).ok_or("no valid [sandbox] subnet")?;
     if run(args(&[podman, "network", "exists", CONNECTOR_NETWORK]), none.clone()).await.is_err() {
-        run(args(&[podman, "network", "create", "--internal", "--disable-dns", "--subnet", &connectors, CONNECTOR_NETWORK]), none.clone())
-            .await
-            .map_err(|e| format!("connectors' network not created: {}", crate::agents_admin::tail(&e.to_string(), 200)))?;
+        run(
+            args(&[
+                podman,
+                "network",
+                "create",
+                "--internal",
+                "--disable-dns",
+                "--subnet",
+                &connectors,
+                CONNECTOR_NETWORK,
+            ]),
+            none.clone(),
+        )
+        .await
+        .map_err(|e| format!("connectors' network not created: {}", crate::agents_admin::tail(&e.to_string(), 200)))?;
         tracing::info!(target: "bipbridge::sandbox", network = CONNECTOR_NETWORK, subnet = %connectors, "connectors' network created (no route out)");
-    }
-    if crate::send_guard::browser_routed(config) {
-        ensure_browser_network(config, run, podman).await?;
     }
     crate::sandbox_sites::ensure_policy(config).map_err(|e| format!("the agents' sites not written: {e}"))?;
     write_proxy_resolv(config, &RESOLV_CONFS).map_err(|e| format!("the proxy's name servers not written: {e}"))?;
@@ -718,12 +714,20 @@ async fn set_up_network(config: &Config, run: &Run, podman: &str, health: &mut R
     let label = format!("{SPEC_LABEL}=");
     let spec = command.iter().find_map(|a| a.strip_prefix(&label)).unwrap_or_default().to_string();
     let url = format!("http://{ip}:{PROXY_PORT}");
-    if proxy_kept(run, podman, &spec).await && health.check(config, run, podman).await.is_ok() {
+    if proxy_kept(run, podman, &spec).await && health.shared(run, podman).await.is_ok() {
         tracing::info!(target: "bipbridge::sandbox", proxy = PROXY, "registries' proxy kept: running, started the same way");
         return Ok(url);
     }
     let command =
         in_own_scope(command, std::env::var_os("INVOCATION_ID").is_some(), crate::browsers::pyx::which("systemd-run"));
+    if !budget.begin(Instant::now(), health.last.unwrap_or("setup")) {
+        health.relay = Some(false);
+        health.last = budget.reason.or(health.last);
+        return Err("relay repair paused".into());
+    }
+    if crate::send_guard::browser_routed(config) {
+        ensure_browser_network(config, run, podman).await?;
+    }
     let mut rebuilt = BTreeSet::new();
     if let Err(first) = run(command.clone(), none.clone()).await {
         // A container left half-stopped (« could not be stopped… conmon exited prematurely », lab 2026-10-29) or
@@ -751,23 +755,16 @@ async fn set_up_network(config: &Config, run: &Run, podman: &str, health: &mut R
             health.browser = None;
             if why.contains("IPAM error:") {
                 health.last = Some("ipam");
+                budget.reason = health.last;
             }
             let network = ipam::orphan(config, run, podman, &why).await;
             let Some(network) = network.filter(|n| rebuilt.insert(*n)) else {
                 return Err(format!("registries' proxy not started: {}", crate::agents_admin::tail(&why, 200)));
             };
-            ipam::rebuild(config, run, podman, network, None).await?;
+            ipam::rebuild(config, run, podman, network).await?;
         }
     }
-    if let Err(e) = health.check(config, run, podman).await {
-        let network = crate::send_guard::BROWSER_NETWORK;
-        if rebuilt.contains(network) || health.browser != Some(false) || !e.contains("egress listener did not answer") {
-            return Err(e);
-        }
-        ipam::rebuild(config, run, podman, network, None).await?;
-        run(command, none).await.map_err(|e| format!("registries' proxy not started: {e}"))?;
-        health.check(config, run, podman).await?;
-    }
+    health.shared(run, podman).await?;
     tracing::info!(target: "bipbridge::sandbox", proxy = PROXY, registries = %config.sandbox.registries.join(","), "registries' proxy started");
     Ok(url)
 }
@@ -794,51 +791,55 @@ pub async fn ensure_browser_network(config: &Config, run: &Run, podman: &str) ->
 pub async fn network(config: &Config, run: &Run) -> Result<String, String> {
     let Some(podman) = engine(config) else { return Err("no podman".into()) };
     let mut held = NET.lock().await;
-    checked_network(config, run, &podman, &mut held).await
+    checked_network(config, run, &podman, &mut held, crate::send_guard::browser_routed(config)).await
 }
 
-async fn checked_network(config: &Config, run: &Run, podman: &str, state: &mut NetState) -> Result<String, String> {
+async fn checked_network(
+    config: &Config,
+    run: &Run,
+    podman: &str,
+    state: &mut NetState,
+    routed: bool,
+) -> Result<String, String> {
     let mut health = Reachability::default();
-    if let Some((at, result)) = state {
+    if let Some((at, result)) = &state.cache {
         if at.elapsed() < NETWORK_CHECK {
             return result.clone();
         }
     }
-    if let Some(browser) = ipam::blocked_browser(config, run, podman).await {
-        health.last = Some("ipam");
-        health.browser = Some(false);
-        if let Err(why) = ipam::rebuild(config, run, podman, crate::send_guard::BROWSER_NETWORK, Some(browser)).await {
-            tracing::warn!(target: "bipbridge::sandbox", reason = %why, "browser IPAM repair failed");
+    let result = match &state.cache {
+        Some((_, Ok(url))) if health.shared(run, podman).await.is_ok() => Ok(url.clone()),
+        _ => set_up_network(config, run, podman, &mut health, &mut state.relay).await,
+    };
+    if result.is_ok() {
+        state.relay.recovered();
+        if routed {
+            watch::check(config, run, podman, &mut health, &mut state.browsers).await;
         }
-    } else if let Some((at, Ok(url))) = state {
-        match health.check(config, run, podman).await {
-            Ok(()) => {
-                health.publish(config, true);
-                *at = Instant::now();
-                return Ok(url.clone());
-            }
-            // Setup inspects and probes again. Keep a proxy that recovered on its own in the meantime.
-            Err(why) => {
-                tracing::warn!(target: "bipbridge::sandbox", proxy = PROXY, reason = %why, "checking failed egress proxy")
-            }
-        }
-    }
-    let result = set_up_network(config, run, podman, &mut health).await;
-    health.publish(config, result.is_ok());
-    if let Err(why) = &result {
+    } else if let Err(why) = &result {
         tracing::warn!(target: "bipbridge::sandbox", proxy = PROXY, reason = %why, "egress unavailable for browsers and sandboxes (retry in 30 seconds)");
     }
-    *state = Some((Instant::now(), result.clone()));
+    health.publish(config, result.is_ok() && health.browser != Some(false));
+    state.cache = Some((Instant::now(), result.clone()));
     result
 }
 
-pub(crate) fn egress_socket() -> PathBuf {
+pub(crate) fn request_browser_check() {
+    if let Ok(socket) = std::os::unix::net::UnixDatagram::unbound() {
+        let _ = socket.set_nonblocking(true);
+        let _ = socket.send_to(b"!", egress_socket());
+    }
+}
+
+fn egress_socket() -> PathBuf {
     crate::place_backup::home().join(".local/state/bipagents/egress.sock")
 }
 
-/// Tests: the network set up again at the next call.
-pub async fn reset_network() {
-    *NET.lock().await = None;
+/// Expire only the cached probe, never the budgets. Keep a working proxy in place.
+async fn expire_check() {
+    if let Some((at, _)) = &mut NET.lock().await.cache {
+        *at = Instant::now() - NETWORK_CHECK;
+    }
 }
 
 // --- an agent ------------------------------------------------------------------------------------------------------
@@ -1258,7 +1259,7 @@ pub async fn isolate_all(config: SharedConfig, run: Run) {
         if let Some(socket) = &listener {
             if let Ok(Ok(_)) = tokio::time::timeout(NETWORK_CHECK, socket.recv(&mut buf)).await {
                 tracing::info!(target: "bipbridge::sandbox", "browser requested immediate relay check");
-                reset_network().await;
+                expire_check().await;
             }
         } else {
             tokio::time::sleep(NETWORK_CHECK).await;
@@ -2151,42 +2152,75 @@ mod tests {
     #[tokio::test]
     async fn a_proxy_that_only_answers_itself_is_not_healthy() {
         use std::sync::{Arc, Mutex};
+        let mut config = Config::with_key("k".repeat(32));
+        config.sandbox.subnet = "10.233.80.0/24".into();
+        // Inject routing explicitly. This exercises the same watch even without Podman installed.
+        for (running, error, expected_restarts) in
+            [(true, "egress listener did not answer", 1), (true, "exec failed", 0), (false, "", 0)]
+        {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let seen = calls.clone();
+            let run: Run = Arc::new(move |args, _| {
+                seen.lock().unwrap().push(args.clone());
+                Box::pin(async move {
+                    match args[1].as_str() {
+                        "ps" if running => Ok("bipagents-browser-agent\n".into()),
+                        "exec" if args[2] == "bipagents-browser-agent" => anyhow::bail!("{error}"),
+                        _ => Ok(String::new()),
+                    }
+                })
+            });
+            let url = "http://10.233.80.2:3128".to_string();
+            let mut state = NetState::default();
+            for _ in 0..3 {
+                state.cache = Some((Instant::now() - NETWORK_CHECK, Ok(url.clone())));
+                assert_eq!(checked_network(&config, &run, "podman", &mut state, true).await.unwrap(), url);
+            }
+            let mut health = Reachability::default();
+            watch::check(&config, &run, "podman", &mut health, &mut state.browsers).await;
+            assert_eq!(health.browser, running.then_some(false));
+            assert_eq!(health.last, running.then_some("browser"));
+            let calls = calls.lock().unwrap();
+            assert!(calls.iter().all(|args| !matches!(args[1].as_str(), "run" | "rm" | "network")));
+            assert_eq!(
+                calls.iter().filter(|args| args[0] == "systemctl" && args[2] == "restart").count(),
+                expected_restarts
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_network_rebuild_is_not_repeated_by_the_next_check() {
+        use std::sync::{Arc, Mutex};
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::with_key("k".repeat(32));
         config.outbox.db_path = dir.path().join("data/bridge.db").to_string_lossy().into_owned();
         config.sandbox.subnet = "10.233.80.0/24".into();
-        config.sandbox.isolate = "on".into();
-        config.browser.enabled = true;
-        config.browser.runtime = "podman".into();
-        if !crate::send_guard::browser_routed(&config) {
-            return; // requires podman on PATH (a stub suffices)
-        }
-        crate::sandbox_sites::ensure_policy(&config).unwrap();
-        write_proxy_resolv(&config, &RESOLV_CONFS).unwrap();
-        let command = proxy_command(&config, "podman");
-        let spec = command.iter().find_map(|s| s.strip_prefix("bipagents.spec=")).unwrap();
-        let inspect = format!("true {} {spec}", std::process::id());
-        let starts = Arc::new(Mutex::new(0));
-        let count = starts.clone();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
         let run: Run = Arc::new(move |args, _| {
-            let inspect = inspect.clone();
-            let count = count.clone();
+            let args = args[args.iter().position(|v| v == "podman").unwrap()..].to_vec();
+            seen.lock().unwrap().push(args.clone());
             Box::pin(async move {
-                let args = &args[args.iter().position(|v| v == "podman").unwrap()..];
-                let mut n = count.lock().unwrap();
                 match args[1].as_str() {
-                    "container" => return Ok(inspect),
-                    "ps" => return Ok("bipagents-browser-agent\n".into()),
-                    "exec" if args[2] == "bipagents-browser-agent" && *n == 0 => anyhow::bail!("Connection refused"),
-                    "run" if args[2] == "-d" => *n += 1,
-                    _ => {}
+                    "run" => anyhow::bail!(
+                        "IPAM error: requested ip address 10.233.80.2 is already allocated to container ID {}",
+                        "b".repeat(64)
+                    ),
+                    "network" if args[2] == "rm" => anyhow::bail!("network in use"),
+                    _ => Ok(String::new()),
                 }
-                Ok(String::new())
             })
         });
-        let mut state = Some((Instant::now() - NETWORK_CHECK, Ok("http://10.233.80.2:3128".into())));
-        checked_network(&config, &run, "podman", &mut state).await.unwrap();
-        assert_eq!(*starts.lock().unwrap(), 1);
+        let mut state = NetState::default();
+        for _ in 0..3 {
+            assert!(checked_network(&config, &run, "podman", &mut state, false).await.is_err());
+            state.cache.as_mut().unwrap().0 -= NETWORK_CHECK;
+            assert_eq!(state.relay.reason, Some("ipam"));
+        }
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.iter().filter(|a| a[1] == "run").count(), 2);
+        assert_eq!(calls.iter().filter(|a| a[1..3] == ["network", "rm"]).count(), 1);
     }
 
     #[tokio::test]
@@ -2219,12 +2253,13 @@ mod tests {
             })
         });
         let url = "http://10.233.80.2:3128".to_string();
-        let mut state = Some((Instant::now() - NETWORK_CHECK, Ok(url.clone())));
-        assert_eq!(checked_network(&config, &run, "podman", &mut state).await.unwrap(), url);
+        let mut state =
+            NetState { cache: Some((Instant::now() - NETWORK_CHECK, Ok(url.clone()))), ..Default::default() };
+        assert_eq!(checked_network(&config, &run, "podman", &mut state, false).await.unwrap(), url);
         assert_eq!(*starts.lock().unwrap(), 1);
         // A later check of the replacement keeps it and its tunnels.
-        state.as_mut().unwrap().0 -= NETWORK_CHECK;
-        assert_eq!(checked_network(&config, &run, "podman", &mut state).await.unwrap(), url);
+        state.cache.as_mut().unwrap().0 -= NETWORK_CHECK;
+        assert_eq!(checked_network(&config, &run, "podman", &mut state, false).await.unwrap(), url);
         assert_eq!(*starts.lock().unwrap(), 1);
     }
 
@@ -2272,21 +2307,31 @@ mod tests {
         };
         // an older bridge's proxy: replaced
         let (run, seen) = fake(format!("true {} <no value>\n", std::process::id()), 0);
-        set_up_network(&config, &run, "podman", &mut Reachability::default()).await.unwrap();
+        set_up_network(&config, &run, "podman", &mut Reachability::default(), &mut watch::Budget::default())
+            .await
+            .unwrap();
         assert_eq!(verbs(&seen), vec!["container inspect", "run -d", "exec bipagents-egress"]);
         // running, started the same way (the files it mounts now written), watched by a live monitor (this test's
         // own process): nothing touched
-        let spec = proxy_command(&config, "podman").iter().find_map(|a| a.strip_prefix("bipagents.spec=")).unwrap().to_string();
+        let spec = proxy_command(&config, "podman")
+            .iter()
+            .find_map(|a| a.strip_prefix("bipagents.spec="))
+            .unwrap()
+            .to_string();
         let (run, seen) = fake(format!("true {} {spec}\n", std::process::id()), 0);
         assert_eq!(
-            set_up_network(&config, &run, "podman", &mut Reachability::default()).await.unwrap(),
+            set_up_network(&config, &run, "podman", &mut Reachability::default(), &mut watch::Budget::default())
+                .await
+                .unwrap(),
             "http://10.233.80.2:3128"
         );
         assert_eq!(verbs(&seen), vec!["container inspect", "exec bipagents-egress"]);
         // a restart that died half-done: its folder cleared, removed, started again
         let (run, seen) = fake(String::new(), 1);
         assert_eq!(
-            set_up_network(&config, &run, "podman", &mut Reachability::default()).await.unwrap(),
+            set_up_network(&config, &run, "podman", &mut Reachability::default(), &mut watch::Budget::default())
+                .await
+                .unwrap(),
             "http://10.233.80.2:3128"
         );
         assert_eq!(
@@ -2297,7 +2342,7 @@ mod tests {
         assert_eq!(cleared, args(&["podman", "unshare", "rm", "-rf", "--one-file-system", &path]));
         // still failing: why, for the sandboxes' warning
         let (run, _) = fake(String::new(), 2);
-        assert!(set_up_network(&config, &run, "podman", &mut Reachability::default())
+        assert!(set_up_network(&config, &run, "podman", &mut Reachability::default(), &mut watch::Budget::default())
             .await
             .unwrap_err()
             .starts_with("registries' proxy not started"));

@@ -909,6 +909,7 @@ pub async fn wake_with(host: &Host, config: &Config, agent: &str, wait: f64) -> 
     let deadline = crate::py::monotonic() + wait;
     loop {
         if screen_up().await == 0 {
+            crate::sandbox::request_browser_check();
             tracing::info!(agent = %agent, "browser woken");
             break;
         }
