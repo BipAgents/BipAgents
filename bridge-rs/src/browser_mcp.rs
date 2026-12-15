@@ -4762,11 +4762,11 @@ impl Proxy {
             "({expr}) + ':' + ((document.querySelector('main[aria-busy=true], [role=main][aria-busy=true], \
              [role=listbox][aria-busy=true], [role=progressbar]:not([aria-hidden=true]), \
              main [class*=skeleton], main [class*=spinner], [role=main] [class*=skeleton]')?.getClientRects().length || 0) \
-             + (/main content is loading|chargement en cours|loading\\.\\.\\./i.test((document.querySelector('main,[role=main]')||document.body)?.innerText?.slice(0,800)||'') ? 1 : 0)) + ':' + \
+             + (/main content is loading|chargement en cours|loading\\.\\.\\./i.test((document.querySelector('main,[role=main]')||document.body)?.innerText?.slice(0,1200)||'') ? 1 : 0)) + ':' + \
              (() => {{const root=document.querySelector('main,[role=main]')||document.body; \
-             if(!root || root.querySelector('input:not([type=hidden]):not([disabled]),textarea,select,[role=combobox]'))return 0; \
-             const realBtns=[...root.querySelectorAll('button,[role=button],a[href]')].filter(e=>e.getClientRects().length && !/^(fallback|loading|chargement)?$/i.test((e.innerText||e.getAttribute('aria-label')||'').trim())).length; \
-             if(realBtns===0 && [...root.querySelectorAll('button')].some(b=>/^fallback$/i.test((b.innerText||'').trim())))return 1; \
+             if(!root)return 0; \
+             if([...root.querySelectorAll('button,[role=button]')].filter(b=>b.getClientRects().length && /^fallback$/i.test((b.innerText||'').trim())).length>=2 || root.querySelector('input[id*=fallback i]'))return 1; \
+             if(root.querySelector('input:not([type=hidden]):not([disabled]),textarea,select,[role=combobox]'))return 0; \
              return Number([...root.querySelectorAll('div:empty,section:empty,form:empty')].slice(0,100).some(e=>{{ \
                 const r=e.getBoundingClientRect();return r.width>240 && r.height>70 && r.top<innerHeight && r.bottom>0; \
              }}));}})() + ':' + \
@@ -4815,17 +4815,17 @@ impl Proxy {
             let dom_calm = changed_at.is_none_or(|t| elapsed - t >= 0.09);
             let quiet = !busy && !cdp.loading() && dom_calm;
             if saw_nav {
-                // Navigation or navigating click: exit promptly when quiet and hydrated, or wait up to 4.8 s
+                // Navigation or navigating click: exit promptly when quiet and hydrated, or wait up to 5.0 s
                 // while an SPA fetch/skeleton is actively hydrating so the model gets real controls on Call 1.
                 let nav_cap = if busy || empty_panel || cdp.loading() {
-                    SETTLE_SECONDS.min(4.8)
+                    SETTLE_SECONDS.min(5.0)
                 } else {
                     SETTLE_SECONDS.min(3.5)
                 };
-                if quiet && (!empty_panel || elapsed >= 4.2) && ready && (changed || elapsed >= 0.20) {
+                if quiet && (!empty_panel || elapsed >= 4.5) && ready && (changed || elapsed >= 0.20) {
                     break;
                 }
-                if !busy && !empty_panel && elapsed >= 2.2 && ready {
+                if !busy && !empty_panel && !cdp.loading() && elapsed >= 2.2 && ready {
                     break;
                 }
                 if elapsed >= nav_cap {
@@ -9834,13 +9834,13 @@ impl Proxy {
             self.calls.fetch_sub(1, Ordering::SeqCst);
             self.touch();
             drop(turn);
-            if std::fs::read_to_string(&marker).ok().as_deref() != Some(PREHEAT_STARTING) {
+            if !marker.exists() && self.calls.load(Ordering::SeqCst) == 0 {
                 log("preheated for a turn already over without it: stopped");
                 self.stop().await;
-            } else if ready {
+            } else if ready && std::fs::read_to_string(&marker).ok().as_deref() == Some(PREHEAT_STARTING) {
                 let _ = std::fs::write(&marker, format!("{:.0}", crate::py::time_time()));
                 log(&format!("preheated in {:.1} s", crate::py::monotonic() - started));
-            } else {
+            } else if !ready {
                 let _ = std::fs::remove_file(&marker);
                 log("not preheated (its server or Chrome did not start)");
             }
