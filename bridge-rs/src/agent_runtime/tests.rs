@@ -6040,6 +6040,76 @@ async fn deepseek_parallel_reads_cross_one_barrier_and_replay_in_call_order() {
 }
 
 #[tokio::test]
+async fn writes_of_one_message_go_one_after_the_other_in_the_models_order() {
+    // Review 15/12 R1: two mails, a card and a payment sent in one message never overlap, even beside reads.
+    let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let server = Router::new().route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| async move {
+        if body["tools"].is_null() {
+            return Response::new(Body::from(json!({"choices":[{"message":{"content":"Title"}}]}).to_string()));
+        }
+        let call = |index: usize, id: &str, name: &str| json!({
+            "index":index,"id":id,"type":"function","function":{"name":name,"arguments":"{}"}
+        });
+        let first = !body["messages"].as_array().unwrap().iter().any(|m| m["role"] == "tool");
+        let (msg, finish) = if first {
+            (json!({"reasoning_content":"send","tool_calls":[
+                call(0,"a","mcp__bipagents__mail_send"),
+                call(1,"b","mcp__bipagents__notebook_read"),
+                call(2,"c","mcp__bipagents__notebook_write"),
+                call(3,"d","mcp__bipagents__mail_send"),
+            ]}), "tool_calls")
+        } else {
+            (json!({"content":"done"}), "stop")
+        };
+        let data = json!({"choices":[{"delta":msg,"finish_reason":finish}],"usage":{"prompt_tokens":10,"completion_tokens":5}});
+        Response::builder().header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(format!("data: {data}\n\ndata: [DONE]\n\n"))).unwrap()
+    }));
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    let srv = tokio::spawn(async move { axum::serve(socket, server).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, &format!("{url}/v1"), "deepseek-flash");
+    let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
+    let (inside, peak, log) = (in_flight.clone(), most.clone(), order.clone());
+    rt.attach_mcp_router(Router::new().route("/v1/agent-tools/mcp", post(move |axum::Json(msg): axum::Json<Value>| {
+        let (inside, peak, log) = (inside.clone(), peak.clone(), log.clone());
+        async move {
+            let result = match msg["method"].as_str() {
+                Some("tools/list") => json!({"tools":[{"name":"mail_send"},{"name":"notebook_read"},{"name":"notebook_write"}]}),
+                Some("tools/call") => {
+                    let now = inside.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+                    log.lock().unwrap().push(msg["params"]["name"].as_str().unwrap_or("").to_string());
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    inside.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    json!({"content":[{"type":"text","text":"ok"}]})
+                }
+                _ => json!({"capabilities":{}}),
+            };
+            axum::Json(json!({"jsonrpc":"2.0","id":msg["id"],"result":result}))
+        }
+    })));
+    let id = rt.start_run(&agent, json!("Send"), "ds_writes", None, None, None).unwrap();
+    let mut events = rt.run_events(&id).unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while let Some(Ok(ev)) = events.next().await {
+            match ev.r#type.as_str() {
+                "run.completed" => return,
+                "tool.failed" | "run.failed" => panic!("{:?}", ev.data),
+                _ => {}
+            }
+        }
+        panic!("run did not complete");
+    }).await.unwrap();
+    srv.abort();
+    assert_eq!(most.load(std::sync::atomic::Ordering::SeqCst), 1, "no two calls at once");
+    assert_eq!(*order.lock().unwrap(), ["mail_send", "notebook_read", "notebook_write", "mail_send"]);
+}
+
+#[tokio::test]
 async fn web_extract_starts_three_pages_together_and_keeps_errors_in_place() {
     let gate = tokio::sync::Barrier::new(3);
     let urls = ["one", "two", "three", "never"].map(String::from).to_vec();

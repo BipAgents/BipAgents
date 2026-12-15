@@ -2135,13 +2135,13 @@ impl RustAgentRuntime {
             );
             messages.push(assistant_message(&resp.content, flash.then_some(resp.reasoning.as_str()), Some(tc_arr)));
 
-            // A clarification is a barrier. A todo only publishes a revision in this
-            // process, so independent reads no longer wait for the rest of its turn.
+            // A clarification is a barrier, and so is any call that may write: two mails, a card and a payment,
+            // a file and a Carnet page go one after the other, in the model's order (rv 15/12, R1). A todo only
+            // publishes a revision in this process, so reads and delegations no longer wait for it.
             let calls = &resp.tool_calls;
             let kinds: Vec<_> = calls.iter().map(|tc| call_kind(&toolset, tc)).collect();
             let reads = kinds.iter().all(|k| matches!(k, CallKind::Read | CallKind::Todo));
-            let serial = kinds.contains(&CallKind::Clarify)
-                || (kinds.contains(&CallKind::Todo) && kinds.contains(&CallKind::Other));
+            let serial = kinds.contains(&CallKind::Clarify) || kinds.contains(&CallKind::Other);
             let width = if serial { 1 } else { calls.len() };
             for (batch, kinds) in calls.chunks(width).zip(kinds.chunks(width)) {
                 if handle.cancelled.load(Ordering::SeqCst) {

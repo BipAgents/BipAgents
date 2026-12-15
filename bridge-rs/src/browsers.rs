@@ -792,7 +792,12 @@ pub fn seen_links(config: &Config, agent: &str, text: &str) {
     }
 }
 
+/// One `write_seen` at a time in the bridge: two mails read together (parallel reads, rv 15/12 R2) each read, extend
+/// and replace the same file, and the slower one used to drop the other's links, which the browser then refused.
+static SEEN_WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn write_seen(agent: &str, path: &Path, keys: &[String]) {
+    let _one_writer = SEEN_WRITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = crate::py::time_time();
     let mut rows: Vec<Value> = std::fs::read_to_string(path)
         .ok()
@@ -2505,6 +2510,32 @@ mod tests {
             assert!(!std::fs::read_to_string(&path).unwrap().contains("sendgrid"), "digests only");
         }
         assert!(!folder(&config, "lea").join(crate::browser_mcp::SEEN_LINKS_FILE).exists());
+    }
+
+    /// Review 15/12 R2: mails read together (parallel reads) each keep their links.
+    #[test]
+    fn mails_read_together_keep_each_others_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k");
+        config.browser.root = dir.path().to_string_lossy().into_owned();
+        config.browser.enabled = true;
+        std::fs::create_dir_all(folder(&config, "vie")).unwrap();
+        let links: Vec<String> = (0..8).map(|i| format!("https://shop{i}.example/order/{i}?t=aZ09xQ7mK3pR{i}")).collect();
+        std::thread::scope(|scope| {
+            for link in &links {
+                let config = &config;
+                scope.spawn(move || {
+                    for _ in 0..20 {
+                        seen_links(config, "vie", &format!("Votre commande : {link}"));
+                    }
+                });
+            }
+        });
+        let path = folder(&config, "vie").join(crate::browser_mcp::SEEN_LINKS_FILE);
+        let now = crate::py::time_time();
+        for link in &links {
+            assert!(crate::browser_mcp::link_seen(&path, link, now), "{link}");
+        }
     }
 
     /// Review 19/11: every take-over cleared the workers and caches of every site in the whole record (~200 lines,
