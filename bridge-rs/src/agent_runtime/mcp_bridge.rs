@@ -19,7 +19,7 @@ use axum::Router;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::Mutex as AsyncMutex;
 use tower::ServiceExt;
 
@@ -55,12 +55,51 @@ pub fn internal_mcp_path(url: &str) -> Option<String> {
     }
 }
 
+type Replies = Arc<Mutex<Option<HashMap<u64, tokio::sync::oneshot::Sender<Value>>>>>;
+
+struct Reply {
+    id: u64,
+    replies: Replies,
+    receiver: tokio::sync::oneshot::Receiver<Value>,
+}
+
+impl Reply {
+    async fn wait(mut self, timeout: Duration) -> Result<Value, String> {
+        tokio::time::timeout(timeout, &mut self.receiver)
+            .await
+            .map_err(|_| format!("stdio MCP timeout after {}s", timeout.as_secs()))?
+            .map_err(|_| "stdio MCP server exited".into())
+    }
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        if let Some(map) = self.replies.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            map.remove(&self.id);
+        }
+    }
+}
+
+/// One reader for the lifetime of the child. Never let a slow call consume a sibling's reply.
+async fn route_replies(reader: impl tokio::io::AsyncBufRead + Unpin, replies: Replies) {
+    let mut lines = reader.lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
+        let Some(id) = value.get("id").and_then(Value::as_u64) else { continue };
+        let tx = replies.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|map| map.remove(&id));
+        if let Some(tx) = tx {
+            let _ = tx.send(value);
+        }
+    }
+    replies.lock().unwrap_or_else(|e| e.into_inner()).take();
+}
+
 /// Persistent lazy stdio child handle for a stealth browser (`bip-browser-mcp`), spawned ONLY on first tool call
 /// (0 processes and 0 MB RAM while idle!).
 struct LazyStdioClient {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    replies: Replies,
     next_id: u64,
 }
 
@@ -79,7 +118,9 @@ impl LazyStdioClient {
         let mut child = cmd.spawn().map_err(|e| format!("failed to spawn {}: {e}", spec.name))?;
         let stdin = child.stdin.take().ok_or("no stdin")?;
         let stdout = BufReader::new(child.stdout.take().ok_or("no stdout")?);
-        let mut client = Self { child, stdin, stdout, next_id: 1 };
+        let replies = Arc::new(Mutex::new(Some(HashMap::new())));
+        tokio::spawn(route_replies(stdout, replies.clone()));
+        let mut client = Self { child, stdin, replies, next_id: 1 };
         // MCP handshake
         let _ = client
             .rpc(
@@ -99,35 +140,27 @@ impl LazyStdioClient {
     }
 
     async fn rpc(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        self.begin(method, params).await?.wait(timeout).await
+    }
+
+    async fn begin(&mut self, method: &str, params: Value) -> Result<Reply, String> {
         let id = self.next_id;
         self.next_id += 1;
         let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         let mut line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
         line.push('\n');
+        let (tx, receiver) = tokio::sync::oneshot::channel();
+        self.replies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .ok_or("stdio MCP server exited")?
+            .insert(id, tx);
+        let reply = Reply { id, replies: self.replies.clone(), receiver };
         self.stdin.write_all(line.as_bytes()).await.map_err(|e| format!("stdio write: {e}"))?;
         self.stdin.flush().await.map_err(|e| format!("stdio flush: {e}"))?;
 
-        let read_fut = async {
-            let mut buf = String::new();
-            loop {
-                buf.clear();
-                let n = self.stdout.read_line(&mut buf).await.map_err(|e| format!("stdio read: {e}"))?;
-                if n == 0 {
-                    return Err("stdio MCP server exited".to_string());
-                }
-                let trimmed = buf.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let Ok(v) = serde_json::from_str::<Value>(trimmed) else { continue };
-                if v.get("id").and_then(Value::as_u64) == Some(id) {
-                    return Ok(v);
-                }
-            }
-        };
-        tokio::time::timeout(timeout, read_fut)
-            .await
-            .map_err(|_| format!("stdio MCP timeout after {}s", timeout.as_secs()))?
+        Ok(reply)
     }
 }
 
@@ -557,11 +590,28 @@ impl McpBridge {
         if spec.call_context {
             params["_meta"] = json!({ crate::agent_tools::CALL_SESSION_META: session_id_meta });
         }
-        match client.rpc("tools/call", params, timeout).await {
-            Ok(v) => Ok(browser_result(&v, vision)),
+        let replies = client.replies.clone();
+        let reply = client.begin("tools/call", params).await;
+        drop(guard);
+        let result = match reply {
+            Ok(reply) => reply.wait(timeout).await,
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(v) => {
+                if std::env::var_os("BIP_BROWSER_TIMING").is_some() {
+                    let span = &v["result"]["_meta"]["execution_us"];
+                    if let (Some(a), Some(b)) = (span[0].as_u64(), span[1].as_u64()) {
+                        eprintln!("browser_execution_us {a} {b}");
+                    }
+                }
+                Ok(browser_result(&v, vision))
+            }
             Err(e) => {
-                // Drop dead client so next call respawns cleanly.
-                *guard = None;
+                let mut guard = slot.lock().await;
+                if guard.as_ref().is_some_and(|c| Arc::ptr_eq(&c.replies, &replies)) {
+                    *guard = None;
+                }
                 Err(e)
             }
         }
@@ -880,6 +930,23 @@ fn browser_result(response: &Value, vision: bool) -> (String, bool, Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn navigation_routes_out_of_order_replies_and_releases_waiters_on_eof() {
+        let replies: Replies = Arc::new(Mutex::new(Some(HashMap::new())));
+        let make = |id| {
+            let (tx, receiver) = tokio::sync::oneshot::channel();
+            replies.lock().unwrap().as_mut().unwrap().insert(id, tx);
+            Reply { id, receiver, replies: replies.clone() }
+        };
+        let (first, second, third) = (make(1), make(2), make(3));
+        let input = b"{\"id\":2,\"result\":\"b\"}\n{\"id\":99}\n{\"id\":1,\"result\":\"a\"}\n";
+        route_replies(&input[..], replies.clone()).await;
+        let timeout = Duration::from_secs(1);
+        assert_eq!(first.wait(timeout).await.unwrap()["result"], "a");
+        assert_eq!(second.wait(timeout).await.unwrap()["result"], "b");
+        assert!(third.wait(timeout).await.unwrap_err().contains("exited"));
+    }
 
     #[test]
     fn only_a_browser_status_can_signal_required_sign_in() {

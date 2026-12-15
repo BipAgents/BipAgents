@@ -2551,6 +2551,10 @@ const WAIT_SUGGESTIONS: &str = r#"(() => {
     return false;
 })()"#;
 
+fn tab_schema() -> Value {
+    json!({"type":"string","pattern":"^[A-Za-z0-9_-]{1,32}$","description":"Optional. Use navigate to open a named tab. Reuse its name. Distinct tabs run in parallel."})
+}
+
 fn actions_schema() -> Value {
     json!({
         "type":"array", "maxItems":12,
@@ -3004,6 +3008,15 @@ pub fn tame_tool_list(result: &mut Value) {
             {
                 required.retain(|r| r.as_str() != Some("instance_id"));
             }
+            if tool.get("inputSchema").is_none() {
+                tool["inputSchema"] = json!({"type":"object", "properties":{}});
+            }
+            if let Some(fields) = tool.pointer_mut("/inputSchema/properties").and_then(Value::as_object_mut) {
+                // Managed navigate has its own schema below. Leave third-party URL tools unchanged.
+                if name != "navigate" {
+                    fields.insert("tab".into(), tab_schema());
+                }
+            }
         }
         // Trim verbose FastMCP `Returns:` docstring blocks on direct browser tools (duplicated by outputSchema)
         // to shrink the shared prompt prefix across every turn without affecting prompt cache stability.
@@ -3191,6 +3204,7 @@ pub fn tame_tool_list(result: &mut Value) {
                         "properties".into(),
                         json!({
                             "url": {"type": "string", "description": "URL to open."},
+                            "tab": tab_schema(),
                             "actions": actions_schema(),
                             "screenshot": {"type": "boolean", "description": "true if the user asks for a screenshot of this page (taken before then_click), else false."},
                             "then_click": {"type": "string", "description": "REQUIRED whenever the user asks to click or open a link or button on this page: pass its visible text here (runs after screenshot with a human pause and returns BOTH pages' text in 1 call). Pass \"\" ONLY when no click is requested."}
@@ -3549,7 +3563,18 @@ impl Server {
 type Pending = HashMap<i64, oneshot::Sender<Result<Dict, String>>>;
 type Starting = Shared<BoxFuture<'static, Result<(), String>>>;
 
+#[derive(Default)]
+struct BrowserTab {
+    order: tokio::sync::RwLock<()>,
+    target: Mutex<Option<String>>,
+    url: Arc<Mutex<String>>,
+}
+
 pub struct Proxy {
+    foreground_tab: Arc<BrowserTab>,
+    tabs: Mutex<HashMap<String, Arc<BrowserTab>>>,
+    workers: Mutex<HashMap<String, Arc<Proxy>>>,
+    pin_target: Option<String>,
     pub config: Dict,
     pub idle: f64,
     /// Seconds after the end of the run that used it (the `ended` file, beside `busy` unless set); 0: never sooner.
@@ -3570,28 +3595,29 @@ pub struct Proxy {
     pending: Arc<Mutex<Pending>>,
     next_id: AtomicI64,
     /// tool calls under way
-    pub calls: AtomicI64,
+    pub calls: Arc<AtomicI64>,
     starting: Mutex<Option<Starting>>,
     /// starting and stopping the container, one at a time
-    switching: tokio::sync::Mutex<()>,
+    switching: Arc<tokio::sync::Mutex<()>>,
     /// /proc/net/tcp and tcp6 (tests give their own)
     pub tcp_tables: Mutex<Vec<String>>,
     /// The last URL navigated to (the page a later read is about), for the phone exit's lines.
-    last_url: Mutex<String>,
+    last_url: Arc<Mutex<String>>,
     /// The tool calls in a row that failed (`answered_call`, `STREAK_HINT`).
-    pub failures: AtomicU32,
+    pub failures: Arc<AtomicU32>,
     /// Whether the guard's look had to run in the page's own world (`look`): said once in the log while it lasts.
     blind: AtomicBool,
     /// The real server stopped answering during the call under way (`server_stuck`): its answer is `STUCK`.
     stuck: AtomicBool,
     /// What the guard saw of the pages' password fields (vault-no-readback, 16/11).
-    secrets: Mutex<Secrets>,
+    secrets: Arc<Mutex<Secrets>>,
     /// The public phishing and scam lists' digests (send_check.rs, written by the bridge; browsers.rs names it).
     pub danger_path: PathBuf,
     /// A cart or buy button the guard saw the agent about to click (its words, the page's address): noted as the
     /// site's purchase only once the click went through (`note_cart`, Google review #1).
     pending_cart: Mutex<Option<(String, String)>>,
-    /// Held for each tools/call: one Chrome takes one call at a time. The stealth server (nodriver) is not safe with
+    /// One in-flight call per proxy. Only pinned CDP requests have their own proxy.
+    /// The shared stealth server (nodriver) is not safe with
     /// calls overlapping on one Chrome (lab of 20/11: its handler table broken, a navigate answered with the other
     /// call's page), and Hermes patch 0029 sends several sessions' calls side by side. Each task's own browser has its
     /// own proxy, so the tasks still browse side by side.
@@ -3619,9 +3645,9 @@ pub struct Proxy {
     tasks: Mutex<HashMap<PathBuf, Arc<Proxy>>>,
     /// The sites whose bot check was handed over (their registrable name): when, and the check's kind
     /// (`check_refusal`).
-    checked: Mutex<HashMap<String, (f64, String)>>,
+    checked: Arc<Mutex<HashMap<String, (f64, String)>>>,
     /// A call waits for the person to pass a bot check now (`hand_over`): the others are told so (`BUSY_HAND`).
-    handing: AtomicBool,
+    handing: Arc<AtomicBool>,
     /// The browser's stable instance id learned from spawn_browser or a call, reused when instance_id is omitted.
     last_instance: Mutex<Option<String>>,
 }
@@ -3657,6 +3683,10 @@ impl Proxy {
             }
         }
         Arc::new(Proxy {
+            foreground_tab: Arc::default(),
+            tabs: Mutex::default(),
+            workers: Mutex::default(),
+            pin_target: None,
             config,
             idle,
             after_run,
@@ -3671,15 +3701,15 @@ impl Proxy {
             client_init: Mutex::new(json!({})),
             pending: Arc::new(Mutex::new(HashMap::new())),
             next_id: AtomicI64::new(1),
-            calls: AtomicI64::new(0),
+            calls: Arc::new(AtomicI64::new(0)),
             starting: Mutex::new(None),
-            switching: tokio::sync::Mutex::new(()),
+            switching: Arc::new(tokio::sync::Mutex::new(())),
             tcp_tables: Mutex::new(TCP_TABLES.iter().map(|s| s.to_string()).collect()),
-            last_url: Mutex::new(String::new()),
-            failures: AtomicU32::new(0),
+            last_url: Arc::new(Mutex::new(String::new())),
+            failures: Arc::new(AtomicU32::new(0)),
             blind: AtomicBool::new(false),
             stuck: AtomicBool::new(false),
-            secrets: Mutex::new(Secrets::default()),
+            secrets: Arc::new(Mutex::new(Secrets::default())),
             danger_path,
             pending_cart: Mutex::new(None),
             one_call: tokio::sync::Mutex::new(()),
@@ -3689,8 +3719,8 @@ impl Proxy {
             in_flight: Mutex::new(None),
             sessions_path,
             tasks: Mutex::new(HashMap::new()),
-            checked: Mutex::new(HashMap::new()),
-            handing: AtomicBool::new(false),
+            checked: Arc::new(Mutex::new(HashMap::new())),
+            handing: Arc::new(AtomicBool::new(false)),
             last_instance: Mutex::new(None),
         })
     }
@@ -4116,6 +4146,9 @@ impl Proxy {
         if self.host_held() {
             return None;
         }
+        if let Some(id) = &self.pin_target {
+            return Some(id.clone());
+        }
         let mut cdp = self.cdp_connect().await?;
         let tabs = crate::card_fill::tab_targets(&mut cdp).await.ok()?;
         if tabs.len() == 1 {
@@ -4145,7 +4178,7 @@ impl Proxy {
     async fn cdp_attach_tab(&self, instance: &str) -> Option<(crate::card_fill::Cdp, String, String)> {
         let mut cdp = self.cdp_connect().await?;
         let seen = self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let tab = match seen {
+        let tab = match self.pin_target.as_ref().map(|t| (instance.to_string(), t.clone())).or(seen) {
             Some((of, t)) if of == instance => t,
             _ => {
                 let tabs = crate::card_fill::tab_targets(&mut cdp).await.ok()?;
@@ -5363,7 +5396,15 @@ impl Proxy {
         Duration::from_secs_f64(seconds.max(0.1))
     }
 
-    async fn request_within(&self, method: &str, params: Option<&Value>, limit: Option<Duration>) -> Result<Dict, String> {
+    async fn request_within(
+        &self,
+        method: &str,
+        params: Option<&Value>,
+        limit: Option<Duration>,
+    ) -> Result<Dict, String> {
+        if self.pin_target.is_some() {
+            return Err("The selected tab is unavailable. Refusing to use another tab.".into());
+        }
         let number = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(number, tx);
@@ -5416,6 +5457,9 @@ impl Proxy {
     /// `server_stuck`'s ending, also after the call's own request ran over `call_limit`.
     /// `silent`: Chrome was just found silent with nothing holding the browser (`Bounded::Silent`), not asked again.
     async fn end_stuck(&self, silent: bool) {
+        if self.pin_target.is_some() {
+            return;
+        }
         // the server ended in its container first: `podman exec` then ends at once (`stop_child` waits 5 s for it)
         self.end_stuck_server().await;
         self.stop_child().await;
@@ -5450,7 +5494,134 @@ impl Proxy {
 
     // -- Hermes' messages ----------------------------------------------------------------------------------------
 
+    /// A named tab never falls back to the Python server's active page. Only the
+    /// proxy can mint target IDs. Aliases live for the lifetime of this browser.
+    async fn pin(&self, tab: &BrowserTab, create: bool) -> Option<String> {
+        if self.host_held() || self.handing.load(Ordering::SeqCst) {
+            return None;
+        }
+        let mut cdp = self.cdp_connect().await?;
+        let tabs = crate::card_fill::tab_targets(&mut cdp).await.ok()?;
+        let mut known = tab.target.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if known.as_ref().is_some_and(|id| tabs.contains(id)) {
+            return known;
+        }
+        if !create || tabs.len() >= 12 {
+            return None;
+        }
+        let created =
+            cdp.call("Target.createTarget", json!({"url":"about:blank","background":true}), None).await.ok()?;
+        known = Some(created["targetId"].as_str()?.to_owned());
+        *tab.target.lock().unwrap_or_else(|e| e.into_inner()) = known.clone();
+        known
+    }
+
+    /// Keep a private flight, guard target, cart and cancellation state per concurrent
+    /// request. The browser, user holds, masked secrets and handovers stay shared.
+    fn pinned(self: &Arc<Self>, target: String, url: Arc<Mutex<String>>) -> Arc<Self> {
+        let mut worker = Self::with_output(self.config.clone(), self.output.clone());
+        let proxy = Arc::get_mut(&mut worker).expect("new browser call");
+        proxy.pin_target = Some(target);
+        proxy.last_url = url;
+        proxy.calls = self.calls.clone();
+        proxy.secrets = self.secrets.clone();
+        proxy.handing = self.handing.clone();
+        proxy.checked = self.checked.clone();
+        proxy.switching = self.switching.clone();
+        proxy.failures = self.failures.clone();
+        worker
+    }
+
+    fn tab_error(&self, message: &Value, line: &str) {
+        let mut answer = refused(line);
+        self.answered_call(message["params"]["name"].as_str().unwrap_or(""), false, &mut answer);
+        answer.insert("id".into(), message["id"].clone());
+        self.to_client(&Value::Object(answer));
+    }
+
     pub async fn handle(self: &Arc<Self>, message: Value) {
+        let method = message["method"].as_str();
+        if method == Some("notifications/cancelled") {
+            let id = message["params"]["requestId"].to_string();
+            let worker = self.workers.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned();
+            if let Some(worker) = worker {
+                worker.handle_serial(message).await;
+                return;
+            }
+        }
+        if method != Some("tools/call") {
+            self.handle_serial(message).await;
+            return;
+        }
+        let params = &message["params"];
+        let tool = params["name"].as_str().unwrap_or("");
+        let name = match params["arguments"].get("tab") {
+            None => "",
+            Some(Value::String(s))
+                if !s.is_empty()
+                    && s.len() <= 32
+                    && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) =>
+            {
+                s
+            }
+            _ => return self.tab_error(&message, "Use a tab name with 1–32 letters, digits, hyphens or underscores."),
+        };
+        let read = matches!(tool, "get_page_content" | "take_screenshot" | "execute_script");
+        let direct = self.cdp_capable(tool, Some(params));
+        if let Some(credit) = self.credit_used() {
+            let text = crate::credit::browser_refused(&credit, crate::py::time_time(), crate::credit::home_zone());
+            return self.tab_error(&message, &text);
+        }
+        if name.is_empty() && (!direct || !read) {
+            // Legacy calls may change the foreground tab. Keep the existing FIFO
+            // and cancellation protocol, including for non-managed browsers.
+            self.handle_serial(message).await;
+            return;
+        }
+        if self.rescuing() && crate::loop_brake::page_read_tool(tool) {
+            return self.tab_error(&message, RESCUE_REFUSED);
+        }
+        if !direct {
+            return self.tab_error(&message, "This action is unavailable on a named tab. No action was taken.");
+        }
+        let tab = if name.is_empty() {
+            self.foreground_tab.clone()
+        } else {
+            let mut tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
+            if !tabs.contains_key(name) && (tool != "navigate" || tabs.len() >= 8) {
+                drop(tabs);
+                return self.tab_error(&message, "Open a named tab with navigate first. Reuse up to eight names.");
+            }
+            tabs.entry(name.to_owned()).or_default().clone()
+        };
+        let id = message["id"].to_string();
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone());
+        let _read = if read { Some(tab.order.read().await) } else { None };
+        let _write = if !read { Some(tab.order.write().await) } else { None };
+        let target = if self.ensure_chrome().await.is_err() {
+            None
+        } else if name.is_empty() {
+            self.cdp_current_tab().await
+        } else {
+            self.pin(&tab, tool == "navigate").await
+        };
+        let url = if name.is_empty() { self.last_url.clone() } else { tab.url.clone() };
+        let worker = target.map(|target| self.pinned(target, url));
+        if let Some(worker) = &worker {
+            self.workers.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), worker.clone());
+        }
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        if !self.cancelled.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
+            if let Some(worker) = worker {
+                worker.handle_serial(message).await;
+            } else {
+                self.tab_error(&message, "Tab unavailable. No action was taken. Use navigate to open it again.");
+            }
+        }
+        self.workers.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    }
+
+    async fn handle_serial(self: &Arc<Self>, message: Value) {
         // the call's Hermes session (patch 0028), its own for the whole call: since patch 0029 calls of several
         // sessions reach this proxy side by side, so whose « Oui » counts is never a slot they share
         let session = message
@@ -5501,7 +5672,14 @@ impl Proxy {
             }
             _ => None,
         };
-        crate::runs::CALL_SESSION.scope(session, self.handle_call(message)).await;
+        let _exclusive = if turn_held.is_some() && self.pin_target.is_none() {
+            Some(self.foreground_tab.order.write().await)
+        } else {
+            None
+        };
+        if !self.in_flight_cancelled() || turn_held.is_none() {
+            crate::runs::CALL_SESSION.scope(session, self.handle_call(message)).await;
+        }
         if turn_held.is_some() {
             *self.in_flight.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
@@ -5833,6 +6011,12 @@ impl Proxy {
             }
             if note.is_some() {
                 self.restart_said();
+            }
+            if calling && std::env::var_os("BIP_BROWSER_TIMING").is_some() {
+                if let Some(result)=response.get_mut("result").filter(|r|r.is_object()) {
+                    if !result["_meta"].is_object(){result["_meta"]=json!({});}
+                    result["_meta"]["execution_us"]=json!([(started*1e6) as u64,(crate::py::monotonic()*1e6) as u64]);
+                }
             }
             self.to_client(&Value::Object(response));
             Ok(())
@@ -7035,6 +7219,9 @@ impl Proxy {
     /// The target id of the tab the real server drives for `instance` (fast 2 ms CDP lookup when only one page tab
     /// exists, else its `get_active_tab`), None when it can't say.
     async fn active_tab(&self, instance: &str) -> Option<String> {
+        if let Some(id) = &self.pin_target {
+            return Some(id.clone());
+        }
         let seen = self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((_, tab)) = seen.filter(|(of, _)| of == instance) {
             return Some(tab);
@@ -7752,6 +7939,9 @@ impl Proxy {
     }
 
     pub async fn ensure_server(self: &Arc<Self>) -> Result<(), String> {
+        if self.pin_target.is_some() {
+            return Err("The selected tab is unavailable. Refusing to use another tab.".into());
+        }
         if self.running() {
             return Ok(());
         }

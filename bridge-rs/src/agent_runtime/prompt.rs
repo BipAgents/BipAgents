@@ -372,7 +372,7 @@ pub fn build_prompt(
         sections.push(
             "Count a short interactive flow as one action for todo_list and start_task, even with several clicks. \
              Keep it here. Long work still goes to start_task. \
-             Use navigate directly and continue in the same tab. Prefer the site's own links and forms over \
+             Use navigate directly and continue in the same tab. For independent pages send parallel tool calls with distinct tab names and reuse each name. Calls on one tab keep their order. Prefer the site's own links and forms over \
              guessed URLs. Use the state returned by each action before reading again. Group known independent \
              inputs with fields and use then_click for a known button. For several steps use ONE click_element \
              call with actions, e.g. [{\"action\":\"type\",\"selector\":\"#city\",\"text\":\"Paris\"},\

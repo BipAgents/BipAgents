@@ -1,0 +1,87 @@
+"""One real Chrome, two independent pages. No remote site or payment involved."""
+import http.server
+import json
+import threading
+import time
+
+import pytest
+
+import test_signup_guard_chrome as browser
+
+pytestmark = browser.pytestmark
+
+
+def parallel(session, calls):
+    pending = {}
+    for tool, args in calls:
+        session.id += 1
+        pending[session.id] = None
+        request = {"jsonrpc": "2.0", "id": session.id, "method": "tools/call",
+                   "params": {"name": tool, "arguments": args}}
+        session.proxy.stdin.write((json.dumps(request) + "\n").encode())
+    session.proxy.stdin.flush()
+    while None in pending.values():
+        reply = session.answers.get(timeout=15)
+        if reply.get("id") in pending:
+            pending[reply["id"]] = reply["result"]
+    return list(pending.values())
+
+
+def test_named_tabs_really_overlap_and_guards_never_switch_tab(monkeypatch):
+    monkeypatch.setenv("BIP_BROWSER_TIMING", "1")
+    session = browser.Session(settings={"exec": ["true", "exec", "test"]})
+    intervals = []
+
+    class Shop(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path not in ("/east", "/west"):
+                self.send_error(404)
+                return
+            start = time.monotonic()
+            time.sleep(.6)
+            intervals.append((start, time.monotonic()))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(("<title>Trip</title><p>Ticket" + self.path +
+                              "</p><input id=field " + ("autocomplete=cc-number" if self.path == "/west" else "") +
+                              "><button onclick='document.querySelector(\"p\").textContent=field.value'>Show</button>").encode())
+
+        def log_message(self, *args):
+            pass
+
+    shop = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Shop)
+    threading.Thread(target=shop.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{shop.server_port}"
+        nav = [("navigate", {"url": base + "/" + key, "tab": key}) for key in ("east", "west")]
+        t = time.monotonic()
+        result = parallel(session, nav)
+        elapsed = time.monotonic() - t
+        assert len(intervals) == 2, result
+        assert max(a for a, _ in intervals) < min(b for _, b in intervals), intervals
+        assert "Ticket/east" in str(result[0]) and "Ticket/west" in str(result[1]), result
+        assert "Ticket/west" not in str(result[0]) and "Ticket/east" not in str(result[1])
+        assert session.page("location.href") == "about:blank"
+        reads = parallel(session, [("get_page_content", {"tab": "east"})] * 2)
+        assert all("Ticket/east" in str(reply) for reply in reads), reads
+        spans = [reply["_meta"]["execution_us"] for reply in reads]
+        assert max(a for a, _ in spans) < min(b for _, b in spans), spans
+        form = parallel(session, [("type_text", {"tab": key, "selector": "#field", "text": "Test"})
+                                  for key in ("east", "west")])
+        assert not form[0].get("isError"), form
+        assert "card" in str(form[1]).lower(), form
+        session.tool("click_element", tab="east", selector="button")
+        assert "Test" in session.tool("get_page_content", tab="east")
+        assert "Ticket/west" in session.tool("get_page_content", tab="west")
+        assert "navigate" in session.tool("click_element", tab="missing", selector="button")
+        assert "name" in session.tool("get_page_content", tab="../../unknown")
+        t = time.monotonic()
+        for tool, args in nav:
+            session.tool(tool, **args)
+        serial = time.monotonic() - t
+        print(f"Two pages in {elapsed:.3f}s parallel, {serial:.3f}s serial, delta {serial-elapsed:.3f}s")
+    finally:
+        shop.shutdown()
+        shop.server_close()
+        session.close()

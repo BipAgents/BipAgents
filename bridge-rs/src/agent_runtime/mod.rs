@@ -2177,7 +2177,7 @@ impl RustAgentRuntime {
                         &tc.arguments,
                     )
                 });
-                let results = futures::future::join_all(futs).await;
+                let results = join_turn(&resp.tool_calls, futs).await;
 
                 let live_cfg = self.config.get();
                 let fresh_secrets = browser_vault::collect_all_vault_secrets(&live_cfg, &profile);
@@ -3174,6 +3174,46 @@ fn reply_hint(clock: Option<String>, may_be_blocked: bool) -> Option<String> {
     })
 }
 
+/// Register dependencies before polling any tool. Task scheduling, approval checks and
+/// a cold browser launch can all reorder requests before the first byte reaches MCP.
+async fn join_turn<F: std::future::Future>(calls: &[llm::ToolCall], work: impl Iterator<Item = F>) -> Vec<F::Output> {
+    use futures::FutureExt;
+    use tokio::sync::oneshot;
+    type Done = futures::future::Shared<oneshot::Receiver<()>>;
+    #[derive(Default)]
+    struct Tab {
+        last_write: Option<Done>,
+        readers: Vec<Done>,
+    }
+    let mut tabs = std::collections::HashMap::<String, Tab>::new();
+    let pending = calls.iter().zip(work).map(|(call, action)| {
+        let mut wait = Vec::new();
+        let (finished, done) = oneshot::channel();
+        let name = effective_tool_name(&call.name, &call.arguments);
+        if let Some(tool) = name.strip_prefix("mcp__stealth__") {
+            let outer = parse_args_map(&call.arguments);
+            let args =
+                if call.name == "tool_call" { outer.get("arguments").and_then(Value::as_object) } else { Some(&outer) };
+            let key = args.and_then(|v| v.get("tab")).and_then(Value::as_str).unwrap_or_default();
+            let tab = tabs.entry(key.to_string()).or_default();
+            wait.extend(tab.last_write.iter().cloned());
+            if matches!(tool, "get_page_content" | "take_screenshot" | "execute_script") {
+                tab.readers.push(done.shared());
+            } else {
+                wait.append(&mut tab.readers);
+                tab.last_write = Some(done.shared());
+            }
+        }
+        async move {
+            futures::future::join_all(wait).await;
+            let result = action.await;
+            let _ = finished.send(());
+            result
+        }
+    });
+    futures::future::join_all(pending).await
+}
+
 fn parallel_batch(calls: &[llm::ToolCall]) -> bool {
     // A handoff needs the state *after* the preceding actions. Independent reads still overlap.
     let serial = |name: &str| matches!(crate::loop_brake::bare(name), "clarify" | "todo_list" | "start_task");
@@ -3184,10 +3224,11 @@ fn parallel_batch(calls: &[llm::ToolCall]) -> bool {
             }
             let args = parse_args_map(&tc.arguments);
             args.get("name").and_then(Value::as_str).is_some_and(serial)
-                || args
-                    .get("calls")
-                    .and_then(Value::as_array)
-                    .is_some_and(|calls| calls.iter().any(|call| call["name"].as_str().is_some_and(serial)))
+                || args.get("calls").and_then(Value::as_array).is_some_and(|calls| {
+                    calls
+                        .iter()
+                        .any(|call| call["name"].as_str().is_some_and(|n| serial(n) || n.starts_with("mcp__stealth__")))
+                })
         })
 }
 

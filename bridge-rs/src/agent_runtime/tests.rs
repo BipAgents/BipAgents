@@ -5973,9 +5973,12 @@ async fn navigation_cold_catalog_exposes_grouped_fields_and_guardrails() {
         assert!(typing.input_schema["properties"][field].is_object(), "{field}");
     }
     assert!(typing.description.to_lowercase().contains("password"));
-    for tool in ["navigate", "click_element"] {
+    for tool in crate::tool_diet::BROWSER_DIRECT {
         let def = defs.iter().find(|t| t.name == format!("mcp__stealth__{tool}")).unwrap();
-        assert_eq!(def.input_schema["properties"]["actions"]["type"], "array");
+        if matches!(tool, "navigate" | "click_element") {
+            assert_eq!(def.input_schema["properties"]["actions"]["type"], "array");
+        }
+        assert_eq!(def.input_schema["properties"]["tab"]["type"], "string", "{tool}");
     }
 
     let bridge = crate::agent_tools::tools_for_at(&cfg, &agent, false);
@@ -6060,4 +6063,51 @@ fn navigation_progress_never_prompts_the_model_to_stop() {
     assert!(needs_blocker_hint(nav, false, crate::browser_mcp::CHECK_REFUSED_START));
     assert!(needs_blocker_hint("read_file", true, "file missing"));
     assert!(!needs_blocker_hint("read_file", false, crate::browser_mcp::CHECK_STOP_START));
+}
+
+#[tokio::test]
+async fn navigation_turn_orders_same_tab_writes_and_overlaps_other_tabs_and_reads() {
+    use std::sync::{Arc, Mutex};
+    let names =
+        ["type_text", "type_text", "click_element", "navigate", "get_page_content", "take_screenshot", "click_element"];
+    let calls: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let target = format!("mcp__stealth__{name}");
+            let args = json!({"tab": if i==3 {"b"} else {"a"}});
+            let (name, args) = if i == 1 {
+                ("tool_call".to_string(), json!({"name":target,"arguments":args}))
+            } else {
+                (target, args)
+            };
+            super::llm::ToolCall { id: i.to_string(), name, arguments: args.to_string() }
+        })
+        .collect();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let other = tokio::sync::Barrier::new(2);
+    let reads = tokio::sync::Barrier::new(2);
+    let work = (0..calls.len()).map(|i| {
+        let (other, reads, events) = (&other, &reads, &events);
+        async move {
+            events.lock().unwrap().push((i, false));
+            if matches!(i, 0 | 3) {
+                other.wait().await;
+            }
+            if matches!(i, 4 | 5) {
+                reads.wait().await;
+            }
+            tokio::task::yield_now().await;
+            events.lock().unwrap().push((i, true));
+            i
+        }
+    });
+    let results =
+        tokio::time::timeout(std::time::Duration::from_secs(3), super::join_turn(&calls, work)).await.unwrap();
+    assert_eq!(results, (0..7).collect::<Vec<_>>());
+    let events = events.lock().unwrap();
+    let index = |e| events.iter().position(|v| *v == e).unwrap();
+    for (a, b) in [(0, 1), (1, 2), (2, 4), (2, 5), (4, 6), (5, 6)] {
+        assert!(index((a, true)) < index((b, false)), "{events:?}");
+    }
 }
