@@ -60,7 +60,7 @@ impl Table {
                 "toId" => resolve(&to.code)?,
                 "fromCountry" => from.country.clone(),
                 "toCountry" => to.country.clone(),
-                "pair" => format!("{}-{}", from.label, to.label),
+                "pair" => [from.label.as_str(), to.label.as_str()].join(scope.pair_separator(name)?),
                 "locale" => self.locale.clone(),
                 "adults" => trip.adults.to_string(),
                 "date" => date

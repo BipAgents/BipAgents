@@ -18,7 +18,7 @@ const MAX_TEXT: u64 = 4_000_000;
 const BUNDLE: &str = "catalog.v1";
 // This pin authenticates the bundled, offline bench snapshot only. It never authorizes a network update.
 const SEED: &[u8] = include_bytes!("../../assets/site-memory.v1");
-const SEED_PIN: &str = "f4b93530a0a8c62e4e92d5c7b80d859fc07973a775b1acf050653f05c55086b2";
+const SEED_PIN: &str = "d43c7792744f1549d95e0dd981ae15b8e670108e3689afbc75a78cf820689f62";
 
 #[derive(Deserialize)]
 struct Feed {
@@ -234,7 +234,7 @@ mod tests {
         let pin = SEED_PIN;
         let bytes = SEED;
         let (version, index) = verified(bytes, pin).unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         assert!(index.vocabulary);
         assert_eq!(index.routes.len(), include_str!("../../assets/site-memory.txt").lines().count());
         for line in include_str!("../../assets/site-memory.txt").lines() {

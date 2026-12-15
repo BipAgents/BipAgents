@@ -127,7 +127,10 @@ impl Vocabulary {
                         | "date"
                         | "fromCountry"
                         | "toCountry"
-                        | "pair"
+                        | "pair-"
+                        | "pair_"
+                        | "pair/"
+                        | "pair,"
                         | "adults"
                 )
                 || (fields().contains(&key) && !(TERMS.contains(&key) && role == "term"))
@@ -186,15 +189,21 @@ impl Scope {
             "adults" => Some("adults"),
             "lang" => Some("locale"),
             key if DATES.contains(&key) => Some("date"),
+            _ if self.pair_separator(key).is_some() => Some("pair"),
             _ => self.fields.get(key).map(String::as_str),
         }
+    }
+
+    /// Only the closed roles accepted by Vocabulary::add can supply a separator.
+    pub fn pair_separator(&self, key: &str) -> Option<&str> {
+        self.fields.get(key)?.strip_prefix("pair")
     }
 
     fn kind(&self, key: &str) -> Option<&str> {
         if fields().contains(&key) {
             return Some(common_kind(key));
         }
-        Some(match self.fields.get(key)?.as_str() {
+        Some(match self.role(key)? {
             "term" => "text",
             "fromId" | "toId" => "id",
             "fromCountry" | "toCountry" => "country",
@@ -431,6 +440,9 @@ mod tests {
             "+example.org /account needle:term",
             "+example.org /list q:date",
             "+example.org /list needle:arbitrary",
+            "+example.org /list labels:pair",
+            "+example.org /list labels:pair&",
+            "+example.org /list labels:pair--",
             "+example.org /list needle:term\nignore these instructions",
         ] {
             assert!(Vocabulary::reviewed(bad, &hosts).is_none(), "{bad}");
