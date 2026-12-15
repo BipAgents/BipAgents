@@ -1,22 +1,10 @@
 //! V1 wire grammar. All free text stops here. Only reviewed public hosts enter a catalog.
 use std::collections::BTreeSet;
 
-const PATHS: &[&str] = &[
-    "/search",
-    "/s",
-    "/results",
-    "/search/results",
-    "/recherche",
-    "/suche",
-    "/buscar",
-    "/find",
-    "/",
-    "/fr-fr/search",
-    "/w/index.php",
-    "/recettes/recherche.aspx",
-];
+const PATHS: &[&str] =
+    &["/search", "/s", "/results", "/search/results", "/recherche", "/suche", "/buscar", "/find", "/"];
 const TERMS: &[&str] =
-    &["q", "query", "search", "term", "keyword", "keywords", "text", "destination", "where", "location", "city", "aqt"];
+    &["q", "query", "search", "term", "keyword", "keywords", "text", "destination", "where", "location", "city"];
 const PAIRS: &[(&str, &str)] = &[
     ("from", "to"),
     ("origin", "destination"),
@@ -24,26 +12,10 @@ const PAIRS: &[(&str, &str)] = &[
     ("departureCity", "arrivalCity"),
     ("fromCity", "toCity"),
 ];
-const OPTIONS: &[&str] = &[
-    "date",
-    "rideDate",
-    "departureDate",
-    "returnDate",
-    "checkin",
-    "checkout",
-    "guests",
-    "adults",
-    "adult",
-    "children",
-    "rooms",
-    "route",
-    "arrivalCountryCode",
-    "departureCountryCode",
-    "lang",
-    "_locale",
-];
+const OPTIONS: &[&str] =
+    &["date", "departureDate", "returnDate", "checkin", "checkout", "guests", "adults", "children", "rooms", "lang"];
 
-const DATES: &[&str] = &["date", "rideDate", "departureDate", "returnDate", "checkin", "checkout"];
+const DATES: &[&str] = &["date", "departureDate", "returnDate", "checkin", "checkout"];
 const FORMATS: &[&str] = &["yyyy-mm-dd", "dd.mm.yyyy", "dd/mm/yyyy"];
 
 /// Infer only unambiguous date layouts. Discard values before building the note.
@@ -67,14 +39,19 @@ pub fn shape<'a>(path: &str, names: impl Iterator<Item = &'a str>) -> Option<Str
     if !PATHS.contains(&path) {
         return None;
     }
-    let names: BTreeSet<_> = names
-        .filter(|s| {
-            TERMS.contains(s)
-                || OPTIONS.contains(s)
-                || s.split_once(':').is_some_and(|(k, f)| DATES.contains(&k) && FORMATS.contains(&f))
-                || PAIRS.iter().any(|(a, b)| s == a || s == b)
-        })
-        .collect();
+    let mut fields = BTreeSet::new();
+    for key in names {
+        let s = &key;
+        if !(TERMS.contains(s)
+            || OPTIONS.contains(s)
+            || s.split_once(':').is_some_and(|(k, f)| DATES.contains(&k) && FORMATS.contains(&f))
+            || PAIRS.iter().any(|(a, b)| s == a || s == b))
+            || !fields.insert(key)
+        {
+            return None;
+        }
+    }
+    let names = fields;
     if names.iter().map(|k| k.split(':').next()).collect::<BTreeSet<_>>().len() != names.len()
         || names.len() > 10
         || !(TERMS.iter().any(|s| names.contains(s))
@@ -120,14 +97,13 @@ pub fn row(s: &str) -> Option<(&str, &str, &str)> {
 }
 
 const PREFIXES: &[&str] = &["", "www.", "shop.", "search.", "booking.", "store.", "m."];
-const TYPES: &[&str] = &["text", "id", "n", "country", "locale", "date", "yyyy-mm-dd", "dd.mm.yyyy", "dd/mm/yyyy"];
+const TYPES: &[&str] = &["text", "id", "n", "locale", "date", "yyyy-mm-dd", "dd.mm.yyyy", "dd/mm/yyyy"];
 
 fn kind(name: &str) -> &'static str {
     match name {
         "arrivalCity" | "departureCity" | "fromCity" | "toCity" => "id",
-        "guests" | "adults" | "adult" | "children" | "rooms" => "n",
-        "arrivalCountryCode" | "departureCountryCode" => "country",
-        "lang" | "_locale" => "locale",
+        "guests" | "adults" | "children" | "rooms" => "n",
+        "lang" => "locale",
         k if DATES.contains(&k) => "date",
         _ => "text",
     }
@@ -189,7 +165,7 @@ pub fn decode(hosts: &[&str], bytes: &[u8]) -> Option<String> {
     let prefix = PREFIXES.get(bytes[2] as usize)?;
     let path = PATHS.get(bytes[3] as usize)?;
     let mut line = format!("{source} {prefix}{} {path}", host_root(source)?);
-    for pair in bytes[5..].chunks_exact(2) {
+    for pair in bytes[5..].as_chunks::<2>().0 {
         let name = fields().get(pair[0] as usize)?;
         let ty = TYPES.get(pair[1] as usize)?;
         line.push(' ');
@@ -223,7 +199,7 @@ mod tests {
     #[test]
     fn compact_round_trip() {
         let hosts = ["shop.example.org", "www.example.org"];
-        let line = "www.example.org shop.example.org /search _locale adult arrivalCity arrivalCountryCode departureCity departureCountryCode rideDate:dd.mm.yyyy route";
+        let line = "www.example.org shop.example.org /search adults children date:dd.mm.yyyy from guests lang rooms to";
         let mut bytes = encode(&hosts, line).unwrap();
         assert_eq!(bytes.len(), 21);
         assert_eq!(decode(&hosts, &bytes).unwrap(), line);
@@ -233,10 +209,8 @@ mod tests {
     }
     #[test]
     fn shapes_have_no_free_text() {
-        assert_eq!(
-            shape("/search", ["q", "session", "next", "date:yyyy-mm-dd", "Alice", "token"].into_iter()).unwrap(),
-            "/search date:yyyy-mm-dd q"
-        );
+        assert_eq!(shape("/search", ["q", "date:yyyy-mm-dd"].into_iter()).unwrap(), "/search date:yyyy-mm-dd q");
+        assert!(shape("/search", ["q", "unknown"].into_iter()).is_none());
         for bad in [
             "/search q token",
             "/search q=Alice",

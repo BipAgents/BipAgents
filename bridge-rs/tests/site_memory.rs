@@ -18,7 +18,7 @@ fn landing(host: &str) -> Value {
     json!({"host":host,"path":"/","keys":[],"status":200,"guest":true})
 }
 fn results(host: &str) -> Value {
-    json!({"host":host,"path":"/search","keys":["q","date:dd.mm.yyyy","Alice","user_id","email","next","17.12.2026","tracking"],"status":200,"guest":true,"results":true})
+    json!({"host":host,"path":"/search","keys":["q","date:dd.mm.yyyy"],"status":200,"guest":true,"results":true})
 }
 
 #[test]
@@ -113,7 +113,7 @@ fn updates_are_whole_signed_monotonic_and_suppressed_after_two_failures() {
     let mut bytes = signed(&key, 2, text);
     assert!(install(dir.path(), &bytes, &pin).unwrap());
     assert!(!install(dir.path(), &signed(&key, 1, ""), &pin).unwrap());
-    bytes[77] ^= 1;
+    bytes[3] ^= 1;
     assert!(install(dir.path(), &bytes, &pin).is_err());
     assert!(install(dir.path(), &signed(&key, 3, "example.net evil.org /search q"), &pin).is_err());
     let home = landing("www.example.org");
@@ -248,7 +248,7 @@ for line in sys.stdin:
         let reply =
             tokio::time::timeout(std::time::Duration::from_secs(15), out.next_line()).await.unwrap().unwrap().unwrap();
         assert_eq!(reply.contains("Optional search hint:"), expected, "step {i}: {reply}");
-        if i == 3 || i == 10 {
+        if i == 3 {
             assert_eq!(fs::read_dir(&store).unwrap().count(), initial)
         }
     }
@@ -273,13 +273,93 @@ fn signed_vocabulary_only_on_public_landings_and_existing_hints_even_when_signed
     assert!(m.observe(&home, true).is_none());
     home["declared"] = json!(["/orders", "q"]);
     assert!(m.observe(&home, true).is_none());
-    let mut page = results("example.org");
-    page["cities"] =
-        json!([["First", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"], ["Second", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"]]);
-    m.observe(&page, false);
-    assert!(m.city_id("example.org", "first").is_some());
+    m.observe(&results("example.org"), false);
     let mut m = Memory::new(dir.path().into());
-    assert!(m.city_id("example.org", "first").is_none());
     home["guest"] = json!(false);
     assert!(m.observe(&home, true).unwrap().ends_with("q={text}"));
+}
+
+#[test]
+fn unknown_fields_never_create_a_partial_route_and_unapproved_sites_get_no_probe() {
+    let dir = tempdir().unwrap();
+    let initial = approve(dir.path());
+    let mut m = Memory::new(dir.path().into());
+    assert!(m.probe_script("other.example.org", "guard()").is_none());
+    let probe = m.probe_script("example.org", "guard()").unwrap();
+    assert!(probe.contains(r#"location.hostname==="example.org"?"#));
+    let mut page = results("example.org");
+    page["keys"] = json!(["q", "Alice", "user_id", "email", "next", "17.12.2026", "tracking"]);
+    m.observe(&page, true);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), initial);
+    assert!(m.observe(&landing("example.org"), true).is_none());
+}
+
+mod review {
+    use super::*;
+    use bipbridge::site_memory::shape;
+    fn setup(dir: &std::path::Path, text: &str) -> (Ed25519KeyPair, String) {
+        let key = Ed25519KeyPair::from_seed_unchecked(&[9; 32]).unwrap();
+        let pin = hex::encode(key.public_key().as_ref());
+        fs::write(dir.join("feed.json"), json!({"url":"https://example.net/list","public_key":pin}).to_string())
+            .unwrap();
+        install(dir, &signed(&key, 1, text), &pin).unwrap();
+        (key, pin)
+    }
+    fn landing(host: &str, guest: bool) -> Value {
+        json!({"host":host,"path":"/","keys":[],"status":200,"guest":guest})
+    }
+    fn failed(host: &str, guest: bool) -> Value {
+        json!({"host":host,"path":"/search","keys":["q"],"status":404,"guest":guest})
+    }
+
+    #[test]
+    fn a_declared_search_that_fails_twice_is_no_longer_offered() {
+        let dir = tempdir().unwrap();
+        setup(dir.path(), &format!("{}\n@example.org\n", shape::vocabulary()));
+        let mut m = Memory::new(dir.path().into());
+        let mut home = landing("example.org", true);
+        home["declared"] = json!(["/search", "q"]);
+        for _ in 0..2 {
+            assert!(m.observe(&home, true).is_some());
+            m.observe(&failed("example.org", true), true);
+        }
+        let mut m = Memory::new(dir.path().into());
+        assert!(m.observe(&home, true).is_none(), "declared route still offered after two 404");
+        home["declared"] = json!(["/find", "q"]);
+        assert!(m.observe(&home, true).unwrap().ends_with("/find?q={text}"));
+    }
+
+    #[test]
+    fn a_hint_that_fails_twice_while_signed_in_is_dropped() {
+        let dir = tempdir().unwrap();
+        setup(dir.path(), "@example.org\nexample.org example.org /search q\n");
+        let mut m = Memory::new(dir.path().into());
+        for _ in 0..2 {
+            assert!(m.observe(&landing("example.org", false), true).is_some());
+            m.observe(&failed("example.org", false), true);
+        }
+        assert!(m.observe(&landing("example.org", false), true).is_none(), "signed-in failures never counted");
+    }
+
+    #[test]
+    fn a_flipped_signature_byte_is_refused_and_the_previous_list_kept() {
+        let dir = tempdir().unwrap();
+        let (key, pin) = setup(dir.path(), "@example.org\nexample.org example.org /search q\n");
+        let mut bad = signed(&key, 5, "@example.org\nexample.org example.org /s q\n");
+        bad[3] ^= 1;
+        assert!(install(dir.path(), &bad, &pin).is_err());
+        let mut m = Memory::new(dir.path().into());
+        assert!(m.observe(&landing("example.org", true), true).unwrap().ends_with("/search?q={text}"));
+    }
+
+    #[test]
+    fn an_unknown_dictionary_keeps_hosts_and_plain_rows() {
+        let dir = tempdir().unwrap();
+        setup(
+            dir.path(),
+            "!2 future dictionary\n@example.org\n~0000000000\nexample.org example.org /search q\nfuture line\n",
+        );
+        let mut m = Memory::new(dir.path().into());
+        assert!(m.observe(&landing("example.org", true), true).unwrap().ends_with("/search?q={text}"));
+    }
 }

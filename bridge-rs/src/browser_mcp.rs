@@ -6497,6 +6497,10 @@ impl Proxy {
     /// browser set up before the DevTools secret looked there with nothing said): the log says so once while it lasts,
     /// and a script that writes or clicks where cards may be is refused (`blind_refusal`).
     async fn look_in(&self, instance: &str, script: &str) -> (Option<Value>, bool) {
+        self.look_in_with_fallback(instance, script, script).await
+    }
+
+    async fn look_in_with_fallback(&self, instance: &str, script: &str, fallback: &str) -> (Option<Value>, bool) {
         match self.isolated(instance, script).await {
             Ok(value) => {
                 if self.blind.swap(false, Ordering::SeqCst) {
@@ -6510,7 +6514,7 @@ impl Proxy {
                          browser's secret in cdp_secret_file): it looks through the page's own world, and scripts that \
                          write or click where cards may be are refused");
                 }
-                (self.script(instance, script).await, false)
+                (self.script(instance, fallback).await, false)
             }
         }
     }
@@ -6904,11 +6908,15 @@ impl Proxy {
             return Vec::new();
         }
         let site = &check_site(host);
+        let extra = self.site_memory.as_ref().filter(|_| successful && !instance.is_empty()).and_then(|memory| {
+            let guard = check_probe_script(Acted::Nothing);
+            let script = memory.lock().unwrap_or_else(|e| e.into_inner()).probe_script(host, &guard)?;
+            Some((memory, script, guard))
+        });
         let looked = if instance.is_empty() {
             None
-        } else if let Some(memory) = self.site_memory.as_ref().filter(|_| successful) {
-            let script = crate::site_memory::with_probe(&check_probe_script(Acted::Nothing));
-            let (raw, isolated) = self.look_in(instance, &script).await;
+        } else if let Some((memory, script, guard)) = extra {
+            let (raw, isolated) = self.look_in_with_fallback(instance, &script, &guard).await;
             let text = match raw {
                 Some(Value::String(text)) => text,
                 other => other.unwrap_or_default().to_string(),

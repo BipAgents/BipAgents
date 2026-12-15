@@ -1,4 +1,4 @@
-// Runs inside the existing, isolated page check. Only the separate local cache may receive public city pairs.
+// Runs inside the existing, isolated page check.
 (() => {
   try {
     if (location.protocol !== 'https:' || location.port || location.hash ||
@@ -49,9 +49,9 @@
       }
       return page;
     }
-    if (!guest) return null;
+    if (!guest && ![400,404,410,422].includes(status)) return null;
     const keys = [...new URLSearchParams(location.search)].map(([key, value]) => {
-      if (!/^(date|rideDate|departureDate|returnDate|checkin|checkout)$/.test(key)) return key;
+      if (!/^(date|departureDate|returnDate|checkin|checkout)$/.test(key)) return key;
       if (/^\d{4}-\d\d-\d\d$/.test(value)) return key + ':yyyy-mm-dd';
       if (Number(value.slice(0, 2)) > 12) {
         if (/^\d\d\.\d\d\.\d{4}$/.test(value)) return key + ':dd.mm.yyyy';
@@ -60,7 +60,7 @@
       return key;
     });
     if (keys.length > 64 || keys.some(k => /token|auth|session|password|payment|account|email|address/i.test(k))) return null;
-    const page = {guest:true, host:location.hostname, path:location.pathname, keys, status};
+    const page = {guest, host:location.hostname, path:location.pathname, keys, status};
     page.empty = /\b(no results|aucun résultat|keine ergebnisse|sin resultados)\b/i.test(body);
     if (status !== 200) return page;
     const scope = document.querySelector('main,[role=main]') || document.body;
@@ -69,15 +69,6 @@
     const listed = Array.from(results).filter(el => el.getClientRects().length && el.querySelector('a[href],button')).length;
     page.results = !page.empty && listed >= 2 &&
       /\b(results?|résultats?|ergebnisse|resultados)\b|[€£$]\s*\d|\d\s*[€£$]/i.test(text);
-    if (page.results) {
-      // Only explicit public city pairs. Keep these out of the note, the hint and the catalog.
-      const params = new URLSearchParams(location.search);
-      const cities = (params.get('route') || '').split('-');
-      const ids = ['departureCity','arrivalCity'].map(k => params.get(k));
-      if (cities.length === 2 && cities.every(s => /^[\p{L} ]{2,48}$/u.test(s) && text.includes(s)) &&
-          ids.every(id => /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id)) && ids[0] !== ids[1])
-        page.cities = cities.map((city,i) => [city,ids[i]]);
-    }
     return page;
   } catch (_) { return null; }
 })()

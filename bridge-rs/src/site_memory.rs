@@ -19,21 +19,19 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Keep the existing guard observation and its timing. A failed optional probe changes no guard verdict.
-pub fn with_probe(script: &str) -> String {
-    format!(
-        "(() => {{ const check=JSON.parse({script}); check.siteMemory={}; return JSON.stringify(check); }})()",
-        include_str!("site_memory/probe.js")
-    )
-}
-
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Local {
     route: Option<String>,
-    failures: u8,
-    // Suppress a broken catalog entry until its content changes, even after a restart.
-    suppressed: Option<String>,
+    // Only opaque fingerprints of attempted suggestions. No route or page data on a failed visit.
+    #[serde(default)]
+    failures: std::collections::BTreeMap<String, u8>,
+}
+
+impl Local {
+    fn blocked(&self, target: &str, route: &str) -> bool {
+        self.failures.get(&digest(&format!("{target} {route}"))).is_some_and(|count| *count >= 2)
+    }
 }
 
 fn digest(s: &str) -> String {
@@ -52,25 +50,32 @@ struct Page {
     #[serde(default)]
     empty: bool,
     declared: Option<(String, String)>,
-    cities: Option<[(String, String); 2]>,
 }
 
 pub struct Memory {
     folder: PathBuf,
     catalog: catalog::Catalog,
-    // Never serialized. This cache disappears when the browser process exits.
-    cities: std::collections::HashMap<(String, String), uuid::Uuid>,
     // Source and suggested shape, never the filled URL.
     offered: Option<(String, String, String)>,
 }
 
 impl Memory {
     pub fn new(folder: PathBuf) -> Self {
-        Self { catalog: catalog::Catalog::load(&folder), folder, cities: Default::default(), offered: None }
+        Self { catalog: catalog::Catalog::load(&folder), folder, offered: None }
     }
 
-    pub fn city_id(&self, host: &str, city: &str) -> Option<uuid::Uuid> {
-        self.cities.get(&(host.to_owned(), city.to_lowercase())).copied()
+    /// Avoid the extra reads entirely outside the signed host set. Recheck the live host
+    /// inside the isolated world before reading the DOM, including after a redirect.
+    pub fn probe_script(&mut self, host: &str, guard: &str) -> Option<String> {
+        if !self.catalog.approved(&self.folder, host) {
+            self.offered = None;
+            return None;
+        }
+        let expected = serde_json::to_string(host).ok()?;
+        Some(format!(
+            "(() => {{ const check=JSON.parse({guard}); check.siteMemory=location.hostname==={expected}?{}:null; return JSON.stringify(check); }})()",
+            include_str!("site_memory/probe.js")
+        ))
     }
 
     fn file(&self, host: &str) -> PathBuf {
@@ -82,11 +87,11 @@ impl Memory {
 
     fn suggestion(&mut self, host: &str) -> Option<(String, String)> {
         let local = self.local(host);
-        if let Some(route) = local.route.filter(|s| valid_shape(s)) {
+        if let Some(route) = local.route.clone().filter(|s| valid_shape(s)) {
             return Some((host.into(), route));
         }
         let (target, route) = self.catalog.lookup(&self.folder, host)?;
-        if local.suppressed == Some(digest(&format!("{target} {route}"))) {
+        if local.blocked(target, route) {
             return None;
         }
         Some((target.into(), route.into()))
@@ -96,42 +101,32 @@ impl Memory {
         fs::create_dir_all(&self.folder)?;
         let _lock = profile_files::lock(&self.folder)?;
         let mut local = self.local(source);
+        let id = digest(&format!("{target} {route}"));
         if success {
-            if local.route.as_deref() == Some(route) && local.failures == 0 {
+            let cleared = local.failures.remove(&id).is_some();
+            if local.route.as_deref() == Some(route) && !cleared {
                 return Ok(());
             }
-            local = Local { route: Some(route.to_owned()), ..Default::default() };
+            local.route = Some(route.to_owned());
         } else {
-            if self.suggestion(source).as_ref().is_none_or(|(t, r)| t != target || r != route) {
-                return Ok(());
-            }
-            local.failures = local.failures.saturating_add(1);
-            if local.failures >= 2 {
-                local = Local::default();
-                if let Some((t, r)) = self.catalog.lookup(&self.folder, source) {
-                    if (target, route) == (t, r) {
-                        local.suppressed = Some(digest(&format!("{target} {route}")))
-                    }
-                }
-                if local.suppressed.is_none() {
-                    return fs::remove_file(self.file(source));
-                }
+            // The caller already matched the exact route against a one-use offer. This
+            // also covers declarations that never became a local or catalog entry.
+            let count = local.failures.entry(id).or_default();
+            *count = count.saturating_add(1);
+            if *count >= 2 && target == source && local.route.as_deref() == Some(route) {
+                local.route = None;
             }
         }
         profile_files::write_atomic_with(&self.file(source), &serde_json::to_vec(&local)?, 0o600)
     }
 
-    /// Input only from the isolated guest probe after a clear guard verdict.
+    /// Input only from the isolated page probe after a clear guard verdict.
     /// No evidence (including an abandoned run) is neither success nor failure.
     pub fn observe(&mut self, probe: &Value, navigate: bool) -> Option<String> {
         let Ok(page) = serde_json::from_value::<Page>(probe.clone()) else {
             self.offered = None;
             return None;
         };
-        if !page.guest && (page.path != "/" || !page.keys.is_empty()) {
-            self.offered = None;
-            return None;
-        }
         let host = &page.host;
         host_root(host)?;
         if !self.catalog.approved(&self.folder, host) {
@@ -145,24 +140,12 @@ impl Memory {
             if self.offered.is_some() && attempted.is_none() {
                 return None;
             }
-            if page.status == 200 && page.results && !page.empty {
+            if page.guest && page.status == 200 && page.results && !page.empty {
                 self.offered = None;
                 let _ = self.update(host, host, &route, true);
-                if let Some(pairs) = page.cities {
-                    for (city, id) in pairs {
-                        if self.cities.len() < 128
-                            && city.len() <= 96
-                            && city.chars().all(|c| c.is_alphabetic() || c == ' ')
-                        {
-                            if let Ok(id) = uuid::Uuid::parse_str(&id) {
-                                self.cities.insert((host.clone(), city.to_lowercase()), id);
-                            }
-                        }
-                    }
-                }
                 if let Some((source, _, _)) = attempted.filter(|(source, _, _)| source != host) {
                     // A working cross-host catalog hint clears any previous miss.
-                    let _ = self.reset_miss(&source);
+                    let _ = self.reset_miss(&source, host, &route);
                 }
             } else if page.empty {
                 // A valid search with no stock says nothing about the route's health.
@@ -188,7 +171,7 @@ impl Memory {
             }
             let (path, name) = page.declared?;
             let route = self.catalog.declared(&path, &name)?;
-            if self.local(host).suppressed == Some(digest(&format!("{host} {route}"))) {
+            if self.local(host).blocked(host, &route) {
                 return None;
             }
             Some((host.clone(), route))
@@ -198,11 +181,11 @@ impl Memory {
         Some(line)
     }
 
-    fn reset_miss(&self, host: &str) -> std::io::Result<()> {
+    fn reset_miss(&self, host: &str, target: &str, route: &str) -> std::io::Result<()> {
         let _lock = profile_files::lock(&self.folder)?;
-        let local = self.local(host);
-        if local.route.is_none() && local.failures > 0 {
-            fs::remove_file(self.file(host))?
+        let mut local = self.local(host);
+        if local.failures.remove(&digest(&format!("{target} {route}"))).is_some() {
+            profile_files::write_atomic_with(&self.file(host), &serde_json::to_vec(&local)?, 0o600)?;
         }
         Ok(())
     }

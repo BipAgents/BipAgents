@@ -1,5 +1,5 @@
 //! Synthetic group experiment. The only caller is the test harness, never a browser or a real place.
-use super::group::{Day, Key, Member, Policy, Roster, Submission, CELLS, SIZE, WIDTH};
+use super::group::{Day, Directory, Key, Member, Policy, Roster, Submission, CELLS, MAX_DIRECTORY, SIZE, WIDTH};
 use crate::profile_files;
 use anyhow::{ensure, Result};
 use chacha20::{
@@ -26,13 +26,13 @@ struct Journal {
     first_seen: BTreeMap<String, Day>,
     sealed: Option<Day>,
     attempted: BTreeSet<String>,
-    audit: BTreeMap<Day, String>,
     pending: BTreeSet<(String, bool)>,
     enabled: bool,
 }
 
 fn transaction<T>(dir: &Path, change: impl FnOnce(&mut Journal) -> Result<T>) -> Result<T> {
-    fs::create_dir_all(dir)?;
+    // Tests provide an existing private place directory. Never recreate lost state on send.
+    ensure!(dir.is_dir(), "missing place directory");
     let _guard = profile_files::lock(dir)?;
     let path = dir.join("group-test.json");
     let mut state: Journal = match fs::read(&path) {
@@ -41,7 +41,7 @@ fn transaction<T>(dir: &Path, change: impl FnOnce(&mut Journal) -> Result<T>) ->
         Err(e) => return Err(e.into()),
     };
     let result = change(&mut state)?;
-    profile_files::write_atomic_with(&path, &serde_json::to_vec(&state)?, 0o600)?;
+    profile_files::write_registry(&path, &serde_json::to_vec(&state)?)?;
     Ok(result)
 }
 
@@ -55,34 +55,78 @@ fn enable(dir: &Path, on: bool) -> Result<()> {
     })
 }
 
-fn remember(dir: &Path, today: Day, identities: &[Key]) -> Result<()> {
+// A signed enrollment snapshot is observed on the local UTC clock. Do not silently
+// forget an eligible participant just because a later directory omits them.
+fn remember(dir: &Path, today: Day, directory: &Directory, issuer: &VerifyingKey) -> Result<()> {
+    directory.verify(today, issuer)?;
     transaction(dir, |j| {
-        ensure!(j.enabled && identities.len() <= 32);
-        for id in identities {
+        ensure!(j.enabled);
+        for id in &directory.identities {
             j.first_seen.entry(hex::encode(id)).or_insert(today);
         }
+        ensure!(j.first_seen.len() <= MAX_DIRECTORY, "directory capacity exceeded");
         Ok(())
     })
 }
 
+fn site_id(line: &str) -> Option<String> {
+    let (source, _, _) = super::shape::row(line)?;
+    let site = super::shape::host_root(source)?;
+    Some(hex::encode(Sha256::digest(site)))
+}
+
+// Keep proofs separate so queue updates never rewrite three months of signed rosters.
+// Only public proof material goes here. The private journal is already durable on entry.
+fn archive(dir: &Path, today: Day, roster: &Roster) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(day) = name.to_str().and_then(|s| s.strip_prefix("mix-proof-")).and_then(|d| d.parse::<Day>().ok())
+        {
+            if today.saturating_sub(day) >= 90 {
+                fs::remove_file(entry.path())?;
+            }
+        }
+    }
+    profile_files::write_registry(&dir.join(format!("mix-proof-{today}")), &roster.proof())?;
+    Ok(())
+}
+
+// Never evict spent fingerprints. At capacity, send only padding.
+const MAX_SPENT: usize = 40_000;
+
 fn queue(dir: &Path, line: &str, broken: bool) -> Result<()> {
     transaction(dir, |j| {
-        if j.enabled && super::shape::row(line).is_some() && j.pending.len() < 128 {
+        if j.enabled
+            && j.attempted.len() < MAX_SPENT
+            && j.pending.len() < 128
+            && site_id(line).is_some_and(|id| !j.attempted.contains(&id))
+        {
             j.pending.insert((line.into(), broken));
         }
         Ok(())
     })
 }
 
+fn exchange(secret: &ReusableSecret, peer: Key) -> Result<x25519_dalek::SharedSecret> {
+    let shared = secret.diffie_hellman(&PublicKey::from(peer));
+    ensure!(shared.was_contributory(), "all-zero shared secret");
+    Ok(shared)
+}
+
+fn draw(rng: &mut impl Rng) -> Option<usize> {
+    rng.gen_bool(0.5).then(|| rng.gen_range(0..CELLS))
+}
+
 struct Participant {
-    private: ReusableSecret,
+    private: Box<ReusableSecret>,
     member: Member,
 }
 
 impl Participant {
     fn join(today: Day, policy: &Policy, identity: &SigningKey) -> Self {
-        let private = ReusableSecret::random_from_rng(OsRng);
-        let member = Member::signed(today, policy, identity, PublicKey::from(&private).to_bytes());
+        let private = Box::new(ReusableSecret::random_from_rng(OsRng));
+        let member = Member::signed(today, policy, identity, PublicKey::from(private.as_ref()).to_bytes());
         Self { private, member }
     }
 
@@ -96,7 +140,7 @@ impl Participant {
         roster: &Roster,
     ) -> Result<Submission> {
         let mut rng = OsRng;
-        self.prepare(dir, today, policy, identity, issuer, roster, rng.gen_bool(0.5).then(|| rng.gen_range(0..CELLS)))
+        self.prepare(dir, today, policy, identity, issuer, roster, draw(&mut rng))
     }
 
     // Only tests force the random outcome to exercise collisions deterministically.
@@ -116,20 +160,28 @@ impl Participant {
         let context = roster.id();
         let data = transaction(dir, |j| {
             ensure!(j.enabled && j.sealed.is_none_or(|last| last < today), "disabled or consumed round");
-            let known = roster
+            let known: BTreeMap<Key, Day> = roster
                 .members
                 .iter()
                 .filter_map(|m| j.first_seen.get(&hex::encode(m.identity)).map(|d| (m.identity, *d)))
                 .collect();
             roster.verify(today, policy, &known, issuer)?;
+            let expected = j
+                .first_seen
+                .iter()
+                .filter(|(_, first)| today.saturating_sub(**first) >= 30)
+                .map(|(key, _)| key.as_str());
+            ensure!(
+                expected.eq(roster.directory.identities.iter().map(hex::encode)),
+                "directory differs from local enrollment"
+            );
             ensure!(
                 roster.members.iter().any(|m| m.identity == self.member.identity && m.ephemeral == own),
                 "missing own key"
             );
             let mut data = vec![0u8; SIZE];
             for peer in roster.members.iter().filter(|m| m.identity != self.member.identity) {
-                let shared = self.private.diffie_hellman(&PublicKey::from(peer.ephemeral));
-                ensure!(shared.was_contributory(), "all-zero shared secret");
+                let shared = exchange(&self.private, peer.ephemeral)?;
                 let info =
                     [b"Bip/site-mix/pair".as_slice(), &own.min(peer.ephemeral), &own.max(peer.ephemeral)].concat();
                 let mut stream_key = Zeroizing::new([0u8; 32]);
@@ -146,27 +198,28 @@ impl Participant {
                     .pending
                     .iter()
                     .filter_map(|(line, broken)| {
-                        let id = hex::encode(Sha256::digest(line));
-                        if j.attempted.contains(&id) {
+                        let id = site_id(line)?;
+                        if j.attempted.len() >= MAX_SPENT || j.attempted.contains(&id) {
                             return None;
                         }
-                        Some((id, policy.cell(line, *broken)?, line.clone(), *broken))
+                        Some((id, policy.cell(line, *broken)?))
                     })
                     .choose(&mut OsRng);
-                if let Some((id, cell, line, broken)) = pick {
+                if let Some((id, cell)) = pick {
                     j.attempted.insert(id);
-                    j.pending.remove(&(line, broken));
+                    // Even a retest would reveal the same site again. One lifetime attempt covers both.
+                    j.pending.retain(|(line, _)| site_id(line).is_some_and(|k| !j.attempted.contains(&k)));
                     for (dst, b) in data[slot * WIDTH..][..WIDTH].iter_mut().zip(cell) {
                         *dst ^= b;
                     }
                 }
             }
             j.sealed = Some(today);
-            j.audit.retain(|day, _| today.saturating_sub(*day) < 90);
-            j.audit.insert(today, hex::encode(roster.proof()));
+
             Ok(data)
         })?;
         // File and parent directory are synced before any bytes can leave. No retry or response parser.
+        archive(dir, today, roster)?;
         Ok(Submission::sign(identity, context, data))
     }
 }
@@ -185,17 +238,7 @@ struct Lab {
 
 impl Lab {
     fn new() -> Result<Self> {
-        let policy = Policy::synthetic(OTHER)?;
-        let mut server = Coordinator::default();
-        let clients =
-            (0..16).map(|_| (tempfile::tempdir().unwrap(), SigningKey::generate(&mut OsRng))).collect::<Vec<_>>();
-        let ids = clients.iter().map(|(_, key)| key.verifying_key().to_bytes()).collect::<Vec<_>>();
-        for (dir, key) in &clients {
-            server.enroll(key.verifying_key().to_bytes(), 1);
-            enable(dir.path(), true)?;
-            remember(dir.path(), 1, &ids)?;
-        }
-        Ok(Self { server, issuer: SigningKey::generate(&mut OsRng), clients, policy })
+        Ok(regression::lab_n(16, Policy::synthetic(OTHER)?))
     }
     fn members(&self, day: Day) -> Vec<Participant> {
         self.clients.iter().map(|(_, key)| Participant::join(day, &self.policy, key)).collect()
@@ -279,12 +322,9 @@ fn sixteen_places_reject_mixed_versions_forks_replay_and_short_membership() -> R
     low[0] = 1;
     let pos = invalid.iter().position(|m| m.identity == participants[1].member.identity).unwrap();
     invalid[pos] = Member::signed(31, &lab.policy, &lab.clients[1].1, low);
-    let invalid = alternative.open(31, &lab.policy, invalid, &lab.issuer)?;
-    assert!(lab
-        .block(participants.pop().unwrap(), 15, invalid.roster(), None)
-        .unwrap_err()
-        .to_string()
-        .contains("all-zero"));
+    assert!(alternative.open(31, &lab.policy, invalid, &lab.issuer).is_err());
+    let last = participants.pop().unwrap();
+    assert!(exchange(&last.private, low).is_err());
     let mut altered = lab.policy.clone();
     altered.version += 1;
     let (dir, key) = &lab.clients[14];
@@ -345,3 +385,5 @@ fn public_sites_are_compiled_separately_from_test_fixtures() {
     assert!(policy.cell(NOTE, false).is_none());
     assert!(policy.cell("shop.alexdupont.fr shop.alexdupont.fr /search q", false).is_none());
 }
+
+mod regression;
