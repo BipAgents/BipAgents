@@ -3565,7 +3565,7 @@ type Starting = Shared<BoxFuture<'static, Result<(), String>>>;
 
 #[derive(Default)]
 struct BrowserTab {
-    order: tokio::sync::RwLock<()>,
+    order: Arc<tokio::sync::RwLock<()>>,
     target: Mutex<Option<String>>,
     url: Arc<Mutex<String>>,
 }
@@ -5562,7 +5562,13 @@ impl Proxy {
             return None;
         }
         let name = (1..=8).map(|i| format!("opened{i}")).find(|n| !tabs.contains_key(n))?;
-        let tab = BrowserTab { target: Mutex::new(Some(id.clone())), ..Default::default() };
+        // The new page may immediately be the foreground page too. Both names
+        // must use the same gate, including while the opener is still active.
+        let tab = BrowserTab {
+            order: self.foreground_tab.order.clone(),
+            target: Mutex::new(Some(id.clone())),
+            ..Default::default()
+        };
         tabs.insert(name.clone(), Arc::new(tab));
         Some(name)
     }
@@ -5575,6 +5581,7 @@ impl Proxy {
         proxy.pin_target = Some(target);
         proxy.last_url = url;
         proxy.tabs = self.tabs.clone();
+        proxy.foreground_tab = self.foreground_tab.clone();
         proxy.calls = self.calls.clone();
         proxy.secrets = self.secrets.clone();
         proxy.handing = self.handing.clone();
@@ -5597,12 +5604,12 @@ impl Proxy {
             let id = message["params"]["requestId"].to_string();
             let worker = self.workers.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned();
             if let Some(worker) = worker {
-                worker.handle_serial(message).await;
+                worker.handle_serial(message, None).await;
                 return;
             }
         }
         if method != Some("tools/call") {
-            self.handle_serial(message).await;
+            self.handle_serial(message, None).await;
             return;
         }
         let params = &message["params"];
@@ -5628,7 +5635,7 @@ impl Proxy {
         if name.is_empty() && (!direct || !read) {
             // Legacy calls may change the foreground tab. Keep the existing FIFO
             // and cancellation protocol, including for non-managed browsers.
-            self.handle_serial(message).await;
+            self.handle_serial(message, Some(&self.foreground_tab)).await;
             return;
         }
         if self.rescuing() && crate::loop_brake::page_read_tool(tool) {
@@ -5666,7 +5673,12 @@ impl Proxy {
         self.waiting.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         if !self.cancelled.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
             if let Some(worker) = worker {
-                worker.handle_serial(message).await;
+                worker.handle_serial(message, None).await;
+            } else if name.is_empty() {
+                // With two visible windows only the server knows its active tab.
+                // Never let an unavailable named tab fall through to that one.
+                // Keep our read lock so a later write cannot overtake the fallback.
+                self.handle_serial(message, None).await;
             } else {
                 self.tab_error(&message, "Tab unavailable. No action was taken. Use navigate to open it again.");
             }
@@ -5674,7 +5686,7 @@ impl Proxy {
         self.workers.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     }
 
-    async fn handle_serial(self: &Arc<Self>, message: Value) {
+    async fn handle_serial(self: &Arc<Self>, message: Value, foreground_write: Option<&BrowserTab>) {
         // the call's Hermes session (patch 0028), its own for the whole call: since patch 0029 calls of several
         // sessions reach this proxy side by side, so whose « Oui » counts is never a slot they share
         let session = message
@@ -5696,7 +5708,16 @@ impl Proxy {
             Some("tools/call") => {
                 self.waiting.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone());
                 let arrived = crate::py::monotonic();
-                let turn = tokio::time::timeout(self.call_limit(), self.one_call.lock()).await;
+                // Enter the same FIFO as foreground reads before waiting on a
+                // previous call. A second queued write must not be overtaken.
+                let turn = tokio::time::timeout(self.call_limit(), async {
+                    let exclusive = match foreground_write {
+                        Some(tab) => Some(tab.order.write().await),
+                        None => None,
+                    };
+                    (exclusive, self.one_call.lock().await)
+                })
+                .await;
                 if turn.is_ok() {
                     // in flight before it stops waiting: a cancel in between finds it one way or the other
                     *self.in_flight.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -5725,13 +5746,9 @@ impl Proxy {
             }
             _ => None,
         };
-        let _exclusive = if turn_held.is_some() && self.pin_target.is_none() {
-            Some(self.foreground_tab.order.write().await)
-        } else {
-            None
-        };
         if !self.in_flight_cancelled() || turn_held.is_none() {
-            crate::runs::CALL_SESSION.scope(session, self.handle_call(message)).await;
+            // Keep the large tool future off the caller's stack on all dispatch paths.
+            crate::runs::CALL_SESSION.scope(session, Box::pin(self.handle_call(message))).await;
         }
         if turn_held.is_some() {
             *self.in_flight.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -8290,7 +8307,12 @@ impl Proxy {
                 Some(settings) => self.task_proxy(&settings).await.unwrap_or_else(|| self.clone()),
                 None => self.clone(),
             };
-            tasks.push(tokio::spawn(async move { this.handle(message).await }));
+            // Register the request on its tab's FIFO in wire order, even for
+            // clients that send a whole batch without the Rust turn scheduler.
+            let mut work = Box::pin(async move { this.handle(message).await });
+            if futures::poll!(&mut work).is_pending() {
+                tasks.push(tokio::spawn(work));
+            }
             tasks.retain(|t| !t.is_finished());
         }
         if !tasks.is_empty() {

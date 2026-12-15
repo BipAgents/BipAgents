@@ -148,3 +148,63 @@ def test_xpath_with_label_never_falls_back_to_another_offer():
         assert session.page("document.title") == "3"
     finally:
         session.close()
+
+
+def test_navigation_review_foreground_and_popup_share_order(monkeypatch):
+    monkeypatch.setenv("BIP_BROWSER_TIMING", "1")
+    session = browser.Session(settings={"exec": ["true", "exec", "test"]})
+    try:
+        site = session.dir / "site"
+        (site / "shop.html").write_text('<a target="_blank" rel="opener" href="/pay.html">Checkout</a>')
+        (site / "pay.html").write_text('<p>Before</p><button onclick="document.querySelector(\'p\').innerText='
+                                        '\'After\'">Update</button>')
+        session.tool("navigate", tab="shop", url=session.base + "/shop.html")
+        assert "opened1" in session.tool("click_element", tab="shop", selector="a")
+        assert "Before" in session.tool("get_page_content", tab="main")
+        write, read = parallel(session, [("click_element", {"tab": "opened1", "selector": "button"}),
+                                         ("get_page_content", {"tab": "main"})])
+        assert "After" in str(read), (write, read)
+        assert write["_meta"]["execution_us"][1] <= read["_meta"]["execution_us"][0]
+    finally:
+        session.close()
+
+
+def second_window(session):
+    with browser.connect(session.page_ws) as ws:
+        ws.send(json.dumps(dict(id=1, method="Target.createTarget",
+                                params=dict(url="data:text/html,Other", newWindow=True))))
+        response = json.loads(ws.recv(timeout=5))
+        assert "targetId" in response["result"], response
+    assert session.page("document.visibilityState") == "visible"
+
+
+def test_navigation_review_two_visible_windows_read_the_servers_tab():
+    session = browser.Session(settings={"exec": ["true", "exec", "test"]})
+    try:
+        (session.dir / "site" / "main.html").write_text("<main>Original shop</main>")
+        session.tool("navigate", url=session.base + "/main.html")
+        # No unique foreground page. The server still knows its own tab.
+        second_window(session)
+        text = session.tool("get_page_content")
+        assert "Original shop" in text, text
+    finally:
+        session.close()
+
+
+def test_navigation_review_server_read_keeps_its_place_between_writes():
+    # A direct client can send all three calls without waiting for any reply.
+    session = browser.Session(settings={"exec": ["true", "exec", "test"]})
+    try:
+        (session.dir / "site" / "steps.html").write_text("""
+            <main>Initial</main>
+            <button id="first" onclick="document.querySelector('main').textContent='First result'">A</button>
+            <button id="last" onclick="document.querySelector('main').textContent='Last result'">B</button>""")
+        session.tool("navigate", url=session.base + "/steps.html")
+        second_window(session)
+        first, read, last = parallel(session, [("click_element", {"selector": "#first"}),
+                                               ("get_page_content", {"tab": "main"}),
+                                               ("click_element", {"selector": "#last"})])
+        assert "First result" in str(read), (first, read, last)
+        assert session.page("document.querySelector('main').textContent") == "Last result"
+    finally:
+        session.close()

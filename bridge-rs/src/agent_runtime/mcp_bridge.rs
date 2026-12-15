@@ -164,6 +164,44 @@ impl LazyStdioClient {
     }
 }
 
+async fn browser_rpc(
+    slot: &AsyncMutex<Option<LazyStdioClient>>,
+    spec: &McpServerSpec,
+    params: Value,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let mut guard = slot.lock().await;
+    if guard.is_none() {
+        *guard = Some(LazyStdioClient::spawn(spec).await?);
+    }
+    let client = guard.as_mut().unwrap();
+    let replies = client.replies.clone();
+    let reply = client.begin("tools/call", params).await;
+    drop(guard);
+    let request_id = reply.as_ref().ok().map(|r| r.id);
+    let result = match reply {
+        Ok(reply) => reply.wait(timeout).await,
+        Err(e) => Err(e),
+    };
+    if result.is_err() {
+        let mut guard = slot.lock().await;
+        if let Some(client) = guard.as_mut().filter(|c| Arc::ptr_eq(&c.replies, &replies)) {
+            // A timeout drops only our Reply. EOF takes the entire map.
+            // Keep the child alive while other tabs still await their replies.
+            let pending = replies.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| !m.is_empty());
+            if let Some(id) = request_id.filter(|_| pending) {
+                let mut line = json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id,"reason":"timeout"}}).to_string();
+                line.push('\n');
+                if client.stdin.write_all(line.as_bytes()).await.is_ok() {
+                    return result;
+                }
+            }
+            *guard = None;
+        }
+    }
+    result
+}
+
 impl Drop for LazyStdioClient {
     fn drop(&mut self) {
         let _ = self.child.start_kill();
@@ -580,41 +618,19 @@ impl McpBridge {
             .ok_or("stealth browser MCP not configured for this agent")?;
 
         let slot = self.browser_slot(&profile.agent_name);
-        let mut guard = slot.lock().await;
-        if guard.is_none() {
-            *guard = Some(LazyStdioClient::spawn(spec).await?);
-        }
-        let client = guard.as_mut().unwrap();
         let timeout = Duration::from_secs(spec.timeout_secs.max(120));
         let mut params = json!({"name": tool_name, "arguments": arguments});
         if spec.call_context {
             params["_meta"] = json!({ crate::agent_tools::CALL_SESSION_META: session_id_meta });
         }
-        let replies = client.replies.clone();
-        let reply = client.begin("tools/call", params).await;
-        drop(guard);
-        let result = match reply {
-            Ok(reply) => reply.wait(timeout).await,
-            Err(e) => Err(e),
-        };
-        match result {
-            Ok(v) => {
-                if std::env::var_os("BIP_BROWSER_TIMING").is_some() {
-                    let span = &v["result"]["_meta"]["execution_us"];
-                    if let (Some(a), Some(b)) = (span[0].as_u64(), span[1].as_u64()) {
-                        eprintln!("browser_execution_us {a} {b}");
-                    }
-                }
-                Ok(browser_result(&v, vision))
-            }
-            Err(e) => {
-                let mut guard = slot.lock().await;
-                if guard.as_ref().is_some_and(|c| Arc::ptr_eq(&c.replies, &replies)) {
-                    *guard = None;
-                }
-                Err(e)
+        let v = browser_rpc(&slot, spec, params, timeout).await?;
+        if std::env::var_os("BIP_BROWSER_TIMING").is_some() {
+            let span = &v["result"]["_meta"]["execution_us"];
+            if let (Some(a), Some(b)) = (span[0].as_u64(), span[1].as_u64()) {
+                eprintln!("browser_execution_us {a} {b}");
             }
         }
+        Ok(browser_result(&v, vision))
     }
 
     /// Drops any idle stealth stdio child process for an agent (called when idle or resetting).
@@ -946,6 +962,36 @@ mod tests {
         assert_eq!(first.wait(timeout).await.unwrap()["result"], "a");
         assert_eq!(second.wait(timeout).await.unwrap()["result"], "b");
         assert!(third.wait(timeout).await.unwrap_err().contains("exited"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn navigation_timeout_cancels_only_its_request() {
+        // The server holds request 2 until it receives the cancellation for request 3.
+        let script = r#"read -r init
+echo '{"id":1,"result":{}}'
+read -r initialized
+read -r sibling
+read -r slow
+read -r cancel
+case "$cancel" in *'notifications/cancelled'*'"requestId":3'*) echo '{"id":2,"result":"ready"}';; esac"#;
+        let spec = McpServerSpec {
+            name: "stealth".into(),
+            command: Some("sh".into()),
+            args: vec!["-c".into(), script.into()],
+            url: None,
+            headers: Default::default(),
+            env: Default::default(),
+            timeout_secs: 1,
+            call_context: false,
+            untrusted: false,
+        };
+        let mut client = LazyStdioClient::spawn(&spec).await.unwrap();
+        let other = client.begin("tools/call", json!({"tab":"other"})).await.unwrap();
+        let slot = AsyncMutex::new(Some(client));
+        let result = browser_rpc(&slot, &spec, json!({"tab":"slow"}), Duration::from_millis(25)).await;
+        assert!(result.unwrap_err().contains("timeout"));
+        assert_eq!(other.wait(Duration::from_secs(3)).await.unwrap()["result"], "ready");
     }
 
     #[test]
