@@ -60,6 +60,14 @@ WebGL remains available on supported drivers. To restore Chrome's original setti
 `software_compositing = false` under `[browser]` and restart the bridge. The change takes effect when the
 browser container next starts. A running browser keeps its session.
 
+Also by default (`lean_start`), Chrome opens on an empty page rather than on its « New tab » page, whose Google bar
+loads in two more processes at each start (about 34 MB and 1.5 s of CPU on a small server, just as the agent loads
+its first page). And a task's own browser starts with what Chrome downloads into a new profile, taken from its
+agent's: the Safe Browsing lists, the revoked certificates' list, the dictionary, the default extensions (about
+18 MB per task otherwise). Sites read nothing different. To get Chrome's own start page and new task profiles back,
+set `lean_start = false` under `[browser]` and restart the bridge. The change takes effect when the browser container
+next starts, and at the next task.
+
 ## Staying up to date
 
 Chrome gets security fixes every week or two, and an image keeps the Chrome it was built with. So each install that

@@ -42,7 +42,7 @@ BRIDGE_ARGS = ("--start-maximized;--no-first-run;--no-default-browser-check;--di
                "--accept-lang=fr-FR,fr;--force-webrtc-ip-handling-policy=disable_non_proxied_udp;"
                "--disable-features=IsolateOrigins,site-per-process,OptimizationGuideModelDownloading,"
                "OptimizationHintsFetching,OptimizationTargetPrediction,OptimizationHints;"
-               "--disable-gpu-compositing")
+               "--disable-gpu-compositing;about:blank")
 
 
 class Server:
@@ -135,6 +135,7 @@ def test_the_agent_keeps_its_site_when_its_first_tab_is_closed(bridges, fakes, b
     main = [line.split() for line in out.splitlines() if "--type=" not in line]
     assert len(main) == 1, out
     assert main[0].count("--disable-gpu-compositing") == 1 and "--disable-gpu" not in main[0]
+    assert main[0].count("about:blank") == 1   # the bridge's start page (`lean_start`), through the agent's own start
     switches = [a for a in main[0] if a.startswith("--disable-features=")]
     assert switches and {"WebUIOmniboxPopup", "WebUIOmniboxAimPopup", "OptimizationHints", "IsolateOrigins"} <= set(
         switches[-1].split("=", 1)[1].split(",")), switches

@@ -37,7 +37,7 @@ BRIDGE_ARGS = ("--start-maximized;--no-first-run;--no-default-browser-check;--di
                "--accept-lang=fr-FR,fr;--force-webrtc-ip-handling-policy=disable_non_proxied_udp;"
                "--disable-features=IsolateOrigins,site-per-process,OptimizationGuideModelDownloading,"
                "OptimizationHintsFetching,OptimizationTargetPrediction,OptimizationHints;"
-               "--disable-gpu-compositing")
+               "--disable-gpu-compositing;about:blank")
 
 
 def read(name: str) -> str:
@@ -278,6 +278,10 @@ def test_the_persons_chrome_starts_without_the_popup_page(tmp_path):
                                    "OptimizationHintsFetching", "OptimizationTargetPrediction", "OptimizationHints",
                                    "WebUIOmniboxPopup", "WebUIOmniboxAimPopup"]]
     assert "--start-maximized" in args and "--accept-lang=fr-FR,fr" in args and "--no-sandbox" in args
+    # the bridge's start page (`lean_start`, 15/12): the one argument that is no switch, given to Chrome once
+    assert [a for a in args if not a.startswith("--")] == ["about:blank"]
+    assert [a for a in launched_with(tmp_path, browser_args=BRIDGE_ARGS.replace(";about:blank", ""))
+            if not a.startswith("--")] == [], "without it Chrome opens its own page, as before"
 
 
 def test_the_agents_chrome_starts_without_the_popup_page(tmp_path):
@@ -420,6 +424,9 @@ def no_popup_page(container: str, started: str) -> None:
     assert {"WebUIOmniboxPopup", "WebUIOmniboxAimPopup", "OptimizationHints", "IsolateOrigins"} <= last, (
         started, switches)
     assert not [t for t in chrome_targets(container) if ".top-chrome" in t["url"]], started
+    # `lean_start`: one empty tab, not Google's « Nouvel onglet » (its bar is two more processes at each start)
+    assert command.count("about:blank") == 1, started
+    assert [t["url"] for t in chrome_targets(container)] == ["about:blank"], started
 
 
 @needs_image

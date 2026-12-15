@@ -64,6 +64,14 @@ WebGL reste disponible si le pilote le permet. Pour retrouver les réglages init
 `software_compositing = false` dans `[browser]` puis redémarre le pont. Le changement prend effet au prochain
 démarrage du conteneur du navigateur. Les sessions en cours continuent.
 
+Par défaut aussi (`lean_start`), Chrome s’ouvre sur une page vide plutôt que sur « Nouvel onglet », dont la barre
+Google se charge dans deux processus de plus à chaque démarrage (environ 34 Mo et 1,5 s de processeur sur un petit
+serveur, au moment où l’agent charge sa première page). Et le navigateur d’une tâche démarre avec ce que Chrome
+télécharge dans un profil neuf, repris du profil de son agent : listes Safe Browsing, liste des certificats révoqués,
+dictionnaire, extensions par défaut (environ 18 Mo par tâche sinon). Les sites ne lisent rien de différent. Pour
+retrouver la page de démarrage de Chrome et des profils de tâche neufs, indique `lean_start = false` dans `[browser]`
+puis redémarre le pont. Le changement prend effet au prochain démarrage du conteneur, et à la prochaine tâche.
+
 ## Rester à jour
 
 Chrome reçoit des correctifs de sécurité toutes les une ou deux semaines, et une image garde le Chrome avec lequel elle
