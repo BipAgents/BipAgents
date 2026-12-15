@@ -579,6 +579,10 @@ def cloud_install(args, runner: hermes.Runner, machine: Machine) -> int:
         except migrations.NotYet as exc:
             say(ui.fail(str(exc)))
             return 1
+        PROGRESS(total, total, "Ready", done=True)
+        elapsed = int(time.monotonic() - STARTED)
+        say(f"  ({time.strftime('%H:%M:%S')}, installed in {elapsed // 60} min {elapsed % 60:02d} s)")
+        say(ui.finale("It's ready: the app pairs itself with this server."))
     return status
 
 
@@ -965,8 +969,16 @@ def checks_and_end(
                 if answers and bot_chat:
                     httpx.post(f"{url}/api/sessions", json={"title": "Bot Chat"},
                                headers={"Authorization": f"Bearer {agent.key}"}, timeout=10)
-            wait_for(f"http://127.0.0.1:{inst.ports.bridge}/health")
-            if not search_ok:
+            bridge_ok = wait_for(f"http://127.0.0.1:{inst.ports.bridge}/health")
+            if inst.cloud and not bridge_ok:
+                say(ui.fail("The bridge did not answer the installation check."))
+                failed = True
+            if not search_ok and inst.cloud:
+                # The working Hermes place can be claimed. The switch itself checks shared
+                # search again and stays pending until the server has repaired it.
+                say(ui.note(f"Shared search unavailable ({search_error or 'see logs'}). "
+                            "Keeping Hermes until the server verifies search."))
+            elif not search_ok:
                 say(ui.fail(f"Local web search did not start ({search_error or 'see logs'})."))
                 failed = True
     if inst.cloud:
@@ -983,11 +995,6 @@ def checks_and_end(
         say(ui.fail("Installation incomplete: fix the check(s) above and run this installer again."))
         return 1
     if inst.cloud:
-        if PROGRESS is not None:
-            PROGRESS(total, total, "Ready", done=True)
-        elapsed = int(time.monotonic() - STARTED)
-        say(f"  ({time.strftime('%H:%M:%S')}, installed in {elapsed // 60} min {elapsed % 60:02d} s)")
-        say(ui.finale("It's ready: the app pairs itself with this server."))
         return 0
     if args.no_tailscale:
         say(ui.finale("It's ready, on this machine only."))

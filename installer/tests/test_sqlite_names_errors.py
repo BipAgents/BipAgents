@@ -1,5 +1,5 @@
 """A database's name and a refused copy (review of 058120f58, points 1, 3 and 5; fictional data only): any name is
-the database's own (`%`, `#`, `?`, a space, accents; a relative path), and a database that can't be copied whole
+the database's own (`%`, `#`, `?`, a space, accents; a relative path), and a locked database
 stops `bipagents export`, `bipagents send` and the backup before an update of Hermes with a sentence, the earlier
 file as it was, the database named in the person's terminal only."""
 import os
@@ -134,61 +134,49 @@ def test_an_export_carries_the_database_of_that_name(install, tmp_path):
     assert rows(exported(out, "test-only", PRIVATE, tmp_path / "member.db")) == ["first"]
 
 
-@pytest.mark.parametrize("state", [moving.LOCKED, moving.UNREADABLE])
-def test_a_refused_copy_says_which_database_only_where_asked(install, tmp_path, state):
+def test_a_refused_copy_says_which_database_only_where_asked(install, tmp_path):
     inv = moving.read_inventory(install.config, install.home)
     out = tmp_path / "out.bipagents"
     moving.export(inv, out, "test-only", install.machine)
     before = out.read_bytes()
-    holder = None
-    if state == moving.LOCKED:
-        holder = lock(install.db)
-    else:
-        damaged(install.db)
+    holder = lock(install.db)
     try:
         with pytest.raises(moving.SqliteCopyError, match="consistent SQLite") as refused:
             moving.export(inv, out, "test-only", install.machine)
     finally:
-        if holder is not None:
-            holder.close()
+        holder.close()
     exc = refused.value
     assert isinstance(exc, moving.SealedError)   # every caller that caught the refusal still does
-    assert (exc.path, exc.state) == (install.db, state)
-    assert exc.code == ("sqlite_locked" if state == moving.LOCKED else "sqlite_unreadable")
+    assert (exc.path, exc.state) == (install.db, moving.LOCKED)
+    assert exc.code == "sqlite_locked"
     for public in (str(exc), repr(exc), exc.code, exc.told(named=False), exc.detail(named=False)):
         assert "journal" not in public and str(install.home) not in public and "léa" not in public
-    assert str(install.db) in exc.told() and ("keeps it locked" in exc.told()) == (state == moving.LOCKED)
+    assert str(install.db) in exc.told() and "keeps it locked" in exc.told()
     assert out.read_bytes() == before
     assert not list(tmp_path.glob("*.part")) and not list(tmp_path.glob(".bip-export-*"))
 
 
-@pytest.mark.parametrize("state", [moving.LOCKED, moving.UNREADABLE])
-def test_bipagents_export_refuses_with_a_sentence_and_keeps_the_earlier_file(install, tmp_path, capsys, state):
+def test_bipagents_export_refuses_with_a_sentence_and_keeps_the_earlier_file(install, tmp_path, capsys):
     out, phrase = tmp_path / "sortie" / "out.bipagents", tmp_path / "phrase"
     phrase.write_text("test-only\n")
     argv = ["-o", str(out), "--passphrase-file", str(phrase), "--config", str(install.config)]
     assert moving.export_main(argv) == 0
     before = out.read_bytes()
     capsys.readouterr()
-    holder = None
-    if state == moving.LOCKED:
-        holder = lock(install.db)
-    else:
-        damaged(install.db)
+    holder = lock(install.db)
     try:
         assert moving.export_main(argv) == 1   # said, not a trace
     finally:
-        if holder is not None:
-            holder.close()
+        holder.close()
     said = capsys.readouterr()
     assert str(install.db) in said.out and "as it was before" in said.out and "Traceback" not in said.out + said.err
-    assert ("keeps it locked" in said.out) == (state == moving.LOCKED)
+    assert "keeps it locked" in said.out
     assert "test-only" not in said.out   # no passphrase shown for an export that wasn't made
     assert out.read_bytes() == before
     assert sorted(p.name for p in out.parent.iterdir()) == ["out.bipagents"]
-    if state == moving.LOCKED:   # let go: the same command goes through, with what was written meanwhile
-        assert moving.export_main(argv) == 0
-        assert rows(exported(out, "test-only", PRIVATE, tmp_path / "member.db")) == ["first", "written while locked"]
+    # Once released, the same command goes through with what was written meanwhile.
+    assert moving.export_main(argv) == 0
+    assert rows(exported(out, "test-only", PRIVATE, tmp_path / "member.db")) == ["first", "written while locked"]
 
 
 def test_bipagents_export_without_an_earlier_file_leaves_none(install, tmp_path, capsys):
@@ -282,27 +270,21 @@ def update_hermes(hermes_alone, monkeypatch, args):
     return code, touched, drain
 
 
-@pytest.mark.parametrize("state", [moving.LOCKED, moving.UNREADABLE])
-def test_an_update_by_itself_stops_at_the_backup_with_a_reason_and_no_name(hermes_alone, monkeypatch, capsys, state):
+def test_an_update_by_itself_stops_at_the_backup_with_a_reason_and_no_name(hermes_alone, monkeypatch, capsys):
     settings = (hermes_alone.hh / "config.yaml").read_bytes()
-    holder = None
-    if state == moving.LOCKED:
-        holder = lock(hermes_alone.db)
-    else:
-        damaged(hermes_alone.db)
+    holder = lock(hermes_alone.db)
     args = SimpleNamespace(yes=True, auto=True, failed_reason="update")
     try:
         code, touched, drain = update_hermes(hermes_alone, monkeypatch, args)
     finally:
-        if holder is not None:
-            holder.close()
+        holder.close()
     assert code == 1
-    assert args.failed_reason == ("backup_sqlite_locked" if state == moving.LOCKED else "backup_sqlite_unreadable")
+    assert args.failed_reason == "backup_sqlite_locked"
     assert touched == [] and drain.calls == []   # no agent stopped, nothing to put back
     said = capsys.readouterr()
     assert "journal intime" not in said.out + said.err and "workspace" not in said.out + said.err
     assert "The update didn't go through" in said.out and "Nothing was changed." in said.out
-    assert ("keeps it locked" in said.out) == (state == moving.LOCKED) and "Traceback" not in said.out + said.err
+    assert "keeps it locked" in said.out and "Traceback" not in said.out + said.err
     assert not Path(hermes_alone.plan.backup).exists()   # no half-made archive left
     assert (hermes_alone.earlier / tb.DATA).read_bytes() == b"an earlier update's backup"
     assert (hermes_alone.hh / "config.yaml").read_bytes() == settings
@@ -340,3 +322,31 @@ def test_the_backup_goes_through_once_the_database_is_let_go(hermes_alone):
         copy = hermes_alone.home / "member.db"
         copy.write_bytes(tar.extractfile(member).read())
     assert rows(copy) == ["first", "written while locked"]
+
+
+def test_unreadable_header_does_not_stop_the_hermes_update_backup(hermes_alone):
+    import tarfile
+    from bipinstall import hermes
+    damaged(hermes_alone.db)
+    journal = tb.back_up(hermes_alone.plan, None, hermes_alone.home / ".config/bipagents/existing-hermes.json",
+                         hermes.Runner(dry=True))
+    assert journal["step"] == "backed-up"
+    with tarfile.open(Path(hermes_alone.plan.backup) / tb.DATA) as tar:
+        member = next(m for m in tar if m.name.endswith("/" + PRIVATE))
+        assert tar.extractfile(member).read() == hermes_alone.db.read_bytes()
+
+
+def test_long_lock_does_not_stop_exports_forever(install, tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("LC_ALL", "fr_FR.UTF-8")
+    inv = moving.read_inventory(install.config, install.home)
+    out = tmp_path / "out.bipagents"
+    with closing(lock(install.db)):
+        with pytest.raises(moving.SqliteCopyError):
+            moving.export(inv, out, "test-only", install.machine)
+        marker = install.home / ".local/state/bipagents/export-sqlite.locked"
+        os.utime(marker, (1, 1))
+        moving.export(inv, out, "test-only", install.machine)
+        assert exported(out, "test-only", PRIVATE, tmp_path / "raw").read_bytes() == install.db.read_bytes()
+        assert "Export peut-être incomplet. Relance l’export." in capsys.readouterr().out
+    moving.export(inv, out, "test-only", install.machine)
+    assert not marker.exists()

@@ -14,6 +14,9 @@ set -euo pipefail
 # Wrap entire script in a function so bash parses it completely BEFORE `git checkout` / `git pull`
 # can overwrite `install.sh` on disk, and always `exec` Python at the end so its exit code propagates verbatim.
 _bipagents_install_main() {
+# Desktop accounts often inherit 0002. Keep any stricter mask, but never
+# create group-writable install files (including uv's parent directories).
+umask go-w
 # Retired option. Return before fetching code, switching channels or setting up uv.
 if [ "${1:-}" = update ]; then
   for arg in "$@"; do

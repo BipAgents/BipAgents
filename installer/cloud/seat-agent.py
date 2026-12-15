@@ -1080,6 +1080,8 @@ def health():
                               "asleep": home_stat(entry.pw_dir, ASLEEP) is not None,
                               "version": version(entry.pw_dir), "backup": last_backup(user),
                               "locked": locked(entry.pw_dir)}
+        if home_json(entry.pw_dir, BACKUP_STATE).get("sqlite_raw") is True:
+            seats[str(number)]["backup_warning"] = "sqlite_locked"
         if engine == "rust":
             seats[str(number)]["engine"] = "rust"
             seats[str(number)]["engine_ok"] = bool(engine_ok)

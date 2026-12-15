@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import subprocess
 import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -387,8 +388,11 @@ def test_with_restic_backups_follow_the_changes_and_keep_the_last_two_hours(tmp_
     # What restic got is the new message.
     out = tmp_path / "restored"
     subprocess.run(["restic", "restore", "latest", "--target", str(out)], env=env, check=True, capture_output=True)
-    copy = out / str(home / backup.STAGE / "sqlite" / str(home / ".hermes" / "state.db").lstrip("/")).lstrip("/")
-    assert [r[0] for r in sqlite3.connect(copy).execute("SELECT text FROM messages")] == ["bonjour", "au revoir"]
+    copy = out / str(backup.sqlite_path(home / ".hermes" / "state.db", home / backup.STAGE)).lstrip("/")
+    # Restic repeats the absolute source path under out, which can exceed SQLite's limit.
+    copy = copy.replace(tmp_path / "restored.db")
+    with closing(sqlite3.connect(copy)) as restored:
+        assert [r[0] for r in restored.execute("SELECT text FROM messages")] == ["bonjour", "au revoir"]
     # Nothing more: no third backup; a day later the safety one, and the history thinned (the last two hours kept,
     # then one an hour: the two of the same hour a day ago become one).
     assert backup.check(home, now=T + 15 * MIN, server=lock)["backup"] is False
@@ -494,9 +498,8 @@ def test_a_running_browser_s_databases_are_tried_once_then_go_as_they_are(tmp_pa
         assert took < 2, took
         for name in ("Default/Cookies", "Default/History", "Default/Web Data"):
             assert str(vie / name) in listed                                # the live files, as they are
-        copies = stage / "sqlite"
-        assert str(copies / str(closed).lstrip("/")) in listed              # the closed browser's: its copy
-        assert str(copies / str(home / ".hermes" / "state.db").lstrip("/")) in listed
+        assert str(backup.sqlite_path(closed, stage)) in listed              # the closed browser's: its copy
+        assert str(backup.sqlite_path(home / ".hermes" / "state.db", stage)) in listed
         assert not list(stage.rglob("*.part"))
     finally:
         for holder in holders:

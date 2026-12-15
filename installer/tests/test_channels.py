@@ -57,7 +57,7 @@ class World:
         bin_ = tmp / "bin"
         bin_.mkdir()
         self.calls = tmp / "calls.txt"
-        python = f'#!/bin/sh\necho "$@" >> {self.calls}\n'
+        python = f'#!/bin/sh\numask > "$HOME/installer-mask"\necho "$@" >> {self.calls}\n'
         (bin_ / "uv").write_text('#!/bin/sh\nif [ "$1" = venv ]; then for a; do last="$a"; done; '
                                  f'mkdir -p "$last/bin"; printf %s \'{python}\' > "$last/bin/python"; '
                                  'chmod +x "$last/bin/python"; fi\n')
@@ -179,3 +179,23 @@ def test_a_developers_clone_follows_what_it_follows(world):
     assert done.returncode == 0, done.stderr
     assert git(private, "config", "--get-all", "remote.origin.fetch") == fetch
     assert git(private, "config", "remote.origin.url") == f"file://{world.old}"
+
+@pytest.mark.parametrize("mask, expected", [(0o002, 0o022), (0o077, 0o077)])
+def test_local_install_keeps_a_safe_mask_for_the_cold_inventory(world, mask, expected):
+    import test_migration_inventory as layout
+
+    done = subprocess.run(["bash", str(REPO / "install.sh")], umask=mask,
+                          env={**world.env, "BIPAGENTS_REPO": NEW}, capture_output=True,
+                          text=True, stdin=subprocess.DEVNULL, timeout=120)
+    assert done.returncode == 0, done.stderr
+    inherited = int((world.tmp / "installer-mask").read_text(), 8)
+    assert inherited == expected
+    # Build the same cold 1.2 layout under the mask actually inherited by Python.
+    case = layout.InventoryTests()
+    previous = os.umask(inherited)
+    try:
+        case.setUp()
+        case.observe("managed")
+    finally:
+        os.umask(previous)
+        case.doCleanups()

@@ -189,7 +189,8 @@ def test_render_config_lua_enforces_loopback_and_zero_logging():
         search.render_config_lua(host="0.0.0.0")
 
 
-def test_ensure_local_search_offer_server_system_service_and_second_place_reuse(tmp_path):
+@pytest.mark.parametrize("offer", [False, True])
+def test_ensure_local_search_offer_server_system_service_and_second_place_reuse(tmp_path, monkeypatch, offer):
     """Case 1: root installs 1 server-wide SearXNG; a second place on the same server reuses it without duplicating."""
     sys_unit = tmp_path / "etc" / "systemd" / "system" / search.SERVICE_NAME
     sys_dir = tmp_path / "etc" / "bipagents" / "search"
@@ -203,6 +204,7 @@ def test_ensure_local_search_offer_server_system_service_and_second_place_reuse(
             return subprocess.CompletedProcess(argv, 0, _loaded_search(sys_unit), "")
         return subprocess.CompletedProcess(argv, 0, "crun\n", "")
 
+    monkeypatch.setattr("bipinstall.shared_hermes.offer_server", lambda: offer)
     # 1. Root installs the single server-wide SearXNG unit
     res_root = search.ensure_local_search(
         tmp_path,
@@ -217,6 +219,10 @@ def test_ensure_local_search_offer_server_system_service_and_second_place_reuse(
         say=lambda _: None,
     )
     assert res_root["status"] == "updated"
+    rules = [c for c in cmds if c[0] == "ufw"]
+    assert rules == ([["ufw", "route", "allow", "in", "on", "podman0", "proto", proto,
+                       "from", "10.88.0.0/16", "to", "any", "port", ports]
+                      for proto, ports in (("udp", "53"), ("tcp", "53,443"))] if offer else [])
     assert sys_unit.is_file()
     assert "WantedBy=multi-user.target" in sys_unit.read_text(encoding="utf-8")
     assert any(c == ["systemctl", "enable", "--now", search.SERVICE_NAME] for c in cmds)
