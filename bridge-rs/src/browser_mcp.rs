@@ -4624,7 +4624,8 @@ impl Proxy {
             open.push("sh".to_string());
             open.push("-c".to_string());
             open.push(format!(
-                "i=0; while [ ! -e /tmp/.X11-unix/X99 ] && [ \"$i\" -lt 250 ]; do sleep 0.03; i=$((i+1)); done; exec {}",
+                "i=0; while [ ! -e /tmp/.X11-unix/X99 ] && [ \"$i\" -lt 250 ]; do sleep 0.03; i=$((i+1)); done; \
+                 pgrep -f -- \"--remote-debugging-port=\" >/dev/null 2>&1 && exit 0; exec {}",
                 crate::browsers::OPEN_BROWSER
             ));
             let launch_deadline = started + patience.min(10.0);
@@ -4747,10 +4748,14 @@ impl Proxy {
             "document.readyState + ':' + (document.body ? document.body.innerText.trim().length : 0) + ':1'"
         };
         let expr = format!(
-            "({expr}) + ':' + (document.querySelector('main[aria-busy=true], [role=main][aria-busy=true], \
-             [role=listbox][aria-busy=true], [role=progressbar]:not([aria-hidden=true])')?.getClientRects().length || 0) + ':' + \
+            "({expr}) + ':' + ((document.querySelector('main[aria-busy=true], [role=main][aria-busy=true], \
+             [role=listbox][aria-busy=true], [role=progressbar]:not([aria-hidden=true]), \
+             main [class*=skeleton], main [class*=spinner], [role=main] [class*=skeleton]')?.getClientRects().length || 0) \
+             + (/main content is loading|chargement en cours|loading\\.\\.\\./i.test((document.querySelector('main,[role=main]')||document.body)?.innerText?.slice(0,800)||'') ? 1 : 0)) + ':' + \
              (() => {{const root=document.querySelector('main,[role=main]')||document.body; \
              if(!root || root.querySelector('input:not([type=hidden]):not([disabled]),textarea,select,[role=combobox]'))return 0; \
+             const realBtns=[...root.querySelectorAll('button,[role=button],a[href]')].filter(e=>e.getClientRects().length && !/^(fallback|loading|chargement)?$/i.test((e.innerText||e.getAttribute('aria-label')||'').trim())).length; \
+             if(realBtns===0 && [...root.querySelectorAll('button')].some(b=>/^fallback$/i.test((b.innerText||'').trim())))return 1; \
              return Number([...root.querySelectorAll('div:empty,section:empty,form:empty')].slice(0,100).some(e=>{{ \
                 const r=e.getBoundingClientRect();return r.width>240 && r.height>70 && r.top<innerHeight && r.bottom>0; \
              }}));}})() + ':' + \
@@ -4758,7 +4763,6 @@ impl Proxy {
         );
         let mut previous_sig: Option<(usize, usize)> = None;
         let mut changed_at = None;
-        let nav_cap = SETTLE_SECONDS.min(3.5);
         let click_cap = 1.2_f64;
         loop {
             if let Ok(tree) = cdp.call("Page.getFrameTree", json!({}), Some(session)).await {
@@ -4800,9 +4804,17 @@ impl Proxy {
             let dom_calm = changed_at.is_none_or(|t| elapsed - t >= 0.09);
             let quiet = !busy && !cdp.loading() && dom_calm;
             if saw_nav {
-                // Navigation or navigating click: accept interactive once requests calm and any empty mount finishes.
-                if (quiet || elapsed >= 1.5) && (!empty_panel || elapsed >= 3.2) && ready && (changed || elapsed >= 0.20)
-                {
+                // Navigation or navigating click: exit promptly when quiet and hydrated, or wait up to 4.8 s
+                // while an SPA fetch/skeleton is actively hydrating so the model gets real controls on Call 1.
+                let nav_cap = if busy || empty_panel || cdp.loading() {
+                    SETTLE_SECONDS.min(4.8)
+                } else {
+                    SETTLE_SECONDS.min(3.5)
+                };
+                if quiet && (!empty_panel || elapsed >= 4.2) && ready && (changed || elapsed >= 0.20) {
+                    break;
+                }
+                if !busy && !empty_panel && elapsed >= 2.2 && ready {
                     break;
                 }
                 if elapsed >= nav_cap {
@@ -4942,7 +4954,7 @@ impl Proxy {
               }} \
               el.scrollIntoView({{block: 'center', inline: 'center', behavior: 'instant'}}); \
               globalThis.__bipTarget = new WeakRef(el); const r = el.getBoundingClientRect(); \
-              if (r.width <= 0 || r.height <= 0) return JSON.stringify({{found: false}}); \
+              if (r.width <= 0 || r.height <= 0) return JSON.stringify({{found: false, absent: true}}); \
               const words = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().slice(0, 120); \
               return JSON.stringify({{found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, tag: el.tagName, terms, send, \
                 payment: finalPayment(el), hidden: document.hidden, words, url: location.href}}); \

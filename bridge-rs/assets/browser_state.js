@@ -83,11 +83,13 @@
     }
     labels.set(name,1+(labels.get(name)||0));
     const secondary = !!e.closest('header,footer,nav,[role=navigation]');
+    const cta = /^(?:continuer|continue|choisir|choose|s[eé]lectionner|select|r[eé]server|book|ajouter(?:\s+au\s+panier)?|add\s+to\s+(?:cart|bag|basket)|acheter|buy|voir(?:\s+l['’]offre)?|suivant|next|valider|confirm|weiter|ausw[aä]hlen|buchen|elegir|seleccionar|reservar|kiezen|doorgaan)$/i;
     const score = option ? (e.disabled ? 5 : 0) :
       field ? 1 :
       secondary ? 5 :
+      context && cta.test(name) ? 1.2 :
       context && money.test(name) ? 1.5 :
-      context ? 2 :
+      context ? 2.5 :
       e.tagName==='A' ? 4 : 3;
     rows.push({e,name,field,option,context,secondary,score});
     if (rows.length >= 350) break;
