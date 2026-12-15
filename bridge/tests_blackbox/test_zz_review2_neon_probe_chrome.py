@@ -62,6 +62,18 @@ def test_r2_pick_option_button_inside_a_form_is_refused(devtools_browser):
     assert _stays(b, "/pick.html", said), (said, b.page("location.href"))
 
 
+def test_r2_pick_option_li_around_a_submit_button_is_refused(devtools_browser):
+    b = devtools_browser
+    _form(b, "pick2.html",
+          '<input id="city" name="city" role="combobox" aria-controls="lst">'
+          '<ul id="lst" role="listbox" style="list-style:none;padding:0">'
+          '<li role="option" style="display:block"><button style="display:block;width:100%">Lyon Part-Dieu</button></li></ul>')
+    b.page("document.getElementById('f').onsubmit = () => { window.sent = true; return false }; window.sent = false")
+    said = b.tool("click_element", actions=[{"action": "pick", "selector": "#city", "text_match": "Lyon Part-Dieu"}])
+    assert "Not sent to localhost: it carries a secret (API key)." in said, said
+    assert b.page("window.sent") is False
+
+
 def test_r2_enter_in_a_batch_is_refused(devtools_browser):
     b = devtools_browser
     _form(b, "enter.html", '<input id="other" name="other">')

@@ -1830,8 +1830,8 @@ const own = [...e.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textC
 const named = [...(e.attributes || [])].some((a) => String(a.value).toLowerCase().includes(t)); \
 if (!own.includes(t) && !named) continue; if (finalPayment(e) && e.getClientRects().length && \
 [e.innerText, e.getAttribute('aria-label'), e.value, e.alt].some(s => s && s.toLowerCase().includes(t))) payment = true; \
-const ctl = e.closest ? e.closest('button, input') : null; if (!ctl || !ctl.form) continue; \
-const tp = (ctl.getAttribute('type') || (ctl.tagName === 'BUTTON' ? 'submit' : 'text')).toLowerCase(); \
+const ctl = sendControl(e); if (!ctl || !ctl.form) continue; \
+const tp = ctl.type; \
 if (tp !== 'submit' && tp !== 'image') continue; \
 const h = sendHost(ctl.form, ctl); if (h && !hosts.includes(h)) hosts.push(h); }} \
 return JSON.stringify({{hosts: hosts, payment}}); }})()"
@@ -1868,8 +1868,8 @@ for (let n = 0; el && (el.tagName === 'IFRAME' || el.tagName === 'FRAME') && n <
 if (!d) break; let a = d.activeElement; while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement; \
 if (!a || a === d.body || a === d.documentElement) break; el = a; }} \
 if (!el) return JSON.stringify({{found: false, url: location.href, ref: document.referrer}}); \
-const ctl = el.closest ? el.closest('button, input') : null; let send = '', enter = ''; \
-if (ctl && ctl.form) {{ const tp = (ctl.getAttribute('type') || (ctl.tagName === 'BUTTON' ? 'submit' : 'text')).toLowerCase(); \
+const ctl = sendControl(el); let send = '', enter = ''; \
+if (ctl && ctl.form) {{ const tp = ctl.type; \
 if (tp === 'submit' || tp === 'image') send = sendHost(ctl.form, ctl); \
 else if (ctl.tagName === 'INPUT' && !['button', 'reset', 'checkbox', 'radio', 'file', 'hidden', 'range', 'color'].includes(tp)) enter = sendHost(ctl.form, null); }} \
 const holder = el.tagName === 'LABEL' ? el : (el.closest && el.closest('label')); \
@@ -1995,7 +1995,19 @@ const sendFree = (i, v) => (i.tagName === 'INPUT' && sendVT.some((x) => x.o === 
     )
 }
 
-const SEND_JS: &str = "const sendTo = (f, b) => { if (!f) return ''; const d = f.ownerDocument; \
+/// Re-evaluate the same native control checks after hover. A locator may name a container,
+/// a label or an icon, and the submitter's form and destination may have changed.
+const CLICK_GUARD_JS: &str = r"
+const clickInfo = el => {
+    const ctl = sendControl(el);
+    const terms = ctl?.type === 'checkbox' && !ctl.checked ? label(ctl) : '';
+    const send = ctl?.form && (ctl.type === 'submit' || ctl.type === 'image') ? sendHost(ctl.form, ctl) : '';
+    return {terms, send, payment: finalPayment(el) || (ctl && finalPayment(ctl))};
+};
+";
+
+const SEND_JS: &str = "const sendControl = el => el.closest?.('button, input') || (!el.closest?.('a[href]') && el.closest?.('label')?.control); \
+const sendTo = (f, b) => { if (!f) return ''; const d = f.ownerDocument; \
 const a = (b && b.getAttribute && b.getAttribute('formaction')) || f.getAttribute('action') || ''; \
 try { const u = new URL(a || d.location.href, d.baseURI); return (u.protocol === 'http:' || u.protocol === 'https:') ? u.hostname : (d.location.hostname || ''); } \
 catch (x) { return d.location.hostname || ''; } }; \
@@ -4908,6 +4920,24 @@ impl Proxy {
         shot.get("data").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
     }
 
+    fn check_click(&self, info: &Value) -> Result<(), String> {
+        if info["payment"] == true {
+            return Err(PAYMENT_REFUSED.into());
+        }
+        let (Some(terms), Some(send)) = (info["terms"].as_str(), info["send"].as_str()) else {
+            return Err(MOVED_OR_COVERED.into());
+        };
+        if terms_box(terms) {
+            return Err(TERMS_REFUSED.into());
+        }
+        if !send.is_empty() {
+            if let Some(text) = self.first_refused(&[send.to_string()]) {
+                return Err(text);
+            }
+        }
+        Ok(())
+    }
+
     /// Find a clickable element by selector (with href pathname fallback) and/or visible text_match (scoring across
     /// innerText, value, aria-label, title, and child img alt so truncated product cards match!), check element-level
     /// safety guards (terms checkbox, form-send host approval) BEFORE clicking, scroll into view, and dispatch a
@@ -4925,7 +4955,7 @@ impl Proxy {
         let txt_json = serde_json::to_string(text_match.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
         let send = send_js(&self.vault_typed_now());
         let locate = format!(
-            "(() => {{ {LABEL_JS}{send}\
+            "(() => {{ {LABEL_JS}{send}{CLICK_GUARD_JS}\
               const sel = {sel_json}.trim(); const txt = {txt_json}.trim(); \
               const norm = s => (s || '').replace(/\\s+/g, ' ').trim(); \
               const vis = e => {{ if (!e?.getClientRects?.().length || e.closest('[inert],[aria-hidden=true]')) return false; \
@@ -4991,22 +5021,13 @@ impl Proxy {
                 }} \
               }} \
               if (!el) return JSON.stringify({{found: false, absent:true}}); \
-              const holder = el.tagName === 'LABEL' ? el : (el.closest && el.closest('label')); \
-              const tgt = (el.tagName !== 'INPUT' && !(el.closest && el.closest('a, button')) && holder && holder.control) ? holder.control : el; \
-              const tp = ((tgt.getAttribute && tgt.getAttribute('type')) || '').toLowerCase(); \
-              const terms = (tgt.tagName === 'INPUT' && tp === 'checkbox' && !tgt.checked) ? label(tgt) : ''; \
-              const ctl = el.closest ? el.closest('button, input') : null; \
-              let send = ''; \
-              if (ctl && ctl.form) {{ \
-                const ctp = (ctl.getAttribute('type') || (ctl.tagName === 'BUTTON' ? 'submit' : 'text')).toLowerCase(); \
-                if (ctp === 'submit' || ctp === 'image') send = sendHost(ctl.form, ctl); \
-              }} \
+              const {{terms, send, payment}} = clickInfo(el); \
               el.scrollIntoView({{block: 'center', inline: 'center', behavior: 'instant'}}); \
               globalThis.__bipTarget = new WeakRef(el); const r = el.getBoundingClientRect(); \
               if (r.width <= 0 || r.height <= 0) return JSON.stringify({{found: false, absent: true}}); \
               const words = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().slice(0, 120); \
               return JSON.stringify({{found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, tag: el.tagName, terms, send, \
-                payment: finalPayment(el), hidden: document.hidden, words, url: location.href}}); \
+                payment, hidden: document.hidden, words, url: location.href}}); \
             }})()"
         );
         // in a world of the guard's own, never the page's, whose scripts may change what its checks call (Google
@@ -5082,39 +5103,29 @@ impl Proxy {
         ctx: i64,
         info: &Value,
     ) -> Result<bool, String> {
-        if info["payment"] == true {
-            return Err(PAYMENT_REFUSED.into());
-        }
-        // Pre-click element-level security checks (Claude review #10): never tick terms or submit unapproved forms
-        let terms_lbl = info.get("terms").and_then(Value::as_str).unwrap_or("");
-        if terms_box(terms_lbl) {
-            log("cdp click: refused (site terms checkbox)");
-            return Err(TERMS_REFUSED.to_string());
-        }
-        let send_host = info.get("send").and_then(Value::as_str).unwrap_or("").to_string();
-        if !send_host.is_empty() {
-            if let Some(text) = self.first_refused(&[send_host]) {
-                return Err(text);
-            }
-        }
+        self.check_click(info)?;
         let Some(x) = info.get("x").and_then(Value::as_f64) else { return Ok(false) };
         let Some(y) = info.get("y").and_then(Value::as_f64) else { return Ok(false) };
         if cdp.move_pointer(session, x, y, info["hidden"] == true).await.is_err() {
             return Ok(false);
         }
         human_pause(HUMAN_HOVER_MIN_MS, HUMAN_HOVER_MAX_MS).await;
-        // A late overlay or a layout shift must not turn a harmless click into a different action.
+        // Resolve the actual hit in the guard's isolated world, immediately before mouse-down.
+        // Never fall back to an unchecked click when the target moved or the check failed.
+        let send = send_js(&self.vault_typed_now());
         let hit = format!(
-            "(() => {{ {PAYMENT_JS} const at = document.elementFromPoint({x}, {y}); \
+            "(() => {{ {LABEL_JS}{send}{CLICK_GUARD_JS}\
              const target = globalThis.__bipTarget?.deref(); delete globalThis.__bipTarget; \
-             if (finalPayment(at)) return 'payment'; \
-             return target && at && (target.contains(at) || at.contains(target)) ? 'ready' : 'moved'; }})()"
+             let at = document.elementFromPoint({x}, {y}); \
+             if (!at || !target) return null; \
+             const matches = target.contains(at) || at.contains(target); \
+             while (at.shadowRoot) {{ const inner = at.shadowRoot.elementFromPoint({x}, {y}); \
+               if (!inner || inner === at) break; at = inner; }} \
+             const info = clickInfo(at); \
+             return matches || info.payment ? info : null; }})()"
         );
-        match cdp.evaluate(session, ctx, &hit).await {
-            Ok(Value::String(s)) if s == "ready" => {}
-            Ok(Value::String(s)) if s == "payment" => return Err(PAYMENT_REFUSED.into()),
-            _ => return Err(MOVED_OR_COVERED.into()),
-        }
+        let actual = cdp.evaluate(session, ctx, &hit).await.map_err(|_| MOVED_OR_COVERED.to_string())?;
+        self.check_click(&actual)?;
         cdp.reset_loading();
         if cdp
             .call(
@@ -7428,7 +7439,7 @@ impl Proxy {
         let send = send_js(&self.vault_typed_now());
         // Search ONLY inside open suggestion/listbox containers bound to the input (never global dropdowns or nav links).
         let locate_opt = format!(
-            "(() => {{ {LABEL_JS}{send}\
+            "(() => {{ {LABEL_JS}{send}{CLICK_GUARD_JS}\
               const sel = {sel_json}.trim(); const want = {choice_json}.trim(); const low = want.toLowerCase(); \
               const norm = s => (s || '').replace(/\\s+/g, ' ').trim(); \
               const vis = e => {{ if (!e?.getClientRects?.().length || e.closest('[inert],[aria-hidden=true]')) return false; \
@@ -7469,21 +7480,12 @@ impl Proxy {
                 if (sc > bestScore) {{ bestScore = sc; best = e; bestLabel = first || full; }} \
               }} \
               if (!best) return JSON.stringify({{found: false, count: cand.length}}); \
-              const holder = best.tagName === 'LABEL' ? best : (best.closest && best.closest('label')); \
-              const tgt = (best.tagName !== 'INPUT' && !(best.closest && best.closest('a, button')) && holder && holder.control) ? holder.control : best; \
-              const tp = ((tgt.getAttribute && tgt.getAttribute('type')) || '').toLowerCase(); \
-              const terms = (tgt.tagName === 'INPUT' && tp === 'checkbox' && !tgt.checked) ? label(tgt) : ''; \
-              const ctl = best.closest ? best.closest('button, input') : null; \
-              let send = ''; \
-              if (ctl && ctl.form) {{ \
-                const ctp = (ctl.getAttribute('type') || (ctl.tagName === 'BUTTON' ? 'submit' : 'text')).toLowerCase(); \
-                if (ctp === 'submit' || ctp === 'image') send = sendHost(ctl.form, ctl); \
-              }} \
+              const {{terms, send, payment}} = clickInfo(best); \
               best.scrollIntoView({{block: 'nearest', inline: 'nearest', behavior: 'instant'}}); \
               globalThis.__bipTarget = new WeakRef(best); const r = best.getBoundingClientRect(); \
               if (r.width <= 0 || r.height <= 0) return JSON.stringify({{found: false, count: cand.length}}); \
               return JSON.stringify({{found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, label: bestLabel.slice(0, 120), \
-                terms, send, payment: finalPayment(best), hidden: document.hidden, words: bestLabel.slice(0, 120), url: location.href}}); \
+                terms, send, payment, hidden: document.hidden, words: bestLabel.slice(0, 120), url: location.href}}); \
             }})()"
         );
         let t_act = std::time::Instant::now();
@@ -7735,7 +7737,7 @@ impl Proxy {
         let stems_json = serde_json::to_string(&month.map(month_stems).unwrap_or(&[])).unwrap_or_else(|_| "[]".into());
         let send = send_js(&self.vault_typed_now());
         let locate_day = format!(
-            "(() => {{ {LABEL_JS}{send}\
+            "(() => {{ {LABEL_JS}{send}{CLICK_GUARD_JS}\
               const iso = {iso_json}; const day = {day}; const stems = {stems_json}; const dayStr = String(day); \
               const norm = s => (s || '').replace(/\\s+/g, ' ').trim(); \
               const vis = e => {{ if (!e?.getClientRects?.().length || e.closest('[inert],[aria-hidden=true]')) return false; \
@@ -7766,27 +7768,18 @@ impl Proxy {
                 if (sc > bestScore) {{ bestScore = sc; best = clickEl; }} \
               }} \
               if (!best) return JSON.stringify({{found: false}}); \
-              const holder = best.tagName === 'LABEL' ? best : (best.closest && best.closest('label')); \
-              const tgt = (best.tagName !== 'INPUT' && !(best.closest && best.closest('a, button')) && holder && holder.control) ? holder.control : best; \
-              const tp = ((tgt.getAttribute && tgt.getAttribute('type')) || '').toLowerCase(); \
-              const terms = (tgt.tagName === 'INPUT' && tp === 'checkbox' && !tgt.checked) ? label(tgt) : ''; \
-              const ctl = best.closest ? best.closest('button, input') : null; \
-              let send = ''; \
-              if (ctl && ctl.form) {{ \
-                const ctp = (ctl.getAttribute('type') || (ctl.tagName === 'BUTTON' ? 'submit' : 'text')).toLowerCase(); \
-                if (ctp === 'submit' || ctp === 'image') send = sendHost(ctl.form, ctl); \
-              }} \
+              const {{terms, send, payment}} = clickInfo(best); \
               best.scrollIntoView({{block: 'nearest', inline: 'nearest', behavior: 'instant'}}); \
               globalThis.__bipTarget = new WeakRef(best); const r = best.getBoundingClientRect(); \
               if (r.width <= 0 || r.height <= 0) return JSON.stringify({{found: false}}); \
               const words = norm(best.getAttribute('aria-label') || best.innerText || '').slice(0, 120); \
               return JSON.stringify({{found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, terms, send, \
-                payment: finalPayment(best), hidden: document.hidden, words, url: location.href}}); \
+                payment, hidden: document.hidden, words, url: location.href}}); \
             }})()"
         );
         // Restrict next-month navigation strictly to calendar containers (never whole dialogs) and never submit buttons.
         let locate_next = format!(
-            "(() => {{ {LABEL_JS}{send}\
+            "(() => {{ {LABEL_JS}{send}{CLICK_GUARD_JS}\
               const vis = e => {{ if (!e?.getClientRects?.().length || e.closest('[inert],[aria-hidden=true]')) return false; \
                 const s = getComputedStyle(e); return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0'; }}; \
               const roots = []; const seenR = new Set(); \
@@ -7804,18 +7797,9 @@ impl Proxy {
                   if (btp === 'submit' || btp === 'image') continue; \
                   const l = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.title || '')).toLowerCase(); \
                   if (/(next|suivant|weiter|siguiente|volgende|month-next)/i.test(l) && !/prev|pr[eé]c|zur[uü]ck|anterior|vorige/i.test(l)) {{ \
-                    const holder = b.tagName === 'LABEL' ? b : (b.closest && b.closest('label')); \
-                    const tgt = (b.tagName !== 'INPUT' && !(b.closest && b.closest('a, button')) && holder && holder.control) ? holder.control : b; \
-                    const tp = ((tgt.getAttribute && tgt.getAttribute('type')) || '').toLowerCase(); \
-                    const terms = (tgt.tagName === 'INPUT' && tp === 'checkbox' && !tgt.checked) ? label(tgt) : ''; \
-                    const ctl = b.closest ? b.closest('button, input') : null; \
-                    let send = ''; \
-                    if (ctl && ctl.form) {{ \
-                      const ctp = (ctl.getAttribute('type') || (ctl.tagName === 'BUTTON' ? 'submit' : 'text')).toLowerCase(); \
-                      if (ctp === 'submit' || ctp === 'image') send = sendHost(ctl.form, ctl); \
-                    }} \
+                    const {{terms, send, payment}} = clickInfo(b); \
                     globalThis.__bipTarget = new WeakRef(b); const rc = b.getBoundingClientRect(); \
-                    if (rc.width > 0 && rc.height > 0) return JSON.stringify({{found: true, x: rc.left + rc.width / 2, y: rc.top + rc.height / 2, terms, send, payment: finalPayment(b), hidden: document.hidden, words: l.slice(0, 80), url: location.href}}); \
+                    if (rc.width > 0 && rc.height > 0) return JSON.stringify({{found: true, x: rc.left + rc.width / 2, y: rc.top + rc.height / 2, terms, send, payment, hidden: document.hidden, words: l.slice(0, 80), url: location.href}}); \
                   }} \
                 }} \
               }} \

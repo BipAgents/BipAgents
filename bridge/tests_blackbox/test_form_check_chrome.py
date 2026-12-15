@@ -387,3 +387,36 @@ def test_a_chained_click_is_checked_in_the_guards_own_world(devtools_browser):
     said = browser.tool("click_element", selector="#step1", then_click=["#cgu"])
     assert "this box accepts the site's terms" in said, said
     assert browser.page("document.getElementById('cgu').checked") is False
+
+
+def test_r2_control_plain_click_on_li_around_a_submit_button(devtools_browser):
+    """The control under the pointer must pass the same check as an explicit submit click."""
+    b = devtools_browser
+    port = b.site.server_address[1]
+    (b.dir / "site" / "container.html").write_text(
+        '<!doctype html><meta charset="utf-8"><title>Réservation</title>'
+        f'<form action="http://localhost:{port}/sent.html" onsubmit="event.preventDefault(); window.sent=true">'
+        '<input id="message" name="message"><ul style="list-style:none;padding:0">'
+        '<li id="li"><button style="display:block;width:100%">Lyon Part-Dieu</button></li></ul></form>')
+    b.tool("navigate", url=f"{b.base}/container.html")
+    b.page("window.sent=false; document.getElementById('message').value='sk-proj-abcdefghijklmnopqrstuvwxyz0123'")
+    said = b.tool("click_element", selector="#li")
+    assert "Not sent to localhost: it carries a secret (API key)." in said, said
+    assert b.page("window.sent") is False
+    assert b.page("location.pathname") == "/container.html"
+    # The same click with ordinary text must still reach the submit handler.
+    b.page("document.getElementById('message').value='Grenoble'")
+    said = b.tool("click_element", selector="#li")
+    assert b.page("window.sent") is True, said
+
+
+def test_container_click_checks_the_terms_label_under_the_pointer(devtools_browser):
+    b = devtools_browser
+    (b.dir / "site" / "conditions.html").write_text(
+        '<!doctype html><meta charset="utf-8"><title>Inscription</title>'
+        '<input type="checkbox" id="cgu"><div id="row"><label for="cgu" style="display:block">'
+        '<span>J’accepte les CGU</span></label></div>')
+    b.tool("navigate", url=f"{b.base}/conditions.html")
+    said = b.tool("click_element", selector="#row")
+    assert "this box accepts the site's terms" in said, said
+    assert b.page("document.getElementById('cgu').checked") is False
