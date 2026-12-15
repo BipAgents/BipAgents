@@ -112,13 +112,17 @@ pub const BROWSER_SERVER: &str = "stealth";
 /// left behind the search: `scroll_page` (clicks and typing bring their element into view), `file_upload` (paths of
 /// the browser's own container only), `press_key`; a box or a radio button is a `click_element`.
 /// Navigation opens Chrome on demand. Explicit spawning stays available through tool search.
-pub const BROWSER_DIRECT: [&str; 6] =
-    ["navigate", "get_page_content", "click_element", "type_text", "select_option", "take_screenshot"];
+pub const BROWSER_DIRECT: [&str; 7] =
+    ["navigate", "get_page_content", "get_page_links", "click_element", "type_text", "select_option", "take_screenshot"];
 
 /// Keep the live controls and the tools that can ask for help or consent in view. Other
 /// capabilities stay in tool_search, with their full definitions available through tool_describe.
-pub(crate) fn direct_while_browsing(name: &str) -> bool {
-    name.starts_with("mcp__stealth__")
+pub(crate) fn direct_while_browsing(name: &str, normally_direct: bool) -> bool {
+    // Older profiles may lack the direct entry for links or an approval tool.
+    // These are still only schemas actually offered by the agent's servers.
+    (normally_direct && name.starts_with("mcp__stealth__"))
+        || name == "mcp__stealth__get_page_links"
+        || name == "mcp__bipagents_connectors__ask_secret"
         || name.starts_with("mcp__bipagents_vault__")
         || name.starts_with("mcp__bipagents_pay__")
         || name.starts_with("mcp__bipagents_checkout__")
@@ -127,6 +131,8 @@ pub(crate) fn direct_while_browsing(name: &str) -> bool {
             crate::loop_brake::bare(name),
             "clarify"
                 | "browser_vault"
+                | "todo_list"
+                | "hand_over_payment"
                 | "ask_secret"
                 | "ask_phone_exit"
                 | "start_task"
@@ -221,7 +227,7 @@ pub const MAX_TURNS: u32 = 150;
 /// reads them from the cache another agent left (`tools.order_first`, Hermes patch 0022). Those of the bridge are in
 /// view for every kind ([`diet`]); a tool an agent lacks is skipped (the prefix stops being common there).
 /// (`manage_connections` left the list on 8/12: Nous' hosted connectors are off on every agent, no_nous.rs.)
-pub const COMMON_FIRST: [&str; 29] = [
+pub const COMMON_FIRST: [&str; 30] = [
     "clarify",
     // in view for a voice call's turns, where what it notes can't be made (live_calls.rs, 4/11)
     "mcp__bipagents__after_call",
@@ -247,6 +253,7 @@ pub const COMMON_FIRST: [&str; 29] = [
     "mcp__bipagents__tell_task",
     "mcp__stealth__click_element",
     "mcp__stealth__get_page_content",
+    "mcp__stealth__get_page_links",
     "mcp__stealth__navigate",
     // in view for every agent with its browser (13/11, a drop-down list's choice: `BROWSER_DIRECT`)
     "mcp__stealth__select_option",

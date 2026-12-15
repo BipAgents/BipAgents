@@ -12,6 +12,7 @@ mod local_time;
 pub mod mcp_bridge;
 mod memory_context;
 pub mod migrate;
+mod navigation;
 pub mod profile;
 pub mod prompt;
 pub mod provider_auth;
@@ -122,6 +123,7 @@ struct RunState {
     pending_prompt: Option<PromptWaiter>,
     steer_queue: VecDeque<(String, Option<String>)>,
     todo_revision: u64,
+    last_page: Option<u64>,
     model_calls: u64,
     usage: CallUsage,
 }
@@ -741,6 +743,7 @@ impl RustAgentRuntime {
                 pending_prompt: None,
                 steer_queue: VecDeque::new(),
                 todo_revision: 0,
+                last_page: None,
                 model_calls: 0,
                 usage: CallUsage::default(),
             }),
@@ -1260,6 +1263,7 @@ impl RustAgentRuntime {
                 pending_prompt: None,
                 steer_queue: VecDeque::new(),
                 todo_revision: 0,
+                last_page: None,
                 model_calls: 0,
                 usage: CallUsage::default(),
             }),
@@ -1591,6 +1595,8 @@ impl RustAgentRuntime {
                 return;
             }
         };
+        let task = model_options.as_ref().is_some_and(|o| o["bip_task"] == true);
+        let allow_small = !guest_turn && !routine && (task || navigation::short_history(&history));
         let flash = llm::is_deepseek_flash(&profile.model.model);
         let reasoning_chars = if flash {
             history.iter().filter_map(|m| m.reasoning.as_ref()).map(String::len).sum()
@@ -1717,15 +1723,12 @@ impl RustAgentRuntime {
         // Assemble tool definitions: built-ins + in-process bridge MCP + cached stealth browser + external MCP.
         let mut all_tools = builtin_tools::builtin_tool_defs(&profile);
         all_tools.extend(self.mcp.list_tools(&self.http, &profile).await);
-        let toolset = tools::resolve_for_turn(
-            &profile,
-            all_tools,
-            guest_allow.as_ref(),
-            &history_called_tools,
-            &display_user_text,
+        let initial_browser = !guest_turn && !routine && navigation::starts_browsing(&display_user_text, &history);
+        let small = allow_small && initial_browser;
+        let mut may_switch = allow_small && !small;
+        let mut toolset = tools::resolve_for_turn(
+            &profile, all_tools, guest_allow.as_ref(), &history_called_tools, small,
         );
-        let mut direct = std::borrow::Cow::Borrowed(toolset.direct_schemas.as_slice());
-        let mut expanded = std::borrow::Cow::Borrowed(toolset.expanded_schemas.as_slice());
         if routine {
             if toolset.all_names.contains(llm::FINISH) {
                 handle.set_terminal("failed", String::new(), Some("routine_tool_collision".into()));
@@ -1737,8 +1740,8 @@ impl RustAgentRuntime {
                 "name":llm::FINISH,"description":"End this routine without a report or alert.",
                 "parameters":{"type":"object","properties":{},"additionalProperties":false}
             }});
-            direct.to_mut().push(finish.clone());
-            expanded.to_mut().push(finish);
+            toolset.direct_schemas.push(finish.clone());
+            toolset.expanded_schemas.push(finish);
         }
         let mut tool_failed = false;
         let mut blocked_last_batch = false;
@@ -1908,6 +1911,21 @@ impl RustAgentRuntime {
             }
             memory_context::project_tools(&mut messages, &built.live, &mut removed);
 
+            let browser_step = navigation::browser_step(&messages[prefix_len..], initial_browser);
+            // Once selected, the prefix is stable even if the agent updates its plan or looks up another tool.
+            if browser_step && may_switch {
+                may_switch = false;
+                // Recreate the search helpers with the shorter catalogue, reusing the original definitions.
+                let defs = toolset.by_name.into_values().filter(|tool| {
+                    !matches!(tool.name.as_str(), "tool_search" | "tool_describe" | "tool_call")
+                }).collect();
+                toolset = tools::resolve_for_turn(&profile, defs, guest_allow.as_ref(), &history_called_tools, true);
+            }
+            let reasoning = if browser_step && llm::is_glm_model(&profile.model.model) {
+                model_options.as_ref().and_then(|o| o.get("browser_reasoning")).or(base_reasoning.as_ref())
+            } else {
+                base_reasoning.as_ref()
+            };
             let h_delta = handle.clone();
             let tracker_step = usage_tracker.clone();
             let model_step = profile.model.model.clone();
@@ -1943,9 +1961,9 @@ impl RustAgentRuntime {
                 &self.http,
                 &profile.model,
                 &messages,
-                &direct,
-                &expanded,
-                base_reasoning.clone(),
+                &toolset.direct_schemas,
+                &toolset.expanded_schemas,
+                reasoning.cloned(),
                 true,
                 &toolset.all_names,
                 Some((dump_dir.as_path(), session_id.as_str())),
@@ -1984,7 +2002,7 @@ impl RustAgentRuntime {
             // Send a separate estimate for the cap only, never for billing or
             // the stored provider counters. Totals keep stream replays idempotent.
             if (resp.interrupted_by_cancel || resp.interrupted_by_steer) && resp.usage.total_tokens() == 0 {
-                let input = messages.iter().chain(direct.iter())
+                let input = messages.iter().chain(toolset.direct_schemas.iter())
                     .map(|m| m.to_string().len()).sum::<usize>();
                 let output = resp.content.len() + resp.reasoning.len();
                 estimated_input += input.div_ceil(3);
@@ -3126,6 +3144,23 @@ fn finish_tool(
     end_d.insert("tool_call_id".into(), json!(tc.id));
     end_d.insert("preview".into(), json!(preview));
     end_d.insert("is_error".into(), json!(is_err));
+    // Compare the entire scrubbed page, never just the 400-character preview.
+    // Send only equality, never page data or a reusable fingerprint.
+    let effective = effective_tool_name(&tc.name, &tc.arguments);
+    if effective != "todo_list" {
+        let read = matches!(effective.as_str(), "mcp__stealth__get_page_content" | "mcp__stealth__get_page_links");
+        let page = (read && !is_err && !crate::browser_mcp::browser_guidance(&preview)).then(|| {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut hash = DefaultHasher::new();
+            clean_output.hash(&mut hash);
+            hash.finish()
+        });
+        let mut state = handle.state.lock().unwrap_or_else(|e| e.into_inner());
+        if page.is_some() && state.last_page == page {
+            end_d.insert("unchanged_page".into(), json!(true));
+        }
+        state.last_page = page;
+    }
     if is_err {
         end_d.insert("error".into(), json!(preview));
         handle.emit("tool.failed", end_d);
@@ -3195,7 +3230,7 @@ async fn join_turn<F: std::future::Future>(calls: &[llm::ToolCall], work: impl I
             let key = args.and_then(|v| v.get("tab")).and_then(Value::as_str).unwrap_or_default();
             let tab = tabs.entry(if key == "main" { String::new() } else { key.to_string() }).or_default();
             wait.extend(tab.last_write.iter().cloned());
-            if matches!(tool, "get_page_content" | "take_screenshot" | "execute_script") {
+            if matches!(tool, "get_page_content" | "get_page_links" | "take_screenshot" | "execute_script") {
                 tab.readers.push(done.shared());
             } else {
                 wait.append(&mut tab.readers);

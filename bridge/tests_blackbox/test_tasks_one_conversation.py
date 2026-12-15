@@ -451,3 +451,21 @@ def test_words_a_task_never_took_are_said_never_claimed(bridges, fakes):
     assert wait_until(lambda: handback_inputs(fakes, job), timeout=60)
     note = handback_inputs(fakes, job)[0]
     assert "NOT taken into account" in note and words in note, note
+
+
+def test_repeated_browser_reads_with_planning_stop_without_a_model_handback(bridges, fakes):
+    events = []
+    for i in range(3):
+        for tool in ["mcp__stealth__get_page_content", "todo_list"]:
+            events.append(sse("tool.started", run_id="r1", tool=tool, preview="{}"))
+            events.append(sse("tool.completed", run_id="r1", tool=tool, preview="page",
+                              unchanged_page=i > 0 and tool != "todo_list"))
+    fakes.hermes.runs["r1"] = events
+    bridge, _ = task_running(bridges, fakes)
+    assert wait_until(lambda: tasks(bridge)[0].get("handed_back"), timeout=45), tasks(bridge)
+    job = tasks(bridge)[0]
+    assert job["reason"] == "loop" and not job["handed_back"]["by_agent"]
+    assert fakes.hermes.seen("/v1/runs/r1/stop", "POST")
+    assert len([r for r in fakes.hermes.seen("/v1/runs", "POST") if r.path == "/v1/runs"]) == 1
+    assert any("Carte cadeau Terra Moka" in (line or "") and
+               ("another way" in line or "autre piste" in line) for line in agent_texts(bridge)), agent_texts(bridge)
