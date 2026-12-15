@@ -32,7 +32,8 @@ from bbkit.common import AUTH
 from bbkit.mcp import not_done
 from bbkit.servers import free_port
 from bbkit.ws import open_ws
-from test_card_payments import ARGS, CARD, CODE, NUMBER, control, lifted, pay, pay_bridge, tool, turn_on, with_desktop
+from test_card_payments import (ARGS, CARD, CODE, EXPIRY, EXPIRY_YEAR, NUMBER, control, lifted, pay, pay_bridge,
+                                tool, turn_on, with_desktop)
 from test_desktop_page import recv_until
 
 FIXTURES = Path(__file__).parent / "fixtures" / "checkout"
@@ -208,7 +209,7 @@ def test_a_providers_frame_on_another_site(bridges, fakes):
         values = browser.values()
         # Typed into the page reloaded under the hold: the agent's own fields are gone with the old document.
         assert values["elements.html"] == {"holder": "Alex Martin", "ship": ""}    # the shipping postcode left alone
-        assert values["provider.html"] == {"number": "4242 4242 4242 4242", "exp": "12 / 30", "cvc": CODE,
+        assert values["provider.html"] == {"number": "4242 4242 4242 4242", "exp": EXPIRY.replace("/", " / "), "cvc": CODE,
                                            "zip": "75011"}
         confirmed = tool(bridge, "confirm_payment", {"button": "Payer 12,50 €"})
         assert "moved on" in confirmed["content"][0]["text"], confirmed
@@ -234,7 +235,7 @@ def test_a_french_form_with_selects(bridges, fakes):
         assert browser.run(PLANT, "selects.html") == '["marker"]'
         result, _ = pay(bridge, ARGS)
         assert result["isError"] is False, result
-        assert browser.values()["selects.html"] == {"numero": NUMBER, "mois": "12", "annee": "2030", "crypto": CODE,
+        assert browser.values()["selects.html"] == {"numero": NUMBER, "mois": "12", "annee": str(EXPIRY_YEAR), "crypto": CODE,
                                                     "titulaire": "Alex Martin", "nom": ""}
         # Given up: the card erased, the tab left on an empty page, the browser given back.
         assert tool(bridge, "cancel_payment")["content"][0]["text"].startswith("The payment is given up")
@@ -406,7 +407,7 @@ def test_a_providers_payment_page_the_shop_sent_the_tab_to(bridges, fakes, how):
         result, asked = pay(bridge, ARGS)
         assert result["isError"] is False, (how, result)
         assert " on 127.0.0.1 with card " in asked and "Payment page of test (psp.localhost)." in asked, asked
-        assert browser.values()["hosted.html"] == {"number": NUMBER, "exp": "12/30", "cvc": CODE,
+        assert browser.values()["hosted.html"] == {"number": NUMBER, "exp": EXPIRY, "cvc": CODE,
                                                    "holder": "Alex Martin"}, how
         confirmed = tool(bridge, "confirm_payment", {"button": "Payer 12,50 €"})
         assert "moved on" in confirmed["content"][0]["text"], confirmed

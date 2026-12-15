@@ -1,5 +1,7 @@
 """Alex's answers of 2026-11-03 (carnet review): light person pages folded at night into their group's page (their
 names kept, a fact never lost), and a trip whose page says it was called off archived at night."""
+from datetime import date
+
 from bbkit.common import AUTH
 from bbkit.mcp import call, give_token, text_of
 from test_notebook import in_french, notebook, tidy
@@ -35,22 +37,26 @@ def test_light_pages_fold_into_their_group_and_keep_their_names(bridge):
 def test_a_trip_called_off_is_archived_at_night(bridge):
     give_token(bridge)
     in_french(bridge)
-    for page, facts in [("Lyon, nov. 2030", ["Week-end chez mes parents du 27 au 29 novembre 2030"]),
-                        ("Rome, mai 2030", ["Voyage du 3 au 8 mai 2030", "Vol AZ333 annulé, remplacé par AZ335"])]:
+    # Both journeys must still be ahead, so only cancelling the whole trip can archive it.
+    year = date.today().year + 1
+    lyon, rome = f"Lyon, nov. {year}", f"Rome, mai {year}"
+    for page, start, end, facts in [
+        (lyon, "11-27", "11-29", [f"Week-end chez mes parents du 27 au 29 novembre {year}"]),
+        (rome, "05-03", "05-08", [f"Voyage du 3 au 8 mai {year}", "Vol AZ333 annulé, remplacé par AZ335"]),
+    ]:
         done = call(bridge, "notebook_write", {"page": page, "kind": "trip", "section": "dates", "facts": facts,
-                                              "start": facts[0][-4:] + ("-11-27" if "Lyon" in page else "-05-03"),
-                                              "end": facts[0][-4:] + ("-11-29" if "Lyon" in page else "-05-08")})
+                                              "start": f"{year}-{start}", "end": f"{year}-{end}"})
         assert done["isError"] is False, text_of(done)
-    edit = call(bridge, "notebook_write", {"page": "Lyon, nov. 2030", "kind": "trip",
+    edit = call(bridge, "notebook_write", {"page": lyon, "kind": "trip",
                                           "facts": ["Week-end annulé : mes parents ne seront pas là"]})
     assert edit["isError"] is False, text_of(edit)
     tidy(bridge)
     trips = bridge.get("/v1/notebook/pages", params={"kind": "trip"}, headers=AUTH).json()["pages"]
     by = {p["title"]: p for p in trips}
-    assert by["Lyon, nov. 2030"]["path"].startswith("Archives/"), by["Lyon, nov. 2030"]
-    assert by["Rome, mai 2030"]["path"].startswith("Voyages/"), "a cancelled flight is not a cancelled trip"
+    assert by[lyon]["path"].startswith("Archives/"), by[lyon]
+    assert by[rome]["path"].startswith("Voyages/"), "a cancelled flight is not a cancelled trip"
     found = text_of(call(bridge, "notebook_search", {"words": "Lyon"}))
-    assert "Lyon, nov. 2030" in found
+    assert lyon in found
 
 
 # -- Carnet v2, B3 (contract.md §4): a follow-up only for what matters, at the head of the agent's next answer ---------

@@ -1120,12 +1120,13 @@ mod tests {
 
     #[test]
     fn a_card_is_parsed_and_its_secret_kept_apart() {
-        let body = json!({"number": "4242 4242 4242 4242", "expiry": "12/30", "name": "Alex Martin",
+        let year = this_month().0 + 1;
+        let body = json!({"number": "4242 4242 4242 4242", "expiry": format!("12/{:02}", year % 100), "name": "Alex Martin",
                           "postal_code": "75011", "single_use": true, "sites": ["https://www.SNCF-connect.com/a", ""]});
         let (mut record, mut secret) = (Dict::new(), Dict::new());
         parse(body.as_object().unwrap(), &mut record, &mut secret).unwrap();
         assert_eq!(secret["number"], "4242424242424242");
-        assert_eq!((secret["exp_month"].clone(), secret["exp_year"].clone()), (json!(12), json!(2030)));
+        assert_eq!((secret["exp_month"].clone(), secret["exp_year"].clone()), (json!(12), json!(year)));
         let meta = &record["card"];
         assert_eq!(meta["last4"], "4242");
         assert_eq!(meta["brand"], "visa");
@@ -1146,25 +1147,26 @@ mod tests {
 
     #[test]
     fn what_a_card_needs() {
+        let valid = format!("12/{:02}", (this_month().0 + 1) % 100);
         let parse_one = |body: Value| {
             let (mut record, mut secret) = (Dict::new(), Dict::new());
             parse(body.as_object().unwrap(), &mut record, &mut secret).err().map(|e| e.to_string())
         };
         assert_eq!(
-            parse_one(json!({"number": "4242424242424241", "expiry": "12/30", "csc": "123"})).as_deref(),
+            parse_one(json!({"number": "4242424242424241", "expiry": valid, "csc": "123"})).as_deref(),
             Some("card number is not valid")
         );
-        assert_eq!(parse_one(json!({"expiry": "12/30", "csc": "123"})).as_deref(), Some("card number is required"));
+        assert_eq!(parse_one(json!({"expiry": valid, "csc": "123"})).as_deref(), Some("card number is required"));
         assert_eq!(
             parse_one(json!({"number": "4242424242424242", "csc": "123"})).as_deref(),
             Some("expiry is required")
         );
         assert_eq!(
-            parse_one(json!({"number": "4242424242424242", "expiry": "12/30", "csc": "123"})).as_deref(),
+            parse_one(json!({"number": "4242424242424242", "expiry": valid, "csc": "123"})).as_deref(),
             Some("the security code is never kept: it is asked at each payment")
         );
         assert_eq!(
-            parse_one(json!({"number": "4242424242424242", "expiry": "12/30", "sites": ["ftp://x"]})).as_deref(),
+            parse_one(json!({"number": "4242424242424242", "expiry": valid, "sites": ["ftp://x"]})).as_deref(),
             Some("site must be a web address")
         );
     }
@@ -1315,14 +1317,15 @@ mod tests {
 
     #[test]
     fn the_phone_s_numbers_must_be_this_card_s() {
+        let year = this_month().0 + 1;
         let meta = json!({"on_phone": true, "device_id": "phone-a-0123456789", "device_name": "iPhone d'Alex",
                           "last4": "4242"});
         let sent = json!({"device_id": "phone-a-0123456789", "number": "4242 4242 4242 4242", "exp_month": 12,
-                          "exp_year": 30, "name": "Alex Martin"});
+                          "exp_year": year % 100, "name": "Alex Martin"});
         let values = phone_values(&sent, &meta, "737").ok().unwrap();
         assert_eq!(
             (values.number.as_str(), values.exp_year, values.name.as_str()),
-            ("4242424242424242", 2030, "Alex Martin")
+            ("4242424242424242", year, "Alex Martin")
         );
         let mut other = sent.clone();
         other["device_id"] = json!("phone-b-0123456789");

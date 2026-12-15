@@ -1098,9 +1098,10 @@ async fn a_login_hermes_holds_twice_is_one_entry_and_another_password_never_wins
     // the same SNCF login saved by Hermes itself again (same password: the same entry), and Impots with another
     // password (the person's in the vault stays the one typed)
     let mut items = store_of(&h.link("vie"));
+    let future_year = (chrono::Datelike::year(&chrono::Utc::now()) + 1).to_string();
     items.push(json!({"id": "vault_111111111111", "kind": "login", "label": "SNCF bis", "origin": "https://sncf-connect.com",
                       "identifier_type": "email", "identifier": "alex@example.org",
-                      "created_at": "2030-01-02T03:04:05.000000+00:00",
+                      "created_at": format!("{future_year}-01-02T03:04:05.000000+00:00"),
                       "secret": {"password": "pw-SNCF-0123456789"}}));
     items.push(json!({"id": "vault_222222222222", "kind": "login", "label": "Impots", "origin": "https://impots.gouv.fr",
                       "identifier_type": "email", "identifier": "alex@example.org",
@@ -1113,9 +1114,9 @@ async fn a_login_hermes_holds_twice_is_one_entry_and_another_password_never_wins
     let records = h.records();
     let sncf: Vec<&Dict> = records.iter().filter(|r| r["origin"] == json!("https://sncf-connect.com")).collect();
     assert_eq!(sncf.len(), 1, "one entry");
-    // Hermes' date in the future (2030): never kept as is, at most now (review pass 4, R-L)
+    // Hermes' date in the future: never kept as is, at most now (review pass 4, R-L)
     let updated = sncf[0]["updated_at"].as_str().unwrap().to_string();
-    assert!(updated.as_str() <= bipbridge::vault::now().as_str() && !updated.starts_with("2030"), "{updated}");
+    assert!(updated.as_str() <= bipbridge::vault::now().as_str() && !updated.starts_with(&future_year), "{updated}");
     let impots: Vec<&Dict> = records.iter().filter(|r| r["origin"] == json!("https://impots.gouv.fr")).collect();
     assert_eq!(impots.len(), 2, "never lose either password");
     let original = impots.iter().find(|r| r.get("duplicate_of").is_none()).unwrap();
