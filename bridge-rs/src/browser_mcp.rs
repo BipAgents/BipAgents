@@ -2558,11 +2558,70 @@ fn tab_schema() -> Value {
 fn actions_schema() -> Value {
     json!({
         "type":"array", "maxItems":12,
-        "description":"Run dependent steps here in order; one final page state. Use click with selector or text_match, type/select with selector and text. Stop on failure.",
+        "description":"Run dependent steps in order with one final page state. Actions: click (selector or text_match), type (selector, text), select (selector, text), pick (type into selector and choose matching suggestion; optional text_match), date (open calendar at selector and pick YYYY-MM-DD or day), press (key, optional modifiers), wait_text (text). Stops on failure or unexpected navigation.",
         "items":{"type":"object", "required":["action"], "additionalProperties":false,
-          "properties":{"action":{"type":"string","enum":["click","type","select"]},
-            "selector":{"type":"string"},"text":{"type":"string"},"text_match":{"type":"string"}}}
+          "properties":{
+            "action":{"type":"string","enum":["click","type","select","pick","date","press","wait_text"]},
+            "selector":{"type":"string"},
+            "text":{"type":"string"},
+            "text_match":{"type":"string"},
+            "key":{"type":"string"},
+            "modifiers":{"type":"array","items":{"type":"string"}}
+          }}
     })
+}
+
+/// Generic multilingual month name prefixes for calendar matching (FR/EN/DE/ES/NL).
+fn month_stems(month: u32) -> &'static [&'static str] {
+    match month {
+        1 => &["jan", "ene"],
+        2 => &["feb", "fév", "fev"],
+        3 => &["mar", "mär"],
+        4 => &["apr", "avr", "abr"],
+        5 => &["may", "mai", "mei"],
+        6 => &["jun", "juin", "juni"],
+        7 => &["jul", "juil", "juli"],
+        8 => &["aug", "aoû", "aou", "ago"],
+        9 => &["sep"],
+        10 => &["oct", "okt"],
+        11 => &["nov"],
+        12 => &["dec", "déc", "dez", "dic"],
+        _ => &[],
+    }
+}
+
+/// Parse a generic date string (`YYYY-MM-DD`, `DD/MM/YYYY`, `DD.MM.YYYY`, `DD/MM`, `17 déc`, or `17`)
+/// into `(year, month, day)`.
+pub(crate) fn parse_date_parts(raw: &str) -> Option<(Option<u32>, Option<u32>, u32)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let nums: Vec<u32> = s
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| p.parse::<u32>().ok())
+        .collect();
+    // YYYY-MM-DD / YYYY/MM/DD
+    if nums.len() == 3 && nums[0] >= 2000 && nums[0] <= 2100 && (1..=12).contains(&nums[1]) && (1..=31).contains(&nums[2]) {
+        return Some((Some(nums[0]), Some(nums[1]), nums[2]));
+    }
+    // DD/MM/YYYY / DD.MM.YYYY / DD-MM-YYYY
+    if nums.len() == 3 && nums[2] >= 2000 && nums[2] <= 2100 && (1..=12).contains(&nums[1]) && (1..=31).contains(&nums[0]) {
+        return Some((Some(nums[2]), Some(nums[1]), nums[0]));
+    }
+    // DD/MM or DD.MM (numeric only)
+    if nums.len() == 2 && s.chars().all(|c| c.is_ascii_digit() || matches!(c, '/' | '.' | '-')) {
+        if (1..=31).contains(&nums[0]) && (1..=12).contains(&nums[1]) {
+            return Some((None, Some(nums[1]), nums[0]));
+        }
+    }
+    // Natural text with day + optional month name + optional year (e.g., "17 décembre 2026", "Dec 17")
+    let low = s.to_lowercase();
+    let month = (1..=12).find(|&m| month_stems(m).iter().any(|stem| low.contains(stem)));
+    let year = nums.iter().copied().find(|&n| (2000..=2100).contains(&n));
+    let day = nums.iter().copied().find(|&n| (1..=31).contains(&n))?;
+    Some((year, month, day))
 }
 
 /// How much of a page's readable text one `get_page_content` gives (about 4,000 tokens): the rest by slices.
@@ -3124,6 +3183,7 @@ pub fn tame_tool_list(result: &mut Value) {
                         req.retain(|r| !matches!(r.as_str(), Some("instance_id" | "selector" | "text")));
                     }
                     if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+                        props.insert("actions".into(), actions_schema());
                         props.entry("fields").or_insert_with(|| {
                             json!({
                                 "type": "array",
@@ -3161,6 +3221,7 @@ pub fn tame_tool_list(result: &mut Value) {
                         req.retain(|r| !matches!(r.as_str(), Some("instance_id" | "selector")));
                     }
                     if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+                        props.insert("actions".into(), actions_schema());
                         props.entry("fields").or_insert_with(|| {
                             json!({
                                 "type": "array",
@@ -4512,7 +4573,8 @@ impl Proxy {
                         .is_some_and(|s| !s.trim().is_empty())
             }
             "type_text" => {
-                args.and_then(|a| a.get("fields")).and_then(Value::as_array).is_some_and(|f| !f.is_empty())
+                args.and_then(|a| a.get("actions")).is_some_and(Value::is_array)
+                    || args.and_then(|a| a.get("fields")).and_then(Value::as_array).is_some_and(|f| !f.is_empty())
                     || (args.and_then(|a| a.get("selector")).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
                         && args.and_then(|a| a.get("text")).and_then(Value::as_str).is_some())
             }
@@ -4923,6 +4985,18 @@ impl Proxy {
             }
             tokio::time::sleep(Duration::from_millis(55)).await;
         };
+        self.cdp_click_info(cdp, session, ctx, &info).await
+    }
+
+    /// Execute a guarded mouse click on an element previously located into `globalThis.__bipTarget`,
+    /// running payment, terms, send-host, hover, `elementFromPoint`, human-paced press/release, and cart checks.
+    async fn cdp_click_info(
+        &self,
+        cdp: &mut crate::card_fill::Cdp,
+        session: &str,
+        ctx: i64,
+        info: &Value,
+    ) -> Result<bool, String> {
         if info["payment"] == true {
             return Err(PAYMENT_REFUSED.into());
         }
@@ -5107,6 +5181,20 @@ impl Proxy {
                     continue;
                 }
                 if focused.get("had").and_then(Value::as_bool) == Some(true) {
+                    let _ = cdp
+                        .call(
+                            "Input.dispatchKeyEvent",
+                            json!({"type": "keyDown", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 2}),
+                            Some(&session),
+                        )
+                        .await;
+                    let _ = cdp
+                        .call(
+                            "Input.dispatchKeyEvent",
+                            json!({"type": "keyUp", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 2}),
+                            Some(&session),
+                        )
+                        .await;
                     let _ = cdp
                         .call(
                             "Input.dispatchKeyEvent",
@@ -7071,10 +7159,664 @@ impl Proxy {
     ///
     /// A single tool call may combine dependent gestures. Reuse the normal call path for every step:
     /// no page-supplied code, no raw DevTools and no assumptions about the page after the previous step.
+    /// Fast read of the current tab's URL (without `#fragment`) on the open `CallCdp` for mid-batch navigation checks.
+    async fn current_url_fast(&self, instance: &str) -> Option<String> {
+        let mut slot = self.acquire_call_cdp(instance).await?;
+        let url = Self::eval_guard(&mut slot, "location.href")
+            .await
+            .ok()
+            .and_then(|v| v.as_str().map(|s| s.split('#').next().unwrap_or(s).to_string()));
+        self.release_call_cdp(slot);
+        url
+    }
+
+    /// Attach `Current controls (page data):` (and login blocker metadata if present) to an answer using the open `CallCdp`.
+    async fn attach_controls_state(&self, instance: &str, answer: &mut Dict, report_controls: bool) {
+        if self.devtools_port().is_none() || self.host_held() || self.in_flight_cancelled() {
+            return;
+        }
+        let t_st = std::time::Instant::now();
+        if let Some(mut slot) = self.acquire_call_cdp(instance).await {
+            let script = format!("{ACTION_STATE}({report_controls})");
+            if let Ok(state) = Self::eval_guard(&mut slot, &script).await {
+                if state["login"] == true {
+                    set_blocker(answer, "login");
+                }
+                let state = state["text"].as_str().unwrap_or_default();
+                if !state.is_empty()
+                    && matches!(
+                        Self::eval_guard(&mut slot, &shows_password_with(state, &self.secrets_now())).await,
+                        Ok(Value::Bool(false))
+                    )
+                {
+                    add_line(answer, &format!("Current controls (page data):\n{state}"));
+                }
+            }
+            self.release_call_cdp(slot);
+        }
+        self.add_timing(|t| t.state += elapsed_ms(t_st));
+    }
+
+    /// Batch `pick` verb: optionally type into `selector` (full guarded `type_text`), wait up to 1.2 s for a
+    /// matching visible suggestion ONLY inside open listbox/suggestion containers, and click it with full guards.
+    async fn cdp_pick_option(
+        self: &Arc<Self>,
+        instance: &str,
+        args: &Dict,
+        report: bool,
+        check_pre_cookie: bool,
+    ) -> Result<Dict, String> {
+        let selector = args.get("selector").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let text = args.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let choice = args
+            .get("text_match")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(text)
+            .unwrap_or("");
+        if choice.is_empty() {
+            return Ok(refused("pick requires text or text_match."));
+        }
+        if let (Some(sel), Some(txt)) = (selector, text) {
+            let type_call = json!({
+                "name": "type_text",
+                "arguments": {"selector": sel, "text": txt, "instance_id": instance}
+            });
+            let typed = self.single_action_opt("type_text", Some(&type_call), false, check_pre_cookie).await?;
+            let failed = typed.get("result").is_none_or(|r| {
+                r["isError"] == true || r["structuredContent"]["result"] == false
+            }) || own_refusal(&typed);
+            if failed {
+                return Ok(typed);
+            }
+            human_pause(HUMAN_STEP_MIN_MS, HUMAN_STEP_MAX_MS).await;
+            if self.host_held() || self.in_flight_cancelled() {
+                return Ok(refused(STOPPED_MID_CALL));
+            }
+        }
+        let mut slot = match self.acquire_call_cdp(instance).await {
+            Some(s) => s,
+            None => return Ok(refused(STUCK)),
+        };
+        let session = slot.session.clone();
+        let before = Self::eval_guard(&mut slot, &guard_before_in(&self.vault_typed_now(), &self.secrets_now()))
+            .await
+            .ok()
+            .and_then(|v| match v {
+                Value::String(s) => serde_json::from_str::<Value>(&s).ok(),
+                _ => None,
+            });
+        if let Some(b) = &before {
+            self.learn(b);
+        }
+        let holds = before
+            .as_ref()
+            .and_then(|b| b.get("sh"))
+            .and_then(Value::as_array)
+            .is_some_and(|h| !h.is_empty());
+        if holds {
+            self.release_call_cdp(slot);
+            return Ok(refused(TEXT_MATCH_REFUSED));
+        }
+        let hosts: Vec<String> = Self::eval_guard(&mut slot, &text_target_script(choice, &self.vault_typed_now()))
+            .await
+            .ok()
+            .and_then(|v| match v {
+                Value::String(s) => serde_json::from_str::<Value>(&s).ok(),
+                other => Some(other),
+            })
+            .and_then(|r| r.get("hosts").and_then(Value::as_array).cloned())
+            .map(|a| a.iter().filter_map(|h| h.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        if let Some(refusal) = self.first_refused(&hosts) {
+            self.release_call_cdp(slot);
+            return Ok(refused(&refusal));
+        }
+        let prev = slot.cdp.call("Page.getFrameTree", json!({}), Some(&session)).await.ok();
+        let prev_loader = prev
+            .as_ref()
+            .and_then(|t| t.pointer("/frameTree/frame/loaderId").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string();
+        let prev_url = prev
+            .as_ref()
+            .and_then(|t| t.pointer("/frameTree/frame/url").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string();
+        let sel_json = serde_json::to_string(selector.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
+        let choice_json = serde_json::to_string(choice).unwrap_or_else(|_| "\"\"".into());
+        let send = send_js(&self.vault_typed_now());
+        // Search ONLY inside open suggestion/listbox/menu containers, never arbitrary page buttons.
+        let locate_opt = format!(
+            "(() => {{ {LABEL_JS}{send}\
+              const sel = {sel_json}.trim(); const want = {choice_json}.trim(); const low = want.toLowerCase(); \
+              const norm = s => (s || '').replace(/\\s+/g, ' ').trim(); \
+              const vis = e => {{ if (!e?.getClientRects?.().length || e.closest('[inert],[aria-hidden=true]')) return false; \
+                const s = getComputedStyle(e); return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0'; }}; \
+              const roots = []; const seenR = new Set(); \
+              const addR = r => {{ if (r && !seenR.has(r) && vis(r)) {{ seenR.add(r); roots.push(r); }} }}; \
+              let input = null; if (sel) {{ try {{ input = document.querySelector(sel); }} catch (e) {{}} }} \
+              if (!input) input = document.activeElement; \
+              if (input) {{ \
+                const ids = ((input.getAttribute('aria-controls') || '') + ' ' + (input.getAttribute('aria-owns') || '')).split(/\\s+/).filter(Boolean); \
+                for (const id of ids) addR(document.getElementById(id)); \
+              }} \
+              for (const r of document.querySelectorAll('[role=listbox], [role=menu], [data-testid*=autocomplete], [data-testid*=suggest], [class*=autocomplete], [class*=suggest], [class*=dropdown], [class*=listbox]')) addR(r); \
+              const cand = []; const seenE = new Set(); \
+              const pushE = e => {{ if (e && !seenE.has(e) && vis(e) && !e.disabled && e.getAttribute('aria-disabled') !== 'true') {{ seenE.add(e); cand.push(e); }} }}; \
+              for (const r of roots) {{ for (const e of r.querySelectorAll('[role=option], [role=menuitem], li, button, a[href], [tabindex]')) pushE(e); }} \
+              for (const e of document.querySelectorAll('[role=option], [role=menuitem]')) pushE(e); \
+              let best = null, bestScore = 0, bestLabel = ''; \
+              for (const e of cand) {{ \
+                if (e.querySelector('[role=option]') && !e.matches('[role=option]')) continue; \
+                const full = norm(e.innerText || e.textContent || e.getAttribute('aria-label') || ''); \
+                if (!full || full.length > 220) continue; \
+                const first = norm((e.innerText || e.textContent || '').split('\\n')[0] || ''); \
+                let sc = 0; \
+                for (const txt of [first, full]) {{ \
+                  const ll = txt.toLowerCase(); \
+                  if (!ll) continue; \
+                  if (txt === want) sc = Math.max(sc, 140); \
+                  else if (ll === low) sc = Math.max(sc, 130); \
+                  else if (ll.startsWith(low)) sc = Math.max(sc, 100 - Math.min(40, txt.length - want.length)); \
+                  else if (ll.includes(low)) sc = Math.max(sc, 65 - Math.min(35, txt.length - want.length)); \
+                }} \
+                if (sc > 0 && e.matches('[role=option],[role=menuitem]')) sc += 15; \
+                if (sc > bestScore) {{ bestScore = sc; best = e; bestLabel = first || full; }} \
+              }} \
+              if (!best) return JSON.stringify({{found: false, count: cand.length}}); \
+              const holder = best.tagName === 'LABEL' ? best : (best.closest && best.closest('label')); \
+              const tgt = (best.tagName !== 'INPUT' && !(best.closest && best.closest('a, button')) && holder && holder.control) ? holder.control : best; \
+              const tp = ((tgt.getAttribute && tgt.getAttribute('type')) || '').toLowerCase(); \
+              const terms = (tgt.tagName === 'INPUT' && tp === 'checkbox' && !tgt.checked) ? label(tgt) : ''; \
+              const ctl = best.closest ? best.closest('button, input') : null; \
+              let send = ''; \
+              if (ctl && ctl.form) {{ \
+                const ctp = (ctl.getAttribute('type') || (ctl.tagName === 'BUTTON' ? 'submit' : 'text')).toLowerCase(); \
+                if (ctp === 'submit' || ctp === 'image') send = sendHost(ctl.form, ctl); \
+              }} \
+              best.scrollIntoView({{block: 'nearest', inline: 'nearest', behavior: 'instant'}}); \
+              globalThis.__bipTarget = new WeakRef(best); const r = best.getBoundingClientRect(); \
+              if (r.width <= 0 || r.height <= 0) return JSON.stringify({{found: false, count: cand.length}}); \
+              return JSON.stringify({{found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, label: bestLabel.slice(0, 120), \
+                terms, send, payment: finalPayment(best), hidden: document.hidden, words: bestLabel.slice(0, 120), url: location.href}}); \
+            }})()"
+        );
+        let t_act = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
+        let mut prev_label: Option<String> = None;
+        let found_info = loop {
+            if self.host_held() || self.in_flight_cancelled() {
+                self.release_call_cdp(slot);
+                return Ok(refused(STOPPED_MID_CALL));
+            }
+            if let Ok(Value::String(raw)) = Self::eval_guard(&mut slot, &locate_opt).await {
+                if let Ok(info) = serde_json::from_str::<Value>(&raw) {
+                    if info["found"] == true {
+                        let lbl = info["label"].as_str().unwrap_or("").to_string();
+                        if prev_label.as_deref() == Some(lbl.as_str()) || started.elapsed() >= Duration::from_millis(300) {
+                            break Some(info);
+                        }
+                        prev_label = Some(lbl);
+                    } else {
+                        prev_label = None;
+                    }
+                }
+            }
+            if started.elapsed() >= Duration::from_millis(1200) {
+                break None;
+            }
+            tokio::time::sleep(Duration::from_millis(45)).await;
+        };
+        let Some(info) = found_info else {
+            self.add_timing(|t| t.action += elapsed_ms(t_act));
+            self.release_call_cdp(slot);
+            let mut resp = json!({
+                "jsonrpc": "2.0",
+                "result": {
+                    "content": [{"type": "text", "text": format!("No matching suggestion for « {choice} » appeared.")}],
+                    "structuredContent": {"result": false}
+                }
+            })
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+            self.attach_controls_state(instance, &mut resp, true).await;
+            return Ok(resp);
+        };
+        slot.cdp.watch_loading(&session).await;
+        let clicked = self.cdp_click_info(&mut slot.cdp, &session, slot.guard_ctx, &info).await;
+        self.add_timing(|t| t.action += elapsed_ms(t_act));
+        match clicked {
+            Err(msg) => {
+                self.release_call_cdp(slot);
+                return Ok(refused(&msg));
+            }
+            Ok(false) => {
+                self.release_call_cdp(slot);
+                let mut resp = json!({
+                    "jsonrpc": "2.0",
+                    "result": {
+                        "content": [{"type": "text", "text": MISSED_CONTROL}],
+                        "structuredContent": {"result": false}
+                    }
+                })
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+                self.attach_controls_state(instance, &mut resp, true).await;
+                return Ok(resp);
+            }
+            Ok(true) => {}
+        }
+        let (after_url, after_loader) =
+            self.cdp_wait_settled(&mut slot.cdp, &session, &prev_loader, &prev_url, true, false).await;
+        if after_url.starts_with("http") {
+            *self.last_url.lock().unwrap_or_else(|e| e.into_inner()) = after_url.clone();
+        }
+        let navigated = after_url != prev_url || after_loader != prev_loader;
+        let tree_opt = if navigated {
+            Self::refresh_call_cdp(&mut slot).await
+        } else {
+            slot.cdp.call("Page.getFrameTree", json!({}), Some(&session)).await.ok()
+        };
+        if let Some(tree) = tree_opt {
+            let t_ccl = std::time::Instant::now();
+            let _ = self.conceal_on_cdp(&mut slot, Some(&tree)).await;
+            self.add_timing(|t| t.conceal_post += elapsed_ms(t_ccl));
+            if let Some(b) = &before {
+                if let Ok(Value::String(raw_after)) =
+                    Self::eval_guard(&mut slot, &guard_after_click(b, &prev_loader, &after_loader)).await
+                {
+                    if let Ok(rep) = serde_json::from_str::<Value>(&raw_after) {
+                        let cnt = |k: &str| rep.get(k).and_then(Value::as_u64).unwrap_or(0);
+                        if cnt("cards") > 0 {
+                            self.release_call_cdp(slot);
+                            return Ok(refused(CARD_UNDONE));
+                        } else if cnt("passwords") > 0 {
+                            self.release_call_cdp(slot);
+                            return Ok(refused(PASSWORD_UNDONE));
+                        } else if cnt("terms") > 0 {
+                            self.release_call_cdp(slot);
+                            return Ok(refused(TERMS_UNDONE));
+                        }
+                    }
+                }
+            }
+        }
+        self.release_call_cdp(slot);
+        let picked = info["label"].as_str().unwrap_or(choice);
+        let mut resp = json!({
+            "jsonrpc": "2.0",
+            "result": {
+                "content": [{"type": "text", "text": format!("Picked « {picked} ».")}],
+                "structuredContent": {"result": true}
+            }
+        })
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+        if report {
+            self.attach_controls_state(instance, &mut resp, true).await;
+        }
+        Ok(resp)
+    }
+
+    /// Batch `date` verb: set a native `<input type="date">` or open a calendar trigger at `selector`
+    /// and click the enabled day cell matching `text` (ISO `YYYY-MM-DD`, `DD/MM/YYYY`, or day/month),
+    /// with full guards and human pauses.
+    async fn cdp_pick_date(
+        self: &Arc<Self>,
+        instance: &str,
+        args: &Dict,
+        report: bool,
+        check_pre_cookie: bool,
+    ) -> Result<Dict, String> {
+        let selector = args.get("selector").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        let raw_date = args.get("text").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if selector.is_empty() || raw_date.is_empty() {
+            return Ok(refused("date requires selector and text (e.g. YYYY-MM-DD)."));
+        }
+        let Some((year, month, day)) = parse_date_parts(raw_date) else {
+            return Ok(refused("Invalid date format; pass YYYY-MM-DD, DD/MM/YYYY, or a day number."));
+        };
+        // Pre-check target element (card/password/payment guard + check if native editable <input type="date">).
+        let mut slot = match self.acquire_call_cdp(instance).await {
+            Some(s) => s,
+            None => return Ok(refused(STUCK)),
+        };
+        let target_raw = Self::eval_guard(&mut slot, &target_script(selector, &self.vault_typed_now())).await.ok();
+        let target: Value = match target_raw {
+            Some(Value::String(s)) => serde_json::from_str(&s).unwrap_or(Value::Null),
+            Some(other) => other,
+            None => Value::Null,
+        };
+        if target.get("card").and_then(Value::as_str).is_some_and(|c| !c.is_empty()) {
+            self.release_call_cdp(slot);
+            return Ok(refused(CARD_REFUSED));
+        }
+        if target.get("password").and_then(Value::as_bool) == Some(true) {
+            self.release_call_cdp(slot);
+            return Ok(refused(PASSWORD_REFUSED));
+        }
+        if target["payment"] == true {
+            self.release_call_cdp(slot);
+            return Ok(refused(PAYMENT_REFUSED));
+        }
+        let sel_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into());
+        let is_native_date = if let (Some(y), Some(m)) = (year, month) {
+            let iso = format!("{y:04}-{m:02}-{day:02}");
+            let iso_json = serde_json::to_string(&iso).unwrap_or_else(|_| "\"\"".into());
+            let set_js = format!(
+                "(() => {{ let el = null; try {{ el = document.querySelector({sel_json}); }} catch (e) {{}} \
+                  if (!el || el.tagName !== 'INPUT' || (el.type || '').toLowerCase() !== 'date' || el.readOnly || el.disabled) return false; \
+                  const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set; \
+                  if (set) set.call(el, {iso_json}); else el.value = {iso_json}; \
+                  el.dispatchEvent(new Event('input', {{bubbles: true}})); \
+                  el.dispatchEvent(new Event('change', {{bubbles: true}})); \
+                  return true; }})()"
+            );
+            matches!(Self::eval_guard(&mut slot, &set_js).await, Ok(Value::Bool(true)))
+        } else {
+            false
+        };
+        self.release_call_cdp(slot);
+        if is_native_date {
+            let mut resp = json!({
+                "jsonrpc": "2.0",
+                "result": {
+                    "content": [{"type": "text", "text": format!("Set date {raw_date}.")}],
+                    "structuredContent": {"result": true}
+                }
+            })
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+            if report {
+                self.attach_controls_state(instance, &mut resp, true).await;
+            }
+            return Ok(resp);
+        }
+        // Open the calendar trigger via guarded click_element.
+        let open_call = json!({
+            "name": "click_element",
+            "arguments": {"selector": selector, "instance_id": instance}
+        });
+        let opened = self.single_action_opt("click_element", Some(&open_call), false, check_pre_cookie).await?;
+        let open_failed = opened.get("result").is_none_or(|r| {
+            r["isError"] == true || r["structuredContent"]["result"] == false
+        }) || own_refusal(&opened);
+        if open_failed {
+            return Ok(opened);
+        }
+        human_pause(HUMAN_STEP_MIN_MS, HUMAN_STEP_MAX_MS).await;
+        if self.host_held() || self.in_flight_cancelled() {
+            return Ok(refused(STOPPED_MID_CALL));
+        }
+        let mut slot = match self.acquire_call_cdp(instance).await {
+            Some(s) => s,
+            None => return Ok(refused(STUCK)),
+        };
+        let session = slot.session.clone();
+        let before = Self::eval_guard(&mut slot, &guard_before_in(&self.vault_typed_now(), &self.secrets_now()))
+            .await
+            .ok()
+            .and_then(|v| match v {
+                Value::String(s) => serde_json::from_str::<Value>(&s).ok(),
+                _ => None,
+            });
+        if let Some(b) = &before {
+            self.learn(b);
+        }
+        if before.as_ref().and_then(|b| b.get("sh")).and_then(Value::as_array).is_some_and(|h| !h.is_empty()) {
+            self.release_call_cdp(slot);
+            return Ok(refused(TEXT_MATCH_REFUSED));
+        }
+        let prev = slot.cdp.call("Page.getFrameTree", json!({}), Some(&session)).await.ok();
+        let prev_loader = prev
+            .as_ref()
+            .and_then(|t| t.pointer("/frameTree/frame/loaderId").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string();
+        let prev_url = prev
+            .as_ref()
+            .and_then(|t| t.pointer("/frameTree/frame/url").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string();
+        let iso_opt = match (year, month) {
+            (Some(y), Some(m)) => format!("{y:04}-{m:02}-{day:02}"),
+            _ => String::new(),
+        };
+        let iso_json = serde_json::to_string(&iso_opt).unwrap_or_else(|_| "\"\"".into());
+        let stems_json = serde_json::to_string(&month.map(month_stems).unwrap_or(&[])).unwrap_or_else(|_| "[]".into());
+        let send = send_js(&self.vault_typed_now());
+        let locate_day = format!(
+            "(() => {{ {LABEL_JS}{send}\
+              const iso = {iso_json}; const day = {day}; const stems = {stems_json}; const dayStr = String(day); \
+              const norm = s => (s || '').replace(/\\s+/g, ' ').trim(); \
+              const vis = e => {{ if (!e?.getClientRects?.().length || e.closest('[inert],[aria-hidden=true]')) return false; \
+                const s = getComputedStyle(e); return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0'; }}; \
+              const enabled = e => !e.disabled && e.getAttribute('aria-disabled') !== 'true' && !/disabled|outside|other-month/i.test(String(e.className || '')); \
+              const calRoots = [...document.querySelectorAll('dialog:modal, [aria-modal=true], [role=dialog], [role=grid], [role=application], [class*=calendar], [class*=datepicker], [class*=date-picker], [data-testid*=calendar], [data-testid*=date], table')].filter(vis); \
+              const pool = []; const seen = new Set(); \
+              const add = e => {{ if (e && !seen.has(e) && vis(e) && enabled(e)) {{ seen.add(e); pool.push(e); }} }}; \
+              for (const r of calRoots) {{ for (const e of r.querySelectorAll('button, [role=gridcell], [role=button], td, [data-date], [data-day]')) add(e); }} \
+              if (!pool.length) {{ for (const e of document.querySelectorAll('[data-date], [role=gridcell]')) add(e); }} \
+              const hasStem = s => {{ if (!stems.length) return true; const l = (s || '').toLowerCase(); return stems.some(st => l.includes(st)); }}; \
+              let best = null, bestScore = 0; \
+              for (const e of pool) {{ \
+                const clickEl = (e.tagName === 'TD' || e.getAttribute('role') === 'gridcell') ? (e.querySelector('button,[role=button]') || e) : e; \
+                if (!vis(clickEl) || !enabled(clickEl)) continue; \
+                let sc = 0; \
+                const dd = e.getAttribute('data-date') || e.getAttribute('data-value') || e.getAttribute('data-iso') || clickEl.getAttribute('data-date') || ''; \
+                if (iso && dd === iso) sc = 200; \
+                const lbl = norm(clickEl.getAttribute('aria-label') || e.getAttribute('aria-label') || clickEl.getAttribute('title') || ''); \
+                const dayRe = new RegExp('(^|\\\\D)0?' + day + '(?!\\\\d)'); \
+                if (!sc && lbl && dayRe.test(lbl) && hasStem(lbl)) sc = stems.length ? 150 : 120; \
+                const txt = norm(clickEl.innerText || clickEl.textContent || ''); \
+                if (!sc && (txt === dayStr || txt === ('0' + dayStr))) {{ \
+                  const box = clickEl.closest('[role=grid], table, [class*=month], [class*=calendar], [role=dialog]'); \
+                  const hdr = norm(box ? (box.innerText || '').slice(0, 120) : ''); \
+                  if (!stems.length || hasStem(hdr)) sc = 100; \
+                }} \
+                if (sc > bestScore) {{ bestScore = sc; best = clickEl; }} \
+              }} \
+              if (!best) return JSON.stringify({{found: false}}); \
+              best.scrollIntoView({{block: 'nearest', inline: 'nearest', behavior: 'instant'}}); \
+              globalThis.__bipTarget = new WeakRef(best); const r = best.getBoundingClientRect(); \
+              if (r.width <= 0 || r.height <= 0) return JSON.stringify({{found: false}}); \
+              const words = norm(best.getAttribute('aria-label') || best.innerText || '').slice(0, 120); \
+              return JSON.stringify({{found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, terms: '', send: '', \
+                payment: finalPayment(best), hidden: document.hidden, words, url: location.href}}); \
+            }})()"
+        );
+        let locate_next = format!(
+            "(() => {{ {PAYMENT_JS}\
+              const vis = e => {{ if (!e?.getClientRects?.().length || e.closest('[inert],[aria-hidden=true]')) return false; \
+                const s = getComputedStyle(e); return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0'; }}; \
+              const roots = [...document.querySelectorAll('dialog:modal, [aria-modal=true], [role=dialog], [role=application], [class*=calendar], [class*=datepicker], [class*=date-picker], [data-testid*=calendar], [data-testid*=date]')].filter(vis); \
+              for (const r of roots) {{ \
+                for (const b of r.querySelectorAll('button, [role=button]')) {{ \
+                  if (!vis(b) || b.disabled || b.getAttribute('aria-disabled') === 'true') continue; \
+                  const l = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.title || '')).toLowerCase(); \
+                  if (/(next|suivant|weiter|siguiente|volgende|month-next)/i.test(l) && !/prev|pr[eé]c|zur[uü]ck|anterior|vorige/i.test(l)) {{ \
+                    globalThis.__bipTarget = new WeakRef(b); const rc = b.getBoundingClientRect(); \
+                    if (rc.width > 0 && rc.height > 0) return JSON.stringify({{found: true, x: rc.left + rc.width / 2, y: rc.top + rc.height / 2, terms: '', send: '', payment: finalPayment(b), hidden: document.hidden, words: l.slice(0, 80), url: location.href}}); \
+                  }} \
+                }} \
+              }} \
+              return JSON.stringify({{found: false}}); \
+            }})()"
+        );
+        let t_act = std::time::Instant::now();
+        let mut chosen_info: Option<Value> = None;
+        for hop in 0..4 {
+            let wait_ms = if hop == 0 { 800 } else { 350 };
+            let poll_start = tokio::time::Instant::now();
+            while poll_start.elapsed() < Duration::from_millis(wait_ms) {
+                if self.host_held() || self.in_flight_cancelled() {
+                    self.release_call_cdp(slot);
+                    return Ok(refused(STOPPED_MID_CALL));
+                }
+                if let Ok(Value::String(raw)) = Self::eval_guard(&mut slot, &locate_day).await {
+                    if let Ok(info) = serde_json::from_str::<Value>(&raw) {
+                        if info["found"] == true {
+                            chosen_info = Some(info);
+                            break;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if chosen_info.is_some() || month.is_none() || hop == 3 {
+                break;
+            }
+            // Advance calendar to next month (guarded)
+            let next_btn = Self::eval_guard(&mut slot, &locate_next)
+                .await
+                .ok()
+                .and_then(|v| v.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()))
+                .filter(|v| v["found"] == true);
+            let Some(next_info) = next_btn else { break };
+            match self.cdp_click_info(&mut slot.cdp, &session, slot.guard_ctx, &next_info).await {
+                Ok(true) => human_pause(HUMAN_STEP_MIN_MS, HUMAN_STEP_MAX_MS).await,
+                Err(msg) => {
+                    self.release_call_cdp(slot);
+                    return Ok(refused(&msg));
+                }
+                Ok(false) => break,
+            }
+        }
+        let Some(info) = chosen_info else {
+            self.add_timing(|t| t.action += elapsed_ms(t_act));
+            self.release_call_cdp(slot);
+            let mut resp = json!({
+                "jsonrpc": "2.0",
+                "result": {
+                    "content": [{"type": "text", "text": format!("Date « {raw_date} » was not found in the open calendar.")}],
+                    "structuredContent": {"result": false}
+                }
+            })
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+            self.attach_controls_state(instance, &mut resp, true).await;
+            return Ok(resp);
+        };
+        slot.cdp.watch_loading(&session).await;
+        let clicked = self.cdp_click_info(&mut slot.cdp, &session, slot.guard_ctx, &info).await;
+        self.add_timing(|t| t.action += elapsed_ms(t_act));
+        match clicked {
+            Err(msg) => {
+                self.release_call_cdp(slot);
+                return Ok(refused(&msg));
+            }
+            Ok(false) => {
+                self.release_call_cdp(slot);
+                let mut resp = json!({
+                    "jsonrpc": "2.0",
+                    "result": {
+                        "content": [{"type": "text", "text": MISSED_CONTROL}],
+                        "structuredContent": {"result": false}
+                    }
+                })
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+                self.attach_controls_state(instance, &mut resp, true).await;
+                return Ok(resp);
+            }
+            Ok(true) => {}
+        }
+        let (after_url, after_loader) =
+            self.cdp_wait_settled(&mut slot.cdp, &session, &prev_loader, &prev_url, true, false).await;
+        if after_url.starts_with("http") {
+            *self.last_url.lock().unwrap_or_else(|e| e.into_inner()) = after_url.clone();
+        }
+        if let Some(tree) = slot.cdp.call("Page.getFrameTree", json!({}), Some(&session)).await.ok() {
+            let _ = self.conceal_on_cdp(&mut slot, Some(&tree)).await;
+            if let Some(b) = &before {
+                if let Ok(Value::String(raw_after)) =
+                    Self::eval_guard(&mut slot, &guard_after_click(b, &prev_loader, &after_loader)).await
+                {
+                    if let Ok(rep) = serde_json::from_str::<Value>(&raw_after) {
+                        let cnt = |k: &str| rep.get(k).and_then(Value::as_u64).unwrap_or(0);
+                        if cnt("cards") > 0 {
+                            self.release_call_cdp(slot);
+                            return Ok(refused(CARD_UNDONE));
+                        } else if cnt("passwords") > 0 {
+                            self.release_call_cdp(slot);
+                            return Ok(refused(PASSWORD_UNDONE));
+                        } else if cnt("terms") > 0 {
+                            self.release_call_cdp(slot);
+                            return Ok(refused(TERMS_UNDONE));
+                        }
+                    }
+                }
+            }
+        }
+        self.release_call_cdp(slot);
+        let mut resp = json!({
+            "jsonrpc": "2.0",
+            "result": {
+                "content": [{"type": "text", "text": format!("Selected date {raw_date}.")}],
+                "structuredContent": {"result": true}
+            }
+        })
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+        if report {
+            self.attach_controls_state(instance, &mut resp, true).await;
+        }
+        Ok(resp)
+    }
+
+    /// Batch `wait_text` verb: read-only poll in guard isolated world up to 2.5 s until `text` appears on the page.
+    async fn cdp_wait_text(&self, instance: &str, text: &str, report: bool) -> Result<Dict, String> {
+        let target_json = serde_json::to_string(&text.to_lowercase()).unwrap_or_else(|_| "\"\"".into());
+        let check = format!("((document.body && document.body.innerText) || '').toLowerCase().includes({target_json})");
+        let t_act = std::time::Instant::now();
+        let mut slot = match self.acquire_call_cdp(instance).await {
+            Some(s) => s,
+            None => return Ok(refused(STUCK)),
+        };
+        let started = tokio::time::Instant::now();
+        let mut matched = false;
+        while started.elapsed() < Duration::from_millis(2500) {
+            if self.host_held() || self.in_flight_cancelled() {
+                self.release_call_cdp(slot);
+                return Ok(refused(STOPPED_MID_CALL));
+            }
+            if matches!(Self::eval_guard(&mut slot, &check).await, Ok(Value::Bool(true))) {
+                matched = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.add_timing(|t| t.action += elapsed_ms(t_act));
+        self.release_call_cdp(slot);
+        let mut resp = json!({
+            "jsonrpc": "2.0",
+            "result": {
+                "content": [{"type": "text", "text": if matched { format!("Found « {text} ».") } else { format!("Text « {text} » did not appear within 2.5 s.") }}],
+                "structuredContent": {"result": matched}
+            }
+        })
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+        if report || !matched {
+            self.attach_controls_state(instance, &mut resp, true).await;
+        }
+        Ok(resp)
+    }
+
     async fn call_tool(self: &Arc<Self>, tool: &str, params: Option<&Value>) -> Result<Dict, String> {
         let args = params.and_then(|p| p.get("arguments")).and_then(Value::as_object);
         let sequence = args.and_then(|a| a.get("actions"));
-        let Some(sequence) = sequence.filter(|_| matches!(tool, "navigate" | "click_element")) else {
+        let Some(sequence) = sequence.filter(|_| matches!(tool, "navigate" | "click_element" | "type_text")) else {
             return self.single_action(tool, params, true).await;
         };
         let Some(steps) = sequence.as_array().filter(|v| v.len() <= 12) else {
@@ -7091,11 +7833,16 @@ impl Proxy {
                 return Ok(refused("Put follow-up clicks inside actions, without then_click."));
             }
             // Some models emit both optional keys with empty strings on every call.
-            if tool == "navigate"
-                || ["selector", "text_match"]
-                    .iter()
-                    .any(|key| fields.get(*key).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()))
-            {
+            let initial_present = tool == "navigate"
+                || (tool == "click_element"
+                    && ["selector", "text_match"]
+                        .iter()
+                        .any(|key| fields.get(*key).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())))
+                || (tool == "type_text"
+                    && ((fields.get("selector").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+                        && fields.get("text").and_then(Value::as_str).is_some())
+                        || fields.get("fields").and_then(Value::as_array).is_some_and(|f| !f.is_empty())));
+            if initial_present {
                 calls.push(first);
             }
         }
@@ -7104,46 +7851,99 @@ impl Proxy {
         for step in steps {
             let Some(mut action) = step.as_object().cloned() else { return Ok(refused("Expected an action object.")) };
             action.retain(|key, value| {
-                !matches!(key.as_str(), "selector" | "text_match" | "text")
+                !matches!(key.as_str(), "selector" | "text_match" | "text" | "key")
                     || !value.as_str().is_some_and(|s| s.trim().is_empty())
             });
-            let name = match action.remove("action").as_ref().and_then(Value::as_str) {
+            let kind = action.remove("action").and_then(|v| v.as_str().map(str::to_string));
+            let name = match kind.as_deref() {
                 Some("click") if action.contains_key("selector") || action.contains_key("text_match") => {
                     "click_element"
                 }
                 Some("type") if action.contains_key("selector") && action.contains_key("text") => "type_text",
                 Some("select") if action.contains_key("selector") && action.contains_key("text") => "select_option",
-                _ => return Ok(refused("Expected click, type or select with its target.")),
+                Some("pick") if action.contains_key("text") || action.contains_key("text_match") => "pick",
+                Some("date") if action.contains_key("selector") && action.contains_key("text") => "date",
+                Some("press") if action.contains_key("key") || action.contains_key("text") => {
+                    if !action.contains_key("key") {
+                        if let Some(t) = action.remove("text") {
+                            action.insert("key".into(), t);
+                        }
+                    }
+                    "press_key"
+                }
+                Some("wait_text") if action.contains_key("text") => "wait_text",
+                _ => return Ok(refused("Expected click, type, select, pick, date, press or wait_text with its target.")),
             };
-            if action.keys().any(|k| !matches!(k.as_str(), "selector" | "text" | "text_match"))
-                || action.values().any(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
-            {
-                return Ok(refused("Use only selector, text or text_match in each action."));
+            let invalid_key = action.keys().any(|k| {
+                !matches!(k.as_str(), "selector" | "text" | "text_match" | "key" | "modifiers")
+            });
+            let invalid_val = action.iter().any(|(k, v)| {
+                if k == "modifiers" {
+                    !v.as_array().is_some_and(|a| a.iter().all(|m| m.as_str().is_some_and(|s| !s.trim().is_empty())))
+                } else {
+                    v.as_str().is_none_or(|s| s.trim().is_empty())
+                }
+            });
+            if invalid_key || invalid_val {
+                return Ok(refused("Use only selector, text, text_match, key or modifiers in each action."));
             }
             action.insert("instance_id".into(), json!(instance));
             calls.push(json!({"name": name, "arguments": action}));
         }
         let mut last = refused("No browser action supplied.");
+        let mut prev_navigated_capable = true;
         for (i, call) in calls.iter().enumerate() {
             let name = call["name"].as_str().unwrap_or("");
             if self.host_held() || self.in_flight_cancelled() || self.stuck.load(Ordering::SeqCst) {
                 return Ok(refused(STOPPED_MID_CALL));
             }
-            if i > 0 || !has_initial_action {
-                *self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                if let Some(note) = self.check_refusal(name, Some(call)) {
-                    return Ok(refused(&note));
+            if i > 0 {
+                human_pause(HUMAN_STEP_MIN_MS, HUMAN_STEP_MAX_MS).await;
+                if self.host_held() || self.in_flight_cancelled() {
+                    return Ok(refused(STOPPED_MID_CALL));
                 }
-                if let Some(args) = call["arguments"].as_object() {
-                    if let Some(lines) = self.check_before(name, args, &instance).await {
-                        return Ok(refused(&lines.join("\n")));
+            }
+            if i > 0 || !has_initial_action {
+                if prev_navigated_capable {
+                    *self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+                if !matches!(name, "pick" | "date" | "wait_text") {
+                    if let Some(note) = self.check_refusal(name, Some(call)) {
+                        return Ok(refused(&note));
+                    }
+                    if let Some(args) = call["arguments"].as_object() {
+                        if let Some(lines) = self.check_before(name, args, &instance).await {
+                            return Ok(refused(&lines.join("\n")));
+                        }
                     }
                 }
                 if self.stuck.load(Ordering::SeqCst) {
                     return Ok(refused(STUCK));
                 }
             }
-            last = self.single_action(name, Some(call), i + 1 == calls.len()).await?;
+            let is_last = i + 1 == calls.len();
+            let check_pre_cookie = i == 0 || prev_navigated_capable;
+            let url_before = if !is_last && name != "navigate" {
+                self.current_url_fast(&instance).await
+            } else {
+                None
+            };
+            last = match name {
+                "pick" => {
+                    let a = call["arguments"].as_object().cloned().unwrap_or_default();
+                    self.cdp_pick_option(&instance, &a, is_last, check_pre_cookie).await?
+                }
+                "date" => {
+                    let a = call["arguments"].as_object().cloned().unwrap_or_default();
+                    self.cdp_pick_date(&instance, &a, is_last, check_pre_cookie).await?
+                }
+                "wait_text" => {
+                    let txt = call["arguments"]["text"].as_str().unwrap_or("");
+                    self.cdp_wait_text(&instance, txt, is_last).await?
+                }
+                _ => self.single_action_opt(name, Some(call), is_last, check_pre_cookie).await?,
+            };
+            prev_navigated_capable = loads_a_page(name) || matches!(name, "press_key" | "pick" | "date");
             let result = last.get("result");
             if result.is_none()
                 || result.is_some_and(|r| r["isError"] == true || r["structuredContent"]["result"] == false)
@@ -7156,7 +7956,23 @@ impl Proxy {
             {
                 break;
             }
-            if i + 1 < calls.len()
+            if !is_last && name != "navigate" {
+                if let (Some(before_u), Some(after_u)) = (&url_before, self.current_url_fast(&instance).await) {
+                    if *before_u != after_u {
+                        self.attach_controls_state(&instance, &mut last, true).await;
+                        add_line(
+                            &mut last,
+                            &format!(
+                                "Page navigated at action {} of {}; stopped to inspect the new page.",
+                                i + 1,
+                                calls.len()
+                            ),
+                        );
+                        break;
+                    }
+                }
+            }
+            if !is_last
                 && matches!(
                     self.check_probe(&instance, Acted::Nothing).await,
                     Some(Verdict::Blocking(_) | Verdict::Banned(_))
@@ -7214,6 +8030,16 @@ impl Proxy {
     }
 
     async fn single_action(self: &Arc<Self>, tool: &str, params: Option<&Value>, report: bool) -> Result<Dict, String> {
+        self.single_action_opt(tool, params, report, true).await
+    }
+
+    async fn single_action_opt(
+        self: &Arc<Self>,
+        tool: &str,
+        params: Option<&Value>,
+        report: bool,
+        check_pre_cookie: bool,
+    ) -> Result<Dict, String> {
         let args = params.and_then(|p| p.get("arguments")).and_then(Value::as_object);
         let action = matches!(
             tool,
@@ -7222,8 +8048,8 @@ impl Proxy {
         let inspect = self.devtools_port().is_some() && (action || tool == "get_page_content");
         let instance = self.effective_instance(args);
         let t_ck1 = std::time::Instant::now();
-        let mut pending = inspect && self.cookie_pending(&instance).await;
-        if inspect {
+        let mut pending = inspect && check_pre_cookie && self.cookie_pending(&instance).await;
+        if inspect && check_pre_cookie {
             self.add_timing(|t| t.cookie_pre += elapsed_ms(t_ck1));
         }
         let children = if tool == "click_element" { self.child_pages().await } else { None };
