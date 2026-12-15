@@ -996,6 +996,47 @@ fn a1_the_agent_alone_never_removes_a_watcher() {
     );
 }
 
+#[test]
+fn silent_ai_recognizes_native_provider_transport_failures() {
+    // reqwest's Display omits the underlying cause even for refused connections, DNS and TLS.
+    for error in [
+        "model request failed: error sending request for url (http://127.0.0.1:1234/v1/chat/completions)",
+        "model request failed: connection refused",
+        "model request failed: operation timed out",
+        "model request failed: dns error: failed to lookup address information",
+        "model request failed: TLS handshake failed",
+        "model stream read failed: error decoding response body",
+        "anthropic stream read error: error decoding response body",
+        "responses stream read error: error decoding response body",
+        "anthropic request failed: error sending request for url (https://example.test/v1/messages)",
+        "openai responses request failed: error sending request for url (https://example.test/v1/responses)",
+        "model HTTP 502: Bad Gateway",
+        "model HTTP 503: Service Unavailable",
+        "model HTTP 504: Gateway Timeout",
+    ] {
+        assert!(ai_silent(error), "{error}");
+    }
+}
+
+#[test]
+fn silent_ai_excludes_rejections_even_when_the_body_mentions_an_outage() {
+    for error in [
+        "model HTTP 400: maximum context length exceeded by 503 tokens",
+        "Error code: 400 - maximum context length exceeded by 503 tokens",
+        "model HTTP 404: model unreachable",
+        "model HTTP 422: invalid timeout parameter",
+        "model HTTP 401: invalid key",
+        "model HTTP 429: rate limit",
+        "anthropic HTTP 400: gateway timeout in tool output",
+        "openai responses HTTP 422: expected 502 values",
+        "model request failed: builder error",
+        "model JSON decode failed: error decoding response body",
+        "tool request failed: error sending request for url (https://example.test/)",
+    ] {
+        assert!(!ai_silent(error), "{error}");
+    }
+}
+
 /// Only an agent-wide AI outage gets a shared card.
 #[test]
 fn silent_ai_groups_failed_routines_by_agent() {

@@ -191,11 +191,24 @@ pub struct Fix {
 }
 
 /// A run that failed because its agent's AI doesn't answer (its model's server off, out of reach, overloaded: the
-/// Spark switched off at home), read from the words Hermes ends the run with; never a failure of the routine itself.
+/// Spark switched off at home), as reported by the native runtime or Hermes.
 pub fn ai_silent(error: &str) -> bool {
+    let error = error.trim_start();
+    // A provider can quote a timeout or a token count of 503 in a rejected request.
+    // Read the status before looking at any free text.
+    for prefix in ["model HTTP ", "anthropic HTTP ", "openai responses HTTP ", "Error code: "] {
+        if let Some(response) = error.strip_prefix(prefix) {
+            let status = response.split([':', ' ']).next();
+            return matches!(status, Some("502" | "503" | "504"));
+        }
+    }
+    // reqwest usually hides the DNS, TLS, connect or timeout cause. Match its generic
+    // wording only in the native model transport, never in tool or JSON parser errors.
     static SILENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(concat!(
-            r"(?i)connection (error|refused|reset|aborted)|connecterror|apiconnectionerror|apitimeouterror|timed out|",
+            r"(?i)^(model|anthropic|openai responses) request failed: (error sending request|dns error|tls handshake failed)\b|",
+            r"^(model stream read failed|anthropic stream read error|responses stream read error): error decoding response body\b|",
+            r"connection (error|refused|reset|aborted)|connecterror|apiconnectionerror|apitimeouterror|timed out|",
             r"\btimeout\b|unreachable|name or service not known|no route to host|failed to connect|could ?n[o']t connect|",
             r"server disconnected|service unavailable|bad gateway|gateway time-?out|\b50[234]\b|overloaded",
         ))
@@ -218,7 +231,7 @@ pub enum After {
     Tell,
     /// Paused after repeated failures.
     Pause,
-    /// First routine paused by this agent's AI outage. Notify once.
+    /// First routine paused by this agent's AI outage. Pushed once.
     AiAlert(String),
     /// Another routine on the same pending card.
     JoinedAi,

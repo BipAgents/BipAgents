@@ -13,6 +13,7 @@
 No real data: invented names, the payment networks' published test numbers only (test_card_payments.py)."""
 import json
 import re
+import socket
 import threading
 import time
 
@@ -131,6 +132,40 @@ def test_2_an_agent_whose_ai_does_not_answer_has_one_card_for_its_routines(bridg
         job = jobs(bridge)[name]
         assert (job["state"], job["enabled"], job["failures"], job["fix"]) == ("scheduled", True, 0, None), job
     assert cards(bridge, "bip-fix-") == [] and repair_runs(fakes) == []
+
+
+def test_2_native_agent_shares_one_card_when_the_provider_refuses_connections(bridges):
+    from test_lab_automations import pilot
+    from test_rust_agent_122_parity import _setup_rust_bridge
+
+    # Keep a port reserved without listening. Only the local Rust HTTP client produces the error.
+    with socket.socket() as provider:
+        provider.bind(("127.0.0.1", 0))
+        bridge = _setup_rust_bridge(bridges, f"http://127.0.0.1:{provider.getsockname()[1]}/v1")
+        pilot(bridge)
+        names = ["Courriels", "Météo"]
+        for name in names:
+            made = bridge.post("/v1/agents/wellness/routines", headers=AUTH,
+                               json={"name": name, "schedule": "every 2h", "prompt": f"Regarde {name}."})
+            assert made.status_code == 200, made.text
+            rid = made.json()["job"]["id"]
+            for n in range(1, 4):
+                run = bridge.post(f"/v1/routines/{rid}/run", headers=AUTH)
+                assert run.status_code == 200, run.text
+                assert wait_until(lambda: jobs(bridge)[name]["state"] != "running"
+                                  and jobs(bridge)[name]["failures"] == n, timeout=60), jobs(bridge)
+                if n < 3:
+                    assert jobs(bridge)[name]["fix"] is None
+        [card] = cards(bridge, "bip-fix-")
+        assert card["bip_fix"]["kind"] == "agent_ai"
+        assert sorted(card["bip_fix"]["routines"]) == names
+        for name in names:
+            job = jobs(bridge)[name]
+            assert (job["state"], job["fix"]) == ("paused", card["run_id"]), job
+        assert approve(bridge, card, "once").status_code == 200
+        for name in names:
+            job = jobs(bridge)[name]
+            assert (job["state"], job["failures"], job["fix"]) == ("scheduled", 0, None), job
 
 
 # -- 3. 90 days: « Garder ? », never stopped without its person ---------------------------------------------------------
