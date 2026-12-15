@@ -114,3 +114,21 @@ def test_main_waits_for_the_form_and_reports_a_new_page():
         assert "Choose your destination" in session.tool("get_page_content", tab="journey")
     finally:
         session.close()
+
+
+def test_repeated_prices_keep_their_own_clickable_offer():
+    session = browser.Session(settings={"exec": ["true", "exec", "test"]})
+    try:
+        # Many nested results with the same price and two clickable controls per row.
+        offers = ["<article><p>%02d:10</p><p>Central</p><p>East</p>" % hour +
+                  "<button>Details</button><button onclick='document.title=this.parentElement.innerText.slice(0,5)'>"
+                  "12,50 €</button></article>" for hour in range(6, 23)]
+        (session.dir / "site" / "offers.html").write_text('<meta charset="utf-8"><main>' + '<div>' * 9 +
+                                                  ''.join(offers) + '</div>' * 9 + '</main>')
+        text = session.tool("navigate", url=session.base + "/offers.html")
+        controls = text.split("Current controls")[-1]
+        assert "(//button)[30]" in controls and "20:10" in controls, controls
+        session.tool("click_element", selector="(//button)[30]")
+        assert session.page("document.title") == "20:10"
+    finally:
+        session.close()

@@ -380,7 +380,7 @@ pub fn build_prompt(
              {\"action\":\"click\",\"text_match\":\"Paris\"}]. It waits for suggestions and stops on a miss. \
              For two autocomplete fields batch type, click the matching option, type, click in one actions array. \
              For a whole city choose the city entry to include all stops. \
-             Check the requested date, time and total before you report success. A separate fetch cannot see the cart."
+             For repeated prices copy the exact selector (including XPath) on the matching row. Check the date, time and total before reporting success. A separate fetch cannot see the cart."
                 .to_owned(),
         );
     }
