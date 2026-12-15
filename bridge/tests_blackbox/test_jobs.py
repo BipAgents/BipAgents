@@ -67,7 +67,7 @@ def test_a_task_runs_in_its_own_conversation_and_ends_with_its_report(bridges, f
     now, said = split_now(run["input"])
     assert run["session_id"] == "api_s1" and now
     assert said.startswith("Écoles du quartier\n\nCompare les trois écoles près de chez nous.\n\n<!--bip:task-rules\n")
-    assert "model_options" not in run   # the agent's own thinking level (GLM through EUrouter: « medium », agents_admin)
+    assert run["model_options"] == {"bip_task": True}  # task guard only, keep the agent's own thinking level
     # the rules in the turn's message, never as run instructions: the system prompt (and its prompt cache) stays the
     # conversations' (background_turn.rs, cache audit #2)
     assert "instructions" not in run
@@ -86,6 +86,33 @@ def test_a_task_runs_in_its_own_conversation_and_ends_with_its_report(bridges, f
     assert not [p for p in fakes.apns.payloads() if p.get("t") == "task"]
     assert not [h for h in fakes.apns.hints() if h.get("job") == job["id"]]
     assert "jobs" not in bridge.get("/v1/status", headers=AUTH).json()
+
+
+@pytest.mark.slow
+def test_repeated_refusals_report_the_first_unfinished_step_without_another_turn(bridges, fakes):
+    from bbkit.common import boite_items, sse
+
+    bridge = with_device(bridges)
+    french_place(bridge)
+    hermes = fakes.hermes
+    hermes.add_session("api_lille", [{"role": "user", "content": "Les liens ?"}], title="Lille")
+    hermes.rounds = 1000  # keep the run open until the bridge has received its steps
+    hermes.run_usage = {"input_tokens": 800, "output_tokens": 80, "bip_task_refusals": True}
+    hermes.run_output = "Tell me how to proceed."
+    todos = [{"id": "1", "content": "Ouvrir la recherche Airbnb Lille 22-23 déc, 2 adultes", "status": "in_progress"},
+             {"id": "2", "content": "Collecter les liens", "status": "pending"}]
+    hermes.runs["r1"] = [sse("run.started", run_id="r1"), sse("todo.updated", run_id="r1", todos=todos, revision=1)]
+    task = {"title": "Weekend Lille", "instructions": "Donne-moi cinq liens directs."}
+    assert not call(bridge, "start_task", task, session="api_lille")["isError"]
+    assert wait_until(lambda: tasks(bridge)[0].get("steps", {}).get("total") == 2, timeout=30)
+    hermes.rounds = 1
+    assert wait_until(lambda: tasks(bridge)[0].get("handed_back"), timeout=45)
+    done = tasks(bridge)[0]
+    assert done["reason"] == "loop" and done["handed_back"]["by_agent"] is False
+    assert len(hermes.seen("/v1/runs", "POST")) == 1
+    [message] = boite_items(bridge)
+    assert message["text"] == ("Je me suis arrêté avant la fin : Weekend Lille. Je tournais en rond sans avancer. "
+                               "Bloqué à : Ouvrir la recherche Airbnb Lille 22-23 déc, 2 adultes.")
 
 
 @pytest.mark.slow

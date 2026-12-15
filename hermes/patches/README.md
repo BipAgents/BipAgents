@@ -49,6 +49,7 @@ upstream PRs: 0027, 0025, 0020, 0026, 0011, 0017, 0009's `!name`, 0013.
 | 0035 a deferred tool the conversation called by name stays in the request | `agent/called_tools_kept.py` (new), `agent/turn_api_request.py` |
 | 0036 a conversation's approval request carries the gate's `pattern_key` | `gateway/session_pending_controls.py` |
 | 0037 optional reference-manual skills exempted from mandatory `skill_view` (`metadata.hermes.optional`) | `agent/prompt_builder.py` |
+| 0038 stop a background task after three consecutive refusals of the same call, skip follow-up calls and return the reason in Runs usage | `agent/closed_tools.py`, `agent/tool_guardrails.py`, `agent/turn_finalizer.py`, `gateway/platforms/api_server_runs.py`, `gateway/run_turn_runner.py`, `tests/agent/test_bip_task_refusals.py`, `tests/agent/test_turn_finalizer_cleanup_guard.py` |
 
 ## How the patches are kept
 

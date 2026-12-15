@@ -587,7 +587,7 @@ plain words: what it found, and that {said}. No list, no tools, no question abou
 
 /// The one line when the agent can't write it, in `lang`: its title, the first thing it found if any.
 /// A task that failed (`why` « failed », jobs.rs `ended`) says it could not finish.
-pub fn stopped_template(lang: &str, title: &str, why: &str, found: Option<&str>, links: &[String]) -> String {
+pub fn stopped_template(lang: &str, title: &str, why: &str, found: Option<&str>, step: Option<&str>, links: &[String]) -> String {
     let failed = why == "failed";
     let (stopped, with) = match (lang, failed) {
         ("fr", false) => ("Je me suis arrêté avant la fin : {t}.", " Ce que j'ai trouvé : {f}"),
@@ -601,7 +601,25 @@ pub fn stopped_template(lang: &str, title: &str, why: &str, found: Option<&str>,
     };
     let subject = title.trim().trim_end_matches(['.', '…']);
     let mut out = if subject.is_empty() { stopped.replace(" : {t}", "").replace(": {t}", "") } else { stopped.replace("{t}", subject) };
-    if let Some(found) = found.filter(|f| !f.trim().is_empty()) {
+    if why == "loop" {
+        let (cause, result, stuck) = match lang {
+            "fr" => ("Je tournais en rond sans avancer.", "Trouvé :", "Bloqué à :"),
+            "de" => ("Ich habe mich im Kreis gedreht.", "Gefunden:", "Hängen geblieben bei:"),
+            "es" => ("Estaba dando vueltas sin avanzar.", "Encontrado:", "Me quedé en:"),
+            _ => ("I was going round in circles.", "Found:", "Stuck at:"),
+        };
+        out.push(' ');
+        out.push_str(cause);
+        for (label, value) in [(result, found), (stuck, step)] {
+            if let Some(text) = value.map(tk::squeeze).filter(|s| !s.is_empty()) {
+                let text = cut(&text, POINT_CHARS);
+                out.push_str(&format!(" {label} {text}"));
+                if !text.ends_with(['.', '!', '?', '…']) {
+                    out.push('.');
+                }
+            }
+        }
+    } else if let Some(found) = found.filter(|f| !f.trim().is_empty()) {
         out.push_str(&with.replace("{f}", found.trim()));
     }
     for link in links {
@@ -635,6 +653,8 @@ pub struct Request {
     /// Tokens left in the work's budget, maybe below zero (None: no budget of its own, a sub-agent's report).
     pub budget: Option<i64>,
     pub fallback: String,
+    /// A controlled stop must never fund a new model turn, even after a delivery retry.
+    pub template_only: bool,
     /// Kept for the conversation's next message when the agent could not write (a task's report).
     pub recap: Option<String>,
     /// Where the templated message goes when `session` is gone (a task: its own conversation).
@@ -664,6 +684,7 @@ impl Request {
             links: Vec::new(),
             budget: None,
             fallback: String::new(),
+            template_only: false,
             recap: None,
             fallback_session: None,
             turn_max: 360.0,
@@ -788,7 +809,9 @@ pub async fn deliver(pipeline: &Pipeline, request: &Request) -> Outcome {
     // what the person sent after the work started, read once the conversation is free (the turn that answers it
     // ended): only then does the note grow
     let mut newer = Newer::default();
-    let idle = if request.session.is_empty() {
+    let idle = if request.template_only {
+        Err("repeated tool refusals".to_string())
+    } else if request.session.is_empty() {
         // A16 (#27.1): main conversation still empty (no Hermes session yet): deliver template directly via Boîte
         Err("empty main conversation".to_string())
     } else {
