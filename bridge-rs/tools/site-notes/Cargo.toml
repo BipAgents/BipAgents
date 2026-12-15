@@ -1,0 +1,14 @@
+[package]
+name = "site-notes"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "site-notes"
+path = "main.rs"
+
+[dependencies]
+psl = "2"
+serde_json = "1"
+url = "2"

@@ -306,6 +306,7 @@ impl AppState {
             self.spawn(Arc::new(watcher).run());
         }
         self.spawn(purge_loop(self.clone()));
+        self.spawn(crate::site_memory::catalog::sync(crate::site_memory::directory(&config)));
         // the browsers set up before: their guard given the DevTools secret (browsers.rs, card-guards' second review)
         let settings = self.config.clone();
         self.spawn(async move { crate::browsers::refresh_all_proxy_settings(&settings.get()) });

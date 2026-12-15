@@ -667,6 +667,7 @@ fn write_proxy_settings(path: &Path, settings: &Value) -> std::io::Result<()> {
 pub fn refresh_proxy_settings(config: &Config, agent: &str) -> bool {
     let place = folder(config, agent);
     let wanted = [
+        ("site_memory", crate::site_memory::directory(config).to_string_lossy().to_string()),
         ("cdp_secret_file", place.join(CDP_SECRET).to_string_lossy().to_string()),
         ("scripts", place.join(crate::browser_mcp::SCRIPTS_FILE).to_string_lossy().to_string()),
     ];
@@ -1892,6 +1893,7 @@ pub fn proxy_config(config: &Config, agent: &str, engine: &str, ports: &IndexMap
         "rescue": place.join("rescue").to_string_lossy(),
         // the public phishing and scam lists' digests: the quick check of what a form sends (send_check.rs)
         "danger": crate::send_guard::danger_path(config).to_string_lossy(),
+        "site_memory": crate::site_memory::directory(config),
         // a bot check that still blocks: how long the call waits for the person's hand, under Hermes' timeout for
         // this proxy (`mcp_server`, `PROXIED_TIMEOUT`)
         "hand_wait_seconds": crate::browser_mcp::HAND_WAIT_SECONDS,

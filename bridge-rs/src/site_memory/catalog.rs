@@ -1,0 +1,170 @@
+//! One fixed HTTPS resource per installation. Signature covers magic, sequence and gzip bytes.
+use super::shape::{host_root, row};
+use crate::profile_files;
+use flate2::read::GzDecoder;
+use ring::signature::{UnparsedPublicKey, ED25519};
+use serde::Deserialize;
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
+
+const MAX_BYTES: usize = 1_000_000;
+const MAX_TEXT: u64 = 4_000_000;
+const BUNDLE: &str = "catalog.v1";
+const SEED: &str = include_str!("../../assets/site-memory.txt");
+
+#[derive(Deserialize)]
+struct Feed {
+    url: String,
+    public_key: String,
+}
+fn settings(dir: &Path) -> Option<Feed> {
+    serde_json::from_slice(&fs::read(dir.join("feed.json")).ok()?).ok()
+}
+
+#[derive(Default)]
+struct Index {
+    approved: HashSet<String>,
+    routes: HashMap<String, (String, String)>,
+}
+fn parse(text: &str) -> Option<Index> {
+    let mut index = Index::default();
+    for line in text.lines() {
+        if let Some(host) = line.strip_prefix('@') {
+            host_root(host)?;
+            if index.approved.len() >= 40000 || !index.approved.insert(host.to_owned()) {
+                return None;
+            }
+            continue;
+        }
+        let (source, target, route) = row(line)?;
+        if index.routes.len() >= 20_000 || index.routes.insert(source.into(), (target.into(), route.into())).is_some() {
+            return None;
+        }
+    }
+    if index
+        .routes
+        .iter()
+        .any(|(source, (target, _))| !index.approved.contains(source) || !index.approved.contains(target))
+    {
+        return None;
+    }
+    Some(index)
+}
+
+fn verified(bytes: &[u8], pin: &str) -> Option<(u64, Index)> {
+    if !(76..=MAX_BYTES).contains(&bytes.len()) {
+        return None;
+    }
+    let (signature, body) = bytes.split_at(64);
+    UnparsedPublicKey::new(&ED25519, hex::decode(pin).ok()?).verify(body, signature).ok()?;
+    let payload = body.strip_prefix(b"BSM1")?;
+    let version = u64::from_be_bytes(payload.get(..8)?.try_into().ok()?);
+    if version == 0 {
+        return None;
+    }
+    let mut text = String::new();
+    GzDecoder::new(&payload[8..]).take(MAX_TEXT + 1).read_to_string(&mut text).ok()?;
+    if text.len() as u64 > MAX_TEXT {
+        return None;
+    }
+    Some((version, parse(&text)?))
+}
+
+fn modified(dir: &Path) -> Option<SystemTime> {
+    fs::metadata(dir.join(BUNDLE)).ok()?.modified().ok()
+}
+
+pub(super) struct Catalog {
+    seen: Option<SystemTime>,
+    index: Index,
+}
+impl Catalog {
+    pub fn load(dir: &Path) -> Self {
+        let seen = modified(dir);
+        let index = settings(dir)
+            .and_then(|feed| verified(&fs::read(dir.join(BUNDLE)).ok()?, &feed.public_key))
+            .map(|(_, i)| i)
+            .unwrap_or_else(|| {
+                let approved =
+                    include_str!("../../assets/site-hosts.txt").lines().map(|h| format!("@{h}\n")).collect::<String>();
+                parse(&(approved + SEED)).expect("valid published seed")
+            });
+        Self { seen, index }
+    }
+    pub fn approved(&mut self, dir: &Path, host: &str) -> bool {
+        if modified(dir) != self.seen {
+            *self = Self::load(dir)
+        }
+        self.index.approved.contains(host)
+    }
+    pub fn lookup(&mut self, dir: &Path, host: &str) -> Option<(&str, &str)> {
+        if !self.approved(dir, host) {
+            return None;
+        }
+        self.index.routes.get(host).map(|(target, route)| (target.as_str(), route.as_str()))
+    }
+}
+
+pub fn install(dir: &Path, bytes: &[u8], pin: &str) -> anyhow::Result<bool> {
+    let (version, _) = verified(bytes, pin).ok_or_else(|| anyhow::anyhow!("invalid site catalog"))?;
+    fs::create_dir_all(dir)?;
+    let _lock = profile_files::lock(dir)?;
+    let path = dir.join(BUNDLE);
+    if fs::read(&path).ok().and_then(|previous| verified(&previous, pin)).is_some_and(|(v, _)| v >= version) {
+        return Ok(false);
+    }
+    profile_files::write_atomic_with(&path, bytes, 0o600)?;
+    Ok(true)
+}
+
+async fn refresh(dir: &Path, feed: &Feed) -> anyhow::Result<()> {
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let mut response = client.get(&feed.url).send().await?.error_for_status()?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(bytes.len() + chunk.len() <= MAX_BYTES, "oversized catalog");
+        bytes.extend_from_slice(&chunk);
+    }
+    install(dir, &bytes, &feed.public_key)?;
+    Ok(())
+}
+
+pub async fn sync(dir: PathBuf) {
+    // No production endpoint or signing pin until explicitly provisioned by the operator.
+    while let Some(feed) = settings(&dir) {
+        if refresh(&dir, &feed).await.is_err() {
+            tracing::warn!("site catalog unavailable, keeping previous version")
+        }
+        tokio::time::sleep(Duration::from_secs(86400)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn offline_publisher_interoperates_with_the_bridge() {
+        // A disposable test key signed this sample using the separate offline guichet CLI.
+        let pin = "54e28c5e743511a0e4bdd330058cce53b64a9c29849bd3368c9913ff7e021e22";
+        let bytes = include_bytes!("../../tests/fixtures/site-memory/catalog.v1");
+        let (version, index) = verified(bytes, pin).unwrap();
+        assert_eq!(version, 1);
+        assert_eq!(index.routes.len(), 1);
+        assert_eq!(index.approved.len(), 8);
+        assert!(verified(bytes, &"00".repeat(32)).is_none());
+    }
+    #[test]
+    fn reject_unreviewed_hosts_even_if_syntactically_valid() {
+        assert!(parse("@www.example.org\nshop.alexdupont.fr shop.alexdupont.fr /search q").is_none());
+        assert!(parse("@www.example.org\nwww.example.org shop.example.org /search q").is_none());
+    }
+}

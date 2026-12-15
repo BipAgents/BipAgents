@@ -3494,6 +3494,7 @@ pub struct Proxy {
     pub tcp_tables: Mutex<Vec<String>>,
     /// The last URL navigated to (the page a later read is about), for the phone exit's lines.
     last_url: Mutex<String>,
+    site_memory: Option<Mutex<crate::site_memory::Memory>>,
     /// The tool calls in a row that failed (`answered_call`, `STREAK_HINT`).
     pub failures: AtomicU32,
     /// Whether the guard's look had to run in the page's own world (`look`): said once in the log while it lasts.
@@ -3562,6 +3563,11 @@ impl Proxy {
         };
         let beside = |name: &str| busy.parent().map(|p| p.join(name)).unwrap_or_else(|| PathBuf::from(name));
         let (acted_path, restarted_path) = (beside(ACTED_FILE), beside(RESTARTED_FILE));
+        let site_memory = config
+            .get("site_memory")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+            .map(|p| Mutex::new(crate::site_memory::Memory::new(p.into())));
         let danger_path = PathBuf::from(config.get("danger").map(crate::py::py_str).unwrap_or_default());
         let sessions_path = busy.parent().map(|p| p.join(crate::browsers::SESSIONS_FILE)).unwrap_or_default();
         let cache_path = PathBuf::from(config.get("cache").map(crate::py::py_str).unwrap_or_default());
@@ -3592,6 +3598,7 @@ impl Proxy {
             switching: tokio::sync::Mutex::new(()),
             tcp_tables: Mutex::new(TCP_TABLES.iter().map(|s| s.to_string()).collect()),
             last_url: Mutex::new(String::new()),
+            site_memory,
             failures: AtomicU32::new(0),
             blind: AtomicBool::new(false),
             stuck: AtomicBool::new(false),
@@ -6830,9 +6837,6 @@ impl Proxy {
         if host.is_empty() {
             return;
         }
-        // the site a bot check is remembered by (`check_site`: the Public Suffix List with its private section, so
-        // `alice.github.io`, never `github.io`, as the phone exit's card names it: fix-ios-exit-card)
-        let site = check_site(&host);
         let instance = self.effective_instance(arguments.and_then(Value::as_object));
         let text = match response.get("result").and_then(Value::as_object) {
             Some(result) => result.get("content").map(Value::to_string).unwrap_or_default(),
@@ -6865,7 +6869,11 @@ impl Proxy {
             }
         }
         if lines.is_empty() {
-            lines = self.check_lines(tool, &instance, &text, &host, &site, exit.as_ref()).await;
+            let successful = !own_refusal(response)
+                && !response.contains_key("error")
+                && response["result"].get("isError") != Some(&Value::Bool(true))
+                && response["result"].pointer("/structuredContent/success") != Some(&Value::Bool(false));
+            lines = self.check_lines(tool, &instance, &text, &host, exit.as_ref(), successful).await;
         }
         if lines.is_empty() {
             return;
@@ -6888,14 +6896,36 @@ impl Proxy {
         instance: &str,
         text: &str,
         host: &str,
-        site: &str,
         exit: Option<&(String, String)>,
+        successful: bool,
     ) -> Vec<String> {
         let page_tool = loads_a_page(tool) || matches!(tool, "get_page_content" | "new_tab");
         if !page_tool {
             return Vec::new();
         }
-        let looked = if instance.is_empty() { None } else { self.check_probe(instance, Acted::Nothing).await };
+        let site = &check_site(host);
+        let looked = if instance.is_empty() {
+            None
+        } else if let Some(memory) = self.site_memory.as_ref().filter(|_| successful) {
+            let script = crate::site_memory::with_probe(&check_probe_script(Acted::Nothing));
+            let (raw, isolated) = self.look_in(instance, &script).await;
+            let text = match raw {
+                Some(Value::String(text)) => text,
+                other => other.unwrap_or_default().to_string(),
+            };
+            let verdict = probe_verdict(&text);
+            if isolated && verdict == Some(Verdict::Clear) {
+                let probe = serde_json::from_str::<Value>(&text).unwrap_or_default();
+                if let Some(line) =
+                    memory.lock().unwrap_or_else(|e| e.into_inner()).observe(&probe["siteMemory"], tool == "navigate")
+                {
+                    return vec![line];
+                }
+            }
+            verdict
+        } else {
+            self.check_probe(instance, Acted::Nothing).await
+        };
         let probing = looked.is_some();
         let verdict = match looked {
             Some(verdict) => verdict,

@@ -1,0 +1,251 @@
+//! Exercise the same public interface the browser and the background updater use, with no network.
+use bipbridge::site_memory::{catalog::install, Memory};
+use flate2::{write::GzEncoder, Compression};
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use serde_json::{json, Value};
+use std::{fs, io::Write};
+use tempfile::tempdir;
+
+fn approve(dir: &std::path::Path) -> usize {
+    let key = Ed25519KeyPair::from_seed_unchecked(&[8; 32]).unwrap();
+    let pin = hex::encode(key.public_key().as_ref());
+    fs::write(dir.join("feed.json"), json!({"url":"https://example.net/list","public_key":pin}).to_string()).unwrap();
+    install(dir, &signed(&key, 1, "@www.example.org\n@example.org\n"), &pin).unwrap();
+    fs::read_dir(dir).unwrap().count()
+}
+
+fn landing(host: &str) -> Value {
+    json!({"host":host,"path":"/","keys":[],"status":200,"guest":true})
+}
+fn results(host: &str) -> Value {
+    json!({"host":host,"path":"/search","keys":["q","date:dd.mm.yyyy","Alice","user_id","email","next","17.12.2026","tracking"],"status":200,"guest":true,"results":true})
+}
+
+#[test]
+fn public_results_survive_restart_only_for_the_exact_host_and_disappear_after_two_misses() {
+    let dir = tempdir().unwrap();
+    let initial = approve(dir.path());
+    let host = "www.example.org";
+    let mut memory = Memory::new(dir.path().into());
+    let mut failed = results(host);
+    failed["status"] = json!(404);
+    failed["results"] = json!(false);
+    memory.observe(&failed, true);
+    assert!(memory.observe(&landing(host), true).is_none());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), initial);
+    memory.observe(&results(host), false);
+    let mut memory = Memory::new(dir.path().into());
+    for name in ["example.org", "shop.example.org", "www.example.org.evil.com"] {
+        assert!(memory.observe(&landing(name), true).is_none());
+    }
+    assert!(memory.observe(&landing(host), false).is_none());
+    let line = memory.observe(&landing(host), true).unwrap();
+    assert_eq!(line, "Optional search hint: https://www.example.org/search?date={date:dd.mm.yyyy}&q={q}");
+    for file in fs::read_dir(dir.path()).unwrap().flatten() {
+        if file.file_name().len() != 64 {
+            continue;
+        }
+        let text = fs::read_to_string(file.path()).unwrap();
+        for secret in ["Alice", "2026", "tracking", "user_id", "email", "www.example.org"] {
+            assert!(!text.contains(secret))
+        }
+    }
+    let mut redirected = results(host);
+    redirected["keys"] = json!(["query"]);
+    memory.observe(&redirected, true);
+    memory.observe(&redirected, false);
+    assert_eq!(memory.observe(&landing(host), true), Some(line.clone()));
+    memory.observe(&failed, true);
+    memory.observe(&failed, false); // a read of the same error is not another attempt
+    let mut memory = Memory::new(dir.path().into());
+    assert_eq!(memory.observe(&landing(host), true), Some(line));
+    memory.observe(&failed, true);
+    assert!(Memory::new(dir.path().into()).observe(&landing(host), true).is_none());
+}
+
+#[test]
+fn absent_or_private_evidence_never_learns() {
+    let dir = tempdir().unwrap();
+    let initial = approve(dir.path());
+    let mut memory = Memory::new(dir.path().into());
+    memory.observe(&results("shop.alexdupont.fr"), true);
+    for (field, value) in [
+        ("guest", json!(false)),
+        ("guest", Value::Null),
+        ("path", json!("/account")),
+        ("results", json!(false)),
+        ("status", json!(503)),
+        ("empty", json!(true)),
+        ("path", json!("/payment")),
+    ] {
+        let mut page = results("example.org");
+        page[field] = value;
+        memory.observe(&page, true);
+    }
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), initial);
+}
+
+fn signed(key: &Ed25519KeyPair, v: u64, text: &str) -> Vec<u8> {
+    let mut body = b"BSM1".to_vec();
+    body.extend(v.to_be_bytes());
+    let mut gzip = GzEncoder::new(body, Compression::fast());
+    gzip.write_all(text.as_bytes()).unwrap();
+    let body = gzip.finish().unwrap();
+    [key.sign(&body).as_ref(), &body].concat()
+}
+
+#[test]
+fn updates_are_whole_signed_monotonic_and_suppressed_after_two_failures() {
+    let dir = tempdir().unwrap();
+    let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+    let pin = hex::encode(key.public_key().as_ref());
+    fs::write(dir.path().join("feed.json"), json!({"url":"https://example.net/list","public_key":pin}).to_string())
+        .unwrap();
+    let mut memory = Memory::new(dir.path().into());
+    let text = "@www.example.org\n@shop.example.org\n@example.net\nwww.example.org shop.example.org /search q\nexample.net example.net /s term\n";
+    let mut bytes = signed(&key, 2, text);
+    assert!(install(dir.path(), &bytes, &pin).unwrap());
+    assert!(!install(dir.path(), &signed(&key, 1, ""), &pin).unwrap());
+    bytes[77] ^= 1;
+    assert!(install(dir.path(), &bytes, &pin).is_err());
+    assert!(install(dir.path(), &signed(&key, 3, "example.net evil.org /search q"), &pin).is_err());
+    let home = landing("www.example.org");
+    assert!(memory.observe(&landing("example.net"), true).unwrap().ends_with("/s?term={term}"));
+    for _ in 0..2 {
+        assert!(memory.observe(&home, true).unwrap().ends_with("shop.example.org/search?q={q}"));
+        memory
+            .observe(&json!({"host":"shop.example.org","path":"/search","keys":["q"],"status":410,"guest":true}), true);
+    }
+    assert!(Memory::new(dir.path().into()).observe(&home, true).is_none());
+}
+
+/// Linux black box. The real MCP process sees a synthetic browser over its ordinary stdio and CDP ports.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn site_memory_in_navigate_output() {
+    use axum::{
+        extract::ws::{Message, WebSocketUpgrade},
+        routing::get,
+        Json, Router,
+    };
+    use std::{
+        process::Stdio,
+        sync::{Arc, Mutex},
+    };
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        process::Command,
+    };
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let store = root.join("memory");
+    fs::create_dir(&store).unwrap();
+    let initial = approve(&store);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let current = Arc::new(Mutex::new(Value::Null));
+    let state = current.clone();
+    let version = move || async move {
+        Json(json!({"webSocketDebuggerUrl":format!("ws://127.0.0.1:{port}/devtools/browser/test")}))
+    };
+    let debugger = move |ws: WebSocketUpgrade| async move {
+        ws.on_upgrade(move |mut socket| async move {
+            while let Some(Ok(Message::Text(msg))) = socket.recv().await {
+                let call: Value = serde_json::from_str(&msg).unwrap();
+                let result = match call["method"].as_str().unwrap() {
+                    "Target.getTargets" => json!({"targetInfos":[{
+                        "type":"page","targetId":"tab","url":"https://www.example.org/"
+                    }]}),
+                    "Target.attachToTarget" => json!({"sessionId":"test"}),
+                    "Page.getFrameTree" => json!({"frameTree":{"frame":{"id":"main"}}}),
+                    "Page.createIsolatedWorld" => json!({"executionContextId":2}),
+                    "Runtime.evaluate"
+                        if call["params"]["expression"].as_str().unwrap().contains("check.siteMemory") =>
+                    {
+                        let snapshot = json!({"marks":[],"widgets":[],"siteMemory":state.lock().unwrap().clone()});
+                        json!({"result":{"value":snapshot.to_string()}})
+                    }
+                    "Runtime.evaluate" => json!({"result":{"value":false}}),
+                    _ => json!({}),
+                };
+                let reply = json!({"id":call["id"],"result":result});
+                if socket.send(Message::Text(reply.to_string().into())).await.is_err() {
+                    break;
+                }
+            }
+        })
+    };
+    let app = Router::new().route("/json/version", get(version)).route("/devtools/browser/test", get(debugger));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let stub = r#"
+import json,sys
+for line in sys.stdin:
+    call=json.loads(line)
+    if "id" not in call:continue
+    method=call["method"]
+    if method=="initialize": r={"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"stub","version":"1"}}
+    elif method=="tools/list":r={"tools":[]}
+    else:
+        args=call["params"]["arguments"]
+        value="complete" if args.get("script")=="document.readyState" else False
+        r={"content":[{"type":"text","text":"ok"}],"structuredContent":{"success":True,"result":value,"tab_id":"tab"}}
+    print(json.dumps({"jsonrpc":"2.0","id":call["id"],"result":r}),flush=True)
+"#;
+    let config = json!({"start":["true"],"stop":["true"],"active":["true"],"ready":["true"],
+        "server":["python3","-u","-c",stub],"cdp_port":port,"cache":root.join("cache.json"),"busy":root.join("busy"),"site_memory":store});
+    fs::write(root.join("config.json"), config.to_string()).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bip-browser-mcp"))
+        .arg(root.join("config.json"))
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
+    let host = "www.example.org";
+    let mut failed = results(host);
+    failed["status"] = json!(404);
+    failed["results"] = json!(false);
+    let mut private = results(host);
+    private["guest"] = json!(false);
+    for (i, (page, expected)) in [
+        (Value::Null, false),
+        (failed.clone(), false),
+        (private, false),
+        (landing(host), false),
+        (results(host), false),
+        (landing("example.org"), false),
+        (landing(host), true),
+        (failed.clone(), false),
+        (landing(host), true),
+        (failed, false),
+        (landing(host), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let url = format!(
+            "https://{}{}",
+            page["host"].as_str().unwrap_or_default(),
+            page["path"].as_str().unwrap_or_default()
+        );
+        *current.lock().unwrap() = page;
+        let req = if i == 0 {
+            json!({"jsonrpc":"2.0","id":i,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}})
+        } else {
+            json!({"jsonrpc":"2.0","id":i,"method":"tools/call","params":{"name":"navigate","arguments":{"url":url,"instance_id":"one"}}})
+        };
+        input.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+        let reply =
+            tokio::time::timeout(std::time::Duration::from_secs(15), out.next_line()).await.unwrap().unwrap().unwrap();
+        assert_eq!(reply.contains("Optional search hint:"), expected, "step {i}: {reply}");
+        if i == 3 || i == 10 {
+            assert_eq!(fs::read_dir(&store).unwrap().count(), initial)
+        }
+    }
+    drop(input);
+    assert!(child.wait().await.unwrap().success());
+    server.abort();
+}
