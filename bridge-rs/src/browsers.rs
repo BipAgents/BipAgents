@@ -555,7 +555,9 @@ pub fn downloads_policy(place: &Path) -> PathBuf {
     place.join("policies").join(POLICY_NAME)
 }
 
-/// Writes the downloads policy next to the profile (before any unit that mounts it is written).
+/// Write the managed policies before mounting them. Keep the existing filename for installed units.
+/// Chrome 159 ignores the old WebRTC switch. Only this policy mode forbids direct UDP even on the
+/// public interface. With the agents' HTTP proxy, WebRTC must use proxied TCP or fail.
 pub fn write_downloads_policy(place: &Path) -> std::io::Result<()> {
     let path = downloads_policy(place);
     if let Some(parent) = path.parent() {
@@ -569,7 +571,8 @@ pub fn write_downloads_policy(place: &Path) -> std::io::Result<()> {
         // the ones its security needs, CRLSet and Safe Browsing), no translation offers. With OPTIONAL_OFF.
         json!({"DownloadDirectory": DOWNLOADS_IN_CONTAINER, "PromptForDownloadLocation": false,
                "DefaultAutomaticDownloadsSetting": 1, "GenAILocalFoundationalModelSettings": 1,
-               "ComponentUpdatesEnabled": false, "TranslateEnabled": false})
+               "ComponentUpdatesEnabled": false, "TranslateEnabled": false,
+               "WebRtcIPHandling": "disable_non_proxied_udp"})
     );
     if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
         std::fs::write(&path, text)?;
@@ -1890,10 +1893,6 @@ fn first_part(lang: &str) -> &str {
 pub const OPTIONAL_OFF: &str = "--disable-features=IsolateOrigins,site-per-process,OptimizationGuideModelDownloading,\
 OptimizationHintsFetching,OptimizationTargetPrediction,OptimizationHints";
 
-/// Chrome's WebRTC kept to proxied traffic: no UDP of its own, so an in-page torrent client (WebTorrent) reaches no
-/// peer, and no address of this machine leaks to a page (send-guard.md, 2026-10-28).
-pub const WEBRTC_FLAG: &str = "--force-webrtc-ip-handling-policy=disable_non_proxied_udp";
-
 /// `podman run` (or docker) for the agent's container. `egress`: its network and Chrome's proxy flag when it goes
 /// through the agents' proxy (send_guard.rs `browser_egress`).
 pub fn run_args(
@@ -1907,7 +1906,7 @@ pub fn run_args(
     let place = folder(config, agent);
     let (lang, tz) = browser_locale(config);
     let mut flags = language_flags(&lang).to_vec();
-    flags.extend([WEBRTC_FLAG.to_string(), OPTIONAL_OFF.to_string()]);
+    flags.push(OPTIONAL_OFF.to_string());
     if let Some((_, proxy)) = egress {
         flags.push(proxy.clone());
     }
