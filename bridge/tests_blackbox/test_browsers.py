@@ -110,10 +110,8 @@ def test_a_bot_check_handed_to_the_person_reaches_them_once_per_site(bridges, fa
     assert wait_until(lambda: not note.exists(), timeout=5)
     [line] = lines()
     assert line["text"] in (
-        "Une vérification anti-robots bloque decathlon.fr. Prends la main dans le Bureau de Coach pour la passer, "
-        "puis rends-la : Coach reprendra.",
-        "A bot check is blocking decathlon.fr. Take over Coach's Desktop to pass it, then hand it back: Coach will "
-        "carry on.",
+        "Pour continuer sur decathlon.fr, passe la vérification dans le Bureau de Coach puis rends la main.",
+        "To continue on decathlon.fr, complete the check on Coach’s Desktop and hand back control.",
     ), line
     # the same site again a moment later: no second line
     note.write_text(json.dumps({"agent": "coach", "site": "decathlon.fr", "kind": "Cloudflare challenge",

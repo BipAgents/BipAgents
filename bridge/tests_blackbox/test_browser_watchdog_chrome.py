@@ -73,7 +73,9 @@ def main_process(port):
         if not entry.name.isdigit():
             continue
         try:
-            command = (entry / "cmdline").read_bytes().split(b"\0")
+            # Chrome can rewrite argv as a single process title after startup.
+            # Match whole flags in both representations, still excluding child processes.
+            command = (entry / "cmdline").read_bytes().replace(b"\0", b" ").split()
             name = (entry / "comm").read_text().strip()
         except OSError:
             continue

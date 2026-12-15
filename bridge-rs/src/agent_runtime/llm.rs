@@ -1095,7 +1095,12 @@ where
     let payload = build_payload(endpoint, messages, tools, opts);
 
     // Optional request dump for `token-lab` (`HERMES_DUMP_REQUESTS=1`).
-    if std::env::var("HERMES_DUMP_REQUESTS").as_deref() == Ok("1") {
+    // Never persist a transient browser frame, even in a lab request dump.
+    if std::env::var("HERMES_DUMP_REQUESTS").as_deref() == Ok("1")
+        && !messages
+            .iter()
+            .any(|message| message.pointer("/content/0/text").and_then(Value::as_str) == Some(super::FRAME_NOTE))
+    {
         let dir = opts
             .dump_sessions_dir
             .as_ref()

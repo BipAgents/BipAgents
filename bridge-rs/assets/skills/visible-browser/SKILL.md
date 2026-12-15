@@ -1,7 +1,7 @@
 ---
 name: visible-browser
 description: "Rules for logins and sign-ups (vault), payments, orders or anything final (send, delete), captchas, blocked sites, browser warnings, downloads. Not needed just to open, read, click or capture pages: navigate(url, screenshot, then_click)."
-version: 1.18.1
+version: 1.19.0
 author: BipAgents
 license: MIT
 metadata:
@@ -55,7 +55,15 @@ many pages), start a background task (`start_task`) that browses instead, and te
   your reach, so never ask for it again. Take only the part you need with `execute_script` (through `tool_call` when
   it isn't in your tool list), for instance the text around a word you look for, in place of `word`:
   `(() => { const t = document.body.innerText; const i = t.search(/word/i); return i < 0 ? 'not found' : t.slice(Math.max(0, i - 500), i + 1500); })()`
-- Cookie banners: choose the option that refuses non-essential cookies.
+- Cookies are dismissed automatically where possible. If a banner still blocks the page, reject optional
+  cookies or choose necessary only in settings. Accept all only if there is no other way past a blocking banner.
+- Use the controls returned after typing or clicking. Choose the exact suggestion for an autocomplete field.
+  Check the selected values and dates before searching. Never guess a search URL or substitute city names for IDs.
+  For repeated buttons use the selector next to the correct offer. Keep the price and the final total distinct.
+- Group known steps with `actions` on navigate or click_element, e.g.
+  `[{"action":"type","selector":"#city","text":"Paris"},{"action":"click","text_match":"Paris Centre"}]`.
+  Independent lookups may run in parallel. Keep gestures in the same tab in order. Never include a payment
+  or a final order in a sequence. Read the resulting controls before making the next decision.
 
 ## 3. A captcha, a slider or « verify you are human »
 Do not try to solve it. Ask the person: « A check needs you: open my Bureau in the BipAgents app, take over, complete

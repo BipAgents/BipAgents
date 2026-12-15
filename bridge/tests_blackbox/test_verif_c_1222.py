@@ -31,7 +31,8 @@ def test_9_a_failed_task_is_said_in_the_main_conversation(bridges, fakes):
     assert wait_until(lambda: said_in_main(bridge, fakes, job), timeout=30), \
         ("a failed task: nothing in the main conversation", agent_texts(bridge))
     said = said_in_main(bridge, fakes, job)
-    assert any("failed on an error" in t and "could not finish" in t for t in said), said
+    assert any("Terra Moka" in t and "failed on an error" in t and "one short sentence" in t
+               and "never guess or claim success" in t for t in said), said
 
 
 def test_10_a_result_not_handed_back_before_a_restart_is_handed_back_after_it(bridges, fakes):
@@ -164,9 +165,9 @@ def test_33_a_question_of_a_tasks_run_waits_in_the_main_conversation(bridges, fa
 # --- Branch C2 red tests (retours-google-correctifs.md: A12, A15, A16, A17) -----------------------------------------
 
 def test_c2_a12_failed_task_brief_on_silent_never_says_cest_fait(bridges, fakes):
-    """A12 (#9): a failed task whose hand-back turn answers [SILENT] (after a newer person message) must deliver
-    « Je n'ai pas pu finir » / « couldn't finish », never « C'est fait »."""
+    """A12 (#9): after [SILENT] the main thread gets one failure line, never a claim of success."""
     bridge, job = task_running(bridges, fakes)
+    before = agent_texts(bridge)
     # person spoke in main after the task started -> newer_rule lets the hand-back turn answer [SILENT]
     fakes.hermes.messages[("", "api_main")].append(
         {"role": "user", "content": "Au fait j'ai changé d'avis", "timestamp": time.time() + 5})
@@ -174,10 +175,12 @@ def test_c2_a12_failed_task_brief_on_silent_never_says_cest_fait(bridges, fakes)
     fakes.hermes.run_output = "[SILENT]"
     fakes.hermes.run_info[job["run_id"]] = {"status": "failed", "error": "model 500"}
     assert wait_until(lambda: tasks(bridge)[0].get("handed_back"), timeout=40), tasks(bridge)[0]
-    texts = [t for t in agent_texts(bridge) if t and "Terra Moka" in t]
-    assert texts, ("no brief message delivered for failed task", agent_texts(bridge))
-    assert not any("C'est fait" in t or "Done:" in t for t in texts), ("failed task brief claimed success!", texts)
-    assert any("n'ai pas pu finir" in t or "couldn't finish" in t for t in texts), ("missing failure wording", texts)
+    # The brief no longer echoes the title. Check the task identity on the hand-back and the visible delta.
+    assert any("Terra Moka" in t and "failed on an error" in t for t in said_in_main(bridge, fakes, job))
+    texts = agent_texts(bridge)
+    assert texts[:len(before)] == before
+    assert texts[len(before):] in (["Work stopped before I could check the result."],
+                                   ["Le travail s’est interrompu avant que je puisse vérifier le résultat."]), texts
 
 
 def test_c2_a15_clarify_approve_touches_main_and_approvals_hides_task_session(bridges, fakes):

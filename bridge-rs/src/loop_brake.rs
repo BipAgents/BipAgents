@@ -668,6 +668,7 @@ pub enum Over {
 pub struct TurnCount {
     pub total: u32,
     pub browser: u32,
+    browser_requests: u32,
     pub page_reads: u32,
     per_tool: HashMap<String, u32>,
     per_call: HashMap<String, u32>,
@@ -821,6 +822,12 @@ you found, or tell the person plainly what you can't do"
             ),
             Warning::Network(_) | Warning::Saved(_) => String::new(), // above
         };
+        if matches!(self, Warning::PageReads(..) | Warning::Browser(..)) {
+            return format!(
+                "{WARN_MARK} {what}. Use the current page if you can still make progress. If stuck, \
+                 explain the obstacle and what is missing in one short sentence."
+            );
+        }
         format!(
             "{WARN_MARK} A note from the app, not from your person: {what}. Change approach (other words, another \
 source, another tool), or answer the person now with what you have and say what is missing."
@@ -876,6 +883,7 @@ impl TurnCount {
             }
         };
         if browser {
+            self.browser_requests += 1;
             // a composed call (navigate's screenshot and then_click, type_text's fields: speed-combined) counts each of
             // its gestures, never one for all
             for step in browser_steps(&name, signature) {
@@ -890,8 +898,12 @@ impl TurnCount {
                 if self.browser > limits.browser_calls {
                     return Some(Over::Browser);
                 }
-                near(self.browser, limits.browser_calls, false, &|| Warning::Browser(self.browser, limits.browser_calls));
             }
+            // Count requests for the soft reminder. A grouped form can take many gestures in a
+            // handful of calls. Still enforce every gesture above, including the final click.
+            near(self.browser_requests, limits.browser_calls, false, &|| {
+                Warning::Browser(self.browser, limits.browser_calls)
+            });
         }
         if discovery_tool(&name) {
             self.discovery += 1;
@@ -1198,17 +1210,17 @@ pub fn notice_head(over: &Over, lang: &str) -> String {
         }
         .to_string(),
         Over::PageReads => match lang {
-            "fr" => "Je me suis arrêté : je n'arrivais pas à lire cette page.",
-            "de" => "Ich habe aufgehört: Ich konnte diese Seite nicht lesen.",
-            "es" => "Me he detenido: no conseguía leer esta página.",
-            _ => "I stopped: I couldn't read this page.",
+            "fr" => "Je n’ai pas pu lire cette page et il me faut un autre accès à son contenu.",
+            "de" => "Ich konnte die Seite nicht lesen und brauche einen anderen Zugang zu ihrem Inhalt.",
+            "es" => "No pude leer la página y necesito otra forma de acceder a su contenido.",
+            _ => "I couldn’t read this page and need another way to access its content.",
         }
         .to_string(),
         Over::Browser => match lang {
-            "fr" => "Je me suis arrêté : je n'arrivais pas à avancer dans le navigateur.",
-            "de" => "Ich habe aufgehört: Ich bin im Browser nicht weitergekommen.",
-            "es" => "Me he detenido: no conseguía avanzar en el navegador.",
-            _ => "I stopped: I couldn't get anywhere in the browser.",
+            "fr" => "Je n’ai pas pu avancer sur cette page et il me faut une autre façon de continuer.",
+            "de" => "Ich kam auf dieser Seite nicht weiter und brauche einen anderen Weg.",
+            "es" => "No pude avanzar en esta página y necesito otra forma de continuar.",
+            _ => "I couldn’t get past this page and need another way forward.",
         }
         .to_string(),
         Over::Discovery => match lang {
@@ -1302,12 +1314,7 @@ pub fn notice_tail(over: &Over, lang: &str) -> &'static str {
             "es" => "Dime si quieres que siga, o que la convierta en una tarea en segundo plano.",
             _ => "Tell me if you want me to go on, or to make it a background task.",
         },
-        Over::PageReads => match lang {
-            "fr" => "Dis-moi si tu veux que je réessaie, ou donne-moi un autre lien.",
-            "de" => "Sag mir, ob ich es noch einmal versuchen soll, oder gib mir einen anderen Link.",
-            "es" => "Dime si quieres que lo intente de nuevo, o dame otro enlace.",
-            _ => "Tell me if you want me to try again, or give me another link.",
-        },
+        Over::PageReads | Over::Browser => "",
         _ => match lang {
             "fr" => "Dis-moi si tu veux que je réessaie.",
             "de" => "Sag mir, ob ich es noch einmal versuchen soll.",
@@ -1319,7 +1326,11 @@ pub fn notice_tail(over: &Over, lang: &str) -> &'static str {
 
 /// The line the person reads in the conversation, in the agent's language (fr, en, de, es; else English).
 pub fn notice_text(over: &Over, lang: &str) -> String {
-    format!("{} {}", notice_head(over, lang), notice_tail(over, lang))
+    let head = notice_head(over, lang);
+    match notice_tail(over, lang) {
+        "" => head,
+        tail => format!("{head} {tail}"),
+    }
 }
 
 /// The rescue turn's input starts with this (the apps hide the row, but for its plain line: HermesKit StoppedTurn,
@@ -1328,8 +1339,8 @@ pub const RESCUE_MARK: &str = "[bipagents:loop_rescue]";
 
 /// A rescue turn at its limits (runs.rs `stop_looping`), told once instead of being stopped: a turn stopped says nothing.
 pub const RESCUE_ANSWER_NOW: &str = "[bipagents:brake] A note from the app, not from your person: stop calling tools \
-now. Answer your person in their language, in a few plain sentences, with what you already have: what you tried, what \
-blocked you, and one or two ways forward.";
+now. In one short sentence in your person's language, explain what blocked you and what is missing. \
+Use plain words, do not repeat yourself and never guess.";
 
 /// The tool a rescue turn may not call again (bare name): the one the turn kept calling.
 pub fn stopped_tool(over: &Over) -> Option<String> {
@@ -1412,19 +1423,16 @@ uncertain, and offer to carry the research on as a background task (start_task, 
         Over::Offline(_) => "Don't call any tool that needs the internet again in this turn.".to_string(),
     };
     format!(
-        "{RESCUE_MARK} {head}\n{RESCUE_THEN}{tail}-->\n\n(A note from the app, not from your person.) You were stopped because you {what}. \
-{dont} With what you already have, answer the person in their language: what you were trying to do, what you found \
-so far, what you couldn't do, and propose one or two concrete ways forward (or ask one precise question). Say only \
-what you know: no cause you don't know (no « temporary » block, outage or bug unless an answer told you so), never \
-that you noted, saved or changed something you didn't, and no promise to do it later or at your next session. Never \
-name a tool or a limit. Use another tool only if it is really needed, two at most.",
-        head = notice_head(over, lang),
-        tail = notice_tail(over, lang)
+        "{RESCUE_MARK} {head}\n{RESCUE_THEN}-->\n\n(A note from the app, not from your person.) You were stopped because you {what}. \
+{dont} With what you already have, answer the person in their language. {blocked} Say only \
+what you know: no cause you don't know, never that you noted, saved or changed something you didn't, and \
+no promise to do it later or at your next session. Never name a tool or a limit.",
+        blocked = crate::handback::BLOCKED_RULE,
+        head = notice_head(over, lang)
     )
 }
 
-/// Before the line's second sentence in the rescue turn's input (`notice_tail`): the conversation adds it under the
-/// brake's line when the rescue turn said nothing (threads/timeline.rs), as the stream does (`loop_rescue_failed`).
+/// Marks a fallback in the rescue input. Older rows also stored a second sentence in this marker.
 pub const RESCUE_THEN: &str = "<!--bip:then ";
 
 /// For the logs.
@@ -1872,13 +1880,14 @@ pub fn event_signature(data: &serde_json::Map<String, Value>) -> Option<String> 
 }
 
 /// The notice event's data (`bridge.notice`, code `loop_stopped`). `rescue`: a rescue turn follows (runs.rs
-/// `loop_rescue`), so only the line's first sentence (the agent's own reply says the rest).
+/// `loop_rescue`), so wait for its answer before displaying a fallback.
 pub fn notice(over: &Over, lang: &str, rescue: bool) -> serde_json::Map<String, Value> {
     let mut data = serde_json::Map::new();
     data.insert("type".into(), json!(crate::runs::NOTICE));
     data.insert("code".into(), json!("loop_stopped"));
     data.insert("reason".into(), json!(reason(over)));
-    let text = if rescue { notice_head(over, lang) } else { notice_text(over, lang) };
+    // The apps use the code to end the stopped turn. Only show a fallback if the rescue is silent.
+    let text = if rescue { String::new() } else { notice_text(over, lang) };
     data.insert("text".into(), json!(text));
     if rescue {
         data.insert("rescue".into(), json!(true));
@@ -1889,6 +1898,20 @@ pub fn notice(over: &Over, lang: &str, rescue: bool) -> serde_json::Map<String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navigation_grouped_form_keeps_hard_limits_without_a_detour_after_five_calls() {
+        let limits = Settings::default().conversation;
+        let mut turn = TurnCount::default();
+        for n in 1..=7 {
+            let fields: Vec<_> = (0..5).map(|i| json!({"selector":format!("#input{n}_{i}")})).collect();
+            let args = json!({"fields":fields,"then_click":"Continue"}).to_string();
+            let stop = turn.note("mcp__stealth__type_text", Some(&args), true, &limits);
+            assert_eq!(stop, (n == 7).then_some(Over::Browser));
+            assert!(turn.take_warning().is_none(), "short form at {n}");
+        }
+        assert!(RESCUE_ANSWER_NOW.contains("one short sentence"));
+    }
 
     #[test]
     fn a_composed_call_counts_each_of_its_gestures() {
@@ -2495,11 +2518,11 @@ mod tests {
             assert_eq!(tools[..=at].iter().filter(|t| *t == READ_PAGE).count(), 16);
             assert!(at < 30, "long before Hermes' 150: {at}");
         }
-        assert_eq!(
-            notice_text(&Over::PageReads, "fr"),
-            "Je me suis arrêté : je n'arrivais pas à lire cette page. Dis-moi si tu veux que je réessaie, ou donne-moi un \
-autre lien."
-        );
+        for lang in ["fr", "en", "es", "de"] {
+            for over in [Over::PageReads, Over::Browser] {
+                assert_eq!(notice_text(&over, lang).matches('.').count(), 1);
+            }
+        }
         // browsing that goes on without reading the page: at its own limit, still under Hermes' cap
         let clicks = sequence(&[("mcp__stealth__click_element", 200)]);
         let (at, over) = stopped(&clicks, |_| None).unwrap();
@@ -2686,7 +2709,7 @@ réessaie autrement."
         let input = rescue_input(&over, "fr");
         assert!(input.starts_with(
             "[bipagents:loop_rescue] Je me suis arrêté : je relançais la même recherche dans nos anciennes discussions.\n\
-<!--bip:then Dis-moi si tu veux que je réessaie autrement.-->\n\n"
+<!--bip:then -->\n\n"
         ));
         assert!(input.contains("Don't call session_search again in this turn."));
         assert!(input.contains("answer the person in their language"));
@@ -2700,9 +2723,9 @@ réessaie autrement."
         assert_eq!(refused["isError"], json!(true));
         assert!(refused["content"][0]["text"].as_str().unwrap().contains("Answer the person now"));
         assert!(turns.check(&settings, "vie", Some(&rescue), "mcp__bipagents__calendar_list", &Dict::new(), 0.0).is_none());
-        // the notice when a rescue follows: its first sentence only
+        // Keep the control event, but display only the rescue answer or its fallback.
         let data = notice(&over, "fr", true);
-        assert_eq!(data["text"], json!(notice_head(&over, "fr")));
+        assert_eq!(data["text"], json!(""));
         assert_eq!(data["rescue"], json!(true));
         assert!(!notice(&over, "fr", false).contains_key("rescue"));
     }

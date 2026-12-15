@@ -419,18 +419,22 @@ def _coexist_turn(bridge, model, text, calls, answer):
     """Use the same bridge, profile and conversation across changes of sandbox availability."""
     results = []
     requests = []
+    issued = []
 
     def reply(body):
         if not body.get("stream"):
             return {"content": "OK"}
         requests.append(body)
         messages = body["messages"]
-        last_user = max(i for i, msg in enumerate(messages) if msg["role"] == "user")
-        results[:] = [m["content"] for m in messages[last_user + 1:] if m["role"] == "tool"]
+        # A transient clock or blocker hint also has the user role. Match this turn's calls by ID.
+        replies = [m for m in messages if m["role"] == "tool" and m["tool_call_id"] in issued]
+        assert [m["tool_call_id"] for m in replies] == issued
+        results[:] = [m["content"] for m in replies]
         if len(results) >= len(calls):
             return {"content": answer}
         name, args = calls[len(results)]
-        return {"tool_calls": [{"index": 0, "id": f"tc_{len(model.calls)}_{name}", "type": "function",
+        issued.append(f"tc_{len(model.calls)}_{name}")
+        return {"tool_calls": [{"index": 0, "id": issued[-1], "type": "function",
                                 "function": {"name": name, "arguments": json.dumps(args)}}]}
 
     model._handler = reply

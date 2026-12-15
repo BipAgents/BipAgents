@@ -111,8 +111,35 @@ pub const BROWSER_SERVER: &str = "stealth";
 /// 2 accounts accepted out of 9. Its schema costs ≈ 230 tokens on each call of a browsing agent. Not hunted there,
 /// left behind the search: `scroll_page` (clicks and typing bring their element into view), `file_upload` (paths of
 /// the browser's own container only), `press_key`; a box or a radio button is a `click_element`.
-pub const BROWSER_DIRECT: [&str; 7] =
-    ["spawn_browser", "navigate", "get_page_content", "click_element", "type_text", "select_option", "take_screenshot"];
+/// Navigation opens Chrome on demand. Explicit spawning stays available through tool search.
+pub const BROWSER_DIRECT: [&str; 6] =
+    ["navigate", "get_page_content", "click_element", "type_text", "select_option", "take_screenshot"];
+
+/// Keep the live controls and the tools that can ask for help or consent in view. Other
+/// capabilities stay in tool_search, with their full definitions available through tool_describe.
+pub(crate) fn direct_while_browsing(name: &str) -> bool {
+    name.starts_with("mcp__stealth__")
+        || name.starts_with("mcp__bipagents_vault__")
+        || name.starts_with("mcp__bipagents_pay__")
+        || name.starts_with("mcp__bipagents_checkout__")
+        || name.starts_with("mcp__bipagents_link__")
+        || matches!(
+            crate::loop_brake::bare(name),
+            "clarify"
+                | "browser_vault"
+                | "ask_secret"
+                | "ask_phone_exit"
+                | "start_task"
+                | "tell_task"
+                | "stop_task"
+                | "tell_person"
+                | "skill_view"
+                | "vision_analyze"
+                | "tool_search"
+                | "tool_describe"
+                | "tool_call"
+        )
+}
 
 /// A bridge tool kept direct brings the one it leads to (first, then), when the agent has it. Behind the search,
 /// `mail_read` cost the real-day bench's loops (2026-10-29, GLM-5.3 Flash): after `tool_describe` on it the model
@@ -194,7 +221,7 @@ pub const MAX_TURNS: u32 = 150;
 /// reads them from the cache another agent left (`tools.order_first`, Hermes patch 0022). Those of the bridge are in
 /// view for every kind ([`diet`]); a tool an agent lacks is skipped (the prefix stops being common there).
 /// (`manage_connections` left the list on 8/12: Nous' hosted connectors are off on every agent, no_nous.rs.)
-pub const COMMON_FIRST: [&str; 30] = [
+pub const COMMON_FIRST: [&str; 29] = [
     "clarify",
     // in view for a voice call's turns, where what it notes can't be made (live_calls.rs, 4/11)
     "mcp__bipagents__after_call",
@@ -223,7 +250,6 @@ pub const COMMON_FIRST: [&str; 30] = [
     "mcp__stealth__navigate",
     // in view for every agent with its browser (13/11, a drop-down list's choice: `BROWSER_DIRECT`)
     "mcp__stealth__select_option",
-    "mcp__stealth__spawn_browser",
     "mcp__stealth__take_screenshot",
     "mcp__stealth__type_text",
     "memory",

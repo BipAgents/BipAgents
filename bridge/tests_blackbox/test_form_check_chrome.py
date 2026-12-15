@@ -177,7 +177,9 @@ def test_a_client_code_the_vault_typed_is_sent_not_read_as_a_card(browser):
 def test_a_siret_in_its_field_is_typed_and_sent(browser):
     browser.tool("navigate", url=f"{browser.base}/ids.html")
     said = browser.tool("type_text", selector="#siret", text=SIRET)
-    assert "Not" not in said, said
+    # The next block lists the page's controls, including the field named Notes.
+    assert said.partition("\n")[0] == "true", said
+    assert browser.page("document.getElementById('siret').value") == SIRET
     said = browser.tool("click_element", selector="#go")
     assert "Not sent" not in said, said
     assert landed(browser, "/sent.html"), browser.page("location.href")

@@ -611,22 +611,49 @@ fn configure_compositing(args: &mut Vec<String>, enabled: bool) {
     }
 }
 
+fn configure_locale(args: &mut [String], config: &Config) {
+    let (lang, tz) = browser_locale(config);
+    // Only the environment of the generated command changes. Keep the existing proxy and mounts.
+    for arg in args {
+        if let Some(flags) = arg.strip_prefix("STEALTH_BROWSER_ARGS=") {
+            let mut out = Vec::new();
+            for flag in flags.split(';') {
+                if flag.starts_with("--accept-lang=") {
+                    out.extend(language_flags(&lang));
+                } else if !flag.starts_with("--lang=") {
+                    out.push(flag.to_owned());
+                }
+            }
+            *arg = format!("STEALTH_BROWSER_ARGS={}", out.join(";"));
+        } else if arg.starts_with("TZ=") {
+            *arg = format!("TZ={tz}");
+        } else if arg.starts_with("STEALTH_TIMEZONE=") {
+            *arg = format!("STEALTH_TIMEZONE={tz}");
+        } else if arg.starts_with("LANG=") {
+            *arg = format!("LANG={}.UTF-8", lang.replace('-', "_"));
+        } else if arg.starts_with("LANGUAGE=") {
+            *arg = format!("LANGUAGE={}:{}", lang.replace('-', "_"), first_part(&lang));
+        }
+    }
+}
+
 /// Update only bridge-generated command lines. Preserve hand-edited units and unrelated settings.
-fn with_compositing(text: &str, enabled: bool) -> Option<String> {
+fn with_browser_settings(text: &str, config: &Config) -> Option<String> {
     let line = text.lines().find_map(|line| line.strip_prefix("ExecStart="))?;
     let mut args = shlex::split(line)?;
-    if pyx::shlex_join(&args) != line {
+    if pyx::shlex_join(&args) != line || !args.iter().any(|a| a.starts_with("STEALTH_BROWSER_ARGS=")) {
         return None;
     }
-    configure_compositing(&mut args, enabled);
+    configure_locale(&mut args, config);
+    configure_compositing(&mut args, config.browser.software_compositing);
     let updated = pyx::shlex_join(&args);
     (updated != line).then(|| text.replacen(&format!("ExecStart={line}"), &format!("ExecStart={updated}"), 1))
 }
 
-fn unit_refreshed(text: &str, place: &Path, enabled: bool) -> Option<String> {
+fn unit_refreshed(config: &Config, text: &str, place: &Path) -> Option<String> {
     let mounted = with_policy_mounts(text, place);
     let status = with_success_status(mounted.as_deref().unwrap_or(text)).or(mounted);
-    with_compositing(status.as_deref().unwrap_or(text), enabled).or(status)
+    with_browser_settings(status.as_deref().unwrap_or(text), config).or(status)
 }
 
 /// Refresh the installed unit and the one the MCP proxy writes at first use. A running
@@ -642,19 +669,14 @@ pub fn refresh_downloads(config: &Config, agent: &str) -> bool {
     }
     let mut changed = false;
     let unit = Host::real(config).unit_path(agent);
-    if let Some(text) = std::fs::read_to_string(&unit)
-        .ok()
-        .and_then(|t| unit_refreshed(&t, &place, config.browser.software_compositing))
-    {
+    if let Some(text) = std::fs::read_to_string(&unit).ok().and_then(|t| unit_refreshed(config, &t, &place)) {
         // whole or not at all (a cut while writing would leave a unit half written)
         changed = crate::profile_files::write_atomic_keeping_owner(&unit, text.as_bytes()).is_ok();
     }
     // one writer of mcp.json at a time (`edit_proxy_settings`: the phone exit's and the guard's keys are written too)
     let _ = edit_proxy_settings(config, agent, |settings| {
         let text = settings.get("unit").and_then(|u| u.get("text")).and_then(Value::as_str).map(str::to_string);
-        let Some(patched) = text.and_then(|t| unit_refreshed(&t, &place, config.browser.software_compositing)) else {
-            return false;
-        };
+        let Some(patched) = text.and_then(|t| unit_refreshed(config, &t, &place)) else { return false };
         match settings.get_mut("unit") {
             Some(Value::Object(unit)) => {
                 unit.insert("text".into(), json!(patched));
@@ -1681,43 +1703,29 @@ pub fn pick_ports(config: &Config, is_free: &dyn Fn(u16) -> bool) -> Result<Inde
     Err(BrowserError("no free port for a new browser".into()))
 }
 
-/// `locale.getlocale()[0]`: the locale the environment sets for character types.
-fn getlocale() -> Option<String> {
-    for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
-        if let Ok(value) = std::env::var(name) {
-            if !value.is_empty() {
-                let base = value.split('.').next().unwrap_or("").split('@').next().unwrap_or("").to_string();
-                return if base == "C" || base == "POSIX" || base.is_empty() { None } else { Some(base) };
-            }
-        }
-    }
-    None
-}
-
-fn language(config: &Config) -> String {
-    if !config.browser.language.is_empty() {
-        return config.browser.language.clone();
-    }
-    let found =
-        std::env::var("LANG").ok().filter(|l| !l.is_empty()).or_else(getlocale).unwrap_or_else(|| "en_US".into());
-    let found = found.split('.').next().unwrap_or("").to_string();
-    if found != "C" && found != "POSIX" {
-        found.replace('_', "-")
+/// The phone identifies a language and region separately. Keep an explicit browser override.
+fn browser_locale(config: &Config) -> (String, String) {
+    let person = crate::dates::load(config);
+    let lang = if config.browser.language.is_empty() {
+        let code = crate::notebook::language(config);
+        let region = person.country_code().filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_alphabetic()));
+        let default = match code.as_str() {
+            "fr" => "FR",
+            "es" => "ES",
+            "de" => "DE",
+            "nl" => "NL",
+            _ => "US",
+        };
+        format!("{code}-{}", region.as_deref().unwrap_or(default))
     } else {
-        "en-US".into()
-    }
+        config.browser.language.replace('_', "-")
+    };
+    let zone = if config.browser.timezone.is_empty() { person.zone_name() } else { config.browser.timezone.clone() };
+    (lang, zone)
 }
 
-fn timezone(config: &Config) -> String {
-    if !config.browser.timezone.is_empty() {
-        return config.browser.timezone.clone();
-    }
-    if let Ok(link) = std::fs::read_link("/etc/localtime") {
-        if let Some((_, zone)) = link.to_string_lossy().split_once("zoneinfo/") {
-            return zone.to_string();
-        }
-    }
-    std::env::var("TZ").unwrap_or_else(|_| "UTC".into())
+fn language_flags(lang: &str) -> [String; 2] {
+    [format!("--lang={lang}"), format!("--accept-lang={lang},{}", first_part(lang))]
 }
 
 fn first_part(lang: &str) -> &str {
@@ -1746,9 +1754,9 @@ pub fn run_args(
     egress: Option<&(String, String)>,
 ) -> Vec<String> {
     let place = folder(config, agent);
-    let lang = language(config);
-    let mut flags =
-        vec![format!("--accept-lang={lang},{}", first_part(&lang)), WEBRTC_FLAG.to_string(), OPTIONAL_OFF.to_string()];
+    let (lang, tz) = browser_locale(config);
+    let mut flags = language_flags(&lang).to_vec();
+    flags.extend([WEBRTC_FLAG.to_string(), OPTIONAL_OFF.to_string()]);
     if let Some((_, proxy)) = egress {
         flags.push(proxy.clone());
     }
@@ -1771,7 +1779,6 @@ pub fn run_args(
         "--disable-back-forward-cache",
     ];
     let browser_args: Vec<String> = base.iter().map(|s| s.to_string()).chain(flags).collect();
-    let tz = timezone(config);
     let port = |name: &str| ports.get(name).copied().unwrap_or(0);
     let mut args: Vec<String> = vec![
         engine.into(),
@@ -2452,11 +2459,14 @@ mod tests {
             }
             args.push("image".into());
             let old = systemd_unit("bench", "podman", &args);
-            let new = with_compositing(&old, true).unwrap();
+            let mut config = Config::with_key("k");
+            config.browser.software_compositing = true;
+            let new = with_browser_settings(&old, &config).unwrap();
             assert_eq!(new.contains(SOFTWARE_COMPOSITING), !gpu);
             assert_eq!(new.contains(PROBE_VULKAN), gpu);
-            assert!(with_compositing(&new, true).is_none());
-            assert_eq!(with_compositing(&new, false), Some(old));
+            assert!(with_browser_settings(&new, &config).is_none());
+            config.browser.software_compositing = false;
+            assert_eq!(with_browser_settings(&new, &config), Some(old));
         }
     }
 

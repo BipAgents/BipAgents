@@ -29,7 +29,7 @@ never run a terminal command just to check the clock.";
 const FINISHING_AND_PARALLEL_PROMPT: &str = "\
 # Finishing the job
 When the user asks you to build, run, or verify something, the deliverable is a working artifact backed by real tool output — not a description of one. Do not stop after writing a stub, a plan, or a single command. Keep working until you have actually exercised the code or produced the requested result, then report what real execution returned.
-If a tool, install, or network call fails and blocks the real path, say so directly and try an alternative (different package manager, different approach, ask the user). NEVER substitute plausible-looking fabricated output (made-up data, invented file contents, synthesised API responses) for results you couldn't actually produce. Reporting a blocker honestly is always better than inventing a result.
+Use observed results. Never invent output or claim success without evidence.
 
 # Parallel tool calls
 When you need several pieces of information that don't depend on each other, request them together in a single response instead of one tool call per turn. Independent reads, searches, web fetches, and read-only commands should be batched into the same assistant turn — the runtime executes independent calls concurrently, and batching avoids resending the whole conversation on every extra round-trip.
@@ -70,8 +70,8 @@ Every response should either (a) contain tool calls that make progress, or (b) d
 <tool_persistence>
 - Use tools whenever they improve correctness, completeness, or grounding.
 - Do not stop early when another tool call would materially improve the result.
-- If a tool returns empty, partial, or suspiciously narrow results, retry with a broader or different query or strategy before concluding.
-- Keep calling tools until: (1) the task is complete, AND (2) you have verified the result.
+- Retry an incomplete result when a different approach can help. Stop at a confirmed blocker.
+- Verify completion from the results you have before asking for more.
 </tool_persistence>
 
 <mandatory_tool_use>
@@ -237,12 +237,8 @@ fn render_skills_index(skills: &[SkillMeta], compact_categories: &HashSet<String
         by_cat.entry(&s.category).or_default().push(s);
     }
     let mut out = String::from(
-        "## Skills\nBefore replying, scan the skills below. If a skill matches or is even partially relevant to your task, \
-         you MUST load it with skill_view(name) and follow its instructions. Err on the side of loading — it is always better \
-         to have context you don't need than to miss critical steps, pitfalls, or established workflows. Skills contain \
-         specialized knowledge — API endpoints, tool-specific commands, and proven workflows that outperform general-purpose \
-         approaches. Load the skill even if you think you could handle the task with basic tools like web_search or terminal.\n\
-         If a skill has issues, fix it with skill_manage(action='patch').\n\n\
+        "## Skills\nIf a required skill matches the task, you MUST load it with skill_view(name) and follow it. \
+         Use [optional] references only when needed.\n\n\
          <available_skills>\n",
     );
     for (cat, list) in by_cat {
@@ -267,12 +263,7 @@ fn render_skills_index(skills: &[SkillMeta], compact_categories: &HashSet<String
             }
         }
     }
-    out.push_str(
-        "</available_skills>\n\n\
-         Only proceed without loading a skill if genuinely none are relevant to the task.\n\
-         (Categories marked [names only] are outside the current coding context, so their descriptions are omitted — the skills work normally and load with skill_view(name) as usual.)\n\
-         (Skills marked [optional] are reference manuals for edge cases only: do NOT call skill_view on them for basic tasks — only load them when their description says you need them.)",
-    );
+    out.push_str("</available_skills>");
     Some(out)
 }
 
@@ -374,6 +365,27 @@ pub fn build_prompt(
         sections.push(format!(
             "{FINISHING_AND_PARALLEL_PROMPT}\n\n{API_RENDERING_NOTE}\n\n{NOW_LINE_HINT}"
         ));
+    }
+
+    sections.push(crate::handback::BLOCKED_RULE.to_owned());
+    if !guest_turn && profile.mcp_servers.iter().any(|s| s.name == crate::tool_diet::BROWSER_SERVER) {
+        sections.push(
+            "Count a short interactive flow as one action for todo_list and start_task, even with several clicks. \
+             Keep it here. Long work still goes to start_task. \
+             Use navigate directly and continue in the same tab. Omit tab for a single journey. \
+             Compare independent pages in parallel with named tabs. Calls on one tab keep their order. Prefer the site's own links and forms over \
+             guessed URLs. Use the state returned by each action before reading again. Group known independent \
+             inputs with fields and use then_click for a known button. For several steps use ONE click_element \
+             call with actions, e.g. [{\"action\":\"type\",\"selector\":\"#city\",\"text\":\"Paris\"},\
+             {\"action\":\"click\",\"text_match\":\"Paris\"}]. It waits for suggestions and stops on a miss. \
+             For two autocomplete fields batch type, click the matching option, type, click in one actions array. \
+             For a whole city choose the city entry to include all stops. \
+             Copy the exact selector (including XPath) on the matching offer row. Verify the item, stops, date, time and total in the cart. \
+             If an exact match is unavailable, never substitute another option without permission. A separate fetch cannot see the cart. \
+             If asked to stop at payment, stop on the first payment screen. Never click Pay to reveal options. \
+             When sign-in is mandatory and unavailable, say in one short sentence that the site requires an account and the person must sign in themselves. Omit the cart recap."
+                .to_owned(),
+        );
     }
 
     // Tier 2: compact/`[optional]` skills index (patches 0009, 0037).

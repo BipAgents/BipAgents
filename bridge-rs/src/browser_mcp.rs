@@ -162,8 +162,7 @@ pub const AROUND_A_WORD: &str =
 
 /// A page read refused during the brake's rescue turn.
 pub const RESCUE_REFUSED: &str = "Refused: you were stopped for going round in circles, so your browser reads no page \
-in this turn. Answer your person now with what you already have: what you found, what blocked you, and one or two ways \
-forward.";
+in this turn. Answer your person now with what you already have. In one short sentence, say what blocks you and what you need.";
 
 // --- a bot check that still blocks: the person's hand (antibot-guard, 22/11) --------------------------------------
 //
@@ -294,6 +293,14 @@ pub fn probe_verdict(text: &str) -> Option<Verdict> {
     let has = |mark: &str| marks.iter().any(|m| m == mark);
     let title = look.get("title").and_then(Value::as_str).unwrap_or("");
     let body = look.get("body").and_then(Value::as_str).unwrap_or("");
+    // The provider uses the same title for two distinct pages. A denied connection
+    // has no verification to complete. Let the existing refusal path report it now.
+    if title == "Attention Required! | Cloudflare"
+        && body.contains("Sorry, you have been blocked")
+        && body.contains("You are unable to access")
+    {
+        return Some(Verdict::Banned("Cloudflare challenge"));
+    }
     // a whole page standing in for the site's
     if has("cf_chl_opt") || has("cf-chl-widget") || CLOUDFLARE_TITLES.iter().any(|t| title.contains(t)) {
         return Some(Verdict::Blocking("Cloudflare challenge"));
@@ -598,6 +605,11 @@ holder), or a card's number: you never type a card's details yourself, and you n
 Payments go only through pay_with_card: your person confirms in the app with « Oui, payer ». If pay_with_card can't \
 fill this form, stop and hand the payment over with hand_over_payment (« Panier prêt »): your person pays themselves, \
 on their phone or by taking over your browser in the app. Nothing was typed.";
+
+const MISSED_CONTROL: &str = "Not clicked: no visible control matched. Use the current controls below.";
+const PAYMENT_JS: &str = include_str!("../assets/browser_payment.js");
+const PAYMENT_REFUSED: &str = "Not done: this control confirms a payment. Stop here. Only pay_with_card with the \
+person's confirmation or hand_over_payment can finish checkout.";
 
 /// A script on a card's field, or holding a card's number (`script_card_refusal`).
 pub const SCRIPT_CARD_REFUSED: &str = "Not done: a script never writes or reads a payment card's field (its number, \
@@ -1303,7 +1315,7 @@ pub fn own_refusal(response: &Dict) -> bool {
         .and_then(Value::as_str)
         .unwrap_or("");
     [PASSWORD_REFUSED, SCRIPT_PASSWORD_REFUSED, SCRIPT_SENDS_REFUSED, PASSWORD_SHOWN, TERMS_REFUSED, RESCUE_REFUSED,
-     CARD_REFUSED, SCRIPT_CARD_REFUSED, PROVIDER_SCRIPT_REFUSED,
+     CARD_REFUSED, PAYMENT_REFUSED, SCRIPT_CARD_REFUSED, PROVIDER_SCRIPT_REFUSED,
      // the hotfix's (15/11): what a script may do, said to the agent, not a step the page failed
      SCRIPT_CHANGES_PAGE_REFUSED, SCRIPT_UNCHECKED_REFUSED, SCRIPT_STORAGE_REFUSED, SCRIPT_ON_CARDS_REFUSED,
      // vault-no-readback (16/11)
@@ -1555,12 +1567,25 @@ const CANCELLED: &str = "cancelled by Hermes";
 pub const BUSY: &str = "Not done: your browser is still busy with an action that did not finish in time; nothing was \
 done. Try again in a moment.";
 
+/// Machine-readable status is separate from the page's (untrusted) content.
+pub const BLOCKER_PREFIX: &str = "[Browser blocked: ";
+
+fn set_blocker(reply: &mut Dict, kind: &str) {
+    if let Some(result) = reply.get_mut("result").and_then(Value::as_object_mut) {
+        result.insert("_meta".into(), json!({"browser_blocker": kind}));
+    }
+}
+
 /// A refusal of the proxy's own, as the real server would answer (softened like any, `soften`).
 fn refused(text: &str) -> Dict {
-    json!({"jsonrpc": "2.0", "result": {"content": [{"type": "text", "text": text}], "isError": true}})
+    let mut reply = json!({"jsonrpc": "2.0", "result": {"content": [{"type": "text", "text": text}], "isError": true}})
         .as_object()
         .cloned()
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if text.starts_with(CHECK_REFUSED_START) || text.starts_with(CHECK_FORM_START) || text == BUSY_HAND {
+        set_blocker(&mut reply, "verification");
+    }
+    reply
 }
 
 /// One more text block at the end of a tool call's answer (an answer with no content list is left as it is).
@@ -1797,18 +1822,19 @@ pub fn text_target_script(text: &str, vt: &Value) -> String {
     let text = serde_json::to_string(&text.to_lowercase()).unwrap_or_else(|_| "\"\"".into());
     let send = send_js(vt);
     format!(
-        "(() => {{ const t = {text}; {send}const hosts = []; const docs = []; \
+        "(() => {{ const t = {text}; {send}const hosts = []; let payment = false; const docs = []; \
 const walk = (d, n) => {{ docs.push(d); if (n > 4) return; for (const f of d.querySelectorAll('iframe, frame')) {{ \
 let c = null; try {{ c = f.contentDocument; }} catch (x) {{}} if (c && c.documentElement) walk(c, n + 1); }} }}; walk(document, 0); \
 for (const doc of docs) for (const e of doc.querySelectorAll('*')) {{ \
 const own = [...e.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join(' ').toLowerCase(); \
 const named = [...(e.attributes || [])].some((a) => String(a.value).toLowerCase().includes(t)); \
-if (!own.includes(t) && !named) continue; \
+if (!own.includes(t) && !named) continue; if (finalPayment(e) && e.getClientRects().length && \
+[e.innerText, e.getAttribute('aria-label'), e.value, e.alt].some(s => s && s.toLowerCase().includes(t))) payment = true; \
 const ctl = e.closest ? e.closest('button, input') : null; if (!ctl || !ctl.form) continue; \
 const tp = (ctl.getAttribute('type') || (ctl.tagName === 'BUTTON' ? 'submit' : 'text')).toLowerCase(); \
 if (tp !== 'submit' && tp !== 'image') continue; \
 const h = sendHost(ctl.form, ctl); if (h && !hosts.includes(h)) hosts.push(h); }} \
-return JSON.stringify({{hosts: hosts}}); }})()"
+return JSON.stringify({{hosts: hosts, payment}}); }})()"
     )
 }
 
@@ -1860,8 +1886,8 @@ const other = !frame && !card && !!el.attributes && otherOf(el); \
 if (!card && !takesKeys(el)) {{ const f = deepFocus(document); if (f && f !== el) {{ \
 card = (f.tagName === 'IFRAME' || f.tagName === 'FRAME') ? (payFrame(f) ? 'frame' : '') : (f.attributes ? cardOf(f) : ''); }} }} \
 const btnWords = ((link || el).innerText || el.value || '').trim().slice(0, 120); \
-return JSON.stringify({{found: true, password: password, terms: terms.slice(0, 300), card: card, other: other, send: send, enter: enter, \
-text: btnWords, url: location.href, ref: document.referrer, dest: (el.form ? sendTo(el.form, null) : '')}}); }})()"
+return JSON.stringify({{found: true, readOnly: !!el.readOnly, password: password, terms: terms.slice(0, 300), card: card, other: other, send: send, enter: enter, \
+payment: finalPayment(el), enterPayment: enterPayment(el), text: btnWords, url: location.href, ref: document.referrer, dest: (el.form ? sendTo(el.form, null) : '')}}); }})()"
     )
 }
 
@@ -1965,7 +1991,7 @@ fn send_js(vt: &Value) -> String {
 const sendHash = (v) => {{ let x = 0x811c9dc5; for (let i = 0; i < v.length; i++) {{ x ^= v.charCodeAt(i); \
 x = Math.imul(x, 0x01000193) >>> 0; }} return x.toString(16); }}; \
 const sendFree = (i, v) => (i.tagName === 'INPUT' && sendVT.some((x) => x.o === i.ownerDocument.location.origin && x.h === sendHash(v))) \
-|| (!!i.attributes && sendOther(i)); {SEND_JS}"
+|| (!!i.attributes && sendOther(i)); {SEND_JS}{PAYMENT_JS}"
     )
 }
 
@@ -2110,6 +2136,18 @@ Object.getOwnPropertyDescriptor(proto, 'value').set.call(e, v); e.dispatchEvent(
 /// After it, with what `guard_before` answered: a password field holding text it didn't hold before (not a value the
 /// page already had: a field drawn again) is emptied; a terms box ticked is unticked. How many of each.
 pub fn guard_after(before: &Value) -> String {
+    guard_after_action(before, false)
+}
+
+// A click may load a completely new document with its own hidden item identifiers.
+// Keep clearing suspicious values, but do not claim the agent typed the new page's
+// metadata. A missing loader id, a same-document change, a named card field or a
+// payment form keeps the normal refusal. Typing always uses the stricter path.
+fn guard_after_click(before: &Value, from: &str, to: &str) -> String {
+    guard_after_action(before, !from.is_empty() && !to.is_empty() && from != to)
+}
+
+fn guard_after_action(before: &Value, new_document: bool) -> String {
     let before = serde_json::to_string(before).unwrap_or_else(|_| "{}".into());
     let cards = card_js();
     format!(
@@ -2119,7 +2157,9 @@ fields.forEach(({{e, k}}) => {{ const v = valueOf(e); const c = cardOf(e, ctxOf(
 if (!c && (select || !holdsCard(v) || isOther(e) || vaultTyped(e, v))) return; const had = k in C ? C[k] : null; \
 if (select) {{ if (had === null ? e.selectedIndex <= 0 : had === v) return; e.selectedIndex = had === null ? 0 : parseInt(had.slice(1), 10); \
 e.dispatchEvent(new Event('change', {{bubbles: true}})); cards++; return; }} \
-if (!v || had === h(v)) return; setv(e, ''); cards++; }}); \
+if (!v || had === h(v)) return; \
+const metadata = {new_document} && e.type === 'hidden' && !kindOf(e, true) && !ctxOf(e); \
+setv(e, ''); if (!metadata || e.value) cards++; }}); \
 const set = (e, v) => Object.getOwnPropertyDescriptor(e.ownerDocument.defaultView.HTMLInputElement.prototype, 'value').set.call(e, v); \
 const pw = B.pw || {{}}, known = B.known || [], boxes = B.boxes || []; let passwords = 0, terms = 0; \
 inputs.forEach(({{e, k}}) => {{ \
@@ -2486,6 +2526,45 @@ instance the text around a word you look for, in place of `word`: {AROUND_A_WORD
     }
 }
 
+const CONSENT_JS: &str = include_str!("../assets/browser_consent.js");
+const ACTION_STATE: &str = include_str!("../assets/browser_state.js");
+const COOKIE_HINT: &str = "A cookie banner may be blocking this page. Dismiss it first: reject optional cookies or \
+choose necessary only in settings. Never accept terms or a purchase.";
+// Autocomplete widgets often replace the entire list after each keystroke. A
+// visible entry must survive the last response before it can safely be clicked.
+const WAIT_SUGGESTIONS: &str = r#"(() => {
+    const input = document.activeElement;
+    if (!input?.matches('input[role=combobox],input[aria-autocomplete]')) return false;
+    const list = document.getElementById(input.getAttribute('aria-controls')) || document;
+    const normalize = s => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toLowerCase();
+    const query = normalize(input.value);
+    const option = [...list.querySelectorAll('[role=option]')].find(e =>
+        e.getClientRects().length && normalize(e.innerText || e.getAttribute('aria-label') || '').includes(query));
+    if (!option) { delete globalThis.__bipSuggestion; return true; }
+    const last = globalThis.__bipSuggestion, now = performance.now();
+    if (last?.element.deref() !== option) {
+        globalThis.__bipSuggestion = {element:new WeakRef(option), at:now};
+        return true;
+    }
+    if (now - last.at < 125) return true;
+    delete globalThis.__bipSuggestion;
+    return false;
+})()"#;
+
+fn tab_schema() -> Value {
+    json!({"type":"string","pattern":"^[A-Za-z0-9_-]{1,32}$","description":"Omit for the foreground (main). For independent pages open named tabs with navigate, then reuse their names."})
+}
+
+fn actions_schema() -> Value {
+    json!({
+        "type":"array", "maxItems":12,
+        "description":"Run dependent steps here in order; one final page state. Use click with selector or text_match, type/select with selector and text. Stop on failure.",
+        "items":{"type":"object", "required":["action"], "additionalProperties":false,
+          "properties":{"action":{"type":"string","enum":["click","type","select"]},
+            "selector":{"type":"string"},"text":{"type":"string"},"text_match":{"type":"string"}}}
+    })
+}
+
 /// How much of a page's readable text one `get_page_content` gives (about 4,000 tokens): the rest by slices.
 pub const READABLE_CHARS: usize = 15_000;
 /// After a click, how long with no new document before it is taken as one that loads no page (the real server's way
@@ -2493,24 +2572,21 @@ pub const READABLE_CHARS: usize = 15_000;
 /// the site answers: under 0.18 s (the combination's), a checkout step answered in 300 ms came back as « the page stayed
 /// » with the old page's text (review 08/12).
 const AFTER_CLICK_QUIET: f64 = 0.4;
-/// Readable text budget for a single CDP `navigate` (about 2,200 tokens, with continuation hint for longer pages).
-pub const NAVIGATE_READABLE_CHARS: usize = 8_000;
-/// Readable text budget per page when `navigate` returns 2 pages in one call via `then_click` (~1,200 tokens/page).
-pub const COMPOUND_READABLE_CHARS: usize = 4_500;
+/// A short introduction alongside the current controls, prices and alerts.
+pub const NAVIGATE_READABLE_CHARS: usize = 1_000;
+/// Readable text budget per page when `navigate` returns 2 pages in one call via `then_click` before the final controls.
+pub const COMPOUND_READABLE_CHARS: usize = 800;
 /// Links and buttons listed after a page's text, at most.
 pub const READABLE_LINKS: usize = 40;
 
 /// Added to `navigate`'s description (nav-speed, 2/12): its answer carries the page's text.
-pub const NAVIGATE_GIVES_TEXT: &str = "Its answer ends with the loaded page's readable text (title, address, main \
-content, then its links and buttons), as get_page_content gives it: read the page there, no get_page_content right \
-after a navigate.";
+pub const NAVIGATE_GIVES_TEXT: &str = "Returns a short page summary with controls, prices and alerts. Use actions for known steps. Skip get_page_content after a navigate.";
 /// Added to `navigate`'s description (google-speed-wiki, 7/12): optional screenshot and follow-up click in one call.
 pub const NAVIGATE_COMPOUND: &str = "IMPORTANT — combine steps in one call: if the user also asks for a screenshot \
 of this page, pass screenshot=true; if the user also asks to click a named link or button on this page, pass \
 then_click=\"<visible text>\" (runs after the screenshot and returns both pages' readable text in this single call).";
 /// Added to `click_element`'s description (google-speed-wiki, 7/12): returns page text on navigation.
-pub const CLICK_GIVES_TEXT: &str = "When clicking opens a new page, its answer ends with that page's readable text \
-(as get_page_content gives it): no get_page_content needed after it. Pass text_match to click a visible link or \
+pub const CLICK_GIVES_TEXT: &str = "Returns current controls and a short summary on navigation. Skip get_page_content after it. Pass text_match to click a visible link or \
 button directly by its visible text, then_click=[\"<next button>\"] to chain a radio/option and its submit button in \
 ONE call (e.g. Guest Checkout then Continue), and screenshot=true if you also need a screenshot. When opening a page \
 with navigate and you already know the link/button text to click, pass then_click to navigate instead.";
@@ -2519,7 +2595,8 @@ pub const SELECT_BATCH_HINT: &str = "To pick multiple dropdowns (e.g. colour + s
 Cart) in ONE call, pass fields=[{\"selector\":\"#id1\",\"select\":\"Blue\"},{\"selector\":\"#id2\",\"select\":\"M\"}] \
 and optional then_click=\"Add to Cart\" (returns the next page text; every step is checked by all guards).";
 /// Added to `type_text`'s description when batch `fields` is advertised (google-speed-wiki, 7/12).
-pub const TYPE_BATCH_HINT: &str = "To fill a form in ONE call, pass fields=[{\"selector\":\"#id\",\"text\":\"...\"}, \
+pub const TYPE_BATCH_HINT: &str =
+    "Returns current controls. To fill a form in ONE call, pass fields=[{\"selector\":\"#id\",\"text\":\"...\"}, \
 {\"selector\":\"#country\",\"select\":\"France\"}, {\"selector\":\"#region\",\"select\":\"Paris\"}] (supports inputs, \
 dropdowns including AJAX-dependent country->region, plus optional then_click=\"<button text or selector>\" or \
 press_enter=true to submit and return the next page; every field and click is checked by all guards).";
@@ -2602,8 +2679,8 @@ pub fn parse_then_click(args: &Dict) -> Option<String> {
 pub const SPAWN_RARELY_NEEDED: &str = "Rarely needed: navigate and all other browser tools open and reuse your one \
 browser automatically without instance_id.";
 /// Added to `get_page_content`'s description (nav-speed, 2/12).
-pub const READ_AFTER_NAVIGATE: &str = "After navigate or a click that opens a page you already have the page's text \
-in its answer: call this after typing, a wait, or to read the page again.";
+pub const READ_AFTER_NAVIGATE: &str = "Navigate, click and typing already return the current page or controls \
+directly. Read again only for more detail or a later update.";
 /// Added to `navigate`'s description, its `instance_id` no longer required (nav-speed, 2/12).
 pub const NAVIGATE_OPENS: &str = "Without instance_id, your one browser is opened first if need be (no spawn_browser \
 needed before it) and its instance_id comes back in the answer: keep it for the next calls.";
@@ -2700,7 +2777,7 @@ if (['password', 'hidden', 'submit', 'button', 'image', 'reset'].includes(tp)) c
 const sel = e.id ? '#' + CSS.escape(e.id) : (e.getAttribute('name') ? e.tagName.toLowerCase() + '[name=\"' + e.getAttribute('name') + '\"]' : ''); \
 if (!sel) continue; \
 const lbl = f([...(e.labels || [])].map(l => l.innerText).join(' ') || e.getAttribute('aria-label') || e.getAttribute('placeholder') || e.getAttribute('name') || '').slice(0, 40); \
-let desc = sel + ' (' + tp + (lbl ? ', ' + lbl : '') + ')'; \
+let desc = sel + ' (' + tp + (e.readOnly ? ', read-only: click to choose' : '') + (lbl ? ', ' + lbl : '') + ')'; \
 if (e.tagName === 'SELECT') {{ const opts = [...e.options].map(o => f(o.text)).filter(Boolean).slice(0, 8); if (opts.length) desc += ' [' + opts.join(', ') + ']'; }} \
 fields.push(desc); }} \
 if (fields.length > 0) {{ const aseen = new Set(); for (const e of b.querySelectorAll('button, input[type=submit], \
@@ -2735,7 +2812,9 @@ pub fn readable_text(answer: &Value, start: usize, limit: usize) -> Option<Strin
         out.push_str(text);
     }
     let end = start + text.encode_utf16().count(); // JavaScript counts UTF-16 units
-    if total > end {
+    if total > end && limit < READABLE_CHARS {
+        out.push_str("\n[More available with get_page_content.]");
+    } else if total > end {
         out.push_str(&format!(
             "\n\n[{} more characters of this page. To read on, run execute_script with: {} — or only the part around \
 a word, in place of `word`: {AROUND_A_WORD}]",
@@ -2750,7 +2829,11 @@ a word, in place of `word`: {AROUND_A_WORD}]",
         .unwrap_or_default();
     if !links.is_empty() {
         out.push_str("\n\nLinks and buttons: ");
-        out.push_str(&links.join(" | "));
+        out.push_str(&links[..links.len().min(if limit < READABLE_CHARS { 4 } else { READABLE_LINKS })].join(" | "));
+    }
+    // The final control list gives labelled fields and buttons once. Keep the full page reader intact.
+    if limit < READABLE_CHARS {
+        return Some(out);
     }
     let fields: Vec<&str> = page
         .get("fields")
@@ -2937,6 +3020,15 @@ pub fn tame_tool_list(result: &mut Value) {
             {
                 required.retain(|r| r.as_str() != Some("instance_id"));
             }
+            if tool.get("inputSchema").is_none() {
+                tool["inputSchema"] = json!({"type":"object", "properties":{}});
+            }
+            if let Some(fields) = tool.pointer_mut("/inputSchema/properties").and_then(Value::as_object_mut) {
+                // Managed navigate has its own schema below. Leave third-party URL tools unchanged.
+                if name != "navigate" {
+                    fields.insert("tab".into(), tab_schema());
+                }
+            }
         }
         // Trim verbose FastMCP `Returns:` docstring blocks on direct browser tools (duplicated by outputSchema)
         // to shrink the shared prompt prefix across every turn without affecting prompt cache stability.
@@ -3071,6 +3163,10 @@ pub fn tame_tool_list(result: &mut Value) {
             if let Some(schema) = tool.get_mut("inputSchema").and_then(Value::as_object_mut) {
                 schema.remove("additionalProperties");
                 if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+                    props.insert("actions".into(), actions_schema());
+                    props
+                        .entry("text_match")
+                        .or_insert_with(|| json!({"type":"string","description":"Visible control text"}));
                     props.entry("screenshot").or_insert_with(|| {
                         json!({"type": "boolean", "description": "If true, also attach a JPEG screenshot of the page after clicking."})
                     });
@@ -3123,6 +3219,8 @@ pub fn tame_tool_list(result: &mut Value) {
                             "public_trip": {"type":"object","description":"Optional on a travel home page for a one-way adult search. Public city or station names only. Use the form if no complete hint appears.",
                                 "properties":{"from":{"type":"string"},"to":{"type":"string"},"date":{"type":"string","description":"YYYY-MM-DD"},"adults":{"type":"integer","minimum":1,"maximum":9}},
                                 "required":["from","to","date","adults"],"additionalProperties":false},
+                            "tab": tab_schema(),
+                            "actions": actions_schema(),
                             "screenshot": {"type": "boolean", "description": "true if the user asks for a screenshot of this page (taken before then_click), else false."},
                             "then_click": {"type": "string", "description": "REQUIRED whenever the user asks to click or open a link or button on this page: pass its visible text here (runs after screenshot with a human pause and returns BOTH pages' text in 1 call). Pass \"\" ONLY when no click is requested."}
                         }),
@@ -3480,7 +3578,20 @@ impl Server {
 type Pending = HashMap<i64, oneshot::Sender<Result<Dict, String>>>;
 type Starting = Shared<BoxFuture<'static, Result<(), String>>>;
 
+#[derive(Default)]
+struct BrowserTab {
+    order: Arc<tokio::sync::RwLock<()>>,
+    target: Mutex<Option<String>>,
+    url: Mutex<String>,
+    // Offers and the expected trip must survive a new worker, but never cross tabs.
+    site_memory: std::sync::OnceLock<Mutex<crate::site_memory::Memory>>,
+}
+
 pub struct Proxy {
+    foreground_tab: Arc<BrowserTab>,
+    tabs: Arc<Mutex<HashMap<String, Arc<BrowserTab>>>>,
+    workers: Mutex<HashMap<String, Arc<Proxy>>>,
+    pin_target: Option<String>,
     pub config: Dict,
     pub idle: f64,
     /// Seconds after the end of the run that used it (the `ended` file, beside `busy` unless set); 0: never sooner.
@@ -3501,29 +3612,29 @@ pub struct Proxy {
     pending: Arc<Mutex<Pending>>,
     next_id: AtomicI64,
     /// tool calls under way
-    pub calls: AtomicI64,
+    pub calls: Arc<AtomicI64>,
     starting: Mutex<Option<Starting>>,
     /// starting and stopping the container, one at a time
-    switching: tokio::sync::Mutex<()>,
+    switching: Arc<tokio::sync::Mutex<()>>,
     /// /proc/net/tcp and tcp6 (tests give their own)
     pub tcp_tables: Mutex<Vec<String>>,
-    /// The last URL navigated to (the page a later read is about), for the phone exit's lines.
-    last_url: Mutex<String>,
-    site_memory: Option<Mutex<crate::site_memory::Memory>>,
+    /// The URL and site observations for this request, shared with later calls to the same tab.
+    current_tab: Arc<BrowserTab>,
     /// The tool calls in a row that failed (`answered_call`, `STREAK_HINT`).
-    pub failures: AtomicU32,
+    pub failures: Arc<AtomicU32>,
     /// Whether the guard's look had to run in the page's own world (`look`): said once in the log while it lasts.
     blind: AtomicBool,
     /// The real server stopped answering during the call under way (`server_stuck`): its answer is `STUCK`.
     stuck: AtomicBool,
     /// What the guard saw of the pages' password fields (vault-no-readback, 16/11).
-    secrets: Mutex<Secrets>,
+    secrets: Arc<Mutex<Secrets>>,
     /// The public phishing and scam lists' digests (send_check.rs, written by the bridge; browsers.rs names it).
     pub danger_path: PathBuf,
     /// A cart or buy button the guard saw the agent about to click (its words, the page's address): noted as the
     /// site's purchase only once the click went through (`note_cart`, Google review #1).
     pending_cart: Mutex<Option<(String, String)>>,
-    /// Held for each tools/call: one Chrome takes one call at a time. The stealth server (nodriver) is not safe with
+    /// One in-flight call per proxy. Only pinned CDP requests have their own proxy.
+    /// The shared stealth server (nodriver) is not safe with
     /// calls overlapping on one Chrome (lab of 20/11: its handler table broken, a navigate answered with the other
     /// call's page), and Hermes patch 0029 sends several sessions' calls side by side. Each task's own browser has its
     /// own proxy, so the tasks still browse side by side.
@@ -3551,9 +3662,9 @@ pub struct Proxy {
     tasks: Mutex<HashMap<PathBuf, Arc<Proxy>>>,
     /// The sites whose bot check was handed over (their registrable name): when, and the check's kind
     /// (`check_refusal`).
-    checked: Mutex<HashMap<String, (f64, String)>>,
+    checked: Arc<Mutex<HashMap<String, (f64, String)>>>,
     /// A call waits for the person to pass a bot check now (`hand_over`): the others are told so (`BUSY_HAND`).
-    handing: AtomicBool,
+    handing: Arc<AtomicBool>,
     /// The browser's stable instance id learned from spawn_browser or a call, reused when instance_id is omitted.
     last_instance: Mutex<Option<String>>,
 }
@@ -3578,11 +3689,6 @@ impl Proxy {
         };
         let beside = |name: &str| busy.parent().map(|p| p.join(name)).unwrap_or_else(|| PathBuf::from(name));
         let (acted_path, restarted_path) = (beside(ACTED_FILE), beside(RESTARTED_FILE));
-        let site_memory = config
-            .get("site_memory")
-            .and_then(Value::as_str)
-            .filter(|p| !p.is_empty())
-            .map(|p| Mutex::new(crate::site_memory::Memory::new(p.into())));
         let danger_path = PathBuf::from(config.get("danger").map(crate::py::py_str).unwrap_or_default());
         let sessions_path = busy.parent().map(|p| p.join(crate::browsers::SESSIONS_FILE)).unwrap_or_default();
         let cache_path = PathBuf::from(config.get("cache").map(crate::py::py_str).unwrap_or_default());
@@ -3593,7 +3699,13 @@ impl Proxy {
                 cache = read_cache(Path::new(&shared));
             }
         }
+        let foreground_tab = Arc::new(BrowserTab::default());
         Arc::new(Proxy {
+            current_tab: foreground_tab.clone(),
+            foreground_tab,
+            tabs: Arc::default(),
+            workers: Mutex::default(),
+            pin_target: None,
             config,
             idle,
             after_run,
@@ -3608,16 +3720,14 @@ impl Proxy {
             client_init: Mutex::new(json!({})),
             pending: Arc::new(Mutex::new(HashMap::new())),
             next_id: AtomicI64::new(1),
-            calls: AtomicI64::new(0),
+            calls: Arc::new(AtomicI64::new(0)),
             starting: Mutex::new(None),
-            switching: tokio::sync::Mutex::new(()),
+            switching: Arc::new(tokio::sync::Mutex::new(())),
             tcp_tables: Mutex::new(TCP_TABLES.iter().map(|s| s.to_string()).collect()),
-            last_url: Mutex::new(String::new()),
-            site_memory,
-            failures: AtomicU32::new(0),
+            failures: Arc::new(AtomicU32::new(0)),
             blind: AtomicBool::new(false),
             stuck: AtomicBool::new(false),
-            secrets: Mutex::new(Secrets::default()),
+            secrets: Arc::new(Mutex::new(Secrets::default())),
             danger_path,
             pending_cart: Mutex::new(None),
             one_call: tokio::sync::Mutex::new(()),
@@ -3627,8 +3737,8 @@ impl Proxy {
             in_flight: Mutex::new(None),
             sessions_path,
             tasks: Mutex::new(HashMap::new()),
-            checked: Mutex::new(HashMap::new()),
-            handing: AtomicBool::new(false),
+            checked: Arc::new(Mutex::new(HashMap::new())),
+            handing: Arc::new(AtomicBool::new(false)),
             last_instance: Mutex::new(None),
         })
     }
@@ -3676,12 +3786,12 @@ impl Proxy {
         Some(proxy)
     }
 
-    /// The quick check of an address the agent opens, from the page it is on (`last_url`): the refusal, or None. A
+    /// The quick check of an address the agent opens, from the page it is on (`current_tab.url`): the refusal, or None. A
     /// link of the page it is on, or of a mail it just read (`SEEN_LINKS_FILE`), is the page's or the mail's own, not
     /// one it made up: only a known-bad site stops it (review 09/12: click tracking, magic links).
     async fn url_refused(&self, url: &str, instance: &str) -> Option<String> {
         let danger = (!self.danger_path.as_os_str().is_empty()).then_some(self.danger_path.as_path());
-        let from = self.last_url.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let from = self.current_tab.url.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let from = url::Url::parse(&from).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
         let (host, why) = crate::send_check::check_url(url, &from, danger)?;
         if why != crate::send_check::Why::Danger {
@@ -3912,6 +4022,10 @@ impl Proxy {
         tokio::time::timeout(Duration::from_secs(3), connecting).await.ok()?.ok()
     }
 
+    fn managed_chrome(&self) -> bool {
+        self.devtools_port().is_some() && self.container_prefix().is_some_and(|p| p.iter().any(|a| a == "exec"))
+    }
+
     fn effective_instance(&self, args: Option<&Dict>) -> String {
         if let Some(id) = args
             .and_then(|a| a.get("instance_id"))
@@ -3919,8 +4033,12 @@ impl Proxy {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            *self.last_instance.lock().unwrap_or_else(|e| e.into_inner()) = Some(id.to_string());
-            return id.to_string();
+            // The one managed browser's real id comes only from its own server. A guessed
+            // model argument must not overwrite it for later calls, even during a guard probe.
+            if !self.managed_chrome() {
+                *self.last_instance.lock().unwrap_or_else(|e| e.into_inner()) = Some(id.to_string());
+                return id.to_string();
+            }
         }
         if self.devtools_port().is_none() {
             return String::new();
@@ -3934,23 +4052,31 @@ impl Proxy {
 
     /// True when this tool call can execute directly against Chrome DevTools without booting Python stealth-browser-mcp.
     fn cdp_capable(&self, tool: &str, params: Option<&Value>) -> bool {
-        if self.devtools_port().is_none()
-            || self.host_held()
-            || !self.container_prefix().is_some_and(|p| p.iter().any(|a| a == "exec"))
-        {
+        if !self.managed_chrome() || self.host_held() {
             return false;
         }
         let args = params.and_then(|p| p.get("arguments")).and_then(Value::as_object);
         match tool {
-            "navigate" => true,
-            "get_page_content" => !crate::py::truthy(args.and_then(|a| a.get("include_frames")).unwrap_or(&Value::Null)),
+            // execute_script is already V8 read-only, including its guards. Starting the
+            // Python server before this direct read used to cost an extra cold launch.
+            "navigate" | "execute_script" => true,
+            "get_page_content" => {
+                !crate::py::truthy(args.and_then(|a| a.get("include_frames")).unwrap_or(&Value::Null))
+            }
             "take_screenshot" => {
                 !crate::py::truthy(args.and_then(|a| a.get("full_page")).unwrap_or(&Value::Null))
                     && args.and_then(|a| a.get("element_selector")).and_then(Value::as_str).is_none_or(|s| s.trim().is_empty())
             }
             "click_element" => {
-                args.and_then(|a| a.get("selector")).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
-                    || args.and_then(|a| a.get("text_match")).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+                args.and_then(|a| a.get("actions")).is_some_and(Value::is_array)
+                    || args
+                        .and_then(|a| a.get("selector"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                    || args
+                        .and_then(|a| a.get("text_match"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
             }
             "type_text" => {
                 args.and_then(|a| a.get("fields")).and_then(Value::as_array).is_some_and(|f| !f.is_empty())
@@ -4032,21 +4158,46 @@ impl Proxy {
         }
     }
 
-    /// Fast 2 ms tab resolution over loopback CDP when Chrome has exactly one real page tab.
-    async fn cdp_sole_tab(&self) -> Option<String> {
+    /// A link may open a foreground tab while the former one stays on an interstitial.
+    /// Use the same isolated-world test for guards and actions. With multiple visible
+    /// windows, missing frames or a failed probe, leave the choice to the server.
+    async fn cdp_current_tab(&self) -> Option<String> {
         if self.host_held() {
             return None;
         }
+        if let Some(id) = &self.pin_target {
+            return Some(id.clone());
+        }
         let mut cdp = self.cdp_connect().await?;
         let tabs = crate::card_fill::tab_targets(&mut cdp).await.ok()?;
-        (tabs.len() == 1).then(|| tabs[0].clone())
+        if tabs.len() == 1 {
+            return tabs.into_iter().next();
+        }
+        if !self.managed_chrome() || tabs.len() > 12 {
+            return None;
+        }
+        let mut visible = None;
+        for tab in tabs {
+            let attached =
+                cdp.call("Target.attachToTarget", json!({"targetId": tab, "flatten": true}), None).await.ok()?;
+            let session = attached["sessionId"].as_str()?;
+            let tree = cdp.call("Page.getFrameTree", json!({}), Some(session)).await.ok()?;
+            let frame = tree.pointer("/frameTree/frame/id")?.as_str()?;
+            let ctx = isolated_world(&mut cdp, session, frame, "bipagents-guard").await?;
+            match cdp.evaluate(session, ctx, "document.visibilityState").await.ok()?.as_str()? {
+                "visible" if visible.is_none() => visible = Some(tab),
+                "hidden" => {}
+                _ => return None,
+            }
+        }
+        visible
     }
 
     /// Attach a fresh CDP connection to the active tab without creating a throw-away isolated world on the old page.
     async fn cdp_attach_tab(&self, instance: &str) -> Option<(crate::card_fill::Cdp, String, String)> {
         let mut cdp = self.cdp_connect().await?;
         let seen = self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let tab = match seen {
+        let tab = match self.pin_target.as_ref().map(|t| (instance.to_string(), t.clone())).or(seen) {
             Some((of, t)) if of == instance => t,
             _ => {
                 let tabs = crate::card_fill::tab_targets(&mut cdp).await.ok()?;
@@ -4056,7 +4207,7 @@ impl Proxy {
                     let created = cdp.call("Target.createTarget", json!({"url": "about:blank"}), None).await.ok()?;
                     created.get("targetId").and_then(Value::as_str)?.to_string()
                 } else {
-                    self.ask_active_tab(instance).await?
+                    self.active_tab(instance).await?
                 };
                 *self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()) = Some((instance.to_string(), t.clone()));
                 t
@@ -4108,6 +4259,17 @@ impl Proxy {
         } else {
             "document.readyState + ':' + (document.body ? document.body.innerText.trim().length : 0) + ':1'"
         };
+        let expr = format!(
+            "({expr}) + ':' + (document.querySelector('main[aria-busy=true], [role=main][aria-busy=true], \
+             [role=listbox][aria-busy=true], [role=progressbar]:not([aria-hidden=true])')?.getClientRects().length || 0) + ':' + \
+             (() => {{const root=document.querySelector('main,[role=main]')||document.body; \
+             if(!root || root.querySelector('input:not([type=hidden]),textarea,select,[role=combobox]'))return 0; \
+             return Number([...root.querySelectorAll('div:empty,section:empty,form:empty')].slice(0,100).some(e=>{{ \
+                const r=e.getBoundingClientRect();return r.width>240 && r.height>70 && r.top<innerHeight && r.bottom>0; \
+             }}));}})()"
+        );
+        let mut previous_len = None;
+        let mut changed_at = None;
         loop {
             if let Ok(tree) = cdp.call("Page.getFrameTree", json!({}), Some(session)).await {
                 if let Some(u) = tree.pointer("/frameTree/frame/url").and_then(Value::as_str) {
@@ -4131,6 +4293,8 @@ impl Proxy {
             let state = parts.next().unwrap_or("");
             let body_len = parts.next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
             let imgs_ok = parts.next() == Some("1");
+            let busy = parts.next().is_some_and(|n| n != "0");
+            let empty_panel = parts.next() == Some("1");
             let changed = cur_loader != prev_loader || cur_url != prev_url;
             if changed || (state != "complete" && !state.is_empty()) {
                 saw_nav = true;
@@ -4138,11 +4302,21 @@ impl Proxy {
             let elapsed = crate::py::monotonic() - started;
             let ready = state == "complete"
                 || (state == "interactive" && body_len > 80 && (!want_complete || (imgs_ok && elapsed >= 0.12)));
-            if saw_nav && ready && (changed || elapsed >= 0.25) {
-                break;
+            if previous_len.replace(body_len).is_some_and(|n| n != body_len) {
+                changed_at = Some(elapsed);
             }
-            if after_click && !saw_nav && elapsed >= AFTER_CLICK_QUIET {
-                break;
+            // An unchanged document can still be waiting for a search response. A long-running
+            // analytics request must not keep the browser waiting once useful content is present.
+            let quiet = !busy && !cdp.loading() && changed_at.is_none_or(|t| elapsed - t > 0.07);
+            // The navigation shell can be complete while its first interactive panel is empty.
+            // Stop as soon as the controls mount, even if analytics are still loading.
+            if (quiet || elapsed >= 1.5) && (after_click || !empty_panel || elapsed >= 2.4) {
+                if saw_nav && ready && (changed || elapsed >= 0.25) {
+                    break;
+                }
+                if after_click && !saw_nav && (elapsed >= AFTER_CLICK_QUIET || changed_at.is_some()) {
+                    break;
+                }
             }
             if elapsed >= SETTLE_SECONDS {
                 break;
@@ -4224,6 +4398,7 @@ impl Proxy {
         selector: Option<&str>,
         text_match: Option<&str>,
     ) -> Result<bool, String> {
+        cdp.watch_loading(session).await;
         let sel_json = serde_json::to_string(selector.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
         let txt_json = serde_json::to_string(text_match.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
         let send = send_js(&self.vault_typed_now());
@@ -4231,7 +4406,7 @@ impl Proxy {
             "(() => {{ {LABEL_JS}{send}\
               const sel = {sel_json}.trim(); const txt = {txt_json}.trim(); \
               const norm = s => (s || '').replace(/\\s+/g, ' ').trim(); \
-              const vis = e => {{ if (!e || !e.getClientRects || !e.getClientRects().length) return false; \
+              const vis = e => {{ if (!e?.getClientRects?.().length || e.closest('[inert],[aria-hidden=true]')) return false; \
                 const s = getComputedStyle(e); return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0'; }}; \
               let el = null; \
               if (txt) {{ \
@@ -4240,6 +4415,7 @@ impl Proxy {
                 const labelsOf = e => {{ \
                   const out = []; \
                   const push = v => {{ const n = norm(v); if (n) out.push(n); }}; \
+                  if (e.matches('[role=option]')) push((e.innerText || '').split('\\n')[0]); \
                   push(e.innerText); push(e.value); push(e.getAttribute('aria-label')); push(e.getAttribute('title')); \
                   const img = e.querySelector && e.querySelector('img[alt]'); if (img) push(img.getAttribute('alt')); \
                   return out; \
@@ -4256,13 +4432,21 @@ impl Proxy {
                   for (const l of labelsOf(e)) {{ const s = scoreOne(l); if (s > base) base = s; }} \
                   if (!base) return 0; \
                   if (main && main.contains(e)) base += 15; \
+                  if (e.closest('[role=option],[role=listbox],[role=gridcell]')) base += 120; \
+                  if (e.closest('dialog:modal,[aria-modal=true]')) base += 180; \
+                  if (e.disabled || e.getAttribute('aria-disabled') === 'true') return 0; \
                   const h = e.tagName === 'A' ? (e.getAttribute('href') || '') : ''; \
                   if (h && !h.startsWith('#') && !h.startsWith('javascript')) base += 10; \
                   return base; \
                 }}; \
                 const pick = list => {{ let best = 0, out = null; for (const c of list) {{ if (!vis(c)) continue; const sc = score(c); if (sc > best) {{ best = sc; out = c; }} }} return out; }}; \
-                if (sel) {{ try {{ el = pick(document.querySelectorAll(sel)); }} catch (e) {{}} }} \
-                if (!el) el = pick(document.querySelectorAll('a[href], button, [role=button], [role=link], [role=option], input[type=submit], input[type=button], label, [data-option-label], .swatch-option')); \
+                if (sel) {{ try {{ \
+                  if (/^\\(*\\//.test(sel)) {{ \
+                    const item = document.evaluate(sel, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; \
+                    if (item?.nodeType === 1) el = pick([item]); \
+                  }} else el = pick(document.querySelectorAll(sel)); \
+                }} catch (e) {{}} }} \
+                if (!sel) el = pick(document.querySelectorAll('a[href], button, [role=button], [role=link], [role=option], [role=gridcell], input[type=submit], input[type=button], label, [data-option-label], .swatch-option')); \
               }} else if (sel) {{ \
                 try {{ \
                   if (/^\\(*\\//.test(sel)) {{ \
@@ -4284,7 +4468,7 @@ impl Proxy {
                   }} \
                 }} \
               }} \
-              if (!el) return JSON.stringify({{found: false}}); \
+              if (!el) return JSON.stringify({{found: false, absent:true}}); \
               const holder = el.tagName === 'LABEL' ? el : (el.closest && el.closest('label')); \
               const tgt = (el.tagName !== 'INPUT' && !(el.closest && el.closest('a, button')) && holder && holder.control) ? holder.control : el; \
               const tp = ((tgt.getAttribute && tgt.getAttribute('type')) || '').toLowerCase(); \
@@ -4296,11 +4480,11 @@ impl Proxy {
                 if (ctp === 'submit' || ctp === 'image') send = sendHost(ctl.form, ctl); \
               }} \
               el.scrollIntoView({{block: 'center', inline: 'center', behavior: 'instant'}}); \
-              const r = el.getBoundingClientRect(); \
+              globalThis.__bipTarget = new WeakRef(el); const r = el.getBoundingClientRect(); \
               if (r.width <= 0 || r.height <= 0) return JSON.stringify({{found: false}}); \
               const words = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().slice(0, 120); \
               return JSON.stringify({{found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, tag: el.tagName, terms, send, \
-                words, url: location.href}}); \
+                payment: finalPayment(el), hidden: document.hidden, words, url: location.href}}); \
             }})()"
         );
         // in a world of the guard's own, never the page's, whose scripts may change what its checks call (Google
@@ -4315,20 +4499,29 @@ impl Proxy {
             log("cdp click: no world of the guard's own, the click is left to the server");
             return Ok(false);
         };
-        let Ok(eval) = cdp
-            .call(
-                "Runtime.evaluate",
-                json!({"expression": locate, "contextId": ctx, "returnByValue": true, "awaitPromise": false}),
-                Some(session),
-            )
-            .await
-        else {
-            return Ok(false);
+        // A missing control can be a pending suggestion. Retry the lookup, never
+        // the actual gesture. A confirmed miss should not start a second server
+        // with different selector semantics and click an unrelated control.
+        let started = tokio::time::Instant::now();
+        let info = loop {
+            let Ok(Value::String(raw)) = cdp.evaluate(session, ctx, &locate).await else { return Ok(false) };
+            let Ok(info) = serde_json::from_str::<Value>(&raw) else { return Ok(false) };
+            if info["found"] == true {
+                break info;
+            }
+            if info["absent"] != true {
+                return Ok(false);
+            }
+            if started.elapsed() >= Duration::from_millis(450) {
+                return Err(MISSED_CONTROL.into());
+            }
+            if self.host_held() || self.in_flight_cancelled() {
+                return Err(STOPPED_MID_CALL.into());
+            }
+            tokio::time::sleep(Duration::from_millis(55)).await;
         };
-        let Some(raw) = eval.pointer("/result/value").and_then(Value::as_str) else { return Ok(false) };
-        let Ok(info) = serde_json::from_str::<Value>(raw) else { return Ok(false) };
-        if info.get("found").and_then(Value::as_bool) != Some(true) {
-            return Ok(false);
+        if info["payment"] == true {
+            return Err(PAYMENT_REFUSED.into());
         }
         // Pre-click element-level security checks (Claude review #10): never tick terms or submit unapproved forms
         let terms_lbl = info.get("terms").and_then(Value::as_str).unwrap_or("");
@@ -4344,10 +4537,22 @@ impl Proxy {
         }
         let Some(x) = info.get("x").and_then(Value::as_f64) else { return Ok(false) };
         let Some(y) = info.get("y").and_then(Value::as_f64) else { return Ok(false) };
-        if cdp.call("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x, "y": y}), Some(session)).await.is_err() {
+        if cdp.move_pointer(session, x, y, info["hidden"] == true).await.is_err() {
             return Ok(false);
         }
         human_pause(HUMAN_HOVER_MIN_MS, HUMAN_HOVER_MAX_MS).await;
+        // A late overlay or a layout shift must not turn a harmless click into a different action.
+        let hit = format!(
+            "(() => {{ {PAYMENT_JS} const at = document.elementFromPoint({x}, {y}); \
+             const target = globalThis.__bipTarget?.deref(); delete globalThis.__bipTarget; \
+             if (finalPayment(at)) return 'payment'; \
+             return target && at && (target.contains(at) || at.contains(target)) ? 'ready' : 'moved'; }})()"
+        );
+        match cdp.evaluate(session, ctx, &hit).await {
+            Ok(Value::String(s)) if s == "ready" => {}
+            Ok(Value::String(s)) if s == "payment" => return Err(PAYMENT_REFUSED.into()),
+            _ => return Err("The control moved or is covered. Check the current page before retrying.".into()),
+        }
         if cdp
             .call(
                 "Input.dispatchMouseEvent",
@@ -4443,11 +4648,17 @@ impl Proxy {
                 last_typed_sel = Some(sel.clone());
                 let card_field = target.get("card").and_then(Value::as_str).is_some_and(|c| !c.is_empty());
                 let other = target.get("other").and_then(Value::as_bool) == Some(true);
+                if t.contains(['\r', '\n']) && target["enterPayment"] == true {
+                    return Some(refused(PAYMENT_REFUSED));
+                }
                 if card_field || (card_num && !other) {
                     return Some(refused(CARD_REFUSED));
                 }
                 if target.get("password").and_then(Value::as_bool) == Some(true) {
                     return Some(refused(PASSWORD_REFUSED));
+                }
+                if target["readOnly"] == true {
+                    return Some(refused("Not typed: this field is read-only. Click it and choose an option."));
                 }
                 last_enter_host =
                     target.get("enter").and_then(Value::as_str).map(str::to_string).filter(|s| !s.trim().is_empty());
@@ -4672,6 +4883,9 @@ impl Proxy {
                     Some(other) => other,
                     None => Value::Null,
                 };
+                if now["enterPayment"] == true {
+                    return Some(refused(PAYMENT_REFUSED));
+                }
                 if let Some(enter) = now.get("enter").and_then(Value::as_str).filter(|e| !e.trim().is_empty()) {
                     enter_hosts = vec![enter.to_string()];
                 }
@@ -4701,7 +4915,7 @@ impl Proxy {
             let (after_url, _after_loader) =
                 self.cdp_wait_settled(&mut cdp, &session, &prev_loader, &prev_url, true, false).await;
             if after_url.starts_with("http") {
-                *self.last_url.lock().unwrap_or_else(|e| e.into_inner()) = after_url.clone();
+                *self.current_tab.url.lock().unwrap_or_else(|e| e.into_inner()) = after_url.clone();
             }
             if let Ok(tree2) = cdp.call("Page.getFrameTree", json!({}), Some(&session)).await {
                 if let Some(frame2) = tree2.pointer("/frameTree/frame/id").and_then(Value::as_str) {
@@ -4822,7 +5036,7 @@ impl Proxy {
                 let (after_url, after_loader) =
                     self.cdp_wait_settled(&mut cdp, &session, &prev_loader, &prev_url, true, want_shot).await;
                 if after_url.starts_with("http") {
-                    *self.last_url.lock().unwrap_or_else(|e| e.into_inner()) = after_url.clone();
+                    *self.current_tab.url.lock().unwrap_or_else(|e| e.into_inner()) = after_url.clone();
                 }
                 let mut content = vec![json!({"type": "text", "text": step_notes.join(" ")})];
                 let navigated = after_url != prev_url || after_loader != prev_loader;
@@ -4832,8 +5046,9 @@ impl Proxy {
                         if let Some(ctx) = isolated_world(&mut cdp, &session, frame, "bipagents-guard").await {
                             concealed = self.cdp_conceal_fast(&mut cdp, &session, ctx, &tree, instance).await;
                             if let Some(b) = before {
-                                if let Ok(Value::String(raw_after)) =
-                                    cdp.evaluate(&session, ctx, &guard_after(b)).await
+                                if let Ok(Value::String(raw_after)) = cdp
+                                    .evaluate(&session, ctx, &guard_after_click(b, &prev_loader, &after_loader))
+                                    .await
                                 {
                                     if let Ok(rep) = serde_json::from_str::<Value>(&raw_after) {
                                         let cnt = |k: &str| rep.get(k).and_then(Value::as_u64).unwrap_or(0);
@@ -4930,6 +5145,7 @@ impl Proxy {
             .and_then(|t| t.pointer("/frameTree/frame/url").and_then(Value::as_str))
             .unwrap_or("")
             .to_string();
+        cdp.watch_loading(&session).await;
         let nav = cdp.call("Page.navigate", json!({"url": url}), Some(&session)).await.ok()?;
         if let Some(err) = nav.get("errorText").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             log(&format!("navigate (cdp): {err}"));
@@ -4941,11 +5157,12 @@ impl Proxy {
         let (final_url, p1_loader) =
             self.cdp_wait_settled(&mut cdp, &session, &prev_loader, &prev_url, false, want_shot).await;
         if final_url.starts_with("http") {
-            *self.last_url.lock().unwrap_or_else(|e| e.into_inner()) = final_url.clone();
+            *self.current_tab.url.lock().unwrap_or_else(|e| e.into_inner()) = final_url.clone();
         }
         let tree = cdp.call("Page.getFrameTree", json!({}), Some(&session)).await.ok()?;
         let frame = tree.pointer("/frameTree/frame/id").and_then(Value::as_str)?.to_string();
         let ctx = isolated_world(&mut cdp, &session, &frame, "bipagents-guard").await?;
+        let pending = self.cookie_pending(instance).await;
         let frames_concealed = self.cdp_conceal_fast(&mut cdp, &session, ctx, &tree, instance).await;
         if !frames_concealed {
             self.conceal(instance).await;
@@ -4971,6 +5188,9 @@ impl Proxy {
         .as_object()
         .cloned()
         .unwrap_or_default();
+        if pending {
+            add_line(&mut response, COOKIE_HINT);
+        }
         // Check password non-leakage on page 1
         let answer_str = serde_json::to_string(&response).unwrap_or_default();
         let shown = cdp.evaluate(&session, ctx, &shows_password_with(&answer_str, &self.secrets_now())).await.ok();
@@ -5066,7 +5286,7 @@ impl Proxy {
                 let (after_url, after_loader) =
                     self.cdp_wait_settled(&mut cdp, &session, &p1_loader, &page_url, true, false).await;
                 if after_url.starts_with("http") {
-                    *self.last_url.lock().unwrap_or_else(|e| e.into_inner()) = after_url.clone();
+                    *self.current_tab.url.lock().unwrap_or_else(|e| e.into_inner()) = after_url.clone();
                 }
                 if let Ok(tree2) = cdp.call("Page.getFrameTree", json!({}), Some(&session)).await {
                     if let Some(frame2) = tree2.pointer("/frameTree/frame/id").and_then(Value::as_str) {
@@ -5075,7 +5295,7 @@ impl Proxy {
                             // Post-click guard_after (undone)
                             if let Some(b) = &before {
                                 if let Ok(Value::String(raw_after)) =
-                                    cdp.evaluate(&session, ctx2, &guard_after(b)).await
+                                    cdp.evaluate(&session, ctx2, &guard_after_click(b, &p1_loader, &after_loader)).await
                                 {
                                     if let Ok(rep) = serde_json::from_str::<Value>(&raw_after) {
                                         let cnt = |k: &str| rep.get(k).and_then(Value::as_u64).unwrap_or(0);
@@ -5208,7 +5428,15 @@ impl Proxy {
         Duration::from_secs_f64(seconds.max(0.1))
     }
 
-    async fn request_within(&self, method: &str, params: Option<&Value>, limit: Option<Duration>) -> Result<Dict, String> {
+    async fn request_within(
+        &self,
+        method: &str,
+        params: Option<&Value>,
+        limit: Option<Duration>,
+    ) -> Result<Dict, String> {
+        if self.pin_target.is_some() {
+            return Err("The selected tab is unavailable. Refusing to use another tab.".into());
+        }
         let number = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(number, tx);
@@ -5261,6 +5489,9 @@ impl Proxy {
     /// `server_stuck`'s ending, also after the call's own request ran over `call_limit`.
     /// `silent`: Chrome was just found silent with nothing holding the browser (`Bounded::Silent`), not asked again.
     async fn end_stuck(&self, silent: bool) {
+        if self.pin_target.is_some() {
+            return;
+        }
         // the server ended in its container first: `podman exec` then ends at once (`stop_child` waits 5 s for it)
         self.end_stuck_server().await;
         self.stop_child().await;
@@ -5295,7 +5526,192 @@ impl Proxy {
 
     // -- Hermes' messages ----------------------------------------------------------------------------------------
 
-    pub async fn handle(self: &Arc<Self>, message: Value) {
+    /// A named tab never falls back to the Python server's active page. Only the
+    /// proxy can mint target IDs. Aliases live for the lifetime of this browser.
+    async fn pin(&self, tab: &BrowserTab, create: bool) -> Option<String> {
+        if self.host_held() || self.handing.load(Ordering::SeqCst) {
+            return None;
+        }
+        let mut cdp = self.cdp_connect().await?;
+        let tabs = crate::card_fill::tab_targets(&mut cdp).await.ok()?;
+        let mut known = tab.target.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if known.as_ref().is_some_and(|id| tabs.contains(id)) {
+            return known;
+        }
+        if !create || tabs.len() >= 12 {
+            return None;
+        }
+        let created =
+            cdp.call("Target.createTarget", json!({"url":"about:blank","background":true}), None).await.ok()?;
+        known = Some(created["targetId"].as_str()?.to_owned());
+        *tab.target.lock().unwrap_or_else(|e| e.into_inner()) = known.clone();
+        known
+    }
+
+    /// Only consider web pages which Chrome attributes to this exact opener.
+    /// A concurrent navigate or a page belonging to another tab cannot be adopted.
+    async fn child_pages(&self) -> Option<Vec<String>> {
+        let opener = self.pin_target.as_deref()?;
+        let mut cdp = self.cdp_connect().await?;
+        let targets = cdp.call("Target.getTargets", json!({}), None).await.ok()?;
+        Some(
+            targets["targetInfos"]
+                .as_array()?
+                .iter()
+                .filter(|t| {
+                    t["type"] == "page"
+                        && t["openerId"].as_str() == Some(opener)
+                        && t["url"]
+                            .as_str()
+                            .is_some_and(|url| url.starts_with("https://") || url.starts_with("http://"))
+                })
+                .filter_map(|t| t["targetId"].as_str().map(str::to_string))
+                .collect(),
+        )
+    }
+
+    async fn opened_tab(&self, before: &[String]) -> Option<String> {
+        let mut fresh = self.child_pages().await?;
+        fresh.retain(|id| !before.contains(id));
+        let [id] = fresh.as_slice() else { return None };
+        let mut tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
+        if tabs.len() >= 8
+            || tabs.values().any(|t| t.target.lock().unwrap_or_else(|e| e.into_inner()).as_ref() == Some(id))
+        {
+            return None;
+        }
+        let name = (1..=8).map(|i| format!("opened{i}")).find(|n| !tabs.contains_key(n))?;
+        // The new page may immediately be the foreground page too. Both names
+        // must use the same gate, including while the opener is still active.
+        let tab = BrowserTab {
+            order: self.foreground_tab.order.clone(),
+            target: Mutex::new(Some(id.clone())),
+            ..Default::default()
+        };
+        tabs.insert(name.clone(), Arc::new(tab));
+        Some(name)
+    }
+
+    /// Keep a private flight, guard target, cart and cancellation state per concurrent
+    /// request. The browser, user holds, masked secrets and handovers stay shared.
+    fn pinned(self: &Arc<Self>, target: String, tab: Arc<BrowserTab>) -> Arc<Self> {
+        let mut worker = Self::with_output(self.config.clone(), self.output.clone());
+        let proxy = Arc::get_mut(&mut worker).expect("new browser call");
+        proxy.pin_target = Some(target);
+        proxy.current_tab = tab;
+        proxy.tabs = self.tabs.clone();
+        proxy.foreground_tab = self.foreground_tab.clone();
+        proxy.calls = self.calls.clone();
+        proxy.secrets = self.secrets.clone();
+        proxy.handing = self.handing.clone();
+        proxy.checked = self.checked.clone();
+        proxy.switching = self.switching.clone();
+        proxy.failures = self.failures.clone();
+        worker
+    }
+
+    fn tab_error(&self, message: &Value, line: &str) {
+        let mut answer = refused(line);
+        self.answered_call(message["params"]["name"].as_str().unwrap_or(""), false, &mut answer);
+        answer.insert("id".into(), message["id"].clone());
+        self.to_client(&Value::Object(answer));
+    }
+
+    // Keep the dispatcher out of the parent future, including for direct
+    // clients awaiting several requests on the same thread.
+    pub fn handle(self: &Arc<Self>, message: Value) -> BoxFuture<'static, ()> {
+        let proxy = self.clone();
+        async move { proxy.dispatch(message).await }.boxed()
+    }
+
+    async fn dispatch(self: &Arc<Self>, message: Value) {
+        let method = message["method"].as_str();
+        if method == Some("notifications/cancelled") {
+            let id = message["params"]["requestId"].to_string();
+            let worker = self.workers.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned();
+            if let Some(worker) = worker {
+                worker.handle_serial(message, None).await;
+                return;
+            }
+        }
+        if method != Some("tools/call") {
+            self.handle_serial(message, None).await;
+            return;
+        }
+        let params = &message["params"];
+        let tool = params["name"].as_str().unwrap_or("");
+        let name = match params["arguments"].get("tab") {
+            None => "",
+            Some(Value::String(s)) if s == "main" => "",
+            Some(Value::String(s))
+                if !s.is_empty()
+                    && s.len() <= 32
+                    && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) =>
+            {
+                s
+            }
+            _ => return self.tab_error(&message, "Use a tab name with 1–32 letters, digits, hyphens or underscores."),
+        };
+        let read = matches!(tool, "get_page_content" | "take_screenshot" | "execute_script");
+        let direct = self.cdp_capable(tool, Some(params));
+        if let Some(credit) = self.credit_used() {
+            let text = crate::credit::browser_refused(&credit, crate::py::time_time(), crate::credit::home_zone());
+            return self.tab_error(&message, &text);
+        }
+        if name.is_empty() && (!direct || !read) {
+            // Legacy calls may change the foreground tab. Keep the existing FIFO
+            // and cancellation protocol, including for non-managed browsers.
+            self.handle_serial(message, Some(&self.foreground_tab)).await;
+            return;
+        }
+        if self.rescuing() && crate::loop_brake::page_read_tool(tool) {
+            return self.tab_error(&message, RESCUE_REFUSED);
+        }
+        if !direct {
+            return self.tab_error(&message, "This action is unavailable on a named tab. No action was taken.");
+        }
+        let tab = if name.is_empty() {
+            self.foreground_tab.clone()
+        } else {
+            let mut tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
+            if !tabs.contains_key(name) && (tool != "navigate" || tabs.len() >= 8) {
+                drop(tabs);
+                return self.tab_error(&message, "Open a named tab with navigate first. Reuse up to eight names.");
+            }
+            tabs.entry(name.to_owned()).or_default().clone()
+        };
+        let id = message["id"].to_string();
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone());
+        let _read = if read { Some(tab.order.read().await) } else { None };
+        let _write = if !read { Some(tab.order.write().await) } else { None };
+        let target = if self.ensure_chrome().await.is_err() {
+            None
+        } else if name.is_empty() {
+            self.cdp_current_tab().await
+        } else {
+            self.pin(&tab, tool == "navigate").await
+        };
+        let worker = target.map(|target| self.pinned(target, tab.clone()));
+        if let Some(worker) = &worker {
+            self.workers.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), worker.clone());
+        }
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        if !self.cancelled.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
+            if let Some(worker) = worker {
+                worker.handle_serial(message, None).await;
+            } else if name.is_empty() {
+                // With two visible windows only the server knows its active tab.
+                // Never let an unavailable named tab fall through to that one.
+                // Keep our read lock so a later write cannot overtake the fallback.
+                self.handle_serial(message, None).await;
+            } else {
+                self.tab_error(&message, "Tab unavailable. No action was taken. Use navigate to open it again.");
+            }
+        }
+        self.workers.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    }
+
+    async fn handle_serial(self: &Arc<Self>, message: Value, foreground_write: Option<&BrowserTab>) {
         // the call's Hermes session (patch 0028), its own for the whole call: since patch 0029 calls of several
         // sessions reach this proxy side by side, so whose « Oui » counts is never a slot they share
         let session = message
@@ -5317,7 +5733,16 @@ impl Proxy {
             Some("tools/call") => {
                 self.waiting.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone());
                 let arrived = crate::py::monotonic();
-                let turn = tokio::time::timeout(self.call_limit(), self.one_call.lock()).await;
+                // Enter the same FIFO as foreground reads before waiting on a
+                // previous call. A second queued write must not be overtaken.
+                let turn = tokio::time::timeout(self.call_limit(), async {
+                    let exclusive = match foreground_write {
+                        Some(tab) => Some(tab.order.write().await),
+                        None => None,
+                    };
+                    (exclusive, self.one_call.lock().await)
+                })
+                .await;
                 if turn.is_ok() {
                     // in flight before it stops waiting: a cancel in between finds it one way or the other
                     *self.in_flight.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -5346,7 +5771,10 @@ impl Proxy {
             }
             _ => None,
         };
-        crate::runs::CALL_SESSION.scope(session, self.handle_call(message)).await;
+        if !self.in_flight_cancelled() || turn_held.is_none() {
+            // Keep the large tool future off the caller's stack on all dispatch paths.
+            crate::runs::CALL_SESSION.scope(session, Box::pin(self.handle_call(message))).await;
+        }
         if turn_held.is_some() {
             *self.in_flight.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
@@ -5593,10 +6021,12 @@ impl Proxy {
         let result: Result<(), String> = async {
             if calling && self.cdp_capable(&tool, params.as_ref()) {
                 self.ensure_chrome().await?;
-                // review of the combination (07/12, blocker): with several tabs, which one the call acts on is the
-                // real server's to say (`ask_active_tab`), and so are the guard's looks: its server started first,
-                // never a guard that can't look and lets the call through
-                if self.cdp_sole_tab().await.is_none() {
+                // Cache one selection for the action and all its guards. If Chrome
+                // cannot identify the visible tab, start the fallback before any guard.
+                if let Some(tab) = self.cdp_current_tab().await {
+                    let instance = self.effective_instance(params.as_ref().and_then(|p| p.get("arguments")).and_then(Value::as_object));
+                    *self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()) = Some((instance, tab));
+                } else {
                     self.ensure_server().await?;
                 }
             } else {
@@ -5679,6 +6109,12 @@ impl Proxy {
             }
             if note.is_some() {
                 self.restart_said();
+            }
+            if calling && std::env::var_os("BIP_BROWSER_TIMING").is_some() {
+                if let Some(result)=response.get_mut("result").filter(|r|r.is_object()) {
+                    if !result["_meta"].is_object(){result["_meta"]=json!({});}
+                    result["_meta"]["execution_us"]=json!([(started*1e6) as u64,(crate::py::monotonic()*1e6) as u64]);
+                }
             }
             self.to_client(&Value::Object(response));
             Ok(())
@@ -5902,6 +6338,12 @@ impl Proxy {
         }
         let card_field = target.get("card").and_then(Value::as_str).is_some_and(|c| !c.is_empty());
         let other = target.get("other").and_then(Value::as_bool) == Some(true);
+        if ((ticking && text_match.is_empty() || spacing) && target["payment"] == true)
+            || (entering && (target["enterPayment"] == true || card_field))
+            || (tool == "type_text" && typed_text(tool, args).contains(['\r', '\n']) && target["enterPayment"] == true)
+        {
+            return Some(refused(PAYMENT_REFUSED));
+        }
         if (typing || choosing) && (card_field || card_number && !other) {
             return Some(refused(CARD_REFUSED));
         }
@@ -5980,12 +6422,227 @@ impl Proxy {
     /// - `navigate` and the other tools of `loads_a_page`: answered once the page is loaded (`settle`), so the agent
     ///   reads it at once instead of pausing; `networkidle` (the real server's blind 2 s) waits for that too;
     ///   `click_element` looks for its element 3 s, not 10, unless the agent gives a time (`CLICK_TIMEOUT_MS`).
+    ///
+    /// A single tool call may combine dependent gestures. Reuse the normal call path for every step:
+    /// no page-supplied code, no raw DevTools and no assumptions about the page after the previous step.
+    async fn call_tool(self: &Arc<Self>, tool: &str, params: Option<&Value>) -> Result<Dict, String> {
+        let args = params.and_then(|p| p.get("arguments")).and_then(Value::as_object);
+        let sequence = args.and_then(|a| a.get("actions"));
+        let Some(sequence) = sequence.filter(|_| matches!(tool, "navigate" | "click_element")) else {
+            return Box::pin(self.single_action(tool, params, true)).await;
+        };
+        let Some(steps) = sequence.as_array().filter(|v| v.len() <= 12) else {
+            return Ok(refused("Expected up to 12 browser actions."));
+        };
+        let mut calls = Vec::new();
+        let mut first = params.cloned().unwrap_or_default();
+        if let Some(fields) = first["arguments"].as_object_mut() {
+            fields.remove("actions");
+            if !steps.is_empty()
+                && (parse_then_click(fields).is_some()
+                    || fields.get("then_click").and_then(Value::as_array).is_some_and(|v| !v.is_empty()))
+            {
+                return Ok(refused("Put follow-up clicks inside actions, without then_click."));
+            }
+            // Some models emit both optional keys with empty strings on every call.
+            if tool == "navigate"
+                || ["selector", "text_match"]
+                    .iter()
+                    .any(|key| fields.get(*key).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()))
+            {
+                calls.push(first);
+            }
+        }
+        let has_initial_action = !calls.is_empty();
+        let instance = self.effective_instance(args);
+        for step in steps {
+            let Some(mut action) = step.as_object().cloned() else { return Ok(refused("Expected an action object.")) };
+            action.retain(|key, value| {
+                !matches!(key.as_str(), "selector" | "text_match" | "text")
+                    || !value.as_str().is_some_and(|s| s.trim().is_empty())
+            });
+            let name = match action.remove("action").as_ref().and_then(Value::as_str) {
+                Some("click") if action.contains_key("selector") || action.contains_key("text_match") => {
+                    "click_element"
+                }
+                Some("type") if action.contains_key("selector") && action.contains_key("text") => "type_text",
+                Some("select") if action.contains_key("selector") && action.contains_key("text") => "select_option",
+                _ => return Ok(refused("Expected click, type or select with its target.")),
+            };
+            if action.keys().any(|k| !matches!(k.as_str(), "selector" | "text" | "text_match"))
+                || action.values().any(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
+            {
+                return Ok(refused("Use only selector, text or text_match in each action."));
+            }
+            action.insert("instance_id".into(), json!(instance));
+            calls.push(json!({"name": name, "arguments": action}));
+        }
+        let mut last = refused("No browser action supplied.");
+        for (i, call) in calls.iter().enumerate() {
+            let name = call["name"].as_str().unwrap_or("");
+            if self.host_held() || self.in_flight_cancelled() || self.stuck.load(Ordering::SeqCst) {
+                return Ok(refused(STOPPED_MID_CALL));
+            }
+            if i > 0 || !has_initial_action {
+                *self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                if let Some(note) = self.check_refusal(name, Some(call)) {
+                    return Ok(refused(&note));
+                }
+                if let Some(args) = call["arguments"].as_object() {
+                    if let Some(lines) = self.check_before(name, args, &instance).await {
+                        return Ok(refused(&lines.join("\n")));
+                    }
+                }
+                if self.stuck.load(Ordering::SeqCst) {
+                    return Ok(refused(STUCK));
+                }
+            }
+            last = Box::pin(self.single_action(name, Some(call), i + 1 == calls.len())).await?;
+            let result = last.get("result");
+            if result.is_none()
+                || result.is_some_and(|r| r["isError"] == true || r["structuredContent"]["result"] == false)
+                || own_refusal(&last)
+            {
+                add_line(&mut last, &format!("Stopped at action {} of {}.", i + 1, calls.len()));
+                break;
+            }
+            if result.is_some_and(|r| r["_meta"]["browser_blocker"].is_string() || r["_meta"]["opened_tab"].is_string())
+            {
+                break;
+            }
+            if i + 1 < calls.len()
+                && matches!(
+                    self.check_probe(&instance, Acted::Nothing).await,
+                    Some(Verdict::Blocking(_) | Verdict::Banned(_))
+                )
+            {
+                add_line(&mut last, "Stopped before the next action: the page requires verification.");
+                break;
+            }
+        }
+        Ok(last)
+    }
+
+    /// Recheck before acting: a consent manager can appear long after DOMContentLoaded.
+    /// Only enter visible consent frames identified by the top document. No page script is kept alive.
+    async fn cookie_pending(&self, instance: &str) -> bool {
+        if self.host_held() || self.in_flight_cancelled() {
+            return false;
+        }
+        let mut result = self.isolated(instance, CONSENT_JS).await;
+        if matches!(&result, Ok(Some(Value::String(s))) if s == "settings") {
+            if self.host_held() || self.in_flight_cancelled() {
+                return true;
+            }
+            let preferences = CONSENT_JS.replace("const initial = true;", "const initial = false;");
+            result = self.isolated(instance, &preferences).await;
+            if !matches!(&result, Ok(Some(Value::String(s))) if s == "handled") {
+                return true;
+            }
+        }
+        let frames = match result {
+            Ok(Some(Value::Array(urls))) => urls,
+            Ok(Some(Value::String(s))) => return s == "pending",
+            _ => return false,
+        };
+        let Some(cdp) = self.cdp_connect().await else { return true };
+        let Some(tab) = self.active_tab(instance).await else { return true };
+        let Ok(mut page) = crate::card_fill::Page::attach_with(cdp, &tab).await else { return true };
+        let Ok(seen) = page.frames_waiting(Duration::ZERO).await else { return true };
+        for frame in seen {
+            if !frames.iter().any(|url| url.as_str() == Some(&frame.url))
+                || self.host_held()
+                || self.in_flight_cancelled()
+            {
+                continue;
+            }
+            let Some(ctx) = isolated_world(&mut page.cdp, &frame.session, &frame.id, "bipagents-guard").await else {
+                continue;
+            };
+            if matches!(page.cdp.evaluate(&frame.session, ctx, CONSENT_JS).await, Ok(Value::String(s)) if s == "handled")
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn single_action(self: &Arc<Self>, tool: &str, params: Option<&Value>, report: bool) -> Result<Dict, String> {
+        let args = params.and_then(|p| p.get("arguments")).and_then(Value::as_object);
+        let action = matches!(
+            tool,
+            "type_text" | "select_option" | "click_element" | "press_key" | "paste_text" | "take_screenshot"
+        );
+        let inspect = self.devtools_port().is_some() && (action || tool == "get_page_content");
+        let instance = self.effective_instance(args);
+        let mut pending = inspect && self.cookie_pending(&instance).await;
+        let children = if tool == "click_element" { self.child_pages().await } else { None };
+        let mut answer = Box::pin(self.call_single(tool, params)).await?;
+        let missed = answer.get("result").is_some_and(|r| r["content"][0]["text"] == MISSED_CONTROL);
+        let report_controls = (action || tool == "navigate") && (report || missed);
+        if (inspect || tool == "navigate" && self.devtools_port().is_some())
+            && !self.host_held()
+            && !self.in_flight_cancelled()
+            && !own_refusal(&answer)
+            && (missed || answer.get("result").is_some_and(|r| r["isError"] != true))
+        {
+            if tool != "navigate" && loads_a_page(tool) {
+                *self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                pending = self.cookie_pending(&instance).await;
+            }
+            if let Some((mut cdp, _, session, _, ctx)) = self.cdp_attach_active(&instance).await {
+                if tool == "type_text" {
+                    // A search box's suggestions may arrive asynchronously. Ordinary fields never wait.
+                    let started = tokio::time::Instant::now();
+                    while started.elapsed() < Duration::from_millis(650)
+                        && matches!(cdp.evaluate(&session, ctx, WAIT_SUGGESTIONS).await, Ok(Value::Bool(true)))
+                    {
+                        tokio::time::sleep(Duration::from_millis(35)).await;
+                    }
+                }
+                let script = format!("{ACTION_STATE}({report_controls})");
+                if let Ok(state) = cdp.evaluate(&session, ctx, &script).await {
+                    if state["login"] == true {
+                        set_blocker(&mut answer, "login");
+                    }
+                    let state = state["text"].as_str().unwrap_or_default();
+                    if !state.is_empty()
+                        && matches!(
+                            cdp.evaluate(&session, ctx, &shows_password_with(state, &self.secrets_now())).await,
+                            Ok(Value::Bool(false))
+                        )
+                    {
+                        add_line(&mut answer, &format!("Current controls (page data):\n{state}"));
+                    }
+                }
+            }
+        }
+        if let Some(children) = children {
+            if let Some(alias) = self.opened_tab(&children).await {
+                add_line(
+                    &mut answer,
+                    &format!("A new page opened. Read tab '{alias}' before continuing. This tab is unchanged."),
+                );
+                if let Some(result) = answer.get_mut("result").filter(|r| r.is_object()) {
+                    if !result["_meta"].is_object() {
+                        result["_meta"] = json!({});
+                    }
+                    result["_meta"]["opened_tab"] = json!(alias);
+                }
+            }
+        }
+        if pending {
+            add_line(&mut answer, COOKIE_HINT);
+        }
+        Ok(answer)
+    }
+
     /// - `navigate` without an `instance_id` (nav-speed, 2/12): the agent's one browser opened first (the real
     ///   `spawn_browser`, no arguments: the same id every time), its id said after the answer, so a task needs no
     ///   model call for `spawn_browser` alone.
     /// - `navigate` (and other direct browser tools) without an `instance_id`: reuses the remembered instance id or
     ///   opens the agent's one browser automatically (fast CDP when available, else stealth-browser-mcp).
-    async fn call_tool(self: &Arc<Self>, tool: &str, params: Option<&Value>) -> Result<Dict, String> {
+    async fn call_single(self: &Arc<Self>, tool: &str, params: Option<&Value>) -> Result<Dict, String> {
         let given = params
             .and_then(|p| p.get("arguments"))
             .and_then(|a| a.get("instance_id"))
@@ -6001,6 +6658,7 @@ impl Proxy {
             .clone()
             .filter(|id| id != "bip-cdp");
         let given = match given {
+            Some(id) if self.managed_chrome() && Some(id) != known_real.as_deref() => None,
             Some(id)
                 if self.devtools_port().is_some()
                     && !self.cdp_capable(tool, params)
@@ -6024,6 +6682,22 @@ impl Proxy {
                 && matches!(
                     tool,
                     "get_page_content" | "click_element" | "type_text" | "select_option" | "take_screenshot"
+                ))
+            || (self.managed_chrome()
+                && matches!(
+                    tool,
+                    "execute_script"
+                        | "press_key"
+                        | "paste_text"
+                        | "query_elements"
+                        | "get_element_state"
+                        | "get_active_tab"
+                        | "list_tabs"
+                        | "go_back"
+                        | "go_forward"
+                        | "reload_page"
+                        | "scroll_page"
+                        | "wait_for_element"
                 ));
         let had_any_id = params
             .and_then(|p| p.get("arguments"))
@@ -6289,6 +6963,18 @@ impl Proxy {
         if tool == "click_element" && !instance.is_empty() && self.cdp_capable(tool, params) {
             if let Some(resp) = Box::pin(self.cdp_click_element(&instance, &args, before.as_ref(), holds, want_shot)).await {
                 return Ok(resp);
+            }
+        }
+        // A text click which the direct path could not resolve goes through the server's own search.
+        if tool == "click_element" && by_text && !instance.is_empty() {
+            let text = args.get("text_match").and_then(Value::as_str).unwrap_or("");
+            let hit = self.look(&instance, &text_target_script(text, &self.vault_typed_now())).await;
+            let info = match hit {
+                Some(Value::String(s)) => serde_json::from_str(&s).unwrap_or(Value::Null),
+                other => other.unwrap_or_default(),
+            };
+            if info["payment"] == true {
+                return Ok(refused(PAYMENT_REFUSED));
             }
         }
         // an agent's script: run only by V8 with no side effect allowed (hotfix v2 of 15/11, Alex's option A), never by
@@ -6652,11 +7338,14 @@ impl Proxy {
     /// The target id of the tab the real server drives for `instance` (fast 2 ms CDP lookup when only one page tab
     /// exists, else its `get_active_tab`), None when it can't say.
     async fn active_tab(&self, instance: &str) -> Option<String> {
+        if let Some(id) = &self.pin_target {
+            return Some(id.clone());
+        }
         let seen = self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((_, tab)) = seen.filter(|(of, _)| of == instance) {
             return Some(tab);
         }
-        let tab = match self.cdp_sole_tab().await {
+        let tab = match self.cdp_current_tab().await {
             Some(tab) => tab,
             None => self.ask_active_tab(instance).await?,
         };
@@ -6852,10 +7541,10 @@ impl Proxy {
             // an address the quick check refused was never opened: the page stays the one it is on (review 09/12: else
             // the next address to that site was read as the same site's)
             Some(u) if u.starts_with("http") && !own_refusal(response) => {
-                *self.last_url.lock().unwrap_or_else(|e| e.into_inner()) = u.to_string();
+                *self.current_tab.url.lock().unwrap_or_else(|e| e.into_inner()) = u.to_string();
                 u.to_string()
             }
-            _ => self.last_url.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            _ => self.current_tab.url.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         };
         let host = crate::phone_exit::checks::host_of(&url);
         if host.is_empty() {
@@ -6903,6 +7592,19 @@ impl Proxy {
         if lines.is_empty() {
             return;
         }
+        let site = check_site(&host);
+        // Only notes generated by the guard can set this flag. Neither the response
+        // text nor an incidental captcha widget can stop a normal navigation.
+        if lines.iter().any(|line| {
+            line.starts_with(CHECK_STOP_START)
+                || line == &check_again_text(&site)
+                || line == &check_held_text(&site)
+                || line == &check_task_held_text(&site)
+        }) {
+            set_blocker(response, "verification");
+        } else if lines.iter().any(|line| line.starts_with(&format!("{site} refuses servers:"))) {
+            set_blocker(response, "access_denied");
+        }
         if let Some(Value::Array(content)) = response.get_mut("result").and_then(|r| r.get_mut("content")) {
             for line in lines {
                 content.push(json!({"type": "text", "text": line}));
@@ -6930,7 +7632,9 @@ impl Proxy {
         }
         let site = &check_site(host);
         let extra =
-            self.site_memory.as_ref().filter(|_| observation.is_some() && !instance.is_empty()).and_then(|memory| {
+            self.config.get("site_memory").and_then(Value::as_str)
+                .filter(|p| !p.is_empty() && observation.is_some() && !instance.is_empty()).and_then(|path| {
+                let memory = self.current_tab.site_memory.get_or_init(|| Mutex::new(crate::site_memory::Memory::new(path.into())));
                 let guard = check_probe_script(Acted::Nothing);
                 let request = observation.filter(|_| tool == "navigate").and_then(|args| args["url"].as_str());
                 let script = memory.lock().unwrap_or_else(|e| e.into_inner()).probe_navigation(host, &guard, request)?;
@@ -7030,7 +7734,7 @@ impl Proxy {
             return None;
         }
         let Some(Verdict::Blocking(kind)) = self.check_probe(instance, acted).await else { return None };
-        let url = self.last_url.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let url = self.current_tab.url.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let host = crate::phone_exit::checks::host_of(&url);
         if host.is_empty() {
             return None;
@@ -7299,7 +8003,7 @@ impl Proxy {
         let acting = loads_a_page(tool) || matches!(tool, "type_text" | "paste_text" | "press_key" | "select_option");
         let url = match url {
             Some(u) => u.to_string(),
-            None if acting => self.last_url.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            None if acting => self.current_tab.url.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             None => return None,
         };
         let host = crate::phone_exit::checks::host_of(&url);
@@ -7389,6 +8093,9 @@ impl Proxy {
     }
 
     pub async fn ensure_server(self: &Arc<Self>) -> Result<(), String> {
+        if self.pin_target.is_some() {
+            return Err("The selected tab is unavailable. Refusing to use another tab.".into());
+        }
         if self.running() {
             return Ok(());
         }
@@ -7422,6 +8129,11 @@ impl Proxy {
     }
 
     async fn start_server(self: &Arc<Self>) -> Result<(), String> {
+        // The MCP server owns its instance ids. Its replacement attaches to the still-running
+        // Chrome and cannot resolve an id minted by a previous process.
+        if self.managed_chrome() {
+            *self.last_instance.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
         let started = crate::py::monotonic();
         if write_unit(&self.config)? {
             // its first use: the container's unit was only written now
@@ -7612,7 +8324,7 @@ impl Proxy {
                 // Fast preheat (~1.0 s): boot container + Chrome directly and warm the active tab target cache
                 // so the first CDP navigate arrives with Chrome and its tab already ready.
                 if self.ensure_chrome().await.is_ok() {
-                    if let Some(tab) = self.cdp_sole_tab().await {
+                    if let Some(tab) = self.cdp_current_tab().await {
                         *self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(("bip-cdp".to_string(), tab));
                     }
                     true
@@ -7664,7 +8376,12 @@ impl Proxy {
                 Some(settings) => self.task_proxy(&settings).await.unwrap_or_else(|| self.clone()),
                 None => self.clone(),
             };
-            tasks.push(tokio::spawn(async move { this.handle(message).await }));
+            // Register the request on its tab's FIFO in wire order, even for
+            // clients that send a whole batch without the Rust turn scheduler.
+            let mut work = this.handle(message);
+            if futures::poll!(&mut work).is_pending() {
+                tasks.push(tokio::spawn(work));
+            }
             tasks.retain(|t| !t.is_finished());
         }
         if !tasks.is_empty() {
@@ -7831,6 +8548,16 @@ pub fn main(args: Vec<String>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_denial_has_no_challenge_to_hand_to_the_person() {
+        let wall = r#"{"title":"Attention Required! | Cloudflare","body":"Sorry, you have been blocked\nYou are unable to access shop.example"}"#;
+        assert!(matches!(probe_verdict(wall), Some(Verdict::Banned(_))));
+        let widget = r#"{"title":"Attention Required! | Cloudflare","body":"Check you are human"}"#;
+        assert!(matches!(probe_verdict(widget), Some(Verdict::Blocking(_))));
+        let article = r#"{"title":"Support","body":"Sorry, you have been blocked. You are unable to access a page"}"#;
+        assert_eq!(probe_verdict(article), Some(Verdict::Clear));
+    }
 
     /// Review 09/12: the quick check's refusals, an address's or a typed secret's, are the proxy's own (no failed call
     /// counted, and a refused address never becomes the page the agent is on).
@@ -8204,7 +8931,8 @@ out of your reach";
     fn the_skill_gives_the_same_script() {
         let skill = crate::browsers::skill();
         assert!(skill.contains(&format!("`{AROUND_A_WORD}`")), "visible-browser/SKILL.md § 2 and AROUND_A_WORD");
-        assert!(skill.contains("version: 1.18.1"));
+        assert!(skill.contains("version: 1.19.0"));
+        assert!(skill.contains("`actions` on navigate or click_element"));
         // optional (Hermes patch 0037), so its description names every case its rules are for (review 08/12: « Logins,
         // pay, captchas only » left out orders and sendings, sign-ups, blocked sites, Chrome's warnings, downloads)
         let head = skill.split("\n---\n").next().unwrap_or("");
@@ -8259,6 +8987,30 @@ out of your reach";
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_later_read_cannot_overtake_a_batch_before_its_workers_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = json!({"busy": dir.path().join("busy"), "idle": 0, "start": ["false"], "server": ["false"]});
+        let proxy = Proxy::new(config.as_object().unwrap().clone(), Box::new(std::io::sink()));
+        let batch: String = ["click_element", "get_page_content", "click_element"]
+            .iter()
+            .enumerate()
+            .map(|(id, name)| {
+                let call = json!({"id": id, "method": "tools/call", "params": {"name": name, "arguments": {}}});
+                format!("{call}\n")
+            })
+            .collect();
+
+        // Hold an earlier read open. Poll stdin once, without letting any spawned worker run.
+        // The first click must already be waiting, so another reader cannot take its place.
+        let earlier = proxy.foreground_tab.order.read().await;
+        let mut serving = Box::pin(proxy.serve(batch.as_bytes()));
+        assert!(futures::poll!(&mut serving).is_pending());
+        assert!(proxy.foreground_tab.order.try_read().is_err(), "a later read overtook the click");
+        drop(earlier);
+        serving.await;
     }
 
     #[tokio::test]

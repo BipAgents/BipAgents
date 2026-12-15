@@ -359,12 +359,35 @@ pub struct Cdp {
     ws: Ws,
     next: u64,
     events: VecDeque<Value>,
+    // Optional on the short-lived navigation connection only. Never retain headers, URLs or bodies.
+    requests: Option<Box<Loading>>,
+
     /// While the bridge reloads or leaves the payment page: a page's « leave this page? » is answered yes (a person
     /// who reloads would answer it too), so it can't hold the reload or the blank page up.
     leave: bool,
 }
 
+#[derive(Default)]
+struct Loading {
+    pending: std::collections::HashSet<String>,
+    last: Option<std::time::Instant>,
+}
+
 impl Cdp {
+    pub(crate) async fn watch_loading(&mut self, session: &str) {
+        if self.requests.is_none()
+            && self.call("Network.enable", json!({"maxPostDataSize": 0}), Some(session)).await.is_ok()
+        {
+            self.requests = Some(Box::default());
+        }
+    }
+
+    pub(crate) fn loading(&self) -> bool {
+        self.requests
+            .as_ref()
+            .is_some_and(|r| !r.pending.is_empty() || r.last.is_some_and(|t| t.elapsed() < Duration::from_millis(70)))
+    }
+
     /// Chrome's DevTools on 127.0.0.1:`port` (the browser container's relay, browser/devtools_relay.py); `hold`: the
     /// token of the payment holding the browser (the relay lets only this connection through meanwhile).
     pub async fn connect(port: u16, hold: Option<&str>) -> Result<Cdp, FillError> {
@@ -417,7 +440,7 @@ impl Cdp {
             .await
             .map_err(|_| FillError::Unreachable)?
             .map_err(|_| FillError::Unreachable)?;
-        Ok(Cdp { ws, next: 0, events: VecDeque::new(), leave: false })
+        Ok(Cdp { ws, next: 0, events: VecDeque::new(), requests: None, leave: false })
     }
 
     /// An event read while waiting: a « leave this page? » answered when `leave`, everything else kept for `frames`.
@@ -435,6 +458,24 @@ impl Cdp {
                 self.ws.send(WsMessage::text(answer.to_string())).await.map_err(|_| FillError::Unreachable)?;
             }
             return Ok(());
+        }
+        if let Some(r) = self.requests.as_mut() {
+            if let Some(id) = event.pointer("/params/requestId").and_then(Value::as_str) {
+                match method {
+                    "Network.requestWillBeSent"
+                        if matches!(
+                            event.pointer("/params/type").and_then(Value::as_str),
+                            Some("Document" | "XHR" | "Fetch")
+                        ) && r.pending.len() < 256 =>
+                    {
+                        r.pending.insert(id.to_owned());
+                    }
+                    "Network.loadingFinished" | "Network.loadingFailed" if r.pending.remove(id) => {
+                        r.last = Some(std::time::Instant::now());
+                    }
+                    _ => {}
+                }
+            }
         }
         if method.starts_with("Target.") {
             self.events.push_back(event);
@@ -473,8 +514,24 @@ impl Cdp {
         }
     }
 
-    /// One command (in `session` when given); its result, or the browser's error message.
-    pub async fn call(&mut self, method: &str, params: Value, session: Option<&str>) -> Result<Value, FillError> {
+    /// Background Chrome queues pointer movement until the next paint, often five seconds away.
+    /// Request a frame outside the viewport. No page pixels are read or returned to the caller.
+    /// Still wait for the real mouse acknowledgement before the guard rechecks the hit target.
+    pub(crate) async fn move_pointer(&mut self, session: &str, x: f64, y: f64, hidden: bool) -> Result<(), FillError> {
+        let method = "Input.dispatchMouseEvent";
+        let id = self.send_command(method, json!({"type":"mouseMoved", "x":x, "y":y}), Some(session)).await?;
+        if hidden {
+            self.send_command(
+                "Page.captureScreenshot",
+                json!({"clip":{"x":-5,"y":-5,"width":1,"height":1,"scale":1}}),
+                Some(session),
+            )
+            .await?;
+        }
+        self.command_result(method, id).await.map(|_| ())
+    }
+
+    async fn send_command(&mut self, method: &str, params: Value, session: Option<&str>) -> Result<u64, FillError> {
         self.next += 1;
         let id = self.next;
         let mut message = json!({"id": id, "method": method, "params": params});
@@ -482,6 +539,16 @@ impl Cdp {
             message["sessionId"] = json!(s);
         }
         self.ws.send(WsMessage::text(message.to_string())).await.map_err(|_| FillError::Unreachable)?;
+        Ok(id)
+    }
+
+    /// One command (in `session` when given); its result, or the browser's error message.
+    pub async fn call(&mut self, method: &str, params: Value, session: Option<&str>) -> Result<Value, FillError> {
+        let id = self.send_command(method, params, session).await?;
+        self.command_result(method, id).await
+    }
+
+    async fn command_result(&mut self, method: &str, id: u64) -> Result<Value, FillError> {
         let deadline = tokio::time::Instant::now() + CALL_TIMEOUT;
         loop {
             let Some(answer) = self.read_one(deadline).await? else {

@@ -209,4 +209,6 @@ def test_control_the_plain_cases_are_refused(browser):
     assert browser.tool("click_element", selector="#cgu").startswith(TERMS_REFUSED)
     assert browser.page("[document.getElementById('register-password').value, document.getElementById('cgu').checked]") \
         == ["", False]
-    assert browser.tool("type_text", selector="#lastname", text="Testeur") == "true"
+    said = browser.tool("type_text", selector="#lastname", text="Testeur")
+    assert said.partition("\n")[0] == "true", said
+    assert browser.page("document.getElementById('lastname').value") == "Testeur"

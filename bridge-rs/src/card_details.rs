@@ -220,6 +220,10 @@ const CSC_STRONG_SRC: &str = r"\b(cvc2?|cvv2?|csc|cvn|cav2)\b|cc ?csc|card ?veri
 static CSC_STRONG: LazyLock<Regex> = LazyLock::new(|| Regex::new(CSC_STRONG_SRC).expect("valid regex"));
 const CSC_WEAK_SRC: &str = r"security ?code|code de securite|sicherheitscode|prufnummer|prufziffer|codigo de seguridad|\bcrypto\b";
 static CSC_WEAK: LazyLock<Regex> = LazyLock::new(|| Regex::new(CSC_WEAK_SRC).expect("valid regex"));
+// The final MM/YYYY of DD/MM/YYYY is not a standalone expiry hint. Remove only
+// the full placeholders, so explicit expiry labels or cc-exp tokens still win.
+const FULL_DATE_SRC: &str = r"\b(?:dd?|jj?|tt?|gg?)\s*/\s*mm\s*/\s*(?:yy(?:yy)?|aa(?:aa)?|jj(?:jj)?)\b";
+static FULL_DATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(FULL_DATE_SRC).expect("valid regex"));
 const EXP_STRONG_SRC: &str = r"cc ?exp|card ?expir|expir\w* (date|month|year)|exp ?date|exp (month|year|mm|yy)|date d ?expiration|date de (fin de )?validite|valid ?(thru|through)|valable jusqu|gultig bis|ablaufdatum|ablauf|fecha de (caducidad|vencimiento|expiracion)|caducidad|vencimiento|\bmm ?/ ?(yy|aa|jj|yyyy|aaaa)\b";
 static EXP_STRONG: LazyLock<Regex> = LazyLock::new(|| Regex::new(EXP_STRONG_SRC).expect("valid regex"));
 const EXP_WEAK_SRC: &str = r"expir|\bexp\b|validit|gultig|\b(month|mois|monat|mes|year|annee|jahr|ano)\b";
@@ -251,7 +255,7 @@ pub fn card_field(text: &str, card_context: bool) -> Option<&'static str> {
     if CSC_STRONG.is_match(&t) || (card && CSC_WEAK.is_match(&t) && !t.contains("postal") && !t.contains("promo")) {
         return Some("csc");
     }
-    if EXP_STRONG.is_match(&t) || (card && EXP_WEAK.is_match(&t)) {
+    if EXP_STRONG.is_match(&FULL_DATE.replace_all(&t, " ")) || (card && EXP_WEAK.is_match(&t)) {
         return Some("exp");
     }
     if HOLDER_STRONG.is_match(&t) || (card && HOLDER_WEAK.is_match(&t)) {
@@ -278,12 +282,12 @@ pub const GIVEN_REFUSED: &str = "a payment card's number is never kept here: pay
 pub fn js_rules() -> String {
     let re = |src: &str| format!("new RegExp({})", serde_json::to_string(src).unwrap_or_else(|_| "\"$^\"".into()));
     format!(
-        "const CD = {{np: {np}, pc: {pc}, cs: {cs}, cw: {cw}, es: {es}, ew: {ew}, ns: {ns}, hs: {hs}, hw: {hw}, card: {card}, other: {other}}}; \
+        "const CD = {{calendar: new RegExp({calendar}, 'g'), np: {np}, pc: {pc}, cs: {cs}, cw: {cw}, es: {es}, ew: {ew}, ns: {ns}, hs: {hs}, hw: {hw}, card: {card}, other: {other}}}; \
 const fold = (t) => String(t || '').normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').replace(/[_\\-.'\\u2019]/g, ' ').toLowerCase(); \
 const cardKind = (text, ctx) => {{ const t = fold(text); if (!t.trim()) return ''; const pay = CD.pc.test(t); \
 if (CD.np.test(t) && !pay) return ''; const card = ctx || pay || CD.card.test(t); \
 if (CD.cs.test(t) || (card && CD.cw.test(t) && !t.includes('postal') && !t.includes('promo'))) return 'csc'; \
-if (CD.es.test(t) || (card && CD.ew.test(t))) return 'exp'; if (CD.hs.test(t) || (card && CD.hw.test(t))) return 'name'; \
+if (CD.es.test(t.replace(CD.calendar, ' ')) || (card && CD.ew.test(t))) return 'exp'; if (CD.hs.test(t) || (card && CD.hw.test(t))) return 'name'; \
 if (CD.ns.test(t) || pay) return 'number'; return ''; }}; \
 const luhn = (d) => {{ let s = 0; for (let i = 0; i < d.length; i++) {{ let x = +d[d.length - 1 - i]; if (i % 2) {{ x *= 2; if (x > 9) x -= 9; }} s += x; }} return s % 10 === 0; }}; \
 const network = (d) => {{ const L = d.length, f = (n) => +d.slice(0, n), long = L >= 16 && L <= 19; \
@@ -301,6 +305,7 @@ const holdsCard = (v) => {{ v = String(v || ''); const ib = ibanSpans(v); for (c
 if (ib.some(([s, e]) => m.index < e && s < m.index + m[0].length)) continue; const g = m[0].match(/\\d+/g); \
 for (let a = 0; a < g.length; a++) {{ let d = ''; for (let b = a; b < g.length; b++) {{ d += g[b]; if (d.length > 19) break; \
 if (d.length >= 13 && luhn(d) && network(d)) return true; }} }} }} return false; }}; ",
+        calendar = serde_json::to_string(FULL_DATE_SRC).expect("calendar pattern"),
         np = re(NOT_PAYMENT_SRC),
         pc = re(PAYMENT_CARD_SRC),
         cs = re(CSC_STRONG_SRC),
@@ -493,6 +498,16 @@ mod tests {
         // an escape's own digits are no group: « 4242 » then « \u2010 » (a dash) then the rest
         assert!(holds_card_number(r#""4242\u20104242\u20104242\u20104242""#));
         assert!(!holds_card_number(r#""n° 4242\u00e94242\u00e94242\u00e94242""#), "a letter between them");
+    }
+
+    #[test]
+    fn a_full_calendar_date_is_not_the_month_and_year_of_a_card() {
+        for label in ["Aller (JJ/MM/AAAA)", "Retour éventuel (JJ/MM/AAAA)", "Return DD / MM / YYYY", "TT/MM/JJJJ"] {
+            assert_eq!(card_field(label, false), None, "{label}");
+        }
+        for label in ["MM / YY", "MM/AAAA", "cc-exp JJ/MM/AAAA", "Expiry date DD/MM/YYYY", "DD/MM/YYYY MM/AA"] {
+            assert_eq!(card_field(label, false), Some("exp"), "{label}");
+        }
     }
 
     #[test]

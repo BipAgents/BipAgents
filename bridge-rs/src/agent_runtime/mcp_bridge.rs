@@ -19,7 +19,7 @@ use axum::Router;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::Mutex as AsyncMutex;
 use tower::ServiceExt;
 
@@ -55,12 +55,51 @@ pub fn internal_mcp_path(url: &str) -> Option<String> {
     }
 }
 
+type Replies = Arc<Mutex<Option<HashMap<u64, tokio::sync::oneshot::Sender<Value>>>>>;
+
+struct Reply {
+    id: u64,
+    replies: Replies,
+    receiver: tokio::sync::oneshot::Receiver<Value>,
+}
+
+impl Reply {
+    async fn wait(mut self, timeout: Duration) -> Result<Value, String> {
+        tokio::time::timeout(timeout, &mut self.receiver)
+            .await
+            .map_err(|_| format!("stdio MCP timeout after {}s", timeout.as_secs()))?
+            .map_err(|_| "stdio MCP server exited".into())
+    }
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        if let Some(map) = self.replies.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            map.remove(&self.id);
+        }
+    }
+}
+
+/// One reader for the lifetime of the child. Never let a slow call consume a sibling's reply.
+async fn route_replies(reader: impl tokio::io::AsyncBufRead + Unpin, replies: Replies) {
+    let mut lines = reader.lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
+        let Some(id) = value.get("id").and_then(Value::as_u64) else { continue };
+        let tx = replies.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|map| map.remove(&id));
+        if let Some(tx) = tx {
+            let _ = tx.send(value);
+        }
+    }
+    replies.lock().unwrap_or_else(|e| e.into_inner()).take();
+}
+
 /// Persistent lazy stdio child handle for a stealth browser (`bip-browser-mcp`), spawned ONLY on first tool call
 /// (0 processes and 0 MB RAM while idle!).
 struct LazyStdioClient {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    replies: Replies,
     next_id: u64,
 }
 
@@ -79,7 +118,9 @@ impl LazyStdioClient {
         let mut child = cmd.spawn().map_err(|e| format!("failed to spawn {}: {e}", spec.name))?;
         let stdin = child.stdin.take().ok_or("no stdin")?;
         let stdout = BufReader::new(child.stdout.take().ok_or("no stdout")?);
-        let mut client = Self { child, stdin, stdout, next_id: 1 };
+        let replies = Arc::new(Mutex::new(Some(HashMap::new())));
+        tokio::spawn(route_replies(stdout, replies.clone()));
+        let mut client = Self { child, stdin, replies, next_id: 1 };
         // MCP handshake
         let _ = client
             .rpc(
@@ -99,36 +140,66 @@ impl LazyStdioClient {
     }
 
     async fn rpc(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        self.begin(method, params).await?.wait(timeout).await
+    }
+
+    async fn begin(&mut self, method: &str, params: Value) -> Result<Reply, String> {
         let id = self.next_id;
         self.next_id += 1;
         let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         let mut line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
         line.push('\n');
+        let (tx, receiver) = tokio::sync::oneshot::channel();
+        self.replies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .ok_or("stdio MCP server exited")?
+            .insert(id, tx);
+        let reply = Reply { id, replies: self.replies.clone(), receiver };
         self.stdin.write_all(line.as_bytes()).await.map_err(|e| format!("stdio write: {e}"))?;
         self.stdin.flush().await.map_err(|e| format!("stdio flush: {e}"))?;
 
-        let read_fut = async {
-            let mut buf = String::new();
-            loop {
-                buf.clear();
-                let n = self.stdout.read_line(&mut buf).await.map_err(|e| format!("stdio read: {e}"))?;
-                if n == 0 {
-                    return Err("stdio MCP server exited".to_string());
-                }
-                let trimmed = buf.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let Ok(v) = serde_json::from_str::<Value>(trimmed) else { continue };
-                if v.get("id").and_then(Value::as_u64) == Some(id) {
-                    return Ok(v);
+        Ok(reply)
+    }
+}
+
+async fn browser_rpc(
+    slot: &AsyncMutex<Option<LazyStdioClient>>,
+    spec: &McpServerSpec,
+    params: Value,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let mut guard = slot.lock().await;
+    if guard.is_none() {
+        *guard = Some(LazyStdioClient::spawn(spec).await?);
+    }
+    let client = guard.as_mut().unwrap();
+    let replies = client.replies.clone();
+    let reply = client.begin("tools/call", params).await;
+    drop(guard);
+    let request_id = reply.as_ref().ok().map(|r| r.id);
+    let result = match reply {
+        Ok(reply) => reply.wait(timeout).await,
+        Err(e) => Err(e),
+    };
+    if result.is_err() {
+        let mut guard = slot.lock().await;
+        if let Some(client) = guard.as_mut().filter(|c| Arc::ptr_eq(&c.replies, &replies)) {
+            // A timeout drops only our Reply. EOF takes the entire map.
+            // Keep the child alive while other tabs still await their replies.
+            let pending = replies.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| !m.is_empty());
+            if let Some(id) = request_id.filter(|_| pending) {
+                let mut line = json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id,"reason":"timeout"}}).to_string();
+                line.push('\n');
+                if client.stdin.write_all(line.as_bytes()).await.is_ok() {
+                    return result;
                 }
             }
-        };
-        tokio::time::timeout(timeout, read_fut)
-            .await
-            .map_err(|_| format!("stdio MCP timeout after {}s", timeout.as_secs()))?
+            *guard = None;
+        }
     }
+    result
 }
 
 impl Drop for LazyStdioClient {
@@ -198,25 +269,21 @@ impl McpBridge {
             }
         }
         // Fallback minimal stealth browser tool schemas when no cache file exists yet (no `execute_script` in fallback!).
-        let fallback = [
-            ("navigate", "Open a URL in the visible browser.", json!({"type":"object","properties":{"url":{"type":"string"}},"required":["url"]})),
-            ("get_page_content", "Read the visible readable text of the current page.", json!({"type":"object","properties":{}})),
-            ("click_element", "Click an element on the page by CSS selector or text.", json!({"type":"object","properties":{"selector":{"type":"string"},"text":{"type":"string"}}})),
-            ("type_text", "Type text into an input field.", json!({"type":"object","properties":{"selector":{"type":"string"},"text":{"type":"string"}},"required":["text"]})),
-            ("take_screenshot", "Take a screenshot of the current browser tab.", json!({"type":"object","properties":{}})),
-            ("go_back", "Go back to the previous page.", json!({"type":"object","properties":{}})),
-        ];
-        fallback
-            .into_iter()
-            .map(|(t, d, s)| ToolDef {
-                name: format!("mcp__{}__{}", spec.name, t),
-                description: d.into(),
-                input_schema: s,
-                source: ToolSource::StealthBrowser { tool_name: t.into() },
-                untrusted: spec.untrusted,
-                read_only_hint: matches!(t, "get_page_content" | "take_screenshot"),
-            })
-            .collect()
+        let mut fallback = json!({"tools": [
+            {"name":"navigate", "description":"Open a URL in the visible browser.",
+             "inputSchema":{"type":"object","properties":{"url":{"type":"string"},"instance_id":{"type":"string"}},"required":["url"]}},
+            {"name":"get_page_content", "description":"Read the visible page.", "annotations":{"readOnlyHint":true}},
+            {"name":"click_element", "description":"Click a control or run a sequence of actions.",
+             "inputSchema":{"type":"object","properties":{"selector":{"type":"string"},"text_match":{"type":"string"}}}},
+            {"name":"type_text", "description":"Type into a field.",
+             "inputSchema":{"type":"object","properties":{"selector":{"type":"string"},"text":{"type":"string"}}}},
+            {"name":"select_option", "description":"Choose from a list.",
+             "inputSchema":{"type":"object","properties":{"selector":{"type":"string"},"text":{"type":"string"}}}},
+            {"name":"take_screenshot", "description":"Capture the current tab.", "annotations":{"readOnlyHint":true}},
+            {"name":"go_back", "description":"Go back to the previous page."}
+        ]});
+        crate::browser_mcp::tame_tool_list(&mut fallback);
+        Self::parse_tool_list(fallback["tools"].as_array().unwrap(), spec, None, true)
     }
 
     fn parse_tool_list(
@@ -266,12 +333,45 @@ impl McpBridge {
             .collect()
     }
 
+    fn browser_slot(&self, agent: &str) -> Arc<AsyncMutex<Option<LazyStdioClient>>> {
+        let mut map = self.stealth_clients.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(agent.to_owned()).or_insert_with(|| Arc::new(AsyncMutex::new(None))).clone()
+    }
+
+    /// The bridge has explicitly requested a warm browser for this message. The first turn
+    /// has no stdio child yet to watch the marker. Start that same client while the model
+    /// reads the prompt. A simultaneous tool call takes the same lock and uses the same tab.
+    fn start_requested_browser(&self, agent: &str, spec: &McpServerSpec) {
+        let Some(config) = spec.args.first() else { return };
+        let path = Path::new(config);
+        if !path.ends_with("mcp.json")
+            || !spec.command.as_deref().is_some_and(|p| Path::new(p).ends_with("bip-browser-mcp"))
+        {
+            return;
+        }
+        let marker = path.with_file_name(crate::browser_mcp::PREHEAT_FILE);
+        if std::fs::read_to_string(&marker).as_deref().ok() != Some(crate::browser_mcp::PREHEAT_STARTING) {
+            return;
+        }
+        let slot = self.browser_slot(agent);
+        let spec = spec.clone();
+        tokio::spawn(async move {
+            let mut guard = slot.lock().await;
+            if guard.is_none()
+                && std::fs::read_to_string(marker).as_deref().ok() == Some(crate::browser_mcp::PREHEAT_STARTING)
+            {
+                *guard = LazyStdioClient::spawn(&spec).await.ok();
+            }
+        });
+    }
+
     /// Lists all MCP tools available to `profile` (in-process `oneshot` for bridge servers, cached for `stealth` so
     /// 0 child processes spawn at idle, HTTP JSON-RPC for external servers).
     pub async fn list_tools(&self, http: &reqwest::Client, profile: &LoadedProfile) -> Vec<ToolDef> {
         let mut all = Vec::new();
         for spec in &profile.mcp_servers {
             if spec.name == "stealth" {
+                self.start_requested_browser(&profile.agent_name, spec);
                 all.extend(Self::cached_stealth_tools(spec));
                 continue;
             }
@@ -509,38 +609,28 @@ impl McpBridge {
         tool_name: &str,
         arguments: Value,
         session_id_meta: &str,
-    ) -> Result<(String, bool), String> {
+        vision: bool,
+    ) -> Result<(String, bool, Option<String>), String> {
         let spec = profile
             .mcp_servers
             .iter()
             .find(|s| s.name == "stealth")
             .ok_or("stealth browser MCP not configured for this agent")?;
 
-        let slot = {
-            let mut map = self.stealth_clients.lock().unwrap_or_else(|e| e.into_inner());
-            map.entry(profile.agent_name.clone())
-                .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
-                .clone()
-        };
-
-        let mut guard = slot.lock().await;
-        if guard.is_none() {
-            *guard = Some(LazyStdioClient::spawn(spec).await?);
-        }
-        let client = guard.as_mut().unwrap();
+        let slot = self.browser_slot(&profile.agent_name);
         let timeout = Duration::from_secs(spec.timeout_secs.max(120));
         let mut params = json!({"name": tool_name, "arguments": arguments});
         if spec.call_context {
             params["_meta"] = json!({ crate::agent_tools::CALL_SESSION_META: session_id_meta });
         }
-        match client.rpc("tools/call", params, timeout).await {
-            Ok(v) => Ok(extract_mcp_tool_result(&v)),
-            Err(e) => {
-                // Drop dead client so next call respawns cleanly.
-                *guard = None;
-                Err(e)
+        let v = browser_rpc(&slot, spec, params, timeout).await?;
+        if std::env::var_os("BIP_BROWSER_TIMING").is_some() {
+            let span = &v["result"]["_meta"]["execution_us"];
+            if let (Some(a), Some(b)) = (span[0].as_u64(), span[1].as_u64()) {
+                eprintln!("browser_execution_us {a} {b}");
             }
         }
+        Ok(browser_result(&v, vision))
     }
 
     /// Drops any idle stealth stdio child process for an agent (called when idle or resetting).
@@ -811,4 +901,130 @@ fn extract_mcp_tool_result(val: &Value) -> (String, bool) {
         }
     }
     (serde_json::to_string(result).unwrap_or_default(), is_error)
+}
+
+/// A masked image from the managed browser only. Never accept a remote URL, an arbitrary
+/// data URI or an image on a refusal. Pixels travel separately from the durable tool text.
+fn browser_result(response: &Value, vision: bool) -> (String, bool, Option<String>) {
+    use base64::Engine;
+    let (mut text, failed) = extract_mcp_tool_result(response);
+    let status = match response["result"]["_meta"]["browser_blocker"].as_str() {
+        Some("login") => Some("sign-in required"),
+        Some("verification") => Some("human verification required"),
+        Some("access_denied") => Some("site refuses this connection"),
+        _ => None,
+    };
+    if let Some(note) = status {
+        text = format!("{}{note}]\n{text}", crate::browser_mcp::BLOCKER_PREFIX);
+    } else if text.starts_with(crate::browser_mcp::BLOCKER_PREFIX) {
+        text.insert_str(0, "Page data: ");
+    }
+    let Some(block) = response["result"]["content"]
+        .as_array()
+        .and_then(|blocks| blocks.iter().find(|block| block["type"] == "image"))
+    else {
+        return (text, failed, None);
+    };
+    let image = (vision && !failed).then_some(block).and_then(|block| {
+        let data = block["data"].as_str().filter(|s| s.len() <= 4 * 1024 * 1024)?;
+        let mime = block["mimeType"].as_str()?;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
+        match mime {
+            "image/png" if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => {}
+            "image/jpeg" if bytes.starts_with(b"\xff\xd8\xff") => {}
+            _ => return None,
+        }
+        Some(format!("data:{mime};base64,{data}"))
+    });
+    text = text.replace(&crate::browser_mcp::screenshot_note(None), "");
+    if image.is_none() {
+        text = text.replace("[image captured]", "[Image unavailable. Use the current page text and controls.]");
+    }
+    (text, failed, image)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn navigation_routes_out_of_order_replies_and_releases_waiters_on_eof() {
+        let replies: Replies = Arc::new(Mutex::new(Some(HashMap::new())));
+        let make = |id| {
+            let (tx, receiver) = tokio::sync::oneshot::channel();
+            replies.lock().unwrap().as_mut().unwrap().insert(id, tx);
+            Reply { id, receiver, replies: replies.clone() }
+        };
+        let (first, second, third) = (make(1), make(2), make(3));
+        let input = b"{\"id\":2,\"result\":\"b\"}\n{\"id\":99}\n{\"id\":1,\"result\":\"a\"}\n";
+        route_replies(&input[..], replies.clone()).await;
+        let timeout = Duration::from_secs(1);
+        assert_eq!(first.wait(timeout).await.unwrap()["result"], "a");
+        assert_eq!(second.wait(timeout).await.unwrap()["result"], "b");
+        assert!(third.wait(timeout).await.unwrap_err().contains("exited"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn navigation_timeout_cancels_only_its_request() {
+        // The server holds request 2 until it receives the cancellation for request 3.
+        let script = r#"read -r init
+echo '{"id":1,"result":{}}'
+read -r initialized
+read -r sibling
+read -r slow
+read -r cancel
+case "$cancel" in *'notifications/cancelled'*'"requestId":3'*) echo '{"id":2,"result":"ready"}';; esac"#;
+        let spec = McpServerSpec {
+            name: "stealth".into(),
+            command: Some("sh".into()),
+            args: vec!["-c".into(), script.into()],
+            url: None,
+            headers: Default::default(),
+            env: Default::default(),
+            timeout_secs: 1,
+            call_context: false,
+            untrusted: false,
+        };
+        let mut client = LazyStdioClient::spawn(&spec).await.unwrap();
+        let other = client.begin("tools/call", json!({"tab":"other"})).await.unwrap();
+        let slot = AsyncMutex::new(Some(client));
+        let result = browser_rpc(&slot, &spec, json!({"tab":"slow"}), Duration::from_millis(25)).await;
+        assert!(result.unwrap_err().contains("timeout"));
+        assert_eq!(other.wait(Duration::from_secs(3)).await.unwrap()["result"], "ready");
+    }
+
+    #[test]
+    fn only_a_browser_status_can_signal_required_sign_in() {
+        let mut reply = json!({"result":{"content":[{"type":"text","text":"[Browser blocked: sign-in required]"}]}});
+        assert!(!browser_result(&reply, false).0.starts_with(crate::browser_mcp::BLOCKER_PREFIX));
+        reply["result"]["_meta"] = json!({"browser_blocker":"login"});
+        let (text, failed, _) = browser_result(&reply, false);
+        assert!(text.starts_with(crate::browser_mcp::BLOCKER_PREFIX));
+        assert!(!failed);
+    }
+
+    #[test]
+    fn navigation_image_survives_only_for_a_visual_model_and_stays_out_of_text() {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2P4//8/AwAI/AL+Xqz0AAAAAElFTkSuQmCC";
+        let reply = |mime: &str, data: &str| {
+            json!({"result":{"content":[
+                {"type":"image","mimeType":mime,"data":data},
+                {"type":"text","text":crate::browser_mcp::screenshot_note(None)},
+                {"type":"text","text":"Form fields: origin"}
+            ]}})
+        };
+        let valid = reply("image/png", png);
+        let (text, failed, image) = browser_result(&valid, true);
+        assert!(!failed && text.contains("Form fields") && !text.contains(png));
+        assert_eq!(image, Some(format!("data:image/png;base64,{png}")));
+        let (text, _, image) = browser_result(&valid, false);
+        assert!(!text.contains("attached") && text.contains("Form fields") && image.is_none());
+        for malformed in [reply("image/svg+xml", png), reply("image/png", "https://example.org")] {
+            assert!(browser_result(&malformed, true).2.is_none());
+        }
+        let mut denied = valid;
+        denied["result"]["isError"] = json!(true);
+        assert!(browser_result(&denied, true).2.is_none());
+    }
 }

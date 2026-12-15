@@ -1206,3 +1206,56 @@ async fn review3_a_waiting_task_that_cant_start_never_holds_the_others_back() {
     assert_eq!(orphan["error"], json!(bipbridge::jobs::AGENT_GONE));
     forget(&config, &agent, &second).await;
 }
+
+/// A live checkout belongs to the exact conversation that is handing it off, even with ample memory.
+#[tokio::test]
+async fn navigation_handoff_keeps_the_live_tab_and_sanitized_steps() {
+    for by in ["asked", "rescue"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (fake, url) = gateway(3, 10).await;
+        let (mut config, agent) = setup(dir.path(), &url);
+        config.browser.root = dir.path().join("browsers").to_string_lossy().into_owned();
+        let place = bipbridge::browsers::folder(&config, "coach");
+        std::fs::create_dir_all(&place).unwrap();
+        std::fs::write(place.join("ports.json"), r#"{"cdp":19600,"vnc":19601}"#).unwrap();
+        std::fs::write(place.join("mcp.json"), r#"{"server":["podman"]}"#).unwrap();
+        let client = HermesClient::new(reqwest::Client::new());
+        let hub = Arc::new(RunHub::new(client.clone(), None, 7200, None));
+        fake.lock().unwrap().runs.insert("parent".into(), json!({"status":"running"}));
+        let parent = hub.watch(&agent, "parent", Some("api_person"), true);
+        {
+            let mut state = parent.state.lock().unwrap();
+            state.used_browser = true;
+            for step in ["navigate", "type_text", "click_element"] {
+                let data = json!({"tool":format!("mcp__stealth__{step}"), "preview":"secret123"});
+                state.backlog.push_back(bipbridge::hermes::SSEEvent::new(
+                    "tool.completed",
+                    data.as_object().unwrap().clone(),
+                    "{}",
+                ));
+            }
+        }
+        let mut jobs = Jobs::new(SharedConfig::new(config.clone()), client, Some(hub), None, None);
+        jobs.memory = Arc::new(|| Some(8192));
+        jobs.poll = 0.01;
+        let board = Arc::new(jobs);
+        let launch = jobs::Launch {
+            launched: Some(json!({"agent":"coach","session":"api_person","run":"parent","job":null})),
+            ..Default::default()
+        };
+        let job = board
+            .create_launched(&agent, "Checkout", "Continue this checkout.", None, by, Some("api_person"), launch)
+            .await
+            .unwrap();
+        assert_eq!(job.get("browser"), Some(&json!("agent")));
+        assert!(!place.join("sessions.json").exists());
+        let run = posted_runs(&fake).last().cloned().unwrap();
+        let input = run["input"].as_str().unwrap();
+        assert!(input.contains("same tab") && input.contains("navigate, type_text, click_element"), "{input}");
+        assert!(!input.contains("secret123"));
+        assert!(run["model_options"]["closed_tools"].as_array().unwrap().contains(&json!("mcp__bipagents_pay__*")));
+        fake.lock().unwrap().runs.get_mut("parent").unwrap()["status"] = json!("completed");
+        board.wait(&id_of(&job)).await;
+        assert!(place.join("ports.json").exists());
+    }
+}

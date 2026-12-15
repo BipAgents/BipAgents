@@ -710,3 +710,39 @@ async fn the_bridges_devtools_requests_show_the_browsers_secret() {
     browsers::ports_of(&s.config, "budget").unwrap();
     assert_eq!(browsers::devtools_secret(port), None);
 }
+
+#[test]
+fn the_browser_follows_the_person_even_when_the_server_is_elsewhere() {
+    let mut s = setup();
+    s.config.browser.language.clear();
+    s.config.browser.timezone.clear();
+    bipbridge::notebook::update_state(&s.config, |state| {
+        state.insert("language".into(), json!("fr"));
+    })
+    .unwrap();
+    bipbridge::dates::change(&s.config, |p| {
+        p.country = "FR".into();
+        p.time_zone = "Europe/Paris".into();
+    })
+    .unwrap();
+    let args = browsers::run_args(&s.config, "budget", &Default::default(), "podman", false, None);
+    assert!(args.contains(&"TZ=Europe/Paris".to_owned()));
+    assert!(args.contains(&"STEALTH_TIMEZONE=Europe/Paris".to_owned()));
+    assert!(args.contains(&"LANG=fr_FR.UTF-8".to_owned()));
+    let flags = args.iter().find(|s| s.starts_with("STEALTH_BROWSER_ARGS=")).unwrap();
+    assert!(flags.contains("--accept-lang=fr-FR,fr") && flags.contains("--lang=fr-FR"));
+
+    let place = s.tmp.join("browsers/budget");
+    std::fs::create_dir_all(&place).unwrap();
+    let unit = browsers::systemd_unit("budget", "podman", &args);
+    let stale = unit
+        .replace("Europe/Paris", "UTC")
+        .replace("fr-FR,fr", "en-US,en")
+        .replace("fr_FR", "en_US")
+        .replace(":fr ", ":en ")
+        .replace("--lang=fr-FR;", "");
+    let file = place.join("mcp.json");
+    std::fs::write(&file, json!({"unit":{"text":stale}}).to_string()).unwrap();
+    browsers::refresh_downloads(&s.config, "budget");
+    assert_eq!(read_json(&file)["unit"]["text"], unit);
+}

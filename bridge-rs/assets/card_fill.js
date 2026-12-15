@@ -46,7 +46,9 @@
     const parts = [el.name, el.id, el.getAttribute("placeholder"), el.getAttribute("aria-label"), el.getAttribute("title"),
                    labelOf(el)];
     for (const a of el.attributes) if (a.name.startsWith("data-")) parts.push(a.value);
-    return parts.filter(Boolean).join(" ").toLowerCase().slice(0, 600);
+    // Keep in sync with card_details.rs FULL_DATE_SRC. Keep explicit expiry labels.
+    return parts.filter(Boolean).join(" ").toLowerCase().slice(0, 600)
+      .replace(/\b(?:dd?|jj?|tt?|gg?)\s*\/\s*mm\s*\/\s*(?:yy(?:yy)?|aa(?:aa)?|jj(?:jj)?)\b/g, " ");
   };
   const tokens = (el) => (el.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/).filter(Boolean);
   const elements = (root, out) => {
