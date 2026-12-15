@@ -490,3 +490,32 @@ fn mail_cursor_cannot_advance_past_a_duplicate_whose_directory_sync_failed() {
     assert_eq!(stored.pending.len(), 1);
     assert_eq!(stored.pending[0].mail_ref, event.mail_ref);
 }
+
+#[test]
+fn regression_rotating_the_link_keeps_an_accepted_batch() {
+    for during_session in [false, true] {
+        let (_dir, c) = fixture();
+        let made = add(&c, "person").unwrap();
+        let event = Event { kind: LINK.into(), text: "order 42".into(), ..Default::default() };
+        assert_eq!(enqueue(&c, &made.id, event.clone()), Ok(true));
+        let prior = get(&c, &made.id).unwrap();
+        assert!(claim(&c, &prior, &prior.pending).unwrap());
+        let next = rotate(&c, &made.id).unwrap();
+        let agent = c.agent(Some("vie")).unwrap();
+        assert!(!still_allowed(&c, agent, &prior));
+        assert!(enqueue_checked(&c, &made.id, event, Some(&prior)).is_err());
+        let later = Event { kind: LINK.into(), text: "order 43".into(), ..Default::default() };
+        assert_eq!(enqueue_checked(&c, &made.id, later, Some(&next)), Ok(true));
+        if during_session {
+            let error = Err(io::Error::other("trigger revoked"));
+            assert!(session_or_retry(&c, agent, &prior, &prior.pending, 1.0, error).is_none());
+        } else {
+            assert!(put_back(&c, &prior, &prior.pending, prior.dropped, "busy").is_some());
+        }
+        let now = get(&c, &made.id).unwrap();
+        assert_eq!(now.pending.len(), 2);
+        assert_eq!(now.pending[0].text, "order 42");
+        assert_eq!(now.pending[1].text, "order 43");
+        assert_eq!(now.token, next.token);
+    }
+}

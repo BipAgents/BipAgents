@@ -161,3 +161,154 @@ fn replies_edits_never_report_success_for_ignored_changes() {
     assert_eq!(resumed.prompt, watch.prompt);
     assert_eq!(get(&c, &plan.id).unwrap(), plan);
 }
+
+#[test]
+fn suspended_mail_requires_a_grant_and_waits_for_a_verified_owner_before_claim() {
+    use crate::triggers_mail::offer_checked;
+    let (dir, c, _p, t) = accepted();
+    let file = dir.path().join("plans.json");
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::write(&file, "{").unwrap();
+    let mail = Event {
+        kind: MAIL.into(), from: "TAP <x@flytap.com>".into(), message_id: "one".into(),
+        text: "private".into(), ..Default::default()
+    };
+    assert!(enqueue_checked(&c, &t.id, mail.clone(), Some(&t)).is_err());
+    assert!(enqueue(&c, &t.id, headers_of(&mail)).is_err());
+    let other = Event { from: "x@unknown.example".into(), ..headers_of(&mail) };
+    assert!(enqueue_checked(&c, &t.id, other, Some(&t)).is_err());
+    assert_eq!(offer_checked(&c, "a", &mail), Ok(1));
+    let waiting = existing(&c).unwrap().triggers.remove(0);
+    assert_eq!(waiting.pending.len(), 1);
+    assert!(waiting.pending[0].text.is_empty());
+    assert!(!claim(&c, &waiting, &waiting.pending).unwrap());
+
+    let accounts = crate::mailbox::of(&c).read().unwrap();
+    crate::mailbox::of(&c).write(&[]).unwrap();
+    let next = Event { message_id: "two".into(), ..mail };
+    assert_eq!(offer_checked(&c, "a", &next), Ok(0));
+    std::fs::write(file, bytes).unwrap();
+    assert!(!claim(&c, &waiting, &waiting.pending).unwrap());
+    crate::mailbox::of(&c).write(&accounts).unwrap();
+    assert!(claim(&c, &waiting, &waiting.pending).unwrap());
+    assert!(!claim(&c, &waiting, &waiting.pending).unwrap());
+    assert!(get(&c, &t.id).unwrap().pending.is_empty());
+}
+
+fn plan_email(n: usize) -> Event {
+    Event {
+        kind: MAIL.into(), from: "TAP <x@flytap.com>".into(), message_id: format!("flight-{n}"),
+        subject: format!("Flight {n}"), text: "private".into(), ..Default::default()
+    }
+}
+
+#[test]
+fn suspended_plan_reports_the_51st_email_once_and_resumes_in_order() {
+    use crate::triggers_mail::offer_checked;
+    let (dir, c, _p, t) = accepted();
+    let file = dir.path().join("plans.json");
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::write(&file, "{").unwrap();
+    for n in 1..=50 {
+        assert_eq!(offer_checked(&c, "a", &plan_email(n)), Ok(1));
+    }
+    assert!(get(&c, &t.id).unwrap().runs.is_empty());
+    assert_eq!(offer_checked(&c, "a", &plan_email(51)), Ok(1));
+    let full = get(&c, &t.id).unwrap();
+    assert_eq!(full.runs.len(), 1);
+    let line = &full.runs[0].message;
+    assert!(line.to_lowercase().contains("e-mail") && !line.contains(|c: char| c.is_ascii_digit()));
+    assert_eq!(autonomous_item(&c, &full)["last_run"]["error"], *line);
+    assert_eq!(view(&c, &full)["runs"][0]["message"], *line);
+    assert_eq!(offer_checked(&c, "a", &plan_email(52)), Ok(1));
+    assert_eq!(offer_checked(&c, "a", &plan_email(51)), Ok(0));
+    let waiting = get(&c, &t.id).unwrap();
+    assert_eq!(waiting.runs, full.runs);
+    assert_eq!(waiting.pending.len(), 50);
+    assert_eq!(waiting.dropped, 0);
+    assert_eq!(view(&c, &waiting)["pending"], 52);
+    assert!(!claim(&c, &waiting, &waiting.pending).unwrap());
+    assert!(!std::fs::read_to_string(path(&c)).unwrap().contains("private"));
+
+    std::fs::write(file, bytes).unwrap();
+    let mut delivered = Vec::new();
+    for _ in 0..6 {
+        let mut live = get(&c, &t.id).unwrap();
+        let events: Vec<_> = live.pending.iter().take(c.triggers.events_per_run).cloned().collect();
+        assert!(claim(&c, &live, &events).unwrap());
+        assert!(mark_mail_start(&c, c.agent(Some("vie")).unwrap(), &mut live, &events).unwrap());
+        delivered.extend(events.iter().map(|e| e.message_id.clone()));
+        record(&c, &live, RunRecord { ok: true, events: events.len(), ..Default::default() });
+    }
+    assert_eq!(delivered, (1..=52).map(|n| plan_email(n).message_id).collect::<Vec<_>>());
+    let done = get(&c, &t.id).unwrap();
+    assert_eq!(pending_count(&done), 0);
+    assert_eq!(done.runs.iter().filter(|r| !r.ok).count(), 1);
+    assert_eq!(offer_checked(&c, "a", &plan_email(1)), Ok(0));
+}
+
+#[test]
+fn suspended_plan_reports_actual_losses_once_when_the_reserve_fills() {
+    let (dir, mut c, _p, t) = accepted();
+    c.triggers.pending_max = 2;
+    std::fs::write(dir.path().join("plans.json"), "{").unwrap();
+    for n in 1..=6 {
+        assert_eq!(crate::triggers_mail::offer_checked(&c, "a", &plan_email(n)), Ok(1));
+    }
+    let full = get(&c, &t.id).unwrap();
+    assert_eq!(full.runs.len(), 1);
+    assert_eq!(full.dropped, 2);
+    assert_eq!(pending_count(&full), 4);
+    assert_eq!(full.runs[0].message, "Les e-mails les plus anciens n’ont pas été lus.");
+    assert_eq!(full.pending[0].message_id, "flight-3");
+    mailbox_gone(&c, "a");
+    assert_eq!(pending_count(&get(&c, &t.id).unwrap()), 0);
+}
+
+#[test]
+fn suspended_plan_recovery_keeps_the_oldest_email_after_a_failed_start() {
+    let (dir, mut c, _p, t) = accepted();
+    c.triggers.pending_max = 2;
+    let file = dir.path().join("plans.json");
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::write(&file, "{").unwrap();
+    for n in 1..=3 {
+        assert_eq!(crate::triggers_mail::offer_checked(&c, "a", &plan_email(n)), Ok(1));
+    }
+    std::fs::write(file, bytes).unwrap();
+    let prior = get(&c, &t.id).unwrap();
+    assert!(claim(&c, &prior, &prior.pending[..1]).unwrap());
+    assert!(recover_mail(&c, &get(&c, &t.id).unwrap()).unwrap());
+    let restored = get(&c, &t.id).unwrap();
+    assert_eq!(restored.pending[0].message_id, "flight-1");
+    assert_eq!(pending_count(&restored), 3);
+    assert_eq!(restored.runs.len(), 1);
+    assert_eq!(restored.dropped, 0);
+}
+
+#[test]
+fn backlog_notices_are_short_and_plain_in_each_language() {
+    for lang in ["fr", "en", "de", "es"] {
+        assert_ne!(backlog_notice(lang, false), backlog_notice(lang, true));
+        for lost in [false, true] {
+            let line = backlog_notice(lang, lost);
+            assert!(line.to_lowercase().contains("e-mail"), "{line}");
+            assert!(line.chars().count() < 60 && !line.contains(|c: char| c.is_ascii_digit() || c == '\n'), "{line}");
+        }
+    }
+}
+
+#[test]
+fn a_pre_upgrade_drop_is_reported_once_even_if_the_claim_is_recovered() {
+    let (_dir, c, _p, t) = accepted();
+    assert_eq!(crate::triggers_mail::offer_checked(&c, "a", &plan_email(1)), Ok(1));
+    change(&c, |s| s.triggers[0].dropped = 1);
+    let watch = get(&c, &t.id).unwrap();
+    assert!(claim(&c, &watch, &watch.pending).unwrap());
+    let held = get(&c, &t.id).unwrap();
+    assert_eq!(held.runs.len(), 1);
+    assert!(recover_mail(&c, &held).unwrap());
+    let recovered = get(&c, &t.id).unwrap();
+    assert!(claim(&c, &recovered, &recovered.pending).unwrap());
+    assert_eq!(get(&c, &t.id).unwrap().runs, held.runs);
+}

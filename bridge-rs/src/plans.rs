@@ -2090,11 +2090,20 @@ fn owns_watch(plan: &Plan, t: &crate::triggers::Trigger) -> bool {
         && t.mail.as_ref().is_some_and(|m| m.from == watch_domains(plan))
 }
 
+// A plan may be temporarily unverifiable while other consumers can still
+// use the mailbox. Keep grants and directory sync errors distinct.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub(crate) struct SuspendedWatch(io::Error);
+
 // May run under the trigger lock. Read the atomic file without taking LOCK:
 // plan writers take LOCK first. An unreadable registry cannot revoke a queued
-// alert definitively, nor can it authorize a read or a turn.
+// alert definitively or authorize a turn. A granted inbox may still
+// queue matching headers for later verification.
 pub(crate) fn watch_ready(config: &Config, t: &crate::triggers::Trigger) -> io::Result<bool> {
-    let store = read_existing(config)?.ok_or_else(|| io::Error::other("missing plans registry"))?;
+    let store = read_existing(config)
+        .and_then(|store| store.ok_or_else(|| io::Error::other("missing plans registry")))
+        .map_err(|e| io::Error::other(SuspendedWatch(e)))?;
     let mut owners = store.plans.iter().filter(|p| p.trigger.as_ref() == Some(&t.id));
     let Some(plan) = owners.next() else { return Ok(false) };
     if owners.next().is_some() || !owns_watch(plan, t) || plan.state != SET || over(plan, py::time_time())
@@ -2103,7 +2112,7 @@ pub(crate) fn watch_ready(config: &Config, t: &crate::triggers::Trigger) -> io::
         return Ok(false);
     }
     if store.moving.contains_key(&plan.id) {
-        return Err(io::Error::other("plan move pending"));
+        return Err(io::Error::other(SuspendedWatch(io::Error::other("plan move pending"))));
     }
     #[cfg(test)]
     watch_tests::before_watch_sync()?;

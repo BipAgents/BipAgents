@@ -487,7 +487,7 @@ fn a_rule_files_what_is_there_then_new_mail_by_itself() {
     assert_eq!(items[0]["run_id"], json!(format!("bip-mailrule-{}", card.id)));
     assert_eq!(
         items[0]["bip_summary"],
-        json!("coach propose une règle : désormais, les mails de hetzner.com vont dans « Serveurs », marqués comme lus — 2 déjà là")
+        json!("coach propose une règle : désormais, les e-mails de hetzner.com vont dans « Serveurs », marqués comme lus — 2 déjà là")
     );
     assert_eq!(moves(&srv), 0);
     // the same rule twice: refused once it is on
@@ -527,7 +527,7 @@ fn a_rule_files_what_is_there_then_new_mail_by_itself() {
     let rule = mail_rules::rules_of(&config, Some("coach"))[0].clone();
     assert_eq!((rule.applied, rule.runs), (3, 2));
     let view = mail_rules::view(&config, &rule);
-    assert_eq!(view["line"], json!("Les mails de hetzner.com vont dans « Serveurs », marqués comme lus"));
+    assert_eq!(view["line"], json!("Les e-mails de hetzner.com vont dans « Serveurs », marqués comme lus"));
     assert_eq!((view["can_undo"].as_bool(), view["last_count"].as_u64()), (Some(true), Some(1)));
 
     // the undo of its last run: back in the inbox, unread; never filed again by the rule
