@@ -6263,6 +6263,12 @@ fn navigation_catalog_keeps_actions_and_search_without_changing_permissions() {
         "mcp__stealth__type_text",
         "mcp__bipagents__start_task",
         "mcp__bipagents_pay__pay_with_card",
+        "mcp__bipagents_checkout__hand_over_payment",
+        "mcp__bipagents_pay__confirm_payment",
+        "mcp__bipagents_vault__vault_create_login",
+        "mcp__bipagents_connectors__ask_secret",
+        "mcp__stealth__get_page_links",
+        "todo_list",
         "mcp__bipagents_vault__vault_login",
         "mcp__bipagents__mail_search",
         "web_search",
@@ -6270,7 +6276,7 @@ fn navigation_catalog_keeps_actions_and_search_without_changing_permissions() {
         "clarify",
         "skill_manage",
     ] {
-        if name != "skill_manage" {
+        if !matches!(name, "skill_manage" | "mcp__stealth__get_page_links" | "mcp__bipagents_checkout__hand_over_payment") {
             profile.defer_rules.push(format!("!{name}"));
         }
         defs.push(ToolDef {
@@ -6282,7 +6288,7 @@ fn navigation_catalog_keeps_actions_and_search_without_changing_permissions() {
             read_only_hint: false,
         });
     }
-    let resolve = |words| super::tools::resolve_for_turn(&profile, defs.clone(), None, &HashSet::new(), words);
+    let resolve = |words| super::tools::resolve_for_turn(&profile, defs.clone(), None, &HashSet::new(), crate::browsers::wants_browser(words));
     let full = resolve("Organise mon courrier");
     let web = resolve("Utilise ton navigateur pour remplir ce formulaire");
     let visible = |name: &str| web.direct_schemas.iter().any(|s| s["function"]["name"] == name);
@@ -6291,6 +6297,12 @@ fn navigation_catalog_keeps_actions_and_search_without_changing_permissions() {
         "mcp__stealth__type_text",
         "mcp__bipagents__start_task",
         "mcp__bipagents_pay__pay_with_card",
+        "mcp__bipagents_checkout__hand_over_payment",
+        "mcp__bipagents_pay__confirm_payment",
+        "mcp__bipagents_vault__vault_create_login",
+        "mcp__bipagents_connectors__ask_secret",
+        "mcp__stealth__get_page_links",
+        "todo_list",
         "mcp__bipagents_vault__vault_login",
         "tool_call",
         "tool_search",
@@ -6312,7 +6324,7 @@ fn navigation_catalog_keeps_actions_and_search_without_changing_permissions() {
         defs,
         Some(&HashSet::from(["web_search".into()])),
         &HashSet::new(),
-        "browser",
+        true,
     );
     assert_eq!(guest.all_names, HashSet::from(["web_search".into()]));
 }
@@ -6418,7 +6430,7 @@ async fn navigation_cold_catalog_exposes_grouped_fields_and_guardrails() {
         untrusted: false,
         read_only_hint: false,
     }));
-    let resolve = |words| super::tools::resolve_for_turn(&profile, defs.clone(), None, &HashSet::new(), words);
+    let resolve = |words| super::tools::resolve_for_turn(&profile, defs.clone(), None, &HashSet::new(), crate::browsers::wants_browser(words));
     let full = resolve("");
     let web = resolve("Open the browser");
     let size = |set: &super::tools::ResolvedToolset| serde_json::to_vec(&set.direct_schemas).unwrap().len();
@@ -6542,5 +6554,174 @@ async fn navigation_turn_orders_same_tab_writes_and_overlaps_other_tabs_and_read
     let index = |e| events.iter().position(|v| *v == e).unwrap();
     for (a, b) in [(0, 1), (1, 2), (2, 4), (2, 5), (4, 6), (5, 6)] {
         assert!(index((a, true)) < index((b, false)), "{events:?}");
+    }
+}
+
+#[tokio::test]
+async fn navigation_projects_the_wire_request_without_rewriting_history() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let server = Router::new().route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| {
+        let log = log.clone();
+        async move {
+            if body["tools"].is_null() {
+                return Response::new(Body::from(json!({"choices":[{"message":{"content":"Title"}}]}).to_string()));
+            }
+            log.lock().unwrap().push(body);
+            let data = json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]});
+            Response::builder().header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from(format!("data: {data}\n\ndata: [DONE]\n\n"))).unwrap()
+        }
+    }));
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", socket.local_addr().unwrap());
+    let srv = tokio::spawn(async move { axum::serve(socket, server).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, &url, "glm-5.3-flash");
+    let dir = profile::resolve_profile_dir(&cfg, &agent).0;
+    let path = dir.join("config.yaml");
+    let mut yaml = std::fs::read_to_string(&path).unwrap();
+    yaml.push_str(&format!("  stealth:\n    command: /usr/bin/true\n    args: ['{}']\n", dir.join("browser.json").display()));
+    std::fs::write(path, yaml).unwrap();
+    std::fs::write(dir.join("browser.json"), "{}").unwrap();
+    let db = StateDb::open(&dir).unwrap();
+    let sid = db.create_session("Listings", "bip", Some("glm-5.3-flash")).unwrap();
+    let name = "mcp__stealth__get_page_content";
+    for id in ["first", "second", "third", "last"] {
+        let calls = json!([{"id":id,"type":"function","function":{"name":name,"arguments":"{}"}}]);
+        db.append_message(&sid, "assistant", None, None, None, Some(&calls), None, None, None, None).unwrap();
+        let text = format!("Listing\nhttps://example.org/{id}\n\n{}\n89 €\nhttps://book.example/{id}", id.repeat(900));
+        db.append_message(&sid, "tool", Some(&text), None, Some(id), None, Some(name), None, None, None).unwrap();
+    }
+    let mut projected = db.load_active_messages(&sid).unwrap();
+    super::navigation::project_history(&mut projected);
+    let summary = projected[1].api_content.as_deref().unwrap();
+    assert!(summary.contains("89 €") && summary.contains("https://book.example/first"));
+    assert!(!summary.contains("firstfirst"));
+    let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
+    let options = json!({"reasoning":{"effort":"medium"},"browser_reasoning":{"effort":"low"}});
+    for (index, text) in ["Give me the links", "Read my notes", "Open the browser", "Open the browser"].iter().enumerate() {
+        let mut options = options.clone();
+        if index == 2 {
+            db.append_message(&sid, "user", Some(&"history ".repeat(4200)), None, None, None, None, None, None, None).unwrap();
+        }
+        options["bip_task"] = json!(index == 3);
+        let id = rt.start_run(&agent, json!(text), &sid, None, Some(options.clone()), None).unwrap();
+        let mut events = rt.run_events(&id).unwrap();
+        while let Some(Ok(ev)) = events.next().await {
+            if ev.r#type == "run.completed" { break; }
+            assert_ne!(ev.r#type, "run.failed", "{:?}", ev.data);
+        }
+    }
+    srv.abort();
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    let has = |i: usize, tool: &str| requests[i]["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == tool);
+    assert!(has(0, "mcp__stealth__get_page_links") && has(0, "tool_search"));
+    assert!(!has(0, "memory") && has(1, "memory"));
+    assert!(has(2, "memory") && !has(3, "memory"));
+    assert_eq!(requests[0]["reasoning"]["effort"], "low");
+    assert_eq!(requests[1]["reasoning"]["effort"], "medium");
+    let wire = requests[0]["messages"].to_string();
+    assert!(wire.contains("https://example.org/first") && !wire.contains("firstfirst") && wire.contains("lastlast"));
+    assert!(wire.contains("89 €") && wire.contains("https://book.example/first"));
+    assert!(db.load_active_messages(&sid).unwrap()[1].content.as_deref().unwrap().contains("firstfirst"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_task_stops_on_three_equal_browser_reads_despite_planning() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let server = Router::new().route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| {
+        let log = log.clone();
+        async move {
+            if body["tools"].is_null() {
+                return Response::new(Body::from(json!({"choices":[{"message":{"content":"Title"}}]}).to_string()));
+            }
+            let n = {
+                let mut requests = log.lock().unwrap();
+                requests.push((body["tools"].clone(), body["reasoning"]["effort"].clone()));
+                requests.len()
+            };
+            // Give the real stream consumer time to interrupt an already in-flight request.
+            if n > 5 {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            let (name, args) = if n % 2 == 1 {
+                ("mcp__stealth__get_page_content", json!({}))
+            } else {
+                ("todo_list", json!({"todos":[{"id":"1","content":"Compare prices","status":"in_progress"}]}))
+            };
+            let data = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+                "index":0,"id":format!("step_{n}"),"type":"function",
+                "function":{"name":name,"arguments":args.to_string()}
+            }]},"finish_reason":"tool_calls"}]});
+            Response::builder().header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from(format!("data: {data}\n\ndata: [DONE]\n\n"))).unwrap()
+        }
+    }));
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", socket.local_addr().unwrap());
+    let srv = tokio::spawn(async move { axum::serve(socket, server).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, &url, "glm-5.3-flash");
+    let dir = profile::resolve_profile_dir(&cfg, &agent).0;
+    let proxy = dir.join("fake-browser");
+    std::fs::write(&proxy, r#"#!/usr/bin/env python3
+import sys, json
+for line in sys.stdin:
+    call = json.loads(line)
+    if "id" in call:
+        result = {"content":[{"type":"text","text":"Hotel\nhttps://example.org/hotel\n75 EUR"}]}
+        print(json.dumps({"jsonrpc":"2.0","id":call["id"],"result":result}),flush=True)
+"#).unwrap();
+    std::fs::set_permissions(&proxy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join("config.yaml");
+    let mut yaml = std::fs::read_to_string(&path).unwrap();
+    yaml.push_str(&format!("  stealth:\n    command: '{}'\n    args: ['{}']\n", proxy.display(), dir.join("browser.json").display()));
+    std::fs::write(path, yaml).unwrap();
+    std::fs::write(dir.join("browser.json"), "{}").unwrap();
+    let db = StateDb::open(&dir).unwrap();
+    let sid = db.create_session("Prices", "bip", Some("glm-5.3-flash")).unwrap();
+    let hermes = crate::hermes::HermesClient::of_place(reqwest::Client::new(), SharedConfig::new(cfg));
+    let hub = Arc::new(crate::runs::RunHub::new(hermes.clone(), None, 60, None));
+    let rt = hermes.rust_runtime().unwrap();
+    let options = json!({"bip_task":true,"reasoning":{"effort":"medium"},"browser_reasoning":{"effort":"low"}});
+    let id = rt.start_run(&agent, json!("Compare prices"), &sid, None, Some(options), None).unwrap();
+    let sub = hub.watch(&agent, &id, Some(&sid), false);
+    hub.mark_background(&agent.name, &id);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !sub.state.lock().unwrap().finished {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    srv.abort();
+    assert!(hub.run_progress(&agent.name, &id).unwrap().braked);
+    let history = db.load_active_messages(&sid).unwrap();
+    let reads = history.iter().filter(|m| m.content.as_deref().is_some_and(|s| s.contains("75 EUR"))).count();
+    assert_eq!(reads, 3);
+    let requests = seen.lock().unwrap();
+    assert!((5..=6).contains(&requests.len()));
+    assert_ne!(requests[0].0, requests[1].0);
+    for (tools, effort) in &requests[1..] {
+        assert_eq!(tools, &requests[1].0);
+        assert_eq!(effort, "low");
+    }
+}
+
+#[test]
+fn browser_stop_reports_the_task_and_next_step_on_one_line() {
+    for lang in ["fr", "en", "de", "es"] {
+        let message = |why| crate::handback::browser_stop(lang, "Formulaire\nA", why, &["/envoi/test.pdf".into()]);
+        assert_ne!(message("loop"), message("limit"));
+        for why in ["loop", "limit"] {
+            let text = message(why);
+            let line = text.strip_suffix("\nMEDIA:/envoi/test.pdf").unwrap();
+            assert!(line.contains("Formulaire A") && !line.contains("recherche"));
+            assert!(line.lines().count() == 1 && line.chars().count() < 125);
+        }
     }
 }

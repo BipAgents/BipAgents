@@ -726,6 +726,25 @@ plain words. {BLOCKED_RULE} No list, no tools, no question about going on, no am
     )
 }
 
+/// Name the actual task (a purchase, a form, a comparison...) without guessing how far it got.
+pub(crate) fn browser_stop(lang: &str, title: &str, why: &str, links: &[String]) -> String {
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = match (lang, why) {
+        ("fr", "loop") => format!("Je n’avançais plus sur « {title} ». Indique-moi une autre piste."),
+        ("fr", _) => format!("J’ai arrêté « {title} » car la tâche coûtait plus que prévu. Relance-la ou demande-moi une étape à la fois."),
+        ("de", "loop") => format!("Bei „{title}“ kam ich nicht weiter. Gib mir bitte einen anderen Ansatz."),
+        ("de", _) => format!("Ich habe „{title}“ gestoppt, weil es teurer wurde als geplant. Starte neu oder teile die Aufgabe auf."),
+        ("es", "loop") => format!("Me atasqué en «{title}». Sugiere otra forma de continuar."),
+        ("es", _) => format!("Paré «{title}» porque costaba más de lo previsto. Vuelve a intentarlo o divide la tarea."),
+        (_, "loop") => format!("I got stuck on “{title}”. Suggest another way to proceed."),
+        _ => format!("I stopped “{title}” because it cost more than planned. Try again or split the task into steps."),
+    };
+    for link in links {
+        out.push_str(&format!("\nMEDIA:{link}"));
+    }
+    out
+}
+
 /// No model answer and no reliable diagnosis beyond the stop reason. Do not invent a
 /// missing account, an outage or a request for the person, or echo a partial report as success.
 pub fn stopped_template(lang: &str, why: &str, links: &[String]) -> String {
@@ -780,6 +799,8 @@ pub struct Request {
     /// Tokens left in the work's budget, maybe below zero (None: no budget of its own, a sub-agent's report).
     pub budget: Option<i64>,
     pub fallback: String,
+    /// A stopped browsing task already has a short report. Do not spend another model call.
+    pub template_only: bool,
     /// Kept for the conversation's next message when the agent could not write (a task's report).
     pub recap: Option<String>,
     /// Where the templated message goes when `session` is gone (a task: its own conversation).
@@ -809,6 +830,7 @@ impl Request {
             links: Vec::new(),
             budget: None,
             fallback: String::new(),
+            template_only: false,
             recap: None,
             fallback_session: None,
             turn_max: 360.0,
@@ -968,6 +990,7 @@ pub(crate) async fn deliver_reserved(pipeline: &Pipeline, request: &Request, key
     };
     let ran = match idle {
         Err(why) => Err(why),
+        Ok(()) if request.template_only => Err("browser task stopped".to_string()),
         Ok(()) => pipeline.run_reserved(&turn, joined, key).await.map_err(|why| why.to_string()),
     };
     let delivered;

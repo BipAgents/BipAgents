@@ -657,10 +657,16 @@ pub fn prices_of(config: &crate::config::Config, job: &Dict) -> Prices {
 
 /// The task's budget in euros (a task kept from before 2026-11-04: its tokens at the `[notebook]` prices).
 pub fn task_budget(config: &crate::config::Config, job: &Dict) -> f64 {
-    match job.get("budget_eur").and_then(Value::as_f64) {
+    let budget = match job.get("budget_eur").and_then(Value::as_f64) {
         Some(euros) => euros,
         None => euros_for(config, int_of(job.get("max_tokens"))),
+    };
+    if job.get("used_browser") == Some(&Value::Bool(true)) {
+        if let Some(limit) = browser_budget(crate::handover::on_offer(), config.jobs.browser_limit_eur, 0.0) {
+            return budget.min(limit);
+        }
     }
+    budget
 }
 
 /// What the task took so far, in euros (task_cost.rs).
@@ -672,6 +678,11 @@ pub fn eur_spent(config: &crate::config::Config, job: &Dict) -> f64 {
 fn set_eur(config: &crate::config::Config, job: &mut Dict) {
     let euros = eur_spent(config, job);
     job.insert("eur".into(), json!((euros * 1e6).round() / 1e6));
+}
+
+/// The optional browser ceiling counts the task's earlier runs too.
+fn browser_budget(offer: bool, limit: f64, spent: f64) -> Option<f64> {
+    (offer && limit > 0.0).then_some((limit - spent).max(0.0))
 }
 
 /// What the task's current run may take, in euros: its budget less what its earlier runs took.
@@ -875,6 +886,13 @@ impl Jobs {
     fn live_usage(&self, agent: &AgentConfig, run_id: &str) -> Option<Dict> {
         let progress = self.hub.as_ref()?.run_progress(&agent.name, run_id)?;
         progress.usage.filter(|u| u.total() > 0).map(|u| u.as_usage())
+    }
+
+    /// Keep the tighter ceiling across pauses, restarts and later runs without another gesture.
+    fn remember_browser(&self, agent: &AgentConfig, run_id: &str, job: &mut Dict) {
+        if self.hub.as_ref().and_then(|hub| hub.run_progress(&agent.name, run_id)).is_some_and(|p| p.used_browser) {
+            job.insert("used_browser".into(), json!(true));
+        }
     }
 
     /// The hub stopped the task's run before a model call that would have passed its budget (`limit_tokens`).
@@ -1485,8 +1503,8 @@ impl Jobs {
         // its few key comments, if any (key_comments.rs: the agent decides, the bridge limits)
         rules = format!("{rules}\n{}", crate::key_comments::RULE);
         let mut turn = Turn::new(&agent, Kind::Task, &session_id, format!("{text}\n\n<!--bip:task-rules\n{rules}\n-->"));
-        // GLM through EUrouter thinks at « low » in chat since 2026-10-28; tasks stay at « medium » until measured.
-        turn.options = crate::agents_admin::task_turn_options(&self.config.get(), &agent);
+        let config = self.config.get();
+        turn.options = crate::agents_admin::task_turn_options(&config, &agent);
         if continued {
             // Keep the conversation's configured thinking level and the task's login/payment boundary.
             turn.options = Some(json!({"closed_tools": [
@@ -1499,6 +1517,14 @@ impl Jobs {
             let mut options = turn.options.take().unwrap_or_else(|| json!({}));
             options["closed_tools"] = json!(["browser_*"]);
             turn.options = Some(options);
+        }
+        if crate::agent_runtime::is_enabled(Some(&config), &agent.name) {
+            let options = turn.options.get_or_insert_with(|| json!({}));
+            options["bip_task"] = json!(true);
+            // Only lower the automatic task override, never the person's configured reasoning.
+            if options.get("reasoning").is_some() {
+                options["browser_reasoning"] = json!({"enabled":true, "effort":crate::agents_admin::GLM_THINKING});
+            }
         }
         turn.busy_wait = 0.0; // its own conversation: a route never waits here
         // Browser setup and pricing can take long enough to cross a freeze.
@@ -1516,8 +1542,13 @@ impl Jobs {
             Err(NotRun::Gone) => return Err(refused(HermesError::http(404, ""))),
             Err(why) => return Err(JobError(format!("the agent refused the task ({why})")).into()),
         };
+        if continued {
+            job.insert("used_browser".into(), json!(true));
+        }
         // this run may take its budget less what the earlier runs took (its `before`, set below)
-        let left = task_budget(&self.config.get(), job) - eur_spent(&self.config.get(), job);
+        let config = self.config.get();
+        let spent = eur_spent(&config, job);
+        let left = task_budget(&config, job) - spent;
         if let Some(hub) = &self.hub {
             if continued {
                 // The caller can finish before the task's first model response. Keep Chrome alive meanwhile.
@@ -1525,7 +1556,8 @@ impl Jobs {
                     sub.state.lock().unwrap_or_else(|e| e.into_inner()).used_browser = true;
                 }
             }
-            hub.limit_cost(&agent.name, &run_id, prices_of(&self.config.get(), job), left);
+            let browser = browser_budget(crate::handover::on_offer(), config.jobs.browser_limit_eur, spent);
+            hub.limit_cost(&agent.name, &run_id, prices_of(&config, job), left, browser);
         }
         let now = py::time_time();
         let before = job.get("tokens").cloned().unwrap_or(json!({}));
@@ -1727,7 +1759,10 @@ impl Jobs {
             if !run_id.is_empty() {
                 self.pipeline().follow(agent, Kind::Task, &run_id, &session, None);
                 if let Some(hub) = &self.hub {
-                    hub.limit_cost(&agent.name, &run_id, prices_of(&config, &job), left_for_run(&config, &job));
+                    let prices = prices_of(&config, &job);
+                    let browser = browser_budget(crate::handover::on_offer(), config.jobs.browser_limit_eur,
+                        prices.of_tokens(job.get("before")));
+                    hub.limit_cost(&agent.name, &run_id, prices, left_for_run(&config, &job), browser);
                 }
                 // its chain made again (agent_hops.rs: the chains live in memory)
                 if let Some(link) = chain_of(&job) {
@@ -1814,6 +1849,7 @@ impl Jobs {
                 }
                 Err(_) => {}
             }
+            self.remember_browser(&agent, &run_id, &mut job);
             // its list as it goes (what it found so far, if its limit ends it: `found_so_far`)
             if let Some(steps) = self.run_steps(&agent.name, &run_id) {
                 job.insert("steps".into(), steps);
@@ -1941,6 +1977,7 @@ impl Jobs {
             None if interrupted => "interrupted".to_string(),
             None => String::new(),
         };
+        self.remember_browser(agent, &run_id, job);
         if WAITS.contains(&reason.as_str()) {
             // room, the credit, a move: it goes on by itself (`resume_after_*`)
             job.insert("state".into(), json!("paused"));
@@ -2345,7 +2382,12 @@ tell them in one plain sentence that {} finished it and has its result for them;
             Some(why) => {
                 let mut request =
                     hb::Request::new(agent, from, req_key, &title, hb::stopped_note(&title, why, report, &links));
-                request.fallback = hb::stopped_template(&lang, why, &links);
+                request.template_only = matches!(why, LIMIT_REASON | "loop") && job.get("used_browser") == Some(&Value::Bool(true));
+                request.fallback = if request.template_only {
+                    hb::browser_stop(&lang, &title, why, &links)
+                } else {
+                    hb::stopped_template(&lang, why, &links)
+                };
                 request
             }
         };
@@ -4590,6 +4632,19 @@ mod tests {
 
     /// The hidden limit (1.2, Alex 28/11: no budget shown, a hard one kept): 1 € of the month's credit a task, five
     /// times that at home, never said to the agent.
+    #[test]
+    fn browser_ceiling_is_ten_cents_on_offer_and_counts_previous_runs() {
+        let config = crate::config::Config::with_key("k");
+        let limit = config.jobs.browser_limit_eur;
+        assert_eq!(browser_budget(true, limit, 0.0), Some(0.10));
+        assert!((browser_budget(true, limit, 0.07).unwrap() - 0.03).abs() < 1e-9);
+        assert_eq!(browser_budget(true, limit, 0.10), Some(0.0));
+        assert_eq!(browser_budget(true, 0.0, 0.0), None);
+        assert_eq!(browser_budget(false, 0.125, 0.0), None);
+        assert_eq!(browser_budget(true, 0.25, 0.125), Some(0.125));
+        assert_eq!(browser_budget(true, 0.125, 0.25), Some(0.0));
+    }
+
     #[test]
     fn the_hidden_limit() {
         let mut config = crate::config::Config::with_key("k");

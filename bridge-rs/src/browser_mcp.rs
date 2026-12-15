@@ -1314,6 +1314,17 @@ pub fn own_refusal(response: &Dict) -> bool {
         .and_then(|b| b.get("text"))
         .and_then(Value::as_str)
         .unwrap_or("");
+    own_refusal_text(text)
+}
+
+/// Routing advice, including a truncated preview from the run stream, is not
+/// evidence that a browser gesture failed. Genuine timeouts say "Not done in time:".
+pub(crate) fn browser_guidance(text: &str) -> bool {
+    let text = text.trim_start();
+    text.starts_with("Not done:") || text.starts_with("Not shown:") || own_refusal_text(text)
+}
+
+fn own_refusal_text(text: &str) -> bool {
     [PASSWORD_REFUSED, SCRIPT_PASSWORD_REFUSED, SCRIPT_SENDS_REFUSED, PASSWORD_SHOWN, TERMS_REFUSED, RESCUE_REFUSED,
      CARD_REFUSED, PAYMENT_REFUSED, SCRIPT_CARD_REFUSED, PROVIDER_SCRIPT_REFUSED,
      // the hotfix's (15/11): what a script may do, said to the agent, not a step the page failed
@@ -2602,7 +2613,7 @@ dropdowns including AJAX-dependent country->region, plus optional then_click=\"<
 press_enter=true to submit and return the next page; every field and click is checked by all guards).";
 /// Added to `take_screenshot`'s description (google-speed-wiki, 7/12).
 pub const SHOT_USE_NAVIGATE: &str = "When opening a page with navigate, pass screenshot=true to navigate instead of \
-a separate take_screenshot call.";
+a separate take_screenshot call. Only request screenshots when asked or when the page text is insufficient.";
 
 /// Human-like pacing bounds for compound gestures and typing (sans-perte criterion, Alex 07/12):
 /// a grouped gesture must never look faster than a person — wait for page reaction, pause briefly
@@ -2680,7 +2691,7 @@ pub const SPAWN_RARELY_NEEDED: &str = "Rarely needed: navigate and all other bro
 browser automatically without instance_id.";
 /// Added to `get_page_content`'s description (nav-speed, 2/12).
 pub const READ_AFTER_NAVIGATE: &str = "Navigate, click and typing already return the current page or controls \
-directly. Read again only for more detail or a later update.";
+directly. Read again only for more detail or a later update. Use get_page_links to collect link addresses.";
 /// Added to `navigate`'s description, its `instance_id` no longer required (nav-speed, 2/12).
 pub const NAVIGATE_OPENS: &str = "Without instance_id, your one browser is opened first if need be (no spawn_browser \
 needed before it) and its instance_id comes back in the answer: keep it for the next calls.";
@@ -3003,17 +3014,29 @@ pub fn tame_call(tool: &str, params: &mut Value) -> Vec<String> {
     gone
 }
 
+fn page_links_tool() -> Value {
+    json!({
+        "name": "get_page_links",
+        "description": "Read up to 40 visible links with labels and URLs without private parameters. Use this to share listing links instead of opening each result. No clicks.",
+        "inputSchema": {"type":"object","properties":{"instance_id":{"type":"string"}}},
+        "annotations": {"readOnlyHint":true}
+    })
+}
+
 /// The tool list as the agent reads it: the arguments `tame_call` takes off are not offered (their schema
 /// properties, `required` entries and their lines in the description); typing tools say they never take a password
 /// (`NOT_PASSWORDS`), `type_text` that a drop-down list is `select_option`'s (`LIST_CHOICE`).
 pub fn tame_tool_list(result: &mut Value) {
     let Some(tools) = result.get_mut("tools").and_then(Value::as_array_mut) else { return };
+    if tools.iter().any(|t| t["name"] == "get_page_content") && !tools.iter().any(|t| t["name"] == "get_page_links") {
+        tools.push(page_links_tool());
+    }
     for tool in tools {
         let name = tool.get("name").and_then(Value::as_str).unwrap_or("").to_string();
         // instance_id optional on direct browser tools: the proxy reuses the agent's one browser automatically
         if matches!(
             name.as_str(),
-            "navigate" | "get_page_content" | "click_element" | "type_text" | "select_option" | "take_screenshot"
+            "navigate" | "get_page_content" | "get_page_links" | "click_element" | "type_text" | "select_option" | "take_screenshot"
         ) {
             if let Some(required) =
                 tool.get_mut("inputSchema").and_then(|s| s.get_mut("required")).and_then(Value::as_array_mut)
@@ -4059,7 +4082,7 @@ impl Proxy {
         match tool {
             // execute_script is already V8 read-only, including its guards. Starting the
             // Python server before this direct read used to cost an extra cold launch.
-            "navigate" | "execute_script" => true,
+            "navigate" | "get_page_links" | "execute_script" => true,
             "get_page_content" => {
                 !crate::py::truthy(args.and_then(|a| a.get("include_frames")).unwrap_or(&Value::Null))
             }
@@ -5352,6 +5375,30 @@ impl Proxy {
         Some(response)
     }
 
+    /// The read and its password check share one isolated world. A destroyed context fails closed.
+    async fn page_links(&self, instance: &str) -> Option<Dict> {
+        if self.host_held() {
+            return Some(refused(PERSON_HOLDS));
+        }
+        if instance.is_empty() || !self.conceal_frames(instance).await {
+            return None;
+        }
+        let (mut cdp, _, session, _, ctx) = self.cdp_attach_active(instance).await?;
+        let links = cdp.evaluate(&session, ctx, include_str!("browser_links.js")).await.ok()?;
+        let text = links.as_str()?;
+        let check = shows_password_with(text, &self.secrets_now());
+        let shown = cdp.evaluate(&session, ctx, &check).await.ok()?;
+        if self.host_held() {
+            return Some(refused(PERSON_HOLDS));
+        }
+        match shown {
+            Value::Bool(false) => json!({"jsonrpc":"2.0","result":{"content":[{"type":"text","text":text}]}})
+                .as_object().cloned(),
+            Value::Bool(true) => Some(refused(PASSWORD_SHOWN)),
+            _ => None,
+        }
+    }
+
     /// Direct CDP execution for `get_page_content` (no frames), keeping conceal_frames and unless_shown intact.
     async fn cdp_get_page_content(&self, instance: &str) -> Option<Dict> {
         let (mut cdp, _tab, session, _frame, ctx) = self.cdp_attach_active(instance).await?;
@@ -5652,7 +5699,7 @@ impl Proxy {
             }
             _ => return self.tab_error(&message, "Use a tab name with 1–32 letters, digits, hyphens or underscores."),
         };
-        let read = matches!(tool, "get_page_content" | "take_screenshot" | "execute_script");
+        let read = matches!(tool, "get_page_content" | "get_page_links" | "take_screenshot" | "execute_script");
         let direct = self.cdp_capable(tool, Some(params));
         if let Some(credit) = self.credit_used() {
             let text = crate::credit::browser_refused(&credit, crate::py::time_time(), crate::credit::home_zone());
@@ -6677,6 +6724,10 @@ impl Proxy {
             }
             return Box::pin(self.call_tool_on(tool, params)).await;
         }
+        // No Python implementation of the guarded link reader. Never spawn a second browser for it.
+        if tool == "get_page_links" {
+            return Box::pin(self.call_tool_on(tool, params)).await;
+        }
         let direct_optional = tool == "navigate"
             || (self.devtools_port().is_some()
                 && matches!(
@@ -6830,6 +6881,11 @@ impl Proxy {
                 }
                 return Ok(answer);
             }
+        }
+        if tool == "get_page_links" {
+            let id = self.effective_instance(Some(&args));
+            return Ok(Box::pin(self.page_links(&id)).await
+                .unwrap_or_else(|| refused("Could not read the links safely. Use the page text instead.")));
         }
         if tool == "get_page_content"
             && !instance.is_empty()
@@ -9794,6 +9850,29 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         }
         for url in ["https://shop.example/javascript:void(0)", "https://shop.example/?q=data:x", "about:blank"] {
             assert!(refused_address("navigate", &args(url)).is_none(), "{url}");
+        }
+    }
+
+    #[test]
+    fn listing_links_are_advertised_once_and_read_only() {
+        let mut list = json!({"tools":[{"name":"get_page_content"}]});
+        tame_tool_list(&mut list);
+        tame_tool_list(&mut list);
+        assert_eq!(list["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(list["tools"][1]["name"], "get_page_links");
+        assert_eq!(list["tools"][1]["annotations"]["readOnlyHint"], true);
+    }
+
+    #[tokio::test]
+    async fn listing_links_respect_person_and_card_holds_before_any_page_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = contact_proxy(dir.path(), &[]);
+        for token in [crate::browsers::HOLD_TOKEN, crate::browsers::CARD_HOLD] {
+            let path = dir.path().join(token);
+            std::fs::write(&path, "held").unwrap();
+            let reply = proxy.page_links("bip-cdp").await.expect("refuse before attaching to Chrome");
+            assert_eq!(reply["result"]["content"][0]["text"], PERSON_HOLDS);
+            std::fs::remove_file(path).unwrap();
         }
     }
 
