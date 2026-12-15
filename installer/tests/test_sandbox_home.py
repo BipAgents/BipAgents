@@ -47,10 +47,14 @@ def test_database_in_wal_documents_and_current_workspace_survive(place, tmp_path
         writer.execute("INSERT INTO t VALUES (1)")
         writer.commit()
         assert Path(str(db) + "-wal").stat().st_size
-        paths = set(backup.files(place, stage, {}))
+        sqlite_paths = {}
+        paths = set(backup.files(place, stage, {}, sqlite_paths=sqlite_paths))
         assert {doc, settings_like, old_work, new_work} <= paths
-        staged = stage / "sqlite" / str(db).lstrip("/")
+        staged = backup.sqlite_path(db, stage)
         assert staged in paths and db not in paths
+        assert sqlite_paths == {staged.name: str(db)}
+        info = {"roots": {"hermes": str(hub)}, "sqlite_paths": sqlite_paths}
+        assert list(backup._database_copies(stage / "sqlite", info)) == [(staged, str(db))]
         assert not any(str(p).endswith(("-wal", "-shm")) for p in paths)
         with closing(sqlite3.connect(staged)) as saved:
             assert saved.execute("SELECT x FROM t").fetchall() == [(1,)]

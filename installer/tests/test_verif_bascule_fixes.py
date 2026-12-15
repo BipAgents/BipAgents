@@ -487,12 +487,18 @@ def test_search_migration_preserves_custom_endpoints_and_an_adopted_profile(tmp_
 
 @pytest.mark.parametrize("bridge_ok, encryption_ok", [(False, True), (True, False), (True, True)])
 def test_cloud_search_outage_defers_only_the_switch(tmp_path, monkeypatch, bridge_ok, encryption_ok):
-    from bipinstall import __main__ as cli, cloud, hermes, migrations, shared_images, space, stack, upgrade
+    from bipinstall import __main__ as cli, bridgeconf, cloud, conversations, hermes, migrations
+    from bipinstall import search, shared_images, space, stack, upgrade
 
     config = tmp_path / ".config/bipagents"
     progress = config / "setup-progress.json"
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    for name in ("BIPAGENTS_KEEP_HERMES", "BIPAGENTS_LAB_REFONTE", "BIPAGENTS_RUST_AGENT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(conversations.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(migrations, "STATE", tmp_path / "migrations.json")
+    monkeypatch.setattr(migrations, "_release_cap_key", lambda: "test")
     monkeypatch.setattr(cli, "PROGRESS", None)
     monkeypatch.setattr(cloud, "read", lambda _: cloud.CloudSetup(pair="a" * 43, keys={"test": True}))
     monkeypatch.setattr(cloud, "public_address", lambda: "198.51.100.1")
@@ -501,13 +507,14 @@ def test_cloud_search_outage_defers_only_the_switch(tmp_path, monkeypatch, bridg
     monkeypatch.setattr(cli, "wait_for", lambda *_: bridge_ok)
     for module, methods in ((cli, ["gateway_service", "compress_memory", "tidy"]),
                             (hermes, ["install", "apply_patches", "setup_hub"]),
-                            (migrations, ["mark", "sandboxes_at_gateway_start", "installs_off_at_gateway"]),
+                            (migrations, ["sandboxes_at_gateway_start", "installs_off_at_gateway"]),
                             (shared_images, ["use_shared"]), (upgrade, ["install_command"])):
         for method in methods:
             monkeypatch.setattr(module, method, lambda *a, **kw: None)
 
     def finish(inst, machine, runner, args, steps, total, sandbox):
         assert total == 5
+        inst.bridge_config.write_text(stack.bridge_toml(inst))
         return cli.checks_and_end(inst, runner, args, iter([total]), total, False,
                                   search_ok=False, search_error="offline")
 
@@ -515,17 +522,33 @@ def test_cloud_search_outage_defers_only_the_switch(tmp_path, monkeypatch, bridg
         assert not json.loads(progress.read_text())["done"]
         return 0 if encryption_ok else 1
 
-    def pending(*args, **kwargs):
+    checks = []
+
+    def offline(*args, **kwargs):
         assert bridge_ok and encryption_ok and not json.loads(progress.read_text())["done"]
-        return ["search pending"]
+        checks.append("search")
+        return {"status": "shared_system_unhealthy", "message": "offline"}
+
+    def conversations_cli(runner, home, path, action):
+        assert action == "status" and path == config / "bridge.toml"
+        assert not json.loads(progress.read_text())["done"]
+        assert str((home / migrations.UPDATE_LOCK_PATH).resolve()) in migrations._HELD_LOCKS
+        checks.append(action)
+        return json.dumps({"state": "inactive", "generation": 0, "dirty": False})
 
     monkeypatch.setattr(cli, "finish", finish)
     monkeypatch.setattr(space, "encrypt", encrypt)
-    monkeypatch.setattr(migrations, "run", pending)
+    monkeypatch.setattr(search, "ensure_local_search", offline)
+    monkeypatch.setattr(conversations, "_command", conversations_cli)
     args = SimpleNamespace(cloud="cloud.json", languages="fr", ports=None, push_service=None, dry_run=False)
     machine = SimpleNamespace(cloud="test", memory_gib=4)
     status = cli.cloud_install(args, hermes.Runner(), machine)
     ready = bridge_ok and encryption_ok
     assert (status == 0) == ready
+    assert checks == (["search", "status"] if ready else [])
+    if ready:
+        assert migrations.pending() == [migrations.RUST_AGENT]
+        assert migrations._read_rust_switch_state(tmp_path)["phase"] == "search"
+        assert not bridgeconf.rust_agent_enabled(config / "bridge.toml")
     assert json.loads(progress.read_text())["done"] == ready
     assert json.loads((config / "setup.json").read_text())["pair"] == "a" * 43

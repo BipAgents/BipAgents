@@ -208,7 +208,10 @@ def activate_if_managed(runner, home: Path, config: Path, *, upgrading=False) ->
     # A failed switch can leave Hermes serving this wave. Do not mask an
     # incomplete rollback, contradictory journals or an unreadable database.
     phase = switch.get("phase")
-    if (upgrading and switch.get("state") == "failed" and phase in ("search", "backup", "verify")
+    # An offer place can pair on Hermes while the server provisions search.
+    # The pending engine migration will run again on the next update.
+    if (switch.get("state") == "failed" and phase in ("search", "backup", "verify")
+            and (upgrading or (phase == "search" and migrations.is_place(home)))
             and (phase != "verify" or switch.get("rolled_back") is True)
             and doc.get("hermes", {}).get("rust_agent", False) is False
             and migrations.RUST_AGENT not in migrations.done()
