@@ -4,6 +4,7 @@ pub mod settings;
 pub mod shape;
 mod trip;
 mod values;
+mod watch;
 
 // Group experiments have no production transport or scheduler.
 #[cfg(test)]
@@ -53,6 +54,9 @@ struct Page {
     results: bool,
     #[serde(default)]
     empty: bool,
+    #[serde(default)]
+    redirected: bool,
+    meaning: Option<Value>,
     codes: Option<[String; 2]>,
     declared: Option<(String, String)>,
 }
@@ -61,24 +65,56 @@ pub struct Memory {
     folder: PathBuf,
     catalog: catalog::Catalog,
     // Source and suggested shape, never the filled URL.
+    expected: Option<trip::Expected>,
+    rejected: bool,
     offered: Option<(String, String, String)>,
 }
 
 impl Memory {
     pub fn new(folder: PathBuf) -> Self {
-        Self { catalog: catalog::Catalog::load(&folder), folder, offered: None }
+        Self { catalog: catalog::Catalog::load(&folder), folder, rejected: false, offered: None, expected: None }
     }
 
     /// Avoid the extra reads entirely outside the signed host set. Recheck the live host
     /// inside the isolated world before reading the DOM, including after a redirect.
     pub fn probe_script(&mut self, host: &str, guard: &str) -> Option<String> {
+        self.probe_navigation(host, guard, None)
+    }
+
+    pub fn probe_navigation(&mut self, host: &str, guard: &str, request: Option<&str>) -> Option<String> {
         if !self.catalog.approved(&self.folder, host) {
             self.offered = None;
             return None;
         }
         // A form submission can move to the signed results host before the
         // next explicit navigate. Never inspect a third origin after a redirect.
-        let other = self.catalog.lookup(&self.folder, host).map(|(target, _)| target.to_owned());
+        let mut other = self.catalog.lookup(&self.folder, host).map(|(target, _)| target.to_owned());
+        let mut following = false;
+        if let Some((source, target, route)) = &self.offered {
+            if let Some(raw) = request {
+                following = target == host
+                    && url::Url::parse(raw).is_ok_and(|url| {
+                        let mut keys = url.query_pairs().map(|(k, _)| k.into_owned()).collect::<Vec<_>>();
+                        keys.sort();
+                        let mut words = route.split(' ');
+                        url.scheme() == "https"
+                            && url.host_str() == Some(host)
+                            && words.next() == Some(url.path())
+                            && keys
+                                .iter()
+                                .map(String::as_str)
+                                .eq(words.map(|w| w.split(':').next().unwrap_or_default()))
+                            && self.expected.as_ref().is_none_or(|e| digest(url.as_str()) == e.url_hash)
+                    });
+                if following && source != target && self.catalog.approved(&self.folder, source) {
+                    other = Some(source.clone());
+                }
+                if !following {
+                    self.offered = None;
+                    self.expected = None;
+                }
+            }
+        }
         let expected = serde_json::to_string(host).ok()?;
         let mut allowed = format!("location.hostname==={expected}?{}", self.probe_for(host)?);
         if let Some(target) = other.filter(|target| target != host) {
@@ -87,14 +123,15 @@ impl Memory {
         }
         Some(format!(
             "(() => {{ const check=JSON.parse({guard}); const config={allowed}:null; \
-             if (config) {{ const [signedDateFields,signedPair]=config; check.siteMemory=({}); }} \
+             if (config) {{ const [signedDateFields,signedPair,expectedTrip]=config; const following={following}; const meaning=({}); check.siteMemory=({}); }} \
              else {{ check.siteMemory=null; }} return JSON.stringify(check); }})()",
-            include_str!("site_memory/probe.js")
+            include_str!("site_memory/meaning.js"),include_str!("site_memory/probe.js")
         ))
     }
 
     fn probe_for(&self, host: &str) -> Option<String> {
-        serde_json::to_string(&(self.catalog.scope(host).dates(), self.catalog.pair(host))).ok()
+        let check = self.offered.as_ref().filter(|(_, t, _)| t == host).and(self.expected.as_ref()).map(|e| &e.check);
+        serde_json::to_string(&(self.catalog.scope(host).dates(), self.catalog.pair(host), check)).ok()
     }
 
     fn file(&self, host: &str) -> PathBuf {
@@ -160,10 +197,22 @@ impl Memory {
             self.offered = None;
             return None;
         };
+        if navigate {
+            self.rejected = false;
+        }
+        if self.rejected {
+            return None;
+        }
         let host = &page.host;
         host_root(host)?;
         if !self.catalog.approved(&self.folder, host) {
             self.offered = None;
+            return None;
+        }
+        if page.redirected && page.path == "/" && page.keys.is_empty() && page.status == 200 {
+            if let Some((source, target, route)) = self.offered.take().filter(|(s, t, _)| s == host || t == host) {
+                let _ = self.update(&source, &target, &route, false, None);
+            }
             return None;
         }
         if let Some(route) = self.catalog.scope(host).shape(&page.path, page.keys.iter().map(String::as_str)) {
@@ -173,6 +222,29 @@ impl Memory {
             if self.offered.is_some() && attempted.is_none() {
                 return None;
             }
+            let state = page.meaning.as_ref().and_then(|v| v["state"].as_str());
+            if let Some((source, target, route)) = attempted.as_ref() {
+                if page.status == 200 && state == Some("wrong-city") {
+                    let index = page.meaning.as_ref()?.get("index")?.as_u64()? as usize;
+                    let code = self.expected.as_ref()?.codes.get(index)?.clone();
+                    self.offered = None;
+                    self.rejected = true;
+                    let _ = self.update(target, target, &format!("code {code}"), false, None);
+                    return None;
+                }
+                if matches!(page.status, 400 | 404 | 410 | 422)
+                    || (page.status == 200
+                        && (page.empty || matches!(state, Some("wrong-day" | "wrong-count" | "wrong-route"))))
+                {
+                    self.offered = None;
+                    self.rejected = true;
+                    let _ = self.update(source, target, route, false, None);
+                    return None;
+                }
+            }
+            if state.is_some_and(|s| s != "ok") {
+                return None;
+            }
             if self.catalog.has_dictionary() && page.guest && page.status == 200 && page.results && !page.empty {
                 self.offered = None;
                 let codes = page.codes.as_ref().filter(|_| self.catalog.value_route(host) == Some(&route));
@@ -180,14 +252,6 @@ impl Memory {
                 if let Some((source, _, _)) = attempted.filter(|(source, _, _)| source != host) {
                     // A working cross-host catalog hint clears any previous miss.
                     let _ = self.reset_miss(&source, host, &route);
-                }
-            } else if page.empty {
-                // A valid search with no stock says nothing about the route's health.
-                self.offered = None;
-            } else if matches!(page.status, 400 | 404 | 410 | 422) {
-                if let Some((source, target, route)) = attempted {
-                    self.offered = None;
-                    let _ = self.update(&source, &target, &route, false, None);
                 }
             }
             return None;
@@ -210,13 +274,28 @@ impl Memory {
             }
             Some((host.clone(), route))
         })?;
+        if !self.catalog.allowed("route", &target, &route) {
+            return None;
+        }
+        self.expected = None;
         let scope = self.catalog.scope(&target);
-        let line = scope.hint(&target, &route).or_else(|| {
-            if self.catalog.value_route(&target) != Some(&route) {
-                return None;
-            }
-            self.catalog.table(&target)?.hint(&target, scope, &route, &self.local(&target), trip?)
-        })?;
+        let line =
+            if let Some(line) = scope.hint(&target, &route) {
+                line
+            } else {
+                if self.catalog.value_route(&target) != Some(&route) {
+                    return None;
+                }
+                let local = self.local(&target);
+                let (line, expected) = self.catalog.table(&target)?.hint(&target, scope, &route, &local, trip?)?;
+                if expected.codes.iter().any(|fp| {
+                    local.blocked(&target, &format!("code {fp}")) || !self.catalog.allowed("code", &target, fp)
+                }) {
+                    return None;
+                }
+                self.expected = Some(expected);
+                line
+            };
         self.offered = Some((host.clone(), target, route));
         Some(line)
     }

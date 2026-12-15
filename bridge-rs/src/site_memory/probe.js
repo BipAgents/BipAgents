@@ -1,11 +1,13 @@
 // Runs inside the existing, isolated page check.
 (() => {
   try {
+    const ready = document.readyState;
     if (location.protocol !== 'https:' || location.port || location.hash ||
-        location.username || location.password || document.readyState === 'loading') return null;
+        location.username || location.password || ready === 'loading') return null;
     const nav = performance.getEntriesByType('navigation')[0];
     const status = nav && nav.responseStatus;
     const body = document.body.innerText;
+    if (/verify (?:that )?you are (?:a )?human|just a moment\W|checking your browser|captcha challenge|vérifiez que vous êtes humain/i.test(body)) return null;
     const privatePage = document.querySelector('input[type=password],input[autocomplete^="cc-"],input[autocomplete="one-time-code"],[href*="logout" i],[href*="signout" i],[data-authenticated=true]') ||
       /sign out|log out|logout|déconnexion|déconnecter|abmelden|cerrar sesión|my orders|mes commandes|payment method|moyen de paiement/i.test(body);
     // Existing hints are safe on a signed-in home page. Never learn from that page.
@@ -14,7 +16,7 @@
     const guest = !restricted && [...document.querySelectorAll('a,button,[role=button]')].some(e =>
       e.getClientRects().length && /^(log in|login|sign in|se connecter|connexion|anmelden|iniciar sesión)$/i.test(e.innerText.trim()));
     if (home) {
-      const page = {guest, host:location.hostname, path:'/', keys:[], status};
+      const page = {guest, host:location.hostname, path:'/', keys:[], status, redirected:following};
       if (!guest || status !== 200) return page;
       // Only a single search field, no fixed parameters, no remote descriptor.
       function route(address, name) {
@@ -49,7 +51,7 @@
       }
       return page;
     }
-    if (!guest && ![400,404,410,422].includes(status)) return null;
+    if (!guest && (restricted || !(expectedTrip || following)) && ![400,404,410,422].includes(status)) return null;
     const keys = [...new URLSearchParams(location.search)].map(([key, value]) => {
       if (!/^[a-zA-Z_]{1,32}$/.test(key)) return null;
       if (!signedDateFields.includes(key)) return key;
@@ -72,6 +74,12 @@
     const listed = Array.from(results).filter(el => el.getClientRects().length && el.querySelector('a[href],button')).length;
     page.results = !page.empty && listed >= 2 &&
       /\b(results?|résultats?|ergebnisse|resultados)\b|[€£$]\s*\d|\d\s*[€£$]/i.test(text);
+    // A single visible offer can prove a trip without relaxing the learning gate.
+    const priced = expectedTrip && !page.empty && /[€£$]\s*\d|\d\s*[€£$]/.test(text);
+    if (!page.results && !priced && ready === 'complete' &&
+        !document.querySelector('[aria-busy=true],progress,[role=progressbar]') &&
+        !/loading|chargement|please wait|veuillez patienter/i.test(text)) page.empty = true;
+    if (expectedTrip && (page.results || priced)) page.meaning = meaning(expectedTrip);
     if (page.results && guest && signedPair && location.pathname === signedPair[0]) {
       const params = new URLSearchParams(location.search);
       const ids = signedPair.slice(1,3).map(key => params.getAll(key));

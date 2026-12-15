@@ -6916,7 +6916,8 @@ impl Proxy {
         let extra =
             self.site_memory.as_ref().filter(|_| observation.is_some() && !instance.is_empty()).and_then(|memory| {
                 let guard = check_probe_script(Acted::Nothing);
-                let script = memory.lock().unwrap_or_else(|e| e.into_inner()).probe_script(host, &guard)?;
+                let request = observation.filter(|_| tool == "navigate").and_then(|args| args["url"].as_str());
+                let script = memory.lock().unwrap_or_else(|e| e.into_inner()).probe_navigation(host, &guard, request)?;
                 Some((memory, script, guard))
             });
         let looked = if instance.is_empty() {

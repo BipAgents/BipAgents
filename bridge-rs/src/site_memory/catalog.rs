@@ -1,10 +1,11 @@
 //! One fixed HTTPS resource per installation. Signature covers magic, sequence and gzip bytes.
 use super::shape::{self, host_root, Vocabulary};
-use super::values::Table;
+use super::{values::Table, watch};
 use crate::profile_files;
 use flate2::read::GzDecoder;
 use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -15,10 +16,12 @@ use std::{
 
 const MAX_BYTES: usize = 1_000_000;
 const MAX_TEXT: u64 = 4_000_000;
+const REVOCATIONS: &str = "revocations.v1";
+const INITIAL: &[u8] = include_bytes!("../../assets/site-revocations.v1");
 const BUNDLE: &str = "catalog.v1";
 // This pin authenticates the bundled, offline bench snapshot only. It never authorizes a network update.
 const SEED: &[u8] = include_bytes!("../../assets/site-memory.v1");
-const SEED_PIN: &str = "d43c7792744f1549d95e0dd981ae15b8e670108e3689afbc75a78cf820689f62";
+const SEED_PIN: &str = "9322ae01bf5e8dfa4eb2b6cf29af4282f2790b3ed3f9d62fecac5b6cde9bf4a4";
 
 #[derive(Deserialize)]
 struct Feed {
@@ -31,6 +34,7 @@ fn settings(dir: &Path) -> Option<Feed> {
 
 #[derive(Default)]
 struct Index {
+    authority: watch::Authority,
     vocabulary: bool,
     words: Vocabulary,
     approved: HashSet<String>,
@@ -125,26 +129,74 @@ fn verified(bytes: &[u8], pin: &str) -> Option<(u64, Index)> {
     if text.len() as u64 > MAX_TEXT {
         return None;
     }
-    Some((version, parse(&text)?))
+    let mut index = parse(&text)?;
+    let mut grants = text.lines().filter_map(|s| s.strip_prefix('^'));
+    let fields = grants.next()?.split_ascii_whitespace().collect::<Vec<_>>();
+    let [key, issued, checksum] = fields.as_slice() else { return None };
+    let key: watch::Id = hex::decode(key).ok()?.try_into().ok()?;
+    if grants.next().is_some() || key.as_slice() == hex::decode(pin).ok()? || hex::decode(checksum).ok()?.len() != 32 {
+        return None;
+    }
+    let mut authority = watch::Authority {
+        version,
+        key,
+        issued: issued.parse().ok()?,
+        hash: Sha256::digest(bytes).into(),
+        ..Default::default()
+    };
+    for (target, route) in index.routes.values() {
+        authority.known.insert(watch::id("route", target, route));
+    }
+    for (target, table) in &index.tables {
+        authority.known.extend(table.codes.keys().map(|fp| watch::id("code", target, fp)));
+    }
+    index.authority = authority;
+    Some((version, index))
 }
 
-fn modified(dir: &Path) -> Option<SystemTime> {
-    fs::metadata(dir.join(BUNDLE)).ok()?.modified().ok()
+fn now() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+fn modified(dir: &Path) -> [Option<SystemTime>; 3] {
+    [BUNDLE, REVOCATIONS, "feed.json"].map(|name| fs::metadata(dir.join(name)).ok()?.modified().ok())
 }
 
 pub(super) struct Catalog {
-    seen: Option<SystemTime>,
+    seen: [Option<SystemTime>; 3],
     index: Index,
+    manifest: watch::Manifest,
 }
 impl Catalog {
     pub fn load(dir: &Path) -> Self {
         let seen = modified(dir);
-        let index = settings(dir)
-            .and_then(|feed| verified(&fs::read(dir.join(BUNDLE)).ok()?, &feed.public_key))
-            .or_else(|| verified(SEED, SEED_PIN))
-            .map(|(_, i)| i)
-            .unwrap_or_default();
-        Self { seen, index }
+        let seed = seen[2].is_none();
+        let index = if seed {
+            verified(SEED, SEED_PIN)
+        } else {
+            settings(dir).and_then(|feed| verified(&fs::read(dir.join(BUNDLE)).ok()?, &feed.public_key))
+        }
+        .map(|(_, i)| i)
+        .unwrap_or_default();
+        // Keep the high-water mark across a backwards local clock jump. A
+        // future stamp cannot be installed or used for hints.
+        let mut manifest = watch::Manifest::default();
+        if seed {
+            manifest = index.authority.verify(INITIAL, u64::MAX).unwrap_or_default();
+        }
+        if let Ok(bytes) = fs::read(dir.join(REVOCATIONS)) {
+            if let Ok(new) = index.authority.verify(&bytes, u64::MAX) {
+                if new.extends(&manifest) {
+                    manifest = new;
+                }
+            }
+        }
+        Self { seen, index, manifest }
+    }
+    pub fn allowed(&self, kind: &str, target: &str, item: &str) -> bool {
+        let id = watch::id(kind, target, item);
+        !self.index.authority.known.contains(&id)
+            || (self.manifest.fresh(now()) && !self.manifest.revoked.contains(&id))
     }
     pub fn scope(&self, host: &str) -> &shape::Scope {
         self.index.words.scope(host)
@@ -160,6 +212,7 @@ impl Catalog {
         Some([path, fields["fromId"], fields["toId"], date])
     }
     pub fn table(&self, host: &str) -> Option<&Table> {
+        self.manifest.fresh(now()).then_some(())?;
         self.index.tables.get(host)
     }
     pub fn has_dictionary(&self) -> bool {
@@ -183,12 +236,17 @@ impl Catalog {
         if !self.approved(dir, host) {
             return None;
         }
-        self.index.routes.get(host).map(|(target, route)| (target.as_str(), route.as_str()))
+        self.index
+            .routes
+            .get(host)
+            .filter(|(target, route)| self.allowed("route", target, route))
+            .map(|(target, route)| (target.as_str(), route.as_str()))
     }
 }
 
 pub fn install(dir: &Path, bytes: &[u8], pin: &str) -> anyhow::Result<bool> {
-    let (version, _) = verified(bytes, pin).ok_or_else(|| anyhow::anyhow!("invalid site catalog"))?;
+    let (version, index) = verified(bytes, pin).ok_or_else(|| anyhow::anyhow!("invalid site catalog"))?;
+    anyhow::ensure!(index.authority.issued <= now(), "future publication");
     fs::create_dir_all(dir)?;
     let _lock = profile_files::lock(dir)?;
     let path = dir.join(BUNDLE);
@@ -199,19 +257,40 @@ pub fn install(dir: &Path, bytes: &[u8], pin: &str) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+pub fn install_manifest(dir: &Path, bytes: &[u8]) -> anyhow::Result<bool> {
+    fs::create_dir_all(dir)?;
+    let _lock = profile_files::lock(dir)?;
+    let catalog = Catalog::load(dir);
+    let next = catalog.index.authority.verify(bytes, now())?;
+    if !next.extends(&catalog.manifest) {
+        return Ok(false);
+    }
+    profile_files::write_atomic_with(&dir.join(REVOCATIONS), bytes, 0o600)?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(true)
+}
+
+async fn get(client: &reqwest::Client, url: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
+    let mut response = client.get(url).send().await?.error_for_status()?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(bytes.len() + chunk.len() <= limit, "oversized catalog resource");
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 async fn refresh(dir: &Path, feed: &Feed) -> anyhow::Result<()> {
     let client = reqwest::Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()?;
-    let mut response = client.get(&feed.url).send().await?.error_for_status()?;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        anyhow::ensure!(bytes.len() + chunk.len() <= MAX_BYTES, "oversized catalog");
-        bytes.extend_from_slice(&chunk);
-    }
-    install(dir, &bytes, &feed.public_key)?;
+    let url = format!("{}/revocations", feed.url.trim_end_matches('/'));
+    let (a, b) = tokio::join!(get(&client, &feed.url, MAX_BYTES), get(&client, &url, watch::MAX));
+    let installed = a.and_then(|bytes| install(dir, &bytes, &feed.public_key));
+    install_manifest(dir, &b?)?;
+    installed?;
     Ok(())
 }
 
@@ -221,7 +300,7 @@ pub async fn sync(dir: PathBuf) {
         if refresh(&dir, &feed).await.is_err() {
             tracing::warn!("site catalog unavailable, keeping previous version")
         }
-        tokio::time::sleep(Duration::from_secs(86400)).await;
+        tokio::time::sleep(Duration::from_secs(12 * 3600)).await;
     }
 }
 
@@ -234,7 +313,14 @@ mod tests {
         let pin = SEED_PIN;
         let bytes = SEED;
         let (version, index) = verified(bytes, pin).unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
+        let first = index.authority.verify(INITIAL, u64::MAX).unwrap();
+        assert!(first.revoked.is_empty());
+        // The separate Python signer withdrew one route and one public code.
+        let sample = hex::decode("5810e88b5842db411f2946e9e60b9966ce9ec8fb9adf491a0e93f53203c9980edb2c97f7f93aedd8d30f5192267d2b9e992a7268a234210db790eaea673fb70a42535231000000000000000714002ebc2f86b0e85cea30fbbd84b678799d329debed6b6352b2cf09a14c1bed000000006b21367a9fff973fdf35e70c3457dc93bb864bb57940ee0d6ca2d212f2b15f45d9a0190fd45989e7cf39145b38e2839d1f87fce3c3213423714b22cf10dd95830beb274e").unwrap();
+        let revoked = index.authority.verify(&sample, u64::MAX).unwrap();
+        assert!(revoked.extends(&first));
+        assert_eq!(revoked.revoked.len(), 2);
         assert!(index.vocabulary);
         assert_eq!(index.routes.len(), include_str!("../../assets/site-memory.txt").lines().count());
         for line in include_str!("../../assets/site-memory.txt").lines() {
