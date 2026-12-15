@@ -2611,10 +2611,12 @@ pub(crate) fn parse_date_parts(raw: &str) -> Option<(Option<u32>, Option<u32>, u
         return Some((Some(nums[2]), Some(nums[1]), nums[0]));
     }
     // DD/MM or DD.MM (numeric only)
-    if nums.len() == 2 && s.chars().all(|c| c.is_ascii_digit() || matches!(c, '/' | '.' | '-')) {
-        if (1..=31).contains(&nums[0]) && (1..=12).contains(&nums[1]) {
-            return Some((None, Some(nums[1]), nums[0]));
-        }
+    if nums.len() == 2
+        && s.chars().all(|c| c.is_ascii_digit() || matches!(c, '/' | '.' | '-'))
+        && (1..=31).contains(&nums[0])
+        && (1..=12).contains(&nums[1])
+    {
+        return Some((None, Some(nums[1]), nums[0]));
     }
     // Natural text with day + optional month name + optional year (e.g., "17 décembre 2026", "Dec 17")
     let low = s.to_lowercase();
@@ -7734,7 +7736,7 @@ impl Proxy {
         if after_url.starts_with("http") {
             *self.last_url.lock().unwrap_or_else(|e| e.into_inner()) = after_url.clone();
         }
-        if let Some(tree) = slot.cdp.call("Page.getFrameTree", json!({}), Some(&session)).await.ok() {
+        if let Ok(tree) = slot.cdp.call("Page.getFrameTree", json!({}), Some(&session)).await {
             let _ = self.conceal_on_cdp(&mut slot, Some(&tree)).await;
             if let Some(b) = &before {
                 if let Ok(Value::String(raw_after)) =
@@ -11330,5 +11332,48 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         assert!(!proxy.handing.load(Ordering::SeqCst), "handing left on");
         assert!(!dir.path().join(HAND_WAIT_FILE).exists(), "the wait's marker left");
         assert!(dir.path().join(CHECK_STOPPED_FILE).exists(), "the Boîte not told the agent stopped waiting");
+    }
+
+    #[test]
+    fn parse_date_parts_handles_iso_dmy_localized_and_day() {
+        assert_eq!(parse_date_parts("2026-12-17"), Some((Some(2026), Some(12), 17)));
+        assert_eq!(parse_date_parts("17/12/2026"), Some((Some(2026), Some(12), 17)));
+        assert_eq!(parse_date_parts("17.12.2026"), Some((Some(2026), Some(12), 17)));
+        assert_eq!(parse_date_parts("17/12"), Some((None, Some(12), 17)));
+        assert_eq!(parse_date_parts("17 décembre 2026"), Some((Some(2026), Some(12), 17)));
+        assert_eq!(parse_date_parts("Dec 17"), Some((None, Some(12), 17)));
+        assert_eq!(parse_date_parts("5 février"), Some((None, Some(2), 5)));
+        assert_eq!(parse_date_parts("17"), Some((None, None, 17)));
+        assert_eq!(parse_date_parts(""), None);
+        assert_eq!(parse_date_parts("invalid"), None);
+    }
+
+    #[test]
+    fn cdp_key_spec_and_modifiers_map_common_keys() {
+        assert_eq!(cdp_modifiers(Some(&json!(["Control", "Shift"]))), 10);
+        assert_eq!(cdp_modifiers(Some(&json!("Alt+Meta"))), 5);
+        assert_eq!(cdp_key_spec("Enter", 0), ("Enter", "Enter", 13, Some("\r")));
+        assert_eq!(cdp_key_spec("Escape", 0), ("Escape", "Escape", 27, None));
+        assert_eq!(cdp_key_spec(" ", 0), (" ", "Space", 32, Some(" ")));
+        assert_eq!(cdp_key_spec("a", 0), ("a", "", 65, Some("a")));
+        assert_eq!(cdp_key_spec("a", 2), ("a", "", 65, None));
+    }
+
+    #[test]
+    fn actions_schema_supports_rich_verbs_on_type_text_and_click_element() {
+        let mut list = json!({"tools": [
+            {"name": "click_element", "description": "Click.", "inputSchema": {"type": "object", "properties": {"selector": {"type": "string"}}, "required": ["selector"]}},
+            {"name": "type_text", "description": "Type.", "inputSchema": {"type": "object", "properties": {"selector": {"type": "string"}, "text": {"type": "string"}}, "required": ["selector", "text"]}}
+        ]});
+        tame_tool_list(&mut list);
+        for idx in [0, 1] {
+            let verbs = list["tools"][idx]["inputSchema"]["properties"]["actions"]["items"]["properties"]["action"]["enum"]
+                .as_array()
+                .expect("actions enum");
+            let names: Vec<&str> = verbs.iter().filter_map(Value::as_str).collect();
+            for expected in ["click", "type", "select", "pick", "date", "press", "wait_text"] {
+                assert!(names.contains(&expected), "missing {expected} on tool {idx}");
+            }
+        }
     }
 }

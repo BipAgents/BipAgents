@@ -333,7 +333,13 @@ pub(super) fn resolve_for_turn(
     } else {
         for name in by_name.keys() {
             let browsing_direct = browsing
-                && matches!(name.as_str(), "mcp__stealth__execute_script" | "mcp__stealth__take_screenshot");
+                && matches!(
+                    name.as_str(),
+                    "mcp__stealth__execute_script"
+                        | "mcp__stealth__take_screenshot"
+                        | "mcp__stealth__press_key"
+                        | "mcp__stealth__scroll_page"
+                );
             if (!browsing_direct && is_deferred(name, &profile.defer_rules))
                 || (browsing && !crate::tool_diet::direct_while_browsing(name))
             {
