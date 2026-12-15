@@ -2798,7 +2798,7 @@ pub fn readable_text(answer: &Value, start: usize, limit: usize) -> Option<Strin
     }
     let end = start + text.encode_utf16().count(); // JavaScript counts UTF-16 units
     if total > end && limit < READABLE_CHARS {
-        out.push_str("\n[More available with get_page_content.]");
+        out.push_str("\n[Summary clipped; use controls below to act, call get_page_content only if details are missing.]");
     } else if total > end {
         out.push_str(&format!(
             "\n\n[{} more characters of this page. To read on, run execute_script with: {} — or only the part around \
@@ -6885,7 +6885,7 @@ impl Proxy {
         let children = if tool == "click_element" { self.child_pages().await } else { None };
         let mut answer = Box::pin(self.call_single(tool, params)).await?;
         let missed = answer.get("result").is_some_and(|r| r["content"][0]["text"] == MISSED_CONTROL);
-        let report_controls = (action || tool == "navigate") && (report || missed);
+        let report_controls = (action || tool == "navigate" || tool == "get_page_content") && (report || missed);
         if (inspect || tool == "navigate" && self.devtools_port().is_some())
             && !self.host_held()
             && !self.in_flight_cancelled()

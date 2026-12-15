@@ -332,7 +332,11 @@ pub(super) fn resolve_for_turn(
         direct_names.extend(by_name.keys().cloned());
     } else {
         for name in by_name.keys() {
-            if is_deferred(name, &profile.defer_rules) || (browsing && !crate::tool_diet::direct_while_browsing(name)) {
+            let browsing_direct = browsing
+                && matches!(name.as_str(), "mcp__stealth__execute_script" | "mcp__stealth__take_screenshot");
+            if (!browsing_direct && is_deferred(name, &profile.defer_rules))
+                || (browsing && !crate::tool_diet::direct_while_browsing(name))
+            {
                 deferred_names.insert(name.clone());
             } else {
                 direct_names.push(name.clone());
