@@ -2644,20 +2644,21 @@ pub const NAVIGATE_COMPOUND: &str = "IMPORTANT — combine steps in one call: if
 of this page, pass screenshot=true; if the user also asks to click a named link or button on this page, pass \
 then_click=\"<visible text>\" (runs after the screenshot and returns both pages' readable text in this single call).";
 /// Added to `click_element`'s description (google-speed-wiki, 7/12): returns page text on navigation.
-pub const CLICK_GIVES_TEXT: &str = "Returns current controls and a short summary on navigation. Skip get_page_content after it. Pass text_match to click a visible link or \
-button directly by its visible text, then_click=[\"<next button>\"] to chain a radio/option and its submit button in \
-ONE call (e.g. Guest Checkout then Continue), and screenshot=true if you also need a screenshot. When opening a page \
-with navigate and you already know the link/button text to click, pass then_click to navigate instead.";
+pub const CLICK_GIVES_TEXT: &str = "Returns current controls and a short summary on navigation. Skip get_page_content after it. \
+To run a multi-step form or search in ONE call, pass actions=[{\"action\":\"pick\",\"selector\":\"#from\",\"text\":\"...\"},\
+{\"action\":\"date\",\"selector\":\"#date\",\"text\":\"YYYY-MM-DD\"},{\"action\":\"click\",\"text_match\":\"...\"}] \
+(verbs: click, type, select, pick, date, press, wait_text; every step is guarded and stops on failure or navigation). \
+For a single click pass selector or text_match, optional then_click=[\"<next>\"], or screenshot=true.";
 /// Added to `select_option`'s description when batch `fields` is advertised (google-speed-wiki, 7/12).
 pub const SELECT_BATCH_HINT: &str = "To pick multiple dropdowns (e.g. colour + size) and click a button (e.g. Add to \
 Cart) in ONE call, pass fields=[{\"selector\":\"#id1\",\"select\":\"Blue\"},{\"selector\":\"#id2\",\"select\":\"M\"}] \
 and optional then_click=\"Add to Cart\" (returns the next page text; every step is checked by all guards).";
 /// Added to `type_text`'s description when batch `fields` is advertised (google-speed-wiki, 7/12).
 pub const TYPE_BATCH_HINT: &str =
-    "Returns current controls. To fill a form in ONE call, pass fields=[{\"selector\":\"#id\",\"text\":\"...\"}, \
-{\"selector\":\"#country\",\"select\":\"France\"}, {\"selector\":\"#region\",\"select\":\"Paris\"}] (supports inputs, \
-dropdowns including AJAX-dependent country->region, plus optional then_click=\"<button text or selector>\" or \
-press_enter=true to submit and return the next page; every field and click is checked by all guards).";
+    "Returns current controls. To complete a search or multi-step form in ONE call, pass actions=[{\"action\":\"pick\",\"selector\":\"#id\",\"text\":\"...\"},\
+{\"action\":\"date\",\"selector\":\"#date\",\"text\":\"YYYY-MM-DD\"},{\"action\":\"click\",\"text_match\":\"...\"}] \
+(verbs: pick, date, click, type, select, press, wait_text). For independent plain inputs pass fields=[{\"selector\":\"#id\",\"text\":\"...\"},\
+{\"selector\":\"#country\",\"select\":\"France\"}] plus optional then_click or press_enter=true; every step is checked by all guards.";
 /// Added to `take_screenshot`'s description (google-speed-wiki, 7/12).
 pub const SHOT_USE_NAVIGATE: &str = "When opening a page with navigate, pass screenshot=true to navigate instead of \
 a separate take_screenshot call.";
@@ -4142,6 +4143,7 @@ impl Proxy {
     /// Probe all open tabs concurrently in pipelined CDP batches to find the unique visible foreground tab.
     /// Returns `(tab_id, session_id, frame_id, loader_id, guard_ctx)` for the winner and detaches non-winning
     /// sessions. Returns `None` if 2+ tabs report `"visible"` (multi-window ambiguity) or none do.
+    /// Retries once briefly if no tab answered `"visible"` yet (e.g., foreground tab was mid-navigation).
     async fn find_visible_tab_on(
         cdp: &mut crate::card_fill::Cdp,
         tabs: &[String],
@@ -4149,102 +4151,111 @@ impl Proxy {
         if tabs.is_empty() || tabs.len() > 12 {
             return None;
         }
-        let batch_timeout = Duration::from_millis(350);
-        let attach_calls: Vec<(&str, Value, Option<&str>)> = tabs
-            .iter()
-            .map(|t| ("Target.attachToTarget", json!({"targetId": t, "flatten": true}), None))
-            .collect();
-        let attached = cdp.call_batch(&attach_calls, batch_timeout).await.ok()?;
-        let mut sessions: Vec<(String, String)> = Vec::with_capacity(tabs.len());
-        for (tab, res) in tabs.iter().zip(attached.iter()) {
-            if let Some(sess) = res.as_ref().and_then(|v| v.get("sessionId")).and_then(Value::as_str) {
-                sessions.push((tab.clone(), sess.to_string()));
+        let batch_timeout = Duration::from_millis(600);
+        for attempt in 0..2 {
+            let attach_calls: Vec<(&str, Value, Option<&str>)> = tabs
+                .iter()
+                .map(|t| ("Target.attachToTarget", json!({"targetId": t, "flatten": true}), None))
+                .collect();
+            let attached = cdp.call_batch(&attach_calls, batch_timeout).await.ok()?;
+            let mut sessions: Vec<(String, String)> = Vec::with_capacity(tabs.len());
+            for (tab, res) in tabs.iter().zip(attached.iter()) {
+                if let Some(sess) = res.as_ref().and_then(|v| v.get("sessionId")).and_then(Value::as_str) {
+                    sessions.push((tab.clone(), sess.to_string()));
+                }
             }
-        }
-        if sessions.is_empty() {
-            return None;
-        }
-        let tree_calls: Vec<(&str, Value, Option<&str>)> = sessions
-            .iter()
-            .map(|(_, s)| ("Page.getFrameTree", json!({}), Some(s.as_str())))
-            .collect();
-        let trees = cdp.call_batch(&tree_calls, batch_timeout).await.ok()?;
-        let mut framed: Vec<(String, String, String, String)> = Vec::with_capacity(sessions.len());
-        for ((tab, sess), res) in sessions.iter().zip(trees.iter()) {
-            if let Some(fid) = res.as_ref().and_then(|v| v.pointer("/frameTree/frame/id")).and_then(Value::as_str) {
-                let loader = res
-                    .as_ref()
-                    .and_then(|v| v.pointer("/frameTree/frame/loaderId"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                framed.push((tab.clone(), sess.clone(), fid.to_string(), loader));
+            if sessions.is_empty() {
+                return None;
             }
-        }
-        if framed.is_empty() {
-            return None;
-        }
-        let world_calls: Vec<(&str, Value, Option<&str>)> = framed
-            .iter()
-            .map(|(_, s, fid, _)| {
-                (
-                    "Page.createIsolatedWorld",
-                    json!({"frameId": fid, "worldName": "bipagents-guard", "grantUniveralAccess": false}),
-                    Some(s.as_str()),
-                )
-            })
-            .collect();
-        let worlds = cdp.call_batch(&world_calls, batch_timeout).await.ok()?;
-        let mut with_ctx: Vec<(String, String, String, String, i64)> = Vec::with_capacity(framed.len());
-        for ((tab, sess, fid, loader), res) in framed.into_iter().zip(worlds.iter()) {
-            if let Some(ctx) = res.as_ref().and_then(|v| v.get("executionContextId")).and_then(Value::as_i64) {
-                with_ctx.push((tab, sess, fid, loader, ctx));
+            let tree_calls: Vec<(&str, Value, Option<&str>)> = sessions
+                .iter()
+                .map(|(_, s)| ("Page.getFrameTree", json!({}), Some(s.as_str())))
+                .collect();
+            let trees = cdp.call_batch(&tree_calls, batch_timeout).await.ok()?;
+            let mut framed: Vec<(String, String, String, String)> = Vec::with_capacity(sessions.len());
+            for ((tab, sess), res) in sessions.iter().zip(trees.iter()) {
+                if let Some(fid) = res.as_ref().and_then(|v| v.pointer("/frameTree/frame/id")).and_then(Value::as_str) {
+                    let loader = res
+                        .as_ref()
+                        .and_then(|v| v.pointer("/frameTree/frame/loaderId"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    framed.push((tab.clone(), sess.clone(), fid.to_string(), loader));
+                }
             }
-        }
-        if with_ctx.is_empty() {
-            return None;
-        }
-        let eval_calls: Vec<(&str, Value, Option<&str>)> = with_ctx
-            .iter()
-            .map(|(_, s, _, _, ctx)| {
-                (
-                    "Runtime.evaluate",
-                    json!({"expression": "document.visibilityState", "contextId": ctx, "returnByValue": true, "awaitPromise": false}),
-                    Some(s.as_str()),
-                )
-            })
-            .collect();
-        let states = cdp.call_batch(&eval_calls, batch_timeout).await.ok()?;
-        let mut winner: Option<(String, String, String, String, i64)> = None;
-        let mut ambiguous = false;
-        let mut winner_session = String::new();
-        for (entry, res) in with_ctx.into_iter().zip(states.iter()) {
-            let vis = res.as_ref().and_then(|v| v.pointer("/result/value")).and_then(Value::as_str);
-            match vis {
-                Some("visible") => {
-                    if winner.is_some() {
-                        ambiguous = true;
-                        break;
+            let mut winner: Option<(String, String, String, String, i64)> = None;
+            let mut ambiguous = false;
+            let mut winner_session = String::new();
+            if !framed.is_empty() {
+                let world_calls: Vec<(&str, Value, Option<&str>)> = framed
+                    .iter()
+                    .map(|(_, s, fid, _)| {
+                        (
+                            "Page.createIsolatedWorld",
+                            json!({"frameId": fid, "worldName": "bipagents-guard", "grantUniveralAccess": false}),
+                            Some(s.as_str()),
+                        )
+                    })
+                    .collect();
+                let worlds = cdp.call_batch(&world_calls, batch_timeout).await.ok()?;
+                let mut with_ctx: Vec<(String, String, String, String, i64)> = Vec::with_capacity(framed.len());
+                for ((tab, sess, fid, loader), res) in framed.into_iter().zip(worlds.iter()) {
+                    if let Some(ctx) = res.as_ref().and_then(|v| v.get("executionContextId")).and_then(Value::as_i64) {
+                        with_ctx.push((tab, sess, fid, loader, ctx));
                     }
-                    winner_session = entry.1.clone();
-                    winner = Some(entry);
                 }
-                Some("hidden") | None => {}
-                _ => {
-                    ambiguous = true;
-                    break;
+                if !with_ctx.is_empty() {
+                    let eval_calls: Vec<(&str, Value, Option<&str>)> = with_ctx
+                        .iter()
+                        .map(|(_, s, _, _, ctx)| {
+                            (
+                                "Runtime.evaluate",
+                                json!({"expression": "document.visibilityState", "contextId": ctx, "returnByValue": true, "awaitPromise": false}),
+                                Some(s.as_str()),
+                            )
+                        })
+                        .collect();
+                    let states = cdp.call_batch(&eval_calls, batch_timeout).await.ok()?;
+                    for (entry, res) in with_ctx.into_iter().zip(states.iter()) {
+                        let vis = res.as_ref().and_then(|v| v.pointer("/result/value")).and_then(Value::as_str);
+                        match vis {
+                            Some("visible") => {
+                                if winner.is_some() {
+                                    ambiguous = true;
+                                    break;
+                                }
+                                winner_session = entry.1.clone();
+                                winner = Some(entry);
+                            }
+                            Some("hidden") | None => {}
+                            _ => {
+                                ambiguous = true;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
+            let detach_calls: Vec<(&str, Value, Option<&str>)> = sessions
+                .iter()
+                .filter(|(_, s)| ambiguous || winner.is_none() || *s != winner_session)
+                .map(|(_, s)| ("Target.detachFromTarget", json!({"sessionId": s}), None))
+                .collect();
+            if !detach_calls.is_empty() {
+                let _ = cdp.call_batch(&detach_calls, Duration::from_millis(100)).await;
+            }
+            if ambiguous {
+                return None;
+            }
+            if winner.is_some() {
+                return winner;
+            }
+            if attempt == 0 {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
         }
-        let detach_calls: Vec<(&str, Value, Option<&str>)> = sessions
-            .iter()
-            .filter(|(_, s)| ambiguous || *s != winner_session)
-            .map(|(_, s)| ("Target.detachFromTarget", json!({"sessionId": s}), None))
-            .collect();
-        if !detach_calls.is_empty() {
-            let _ = cdp.call_batch(&detach_calls, Duration::from_millis(100)).await;
-        }
-        if ambiguous { None } else { winner }
+        None
     }
 
     /// Acquire the single per-call CDP session (reusing the open WebSocket + isolated world across all
