@@ -272,7 +272,7 @@ def test_without_the_registries_proxy_the_sandbox_gets_no_network_at_all(bridges
     assert not any(k.lower().endswith("proxy") for k in vie.get("docker_env", {}))
     assert vie["docker_volumes"][-3:] == ["bipagents-files-vie:/fichiers:ro", "bipagents-envoi-vie:/envoi",
                                           "bipagents-share-vie:/partage"]
-    assert wait_until(lambda: "sandboxes without network" in bridge.log_tail(2000), timeout=10)
+    assert wait_until(lambda: "egress unavailable for browsers and sandboxes" in bridge.log_tail(2000), timeout=10)
 
 
 def test_a_proxy_left_half_stopped_by_the_last_stop_is_removed_and_started_again(bridges, fakes):
@@ -287,7 +287,7 @@ def test_a_proxy_left_half_stopped_by_the_last_stop_is_removed_and_started_again
     calls = [a for a in bridge.commands.of("podman") if a[:1] in (["run"], ["rm"])]
     runs = [i for i, a in enumerate(calls) if a[:5] == ["run", "-d", "--replace", "--name", "bipagents-egress"]]
     assert len(runs) == 2 and calls[runs[0] + 1] == ["rm", "-f", "--ignore", "bipagents-egress"], calls
-    assert "sandboxes without network" not in bridge.log_tail(4000)
+    assert "egress unavailable for browsers and sandboxes" not in bridge.log_tail(4000)
 
 
 def test_a_bridge_restart_keeps_the_proxy_started_out_of_its_unit(bridges, fakes):
@@ -313,7 +313,7 @@ def test_a_bridge_restart_keeps_the_proxy_started_out_of_its_unit(bridges, fakes
     assert not any(a[:1] in (["run"], ["rm"]) and "bipagents-egress" in a for a in bridge.commands.of("podman"))
     assert wait_until(lambda: terminal(hub, "vie").get("docker_env", {}).get("HTTPS_PROXY", "").endswith(":3128"),
                       timeout=15)
-    assert "sandboxes without network" not in bridge.log_tail(4000)
+    assert "egress unavailable for browsers and sandboxes" not in bridge.log_tail(4000)
 
 
 def test_the_shared_folders_are_volumes_and_the_file_tools_follow_the_links(bridges, fakes):
