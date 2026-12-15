@@ -151,6 +151,43 @@ pub fn is_glm_model(model: &str) -> bool {
     bare.starts_with("glm")
 }
 
+/// Flash's direct API names and versioned router slugs, including provider prefixes.
+pub fn is_deepseek_flash(model: &str) -> bool {
+    let name = model.rsplit('/').next().unwrap_or(model).to_ascii_lowercase();
+    matches!(name.split(':').next().unwrap_or_default(),
+        "deepseek-flash" | "deepseek-v4-flash" | "deepseek-v4.1-flash" | "deepseek-v4.1-flash-1214")
+}
+
+// OpenRouter uses the plaintext alias. Some proxies also emit a null canonical field.
+fn reasoning_text(message: &Value) -> Option<&str> {
+    message["reasoning_content"].as_str().filter(|s| !s.is_empty())
+        .or_else(|| message["reasoning"].as_str())
+}
+
+fn flash_thinking(endpoint: &ModelEndpoint, opts: &CallOptions, body: &mut Map<String, Value>) {
+    let requested = opts.reasoning.as_ref();
+    let effort = requested.and_then(|r| r["effort"].as_str())
+        .or(endpoint.default_reasoning_effort.as_deref()).unwrap_or("low");
+    let disabled = opts.disable_thinking_for_recovery || effort == "none"
+        || requested.is_some_and(|r| r["enabled"] == false);
+    let openrouter = endpoint.provider.eq_ignore_ascii_case("openrouter")
+        || url::Url::parse(&endpoint.base_url).is_ok_and(|url| url.host_str() == Some("openrouter.ai"));
+    if openrouter {
+        body.insert("reasoning".into(), if disabled { json!({"enabled": false}) } else { json!({"effort": effort}) });
+    } else if disabled && !crate::model_route::pins(&endpoint.base_url) {
+        body.insert("thinking".into(), json!({"type": "disabled"}));
+    } else {
+        // DeepSeek maps medium and xhigh to high. Send only native effort names.
+        let level = match effort {
+            _ if disabled => "none",
+            "minimal" | "low" => "low",
+            "max" | "ultra" => "max",
+            _ => "high",
+        };
+        body.insert("reasoning_effort".into(), json!(level));
+    }
+}
+
 /// True when leaked tool-call markup recovery is allowed (patch 0010: custom/local servers or DeepSeek models).
 pub fn allows_leaked_tool_recovery(endpoint: &ModelEndpoint) -> bool {
     endpoint.provider.eq_ignore_ascii_case("custom")
@@ -334,6 +371,16 @@ pub fn build_payload(
     opts: &CallOptions,
 ) -> Value {
     let mut msgs = messages.to_vec();
+    let flash = is_deepseek_flash(&endpoint.model);
+    // Keep replay private to Flash chat requests carrying tools. Other providers may
+    // reject the extra field, and a recovery request can deliberately omit tools.
+    if !flash || opts.drop_tools || tools.is_empty() {
+        for message in &mut msgs {
+            if let Some(obj) = message.as_object_mut() {
+                obj.remove("reasoning_content");
+            }
+        }
+    }
     if let Some(hint) = &opts.extra_user_hint {
         msgs.push(json!({"role": "user", "content": hint}));
     }
@@ -356,7 +403,9 @@ pub fn build_payload(
     // On EUrouter, match Hermes 0.23.6 (`reasoning_effort: "low"`), preserving `reasoning` on other endpoints.
     let glm = is_glm_model(&endpoint.model);
     let on_eurouter = crate::model_route::pins(&endpoint.base_url);
-    if opts.disable_thinking_for_recovery {
+    if flash {
+        flash_thinking(endpoint, opts, &mut body);
+    } else if opts.disable_thinking_for_recovery {
         if glm {
             if on_eurouter {
                 body.insert("reasoning_effort".into(), json!("low"));
@@ -1132,8 +1181,7 @@ where
         let msg = choice.and_then(|c| c.get("message"));
         let raw_content = msg.and_then(|m| m.get("content")).and_then(Value::as_str).unwrap_or("").to_string();
         let mut reasoning = msg
-            .and_then(|m| m.get("reasoning_content").or_else(|| m.get("reasoning")))
-            .and_then(Value::as_str)
+            .and_then(reasoning_text)
             .unwrap_or("")
             .to_string();
         let mut tool_calls = Vec::new();
@@ -1212,7 +1260,7 @@ where
     let mut tc_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
     let mut finish_reason: Option<String> = None;
     let mut usage = CallUsage::default();
-    let mut buf = String::new();
+    let mut buf = Vec::new();
     let mut in_think_tag = false;
     let mut inspect_opening = allows_leaked_tool_recovery(endpoint);
     let mut held_markup = false;
@@ -1238,10 +1286,12 @@ where
             Err(StreamInterrupt::None) => continue,
         };
         let bytes = chunk.map_err(|e| format!("model stream read failed: {e}"))?;
-        buf.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(nl) = buf.find('\n') {
-            let line = buf[..nl].trim_end_matches('\r').to_string();
-            buf.drain(..=nl);
+        // An HTTP chunk may end in the middle of a UTF-8 code point.
+        buf.extend_from_slice(&bytes);
+        while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+            let frame: Vec<_> = buf.drain(..=nl).collect();
+            let line = std::str::from_utf8(&frame).map_err(|_| "invalid UTF-8 in model stream")?
+                .trim_end_matches(['\r', '\n']);
             if line.is_empty() || line.starts_with(':') {
                 continue;
             }
@@ -1272,8 +1322,7 @@ where
                 finish_reason = Some(fr.to_string());
             }
             let Some(delta) = choice.get("delta") else { continue };
-            if let Some(rc) = delta.get("reasoning_content").or_else(|| delta.get("reasoning")).and_then(Value::as_str)
-            {
+            if let Some(rc) = reasoning_text(delta) {
                 reasoning.push_str(rc);
             }
             if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
@@ -1369,7 +1418,7 @@ where
         on_delta(&pending_stream);
     }
 
-    let native_silence = clean && done && function && buf.trim().is_empty()
+    let native_silence = clean && done && function && buf.iter().all(u8::is_ascii_whitespace)
         && !interrupted_by_steer && !interrupted_by_cancel
         && finish_reason.as_deref() == Some("tool_calls")
         && tc_acc.len() == 1 && tc_acc.get(&0).is_some_and(|(id, name, args)| {

@@ -1541,7 +1541,7 @@ impl StateDb {
         let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, session_id, role, content, api_content, tool_call_id, tool_calls, tool_name,
-                    timestamp, finish_reason, reasoning, active, compacted, display_kind, message_uid
+                    timestamp, finish_reason, COALESCE(reasoning_content, reasoning), active, compacted, display_kind, message_uid
              FROM messages
              WHERE session_id = ?1
                AND active = 1

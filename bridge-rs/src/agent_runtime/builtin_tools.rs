@@ -898,18 +898,26 @@ pub async fn exec_web_extract(_http: &reqwest::Client, args: &Map<String, Value>
     if urls.is_empty() {
         return Err("web_extract: missing `url` or `urls`".into());
     }
-    let mut out = Vec::new();
-    for raw_url in urls.into_iter().take(3) {
-        match fetch_public_url_safe(&raw_url).await {
+    let pages = extract_pages(urls, |url| async move { fetch_public_url_safe(&url).await }).await;
+    Ok(serde_json::to_string_pretty(&json!({"pages": pages})).unwrap_or_default())
+}
+
+pub(super) async fn extract_pages<F>(urls: Vec<String>, fetch: impl Fn(String) -> F) -> Vec<Value>
+where
+    F: std::future::Future<Output = Result<(u16, String, String), String>>,
+{
+    let fetch = &fetch;
+    let pages = urls.into_iter().take(3).map(|raw_url| async move {
+        match fetch(raw_url.clone()).await {
             Ok((status, final_url, body)) => {
                 let clean = strip_html(&body);
                 let clipped: String = clean.chars().take(16_000).collect();
-                out.push(json!({"url": final_url, "status": status, "text": clipped}));
+                json!({"url": final_url, "status": status, "text": clipped})
             }
-            Err(why) => out.push(json!({"url": raw_url, "error": why})),
+            Err(why) => json!({"url": raw_url, "error": why}),
         }
-    }
-    Ok(serde_json::to_string_pretty(&json!({"pages": out})).unwrap_or_default())
+    });
+    futures::future::join_all(pages).await
 }
 
 fn strip_html(html: &str) -> String {

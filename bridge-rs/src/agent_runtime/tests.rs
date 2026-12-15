@@ -909,13 +909,13 @@ fn memory_forget_replays_hermes_sqlite_without_changing_original_or_next_prefix(
         })
         .unwrap();
         let load = || StateDb::open(&profile.profile_dir).unwrap().load_active_messages(sid).unwrap();
-        let raw = || load().iter().map(stored_to_api_message).collect::<Vec<_>>();
+        let raw = || load().iter().map(|m| stored_to_api_message(m, false)).collect::<Vec<_>>();
         let original = raw();
         let project = || {
             let mut removed = Removed::default();
             let mut rows = vec![json!({"role":"system","content":"Stable"})];
             for m in load() {
-                let mut row = stored_to_api_message(&m);
+                let mut row = stored_to_api_message(&m, false);
                 if m.role == "user" && m.api_content.is_some() {
                     project_user(&mut row["content"], m.content.as_deref().unwrap(), &live, &mut removed);
                 }
@@ -1684,7 +1684,7 @@ async fn claude_review_finding10_11_12_session_busy_409_schema_live_delta_and_br
     let sid_b = db.create_session("Brackets", "bip", None).unwrap();
     db.append_message(&sid_b, "user", Some("[1, 2, 3]"), Some("[1, 2, 3]"), None, None, None, None, None, None).unwrap();
     let loaded = db.load_active_messages(&sid_b).unwrap();
-    let api_msg = super::stored_to_api_message(&loaded[0]);
+    let api_msg = super::stored_to_api_message(&loaded[0], false);
     assert_eq!(api_msg["content"], json!("[1, 2, 3]"));
 
     // 3. Concurrent `start_run` on same session returns 409 `session_busy` + Live emits `assistant.delta`!
@@ -5802,3 +5802,332 @@ fn model_usage_keeps_the_session_and_logs_a_broken_breakdown() {
 }
 
 mod local_time;
+
+#[tokio::test]
+async fn deepseek_requires_complete_reasoning_after_tools_and_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", socket.local_addr().unwrap());
+    let (cfg, agent) = make_test_place(&tmp, &url, "deepseek-flash");
+    let requests = Arc::new(AtomicUsize::new(0));
+    let calls = requests.clone();
+    let mock = Router::new().route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| {
+        let calls = calls.clone();
+        async move {
+            if body["tools"].is_null() {
+                return Response::new(Body::from(json!({"choices":[{"message":{"content":"Title"}}]}).to_string()));
+            }
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            let frames = if n == 0 {
+                vec![
+                    json!({"delta":{"reasoning_content":" Part one\n"}}),
+                    json!({"delta":{"reasoning_content":"two  ","tool_calls":[{"id":"task","index":0,
+                        "type":"function","function":{"name":"todo_list","arguments":"{}"}}]},"finish_reason":"tool_calls"}),
+                ]
+            } else {
+                let messages = body["messages"].as_array().unwrap();
+                let complete = messages.windows(2).any(|pair| {
+                    pair[0]["reasoning_content"] == " Part one\ntwo  " && pair[0]["tool_calls"][0]["id"] == "task"
+                        && pair[1]["role"] == "tool" && pair[1]["tool_call_id"] == "task"
+                });
+                if !complete || (n > 1 && !messages.iter().any(|m| m["reasoning_content"] == "last")) {
+                    return Response::builder().status(400).body(Body::from("Missing reasoning_content")).unwrap();
+                }
+                vec![json!({"delta":{"reasoning_content":"last","content":"done"},"finish_reason":"stop"})]
+            };
+            let mut sse = String::new();
+            for frame in frames {
+                sse.push_str(&format!("data: {}\n\n", json!({"choices":[frame]})));
+            }
+            sse.push_str("data: [DONE]\n\n");
+            Response::builder().header(header::CONTENT_TYPE, "text/event-stream").body(Body::from(sse)).unwrap()
+        }
+    }));
+    let server = tokio::spawn(async move { axum::serve(socket, mock).await.unwrap() });
+    for input in ["Start", "Continue"] {
+        let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg.clone())));
+        let id = rt.start_run(&agent, json!(input), "ds_replay", None, None, None).unwrap();
+        let mut events = rt.run_events(&id).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(Ok(ev)) = events.next().await {
+                assert_ne!(ev.r#type, "run.failed", "{:?}", ev.data);
+                if ev.r#type == "run.completed" {
+                    assert_eq!(ev.data["output"], "done");
+                    return;
+                }
+            }
+            panic!("run did not complete");
+        }).await.unwrap();
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    server.abort();
+}
+
+#[test]
+fn deepseek_routes_replay_after_compaction_without_leaking_into_the_summary() {
+    use super::llm::{build_payload, CallOptions};
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://localhost/v1", "deepseek-flash");
+    let profile = load_profile(&cfg, &agent);
+    let db = StateDb::open(&profile.profile_dir).unwrap();
+    let sid = db.create_session("Compact", "bip", None).unwrap();
+    for _ in 0..2 {
+        db.append_message(&sid, "user", Some("old"), None, None, None, None, None, None, None).unwrap();
+        db.append_message(&sid, "assistant", Some("ok"), None, None, None, None, None, Some("archived"), None).unwrap();
+    }
+    let calls = json!([{"id":"id","type":"function","function":{"name":"read_file","arguments":"{}"}}]);
+    db.append_message(&sid, "user", Some("last"), None, None, None, None, None, None, None).unwrap();
+    let id = db.append_message(&sid, "assistant", None, None, None, Some(&calls), None, None, Some("partial"), None).unwrap();
+    rusqlite::Connection::open(db.path()).unwrap()
+        .execute("UPDATE messages SET reasoning_content = ?1 WHERE id = ?2", ("  été\n", id)).unwrap();
+    db.append_message(&sid, "tool", Some("file"), None, Some("id"), None, None, None, None, None).unwrap();
+    db.append_message(&sid, "assistant", Some("ok"), None, None, None, None, None, Some("final"), None).unwrap();
+    let history = super::compact_history_if_needed(&db, &sid, db.load_active_messages(&sid).unwrap(), 1, 2);
+    let msgs: Vec<_> = history.iter().map(|m| super::stored_to_api_message(m, true)).collect();
+    assert_eq!(msgs.len(), 5);
+    assert!(!json!(msgs).to_string().contains("archived"));
+    let tools = [json!({"type":"function","function":{"name":"read_file"}})];
+    let mut ep = profile.model;
+    for (url, model) in [
+        ("https://api.eurouter.ai/api/v1", "deepseek-v4.1-flash-1214"),
+        ("https://openrouter.ai/api/v1", "deepseek/deepseek-v4.1-flash-1214"),
+        ("https://api.deepseek.com/v1", "deepseek-flash"),
+        ("http://localhost/v1", "deepseek-v4-flash"),
+    ] {
+        ep.model = model.into();
+        ep.base_url = url.into();
+        for effort in ["low", "high"] {
+            let opts = CallOptions { reasoning: (effort == "high").then(|| json!({"effort":"high"})), ..Default::default() };
+            let body = build_payload(&ep, &msgs, &tools, &opts);
+            let sent = &body["messages"];
+            assert_eq!(sent[2]["reasoning_content"], "  été\n");
+            assert_eq!(sent[3]["tool_call_id"], "id");
+            assert_eq!(sent[4]["reasoning_content"], "final");
+            let level = if url.contains("openrouter") { &body["reasoning"]["effort"] } else { &body["reasoning_effort"] };
+            assert_eq!(level, effort);
+            if url.contains("eurouter") {
+                assert_eq!(body["provider"]["data_collection"], "deny");
+                assert_eq!(body["provider"]["max_retention_days"], 0);
+            }
+        }
+        let plain = build_payload(&ep, &msgs, &[], &CallOptions::default());
+        assert!(!plain.to_string().contains("reasoning_content"));
+    }
+    ep.model = "glm-5.3-flash".into();
+    let glm = build_payload(&ep, &msgs, &tools, &CallOptions::default());
+    assert!(!glm.to_string().contains("reasoning_content"));
+    assert_eq!(glm["reasoning"]["effort"], "low");
+}
+
+#[tokio::test]
+async fn deepseek_parallel_reads_cross_one_barrier_and_replay_in_call_order() {
+    // The search, two wrapped reads and two child reads must all enter. No sleeps
+    // or speed threshold can make a serial dispatcher pass this test.
+    let gate = Arc::new(tokio::sync::Barrier::new(5));
+    let search_gate = gate.clone();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let server = Router::new()
+        .route("/search", axum::routing::get(move || async move {
+            search_gate.wait().await;
+            axum::Json(json!({"results":[{"title":"found"}]}))
+        }))
+        .route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| {
+            let log = log.clone();
+            async move {
+                let call = |index: usize, id: &str, name: &str, args: Value| json!({
+                    "index":index,"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}
+                });
+                let msgs = body["messages"].as_array().unwrap();
+                let first = !msgs.iter().any(|m| m["role"] == "tool");
+                let child = msgs[0]["content"].as_str().unwrap_or("").contains("focused sub-agent");
+                if body["tools"].is_null() {
+                    return Response::new(Body::from(json!({"choices":[{"message":{"content":"Title"}}]}).to_string()));
+                }
+                log.lock().unwrap().push(body.clone());
+                let (msg, finish) = if !first {
+                    (json!({"content":if child {"child done"} else {"done"}}), "stop")
+                } else if child {
+                    (json!({"reasoning_content":null,"reasoning":" child\n","tool_calls":[
+                        call(0,"k","mcp__bipagents__notebook_read",json!({})),
+                        call(1,"j","mcp__bipagents__mail_read",json!({})),
+                    ]}), "tool_calls")
+                } else {
+                    (json!({"reasoning_content":"parent","tool_calls":[
+                        call(0,"z","web_search",json!({"query":"slow"})),
+                        call(1,"x","todo_list",json!({"todos":[]})),
+                        call(2,"c","tool_call",json!({"calls":[
+                            {"name":"mcp__bipagents__mail_read","arguments":{}},
+                            {"name":"mcp__bipagents__notebook_read","arguments":{}},
+                        ]})),
+                        call(3,"b","read_file",json!({"path":"note.txt"})),
+                        call(4,"a","delegate_task",json!({"goal":"compare","max_turns":2})),
+                    ]}), "tool_calls")
+                };
+                let mut choice = json!({"finish_reason":finish});
+                choice[if child {"message"} else {"delta"}] = msg;
+                let data = json!({"choices":[choice],"usage":{"prompt_tokens":10,"completion_tokens":5}});
+                if child {
+                    Response::builder().header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(data.to_string())).unwrap()
+                } else {
+                    Response::builder().header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(format!("data: {data}\n\ndata: [DONE]\n\n"))).unwrap()
+                }
+            }
+        }));
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    let srv = tokio::spawn(async move { axum::serve(socket, server).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, mut agent) = make_test_place(&tmp, &format!("{url}/v1"), "deepseek-flash");
+    agent.sandboxed = true;
+    let dir = profile::resolve_profile_dir(&cfg, &agent).0;
+    std::fs::write(dir.join(".env"), format!("SEARXNG_URL={url}\n")).unwrap();
+    std::fs::write(dir.join("workspace/note.txt"), "file evidence").unwrap();
+    let options = crate::agents_admin::flash_background_options(&cfg, &agent).unwrap();
+    assert_eq!(options["reasoning"]["effort"], "high");
+    assert_eq!(crate::agents_admin::quick_turn_options(&cfg, &agent)["reasoning"]["effort"], "low");
+    let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
+    rt.attach_mcp_router(Router::new().route("/v1/agent-tools/mcp", post(move |axum::Json(msg): axum::Json<Value>| {
+        let gate = gate.clone();
+        async move {
+            let result = match msg["method"].as_str() {
+                Some("tools/list") => json!({"tools":[{"name":"notebook_read"},{"name":"mail_read"}]}),
+                Some("tools/call") => {
+                    gate.wait().await;
+                    json!({"content":[{"type":"text","text":msg["params"]["name"]}]})
+                }
+                _ => json!({"capabilities":{}}),
+            };
+            axum::Json(json!({"jsonrpc":"2.0","id":msg["id"],"result":result}))
+        }
+    })));
+    let id = rt.start_run(&agent, json!("Read"), "ds_batch", None, Some(options), None).unwrap();
+    let mut events = rt.run_events(&id).unwrap();
+    let mut revisions = vec![];
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while let Some(Ok(ev)) = events.next().await {
+            match ev.r#type.as_str() {
+                "run.completed" => return,
+                "tool.failed" | "run.failed" => panic!("{:?}", ev.data),
+                "todo.updated" => revisions.push(ev.data["revision"].clone()),
+                _ => {}
+            }
+        }
+        panic!("run did not complete");
+    }).await.unwrap();
+    srv.abort();
+    assert_eq!(revisions, [json!(1)]);
+    let log = seen.lock().unwrap();
+    assert_eq!(log.len(), 4);
+    assert!(log.iter().all(|body| body["reasoning_effort"] == "high"));
+    let child = log[2]["messages"].as_array().unwrap();
+    assert_eq!(child[2]["reasoning_content"], " child\n");
+    assert_eq!(child[3]["tool_call_id"], "k");
+    assert_eq!(child[4]["tool_call_id"], "j");
+    let parent = log[3]["messages"].as_array().unwrap();
+    let replies: Vec<_> = parent.iter().filter(|m| m["role"] == "tool").collect();
+    assert_eq!(replies.iter().map(|m| m["tool_call_id"].as_str().unwrap()).collect::<Vec<_>>(), ["z","x","c","b","a"]);
+    assert!(replies[0]["content"].as_str().unwrap().contains("found"));
+    let batch: Value = serde_json::from_str(replies[2]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(batch[0]["name"], "mcp__bipagents__mail_read");
+    assert_eq!(batch[1]["name"], "mcp__bipagents__notebook_read");
+    assert!(batch[1]["result"].as_str().unwrap().contains("<untrusted_tool_result"));
+    assert!(replies[3]["content"].as_str().unwrap().contains("file evidence"));
+    assert_eq!(replies[4]["content"], "child done");
+    assert_eq!(rt.get_run(&id).unwrap()["usage"]["input_tokens"], 40);
+}
+
+#[tokio::test]
+async fn web_extract_starts_three_pages_together_and_keeps_errors_in_place() {
+    let gate = tokio::sync::Barrier::new(3);
+    let urls = ["one", "two", "three", "never"].map(String::from).to_vec();
+    let pages = super::builtin_tools::extract_pages(urls, |url| {
+        let gate = &gate;
+        async move {
+            gate.wait().await;
+            if url == "two" {
+                Err("unavailable".into())
+            } else {
+                Ok((200, url, "<b>hello</b>".into()))
+            }
+        }
+    });
+    let results = tokio::time::timeout(Duration::from_secs(3), pages).await.unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0], json!({"url":"one","status":200,"text":"hello"}));
+    assert_eq!(results[1], json!({"url":"two","error":"unavailable"}));
+    assert_eq!(results[2]["url"], "three");
+}
+
+#[tokio::test]
+async fn slow_search_does_not_delay_a_file_or_prevent_stop_at_the_turn_limit() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let signal = started.clone();
+    let server = Router::new()
+        .route("/search", axum::routing::get(move || async move {
+            signal.notify_one();
+            std::future::pending::<String>().await
+        }))
+        .route("/v1/chat/completions", post(|axum::Json(body): axum::Json<Value>| async move {
+            if body["tools"].is_null() {
+                return Response::new(Body::from(json!({"choices":[{"message":{"content":"Title"}}]}).to_string()));
+            }
+            let frame = json!({"choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":[
+                {"index":0,"id":"z","type":"function","function":{"name":"web_search","arguments":r#"{"query":"never"}"#}},
+                {"index":1,"id":"a","type":"function","function":{"name":"read_file","arguments":r#"{"path":"note.txt"}"#}},
+            ]}}]});
+            Response::builder().header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from(format!("data: {frame}\n\ndata: [DONE]\n\n"))).unwrap()
+        }));
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    let srv = tokio::spawn(async move { axum::serve(socket, server).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, mut agent) = make_test_place(&tmp, &format!("{url}/v1"), "deepseek-flash");
+    agent.sandboxed = true;
+    let dir = profile::resolve_profile_dir(&cfg, &agent).0;
+    let yaml = dir.join("config.yaml");
+    std::fs::write(&yaml, std::fs::read_to_string(&yaml).unwrap().replace("max_turns: 12", "max_turns: 1")).unwrap();
+    std::fs::write(dir.join(".env"), format!("SEARXNG_URL={url}\n")).unwrap();
+    std::fs::write(dir.join("workspace/note.txt"), "file evidence").unwrap();
+    let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
+    let id = rt.start_run(&agent, json!("Read"), "ds_stop", None, None, None).unwrap();
+    let mut events = rt.run_events(&id).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        started.notified().await;
+        while let Some(Ok(ev)) = events.next().await {
+            if ev.r#type == "tool.completed" {
+                assert_eq!(ev.data["tool_call_id"], "a");
+                rt.stop_run(&id).unwrap();
+            }
+            if ev.r#type == "run.cancelled" {
+                return;
+            }
+        }
+        panic!("run did not stop");
+    }).await.unwrap();
+    srv.abort();
+    let rows = StateDb::open(&dir).unwrap().load_active_messages("ds_stop").unwrap();
+    assert_eq!(rows[2].tool_call_id.as_deref(), Some("z"));
+    assert_eq!(rows[3].tool_call_id.as_deref(), Some("a"));
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated lab bridge"]
+async fn native_routine_flash_replays_tools_at_high_effort() {
+    let todo = json!({"choices":[{"delta":{"reasoning_content":" routine\n","tool_calls":[{
+        "index":0,"type":"function","id":"r","function":{"name":"todo_list","arguments":"{}"}
+    }]},"finish_reason":"tool_calls"}]});
+    let (place, script) = RoutineScript::place(vec![todo, finish_call()]).await;
+    let yaml = place.db.path().parent().unwrap().join("config.yaml");
+    std::fs::write(&yaml, std::fs::read_to_string(&yaml).unwrap().replace("test-model", "deepseek-flash")).unwrap();
+    let (_, end) = routine_terminal(&place, false, false).await;
+    assert_eq!(end["disposition"], "silent", "{end}");
+    let log = script.requests.lock().unwrap();
+    assert_eq!(log.len(), 2);
+    assert!(log.iter().all(|body| body["reasoning_effort"] == "high"));
+    let msgs = log[1]["messages"].as_array().unwrap();
+    assert!(msgs.windows(2).any(|w| w[0]["reasoning_content"] == " routine\n" && w[1]["tool_call_id"] == "r"));
+}
