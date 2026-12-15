@@ -94,8 +94,9 @@ this step with one line saying where you stopped.";
 pub const TOO_BIG_TEXT: &str = "too_big: this doesn't fit in this space. Don't start it. Tell your person so simply \
 and suggest another way: a free online service, or GitHub Actions for builds; a bigger plan is coming.";
 /// The backstop's note (storage_watch.rs notes, read on the agents' next turn).
-pub const BACKSTOP_NOTE: &str = "Your person's space was too full: your background tasks are paused and go on by \
-themselves once there is room. Start nothing big for now; nothing was deleted.";
+pub const BACKSTOP_NOTE: &str = "Your person's space is short of memory right now: your background tasks are paused \
+and go on by themselves once there is room; nothing was deleted. Until then start no install, build or big download. \
+Everything else goes on as usual: answer your person and open your browser whenever they ask.";
 
 /// The tools' schemas (behind Hermes' tool search: found by their keywords).
 pub fn tools() -> Vec<Value> {
@@ -601,6 +602,15 @@ pub async fn backstop(state: &crate::app::AppState) {
 
 #[cfg(test)]
 mod tests {
+    /// Alex 14/12: his agent refused to open the browser after this note (« espace saturé »). Only heavy work waits;
+    /// the person's own request, the browser included, never does (no-blocking-capacity).
+    #[test]
+    fn the_backstop_note_never_holds_back_the_persons_request() {
+        assert!(BACKSTOP_NOTE.contains("open your browser whenever they ask"));
+        assert!(BACKSTOP_NOTE.contains("answer your person"));
+        assert!(!BACKSTOP_NOTE.contains("Start nothing big"));
+    }
+
     use super::*;
 
     fn setup() -> (tempfile::TempDir, Config) {
