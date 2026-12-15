@@ -41,10 +41,15 @@ fn parse(text: &str) -> Option<Index> {
             }
             continue;
         }
-        let (source, target, route) = row(line)?;
+        // Future catalog entries can use a vocabulary this bridge does not yet know.
+        // Never expose those entries or discard the rest of a valid signed update.
+        let Some((source, target, route)) = row(line) else { continue };
         if index.routes.len() >= 20_000 || index.routes.insert(source.into(), (target.into(), route.into())).is_some() {
             return None;
         }
+    }
+    if !text.is_empty() && index.approved.is_empty() {
+        return None;
     }
     if index
         .routes
@@ -162,6 +167,16 @@ mod tests {
         assert_eq!(index.approved.len(), 8);
         assert!(verified(bytes, &"00".repeat(32)).is_none());
     }
+    #[test]
+    fn unsupported_rows_leave_other_entries_usable() {
+        let index = parse(
+            "@example.org\n@example.net\nexample.org example.org /search q\nexample.net example.net /future term",
+        )
+        .unwrap();
+        assert_eq!(index.routes.len(), 1);
+        assert!(index.routes.contains_key("example.org"));
+    }
+
     #[test]
     fn reject_unreviewed_hosts_even_if_syntactically_valid() {
         assert!(parse("@www.example.org\nshop.alexdupont.fr shop.alexdupont.fr /search q").is_none());

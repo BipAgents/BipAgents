@@ -140,7 +140,10 @@ impl Memory {
                     // A working cross-host catalog hint clears any previous miss.
                     let _ = self.reset_miss(&source);
                 }
-            } else if matches!(page.status, 400 | 404 | 410 | 422) || (page.status == 200 && page.empty) {
+            } else if page.status == 200 && page.empty {
+                // A valid search with no stock says nothing about the route's health.
+                self.offered = None;
+            } else if matches!(page.status, 400 | 404 | 410 | 422) {
                 if let Some((source, target, route)) = attempted {
                     self.offered = None;
                     let _ = self.update(&source, &target, &route, false);
