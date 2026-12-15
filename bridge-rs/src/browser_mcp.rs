@@ -4211,27 +4211,40 @@ impl Proxy {
                         .map(|(_, s, _, _, ctx)| {
                             (
                                 "Runtime.evaluate",
-                                json!({"expression": "document.visibilityState", "contextId": ctx, "returnByValue": true, "awaitPromise": false}),
+                                json!({"expression": "document.visibilityState + ':' + document.hasFocus()", "contextId": ctx, "returnByValue": true, "awaitPromise": false}),
                                 Some(s.as_str()),
                             )
                         })
                         .collect();
                     let states = cdp.call_batch(&eval_calls, batch_timeout).await.ok()?;
+                    let mut visible_entries = Vec::new();
                     for (entry, res) in with_ctx.into_iter().zip(states.iter()) {
-                        let vis = res.as_ref().and_then(|v| v.pointer("/result/value")).and_then(Value::as_str);
-                        match vis {
-                            Some("visible") => {
-                                if winner.is_some() {
-                                    ambiguous = true;
-                                    break;
-                                }
-                                winner_session = entry.1.clone();
-                                winner = Some(entry);
+                        let raw = res.as_ref().and_then(|v| v.pointer("/result/value")).and_then(Value::as_str);
+                        match raw.and_then(|s| s.split_once(':')) {
+                            Some(("visible", focused)) => {
+                                visible_entries.push((entry, focused == "true"));
                             }
-                            Some("hidden") | None => {}
+                            Some(("hidden", _)) | None => {}
                             _ => {
                                 ambiguous = true;
                                 break;
+                            }
+                        }
+                    }
+                    if !ambiguous {
+                        if visible_entries.len() == 1 {
+                            let (entry, _) = visible_entries.remove(0);
+                            winner_session = entry.1.clone();
+                            winner = Some(entry);
+                        } else if visible_entries.len() > 1 {
+                            let mut focused: Vec<_> =
+                                visible_entries.into_iter().filter_map(|(e, f)| f.then_some(e)).collect();
+                            if focused.len() == 1 {
+                                let entry = focused.remove(0);
+                                winner_session = entry.1.clone();
+                                winner = Some(entry);
+                            } else {
+                                ambiguous = true;
                             }
                         }
                     }
@@ -4636,7 +4649,7 @@ impl Proxy {
             open.push("-c".to_string());
             open.push(format!(
                 "i=0; while [ ! -e /tmp/.X11-unix/X99 ] && [ \"$i\" -lt 250 ]; do sleep 0.03; i=$((i+1)); done; \
-                 (pgrep -x chrome >/dev/null 2>&1 || pgrep -x chromium >/dev/null 2>&1) && exit 0; exec {}",
+                 flock -n /tmp/open-browser.lock {} || exit 0",
                 crate::browsers::OPEN_BROWSER
             ));
             let launch_deadline = started + patience.min(10.0);
