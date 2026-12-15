@@ -153,9 +153,10 @@ fn a3_forced_reuse_of_round_keys_never_reuses_a_mask() -> Result<()> {
         all.push(blocks);
     }
     for (x, y) in [(0, 1), (0, 2), (1, 2)] {
-        for i in 0..8 {
-            let mut d = all[x][i].clone();
-            xor(&mut d, &all[y][i]);
+        assert_eq!((all[x].len(), all[y].len()), (8, 8));
+        for (left, right) in all[x].iter().zip(&all[y]) {
+            let mut d = left.clone();
+            xor(&mut d, right);
             assert_eq!(empty_cells(&d), 0, "keystream reused between rounds {x} and {y}");
         }
     }
