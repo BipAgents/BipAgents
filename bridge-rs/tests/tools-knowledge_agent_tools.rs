@@ -443,7 +443,8 @@ fn the_tools_version_is_the_pythons() {
     // the app's help (its topics in its schema: a topic added or renamed changes it too; app-help, 2026-12-07), then
     // app_help's optional `screen` (the button under the reply, agent-opens-screen, 2026-12-09), then tell_person, tell_task
     // and stop_task (tasks without a sub-conversation, 2026-12-09), then after_call for a written answer, links or a
-    // search too, called before the promise and announced only on its « Noted » (1.3, 2026-12-14).
+    // search too, called before the promise and announced only on its « Noted » (1.3, 2026-12-14), then start_task
+    // keeping short browser interactions in the current turn (1.3, 2026-12-15).
     let expected = include_str!("golden/agent_tools_version.txt").trim();
     assert_eq!(agent_tools::tools_version(), expected);
 }

@@ -702,7 +702,7 @@ mod tests {
         // their comments and order kept, the entry's lines at the end of their mcp_servers block
         assert!(text.starts_with("# Hermes Agent configuration\nbrowser:\n  inactivity_timeout: 120  # mine\n  vault_only: true\nmodel:\n  default: glm  # mine\n"), "{text}");
         assert!(added.vault_only);
-        assert!(text.contains("  # my own\n  notion:\n") && text.contains("\n# Skills\nskills:\n  disabled: []\ntools:\n  order_first: []  # mine\n  tool_search:\n    defer:\n    - '!mcp__stealth__spawn_browser'\n"), "{text}");
+        assert!(text.contains("  # my own\n  notion:\n") && text.contains("\n# Skills\nskills:\n  disabled: []\ntools:\n  order_first: []  # mine\n  tool_search:\n    defer:\n    - '!mcp__stealth__navigate'\n"), "{text}");
         assert!(added.tool_search && !added.tool_search_theirs);
         let data = pyyaml::load(&text).unwrap();
         assert_eq!(browser_entry(&data), Some(&entry()));
@@ -789,7 +789,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs, "nothing of theirs rewritten");
         let search = |text: &str| pyyaml::load(text).unwrap().get("tools").and_then(|t| t.get("tool_search")).cloned();
         // their defer list changed back to ours by hand elsewhere: written again, their keys kept
-        let edited = theirs.replace("    - '!mcp__stealth__spawn_browser'\n", "");
+        let edited = theirs.replace("    - '!mcp__stealth__navigate'\n", "");
+        assert_ne!(edited, theirs);
         std::fs::write(&path, &edited).unwrap();
         add(&folder, &entry(), "s\n", Some(&again)).unwrap();
         let s = search(&std::fs::read_to_string(&path).unwrap()).unwrap();
