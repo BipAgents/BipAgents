@@ -72,9 +72,10 @@ def test_a_subject_becomes_a_trip_with_everything_kept(bridges, fakes):
     in_french(bridge)
     folder = notebook(bridge) / "carnet" / "Sujets"
     folder.mkdir(parents=True)
+    year = date.today().year + 1
     (folder / "Japon.md").write_text(
         "---\nid: p00000000aa\ntype: subject\naliases: []\n---\n# Japon\n\n## Où on en est\n- Voyage tout réservé\n\n"
-        "## Décisions\n- Vol AF276 le 12/11/2030 à 10:35, réf Q7K2PQ\n- Hôtel Gion à Kyoto, 3 nuits\n\n"
+        f"## Décisions\n- Vol AF276 le 12/11/{year} à 10:35, réf Q7K2PQ\n- Hôtel Gion à Kyoto, 3 nuits\n\n"
         "## Historique\n- 2026-10-19 : parlé avec Marc\n")
     (folder / "Cuisine.md").write_text("---\nid: p00000000bb\ntype: subject\naliases: []\n---\n# Cuisine\n\n"
                                        "## Décisions\n- Devis le 12/11 : 480 €\n")
@@ -84,7 +85,7 @@ def test_a_subject_becomes_a_trip_with_everything_kept(bridges, fakes):
     assert not (folder / "Japon.md").exists()
     folder = notebook(bridge) / "carnet" / "Voyages"
     page = (folder / "Japon.md").read_text()
-    assert "type: trip" in page and "start: 2030-11-12" in page
+    assert "type: trip" in page and f"start: {year}-11-12" in page
     for fact in ["Vol AF276", "Hôtel Gion", "Voyage tout réservé", "parlé avec Marc"]:
         assert fact in page
     assert "## Transports\n- Vol AF276" in page and "## Hébergements\n- Hôtel Gion" in page
