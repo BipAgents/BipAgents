@@ -1345,8 +1345,14 @@ mod tests {
         let mut config = Config::with_key("k");
         config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
         use chrono::TimeZone;
-        let monday_early = chrono::Local.with_ymd_and_hms(2026, 11, 9, 7, 0, 0).unwrap();
-        let monday = chrono::Local.with_ymd_and_hms(2026, 11, 9, 9, 0, 0).unwrap();
+        let reference = chrono::Local.with_ymd_and_hms(2026, 11, 9, 9, 0, 0).unwrap();
+        assert_eq!(iso_week(&reference), "2026-W46");
+        // Writes prune entries older than LOG_DAYS on the real clock. Use last week's Monday.
+        let today = chrono::Local::now().date_naive();
+        let day = today - chrono::Duration::days(7 + i64::from(today.weekday().num_days_from_monday()));
+        let at = |hour| chrono::Local.from_local_datetime(&day.and_hms_opt(hour, 0, 0).unwrap()).unwrap();
+        let monday_early = at(7);
+        let monday = at(9);
         change(&config, |s| {
             s.rules.push(Rule { id: "r1".into(), agent: "coach".into(), ..Rule::default() });
             s.filed.push(Filed {
@@ -1362,7 +1368,7 @@ mod tests {
         .unwrap();
         assert!(take_digest(&config, "coach", "fr", monday_early).is_none());
         let (id, text) = take_digest(&config, "coach", "fr", monday).unwrap();
-        assert_eq!(id, "mail-rules-week:coach:2026-W46");
+        assert_eq!(id, monday.format("mail-rules-week:coach:%G-W%V").to_string());
         assert_eq!(text, "Rangé cette semaine : 3 mails de hetzner.com → Serveurs.");
         assert!(take_digest(&config, "coach", "fr", monday + chrono::Duration::hours(30)).is_none(), "once a week");
         // the next week: nothing filed since, nothing said
