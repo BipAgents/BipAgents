@@ -2629,6 +2629,18 @@ pub fn instance_in(response: &Dict) -> Option<String> {
 const RELAY_FAILED: &str = "Your browser could not reach its local network relay (ERR_PROXY_CONNECTION_FAILED). \
     The requested site was not reached. Tell your person that browsing is temporarily unavailable. Do not bypass the relay.";
 
+/// Only errors, never a site quoting the Chrome error name in readable text.
+fn relay_failure(response: &Dict) -> bool {
+    let failed = |s: &str| s.contains("ERR_PROXY_CONNECTION_FAILED");
+    response.get("error").and_then(|v| v.get("message")).and_then(Value::as_str).is_some_and(failed)
+        || response.get("result").is_some_and(|r| {
+            r.get("isError") == Some(&Value::Bool(true))
+                && r.get("content").and_then(Value::as_array).is_some_and(|items| {
+                    items.iter().any(|item| item.get("text").and_then(Value::as_str).is_some_and(failed))
+                })
+        })
+}
+
 /// Chrome can load its own network error page and stealth reports success for it. Never call that a site visit.
 /// A missing relay can also time out, which alone cannot tell us where the connection failed.
 fn navigation_error(answer: &Value) -> Option<Dict> {
@@ -5603,6 +5615,12 @@ impl Proxy {
             } else {
                 self.request(&method, params.as_ref()).await?
             };
+            if calling && relay_failure(&response) {
+                if let Ok(socket) = std::os::unix::net::UnixDatagram::unbound() {
+                    let _ = socket.set_nonblocking(true);
+                    let _ = socket.send_to(b"!", crate::sandbox::egress_socket());
+                }
+            }
             if method == "tools/list" {
                 if let Some(result) = response.get_mut("result") {
                     tame_tool_list(result);
@@ -8449,6 +8467,10 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         let error = navigation_error(&page).unwrap();
         assert_eq!(error["result"]["isError"], true);
         assert_eq!(error["result"]["content"][0]["text"], RELAY_FAILED);
+        assert!(relay_failure(&error));
+        let mut success = error.clone();
+        success.get_mut("result").unwrap()["isError"] = json!(false);
+        assert!(!relay_failure(&success));
         page["text"] = json!("ERR_TIMED_OUT");
         let timeout = navigation_error(&json!(page.to_string())).unwrap();
         assert_eq!(timeout["result"]["isError"], true);

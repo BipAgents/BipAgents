@@ -537,6 +537,29 @@ def test_the_beat_carries_the_beta_measures_times_and_counts_only(tmp_path):
     assert "measures" not in agent.activity(str(home), now=1793000000)
 
 
+def test_only_fresh_anonymous_egress_results_from_the_running_bridge(tmp_path):
+    import json
+    import os
+    agent = _seat_agent()
+    path = tmp_path / agent.EGRESS_SEEN
+    path.parent.mkdir(parents=True)
+    view = {"ok": False, "relay": True, "browser": False, "last": "browser"}
+    path.write_text(json.dumps(dict(view, pid=42, url="private")))
+
+    def seen(**kw):
+        return agent.egress_seen(str(tmp_path), os.getuid(), alive=lambda pid, uid: pid == 42, **kw)
+
+    assert seen() == view
+    assert seen(now=path.stat().st_mtime + 181) is None
+    for extra in ({"pid": 41}, {"last": "private"}, {"browser": 1}, {"ok": "yes"}):
+        path.write_text(json.dumps({**view, "pid": 42, **extra}))
+        assert seen() is None
+    path.unlink()
+    path.symlink_to(tmp_path / "other")
+    path.write_text(json.dumps(dict(view, pid=42)))
+    assert seen() is None
+
+
 def test_the_beat_says_what_each_place_s_bridge_files_say_of_it(tmp_path, monkeypatch):
     """busy, tz, last_active_at, next_routine_at: read from the bridge's and Hermes' files, left out when unknown."""
     import os

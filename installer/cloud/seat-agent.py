@@ -1090,6 +1090,9 @@ def health():
         last_used = used(entry.pw_dir)
         if last_used is not None:
             seats[str(number)]["used"] = last_used
+        egress = egress_seen(entry.pw_dir, entry.pw_uid)
+        if egress is not None:
+            seats[str(number)]["egress"] = egress
         cards = cards_seen(entry.pw_dir, entry.pw_uid)
         if cards is not None:
             seats[str(number)]["cards"] = cards
@@ -1126,6 +1129,30 @@ def bridge_alive(pid, uid, proc="/proc"):
             return fh.read().strip().startswith("bipbridge")
     except (OSError, ValueError):
         return False
+
+
+EGRESS_SEEN = ".local/state/bipagents/egress.json"
+
+
+def egress_seen(home, uid, now=None, alive=None):
+    """Only fresh local probe results from this account's bridge. Never relay arbitrary text from a place."""
+    try:
+        fd, info = home_open(home, EGRESS_SEEN)
+        with os.fdopen(fd, "rb") as fh:
+            data = json.loads(fh.read(1024).decode("utf-8"))
+        age = (time.time() if now is None else now) - info.st_mtime
+        if not isinstance(data, dict) or not -60 <= age < SEEN_FRESH or info.st_uid != uid:
+            return None
+        pid = data.get("pid")
+        if type(pid) is not int or not 0 < pid < 2**31 or not (alive or bridge_alive)(pid, uid):
+            return None
+        if type(data.get("ok")) is not bool or data.get("last") not in ("none", "setup", "listener", "browser", "ipam"):
+            return None
+        if any(data.get(k) is not None and type(data[k]) is not bool for k in ("relay", "browser")):
+            return None
+        return {k: data.get(k) for k in ("ok", "relay", "browser", "last")}
+    except (OSError, ValueError, RecursionError):
+        return None
 
 
 def cards_seen(home, uid=None, now=None, alive=None):
