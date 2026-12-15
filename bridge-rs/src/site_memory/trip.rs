@@ -18,6 +18,12 @@ struct Trip {
     adults: u8,
 }
 
+pub(super) struct Expected {
+    pub check: Value,
+    pub codes: [String; 2],
+    pub url_hash: String,
+}
+
 impl Table {
     pub(super) fn hint(
         &self,
@@ -26,7 +32,7 @@ impl Table {
         route: &str,
         local: &Local,
         request: &Value,
-    ) -> Option<String> {
+    ) -> Option<(String, Expected)> {
         let trip: Trip = serde_json::from_value(request.clone()).ok()?;
         if !(1..=9).contains(&trip.adults) || trip.date.len() != 10 || trip.from.len() > 80 || trip.to.len() > 80 {
             return None;
@@ -75,7 +81,19 @@ impl Table {
             };
             url.query_pairs_mut().append_pair(name, &value);
         }
-        (url.as_str().len() <= 512).then(|| format!("Optional search hint: {url}"))
+        let codes = [from, to].map(|place| {
+            if place.code.starts_with('#') {
+                place.code.clone()
+            } else {
+                values::fingerprint(&place.code)
+            }
+        });
+        let expected = Expected {
+            codes,
+            url_hash: super::digest(url.as_str()),
+            check: serde_json::json!({"names":[from.label,to.label],"date":trip.date,"adults":trip.adults,"locale":self.locale}),
+        };
+        (url.as_str().len() <= 512).then(|| (format!("Optional search hint: {url}"), expected))
     }
 
     pub(super) fn learn(&self, local: &mut Local, ids: &[String; 2]) -> bool {
