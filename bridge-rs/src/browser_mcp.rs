@@ -8927,6 +8927,30 @@ out of your reach";
         }
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_later_read_cannot_overtake_a_batch_before_its_workers_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = json!({"busy": dir.path().join("busy"), "idle": 0, "start": ["false"], "server": ["false"]});
+        let proxy = Proxy::new(config.as_object().unwrap().clone(), Box::new(std::io::sink()));
+        let batch: String = ["click_element", "get_page_content", "click_element"]
+            .iter()
+            .enumerate()
+            .map(|(id, name)| {
+                let call = json!({"id": id, "method": "tools/call", "params": {"name": name, "arguments": {}}});
+                format!("{call}\n")
+            })
+            .collect();
+
+        // Hold an earlier read open. Poll stdin once, without letting any spawned worker run.
+        // The first click must already be waiting, so another reader cannot take its place.
+        let earlier = proxy.foreground_tab.order.read().await;
+        let mut serving = Box::pin(proxy.serve(batch.as_bytes()));
+        assert!(futures::poll!(&mut serving).is_pending());
+        assert!(proxy.foreground_tab.order.try_read().is_err(), "a later read overtook the click");
+        drop(earlier);
+        serving.await;
+    }
+
     #[tokio::test]
     async fn the_servers_traffic_console_and_raw_tools_never_reach_the_agent() {
         // Fix review 11/11, R5: the real server records every request the page sends (a card payment's own among

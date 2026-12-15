@@ -4,10 +4,11 @@ const finalPayment = e => {
   if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true') return false;
   // A hosted checkout often starts with a link labelled "Pay". Keep guarding
   // scripted buttons and placeholder links which do not open another page.
-  if (button.matches('a[href]') && /^https?:$/.test(button.protocol) &&
-      button.href.split('#')[0] !== location.href.split('#')[0] && !button.hasAttribute('onclick')) return false;
+  const raw = (button.getAttribute('href') || '').trim();
+  if (button.matches('a[href]') && raw && !raw.startsWith('#') && /^https?:$/.test(button.protocol) &&
+      button.href.split('#')[0] !== button.ownerDocument.URL.split('#')[0] && !button.hasAttribute('onclick')) return false;
   if (button.matches('[role=tab],[role=radio],[role=option]')) return false;
-  const final = /^(?:(?:commander|confirmer|reserver|valider) et payer|payer(?: maintenant| ma commande)?|pay(?: now)?|confirm and pay|place (?:your )?order|passer la commande|confirmer la reservation|jetzt (?:bezahlen|zahlungspflichtig bestellen)|zahlungspflichtig bestellen|pagar(?: ahora)?|paga ora|nu betalen)(?:\s*[:–-]?\s*[(]?(?:€|£|[$]|eur|usd|gbp)?\s*\d[\d .,]*\s*(?:€|£|[$]|eur|usd|gbp)?[)]?)?$/i;
+  const final = /^(?:(?:commander|confirmer|reserver|valider) et payer|payer(?: maintenant| ma commande)?|pay(?: now)?|confirm and pay|place (?:your )?order|confirmer la reservation|jetzt (?:bezahlen|zahlungspflichtig bestellen)|zahlungspflichtig bestellen|pagar(?: ahora)?|paga ora|nu betalen)(?:\s*[:–-]?\s*[(]?(?:€|£|[$]|eur|usd|gbp)?\s*\d[\d .,]*\s*(?:€|£|[$]|eur|usd|gbp)?[)]?)?$/i;
   // A product's buy-now shortcut can still lead to a cart. Only classify
   // this ambiguous wording on an actual form submission.
   const submit = button.form && (button.type === 'submit' || button.type === 'image');

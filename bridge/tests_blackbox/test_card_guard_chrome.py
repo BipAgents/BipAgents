@@ -681,8 +681,61 @@ def test_navigation_review_text_link_opens_checkout_but_final_buttons_do_not(sho
     assert browser.page("window.chosen") == ["open"]
 
 
-@pytest.mark.parametrize("title", ["Passer la commande", "Place your order", "Acheter maintenant",
-                                   "Confirmer la réservation"])
+@pytest.mark.parametrize("attrs", ['href="javascript:void(0)"', 'href="/x" onclick="return true"'],
+                         ids=["javascript", "onclick"])
+def test_scripted_payment_link_is_refused(shopping_browser, attrs):
+    browser = shopping_browser
+    shopping_page(browser, f'<a id="pay" {attrs}>Payer</a>')
+    said = browser.tool("click_element", selector="#pay")
+    assert "pay_with_card" in said, said
+    assert browser.page("window.chosen") == []
+
+
+@pytest.mark.parametrize("how", ["selector", "text"])
+@pytest.mark.parametrize("href", ["#", "", "  #confirm  "])
+def test_placeholder_payment_link_under_base_is_refused(shopping_browser, how, href):
+    browser = shopping_browser
+    # The base makes even empty or fragment-only links resolve to another URL.
+    browser.page("""document.head.insertAdjacentHTML('afterbegin', '<base id="test-base" href="/">')""")
+    try:
+        shopping_page(browser, f'<a href="{href}" role="button" id="pay">Payer</a>')
+        assert browser.page("document.getElementById('pay').href.split('#')[0] !== location.href.split('#')[0]")
+        target = {"selector": "#pay"} if how == "selector" else {"text_match": "Payer"}
+        said = browser.tool("click_element", **target)
+        assert "pay_with_card" in said, said
+        assert browser.page("window.chosen") == []
+    finally:
+        browser.page("document.getElementById('test-base').remove()")
+
+
+@pytest.mark.parametrize("how", ["selector", "text"])
+def test_cart_submit_opens_checkout(shopping_browser, how):
+    browser = shopping_browser
+    shopping_page(browser, '<form><input id="ptc" type="submit" value="Passer la commande"></form>')
+    target = {"selector": "#ptc"} if how == "selector" else {"text_match": "Passer la commande"}
+    said = browser.tool("click_element", **target)
+    assert "pay_with_card" not in said, said
+    assert browser.page("window.chosen") == ["ptc"]
+
+
+def test_cart_checkout_with_submit_over_label_is_clicked(shopping_browser):
+    browser = shopping_browser
+    shopping_page(browser, '<p>Sous-total (1 article) : 4,65 €</p><form action="/checkout.html">'
+                           '<span style="position:relative;display:inline-block;padding:8px 40px">'
+                           '<input id="ptc" type="submit" value="Passer la commande" '
+                           'style="position:absolute;inset:0;width:100%;height:100%;opacity:0">'
+                           '<span>Passer la commande</span></span></form>')
+    # Text lookup skips the transparent submit and its sibling is plain text.
+    # This is a lookup miss, not a payment refusal. Its selector still works.
+    by_text = browser.tool("click_element", text_match="Passer la commande")
+    assert by_text.startswith("Not clicked: no visible control matched"), by_text
+    assert browser.page("window.chosen") == []
+    said = browser.tool("click_element", selector="#ptc")
+    assert "pay_with_card" not in said, said
+    assert browser.page("window.chosen") == ["ptc"]
+
+
+@pytest.mark.parametrize("title", ["Place your order", "Acheter maintenant", "Confirmer la réservation"])
 def test_navigation_review_final_order_submission(shopping_browser, title):
     browser = shopping_browser
     shopping_page(browser, f'<form><input id="name"><button id="submit">{title}</button></form>')
