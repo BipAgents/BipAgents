@@ -1,6 +1,7 @@
 """Devices registered with the publisher's relay, agents' discovery and the install's QR code, `/v1/status`
 (tests/test_relay_and_discovery.py, over HTTP and the CLI)."""
 import json
+import time
 
 from bbkit.common import AUTH, BRIDGE_KEY, boite_message
 from bbkit.servers import free_port, wait_until
@@ -63,6 +64,9 @@ def test_status_with_a_model_that_answers(bridges, fakes):
     assert plain.get("/v1/status", headers=AUTH).json()["model"] is None
 
 
+R1_UNTIL = 1_797_292_800   # 2026-12-15 00:00 UTC, bridge-rs/src/relay.rs
+
+
 def test_devices_registered_with_the_publishers_relay_go_through_it(bridges, fakes):
     bridge = bridges.new(change=lambda c: c.update(push={"service_url": fakes.push_service.url + "/"}))
     live, dead = "r2." + "Ab_-" * 15, "r2." + "x" * 56 + "dead"
@@ -74,10 +78,14 @@ def test_devices_registered_with_the_publishers_relay_go_through_it(bridges, fak
         assert device["token"] == token and device["environment"] == "relay"   # kept as is: case-sensitive
     bad = bridge.post("/v1/devices", json={"token": TOKEN, "environment": "relay"}, headers=AUTH)
     assert bad.status_code == 400 and bad.json() == {"detail": "invalid relay token"}
-    # An app from before 2026-10-28 (the relay's first format): taken until 2026-12-15, and asked for a new token.
+    # An app from before 2026-10-28 (the relay's first format): taken until 2026-12-15 and asked for a new token,
+    # refused from then on (bipbridge::relay::R1_UNTIL).
     old = bridge.post("/v1/devices", json={"token": "r1." + "A" * 60, "environment": "relay"}, headers=AUTH)
-    assert old.status_code == 200 and old.json()["renew"] is True
-    assert bridge.delete("/v1/devices/r1." + "A" * 60, headers=AUTH).status_code == 204
+    if time.time() < R1_UNTIL:
+        assert old.status_code == 200 and old.json()["renew"] is True
+        assert bridge.delete("/v1/devices/r1." + "A" * 60, headers=AUTH).status_code == 204
+    else:
+        assert old.status_code == 400 and old.json() == {"detail": "invalid relay token"}
     # A message for the agent: both devices are sent it through the publisher's relay.
     boite_message(bridge, fakes, "Le texte du message")
     assert wait_until(lambda: len(fakes.push_service.seen("/v1/relay/push")) == 2, timeout=15)
