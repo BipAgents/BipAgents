@@ -395,6 +395,8 @@ pub struct BrowserConfig {
     pub root: String,
     /// "auto": /dev/dri when there is one; "none": software rendering.
     pub gpu: String,
+    /// Skip GPU compositing when Chrome would emulate the GPU on the CPU.
+    pub software_compositing: bool,
     /// e.g. "fr-FR" (default: the bridge's locale).
     pub language: String,
     /// e.g. "Europe/Paris" (default: the bridge's).
@@ -415,6 +417,7 @@ impl Default for BrowserConfig {
             ports: 400,
             root: format!("{DEFAULT_DATA_DIR}/browsers"),
             gpu: "auto".into(),
+            software_compositing: true,
             language: String::new(),
             timezone: String::new(),
             idle_minutes: 10,
@@ -1806,6 +1809,7 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
         ports: narrow(i(browser_t, "ports", 400)?.max(2), "browser.ports")?,
         root: expand(&s(browser_t, "root", &py::join(&data_dir, "browsers"))),
         gpu: s(browser_t, "gpu", "auto"),
+        software_compositing: b(browser_t, "software_compositing", true),
         language: s(browser_t, "language", ""),
         timezone: s(browser_t, "timezone", ""),
         idle_minutes: narrow(i(browser_t, "idle_minutes", 10)?.max(0), "browser.idle_minutes")?,

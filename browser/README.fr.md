@@ -57,6 +57,13 @@ Avec un GPU (`/dev/dri`), Chrome s'en sert ; sinon, rendu logiciel. `[browser]` 
 `idle_minutes` (10), `language` (ex. `fr-FR`), `timezone`, `gpu = "none"`, `first_port` (9600) et `runtime` (`podman`
 ou `docker`).
 
+Par défaut, le pont ajoute `--disable-gpu-compositing` quand il ne transmet aucun périphérique de rendu à Chrome.
+Avec un périphérique, l’image du navigateur interroge Vulkan dans le conteneur. Elle ajoute l’option seulement
+si tous les périphériques annoncés utilisent llvmpipe ou SwiftShader. En cas de doute, Chrome conserve ses réglages.
+WebGL reste disponible si le pilote le permet. Pour retrouver les réglages initiaux, indique
+`software_compositing = false` dans `[browser]` puis redémarre le pont. Le changement prend effet au prochain
+démarrage du conteneur du navigateur. Les sessions en cours continuent.
+
 ## Rester à jour
 
 Chrome reçoit des correctifs de sécurité toutes les une ou deux semaines, et une image garde le Chrome avec lequel elle

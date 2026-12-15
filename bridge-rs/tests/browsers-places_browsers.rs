@@ -450,6 +450,26 @@ fn a_browser_stopped_by_the_bridge_is_no_failure_and_older_units_are_told_once()
 }
 
 #[test]
+fn software_compositing_defaults_on_and_can_be_disabled_in_the_bridge() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut data = common::config_dict(dir.path(), &common::Urls::default());
+    for enabled in [true, false] {
+        if !enabled {
+            data["browser"] = json!({"software_compositing": false});
+        }
+        let config = parse_config(&data, None).unwrap();
+        for gpu in [true, false] {
+            let args = browsers::run_args(&config, "budget", &Default::default(), "/usr/bin/podman", gpu, None);
+            let flags = args.iter().find_map(|s| s.strip_prefix("STEALTH_BROWSER_ARGS=")).unwrap();
+            assert_eq!(flags.split(';').any(|f| f == "--disable-gpu-compositing"), enabled && !gpu);
+            assert!(!flags.split(';').any(|f| f == "--disable-gpu"));
+            assert_eq!(flags.contains("--use-angle=vulkan"), gpu);
+            assert_eq!(args.iter().any(|a| a == "BIP_PROBE_VULKAN=1"), enabled && gpu);
+        }
+    }
+}
+
+#[test]
 fn with_a_gpu_and_docker() {
     let s = setup();
     let ports = [("cdp".to_string(), 1), ("vnc".to_string(), 2)].into_iter().collect();

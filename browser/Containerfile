@@ -19,7 +19,7 @@ RUN echo "packages of ${BROWSER_REFRESH}" && dnf -y upgrade --refresh && dnf -y 
         xorg-x11-server-Xvfb x11vnc openbox lxpanel \
         liberation-fonts dejavu-sans-fonts dejavu-serif-fonts google-noto-sans-fonts \
         google-noto-emoji-color-fonts google-noto-cjk-fonts \
-        mesa-dri-drivers mesa-vulkan-drivers vulkan-loader mesa-libEGL mesa-libgbm nss alsa-lib \
+        mesa-dri-drivers mesa-vulkan-drivers vulkan-loader vulkan-tools mesa-libEGL mesa-libgbm nss alsa-lib \
     && if [ "$(uname -m)" = x86_64 ]; then \
            printf '[google-chrome]\nname=google-chrome\nbaseurl=https://dl.google.com/linux/chrome/rpm/stable/x86_64\nenabled=1\ngpgcheck=1\ngpgkey=https://dl.google.com/linux/linux_signing_key.pub\n' \
                > /etc/yum.repos.d/google-chrome.repo \
