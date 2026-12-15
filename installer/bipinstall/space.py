@@ -6,7 +6,7 @@ another provider). After a reboot the bridge fetches it and opens the folder by 
 it (a drop-in each: `ConditionPathExists` on the open folder's marker) and the bridge starts them once it is open.
 
     bipagents encrypt [--yes] [--keep-rollback] [--allow-other]     encrypt now (the agents stop for a minute or so)
-    bipagents encrypt status | unlock | lock | finish    the bridge's `space` command
+    bipagents encrypt status | unlock | lock | verify | finish    the bridge's `space` command
 
 The key service: --key-service URL (or $BIPAGENTS_KEYS_URL) and this place's own key-service token
 ($BIPAGENTS_KEYS_TOKEN, else keys.json's); a server of the offer has both from its setup (keys.json: the address,
@@ -424,7 +424,7 @@ def encrypt(url: Optional[str], keep_rollback: bool = False, allow_other: bool =
 def main(argv: Optional[List[str]] = None) -> int:
     import argparse
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] in ("status", "unlock", "lock", "rollback", "finish"):
+    if argv and argv[0] in ("status", "unlock", "lock", "rollback", "verify", "finish"):
         action = argv[0]
         if action == "rollback":
             return _migrate(action, run, print)

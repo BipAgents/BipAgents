@@ -106,47 +106,31 @@ def exact_notice(before, at_start, after, posts):
 
 @pytest.mark.slow
 @pytest.mark.parametrize("case", sorted(REFUSALS))
-def test_refusal_before_any_run_leaves_a_sign(bridges, fakes, case):
+def test_refusal_before_any_run_retries_the_same_occurrence(bridges, fakes, case):
     status, body = REFUSALS[case]
     refusing = [True]
     b, before, current, posts, claims, quiet = prepare(
         bridges, fakes, lambda seen, n: JSONResponse(body, status_code=status) if refusing[0] else None)
     b.start(write=False)
     at_start = claimed(b, before, posts, claims)
-    found = {}
-
-    def sign():
-        now = state(b, before, current, quiet)
-        signs = dict(
-            given_back=now["repeat"] == before["repeat"] and now["next_run"] == before["next_run"],
-            failure=now["failures"] > 0, retry=bool(now["retry_at"]), notice=bool(now["outbox"] or now["journal"]))
-        if any(signs.values()):
-            found.update(signs)
-        return bool(found)
-
-    # Longer than one tick of the routines' clock (20 s) after the refusal.
-    wait_until(sign, timeout=30, interval=0.2)
+    assert wait_until(lambda: current()[0]["last_status"] == "start refused", timeout=15), current()
     after = state(b, before, current, quiet)
-    print("\nRV13_REFUS_COMPAT", json.dumps(dict(case=case, status=status, posts=len(posts), runs=len(runs(fakes)),
-                                                  before=dict(repeat=before["repeat"], next_run=before["next_run"]),
-                                                  after=after, signs=found), ensure_ascii=False))
-    assert not runs(fakes), "the refusing gateway created a run"
-    assert found, (
-        f"occurrence claimed then refused before any run ({status}, gateway runs 0) left no sign: "
-        f"last_status {after['last_status']!r}, repeat {before['repeat']} -> {after['repeat']}, "
-        f"deadline given back False, failures {after['failures']}, retry {after['retry_at']}, "
-        f"outbox {len(after['outbox'])}, journal {after['journal']}")
-    # Whatever the sign, one occurrence is at most one run and one unit, once the gateway accepts again.
+    assert not runs(fakes) and len(posts) == 1
+    assert after["failures"] == 1 and not after["outbox"] and not after["attempt"], after
+    assert 899 <= after["retry_at"] - at_start["last_run"] <= 930, after
+    # Advance only the retry. It belongs to the same occurrence even across a restart.
+    b.stop()
     refusing[0] = False
-    time.sleep(45)
+    path = b.state_dir / "routines.json"
+    data = json.loads(path.read_text())
+    row = next(r for r in data["routines"] if r["id"] == before["id"])
+    row["frame"]["retry_at"] = time.time() - 1
+    path.write_text(json.dumps(data))
+    b.start(write=False)
+    assert wait_until(lambda: runs(fakes) and not (current()[0].get("frame") or {}).get("failures"), timeout=40), b.log_tail()
     final = state(b, before, current, quiet)
-    assert len(runs(fakes)) <= 1 and final["repeat"] >= before["repeat"] - 1, final
-    assert len(runs(fakes)) == 0 or final["repeat"] == before["repeat"] - 1, final
-    exact_notice(before, at_start, final, posts)
-    assert final["last_status"] in {"start refused", "dispatch unconfirmed"}, final
-    assert final["failures"] == int(final["last_status"] == "start refused"), final
-    if case == "gone":
-        assert final["last_status"] == "start refused", final
+    assert len(posts) == 2 and len(runs(fakes)) == 1 and not final["retry_at"]
+    assert final["repeat"] == at_start["repeat"] and final["next_run"] == at_start["next_run"]
 
 
 @pytest.mark.slow
@@ -184,3 +168,27 @@ def test_possible_start_is_never_sent_again(bridges, fakes, case):
     assert len(after["outbox"]) <= 1 and after["journal"] <= 1, after
     exact_notice(before, at_start, after, posts)
     assert after["last_status"] == "dispatch unconfirmed" and after["failures"] == 0, after
+
+
+@pytest.mark.slow
+def test_refused_session_is_counted_and_retried(bridges, fakes):
+    b, before, current, posts, claims, quiet = prepare(bridges, fakes, lambda seen, n: None)
+    fakes.hermes.refuse_new_sessions = True
+    b.start(write=False)
+    assert wait_until(lambda: state(b, before, current, quiet)["failures"], timeout=25), current()
+    after = state(b, before, current, quiet)
+    assert not posts and not runs(fakes)
+    assert after["failures"] == 1 and after["retry_at"], after
+    assert not after["outbox"] and not after["journal"]
+    b.stop()
+    path = b.state_dir / "routines.json"
+    data = json.loads(path.read_text())
+    row = next(r for r in data["routines"] if r["id"] == before["id"])
+    row["frame"]["retry_at"] = time.time() - 1
+    path.write_text(json.dumps(data))
+    b.start(write=False)
+    assert wait_until(lambda: state(b, before, current, quiet)["outbox"], timeout=25), current()
+    final = state(b, before, current, quiet)
+    assert final["failures"] == 2 and not final["retry_at"] and len(final["outbox"]) == 1
+    assert final["repeat"] == after["repeat"] and final["next_run"] == after["next_run"]
+    assert not posts and not runs(fakes)

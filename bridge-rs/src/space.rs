@@ -24,7 +24,7 @@
 //!         open/             where it is opened: open/.bipagents-space shows it is
 //!         rollback/         the unencrypted originals, only during `space enable` (or with --keep-rollback)
 //!
-//!     bipbridge space status | enable | unlock | lock | rollback | finish     (`bipagents encrypt` runs these)
+//!     bipbridge space status | enable | unlock | lock | rollback | verify | finish     (`bipagents encrypt` runs these)
 
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -46,7 +46,7 @@ use zeroize::Zeroizing;
 use crate::py;
 
 mod completion;
-pub use completion::{finish, ReopenProof};
+pub use completion::{finish, verify, ReopenProof};
 
 /// The file inside the opened folder that shows it is open (the agents' services wait for it: their drop-in's
 /// `ConditionPathExists`).
@@ -127,7 +127,7 @@ pub struct Settings {
     pub data: Option<DataMove>,
     /// Location of retained plaintext originals. Never authorizes a later restore.
     pub rollback: Option<String>,
-    /// Issued by enable only after the switch survives a complete close and reopen.
+    /// Issued by enable or explicit verification only after the switch survives a complete close and reopen.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reopen_proof: Option<ReopenProof>,
     pub enabled_at: f64,
@@ -1271,6 +1271,7 @@ pub async fn enable(
     // 2. Copies, checked.
     let marker = serde_json::to_vec(&completion::Marker {
         generation: py::token_urlsafe(32),
+        archive: None,
         config: py::expand(&opts.config_path),
         old_data: data.as_ref().map(|d| d.old.clone()),
     })?;
@@ -1440,7 +1441,7 @@ fn mount_point_active(path: &Path) -> bool {
 
 // -- the command line ------------------------------------------------------------------------------
 
-const USAGE: &str = "usage: bipbridge space {status|enable|unlock|lock|rollback|finish} [--config CONFIG]
+const USAGE: &str = "usage: bipbridge space {status|enable|unlock|lock|rollback|verify|finish} [--config CONFIG]
                        [--unit UNIT]... [--allow-other] [--keep-rollback]
 
   status     on, locked or off, and why it is locked (JSON)
@@ -1450,6 +1451,8 @@ const USAGE: &str = "usage: bipbridge space {status|enable|unlock|lock|rollback|
   unlock     open it now (the key service asked) and start its services
   lock       stop its services and close it
   rollback   refused after enable, even with --keep-rollback (retains plaintext for inspection only)
+  verify     with the bridge stopped and the space open, keep an encrypted copy of unverified originals,
+             stop its services and verify a full reopening before finish
   finish     delete verified originals while the same space is open
 ";
 
@@ -1543,6 +1546,13 @@ pub fn cli(argv: &[String]) -> i32 {
                 Ok(space.status())
             }
             "rollback" => bail!("{ROLLBACK_REFUSED}"),
+            "verify" => {
+                let mut space = Space::load(&dir)?.ok_or_else(|| anyhow!("this space is not encrypted"))?;
+                let deps = LockedDeps::real(&space)?;
+                let config = config.unwrap_or_else(crate::config::config_path);
+                let archive = verify(&mut space, &config, deps.source.as_ref(), deps.mounter.as_ref(), &deps.exec).await?;
+                Ok(json!({"archive": archive, "verified": true}))
+            }
             "finish" => {
                 let mut space = Space::load(&dir)?.ok_or_else(|| anyhow!("this space is not encrypted"))?;
                 finish(&mut space)?;

@@ -1267,7 +1267,7 @@ async fn native_routine_reserved_write_failure_requires_exact_proof() {
             assert!(after.frame.retry_at.is_none());
             if case == "third" {
                 assert!(!after.enabled && after.next_run.is_none());
-                assert_eq!(after.frame.fix.unwrap().variant, crate::task_frame::REPAIR);
+                assert!(after.frame.fix.is_none());
             } else {
                 assert!(after.enabled);
                 assert_eq!(after.next_run, before.next_run);
@@ -1287,7 +1287,7 @@ async fn lab_delivery_trigger_alert_waits_for_readable_registry() {
     use crate::{background_turn::{lab_delivery::resume, Delivery}, outbox::OutboxService, triggers, tts::TtsService};
     use std::fs;
     assert_eq!(std::env::var("BIPAGENTS_LAB_REFONTE").as_deref(), Ok("1"));
-    for case in ["allowed", "deleted", "disabled", "owner", "awaiting", "expired", "mailbox", "reassigned", "return_after_share_outage"] {
+    for case in ["allowed", "deleted", "disabled", "owner", "awaiting", "expired", "mailbox", "missing_registry", "reassigned", "return_after_share_outage"] {
         let place = ReplyPlace::new().await;
         place.config.update(|cfg| cfg.outbox.audio_max_chars = 0);
         let (mut pipe, store, _threads) = place.delivery().await;
@@ -1360,7 +1360,7 @@ async fn lab_delivery_trigger_alert_waits_for_readable_registry() {
             "disabled" => t["enabled"] = json!(false),
             "awaiting" => t["card"] = json!({"id":"approval"}),
             "expired" => t["ends"] = json!(1.0),
-            "mailbox" => {
+            "mailbox" | "missing_registry" => {
                 t["kind"] = json!("mail");
                 t["mail"] = json!({"account":"absent"});
             }
@@ -1404,14 +1404,25 @@ async fn lab_delivery_trigger_alert_waits_for_readable_registry() {
         let (a, b) = tokio::join!(resume(&pipe, &place.agent), resume(&pipe, &place.agent));
         a.unwrap();
         b.unwrap();
-        if matches!(case, "reassigned" | "return_after_share_outage") {
+        if matches!(case, "mailbox" | "missing_registry") {
+            // Missing mailbox registry: neither recovery may claim or discard the alert.
+            assert_eq!(store.run(receipt, vec![]).await.unwrap(), expected, "{case}");
+            if case == "mailbox" {
+                // A readable registry with no matching grant is a definitive refusal.
+                grant(true);
+                assert!(triggers::reads_mailbox(&cfg, "bip", "a"));
+                assert!(!triggers::reads_mailbox(&cfg, "bip", "absent"));
+                resume(&pipe, &place.agent).await.unwrap();
+            }
+        }
+        if matches!(case, "mailbox" | "reassigned" | "return_after_share_outage") {
             let after = store.run(receipt, vec![]).await.unwrap();
             assert_eq!(after[0]["push"], "skipped:invalid");
             assert_eq!(after[0]["claimed"], 0);
         }
         fs::write(&path, saved).unwrap();
         resume(&pipe, &place.agent).await.unwrap();
-        let allowed = case == "allowed";
+        let allowed = matches!(case, "allowed" | "missing_registry");
         expected[0].insert("push".into(), json!(if allowed { "skipped:no_device" } else { "skipped:invalid" }));
         expected[0].insert("claimed".into(), json!(usize::from(allowed)));
         assert_eq!(store.run(receipt, vec![]).await.unwrap(), expected, "{case}");
@@ -1895,4 +1906,80 @@ async fn routine_clock_native_start_requires_proof() {
             assert!(script.requests.lock().unwrap().is_empty(), "{case}");
         }
     }
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated lab bridge"]
+async fn replaced_generation_releases_routine_attempt() {
+    replaced_generation_case(|_| {}).await;
+}
+
+/// The person mutes the routine during the attempt, then the generation is replaced (rv 15/12, L3).
+#[tokio::test]
+#[ignore = "requires the isolated lab bridge"]
+async fn replaced_generation_releases_an_attempt_muted_meanwhile() {
+    replaced_generation_case(|r| r.muted = !r.muted).await;
+}
+
+/// The person changes the routine's instruction during the attempt, then the generation is replaced.
+#[tokio::test]
+#[ignore = "requires the isolated lab bridge"]
+async fn replaced_generation_releases_an_attempt_whose_instruction_changed() {
+    replaced_generation_case(|r| r.prompt = format!("{} (modifiée)", r.prompt)).await;
+}
+
+async fn replaced_generation_case(edit: impl Fn(&mut crate::routines::Routine)) {
+    use crate::{background_turn::lab_delivery, routines};
+    let ReportFixture { place, script, pipe, store, threads: _threads, r, session, thread, generation } =
+        scripted_report(vec![finish_call(), finish_call()], false, false).await;
+    let cfg = place.config.get();
+    let db = rusqlite::Connection::open(place.db.path()).unwrap();
+    // Interrupt the model call before completion.
+    db.execute_batch(
+        "CREATE TRIGGER cut BEFORE UPDATE OF display_kind ON messages
+        BEGIN SELECT RAISE(ABORT,'cut before completion'); END",
+    )
+    .unwrap();
+    let ran = routines::run_report(&pipe, &place.agent, &r, &thread, &session, Some(generation)).await.unwrap();
+    assert_eq!(routines::load(&cfg).attempts[&r.id].run, ran.run_id);
+    db.execute_batch("DROP TRIGGER cut").unwrap();
+    // What the person may change while the attempt is held (nothing in the first case).
+    routines::update(&cfg, &r.id, |x| {
+        edit(x);
+        Ok(())
+    })
+    .unwrap();
+    // Repair advances both databases to the next generation.
+    let next = generation + 1;
+    store.run(&format!("UPDATE lab_migration SET generation={next}, phase='active'"), vec![]).await.unwrap();
+    let has_table: bool = db
+        .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lab_migration')", [], |x| {
+            x.get(0)
+        })
+        .unwrap();
+    if has_table {
+        db.execute(&format!("UPDATE lab_migration SET generation={next}, phase='active'"), []).unwrap();
+    } else {
+        db.execute_batch(&format!(
+            "CREATE TABLE lab_migration(singleton INTEGER PRIMARY KEY, phase TEXT NOT NULL, generation INTEGER NOT NULL,
+             dirty INTEGER NOT NULL DEFAULT 0); INSERT INTO lab_migration VALUES(1,'active',{next},0)"))
+            .unwrap();
+    }
+    // Make the next occurrence due.
+    let state = crate::app::AppState(Arc::new(crate::app::Services::new((*cfg).clone()).unwrap()));
+    crate::threads::threads_of(&state);
+    routines::update(&cfg, &r.id, |x| {
+        x.next_run = Some(crate::py::time_time() - 300.0);
+        Ok(())
+    })
+    .unwrap();
+    for _ in 0..3 {
+        // Recover before dispatch, just like the scheduler.
+        let _ = lab_delivery::recover_routine(&pipe, &place.agent, &r.id).await;
+        routines::fire_via(&state, &r.id, routines::Via::Schedule).await;
+    }
+    let book = routines::load(&cfg);
+    assert!(!book.attempts.contains_key(&r.id), "stale attempt from generation {generation}");
+    assert_eq!(script.requests.lock().unwrap().len(), 2, "the next occurrence did not run");
+    state.stop().await;
 }

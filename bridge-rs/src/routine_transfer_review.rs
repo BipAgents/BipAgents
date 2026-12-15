@@ -1,6 +1,5 @@
-// A later inventory describes the source now. It cannot say whether a run
-// started between our last check and DELETE (or consumed a finite budget).
-// Keep the reservation. Never hand a delayed observation to the clock.
+// Only a complete inventory of the original profile can settle a claimed
+// transfer. Never replay a DELETE or catch up deadlines Hermes may have run.
 use super::*;
 
 pub(super) fn owns_route(config: &Config, agent: &AgentConfig) -> bool {
@@ -39,13 +38,33 @@ pub(super) fn note_receipt(config: &Config, claimed: &HermesTransfer) -> io::Res
     })
 }
 
-pub(super) fn observe(book: &Book, agent: &AgentConfig, jobs: &[Dict]) {
+pub(super) fn reconcile(config: &Config, book: &Book, agent: &AgentConfig, jobs: &[Dict]) -> io::Result<usize> {
+    let mut moved = 0;
     for t in book.transfers.iter().filter(|t| t.deleting && t.routine.agent == agent.name) {
         let id = &t.routine.id;
-        let status = if !bound(t, agent) || !transfer_available(book, &t.routine) {
+        let status = if !bound(t, agent) || !transfer_available(book, &t.routine) || !owns_route(config, agent) {
             "unverified"
         } else if !jobs.iter().any(|job| job["id"].as_str() == Some(id.as_str())) {
-            "absent"
+            let zone = zone(config);
+            let accepted = change(config, |current| {
+                if !transfer_available(current, &t.routine) {
+                    return false;
+                }
+                let Some(index) = current.transfers.iter().position(|saved| saved == t) else { return false };
+                let mut r = current.transfers.remove(index).routine;
+                if r.enabled {
+                    r.next_run = next_run_of(&r, py::time_time(), zone);
+                    if r.next_run.is_none() {
+                        // A one-shot deadline may already have run on the other clock.
+                        r.last_status = LAPSED.into();
+                    }
+                }
+                current.routines.push(r);
+                true
+            })?;
+            moved += usize::from(accepted);
+            if accepted { continue; }
+            "changed"
         } else if unique_job(jobs, id).and_then(|job| source_stamp(agent, job)).as_ref() == Some(&t.source) {
             "unchanged"
         } else {
@@ -53,6 +72,7 @@ pub(super) fn observe(book: &Book, agent: &AgentConfig, jobs: &[Dict]) {
         };
         tracing::info!(target: "bipbridge::routines", agent = %agent.name, status, "Hermes transfer still suspended after inventory");
     }
+    Ok(moved)
 }
 
 impl Book {
@@ -122,13 +142,19 @@ mod tests {
         assert!(!note_receipt(&c, &t).unwrap());
         let saved = existing(&c).unwrap();
         assert_eq!(saved.transfer_notices(&c, &a, false).collect::<Vec<_>>(), [("unconfirmed", String::from("Mail"))]);
-        observe(&saved, &a, &[]);
+        assert_eq!(reconcile(&c, &saved, &a, &[json!({"id":"x"}).as_object().unwrap().clone()]).unwrap(), 0);
         let mut fresh = t;
         fresh.deleting = false;
         assert!(!transfer_job(&c, fresh, forbidden(), forbidden()).await.unwrap());
         assert!(!finish_migration(&c, "a").unwrap());
         assert_eq!(existing(&c).unwrap(), saved);
         assert!(get(&c, "x").is_none() && all(&c, None).is_empty() && saved.attempts.is_empty());
+        assert_eq!(reconcile(&c, &saved, &a, &[]).unwrap(), 1);
+        assert_eq!(reconcile(&c, &saved, &a, &[]).unwrap(), 0);
+        let expired = get(&c, "x").unwrap();
+        assert_eq!(expired.next_run, None);
+        assert_eq!(expired.last_status, LAPSED);
+        assert!(finish_migration(&c, "a").unwrap());
     }
 
     #[test]

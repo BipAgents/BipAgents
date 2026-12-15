@@ -602,3 +602,17 @@ def test_a_gateway_that_exits_during_reload_is_restored_before_retry(manager):
     assert manager.encrypt() == 1
     assert manager.units == before and not manager.migrations
     assert not list(space.units_dir().glob("*.d/*.conf"))
+
+
+def test_verify_only_requests_a_reopen_and_never_finishes(tmp_path, monkeypatch):
+    commands = []
+    monkeypatch.setattr(space, "home", lambda: tmp_path)
+    monkeypatch.setattr(space, "bridge_command", lambda: ["bipbridge"])
+
+    def run(args, env):
+        commands.append(args)
+        return subprocess.CompletedProcess(args, 0, stdout='{"verified":true}', stderr="")
+
+    monkeypatch.setattr(space, "run", run)
+    assert space.main(["verify"]) == 0
+    assert commands == [["bipbridge", "space", "verify", "--config", str(tmp_path / ".config/bipagents/bridge.toml")]]

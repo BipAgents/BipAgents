@@ -478,6 +478,7 @@ enum Reservation<'a> {
     Routine(&'a crate::routines::Routine, &'a str, Option<i64>, Option<&'a lab_delivery::ClockStart>),
     Delivery(&'a str),
     Card(&'a crate::app::AppState, &'a str),
+    Followup(&'a [&'a str], bool),
 }
 
 /// The services a turn goes through (the bridge's own; the tests give fewer).
@@ -640,7 +641,7 @@ impl Pipeline {
         let session = self.wait_idle(turn).await?;
         // An admitted trigger may have waited behind a long conversation.
         let automated = matches!(turn.kind, Kind::Routine | Kind::Trigger | Kind::Watcher)
-            || (turn.kind == Kind::Card && reservation.is_none());
+            || (turn.kind == Kind::Card && !matches!(reservation, Some(Reservation::Card(..))));
         if automated && crate::threads::lab::enabled() {
             if let Some(outbox) = &self.outbox {
                 if !crate::threads::lab::automation::after_pause(&outbox.store).await {
@@ -707,6 +708,15 @@ impl Pipeline {
             }
             self.hermes.start_after_call(agent, &text, &session, turn.options.clone(), calls, call).await
         } else if turn.kind == Kind::Card {
+            if let Some(Reservation::Followup(cards, notify)) = reservation {
+                // A failed save must leave no request in flight. Busy releases
+                // the claim so settle can retry the local write.
+                crate::card_place::mark_sending(&self.config.get(), &agent.name, cards, &turn.thread, notify)
+                    .map_err(|error| {
+                        tracing::warn!(%error, "card dispatch not recorded");
+                        NotRun::Busy
+                    })?;
+            }
             self.hermes.start_card_followup(agent, &text, &session, turn.options.clone()).await
         } else {
             self.hermes.start_run_with(agent, &text, &session, None, turn.options.clone()).await
@@ -964,8 +974,14 @@ impl Pipeline {
         turn: &Turn,
         started: impl FnOnce(&str),
         held: Option<(&crate::app::AppState, &str)>,
+        cards: &[&str],
+        notify: bool,
     ) -> Result<Ran, NotRun> {
-        self.run_with(turn, started, held.map(|(state, id)| Reservation::Card(state, id))).await
+        let reservation = match held {
+            Some((state, id)) => Reservation::Card(state, id),
+            None => Reservation::Followup(cards, notify),
+        };
+        self.run_with(turn, started, Some(reservation)).await
     }
 
     async fn run_with(

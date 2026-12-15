@@ -1316,7 +1316,33 @@ pub(crate) async fn reconcile_routine(
     ensure!(a.same_source(&r) && r.agent == agent.name && a.run.starts_with(ROUTINE_RUN), "routine changed");
     let changed = a.scope != scope(&r, &r.prompt, r.muted);
     ensure!(changed || a.matches(&r), "invalid launch binding");
-    ensure!(lab::writable(store(p)?).await.ok() == Some(a.generation), "inactive account");
+    let generation = lab::writable(store(p)?).await.map_err(|_| anyhow::anyhow!("inactive account"))?;
+    if generation > a.generation {
+        // Repair may replace the old thread and its receipts. Never publish,
+        // retry or infer a result from them in the new account generation.
+        // The person may have muted it or changed its instruction meanwhile (`changed` above): the attempt
+        // still belongs to the replaced generation and is released all the same (rv 15/12, L3).
+        ensure!(failed.is_none() && a.generation >= 0, "invalid superseded attempt");
+        let (pipe, owner) = (p.clone(), agent.clone());
+        return store(p)?.lab_transaction(move |tx| {
+            active(tx, generation)?;
+            profile_active(&pipe, &owner, generation)?;
+            ensure!(pipe.config.get().agent(Some(&owner.name)) == Some(&owner), "routine owner changed");
+            ensure!(routines::try_change(&cfg, |book| {
+                let mut matching = book.routines.iter_mut().filter(|x| x.id == r.id);
+                let Some(current) = matching.next() else { return false };
+                if matching.next().is_some() || *current != r || book.attempts.get(&r.id) != Some(&a) {
+                    return false;
+                }
+                current.last_status = "interrupted, generation replaced".into();
+                current.frame.retry_at = None;
+                book.attempts.remove(&r.id);
+                true
+            })?, "routine changed during recovery");
+            Ok(())
+        }).await;
+    }
+    ensure!(generation == a.generation, "inactive account");
     let runtime = p.hermes.rust_runtime().context("missing native runtime")?;
     let live_failure = runtime.reserved_write_failed(&agent.name, &a.session, &a.run);
     if let Some(ran) = failed {
@@ -1401,6 +1427,7 @@ pub(crate) async fn reconcile_routine(
     };
     ensure!(check_routine(p, agent, &r, &a.session, a.generation).await? == a.thread, "routine thread changed");
     let mut replaced = None;
+    let mut paused = false;
     ensure!(routines::try_change(&cfg, |book| {
         if book.attempts.get(id) != Some(&a) {
             return false;
@@ -1412,6 +1439,7 @@ pub(crate) async fn reconcile_routine(
         }
         if sealed {
             replaced = routines::count_storage_failure(current);
+            paused = r.enabled && !current.enabled;
         }
         current.last_status = status.into();
         book.attempts.remove(id);
@@ -1419,6 +1447,16 @@ pub(crate) async fn reconcile_routine(
     })?, "routine changed during recovery");
     if let Some(old) = replaced {
         crate::task_frame::withdraw(&cfg, &old);
+    }
+    if paused {
+        // The failed delivery must stay sealed. Use the activity log only.
+        crate::approval_level::record(&cfg, crate::approval_level::Line {
+            agent: r.agent.clone(),
+            kind: "routine_change".into(),
+            summary: routines::paused_line(&cfg, agent, &r),
+            session_id: (!r.origin.is_empty()).then(|| r.origin.clone()),
+            ..Default::default()
+        });
     }
     Ok(())
 }

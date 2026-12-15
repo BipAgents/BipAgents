@@ -60,7 +60,7 @@ def test_transferred_deadline_fires_once_without_a_manual_request(bridges, fakes
     ("ambiguous", ("GET", "GET", "DELETE old_1", "GET")),
     ("unavailable", ("GET", "GET", "DELETE old_1", "GET")),
 ])
-def test_unconfirmed_hermes_job_stays_inert_after_restart(bridges, fakes, fault, expected):
+def test_unconfirmed_hermes_job_waits_for_healthy_inventory(bridges, fakes, fault, expected):
     hermes = fakes.hermes
     source = HermesJobs([JOB])
     changed = dict(JOB, prompt="Autre consigne.")
@@ -110,6 +110,11 @@ def test_unconfirmed_hermes_job_stays_inert_after_restart(bridges, fakes, fault,
     responses = len(source.listings)
     hermes.override = source  # now a healthy, truthful GET, including an empty list after a real deletion
     restart_and_wait_for_scan(bridge)
+    if not remaining:
+        assert [row["id"] for row in listed(bridge)] == [JOB["id"]]
+        assert not hermes.started
+        source.check(hermes, *expected, "GET")
+        return
     assert_inert(bridge, JOB["id"])
     source.check(hermes, *expected, "GET")
     assert source.listings[responses:] == [remaining]
@@ -255,3 +260,34 @@ def test_a_misleading_empty_list_never_arms_a_second_clock(bridges, fakes, reply
     restart_and_wait_for_scan(bridge)
     source.check(hermes, *expected, "GET")
     assert suspended() == before
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("fault", ["confirm_unavailable", "delete_reply_lost"])
+def test_routine_never_vanishes_from_both_clocks(bridges, fakes, fault):
+    hermes = fakes.hermes
+    source = HermesJobs([JOB])
+    injected = []
+
+    def faulty(seen):
+        if injected:
+            return source(seen)
+        if fault == "confirm_unavailable" and seen.path == source.path and seen.method == "GET" and not source.rows:
+            injected.append(fault)
+            return JSONResponse({"jobs": []}, status_code=503)
+        if fault == "delete_reply_lost" and seen.method == "DELETE" and seen.path == source.path + "/old_1":
+            source(seen)
+            injected.append(fault)
+            return JSONResponse({"error": "gateway restarting"}, status_code=503)
+        return source(seen)
+
+    hermes.override = faulty
+    bridge = bridges.new().start()
+    assert wait_until(lambda: injected, timeout=20), bridge.log_tail()
+    assert source.rows == [], "the source job was deleted"
+    hermes.override = source
+    restart_and_wait_for_scan(bridge)
+    assert wait_until(lambda: listed(bridge), timeout=10), bridge.log_tail()
+    assert source.rows == []
+    assert [r["id"] for r in listed(bridge)] == ["old_1"]
+    assert listed(bridge)[0]["next_run_at"]

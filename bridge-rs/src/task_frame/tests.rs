@@ -286,7 +286,7 @@ fn a_first_failure_is_retried_once_in_silence() {
 }
 
 #[test]
-fn three_failures_in_a_row_pause_the_routine_and_ask_repair_or_stop() {
+fn three_failures_pause_the_routine_without_a_card() {
     let dir = tempfile::tempdir().unwrap();
     let config = config_in(dir.path());
     let r = routines::create(&config, "vie", "Courriels", "every 2h", "x", None, Maker::Person { muted: false }).unwrap();
@@ -294,24 +294,27 @@ fn three_failures_in_a_row_pause_the_routine_and_ask_repair_or_stop() {
     let failed = |n: f64, scheduled| routines::failed(&config, &r.id, routines::Ended::Looping, now + n, scheduled);
     assert!(matches!(failed(0.0, true), Some(After::Retry(_))));
     assert_eq!(failed(900.0, false), Some(After::Tell));
-    assert_eq!(failed(7200.0, true), Some(After::Repair));
+    assert_eq!(failed(7200.0, true), Some(After::Pause));
     let r = routines::get(&config, &r.id).unwrap();
     assert!(!r.enabled && r.next_run.is_none());
-    let fix = r.frame.fix.clone().unwrap();
-    assert_eq!((fix.variant.as_str(), fix.failures, fix.since, fix.reason.as_str()), (REPAIR, 3, now, "looping"));
-    let items = pending_items(&config, Some("vie"));
-    let [item] = items.as_slice() else { panic!("{items:?}") };
-    assert_eq!(item["run_id"], json!(format!("{RUN_PREFIX}{}", fix.id)));
-    assert_eq!(item["choices"], json!(["once", "deny"]));
-    assert_eq!(item["bip_choices"], json!(["repair", "stop"]));
-    assert_eq!(item["bip_summary"], "La routine « Courriels » de Vie a échoué 3 fois de suite. La faire réparer ? (Non : elle s'arrête.)");
-    assert_eq!(item["bip_fix"]["title"], "Vie · la routine « Courriels » a échoué 3 fois de suite");
-    assert!(item["bip_fix"]["text"].as_str().unwrap().ends_with(" : elle tournait en rond."), "{item:?}");
-    assert_eq!(crate::approval_level::classify_card(item), KIND);
-    assert!(crate::approval_level::rule_of(KIND).critical);
-    // a fourth failure (« Lancer maintenant » while it waits): told, no second card
+    assert_eq!((r.frame.failures, r.frame.failing_since, r.frame.reason.as_str()), (3, now, "looping"));
+    assert!(r.frame.fix.is_none() && pending_items(&config, Some("vie")).is_empty());
     assert_eq!(failed(7300.0, false), Some(After::Tell));
-    assert_eq!(pending_items(&config, Some("vie")).len(), 1);
+}
+
+// Older bridges left repair cards on disk. They must still be answerable.
+fn legacy_fix(config: &Config, id: &str, now: f64, variant: &str, key: &str) {
+    routines::update(config, id, |r| {
+        r.enabled = false;
+        r.next_run = None;
+        r.frame.failures = 3;
+        r.frame.failing_since = now;
+        r.frame.fix = Some(Fix {
+            id: key.into(), at: now, variant: variant.into(), since: now, failures: 3,
+            reason: "failed".into(), ..Fix::default()
+        });
+        Ok(())
+    }).unwrap();
 }
 
 #[test]
@@ -320,9 +323,7 @@ fn stop_pauses_never_deletes() {
     let config = config_in(dir.path());
     let r = routines::create(&config, "vie", "Courriels", "every 2h", "x", None, Maker::Person { muted: false }).unwrap();
     let now = py::time_time();
-    for n in 0..3 {
-        routines::failed(&config, &r.id, routines::Ended::Failed, now + f64::from(n), false);
-    }
+    legacy_fix(&config, &r.id, now, REPAIR, "abcd12345678");
     let fix = routines::get(&config, &r.id).unwrap().frame.fix.unwrap();
     assert_eq!(settle(&config, "vie", &fix.id, false),
                Some(Settled { task: Task::Routine, id: r.id.clone(), variant: REPAIR.into(), yes: false }));
@@ -338,9 +339,7 @@ fn repair_is_one_turn_and_only_through_existing_cards() {
     let config = config_in(dir.path());
     let r = routines::create(&config, "vie", "Courriels", "every 2h", "Regarde.", None, Maker::Person { muted: false }).unwrap();
     let now = py::time_time();
-    for n in 0..3 {
-        routines::failed(&config, &r.id, routines::Ended::TooLong, now + f64::from(n), false);
-    }
+    legacy_fix(&config, &r.id, now, REPAIR, "abcd12345678");
     let fix = routines::get(&config, &r.id).unwrap().frame.fix.unwrap();
     let settled = settle(&config, "vie", &fix.id, true).unwrap();
     assert_eq!((settled.task, settled.yes), (Task::Routine, true));
@@ -370,9 +369,7 @@ fn bench_a_routine_being_repaired_is_not_run_by_its_agent_before_the_persons_yes
     let r = routines::create(&config, "vie", "Météo du matin", "every 2h", "La météo de Lyon.", None,
                              Maker::Person { muted: false }).unwrap();
     let now = py::time_time();
-    for n in 0..3 {
-        routines::failed(&config, &r.id, routines::Ended::Looping, now + f64::from(n), false);
-    }
+    legacy_fix(&config, &r.id, now, REPAIR, "abcd12345678");
     let fix = routines::get(&config, &r.id).unwrap().frame.fix.unwrap();
     settle(&config, "vie", &fix.id, true).unwrap();
     assert!(routines::get(&config, &r.id).unwrap().frame.repairing);
@@ -390,9 +387,7 @@ fn no_answer_in_7_days_pauses_with_one_line() {
     let config = config_in(dir.path());
     let r = routines::create(&config, "vie", "Courriels", "every 2h", "x", None, Maker::Person { muted: false }).unwrap();
     let now = py::time_time();
-    for n in 0..3 {
-        routines::failed(&config, &r.id, routines::Ended::Failed, now + f64::from(n), false);
-    }
+    legacy_fix(&config, &r.id, now, REPAIR, "abcd12345678");
     assert!(due(&config, now + 6.0 * DAY).is_empty());
     let found = due(&config, now + 7.0 * DAY + 10.0);
     assert_eq!(found, vec![Due::Line { agent: "vie".into(), task: Task::Routine, id: r.id.clone(),
@@ -503,9 +498,7 @@ fn review_stop_never_deletes_even_at_its_default_end() {
     let until = r.frame.until.unwrap();
     assert!(r.frame.default_end);
     let then = until - 10.0 * DAY;
-    for n in 0..3 {
-        routines::failed(&config, &r.id, routines::Ended::Failed, then + f64::from(n), false);
-    }
+    legacy_fix(&config, &r.id, then, REPAIR, "abcd12345678");
     let fix = routines::get(&config, &r.id).unwrap().frame.fix.unwrap();
     assert!(settle(&config, "vie", &fix.id, false).is_some(), "« Arrêter »");
     let before = due(&config, until - 2.0 * DAY);
@@ -573,10 +566,9 @@ fn review_the_retry_of_a_last_counted_run_is_not_dropped_by_its_end() {
     assert!(kept.as_ref().is_some_and(|k| k.frame.retry_at.is_some()), "its retry dropped with the routine: {kept:?}");
 }
 
-/// « Garder ? » replaced by « Réparer / Arrêter » (a failure 2 days before its end): once repaired, it
-/// is asked again before the end, not lost.
+/// Pausing withdraws the pending reminder. Resuming restores it before expiry.
 #[test]
-fn review_a_keep_card_replaced_by_a_repair_is_asked_again() {
+fn review_a_keep_card_withdrawn_on_failure_is_asked_again_after_resume() {
     let dir = tempfile::tempdir().unwrap();
     let config = config_in(dir.path());
     let r = agents(&config, "Météo", "every day at 7:30", &Ask { asked: false, ..Ask::default() });
@@ -586,7 +578,8 @@ fn review_a_keep_card_replaced_by_a_repair_is_asked_again() {
     for n in 0..3 {
         routines::failed(&config, &r.id, routines::Ended::Failed, then + f64::from(n), false);
     }
-    assert_eq!(routines::get(&config, &r.id).unwrap().frame.fix.unwrap().variant, REPAIR);
+    assert!(routines::get(&config, &r.id).unwrap().frame.fix.is_none());
+    assert!(due(&config, then + 60.0).is_empty(), "a failure pause must not immediately open another card");
     // the person turns it back on (its page): the count starts again
     routines::update(&config, &r.id, |x| {
         x.enabled = true;
@@ -666,9 +659,7 @@ fn c4_a_success_while_paused_keeps_its_card() {
     let config = config_in(dir.path());
     let r = routines::create(&config, "vie", "Courriels", "every 2h", "x", None, Maker::Person { muted: false }).unwrap();
     let now = py::time_time();
-    for n in 0..3 {
-        routines::failed(&config, &r.id, routines::Ended::Failed, now + f64::from(n), false);
-    }
+    legacy_fix(&config, &r.id, now, REPAIR, "abcd12345678");
     assert!(routines::succeeded(&config, &r.id).is_none(), "its card withdrawn by a run that worked");
     let kept = routines::get(&config, &r.id).unwrap();
     assert!(!kept.enabled && kept.frame.fix.is_some() && kept.frame.failures == 0, "{kept:?}");
@@ -679,23 +670,21 @@ fn c4_a_success_while_paused_keeps_its_card() {
 }
 
 /// C5: « Réparer » that could not run (no conversation, a failed turn, the credit, nothing said) says so in one line
-/// and asks again.
+/// and asks again only for a watcher.
 #[test]
-fn c5_a_repair_that_fails_says_so_and_asks_again() {
+fn c5_a_failed_legacy_repair_asks_again_only_for_a_watcher() {
     let dir = tempfile::tempdir().unwrap();
     let config = config_in(dir.path());
     let r = routines::create(&config, "vie", "Courriels", "every 2h", "x", None, Maker::Person { muted: false }).unwrap();
     let now = py::time_time();
-    for n in 0..3 {
-        routines::failed(&config, &r.id, routines::Ended::Failed, now + f64::from(n), false);
-    }
+    legacy_fix(&config, &r.id, now, REPAIR, "abcd12345678");
     let fix = routines::get(&config, &r.id).unwrap().frame.fix.unwrap();
     settle(&config, "vie", &fix.id, true).unwrap();
-    let text = routines::repair_failed(&config, &r.id, now + 60.0).unwrap();
+    let text = routines::repair_failed(&config, &r.id).unwrap();
     assert_eq!(text, "La routine « Courriels » n'a pas pu être réparée pour l'instant : elle reste en pause.");
     let again = routines::get(&config, &r.id).unwrap();
     assert!(!again.frame.repairing && !again.enabled);
-    assert_eq!(again.frame.fix.map(|f| f.variant), Some(REPAIR.to_string()));
+    assert!(again.frame.fix.is_none());
     // a watcher's
     watcher_of_its_own(&config, "c_veille", now + 30.0 * DAY, true);
     connectors::change(&config, |s| {
@@ -729,9 +718,7 @@ fn c7_a_members_routine_card_is_hers() {
     })
     .unwrap();
     let now = py::time_time();
-    for n in 0..3 {
-        routines::failed(&config, &r.id, routines::Ended::Failed, now + f64::from(n), false);
-    }
+    legacy_fix(&config, &r.id, now, REPAIR, "abcd12345678");
     let fix = routines::get(&config, &r.id).unwrap().frame.fix.unwrap();
     assert!(pending_items(&config, Some("vie")).is_empty(), "a member's routine card in the creator's list");
     let hers = routines::member_items(&config, "vie", "lea");
@@ -1009,11 +996,9 @@ fn a1_the_agent_alone_never_removes_a_watcher() {
     );
 }
 
-/// Point 2: tf-carte-commune-ia-eteinte B: the AI of an agent doesn't answer (its model's server off): ONE card for the
-/// agent, « son IA ne répond pas », its routines named; « Réessayer » turns them all back on, « Arrêter » leaves them
-/// paused; a family member's routine keeps its own card.
+/// A silent AI no longer opens repair cards. Legacy group decisions still apply.
 #[test]
-fn a2_one_card_per_agent_when_its_ai_does_not_answer() {
+fn silent_ai_pauses_without_a_card_and_old_group_cards_still_work() {
     assert!(ai_silent("APIConnectionError: Connection error."));
     assert!(ai_silent("Error code: 503 - Service Unavailable"));
     assert!(ai_silent("httpx.ConnectError: [Errno 111] Connection refused"));
@@ -1033,12 +1018,18 @@ fn a2_one_card_per_agent_when_its_ai_does_not_answer() {
     let fail = |id: &str, n: f64| routines::failed_as(&config, id, routines::Ended::Failed, true, now + n, false);
     fail(&one.id, 0.0);
     fail(&one.id, 1.0);
-    assert_eq!(fail(&one.id, 2.0), Some(After::Repair));
+    assert_eq!(fail(&one.id, 2.0), Some(After::Pause));
     fail(&two.id, 3.0);
     fail(&two.id, 4.0);
-    assert_eq!(fail(&two.id, 5.0), Some(After::Joined), "a second card for the same agent");
+    assert_eq!(fail(&two.id, 5.0), Some(After::Pause));
     for _ in 0..3 {
         fail(&other.id, 6.0);
+    }
+    assert!(pending_items(&config, None).is_empty());
+    for r in [&one, &two, &other] {
+        let paused = routines::get(&config, &r.id).unwrap();
+        assert!(!paused.enabled && paused.frame.fix.is_none());
+        legacy_fix(&config, &r.id, now, AI, if r.agent == "vie" { "abcd12345678" } else { "abcd12345679" });
     }
     let items = pending_items(&config, Some("vie"));
     let [item] = items.as_slice() else { panic!("one card per routine: {items:?}") };
@@ -1074,20 +1065,18 @@ fn a2_one_card_per_agent_when_its_ai_does_not_answer() {
     }
     assert!(pending_items(&config, Some("vie")).is_empty());
     // again, then « Arrêter »: paused, on their page
-    for n in 0..3 {
-        fail(&one.id, 100.0 + f64::from(n));
-    }
+    legacy_fix(&config, &one.id, now, AI, "abcd12345670");
     let id = pending_items(&config, Some("vie"))[0]["request_id"].as_str().unwrap().to_string();
     assert!(settle(&config, "vie", &id, false).is_some());
     let r = routines::get(&config, &one.id).unwrap();
     assert!(!r.enabled && r.frame.fix.is_none());
-    // another failure stays a routine's own card
+    // New failures never create a card.
     let own =
         routines::create(&config, "vie", "Rangement", "every 2h", "x", None, Maker::Person { muted: false }).unwrap();
     for n in 0..3 {
         routines::failed(&config, &own.id, routines::Ended::Failed, now + f64::from(n), false);
     }
-    assert_eq!(pending_items(&config, Some("vie"))[0]["bip_fix"]["variant"], REPAIR);
+    assert!(pending_items(&config, Some("vie")).is_empty());
 }
 
 /// Point 2: The common card's texts in the four languages (to be validated by Alex), and the warning of 1: the contract's.

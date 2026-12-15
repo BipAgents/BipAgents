@@ -195,10 +195,8 @@ def test_a_once_yes_never_becomes_a_repeat_and_a_repeat_asks_its_own_yes(bridges
     assert job["ends"]["kind"] == "date" and job["ends"]["at"] == last
 
 
-def test_a_failing_routine_is_retried_in_silence_then_told_then_paused_with_repair_or_stop(bridges, fakes):
-    """§4.1 rule 6: the first failure is tried again 15 minutes later in silence; failed again, today's notice; three
-    runs failed in a row: paused, and the card « Réparer / Arrêter ». « Réparer » is ONE turn of its agent, which
-    changes something only through the existing cards: the routine stays paused until the person's « Oui »."""
+def test_a_failing_routine_is_retried_in_silence_then_told_then_paused_without_a_card(bridges, fakes):
+    """Retry once, report the failure, then pause quietly after the third failure."""
     bridge = started(with_device(bridges))
     hermes = fakes.hermes
     hermes.add_session("api_main", [{"role": "user", "content": "Bonjour"}], title="Bot Chat")
@@ -231,26 +229,20 @@ def test_a_failing_routine_is_retried_in_silence_then_told_then_paused_with_repa
     assert notice["text"].startswith("The routine “Courriels” couldn't finish: something stopped it."), notice
     kept = routine(bridge, rid)
     assert kept["next_run"] == next_run and kept["frame"].get("retry_at") is None and kept["frame"]["failures"] == 2
-    # 3. the next run fails: paused, and the card (no notice more)
+    # The third failure only adds a quiet line.
     edit_routine(bridge, rid, next_run=time.time() - 5)
     assert ran(3)
-    assert wait_until(lambda: cards(bridge, "bip-fix-"), timeout=20)
-    [card] = cards(bridge, "bip-fix-")
+    assert wait_until(lambda: len(told()) == 2, timeout=20), told()
+    assert any("paused after 3 failures" in item["text"] for item in told())
     job = jobs(bridge)["Courriels"]
-    assert (job["state"], job["enabled"], job["failures"], job["fix"]) == ("paused", False, 3, card["run_id"]), job
-    assert card["choices"] == ["once", "deny"] and card["bip_choices"] == ["repair", "stop"]
-    assert card["bip_summary"] == "Wellness's routine “Courriels” failed 3 times in a row. Have it repaired? (No: it stops.)"
-    assert card["bip_detail"] == ("Repair: Wellness fixes it once; you'll approve the change. Stop: it no longer runs "
-                                  "and stays on its page.")
-    fix = card["bip_fix"]
-    assert (fix["kind"], fix["ref"], fix["name"], fix["variant"], fix["failures"], fix["reason"]) == \
-        ("routine", rid, "Courriels", "repair", 3, "failed"), fix
-    assert fix["title"] == "Wellness · the routine “Courriels” failed 3 times in a row"
-    assert re.fullmatch(r"Since \w{3} \d{1,2}: something stopped it\.", fix["text"]), fix["text"]
-    assert fix["buttons"] == ["Repair", "Stop"]
-    assert wait_until(lambda: [p for p in fakes.apns.payloads() if card["run_id"] in json.dumps(p)], timeout=20)
-    assert len(told()) == 1 and len(routine_runs(fakes)) == 3 and repair_runs(fakes) == []
+    assert (job["state"], job["enabled"], job["failures"], job["fix"]) == ("paused", False, 3, None), job
+    assert not cards(bridge, "bip-fix-") and not repair_runs(fakes)
+    assert not [p for p in fakes.apns.payloads() if "bip-fix-" in json.dumps(p)]
 
+    # A legacy card left by an older bridge can still be answered once.
+    edit_routine(bridge, rid, frame={"fix": {"id": "abcd12345678", "at": time.time(), "variant": "repair",
+                                            "since": time.time() - DAY, "failures": 3, "reason": "failed"}})
+    [card] = cards(bridge, "bip-fix-")
     # « Réparer »: one turn, with what failed; nothing changed but through its card
     hermes.run_output = "Je te propose de la lancer toutes les 3 heures."
     assert approve(bridge, card, "once").status_code == 200

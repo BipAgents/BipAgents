@@ -1,8 +1,7 @@
 """A compatibility routine start in the pilot, after its claim: what a refusal may claim to know.
 
-A muted routine hears no report, yet its third refusal in a row pauses it: the card « Réparer / Arrêter » is raised
-and pushed as on the historical path, without any ordinary notice. A refusal that follows an earlier try of the same
-request proves nothing about that earlier try: the start stays unconfirmed, is not counted and is never armed again."""
+A muted routine pauses with a quiet line after three failures. An earlier uncertain
+attempt always prevents a retry, even when the last response is a refusal."""
 from contextlib import closing
 import json
 import struct
@@ -16,7 +15,6 @@ from bbkit.common import AUTH
 from bbkit.servers import wait_until
 from test_approval_level import with_device
 from test_lab_routine_compat_refusal import PERIOD, REFUSALS, claimed, prepare, runs, state
-from test_notifications_journal import journal
 
 FAILURES_MAX = 3
 # The four sentences of a refusal told as certain (routines.rs `dispatch_failed`).
@@ -38,11 +36,6 @@ def cards(b):
     return [c for c in items if c["run_id"].startswith("bip-fix-")]
 
 
-def ordinary(b):
-    """What the person would read as a report or a notice: the journal's replies and Boîte messages."""
-    return [r for r in journal(b) if r.get("type") in ("reply", "boite")]
-
-
 def told(b, rid):
     with closing(b.db()) as db:
         rows = db.execute("SELECT ntfy_id, text FROM outbox WHERE ntfy_id LIKE ?", (f"routine:{rid}:%",))
@@ -57,7 +50,7 @@ def settled(b, current):
 
 
 @pytest.mark.slow
-def test_third_refusal_of_a_muted_routine_raises_its_repair_card_without_a_notice(bridges, fakes):
+def test_third_refusal_of_a_muted_routine_pauses_without_a_card_or_push(bridges, fakes):
     status, body = REFUSALS["gone"]
     # `prepare` asks for a bridge of its own: one with a phone registered, so that a pushed card can be seen.
     with_phone = SimpleNamespace(new=lambda: with_device(bridges))
@@ -75,49 +68,23 @@ def test_third_refusal_of_a_muted_routine_raises_its_repair_card_without_a_notic
         frame = row.get("frame") or {}
         assert len(posts) == n and not runs(fakes), "one start request per occurrence, no run at the refusing gateway"
         assert row["last_status"] == "start refused" and (frame.get("failures") or 0) == n, row
-        assert not frame.get("retry_at") and current()[1] is None, row
-        assert told(b, rid) == [], "a muted routine was told about a refused start"
+        assert bool(frame.get("retry_at")) == (n == 1) and current()[1] is None, row
         if n < FAILURES_MAX:
-            # counted in silence: still on, its next deadline kept, no card yet
+            assert not told(b, rid)
             assert row["enabled"] is True and not frame.get("fix") and cards(b) == [], row
             assert row["next_run"] == before["next_run"] + PERIOD, row
             b.stop()
     assert len(set(posts)) == FAILURES_MAX and all(posts), "each occurrence is its own request"
 
-    # Third refusal in a row: paused with its card, as the historical path does for a muted routine too.
-    fix = frame.get("fix") or {}
-    assert (row["enabled"], row.get("next_run"), fix.get("variant"), fix.get("failures"), fix.get("reason")) == \
-        (False, None, "repair", FAILURES_MAX, "not_started"), row
-    run_id = f"bip-fix-{fix['id']}"
-
-    def pushed():
-        return [p for p in fakes.apns.payloads() if run_id in json.dumps(p)]
-
-    wait_until(pushed, timeout=20)
-    shown = cards(b)
-    pushes = fakes.apns.payloads()
-    seen = dict(posts=len(posts), runs=len(runs(fakes)), last_status=row["last_status"], enabled=row["enabled"],
-                failures=frame.get("failures"), fix=fix.get("variant"), cards=[c["run_id"] for c in shown],
-                card_session=[c.get("session_id") for c in shown], pushed=len(pushed()), pushes=len(pushes),
-                outbox=told(b, rid), ordinary=len(ordinary(b)), journal=len(journal(b)) - quiet)
-    print("\nRV13_MUET_REPARER", json.dumps(seen, ensure_ascii=False))
-    assert pushed(), (
-        f"muted routine paused by its third refused start, card {run_id} never pushed: enabled {row['enabled']}, "
-        f"failures {frame.get('failures')}, cards waiting {len(shown)}, pushes for it 0, other pushes {len(pushes)}")
-    assert [c["run_id"] for c in shown] == [run_id], seen
-    [card] = shown
-    assert card["choices"] == ["once", "deny"] and card["bip_choices"] == ["repair", "stop"], card
-    about = card["bip_fix"]
-    assert (about["kind"], about["ref"], about["name"], about["variant"], about["failures"], about["reason"]) == \
-        ("routine", rid, "Bilan", "repair", FAILURES_MAX, "not_started"), about
-    # The card is the only word: no report, no notice, and nothing more once the clock has turned again.
-    time.sleep(25)
-    assert told(b, rid) == [], "a muted routine was told about a refused start"
-    assert len(pushed()) == 1 and len(fakes.apns.payloads()) == 1, fakes.apns.payloads()
-    assert len(posts) == FAILURES_MAX and not runs(fakes), seen
-    last = current()[0]
-    assert [c["run_id"] for c in cards(b)] == [run_id] and last["enabled"] is False, last
-    assert (last["frame"]["failures"], last["frame"]["fix"]["id"]) == (FAILURES_MAX, fix["id"]), last
+    assert not row["enabled"] and not row.get("next_run"), row
+    assert not cards(b) and not fakes.apns.payloads()
+    assert not frame.get("fix"), frame
+    [(key, line)] = told(b, rid)
+    assert ":frame:" in key and "Bilan" in line and "3" in line
+    b.restart(write=False)
+    time.sleep(3)
+    assert told(b, rid) == [(key, line)] and not cards(b) and not fakes.apns.payloads()
+    assert len(posts) == FAILURES_MAX
 
 
 @pytest.mark.slow

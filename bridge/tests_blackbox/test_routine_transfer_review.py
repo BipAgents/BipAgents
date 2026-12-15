@@ -1,4 +1,4 @@
-"""A delayed GET cannot rule out a concurrent Hermes run. Never start the copy."""
+"""After a delayed confirmation, arm only future occurrences on the original profile."""
 import json
 
 import pytest
@@ -71,7 +71,7 @@ def interrupted(bridges, hermes, stage):
 
 
 @pytest.mark.parametrize("reply", ["absent", "unchanged", "changed", "partial", "duplicate", "missing", "ambiguous"])
-def test_delayed_inventory_is_only_an_observation(bridges, fakes, reply):
+def test_only_complete_absence_can_settle_a_delayed_transfer(bridges, fakes, reply):
     hermes = fakes.hermes
     bridge, source, before = interrupted(bridges, hermes, "unconfirmed")
     source.check(hermes, *TRACE)
@@ -89,16 +89,24 @@ def test_delayed_inventory_is_only_an_observation(bridges, fakes, reply):
     hermes.override = later
     restart_and_wait_for_scan(bridge)
     assert not notices(bridge, agent="zzcheck")
+    if reply == "absent":
+        assert not notices(bridge) and not hermes.started
+        [saved] = registry(bridge)["routines"]
+        assert saved["next_run"] > before["routine"]["next_run"] and saved["repeat"] == 1
+        source.check(hermes, *TRACE, "GET")
+        return
     assert pending(bridge, "unconfirmed") == before
     assert [r["status"] for r in bridge.logged(OBSERVED)] == ([] if reply in bad else [reply])
     source.check(hermes, *TRACE, "GET")
 
 
-def test_lost_receipt_is_not_an_acknowledged_removal(bridges, fakes):
+def test_lost_receipt_never_causes_another_delete(bridges, fakes):
     bridge, source, before = interrupted(bridges, fakes.hermes, "uncertain")
     restart_and_wait_for_scan(bridge)
-    assert pending(bridge, "uncertain") == before
-    assert [r["status"] for r in bridge.logged(OBSERVED)] == ["absent"]
+    assert not notices(bridge) and not fakes.hermes.started
+    [saved] = registry(bridge)["routines"]
+    assert saved["next_run"] > before["routine"]["next_run"] and saved["repeat"] == 1
+    assert "wellness" in registry(bridge)["migrated"]
     source.check(fakes.hermes, *TRACE[:-1], "GET")
 
 
