@@ -356,7 +356,7 @@ impl CardValues {
 
 /// A DevTools connection to the agent's browser (the browser endpoint, sessions flattened).
 pub struct Cdp {
-    ws: Ws,
+    ws: Box<Ws>,
     next: u64,
     events: VecDeque<Value>,
     // Optional on the short-lived navigation connection only. Never retain headers, URLs or bodies.
@@ -369,7 +369,8 @@ pub struct Cdp {
 
 #[derive(Default)]
 struct Loading {
-    pending: std::collections::HashMap<String, std::time::Instant>,
+    /// Active requests: `(started_at, is_document)`. Document navigations are never aged out early.
+    pending: std::collections::HashMap<String, (std::time::Instant, bool)>,
     last: Option<std::time::Instant>,
 }
 
@@ -393,7 +394,9 @@ impl Cdp {
     pub(crate) fn loading(&self) -> bool {
         const MAX_TRACKED_AGE: Duration = Duration::from_millis(1200);
         self.requests.as_ref().is_some_and(|r| {
-            r.pending.values().any(|started| started.elapsed() < MAX_TRACKED_AGE)
+            r.pending
+                .values()
+                .any(|(started, is_document)| *is_document || started.elapsed() < MAX_TRACKED_AGE)
                 || r.last.is_some_and(|t| t.elapsed() < Duration::from_millis(80))
         })
     }
@@ -475,7 +478,7 @@ impl Cdp {
             .await
             .map_err(|_| FillError::Unreachable)?
             .map_err(|_| FillError::Unreachable)?;
-        Ok(Cdp { ws, next: 0, events: VecDeque::new(), requests: None, leave: false })
+        Ok(Cdp { ws: Box::new(ws), next: 0, events: VecDeque::new(), requests: None, leave: false })
     }
 
     /// An event read while waiting: a « leave this page? » answered when `leave`, everything else kept for `frames`.
@@ -503,7 +506,8 @@ impl Cdp {
                             Some("Document" | "XHR" | "Fetch")
                         ) && r.pending.len() < 256 =>
                     {
-                        r.pending.insert(id.to_owned(), std::time::Instant::now());
+                        let is_doc = event.pointer("/params/type").and_then(Value::as_str) == Some("Document");
+                        r.pending.insert(id.to_owned(), (std::time::Instant::now(), is_doc));
                     }
                     "Network.loadingFinished" | "Network.loadingFailed" if r.pending.remove(id).is_some() => {
                         r.last = Some(std::time::Instant::now());

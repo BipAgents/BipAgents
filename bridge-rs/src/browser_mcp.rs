@@ -2629,7 +2629,10 @@ pub(crate) fn parse_date_parts(raw: &str) -> Option<(Option<u32>, Option<u32>, u
 /// How much of a page's readable text one `get_page_content` gives (about 4,000 tokens): the rest by slices.
 pub const READABLE_CHARS: usize = 15_000;
 /// After a click, how long with no DOM change or gesture-triggered request before treating it as non-navigating.
-const AFTER_CLICK_QUIET: f64 = 0.25;
+/// Below 0.4 s, a checkout step answering in ~300 ms came back as unchanged with the old page's text (08/12).
+const AFTER_CLICK_QUIET: f64 = 0.4;
+/// Refusal returned by `cdp_click_info` when `elementFromPoint` no longer matches the target before clicking.
+const MOVED_OR_COVERED: &str = "The control moved or is covered. Check the current page before retrying.";
 /// A short introduction alongside the current controls, prices and alerts.
 pub const NAVIGATE_READABLE_CHARS: usize = 1_000;
 /// Readable text budget per page when `navigate` returns 2 pages in one call via `then_click` before the final controls.
@@ -3765,7 +3768,7 @@ pub struct Proxy {
     workers: Mutex<HashMap<String, Arc<Proxy>>>,
     pin_target: Option<String>,
     /// Single DevTools session reused across all guards and actions of one in-flight call (closed on call exit).
-    call_cdp: Mutex<Option<CallCdp>>,
+    call_cdp: Mutex<Option<Box<CallCdp>>>,
     /// Per-phase millisecond timings for the current call (logged at completion).
     call_timings: Mutex<CallTimings>,
     pub config: Dict,
@@ -4134,7 +4137,7 @@ impl Proxy {
         f(&mut self.call_timings.lock().unwrap_or_else(|e| e.into_inner()));
     }
 
-    fn release_call_cdp(&self, slot: CallCdp) {
+    fn release_call_cdp(&self, slot: Box<CallCdp>) {
         if !self.host_held() {
             *self.call_cdp.lock().unwrap_or_else(|e| e.into_inner()) = Some(slot);
         }
@@ -4211,7 +4214,7 @@ impl Proxy {
                         .map(|(_, s, _, _, ctx)| {
                             (
                                 "Runtime.evaluate",
-                                json!({"expression": "document.visibilityState + ':' + document.hasFocus()", "contextId": ctx, "returnByValue": true, "awaitPromise": false}),
+                                json!({"expression": "document.visibilityState", "contextId": ctx, "returnByValue": true, "awaitPromise": false}),
                                 Some(s.as_str()),
                             )
                         })
@@ -4219,12 +4222,11 @@ impl Proxy {
                     let states = cdp.call_batch(&eval_calls, batch_timeout).await.ok()?;
                     let mut visible_entries = Vec::new();
                     for (entry, res) in with_ctx.into_iter().zip(states.iter()) {
-                        let raw = res.as_ref().and_then(|v| v.pointer("/result/value")).and_then(Value::as_str);
-                        match raw.and_then(|s| s.split_once(':')) {
-                            Some(("visible", focused)) => {
-                                visible_entries.push((entry, focused == "true"));
+                        match res.as_ref().and_then(|v| v.pointer("/result/value")).and_then(Value::as_str) {
+                            Some("visible") => {
+                                visible_entries.push(entry);
                             }
-                            Some(("hidden", _)) | None => {}
+                            Some("hidden") | None => {}
                             _ => {
                                 ambiguous = true;
                                 break;
@@ -4233,19 +4235,11 @@ impl Proxy {
                     }
                     if !ambiguous {
                         if visible_entries.len() == 1 {
-                            let (entry, _) = visible_entries.remove(0);
+                            let entry = visible_entries.remove(0);
                             winner_session = entry.1.clone();
                             winner = Some(entry);
                         } else if visible_entries.len() > 1 {
-                            let mut focused: Vec<_> =
-                                visible_entries.into_iter().filter_map(|(e, f)| f.then_some(e)).collect();
-                            if focused.len() == 1 {
-                                let entry = focused.remove(0);
-                                winner_session = entry.1.clone();
-                                winner = Some(entry);
-                            } else {
-                                ambiguous = true;
-                            }
+                            ambiguous = true;
                         }
                     }
                 }
@@ -4273,7 +4267,11 @@ impl Proxy {
 
     /// Acquire the single per-call CDP session (reusing the open WebSocket + isolated world across all
     /// guards, actions and post-checks of this call, and reconnecting cleanly if closed or switched).
-    async fn acquire_call_cdp(&self, instance: &str) -> Option<CallCdp> {
+    fn acquire_call_cdp<'a>(&'a self, instance: &'a str) -> BoxFuture<'a, Option<Box<CallCdp>>> {
+        async move { self.acquire_call_cdp_inner(instance).await.map(Box::new) }.boxed()
+    }
+
+    async fn acquire_call_cdp_inner(&self, instance: &str) -> Option<CallCdp> {
         if self.host_held() {
             self.call_cdp.lock().unwrap_or_else(|e| e.into_inner()).take();
             return None;
@@ -4287,7 +4285,7 @@ impl Proxy {
                 .map(|(_, t)| t.clone())
         });
         let existing = self.call_cdp.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(mut existing) = existing {
+        if let Some(mut existing) = existing.map(|b| *b) {
             if let Some(t) = &wanted {
                 if existing.tab == *t {
                     return Some(existing);
@@ -4466,8 +4464,8 @@ impl Proxy {
                 )
             })
             .collect();
-        let Ok(worlds) = slot.cdp.call_batch(&world_calls, Duration::from_millis(300)).await else {
-            return true;
+        let Ok(worlds) = slot.cdp.call_batch(&world_calls, Duration::from_millis(1500)).await else {
+            return false;
         };
         let mut eval_calls: Vec<(&str, Value, Option<&str>)> = Vec::new();
         for ((sess, _), world_res) in child_frames.iter().zip(worlds.iter()) {
@@ -4479,12 +4477,16 @@ impl Proxy {
                 ));
             }
         }
-        if let Ok(results) = slot.cdp.call_batch(&eval_calls, Duration::from_millis(300)).await {
-            for res in results.into_iter().flatten() {
-                if let Some(text) = res.pointer("/result/value").and_then(Value::as_str) {
-                    if let Ok(look) = serde_json::from_str::<Value>(text) {
-                        self.learn(&look);
-                    }
+        if eval_calls.is_empty() {
+            return true;
+        }
+        let Ok(results) = slot.cdp.call_batch(&eval_calls, Duration::from_millis(1500)).await else {
+            return false;
+        };
+        for res in results.into_iter().flatten() {
+            if let Some(text) = res.pointer("/result/value").and_then(Value::as_str) {
+                if let Ok(look) = serde_json::from_str::<Value>(text) {
+                    self.learn(&look);
                 }
             }
         }
@@ -4778,7 +4780,6 @@ impl Proxy {
              + (/main content is loading|chargement en cours|loading\\.\\.\\./i.test((document.querySelector('main,[role=main]')||document.body)?.innerText?.slice(0,1200)||'') ? 1 : 0)) + ':' + \
              (() => {{const root=document.querySelector('main,[role=main]')||document.body; \
              if(!root)return 0; \
-             if([...root.querySelectorAll('button,[role=button]')].filter(b=>b.getClientRects().length && /^fallback$/i.test((b.innerText||'').trim())).length>=2 || root.querySelector('input[id*=fallback i]'))return 1; \
              if(root.querySelector('input:not([type=hidden]):not([disabled]),textarea,select,[role=combobox]'))return 0; \
              return Number([...root.querySelectorAll('div:empty,section:empty,form:empty')].slice(0,100).some(e=>{{ \
                 const r=e.getBoundingClientRect();return r.width>240 && r.height>70 && r.top<innerHeight && r.bottom>0; \
@@ -4841,7 +4842,7 @@ impl Proxy {
                 if !busy && !empty_panel && !cdp.loading() && elapsed >= 2.2 && ready {
                     break;
                 }
-                if elapsed >= nav_cap {
+                if (elapsed >= nav_cap && ready) || elapsed >= SETTLE_SECONDS {
                     break;
                 }
             } else {
@@ -4986,7 +4987,8 @@ impl Proxy {
         );
         // in a world of the guard's own, never the page's, whose scripts may change what its checks call (Google
         // review #24: a page's `RegExp.prototype.test` hid a terms box)
-        let ctx = match known_ctx {
+        let mut ctx_refreshed = known_ctx.is_none();
+        let mut ctx = match known_ctx {
             Some(c) => Some(c),
             None => {
                 let tree = cdp.call("Page.getFrameTree", json!({}), Some(session)).await.ok();
@@ -4998,7 +5000,7 @@ impl Proxy {
                 }
             }
         };
-        let Some(ctx) = ctx else {
+        let Some(mut ctx_id) = ctx.take() else {
             log("cdp click: no world of the guard's own, the click is left to the server");
             return Ok(false);
         };
@@ -5007,7 +5009,28 @@ impl Proxy {
         // with different selector semantics and click an unrelated control.
         let started = tokio::time::Instant::now();
         let info = loop {
-            let Ok(Value::String(raw)) = cdp.evaluate(session, ctx, &locate).await else { return Ok(false) };
+            let raw = match cdp.evaluate(session, ctx_id, &locate).await {
+                Ok(Value::String(raw)) => raw,
+                _ if !ctx_refreshed => {
+                    ctx_refreshed = true;
+                    let tree = cdp.call("Page.getFrameTree", json!({}), Some(session)).await.ok();
+                    let frame = tree
+                        .as_ref()
+                        .and_then(|t| t.pointer("/frameTree/frame/id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let Some(new_ctx) = (match frame {
+                        Some(frame) => isolated_world(cdp, session, &frame, "bipagents-guard").await,
+                        None => None,
+                    }) else {
+                        return Ok(false);
+                    };
+                    ctx_id = new_ctx;
+                    let Ok(Value::String(raw)) = cdp.evaluate(session, ctx_id, &locate).await else { return Ok(false) };
+                    raw
+                }
+                _ => return Ok(false),
+            };
             let Ok(info) = serde_json::from_str::<Value>(&raw) else { return Ok(false) };
             if info["found"] == true {
                 break info;
@@ -5023,7 +5046,7 @@ impl Proxy {
             }
             tokio::time::sleep(Duration::from_millis(55)).await;
         };
-        self.cdp_click_info(cdp, session, ctx, &info).await
+        self.cdp_click_info(cdp, session, ctx_id, &info).await
     }
 
     /// Execute a guarded mouse click on an element previously located into `globalThis.__bipTarget`,
@@ -5066,7 +5089,7 @@ impl Proxy {
         match cdp.evaluate(session, ctx, &hit).await {
             Ok(Value::String(s)) if s == "ready" => {}
             Ok(Value::String(s)) if s == "payment" => return Err(PAYMENT_REFUSED.into()),
-            _ => return Err("The control moved or is covered. Check the current page before retrying.".into()),
+            _ => return Err(MOVED_OR_COVERED.into()),
         }
         cdp.reset_loading();
         if cdp
@@ -5538,7 +5561,28 @@ impl Proxy {
             .unwrap_or("")
             .to_string();
         let t_act = std::time::Instant::now();
-        let clicked = self.cdp_find_and_click(&mut slot.cdp, &session, Some(slot.guard_ctx), selector, text_match).await;
+        let mut clicked =
+            self.cdp_find_and_click(&mut slot.cdp, &session, Some(slot.guard_ctx), selector, text_match).await;
+        // If a late banner or layout shift covered the control before any click fired, dismiss any late
+        // cookie overlay once, let the layout settle briefly, and re-locate + re-verify under the pointer.
+        if matches!(&clicked, Err(msg) if msg == MOVED_OR_COVERED) {
+            self.release_call_cdp(slot);
+            if self.host_held() || self.in_flight_cancelled() {
+                self.add_timing(|t| t.action += elapsed_ms(t_act));
+                return Some(refused(STOPPED_MID_CALL));
+            }
+            let _ = self.cookie_pending(instance).await;
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            if self.host_held() || self.in_flight_cancelled() {
+                self.add_timing(|t| t.action += elapsed_ms(t_act));
+                return Some(refused(STOPPED_MID_CALL));
+            }
+            slot = self.acquire_call_cdp(instance).await?;
+            let retry_session = slot.session.clone();
+            clicked =
+                self.cdp_find_and_click(&mut slot.cdp, &retry_session, Some(slot.guard_ctx), selector, text_match).await;
+        }
+        let session = slot.session.clone();
         self.add_timing(|t| t.action += elapsed_ms(t_act));
         match clicked {
             Err(refusal_msg) => {
@@ -6389,7 +6433,14 @@ impl Proxy {
         self.to_client(&Value::Object(answer));
     }
 
-    pub async fn handle(self: &Arc<Self>, message: Value) {
+    // Keep the dispatcher out of the parent future, including for direct
+    // clients awaiting several requests on the same thread.
+    pub fn handle(self: &Arc<Self>, message: Value) -> BoxFuture<'static, ()> {
+        let proxy = self.clone();
+        async move { proxy.dispatch(message).await }.boxed()
+    }
+
+    async fn dispatch(self: &Arc<Self>, message: Value) {
         let method = message["method"].as_str();
         if method == Some("notifications/cancelled") {
             let id = message["params"]["requestId"].to_string();
@@ -6471,7 +6522,11 @@ impl Proxy {
         self.workers.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     }
 
-    async fn handle_serial(self: &Arc<Self>, message: Value) {
+    fn handle_serial<'a>(self: &'a Arc<Self>, message: Value) -> BoxFuture<'a, ()> {
+        async move { self.handle_serial_inner(message).await }.boxed()
+    }
+
+    async fn handle_serial_inner(self: &Arc<Self>, message: Value) {
         // the call's Hermes session (patch 0028), its own for the whole call: since patch 0029 calls of several
         // sessions reach this proxy side by side, so whose « Oui » counts is never a slot they share
         let session = message
@@ -6528,7 +6583,8 @@ impl Proxy {
             None
         };
         if !self.in_flight_cancelled() || turn_held.is_none() {
-            crate::runs::CALL_SESSION.scope(session, self.handle_call(message)).await;
+            // Keep the large tool future off the caller's stack on all dispatch paths.
+            crate::runs::CALL_SESSION.scope(session, Box::pin(self.handle_call(message))).await;
         }
         if turn_held.is_some() {
             *self.in_flight.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -6609,7 +6665,11 @@ impl Proxy {
         Duration::from_secs_f64(seconds.max(0.1))
     }
 
-    async fn handle_call(self: &Arc<Self>, message: Value) {
+    fn handle_call<'a>(self: &'a Arc<Self>, message: Value) -> BoxFuture<'a, ()> {
+        async move { self.handle_call_inner(message).await }.boxed()
+    }
+
+    async fn handle_call_inner(self: &Arc<Self>, message: Value) {
         let Value::Object(message) = message else { return };
         let ident = message.get("id").cloned().unwrap_or(Value::Null);
         let method = match message.get("method") {
@@ -7260,7 +7320,7 @@ impl Proxy {
                 "name": "type_text",
                 "arguments": {"selector": sel, "text": txt, "instance_id": instance}
             });
-            let typed = self.single_action_opt("type_text", Some(&type_call), false, check_pre_cookie).await?;
+            let typed = Box::pin(self.single_action_opt("type_text", Some(&type_call), false, check_pre_cookie)).await?;
             let failed = typed.get("result").is_none_or(|r| {
                 r["isError"] == true || r["structuredContent"]["result"] == false
             }) || own_refusal(&typed);
@@ -7324,26 +7384,30 @@ impl Proxy {
         let sel_json = serde_json::to_string(selector.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
         let choice_json = serde_json::to_string(choice).unwrap_or_else(|_| "\"\"".into());
         let send = send_js(&self.vault_typed_now());
-        // Search ONLY inside open suggestion/listbox/menu containers, never arbitrary page buttons.
+        // Search ONLY inside open suggestion/listbox containers bound to the input (never global dropdowns or nav links).
         let locate_opt = format!(
-            "(() => {{ {LABEL_JS}{send}\
+            "(() => {{ {LABEL_JS}{send}{PAYMENT_JS}\
               const sel = {sel_json}.trim(); const want = {choice_json}.trim(); const low = want.toLowerCase(); \
               const norm = s => (s || '').replace(/\\s+/g, ' ').trim(); \
               const vis = e => {{ if (!e?.getClientRects?.().length || e.closest('[inert],[aria-hidden=true]')) return false; \
                 const s = getComputedStyle(e); return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0'; }}; \
-              const roots = []; const seenR = new Set(); \
-              const addR = r => {{ if (r && !seenR.has(r) && vis(r)) {{ seenR.add(r); roots.push(r); }} }}; \
+              const inChrome = e => !!e.closest('header, nav, footer, [role=navigation]'); \
+              const boundRoots = []; const looseRoots = []; const seenR = new Set(); \
+              const addBound = r => {{ if (r && !seenR.has(r) && vis(r)) {{ seenR.add(r); boundRoots.push(r); }} }}; \
+              const addLoose = r => {{ if (r && !seenR.has(r) && vis(r) && !inChrome(r)) {{ seenR.add(r); looseRoots.push(r); }} }}; \
               let input = null; if (sel) {{ try {{ input = document.querySelector(sel); }} catch (e) {{}} }} \
               if (!input) input = document.activeElement; \
               if (input) {{ \
                 const ids = ((input.getAttribute('aria-controls') || '') + ' ' + (input.getAttribute('aria-owns') || '')).split(/\\s+/).filter(Boolean); \
-                for (const id of ids) addR(document.getElementById(id)); \
+                for (const id of ids) addBound(document.getElementById(id)); \
               }} \
-              for (const r of document.querySelectorAll('[role=listbox], [role=menu], [data-testid*=autocomplete], [data-testid*=suggest], [class*=autocomplete], [class*=suggest], [class*=dropdown], [class*=listbox]')) addR(r); \
+              for (const r of document.querySelectorAll('[role=listbox]')) addBound(r); \
+              for (const r of document.querySelectorAll('[data-testid*=autocomplete], [data-testid*=suggest], [class*=autocomplete], [class*=suggest], [class*=listbox]')) addLoose(r); \
               const cand = []; const seenE = new Set(); \
               const pushE = e => {{ if (e && !seenE.has(e) && vis(e) && !e.disabled && e.getAttribute('aria-disabled') !== 'true') {{ seenE.add(e); cand.push(e); }} }}; \
-              for (const r of roots) {{ for (const e of r.querySelectorAll('[role=option], [role=menuitem], li, button, a[href], [tabindex]')) pushE(e); }} \
-              for (const e of document.querySelectorAll('[role=option], [role=menuitem]')) pushE(e); \
+              for (const r of boundRoots) {{ for (const e of r.querySelectorAll('[role=option], li, button, a[href], [tabindex]')) pushE(e); }} \
+              for (const r of looseRoots) {{ for (const e of r.querySelectorAll('[role=option], li, button, [tabindex]')) if (!inChrome(e)) pushE(e); }} \
+              for (const e of document.querySelectorAll('[role=option]')) if (!inChrome(e)) pushE(e); \
               let best = null, bestScore = 0, bestLabel = ''; \
               for (const e of cand) {{ \
                 if (e.querySelector('[role=option]') && !e.matches('[role=option]')) continue; \
@@ -7359,7 +7423,7 @@ impl Proxy {
                   else if (ll.startsWith(low)) sc = Math.max(sc, 100 - Math.min(40, txt.length - want.length)); \
                   else if (ll.includes(low)) sc = Math.max(sc, 65 - Math.min(35, txt.length - want.length)); \
                 }} \
-                if (sc > 0 && e.matches('[role=option],[role=menuitem]')) sc += 15; \
+                if (sc > 0 && e.matches('[role=option]')) sc += 15; \
                 if (sc > bestScore) {{ bestScore = sc; best = e; bestLabel = first || full; }} \
               }} \
               if (!best) return JSON.stringify({{found: false, count: cand.length}}); \
@@ -7580,7 +7644,7 @@ impl Proxy {
             "name": "click_element",
             "arguments": {"selector": selector, "instance_id": instance}
         });
-        let opened = self.single_action_opt("click_element", Some(&open_call), false, check_pre_cookie).await?;
+        let opened = Box::pin(self.single_action_opt("click_element", Some(&open_call), false, check_pre_cookie)).await?;
         let open_failed = opened.get("result").is_none_or(|r| {
             r["isError"] == true || r["structuredContent"]["result"] == false
         }) || own_refusal(&opened);
@@ -7629,7 +7693,7 @@ impl Proxy {
         let stems_json = serde_json::to_string(&month.map(month_stems).unwrap_or(&[])).unwrap_or_else(|_| "[]".into());
         let send = send_js(&self.vault_typed_now());
         let locate_day = format!(
-            "(() => {{ {LABEL_JS}{send}\
+            "(() => {{ {LABEL_JS}{send}{PAYMENT_JS}\
               const iso = {iso_json}; const day = {day}; const stems = {stems_json}; const dayStr = String(day); \
               const norm = s => (s || '').replace(/\\s+/g, ' ').trim(); \
               const vis = e => {{ if (!e?.getClientRects?.().length || e.closest('[inert],[aria-hidden=true]')) return false; \
@@ -7660,26 +7724,56 @@ impl Proxy {
                 if (sc > bestScore) {{ bestScore = sc; best = clickEl; }} \
               }} \
               if (!best) return JSON.stringify({{found: false}}); \
+              const holder = best.tagName === 'LABEL' ? best : (best.closest && best.closest('label')); \
+              const tgt = (best.tagName !== 'INPUT' && !(best.closest && best.closest('a, button')) && holder && holder.control) ? holder.control : best; \
+              const tp = ((tgt.getAttribute && tgt.getAttribute('type')) || '').toLowerCase(); \
+              const terms = (tgt.tagName === 'INPUT' && tp === 'checkbox' && !tgt.checked) ? label(tgt) : ''; \
+              const ctl = best.closest ? best.closest('button, input') : null; \
+              let send = ''; \
+              if (ctl && ctl.form) {{ \
+                const ctp = (ctl.getAttribute('type') || (ctl.tagName === 'BUTTON' ? 'submit' : 'text')).toLowerCase(); \
+                if (ctp === 'submit' || ctp === 'image') send = sendHost(ctl.form, ctl); \
+              }} \
               best.scrollIntoView({{block: 'nearest', inline: 'nearest', behavior: 'instant'}}); \
               globalThis.__bipTarget = new WeakRef(best); const r = best.getBoundingClientRect(); \
               if (r.width <= 0 || r.height <= 0) return JSON.stringify({{found: false}}); \
               const words = norm(best.getAttribute('aria-label') || best.innerText || '').slice(0, 120); \
-              return JSON.stringify({{found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, terms: '', send: '', \
+              return JSON.stringify({{found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, terms, send, \
                 payment: finalPayment(best), hidden: document.hidden, words, url: location.href}}); \
             }})()"
         );
+        // Restrict next-month navigation strictly to calendar containers (never whole dialogs) and never submit buttons.
         let locate_next = format!(
-            "(() => {{ {PAYMENT_JS}\
+            "(() => {{ {LABEL_JS}{send}{PAYMENT_JS}\
               const vis = e => {{ if (!e?.getClientRects?.().length || e.closest('[inert],[aria-hidden=true]')) return false; \
                 const s = getComputedStyle(e); return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0'; }}; \
-              const roots = [...document.querySelectorAll('dialog:modal, [aria-modal=true], [role=dialog], [role=application], [class*=calendar], [class*=datepicker], [class*=date-picker], [data-testid*=calendar], [data-testid*=date]')].filter(vis); \
+              const roots = []; const seenR = new Set(); \
+              const addR = r => {{ if (r && !seenR.has(r) && vis(r)) {{ seenR.add(r); roots.push(r); }} }}; \
+              for (const r of document.querySelectorAll('[class*=calendar], [class*=datepicker], [class*=date-picker], [data-testid*=calendar], [data-testid*=datepicker]')) addR(r); \
+              for (const g of document.querySelectorAll('[role=grid]')) {{ \
+                addR(g); \
+                const p = g.parentElement; \
+                if (p && p.tagName !== 'FORM' && !p.querySelector('form')) addR(p); \
+              }} \
               for (const r of roots) {{ \
                 for (const b of r.querySelectorAll('button, [role=button]')) {{ \
                   if (!vis(b) || b.disabled || b.getAttribute('aria-disabled') === 'true') continue; \
+                  const btp = (b.getAttribute('type') || (b.tagName === 'BUTTON' && b.form ? 'submit' : '')).toLowerCase(); \
+                  if (btp === 'submit' || btp === 'image') continue; \
                   const l = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.title || '')).toLowerCase(); \
                   if (/(next|suivant|weiter|siguiente|volgende|month-next)/i.test(l) && !/prev|pr[eé]c|zur[uü]ck|anterior|vorige/i.test(l)) {{ \
+                    const holder = b.tagName === 'LABEL' ? b : (b.closest && b.closest('label')); \
+                    const tgt = (b.tagName !== 'INPUT' && !(b.closest && b.closest('a, button')) && holder && holder.control) ? holder.control : b; \
+                    const tp = ((tgt.getAttribute && tgt.getAttribute('type')) || '').toLowerCase(); \
+                    const terms = (tgt.tagName === 'INPUT' && tp === 'checkbox' && !tgt.checked) ? label(tgt) : ''; \
+                    const ctl = b.closest ? b.closest('button, input') : null; \
+                    let send = ''; \
+                    if (ctl && ctl.form) {{ \
+                      const ctp = (ctl.getAttribute('type') || (ctl.tagName === 'BUTTON' ? 'submit' : 'text')).toLowerCase(); \
+                      if (ctp === 'submit' || ctp === 'image') send = sendHost(ctl.form, ctl); \
+                    }} \
                     globalThis.__bipTarget = new WeakRef(b); const rc = b.getBoundingClientRect(); \
-                    if (rc.width > 0 && rc.height > 0) return JSON.stringify({{found: true, x: rc.left + rc.width / 2, y: rc.top + rc.height / 2, terms: '', send: '', payment: finalPayment(b), hidden: document.hidden, words: l.slice(0, 80), url: location.href}}); \
+                    if (rc.width > 0 && rc.height > 0) return JSON.stringify({{found: true, x: rc.left + rc.width / 2, y: rc.top + rc.height / 2, terms, send, payment: finalPayment(b), hidden: document.hidden, words: l.slice(0, 80), url: location.href}}); \
                   }} \
                 }} \
               }} \
@@ -7850,11 +7944,15 @@ impl Proxy {
         Ok(resp)
     }
 
-    async fn call_tool(self: &Arc<Self>, tool: &str, params: Option<&Value>) -> Result<Dict, String> {
+    fn call_tool<'a>(self: &'a Arc<Self>, tool: &'a str, params: Option<&'a Value>) -> BoxFuture<'a, Result<Dict, String>> {
+        async move { self.call_tool_inner(tool, params).await }.boxed()
+    }
+
+    async fn call_tool_inner(self: &Arc<Self>, tool: &str, params: Option<&Value>) -> Result<Dict, String> {
         let args = params.and_then(|p| p.get("arguments")).and_then(Value::as_object);
         let sequence = args.and_then(|a| a.get("actions"));
         let Some(sequence) = sequence.filter(|_| matches!(tool, "navigate" | "click_element" | "type_text")) else {
-            return self.single_action(tool, params, true).await;
+            return Box::pin(self.single_action(tool, params, true)).await;
         };
         let Some(steps) = sequence.as_array().filter(|v| v.len() <= 12) else {
             return Ok(refused("Expected up to 12 browser actions."));
@@ -7950,10 +8048,10 @@ impl Proxy {
                 if prev_navigated_capable {
                     *self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 }
+                if let Some(note) = self.check_refusal(name, Some(call)) {
+                    return Ok(refused(&note));
+                }
                 if !matches!(name, "pick" | "date" | "wait_text") {
-                    if let Some(note) = self.check_refusal(name, Some(call)) {
-                        return Ok(refused(&note));
-                    }
                     if let Some(args) = call["arguments"].as_object() {
                         if let Some(lines) = self.check_before(name, args, &instance).await {
                             return Ok(refused(&lines.join("\n")));
@@ -7974,17 +8072,17 @@ impl Proxy {
             last = match name {
                 "pick" => {
                     let a = call["arguments"].as_object().cloned().unwrap_or_default();
-                    self.cdp_pick_option(&instance, &a, is_last, check_pre_cookie).await?
+                    Box::pin(self.cdp_pick_option(&instance, &a, is_last, check_pre_cookie)).await?
                 }
                 "date" => {
                     let a = call["arguments"].as_object().cloned().unwrap_or_default();
-                    self.cdp_pick_date(&instance, &a, is_last, check_pre_cookie).await?
+                    Box::pin(self.cdp_pick_date(&instance, &a, is_last, check_pre_cookie)).await?
                 }
                 "wait_text" => {
                     let txt = call["arguments"]["text"].as_str().unwrap_or("");
-                    self.cdp_wait_text(&instance, txt, is_last).await?
+                    Box::pin(self.cdp_wait_text(&instance, txt, is_last)).await?
                 }
-                _ => self.single_action_opt(name, Some(call), is_last, check_pre_cookie).await?,
+                _ => Box::pin(self.single_action_opt(name, Some(call), is_last, check_pre_cookie)).await?,
             };
             prev_navigated_capable = loads_a_page(name) || matches!(name, "press_key" | "pick" | "date");
             let result = last.get("result");
@@ -8073,10 +8171,20 @@ impl Proxy {
     }
 
     async fn single_action(self: &Arc<Self>, tool: &str, params: Option<&Value>, report: bool) -> Result<Dict, String> {
-        self.single_action_opt(tool, params, report, true).await
+        Box::pin(self.single_action_opt(tool, params, report, true)).await
     }
 
-    async fn single_action_opt(
+    fn single_action_opt<'a>(
+        self: &'a Arc<Self>,
+        tool: &'a str,
+        params: Option<&'a Value>,
+        report: bool,
+        check_pre_cookie: bool,
+    ) -> BoxFuture<'a, Result<Dict, String>> {
+        async move { self.single_action_opt_inner(tool, params, report, check_pre_cookie).await }.boxed()
+    }
+
+    async fn single_action_opt_inner(
         self: &Arc<Self>,
         tool: &str,
         params: Option<&Value>,
@@ -8166,7 +8274,11 @@ impl Proxy {
     ///   model call for `spawn_browser` alone.
     /// - `navigate` (and other direct browser tools) without an `instance_id`: reuses the remembered instance id or
     ///   opens the agent's one browser automatically (fast CDP when available, else stealth-browser-mcp).
-    async fn call_single(self: &Arc<Self>, tool: &str, params: Option<&Value>) -> Result<Dict, String> {
+    fn call_single<'a>(self: &'a Arc<Self>, tool: &'a str, params: Option<&'a Value>) -> BoxFuture<'a, Result<Dict, String>> {
+        async move { self.call_single_inner(tool, params).await }.boxed()
+    }
+
+    async fn call_single_inner(self: &Arc<Self>, tool: &str, params: Option<&Value>) -> Result<Dict, String> {
         let given = params
             .and_then(|p| p.get("arguments"))
             .and_then(|a| a.get("instance_id"))
@@ -8268,7 +8380,11 @@ impl Proxy {
         Ok(response)
     }
 
-    async fn call_tool_on(self: &Arc<Self>, tool: &str, params: Option<&Value>) -> Result<Dict, String> {
+    fn call_tool_on<'a>(self: &'a Arc<Self>, tool: &'a str, params: Option<&'a Value>) -> BoxFuture<'a, Result<Dict, String>> {
+        async move { self.call_tool_on_inner(tool, params).await }.boxed()
+    }
+
+    async fn call_tool_on_inner(self: &Arc<Self>, tool: &str, params: Option<&Value>) -> Result<Dict, String> {
         // never the agent's launch flags, proxy or profile (`tame_call`)
         let mut tamed = params.cloned();
         let gone = tamed.as_mut().map(|p| tame_call(tool, p)).unwrap_or_default();
@@ -9879,7 +9995,12 @@ impl Proxy {
                 Some(settings) => self.task_proxy(&settings).await.unwrap_or_else(|| self.clone()),
                 None => self.clone(),
             };
-            tasks.push(tokio::spawn(async move { this.handle(message).await }));
+            // Register the request on its tab's FIFO in wire order, even for
+            // clients that send a whole batch without the Rust turn scheduler.
+            let mut work = this.handle(message);
+            if futures::poll!(&mut work).is_pending() {
+                tasks.push(tokio::spawn(work));
+            }
             tasks.retain(|t| !t.is_finished());
         }
         if !tasks.is_empty() {

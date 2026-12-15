@@ -1432,10 +1432,25 @@ async fn preheat_boot_container(config: Config, agent: String, cdp: u16) {
          flock -n /tmp/open-browser.lock {OPEN_BROWSER} || exit 0"
     );
     let launch = vec![engine, "exec".into(), "-d".into(), unit, "sh".into(), "-c".into(), open_cmd];
+    let stop_if_unused = |place: &Path, started_wall: f64| {
+        let acted_since = std::fs::metadata(place.join(crate::browser_mcp::ACTED_FILE))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs_f64())
+            .is_some_and(|t| t >= started_wall - 1.0);
+        !watched_within(&agent, crate::browser_watchdog::WATCHED_SECONDS)
+            && hold_token(&config, &agent).is_none()
+            && !acted_since
+    };
     let launch_deadline = started + 10.0;
     while (host.exec)(launch.clone()).await != 0 {
         if crate::py::monotonic() > launch_deadline {
             let _ = std::fs::remove_file(&marker);
+            if stop_if_unused(&place, started_wall) {
+                tracing::info!(agent = %agent, "browser preheat launch timed out while unused: stopped");
+                stop_unit(&host, &agent).await;
+            }
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(35)).await;
@@ -1455,20 +1470,15 @@ async fn preheat_boot_container(config: Config, agent: String, cdp: u16) {
     }
     if !ready {
         let _ = std::fs::remove_file(&marker);
+        if stop_if_unused(&place, started_wall) {
+            tracing::info!(agent = %agent, "browser preheat not ready in time while unused: stopped");
+            stop_unit(&host, &agent).await;
+        }
         return;
     }
     if !marker.exists() {
         // The turn ended without calling the browser (`preheat_over` removed the marker while starting).
-        let acted_since = std::fs::metadata(place.join(crate::browser_mcp::ACTED_FILE))
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs_f64())
-            .is_some_and(|t| t >= started_wall - 1.0);
-        if !watched_within(&agent, crate::browser_watchdog::WATCHED_SECONDS)
-            && hold_token(&config, &agent).is_none()
-            && !acted_since
-        {
+        if stop_if_unused(&place, started_wall) {
             tracing::info!(agent = %agent, "browser preheated for a turn already over without it: stopped");
             stop_unit(&host, &agent).await;
         }
