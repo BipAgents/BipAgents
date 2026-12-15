@@ -1320,7 +1320,9 @@ pub(crate) async fn reconcile_routine(
     if generation > a.generation {
         // Repair may replace the old thread and its receipts. Never publish,
         // retry or infer a result from them in the new account generation.
-        ensure!(failed.is_none() && a.generation >= 0 && a.matches(&r), "invalid superseded attempt");
+        // The person may have muted it or changed its instruction meanwhile (`changed` above): the attempt
+        // still belongs to the replaced generation and is released all the same (rv 15/12, L3).
+        ensure!(failed.is_none() && a.generation >= 0, "invalid superseded attempt");
         let (pipe, owner) = (p.clone(), agent.clone());
         return store(p)?.lab_transaction(move |tx| {
             active(tx, generation)?;

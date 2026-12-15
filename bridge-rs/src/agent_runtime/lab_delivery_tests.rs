@@ -1911,6 +1911,24 @@ async fn routine_clock_native_start_requires_proof() {
 #[tokio::test]
 #[ignore = "requires the isolated lab bridge"]
 async fn replaced_generation_releases_routine_attempt() {
+    replaced_generation_case(|_| {}).await;
+}
+
+/// The person mutes the routine during the attempt, then the generation is replaced (rv 15/12, L3).
+#[tokio::test]
+#[ignore = "requires the isolated lab bridge"]
+async fn replaced_generation_releases_an_attempt_muted_meanwhile() {
+    replaced_generation_case(|r| r.muted = !r.muted).await;
+}
+
+/// The person changes the routine's instruction during the attempt, then the generation is replaced.
+#[tokio::test]
+#[ignore = "requires the isolated lab bridge"]
+async fn replaced_generation_releases_an_attempt_whose_instruction_changed() {
+    replaced_generation_case(|r| r.prompt = format!("{} (modifiée)", r.prompt)).await;
+}
+
+async fn replaced_generation_case(edit: impl Fn(&mut crate::routines::Routine)) {
     use crate::{background_turn::lab_delivery, routines};
     let ReportFixture { place, script, pipe, store, threads: _threads, r, session, thread, generation } =
         scripted_report(vec![finish_call(), finish_call()], false, false).await;
@@ -1925,6 +1943,12 @@ async fn replaced_generation_releases_routine_attempt() {
     let ran = routines::run_report(&pipe, &place.agent, &r, &thread, &session, Some(generation)).await.unwrap();
     assert_eq!(routines::load(&cfg).attempts[&r.id].run, ran.run_id);
     db.execute_batch("DROP TRIGGER cut").unwrap();
+    // What the person may change while the attempt is held (nothing in the first case).
+    routines::update(&cfg, &r.id, |x| {
+        edit(x);
+        Ok(())
+    })
+    .unwrap();
     // Repair advances both databases to the next generation.
     let next = generation + 1;
     store.run(&format!("UPDATE lab_migration SET generation={next}, phase='active'"), vec![]).await.unwrap();
