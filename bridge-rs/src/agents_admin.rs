@@ -2462,12 +2462,30 @@ pub fn with_thinking_floor(data: &Yaml, chosen: Option<&str>) -> Option<Yaml> {
     Some(out)
 }
 
+fn flash_profile(data: &Yaml) -> bool {
+    data.get("model").and_then(|m| m.get("default").or_else(|| m.get("name")))
+        .and_then(Yaml::as_str).is_some_and(crate::agent_runtime::llm::is_deepseek_flash)
+}
+
+/// Automatic Flash turns keep thinking enabled. Respect a level chosen for the profile.
+pub(crate) fn flash_background_options(config: &Config, agent: &AgentConfig) -> Option<Value> {
+    let data = load_or_empty(&profile_config_path(config, agent)).ok()?;
+    if !flash_profile(&data) || chosen_thinking(&profile_folder(config, agent)).is_some()
+        || data.get("model").and_then(|m| m.get("reasoning_effort")).is_some()
+        || matches!(written_thinking(&data).as_deref(), Some("none" | "high" | "xhigh" | "max"))
+    {
+        return None;
+    }
+    Some(json!({"reasoning": {"enabled": true, "effort": "high"}}))
+}
+
 /// The `model_options` of a turn that wants an answer at once (Live calls, the Live notes): thinking off, or GLM's
 /// floor where it can't be switched off (« none » would make it answer nothing). Hermes 517b5e10f reads both shapes
 /// (`gateway/platforms/api_server_request_options.py`); to a custom server « enabled: false » goes out as
 /// `reasoning_effort: none`, « effort: low » as `reasoning_effort: low`.
 pub fn quick_turn_options(config: &Config, agent: &AgentConfig) -> Value {
-    let floor = load_or_empty(&profile_config_path(config, agent)).map(|d| thinking_floor(&d)).unwrap_or(false);
+    let floor = load_or_empty(&profile_config_path(config, agent))
+        .is_ok_and(|d| thinking_floor(&d) || flash_profile(&d));
     if floor {
         json!({"reasoning": {"enabled": true, "effort": GLM_THINKING}})
     } else {
@@ -2488,7 +2506,7 @@ pub fn task_turn_options(config: &Config, agent: &AgentConfig) -> Option<Value> 
 /// An agent whose thinking the bridge decides turn by turn (turn_thinking.rs).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AutoThinking {
-    /// Its model can't think less than « low » (GLM through EUrouter, [`keeps_thinking_on`]).
+    /// Keep automatic foreground turns at low (GLM on EUrouter and DeepSeek Flash).
     pub floor: bool,
 }
 
@@ -2515,7 +2533,7 @@ pub fn auto_thinking_of(data: &Yaml, chosen: Option<&str>) -> Option<AutoThinkin
     if matches!(written.as_deref(), Some("high" | "xhigh")) || (written.as_deref() == Some("none") && entry) {
         return None;
     }
-    Some(AutoThinking { floor: thinking_floor(data) })
+    Some(AutoThinking { floor: thinking_floor(data) || flash_profile(data) })
 }
 
 fn profile_config_path(config: &Config, agent: &AgentConfig) -> PathBuf {

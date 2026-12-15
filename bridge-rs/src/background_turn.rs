@@ -662,6 +662,14 @@ impl Pipeline {
             self.follow(agent, turn.kind, &run, &session, turn.budget);
             return Ok((run, session));
         }
+        let mut options = turn.options.clone();
+        if (turn.kind.long() || turn.kind == Kind::Watcher)
+            && options.as_ref().is_none_or(|o| o.is_object() && o.get("reasoning").is_none())
+        {
+            if let Some(extra) = crate::agents_admin::flash_background_options(&self.config.get(), agent) {
+                options.get_or_insert_with(|| serde_json::json!({}))["reasoning"] = extra["reasoning"].clone();
+            }
+        }
         let prompt = with_line_rule(turn.kind, &turn.prompt);
         let text = crate::dates::now::stamped(&self.config.get(), agent, &prompt);
         let started = if let Some(Reservation::Routine(r, expected, Some(generation), clock)) = reservation {
@@ -675,7 +683,7 @@ impl Pipeline {
                 pipeline: self.clone(), agent: agent.clone(), routine: r.clone(), generation, thread, clock: clock.cloned(),
             }));
             rt.start_tagged(agent, Value::String(text), &session, None,
-                self.hermes.turn_options(agent, turn.options.clone()), None, Some(crate::agent_runtime::LabStart::Routine(report)))
+                self.hermes.turn_options(agent, options), None, Some(crate::agent_runtime::LabStart::Routine(report)))
         } else if let Some(Reservation::Routine(r, expected, None, clock)) = reservation {
             // Last local boundary for an untagged turn. Never roll back an
             // uncertain dispatch or give it a new idempotency key.
@@ -686,7 +694,7 @@ impl Pipeline {
             clock.commit(self, agent, r, None).await
                 .map_err(|e| NotRun::Refused(HermesError::Decode(e.to_string())))?;
             self.hermes.start_compat_routine(
-                agent, &text, &session, turn.options.clone(), &clock.dispatch_uncertain,
+                agent, &text, &session, options, &clock.dispatch_uncertain,
             ).await
         } else if let Some(Reservation::Delivery(key)) = reservation {
             let run = lab_delivery::bind(self, agent, key, &session).await
@@ -697,7 +705,7 @@ impl Pipeline {
                 Value::String(text),
                 &session,
                 None,
-                self.hermes.turn_options(agent, turn.options.clone()),
+                self.hermes.turn_options(agent, options),
                 None,
                 Some(crate::agent_runtime::LabStart::Bound(run)),
             )
@@ -705,11 +713,11 @@ impl Pipeline {
             if turn.kind != Kind::AfterCall || call.agent != agent.name || call.session != turn.thread {
                 return Err(NotRun::Gone);
             }
-            self.hermes.start_after_call(agent, &text, &session, turn.options.clone(), calls, call).await
+            self.hermes.start_after_call(agent, &text, &session, options, calls, call).await
         } else if turn.kind == Kind::Card {
-            self.hermes.start_card_followup(agent, &text, &session, turn.options.clone()).await
+            self.hermes.start_card_followup(agent, &text, &session, options).await
         } else {
-            self.hermes.start_run_with(agent, &text, &session, None, turn.options.clone()).await
+            self.hermes.start_run_with(agent, &text, &session, None, options).await
         };
         let run_id = started.map_err(
             |e| match e {

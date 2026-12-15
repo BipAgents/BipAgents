@@ -209,6 +209,16 @@ struct RunHandle {
 }
 
 impl RunHandle {
+    async fn wait_for_stop(&self) {
+        loop {
+            let notified = self.stream_wake.notified();
+            if self.cancelled.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     // After cutting the first stream, let a burst of corrections arrive before
     // starting another answer. Stop always wins, and typing cannot defer forever.
     async fn gather_additions(&self) {
@@ -363,6 +373,9 @@ impl RunHandle {
         let (tx, rx) = oneshot::channel();
         let gen = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if self.cancelled.load(Ordering::SeqCst) {
+                return false;
+            }
             let gen = st.execution_generation;
             st.status = "waiting_for_approval".into();
             let meta = PendingPrompt {
@@ -418,6 +431,9 @@ impl RunHandle {
         let (tx, rx) = oneshot::channel();
         let gen = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if self.cancelled.load(Ordering::SeqCst) {
+                return "Question cancelled.".into();
+            }
             let gen = st.execution_generation;
             st.status = "waiting_for_approval".into();
             let meta = PendingPrompt {
@@ -1454,7 +1470,9 @@ impl RustAgentRuntime {
             handle.set_terminal("failed", String::new(), Some("routine_protocol_unavailable".into()));
             return;
         }
-        let base_reasoning = model_options.as_ref().and_then(|o| o.get("reasoning")).cloned();
+        let base_reasoning = model_options.as_ref().and_then(|o| o.get("reasoning")).cloned()
+            .or_else(|| (routine && llm::is_deepseek_flash(&profile.model.model)
+                && profile.model.default_reasoning_effort.is_none()).then(|| json!({"effort":"high"})));
 
         // 1.3 Cohabitation Guardrail #2 (C-n3): on an unknown newer Hermes `state.db` format, stay strictly
         // read-only and explain in plain words in the person's language without writing anything to `state.db`.
@@ -1546,11 +1564,17 @@ impl RustAgentRuntime {
                 return;
             }
         };
+        let flash = llm::is_deepseek_flash(&profile.model.model);
+        let reasoning_chars = if flash {
+            history.iter().filter_map(|m| m.reasoning.as_ref()).map(String::len).sum()
+        } else {
+            0
+        };
         let history = compact_history_if_needed(
             &db,
             &session_id,
             history,
-            profile.compression_threshold_chars,
+            profile.compression_threshold_chars.saturating_sub(reasoning_chars),
             profile.compression_protect_last_n,
         );
         let mut seen_notes = HashSet::new();
@@ -1694,7 +1718,7 @@ impl RustAgentRuntime {
                 if !matches!(m.role.as_str(), "user" | "assistant" | "tool") {
                     continue;
                 }
-                let mut row = stored_to_api_message(m);
+                let mut row = stored_to_api_message(m, flash);
                 if m.role == "user" && m.api_content.is_some() {
                     if let Some(original) = m.content.as_deref() {
                         memory_context::project_user(&mut row["content"], original, &built.live, removed);
@@ -2025,7 +2049,7 @@ impl RustAgentRuntime {
                             let mut sep = Map::new();
                             sep.insert("delta".into(), json!("\n\n"));
                             handle.emit("message.delta", sep);
-                            messages.push(json!({"role": "assistant", "content": final_output}));
+                            messages.push(assistant_message(&final_output, reasoning.filter(|_| flash), None));
                         }
                         let Ok(wrapped) = clarification.persist(&handle, &db, &session_id) else { return };
                         messages.push(json!({"role": "user", "content": wrapped}));
@@ -2097,28 +2121,27 @@ impl RustAgentRuntime {
                 Some(&tc_arr),
                 None,
                 resp.finish_reason.as_deref(),
-                (!resp.reasoning.is_empty()).then_some(resp.reasoning.as_str()),
+                (flash || !resp.reasoning.is_empty()).then_some(resp.reasoning.as_str()),
                 None,
             );
-            messages.push(json!({
-                "role": "assistant",
-                "content": if resp.content.is_empty() { Value::Null } else { json!(resp.content) },
-                "tool_calls": tc_arr,
-            }));
+            messages.push(assistant_message(&resp.content, flash.then_some(resp.reasoning.as_str()), Some(tc_arr)));
 
-            // Emit `tool.started` for every call in the batch up front, then execute concurrently when 2+
-            // non-interactive calls are requested in the same turn (matching `# Parallel tool calls`!).
-            let can_parallelize = resp.tool_calls.len() > 1
-                && !resp.tool_calls.iter().any(|tc| matches!(tc.name.as_str(), "clarify" | "todo_list"));
-
-            if can_parallelize {
+            // A clarification is a barrier. A todo only publishes a revision in this
+            // process, so independent reads no longer wait for the rest of its turn.
+            let calls = &resp.tool_calls;
+            let kinds: Vec<_> = calls.iter().map(|tc| call_kind(&toolset, tc)).collect();
+            let reads = kinds.iter().all(|k| matches!(k, CallKind::Read | CallKind::Todo));
+            let serial = kinds.contains(&CallKind::Clarify)
+                || (kinds.contains(&CallKind::Todo) && kinds.contains(&CallKind::Other));
+            let width = if serial { 1 } else { calls.len() };
+            for (batch, kinds) in calls.chunks(width).zip(kinds.chunks(width)) {
                 if handle.cancelled.load(Ordering::SeqCst) {
                     handle.set_terminal("cancelled", final_output, None);
                     return;
                 }
                 let live_cfg_pre = self.config.get();
                 let pre_secrets = browser_vault::collect_all_vault_secrets(&live_cfg_pre, &profile);
-                for tc in &resp.tool_calls {
+                for tc in batch {
                     let args_val: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
                     let safe_preview = scrub_vault_secrets(&tool_start_preview(&tc.name, &args_val), &pre_secrets);
                     let mut start_d = Map::new();
@@ -2129,61 +2152,39 @@ impl RustAgentRuntime {
                     handle.emit("tool.started", start_d);
                 }
 
-                let futs = resp.tool_calls.iter().map(|tc| {
-                    self.dispatch_tool(
-                        &handle,
-                        &profile,
-                        &db,
-                        &session_id,
-                        &usage_tracker,
-                        &toolset,
-                        &closed_tools,
-                        guest_turn,
-                        &tc.name,
-                        &tc.arguments,
-                    )
-                });
-                let results = futures::future::join_all(futs).await;
-
-                let live_cfg = self.config.get();
-                let fresh_secrets = browser_vault::collect_all_vault_secrets(&live_cfg, &profile);
-                for (tc, (raw_output, is_err, todo_payload)) in resp.tool_calls.iter().zip(results) {
-                    let scrubbed_output = scrub_vault_secrets(&raw_output, &fresh_secrets);
-                    let preview: String = scrubbed_output.chars().take(400).collect();
-                    let clean_output = if should_wrap_untrusted(&toolset, &tc.name, &tc.arguments) {
-                        let eff = effective_tool_name(&tc.name, &tc.arguments);
-                        wrap_untrusted_tool_result(&eff, &scrubbed_output)
+                let results = futures::future::join_all(batch.iter().zip(kinds).map(|(tc, kind)| async {
+                    let call = self.dispatch_tool(
+                        &handle, &profile, &db, &session_id, &usage_tracker, &toolset, &closed_tools,
+                        guest_turn, &tc.name, &tc.arguments,
+                    );
+                    let result = if *kind == CallKind::Read {
+                        tokio::select! {
+                            biased;
+                            _ = handle.wait_for_stop() => ("Tool cancelled.".into(), true, None),
+                            result = call => result,
+                        }
                     } else {
-                        scrubbed_output
+                        call.await
                     };
-
-                    let mut end_d = Map::new();
-                    end_d.insert("tool".into(), json!(tc.name));
-                    end_d.insert("tool_name".into(), json!(tc.name));
-                    end_d.insert("tool_call_id".into(), json!(tc.id));
-                    end_d.insert("preview".into(), json!(preview));
-                    end_d.insert("is_error".into(), json!(is_err));
-                    if is_err {
-                        tool_failed = true;
-                        end_d.insert("error".into(), json!(preview));
-                        handle.emit("tool.failed", end_d);
+                    // Report independent reads as they finish. For mixed batches, wait for
+                    // vault changes before showing previews, just as for sequential writes.
+                    if reads {
+                        let secrets = browser_vault::collect_all_vault_secrets(&self.config.get(), &profile);
+                        let (raw, err, todos) = result;
+                        (finish_tool(&handle, &toolset, tc, &raw, err, todos, &secrets), err, None)
                     } else {
-                        handle.emit("tool.completed", end_d);
+                        result
                     }
+                })).await;
 
-                    if let Some(todos) = todo_payload {
-                        let clean_todos = scrub_json_value(&todos, &fresh_secrets);
-                        let rev = {
-                            let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
-                            st.todo_revision += 1;
-                            st.todo_revision
-                        };
-                        let mut td = Map::new();
-                        td.insert("todos".into(), clean_todos);
-                        td.insert("revision".into(), json!(rev));
-                        handle.emit("todo.updated", td);
-                    }
-
+                let fresh = (!reads).then(|| browser_vault::collect_all_vault_secrets(&self.config.get(), &profile));
+                // join_all preserves request order even when progress is reported out of order.
+                for (tc, (output, is_err, todos)) in batch.iter().zip(results) {
+                    tool_failed |= is_err;
+                    let clean_output = match &fresh {
+                        Some(secrets) => finish_tool(&handle, &toolset, tc, &output, is_err, todos, secrets),
+                        None => output,
+                    };
                     let _ = db.append_message(
                         &session_id,
                         "tool",
@@ -2203,104 +2204,10 @@ impl RustAgentRuntime {
                         "content": clean_output,
                     }));
                 }
-            } else {
-                // Execute tool calls sequentially (single call, or batch containing interactive `clarify` / `todo_list`).
-                for tc in &resp.tool_calls {
-                    if handle.cancelled.load(Ordering::SeqCst) {
-                        handle.set_terminal("cancelled", final_output, None);
-                        return;
-                    }
-
-                    let args_val: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
-                    let start_preview = tool_start_preview(&tc.name, &args_val);
-                    let live_cfg_pre = self.config.get();
-                    let pre_secrets = browser_vault::collect_all_vault_secrets(&live_cfg_pre, &profile);
-                    let safe_preview = scrub_vault_secrets(&start_preview, &pre_secrets);
-                    let mut start_d = Map::new();
-                    start_d.insert("tool".into(), json!(tc.name));
-                    start_d.insert("tool_name".into(), json!(tc.name));
-                    start_d.insert("tool_call_id".into(), json!(tc.id));
-                    start_d.insert("preview".into(), json!(safe_preview));
-                    handle.emit("tool.started", start_d);
-
-                    let (raw_output, is_err, todo_payload) = self
-                        .dispatch_tool(
-                            &handle,
-                            &profile,
-                            &db,
-                            &session_id,
-                            &usage_tracker,
-                            &toolset,
-                            &closed_tools,
-                            guest_turn,
-                            &tc.name,
-                            &tc.arguments,
-                        )
-                        .await;
-
-                    // Patch 0013 + Claude Finding #6: reload vault secrets FRESH after each tool call so passwords
-                    // created mid-turn (e.g. account creation) are scrubbed immediately!
-                    let live_cfg = self.config.get();
-                    let fresh_secrets = browser_vault::collect_all_vault_secrets(&live_cfg, &profile);
-                    let scrubbed_output = scrub_vault_secrets(&raw_output, &fresh_secrets);
-                    let preview: String = scrubbed_output.chars().take(400).collect();
-
-                    // Claude Re-measurement #4: wrap MCP, browser, and web tool outputs in Hermes' exact
-                    // `<untrusted_tool_result source="...">` prompt-injection boundary before feeding to the model!
-                    let clean_output = if should_wrap_untrusted(&toolset, &tc.name, &tc.arguments) {
-                        let eff = effective_tool_name(&tc.name, &tc.arguments);
-                        wrap_untrusted_tool_result(&eff, &scrubbed_output)
-                    } else {
-                        scrubbed_output
-                    };
-
-                    let mut end_d = Map::new();
-                    end_d.insert("tool".into(), json!(tc.name));
-                    end_d.insert("tool_name".into(), json!(tc.name));
-                    end_d.insert("tool_call_id".into(), json!(tc.id));
-                    end_d.insert("preview".into(), json!(preview));
-                    end_d.insert("is_error".into(), json!(is_err));
-                    if is_err {
-                        tool_failed = true;
-                        end_d.insert("error".into(), json!(preview));
-                        handle.emit("tool.failed", end_d);
-                    } else {
-                        handle.emit("tool.completed", end_d);
-                    }
-
-                    // Patch 0026 + Claude Finding #12: emit full REDACTED `todo.updated` right after `todo_list` completes.
-                    if let Some(todos) = todo_payload {
-                        let clean_todos = scrub_json_value(&todos, &fresh_secrets);
-                        let rev = {
-                            let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
-                            st.todo_revision += 1;
-                            st.todo_revision
-                        };
-                        let mut td = Map::new();
-                        td.insert("todos".into(), clean_todos);
-                        td.insert("revision".into(), json!(rev));
-                        handle.emit("todo.updated", td);
-                    }
-
-                    let _ = db.append_message(
-                        &session_id,
-                        "tool",
-                        Some(&clean_output),
-                        None,
-                        Some(&tc.id),
-                        None,
-                        Some(&tc.name),
-                        None,
-                        None,
-                        None,
-                    );
-                    messages.push(json!({
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "name": tc.name,
-                        "content": clean_output,
-                    }));
-                }
+            }
+            if handle.cancelled.load(Ordering::SeqCst) {
+                handle.set_terminal("cancelled", final_output, None);
+                return;
             }
 
             // Drain and coalesce any mid-run steer messages queued by the user (patch 0019 + 11-12g) using
@@ -2337,6 +2244,9 @@ impl RustAgentRuntime {
         name: &str,
         raw_args: &str,
     ) -> (String, bool, Option<Value>) {
+        if handle.cancelled.load(Ordering::SeqCst) {
+            return ("Tool cancelled.".into(), true, None);
+        }
         // Support Hermes' batched `tool_call(calls=[{name, arguments}, ...])` with full fail-closed `closed_tools`,
         // `guest_turn`, secret scrubbing, and `<untrusted_tool_result>` wrapping on EVERY inner call!
         if name == "tool_call" {
@@ -2353,42 +2263,28 @@ impl RustAgentRuntime {
                 }
                 let mut results = Vec::with_capacity(calls.len());
                 let mut any_err = false;
-                for item in calls {
-                    let target = item.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                let reads = calls.iter().all(|item| independent_read(toolset, item["name"].as_str().unwrap_or("")));
+                let work = calls.iter().map(|item| async {
+                    let target = item["name"].as_str().unwrap_or("");
                     if target == "tool_call" {
-                        any_err = true;
-                        results.push(json!({"name": target, "is_error": true, "result": "Nested `tool_call` is not permitted."}));
-                        continue;
+                        return (json!({"name":target, "is_error":true, "result":"Nested `tool_call` is not permitted."}), true);
                     }
-                    let args_str = item
-                        .get("arguments")
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "{}".into());
-                    let (raw_out, is_err, _) = Box::pin(self.dispatch_tool(
-                        handle,
-                        profile,
-                        db,
-                        session_id,
-                        usage_tracker,
-                        toolset,
-                        closed,
-                        guest_turn,
-                        &target,
-                        &args_str,
-                    ))
-                    .await;
-                    if is_err {
-                        any_err = true;
-                    }
-                    let live_cfg = self.config.get();
-                    let fresh_secrets = browser_vault::collect_all_vault_secrets(&live_cfg, profile);
-                    let scrubbed = scrub_vault_secrets(&raw_out, &fresh_secrets);
-                    let wrapped = if should_wrap_untrusted(toolset, &target, &args_str) {
-                        wrap_untrusted_tool_result(&target, &scrubbed)
+                    let args = item.get("arguments").map(Value::to_string).unwrap_or_else(|| "{}".into());
+                    let (raw, err, _) = Box::pin(self.dispatch_tool(
+                        handle, profile, db, session_id, usage_tracker, toolset, closed, guest_turn, target, &args,
+                    )).await;
+                    let secrets = browser_vault::collect_all_vault_secrets(&self.config.get(), profile);
+                    let text = scrub_vault_secrets(&raw, &secrets);
+                    let result = if should_wrap_untrusted(toolset, target, &args) {
+                        wrap_untrusted_tool_result(target, &text)
                     } else {
-                        scrubbed
+                        text
                     };
-                    results.push(json!({"name": target, "is_error": is_err, "result": wrapped}));
+                    (json!({"name":target, "is_error":err, "result":result}), err)
+                });
+                for (result, err) in ordered_tools(work.collect(), reads).await {
+                    any_err |= err;
+                    results.push(result);
                 }
                 return (serde_json::to_string_pretty(&results).unwrap_or_default(), any_err, None);
             }
@@ -2716,9 +2612,6 @@ impl RustAgentRuntime {
         context: &str,
         max_steps: usize,
     ) -> String {
-        let cfg = self.config.get();
-        let initial_secrets = browser_vault::collect_all_vault_secrets(&cfg, profile);
-
         // Exclude `delegate_task` & `clarify` from child tools so sub-agents cannot recurse or block indefinitely.
         let child_schemas: Vec<Value> = parent_toolset
             .direct_schemas
@@ -2752,6 +2645,7 @@ impl RustAgentRuntime {
 
         // A projected success no longer contains the selector needed to clean a later retry.
         let mut removed = memory_context::Removed::default();
+        let flash = llm::is_deepseek_flash(&profile.model.model);
         for _ in 0..max_steps {
             if handle.cancelled.load(Ordering::SeqCst) {
                 return "Sub-agent cancelled by parent.".into();
@@ -2762,13 +2656,14 @@ impl RustAgentRuntime {
                 memory_context::project_tools(&mut msgs, &prompt::DailyPromptSnapshot::read(profile, false), &mut removed);
             }
             let sub_model = profile.model.model.clone();
-            let resp = match chat_with_resilience_interruptible(
+            let request = chat_with_resilience_interruptible(
                 &self.http,
                 &profile.model,
                 &msgs,
                 &child_schemas,
                 &child_schemas,
-                None,
+                (flash && profile.model.default_reasoning_effort.is_none())
+                    .then(|| json!({"effort":"high"})),
                 false,
                 &child_allowed,
                 Some((dump_dir.as_path(), session_id)),
@@ -2778,11 +2673,14 @@ impl RustAgentRuntime {
                 |u| {
                     tr_sub.record(&sub_model, u);
                 },
-            )
-            .await
-            {
-                Ok(r) => r,
-                Err(e) => return format!("Sub-agent error: {e}"),
+            );
+            let resp = tokio::select! {
+                biased;
+                _ = handle.wait_for_stop() => return "Sub-agent cancelled by parent.".into(),
+                result = request => match result {
+                    Ok(r) => r,
+                    Err(e) => return format!("Sub-agent error: {e}"),
+                },
             };
 
             if resp.tool_calls.is_empty() {
@@ -2801,34 +2699,30 @@ impl RustAgentRuntime {
                 .iter()
                 .map(|tc| json!({"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments}}))
                 .collect();
-            msgs.push(json!({"role": "assistant", "content": resp.content, "tool_calls": Value::Array(tc_json)}));
+            msgs.push(assistant_message(&resp.content, flash.then_some(resp.reasoning.as_str()), Some(Value::Array(tc_json))));
 
-            for tc in &resp.tool_calls {
+            let reads = resp.tool_calls.iter().all(|tc| call_kind(parent_toolset, tc) == CallKind::Read);
+            let work = resp.tool_calls.iter().map(|tc| async {
                 let (raw, _, _) = Box::pin(self.dispatch_tool(
-                    handle,
-                    profile,
-                    db,
-                    session_id,
-                    usage_tracker,
-                    parent_toolset,
-                    &child_closed,
-                    false,
-                    &tc.name,
-                    &tc.arguments,
-                ))
-                .await;
-                let live_cfg = self.config.get();
-                let fresh_secrets = browser_vault::collect_all_vault_secrets(&live_cfg, profile);
-                let _ = &initial_secrets;
-                let scrubbed = scrub_vault_secrets(&raw, &fresh_secrets);
+                    handle, profile, db, session_id, usage_tracker, parent_toolset, &child_closed,
+                    false, &tc.name, &tc.arguments,
+                )).await;
+                let secrets = browser_vault::collect_all_vault_secrets(&self.config.get(), profile);
+                let scrubbed = scrub_vault_secrets(&raw, &secrets);
                 let out = if should_wrap_untrusted(parent_toolset, &tc.name, &tc.arguments) {
                     let eff = effective_tool_name(&tc.name, &tc.arguments);
                     wrap_untrusted_tool_result(&eff, &scrubbed)
                 } else {
                     scrubbed
                 };
-                msgs.push(json!({"role": "tool", "tool_call_id": tc.id, "name": tc.name, "content": out}));
-            }
+                json!({"role": "tool", "tool_call_id": tc.id, "name": tc.name, "content": out})
+            });
+            let results = tokio::select! {
+                biased;
+                _ = handle.wait_for_stop(), if reads => return "Sub-agent cancelled by parent.".into(),
+                results = ordered_tools(work.collect(), reads) => results,
+            };
+            msgs.extend(results);
         }
         "Sub-agent reached its step limit.".into()
     }
@@ -2873,7 +2767,18 @@ fn format_user_input(input: &Value, turn_notes: &[String]) -> (String, Value) {
     }
 }
 
-fn stored_to_api_message(m: &state_db::StoredMessage) -> Value {
+fn assistant_message(content: &str, reasoning: Option<&str>, calls: Option<Value>) -> Value {
+    let mut msg = json!({"role": "assistant", "content": (!content.is_empty()).then_some(content)});
+    if let Some(calls) = calls {
+        msg["tool_calls"] = calls;
+    }
+    if let Some(text) = reasoning {
+        msg["reasoning_content"] = json!(text);
+    }
+    msg
+}
+
+fn stored_to_api_message(m: &state_db::StoredMessage, replay_reasoning: bool) -> Value {
     let mut obj = Map::new();
     obj.insert("role".into(), json!(m.role));
     let content_str = m.api_content.as_deref().or(m.content.as_deref());
@@ -2901,6 +2806,11 @@ fn stored_to_api_message(m: &state_db::StoredMessage) -> Value {
         }
     } else {
         obj.insert("content".into(), Value::Null);
+    }
+    if replay_reasoning && m.role == "assistant" {
+        if let Some(text) = &m.reasoning {
+            obj.insert("reasoning_content".into(), json!(text));
+        }
     }
     if let Some(tc) = &m.tool_calls {
         obj.insert("tool_calls".into(), tc.clone());
@@ -3074,6 +2984,101 @@ fn compact_history_if_needed(
         return db.load_active_messages(session_id).unwrap_or(history);
     }
     history
+}
+
+// Keep at most eight deferred or child reads in flight. Refill each slot as
+// soon as it finishes, then restore the caller's order. Writes stay sequential.
+async fn ordered_tools<F: std::future::Future>(jobs: Vec<F>, reads: bool) -> Vec<F::Output> {
+    if !reads {
+        let mut results = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            results.push(job.await);
+        }
+        return results;
+    }
+    let slots = tokio::sync::Semaphore::new(8);
+    futures::future::join_all(jobs.into_iter().map(|job| async {
+        let _slot = slots.acquire().await.expect("local semaphore stays open");
+        job.await
+    })).await
+}
+
+// Never treat a write, browser action or external tool as an independent
+// read just because it has a familiar name.
+fn independent_read(tools: &tools::ResolvedToolset, name: &str) -> bool {
+    let Some(def) = tools.by_name.get(name) else { return false };
+    match &def.source {
+        ToolSource::Builtin => matches!(name, "web_search" | "web_extract" | "read_file" | "search_files"),
+        ToolSource::InternalMcp { server, tool_name, .. } if server == "bipagents" && !def.untrusted =>
+            matches!(tool_name.as_str(), "mail_search" | "mail_read" | "notebook_search" | "notebook_read" | "calendar_list"),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallKind { Read, Todo, Clarify, Delegate, Other }
+
+fn call_kind(tools: &tools::ResolvedToolset, tc: &llm::ToolCall) -> CallKind {
+    if tc.name == "tool_call" {
+        if let Some(calls) = parse_args_map(&tc.arguments).get("calls").and_then(Value::as_array) {
+            if calls.iter().any(|c| c["name"] == "clarify") {
+                return CallKind::Clarify;
+            }
+            return if calls.iter().all(|c| independent_read(tools, c["name"].as_str().unwrap_or(""))) {
+                CallKind::Read
+            } else {
+                CallKind::Other
+            };
+        }
+    }
+    match effective_tool_name(&tc.name, &tc.arguments).as_str() {
+        "clarify" => CallKind::Clarify,
+        "todo_list" => CallKind::Todo,
+        "delegate_task" => CallKind::Delegate,
+        name if independent_read(tools, name) => CallKind::Read,
+        _ => CallKind::Other,
+    }
+}
+
+fn finish_tool(
+    handle: &RunHandle, toolset: &tools::ResolvedToolset, tc: &llm::ToolCall,
+    raw_output: &str, is_err: bool, todo_payload: Option<Value>, fresh_secrets: &[String],
+) -> String {
+    let scrubbed_output = scrub_vault_secrets(raw_output, fresh_secrets);
+    let preview: String = scrubbed_output.chars().take(400).collect();
+    let clean_output = if should_wrap_untrusted(toolset, &tc.name, &tc.arguments) {
+        let eff = effective_tool_name(&tc.name, &tc.arguments);
+        wrap_untrusted_tool_result(&eff, &scrubbed_output)
+    } else {
+        scrubbed_output
+    };
+
+    let mut end_d = Map::new();
+    end_d.insert("tool".into(), json!(tc.name));
+    end_d.insert("tool_name".into(), json!(tc.name));
+    end_d.insert("tool_call_id".into(), json!(tc.id));
+    end_d.insert("preview".into(), json!(preview));
+    end_d.insert("is_error".into(), json!(is_err));
+    if is_err {
+        end_d.insert("error".into(), json!(preview));
+        handle.emit("tool.failed", end_d);
+    } else {
+        handle.emit("tool.completed", end_d);
+    }
+
+    if let Some(todos) = todo_payload {
+        let clean_todos = scrub_json_value(&todos, fresh_secrets);
+        let rev = {
+            let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.todo_revision += 1;
+            st.todo_revision
+        };
+        let mut td = Map::new();
+        td.insert("todos".into(), clean_todos);
+        td.insert("revision".into(), json!(rev));
+        handle.emit("todo.updated", td);
+    }
+    clean_output
 }
 
 fn effective_tool_name(name: &str, raw_args: &str) -> String {
