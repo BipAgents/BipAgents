@@ -290,6 +290,36 @@ def test_a_proxy_left_half_stopped_by_the_last_stop_is_removed_and_started_again
     assert "egress unavailable for browsers and sandboxes" not in bridge.log_tail(4000)
 
 
+def test_all_three_orphan_relay_leases_are_released_in_one_repair(bridges, fakes):
+    bridge, hub, _ = isolated(bridges, fakes, agents=("vie",))
+    bridge.config.setdefault("browser", {}).update(enabled=True, runtime="podman")
+    relay = ["run", "-d", "--replace", "--name", "bipagents-egress"]
+    owner = "a" * 64
+    for octet in (81, 82, 80, 81):
+        bridge.commands.rule("podman", relay, exit=125, times=1, stderr=(
+            f"Error: IPAM error: requested ip address 10.233.{octet}.2 is already allocated to container ID {owner}"))
+    for network, member, label, address in [
+        ("bipagents-sandbox", "c" * 64, "hermes-profile", "vie 10.233.80.20"),
+        ("bipagents-connectors", "d" * 64, "bipagents.role", "connector 10.233.81.23"),
+    ]:
+        bridge.commands.rule("podman", ["ps", "--all", "--no-trunc", "--filter", f"network={network}"], stdout=member)
+        fmt = '{{index .Config.Labels "' + label + '"}} {{(index .NetworkSettings.Networks "' + network + '").IPAddress}}'
+        bridge.commands.rule("podman", ["container", "inspect", "--format", fmt, member], stdout=address)
+    bridge.commands.rule("podman", ["ps", "--all", "--no-trunc", "--filter", f"id={owner}"], stdout="")
+    started(bridge, hub, ["vie"])
+    assert wait_until(lambda: terminal(hub, "vie").get("docker_env", {}).get("HTTPS_PROXY", "").endswith(":3128"),
+                      timeout=20), bridge.log_tail(3000)
+    calls = bridge.commands.of("podman")
+    assert [a[2:] for a in calls if a[:2] == ["network", "rm"]] == [
+        ["bipagents-browsers"], ["bipagents-sandbox"], ["bipagents-connectors"]]
+    assert sum(a[:5] == relay for a in calls) == 5
+    assert not any(a[:2] == ["run", "--rm"] for a in calls)
+    for network, member, ip in [("bipagents-sandbox", "c" * 64, "10.233.80.20"),
+                                ("bipagents-connectors", "d" * 64, "10.233.81.23")]:
+        assert calls.index(["network", "disconnect", network, member]) < calls.index(["network", "rm", network])
+        assert calls.index(["network", "rm", network]) < calls.index(["network", "connect", "--ip", ip, network, member])
+
+
 def test_a_bridge_restart_keeps_the_proxy_started_out_of_its_unit(bridges, fakes):
     """As a systemd service (a place), the proxy starts in a scope of its own: a bridge stop no longer signals its
     monitor, whose restart died half-done after a wave (lab 2026-11-12: sandboxes without network). The next bridge
