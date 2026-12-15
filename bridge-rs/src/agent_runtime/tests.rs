@@ -6558,7 +6558,7 @@ async fn navigation_turn_orders_same_tab_writes_and_overlaps_other_tabs_and_read
 }
 
 #[tokio::test]
-async fn navigation_projects_the_wire_request_without_rewriting_history() {
+async fn navigation_preserves_cached_pages_prices_and_links_in_chat_and_tasks() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
     let server = Router::new().route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| {
@@ -6587,17 +6587,14 @@ async fn navigation_projects_the_wire_request_without_rewriting_history() {
     let db = StateDb::open(&dir).unwrap();
     let sid = db.create_session("Listings", "bip", Some("glm-5.3-flash")).unwrap();
     let name = "mcp__stealth__get_page_content";
-    for id in ["first", "second", "third", "last"] {
+    let mut pages = Vec::new();
+    for (id, price) in [("first", "89,50 €"), ("second", "$102"), ("third", "CHF 75.–"), ("last", "86 €")] {
         let calls = json!([{"id":id,"type":"function","function":{"name":name,"arguments":"{}"}}]);
         db.append_message(&sid, "assistant", None, None, None, Some(&calls), None, None, None, None).unwrap();
-        let text = format!("Listing\nhttps://example.org/{id}\n\n{}\n89 €\nhttps://book.example/{id}", id.repeat(900));
+        let text = format!("Listing\nhttps://example.org/{id}\n\n{}\nRoom per night\n{price}\nBooking reference: ABC-{id}\nhttps://book.example/{id}", id.repeat(900));
         db.append_message(&sid, "tool", Some(&text), None, Some(id), None, Some(name), None, None, None).unwrap();
+        pages.push(text);
     }
-    let mut projected = db.load_active_messages(&sid).unwrap();
-    super::navigation::project_history(&mut projected);
-    let summary = projected[1].api_content.as_deref().unwrap();
-    assert!(summary.contains("89 €") && summary.contains("https://book.example/first"));
-    assert!(!summary.contains("firstfirst"));
     let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
     let options = json!({"reasoning":{"effort":"medium"},"browser_reasoning":{"effort":"low"}});
     for (index, text) in ["Give me the links", "Read my notes", "Open the browser", "Open the browser"].iter().enumerate() {
@@ -6622,10 +6619,14 @@ async fn navigation_projects_the_wire_request_without_rewriting_history() {
     assert!(has(2, "memory") && !has(3, "memory"));
     assert_eq!(requests[0]["reasoning"]["effort"], "low");
     assert_eq!(requests[1]["reasoning"]["effort"], "medium");
-    let wire = requests[0]["messages"].to_string();
-    assert!(wire.contains("https://example.org/first") && !wire.contains("firstfirst") && wire.contains("lastlast"));
-    assert!(wire.contains("89 €") && wire.contains("https://book.example/first"));
-    assert!(db.load_active_messages(&sid).unwrap()[1].content.as_deref().unwrap().contains("firstfirst"));
+    for request in requests.iter() {
+        let sent: Vec<_> = request["messages"].as_array().unwrap().iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| m["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(sent, pages);
+    }
+    assert_eq!(db.load_active_messages(&sid).unwrap()[1].content.as_ref(), Some(&pages[0]));
 }
 
 #[cfg(unix)]

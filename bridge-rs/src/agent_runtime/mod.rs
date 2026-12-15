@@ -1587,7 +1587,7 @@ impl RustAgentRuntime {
 
         // Load active conversation history and extract previously-seen turn notes + directly-called tools (patch 0035).
         // Medium #16: compact old history BEFORE appending the new user message so the current turn is NEVER duplicated!
-        let mut history = match db.load_active_messages(&session_id) {
+        let history = match db.load_active_messages(&session_id) {
             Ok(h) => h,
             Err(e) => {
                 self.record_engine_failure(&agent.name);
@@ -1597,7 +1597,6 @@ impl RustAgentRuntime {
         };
         let task = model_options.as_ref().is_some_and(|o| o["bip_task"] == true);
         let allow_small = !guest_turn && !routine && (task || navigation::short_history(&history));
-        navigation::project_history(&mut history);
         let flash = llm::is_deepseek_flash(&profile.model.model);
         let reasoning_chars = if flash {
             history.iter().filter_map(|m| m.reasoning.as_ref()).map(String::len).sum()
@@ -1912,7 +1911,6 @@ impl RustAgentRuntime {
             }
             memory_context::project_tools(&mut messages, &built.live, &mut removed);
 
-            navigation::compact(&mut messages);
             let browser_step = navigation::browser_step(&messages[prefix_len..], initial_browser);
             // Once selected, the prefix is stable even if the agent updates its plan or looks up another tool.
             if browser_step && may_switch {
@@ -2742,7 +2740,6 @@ impl RustAgentRuntime {
             if msgs.len() > 2 {
                 memory_context::project_tools(&mut msgs, &prompt::DailyPromptSnapshot::read(profile, false), &mut removed);
             }
-            navigation::compact(&mut msgs);
             let sub_model = profile.model.model.clone();
             let request = chat_with_resilience_interruptible(
                 &self.http,

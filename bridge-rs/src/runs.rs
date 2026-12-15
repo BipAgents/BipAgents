@@ -6472,6 +6472,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn review132_hermes_rendered_guidance_is_not_a_failure() {
+        use crate::browser_mcp::{FIELD_NOT_LIST, LIST_NOT_FOUND, NOT_A_LIST};
+        let hub = RunHub::new(HermesClient::new(reqwest::Client::new()), None, 7200, None);
+        let agent = AgentConfig { name: "daily".into(), ..Default::default() };
+        let sub = Arc::new(RunSubscription::new(agent, "hermes"));
+        lock(&hub.inner).subs.insert(sub.key(), sub.clone());
+        lock(&sub.state).background = true;
+        for (i, hint) in [NOT_A_LIST, FIELD_NOT_LIST, LIST_NOT_FOUND].into_iter().enumerate() {
+            let tool = "mcp__stealth__select_option";
+            hub.dispatch(&sub, review2_event("tool.started", json!({"tool":tool, "preview":i.to_string()})));
+            let rendered = format!("{{\"result\": {}}}", serde_json::to_string(hint).unwrap());
+            let rendered: String = rendered.chars().take(400).collect();
+            hub.dispatch(&sub, review2_event("tool.completed", json!({"tool":tool, "preview":rendered})));
+        }
+        let st = lock(&sub.state);
+        assert!(!st.braked, "REVIEW132: Hermes-rendered routing advice stopped the task (failures={})", st.browser_failures);
+    }
+
+    #[tokio::test]
     async fn browser_guidance_never_counts_as_an_error_or_a_repeated_read() {
         use crate::browser_mcp::{BUSY_HAND, CARD_REFUSED, FIELD_NOT_LIST, LIST_NOT_FOUND, NOT_A_LIST, PASSWORD_REFUSED};
         let hub = RunHub::new(HermesClient::new(reqwest::Client::new()), None, 7200, None);

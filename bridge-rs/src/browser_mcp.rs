@@ -1320,8 +1320,22 @@ pub fn own_refusal(response: &Dict) -> bool {
 /// Routing advice, including a truncated preview from the run stream, is not
 /// evidence that a browser gesture failed. Genuine timeouts say "Not done in time:".
 pub(crate) fn browser_guidance(text: &str) -> bool {
+    let guidance = |text: &str| {
+        let text = text.trim_start();
+        text.starts_with("Not done:") || text.starts_with("Not shown:") || own_refusal_text(text)
+    };
     let text = text.trim_start();
-    text.starts_with("Not done:") || text.starts_with("Not shown:") || own_refusal_text(text)
+    if !text.starts_with('{') {
+        return guidance(text);
+    }
+    // Hermes renders plain MCP replies as JSON. Its 400-character preview can end inside the string.
+    match serde_json::from_str::<Value>(text) {
+        Ok(value) => value.get("result").and_then(Value::as_str).is_some_and(guidance),
+        Err(_) => text
+            .strip_prefix(r#"{"result":"#)
+            .and_then(|s| s.trim_start().strip_prefix('"'))
+            .is_some_and(guidance),
+    }
 }
 
 fn own_refusal_text(text: &str) -> bool {
@@ -9850,6 +9864,16 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         }
         for url in ["https://shop.example/javascript:void(0)", "https://shop.example/?q=data:x", "about:blank"] {
             assert!(refused_address("navigate", &args(url)).is_none(), "{url}");
+        }
+    }
+
+    #[test]
+    fn hermes_browser_guidance_distinguishes_truncated_advice_from_timeouts() {
+        for (text, advice) in [(NOT_A_LIST, true), (PASSWORD_SHOWN, true), ("Not done in time: page unavailable", false)] {
+            let full = json!({"result":format!("{text} {}", "more ".repeat(100))}).to_string();
+            let cut: String = full.chars().take(400).collect();
+            assert_eq!(browser_guidance(&full), advice);
+            assert_eq!(browser_guidance(&cut), advice);
         }
     }
 
