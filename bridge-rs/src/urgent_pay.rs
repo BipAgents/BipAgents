@@ -1167,11 +1167,12 @@ mod tests {
             card: Some(meta),
             ..Default::default()
         };
-        let ready = card("item_ready000001", json!({"last4": "4242", "exp_month": 12, "exp_year": 2030}));
+        let year = cards::this_month().0 + 1;
+        let ready = card("item_ready000001", json!({"last4": "4242", "exp_month": 12, "exp_year": year}));
         assert_eq!(card_step(&config, &[ready], "vie", &purchase)["state"], "ok", "a card that can pay: ready");
         let used = card(
             "item_used0000001",
-            json!({"last4": "4242", "exp_month": 12, "exp_year": 2030, "single_use": true, "used": true}),
+            json!({"last4": "4242", "exp_month": 12, "exp_year": year, "single_use": true, "used": true}),
         );
         let expired = card("item_expired0001", json!({"last4": "4242", "exp_month": 1, "exp_year": 2020}));
         let shown: Vec<Value> =

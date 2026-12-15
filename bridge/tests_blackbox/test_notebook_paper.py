@@ -4,12 +4,15 @@ matched to their page, two reminder tasks — and keeps the photo apart (noteboo
 own route. Scripted, no model."""
 import base64
 import json
+from datetime import date
 
 from bbkit.common import AUTH
 from bbkit.mcp import call, give_token, not_done, text_of
 
-# a synthetic passport (ICAO's test MRZ, a made-up person), as the phone reads it
-PASSPORT = """RÉPUBLIQUE FRANÇAISE
+# Keep both reminders in the future, including the one in the preceding December.
+EXPIRY_YEAR = date.today().year + 2
+# A synthetic passport (ICAO's test MRZ, a made-up person), as the phone reads it.
+PASSPORT = f"""RÉPUBLIQUE FRANÇAISE
 PASSEPORT / PASSPORT
 Type P  Code FRA  Passeport n° 19AB12345
 Nom / Surname
@@ -18,9 +21,9 @@ Prénoms / Given names
 LÉA, MARIE
 Date de naissance 03.04.1990
 Date d'expiration / Date of expiry
-12 MARS/MAR 2031
+12 MARS/MAR {EXPIRY_YEAR}
 P<FRAMARTIN<<LEA<MARIE<<<<<<<<<<<<<<<<<<<<<<
-19AB123458FRA9004035F3103128<<<<<<<<<<<<<<04
+19AB123458FRA9004035F{EXPIRY_YEAR % 100:02d}03128<<<<<<<<<<<<<<04
 """
 JPEG = b"\xff\xd8\xff\xe0" + b"synthetic photo" * 4
 
@@ -35,12 +38,15 @@ def test_a_paper_is_filed_without_its_number(bridges, fakes):
     assert filed.status_code == 200, filed.text
     out = filed.json()
     assert {k: out["record"][k] for k in ("type", "document", "holder", "expires")} == {
-        "type": "paper", "document": "Passeport", "holder": "Léa Martin", "expires": "2031-03-12"}
-    assert out["card"] == {"title": "Passeport · Léa", "lines": ["Fin : 12 mars 2031", "Rappels : 12 déc. 2030 et 12 févr. 2031"],
-                           "buttons": [{"id": "fix", "text": "Corriger"}, {"id": "ok", "text": "OK"}]}
+        "type": "paper", "document": "Passeport", "holder": "Léa Martin", "expires": f"{EXPIRY_YEAR}-03-12"}
+    assert out["card"] == {
+        "title": "Passeport · Léa",
+        "lines": [f"Fin : 12 mars {EXPIRY_YEAR}", f"Rappels : 12 déc. {EXPIRY_YEAR - 1} et 12 févr. {EXPIRY_YEAR}"],
+        "buttons": [{"id": "fix", "text": "Corriger"}, {"id": "ok", "text": "OK"}],
+    }
     assert out["photo"] == "Voir la photo" and len(out["tasks"]) == 2
     tasks = bridge.get("/v1/notebook/tasks", headers=AUTH).json()["open"]
-    assert sorted(t["due"] for t in tasks) == ["2030-12-12", "2031-02-12"]
+    assert sorted(t["due"] for t in tasks) == [f"{EXPIRY_YEAR - 1}-12-12", f"{EXPIRY_YEAR}-02-12"]
     assert all(t["origin"] == "asked" for t in tasks)
     photo = bridge.get(f"/v1/notebook/papers/{out['record']['id']}/photo", headers=AUTH)
     assert photo.status_code == 200 and photo.content == JPEG and photo.headers["content-type"] == "image/jpeg"
@@ -66,10 +72,10 @@ def test_an_agents_paper_is_cleaned_the_same_way(bridges, fakes):
     give_token(bridge)
     assert bridge.patch("/v1/notebook/settings", json={"language": "fr"}, headers=AUTH).status_code == 200
     done = call(bridge, "notebook_record", {"action": "add", "type": "paper",
-                                            "fields": {"document": "Permis de conduire", "holder": "Marc", "expires": "2034-05-01"}})
+                                            "fields": {"document": "Permis de conduire", "holder": "Marc", "expires": f"{EXPIRY_YEAR}-05-01"}})
     assert done["isError"] is False, text_of(done)
     tasks = bridge.get("/v1/notebook/tasks", headers=AUTH).json()["open"]
-    assert sorted(t["due"] for t in tasks) == ["2034-02-01", "2034-04-01"]
+    assert sorted(t["due"] for t in tasks) == [f"{EXPIRY_YEAR}-02-01", f"{EXPIRY_YEAR}-04-01"]
     refused = call(bridge, "notebook_record", {"action": "add", "type": "paper",
                                                "fields": {"document": "Passeport", "number": "19AB12345"}})
     assert not_done(refused) and text_of(refused) == ("Not saved: ID numbers are never kept, and the field « number » "

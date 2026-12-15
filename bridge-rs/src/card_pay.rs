@@ -3188,7 +3188,8 @@ mod tests {
         cards::set_enabled(&config, true).unwrap();
         assert_eq!(shopping(&config, &agent), Shopping::SetUp);
         let vault = crate::vault::Vault::new(&py::join(&config.data_dir(), "vault"));
-        let card = json!({"kind": "card", "label": "Petits achats", "number": "4242 4242 4242 4242", "expiry": "12/30",
+        let expiry = format!("12/{:02}", (cards::this_month().0 + 1) % 100);
+        let card = json!({"kind": "card", "label": "Petits achats", "number": "4242 4242 4242 4242", "expiry": expiry,
                           "name": "Test", "postal_code": "75011", "agents": ["vie"]});
         vault.create(&config, card.as_object().unwrap()).await.unwrap();
         assert_eq!(shopping(&config, &agent), Shopping::Card(vec!["Petits achats".into()]));
@@ -3249,9 +3250,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_phone_card_comes_with_its_approval_from_its_phone_only() {
+        let year = cards::this_month().0 + 1;
         let (question, task, _rx) = ask("pay_phone0000001", Some(phone_card())).await;
         let body = |extra: Value| {
-            let mut b = json!({"code": "737", "number": "4242 4242 4242 4242", "exp_month": "12", "exp_year": "2030",
+            let mut b = json!({"code": "737", "number": "4242 4242 4242 4242", "exp_month": "12", "exp_year": year.to_string(),
                                "device_id": "phone-a-0123456789"});
             for (k, v) in extra.as_object().unwrap() {
                 b[k] = v.clone();
@@ -3277,7 +3279,7 @@ mod tests {
         match task.await.unwrap() {
             Ok(Approved::Card(values)) => {
                 assert_eq!(values.number, "4242424242424242");
-                assert_eq!((values.exp_month, values.exp_year, values.csc.as_str()), (12, 2030, "737"));
+                assert_eq!((values.exp_month, values.exp_year, values.csc.as_str()), (12, year, "737"));
             }
             _ => panic!("the card should come with the approval"),
         }
@@ -3408,7 +3410,7 @@ mod tests {
         assert!(matches!(task.await.unwrap(), Err("no_code")));
         // Approved in the app, then Hermes says no: the numbers are dropped with the entry.
         let (question, task, _rx) = ask("pay_phone0000003", Some(phone_card())).await;
-        let full = json!({"code": "737", "number": "4242424242424242", "exp_month": 12, "exp_year": 2030,
+        let full = json!({"code": "737", "number": "4242424242424242", "exp_month": 12, "exp_year": cards::this_month().0 + 1,
                           "device_id": "phone-a-0123456789"});
         accept("pay_phone0000003", Zeroized(full)).unwrap();
         hermes_says(&question, "decline");
