@@ -16,7 +16,7 @@
   ].join(',');
   const norm = s => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
     .toLowerCase().replace(/\s+/g,' ').replace(/[.!]+$/,'').trim();
-  const negative = /^(?:refuser(?: tout| les cookies| les cookies facultatifs)?|tout refuser|continuer sans (?:accepter|consentir)|uniquement les (?:cookies )?(?:necessaires|essentiels)|non merci|(?:reject|decline|deny)(?: all)?(?: cookies)?|continue without accepting|(?:only (?:necessary|required|essential)|(?:necessary|essential) only)(?: cookies)?|alle ablehnen|ablehnen|nur notwendige|rechazar(?: todo| todas)?|rifiuta(?: tutto)?|alles weigeren)$/;
+  const negative = /^(?:refuser(?: tout| les cookies| les cookies facultatifs)?|tout refuser|continuer sans (?:accepter|consentir)|uniquement les (?:cookies )?(?:necessaires|essentiels)|(?:reject|decline|deny)(?: all)?(?: cookies)?|continue without accepting|(?:only (?:necessary|required|essential)|(?:necessary|essential) only)(?: cookies)?|alle ablehnen|ablehnen|nur notwendige|rechazar(?: todo| todas)?|rifiuta(?: tutto)?|alles weigeren)$/;
   const positive = /^(?:tout accepter|accepter tout|accept all|alle akzeptieren|aceptar todas)(?: cookies)?$/;
   const cookies = /\bcookies?\b|\btraceurs\b|tracking technologies|technologies de suivi/;
   const visible = el => {
@@ -71,14 +71,19 @@
       if (!consent) continue;
       const reject = controls.find(e => e.matches(decline) && !positive.test(label(e))) ||
         controls.find(e => negative.test(label(e)));
-      const close = controls.find(e => /^(fermer|close|dismiss|schliessen|cerrar|×)$/.test(label(e)));
+      // A privacy footer alone does not turn an offer into a cookie dialog.
+      const heading = panel.querySelector('h1,h2,h3,[role=heading]');
+      const topic = norm(panel.getAttribute?.('aria-label') || heading?.innerText || words);
+      const cookieDialog = known || (cookies.test(topic) &&
+        /^(?:cookies?\b|traceurs\b)|(?:utilis(?:ons|e)|gestion|parametres|preferences|consentement|accepter|choix|use|manage|settings|consent)\b.{0,42}\bcookies?\b|\bcookie (?:consent|settings|preferences)\b/.test(topic));
+      const close = cookieDialog && controls.find(e => /^(fermer|non merci|close|dismiss|schliessen|cerrar|×)$/.test(label(e)));
       const modal = panel.matches?.('dialog:modal,[aria-modal=true]');
       // Never infer that consent is required from the wording alone.
       const blocked = modal && (panel.matches('dialog:modal') ||
         panel.contains(panel.ownerDocument.elementFromPoint(innerWidth / 2, innerHeight / 2)));
       const onlyAccept = initial && window === top && blocked && all.length === 1 && controls.length === 1 && positive.test(label(controls[0])) &&
         cookies.test(words) && !panel.querySelector('input:not([type=button]),select,textarea,[role=switch]') &&
-        !/manage|preferences|parametrer|personnaliser|refuser|decline|reject|choices|mes choix|conditions generales/.test(words);
+        !/manage|preferences|parametrer|personnaliser|refuser|decline|reject|choices|mes choix|\b(?:conditions?|terms|cgu|cgv)\b/.test(words);
       const settings = controls.find(e => /^(?:parametrer|personnaliser|gerer mes choix|mes choix|manage preferences|cookie settings|manage cookies|more options)$/.test(label(e)));
       const target = reject || close || (onlyAccept && controls[0]) || (initial && settings && controls.some(e => positive.test(label(e))) && settings);
       if (target && safe(target)) {

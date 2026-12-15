@@ -667,3 +667,47 @@ def test_hidden_metadata_on_a_new_document_is_not_a_card_entry(shopping_browser,
         shop.shutdown()
         shop.server_close()
         browser.fresh()
+
+
+def test_navigation_review_text_link_opens_checkout_but_final_buttons_do_not(shopping_browser):
+    browser = shopping_browser
+    shopping_page(browser, '<a href="/pay.html" id="open"><span>Payer</span></a>')
+    browser.tool("click_element", text_match="Payer")
+    assert browser.page("window.chosen.length") == 1
+    shopping_page(browser, '<a role="button" href="/checkout" id="open">Payer</a>'
+                           '<a role="button" href="#" id="commit">Payer</a>')
+    browser.tool("click_element", selector="#open")
+    assert "pay_with_card" in browser.tool("click_element", selector="#commit")
+    assert browser.page("window.chosen") == ["open"]
+
+
+@pytest.mark.parametrize("title", ["Passer la commande", "Place your order", "Acheter maintenant",
+                                   "Confirmer la réservation"])
+def test_navigation_review_final_order_submission(shopping_browser, title):
+    browser = shopping_browser
+    shopping_page(browser, f'<form><input id="name"><button id="submit">{title}</button></form>')
+    assert "pay_with_card" in browser.tool("click_element", selector="#submit")
+    assert "pay_with_card" in browser.tool("press_key", selector="#name", key="Enter")
+    assert browser.page("window.chosen") == []
+
+
+@pytest.mark.parametrize("terms", ["conditions d’utilisation", "CGU", "CGV", "terms of use"])
+def test_navigation_review_never_accepts_terms_with_cookies(shopping_browser, terms):
+    browser = shopping_browser
+    shopping_page(browser, f'<dialog>Cookies et {terms}<button id="accept">Tout accepter</button></dialog>')
+    browser.page("document.querySelector('dialog').showModal()")
+    browser.tool("get_page_content")
+    assert browser.page("window.chosen") == []
+
+
+@pytest.mark.parametrize("label", ["Fermer", "Non merci"])
+def test_navigation_review_ignores_cookie_footer_on_an_offer(shopping_browser, label):
+    browser = shopping_browser
+    shopping_page(browser, f'<div role="dialog"><h2>Assurance du voyage</h2><button id="no">{label}</button>'
+                           '<footer>Cookies et confidentialité</footer></div>')
+    browser.tool("get_page_content")
+    assert browser.page("window.chosen") == []
+    shopping_page(browser, f'<div role="dialog"><h2>Préférences de cookies</h2>'
+                           f'<button id="dismiss">{label}</button></div>')
+    browser.tool("get_page_content")
+    assert browser.page("window.chosen") == ["dismiss"]
