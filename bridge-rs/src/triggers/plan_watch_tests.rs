@@ -285,3 +285,30 @@ fn suspended_plan_recovery_keeps_the_oldest_email_after_a_failed_start() {
     assert_eq!(restored.runs.len(), 1);
     assert_eq!(restored.dropped, 0);
 }
+
+#[test]
+fn backlog_notices_are_short_and_plain_in_each_language() {
+    for lang in ["fr", "en", "de", "es"] {
+        assert_ne!(backlog_notice(lang, false), backlog_notice(lang, true));
+        for lost in [false, true] {
+            let line = backlog_notice(lang, lost);
+            assert!(line.to_lowercase().contains("e-mail"), "{line}");
+            assert!(line.chars().count() < 60 && !line.contains(|c: char| c.is_ascii_digit() || c == '\n'), "{line}");
+        }
+    }
+}
+
+#[test]
+fn a_pre_upgrade_drop_is_reported_once_even_if_the_claim_is_recovered() {
+    let (_dir, c, _p, t) = accepted();
+    assert_eq!(crate::triggers_mail::offer_checked(&c, "a", &plan_email(1)), Ok(1));
+    change(&c, |s| s.triggers[0].dropped = 1);
+    let watch = get(&c, &t.id).unwrap();
+    assert!(claim(&c, &watch, &watch.pending).unwrap());
+    let held = get(&c, &t.id).unwrap();
+    assert_eq!(held.runs.len(), 1);
+    assert!(recover_mail(&c, &held).unwrap());
+    let recovered = get(&c, &t.id).unwrap();
+    assert!(claim(&c, &recovered, &recovered.pending).unwrap());
+    assert_eq!(get(&c, &t.id).unwrap().runs, held.runs);
+}
