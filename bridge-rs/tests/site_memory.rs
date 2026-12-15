@@ -95,6 +95,9 @@ fn signer(seed: u8) -> Ed25519KeyPair {
 }
 fn signed_by(key: &Ed25519KeyPair, v: u64, text: &str, delegate: u8) -> Vec<u8> {
     let text = format!("^{} 1 {}\n{text}", hex::encode(signer(delegate).public_key().as_ref()), "00".repeat(32));
+    signed_text(key, v, &text)
+}
+fn signed_text(key: &Ed25519KeyPair, v: u64, text: &str) -> Vec<u8> {
     let mut body = b"BSM1".to_vec();
     body.extend(v.to_be_bytes());
     let mut gzip = GzEncoder::new(body, Compression::fast());
@@ -778,7 +781,7 @@ fn a_bad_city_never_suspends_the_route_or_other_cities() {
 
 #[test]
 fn silent_errors_only_count_once_per_followed_offer() {
-    for kind in ["redirect", "empty", "wrong-day", "wrong-count", "wrong-route"] {
+    for kind in ["redirect", "wrong-day", "wrong-count", "wrong-route"] {
         let dir = tempdir().unwrap();
         trips(dir.path());
         let mut m = Memory::new(dir.path().into());
@@ -787,10 +790,6 @@ fn silent_errors_only_count_once_per_followed_offer() {
             "redirect" => {
                 page = landing("example.org");
                 page["redirected"] = json!(true);
-            }
-            "empty" => {
-                page["empty"] = json!(true);
-                page["results"] = json!(false);
             }
             _ => page["meaning"] = json!({"state":kind}),
         }
@@ -829,10 +828,15 @@ assert.equal(page('West to South 3 Jan 2027').meaning.index,0);
 assert.equal(page('North to West 3 Jan 2027').meaning.index,1);
 assert.equal(page(title,'2 adults 24 €').meaning.state,'wrong-count');
 assert.equal(page(title,'24 €').meaning.state,'unconfirmed');
-assert.equal(page(title,'').empty,true);
-assert.equal(page(title,'loading').empty,false);
+assert.equal(page(title,'').empty,false);
+assert.equal(page(title,'Aucun trajet disponible à cette date').empty,true);
+assert.equal(page(title,'Complet').empty,true);
+assert.equal(page(title,'Sold out').empty,true);
+assert.equal(page('North to South').meaning.state,'unconfirmed');
+assert.equal(page('Filters').meaning.state,'unknown');
+assert.equal(page(title,'loading').pending,true);
 assert.equal(page(title,'Verify you are human'),null);
-assert.equal(page(title,'',url,'interactive').empty,false);
+assert.equal(page(title,'1 adult 24 €',url,'interactive').pending,true);
 assert.equal(page('welcome','','https://example.org/').redirected,true);
 assert.equal(page('welcome','','https://other.example.org/'),null);
 "#;
@@ -850,32 +854,84 @@ assert.equal(page('welcome','','https://other.example.org/'),null);
 }
 
 #[test]
-fn an_empty_public_page_can_fail_without_a_login_link_but_cannot_teach() {
+fn only_a_valid_single_delegation_starts_the_watch() {
     let dir = tempdir().unwrap();
-    approve(dir.path());
-    let bytes = publish(dir.path(), 2, 91, SIMPLE);
-    assert!(catalog::install_manifest(dir.path(), &manifest(&bytes, 91, now(), &[])).unwrap());
+    let d = dir.path();
+    approve(d);
+    let key = signer(8);
+    let pin = hex::encode(key.public_key().as_ref());
+    let sign = |header: &str| signed_text(&key, 2, &format!("{header}{SIMPLE}"));
+    let grant = |key: &str, time| format!("^{key} {time} {}\n", "00".repeat(32));
+    let b = hex::encode(signer(91).public_key().as_ref());
+    let line = grant(&b, 1);
+    for header in [grant(&pin, 1), line.repeat(2), grant(&b, now() + DAY), "^invalid\n".to_owned()] {
+        assert!(catalog::install(d, &sign(&header), &pin).is_err());
+    }
+    let raw = sign("");
+    assert!(catalog::install(d, &raw, &pin).unwrap());
+    assert!(catalog::install_manifest(d, &manifest(&raw, 91, now(), &[])).is_err());
+    assert!(Memory::new(d.into()).observe(&landing("example.org"), true).is_some());
+}
+
+#[test]
+fn no_feed_never_disables_the_bundled_trip() {
+    let dir = tempdir().unwrap();
     let mut m = Memory::new(dir.path().into());
+    for day in ["2027-01-14", "2027-01-15", "2099-12-30"] {
+        let request = json!({"from":"Grenoble","to":"Lyon","date":day,"adults":1});
+        assert!(m.observe_trip(&landing("www.flixbus.fr"), true, Some(&request)).is_some());
+    }
+}
+
+#[test]
+fn actual_probe_does_not_penalize_empty_inventory_or_partial_results() {
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    approve(d);
+    let bytes = publish(d, 2, 91, SIMPLE);
+    assert!(catalog::install_manifest(d, &manifest(&bytes, 91, now(), &[])).unwrap());
+    let mut m = Memory::new(d.into());
     let home = landing("example.org");
     let url = "https://example.org/search?q=train";
-    for _ in 0..2 {
-        m.observe(&home, true).unwrap();
-        let js = m.probe_navigation("example.org", "JSON.stringify({clear:true})", Some(url)).unwrap();
-        let script = r#"
+    m.observe(&home, true).unwrap();
+    let js = m.probe_navigation("example.org", "JSON.stringify({clear:true})", Some(url)).unwrap();
+    let script = r#"
 const vm=require('node:vm');
 const [js,url]=process.argv.slice(1);
-const document={title:'Search',readyState:'complete',querySelector:()=>null,querySelectorAll:()=>[],
-  body:{innerText:'',querySelectorAll:()=>[]}};
-const ctx={location:new URL(url),URL,URLSearchParams,document,performance:{getEntriesByType:()=>[{responseStatus:200}]}};
-const result=JSON.parse(vm.runInNewContext(js,ctx));
-process.stdout.write(JSON.stringify(result.siteMemory));
+function page(text,status=200,busy=false) {
+ const document={title:'Search',readyState:'complete',
+  querySelector:q=>busy && q.includes('aria-busy') ? {} : null,querySelectorAll:()=>[],
+  body:{innerText:text,querySelectorAll:()=>text.includes('24')?[1,2].map(()=>({getClientRects:()=>[1],querySelector:()=>true})):[]}};
+ const ctx={location:new URL(url),URL,URLSearchParams,document,performance:{getEntriesByType:()=>[{responseStatus:status}]}};
+ return JSON.parse(vm.runInNewContext(js,ctx)).siteMemory;
+}
+process.stdout.write(JSON.stringify([page("Aucun résultat pour train"),page("Complet"),page(""),
+ page("Filtres Trier par"),page("24 €",200,true),page("24 €"),page("Not found",404)]));
 "#;
-        let output = std::process::Command::new("node").args(["-e", script, &js, url]).output().unwrap();
-        assert!(output.status.success());
-        let probe: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(probe["empty"], true);
-        assert_eq!(probe["guest"], false);
-        m.observe(&probe, true);
+    let out = std::process::Command::new("node").args(["-e", script, &js, url]).output().unwrap();
+    assert!(out.status.success());
+    let pages: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(pages[4]["pending"], true);
+    assert_eq!(pages[5]["results"], true);
+    for page in &pages[..2] {
+        assert_eq!(page["empty"], true);
+        for _ in 0..2 {
+            m.observe(&home, true).unwrap();
+            m.observe(page, true);
+            m.observe(&pages[6], false); // A later unrelated read cannot fail a consumed offer.
+        }
+    }
+    for page in &pages[2..5] {
+        for _ in 0..2 {
+            m.observe(&home, true).unwrap();
+            m.observe(page, true);
+            m.observe(&pages[5], false);
+        }
+    }
+    for _ in 0..2 {
+        m.observe(&home, true).unwrap();
+        m.observe(&pages[4], true);
+        m.observe(&pages[6], false);
     }
     assert!(m.observe(&home, true).is_none());
 }

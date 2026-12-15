@@ -193,6 +193,10 @@ impl Memory {
     }
 
     pub fn observe_trip(&mut self, probe: &Value, navigate: bool, trip: Option<&Value>) -> Option<String> {
+        // A later tool may see the completed page for this same offer.
+        if probe["pending"] == true {
+            return None;
+        }
         let Ok(page) = serde_json::from_value::<Page>(probe.clone()) else {
             self.offered = None;
             return None;
@@ -224,6 +228,13 @@ impl Memory {
             }
             let state = page.meaning.as_ref().and_then(|v| v["state"].as_str());
             if let Some((source, target, route)) = attempted.as_ref() {
+                if page.status == 200 && page.empty {
+                    // A valid search with no inventory consumes the offer without teaching a route.
+                    self.offered = None;
+                    self.expected = None;
+                    let _ = self.reset_miss(source, target, route);
+                    return None;
+                }
                 if page.status == 200 && state == Some("wrong-city") {
                     let index = page.meaning.as_ref()?.get("index")?.as_u64()? as usize;
                     let code = self.expected.as_ref()?.codes.get(index)?.clone();
@@ -233,8 +244,7 @@ impl Memory {
                     return None;
                 }
                 if matches!(page.status, 400 | 404 | 410 | 422)
-                    || (page.status == 200
-                        && (page.empty || matches!(state, Some("wrong-day" | "wrong-count" | "wrong-route"))))
+                    || (page.status == 200 && matches!(state, Some("wrong-day" | "wrong-count" | "wrong-route")))
                 {
                     self.offered = None;
                     self.rejected = true;
