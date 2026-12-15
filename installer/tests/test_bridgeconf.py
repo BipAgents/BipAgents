@@ -5,9 +5,11 @@ import multiprocessing
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -54,40 +56,56 @@ def writer(path: str, worker: int, rounds: int) -> None:
         bridgeconf.update(Path(path), lambda t: set_key(t, f"worker{worker}", "round", str(round_)))
 
 
-def test_many_processes_and_threads_writing_keep_the_file_whole(tmp_path):
-    path = tmp_path / "bridge.toml"
+@pytest.fixture
+def replace_dir(tmp_path):
+    # On aibox, concurrent reads during os.replace can see ENOENT on fuse2fs.
+    # Exercise atomic replacement on the native volume, without retrying reads.
+    native = os.environ.get("BATTERY_NATIVE_TMPDIR")
+    if native is None:
+        yield tmp_path
+    else:
+        with tempfile.TemporaryDirectory(dir=native) as folder:
+            yield Path(folder)
+
+
+def test_many_processes_and_threads_writing_keep_the_file_whole(replace_dir):
+    path = replace_dir / "bridge.toml"
     path.write_text(config_text())
     done = threading.Event()
-    seen = []
 
     def reader():
+        reads = 0
         while not done.is_set():
-            seen.append(whole(path.read_text()))
+            whole(path.read_text())
+            reads += 1
+        return reads
 
-    watching = threading.Thread(target=reader)
-    watching.start()
     context = multiprocessing.get_context("spawn")
     processes = [context.Process(target=writer, args=(str(path), w, 15)) for w in range(6)]
-    threads = [threading.Thread(target=writer, args=(str(path), 100 + w, 15)) for w in range(3)]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        watching = pool.submit(reader)
+        try:
+            for p in processes:
+                p.start()
+            writers = [pool.submit(writer, str(path), 100 + w, 15) for w in range(3)]
+            for task in writers:
+                task.result()
+        finally:
+            for p in processes:
+                if p.pid is not None:
+                    p.join()
+            done.set()
+        # Propagate every read and parse failure to pytest, even after successful reads.
+        assert watching.result() > 0
     for p in processes:
-        p.start()
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    for p in processes:
-        p.join()
         assert p.exitcode == 0
-    done.set()
-    watching.join()
-    assert seen
     text = path.read_text()
     data = whole(text)
     for w in list(range(6)) + [100, 101, 102]:
         assert data[f"worker{w}"]["round"] == 14, text   # no write lost
     assert text.startswith("# keys inside: chmod 600.")
     assert path.stat().st_mode & 0o777 == 0o600
-    assert not [p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+    assert not [p.name for p in replace_dir.iterdir() if p.name.endswith(".tmp")]
 
 
 def hold_lock(path: str, held: "multiprocessing.synchronize.Event", seconds: float) -> None:

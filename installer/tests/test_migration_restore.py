@@ -289,6 +289,17 @@ with mr.prepare_restore(home, scratch) as (snap, ref):
         with self.prepare() as (snap, ref), patch.object(mr, "_publish", race):
             self.rejected(snap, ref)
 
+    def test_unsupported_exclusive_rename_never_publishes(self):
+        before = fixtures.fingerprint(self.home)
+        with self.prepare() as (snap, ref), patch.object(mr.ctypes, "CDLL") as libc:
+            libc.return_value.renameat2.return_value = -1
+            libc.return_value.renameatx_np.return_value = -1
+            with self.assertRaisesRegex(mr.RestoreError, "^exclusive-rename$"):
+                mr.restore_profiles(snap, ref, self.destination)
+        self.assertFalse(self.destination.exists())
+        self.assertEqual(list(self.root.glob(".restore-*")), [])
+        self.assertEqual(before, fixtures.fingerprint(self.home))
+
     def test_empty_destination_created_at_publication_wins(self):
         publish = mr._publish
 
