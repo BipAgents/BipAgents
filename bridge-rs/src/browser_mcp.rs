@@ -2629,6 +2629,18 @@ pub fn instance_in(response: &Dict) -> Option<String> {
 const RELAY_FAILED: &str = "Your browser could not reach its local network relay (ERR_PROXY_CONNECTION_FAILED). \
     The requested site was not reached. Tell your person that browsing is temporarily unavailable. Do not bypass the relay.";
 
+/// Only errors, never a site quoting the Chrome error name in readable text.
+fn relay_failure(response: &Dict) -> bool {
+    let failed = |s: &str| s.contains("ERR_PROXY_CONNECTION_FAILED");
+    response.get("error").and_then(|v| v.get("message")).and_then(Value::as_str).is_some_and(failed)
+        || response.get("result").is_some_and(|r| {
+            r.get("isError") == Some(&Value::Bool(true))
+                && r.get("content").and_then(Value::as_array).is_some_and(|items| {
+                    items.iter().any(|item| item.get("text").and_then(Value::as_str).is_some_and(failed))
+                })
+        })
+}
+
 /// Chrome can load its own network error page and stealth reports success for it. Never call that a site visit.
 /// A missing relay can also time out, which alone cannot tell us where the connection failed.
 fn navigation_error(answer: &Value) -> Option<Dict> {
@@ -3995,6 +4007,7 @@ impl Proxy {
                 tokio::time::sleep(Duration::from_millis(35)).await;
             }
         }
+        crate::sandbox::request_browser_check();
         let chrome_wait = patience.min(12.0);
         loop {
             if self.chrome_answers().await {
@@ -5603,6 +5616,9 @@ impl Proxy {
             } else {
                 self.request(&method, params.as_ref()).await?
             };
+            if calling && relay_failure(&response) {
+                crate::sandbox::request_browser_check();
+            }
             if method == "tools/list" {
                 if let Some(result) = response.get_mut("result") {
                     tame_tool_list(result);
@@ -7379,6 +7395,7 @@ impl Proxy {
             }
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
+        crate::sandbox::request_browser_check();
         // Start Chrome in parallel with Python stealth-browser-mcp so Chrome is already answering when spawn_browser runs
         if let Some(mut open) = self.container_prefix().filter(|p| !p.is_empty()) {
             if !self.chrome_answers().await {
@@ -8449,6 +8466,10 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         let error = navigation_error(&page).unwrap();
         assert_eq!(error["result"]["isError"], true);
         assert_eq!(error["result"]["content"][0]["text"], RELAY_FAILED);
+        assert!(relay_failure(&error));
+        let mut success = error.clone();
+        success.get_mut("result").unwrap()["isError"] = json!(false);
+        assert!(!relay_failure(&success));
         page["text"] = json!("ERR_TIMED_OUT");
         let timeout = navigation_error(&json!(page.to_string())).unwrap();
         assert_eq!(timeout["result"]["isError"], true);
