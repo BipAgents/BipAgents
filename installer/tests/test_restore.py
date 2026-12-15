@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -56,7 +57,19 @@ def test_a_new_place_gets_the_dead_one_s_agents_with_its_own_door(tmp_path, monk
     db.close()
     monkeypatch.setenv("HOME", str(old))
     key = backup.configure(str(repo_dir), "old-seat-token")["password"]
-    backup.run(old, now=T)
+    sandbox = Path(".hermes/profiles/coach/sandboxes/docker/profile_coach-77fceca74b04/home")
+    (old / sandbox).mkdir(parents=True)
+    unreadable = b"SQLite format 3\0" + b"x" * 200
+    (old / sandbox / "broken.db").write_bytes(unreadable)
+    (old / sandbox / "notes.txt").write_text("Pixel")
+    with closing(sqlite3.connect(old / sandbox / "db.sqlite")) as writer:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("CREATE TABLE pets (name TEXT)")
+        writer.execute("INSERT INTO pets VALUES ('Pixel')")
+        writer.commit()
+        assert (old / sandbox / "db.sqlite-wal").stat().st_size
+        backup.run(old, now=T)
 
     new = make_home(tmp_path, "bip", 8643, 443, "198.51.100.7", 9600)
     (new / ".config" / "bipagents" / "setup.json").write_text('{"pair": "fresh"}')
@@ -68,6 +81,10 @@ def test_a_new_place_gets_the_dead_one_s_agents_with_its_own_door(tmp_path, monk
     fetched = backup.fetch(new, key)
     info = backup.put_back(fetched, new, tmp_path / "checkout", "198.51.100.7")
     assert info["roots"]["hermes"] == str(old / ".hermes")
+    assert (new / sandbox / "notes.txt").read_text() == "Pixel"
+    assert (new / sandbox / "broken.db").read_bytes() == unreadable
+    with closing(sqlite3.connect(new / sandbox / "db.sqlite")) as restored:
+        assert restored.execute("SELECT name FROM pets").fetchall() == [("Pixel",)]
     assert (new / ".hermes" / "memories" / "MEMORY.md").read_text() == "Le chat s'appelle Pixel.\n"
     assert (new / "data" / "lan" / "cert.pem").read_text() == "OLD CERTIFICATE"      # the app's pin holds
     rows = sqlite3.connect(new / ".hermes" / "state.db").execute("SELECT text FROM messages").fetchall()
