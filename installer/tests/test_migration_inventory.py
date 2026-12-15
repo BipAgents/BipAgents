@@ -65,7 +65,7 @@ class InventoryTests(unittest.TestCase):
         # The battery's fuse2fs checkout lacks exclusive directory rename and
         # can change SQLite sidecar timestamps on read. Keep each complete
         # rehearsal on a single native filesystem, including its destination.
-        tmp = tempfile.TemporaryDirectory(dir=os.environ.get("BATTERY_MIGRATION_TMPDIR"))
+        tmp = tempfile.TemporaryDirectory(dir=os.environ.get("BATTERY_NATIVE_TMPDIR"))
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.home = home = self.root / "private-home"
