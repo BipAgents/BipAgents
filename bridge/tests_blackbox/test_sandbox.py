@@ -298,7 +298,14 @@ def test_all_three_orphan_relay_leases_are_released_in_one_repair(bridges, fakes
     for octet in (81, 82, 80, 81):
         bridge.commands.rule("podman", relay, exit=125, times=1, stderr=(
             f"Error: IPAM error: requested ip address 10.233.{octet}.2 is already allocated to container ID {owner}"))
-    bridge.commands.rule("podman", ["ps", "--all", "--no-trunc"], stdout="")
+    for network, member, label, address in [
+        ("bipagents-sandbox", "c" * 64, "hermes-profile", "vie 10.233.80.20"),
+        ("bipagents-connectors", "d" * 64, "bipagents.role", "connector 10.233.81.23"),
+    ]:
+        bridge.commands.rule("podman", ["ps", "--all", "--no-trunc", "--filter", f"network={network}"], stdout=member)
+        fmt = '{{index .Config.Labels "' + label + '"}} {{(index .NetworkSettings.Networks "' + network + '").IPAddress}}'
+        bridge.commands.rule("podman", ["container", "inspect", "--format", fmt, member], stdout=address)
+    bridge.commands.rule("podman", ["ps", "--all", "--no-trunc", "--filter", f"id={owner}"], stdout="")
     started(bridge, hub, ["vie"])
     assert wait_until(lambda: terminal(hub, "vie").get("docker_env", {}).get("HTTPS_PROXY", "").endswith(":3128"),
                       timeout=20), bridge.log_tail(3000)
@@ -306,7 +313,11 @@ def test_all_three_orphan_relay_leases_are_released_in_one_repair(bridges, fakes
     assert [a[2:] for a in calls if a[:2] == ["network", "rm"]] == [
         ["bipagents-browsers"], ["bipagents-sandbox"], ["bipagents-connectors"]]
     assert sum(a[:5] == relay for a in calls) == 5
-    assert any(a[:2] == ["run", "--rm"] and "bipagents-browsers:ip=10.233.82.3" in a for a in calls)
+    assert not any(a[:2] == ["run", "--rm"] for a in calls)
+    for network, member, ip in [("bipagents-sandbox", "c" * 64, "10.233.80.20"),
+                                ("bipagents-connectors", "d" * 64, "10.233.81.23")]:
+        assert calls.index(["network", "disconnect", network, member]) < calls.index(["network", "rm", network])
+        assert calls.index(["network", "rm", network]) < calls.index(["network", "connect", "--ip", ip, network, member])
 
 
 def test_a_bridge_restart_keeps_the_proxy_started_out_of_its_unit(bridges, fakes):
