@@ -996,9 +996,50 @@ fn a1_the_agent_alone_never_removes_a_watcher() {
     );
 }
 
-/// A silent AI no longer opens repair cards. Legacy group decisions still apply.
 #[test]
-fn silent_ai_pauses_without_a_card_and_old_group_cards_still_work() {
+fn silent_ai_recognizes_native_provider_transport_failures() {
+    // reqwest's Display omits the underlying cause even for refused connections, DNS and TLS.
+    for error in [
+        "model request failed: error sending request for url (http://127.0.0.1:1234/v1/chat/completions)",
+        "model request failed: connection refused",
+        "model request failed: operation timed out",
+        "model request failed: dns error: failed to lookup address information",
+        "model request failed: TLS handshake failed",
+        "model stream read failed: error decoding response body",
+        "anthropic stream read error: error decoding response body",
+        "responses stream read error: error decoding response body",
+        "anthropic request failed: error sending request for url (https://example.test/v1/messages)",
+        "openai responses request failed: error sending request for url (https://example.test/v1/responses)",
+        "model HTTP 502: Bad Gateway",
+        "model HTTP 503: Service Unavailable",
+        "model HTTP 504: Gateway Timeout",
+    ] {
+        assert!(ai_silent(error), "{error}");
+    }
+}
+
+#[test]
+fn silent_ai_excludes_rejections_even_when_the_body_mentions_an_outage() {
+    for error in [
+        "model HTTP 400: maximum context length exceeded by 503 tokens",
+        "Error code: 400 - maximum context length exceeded by 503 tokens",
+        "model HTTP 404: model unreachable",
+        "model HTTP 422: invalid timeout parameter",
+        "model HTTP 401: invalid key",
+        "model HTTP 429: rate limit",
+        "anthropic HTTP 400: gateway timeout in tool output",
+        "openai responses HTTP 422: expected 502 values",
+        "model request failed: builder error",
+        "model JSON decode failed: error decoding response body",
+        "tool request failed: error sending request for url (https://example.test/)",
+    ] {
+        assert!(!ai_silent(error), "{error}");
+    }
+}
+
+/// Only an agent-wide AI outage gets a shared card.
+#[test]
+fn silent_ai_groups_failed_routines_by_agent() {
     assert!(ai_silent("APIConnectionError: Connection error."));
     assert!(ai_silent("Error code: 503 - Service Unavailable"));
     assert!(ai_silent("httpx.ConnectError: [Errno 111] Connection refused"));
@@ -1018,21 +1059,17 @@ fn silent_ai_pauses_without_a_card_and_old_group_cards_still_work() {
     let fail = |id: &str, n: f64| routines::failed_as(&config, id, routines::Ended::Failed, true, now + n, false);
     fail(&one.id, 0.0);
     fail(&one.id, 1.0);
-    assert_eq!(fail(&one.id, 2.0), Some(After::Pause));
+    let Some(After::AiAlert(card)) = fail(&one.id, 2.0) else { panic!("missing agent card") };
     fail(&two.id, 3.0);
     fail(&two.id, 4.0);
-    assert_eq!(fail(&two.id, 5.0), Some(After::Pause));
+    assert_eq!(fail(&two.id, 5.0), Some(After::JoinedAi));
     for _ in 0..3 {
         fail(&other.id, 6.0);
     }
-    assert!(pending_items(&config, None).is_empty());
-    for r in [&one, &two, &other] {
-        let paused = routines::get(&config, &r.id).unwrap();
-        assert!(!paused.enabled && paused.frame.fix.is_none());
-        legacy_fix(&config, &r.id, now, AI, if r.agent == "vie" { "abcd12345678" } else { "abcd12345679" });
-    }
+    assert_eq!(pending_items(&config, None).len(), 2);
     let items = pending_items(&config, Some("vie"));
     let [item] = items.as_slice() else { panic!("one card per routine: {items:?}") };
+    assert_eq!(item["request_id"], card);
     assert_eq!(item["bip_fix"]["variant"], AI);
     assert_eq!(item["bip_fix"]["title"], "Vie · son IA ne répond pas");
     assert_eq!(item["bip_fix"]["buttons"], json!(["Réessayer", "Arrêter"]));
@@ -1065,12 +1102,42 @@ fn silent_ai_pauses_without_a_card_and_old_group_cards_still_work() {
     }
     assert!(pending_items(&config, Some("vie")).is_empty());
     // again, then « Arrêter »: paused, on their page
-    legacy_fix(&config, &one.id, now, AI, "abcd12345670");
-    let id = pending_items(&config, Some("vie"))[0]["request_id"].as_str().unwrap().to_string();
+    for n in 0..2 {
+        fail(&one.id, 100.0 + f64::from(n));
+        fail(&two.id, 100.0 + f64::from(n));
+    }
+    let barrier = std::sync::Barrier::new(2);
+    let finish = |id: &str| {
+        barrier.wait();
+        fail(id, 102.0).unwrap()
+    };
+    let results = std::thread::scope(|scope| {
+        let first = scope.spawn(|| finish(&one.id));
+        let second = finish(&two.id);
+        (first.join().unwrap(), second)
+    });
+    let id = match results {
+        (After::AiAlert(id), After::JoinedAi) | (After::JoinedAi, After::AiAlert(id)) => id,
+        other => panic!("expected exactly one alert: {other:?}"),
+    };
+    assert_eq!(pending_items(&config, Some("vie")).len(), 1);
+    assert_ne!(id, card);
     assert!(settle(&config, "vie", &id, false).is_some());
-    let r = routines::get(&config, &one.id).unwrap();
-    assert!(!r.enabled && r.frame.fix.is_none());
-    // New failures never create a card.
+    for r in [&one, &two] {
+        let r = routines::get(&config, &r.id).unwrap();
+        assert!(!r.enabled && r.frame.fix.is_none() && r.next_run.is_none());
+    }
+    // A family member's routine never joins the owner's card.
+    routines::update(&config, &one.id, |r| {
+        r.by = Some("lea".into());
+        r.enabled = true;
+        Ok(())
+    }).unwrap().unwrap();
+    fail(&one.id, 200.0);
+    fail(&one.id, 201.0);
+    assert_eq!(fail(&one.id, 202.0), Some(After::Pause));
+    assert!(routines::get(&config, &one.id).unwrap().frame.fix.is_none());
+    // Ordinary routine errors still pause quietly.
     let own =
         routines::create(&config, "vie", "Rangement", "every 2h", "x", None, Maker::Person { muted: false }).unwrap();
     for n in 0..3 {
