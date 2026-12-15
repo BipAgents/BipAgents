@@ -5598,7 +5598,14 @@ impl Proxy {
         self.to_client(&Value::Object(answer));
     }
 
-    pub async fn handle(self: &Arc<Self>, message: Value) {
+    // Keep the dispatcher out of the parent future, including for direct
+    // clients awaiting several requests on the same thread.
+    pub fn handle(self: &Arc<Self>, message: Value) -> BoxFuture<'static, ()> {
+        let proxy = self.clone();
+        async move { proxy.dispatch(message).await }.boxed()
+    }
+
+    async fn dispatch(self: &Arc<Self>, message: Value) {
         let method = message["method"].as_str();
         if method == Some("notifications/cancelled") {
             let id = message["params"]["requestId"].to_string();
@@ -6401,7 +6408,7 @@ impl Proxy {
         let args = params.and_then(|p| p.get("arguments")).and_then(Value::as_object);
         let sequence = args.and_then(|a| a.get("actions"));
         let Some(sequence) = sequence.filter(|_| matches!(tool, "navigate" | "click_element")) else {
-            return self.single_action(tool, params, true).await;
+            return Box::pin(self.single_action(tool, params, true)).await;
         };
         let Some(steps) = sequence.as_array().filter(|v| v.len() <= 12) else {
             return Ok(refused("Expected up to 12 browser actions."));
@@ -6469,7 +6476,7 @@ impl Proxy {
                     return Ok(refused(STUCK));
                 }
             }
-            last = self.single_action(name, Some(call), i + 1 == calls.len()).await?;
+            last = Box::pin(self.single_action(name, Some(call), i + 1 == calls.len())).await?;
             let result = last.get("result");
             if result.is_none()
                 || result.is_some_and(|r| r["isError"] == true || r["structuredContent"]["result"] == false)
@@ -8309,7 +8316,7 @@ impl Proxy {
             };
             // Register the request on its tab's FIFO in wire order, even for
             // clients that send a whole batch without the Rust turn scheduler.
-            let mut work = Box::pin(async move { this.handle(message).await });
+            let mut work = this.handle(message);
             if futures::poll!(&mut work).is_pending() {
                 tasks.push(tokio::spawn(work));
             }
