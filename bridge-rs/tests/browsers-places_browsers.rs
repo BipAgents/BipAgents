@@ -469,6 +469,38 @@ fn software_compositing_defaults_on_and_can_be_disabled_in_the_bridge() {
     }
 }
 
+/// 15/12 (ALLEGEMENT-FABLE.md): Chrome opens on an empty page, not on Google's « Nouvel onglet »; a bare address among
+/// its arguments, last, once, with or without a GPU or the proxy; `lean_start = false` gives Chrome's own start back.
+#[test]
+fn chrome_starts_on_an_empty_page_unless_the_bridge_is_told_not_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut data = common::config_dict(dir.path(), &common::Urls::default());
+    let egress = ("bipagents-browsers:ip=10.233.82.10".to_string(), "--proxy-server=http://10.233.82.2:3128".to_string());
+    for lean in [true, false] {
+        if !lean {
+            data["browser"] = json!({"lean_start": false});
+        }
+        let config = parse_config(&data, None).unwrap();
+        assert_eq!(config.browser.lean_start, lean);
+        for (gpu, proxy) in [(false, None), (true, None), (false, Some(&egress))] {
+            let args = browsers::run_args(&config, "budget", &Default::default(), "/usr/bin/podman", gpu, proxy);
+            let flags: Vec<&str> =
+                args.iter().find_map(|s| s.strip_prefix("STEALTH_BROWSER_ARGS=")).unwrap().split(';').collect();
+            assert_eq!(flags.iter().filter(|f| !f.starts_with("--")).copied().collect::<Vec<_>>(),
+                       if lean { vec!["about:blank"] } else { vec![] }, "{flags:?}");
+            assert_eq!(flags.last() == Some(&"about:blank"), lean, "{flags:?}");
+            // nothing a site reads is touched: the same switches, in the same order, with it or without
+            let switches: Vec<&str> = flags.iter().filter(|f| f.starts_with("--")).copied().collect();
+            let mut plain = config.clone();
+            plain.browser.lean_start = false;
+            let before = browsers::run_args(&plain, "budget", &Default::default(), "/usr/bin/podman", gpu, proxy);
+            let before: Vec<&str> =
+                before.iter().find_map(|s| s.strip_prefix("STEALTH_BROWSER_ARGS=")).unwrap().split(';').collect();
+            assert_eq!(switches, before);
+        }
+    }
+}
+
 #[test]
 fn with_a_gpu_and_docker() {
     let s = setup();

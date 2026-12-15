@@ -913,6 +913,52 @@ fn two_tasks_set_up_at_once_get_ports_of_their_own() {
     assert!(a["cdp"] != b["cdp"] && a["vnc"] != b["vnc"], "the same ports for two tasks' browsers: {a:?} {b:?}");
 }
 
+/// 15/12 (ALLEGEMENT-FABLE.md): a task's own profile was new each time, so each task's Chrome downloaded its Safe
+/// Browsing lists, the revoked certificates' list, its dictionary and its default extensions again while the task
+/// browsed (19.5 MB in five minutes on a CX23, 1.2 MB once they come with the profile). The task's profile starts with
+/// its agent's copies; still never the agent's caches or history, and `lean_start = false` gives the logins alone.
+#[test]
+fn a_tasks_profile_starts_with_its_agents_chrome_downloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut config, _agent) = setup(dir.path(), "http://127.0.0.1:9");
+    let profile = agent_browser(&mut config, dir.path(), 16).join("profile");
+    let downloads = [
+        "Safe Browsing/UrlSoceng.store.4_13400000000000000",
+        "CertificateRevocation/10644/crl-set",
+        "Subresource Filter/Unindexed Rules/9.66.0/Filtering Rules",
+        "Dictionaries/fr-FR-3-0.bdic",
+        "component_crx_cache/hfnkpimlhhgieaddgfemjhofmfblmnib_1.crx",
+        "Default/Extensions/ghbmnnjooekpmoecnnnilnnbdlolhkhi/1.99.1_0/manifest.json",
+        "Default/Extension State/000003.log",
+        "VariationsSeedV2",
+        "Variations",
+    ];
+    let never = ["Default/Cache/Cache_Data/f_000001", "Default/History", "Default/Service Worker/Database/000003.log",
+                 "GrShaderCache/data_1", "Safe Browsing/SingletonLock"];
+    for file in downloads.iter().chain(&never) {
+        std::fs::create_dir_all(profile.join(file).parent().unwrap()).unwrap();
+        std::fs::write(profile.join(file), format!("the agent's {file}")).unwrap();
+    }
+    let own = |config: &Config, job: &str| {
+        bipbridge::browsers::setup_task(config, "coach", job, &format!("s_{job}")).unwrap().expect("a task browser");
+        bipbridge::browsers::folder(config, &bipbridge::browsers::task_browser("coach", job)).join("profile")
+    };
+    let task = own(&config, "t1");
+    assert_eq!(std::fs::read_to_string(task.join("Default/Cookies")).unwrap(), "logged in");
+    for file in downloads {
+        assert_eq!(std::fs::read_to_string(task.join(file)).ok(), Some(format!("the agent's {file}")), "{file}");
+    }
+    for file in never {
+        assert!(!task.join(file).exists(), "{file} is no download of Chrome's own");
+    }
+    config.browser.lean_start = false;
+    let task = own(&config, "t2");
+    assert_eq!(std::fs::read_to_string(task.join("Default/Cookies")).unwrap(), "logged in");
+    for file in downloads {
+        assert!(!task.join(file).exists(), "{file}: the logins alone, as before");
+    }
+}
+
 /// 04/12 (Alex's Vinted job, background work): a task's own browser asked the phone exit's hub as `<agent>--<job>`
 /// (`proxy_config` takes the browser's id): WHY found no reason, ASK no card (« not the person's own »), STATE never
 /// the « Oui ». Its settings name the agent itself, with the hub's socket, as the agent's own browser does.

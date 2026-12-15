@@ -326,6 +326,48 @@ fn copy_logins(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// What Chrome downloads by itself into a profile that has none of it, in its first five minutes: its Safe Browsing
+/// lists (8.8 MB), the revoked certificates' list and its package (9.3 MB), the abusive-ads filter, the spelling
+/// dictionary (1 MB), its two default extensions and the variations' seed. A task's own profile was new each time, so
+/// each task's Chrome fetched it all again while the task browsed: 18 MB and about 2 s of CPU (lab of 15/12 on a CX23,
+/// Chrome 159: 19.5 MB received in five minutes with the logins alone, 1.2 MB with these; ALLEGEMENT-FABLE.md).
+/// Nothing a site reads: the task's Chrome is its agent's a little older, and checks each list as at any start.
+const CHROME_DATA_PARTS: [&str; 13] = [
+    "Safe Browsing",
+    "CertificateRevocation",
+    "Subresource Filter",
+    "Dictionaries",
+    "component_crx_cache",
+    "extensions_crx_cache",
+    "Default/Extensions",
+    "Default/Extension State",
+    "Default/Extension Rules",
+    "Default/Extension Scripts",
+    "VariationsSeedV2",
+    "VariationsSafeSeedV2",
+    "Variations",
+];
+
+/// The agent's Chrome's own downloads (`CHROME_DATA_PARTS`) copied into a task's profile, each part whole or not at
+/// all: one that can't be copied (the agent's Chrome is replacing a file of it right now) is left out, and the task's
+/// Chrome downloads that one as it did before. Never an error: the task's browser needs none of it to start.
+fn copy_chrome_data(from: &Path, to: &Path) {
+    for part in CHROME_DATA_PARTS {
+        let (source, target) = (from.join(part), to.join(part));
+        let copied = if source.is_dir() {
+            copy_tree(&source, &target)
+        } else if source.is_file() {
+            std::fs::copy(&source, &target).map(|_| ())
+        } else {
+            continue;
+        };
+        if let Err(exc) = copied {
+            tracing::info!(part = %part, error = %exc, "Chrome's own data not copied to a task's profile: it fetches it");
+            let _ = if target.is_dir() { std::fs::remove_dir_all(&target) } else { std::fs::remove_file(&target) };
+        }
+    }
+}
+
 /// The task `job` of `agent` (its Hermes session `session`) gets a browser of its own when the agent has one: its
 /// folder (a copy of the agent's profile, logins included; its DevTools secret, VNC password, ports, downloads
 /// policy, the agent's sites for sending), its settings for bip-browser-mcp (its container started at its first use,
@@ -395,6 +437,9 @@ pub fn setup_task(config: &Config, agent: &str, job: &str, session: &str) -> any
     };
     if !place.join("profile").exists() {
         copy_logins(&parent.join("profile"), &place.join("profile"))?;
+        if config.browser.lean_start {
+            copy_chrome_data(&parent.join("profile"), &place.join("profile"));
+        }
     }
     write_downloads_policy(&place)?;
     let password = place.join("vnc.pass");
@@ -611,6 +656,27 @@ fn configure_compositing(args: &mut Vec<String>, enabled: bool) {
     }
 }
 
+/// The page Chrome opens on with `[browser] lean_start` (the default): an empty one. Without it Chrome opens « Nouvel
+/// onglet », whose Google bar loads in two more processes just as the agent's first page does, then keeps the screen
+/// repainting. Lab of 15/12 on a CX23 with the places' Chrome 159: 34 MB and 1.5 s of CPU less in the first 30 s,
+/// the bridge's first call answered 0.4 s sooner, 2.6 s of CPU less over the next four minutes left idle. What a
+/// page can read is the same either way (`history.length` is 2 on the first site in both; ALLEGEMENT-FABLE.md).
+const START_PAGE: &str = "about:blank";
+
+/// A bare address among Chrome's arguments is the page it opens: the launcher passes STEALTH_BROWSER_ARGS as they are
+/// (browser/open_browser.sh), so this needs no new image.
+fn configure_start(args: &mut [String], lean: bool) {
+    let Some(flags) = args.iter_mut().find(|a| a.starts_with("STEALTH_BROWSER_ARGS=")) else { return };
+    if lean != flags.split(';').any(|f| f == START_PAGE) {
+        if lean {
+            flags.push(';');
+            flags.push_str(START_PAGE);
+        } else {
+            *flags = flags.split(';').filter(|f| *f != START_PAGE).collect::<Vec<_>>().join(";");
+        }
+    }
+}
+
 fn configure_locale(args: &mut [String], config: &Config) {
     let (lang, tz) = browser_locale(config);
     // Only the environment of the generated command changes. Keep the existing proxy and mounts.
@@ -646,6 +712,7 @@ fn with_browser_settings(text: &str, config: &Config) -> Option<String> {
     }
     configure_locale(&mut args, config);
     configure_compositing(&mut args, config.browser.software_compositing);
+    configure_start(&mut args, config.browser.lean_start);
     let updated = pyx::shlex_join(&args);
     (updated != line).then(|| text.replacen(&format!("ExecStart={line}"), &format!("ExecStart={updated}"), 1))
 }
@@ -1925,6 +1992,7 @@ pub fn run_args(
         args.extend(["--network".to_string(), network.clone()]);
     }
     configure_compositing(&mut args, config.browser.software_compositing);
+    configure_start(&mut args, config.browser.lean_start);
     args.push(config.browser.image.clone());
     args
 }
@@ -2544,12 +2612,74 @@ mod tests {
             args.push("image".into());
             let old = systemd_unit("bench", "podman", &args);
             let mut config = Config::with_key("k");
+            config.browser.lean_start = false;
             config.browser.software_compositing = true;
             let new = with_browser_settings(&old, &config).unwrap();
             assert_eq!(new.contains(SOFTWARE_COMPOSITING), !gpu);
             assert_eq!(new.contains(PROBE_VULKAN), gpu);
             assert!(with_browser_settings(&new, &config).is_none());
             config.browser.software_compositing = false;
+            assert_eq!(with_browser_settings(&new, &config), Some(old));
+        }
+    }
+
+    /// A part of Chrome's own data that can't be read whole is left out whole (the task's Chrome fetches it), and the
+    /// others are copied: never half a Safe Browsing list in a task's profile.
+    #[test]
+    fn chromes_data_is_copied_part_by_part_whole_or_not_at_all() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("agent"), dir.path().join("task"));
+        for (file, text) in [
+            ("Safe Browsing/UrlSoceng.store.4_1", "lists"),
+            ("Safe Browsing/UrlMalware.store.4_2", "more lists"),
+            ("CertificateRevocation/10644/crl-set", "revoked"),
+            ("Default/Extensions/ghbmnnjooekpmoecnnnilnnbdlolhkhi/1.99_0/manifest.json", "{}"),
+            ("Variations", "seed"),
+            ("Default/History", "visited"),
+        ] {
+            std::fs::create_dir_all(from.join(file).parent().unwrap()).unwrap();
+            std::fs::write(from.join(file), text).unwrap();
+        }
+        std::fs::create_dir_all(to.join("Default")).unwrap();
+        let locked = from.join("Safe Browsing/UrlMalware.store.4_2");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read(&locked).is_err();   // not for root (a container's CI)
+        copy_chrome_data(&from, &to);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(to.join("CertificateRevocation/10644/crl-set")).unwrap(), "revoked");
+        assert!(to.join("Default/Extensions/ghbmnnjooekpmoecnnnilnnbdlolhkhi/1.99_0/manifest.json").is_file());
+        assert_eq!(std::fs::read_to_string(to.join("Variations")).unwrap(), "seed");
+        assert!(!to.join("Default/History").exists(), "only Chrome's own downloads");
+        assert_eq!(to.join("Safe Browsing").exists(), !unreadable, "a part read in part is left out whole");
+        copy_chrome_data(&from, &dir.path().join("nowhere/profile"));   // no target folder: nothing, and no panic
+    }
+
+    /// `lean_start` (15/12): a unit written before it gets the empty start page at the bridge's next start, once,
+    /// whatever its other flags; `lean_start = false` gives back the unit as it was.
+    #[test]
+    fn the_empty_start_page_reaches_older_units_and_rolls_back() {
+        for gpu in [false, true] {
+            let mut args = vec!["podman".into(), "run".into(), "-e".into(), "STEALTH_BROWSER_ARGS=--a;--b".into()];
+            if gpu {
+                args.extend(["--device".into(), "/dev/dri".into()]);
+            }
+            args.push("image".into());
+            let mut config = Config::with_key("k");
+            config.browser.lean_start = false;
+            let old = with_browser_settings(&systemd_unit("bench", "podman", &args), &config).unwrap();
+            assert!(!old.contains(START_PAGE), "{old}");
+            config.browser.lean_start = true;
+            let new = with_browser_settings(&old, &config).unwrap();
+            let flags = shlex::split(new.lines().find_map(|l| l.strip_prefix("ExecStart=")).unwrap())
+                .unwrap()
+                .into_iter()
+                .find_map(|a| a.strip_prefix("STEALTH_BROWSER_ARGS=").map(str::to_owned))
+                .unwrap();
+            assert_eq!(flags.split(';').filter(|f| *f == START_PAGE).count(), 1, "{flags}");
+            assert!(flags.starts_with("--a;--b"), "the other flags stay, in their order: {flags}");
+            assert!(with_browser_settings(&new, &config).is_none(), "once");
+            config.browser.lean_start = false;
             assert_eq!(with_browser_settings(&new, &config), Some(old));
         }
     }
