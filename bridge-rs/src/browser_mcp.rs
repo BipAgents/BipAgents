@@ -6393,11 +6393,10 @@ impl Proxy {
         let params = &message["params"];
         let tool = params["name"].as_str().unwrap_or("");
         let name = match params["arguments"].get("tab") {
-            None => "",
-            Some(Value::String(s)) if s == "main" => "",
+            None | Some(Value::Null) => "",
+            Some(Value::String(s)) if s.trim().is_empty() || s == "main" => "",
             Some(Value::String(s))
-                if !s.is_empty()
-                    && s.len() <= 32
+                if s.len() <= 32
                     && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) =>
             {
                 s
@@ -7876,6 +7875,12 @@ impl Proxy {
         for step in steps {
             let Some(mut action) = step.as_object().cloned() else { return Ok(refused("Expected an action object.")) };
             action.retain(|key, value| {
+                if value.is_null() {
+                    return false;
+                }
+                if key == "modifiers" && value.as_array().is_some_and(Vec::is_empty) {
+                    return false;
+                }
                 !matches!(key.as_str(), "selector" | "text_match" | "text" | "key")
                     || !value.as_str().is_some_and(|s| s.trim().is_empty())
             });
