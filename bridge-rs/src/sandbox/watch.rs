@@ -6,8 +6,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 /// Under NET, including forced checks. A successful probe clears a failure streak,
-/// never the hourly limit. Three consecutive failures open the circuit until a
-/// successful light check (or a bridge restart). No timer starts a repair by itself.
+/// never the hourly limit. Waits after consecutive failures grow 15, 30, then 60 min
+/// and stay at one attempt an hour, never more than three in any hour: a cause that
+/// goes away (disk freed, load gone) is repaired within the hour, never abandoned.
+/// No timer starts a repair by itself.
 #[derive(Default)]
 pub(super) struct Budget {
     attempts: VecDeque<Instant>,
@@ -18,10 +20,10 @@ pub(super) struct Budget {
 impl Budget {
     pub(super) fn begin(&mut self, now: Instant, reason: &'static str) -> bool {
         self.attempts.retain(|t| now.duration_since(*t) < Duration::from_secs(3600));
-        if self.attempts.len() >= 3 || self.failures >= 3 {
+        if self.attempts.len() >= 3 {
             return false;
         }
-        let delay = Duration::from_secs(15 * 60 * self.failures as u64);
+        let delay = Duration::from_secs(60 * [0, 15, 30, 60][self.failures.min(3)]);
         if self.attempts.back().is_some_and(|t| now.duration_since(*t) < delay) {
             return false;
         }
@@ -133,7 +135,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backoff_stops_after_three_failures_and_success_does_not_clear_the_hourly_cap() {
+    fn backoff_settles_at_one_attempt_an_hour_and_success_does_not_clear_the_hourly_cap() {
         let mut budget = Budget::default();
         let start = Instant::now();
         let mut attempt = |minute: u64| budget.begin(start + Duration::from_secs(60 * minute), "browser");
@@ -142,9 +144,15 @@ mod tests {
         assert!(attempt(15));
         assert!(!attempt(44));
         assert!(attempt(45));
-        assert!(!attempt(120));
+        // After three failures the relay is still repaired once the cause is gone: an hour later.
+        assert!(!attempt(104));
+        assert!(attempt(105));
+        assert!(!attempt(164));
+        assert!(attempt(165));
+        assert!(!attempt(224));
+        assert!(attempt(225));
         budget.recovered();
-        assert!(budget.begin(start + Duration::from_secs(7200), "browser"));
+        assert!(budget.begin(start + Duration::from_secs(60 * 285), "browser"));
         let mut budget = Budget::default();
         for _ in 0..3 {
             assert!(budget.begin(start, "listener"));
