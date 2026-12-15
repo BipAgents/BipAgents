@@ -2,6 +2,8 @@
 pub mod catalog;
 pub mod settings;
 pub mod shape;
+mod trip;
+mod values;
 
 // Group experiments have no production transport or scheduler.
 #[cfg(test)]
@@ -23,6 +25,8 @@ use std::{
 #[serde(deny_unknown_fields)]
 struct Local {
     route: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    codes: std::collections::BTreeMap<String, String>,
     // Only opaque fingerprints of attempted suggestions. No route or page data on a failed visit.
     #[serde(default)]
     failures: std::collections::BTreeMap<String, u8>,
@@ -49,6 +53,7 @@ struct Page {
     results: bool,
     #[serde(default)]
     empty: bool,
+    codes: Option<[String; 2]>,
     declared: Option<(String, String)>,
 }
 
@@ -71,12 +76,25 @@ impl Memory {
             self.offered = None;
             return None;
         }
+        // A form submission can move to the signed results host before the
+        // next explicit navigate. Never inspect a third origin after a redirect.
+        let other = self.catalog.lookup(&self.folder, host).map(|(target, _)| target.to_owned());
         let expected = serde_json::to_string(host).ok()?;
-        let dates = serde_json::to_string(&self.catalog.scope(host).dates()).ok()?;
+        let mut allowed = format!("location.hostname==={expected}?{}", self.probe_for(host)?);
+        if let Some(target) = other.filter(|target| target != host) {
+            let destination = serde_json::to_string(&target).ok()?;
+            allowed.push_str(&format!(":location.hostname==={destination}?{}", self.probe_for(&target)?));
+        }
         Some(format!(
-            "(() => {{ const signedDateFields={dates}; const check=JSON.parse({guard}); check.siteMemory=location.hostname==={expected}?{}:null; return JSON.stringify(check); }})()",
+            "(() => {{ const check=JSON.parse({guard}); const config={allowed}:null; \
+             if (config) {{ const [signedDateFields,signedPair]=config; check.siteMemory=({}); }} \
+             else {{ check.siteMemory=null; }} return JSON.stringify(check); }})()",
             include_str!("site_memory/probe.js")
         ))
+    }
+
+    fn probe_for(&self, host: &str) -> Option<String> {
+        serde_json::to_string(&(self.catalog.scope(host).dates(), self.catalog.pair(host))).ok()
     }
 
     fn file(&self, host: &str) -> PathBuf {
@@ -100,14 +118,22 @@ impl Memory {
         Some((target.into(), route.into()))
     }
 
-    fn update(&mut self, source: &str, target: &str, route: &str, success: bool) -> std::io::Result<()> {
+    fn update(
+        &mut self,
+        source: &str,
+        target: &str,
+        route: &str,
+        success: bool,
+        codes: Option<&[String; 2]>,
+    ) -> std::io::Result<()> {
         fs::create_dir_all(&self.folder)?;
         let _lock = profile_files::lock(&self.folder)?;
         let mut local = self.local(source);
         let id = digest(&format!("{target} {route}"));
         if success {
+            let learned = codes.zip(self.catalog.table(target)).is_some_and(|(ids, t)| t.learn(&mut local, ids));
             let cleared = local.failures.remove(&id).is_some();
-            if local.route.as_deref() == Some(route) && !cleared {
+            if local.route.as_deref() == Some(route) && !cleared && !learned {
                 return Ok(());
             }
             local.route = Some(route.to_owned());
@@ -126,6 +152,10 @@ impl Memory {
     /// Input only from the isolated page probe after a clear guard verdict.
     /// No evidence (including an abandoned run) is neither success nor failure.
     pub fn observe(&mut self, probe: &Value, navigate: bool) -> Option<String> {
+        self.observe_trip(probe, navigate, None)
+    }
+
+    pub fn observe_trip(&mut self, probe: &Value, navigate: bool, trip: Option<&Value>) -> Option<String> {
         let Ok(page) = serde_json::from_value::<Page>(probe.clone()) else {
             self.offered = None;
             return None;
@@ -145,7 +175,8 @@ impl Memory {
             }
             if self.catalog.has_dictionary() && page.guest && page.status == 200 && page.results && !page.empty {
                 self.offered = None;
-                let _ = self.update(host, host, &route, true);
+                let codes = page.codes.as_ref().filter(|_| self.catalog.value_route(host) == Some(&route));
+                let _ = self.update(host, host, &route, true, codes);
                 if let Some((source, _, _)) = attempted.filter(|(source, _, _)| source != host) {
                     // A working cross-host catalog hint clears any previous miss.
                     let _ = self.reset_miss(&source, host, &route);
@@ -156,7 +187,7 @@ impl Memory {
             } else if matches!(page.status, 400 | 404 | 410 | 422) {
                 if let Some((source, target, route)) = attempted {
                     self.offered = None;
-                    let _ = self.update(&source, &target, &route, false);
+                    let _ = self.update(&source, &target, &route, false, None);
                 }
             }
             return None;
@@ -179,7 +210,13 @@ impl Memory {
             }
             Some((host.clone(), route))
         })?;
-        let line = self.catalog.scope(&target).hint(&target, &route)?;
+        let scope = self.catalog.scope(&target);
+        let line = scope.hint(&target, &route).or_else(|| {
+            if self.catalog.value_route(&target) != Some(&route) {
+                return None;
+            }
+            self.catalog.table(&target)?.hint(&target, scope, &route, &self.local(&target), trip?)
+        })?;
         self.offered = Some((host.clone(), target, route));
         Some(line)
     }

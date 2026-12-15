@@ -150,6 +150,15 @@ async fn site_memory_in_navigate_output() {
     let store = root.join("memory");
     fs::create_dir(&store).unwrap();
     let initial = approve(&store);
+    let key = Ed25519KeyPair::from_seed_unchecked(&[8; 32]).unwrap();
+    let pin = hex::encode(key.public_key().as_ref());
+    let catalog = format!(
+        "{}\n@www.example.org\n@example.org\n@example.net\n\
+         example.net example.net /search date:yyyy-mm-dd fromCity toCity\n\
+         =example.net en GB 123 North\n=example.net en GB 456 South\n",
+        bipbridge::site_memory::shape::vocabulary()
+    );
+    install(&store, &signed(&key, 2, &catalog), &pin).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let current = Arc::new(Mutex::new(Value::Null));
@@ -196,6 +205,7 @@ for line in sys.stdin:
     elif method=="tools/list":r={"tools":[]}
     else:
         args=call["params"]["arguments"]
+        assert "public_trip" not in args
         value="complete" if args.get("script")=="document.readyState" else False
         r={"content":[{"type":"text","text":"ok"}],"structuredContent":{"success":True,"result":value,"tab_id":"tab"}}
     print(json.dumps({"jsonrpc":"2.0","id":call["id"],"result":r}),flush=True)
@@ -230,6 +240,8 @@ for line in sys.stdin:
         (landing(host), true),
         (failed, false),
         (landing(host), false),
+        (landing("example.net"), true),
+        (landing("example.net"), false),
     ]
     .into_iter()
     .enumerate()
@@ -240,15 +252,22 @@ for line in sys.stdin:
             page["path"].as_str().unwrap_or_default()
         );
         *current.lock().unwrap() = page;
-        let req = if i == 0 {
+        let mut req = if i == 0 {
             json!({"jsonrpc":"2.0","id":i,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}})
         } else {
             json!({"jsonrpc":"2.0","id":i,"method":"tools/call","params":{"name":"navigate","arguments":{"url":url,"instance_id":"one"}}})
         };
+        if i >= 11 {
+            req["params"]["arguments"]["public_trip"] =
+                json!({"from":"North","to":if i==11 {"South"}else{"Unknown"},"adults":1,"date":"2027-01-03"});
+        }
         input.write_all(format!("{req}\n").as_bytes()).await.unwrap();
         let reply =
             tokio::time::timeout(std::time::Duration::from_secs(15), out.next_line()).await.unwrap().unwrap().unwrap();
         assert_eq!(reply.contains("Optional search hint:"), expected, "step {i}: {reply}");
+        if i == 11 {
+            assert!(reply.contains("https://example.net/search?date=2027-01-03&fromCity=123&toCity=456"), "{reply}");
+        }
         if i == 3 {
             assert_eq!(fs::read_dir(&store).unwrap().count(), initial)
         }
@@ -374,11 +393,40 @@ mod review {
 fn signed_seed_restores_the_verified_cross_host_template_and_scoped_declarations() {
     let dir = tempdir().unwrap();
     let mut m = Memory::new(dir.path().into());
-    let line = m.observe(&landing("www.flixbus.fr"), true).unwrap();
-    assert_eq!(line, "Optional search hint: https://shop.flixbus.fr/search?_locale={locale}&adult={n}&arrivalCity={id}&arrivalCountryCode={country}&departureCity={id}&departureCountryCode={country}&rideDate={dd.mm.yyyy}&route={text}");
-    assert!(line.len() <= 240);
-    assert!(m.observe(&landing("shop.flixbus.fr"), true).is_none());
-    assert!(m.observe(&landing("www.flixbus.com"), true).is_none());
+    let script = m.probe_script("www.flixbus.fr", "guard()").unwrap();
+    assert!(script.contains(r#"["/search","departureCity","arrivalCity","rideDate:dd.mm.yyyy"]"#));
+    assert_eq!(script.matches("document.readyState").count(), 1);
+    let home = landing("www.flixbus.fr");
+    let trip = json!({"from":"grenoble","to":"Lyon","date":"2026-12-17","adults":1});
+    assert!(m.observe(&home, true).is_none());
+    let line = m.observe_trip(&home, true, Some(&trip)).unwrap();
+    assert_eq!(line,"Optional search hint: https://shop.flixbus.fr/search?_locale=fr&adult=1&arrivalCity=40df89c1-8646-11e6-9066-549f350fcb0c&arrivalCountryCode=FR&departureCity=40dfef30-8646-11e6-9066-549f350fcb0c&departureCountryCode=FR&rideDate=17.12.2026&route=Grenoble-Lyon");
+    assert_eq!(line.lines().count(), 1);
+    assert!(m.observe_trip(&home, false, Some(&trip)).is_none());
+    for host in ["shop.flixbus.fr", "www.flixbus.com", "evil.fr"] {
+        assert!(m.observe_trip(&landing(host), true, Some(&trip)).is_none());
+    }
+    for (k, v) in [
+        ("from", json!("Unknown")),
+        ("to", json!("Marseille")),
+        ("to", json!("Grenoble")),
+        ("date", json!("2026-02-29")),
+        ("from", json!("Lyon&foo=evil")),
+        ("adults", json!(0)),
+        ("adults", json!(10)),
+        ("extra", json!("unknown")),
+    ] {
+        let mut bad = trip.clone();
+        bad[k] = v;
+        assert!(m.observe_trip(&home, true, Some(&bad)).is_none());
+    }
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    let failed = json!({"host":"shop.flixbus.fr","path":"/search","keys":["_locale","adult","arrivalCity","arrivalCountryCode","departureCity","departureCountryCode","rideDate:dd.mm.yyyy","route"],"status":404,"guest":false});
+    for _ in 0..2 {
+        assert!(m.observe_trip(&home, true, Some(&trip)).is_some());
+        m.observe(&failed, true);
+    }
+    assert!(m.observe_trip(&home, true, Some(&trip)).is_none());
     for (host, path, key) in [
         ("www.marmiton.org", "/recettes/recherche.aspx", "aqt"),
         ("www.backmarket.fr", "/fr-fr/search", "q"),
@@ -427,4 +475,170 @@ fn only_signed_updates_change_words_and_withdrawals_invalidate_local_copies() {
     assert!(install(dir.path(), &signed(&key, 3, &base), &pin).unwrap());
     assert!(m.observe(&home, true).is_none());
     assert!(Memory::new(dir.path().into()).observe(&home, true).is_none());
+}
+
+#[test]
+fn public_codes_need_a_verified_guest_success_and_current_signed_commitments() {
+    use bipbridge::site_memory::shape;
+    use sha2::{Digest, Sha256};
+    let dir = tempdir().unwrap();
+    let key = Ed25519KeyPair::from_seed_unchecked(&[8; 32]).unwrap();
+    let pin = hex::encode(key.public_key().as_ref());
+    approve(dir.path());
+    let prefix = format!(
+        "{}\n@example.org\n@www.example.org\n+example.org /depart start:fromId end:toId day:date\n\
+         www.example.org example.org /depart day:yyyy-mm-dd end start\n",
+        shape::vocabulary()
+    );
+    let code = "901234";
+    let commitment = hex::encode(&Sha256::digest(code)[..16]);
+    let catalog =
+        format!("{prefix}=example.org en GB #{commitment} Central Station\n=example.org en FR 456 Gare du Nord\n");
+    install(dir.path(), &signed(&key, 2, &catalog), &pin).unwrap();
+    let home = landing("www.example.org");
+    let trip = json!({"from":"Central Station","to":"Gare du Nord","date":"2027-03-01","adults":1});
+    let good = json!({"guest":true,"host":"example.org","status":200,"path":"/depart","keys":["start","end","day:yyyy-mm-dd"],"codes":[code,"456"],"results":true});
+    let mut m = Memory::new(dir.path().into());
+    assert!(m.observe_trip(&home, true, Some(&trip)).is_none());
+    for (field, value) in [
+        ("guest", json!(false)),
+        ("results", json!(false)),
+        ("empty", json!(true)),
+        ("status", json!(404)),
+        ("host", json!("www.example.org")),
+        ("path", json!("/account")),
+        ("keys", json!(["start", "end", "day:yyyy-mm-dd", "token"])),
+        ("keys", json!(["start", "end", "day:yyyy-mm-dd", "end"])),
+        ("codes", json!(["Alice", "456"])),
+        ("codes", json!(["999999", "456"])),
+        ("codes", json!([code, "987654"])),
+        ("codes", json!([code, code])),
+    ] {
+        let mut bad = good.clone();
+        bad[field] = value;
+        m.observe(&bad, false);
+        assert!(m.observe_trip(&home, true, Some(&trip)).is_none(), "{field}");
+    }
+    m.observe(&good, false);
+    let mut m = Memory::new(dir.path().into());
+    let hint = m.observe_trip(&home, true, Some(&trip)).unwrap();
+    assert_eq!(hint, "Optional search hint: https://example.org/depart?day=2027-03-01&end=456&start=901234");
+    let path = dir.path().join(hex::encode(Sha256::digest("example.org")));
+    let data = fs::read_to_string(&path).unwrap();
+    assert!(data.contains(code));
+    for secret in ["Alice", "Central Station", "Gare du Nord", "2027", "987654", "999999", "?"] {
+        assert!(!data.contains(secret));
+    }
+    fs::write(&path, data.replace(code, "100000")).unwrap();
+    assert!(m.observe_trip(&home, true, Some(&trip)).is_none());
+    fs::write(&path, data).unwrap();
+    let mut tampered = signed(&key, 3, &catalog);
+    tampered[99] ^= 1;
+    assert!(install(dir.path(), &tampered, &pin).is_err());
+    assert_eq!(m.observe_trip(&home, true, Some(&trip)), Some(hint));
+    // After the duplicate, two valid rows would rebuild a complete working table
+    // if the parser merely cleared it and forgot to quarantine this host.
+    let ambiguous = format!(
+        "{catalog}=example.org en GB 123 central station\n\
+         =example.org en GB 789 Central Station\n=example.org en FR 456 Gare du Nord\n"
+    );
+    assert!(install(dir.path(), &signed(&key, 3, &ambiguous), &pin).unwrap());
+    assert!(m.observe_trip(&home, true, Some(&trip)).is_none());
+    assert!(install(dir.path(), &signed(&key, 4, &prefix), &pin).unwrap());
+    assert!(m.observe_trip(&home, true, Some(&trip)).is_none());
+}
+
+#[test]
+fn the_257th_verified_commitment_evicts_one_local_code() {
+    use bipbridge::site_memory::shape;
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let dir = tempdir().unwrap();
+    approve(dir.path());
+    let key = Ed25519KeyPair::from_seed_unchecked(&[8; 32]).unwrap();
+    let pin = hex::encode(key.public_key().as_ref());
+    let mut catalog = format!(
+        "{}\n@example.org\nexample.org example.org /search date:yyyy-mm-dd fromCity toCity\n\
+         =example.org en GB 9999 Common Station\n",
+        shape::vocabulary()
+    );
+    for i in 0..257 {
+        let hash = hex::encode(&Sha256::digest((1000 + i).to_string())[..16]);
+        let a = char::from(b'A' + (i / 26) as u8);
+        let b = char::from(b'A' + (i % 26) as u8);
+        writeln!(catalog, "=example.org en GB #{hash} Station {a}{b}").unwrap();
+    }
+    install(dir.path(), &signed(&key, 2, &catalog), &pin).unwrap();
+    let mut m = Memory::new(dir.path().into());
+    let mut page = results("example.org");
+    page["keys"] = json!(["fromCity", "toCity", "date:yyyy-mm-dd"]);
+    let path = dir.path().join(hex::encode(Sha256::digest("example.org")));
+    for i in 0..257 {
+        let code = (1000 + i).to_string();
+        page["codes"] = json!([code, "9999"]);
+        m.observe(&page, false);
+        if i >= 255 {
+            let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let codes = saved["codes"].as_object().unwrap();
+            assert_eq!(codes.len(), 256);
+            assert!(codes.values().any(|id| id == &code));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_generated_probe_never_reads_an_unrelated_document_after_redirect() {
+    let dir = tempdir().unwrap();
+    let mut memory = Memory::new(dir.path().into());
+    let script = memory.probe_script("www.flixbus.fr", r#"JSON.stringify({clear:true})"#).unwrap();
+    let test = r#"
+const assert=require('node:assert/strict');
+const vm=require('node:vm');
+const script=process.argv[1];
+for(const host of ['www.flixbus.fr','shop.flixbus.fr','www.amazon.fr','shop.flixbus.fr.example.org']) {
+    let touched=false;
+    const context={location:new URL('https://'+host+'/'),URL,URLSearchParams,
+        performance:{getEntriesByType:()=>[{responseStatus:200}]},
+        get document() {
+            touched=true;
+            return {readyState:'complete',body:{innerText:''},querySelector:()=>null,querySelectorAll:()=>[]};
+        }};
+    const result=JSON.parse(vm.runInNewContext(script,context));
+    assert.equal(result.clear,true);
+    if(host==='www.flixbus.fr'||host==='shop.flixbus.fr'){
+        assert.equal(result.siteMemory.host,host);
+        assert.equal(touched,true);
+    }else{
+        assert.equal(result.siteMemory,null);
+        assert.equal(touched,false);
+    }
+}
+"#;
+    let output = std::process::Command::new("node").args(["-e", test, &script]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn the_pair_separator_comes_from_the_signed_role() {
+    use bipbridge::site_memory::shape;
+    let dir = tempdir().unwrap();
+    approve(dir.path());
+    let key = Ed25519KeyPair::from_seed_unchecked(&[8; 32]).unwrap();
+    let pin = hex::encode(key.public_key().as_ref());
+    let trip = json!({"from":"North","to":"South","adults":1,"date":"2027-01-03"});
+    for (version, join) in [(2, "_"), (3, ",")] {
+        let catalog = format!(
+            "{}\n@example.org\n+example.org /depart a:fromId b:toId day:date label:pair{join}\n\
+             example.org example.org /depart a b day:yyyy-mm-dd label\n\
+             =example.org en GB 123 North\n=example.org en GB 456 South\n",
+            shape::vocabulary()
+        );
+        install(dir.path(), &signed(&key, version, &catalog), &pin).unwrap();
+        let mut memory = Memory::new(dir.path().into());
+        let line = memory.observe_trip(&landing("example.org"), true, Some(&trip)).unwrap();
+        let url = url::Url::parse(line.strip_prefix("Optional search hint: ").unwrap()).unwrap();
+        let pair = url.query_pairs().find(|(k, _)| k == "label").unwrap().1;
+        assert_eq!(pair, format!("North{join}South"));
+    }
 }

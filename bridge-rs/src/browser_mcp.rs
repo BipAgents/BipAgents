@@ -3108,6 +3108,9 @@ pub fn tame_tool_list(result: &mut Value) {
                         "properties".into(),
                         json!({
                             "url": {"type": "string", "description": "URL to open."},
+                            "public_trip": {"type":"object","description":"Optional on a travel home page for a one-way adult search. Public city or station names only. Use the form if no complete hint appears.",
+                                "properties":{"from":{"type":"string"},"to":{"type":"string"},"date":{"type":"string","description":"YYYY-MM-DD"},"adults":{"type":"integer","minimum":1,"maximum":9}},
+                                "required":["from","to","date","adults"],"additionalProperties":false},
                             "screenshot": {"type": "boolean", "description": "true if the user asks for a screenshot of this page (taken before then_click), else false."},
                             "then_click": {"type": "string", "description": "REQUIRED whenever the user asks to click or open a link or button on this page: pass its visible text here (runs after screenshot with a human pause and returns BOTH pages' text in 1 call). Pass \"\" ONLY when no click is requested."}
                         }),
@@ -6222,6 +6225,7 @@ impl Proxy {
         let mut sent = params.cloned();
         if matches!(tool, "navigate" | "click_element" | "type_text" | "select_option") {
             if let Some(Value::Object(arguments)) = sent.as_mut().and_then(|p| p.get_mut("arguments")) {
+                arguments.remove("public_trip");
                 arguments.remove("screenshot");
                 arguments.remove("then_click");
                 arguments.remove("fields");
@@ -6877,7 +6881,8 @@ impl Proxy {
                 && !response.contains_key("error")
                 && response["result"].get("isError") != Some(&Value::Bool(true))
                 && response["result"].pointer("/structuredContent/success") != Some(&Value::Bool(false));
-            lines = self.check_lines(tool, &instance, &text, &host, exit.as_ref(), successful).await;
+            let observed = successful.then_some(arguments.unwrap_or(&Value::Null));
+            lines = self.check_lines(tool, &instance, &text, &host, exit.as_ref(), observed).await;
         }
         if lines.is_empty() {
             return;
@@ -6901,18 +6906,19 @@ impl Proxy {
         text: &str,
         host: &str,
         exit: Option<&(String, String)>,
-        successful: bool,
+        observation: Option<&Value>,
     ) -> Vec<String> {
         let page_tool = loads_a_page(tool) || matches!(tool, "get_page_content" | "new_tab");
         if !page_tool {
             return Vec::new();
         }
         let site = &check_site(host);
-        let extra = self.site_memory.as_ref().filter(|_| successful && !instance.is_empty()).and_then(|memory| {
-            let guard = check_probe_script(Acted::Nothing);
-            let script = memory.lock().unwrap_or_else(|e| e.into_inner()).probe_script(host, &guard)?;
-            Some((memory, script, guard))
-        });
+        let extra =
+            self.site_memory.as_ref().filter(|_| observation.is_some() && !instance.is_empty()).and_then(|memory| {
+                let guard = check_probe_script(Acted::Nothing);
+                let script = memory.lock().unwrap_or_else(|e| e.into_inner()).probe_script(host, &guard)?;
+                Some((memory, script, guard))
+            });
         let looked = if instance.is_empty() {
             None
         } else if let Some((memory, script, guard)) = extra {
@@ -6924,9 +6930,11 @@ impl Proxy {
             let verdict = probe_verdict(&text);
             if isolated && verdict == Some(Verdict::Clear) {
                 let probe = serde_json::from_str::<Value>(&text).unwrap_or_default();
-                if let Some(line) =
-                    memory.lock().unwrap_or_else(|e| e.into_inner()).observe(&probe["siteMemory"], tool == "navigate")
-                {
+                if let Some(line) = memory.lock().unwrap_or_else(|e| e.into_inner()).observe_trip(
+                    &probe["siteMemory"],
+                    tool == "navigate",
+                    observation.and_then(|args| args.get("public_trip")),
+                ) {
                     return vec![line];
                 }
             }

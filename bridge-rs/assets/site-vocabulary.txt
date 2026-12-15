@@ -1,4 +1,4 @@
 +fr.wikipedia.org /w/index.php search:term
-+shop.flixbus.fr /search _locale:locale adult:n arrivalCity:toId arrivalCountryCode:country departureCity:fromId departureCountryCode:country rideDate:date route:text
++shop.flixbus.fr /search _locale:locale adult:adults arrivalCity:toId arrivalCountryCode:toCountry departureCity:fromId departureCountryCode:fromCountry rideDate:date route:pair-
 +www.backmarket.fr /fr-fr/search q:term
 +www.marmiton.org /recettes/recherche.aspx aqt:term
