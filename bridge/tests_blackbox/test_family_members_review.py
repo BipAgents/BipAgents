@@ -36,6 +36,20 @@ def pending(view, review):
     assert view["members_review"] == review
 
 
+def test_members_card_distinguishes_an_outage_from_a_private_share(bridges, fakes):
+    a, b, _ = family(bridges, fakes)
+    assert b.request("HEAD", POOL, headers=AUTH).status_code == 200
+    a.stop()
+    assert b.request("HEAD", POOL, headers=AUTH).status_code == 502
+    assert b.get("/v1/family-agent", headers=AUTH).json()["agent"]["id"] == "famille__alex"
+    (a.state_dir / "family-agent.json").write_text(json.dumps({
+        "agent": "famille", "members": {"famille": []}, "members_review": {"famille": REVIEW}}))
+    a.start()
+    assert b.request("HEAD", POOL, headers=AUTH).status_code == 404
+    assert a.put(MEMBERS, headers=AUTH, json={"members": ["marie"], "members_review": REVIEW}).status_code == 200
+    assert b.request("HEAD", POOL, headers=AUTH).status_code == 200
+
+
 def test_a_restored_pool_is_private_until_the_owner_confirms_one_reader(bridges, fakes):
     a, b, c = family(bridges, fakes)
     fakes.hermes.runs["r1"] = [sse("run.completed", run_id="r1", output="OK")]

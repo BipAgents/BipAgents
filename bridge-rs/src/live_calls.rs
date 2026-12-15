@@ -1077,10 +1077,11 @@ async fn make_after_call(state: &AppState, agent: &AgentConfig, calls: &LiveCall
         Err(why) => {
             tracing::warn!(agent = %agent.name, session = %session, why = %why, "after the call: not run");
             let saved = match why {
-                NotRun::Credit => calls.finish_end(Some(call)).map(|_| ()),
+                // Only this generation, even for a stale claim (local 410).
+                NotRun::Credit | NotRun::Gone => calls.finish_end(Some(call)).map(|_| ()),
                 // A failed claim still owns its entry. A proven rejection was
                 // already restored by start_after_call with a new generation.
-                NotRun::Busy | NotRun::Gone | NotRun::Refused(_) => calls.defer(call, false),
+                NotRun::Busy | NotRun::Refused(_) => calls.defer(call, false),
             };
             if let Err(err) = saved {
                 tracing::warn!(agent = %agent.name, error = %err, "after the call: could not save disposition");
@@ -1167,6 +1168,22 @@ mod tests {
         assert!(reopen().finish_end(Some(&retry)).unwrap());
         assert!(!calls.finish_end(Some(&first)).unwrap());
         assert!(reopen().begin_end("vie", "live", "main").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_stale_claim_cannot_remove_a_newer_retry() {
+        let folder = tempfile::tempdir().unwrap();
+        let calls = LiveCalls::new(folder.path().to_str().unwrap());
+        calls.note_start(OpenCall {
+            agent: "vie".into(), session: "main".into(), live_session: "live".into(), started_at: 1.0, after: vec![],
+        }).unwrap();
+        let first = calls.begin_end("vie", "live", "main").unwrap().unwrap();
+        assert!(calls.finish_end(Some(&first)).unwrap());
+        calls.defer(&first, true).unwrap();
+        assert!(!calls.finish_end(Some(&first)).unwrap());
+        let next = calls.begin_end("vie", "live", "main").unwrap().unwrap();
+        assert_eq!(next.attempts, 1);
+        assert!(calls.finish_end(Some(&next)).unwrap());
     }
 
     #[test]

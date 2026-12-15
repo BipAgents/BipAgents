@@ -509,6 +509,17 @@ impl HermesError {
         }
     }
 
+    /// A retired session can also reject POST /v1/runs with 409 not_found.
+    /// Recognize that form only for Live. A busy session is also a 409.
+    pub(crate) fn start_session_gone(&self, after_call: bool) -> bool {
+        match self {
+            Self::Http { status: 404 | 410, .. } => true,
+            Self::Http { status: 409, body } if after_call => serde_json::from_str::<Value>(body)
+                .is_ok_and(|reply| reply["error"]["code"] == "not_found"),
+            _ => false,
+        }
+    }
+
     /// An `httpx.HTTPError` in Python (what routes turn into « Hermes unreachable »).
     pub fn is_transport(&self) -> bool {
         matches!(self, HermesError::Transport(_) | HermesError::ReadTimeout)
@@ -1430,7 +1441,11 @@ impl HermesClient {
         let restore = std::sync::atomic::AtomicBool::new(false);
         let origin = RunOrigin::AfterCall(calls, call, &restore);
         let result = self.start_run_body(agent, Value::String(text.to_owned()), session, None, options, origin).await;
-        if result.is_err() && restore.load(std::sync::atomic::Ordering::Relaxed) {
+        // The claim already removed this generation. Restoring a deleted
+        // conversation here would create a new generation the caller cannot retire.
+        if restore.load(std::sync::atomic::Ordering::Relaxed)
+            && result.as_ref().is_err_and(|e| !e.start_session_gone(true))
+        {
             if let Err(err) = calls.defer(call, true) {
                 tracing::warn!(agent = %agent.name, error = %err, "after the call: could not restore rejected start");
             }
@@ -1791,6 +1806,16 @@ mod tests {
         let mut out: Vec<SSEEvent> = splitlines(text).iter().filter_map(|l| p.feed_line(l)).collect();
         out.extend(p.finish());
         out
+    }
+
+    #[test]
+    fn only_a_retired_live_session_turns_a_conflict_into_gone() {
+        let deleted = HermesError::http(409, r#"{"error":{"code":"not_found"}}"#);
+        assert!(deleted.start_session_gone(true));
+        assert!(!deleted.start_session_gone(false));
+        for body in ["session_busy: occupied", "not_found", r#"{"error":{"code":"session_busy","message":"not_found"}}"#] {
+            assert!(!HermesError::http(409, body).start_session_gone(true));
+        }
     }
 
     /// 4/12: only Hermes' « title in use » refusal is numbered again; its other refusals are what they are.

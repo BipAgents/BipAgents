@@ -255,6 +255,39 @@ def test_noted_work_keeps_task_reasoning_and_closes_after_call(call_ready, model
     assert "mcp__bipagents__after_call" in turn["model_options"]["closed_tools"]
 
 
+@pytest.mark.parametrize("status,code,deleted", [
+    (404, "not_found", True), (410, "gone", True), (409, "not_found", True),
+    (409, "session_busy", False), (503, "storage_unavailable", False),
+])
+def test_deleted_conversation_ends_the_reservation_but_temporary_refusals_keep_it(call_ready, status, code, deleted):
+    from starlette.responses import JSONResponse
+
+    bridge, hermes = call_ready
+
+    def refuse(seen):
+        if seen.method == "POST" and seen.path == "/v1/runs":
+            return JSONResponse({"error": {"code": code}}, status_code=status)
+
+    hermes.override = refuse
+    live = start(bridge)
+    assert not call(bridge, "after_call", {"what": WHAT})["isError"]
+    said(hermes, live, ASKED, PROMISED)
+    hang_up(bridge, live)
+    assert wait_until(lambda: bridge.logged("after the call: not run"), timeout=20)
+    path = bridge.state_dir / "live-calls" / "open.json"
+    if not deleted:
+        entry, = json.loads(path.read_text())["closing"]
+        assert entry["live_session"] == live and entry["attempts"] == 1 and entry["retry_at"] > time.time()
+    else:
+        assert bridge.logged("after the call: not run")[0]["why"] == "the conversation is gone"
+        assert not path.exists(), "a deleted conversation must not get a new retry generation"
+        bridge.restart()
+        hang_up(bridge, live)
+        assert wait_until(lambda: bridge.logged("live call already recorded"))
+        assert not path.exists()
+    assert len(hermes.seen("/v1/runs", "POST")) == 1
+
+
 def test_repeated_ends_waiting_for_a_busy_conversation_share_one_reservation(call_ready):
     import threading
     from bbkit.common import sse
