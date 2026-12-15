@@ -4,13 +4,10 @@
     const ready = document.readyState;
     if (location.protocol !== 'https:' || location.port || location.hash ||
         location.username || location.password) return null;
-    if (ready !== 'complete') return {pending:true};
     const nav = performance.getEntriesByType('navigation')[0];
     const status = nav && nav.responseStatus;
-    const body = document.body.innerText;
+    const body = document.body?.innerText || '';
     if (/verify (?:that )?you are (?:a )?human|just a moment\W|checking your browser|captcha challenge|vérifiez que vous êtes humain/i.test(body)) return null;
-    if (document.querySelector('[aria-busy=true],progress,[role=progressbar]') ||
-        /\b(loading|chargement|please wait|veuillez patienter)\b/i.test(body)) return {pending:true};
     const privatePage = document.querySelector('input[type=password],input[autocomplete^="cc-"],input[autocomplete="one-time-code"],[href*="logout" i],[href*="signout" i],[data-authenticated=true]') ||
       /sign out|log out|logout|déconnexion|déconnecter|abmelden|cerrar sesión|my orders|mes commandes|payment method|moyen de paiement/i.test(body);
     // Existing hints are safe on a signed-in home page. Never learn from that page.
@@ -20,7 +17,7 @@
       e.getClientRects().length && /^(log in|login|sign in|se connecter|connexion|anmelden|iniciar sesión)$/i.test(e.innerText.trim()));
     if (home) {
       const page = {guest, host:location.hostname, path:'/', keys:[], status, redirected:following};
-      if (!guest || status !== 200) return page;
+      if (following || !guest || status !== 200 || ready !== 'complete') return page;
       // Only a single search field, no fixed parameters, no remote descriptor.
       function route(address, name) {
         const u = new URL(address, document.baseURI);
@@ -69,17 +66,20 @@
     });
     if (keys.length > 64 || keys.some(k => !k || /token|auth|session|password|payment|account|email|address/i.test(k))) return null;
     const page = {guest, host:location.hostname, path:location.pathname, keys, status};
-    page.empty = /\b(no results?|no availability|sold out|aucun(?:e)? (?:résultat|trajet|offre|disponibilité|place)s?|complet(?:s|es?)?|keine ergebnisse|sin resultados)\b/i.test(body);
     if (status !== 200) return page;
     const scope = document.querySelector('main,[role=main]') || document.body;
+    if (ready !== 'complete' || !scope || (scope !== document.body && !scope.getClientRects().length)) return {pending:true};
     const text = scope.innerText;
+    if (scope.matches?.('[aria-busy=true]') || [...scope.querySelectorAll('[aria-busy=true],progress,[role=progressbar]')].some(e => e.getClientRects().length) ||
+        /\b(loading|chargement|please wait|veuillez patienter)\b/i.test(text)) return {pending:true};
     const results = scope.querySelectorAll('[itemtype$="/Product"],[itemtype$="/Offer"],[data-testid*="result-item"],[class~="result"],[class~="search-result"],[role=listitem],article');
     const listed = Array.from(results).filter(el => el.getClientRects().length && el.querySelector('a[href],button')).length;
-    page.results = !page.empty && listed >= 2 &&
-      /\b(results?|résultats?|ergebnisse|resultados)\b|[€£$]\s*\d|\d\s*[€£$]/i.test(text);
-    // A single visible offer can prove a trip without relaxing the learning gate.
-    const priced = expectedTrip && !page.empty && /[€£$]\s*\d|\d\s*[€£$]/.test(text);
-    if (expectedTrip && (page.results || priced)) page.meaning = meaning(expectedTrip);
+    const priced = /[€£$]\s*\d|\d\s*[€£$]/.test(text);
+    const unavailable = !listed && !priced &&
+      /\b(no results?|no availability|sold out|aucun(?:e)? (?:résultat|trajet|offre|disponibilité|place)s?|complets?|complètes?|keine ergebnisse|sin resultados)\b/i.test(text);
+    if (expectedTrip && (listed || priced || unavailable)) page.meaning = meaning(expectedTrip);
+    page.empty = unavailable && (!expectedTrip || page.meaning.state === 'ok');
+    page.results = listed >= 2 && (priced || /\b(results?|résultats?|ergebnisse|resultados)\b/i.test(text));
     if (page.results && guest && signedPair && location.pathname === signedPair[0]) {
       const params = new URLSearchParams(location.search);
       const ids = signedPair.slice(1,3).map(key => params.getAll(key));

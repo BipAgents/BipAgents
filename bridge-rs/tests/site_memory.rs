@@ -813,9 +813,10 @@ fn real_isolated_probe_distinguishes_redirect_city_day_count_and_empty() {
     let script = r#"
 const assert=require('node:assert/strict'), vm=require('node:vm');
 const [js,url]=process.argv.slice(1);
-function page(title,body='1 adult 24 €',address=url,state='complete'){
+function page(title,body='1 adult 24 €',address=url,state='complete',listed=body.includes('€')?2:0){
  const document={title,readyState:state,querySelector:()=>null,querySelectorAll:()=>[],
-   body:{innerText:body,querySelectorAll:()=>body?[1,2].map(()=>({getClientRects:()=>[1],querySelector:()=>true})):[]}};
+   body:{innerText:body,querySelectorAll:q=>q.includes('result-item') ?
+     Array.from({length:listed},()=>({getClientRects:()=>[1],querySelector:()=>true})):[]}};
  const ctx={location:new URL(address),URL,URLSearchParams,document,performance:{getEntriesByType:()=>[{responseStatus:200}]}};
  return JSON.parse(vm.runInNewContext(js,ctx)).siteMemory;
 }
@@ -829,9 +830,26 @@ assert.equal(page('North to West 3 Jan 2027').meaning.index,1);
 assert.equal(page(title,'2 adults 24 €').meaning.state,'wrong-count');
 assert.equal(page(title,'24 €').meaning.state,'unconfirmed');
 assert.equal(page(title,'').empty,false);
-assert.equal(page(title,'Aucun trajet disponible à cette date').empty,true);
-assert.equal(page(title,'Complet').empty,true);
-assert.equal(page(title,'Sold out').empty,true);
+for (const label of ['Aucun trajet disponible à cette date','Complet','Complète','Sold out']) {
+ const text='1 adult\n'+label;
+ assert.equal(page(title,text)?.empty,true);
+ assert.equal(page('North to South 4 Jan 2027',text).empty,false);
+ assert.equal(page('West to South 3 Jan 2027',text).empty,false);
+ assert.equal(page(title,'2 adults\n'+label).empty,false);
+ assert.equal(page(title,label).empty,false); // Unverified passenger count.
+}
+assert.equal(page(title,'1 adult\nComplete your booking').empty,false);
+assert.equal(page(title,'1 adult\nComplet',url,'complete',1).empty,false);
+assert.equal(page(title,'1 adult\nComplet\n24 €',url,'complete',0).empty,false);
+const badDay = 'North to South 4 Jan 2027';
+for (const label of ['Complet','Complete your booking']) {
+ const text='1 adult\n'+label+'\n24 €';
+ assert.equal(page(badDay,text)?.meaning?.state,'wrong-day');
+ assert.equal(page(badDay,text).empty,false);
+ assert.equal(page(title,text).results,true);
+}
+process.stdout.write(JSON.stringify([page(badDay,'1 adult\nComplet\n24 €'),
+ page(title,'1 adult\nComplete your booking'),page(badDay,'1 adult\nComplete your booking\n24 €')]));
 assert.equal(page('North to South').meaning.state,'unconfirmed');
 assert.equal(page('Filters').meaning.state,'unknown');
 assert.equal(page(title,'loading').pending,true);
@@ -851,6 +869,13 @@ assert.equal(page('welcome','','https://other.example.org/'),null);
         .unwrap();
     assert!(mismatched.contains("const following=false"));
     assert!(!mismatched.contains("North"));
+    let attempts: [Value; 3] = serde_json::from_slice(&out.stdout).unwrap();
+    // An English prompt between two wrong days must not clear the first miss.
+    for attempt in attempts {
+        journey(&mut m, "North").unwrap();
+        m.observe(&attempt, true);
+    }
+    assert!(journey(&mut m, "North").is_none());
 }
 
 #[test]
@@ -898,18 +923,31 @@ fn actual_probe_does_not_penalize_empty_inventory_or_partial_results() {
     let script = r#"
 const vm=require('node:vm');
 const [js,url]=process.argv.slice(1);
-function page(text,status=200,busy=false) {
- const document={title:'Search',readyState:'complete',
-  querySelector:q=>busy && q.includes('aria-busy') ? {} : null,querySelectorAll:()=>[],
-  body:{innerText:text,querySelectorAll:()=>text.includes('24')?[1,2].map(()=>({getClientRects:()=>[1],querySelector:()=>true})):[]}};
- const ctx={location:new URL(url),URL,URLSearchParams,document,performance:{getEntriesByType:()=>[{responseStatus:status}]}};
+const assert=require('node:assert/strict');
+function page(text,status=200,busy=false,address=url,footer='',state='complete') {
+ const main={innerText:text,getClientRects:()=>[1],querySelectorAll:q=>q.includes('aria-busy') ?
+  (busy?[{getClientRects:()=>busy==='hidden'?[]:[1]}]:[]) :
+  text.includes('24')?[1,2].map(()=>({getClientRects:()=>[1],querySelector:()=>true})):[]};
+ const document={title:'Search',readyState:state,querySelector:q=>q.startsWith('main')?main:null,
+  querySelectorAll:()=>[],body:{innerText:text+footer,querySelectorAll:()=>[]}};
+ const ctx={location:new URL(address),URL,URLSearchParams,document,performance:{getEntriesByType:()=>[{responseStatus:status}]}};
  return JSON.parse(vm.runInNewContext(js,ctx)).siteMemory;
 }
+const error=page('Loading offers',404,true);
+const home=page('Bornes de chargement',200,true,'https://example.org/');
+assert.equal(error.status,404);
+assert.equal(home.redirected,true);
+assert.equal(page('Loading',404,false,url,'','interactive').status,404);
+assert.equal(page('Not found',404,'hidden').status,404);
+assert.equal(page('24 €',200,true).pending,true);
+assert.equal(page('24 €',200,'hidden').results,true);
+assert.equal(page('24 €',200,false,url,' Loading offers').results,true);
+assert.equal(page('Filters',200,false,url,' Sold out').empty,false);
 process.stdout.write(JSON.stringify([page("Aucun résultat pour train"),page("Complet"),page(""),
- page("Filtres Trier par"),page("24 €",200,true),page("24 €"),page("Not found",404)]));
+ page("Filtres Trier par"),page("24 €",200,true),page("24 €"),page("Not found",404),error,home]));
 "#;
     let out = std::process::Command::new("node").args(["-e", script, &js, url]).output().unwrap();
-    assert!(out.status.success());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let pages: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(pages[4]["pending"], true);
     assert_eq!(pages[5]["results"], true);
@@ -927,6 +965,18 @@ process.stdout.write(JSON.stringify([page("Aucun résultat pour train"),page("Co
             m.observe(page, true);
             m.observe(&pages[5], false);
         }
+    }
+    for failure in &pages[7..] {
+        let other = tempdir().unwrap();
+        approve(other.path());
+        let raw = publish(other.path(), 2, 91, SIMPLE);
+        assert!(catalog::install_manifest(other.path(), &manifest(&raw, 91, now(), &[])).unwrap());
+        let mut check = Memory::new(other.path().into());
+        for _ in 0..2 {
+            check.observe(&home, true).unwrap();
+            check.observe(failure, true);
+        }
+        assert!(check.observe(&home, true).is_none());
     }
     for _ in 0..2 {
         m.observe(&home, true).unwrap();
