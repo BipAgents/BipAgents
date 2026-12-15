@@ -132,3 +132,19 @@ def test_repeated_prices_keep_their_own_clickable_offer():
         assert session.page("document.title") == "20:10"
     finally:
         session.close()
+
+
+def test_xpath_with_label_never_falls_back_to_another_offer():
+    session = browser.Session(settings={"exec": ["true", "exec", "test"]})
+    try:
+        (session.dir / "site" / "options.html").write_text(
+            '<button onclick="document.title=1">Continue</button>'
+            '<button onclick="document.title=2">Details</button>'
+            '<button onclick="document.title=3">Continue</button>')
+        session.tool("navigate", url=session.base + "/options.html")
+        session.tool("click_element", selector="(//button)[2]", text_match="Continue")
+        assert session.page("document.title") == ""
+        session.tool("click_element", selector="(//button)[3]", text_match="Continue")
+        assert session.page("document.title") == "3"
+    finally:
+        session.close()

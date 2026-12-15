@@ -4421,7 +4421,12 @@ impl Proxy {
                   return base; \
                 }}; \
                 const pick = list => {{ let best = 0, out = null; for (const c of list) {{ if (!vis(c)) continue; const sc = score(c); if (sc > best) {{ best = sc; out = c; }} }} return out; }}; \
-                if (sel) {{ try {{ el = pick(document.querySelectorAll(sel)); }} catch (e) {{}} }} \
+                if (sel) {{ try {{ \
+                  if (/^\\(*\\//.test(sel)) {{ \
+                    const item = document.evaluate(sel, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; \
+                    if (item?.nodeType === 1) el = pick([item]); \
+                  }} else el = pick(document.querySelectorAll(sel)); \
+                }} catch (e) {{}} }} \
                 if (!sel) el = pick(document.querySelectorAll('a[href], button, [role=button], [role=link], [role=option], [role=gridcell], input[type=submit], input[type=button], label, [data-option-label], .swatch-option')); \
               }} else if (sel) {{ \
                 try {{ \

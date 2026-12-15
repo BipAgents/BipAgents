@@ -5823,6 +5823,8 @@ fn navigation_guidance_keeps_short_actions_inline_and_uses_page_state() {
         "call with actions",
         "site's own links",
         "same tab",
+        "never substitute",
+        "sign in themselves",
         "one action for todo_list and start_task",
     ] {
         assert!(system.contains(rule), "{rule}");

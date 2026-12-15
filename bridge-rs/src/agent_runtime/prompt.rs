@@ -380,7 +380,10 @@ pub fn build_prompt(
              {\"action\":\"click\",\"text_match\":\"Paris\"}]. It waits for suggestions and stops on a miss. \
              For two autocomplete fields batch type, click the matching option, type, click in one actions array. \
              For a whole city choose the city entry to include all stops. \
-             For repeated prices copy the exact selector (including XPath) on the matching row. Check the date, time and total before reporting success. A separate fetch cannot see the cart."
+             Copy the exact selector (including XPath) on the matching offer row. Verify the item, stops, date, time and total in the cart. \
+             If an exact match is unavailable, never substitute another option without permission. A separate fetch cannot see the cart. \
+             If asked to stop at payment, stop on the first payment screen. Never click Pay to reveal options. \
+             When sign-in is mandatory and unavailable, say in one short sentence that the site requires an account and the person must sign in themselves. Omit the cart recap."
                 .to_owned(),
         );
     }
