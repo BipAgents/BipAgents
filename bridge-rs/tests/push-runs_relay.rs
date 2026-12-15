@@ -127,8 +127,14 @@ async fn devices_registered_with_the_publishers_relay_go_through_it() {
             &json!({"token": first, "environment": "relay", "agent_ids": ["wellness"]}),
         )
         .await;
-    assert_eq!(device.status, StatusCode::OK);
-    assert_eq!(device.json()["renew"], true);
+    // The transition's end is a real date: from then on the old format is refused (a new token is asked of the app).
+    let r1_taken = bipbridge::relay::unix_now() < bipbridge::relay::R1_UNTIL;
+    if r1_taken {
+        assert_eq!(device.status, StatusCode::OK);
+        assert_eq!(device.json()["renew"], true);
+    } else {
+        assert_eq!(device.status, StatusCode::BAD_REQUEST, "an r1 token after the transition's end");
+    }
     for token in [&live, &dead, &ended] {
         let device = app
             .send_json(
@@ -145,12 +151,15 @@ async fn devices_registered_with_the_publishers_relay_go_through_it() {
     }
     let resp = app.send_json("POST", "/v1/devices", &h, &json!({"token": token(), "environment": "relay"})).await;
     assert_eq!(resp.status, StatusCode::BAD_REQUEST);
-    assert_eq!(services.push.notify_message("wellness", "out-1", "Le texte du message", None, bipbridge::notifications::BoiteFrom::Other, true, false).await, 2); // delivered: the r1 one and the live one
+    assert_eq!(services.push.notify_message("wellness", "out-1", "Le texte du message", None, bipbridge::notifications::BoiteFrom::Other, true, false).await, if r1_taken { 2 } else { 1 }); // delivered: the r1 one (until its end) and the live one
     {
         let sent = sent.lock().unwrap();
         let mut tokens: Vec<String> = sent.iter().map(|r| r.json()["token"].as_str().unwrap().to_string()).collect();
         tokens.sort();
-        let mut expected = vec![first.clone(), live.clone(), dead.clone(), ended.clone()];
+        let mut expected = vec![live.clone(), dead.clone(), ended.clone()];
+        if r1_taken {
+            expected.push(first.clone());
+        }
         expected.sort();
         assert_eq!(tokens, expected);
         assert!(sent.iter().all(|r| r.path == "/v1/relay/push" && r.header("authorization").is_none()));
