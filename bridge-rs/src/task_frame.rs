@@ -199,7 +199,8 @@ pub fn ai_silent(error: &str) -> bool {
     for prefix in ["model HTTP ", "anthropic HTTP ", "openai responses HTTP ", "Error code: "] {
         if let Some(response) = error.strip_prefix(prefix) {
             let status = response.split([':', ' ']).next();
-            return matches!(status, Some("502" | "503" | "504"));
+            // 529: Anthropic's « overloaded » (a person's own key), the same outage as a 503.
+            return matches!(status, Some("502" | "503" | "504" | "529"));
         }
     }
     // reqwest usually hides the DNS, TLS, connect or timeout cause. Match its generic

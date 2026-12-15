@@ -1041,6 +1041,8 @@ fn silent_ai_excludes_rejections_even_when_the_body_mentions_an_outage() {
 #[test]
 fn silent_ai_groups_failed_routines_by_agent() {
     assert!(ai_silent("APIConnectionError: Connection error."));
+    assert!(ai_silent("anthropic HTTP 529: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}"));
+    assert!(!ai_silent("anthropic HTTP 429: rate limited"));
     assert!(ai_silent("Error code: 503 - Service Unavailable"));
     assert!(ai_silent("httpx.ConnectError: [Errno 111] Connection refused"));
     assert!(ai_silent("Request timed out."));
