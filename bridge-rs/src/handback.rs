@@ -587,7 +587,7 @@ plain words: what it found, and that {said}. No list, no tools, no question abou
 
 /// The one line when the agent can't write it, in `lang`: its title, the first thing it found if any.
 /// A task that failed (`why` « failed », jobs.rs `ended`) says it could not finish.
-pub fn stopped_template(lang: &str, title: &str, why: &str, found: Option<&str>, links: &[String]) -> String {
+pub fn stopped_template(lang: &str, title: &str, why: &str, found: Option<&str>, step: Option<&str>, links: &[String]) -> String {
     let failed = why == "failed";
     let (stopped, with) = match (lang, failed) {
         ("fr", false) => ("Je me suis arrêté avant la fin : {t}.", " Ce que j'ai trouvé : {f}"),
@@ -601,35 +601,31 @@ pub fn stopped_template(lang: &str, title: &str, why: &str, found: Option<&str>,
     };
     let subject = title.trim().trim_end_matches(['.', '…']);
     let mut out = if subject.is_empty() { stopped.replace(" : {t}", "").replace(": {t}", "") } else { stopped.replace("{t}", subject) };
-    if let Some(found) = found.filter(|f| !f.trim().is_empty()) {
+    if why == "loop" {
+        let (cause, result, stuck) = match lang {
+            "fr" => ("Je tournais en rond sans avancer.", "Trouvé :", "Bloqué à :"),
+            "de" => ("Ich habe mich im Kreis gedreht.", "Gefunden:", "Hängen geblieben bei:"),
+            "es" => ("Estaba dando vueltas sin avanzar.", "Encontrado:", "Me quedé en:"),
+            _ => ("I was going round in circles.", "Found:", "Stuck at:"),
+        };
+        out.push(' ');
+        out.push_str(cause);
+        for (label, value) in [(result, found), (stuck, step)] {
+            if let Some(text) = value.map(tk::squeeze).filter(|s| !s.is_empty()) {
+                let text = cut(&text, POINT_CHARS);
+                out.push_str(&format!(" {label} {text}"));
+                if !text.ends_with(['.', '!', '?', '…']) {
+                    out.push('.');
+                }
+            }
+        }
+    } else if let Some(found) = found.filter(|f| !f.trim().is_empty()) {
         out.push_str(&with.replace("{f}", found.trim()));
     }
     for link in links {
         out.push_str(&format!("\nMEDIA:{link}"));
     }
     out
-}
-
-/// A short, local hand-back. No raw tool output, guardrail diagnostics or suggestion to retry.
-pub fn refusal_template(lang: &str, kind: &str, found: Option<&str>, links: &[String]) -> String {
-    let (page, done, empty, blocked) = match lang {
-        "fr" => ("J’ai pu lire la page", "La première action a abouti", "Je n’ai rien pu confirmer",
-                 "la même demande a ensuite été refusée plusieurs fois"),
-        "de" => ("Ich konnte die Seite lesen", "Der erste Schritt war erfolgreich", "Ich konnte nichts bestätigen",
-                 "dieselbe Anfrage wurde danach mehrfach abgelehnt"),
-        "es" => ("Pude leer la página", "El primer paso funcionó", "No pude confirmar nada",
-                 "la misma petición fue rechazada varias veces"),
-        _ => ("I could read the page", "The first step worked", "I could not confirm anything",
-              "the same request was then refused repeatedly"),
-    };
-    let default = match kind { "page" => page, "done" => done, _ => empty };
-    let point = found.map(str::trim).unwrap_or("").trim_end_matches(['.', '!', '?', '…']);
-    let lead = if point.is_empty() { default.to_string() } else { cut(&tk::squeeze(point), 120) };
-    let mut line = format!("{lead} — {blocked}.");
-    for link in links {
-        line.push_str(&format!("\nMEDIA:{link}"));
-    }
-    line
 }
 
 /// The report joined to the conversation's next message when the agent could not write (the template went out).

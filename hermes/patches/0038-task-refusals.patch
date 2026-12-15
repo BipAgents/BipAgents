@@ -5,16 +5,15 @@ Subject: Stop background tasks on the third consecutive refusal of the same
  call
 
 Bip-Patch: 0038-task-refusals
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  agent/closed_tools.py                         |  4 ++
- agent/tool_guardrails.py                      | 39 +++++++++++-
+ agent/tool_guardrails.py                      | 34 ++++++++++-
  agent/turn_finalizer.py                       | 15 +++--
  gateway/platforms/api_server_runs.py          |  3 +-
  gateway/run_turn_runner.py                    |  2 +
  tests/agent/test_bip_task_refusals.py         | 61 +++++++++++++++++++
  .../test_turn_finalizer_cleanup_guard.py      | 26 ++++++++
- 7 files changed, 144 insertions(+), 6 deletions(-)
+ 7 files changed, 139 insertions(+), 6 deletions(-)
  create mode 100644 tests/agent/test_bip_task_refusals.py
 
 diff --git a/agent/closed_tools.py b/agent/closed_tools.py
@@ -33,7 +32,7 @@ index bef72622e1f68057b0f1f987b22f4ec56d503e11..cc5edf2043586de5840fd06befd86f73
      agent._closed_tools = closed
      notes = model_options.get(NOTE_KEY) if closed else None
 diff --git a/agent/tool_guardrails.py b/agent/tool_guardrails.py
-index bcf098882d6643926fb1ef28a1cdbc76c63c033a..ea80f78650fb067c167337b1676777cbadac7c1a 100644
+index bcf098882d6643926fb1ef28a1cdbc76c63c033a..08fa39238ef5625213a5fa2d98e343c4465df2cb 100644
 --- a/agent/tool_guardrails.py
 +++ b/agent/tool_guardrails.py
 @@ -4,7 +4,7 @@ The controller is side-effect free: it tracks per-turn tool-call observations
@@ -45,24 +44,20 @@ index bcf098882d6643926fb1ef28a1cdbc76c63c033a..ea80f78650fb067c167337b1676777cb
  decision is a ``steer`` that tells the model, inside the tool result, how many times it
  made the call and that it must change approach or answer. The iteration budget is the
  backstop for a model that ignores it (#96247).
-@@ -335,10 +335,28 @@ _LOOP_CAPS: dict[str, tuple[str, str, str]] = {
+@@ -335,10 +335,24 @@ _LOOP_CAPS: dict[str, tuple[str, str, str]] = {
  }
  
  
-+def task_refusal_kind(agent):
++def stopped_on_task_refusals(agent) -> bool:
 +    """Only trust a terminal decision set by this turn's controller."""
 +    decision = getattr(agent, "_tool_guardrail_halt_decision", None)
-+    code = getattr(decision, "code", None)
-+    if code == "bip_task_replayed_success":
-+        return "page" if decision.tool_name == "mcp__stealth__get_page_content" else "done"
-+    return "blocked" if code == "bip_task_refusals" else None
++    return getattr(decision, "code", None) == "bip_task_refusals"
 +
 +
 +def mark_task_refusals(agent, usage):
 +    """Report a trusted terminal signal through both Runs paths, never arguments or tool output."""
-+    kind = task_refusal_kind(agent)
-+    if kind:
-+        usage["bip_task_refusals"] = kind
++    if stopped_on_task_refusals(agent):
++        usage["bip_task_refusals"] = True
 +    return usage
 +
 +
@@ -74,7 +69,7 @@ index bcf098882d6643926fb1ef28a1cdbc76c63c033a..ea80f78650fb067c167337b1676777cb
          self.config = config or ToolCallGuardrailConfig()
          self.reset_for_turn()
  
-@@ -358,6 +376,8 @@ class ToolCallGuardrailController:
+@@ -358,6 +372,8 @@ class ToolCallGuardrailController:
          self._successful_streak_result = ""
          self._successful_streak_count = 0
          self._halt_decision: ToolGuardrailDecision | None = None
@@ -83,7 +78,7 @@ index bcf098882d6643926fb1ef28a1cdbc76c63c033a..ea80f78650fb067c167337b1676777cb
          # Identical-call streak: CONSECUTIVE identical (tool, args, result) calls; any different call or
          # result resets it, so re-reads after edits and varied polling are never flagged.
          # Identical-call loop-breaker state (agent.stall_guards): tracks the CONSECUTIVE streak of identical
-@@ -393,6 +413,23 @@ class ToolCallGuardrailController:
+@@ -393,6 +409,22 @@ class ToolCallGuardrailController:
          return decision
  
      def before_call(self, tool_name: str, args: Mapping[str, Any] | None) -> ToolGuardrailDecision:
@@ -98,8 +93,7 @@ index bcf098882d6643926fb1ef28a1cdbc76c63c033a..ea80f78650fb067c167337b1676777cb
 +        if decision.action == "steer":
 +            self._refused_count += 1
 +            if self._refused_count >= 3:
-+                code = "bip_task_replayed_success" if decision.code == "repeated_successful_call_steer" else "bip_task_refusals"
-+                return self._decide("halt", code, tool_name, self._refused_count,
++                return self._decide("halt", "bip_task_refusals", tool_name, self._refused_count,
 +                                    decision.signature, message="The same call was refused three times.")
 +        return decision
 +
@@ -108,7 +102,7 @@ index bcf098882d6643926fb1ef28a1cdbc76c63c033a..ea80f78650fb067c167337b1676777cb
          signature = ToolCallSignature.from_call(tool_name, args)
          allow = ToolGuardrailDecision(tool_name=tool_name, signature=signature)
 diff --git a/agent/turn_finalizer.py b/agent/turn_finalizer.py
-index c1aaf0a6b6c9880a9758252ceda8275c1d7a1760..8d05a9ff698391912924e3f63cece04664d59397 100644
+index c1aaf0a6b6c9880a9758252ceda8275c1d7a1760..ce37f082ea3f44a87e9d70b3dfaede086784366c 100644
 --- a/agent/turn_finalizer.py
 +++ b/agent/turn_finalizer.py
 @@ -658,7 +658,14 @@ def finalize_turn(
@@ -116,11 +110,11 @@ index c1aaf0a6b6c9880a9758252ceda8275c1d7a1760..8d05a9ff698391912924e3f63cece046
      from agent.turn_context import PRE_LLM_BLOCK_EXIT_REASON
  
 -    vetoed = _turn_exit_reason == PRE_LLM_BLOCK_EXIT_REASON  # a pre_llm_call block: no model call at all
-+    from agent.tool_guardrails import task_refusal_kind
++    from agent.tool_guardrails import stopped_on_task_refusals
 +
 +    # BipAgents 0038: do not spend another call on a deferred title, compaction
 +    # or background review after a task hit the refusal brake. Still persist it.
-+    refusal_stop = task_refusal_kind(agent) is not None
++    refusal_stop = stopped_on_task_refusals(agent)
 +    if refusal_stop:
 +        agent._deferred_title_upgrade = None
 +    skip_auxiliary = refusal_stop or _turn_exit_reason == PRE_LLM_BLOCK_EXIT_REASON
@@ -181,7 +175,7 @@ index 95b746e13691f14a851477a3eba9ac107ee07424..522f5c3b36f5f3ad47029362fc403c7a
          finally:
 diff --git a/tests/agent/test_bip_task_refusals.py b/tests/agent/test_bip_task_refusals.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..b1ae04a4df58ed403962a36ab8886af9a73adf40
+index 0000000000000000000000000000000000000000..ebc65afdf7959b44b2a25fadae41480696711063
 --- /dev/null
 +++ b/tests/agent/test_bip_task_refusals.py
 @@ -0,0 +1,61 @@
@@ -210,7 +204,7 @@ index 0000000000000000000000000000000000000000..b1ae04a4df58ed403962a36ab8886af9
 +    return paid, executed, mark_task_refusals(agent, {})
 +
 +
-+@pytest.mark.parametrize("tool", ["mcp__stealth__get_page_content", "read_file", "custom_tool"])
++@pytest.mark.parametrize("tool", ["browser_snapshot", "read_file", "custom_tool"])
 +def test_only_background_tasks_stop_after_three_refusals(tool):
 +    agent = SimpleNamespace(_tool_guardrails=ToolCallGuardrailController())
 +    apply(agent, {})
@@ -218,7 +212,7 @@ index 0000000000000000000000000000000000000000..b1ae04a4df58ed403962a36ab8886af9
 +    apply(agent, {"bip_task": True})
 +    paid, executed, usage = replay(agent, tool)
 +    assert (paid, executed) == (8, 5)
-+    assert usage.get("bip_task_refusals") in {"page", "done", "blocked"}
++    assert usage == {"bip_task_refusals": True}
 +    apply(agent, None)  # cached agent's next turn
 +    assert replay(agent, tool) == (40, 5, {})
 +
@@ -238,14 +232,14 @@ index 0000000000000000000000000000000000000000..b1ae04a4df58ed403962a36ab8886af9
 +    assert guard.before_call("read_file", args).allows_execution
 +
 +
-+def test_repeated_exact_failures_stop_without_claiming_success():
++def test_repeated_exact_failures_send_the_same_stop_signal():
 +    guard = ToolCallGuardrailController()
 +    guard.bip_task = True
 +    for _ in range(guard.config.exact_failure_block_after):
 +        guard.after_call("custom_tool", {}, "no", failed=True)
 +    assert [guard.before_call("custom_tool", {}).action for _ in range(3)] == ["steer", "steer", "halt"]
 +    agent = SimpleNamespace(_tool_guardrail_halt_decision=guard.halt_decision)
-+    assert mark_task_refusals(agent, {}) == {"bip_task_refusals": "blocked"}
++    assert mark_task_refusals(agent, {}) == {"bip_task_refusals": True}
 diff --git a/tests/agent/test_turn_finalizer_cleanup_guard.py b/tests/agent/test_turn_finalizer_cleanup_guard.py
 index ab73cedc8739c1c7ddbbd4847faec3ac8defaf46..60f9e436f78c260666981aba73ec601915b7dbe7 100644
 --- a/tests/agent/test_turn_finalizer_cleanup_guard.py

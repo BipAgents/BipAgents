@@ -1756,13 +1756,12 @@ impl Jobs {
         // the brake stopped it (the same tool again and again): « loop », and what it found told (never silence)
         let braked = (status != "completed").then(|| self.braked(agent, &run_id)).flatten();
         // This is a controlled end, so the Runs API reports "completed". Never infer it from model text.
-        let refusal = usage.as_ref().and_then(|u| u.get("bip_task_refusals")).and_then(Value::as_str)
-            .filter(|kind| matches!(*kind, "page" | "done" | "blocked"));
+        let refusal = usage.as_ref().and_then(|u| u.get("bip_task_refusals")).and_then(Value::as_bool) == Some(true);
         job.remove("refusal_loop");
-        if let Some(kind) = refusal {
-            job.insert("refusal_loop".into(), json!(kind));
+        if refusal {
+            job.insert("refusal_loop".into(), json!(true));
         }
-        let looped = (braked.is_some() || refusal.is_some()).then(|| json!("loop"));
+        let looped = (braked.is_some() || refusal).then(|| json!("loop"));
         let stopping = job.get("stopping").filter(|v| py::truthy(v)).cloned().or(capped).or(looped);
         let interrupted = ["cancelled", "canceled", "interrupted"].contains(&status.as_str());
         let reason = match &stopping {
@@ -1781,7 +1780,7 @@ impl Jobs {
             job.insert("reason".into(), json!(reason));
             job.insert("finished".into(), json!(now));
             // The controlled halt's boilerplate is not a finding. Keep only completed steps.
-            full = found_so_far(job, if refusal.is_some() { "" } else { &output });
+            full = found_so_far(job, if refusal { "" } else { &output });
             // D2: keep partial findings on disk so a restart before `hand_back` still tells them
             if reason != STOPPED_REASON {
                 let report = tk::head(&full, REPORT_CHARS).to_string();
@@ -2113,6 +2112,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
         }
         let today = hb::today(&config);
         let points = hb::key_points(report, hb::POINTS_MAX, &lang, today);
+        let step = first_unfinished_step(job);
         // A17 (#26): distinct Outbox key per run so a 2nd run's fallback/brief is never dropped against run 1
         let my_runs = int_of(job.get("runs"));
         let my_last_run = tk::str_or_empty(job.get("last_run_id"));
@@ -2127,13 +2127,11 @@ tell them in one plain sentence that {} finished it and has its result for them;
             Some(why) => {
                 let mut request =
                     hb::Request::new(agent, from, req_key, &title, hb::stopped_note(&title, why, report, &links));
-                let found = points.first().map(String::as_str);
-                if let Some(kind) = job.get("refusal_loop").and_then(Value::as_str).filter(|_| why == "loop") {
-                    request.template_only = true;
-                    request.fallback = hb::refusal_template(&lang, kind, found, &links);
-                } else {
-                    request.fallback = hb::stopped_template(&lang, &title, why, found, &links);
-                }
+                request.template_only = why == "loop" && job.contains_key("refusal_loop");
+                let found = points.first().map(String::as_str).filter(|_| {
+                    why != "loop" || task_items(job).iter().any(|item| item["status"] == "done")
+                });
+                request.fallback = hb::stopped_template(&lang, &title, why, found, step, &links);
                 request
             }
         };
@@ -2152,7 +2150,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
         brief_links.extend(report_page.clone());
         request.brief = Some(match why {
             None => hb::template(&lang, &title, "", &brief_links),
-            Some(why) => hb::stopped_template(&lang, &title, why, None, &brief_links),
+            Some(why) => hb::stopped_template(&lang, &title, why, None, step, &brief_links),
         });
         // the turn carries the task's chain on: a task started again from it counts there (agent_hops.rs)
         request.chain = chain_of(job);
@@ -2474,6 +2472,19 @@ pub fn at_work(config: &crate::config::Config) -> HashMap<String, usize> {
     out
 }
 
+fn task_items(job: &Dict) -> &[Value] {
+    job.get("steps").and_then(|s| s.get("items")).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
+}
+
+/// Keep plan order, even when a later step is already in progress.
+fn first_unfinished_step(job: &Dict) -> Option<&str> {
+    task_items(job)
+        .iter()
+        .find(|item| matches!(item["status"].as_str(), Some("pending" | "in_progress")))?
+        .get("text")?
+        .as_str()
+}
+
 /// What a task over before its end had found (its words so far, else its done steps and what each found: the
 /// « ⇒ » lines its rules ask for, steps.rs `RESULT_MARK`), for its one line (`hand_back`).
 fn found_so_far(job: &Dict, output: &str) -> String {
@@ -2481,8 +2492,7 @@ fn found_so_far(job: &Dict, output: &str) -> String {
     if !words.trim().is_empty() {
         return words;
     }
-    let items = job.get("steps").and_then(|s| s.get("items")).and_then(Value::as_array).cloned().unwrap_or_default();
-    items
+    task_items(job)
         .iter()
         .filter(|i| i.get("status").and_then(Value::as_str) == Some("done"))
         .filter_map(|i| {
@@ -4605,23 +4615,45 @@ mod tests {
         let mut job = a_task("t0000000000f8", "daily", "running", json!({
             "run_id":"r1", "session_id":"s1",
             "steps":{"items":[{"text":"Search", "status":"done", "result":"Five listings found"},
-                              {"text":"Get links", "status":"active"}]}
+                              {"text":"Get links", "status":"pending"}]}
         }));
         save(&config, &job).unwrap();
         let jobs = Jobs::new(SharedConfig::new(config.clone()), HermesClient::new(reqwest::Client::new()), None, None, None);
         jobs.ended(&agent, &mut job, End {
             status: "completed".into(), output: "Tell me how to proceed".into(),
-            usage: Some(json!({"input_tokens":800, "output_tokens":80, "bip_task_refusals":"page"})),
+            usage: Some(json!({"input_tokens":800, "output_tokens":80, "bip_task_refusals":true})),
             ..End::default()
         }).await;
         let saved = load(&config, "t0000000000f8").unwrap();
         assert_eq!(saved["state"], "done");
         assert_eq!(saved["reason"], "loop");
-        assert_eq!(saved["refusal_loop"], "page");
+        assert_eq!(saved["refusal_loop"], true);
         assert_eq!(saved["report"], "- Search: Five listings found");
         assert_eq!(saved["hand_back_due"], true);
-        let line = crate::handback::refusal_template("en", "page", Some("Five listings found."), &[]);
-        assert_eq!(line, "Five listings found — the same request was then refused repeatedly.");
+        assert_eq!(first_unfinished_step(&saved), Some("Get links"));
+    }
+
+    #[test]
+    fn loop_notice_uses_plan_order_and_omits_missing_details() {
+        use crate::handback::stopped_template;
+        let job = json!({"steps":{"items":[
+            {"text":"Finished","status":"done"}, {"text":"Discarded","status":"cancelled"},
+            {"text":"Ouvrir la recherche Airbnb Lille 22-23 déc, 2 adultes","status":"pending"},
+            {"text":"Other step","status":"in_progress"}
+        ]}});
+        let step = first_unfinished_step(job.as_object().unwrap());
+        assert_eq!(stopped_template("fr", "Weekend Lille", "loop", None, step, &[]),
+                   "Je me suis arrêté avant la fin : Weekend Lille. Je tournais en rond sans avancer. Bloqué à : Ouvrir la recherche Airbnb Lille 22-23 déc, 2 adultes.");
+        assert_eq!(stopped_template("fr", "Lille.", "loop", Some("5 offres."), Some("Lire\nles liens"), &[]),
+                   "Je me suis arrêté avant la fin : Lille. Je tournais en rond sans avancer. Trouvé : 5 offres. Bloqué à : Lire les liens.");
+        assert_eq!(stopped_template("en", "Lille", "loop", None, first_unfinished_step(&Dict::new()), &[]),
+                   "I stopped before the end: Lille. I was going round in circles.");
+        assert_eq!(stopped_template("en", "Lille", "loop", Some("Five listings"), Some("Links"), &[]),
+                   "I stopped before the end: Lille. I was going round in circles. Found: Five listings. Stuck at: Links.");
+        assert_eq!(stopped_template("de", "Lille", "loop", Some("5 Angebote"), Some("Links"), &[]),
+                   "Ich habe vor dem Ende aufgehört: Lille. Ich habe mich im Kreis gedreht. Gefunden: 5 Angebote. Hängen geblieben bei: Links.");
+        assert_eq!(stopped_template("es", "Lille", "loop", Some("5 ofertas"), Some("Enlaces"), &[]),
+                   "Me detuve antes de terminar: Lille. Estaba dando vueltas sin avanzar. Encontrado: 5 ofertas. Me quedé en: Enlaces.");
     }
 
     /// D2 (#9/#10): partial `output` of a failed or interrupted task is saved into `job["report"]` so a restart
