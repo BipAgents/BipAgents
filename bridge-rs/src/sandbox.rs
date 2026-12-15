@@ -37,7 +37,7 @@
 //!   capability but a few file ones; the person's own `--privileged`, `--cap-add` of a network capability, `--ip`,
 //!   `--mac-address` or `--network` are taken out of an isolated sandbox's arguments, `identity_unsafe`). When that
 //!   can't be set up, the sandbox gets no network at all (`docker_network: false`), never the open internet, and the
-//!   log says why; it is tried again every 10 minutes.
+//!   log says why; it is tried again every 30 seconds.
 //!
 //! Linux with podman only (`[sandbox] isolate = "auto"`): a podman volume is then a folder this account writes in. On
 //! macOS (podman in a VM, or no sandbox at all: the installer turns the disk tools off there) and with docker, the
@@ -143,7 +143,7 @@ pub const PATH: &str = "/v1/agent-tools/files";
 /// The largest text `shared_files_write` takes as `content`.
 pub const MAX_CONTENT: usize = 1024 * 1024;
 const MAX_LISTED: usize = 400;
-const RETRY: Duration = Duration::from_secs(600);
+const NETWORK_CHECK: Duration = Duration::from_secs(30);
 const SANDBOX_DIR_MODE: u32 = 0o755;
 const SANDBOX_FILE_MODE: u32 = 0o644;
 
@@ -533,6 +533,30 @@ pub fn in_own_scope(command: Vec<String>, systemd_service: bool, systemd_run: Op
     }
 }
 
+/// Check the actual listener inside the rootless network namespace. An incomplete request gets a local 400:
+/// no public site, DNS, policy allowance or credentials needed. Allow the detached container time to bind.
+/// Use its browser-facing address where configured so a missing network is caught as well.
+async fn proxy_answers(run: &Run, podman: &str) -> Result<(), String> {
+    const PROBE: &str = r#"import os, socket, time
+host = os.getenv("BIP_BROWSERS") or os.environ["BIP_SANDBOXES"]
+for attempt in range(6):
+    try:
+        with socket.create_connection((host, int(os.environ["BIP_PORT"])), timeout=1) as sock:
+            sock.sendall(b"PING\r\n\r\n")
+            if sock.makefile("rb").readline(128).startswith((b"HTTP/1.1 400 ", b"HTTP/1.1 429 ")):
+                break
+    except OSError:
+        pass
+    time.sleep(.2)
+else:
+    raise SystemExit("egress listener did not answer")
+"#;
+    run(args(&[podman, "exec", PROXY, "python3", "-S", "-c", PROBE]), BTreeMap::new())
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("egress proxy not answering: {}", crate::agents_admin::tail(&e.to_string(), 200)))
+}
+
 /// The proxy running now was started with `spec` and its monitor is alive (which restarts it if it falls): kept as it
 /// is, so a bridge restart never cuts the sandboxes' connections.
 async fn proxy_kept(run: &Run, podman: &str, spec: &str) -> bool {
@@ -599,7 +623,7 @@ async fn set_up_network(config: &Config, run: &Run, podman: &str) -> Result<Stri
     let label = format!("{SPEC_LABEL}=");
     let spec = command.iter().find_map(|a| a.strip_prefix(&label)).unwrap_or_default().to_string();
     let url = format!("http://{ip}:{PROXY_PORT}");
-    if proxy_kept(run, podman, &spec).await {
+    if proxy_kept(run, podman, &spec).await && proxy_answers(run, podman).await.is_ok() {
         tracing::info!(target: "bipbridge::sandbox", proxy = PROXY, "registries' proxy kept: running, started the same way");
         return Ok(url);
     }
@@ -627,6 +651,7 @@ async fn set_up_network(config: &Config, run: &Run, podman: &str) -> Result<Stri
             .await
             .map_err(|e| format!("registries' proxy not started: {}", crate::agents_admin::tail(&e.to_string(), 200)))?;
     }
+    proxy_answers(run, podman).await?;
     tracing::info!(target: "bipbridge::sandbox", proxy = PROXY, registries = %config.sandbox.registries.join(","), "registries' proxy started");
     Ok(url)
 }
@@ -648,21 +673,35 @@ pub async fn ensure_browser_network(config: &Config, run: &Run, podman: &str) ->
     Ok(())
 }
 
-/// The proxy's URL for the sandboxes, setting the network and the proxy up once per start (again after a failure,
-/// once RETRY has passed); Err: why the sandboxes get no network.
+/// A detached container can stop even with --restart=always (a manual stop or a failed restart). Share one
+/// check between agent setup, connector calls and the periodic watch. Never keep a success indefinitely.
 pub async fn network(config: &Config, run: &Run) -> Result<String, String> {
     let Some(podman) = engine(config) else { return Err("no podman".into()) };
     let mut held = NET.lock().await;
-    if let Some((at, result)) = held.as_ref() {
-        if result.is_ok() || at.elapsed() < RETRY {
+    checked_network(config, run, &podman, &mut held).await
+}
+
+async fn checked_network(config: &Config, run: &Run, podman: &str, state: &mut NetState) -> Result<String, String> {
+    if let Some((at, result)) = state.as_mut() {
+        if at.elapsed() < NETWORK_CHECK {
             return result.clone();
         }
+        if result.is_ok() {
+            match proxy_answers(run, podman).await {
+                Ok(()) => {
+                    *at = Instant::now();
+                    return result.clone();
+                }
+                // Setup inspects and probes again. Keep a proxy that recovered on its own in the meantime.
+                Err(why) => tracing::warn!(target: "bipbridge::sandbox", proxy = PROXY, reason = %why, "checking failed egress proxy"),
+            }
+        }
     }
-    let result = set_up_network(config, run, &podman).await;
+    let result = set_up_network(config, run, podman).await;
     if let Err(why) = &result {
-        tracing::warn!(target: "bipbridge::sandbox", reason = %why, "sandboxes without network: no package can be installed (tried again in 10 minutes)");
+        tracing::warn!(target: "bipbridge::sandbox", proxy = PROXY, reason = %why, "egress unavailable for browsers and sandboxes (retry in 30 seconds)");
     }
-    *held = Some((Instant::now(), result.clone()));
+    *state = Some((Instant::now(), result.clone()));
     result
 }
 
@@ -1050,7 +1089,7 @@ pub async fn isolate(shared: &SharedConfig, agent: &AgentConfig, run: &Run, save
 }
 
 /// At start: every sandboxed agent isolated (or its uploads mounted as before where the install doesn't isolate, and
-/// what isolation set taken back: `revert`); while the network can't be set up, tried again every 10 minutes.
+/// what isolation set taken back: `revert`). Keep checking the proxy even after the first successful startup.
 pub async fn isolate_all(config: SharedConfig, run: Run) {
     let current = config.get();
     if engine(&current).is_none() {
@@ -1072,17 +1111,24 @@ pub async fn isolate_all(config: SharedConfig, run: Run) {
     shares::heal_mounts_with(&config.get(), &run, mounted).await;
     let current = config.get();
     let any = current.agents.values().any(|a| isolates(&current, a));
-    if !any {
+    if !any && !crate::send_guard::browser_routed(&current) {
         return;
     }
-    while network(&config.get(), &run).await.is_err() {
-        tokio::time::sleep(RETRY + Duration::from_secs(5)).await;
-        if network(&config.get(), &run).await.is_ok() {
-            tracing::info!(target: "bipbridge::sandbox", "sandboxes' network up: package registries reachable again");
+    // Separate from the policy watcher: a slow podman must not delay identifying a new sandbox.
+    let mut up = network(&current, &run).await.is_ok();
+    loop {
+        tokio::time::sleep(NETWORK_CHECK).await;
+        let current = config.get();
+        if engine(&current).is_none() {
+            return;
+        }
+        let ready = network(&current, &run).await.is_ok();
+        if ready && !up {
+            tracing::info!(target: "bipbridge::sandbox", "egress available again for browsers and sandboxes");
             let mounted = crate::agents_admin::mount_all_uploads(config.clone(), run.clone()).await;
             shares::heal_mounts_with(&config.get(), &run, mounted).await;
-            break;
         }
+        up = ready;
     }
 }
 
@@ -1958,6 +2004,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_running_proxy_with_a_live_monitor_but_no_listener_is_replaced() {
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k".repeat(32));
+        config.outbox.db_path = dir.path().join("data/bridge.db").to_string_lossy().into_owned();
+        config.sandbox.subnet = "10.233.80.0/24".into();
+        crate::sandbox_sites::ensure_policy(&config).unwrap();
+        write_proxy_resolv(&config, &RESOLV_CONFS).unwrap();
+        let command = proxy_command(&config, "podman");
+        let spec = command.iter().find_map(|s| s.strip_prefix("bipagents.spec=")).unwrap();
+        let inspect = format!("true {} {spec}", std::process::id());
+        let starts = Arc::new(Mutex::new(0));
+        let count = starts.clone();
+        let run: Run = Arc::new(move |args, _| {
+            let inspect = inspect.clone();
+            let count = count.clone();
+            Box::pin(async move {
+                let args = &args[args.iter().position(|v| v == "podman").unwrap()..];
+                let mut n = count.lock().unwrap();
+                match args[1].as_str() {
+                    "container" => return Ok(inspect),
+                    "exec" if *n == 0 => anyhow::bail!("Connection refused"),
+                    "run" => *n += 1,
+                    _ => {}
+                }
+                Ok(String::new())
+            })
+        });
+        let url = "http://10.233.80.2:3128".to_string();
+        let mut state = Some((Instant::now() - NETWORK_CHECK, Ok(url.clone())));
+        assert_eq!(checked_network(&config, &run, "podman", &mut state).await.unwrap(), url);
+        assert_eq!(*starts.lock().unwrap(), 1);
+        // A later check of the replacement keeps it and its tunnels.
+        state.as_mut().unwrap().0 -= NETWORK_CHECK;
+        assert_eq!(checked_network(&config, &run, "podman", &mut state).await.unwrap(), url);
+        assert_eq!(*starts.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
     async fn the_proxy_is_kept_replaced_or_cleared_and_started_again() {
         use std::sync::{Arc, Mutex};
         let dir = tempfile::tempdir().unwrap();
@@ -2002,17 +2087,17 @@ mod tests {
         // an older bridge's proxy: replaced
         let (run, seen) = fake(format!("true {} <no value>\n", std::process::id()), 0);
         set_up_network(&config, &run, "podman").await.unwrap();
-        assert_eq!(verbs(&seen), vec!["container inspect", "run -d"]);
+        assert_eq!(verbs(&seen), vec!["container inspect", "run -d", "exec bipagents-egress"]);
         // running, started the same way (the files it mounts now written), watched by a live monitor (this test's
         // own process): nothing touched
         let spec = proxy_command(&config, "podman").iter().find_map(|a| a.strip_prefix("bipagents.spec=")).unwrap().to_string();
         let (run, seen) = fake(format!("true {} {spec}\n", std::process::id()), 0);
         assert_eq!(set_up_network(&config, &run, "podman").await.unwrap(), "http://10.233.80.2:3128");
-        assert_eq!(verbs(&seen), vec!["container inspect"]);
+        assert_eq!(verbs(&seen), vec!["container inspect", "exec bipagents-egress"]);
         // a restart that died half-done: its folder cleared, removed, started again
         let (run, seen) = fake(String::new(), 1);
         assert_eq!(set_up_network(&config, &run, "podman").await.unwrap(), "http://10.233.80.2:3128");
-        assert_eq!(verbs(&seen), vec!["container inspect", "run -d", "rm -f", "unshare rm", "rm -f", "run -d"]);
+        assert_eq!(verbs(&seen), vec!["container inspect", "run -d", "rm -f", "unshare rm", "rm -f", "run -d", "exec bipagents-egress"]);
         let cleared = seen.lock().unwrap().iter().find(|a| a[1] == "unshare").cloned().unwrap();
         assert_eq!(cleared, args(&["podman", "unshare", "rm", "-rf", "--one-file-system", &path]));
         // still failing: why, for the sandboxes' warning

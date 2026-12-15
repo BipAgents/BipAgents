@@ -2626,6 +2626,31 @@ pub fn instance_in(response: &Dict) -> Option<String> {
     })
 }
 
+const RELAY_FAILED: &str = "Your browser could not reach its local network relay (ERR_PROXY_CONNECTION_FAILED). \
+    The requested site was not reached. Tell your person that browsing is temporarily unavailable. Do not bypass the relay.";
+
+/// Chrome can load its own network error page and stealth reports success for it. Never call that a site visit.
+/// A missing relay can also time out, which alone cannot tell us where the connection failed.
+fn navigation_error(answer: &Value) -> Option<Dict> {
+    let decoded;
+    let page = if let Some(raw) = answer.as_str() {
+        decoded = serde_json::from_str::<Value>(raw).ok()?;
+        &decoded
+    } else {
+        answer
+    };
+    if !page.get("url")?.as_str()?.starts_with("chrome-error://") {
+        return None;
+    }
+    let text = page.get("text").and_then(Value::as_str).unwrap_or_default();
+    Some(refused(if text.contains("ERR_PROXY_CONNECTION_FAILED") {
+        RELAY_FAILED
+    } else {
+        "The browser displayed a network error, not the requested page. The connection may have failed at the local \
+         relay or beyond it. Do not blame the site or bypass the relay."
+    }))
+}
+
 /// What comes before the page's text in `navigate`'s answer.
 pub const PAGE_TEXT_HEAD: &str = "The page is loaded. Its readable text:";
 
@@ -4885,6 +4910,9 @@ impl Proxy {
         let nav = cdp.call("Page.navigate", json!({"url": url}), Some(&session)).await.ok()?;
         if let Some(err) = nav.get("errorText").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             log(&format!("navigate (cdp): {err}"));
+            if err == "net::ERR_PROXY_CONNECTION_FAILED" {
+                return Some(refused(RELAY_FAILED));
+            }
             return None; // let stealth-mcp handle/report cleanly
         }
         let (final_url, p1_loader) =
@@ -4900,6 +4928,9 @@ impl Proxy {
             self.conceal(instance).await;
         }
         let read_val = cdp.evaluate(&session, ctx, &readable_script(0, char_budget)).await.ok()?;
+        if let Some(error) = navigation_error(&read_val) {
+            return Some(error);
+        }
         let text = readable_text(&read_val, 0, char_budget).unwrap_or_else(|| "(empty page)".to_string());
         let page: Value = match &read_val {
             Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
@@ -6309,6 +6340,9 @@ impl Proxy {
             // agent reads it without one more model call; checked for a password shown like any page read
             // shown like any page read
             if let Some(answer) = self.script(&instance, &readable_script(0, READABLE_CHARS)).await {
+                if let Some(error) = navigation_error(&answer) {
+                    return Ok(error);
+                }
                 if let Some(text) = readable_text(&answer, 0, READABLE_CHARS) {
                     let mut response = response;
                     with_page_text(&mut response, &text);
@@ -8407,6 +8441,21 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         for tool in ["navigate", "click_element", "new_tab", "switch_tab", "close_tab", "spawn_browser", "go_back"] {
             assert!(!TAB_KEEPING.contains(&tool), "{tool}");
         }
+    }
+
+    #[test]
+    fn chrome_network_errors_are_never_reported_as_loaded_pages() {
+        let mut page = json!({"url":"chrome-error://chromewebdata/", "text":"No internet\nERR_PROXY_CONNECTION_FAILED"});
+        let error = navigation_error(&page).unwrap();
+        assert_eq!(error["result"]["isError"], true);
+        assert_eq!(error["result"]["content"][0]["text"], RELAY_FAILED);
+        page["text"] = json!("ERR_TIMED_OUT");
+        let timeout = navigation_error(&json!(page.to_string())).unwrap();
+        assert_eq!(timeout["result"]["isError"], true);
+        assert_ne!(timeout["result"]["content"][0]["text"], RELAY_FAILED);
+        page["url"] = json!("https://example.org/");
+        page["text"] = json!("ERR_PROXY_CONNECTION_FAILED");
+        assert!(navigation_error(&page).is_none());
     }
 
     #[test]

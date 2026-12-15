@@ -1971,16 +1971,14 @@ pub async fn prepare_with(host: &Host, config: &Config, agent: &AgentConfig, run
     crate::py::chmod(&password.to_string_lossy(), 0o600)?;
     let secret = ensure_cdp_secret(&place)?;
     write_ports(&place, &ports)?;
-    // through the agents' proxy where the sandboxes are isolated (send_guard.rs): its network and the proxy up first,
-    // else straight out as before
+    // Keep the intended route even on a transient egress failure. Otherwise this unit would keep
+    // browsing directly after the bridge repaired the proxy, until a later setup rewrites it.
     let cdp_port = ports.get("cdp").copied().unwrap_or(0);
-    let egress = match crate::send_guard::browser_egress(config, &engine, cdp_port) {
-        Some(found) if crate::sandbox::network(config, run).await.is_ok() => {
-            crate::sandbox_sites::ensure_agent(config, name)?;
-            Some(found)
-        }
-        _ => None,
-    };
+    let egress = crate::send_guard::browser_egress(config, &engine, cdp_port);
+    if egress.is_some() {
+        let _ = crate::sandbox::network(config, run).await;
+        crate::sandbox_sites::ensure_agent(config, name)?;
+    }
     let gpu = gpu_available(config);
     let text = systemd_unit(name, &engine, &run_args(config, name, &ports, &engine, gpu, egress.as_ref()));
     let changed = unit.exists() && std::fs::read_to_string(&unit).map(|t| t != text).unwrap_or(true);
