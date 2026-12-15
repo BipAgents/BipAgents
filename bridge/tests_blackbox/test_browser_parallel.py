@@ -85,3 +85,32 @@ def test_named_tabs_really_overlap_and_guards_never_switch_tab(monkeypatch):
         shop.shutdown()
         shop.server_close()
         session.close()
+
+
+def test_main_waits_for_the_form_and_reports_a_new_page():
+    session = browser.Session(settings={"exec": ["true", "exec", "test"]})
+    try:
+        site = session.dir / "site"
+        (site / "form.html").write_text("""
+            <header><button>Help</button></header>
+            <main><h1>Trip</h1><p>Choose your destination and press the search button to continue to the next page.</p>
+              <div id="mount" style="height:180px"></div></main>
+            <script>setTimeout(()=>{ document.getElementById("mount").innerHTML =
+              '<input id="city" placeholder="Origin"><button id="date">Departure</button>' +
+              '<a id="open" target="_blank" rel="opener" href="/offers.html">Search</a>';
+            }, 420);</script>""")
+        (site / "offers.html").write_text("<p>Offers are here</p>")
+        opened = session.tool("navigate", url=session.base + "/form.html", tab="main")
+        assert "#city" in opened and "#date" in opened, opened
+        assert session.page("location.pathname") == "/form.html"
+        session.tool("navigate", url=session.base + "/form.html", tab="journey")
+        start = time.monotonic()
+        answer = session.tool("click_element", tab="journey", selector="#open")
+        elapsed = time.monotonic() - start
+        print(f"Background click {elapsed:.3f}s")
+        assert elapsed < 4, elapsed
+        assert "opened1" in answer, answer
+        assert "Offers are here" in session.tool("get_page_content", tab="opened1")
+        assert "Choose your destination" in session.tool("get_page_content", tab="journey")
+    finally:
+        session.close()

@@ -3195,7 +3195,7 @@ async fn join_turn<F: std::future::Future>(calls: &[llm::ToolCall], work: impl I
             let args =
                 if call.name == "tool_call" { outer.get("arguments").and_then(Value::as_object) } else { Some(&outer) };
             let key = args.and_then(|v| v.get("tab")).and_then(Value::as_str).unwrap_or_default();
-            let tab = tabs.entry(key.to_string()).or_default();
+            let tab = tabs.entry(if key == "main" { String::new() } else { key.to_string() }).or_default();
             wait.extend(tab.last_write.iter().cloned());
             if matches!(tool, "get_page_content" | "take_screenshot" | "execute_script") {
                 tab.readers.push(done.shared());

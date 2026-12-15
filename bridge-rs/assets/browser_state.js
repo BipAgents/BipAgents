@@ -49,13 +49,15 @@
     let context = '';
     if (!field && !option) {
       for (let n=e.parentElement, i=0; n && n !== scope && i<6; n=n.parentElement,i++) {
+        if (n.querySelector('input,textarea,select,[role=combobox]')) break;
         const words = clean(n.innerText);
         if (words.length > 600) break;
         if (money.test(words)) { context=words.slice(0,170); break; }
       }
     }
     labels.set(name,1+(labels.get(name)||0));
-    rows.push({e,name,field,context,score:option ? 0 : field ? 1 : context ? 2 : e.tagName==='A' ? 4 : 3});
+    const secondary = !!e.closest('header,footer,nav,[role=navigation]');
+    rows.push({e,name,field,context,score:option ? (e.disabled ? 5 : 0) : field ? 1 : secondary ? 5 : context ? 2 : e.tagName==='A' ? 4 : 3});
     if (rows.length >= 350) break;
   }
   const lines = [];
@@ -65,7 +67,7 @@
     if (lines.length > 4) break;
   }
   for (const {e,name,field,context} of rows.sort((a,b) => a.score-b.score)) {
-    const ref = field || labels.get(name)>1 || context ? selector(e) : '';
+    const ref = field || labels.get(name)>1 || context || (e.id && e.tagName!=='A') ? selector(e) : '';
     const status = e.disabled || e.getAttribute('aria-disabled')==='true' ? ' disabled' :
       e.readOnly ? ' read-only: click to choose' :
       e.checked || e.getAttribute('aria-selected')==='true' ? ' selected' :

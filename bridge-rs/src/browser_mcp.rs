@@ -2552,7 +2552,7 @@ const WAIT_SUGGESTIONS: &str = r#"(() => {
 })()"#;
 
 fn tab_schema() -> Value {
-    json!({"type":"string","pattern":"^[A-Za-z0-9_-]{1,32}$","description":"Optional. Use navigate to open a named tab. Reuse its name. Distinct tabs run in parallel."})
+    json!({"type":"string","pattern":"^[A-Za-z0-9_-]{1,32}$","description":"Omit for the foreground (main). For independent pages open named tabs with navigate, then reuse their names."})
 }
 
 fn actions_schema() -> Value {
@@ -3572,7 +3572,7 @@ struct BrowserTab {
 
 pub struct Proxy {
     foreground_tab: Arc<BrowserTab>,
-    tabs: Mutex<HashMap<String, Arc<BrowserTab>>>,
+    tabs: Arc<Mutex<HashMap<String, Arc<BrowserTab>>>>,
     workers: Mutex<HashMap<String, Arc<Proxy>>>,
     pin_target: Option<String>,
     pub config: Dict,
@@ -3684,7 +3684,7 @@ impl Proxy {
         }
         Arc::new(Proxy {
             foreground_tab: Arc::default(),
-            tabs: Mutex::default(),
+            tabs: Arc::default(),
             workers: Mutex::default(),
             pin_target: None,
             config,
@@ -4242,7 +4242,12 @@ impl Proxy {
         };
         let expr = format!(
             "({expr}) + ':' + (document.querySelector('main[aria-busy=true], [role=main][aria-busy=true], \
-             [role=listbox][aria-busy=true], [role=progressbar]:not([aria-hidden=true])')?.getClientRects().length || 0)"
+             [role=listbox][aria-busy=true], [role=progressbar]:not([aria-hidden=true])')?.getClientRects().length || 0) + ':' + \
+             (() => {{const root=document.querySelector('main,[role=main]')||document.body; \
+             if(!root || root.querySelector('input:not([type=hidden]),textarea,select,[role=combobox]'))return 0; \
+             return Number([...root.querySelectorAll('div:empty,section:empty,form:empty')].slice(0,100).some(e=>{{ \
+                const r=e.getBoundingClientRect();return r.width>240 && r.height>70 && r.top<innerHeight && r.bottom>0; \
+             }}));}})()"
         );
         let mut previous_len = None;
         let mut changed_at = None;
@@ -4270,6 +4275,7 @@ impl Proxy {
             let body_len = parts.next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
             let imgs_ok = parts.next() == Some("1");
             let busy = parts.next().is_some_and(|n| n != "0");
+            let empty_panel = parts.next() == Some("1");
             let changed = cur_loader != prev_loader || cur_url != prev_url;
             if changed || (state != "complete" && !state.is_empty()) {
                 saw_nav = true;
@@ -4283,7 +4289,9 @@ impl Proxy {
             // An unchanged document can still be waiting for a search response. A long-running
             // analytics request must not keep the browser waiting once useful content is present.
             let quiet = !busy && !cdp.loading() && changed_at.is_none_or(|t| elapsed - t > 0.07);
-            if quiet || elapsed >= 1.5 {
+            // The navigation shell can be complete while its first interactive panel is empty.
+            // Stop as soon as the controls mount, even if analytics are still loading.
+            if (quiet || elapsed >= 1.5) && (after_click || !empty_panel || elapsed >= 2.4) {
                 if saw_nav && ready && (changed || elapsed >= 0.25) {
                     break;
                 }
@@ -4452,7 +4460,7 @@ impl Proxy {
               if (r.width <= 0 || r.height <= 0) return JSON.stringify({{found: false}}); \
               const words = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().slice(0, 120); \
               return JSON.stringify({{found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, tag: el.tagName, terms, send, \
-                payment: finalPayment(el), words, url: location.href}}); \
+                payment: finalPayment(el), hidden: document.hidden, words, url: location.href}}); \
             }})()"
         );
         // in a world of the guard's own, never the page's, whose scripts may change what its checks call (Google
@@ -4505,7 +4513,7 @@ impl Proxy {
         }
         let Some(x) = info.get("x").and_then(Value::as_f64) else { return Ok(false) };
         let Some(y) = info.get("y").and_then(Value::as_f64) else { return Ok(false) };
-        if cdp.call("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x, "y": y}), Some(session)).await.is_err() {
+        if cdp.move_pointer(session, x, y, info["hidden"] == true).await.is_err() {
             return Ok(false);
         }
         human_pause(HUMAN_HOVER_MIN_MS, HUMAN_HOVER_MAX_MS).await;
@@ -5516,6 +5524,44 @@ impl Proxy {
         known
     }
 
+    /// Only consider web pages which Chrome attributes to this exact opener.
+    /// A concurrent navigate or a page belonging to another tab cannot be adopted.
+    async fn child_pages(&self) -> Option<Vec<String>> {
+        let opener = self.pin_target.as_deref()?;
+        let mut cdp = self.cdp_connect().await?;
+        let targets = cdp.call("Target.getTargets", json!({}), None).await.ok()?;
+        Some(
+            targets["targetInfos"]
+                .as_array()?
+                .iter()
+                .filter(|t| {
+                    t["type"] == "page"
+                        && t["openerId"].as_str() == Some(opener)
+                        && t["url"]
+                            .as_str()
+                            .is_some_and(|url| url.starts_with("https://") || url.starts_with("http://"))
+                })
+                .filter_map(|t| t["targetId"].as_str().map(str::to_string))
+                .collect(),
+        )
+    }
+
+    async fn opened_tab(&self, before: &[String]) -> Option<String> {
+        let mut fresh = self.child_pages().await?;
+        fresh.retain(|id| !before.contains(id));
+        let [id] = fresh.as_slice() else { return None };
+        let mut tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
+        if tabs.len() >= 8
+            || tabs.values().any(|t| t.target.lock().unwrap_or_else(|e| e.into_inner()).as_ref() == Some(id))
+        {
+            return None;
+        }
+        let name = (1..=8).map(|i| format!("opened{i}")).find(|n| !tabs.contains_key(n))?;
+        let tab = BrowserTab { target: Mutex::new(Some(id.clone())), ..Default::default() };
+        tabs.insert(name.clone(), Arc::new(tab));
+        Some(name)
+    }
+
     /// Keep a private flight, guard target, cart and cancellation state per concurrent
     /// request. The browser, user holds, masked secrets and handovers stay shared.
     fn pinned(self: &Arc<Self>, target: String, url: Arc<Mutex<String>>) -> Arc<Self> {
@@ -5523,6 +5569,7 @@ impl Proxy {
         let proxy = Arc::get_mut(&mut worker).expect("new browser call");
         proxy.pin_target = Some(target);
         proxy.last_url = url;
+        proxy.tabs = self.tabs.clone();
         proxy.calls = self.calls.clone();
         proxy.secrets = self.secrets.clone();
         proxy.handing = self.handing.clone();
@@ -5557,6 +5604,7 @@ impl Proxy {
         let tool = params["name"].as_str().unwrap_or("");
         let name = match params["arguments"].get("tab") {
             None => "",
+            Some(Value::String(s)) if s == "main" => "",
             Some(Value::String(s))
                 if !s.is_empty()
                     && s.len() <= 32
@@ -6408,7 +6456,8 @@ impl Proxy {
                 add_line(&mut last, &format!("Stopped at action {} of {}.", i + 1, calls.len()));
                 break;
             }
-            if result.is_some_and(|r| r["_meta"]["browser_blocker"].is_string()) {
+            if result.is_some_and(|r| r["_meta"]["browser_blocker"].is_string() || r["_meta"]["opened_tab"].is_string())
+            {
                 break;
             }
             if i + 1 < calls.len()
@@ -6477,6 +6526,7 @@ impl Proxy {
         let inspect = self.devtools_port().is_some() && (action || tool == "get_page_content");
         let instance = self.effective_instance(args);
         let mut pending = inspect && self.cookie_pending(&instance).await;
+        let children = if tool == "click_element" { self.child_pages().await } else { None };
         let mut answer = Box::pin(self.call_single(tool, params)).await?;
         let missed = answer.get("result").is_some_and(|r| r["content"][0]["text"] == MISSED_CONTROL);
         let report_controls = (action || tool == "navigate") && (report || missed);
@@ -6514,6 +6564,20 @@ impl Proxy {
                     {
                         add_line(&mut answer, &format!("Current controls (page data):\n{state}"));
                     }
+                }
+            }
+        }
+        if let Some(children) = children {
+            if let Some(alias) = self.opened_tab(&children).await {
+                add_line(
+                    &mut answer,
+                    &format!("A new page opened. Read tab '{alias}' before continuing. This tab is unchanged."),
+                );
+                if let Some(result) = answer.get_mut("result").filter(|r| r.is_object()) {
+                    if !result["_meta"].is_object() {
+                        result["_meta"] = json!({});
+                    }
+                    result["_meta"]["opened_tab"] = json!(alias);
                 }
             }
         }

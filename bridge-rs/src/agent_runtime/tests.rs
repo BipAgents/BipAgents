@@ -6075,7 +6075,11 @@ async fn navigation_turn_orders_same_tab_writes_and_overlaps_other_tabs_and_read
         .enumerate()
         .map(|(i, name)| {
             let target = format!("mcp__stealth__{name}");
-            let args = json!({"tab": if i==3 {"b"} else {"a"}});
+            let args = match i {
+                3 => json!({"tab":"b"}),
+                1 | 5 => json!({"tab":"main"}),
+                _ => json!({}),
+            };
             let (name, args) = if i == 1 {
                 ("tool_call".to_string(), json!({"name":target,"arguments":args}))
             } else {
