@@ -1144,7 +1144,7 @@ pub fn reading_kind(tool: &str) -> Option<&'static str> {
         // a click that opens a page, and a form or a choice sent with then_click, answer with its text too
         // (speed-combined, 07/12)
         b if b.starts_with("browser_")
-            || ["navigate", "get_page_content", "click_element", "type_text", "select_option"].contains(&b) =>
+            || ["navigate", "get_page_content", "get_page_links", "click_element", "type_text", "select_option"].contains(&b) =>
         {
             Some("web")
         }

@@ -581,6 +581,8 @@ pub struct JobsConfig {
     /// `HOME_LIMIT_SCALE`). A 1.1 file that had lowered `direct_budget_eur` (under its 0.20 €) keeps that lower
     /// ceiling (the migration keeps what protects: `OLD_DIRECT_BUDGET_EUR`).
     pub limit_eur: f64,
+    /// Optional offer ceiling for a task that uses the browser. Zero disables it.
+    pub browser_limit_eur: f64,
     /// The safety net on or off.
     pub handoff: bool,
     /// Seconds of work in a turn before it is handed to a background task.
@@ -615,6 +617,7 @@ impl Default for JobsConfig {
     fn default() -> Self {
         JobsConfig {
             limit_eur: 1.0,
+            browser_limit_eur: 0.10,
             handoff: true,
             handoff_seconds: 90.0,
             handoff_rescue: true,
@@ -1928,6 +1931,7 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
     let limit_eur = if old_direct < OLD_DIRECT_BUDGET_EUR { limit_eur.min(old_direct) } else { limit_eur };
     let jobs = JobsConfig {
         limit_eur: limit_eur.clamp(0.001, 50.0),
+        browser_limit_eur: f(jobs_t, "browser_limit_eur", jd.browser_limit_eur)?.clamp(0.0, 50.0),
         handoff: b(jobs_t, "handoff", jd.handoff),
         handoff_seconds: f(jobs_t, "handoff_seconds", jd.handoff_seconds)?.clamp(1.0, 86_400.0),
         handoff_rescue: b(jobs_t, "handoff_rescue", jd.handoff_rescue),
@@ -2255,6 +2259,18 @@ mod tests {
 
     fn base() -> Value {
         json!({"bridge_key": "k".repeat(40)})
+    }
+
+    #[test]
+    fn browser_ceiling_can_be_changed_or_disabled_without_changing_the_regular_limit() {
+        let mut data = base();
+        assert_eq!(parse_config(&data, None).unwrap().jobs.browser_limit_eur, 0.10);
+        for amount in [0.0, 0.25] {
+            data["jobs"] = json!({"browser_limit_eur":amount});
+            let jobs = parse_config(&data, None).unwrap().jobs;
+            assert_eq!(jobs.browser_limit_eur, amount);
+            assert_eq!(jobs.limit_eur, 1.0);
+        }
     }
 
     #[test]

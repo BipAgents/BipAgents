@@ -291,22 +291,21 @@ pub fn resolve_toolset(
     guest_allow: Option<&HashSet<String>>,
     history_called_tools: &HashSet<String>,
 ) -> ResolvedToolset {
-    resolve_for_turn(profile, all_tools, guest_allow, history_called_tools, "")
+    resolve_for_turn(profile, all_tools, guest_allow, history_called_tools, false)
 }
 
-/// Use the same hint as browser preheating, once at turn start. Only adjust the bridge-managed
+/// Use a single resolver for both the initial turn and a switch after the first real gesture. Only adjust the bridge-managed
 /// catalogue. A misprediction still leaves all tools searchable and callable, including in batches.
 pub(super) fn resolve_for_turn(
     profile: &LoadedProfile,
     all_tools: Vec<ToolDef>,
     guest_allow: Option<&HashSet<String>>,
     history_called_tools: &HashSet<String>,
-    words: &str,
+    browser_turn: bool,
 ) -> ResolvedToolset {
-    let browsing = guest_allow.is_none()
+    let browsing = browser_turn && guest_allow.is_none()
         && profile.defer_rules.iter().any(|rule| rule == crate::tool_diet::MARK)
-        && all_tools.iter().any(|tool| tool.name == "mcp__stealth__navigate")
-        && crate::browsers::wants_browser(words);
+        && all_tools.iter().any(|tool| tool.name == "mcp__stealth__navigate");
     let mut by_name: HashMap<String, ToolDef> = HashMap::new();
 
     // Patch 0016: drop built-in `message_agent` whenever any MCP `message_agent` is offered.
@@ -332,17 +331,9 @@ pub(super) fn resolve_for_turn(
         direct_names.extend(by_name.keys().cloned());
     } else {
         for name in by_name.keys() {
-            let browsing_direct = browsing
-                && matches!(
-                    name.as_str(),
-                    "mcp__stealth__execute_script"
-                        | "mcp__stealth__take_screenshot"
-                        | "mcp__stealth__press_key"
-                        | "mcp__stealth__scroll_page"
-                );
-            if (!browsing_direct && is_deferred(name, &profile.defer_rules))
-                || (browsing && !crate::tool_diet::direct_while_browsing(name))
-            {
+            let deferred = is_deferred(name, &profile.defer_rules);
+            let direct = if browsing { crate::tool_diet::direct_while_browsing(name, !deferred) } else { !deferred };
+            if !direct {
                 deferred_names.insert(name.clone());
             } else {
                 direct_names.push(name.clone());

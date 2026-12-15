@@ -127,6 +127,7 @@ impl RunUsage {
 /// What the hub knows of a run it follows (a room's turn, rooms.rs; a background task, jobs.rs).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RunProgress {
+    pub used_browser: bool,
     /// Its tool steps so far (`SubscriptionState::tool_steps`).
     pub tool_steps: u32,
     /// The brake stopped it.
@@ -877,6 +878,9 @@ pub struct SubscriptionState {
     pub token_limit: Option<i64>,
     /// A background task's run (jobs.rs): the euros it may take at its prices (task_cost.rs), checked the same way.
     pub cost_limit: Option<(crate::task_cost::Prices, f64)>,
+    browser_budget: Option<f64>,
+    browser_failures: u32,
+    unchanged_reads: u32,
     pub capped: bool,
     /// The reply's `MEDIA:` lines, out of what the apps get (media.rs).
     pub media: crate::media::MediaFilter,
@@ -973,6 +977,9 @@ impl Default for SubscriptionState {
             interrupted_estimate: RunUsage::default(),
             token_limit: None,
             cost_limit: None,
+            browser_budget: None,
+            browser_failures: 0,
+            unchanged_reads: 0,
             capped: false,
             media: Default::default(),
             acted: false,
@@ -1319,7 +1326,7 @@ impl RunHub {
         let inner = lock(&self.inner);
         inner.subs.get(&(agent.to_string(), run_id.to_string())).map(|sub| {
             let st = lock(&sub.state);
-            RunProgress { tool_steps: st.tool_steps, braked: st.braked, usage: st.usage, capped: st.capped }
+            RunProgress { used_browser: st.used_browser, tool_steps: st.tool_steps, braked: st.braked, usage: st.usage, capped: st.capped }
         })
     }
 
@@ -1343,10 +1350,12 @@ impl RunHub {
 
     /// A background task's run may take `euros` at `prices` (its calls' fresh input, cache reads and output, as the
     /// month's credit counts them): stopped by the hub before a model call that would pass them (`cap`).
-    pub fn limit_cost(&self, agent: &str, run_id: &str, prices: crate::task_cost::Prices, euros: f64) {
+    pub fn limit_cost(&self, agent: &str, run_id: &str, prices: crate::task_cost::Prices, euros: f64, browser_budget: Option<f64>) {
         let inner = lock(&self.inner);
         if let Some(sub) = inner.subs.get(&(agent.to_string(), run_id.to_string())) {
-            lock(&sub.state).cost_limit = Some((prices, euros));
+            let mut st = lock(&sub.state);
+            st.cost_limit = Some((prices, euros));
+            st.browser_budget = browser_budget;
         }
     }
 
@@ -2427,6 +2436,7 @@ impl RunHub {
             st.last_tool = crate::loop_brake::bare(&tool).to_string();
             st.last_tool_at = crate::py::time_time();
             st.last_wrapped = if st.last_tool == "tool_call" { wrapped_names(&event.data) } else { Vec::new() };
+            st.used_browser |= browser_tool(&tool) || st.last_wrapped.iter().any(|name| browser_tool(name));
             self.cap(sub, &mut st);
             self.brake(sub, &mut st, &event);
             // a use of a feature to discover (feature_tips.rs: a podcast made, the Carnet filled…)
@@ -2439,16 +2449,14 @@ impl RunHub {
                     .await;
                 });
             }
-        } else if kind == "tool.completed" {
+        } else if kind == "tool.completed" || (kind == "tool.failed" && st.background
+            && (browser_tool(&crate::loop_brake::event_tool(&event.data)) || st.last_wrapped.iter().any(|name| browser_tool(name)))) {
             // a call that failed: the identical call right after is a retry, not « the same call again »; the same
             // tool failing again and again stops the turn (`same_failure`)
             self.brake_failure(sub, &mut st, &event);
         }
         if kind == "tool.started" {
             let tool = event.data.get("tool").or_else(|| event.data.get("name")).and_then(Value::as_str).unwrap_or("");
-            if browser_tool(tool) {
-                st.used_browser = true;
-            }
             let preview = event.data.get("preview").and_then(Value::as_str).unwrap_or("");
             if page_read(tool, preview) || wrapped_names(&event.data).iter().any(|w| page_read(w, "")) {
                 self.mark_read(&sub.agent.name, &mut st);
@@ -2635,7 +2643,10 @@ impl RunHub {
         usage.output += st.interrupted_estimate.output;
         usage.last_input = usage.last_input.max(st.interrupted_estimate.last_input);
         let past_tokens = st.token_limit.is_some_and(|limit| usage.after_next_call() >= limit);
-        let past_cost = st.cost_limit.is_some_and(|(p, euros)| p.of_usage(&usage) + p.next_call(&usage) >= euros);
+        let past_cost = st.cost_limit.is_some_and(|(p, euros)| {
+            let limit = if st.background && st.used_browser { euros.min(st.browser_budget.unwrap_or(euros)) } else { euros };
+            p.of_usage(&usage) + p.next_call(&usage) >= limit
+        });
         if st.capped || st.finished || !(past_tokens || past_cost) {
             return;
         }
@@ -2670,9 +2681,29 @@ impl RunHub {
     /// run (loop_brake.rs `same_failure`: 20/11, a Live call's web search retried 50 times until Hermes' own guard).
     fn brake_failure(&self, sub: &RunSubscription, st: &mut SubscriptionState, event: &SSEEvent) {
         let tool = crate::loop_brake::event_tool(&event.data);
-        let failed = crate::loop_brake::completed_with_error(&event.data);
+        let browser = browser_tool(&tool)
+            || (tool == "tool_call" && st.last_wrapped.iter().any(|name| browser_tool(name)));
+        let preview = event.data.get("preview").and_then(Value::as_str).unwrap_or_default();
+        let guidance = browser && crate::browser_mcp::browser_guidance(preview);
+        let failed = !guidance && (event.r#type == "tool.failed" || crate::loop_brake::completed_with_error(&event.data));
         let settings = self.config.as_ref().map(|c| c.get().brake.clone()).unwrap_or_default();
         let limits = Self::turn_limits(st, &settings, browser_tool(&tool));
+        let planning = tool == "todo_list" || (tool == "tool_call" && st.last_wrapped.as_slice() == ["todo_list"]);
+        if settings.enabled && st.background && !planning && !st.braked && !st.finished && st.delegating == 0 && st.subagents == 0 {
+            // The proxy softens MCP errors to keep the server available. A suggestion to
+            // use the vault, payment flow or a different control is not a failed gesture.
+            let error = failed || preview.starts_with("Not done in time:");
+            st.browser_failures = if browser && error { st.browser_failures + 1 } else { 0 };
+            st.unchanged_reads = if browser && !error && !guidance && event.data.get("unchanged_page") == Some(&Value::Bool(true)) {
+                st.unchanged_reads + 1
+            } else { 0 };
+            // Three failed gestures, or three consecutive identical page reads.
+            if st.browser_failures >= 3 || st.unchanged_reads >= 2 {
+                let over = if st.unchanged_reads >= 2 { crate::loop_brake::Over::PageReads } else { crate::loop_brake::Over::Browser };
+                self.stop_looping(sub, st, over, false, &settings);
+                return;
+            }
+        }
         // a network error is no broken tool (27/11: a Wi-Fi cut of a few seconds stopped a turn): counted apart
         // (never for the tools whose failure is work output, nor the browser: a slow page is no Internet cut)
         let over = if failed
@@ -6411,6 +6442,105 @@ mod tests {
         seen.push(("mcp_bipagents_pay_pay_with_card", "person's real payment", turn(crate::card_pay::PAY), "run_chat"));
         let wrong: Vec<_> = seen.iter().filter(|(_, _, got, want)| got != want).collect();
         assert!(wrong.is_empty(), "runs_calling(vie, pay tool) picked the wrong run: {wrong:?}");
+    }
+
+    #[tokio::test]
+    async fn repeated_closed_browser_reads_stop_a_task_even_through_tool_call() {
+        let hub = RunHub::new(HermesClient::new(reqwest::Client::new()), None, 7200, None);
+        let agent = AgentConfig { name: "daily".into(), ..Default::default() };
+        let read = "mcp__stealth__get_page_content";
+        let closed = crate::agent_runtime::tools::ClosedTools::from_model_options(Some(&json!({
+            "closed_tools": ["mcp__stealth__*"]
+        })));
+        let refusal = closed.refusal_for(read).unwrap();
+        for (tool, args) in [(read, json!({})), ("tool_call", json!({"name":read,"arguments":{}}))] {
+            let sub = Arc::new(RunSubscription::new(agent.clone(), tool));
+            lock(&hub.inner).subs.insert(sub.key(), sub.clone());
+            lock(&sub.state).background = true;
+            for id in 1..=3 {
+                // The Rust runtime emits the start before checking closed_tools, then finish_tool emits a failure.
+                hub.dispatch(&sub, review2_event("tool.started", json!({
+                    "tool":tool, "tool_call_id":id.to_string(), "preview":args.to_string()
+                })));
+                assert!(!lock(&sub.state).braked);
+                hub.dispatch(&sub, review2_event("tool.failed", json!({
+                    "tool":tool, "tool_call_id":id.to_string(), "is_error":true, "error":refusal, "preview":refusal
+                })));
+                assert_eq!(lock(&sub.state).braked, id == 3, "{tool}, refusal {id}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn review132_hermes_rendered_guidance_is_not_a_failure() {
+        use crate::browser_mcp::{FIELD_NOT_LIST, LIST_NOT_FOUND, NOT_A_LIST};
+        let hub = RunHub::new(HermesClient::new(reqwest::Client::new()), None, 7200, None);
+        let agent = AgentConfig { name: "daily".into(), ..Default::default() };
+        let sub = Arc::new(RunSubscription::new(agent, "hermes"));
+        lock(&hub.inner).subs.insert(sub.key(), sub.clone());
+        lock(&sub.state).background = true;
+        for (i, hint) in [NOT_A_LIST, FIELD_NOT_LIST, LIST_NOT_FOUND].into_iter().enumerate() {
+            let tool = "mcp__stealth__select_option";
+            hub.dispatch(&sub, review2_event("tool.started", json!({"tool":tool, "preview":i.to_string()})));
+            let rendered = format!("{{\"result\": {}}}", serde_json::to_string(hint).unwrap());
+            let rendered: String = rendered.chars().take(400).collect();
+            hub.dispatch(&sub, review2_event("tool.completed", json!({"tool":tool, "preview":rendered})));
+        }
+        let st = lock(&sub.state);
+        assert!(!st.braked, "REVIEW132: Hermes-rendered routing advice stopped the task (failures={})", st.browser_failures);
+    }
+
+    #[tokio::test]
+    async fn browser_guidance_never_counts_as_an_error_or_a_repeated_read() {
+        use crate::browser_mcp::{BUSY_HAND, CARD_REFUSED, FIELD_NOT_LIST, LIST_NOT_FOUND, NOT_A_LIST, PASSWORD_REFUSED};
+        let hub = RunHub::new(HermesClient::new(reqwest::Client::new()), None, 7200, None);
+        let agent = AgentConfig { name: "daily".into(), ..Default::default() };
+        let sub = Arc::new(RunSubscription::new(agent, "advice"));
+        lock(&hub.inner).subs.insert(sub.key(), sub.clone());
+        lock(&sub.state).background = true;
+        for (i, hint) in [NOT_A_LIST, FIELD_NOT_LIST, LIST_NOT_FOUND, CARD_REFUSED, PASSWORD_REFUSED,
+                          BUSY_HAND, BUSY_HAND, BUSY_HAND].into_iter().enumerate() {
+            let tool = "mcp__stealth__select_option";
+            hub.dispatch(&sub, review2_event("tool.started", json!({"tool":tool, "preview":i.to_string()})));
+            hub.dispatch(&sub, review2_event("tool.completed", json!({
+                "tool":tool, "error":true, "preview":hint, "unchanged_page":i > 5
+            })));
+            let st = lock(&sub.state);
+            assert!(!st.braked && st.browser_failures == 0 && st.unchanged_reads == 0, "{hint}");
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_tasks_stop_on_failures_or_stagnation_but_not_progress() {
+        let hub = RunHub::new(HermesClient::new(reqwest::Client::new()), None, 7200, None);
+        let agent = AgentConfig { name: "daily".into(), ..Default::default() };
+        for mode in ["failed", "softened", "same", "moving", "chat", "budget"] {
+            let sub = Arc::new(RunSubscription::new(agent.clone(), mode));
+            lock(&hub.inner).subs.insert(sub.key(), sub.clone());
+            lock(&sub.state).background = mode != "chat";
+            let event = |kind, same| SSEEvent::new(kind, json!({"tool":"mcp__stealth__get_page_links",
+                "unchanged_page":same,"preview":if mode == "softened" { "Not done in time: page unavailable." } else { "same first 400 characters" }}).as_object().cloned().unwrap(), "{}");
+            if mode == "budget" {
+                let prices = crate::task_cost::Prices { input: 1.0, cached: 0.1, output: 1.0 };
+                hub.limit_cost("daily", mode, prices, 1.0, Some(crate::config::JobsConfig::default().browser_limit_eur));
+                lock(&sub.state).usage = Some(RunUsage { input: 55_000, last_input: 55_000, ..Default::default() });
+                hub.dispatch(&sub, event("tool.started", false));
+                assert!(lock(&sub.state).capped);
+                continue;
+            }
+            for i in 0..3 {
+                assert!(!lock(&sub.state).braked);
+                hub.dispatch(&sub, event("tool.started", false));
+                let kind = if mode == "failed" { "tool.failed" } else { "tool.completed" };
+                hub.dispatch(&sub, event(kind, i > 0 && matches!(mode, "same" | "chat")));
+                if i < 2 && mode == "same" {
+                    for kind in ["tool.started", "tool.completed"] {
+                        hub.dispatch(&sub, review2_event(kind, json!({"tool":"todo_list"})));
+                    }
+                }
+            }
+            assert_eq!(lock(&sub.state).braked, matches!(mode, "failed" | "softened" | "same"), "{mode}");
+        }
     }
 
     #[tokio::test]

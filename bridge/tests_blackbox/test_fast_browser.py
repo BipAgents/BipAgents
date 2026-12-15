@@ -69,7 +69,7 @@ def test_on_gives_their_agents_the_browser_and_off_puts_their_hermes_back(bridge
     # the browser's main tools in view, not behind Hermes' tool search (only: their tools section had none)
     defer = yaml.safe_load(text)["tools"]["tool_search"]["defer"]
     assert set(defer) == {"!mcp__stealth__" + name for name in (
-        "navigate", "get_page_content", "click_element", "type_text", "select_option", "take_screenshot"
+        "navigate", "get_page_content", "get_page_links", "click_element", "type_text", "select_option", "take_screenshot"
     )}
     assert "tools:\n  # mine\n  order_first: []\n  tool_search:\n" in text, text
     assert "visible-browser" in (vie / "skills" / "visible-browser" / "SKILL.md").read_text()
