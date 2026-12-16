@@ -55,6 +55,11 @@ class MockOpenAI:
                     return
 
                 spec = parent._handler(body)
+                if "http_status" in spec:
+                    self.send_response(spec["http_status"])
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 if body.get("stream"):
                     chunks = []
                     if spec.get("tool_calls"):
@@ -711,5 +716,43 @@ def test_a_named_task_costs_one_call_even_when_its_title_is_taken(bridges, taken
             else:
                 assert name == (title if not taken else title + " (2)")
             assert conn.execute("SELECT count(*) FROM sessions WHERE title_source='user'").fetchone()[0] == taken
+    finally:
+        model.stop()
+
+
+@pytest.mark.parametrize("failures, state, billed", [(1, "done", 1), (3, "failed", 0)])
+def test_model_retries_do_not_restart_or_double_charge_a_task(bridges, failures, state, billed):
+    import sqlite3
+    from test_jobs import started, view
+
+    attempts = []
+
+    def answer(body):
+        if "<!--bip:task-rules" not in json.dumps(body["messages"]):
+            # Keep the separate hand-back on its template so it adds no usage to this task.
+            return {"http_status": 400}
+        attempts.append(body)
+        if len(attempts) <= failures:
+            return {"http_status": 503}
+        return {"content": "The train leaves at eight."}
+
+    model = MockOpenAI(answer).start()
+    try:
+        bridge = _setup_rust_bridge(bridges, model.url)
+        assert bridge.get("/v1/threads/main", params={"agent": "wellness"}, headers=AUTH).is_success
+        job = started(bridge, {"title": "Train times", "instructions": "Compare the morning trains."})
+        assert wait_until(lambda: view(bridge, job["id"])["state"] == state, timeout=30), bridge.log_tail()
+        saved = view(bridge, job["id"])
+        assert saved["runs"] == 1 and len(attempts) == failures + billed
+        assert all(request == attempts[0] for request in attempts)
+        assert saved["tokens"] == {"input": 100 * billed, "output": 10 * billed, "cached": 0}
+        prices = saved["prices"]
+        assert saved["eur"] == pytest.approx((100 * prices["input"] + 10 * prices["output"]) * billed / 1e6,
+                                             abs=0.0000005)
+        db = Path(bridge.config["hermes"]["home"]) / "profiles" / "wellness" / "state.db"
+        with sqlite3.connect(db) as conn:
+            row = conn.execute("SELECT api_call_count,input_tokens,output_tokens FROM sessions WHERE id=?",
+                               (job["session_id"],)).fetchone()
+            assert row == (billed, 100 * billed, 10 * billed)
     finally:
         model.stop()
