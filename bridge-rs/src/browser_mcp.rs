@@ -7674,6 +7674,10 @@ impl Proxy {
     // A replacement document cannot lose the lock. The payment tools use a
     // separate, approved CDP path. An answer only retires the previous lock.
     fn checkout_locked(&self, state: &Value) -> bool {
+        self.checkout_pending(state, false)
+    }
+
+    fn checkout_pending(&self, state: &Value, leaving: bool) -> bool {
         let mut locked = self.current_tab.checkout_generation.lock().unwrap_or_else(|e| e.into_inner());
         if locked.is_none() && state["checkout"] != true {
             return false;
@@ -7681,8 +7685,14 @@ impl Proxy {
         let answer = self.config.get("busy").and_then(Value::as_str)
             .and_then(|b| std::fs::read_to_string(Path::new(b).with_file_name(crate::handover::ANSWER_FILE)).ok())
             .filter(|s| s.len() == 32);
-        if answer.is_some() && answer != *locked {
+        if locked.is_some() && answer.is_some() && answer != *locked {
+            // Reading the same checkout must not consume the person's answer.
+            // Keep its controls protected, but allow leaving after the decision.
+            if !leaving && state["checkout"] == true {
+                return true;
+            }
             *locked = None;
+            return false;
         }
         if state["checkout"] == true {
             *locked = Some(answer.unwrap_or_default());
@@ -7714,7 +7724,7 @@ impl Proxy {
         match state {
             Some(s) if s["screen"].is_array() => {
                 if tool == "navigate" {
-                    if self.checkout_locked(&s) {
+                    if self.checkout_pending(&s, true) {
                         return Some(refused(CHECKOUT_LOCKED));
                     }
                     *self.current_tab.screen.lock().unwrap_or_else(|e| e.into_inner()) = None;

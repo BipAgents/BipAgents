@@ -277,6 +277,11 @@ def test_a_script_never_writes_reads_or_sends_a_cards_details(browser):
     # a change to how the page's own code works: refused on every page
     said = browser.tool("execute_script", script="String.prototype.match = function () { return null; }; 'ok'")
     assert said.startswith(SCRIPT_TAMPERS_REFUSED), said
+    # The checkout appeared. Even navigation waits for a new answer, and
+    # rereading the checkout after that answer must not trap the person.
+    assert "read-only" in browser.tool("navigate", url=browser.url)
+    (browser.dir / "checkout.answered").write_text("a" * 32)
+    browser.tool("get_page_content")
     # timers and listeners are refused where the page has card fields, even doing nothing
     browser.fresh()
     said = browser.tool("execute_script", script="setTimeout(() => {}, 10); document.addEventListener('input', () => {})")
