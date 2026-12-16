@@ -130,6 +130,7 @@ async fn disconnect_before_response_recovers() {
 async fn permanent_errors_are_final_even_behind_a_rate_limit() {
     for reply in [
         "HTTP/1.1 200 OK\r\n\r\ndata: {\"error\":{\"code\":\"insufficient_quota\"}}\n\n",
+        "HTTP/1.1 429 Limit\r\n\r\n{\"error\":{\"code\":\"credit_limit_exceeded\"}}",
         "HTTP/1.1 400 Invalid\r\n\r\nbad message",
         "HTTP/1.1 429 Limit\r\n\r\n{\"error\":{\"code\":\"insufficient_quota\"}}",
         "HTTP/1.1 503 Busy\r\n\r\n{\"error\":{\"message\":\"Insufficient credits\"}}",

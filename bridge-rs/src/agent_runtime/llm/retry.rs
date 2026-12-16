@@ -42,6 +42,10 @@ fn permanent(body: &str) -> bool {
         "insufficient balance",
         "insufficient funds",
         "credit balance is too low",
+        "credit limit exceeded",
+        "not enough credit",
+        "payment required",
+        "no credits left",
         "out of credit",
         "credits exhausted",
         "credit exhausted",
@@ -111,22 +115,30 @@ async fn attempt(request: RequestBuilder, provider: &str, stream: bool, deadline
     let value = serde_json::from_slice::<Value>(&bytes)
         .map_err(|error| Failure { message: format!("{provider} JSON decode failed: {error}"), delay: None })?;
     if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
-        return Err(Failure { message: format!("{provider} error: {error}"), delay: None });
+        let snippet: String = error.to_string().chars().take(500).collect();
+        return Err(Failure { message: format!("{provider} error: {snippet}"), delay: None });
     }
     Ok(Reply::Json(value))
 }
 
-async fn interrupted(handle: Option<&StreamInterruptHandle>, allow_steer: bool) -> Reply {
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Initial,
+    Backoff,
+    Retry,
+}
+
+async fn interrupted(handle: Option<&StreamInterruptHandle>, phase: Phase) -> Reply {
     let Some(h) = handle else { return std::future::pending().await };
     loop {
         // Register before checking so a concurrent Stop cannot be lost.
         let notified = h.wake.notified();
         let reason = (h.check)();
-        if reason == StreamInterrupt::Cancelled || (allow_steer && reason == StreamInterrupt::UserSteer) {
+        if reason == StreamInterrupt::Cancelled || (phase != Phase::Initial && reason == StreamInterrupt::UserSteer) {
             return Reply::Finished(LlmResponse {
                 interrupted_by_cancel: reason == StreamInterrupt::Cancelled,
                 interrupted_by_steer: reason == StreamInterrupt::UserSteer,
-                interrupted_before_response: true,
+                interrupted_during_backoff: phase == Phase::Backoff,
                 ..Default::default()
             });
         }
@@ -175,7 +187,7 @@ impl<'a> Call<'a> {
             let until = deadline.min(Instant::now() + ATTEMPT);
             let failure = tokio::select! {
                 biased;
-                stop = interrupted(interrupt, n > 0) => return Ok(stop),
+                stop = interrupted(interrupt, if n == 0 { Phase::Initial } else { Phase::Retry }) => return Ok(stop),
                 result = timeout_at(until, attempt(request, provider, opts.stream, until)) => match result {
                     Ok(Ok(reply)) => return Ok(reply),
                     Ok(Err(failure)) => failure,
@@ -190,7 +202,7 @@ impl<'a> Call<'a> {
             }
             tokio::select! {
                 biased;
-                stop = interrupted(interrupt, true) => return Ok(stop),
+                stop = interrupted(interrupt, Phase::Backoff) => return Ok(stop),
                 _ = sleep(delay) => {}
             }
             if Instant::now() >= deadline {

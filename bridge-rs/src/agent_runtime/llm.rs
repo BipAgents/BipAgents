@@ -112,7 +112,8 @@ pub struct LlmResponse {
     pub call_markup_only: bool,
     pub interrupted_by_steer: bool,
     pub interrupted_by_cancel: bool,
-    pub(super) interrupted_before_response: bool,
+    // A cancelled in-flight call keeps its usage event. A pause between attempts has no call to record.
+    pub(super) interrupted_during_backoff: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -660,7 +661,7 @@ where
                 call_markup_only: false,
                 interrupted_by_steer: false,
                 interrupted_by_cancel: false,
-                interrupted_before_response: false,
+                interrupted_during_backoff: false,
             });
         }
     };
@@ -748,7 +749,7 @@ where
         call_markup_only: false,
         interrupted_by_steer,
         interrupted_by_cancel,
-        interrupted_before_response: false,
+        interrupted_during_backoff: false,
     })
 }
 
@@ -922,7 +923,7 @@ where
                 call_markup_only: false,
                 interrupted_by_steer: false,
                 interrupted_by_cancel: false,
-                interrupted_before_response: false,
+                interrupted_during_backoff: false,
             });
         }
     };
@@ -1031,7 +1032,7 @@ where
         call_markup_only: false,
         interrupted_by_steer,
         interrupted_by_cancel,
-        interrupted_before_response: false,
+        interrupted_during_backoff: false,
     })
 }
 
@@ -1208,7 +1209,7 @@ where
                 call_markup_only,
                 interrupted_by_steer: false,
                 interrupted_by_cancel: false,
-                interrupted_before_response: false,
+                interrupted_during_backoff: false,
             });
         }
     };
@@ -1430,7 +1431,7 @@ where
         call_markup_only,
         interrupted_by_steer,
         interrupted_by_cancel,
-        interrupted_before_response: false,
+        interrupted_during_backoff: false,
     })
 }
 
@@ -1469,7 +1470,7 @@ where
         stream_interrupt,
     };
     let mut finished = |resp: &LlmResponse| {
-        if !resp.interrupted_before_response {
+        if !resp.interrupted_during_backoff {
             on_usage(&resp.usage);
         }
         resp.interrupted_by_cancel || resp.interrupted_by_steer || resp.content_filtered
