@@ -1587,9 +1587,17 @@ impl Jobs {
         if crate::agent_runtime::is_enabled(Some(&config), &agent.name) {
             let options = turn.options.get_or_insert_with(|| json!({}));
             options["bip_task"] = json!(true);
-            // Only lower the automatic task override, never the person's configured reasoning.
-            if options.get("reasoning").is_some() {
-                options["browser_reasoning"] = json!({"enabled":true, "effort":crate::agents_admin::GLM_THINKING});
+            let auto = crate::agents_admin::auto_thinking(&config, &agent);
+            if let Some(level) = crate::turn_thinking::browser_reasoning(&agent.name, auto) {
+                if crate::turn_thinking::browser_request(text) || crate::turn_thinking::paused(&agent.name) {
+                    options["reasoning"] = level.clone();
+                } else if auto.is_some_and(|a| a.floor) {
+                    options["reasoning"] = crate::turn_thinking::options(false, true)["reasoning"].clone();
+                }
+                options["browser_reasoning"] = level;
+            } else {
+                // A configured level takes precedence over the generic task default.
+                options.as_object_mut().unwrap().remove("reasoning");
             }
         }
         turn.busy_wait = 0.0; // its own conversation: a route never waits here

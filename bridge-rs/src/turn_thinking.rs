@@ -7,7 +7,7 @@
 //!
 //! Only for an agent whose level the person never chose (agents_admin::chosen_thinking): a chosen level stays the
 //! level of every turn, as before. The level of a thinking turn is Hermes' default (« medium »); a turn without is
-//! thinking off. GLM through EUrouter stays on its floor « low » for every turn (agents_admin::keeps_thinking_on:
+//! thinking off. Outside navigation GLM through EUrouter stays on its floor « low » (agents_admin::keeps_thinking_on:
 //! « none » makes it answer nothing; the bench: « medium » doubled its time on calculations for no better result, and
 //! a plan with numbers took 40-65 s of checks). Sent as the run's `model_options` (Hermes
 //! `_request_reasoning_config`).
@@ -30,6 +30,9 @@ use crate::config::{AgentConfig, Config};
 
 /// After a thinking turn that ended without an answer, the agent's next turns answer without thinking this long.
 pub const NO_REPLY_PAUSE: Duration = Duration::from_secs(30 * 60);
+
+/// Rollback switch for the GLM navigation experiment. The non-browser floor stays low.
+pub const GLM_HIGH_NAVIGATION: bool = true;
 
 /// The level of a thinking turn (Hermes' own default for a custom server).
 pub const THINKING_TURN: &str = crate::agents_admin::DEFAULT_THINKING;
@@ -102,6 +105,7 @@ const THINKING_RUNS_MAX: usize = 256;
 /// Run `run_id` was started as a thinking turn (threads/send.rs, msg_queue.rs).
 pub fn thinking_run(run_id: &str) {
     let mut runs = THINKING_RUNS.lock().unwrap_or_else(|e| e.into_inner());
+    if runs.iter().any(|id| id == run_id) { return; }
     if runs.len() >= THINKING_RUNS_MAX {
         runs.remove(0);
     }
@@ -156,6 +160,26 @@ pub fn decide(agent: &str, words: &str, phone: Option<bool>) -> bool {
     !paused(agent) && phone.unwrap_or_else(|| needs_thinking(words))
 }
 
+/// Explicit navigation, or a request to find/book an offer before any URL is known.
+/// Do not count boilerplate appended to background instructions.
+pub(crate) fn browser_request(words: &str) -> bool {
+    static OFFER: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"(?i)\b(?:trouve|cherche|reserve|réserve|achète|find|search|book|buy|suche|buche|busca|reserva|cerca|prenota|zoek|boek)\b.{0,90}\b(?:bus|train|vol|flight|ticket|billet|hôtel|hotel|room|chambre|logement|zimmer|flug|vuelo|habitacion|camera|kamer|trajet)\b"
+    ).unwrap());
+    let request = words.split("<!--bip:").next().unwrap_or_default();
+    crate::browsers::wants_browser(request) || OFFER.is_match(request)
+}
+
+/// Absent when the person chose a level. The runtime latches this override on the
+/// first browser step, independently of catalogue size and intermediate tools.
+pub(crate) fn browser_reasoning(agent: &str, auto: Option<crate::agents_admin::AutoThinking>) -> Option<Value> {
+    let floor = auto?.floor;
+    if (floor && !GLM_HIGH_NAVIGATION) || paused(agent) {
+        return Some(options(false, floor)["reasoning"].clone());
+    }
+    Some(json!({"enabled":true, "effort":"high"}))
+}
+
 /// The run's `model_options` for a turn of `agent` whose person wrote `words` (`phone`: the phone's decision), or
 /// None: the agent's own level (the person chose one, or its model is not one the bridge sets: an agent set up by
 /// hand, a provider of its own).
@@ -163,19 +187,61 @@ pub fn turn_options(config: &Config, agent: &AgentConfig, words: &str, phone: Op
     let auto = crate::agents_admin::auto_thinking(config, agent)?;
     let think = decide(&agent.name, words, phone);
     tracing::debug!(agent = %agent.name, think, "turn thinking");
-    Some(options(think, auto.floor))
+    let mut result = options(think, auto.floor);
+    if phone.is_none() {
+        if let Some(level) = browser_reasoning(&agent.name, Some(auto)) {
+            if browser_request(words) {
+                result["reasoning"] = level.clone();
+            }
+            if crate::agent_runtime::is_enabled(Some(config), &agent.name) {
+                result["browser_reasoning"] = level;
+            }
+        }
+    }
+    Some(result)
 }
 
 /// Whether a run's `model_options` asked for thinking above GLM's floor (a thinking turn of [`options`]).
 pub fn thought(options: Option<&Value>) -> bool {
     options
         .and_then(|o| o.get("reasoning"))
-        .is_some_and(|r| r.get("enabled") != Some(&json!(false)) && r.get("effort") == Some(&json!(THINKING_TURN)))
+        .is_some_and(|r| r.get("enabled") != Some(&json!(false)) && matches!(r["effort"].as_str(), Some(THINKING_TURN | "high")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navigation_uses_high_and_simple_chat_stays_off() {
+        let data = crate::agents_admin::pyyaml::load("model:\n  provider: custom\n  default: deepseek-v4.1-flash-1214\n  base_url: https://example.test/v1\n").unwrap();
+        let auto = crate::agents_admin::auto_thinking_of(&data, None).unwrap();
+        assert!(!auto.floor);
+        assert!(browser_request("Trouve-moi un bus Grenoble–Lyon demain"));
+        assert!(browser_request("Open the browser"));
+        assert!(!browser_request("Merci <!--bip:task-rules use the browser -->"));
+        assert_eq!(options(decide("simple", "Bonjour", None), auto.floor)["reasoning"]["enabled"], false);
+        assert_eq!(browser_reasoning("travel", Some(auto)).unwrap()["effort"], "high");
+        assert!(thought(Some(&json!({"reasoning":{"effort":"high"}}))));
+    }
+
+    #[test]
+    fn navigation_preserves_the_floor_and_explicit_levels() {
+        let glm = Some(crate::agents_admin::AutoThinking { floor: true });
+        assert_eq!(browser_reasoning("glm", glm).unwrap()["effort"], if GLM_HIGH_NAVIGATION { "high" } else { "low" });
+        record_no_reply("glm-paused");
+        assert_eq!(browser_reasoning("glm-paused", glm).unwrap()["effort"], "low");
+        assert_eq!(options(false, true)["reasoning"]["effort"], "low");
+        assert_eq!(browser_reasoning("chosen", None), None);
+    }
+
+    #[test]
+    fn empty_navigation_turn_pauses_high_reasoning() {
+        thinking_run("unanswered-nav");
+        run_ended("nav-empty", "unanswered-nav", false);
+        let auto = crate::agents_admin::AutoThinking {floor:false};
+        assert_eq!(browser_reasoning("nav-empty", Some(auto)).unwrap()["enabled"], false);
+    }
 
     #[test]
     fn calculations_plans_and_comparisons_think() {

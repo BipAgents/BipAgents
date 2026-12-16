@@ -1749,6 +1749,7 @@ impl RustAgentRuntime {
         let initial_browser = !guest_turn && !routine && navigation::starts_browsing(&display_user_text, &history);
         let small = allow_small && initial_browser;
         let mut may_switch = allow_small && !small;
+        let mut browsing = initial_browser || (!guest_turn && !routine && crate::turn_thinking::browser_request(&display_user_text));
         let mut toolset = tools::resolve_for_turn(
             &profile, all_tools, guest_allow.as_ref(), &history_called_tools, small,
         );
@@ -1943,11 +1944,15 @@ impl RustAgentRuntime {
                 }).collect();
                 toolset = tools::resolve_for_turn(&profile, defs, guest_allow.as_ref(), &history_called_tools, true);
             }
-            let reasoning = if browser_step && llm::is_glm_model(&profile.model.model) {
-                model_options.as_ref().and_then(|o| o.get("browser_reasoning")).or(base_reasoning.as_ref())
-            } else {
-                base_reasoning.as_ref()
-            };
+            let reasoning = navigation::step_reasoning(
+                &mut browsing, browser_step, model_options.as_ref(), base_reasoning.as_ref(),
+            );
+            if browsing && reasoning.is_some_and(|r| r["effort"] == "high")
+                && model_options.as_ref().is_some_and(|o| o["browser_reasoning"]["effort"] == "high")
+            {
+                let run = handle.state.lock().unwrap_or_else(|e| e.into_inner()).run_id.clone();
+                crate::turn_thinking::thinking_run(&run);
+            }
             let h_delta = handle.clone();
             let tracker_step = usage_tracker.clone();
             let model_step = profile.model.model.clone();

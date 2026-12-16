@@ -56,10 +56,28 @@ pub(super) fn browser_step(current: &[Value], initial: bool) -> bool {
     initial
 }
 
+pub(super) fn step_reasoning<'a>(
+    browsing: &mut bool, step: bool, options: Option<&'a Value>, base: Option<&'a Value>,
+) -> Option<&'a Value> {
+    *browsing |= step;
+    if *browsing { options.and_then(|o| o.get("browser_reasoning")).or(base) } else { base }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn browser_reasoning_survives_other_tools_until_the_end_of_the_run() {
+        let opts = json!({"browser_reasoning":{"effort":"high"}});
+        let base = json!({"enabled":false});
+        let mut active = false;
+        for (step, expected) in [(false, &base), (true, &opts["browser_reasoning"]), (false, &opts["browser_reasoning"])] {
+            assert_eq!(step_reasoning(&mut active, step, Some(&opts), Some(&base)), Some(expected));
+        }
+        assert_eq!(step_reasoning(&mut active, true, None, Some(&base)), Some(&base));
+    }
 
     #[test]
     fn bookkeeping_only_batches_keep_the_previous_browser_step() {

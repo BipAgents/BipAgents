@@ -1497,7 +1497,7 @@ fn automatic_thinking_is_everyones_default_and_a_choice_back() {
     assert_eq!(shown().as_deref(), Some("xhigh"));
     agents_admin::choose_thinking(&c, &agent, "auto").unwrap();
     assert_eq!(shown().as_deref(), Some("auto"));
-    // GLM through EUrouter: back to its floor « low », still automatic (« low » on every turn, turn_thinking.rs)
+    // GLM through EUrouter: back to its floor « low », still automatic outside navigation (turn_thinking.rs)
     std::fs::write(&path, GLM_EU).unwrap();
     assert_eq!(shown().as_deref(), Some("auto"));
     agents_admin::choose_thinking(&c, &agent, "medium").unwrap();
@@ -2862,5 +2862,37 @@ async fn red_review3_f3_tool_asks_and_phone_allow_block_faces_others_private_too
                 && !bipbridge::reminders::allowed(&config, bad),
             "reminders::allow must refuse `{bad}`"
         );
+    }
+}
+
+#[test]
+fn automatic_navigation_respects_the_model_floor_and_the_persons_choice() {
+    use bipbridge::turn_thinking::{GLM_HIGH_NAVIGATION, turn_options};
+    let dir = tempfile::tempdir().unwrap();
+    let (config, _) = managed_config(dir.path(), "http://127.0.0.1:8642");
+    let agent = hub_agent(&config);
+    let c = config.get();
+    let folder = profiles(dir.path()).join(&agent.name);
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("config.yaml");
+    for model in ["glm-5.3-flash", "deepseek-v4.1-flash-1214"] {
+        std::fs::write(&path, GLM_EU.replace("glm-5.3-flash", model)).unwrap();
+        agents_admin::choose_thinking(&c, &agent, "auto").unwrap();
+        let request = "Trouve-moi un bus Grenoble–Lyon demain";
+        let floor = model.starts_with("glm");
+        let trip = turn_options(&c, &agent, request, None).unwrap();
+        assert_eq!(trip["reasoning"]["effort"], if floor && !GLM_HIGH_NAVIGATION { "low" } else { "high" });
+        let chat = turn_options(&c, &agent, "Bonjour", None).unwrap();
+        assert_eq!(chat["reasoning"]["enabled"], floor);
+        if floor {
+            assert_eq!(chat["reasoning"]["effort"], "low");
+        }
+        let phone = turn_options(&c, &agent, request, Some(false)).unwrap();
+        assert_eq!(phone["reasoning"], chat["reasoning"]);
+        assert!(phone.get("browser_reasoning").is_none());
+        for level in ["low", "medium", "high"] {
+            agents_admin::choose_thinking(&c, &agent, level).unwrap();
+            assert!(turn_options(&c, &agent, request, None).is_none());
+        }
     }
 }

@@ -518,25 +518,28 @@ async fn empty_reply_triggers_changed_retries_and_never_finishes_empty() {
         extra_body: serde_json::Map::new(),
         max_turns: 4,
     };
-    let mut usage_calls = 0usize;
-    let resp = super::llm::chat_with_resilience(
-        &reqwest::Client::new(),
-        &ep,
-        &[json!({"role": "user", "content": "Bonjour"})],
-        &[],
-        &[],
-        None,
-        true,
-        &HashSet::new(),
-        None,
-        |_| {},
-        |_| usage_calls += 1,
-    )
-    .await
-    .unwrap();
+    for reasoning in [None, Some(json!({"enabled":true, "effort":"high"}))] {
+        calls.store(0, Ordering::SeqCst);
+        let mut usage_calls = 0usize;
+        let resp = super::llm::chat_with_resilience(
+            &reqwest::Client::new(),
+            &ep,
+            &[json!({"role": "user", "content": "Bonjour"})],
+            &[],
+            &[],
+            reasoning,
+            true,
+            &HashSet::new(),
+            None,
+            |_| {},
+            |_| usage_calls += 1,
+        )
+        .await
+        .unwrap();
 
-    assert_eq!(resp.content, "Réponse de secours propre.");
-    assert_eq!(usage_calls, 2);
+        assert_eq!(resp.content, "Réponse de secours propre.");
+        assert_eq!(usage_calls, 2);
+    }
 }
 
 #[test]
@@ -6240,6 +6243,10 @@ fn navigation_guidance_keeps_short_actions_inline_and_uses_page_state() {
     assert!(!system.contains("Keep calling tools until:"));
     for rule in [
         "short interactive",
+        "explicit background requests",
+        "room type",
+        "online payment on the selected rate",
+        "including cents",
         "fields",
         "then_click",
         "call with actions",
@@ -6333,6 +6340,10 @@ fn navigation_catalog_keeps_actions_and_search_without_changing_permissions() {
         "clarify",
     ] {
         assert!(visible(name), "{name}");
+    }
+    for reader in ["query_elements", "wait_for_element", "get_element_state", "list_tabs"] {
+        let name = format!("mcp__stealth__{reader}");
+        assert!(web.direct_schemas.iter().any(|tool| tool["function"]["name"] == name), "{name}");
     }
     assert_eq!(web.all_names, full.all_names);
     assert!(!visible("mcp__bipagents__mail_search"));
@@ -6433,7 +6444,7 @@ async fn navigation_cold_catalog_exposes_grouped_fields_and_guardrails() {
     for tool in crate::tool_diet::BROWSER_DIRECT {
         let def = defs.iter().find(|t| t.name == format!("mcp__stealth__{tool}")).unwrap();
         if matches!(tool, "navigate" | "click_element" | "type_text") {
-            assert_eq!(def.input_schema["properties"]["actions"]["type"], "array");
+            assert_eq!(def.input_schema["properties"]["actions"]["type"], json!(["array", "null"]));
         }
         if tool == "navigate" {
             assert_eq!(def.input_schema["properties"]["public_trip"]["type"], "object");
@@ -6465,6 +6476,10 @@ async fn navigation_cold_catalog_exposes_grouped_fields_and_guardrails() {
         web.direct_schemas.len(),
         web.all_names.len()
     );
+    for reader in ["query_elements", "wait_for_element", "get_element_state", "list_tabs"] {
+        let name = format!("mcp__stealth__{reader}");
+        assert!(web.direct_schemas.iter().any(|tool| tool["function"]["name"] == name), "{name}");
+    }
     assert_eq!(web.all_names, full.all_names);
     assert!(size(&web) < size(&full));
 }
