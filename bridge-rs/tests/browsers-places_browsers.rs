@@ -528,6 +528,25 @@ fn existing_browser_policy_is_upgraded_in_place_for_webrtc() {
     assert_eq!(updated["TranslateEnabled"], false);
 }
 
+/// A task still running through an update keeps its browser (the bridge only follows it): its mounted policy file is
+/// brought up to date in place at the start, so it stops leaking WebRTC outside the relay (review 16/12, P1).
+#[tokio::test]
+async fn a_running_tasks_browser_gets_the_webrtc_policy_at_start() {
+    let s = setup();
+    let place = s.tmp.join("browsers").join(browsers::task_browser("budget", "t0000000000a1"));
+    let policy = browsers::downloads_policy(&place);
+    std::fs::create_dir_all(policy.parent().unwrap()).unwrap();
+    std::fs::write(&policy, r#"{"TranslateEnabled":false}"#).unwrap();
+    let mut mounted = std::fs::File::open(&policy).unwrap();
+    let job = json!({"id": "t0000000000a1", "kind": "task", "agent": "budget", "title": "Bus", "prompt": "Trouve un bus.",
+                     "state": "running", "created": 1.0});
+    bipbridge::jobs::save(&s.config, job.as_object().unwrap()).unwrap();
+    bipbridge::jobs::sweep_task_browsers(&s.config).await;
+    assert!(place.is_dir(), "a running task's browser was removed");
+    let updated: Value = serde_json::from_reader(&mut mounted).unwrap();
+    assert_eq!(updated["WebRtcIPHandling"], "disable_non_proxied_udp");
+}
+
 #[test]
 fn refresh_removes_only_the_obsolete_webrtc_switch_from_the_saved_command() {
     let s = setup();

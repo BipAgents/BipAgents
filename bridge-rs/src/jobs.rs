@@ -4024,7 +4024,9 @@ impl Drop for TaskBrowserUnused {
 }
 
 /// At the bridge's start: the task browsers left by a task that is gone, ended, or of an agent no longer here (a
-/// bridge stopped mid-way) removed. A paused task keeps its own.
+/// bridge stopped mid-way) removed. A paused task keeps its own. The ones kept get this bridge's managed policies on
+/// their mounted file (a task still running through an update: Chrome 159 rereads them within ~15 min, so its WebRTC
+/// stops going around the relay without the task's browser being restarted).
 pub async fn sweep_task_browsers(config: &crate::config::Config) {
     let Ok(entries) = std::fs::read_dir(&config.browser.root) else { return };
     let mut stale = Vec::new();
@@ -4037,6 +4039,8 @@ pub async fn sweep_task_browsers(config: &crate::config::Config) {
             && load(config, job).is_some_and(|j| !["done", "failed"].contains(&state_of(&j).as_str()));
         if !alive {
             stale.push((agent.to_string(), job.to_string()));
+        } else if let Err(exc) = crate::browsers::write_downloads_policy(&entry.path()) {
+            tracing::warn!(browser = %name, error = %exc, "task browser's policies not brought up to date");
         }
     }
     for (agent, job) in stale {
