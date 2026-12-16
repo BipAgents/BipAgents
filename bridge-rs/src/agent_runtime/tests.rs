@@ -140,6 +140,29 @@ fn state_db_matches_bridge_schema_and_strips_bip_now() {
 }
 
 #[test]
+fn deepseek_flash_tone_only_adds_a_default_to_the_configured_personality() {
+    use super::prompt::DEEPSEEK_TONE;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "other");
+    let mut profile = load_profile(&cfg, &agent);
+    profile.soul = "Use formal address. No jokes.".into();
+    let mut render = |model: &str| {
+        profile.model.model = model.into();
+        build_prompt(&profile, None, false, &HashSet::new()).system_prompt
+    };
+    let base = render("other");
+    assert!(base.starts_with("Use formal address. No jokes."));
+    assert!(!base.contains(DEEPSEEK_TONE));
+    for model in ["z-ai/glm-5.3-flash", "deepseek/deepseek-r1", "custom/my-deepseek-flash"] {
+        assert!(!render(model).contains(DEEPSEEK_TONE), "{model}");
+    }
+    for model in ["deepseek-flash", "deepseek-v4-flash", "deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash-1214"] {
+        assert_eq!(render(model), format!("{DEEPSEEK_TONE}\n\n{base}"), "{model}");
+    }
+}
+
+#[test]
 fn prompt_cache_stays_byte_identical_across_memory_edits_and_instructions() {
     let tmp = tempfile::tempdir().unwrap();
     let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "glm-5.3-flash");
