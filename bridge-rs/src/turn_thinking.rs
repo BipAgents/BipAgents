@@ -335,10 +335,11 @@ mod tests {
         let spark = "model:\n  provider: custom\n  default: GLM-5.3-Flash-EXL3\n  base_url: http://sparks:8888/v1\n";
         let load = |s: &str| pyyaml::load(s).unwrap();
         assert_eq!(auto_thinking_of(&load(eu), None), Some(AutoThinking { floor: true }));
-        assert_eq!(auto_thinking_of(&load(spark), None), Some(AutoThinking { floor: false }));
+        // The GLM floor applies to the model on every route.
+        assert_eq!(auto_thinking_of(&load(spark), None), Some(AutoThinking { floor: true }));
         // Hermes' template « medium » and GLM's floor are not the person's
         let medium = format!("{spark}agent:\n  reasoning_effort: medium\n");
-        assert_eq!(auto_thinking_of(&load(&medium), None), Some(AutoThinking { floor: false }));
+        assert_eq!(auto_thinking_of(&load(&medium), None), Some(AutoThinking { floor: true }));
         let low = format!("{eu}agent:\n  reasoning_effort: low\n");
         assert_eq!(auto_thinking_of(&load(&low), None), Some(AutoThinking { floor: true }));
         // a chosen level stays every turn's
