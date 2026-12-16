@@ -12031,7 +12031,7 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         assert!(!proxy.checkout_locked(&shop));
         assert!(proxy.checkout_locked(&json!({"checkout":true})));
         assert_eq!(proxy.check_screen(&shop, false), Some(CHECKOUT_LOCKED));
-        std::fs::write(dir.path().join(crate::handover::ANSWER_FILE), py::uuid4_hex()).unwrap();
+        std::fs::write(dir.path().join(crate::handover::ANSWER_FILE), crate::py::uuid4_hex()).unwrap();
         assert_eq!(proxy.check_screen(&shop, false), None);
         assert!(proxy.checkout_locked(&json!({"checkout":true})));
         assert!(proxy.checkout_locked(&shop));
