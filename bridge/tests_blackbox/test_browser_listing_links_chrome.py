@@ -51,3 +51,21 @@ def test_listing_links_never_echo_a_password_field():
         assert "ExamplePassword762" not in answer
     finally:
         browser.close()
+
+
+def test_listing_links_mark_changed_dates_guests_and_nearby_sections():
+    browser = Session()
+    try:
+        (browser.dir / "site" / "results.html").write_text("""
+            <meta charset="utf-8"><main>
+            <a href="/a?check_in=2026-12-22&check_out=2026-12-23&adults=2">Exact</a>
+            <a href="/b?arrival=20261221&departure=20261224&group_adults=1">Other</a>
+            <section><h2>Dates voisines</h2><a href="/c">Suggested</a></section>
+            <a href="/d">Outside</a></main>""")
+        browser.tool("navigate", url=browser.base + "/results.html?checkin=2026-12-22&checkout=2026-12-23&adults=2")
+        rows = browser.tool("get_page_links").splitlines()
+        assert rows[0].startswith("Exact -> ") and rows[3].startswith("Outside -> "), rows
+        assert rows[1].startswith("[Different search: arrival, departure, adults. Exclude] Other")
+        assert rows[2].startswith("[Different search: nearby dates. Exclude] Suggested")
+    finally:
+        browser.close()

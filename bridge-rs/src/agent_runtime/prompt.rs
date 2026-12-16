@@ -382,7 +382,7 @@ pub fn build_prompt(
     if !guest_turn && profile.mcp_servers.iter().any(|s| s.name == crate::tool_diet::BROWSER_SERVER) {
         sections.push(
             "Count a short interactive flow as one action for todo_list and start_task, even with several clicks. \
-             Keep it here. Long work still goes to start_task. \
+             Use start_task first for explicit background requests or long work. Otherwise keep short work here. \
              Use navigate directly and continue in the same tab. Omit tab for a single journey. \
              Compare independent pages in parallel with named tabs. Calls on one tab keep their order. Prefer the site's own links and forms over \
              guessed URLs. Use the state returned by each action before reading again. \
@@ -393,6 +393,7 @@ pub fn build_prompt(
              Fill a visible search form in one actions call. \
              For a whole city choose the city entry to include all stops. \
              Copy the exact selector (including XPath) on the matching offer row. Verify the item, stops, date, time and total in the cart. \
+             Verify room type (a dorm bed is not a room) and online payment on the selected rate. Copy the final total including cents, never add fees twice. \
              If an exact match is unavailable, never substitute another option without permission. A separate fetch cannot see the cart. \
              If asked to stop at payment, stop on the first payment screen. Never click Pay to reveal options. \
              When sign-in is mandatory and unavailable, say in one short sentence that the site requires an account and the person must sign in themselves. Omit the cart recap."

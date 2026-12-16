@@ -248,7 +248,12 @@ static GO_ON: LazyLock<Regex> = LazyLock::new(|| {
 /// 6. else (a short question, a remark): only where this agent's turns in this conversation were slow to say their
 ///    first words lately (`slow_here`: tools, searches); a fast back-and-forth or no measure yet: no.
 pub fn wants_line(words: &str, files: bool, slow_here: Option<bool>) -> bool {
-    if trivial(words, files) {
+    // A parallel line cannot know the main answer. Leave a self-contained
+    // request for a single choice to the conversation, even in a slow thread.
+    static SINGLE_REPLY: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"(?i)\b(?:sans outils?|sans recherche|without (?:any )?tools?|no tools?|ohne (?:tools|werkzeuge)|sin herramientas|senza strumenti|zonder hulpmiddelen|propose(?:-moi)? (?:un|une)|suggest (?:a|one)|come up with (?:a|one))\b"
+    ).unwrap());
+    if trivial(words, files) || !files && SINGLE_REPLY.is_match(words) {
         return false;
     }
     let lower = words.to_lowercase();
@@ -350,9 +355,8 @@ calendar, files or memory): 1 or 2 short sentences saying what you are starting 
 dates, people, criteria). Example: « Je compare les trains Lyon–Paris de samedi matin, en évitant les correspondances. » \
 Say only what you start on now (searching, comparing, reading), never what you will deliver, prepare, send or book \
 (no « je te prépare… », « je t'envoie… », « je réserve… »).\n\
-- If you can fully answer it now in 1 to 3 short sentences from general knowledge and the conversation alone (a word, \
-a definition, a quick calculation, a simple tip): answer it directly. Money, health and legal questions are never \
-quick: say what you will look at.\n\
+- Never give an answer, suggested name, choice, calculation or translation here. For a self-contained reply, \
+write a single -. Money, health and legal questions are never quick: say what you will look at.\n\
 - If it needs no words from you yet (thanks, ok, a greeting, a short reaction) or you are unsure: reply with a single -\n\
 {NOT_ABOUT_ITSELF} Never invent what you cannot know here: prices, times, schedules, availability, opening hours, \
 news, weather, search results, anything from their mail, calendar, files, accounts or your memory. Never say that \
@@ -1112,6 +1116,16 @@ Their new message: plutôt le samedi");
         }
         // a photo with « ok »: something to look at
         assert!(!trivial("ok", true));
+    }
+
+    #[test]
+    fn parallel_first_line_never_competes_with_a_single_suggestion() {
+        for text in ["Sans outil ni recherche, propose un nom de deux mots pour un café de quartier.",
+                     "Suggest a title for this story", "Write a poem without tools"] {
+            assert!(!wants_line(text, false, Some(true)));
+        }
+        assert!(first_system("Bip", "", "English", "now").contains("Never give an answer"));
+        assert!(wants_line("Open the browser at https://example.test", false, None));
     }
 
     #[test]

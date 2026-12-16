@@ -124,6 +124,10 @@ pub(crate) fn direct_while_browsing(name: &str, normally_direct: bool) -> bool {
         || matches!(
             name,
             "mcp__stealth__get_page_links"
+                | "mcp__stealth__query_elements"
+                | "mcp__stealth__wait_for_element"
+                | "mcp__stealth__get_element_state"
+                | "mcp__stealth__list_tabs"
                 | "mcp__stealth__execute_script"
                 | "mcp__stealth__take_screenshot"
                 | "mcp__stealth__press_key"
@@ -1070,7 +1074,8 @@ mod tests {
 
     #[test]
     fn browsing_exposes_gestures_and_links_even_with_an_older_profile() {
-        for name in ["get_page_links", "press_key", "scroll_page", "take_screenshot", "execute_script"] {
+        for name in ["get_page_links", "press_key", "scroll_page", "take_screenshot", "execute_script",
+                     "query_elements", "wait_for_element", "get_element_state", "list_tabs"] {
             assert!(direct_while_browsing(&format!("mcp__stealth__{name}"), false), "{name}");
         }
         assert!(!direct_while_browsing("mcp__stealth__file_upload", false));
