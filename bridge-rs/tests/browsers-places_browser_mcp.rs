@@ -1057,7 +1057,16 @@ for line in sys.stdin:
 
 /// The proxy over `GUARD_SERVER`, connected and its tool list (with their output schemas) learned, as Hermes does.
 async fn guarded(tmp: &Path) -> (Arc<Proxy>, Out) {
-    let config = config(tmp);
+    guarded_with_config(tmp, config(tmp)).await
+}
+
+async fn guarded_without_devtools(tmp: &Path) -> (Arc<Proxy>, Out) {
+    let mut config = config(tmp);
+    config.shift_remove("cdp_port");
+    guarded_with_config(tmp, config).await
+}
+
+async fn guarded_with_config(tmp: &Path, config: Dict) -> (Arc<Proxy>, Out) {
     std::fs::write(tmp.join("server.py"), GUARD_SERVER).unwrap();
     let out = Out::default();
     let proxy = Proxy::new(config, Box::new(out.clone()));
@@ -1124,12 +1133,26 @@ async fn handed_back_the_browser_answers_at_once_and_nothing_pauses_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn submission_keys_stop_when_configured_devtools_cannot_check_focus() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path();
+    // The server advertises DevTools, but nothing listens on its port.
+    let (proxy, out) = guarded(tmp).await;
+    for (id, key) in [(1, "Enter"), (2, " ")] {
+        proxy.handle(tool(id, "press_key", json!({"instance_id": "i", "selector": "#message", "key": key}))).await;
+        assert_eq!(text_of(&last(&out)), "Key not sent: the focused control could not be checked.");
+    }
+    assert!(!calls(tmp).iter().any(|c| c["name"] == "press_key"));
+    proxy.stop_child().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_agent_never_types_a_password_nor_ticks_the_terms() {
     // 13/11: Vie typed « a provisional password » itself; on the lab GLM typed into #register-password three times,
     // and agents ticked the terms with a script
     let dir = tempfile::tempdir().unwrap();
     let tmp = dir.path();
-    let (proxy, out) = guarded(tmp).await;
+    let (proxy, out) = guarded_without_devtools(tmp).await;
     let typed = |tmp: &Path| -> Vec<String> {
         calls(tmp)
             .iter()
@@ -1542,7 +1565,7 @@ async fn a_form_goes_to_any_site_with_no_card_only_the_quick_check_stops_one() {
     assert!(entry.get("trust").is_none(), "no card for every click: {entry}");
     let dir = tempfile::tempdir().unwrap();
     let tmp = dir.path();
-    let (proxy, out) = guarded(tmp).await;
+    let (proxy, out) = guarded_without_devtools(tmp).await;
     let calls = || std::fs::read_to_string(tmp.join("calls.jsonl")).unwrap_or_default();
     let real = |name: &str| calls().lines().filter(|l| l.contains(&format!("\"name\": \"{name}\""))).count();
     proxy.handle(tool(1, "type_text", json!({"instance_id": "i", "selector": "#message", "text": "Bonjour"}))).await;
