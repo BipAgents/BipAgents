@@ -282,14 +282,21 @@ def test_hover_changes_checkout_before_mouse_down(checkout_session):
     assert s.page("document.title") == ""
 
 
-def test_checkout_pick_and_date_do_not_edit_the_offer(checkout_session):
+@pytest.mark.parametrize("action", [
+    {"action": "pick", "selector": "#offer", "text_match": "Other"},
+    {"action": "date", "selector": "#extra", "text": "2027-01-02"},
+], ids=["suggestion", "native-date"])
+def test_checkout_pick_and_date_do_not_edit_the_offer(checkout_session, action):
+    # No preliminary type/click to catch a missing check on the batch itself.
     s = checkout_session("""
         <h1>Payment</h1><p>Total 7,88 €</p><button>Pay now</button>
-        <input id="offer" placeholder="Offer"><button id="extra">Extra date</button>""")
-    for action, selector, text in [("pick", "#offer", "Other"), ("date", "#extra", "2027-01-02")]:
-        result = s.tool("click_element", actions=[{"action": action, "selector": selector, "text": text}])
-        assert "read-only" in result, result
-        assert s.page("document.getElementById('offer').value") == ""
+        <input id="offer" placeholder="Offer" role="combobox" aria-expanded="true">
+        <div role="listbox"><div role="option" onclick="document.title='changed'">Other</div></div>
+        <input type="date" id="extra" onchange="document.title='changed'">""")
+    result = s.tool("click_element", actions=[action])
+    assert s.page("document.title") == "", result
+    assert s.page("document.getElementById('extra').value") == ""
+    assert "read-only" in result, result
 
 
 def test_checkout_consent_only_clicks_consent(checkout_session):
