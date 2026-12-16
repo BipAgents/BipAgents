@@ -1792,7 +1792,7 @@ async fn read_before_asking(state: &AppState, agent: &AgentConfig, entry: &Held,
     let config = state.config();
     let rule = card_fill::Frames::new(&entry.url).with_tests(&config);
     let texts = page.page_texts(&rule, None).await.unwrap_or_default();
-    let readable = crate::page_total::has_visible_money(&texts);
+    let readable = crate::page_total::has_visible_quote(&texts);
     let quote = crate::page_total::check_quote(&texts, entry.cents, &entry.currency);
     let total = total_from_texts(&agent.name, entry, texts, false);
     if let Err(why) = quote {

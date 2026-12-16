@@ -256,7 +256,7 @@ pub(crate) async fn verify_quote(
     if page.url().await.ok().as_deref() != Some(url.as_str()) {
         return Err(unread.into());
     }
-    if !crate::page_total::has_visible_money(&texts) {
+    if !crate::page_total::has_visible_quote(&texts) {
         return Ok(false);
     }
     crate::page_total::check_quote(&texts, cents, currency).map(|()| true)

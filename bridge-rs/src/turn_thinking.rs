@@ -170,7 +170,12 @@ pub(crate) fn browser_request(words: &str) -> bool {
     static OFFER: LazyLock<Regex> = LazyLock::new(|| Regex::new(
         r"(?i)\b(?:bus|train|vol|flight|ticket|billet|hôtel|hotel|room|chambre|logement|zimmer|flug|vuelo|habitacion|camera|kamer|trajet)\b"
     ).unwrap());
-    let request = words.split("<!--bip:").next().unwrap_or_default();
+    // The runtime stamps the request before building its tool catalogue.
+    // Drop that first line only, then ignore instructions appended to tasks.
+    let words = words.trim_start();
+    let words = words.strip_prefix(crate::dates::now::OPEN)
+        .and_then(|line| line.split_once("-->")).map_or(words, |(_, request)| request);
+    let request = words.split("<!--bip:task-rules").next().unwrap_or_default();
     INTENT.is_match(request) && (crate::browsers::wants_browser(request) || OFFER.is_match(request))
 }
 
@@ -224,6 +229,9 @@ mod tests {
         assert!(auto.floor && !auto.glm);
         assert!(browser_request("Trouve-moi un bus Grenoble–Lyon demain"));
         assert!(browser_request("Open the browser"));
+        assert!(browser_request("<!--bip:now 10:00, Europe/Paris (UTC+01:00)-->\nOpen the browser"));
+        assert!(browser_request("Choisis une chambre pour un adulte"));
+        assert!(!browser_request("<!--bip:now 10:00-->\nMerci\n<!--bip:task-rules open the browser -->"));
         assert!(!browser_request("Merci <!--bip:task-rules use the browser -->"));
         assert_eq!(options(decide("simple", "Bonjour", None), auto.floor)["reasoning"]["effort"], "low");
         for text in ["Merci pour le lien https://example.com", "C’est quoi ce site ?", "Tu connais example.org ?"] {

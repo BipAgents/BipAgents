@@ -762,8 +762,10 @@ fn pick(labelled: &[&Read]) -> Option<i64> {
     labelled.iter().max_by_key(rank).map(|r| r.amount.cents)
 }
 
-pub(crate) fn has_visible_money(texts: &[PageText]) -> bool {
-    read_all(texts, true).iter().any(|r| r.amount.codes != ORPHAN && r.amount.codes != BARE && !r.closed)
+pub(crate) fn has_visible_quote(texts: &[PageText]) -> bool {
+    // A fee or an old price next to an image is not a readable order total.
+    read_all(texts, true).iter().any(|r| !r.closed && r.amount.class >= Class::None
+        && r.amount.codes != ORPHAN && r.amount.codes != BARE)
 }
 
 /// Before proposing a payment, quote only visible money, never arbitrary page text.
@@ -814,6 +816,9 @@ fn checkout_quote_requires_exact_visible_money() {
     text.shown = "Total 53,47 USD".into();
     assert!(check_quote(&[text], 5347, "EUR").unwrap_err().contains("53.47 USD"));
     assert!(check_quote(&[], 5347, "EUR").is_err());
+    assert!(!has_visible_quote(&[PageText::plain("Total 6,88")]));
+    assert!(!has_visible_quote(&[PageText::plain("Sous-total 5,49 €")]));
+    assert!(has_visible_quote(&[PageText::plain("Total 6,88 €")]));
     assert!(check_quote(&[PageText::plain("Fee 1,39 €\nTotal 6,88 €")], 139, "EUR").is_err());
 }
 
