@@ -267,6 +267,19 @@ async fn outage_non_stream_body_keeps_the_long_timeout() {
     assert_eq!(peer.count(), 1);
 }
 
+/// Without streaming a provider sends its headers only once the whole reply is generated: headers after 30 s are
+/// still a healthy reply, never cut nor sent again (review 16/12, mutation R2).
+#[tokio::test]
+async fn outage_non_stream_late_headers_keep_the_long_timeout() {
+    let peer = Peer::scripted(vec![(32_000, "", 0, JSON)]).await;
+    let reply =
+        chat_once(&reqwest::Client::new(), &peer.endpoint, &[], &[], &CallOptions::default(), &HashSet::new(), |_| {})
+            .await
+            .unwrap();
+    assert_eq!(reply.content, "ok");
+    assert_eq!(peer.count(), 1);
+}
+
 #[tokio::test]
 async fn outage_long_stream_still_recovers_an_empty_completion() {
     let peer = Peer::scripted(vec![(0, ROLE, 46_000, EMPTY), (0, "", 0, JSON)]).await;

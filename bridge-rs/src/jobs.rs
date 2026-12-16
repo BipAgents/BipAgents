@@ -1256,7 +1256,12 @@ impl Jobs {
                     let Some(mut current) = load(&config, &id).filter(waiting).filter(expired) else { continue };
                     current.insert("state".into(), json!("failed"));
                     current.insert("reason".into(), Value::Null);
-                    current.insert("error".into(), json!("model unavailable for 12 hours"));
+                    let lang = config
+                        .agent(Some(&tk::str_or_empty(current.get("agent"))))
+                        .map(|agent| crate::handback::language_of(&config, agent))
+                        .unwrap_or_else(|| "fr".into());
+                    let said = crate::names::names(&lang).task_model_gave_up;
+                    current.insert("error".into(), json!(said));
                     current.insert("finished".into(), json!(now));
                     current.insert("hand_back_due".into(), json!(true));
                     if save(&config, &current).is_err() {
