@@ -527,9 +527,16 @@ def test_inline_reactions_require_real_sign_in_before_reporting_a_block(shopping
     assert browser.call("get_page_content").get("_meta", {}).get("browser_blocker") == "login"
 
 
+def shopping_results(browser, html):
+    # The fixture replaces the entire previous screen outside the browser tools.
+    # Inspect the new results before asking for a target on them.
+    shopping_page(browser, html)
+    browser.tool("get_page_content")
+
+
 def test_grouped_steps_prefer_live_options_and_respect_the_requested_scope(shopping_browser):
     browser = shopping_browser
-    shopping_page(browser, '<main><a id="hotel" href="#">City</a><button id="outside">Find</button></main>'
+    shopping_results(browser, '<main><a id="hotel" href="#">City</a><button id="outside">Find</button></main>'
                            '<div role="listbox"><div role="option" id="city">City Station</div></div>')
     browser.tool("click_element", text_match="City")
     assert browser.page("window.chosen") == ["city"]
@@ -539,7 +546,7 @@ def test_grouped_steps_prefer_live_options_and_respect_the_requested_scope(shopp
 
 def test_grouped_steps_stop_on_the_first_absent_target(shopping_browser):
     browser = shopping_browser
-    shopping_page(browser, '<button id="next">Go</button>')
+    shopping_results(browser, '<button id="next">Go</button>')
     answer = browser.tool("click_element", actions=[
         {"action": "click", "selector": "#missing"},
         {"action": "click", "selector": "#next"},
@@ -550,7 +557,7 @@ def test_grouped_steps_stop_on_the_first_absent_target(shopping_browser):
 
 def test_grouped_steps_ignore_empty_top_level_selector_and_wait_for_fresh_results(shopping_browser):
     browser = shopping_browser
-    shopping_page(browser, '<input id="city" role="combobox" aria-controls="list">'
+    shopping_results(browser, '<input id="city" role="combobox" aria-controls="list">'
                            '<div id="list" role="listbox"><button role="option" id="old">Another city</button></div>')
     browser.page("""document.querySelector('#city').oninput = () => {
         clearTimeout(window.updateList);
@@ -567,7 +574,7 @@ def test_grouped_steps_ignore_empty_top_level_selector_and_wait_for_fresh_result
 
 def test_grouped_steps_prefer_the_matching_option_heading_to_a_narrower_choice(shopping_browser):
     browser = shopping_browser
-    shopping_page(browser, '<input id="city" role="combobox"><div role="listbox">'
+    shopping_results(browser, '<input id="city" role="combobox"><div role="listbox">'
                            '<div id="all" role="option"><div>City</div><div>All locations in the region</div></div>'
                            '<div id="station" role="option">City East</div></div>')
     browser.page("document.getElementById('all').onclick=()=>window.allLocations=true")

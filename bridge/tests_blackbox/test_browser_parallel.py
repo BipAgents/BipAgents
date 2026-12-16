@@ -337,6 +337,9 @@ def test_newsletter_and_unrelated_page_changes_do_not_block_shopping(checkout_se
     s.page("document.body.insertAdjacentHTML('beforeend','<article><button>Advert</button></article>')")
     s.tool("click_element", selector="(//button)[1]")
     assert s.page("document.title") == "cart"
+    s.page("document.querySelector('h1').innerText='Another product'")
+    assert "Read the page again" in s.tool("click_element", selector="button")
+    s.tool("get_page_content")
     s.page("document.querySelector('article span').innerText='Offer B'")
     assert "Read the page again" in s.tool("click_element", selector="(//button)[1]")
 
