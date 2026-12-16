@@ -141,22 +141,9 @@ nonisolated enum AccountCrypto {
         drawn(code, "escrow").withUnsafeBytes { Data($0) }
     }
 
-    /// The key of the installs at home kept with the account (KeptHomes, Alex 10/12): drawn from the code alone, never
-    /// handed from one device to another (the escrow's key is, to a device let in by an e-mail code too): only a device
-    /// that has the code opens them.
+    /// Only wraps the recovery private key. Never a vault read proof.
     static func homesKey(_ code: String) -> Data {
         drawn(code, "homes").withUnsafeBytes { Data($0) }
-    }
-
-    /// What the guichet checks to read or write the installs at home (its hash kept): drawn from the code too, and not
-    /// the verifier, which takes the account over (review 10/12, 4).
-    static func homesProof(_ code: String) -> String {
-        drawn(code, "homes-proof").withUnsafeBytes { Data($0) }.map { String(format: "%02x", $0) }.joined()
-    }
-
-    /// The copy's access drawn from the code: what « Oui » and « Autoriser » hand over, never the code.
-    static func homesAccess(_ code: String) -> KeptHomes.Access {
-        KeptHomes.Access(key: homesKey(code).base64EncodedString(), proof: homesProof(code))
     }
 
     static func sealEscrow(_ plaintext: Data, key: Data) throws -> String {

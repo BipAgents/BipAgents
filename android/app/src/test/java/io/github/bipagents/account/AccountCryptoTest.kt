@@ -45,3 +45,23 @@ class AccountCryptoTest {
         assertEquals(null, AccountCrypto.deviceCode("dev-0123456789abcdef", "AAAA"))
     }
 }
+
+class HomeVaultVectorTest {
+    @Test fun swiftVaultOpensByCodeAndDeviceAndExcludesTheDepartingDevice() {
+        val json = kotlinx.serialization.json.Json
+        val fixture = json.parseToJsonElement(java.io.File("../../contracts/homes/v2.json").readText()) as kotlinx.serialization.json.JsonObject
+        fun field(name: String) = (fixture[name] as kotlinx.serialization.json.JsonPrimitive).content
+        val fresh = AccountCrypto.newDeviceKey()
+        val first = HomeVault.open(field("sealed"), field("code"), null, "new", fresh)
+        val phone = AccountCrypto.keyOf("03".repeat(32), first.content.members.getValue("phone"))
+        val local = HomeVault.open(field("sealed"), null, null, "phone", phone)
+        assertEquals(field("proof"), local.access.proof)
+        assertEquals(first.access, local.access)
+        assertEquals("test-copy", local.content.homes.single().key)
+        val next = local.update(local.content.homes, emptyMap(), true)
+        val sealed = next.seal()
+        assertEquals(true, runCatching { HomeVault.open(sealed, null, first.access, "phone", phone) }.isFailure)
+        assertEquals(next.access, HomeVault.open(sealed, field("code"), null, "new", fresh).access)
+        assertNotEquals(first.access.proof, next.access.proof)
+    }
+}
