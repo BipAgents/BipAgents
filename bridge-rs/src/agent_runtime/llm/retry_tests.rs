@@ -23,6 +23,10 @@ impl Drop for Peer {
 
 impl Peer {
     async fn new(replies: Vec<&'static str>) -> Self {
+        Self::scripted(replies.into_iter().map(|reply| (0, "", 0, reply)).collect()).await
+    }
+
+    async fn scripted(replies: Vec<(u64, &'static str, u64, &'static str)>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = ModelEndpoint {
             provider: "custom".into(),
@@ -54,12 +58,19 @@ impl Peer {
                 }
                 stream.read_exact(&mut vec![0; length]).await.unwrap();
                 let n = count.fetch_add(1, Ordering::SeqCst);
-                let reply = replies.get(n).copied().unwrap_or(OK);
+                let (delay, first, pause, reply) = replies.get(n).copied().unwrap_or((0, "", 0, OK));
+                if delay > 0 {
+                    sleep(Duration::from_millis(delay)).await;
+                }
+                if !first.is_empty() {
+                    let _ = stream.write_all(first.as_bytes()).await;
+                    sleep(Duration::from_millis(pause)).await;
+                }
                 if reply == "stall" {
                     // Hold the connection open until the client's read timeout.
                     let _ = stream.read(&mut [0]).await;
                 } else {
-                    stream.write_all(reply.as_bytes()).await.unwrap();
+                    let _ = stream.write_all(reply.as_bytes()).await;
                 }
             }
         });
@@ -223,4 +234,74 @@ async fn changed_empty_reply_and_transport_retries_share_the_limit() {
     assert_eq!(peer.count(), 3);
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0].input_tokens, 7);
+}
+
+const JSON: &str =
+    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}";
+const ROLE: &str = "HTTP/1.1 200 OK\r\n\r\ndata: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n";
+const EMPTY: &str = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":5}}\n\n";
+
+#[tokio::test]
+async fn outage_slow_healthy_stream_needs_one_request() {
+    let peer = Peer::scripted(vec![(26_200, "", 0, OK)]).await;
+    assert_eq!(peer.run(None, &mut String::new(), &mut vec![]).await.unwrap().content, "ok");
+    assert_eq!(peer.count(), 1);
+}
+
+#[tokio::test]
+async fn outage_last_attempt_can_finish_after_the_launch_window() {
+    let peer = Peer::scripted(vec![(23_000, "", 0, BUSY), (24_000, "", 0, OK)]).await;
+    assert_eq!(peer.run(None, &mut String::new(), &mut vec![]).await.unwrap().content, "ok");
+    assert_eq!(peer.count(), 2);
+}
+
+#[tokio::test]
+async fn outage_non_stream_body_keeps_the_long_timeout() {
+    let (headers, body) = JSON.split_at(JSON.find('{').unwrap());
+    let peer = Peer::scripted(vec![(0, headers, 32_000, body)]).await;
+    let reply =
+        chat_once(&reqwest::Client::new(), &peer.endpoint, &[], &[], &CallOptions::default(), &HashSet::new(), |_| {})
+            .await
+            .unwrap();
+    assert_eq!(reply.content, "ok");
+    assert_eq!(peer.count(), 1);
+}
+
+#[tokio::test]
+async fn outage_long_stream_still_recovers_an_empty_completion() {
+    let peer = Peer::scripted(vec![(0, ROLE, 46_000, EMPTY), (0, "", 0, JSON)]).await;
+    let mut usage = vec![];
+    let result = peer.run(None, &mut String::new(), &mut usage).await.unwrap();
+    assert_eq!(result.content, "ok");
+    assert_eq!((peer.count(), usage.len(), usage[0].output_tokens), (2, 2, 5));
+}
+
+#[tokio::test]
+async fn outage_stream_errors_retry_only_before_text_and_tools() {
+    for frame in [
+        "data: {\"error\":{\"code\":502}}\n\n",
+        "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n",
+    ] {
+        let peer = Peer::scripted(vec![(0, ROLE, 10, frame)]).await;
+        let (mut text, mut usage) = (String::new(), vec![]);
+        peer.run(None, &mut text, &mut usage).await.unwrap();
+        assert_eq!((peer.count(), text.as_str(), usage.len()), (2, "ok", 1));
+    }
+    for first in [
+        "HTTP/1.1 200 OK\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"start\"}}]}\n\n",
+        "HTTP/1.1 200 OK\r\n\r\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"t\"}]}}]}\n\n",
+    ] {
+        let peer = Peer::scripted(vec![(0, first, 10, "data: {\"error\":{\"code\":503}}\n\n")]).await;
+        assert!(peer.run(None, &mut String::new(), &mut vec![]).await.is_err());
+        assert_eq!(peer.count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn outage_empty_recovery_never_starts_a_fourth_request() {
+    let empty_json = "HTTP/1.1 200 OK\r\n\r\n{\"choices\":[{\"message\":{}}]}";
+    let peer = Peer::scripted(vec![(0, ROLE, 1, EMPTY), (0, "", 0, empty_json), (0, "", 0, empty_json)]).await;
+    let reply = peer.run(None, &mut String::new(), &mut vec![]).await.unwrap();
+    assert!(reply.content.is_empty());
+    assert_eq!(peer.count(), 3);
 }
