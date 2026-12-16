@@ -680,13 +680,17 @@ fn configure_start(args: &mut [String], lean: bool) {
     }
 }
 
-fn configure_locale(args: &mut [String], config: &Config) {
+fn refresh_browser_environment(args: &mut [String], config: &Config) {
     let (lang, tz) = browser_locale(config);
     // Only the environment of the generated command changes. Keep the existing proxy and mounts.
     for arg in args {
         if let Some(flags) = arg.strip_prefix("STEALTH_BROWSER_ARGS=") {
             let mut out = Vec::new();
             for flag in flags.split(';') {
+                // Older units still carry the switch superseded by the managed policy.
+                if flag == "--force-webrtc-ip-handling-policy=disable_non_proxied_udp" {
+                    continue;
+                }
                 if flag.starts_with("--accept-lang=") {
                     out.extend(language_flags(&lang));
                 } else if !flag.starts_with("--lang=") {
@@ -713,7 +717,7 @@ fn with_browser_settings(text: &str, config: &Config) -> Option<String> {
     if pyx::shlex_join(&args) != line || !args.iter().any(|a| a.starts_with("STEALTH_BROWSER_ARGS=")) {
         return None;
     }
-    configure_locale(&mut args, config);
+    refresh_browser_environment(&mut args, config);
     configure_compositing(&mut args, config.browser.software_compositing);
     configure_start(&mut args, config.browser.lean_start);
     let updated = pyx::shlex_join(&args);

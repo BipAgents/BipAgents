@@ -529,6 +529,25 @@ fn existing_browser_policy_is_upgraded_in_place_for_webrtc() {
 }
 
 #[test]
+fn refresh_removes_only_the_obsolete_webrtc_switch_from_the_saved_command() {
+    let s = setup();
+    let place = s.tmp.join("browsers/budget");
+    std::fs::create_dir_all(&place).unwrap();
+    let egress =
+        ("bipagents-browsers:ip=10.233.82.10".to_string(), "--proxy-server=http://10.233.82.2:3128".to_string());
+    let args = browsers::run_args(&s.config, "budget", &Default::default(), "podman", false, Some(&egress));
+    let unit = browsers::systemd_unit("budget", "podman", &args);
+    let stale = unit.replace("--disable-features=", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp;--disable-features=");
+    assert_ne!(stale, unit);
+    let file = place.join("mcp.json");
+    std::fs::write(&file, json!({"unit":{"text":stale}}).to_string()).unwrap();
+    for _ in 0..2 {
+        browsers::refresh_downloads(&s.config, "budget");
+        assert_eq!(read_json(&file)["unit"]["text"], unit);
+    }
+}
+
+#[test]
 fn through_the_agents_proxy_with_managed_webrtc_policy() {
     let s = setup();
     let ports = [("cdp".to_string(), 9600), ("vnc".to_string(), 9601)].into_iter().collect();
