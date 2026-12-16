@@ -744,7 +744,7 @@ pub async fn forget(state: &AppState, agent: &AgentConfig, thread: &Thread, clie
 
 /// How long a sent message may wait unstored, nothing running, before it counts as lost (its run is registered by the
 /// same request that sends it: a few seconds cover the clocks).
-const LOST_AFTER: f64 = 10.0;
+pub(super) const LOST_AFTER: f64 = 10.0;
 
 /// Words steered into a turn that ended before `LOST_AFTER` without taking them (Stop at once) become « Pas envoyé »
 /// when that time passes, with nothing else happening: the phones showing the conversation are told then (a `thread`

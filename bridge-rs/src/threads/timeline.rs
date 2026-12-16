@@ -1029,15 +1029,19 @@ pub fn merge(items: Vec<Item>, mut boite: Vec<Item>) -> Vec<Item> {
     out
 }
 
-/// The ids of the lines said at once to lost messages (instant_reply.rs): left out of the thread before any page is
-/// cut from it, the turn never took those words. For a conversation where no turn runs (`Page::with_lost` then marks
-/// the messages « Pas envoyé »).
-pub fn lost_lines(items: &[Item]) -> HashSet<String> {
+/// A lost prompt must not regain its first reply whenever another turn starts. A first reply is
+/// written after its run starts (send::line_beside). Use the same grace as the lost-send check,
+/// measured at that start, so even a long run keeps its own line. Queued replies can predate
+/// the run that takes them. Stored prompts never enter this set.
+pub fn lost_lines(items: &[Item], run_started: Option<f64>) -> HashSet<String> {
     let lost: HashSet<&str> =
         items.iter().filter(|i| super::send::lost(i)).filter_map(|i| i.body.get("client_id").and_then(Value::as_str)).collect();
     items
         .iter()
         .filter(|i| i.body.get("answers").and_then(Value::as_str).is_some_and(|c| lost.contains(c)))
+        .filter(|i| run_started.is_none_or(|start| {
+            i.body.get("first").and_then(Value::as_bool) == Some(true) && start - i.at > super::send::LOST_AFTER
+        }))
         .map(|i| i.id.clone())
         .collect()
 }
