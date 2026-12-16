@@ -1,1 +1,16 @@
+www.amazon.fr www.amazon.fr /s k
+www.backmarket.fr www.backmarket.fr /fr-fr/search q
+www.booking.com www.booking.com /searchresults.fr.html ss
+www.carrefour.fr www.carrefour.fr /s q
+www.cinematheque.fr www.cinematheque.fr /recherche t
+www.cuisineaz.com www.cuisineaz.com /recettes/recherche_terme.aspx recherche
+www.decathlon.fr www.decathlon.fr /search Ntt
+www.doctolib.fr www.doctolib.fr /search keyword
+www.e.leclerc www.e.leclerc /recherche q
+www.economie.gouv.fr www.economie.gouv.fr /recherche-resultat search_api_views_fulltext
 www.flixbus.fr shop.flixbus.fr /search _locale adult arrivalCity arrivalCountryCode departureCity departureCountryCode rideDate:dd.mm.yyyy route
+www.marmiton.org www.marmiton.org /recettes/recherche.aspx aqt
+www.onisep.fr www.onisep.fr /recherche text
+www.senscritique.com www.senscritique.com /search query
+www.service-public.gouv.fr www.service-public.gouv.fr /particuliers/recherche keyword
+www.vie-publique.fr www.vie-publique.fr /recherche search_api_fulltext

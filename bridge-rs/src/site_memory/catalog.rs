@@ -18,9 +18,9 @@ const MAX_BYTES: usize = 1_000_000;
 const MAX_TEXT: u64 = 4_000_000;
 const REVOCATIONS: &str = "revocations.v1";
 const BUNDLE: &str = "catalog.v1";
-// This pin authenticates the bundled, offline bench snapshot only. It never authorizes a network update.
+// Only the offline publisher can sign a bundle. Feed configuration selects a URL, never a new trust root.
 const SEED: &[u8] = include_bytes!("../../assets/site-memory.v1");
-const SEED_PIN: &str = "d43c7792744f1549d95e0dd981ae15b8e670108e3689afbc75a78cf820689f62";
+const PUBLISHER_PIN: &str = "b49e0a8fd1e614c8b250629dc8c52e14dd4e76a51feabe99f9d60d50c2b7e583";
 
 #[derive(Deserialize)]
 struct Feed {
@@ -28,7 +28,13 @@ struct Feed {
     public_key: String,
 }
 fn settings(dir: &Path) -> Option<Feed> {
-    serde_json::from_slice(&fs::read(dir.join("feed.json")).ok()?).ok()
+    let feed: Feed = serde_json::from_slice(&fs::read(dir.join("feed.json")).ok()?).ok()?;
+    trusted(&feed.public_key).then_some(feed)
+}
+
+// Only unit tests can exercise publication, delegation and rotation with synthetic keys.
+fn trusted(pin: &str) -> bool {
+    cfg!(test) || pin == PUBLISHER_PIN
 }
 
 #[derive(Default)]
@@ -113,7 +119,7 @@ fn parse(text: &str) -> Option<Index> {
 }
 
 fn verified(bytes: &[u8], pin: &str) -> Option<(u64, Index)> {
-    if !(76..=MAX_BYTES).contains(&bytes.len()) {
+    if !trusted(pin) || !(76..=MAX_BYTES).contains(&bytes.len()) {
         return None;
     }
     let (signature, body) = bytes.split_at(64);
@@ -173,7 +179,7 @@ impl Catalog {
         let seen = modified(dir);
         let seed = seen[2].is_none();
         let index = if seed {
-            verified(SEED, SEED_PIN)
+            verified(SEED, PUBLISHER_PIN)
         } else {
             settings(dir).and_then(|feed| verified(&fs::read(dir.join(BUNDLE)).ok()?, &feed.public_key))
         }
@@ -299,7 +305,7 @@ async fn refresh(dir: &Path, feed: &Feed) -> anyhow::Result<()> {
 }
 
 pub async fn sync(dir: PathBuf) {
-    // No production endpoint or signing pin until explicitly provisioned by the operator.
+    // An operator must still provision the endpoint explicitly.
     while let Some(feed) = settings(&dir) {
         if refresh(&dir, &feed).await.is_err() {
             tracing::warn!("site catalog unavailable, keeping previous version")
@@ -313,11 +319,10 @@ mod tests {
     use super::*;
     #[test]
     fn offline_publisher_interoperates_with_the_bridge() {
-        // A disposable test key signed this sample using the separate offline guichet CLI.
-        let pin = SEED_PIN;
+        let pin = PUBLISHER_PIN;
         let bytes = SEED;
         let (version, index) = verified(bytes, pin).unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         assert!(index.authority.is_none());
         assert!(index.vocabulary);
         assert_eq!(index.routes.len(), include_str!("../../assets/site-memory.txt").lines().count());
@@ -325,7 +330,19 @@ mod tests {
             let (source, target, route) = index.words.row(line).unwrap();
             assert_eq!(index.routes[source], (target.to_owned(), route.to_owned()));
         }
-        assert_eq!(index.approved.len(), include_str!("../../assets/site-hosts.txt").lines().count());
+        let hosts = include_str!("../../assets/site-hosts.txt").lines().collect::<Vec<_>>();
+        assert_eq!(index.approved.len(), hosts.len());
+        assert!(hosts.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(hosts.iter().all(|host| index.approved.contains(*host)));
+        let places = include_str!("../../assets/site-places.txt");
+        assert_eq!(index.tables.values().map(|t| t.names.len()).sum::<usize>(), places.lines().count());
+        for row in places.lines() {
+            let (target, fields) = row.split_once(' ').unwrap();
+            let (mode, name) = fields.split_once(' ').unwrap();
+            let place = &index.tables[target].names[&name.to_lowercase()];
+            assert_eq!(place.label, name);
+            assert_eq!(mode, if place.code.starts_with('#') { "local" } else { "shared" });
+        }
         assert_eq!(
             index.words.manifest(),
             format!("{}\n{}", shape::vocabulary(), include_str!("../../assets/site-vocabulary.txt").trim_end())
@@ -340,7 +357,14 @@ mod tests {
         for time in [0, 1_799_929_999, 1_799_930_000, 1_799_930_001, u64::MAX] {
             assert!(catalog.current(time));
         }
-        let source = catalog.index.routes.keys().next().unwrap().clone();
+        let source = catalog
+            .index
+            .routes
+            .iter()
+            .find(|(_, (target, _))| catalog.index.tables.contains_key(target))
+            .unwrap()
+            .0
+            .clone();
         let target = catalog.lookup(dir.path(), &source).unwrap().0.to_owned();
         assert!(catalog.table(&target).is_some());
         assert!(install_manifest(dir.path(), &[0; 116]).is_err());
