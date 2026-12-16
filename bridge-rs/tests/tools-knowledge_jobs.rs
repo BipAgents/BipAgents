@@ -32,6 +32,7 @@ struct Gateway {
     counters: [i64; 3],
     messages: Vec<Value>,
     forget_runs: bool,
+    failure: Option<String>,
     /// What each run streams on `/events` (`model.usage`, `tool.started`…), then `run.cancelled` once stopped.
     events: Vec<Value>,
 }
@@ -96,6 +97,7 @@ async fn handle(State(fake): State<Fake>, request: Request) -> Response {
         return Json(json!({"status": "stopping"})).into_response();
     }
     if method == "GET" && path.starts_with("/v1/runs/") {
+        let failure = g.failure.clone();
         let (rounds, forget, output) = (g.rounds, g.forget_runs, g.output.clone());
         let Some(run) = g.runs.get_mut(parts[3]).filter(|_| !forget) else {
             return (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response();
@@ -103,6 +105,10 @@ async fn handle(State(fake): State<Fake>, request: Request) -> Response {
         let polls = run["polls"].as_u64().unwrap() + 1;
         run["polls"] = json!(polls);
         if run["status"] == "running" && polls >= rounds as u64 {
+            if let Some(error) = failure {
+                run["status"] = json!("failed");
+                return Json(json!({"status": "failed", "error": error, "output": output})).into_response();
+            }
             run["status"] = json!("completed");
             return Json(json!({"status": "completed", "output": output, "usage": {"input_tokens": 100_000, "output_tokens": 5_000}}))
                 .into_response();
@@ -1304,4 +1310,130 @@ async fn navigation_handoff_keeps_the_live_tab_and_sanitized_steps() {
         board.wait(&id_of(&job)).await;
         assert!(place.join("ports.json").exists());
     }
+}
+
+#[tokio::test]
+async fn outage_background_task_waits_once_then_continues_the_same_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (fake, url) = gateway(1, 0).await;
+    fake.lock().unwrap().failure = Some("model HTTP 503: busy".into());
+    let (config, agent) = setup(dir.path(), &url);
+    let told: Told = Default::default();
+    let board = board(&config, Some(&told));
+    let job = board.create_from(&agent, "Schools", "Compare schools.", None, "asked", Some("research")).await.unwrap();
+    let id = id_of(&job);
+    board.wait(&id).await;
+    let mut paused = jobs::load(&config, &id).unwrap();
+    assert_eq!(paused["state"], "paused");
+    assert_eq!(paused["reason"], "model");
+    assert!(paused["report"].as_str().unwrap().contains("trois écoles"));
+    assert!(!jobs::at_work_now(&paused, 0.0));
+    assert_eq!(board.resume_after_model().await, 0);
+    let since = paused["model_wait_since"].clone();
+    for round in 2..=3 {
+        paused.insert("waiting_since".into(), json!(1.0));
+        jobs::save(&config, &paused).unwrap();
+        fake.lock().unwrap().failure = (round == 2).then(|| "model stream unavailable: overloaded".into());
+        assert_eq!(board.resume_after_model().await, 1);
+        board.wait(&id).await;
+        paused = jobs::load(&config, &id).unwrap();
+        assert_eq!(paused["runs"], round);
+        if round == 2 {
+            assert_eq!(paused["state"], "paused");
+            assert_eq!(paused["model_wait_since"], since);
+            let messages = told.lock().unwrap();
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].1.as_deref(), Some("research"));
+            assert!(messages[0].2.contains("reprendrai"), "{messages:?}");
+        }
+    }
+    assert_eq!(paused["state"], "done");
+    let g = fake.lock().unwrap();
+    assert_eq!(g.requests.iter().filter(|(m, p, _)| m == "POST" && p.ends_with("/api/sessions")).count(), 1);
+    assert_eq!(words(&g.runs["r2"]["input"]), jobs::CONTINUE);
+    assert_eq!(words(&g.runs["r3"]["input"]), jobs::CONTINUE);
+}
+
+#[tokio::test]
+async fn outage_background_task_expires_without_another_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let (fake, url) = gateway(1, 0).await;
+    fake.lock().unwrap().failure = Some("model request failed: operation timed out".into());
+    let (config, agent) = setup(dir.path(), &url);
+    let board = board(&config, None);
+    let id = id_of(&create(&board, &agent, "Schools", "Compare schools.").await.unwrap());
+    board.wait(&id).await;
+    let mut job = jobs::load(&config, &id).unwrap();
+    assert_eq!(job["state"], "paused");
+    job.insert("model_wait_since".into(), json!(1.0));
+    jobs::save(&config, &job).unwrap();
+    assert_eq!(board.resume_after_model().await, 0);
+    let job = jobs::load(&config, &id).unwrap();
+    assert_eq!(job["state"], "failed");
+    assert!(job["finished"].is_number());
+    assert_eq!(fake.lock().unwrap().runs.len(), 1);
+}
+
+#[tokio::test]
+async fn outage_background_task_never_resumes_a_refusal_or_a_partial_stream() {
+    for error in ["model HTTP 402: unpaid", "model HTTP 429: insufficient_quota", "model stream error: 503"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (fake, url) = gateway(1, 0).await;
+        fake.lock().unwrap().failure = Some(error.into());
+        let (config, agent) = setup(dir.path(), &url);
+        let board = board(&config, None);
+        let id = id_of(&create(&board, &agent, "Schools", "Compare schools.").await.unwrap());
+        board.wait(&id).await;
+        assert_eq!(view(&board, &id)["state"], "failed", "{error}");
+    }
+}
+
+#[tokio::test]
+async fn outage_background_task_stopped_while_waiting_stays_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (fake, url) = gateway(1, 0).await;
+    fake.lock().unwrap().failure = Some("model HTTP 429: busy".into());
+    let (config, agent) = setup(dir.path(), &url);
+    let board = board(&config, None);
+    let id = id_of(&create(&board, &agent, "Schools", "Compare schools.").await.unwrap());
+    board.wait(&id).await;
+    assert_eq!(view(&board, &id)["state"], "paused");
+    assert_eq!(board.stop_launched(&agent, &["api_main".to_string()], true).await, 1);
+    assert_eq!(board.resume_after_model().await, 0);
+    assert_eq!(view(&board, &id)["reason"], jobs::STOPPED_REASON);
+    assert_eq!(fake.lock().unwrap().runs.len(), 1);
+}
+
+#[tokio::test]
+async fn outage_background_task_reserves_estimates_once_across_runs() {
+    // At one euro per million, two abandoned 35k prompts plus another
+    // prospective 35k cross ten cents. A repeated snapshot counts only once.
+    let dir = tempfile::tempdir().unwrap();
+    let (fake, url) = gateway(5, 0).await;
+    let estimate = json!({"event": "model.interrupted_estimate", "input": 35_000, "last_input": 35_000, "output": 0});
+    fake.lock().unwrap().events = vec![estimate.clone(), estimate];
+    fake.lock().unwrap().failure = Some("model request failed: operation timed out".into());
+    let (mut config, agent) = setup(dir.path(), &url);
+    limited(&mut config, 0.10);
+    config.jobs.price_in = 1.0;
+    let client = HermesClient::new(reqwest::Client::new());
+    let hub = Arc::new(RunHub::new(client.clone(), None, 7200, None));
+    let mut board = Jobs::new(SharedConfig::new(config.clone()), client, Some(hub), None, None);
+    board.poll = 0.05;
+    let board = Arc::new(board);
+    let id = id_of(&create(&board, &agent, "Schools", "Compare schools.").await.unwrap());
+    board.wait(&id).await;
+    let mut job = jobs::load(&config, &id).unwrap();
+    assert_eq!(job["state"], "paused");
+    assert_eq!(job["estimated_eur"], 0.035);
+    assert_eq!(job["eur"], 0.0);
+    job.insert("waiting_since".into(), json!(1.0));
+    jobs::save(&config, &job).unwrap();
+    assert_eq!(board.resume_after_model().await, 1);
+    board.wait(&id).await;
+    let job = jobs::load(&config, &id).unwrap();
+    assert_eq!(job["reason"], "limit", "{job:?}");
+    assert_eq!(job["estimated_eur"], 0.07);
+    assert_eq!(job["eur"], 0.0);
+    assert_eq!(jobs::spent(&job), 0);
 }

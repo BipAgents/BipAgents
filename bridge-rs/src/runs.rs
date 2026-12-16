@@ -134,6 +134,8 @@ pub struct RunProgress {
     pub braked: bool,
     /// Its real tokens so far (None from an older Hermes).
     pub usage: Option<RunUsage>,
+    /// Abandoned calls, for the cap only, carried over when a task resumes.
+    pub interrupted_estimate: RunUsage,
     /// The hub stopped it at its token limit (`limit_tokens`).
     pub capped: bool,
 }
@@ -1326,7 +1328,8 @@ impl RunHub {
         let inner = lock(&self.inner);
         inner.subs.get(&(agent.to_string(), run_id.to_string())).map(|sub| {
             let st = lock(&sub.state);
-            RunProgress { used_browser: st.used_browser, tool_steps: st.tool_steps, braked: st.braked, usage: st.usage, capped: st.capped }
+            RunProgress { used_browser: st.used_browser, tool_steps: st.tool_steps, braked: st.braked,
+                usage: st.usage, interrupted_estimate: st.interrupted_estimate, capped: st.capped }
         })
     }
 

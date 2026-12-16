@@ -280,6 +280,7 @@ async fn outage_long_stream_still_recovers_an_empty_completion() {
 async fn outage_stream_errors_retry_only_before_text_and_tools() {
     for frame in [
         "data: {\"error\":{\"code\":502}}\n\n",
+        "data: {\"error\":{\"status\":\"520\"}}\n\n",
         "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n",
     ] {
         let peer = Peer::scripted(vec![(0, ROLE, 10, frame)]).await;
@@ -300,7 +301,9 @@ async fn outage_stream_errors_retry_only_before_text_and_tools() {
 #[tokio::test]
 async fn outage_empty_recovery_never_starts_a_fourth_request() {
     let empty_json = "HTTP/1.1 200 OK\r\n\r\n{\"choices\":[{\"message\":{}}]}";
-    let peer = Peer::scripted(vec![(0, ROLE, 1, EMPTY), (0, "", 0, empty_json), (0, "", 0, empty_json)]).await;
+    let peer =
+        Peer::scripted(vec![(0, ROLE, 1, EMPTY), (0, "", 0, empty_json), (0, "", 0, empty_json), (0, "", 0, JSON)])
+            .await;
     let reply = peer.run(None, &mut String::new(), &mut vec![]).await.unwrap();
     assert!(reply.content.is_empty());
     assert_eq!(peer.count(), 3);

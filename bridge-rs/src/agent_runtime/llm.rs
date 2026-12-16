@@ -69,6 +69,7 @@ impl std::fmt::Debug for StreamInterruptHandle {
 
 mod retry;
 use retry::Reply;
+pub(crate) use retry::model_unavailable;
 
 async fn next_chunk_or_interrupt<S>(
     stream: &mut S,

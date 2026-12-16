@@ -32,7 +32,7 @@ fn transient(status: u16) -> bool {
 }
 
 // A proxy can wrap a permanent provider refusal in an otherwise retryable status.
-fn permanent(body: &str) -> bool {
+fn permanent_reason(body: &str) -> Option<&'static str> {
     let text = body.to_ascii_lowercase().replace(['_', '-'], " ");
     [
         "content filter",
@@ -56,8 +56,24 @@ fn permanent(body: &str) -> bool {
         "key limit",
         "limit source",
     ]
-    .iter()
-    .any(|marker| text.contains(marker))
+    .into_iter()
+    .find(|marker| text.contains(marker))
+}
+
+// Only errors raised before any output may pause a background task. The run
+// API transports its terminal error as a string, including for remote workers.
+pub(crate) fn model_unavailable(error: &str) -> bool {
+    if error.starts_with("model stream unavailable: ") {
+        return true;
+    }
+    ["model ", "openai responses ", "anthropic "].iter().any(|prefix| {
+        let Some(reason) = error.strip_prefix(prefix) else { return false };
+        if let Some(detail) = reason.strip_prefix("request failed: ") {
+            return !detail.starts_with("builder error") && !detail.starts_with("error following redirect");
+        }
+        let Some((code, body)) = reason.strip_prefix("HTTP ").and_then(|s| s.split_once(':')) else { return false };
+        code.parse().is_ok_and(transient) && permanent_reason(body).is_none()
+    })
 }
 
 fn filtered(body: &str) -> bool {
@@ -109,6 +125,21 @@ impl Failure {
     }
 }
 
+fn http_failure(provider: &str, status: u16, body: &str, delay: Option<Duration>) -> Failure {
+    let refusal = permanent_reason(body);
+    let mut snippet: String = body.chars().take(if provider == "model" { 500 } else { 400 }).collect();
+    // A long upstream error may put its refusal beyond the diagnostic excerpt.
+    // Keep that classification across the run API so a task never resumes it.
+    if let Some(reason) = refusal.filter(|_| transient(status) && permanent_reason(&snippet).is_none()) {
+        snippet = format!("{reason}: {snippet}");
+    }
+    Failure {
+        message: format!("{provider} HTTP {status}: {snippet}"),
+        delay: (transient(status) && refusal.is_none()).then_some(delay.unwrap_or_default()),
+        abandoned: false,
+    }
+}
+
 async fn attempt(request: RequestBuilder, provider: &str, stream: bool) -> Result<Reply, Failure> {
     let network = |error| Failure::network(provider, error);
     let first_byte = Instant::now() + ATTEMPT;
@@ -133,12 +164,7 @@ async fn attempt(request: RequestBuilder, provider: &str, stream: bool) -> Resul
                 ..Default::default()
             }));
         }
-        let snippet: String = body.chars().take(if provider == "model" { 500 } else { 400 }).collect();
-        return Err(Failure {
-            message: format!("{provider} HTTP {status}: {snippet}"),
-            delay: (transient(status) && !permanent(&body)).then_some(delay.unwrap_or_default()),
-            abandoned: false,
-        });
+        return Err(http_failure(provider, status, &body, delay));
     }
     // Some routers fall back to a complete JSON reply even when asked to stream.
     let json = response
@@ -146,9 +172,12 @@ async fn attempt(request: RequestBuilder, provider: &str, stream: bool) -> Resul
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|h| h.to_str().ok())
         .is_some_and(|s| s.starts_with("application/json"));
+    let first = if stream {
+        timeout_at(first_byte, response.chunk()).await.map_err(|_| Failure::timeout(provider))?.map_err(network)?
+    } else {
+        None
+    };
     if stream && !json {
-        let first =
-            timeout_at(first_byte, response.chunk()).await.map_err(|_| Failure::timeout(provider))?.map_err(network)?;
         return Ok(Reply::Stream(stream::iter(first.map(Ok)).chain(response.bytes_stream()).boxed()));
     }
     // A broken JSON body after successful headers is already a response.
@@ -157,6 +186,11 @@ async fn attempt(request: RequestBuilder, provider: &str, stream: bool) -> Resul
         delay: None,
         abandoned: e.is_timeout(),
     })?;
+    let bytes = match first {
+        Some(head) if bytes.is_empty() => head,
+        Some(head) => [head, bytes].concat().into(),
+        None => bytes,
+    };
     let value =
         serde_json::from_slice::<Value>(&bytes).map_err(|error| format!("{provider} JSON decode failed: {error}"))?;
     check_stream_error(&value, true)?;
@@ -206,11 +240,11 @@ pub(super) fn check_stream_error(frame: &Value, before_output: bool) -> Result<(
     let temporary = code.map_or_else(
         || {
             let lower = body.to_ascii_lowercase();
-            lower.contains("overloaded") || lower.contains("over capacity") || lower.contains("overload_error")
+            lower.contains("overload") || lower.contains("over capacity")
         },
-        transient,
+        |status| transient(status) || (500..600).contains(&status),
     );
-    let retry = before_output && temporary && !permanent(&body);
+    let retry = before_output && temporary && permanent_reason(&body).is_none();
     let kind = if retry { "unavailable" } else { "error" };
     Err(Failure {
         message: format!("model stream {kind}: {}", body.chars().take(500).collect::<String>()),
@@ -302,4 +336,12 @@ async fn outage_expired_window_refuses_new_work_and_a_pending_stop_costs_nothing
     assert!(
         matches!(result, Ok(Reply::Finished(reply)) if reply.interrupted_by_cancel && reply.interrupted_during_backoff)
     );
+}
+
+#[test]
+fn outage_long_credit_error_stays_permanent_across_the_run_api() {
+    let body = format!("{} insufficient_quota", "x".repeat(600));
+    let failure = http_failure("model", 429, &body, None);
+    assert!(failure.delay.is_none());
+    assert!(!model_unavailable(&failure.message));
 }
