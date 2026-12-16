@@ -1754,3 +1754,6 @@ fn usage_shapes_agree_on_prompt_cost_and_hermes_storage() {
         assert_eq!(prices.cost(live.input, live.cached, live.output), 740.0 / 1e6);
     }
 }
+
+#[cfg(test)]
+mod retry_tests;
