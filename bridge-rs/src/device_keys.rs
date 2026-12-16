@@ -147,6 +147,32 @@ impl DeviceKeys {
         Ok((device, key))
     }
 
+    /// The successor is already sealed in the account. Replace this root and
+    /// reparent its children in one durable write, even at the device limit.
+    /// Never promote a descendant to an independent root, even if named like one.
+    fn rotate_copy(&self, caller: &str, successor: &str) -> anyhow::Result<String> {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rows = self.read();
+        let digest = hash(successor);
+        if rows.iter().any(|r| r["hash"] == digest) {
+            anyhow::bail!("key already in use");
+        }
+        let root = rows.iter_mut().find(|r| r["id"] == caller && !r.contains_key("made_by")
+            && r.get("name").and_then(Value::as_str) == Some("Compte BipAgents")).ok_or(MakerGone)?;
+        let id = crate::py::token_hex(6);
+        root.insert("hash".into(), json!(digest));
+        root.insert("id".into(), json!(id));
+        root.insert("created".into(), json!((self.clock)()));
+        root.insert("seen".into(), Value::Null);
+        for row in &mut rows {
+            if row.get("made_by").and_then(Value::as_str) == Some(caller) {
+                row.insert("made_by".into(), json!(id));
+            }
+        }
+        self.write(&rows)?;
+        Ok(id)
+    }
+
     /// `device`'s key goes, and with it every key it made, and the ones those made in turn. The ids that went, that
     /// device's first; empty: no such device. Err: the file not written, every key still valid (nothing went).
     pub fn remove(&self, device: &str) -> std::io::Result<Vec<String>> {
@@ -273,9 +299,36 @@ async fn removed(State(state): State<AppState>, Path(device): Path<String>) -> A
     Ok(web::ok(json!({"ok": true})))
 }
 
+#[derive(Deserialize)]
+struct ChangeCopy {
+    successor: String,
+}
+
+impl Validate for ChangeCopy {
+    fn validate(&self, errors: &mut Vec<FieldError>) {
+        check_min_len(errors, "successor", Some(&self.successor), 64);
+        check_max_len(errors, "successor", Some(&self.successor), 64);
+    }
+}
+
+async fn rotate_copy(State(state): State<AppState>, caller: Caller, Json(body): Json<ChangeCopy>) -> ApiResult<Response> {
+    let old = caller.device.ok_or_else(|| HttpError::new(403, "account key required"))?;
+    if !body.successor.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(HttpError::new(400, "invalid successor"));
+    }
+    let id = of(&state.config()).rotate_copy(&old, &body.successor).map_err(|e| {
+        if e.is::<MakerGone>() { HttpError::new(403, "account root required") }
+        else if e.is::<std::io::Error>() { HttpError::new(500, "device keys not written") }
+        else { HttpError::new(409, "key already in use") }
+    })?;
+    crate::data_export::device_removed(&state.config(), &old);
+    crate::phone_exit::close_tunnels(Some(&old));
+    Ok(web::ok(json!({"id": id})))
+}
+
 /// `device_keys_router()` (mounted under /v1 with the bridge key).
 pub fn router() -> Router<AppState> {
-    Router::new().route("/device-keys", get(listed).post(mint)).route("/device-keys/{device}", delete(removed))
+    Router::new().route("/device-keys/rotate-copy", axum::routing::post(rotate_copy)).route("/device-keys", get(listed).post(mint)).route("/device-keys/{device}", delete(removed))
 }
 
 #[cfg(test)]

@@ -74,3 +74,26 @@ async fn the_accounts_copy_key_changes_and_takes_what_was_made_with_the_old_one(
     assert_eq!(status(&app, phone).await, 200, "the QR code's key stays");
     app.shutdown().await;
 }
+
+#[tokio::test]
+async fn rotation_preserves_restored_devices_without_promoting_descendants() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = TestApp::new(config(dir.path(), &Urls::default()));
+    let (header, phone) = auth();
+    let (_, root) = mint(&app, &phone, "Compte BipAgents").await;
+    let (_, child) = mint(&app, &root, "Compte BipAgents").await;
+    let (_, grandchild) = mint(&app, &child, "restored").await;
+    let body = json!({"successor":"7f".repeat(32)});
+    let path = "/v1/device-keys/rotate-copy";
+    assert_eq!(app.send_json("POST", path, &[(header, &child)], &body).await.status, 403);
+    let response = app.send_json("POST", path, &[(header, &root)], &body).await;
+    assert_eq!(response.status, 200, "{}", response.text());
+    assert_eq!(status(&app, &root).await, 401);
+    assert_eq!(status(&app, &format!("Bearer {}", "7f".repeat(32))).await, 200);
+    assert_eq!(status(&app, &child).await, 200);
+    assert_eq!(status(&app, &grandchild).await, 200);
+    let id = response.json()["id"].as_str().unwrap().to_string();
+    assert_eq!(app.request("DELETE", &format!("/v1/device-keys/{id}"), &[(header, &phone)], None).await.status, 200);
+    assert_eq!(status(&app, &grandchild).await, 401);
+    app.shutdown().await;
+}
