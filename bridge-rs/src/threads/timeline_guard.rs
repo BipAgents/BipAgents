@@ -216,7 +216,7 @@ type Days = Vec<Option<(chrono::NaiveDate, bool)>>;
 fn check(letters: &[char], items: &[Item], days: &Days, w: &Want, running: bool) -> Result<(), String> {
     let n = items.len();
     let read = catch_unwind(AssertUnwindSafe(|| {
-        let (page, open) = conversation_page(items.to_vec(), w, days, running);
+        let (page, open) = conversation_page(items.to_vec(), w, days, running.then_some(0.0));
         let answer = page.answer(json!({"id": "t_guard"}), 1, json!({"run": null}), false);
         (page, open, answer)
     }));

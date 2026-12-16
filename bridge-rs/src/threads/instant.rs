@@ -170,6 +170,26 @@ mod tests {
     }
 
     #[test]
+    fn only_a_previous_abandoned_turn_loses_its_first_line_during_a_run() {
+        let mut items = vec![person("m_saved", (0, 1, 0), 1.0, "saved")];
+        for (n, client) in ["lost", "queued", "current"].iter().enumerate() {
+            let mut row = person(&format!("s_{client}"), (0, 1, n as u32 + 1), 10.0, client);
+            row.body.insert("sending".into(), json!(true));
+            items.push(row);
+        }
+        let first = |client, at| Said { first: true, ..said(client, at) };
+        let lines = [first("saved", 2.0), first("lost", 11.0), said("queued", 12.0), first("current", 101.0)];
+        place(&mut items, &lines, &[]);
+        // The current send can be slow to start and the run can outlast the lost-send grace.
+        for start in [100.0, 200.0] {
+            let gone = crate::threads::timeline::lost_lines(&items, Some(start));
+            assert!(gone.contains("i_lost"));
+            assert_eq!(gone.contains("i_current"), start == 200.0);
+            assert!(!gone.contains("i_saved") && !gone.contains("i_queued"));
+        }
+    }
+
+    #[test]
     fn after_the_stored_message_it_answers() {
         let mut items = vec![
             person("m_1", (0, 1, 0), 10.0, "c1"),

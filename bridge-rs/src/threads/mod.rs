@@ -1836,7 +1836,7 @@ async fn local_page(
     }
     let days = timeline::days(&items, zone);
     let Waiting { tip, approvals, questions, run } = waiting_here(state, &agent, &thread, &segments, &items).await;
-    let (page, open) = conversation_page(items, &want, &days, run.is_some());
+    let (page, open) = conversation_page(items, &want, &days, run.as_ref().map(|r| r.1));
     let queue =
         tip.as_deref().map(|t| crate::msg_queue::queues_of(state).get(&agent.name).snapshot_of(&agent.name, t));
     let mut out_thread = thread.to_json();
@@ -1937,7 +1937,7 @@ pub async fn read_only_page(
     let days = timeline::days(&items, crate::dates::load(&state.config()).zone());
     let tip = segments.last().map(|s| s.session_id.clone());
     let run = tip.as_deref().and_then(|t| state.hub.session_run_since(&agent.name, t));
-    let (page, open) = conversation_page(items, want, &days, run.is_some());
+    let (page, open) = conversation_page(items, want, &days, run.as_ref().map(|r| r.1));
     let mut out_thread = thread.to_json();
     out_thread["tip"] = json!(tip);
     out_thread["read_only"] = json!(true);
@@ -1956,31 +1956,25 @@ pub async fn items_of(state: &AppState, agent: &AgentConfig, thread: &Thread) ->
 }
 
 /// A conversation's page as `timeline_route` serves it, and its `layout.open`: the items `want` asks for among the
-/// thread's (`items`), dated (`days`, of the whole thread), laid out; `running`: a turn goes on in the conversation.
+/// thread's (`items`), dated (`days`, of the whole thread). `run_started` is the active turn's start on the bridge clock.
 /// Pure: the guard (`timeline_guard.rs`) reads every small conversation every way through it (7/11: a page built here
 /// was a 500 that neither the unit tests nor the black-box suite had asked for).
 fn conversation_page(
     mut items: Vec<Item>,
     want: &Want,
     days: &[Option<(chrono::NaiveDate, bool)>],
-    running: bool,
+    run_started: Option<f64>,
 ) -> (timeline::Page, Option<String>) {
-    // how each turn that is over lays out (its work, its reply, the app's first word, exchanges), decided once for every
-    // app on the whole thread (thin apps, brick 7); `layout.open`: the first item of the turn going on, undecided
-    // a lost message's line said at once goes with it, out of every page (its `s_` item reads « Pas envoyé »)
+    let running = run_started.is_some();
+    // Drop lost replies before paging so they cannot displace real rows or enter a changes cursor.
+    let gone = timeline::lost_lines(&items, run_started);
     let kept_days: Vec<Option<(chrono::NaiveDate, bool)>>;
-    let days = match running {
-        true => days,
-        false => {
-            let gone = timeline::lost_lines(&items);
-            if gone.is_empty() {
-                days
-            } else {
-                kept_days = items.iter().zip(days).filter(|(i, _)| !gone.contains(&i.id)).map(|(_, d)| *d).collect();
-                items.retain(|i| !gone.contains(&i.id));
-                &kept_days
-            }
-        }
+    let days = if gone.is_empty() {
+        days
+    } else {
+        kept_days = items.iter().zip(days).filter(|(i, _)| !gone.contains(&i.id)).map(|(_, d)| *d).collect();
+        items.retain(|i| !gone.contains(&i.id));
+        &kept_days
     };
     let shown = timeline::range(&items, want);
     let decided = layout::layout(&items, shown.clone(), running);
