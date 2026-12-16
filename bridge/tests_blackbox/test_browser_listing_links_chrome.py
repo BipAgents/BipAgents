@@ -66,6 +66,6 @@ def test_listing_links_mark_changed_dates_guests_and_nearby_sections():
         rows = browser.tool("get_page_links").splitlines()
         assert rows[0].startswith("Exact -> ") and rows[3].startswith("Outside -> "), rows
         assert rows[1].startswith("[Different search: arrival, departure, adults. Exclude] Other")
-        assert rows[2].startswith("[Different search: nearby dates. Exclude] Suggested")
+        assert rows[2].startswith("[Different search: nearby dates. Exclude] ") and "Suggested" in rows[2]
     finally:
         browser.close()

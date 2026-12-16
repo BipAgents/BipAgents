@@ -613,7 +613,7 @@ const CHECKOUT_LOCKED: &str = "Not done: payment or contact details are on scree
 const STALE_SCREEN: &str = "Not done: the page or its controls changed. Read the page again with get_page_content and choose a current target.";
 
 fn screen_script(indexed: bool) -> String {
-    format!("(() => {{ {PAYMENT_JS} return {SCREEN_JS}({indexed}); }})()")
+    format!("(() => {{ {PAYMENT_JS} return ({SCREEN_JS})({indexed}); }})()")
 }
 
 fn positional(selector: &str) -> bool {

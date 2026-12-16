@@ -11,7 +11,7 @@ from conftest import managed_install, profile, wait_registered
 THINK = {"reasoning": {"enabled": True, "effort": "medium"}}
 OFF = {"reasoning": {"enabled": False}}
 GLM_FLOOR = {"reasoning": {"enabled": True, "effort": "low"}}
-SPARK = "model:\n  provider: custom\n  default: GLM-5.3-Flash-EXL3\n  base_url: http://gpu:8888/v1\nagent:\n  max_turns: 60\n"
+CUSTOM = "model:\n  provider: custom\n  default: custom-chat\n  base_url: http://gpu:8888/v1\nagent:\n  max_turns: 60\n"
 EUROUTER = "model:\n  provider: custom\n  default: glm-5.3-flash\n  base_url: https://api.eurouter.ai/api/v1\n"
 NO_REPLY = "⚠️ No reply: dgx-spark didn't produce a reply this time, even after retries."
 
@@ -47,7 +47,7 @@ def options(bridge, fakes, n, text, **extra):
 
 
 def test_calculations_think_and_plain_chat_answers_at_once(bridges, fakes):
-    bridge, folder = start(bridges, fakes, SPARK)
+    bridge, folder = start(bridges, fakes, CUSTOM)
     split = "Alex a payé 240 €, John 90 €, Fabien rien. On partage à trois : qui doit combien à qui ?"
     assert options(bridge, fakes, 1, split) == THINK
     assert options(bridge, fakes, 2, "Salut ! Ça va ?") == OFF
@@ -72,22 +72,25 @@ def test_calculations_think_and_plain_chat_answers_at_once(bridges, fakes):
 
 
 def test_a_new_agent_is_automatic(bridges, fakes):
-    bridge, _ = start(bridges, fakes, SPARK)
+    bridge, _ = start(bridges, fakes, CUSTOM)
     assert bridge.get("/v1/agents/coach/thinking", headers=AUTH).json() == {"id": "coach", "thinking": "auto"}
     # GLM through EUrouter too (its floor « low » on every turn)
     bridge2, _ = start(bridges, fakes, EUROUTER)
     assert bridge2.get("/v1/agents/coach/thinking", headers=AUTH).json() == {"id": "coach", "thinking": "auto"}
 
 
-def test_glm_through_eurouter_keeps_its_floor_on_every_turn(bridges, fakes):
+def test_glm_through_eurouter_keeps_its_floor_outside_navigation(bridges, fakes):
     # « none » makes GLM answer nothing there; « medium » only made it slower (bench 9/11)
     bridge, _ = start(bridges, fakes, EUROUTER)
     assert options(bridge, fakes, 1, "Le resto fait 87,50 € avec 15 % de pourboire, divisé par 3 ?") == GLM_FLOOR
     assert options(bridge, fakes, 2, "Merci beaucoup") == GLM_FLOOR
+    assert options(bridge, fakes, 3, "Trouve-moi un bus Grenoble–Lyon demain") == {
+        "reasoning": {"enabled": True, "effort": "high"}}
+    assert options(bridge, fakes, 4, "Merci beaucoup") == GLM_FLOOR
 
 
 def test_a_thinking_turn_without_an_answer_stops_thinking_for_the_next_turns(bridges, fakes):
-    bridge, _ = start(bridges, fakes, SPARK)
+    bridge, _ = start(bridges, fakes, CUSTOM)
     sent, said = turn(bridge, fakes, 1, "137/3 au centime ?", output=NO_REPLY)
     assert sent == THINK
     assert said.strip() and not said.startswith("⚠️")   # never an empty turn: a plain line instead of Hermes' own

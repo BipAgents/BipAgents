@@ -1794,7 +1794,19 @@ async fn read_before_asking(state: &AppState, agent: &AgentConfig, entry: &Held,
     let total = total_from_texts(&agent.name, entry, texts, false);
     if let Err(why) = quote {
         journal(&config, entry, &agent.name, "failed");
-        return Some(refusal(&why));
+        // Preserve the manual hand-off when the bridge itself read another
+        // total. Never create a card carrying the model's unverified amount.
+        if matches!(total, PageTotal::Other(_)) {
+            let mut answer = stop_for(state, agent, entry, &total).await;
+            if let Some(Value::String(text)) = answer.get_mut("content").and_then(|v| v.pointer_mut("/0/text")) {
+                text.push(' ');
+                text.push_str(&why);
+            }
+            return Some(answer);
+        }
+        let lang = crate::handback::language_of(&config, agent);
+        crate::pay_line::note(state, &agent.name, &crate::pay_line::unverified(&lang));
+        return Some(refusal(&format!("{why} No card was issued and nothing was typed.")));
     }
     if total == PageTotal::Approved {
         return None;
