@@ -574,6 +574,7 @@ pub fn holding() -> bool {
 pub async fn backstop(state: &crate::app::AppState) {
     // tasks waiting for free memory for their own browser (jobs.rs `MEMORY_REASON`), on any install
     crate::jobs::jobs_of(state).resume_after_memory().await;
+    crate::jobs::jobs_of(state).resume_after_model().await;
     // a task waiting long for room (memory, space) is told to the person once, never left waiting in silence
     crate::jobs::jobs_of(state).tell_long_waits().await;
     if !crate::handover::on_offer() {

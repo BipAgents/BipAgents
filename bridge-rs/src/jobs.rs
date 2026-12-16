@@ -76,13 +76,16 @@ pub const WAIT_TOLD_AFTER: f64 = 15.0 * 60.0;
 pub const SPACE_REASON: &str = "space";
 /// A task that would browse in a browser of its own, waiting for free memory (`[jobs] browser_free_mb`).
 pub const MEMORY_REASON: &str = "memory";
+const MODEL_REASON: &str = "model";
+const MODEL_RETRY_AFTER: f64 = 5.0 * 60.0;
+const MODEL_WAIT_MAX: f64 = 12.0 * 3600.0;
 /// A task the person stopped with its conversation (`stop_launched`): over, nothing told.
 pub const STOPPED_REASON: &str = "stopped";
 /// A task whose launch was interrupted by a bridge restart before it got a run id (`resume_following`, D3 / N6).
 pub const RESTART_REASON: &str = "restarting";
 /// What a task waits for, paused, before it goes on by itself (`resume_after_space`, `_memory`, `_credit`, a move, or
 /// a restart recovery).
-pub const WAITS: [&str; 5] = [SPACE_REASON, MEMORY_REASON, crate::credit::REASON, "moving", RESTART_REASON];
+pub const WAITS: [&str; 6] = [SPACE_REASON, MEMORY_REASON, MODEL_REASON, crate::credit::REASON, "moving", RESTART_REASON];
 /// Why a task ends when its agent was deleted (while it ran, or while it waited its turn).
 pub const AGENT_GONE: &str = "this agent isn't on this install any more";
 
@@ -674,6 +677,16 @@ pub fn eur_spent(config: &crate::config::Config, job: &Dict) -> f64 {
     prices_of(config, job).of_tokens(job.get("tokens"))
 }
 
+// Only confirmed usage appears in the task's bill. The cap also reserves
+// the estimated cost of abandoned requests from earlier runs.
+fn estimated_eur(job: &Dict) -> f64 {
+    job.get("estimated_eur").and_then(Value::as_f64).unwrap_or_default()
+}
+
+fn cap_spent(config: &crate::config::Config, job: &Dict) -> f64 {
+    eur_spent(config, job) + estimated_eur(job)
+}
+
 /// Its euros kept on it (`eur`), as the apps read them.
 fn set_eur(config: &crate::config::Config, job: &mut Dict) {
     let euros = eur_spent(config, job);
@@ -687,7 +700,7 @@ fn browser_budget(offer: bool, limit: f64, spent: f64) -> Option<f64> {
 
 /// What the task's current run may take, in euros: its budget less what its earlier runs took.
 fn left_for_run(config: &crate::config::Config, job: &Dict) -> f64 {
-    task_budget(config, job) - prices_of(config, job).of_tokens(job.get("before"))
+    task_budget(config, job) - prices_of(config, job).of_tokens(job.get("before")) - estimated_eur(job)
 }
 
 pub fn task_view(job: &Dict) -> Dict {
@@ -1221,6 +1234,54 @@ impl Jobs {
         0
     }
 
+    /// The same minute tick and launch claim as memory waits. Continue one
+    /// task per tick in its own session, without a separate paid health check.
+    pub async fn resume_after_model(self: &Arc<Self>) -> usize {
+        let config = self.config.get();
+        let now = py::time_time();
+        let waiting = |j: &Dict| state_of(j) == "paused" && j.get("reason").and_then(Value::as_str) == Some(MODEL_REASON);
+        let expired = |j: &Dict| now - first_number(j, &["model_wait_since"]) >= MODEL_WAIT_MAX;
+        let due = |j: &Dict| now - first_number(j, &["waiting_since"]) >= MODEL_RETRY_AFTER;
+        let mut jobs: Vec<_> = tasks(&config).into_iter().filter(waiting).collect();
+        jobs.sort_by(|a, b| first_number(a, &["waiting_since"]).total_cmp(&first_number(b, &["waiting_since"])));
+        let mut started = 0;
+        for job in jobs {
+            if self.ended_without_agent(&job) {
+                continue;
+            }
+            let id = tk::str_or_empty(job.get("id"));
+            if expired(&job) {
+                let ended = {
+                    let _held = writes();
+                    let Some(mut current) = load(&config, &id).filter(waiting).filter(expired) else { continue };
+                    current.insert("state".into(), json!("failed"));
+                    current.insert("reason".into(), Value::Null);
+                    current.insert("error".into(), json!("model unavailable for 12 hours"));
+                    current.insert("finished".into(), json!(now));
+                    current.insert("hand_back_due".into(), json!(true));
+                    if save(&config, &current).is_err() {
+                        continue;
+                    }
+                    current
+                };
+                let board = self.clone();
+                let config = config.clone();
+                self.followers().insert(id.clone(), tokio::spawn(async move {
+                    crate::browsers::remove_task(&config, &agent_of(&ended), &id).await;
+                    board.touch_asker(&ended).await;
+                    board.tell_end_again(ended).await;
+                }));
+            } else if started == 0 && due(&job) {
+                let Ok(_slot) = self.may_run(&agent_of(&job)) else { continue };
+                match self.claimed_launch(&id, |j| waiting(j) && due(j) && !expired(j)).await {
+                    Ok(_) => started = 1,
+                    Err(e) => tracing::debug!(job = %id, error = %e, "model wait could not resume"),
+                }
+            }
+        }
+        started
+    }
+
     /// One message of the agent's in the conversation `session` (None: its main one), in the bridge's words: through
     /// the outbox (outbox.rs), shown in that conversation and pushed like the agent's messages; a board without one
     /// (its tests) tells it its own way (`tell`).
@@ -1547,7 +1608,7 @@ impl Jobs {
         }
         // this run may take its budget less what the earlier runs took (its `before`, set below)
         let config = self.config.get();
-        let spent = eur_spent(&config, job);
+        let spent = cap_spent(&config, job);
         let left = task_budget(&config, job) - spent;
         if let Some(hub) = &self.hub {
             if continued {
@@ -1761,7 +1822,7 @@ impl Jobs {
                 if let Some(hub) = &self.hub {
                     let prices = prices_of(&config, &job);
                     let browser = browser_budget(crate::handover::on_offer(), config.jobs.browser_limit_eur,
-                        prices.of_tokens(job.get("before")));
+                        prices.of_tokens(job.get("before")) + estimated_eur(&job));
                     hub.limit_cost(&agent.name, &run_id, prices, left_for_run(&config, &job), browser);
                 }
                 // its chain made again (agent_hops.rs: the chains live in memory)
@@ -1861,7 +1922,7 @@ impl Jobs {
             let now = py::time_time();
             if state_of(&job) == "running" {
                 let step_started = job.get("step_started").map(|v| py::py_float(v).unwrap_or(now)).unwrap_or(now);
-                if eur_spent(&config, &job) >= task_budget(&config, &job) || self.capped(&agent, &run_id) {
+                if cap_spent(&config, &job) >= task_budget(&config, &job) || self.capped(&agent, &run_id) {
                     self.stop(&agent, &mut job, LIMIT_REASON).await;
                 } else if now - step_started >= self.max_seconds {
                     self.stop(&agent, &mut job, "time").await;
@@ -1966,18 +2027,38 @@ impl Jobs {
         let mut full = String::new();
         // the hub stopped it before a call past its limit, before this watch did (a run that still ended with its
         // answer is done)
-        let capped = (status != "completed" && self.capped(agent, &run_id)).then(|| json!(LIMIT_REASON));
+        let config = self.config.get();
+        if let Some(progress) = self.hub.as_ref().and_then(|hub| hub.run_progress(&agent.name, &run_id)) {
+            let estimate = prices_of(&config, job).of_usage(&progress.interrupted_estimate);
+            if estimate > 0.0 {
+                job.insert("estimated_eur".into(), json!(estimated_eur(job) + estimate));
+            }
+        }
+        self.remember_browser(agent, &run_id, job);
+        let outage = status == "failed" && crate::agent_runtime::llm::model_unavailable(&error);
+        let capped = (status != "completed" && (self.capped(agent, &run_id)
+            || (outage && cap_spent(&config, job) >= task_budget(&config, job)))).then(|| json!(LIMIT_REASON));
         // the brake stopped it (the same tool again and again): « loop », and what it found told (never silence)
         let braked = (status != "completed").then(|| self.braked(agent, &run_id)).flatten();
         let looped = braked.is_some().then(|| json!("loop"));
         let stopping = job.get("stopping").filter(|v| py::truthy(v)).cloned().or(capped).or(looped);
         let interrupted = ["cancelled", "canceled", "interrupted"].contains(&status.as_str());
+        // The first wait survives further unsuccessful resumptions and restarts.
+        let since = job.get("model_wait_since").and_then(Value::as_f64);
         let reason = match &stopping {
             Some(why) => py::py_str(why),
             None if interrupted => "interrupted".to_string(),
+            None if outage && now - since.unwrap_or(now) < MODEL_WAIT_MAX => MODEL_REASON.to_string(),
             None => String::new(),
         };
-        self.remember_browser(agent, &run_id, job);
+        if reason == MODEL_REASON {
+            job.insert("model_wait_since".into(), json!(since.unwrap_or(now)));
+            job.insert("waiting_since".into(), json!(now));
+            let partial = found_so_far(job, &output);
+            if !partial.is_empty() {
+                job.insert("report".into(), json!(tk::head(&partial, REPORT_CHARS)));
+            }
+        }
         if WAITS.contains(&reason.as_str()) {
             // room, the credit, a move: it goes on by itself (`resume_after_*`)
             job.insert("state".into(), json!("paused"));
@@ -2031,8 +2112,13 @@ impl Jobs {
         if tells {
             job.insert("hand_back_due".into(), json!(true));
         }
-        let _ = save(&self.config.get(), job);
+        let saved = save(&self.config.get(), job).is_ok();
         drop(held);
+        if saved && reason == MODEL_REASON && since.is_none() {
+            let line = crate::names::names(&crate::handback::language_of(&config, agent)).task_model_wait;
+            let from = job.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+            self.say(agent, from, format!("task-model-wait-{}", tk::str_or_empty(job.get("id"))), line.into()).await;
+        }
         if ["done", "failed"].contains(&state_of(job).as_str()) {
             crate::browsers::remove_task(&self.config.get(), &agent.name, &tk::str_or_empty(job.get("id"))).await;
         }
@@ -2393,7 +2479,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
         };
         request.links = links.clone();
         // what is left of its limit, in tokens at its prices without the cache (handback.rs counts tokens)
-        let (prices, left) = (prices_of(&config, job), task_budget(&config, job) - eur_spent(&config, job));
+        let (prices, left) = (prices_of(&config, job), task_budget(&config, job) - cap_spent(&config, job));
         request.budget = Some(if left >= 0.0 { prices.tokens_for(left) } else { -prices.tokens_for(-left) });
         // the asking conversation gone: the template in the agent's main one, never the task's own (hidden since 09/12)
         request.fallback_session = self.main_session(agent).await.filter(|s| s != from);
@@ -4647,6 +4733,21 @@ mod tests {
         assert_eq!(browser_budget(false, 0.125, 0.0), None);
         assert_eq!(browser_budget(true, 0.25, 0.125), Some(0.125));
         assert_eq!(browser_budget(true, 0.125, 0.25), Some(0.0));
+    }
+
+    #[test]
+    fn outage_previous_estimates_reduce_the_browser_budget_without_billing() {
+        let config = crate::config::Config::with_key("k");
+        let job = json!({
+            "budget_eur": 0.10, "estimated_eur": 0.03,
+            "prices": {"input": 1.0, "output": 1.0, "cached": 1.0},
+            "before": {"input": 20_000}, "tokens": {"input": 20_000}
+        });
+        let job = job.as_object().unwrap();
+        assert_eq!(eur_spent(&config, job), 0.02);
+        let browser = browser_budget(true, 0.10, cap_spent(&config, job)).unwrap();
+        assert!((browser - 0.05).abs() < 1e-9);
+        assert!((left_for_run(&config, job) - 0.05).abs() < 1e-9);
     }
 
     #[test]

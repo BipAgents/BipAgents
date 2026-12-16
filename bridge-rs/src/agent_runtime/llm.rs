@@ -67,27 +67,9 @@ impl std::fmt::Debug for StreamInterruptHandle {
     }
 }
 
-/// A slow provider can take seconds even to send HTTP headers. Register the
-/// waiter before checking the flag so Stop cannot land in between.
-async fn send_or_stop(
-    request: reqwest::RequestBuilder,
-    interrupt: Option<&StreamInterruptHandle>,
-) -> Result<Option<reqwest::Response>, reqwest::Error> {
-    let Some(h) = interrupt else { return request.send().await.map(Some) };
-    let pending = request.send();
-    tokio::pin!(pending);
-    loop {
-        let notified = h.wake.notified();
-        if (h.check)() == StreamInterrupt::Cancelled {
-            return Ok(None);
-        }
-        tokio::select! {
-            biased;
-            _ = notified => continue,
-            response = &mut pending => return response.map(Some),
-        }
-    }
-}
+mod retry;
+use retry::Reply;
+pub(crate) use retry::model_unavailable;
 
 async fn next_chunk_or_interrupt<S>(
     stream: &mut S,
@@ -131,6 +113,8 @@ pub struct LlmResponse {
     pub call_markup_only: bool,
     pub interrupted_by_steer: bool,
     pub interrupted_by_cancel: bool,
+    // A cancelled in-flight call keeps its usage event. A pause between attempts has no call to record.
+    pub(super) interrupted_during_backoff: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -504,13 +488,43 @@ pub async fn chat_once<F>(
 where
     F: FnMut(&str),
 {
-    if is_anthropic_endpoint(endpoint) {
-        return chat_once_anthropic(http, endpoint, messages, tools, opts, on_delta).await;
+    chat(&mut retry::Call::new(http), endpoint, messages, tools, opts, allowed_recovery_tools, on_delta).await
+}
+
+async fn chat<F>(
+    call: &mut retry::Call<'_>,
+    endpoint: &ModelEndpoint,
+    messages: &[Value],
+    tools: &[Value],
+    opts: &CallOptions,
+    allowed_recovery_tools: &HashSet<String>,
+    mut on_delta: F,
+) -> Result<LlmResponse, String>
+where
+    F: FnMut(&str),
+{
+    // Each changed prompt for an empty reply has its own transport window.
+    // The total number of requests is still shared, including those recoveries.
+    let start = tokio::time::Instant::now();
+    loop {
+        let result = if is_anthropic_endpoint(endpoint) {
+            chat_once_anthropic(call, endpoint, messages, tools, opts, &mut on_delta).await
+        } else if is_codex_responses_endpoint(endpoint) {
+            chat_once_openai_responses(call, endpoint, messages, tools, opts, &mut on_delta).await
+        } else {
+            chat_once_openai(call, endpoint, messages, tools, opts, allowed_recovery_tools, &mut on_delta).await
+        };
+        let failure = match result {
+            Ok(reply) => return Ok(reply),
+            Err(failure) => failure,
+        };
+        if failure.abandoned {
+            let _ = super::ACTIVE_RUN.try_with(|run| run.estimate(messages, tools, 0));
+        }
+        if let Some(stop) = call.wait(failure, start, opts).await? {
+            return Ok(stop);
+        }
     }
-    if is_codex_responses_endpoint(endpoint) {
-        return chat_once_openai_responses(http, endpoint, messages, tools, opts, on_delta).await;
-    }
-    chat_once_openai(http, endpoint, messages, tools, opts, allowed_recovery_tools, on_delta).await
 }
 
 // The native text adapters also receive Runs API arrays. Keep their text
@@ -526,13 +540,13 @@ fn user_text(message: &Value) -> std::borrow::Cow<'_, str> {
 }
 
 async fn chat_once_openai_responses<F>(
-    http: &reqwest::Client,
+    call: &mut retry::Call<'_>,
     endpoint: &ModelEndpoint,
     messages: &[Value],
     tools: &[Value],
     opts: &CallOptions,
     mut on_delta: F,
-) -> Result<LlmResponse, String>
+) -> Result<LlmResponse, retry::Failure>
 where
     F: FnMut(&str),
 {
@@ -605,7 +619,7 @@ where
 
     let base = endpoint.base_url.trim_end_matches('/');
     let url = if base.ends_with("/responses") { base.to_string() } else { format!("{base}/responses") };
-    let mut req = http
+    let mut req = call.http
         .post(&url)
         .header("Content-Type", "application/json")
         .timeout(Duration::from_secs(180))
@@ -613,73 +627,66 @@ where
     if !endpoint.api_key.is_empty() {
         req = req.header("Authorization", format!("Bearer {}", endpoint.api_key));
     }
-    let Some(resp) = send_or_stop(req, opts.stream_interrupt.as_ref()).await
-        .map_err(|e| format!("openai responses request failed: {e}"))? else {
-        return Ok(LlmResponse { interrupted_by_cancel: true, ..Default::default() });
-    };
-    let status = resp.status();
-    if !status.is_success() {
-        let err = resp.text().await.unwrap_or_default();
-        return Err(format!("openai responses HTTP {}: {}", status.as_u16(), err.chars().take(400).collect::<String>()));
-    }
-
     let mut content = String::new();
     let mut tool_calls: Vec<ToolCall> = Vec::new();
     let mut usage = CallUsage::default();
     let mut finish_reason = None;
 
-    if !opts.stream {
-        let val: Value = resp.json().await.map_err(|e| format!("invalid responses JSON: {e}"))?;
-        if let Some(u) = val.get("usage") {
-            usage = responses_usage(u);
-        }
-        if let Some(items) = val.get("output").and_then(Value::as_array) {
-            for item in items {
-                match item.get("type").and_then(Value::as_str).unwrap_or("") {
-                    "message" => {
-                        if let Some(parts) = item.get("content").and_then(Value::as_array) {
-                            for p in parts {
-                                if let Some(t) = p.get("text").and_then(Value::as_str) {
-                                    content.push_str(t);
+    let mut byte_stream = match call.send(req, opts, "openai responses").await? {
+        Reply::Finished(reply) => return Ok(reply),
+        Reply::Stream(stream) => stream,
+        Reply::Json(val) => {
+            if let Some(u) = val.get("usage") {
+                usage = responses_usage(u);
+            }
+            if let Some(items) = val.get("output").and_then(Value::as_array) {
+                for item in items {
+                    match item.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "message" => {
+                            if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                                for p in parts {
+                                    if let Some(t) = p.get("text").and_then(Value::as_str) {
+                                        content.push_str(t);
+                                    }
                                 }
                             }
                         }
-                    }
-                    "function_call" => {
-                        let id = item.get("call_id").or_else(|| item.get("id")).and_then(Value::as_str).unwrap_or("tc").to_string();
-                        let name = item.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                        let args = item.get("arguments").and_then(Value::as_str).unwrap_or("{}").to_string();
-                        if !name.is_empty() {
-                            tool_calls.push(ToolCall { id, name, arguments: args });
+                        "function_call" => {
+                            let id = item.get("call_id").or_else(|| item.get("id")).and_then(Value::as_str).unwrap_or("tc").to_string();
+                            let name = item.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                            let args = item.get("arguments").and_then(Value::as_str).unwrap_or("{}").to_string();
+                            if !name.is_empty() {
+                                tool_calls.push(ToolCall { id, name, arguments: args });
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
+            if !content.is_empty() {
+                on_delta(&content);
+            }
+            return Ok(LlmResponse {
+                native_silence: false,
+                content,
+                reasoning: String::new(),
+                tool_calls,
+                finish_reason: val.get("status").and_then(Value::as_str).map(str::to_string),
+                usage,
+                content_filtered: false,
+                call_markup_only: false,
+                interrupted_by_steer: false,
+                interrupted_by_cancel: false,
+                interrupted_during_backoff: false,
+            });
         }
-        if !content.is_empty() {
-            on_delta(&content);
-        }
-        return Ok(LlmResponse {
-            native_silence: false,
-            content,
-            reasoning: String::new(),
-            tool_calls,
-            finish_reason: val.get("status").and_then(Value::as_str).map(str::to_string),
-            usage,
-            content_filtered: false,
-            call_markup_only: false,
-            interrupted_by_steer: false,
-            interrupted_by_cancel: false,
-        });
-    }
+    };
 
     // Streaming OpenAI Responses SSE
     let mut fc_by_item: BTreeMap<String, (String, String, String)> = BTreeMap::new();
     let mut buf = String::new();
     let mut interrupted_by_steer = false;
     let mut interrupted_by_cancel = false;
-    let mut byte_stream = resp.bytes_stream();
     loop {
         let allow_steer_cut = fc_by_item.is_empty() && !content.is_empty();
         let chunk = match next_chunk_or_interrupt(&mut byte_stream, opts.stream_interrupt.as_ref(), allow_steer_cut).await {
@@ -706,6 +713,7 @@ where
                 continue;
             }
             let Ok(ev) = serde_json::from_str::<Value>(data) else { continue };
+            retry::check_stream_error(&ev, content.is_empty() && fc_by_item.is_empty() && finish_reason.is_none())?;
             match ev.get("type").and_then(Value::as_str).unwrap_or("") {
                 "response.output_text.delta" => {
                     if let Some(d) = ev.get("delta").and_then(Value::as_str) {
@@ -757,17 +765,18 @@ where
         call_markup_only: false,
         interrupted_by_steer,
         interrupted_by_cancel,
+        interrupted_during_backoff: false,
     })
 }
 
 async fn chat_once_anthropic<F>(
-    http: &reqwest::Client,
+    call: &mut retry::Call<'_>,
     endpoint: &ModelEndpoint,
     messages: &[Value],
     tools: &[Value],
     opts: &CallOptions,
     mut on_delta: F,
-) -> Result<LlmResponse, String>
+) -> Result<LlmResponse, retry::Failure>
 where
     F: FnMut(&str),
 {
@@ -857,7 +866,7 @@ where
     let url = if base.ends_with("/messages") { base.to_string() } else { format!("{base}/messages") };
     let payload = Value::Object(body);
 
-    let mut req = http
+    let mut req = call.http
         .post(&url)
         .header("Content-Type", "application/json")
         .header("anthropic-version", "2023-06-01")
@@ -877,76 +886,69 @@ where
             .header("anthropic-beta", "prompt-caching-2024-07-31");
     }
 
-    let Some(resp) = send_or_stop(req, opts.stream_interrupt.as_ref()).await
-        .map_err(|e| format!("anthropic request failed: {e}"))? else {
-        return Ok(LlmResponse { interrupted_by_cancel: true, ..Default::default() });
-    };
-    let status = resp.status();
-    if !status.is_success() {
-        let err_text = resp.text().await.unwrap_or_default();
-        return Err(format!("anthropic HTTP {}: {}", status.as_u16(), err_text.chars().take(400).collect::<String>()));
-    }
-
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut usage = CallUsage::default();
     let mut finish_reason = None;
     let mut tool_calls: Vec<ToolCall> = Vec::new();
 
-    if !opts.stream {
-        let val: Value = resp.json().await.map_err(|e| format!("invalid anthropic JSON: {e}"))?;
-        if let Some(u) = val.get("usage") {
-            usage = anthropic_usage(u);
-        }
-        finish_reason = val.get("stop_reason").and_then(Value::as_str).map(str::to_string);
-        if let Some(blocks) = val.get("content").and_then(Value::as_array) {
-            for b in blocks {
-                match b.get("type").and_then(Value::as_str).unwrap_or("") {
-                    "text" => {
-                        if let Some(t) = b.get("text").and_then(Value::as_str) {
-                            content.push_str(t);
+    let mut byte_stream = match call.send(req, opts, "anthropic").await? {
+        Reply::Finished(reply) => return Ok(reply),
+        Reply::Stream(stream) => stream,
+        Reply::Json(val) => {
+            if let Some(u) = val.get("usage") {
+                usage = anthropic_usage(u);
+            }
+            finish_reason = val.get("stop_reason").and_then(Value::as_str).map(str::to_string);
+            if let Some(blocks) = val.get("content").and_then(Value::as_array) {
+                for b in blocks {
+                    match b.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "text" => {
+                            if let Some(t) = b.get("text").and_then(Value::as_str) {
+                                content.push_str(t);
+                            }
                         }
-                    }
-                    "thinking" => {
-                        if let Some(t) = b.get("thinking").and_then(Value::as_str) {
-                            reasoning.push_str(t);
+                        "thinking" => {
+                            if let Some(t) = b.get("thinking").and_then(Value::as_str) {
+                                reasoning.push_str(t);
+                            }
                         }
-                    }
-                    "tool_use" => {
-                        let id = b.get("id").and_then(Value::as_str).unwrap_or("tc").to_string();
-                        let name = b.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                        let args = b.get("input").map(|v| v.to_string()).unwrap_or_else(|| "{}".into());
-                        if !name.is_empty() {
-                            tool_calls.push(ToolCall { id, name, arguments: args });
+                        "tool_use" => {
+                            let id = b.get("id").and_then(Value::as_str).unwrap_or("tc").to_string();
+                            let name = b.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                            let args = b.get("input").map(|v| v.to_string()).unwrap_or_else(|| "{}".into());
+                            if !name.is_empty() {
+                                tool_calls.push(ToolCall { id, name, arguments: args });
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
+            if !content.is_empty() {
+                on_delta(&content);
+            }
+            return Ok(LlmResponse {
+                native_silence: false,
+                content,
+                reasoning,
+                tool_calls,
+                finish_reason,
+                usage,
+                content_filtered: false,
+                call_markup_only: false,
+                interrupted_by_steer: false,
+                interrupted_by_cancel: false,
+                interrupted_during_backoff: false,
+            });
         }
-        if !content.is_empty() {
-            on_delta(&content);
-        }
-        return Ok(LlmResponse {
-            native_silence: false,
-            content,
-            reasoning,
-            tool_calls,
-            finish_reason,
-            usage,
-            content_filtered: false,
-            call_markup_only: false,
-            interrupted_by_steer: false,
-            interrupted_by_cancel: false,
-        });
-    }
+    };
 
     // Streaming Anthropic SSE (`message_start`, `content_block_start`, `content_block_delta`, `message_delta`)
     let mut tc_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
     let mut buf = String::new();
     let mut interrupted_by_steer = false;
     let mut interrupted_by_cancel = false;
-    let mut byte_stream = resp.bytes_stream();
     loop {
         let allow_steer_cut = tc_acc.is_empty() && !content.is_empty();
         let chunk = match next_chunk_or_interrupt(&mut byte_stream, opts.stream_interrupt.as_ref(), allow_steer_cut).await {
@@ -973,6 +975,7 @@ where
                 continue;
             }
             let Ok(ev) = serde_json::from_str::<Value>(data) else { continue };
+            retry::check_stream_error(&ev, content.is_empty() && tc_acc.is_empty() && finish_reason.is_none())?;
             match ev.get("type").and_then(Value::as_str).unwrap_or("") {
                 "message_start" => {
                     if let Some(u) = ev.get("message").and_then(|m| m.get("usage")) {
@@ -1045,6 +1048,7 @@ where
         call_markup_only: false,
         interrupted_by_steer,
         interrupted_by_cancel,
+        interrupted_during_backoff: false,
     })
 }
 
@@ -1080,14 +1084,14 @@ fn native_finish(id: &Value, function: &Value) -> bool {
 
 /// Executes one OpenAI-compatible chat-completion request (streaming SSE or non-streaming JSON).
 async fn chat_once_openai<F>(
-    http: &reqwest::Client,
+    call: &mut retry::Call<'_>,
     endpoint: &ModelEndpoint,
     messages: &[Value],
     tools: &[Value],
     opts: &CallOptions,
     allowed_recovery_tools: &HashSet<String>,
     mut on_delta: F,
-) -> Result<LlmResponse, String>
+) -> Result<LlmResponse, retry::Failure>
 where
     F: FnMut(&str),
 {
@@ -1133,7 +1137,7 @@ where
         let _ = crate::py::write_with_mode(&path, body.as_bytes(), 0o600);
     }
 
-    let mut req = http
+    let mut req = call.http
         .post(&url)
         .header("Content-Type", "application/json")
         .timeout(Duration::from_secs(180))
@@ -1142,119 +1146,89 @@ where
         req = req.header("Authorization", format!("Bearer {}", endpoint.api_key));
     }
 
-    let Some(resp) = send_or_stop(req, opts.stream_interrupt.as_ref()).await
-        .map_err(|e| format!("model request failed: {e}"))? else {
-        return Ok(LlmResponse { interrupted_by_cancel: true, ..Default::default() });
-    };
-    let status = resp.status().as_u16();
-    if status != 200 {
-        let body = resp.text().await.unwrap_or_default();
-        let snippet: String = body.chars().take(500).collect();
-        let lowered = snippet.to_ascii_lowercase();
-        // Only treat explicit provider content-filter error codes as `content_filter` (Claude Finding #12:
-        // do not misclassify arbitrary HTTP 400 errors mentioning "safety" or "refused").
-        let is_explicit_filter = status == 400
-            && (lowered.contains("\"code\":\"content_filter\"")
-                || lowered.contains("\"code\": \"content_filter\"")
-                || lowered.contains("content_policy_violation")
-                || lowered.contains("\"type\":\"content_filter\"")
-                || lowered.contains("data_inspection_failed"));
-        if is_explicit_filter {
-            return Ok(LlmResponse {
-                native_silence: false,
-                content: String::new(),
-                reasoning: String::new(),
-                tool_calls: Vec::new(),
-                finish_reason: Some("content_filter".into()),
-                usage: CallUsage::default(),
-                content_filtered: true,
-                call_markup_only: false,
-                interrupted_by_steer: false,
-                interrupted_by_cancel: false,
-            });
-        }
-        return Err(format!("model HTTP {status}: {snippet}"));
-    }
-
     let offered = !opts.drop_tools && tools.last().is_some_and(|t| t["function"]["name"] == FINISH)
         && !allowed_recovery_tools.contains(FINISH);
-    if !opts.stream {
-        let val: Value = resp.json().await.map_err(|e| format!("model JSON decode failed: {e}"))?;
-        let usage = extract_usage(&val);
-        let choice = val.get("choices").and_then(Value::as_array).and_then(|a| a.first());
-        let finish_reason = choice.and_then(|c| c.get("finish_reason")).and_then(Value::as_str).map(str::to_string);
-        let msg = choice.and_then(|c| c.get("message"));
-        let raw_content = msg.and_then(|m| m.get("content")).and_then(Value::as_str).unwrap_or("").to_string();
-        let mut reasoning = msg
-            .and_then(reasoning_text)
-            .unwrap_or("")
-            .to_string();
-        let mut tool_calls = Vec::new();
-        if let Some(arr) = msg.and_then(|m| m.get("tool_calls")).and_then(Value::as_array) {
-            for tc in arr {
-                let id = tc
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("call_{}", uuid::Uuid::new_v4().simple()));
-                let f = tc.get("function");
-                let name = f.and_then(|x| x.get("name")).and_then(Value::as_str).unwrap_or("").to_string();
-                let args = f
-                    .and_then(|x| x.get("arguments"))
-                    .map(|a| if let Some(s) = a.as_str() { s.to_string() } else { a.to_string() })
-                    .unwrap_or_else(|| "{}".into());
-                if !name.is_empty() {
-                    tool_calls.push(ToolCall { id, name, arguments: args });
+    let mut byte_stream = match call.send(req, opts, "model").await? {
+        Reply::Finished(reply) => return Ok(reply),
+        Reply::Stream(stream) => stream,
+        Reply::Json(val) => {
+            let usage = extract_usage(&val);
+            let choice = val.get("choices").and_then(Value::as_array).and_then(|a| a.first());
+            let finish_reason = choice.and_then(|c| c.get("finish_reason")).and_then(Value::as_str).map(str::to_string);
+            let msg = choice.and_then(|c| c.get("message"));
+            let raw_content = msg.and_then(|m| m.get("content")).and_then(Value::as_str).unwrap_or("").to_string();
+            let mut reasoning = msg
+                .and_then(reasoning_text)
+                .unwrap_or("")
+                .to_string();
+            let mut tool_calls = Vec::new();
+            if let Some(arr) = msg.and_then(|m| m.get("tool_calls")).and_then(Value::as_array) {
+                for tc in arr {
+                    let id = tc
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("call_{}", uuid::Uuid::new_v4().simple()));
+                    let f = tc.get("function");
+                    let name = f.and_then(|x| x.get("name")).and_then(Value::as_str).unwrap_or("").to_string();
+                    let args = f
+                        .and_then(|x| x.get("arguments"))
+                        .map(|a| if let Some(s) = a.as_str() { s.to_string() } else { a.to_string() })
+                        .unwrap_or_else(|| "{}".into());
+                    if !name.is_empty() {
+                        tool_calls.push(ToolCall { id, name, arguments: args });
+                    }
                 }
             }
-        }
-        let (content, inline_think) = strip_inline_think(&raw_content);
-        if reasoning.is_empty() && !inline_think.is_empty() {
-            reasoning = inline_think;
-        }
-        let mut call_markup_only = false;
-        let final_content = if tool_calls.is_empty() && !raw_content.is_empty() {
-            let (rec, markup) = recover_leaked_tool_calls(&raw_content, endpoint, allowed_recovery_tools);
-            call_markup_only = markup;
-            if !rec.is_empty() || markup {
-                tool_calls = rec;
-                String::new()
+            let (content, inline_think) = strip_inline_think(&raw_content);
+            if reasoning.is_empty() && !inline_think.is_empty() {
+                reasoning = inline_think;
+            }
+            let mut call_markup_only = false;
+            let final_content = if tool_calls.is_empty() && !raw_content.is_empty() {
+                let (rec, markup) = recover_leaked_tool_calls(&raw_content, endpoint, allowed_recovery_tools);
+                call_markup_only = markup;
+                if !rec.is_empty() || markup {
+                    tool_calls = rec;
+                    String::new()
+                } else {
+                    content
+                }
             } else {
                 content
+            };
+            if !final_content.is_empty() && tool_calls.is_empty() {
+                on_delta(&final_content);
             }
-        } else {
-            content
-        };
-        if !final_content.is_empty() && tool_calls.is_empty() {
-            on_delta(&final_content);
-        }
-        let content_filtered = finish_reason.as_deref() == Some("content_filter");
-        let native_silence = offered
-            && finish_reason.as_deref() == Some("tool_calls")
-            && val["error"].is_null()
-            && (val["choices"][0]["index"].is_null() || val["choices"][0]["index"] == 0)
-            && val["choices"].as_array().is_some_and(|a| a.len() == 1)
-            && msg.is_some_and(|m| {
-                let call = &m["tool_calls"][0];
-                clean_message(m) && m["role"] == "assistant"
-                    && m["tool_calls"].as_array().is_some_and(|a| a.len() == 1)
-                    && call["type"] == "function"
-                    && native_finish(&call["id"], &call["function"])
+            let content_filtered = finish_reason.as_deref() == Some("content_filter");
+            let native_silence = offered
+                && finish_reason.as_deref() == Some("tool_calls")
+                && val["error"].is_null()
+                && (val["choices"][0]["index"].is_null() || val["choices"][0]["index"] == 0)
+                && val["choices"].as_array().is_some_and(|a| a.len() == 1)
+                && msg.is_some_and(|m| {
+                    let call = &m["tool_calls"][0];
+                    clean_message(m) && m["role"] == "assistant"
+                        && m["tool_calls"].as_array().is_some_and(|a| a.len() == 1)
+                        && call["type"] == "function"
+                        && native_finish(&call["id"], &call["function"])
+                });
+            return Ok(LlmResponse {
+                native_silence,
+                content: final_content,
+                reasoning,
+                tool_calls,
+                finish_reason,
+                usage,
+                content_filtered,
+                call_markup_only,
+                interrupted_by_steer: false,
+                interrupted_by_cancel: false,
+                interrupted_during_backoff: false,
             });
-        return Ok(LlmResponse {
-            native_silence,
-            content: final_content,
-            reasoning,
-            tool_calls,
-            finish_reason,
-            usage,
-            content_filtered,
-            call_markup_only,
-            interrupted_by_steer: false,
-            interrupted_by_cancel: false,
-        });
-    }
+        }
+    };
 
     // Streaming SSE parsing (patch 0025: line-start-only SSE-echo guard so French `" :"` tokens stream immediately!).
     let mut raw_content = String::new();
@@ -1274,7 +1248,6 @@ where
     let mut interrupted_by_steer = false;
     let mut interrupted_by_cancel = false;
 
-    let mut byte_stream = resp.bytes_stream();
     loop {
         let allow_steer_cut = tc_acc.is_empty() && !raw_content.is_empty();
         let chunk = match next_chunk_or_interrupt(&mut byte_stream, opts.stream_interrupt.as_ref(), allow_steer_cut).await {
@@ -1295,7 +1268,7 @@ where
         buf.extend_from_slice(&bytes);
         while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
             let frame: Vec<_> = buf.drain(..=nl).collect();
-            let line = std::str::from_utf8(&frame).map_err(|_| "invalid UTF-8 in model stream")?
+            let line = std::str::from_utf8(&frame).map_err(|_| "invalid UTF-8 in model stream".to_string())?
                 .trim_end_matches(['\r', '\n']);
             if line.is_empty() || line.starts_with(':') {
                 continue;
@@ -1311,7 +1284,8 @@ where
                 clean = false;
                 continue;
             };
-            clean = clean && !done && v["error"].is_null()
+            retry::check_stream_error(&v, raw_content.is_empty() && tc_acc.is_empty() && finish_reason.is_none())?;
+            clean = clean && !done
                 && v["choices"].as_array().is_some_and(|a| a.len() == 1 || (a.is_empty() && v["usage"].is_object()));
             let u = extract_usage(&v);
             if u.input_tokens > 0 || u.output_tokens > 0 {
@@ -1473,6 +1447,7 @@ where
         call_markup_only,
         interrupted_by_steer,
         interrupted_by_cancel,
+        interrupted_during_backoff: false,
     })
 }
 
@@ -1510,15 +1485,16 @@ where
         dump_session_id: dump_ctx.map(|(_, s)| s.to_string()),
         stream_interrupt,
     };
-    let mut resp = chat_once(http, endpoint, messages, direct_tools, &opts, allowed_recovery_tools, &mut on_delta).await?;
-    on_usage(&resp.usage);
-
-    if resp.interrupted_by_cancel
-        || resp.interrupted_by_steer
-        || resp.content_filtered
-        || !resp.content.trim().is_empty()
-        || !resp.tool_calls.is_empty()
-    {
+    let mut finished = |resp: &LlmResponse| {
+        if !resp.interrupted_during_backoff {
+            on_usage(&resp.usage);
+        }
+        resp.interrupted_by_cancel || resp.interrupted_by_steer || resp.content_filtered
+            || !resp.content.trim().is_empty() || !resp.tool_calls.is_empty()
+    };
+    let mut call = retry::Call::new(http);
+    let mut resp = chat(&mut call, endpoint, messages, direct_tools, &opts, allowed_recovery_tools, &mut on_delta).await?;
+    if finished(&resp) || call.exhausted() {
         return Ok(resp);
     }
 
@@ -1527,13 +1503,11 @@ where
         tracing::warn!(model = %endpoint.model, output_tokens = resp.usage.output_tokens, "swallowed stream reply, retrying non-streaming");
         let ns_opts = CallOptions {
             stream: false,
-            stream_interrupt: None,
             extra_user_hint: clock_update(),
             ..opts.clone()
         };
-        resp = chat_once(http, endpoint, messages, direct_tools, &ns_opts, allowed_recovery_tools, &mut on_delta).await?;
-        on_usage(&resp.usage);
-        if resp.content_filtered || !resp.content.trim().is_empty() || !resp.tool_calls.is_empty() {
+        resp = chat(&mut call, endpoint, messages, direct_tools, &ns_opts, allowed_recovery_tools, &mut on_delta).await?;
+        if finished(&resp) || call.exhausted() {
             return Ok(resp);
         }
     }
@@ -1561,11 +1535,10 @@ where
             }),
             dump_sessions_dir: opts.dump_sessions_dir.clone(),
             dump_session_id: opts.dump_session_id.clone(),
-            stream_interrupt: None,
+            stream_interrupt: opts.stream_interrupt.clone(),
         };
-        resp = chat_once(http, endpoint, messages, tools_for_try, &retry_opts, allowed_recovery_tools, &mut on_delta).await?;
-        on_usage(&resp.usage);
-        if resp.content_filtered || !resp.content.trim().is_empty() || !resp.tool_calls.is_empty() {
+        resp = chat(&mut call, endpoint, messages, tools_for_try, &retry_opts, allowed_recovery_tools, &mut on_delta).await?;
+        if finished(&resp) || call.exhausted() {
             return Ok(resp);
         }
         if resp.call_markup_only && all_tools_expanded.len() > direct_tools.len() {
@@ -1754,3 +1727,6 @@ fn usage_shapes_agree_on_prompt_cost_and_hermes_storage() {
         assert_eq!(prices.cost(live.input, live.cached, live.output), 740.0 / 1e6);
     }
 }
+
+#[cfg(test)]
+mod retry_tests;

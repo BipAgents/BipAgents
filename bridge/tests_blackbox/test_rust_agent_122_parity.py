@@ -55,6 +55,11 @@ class MockOpenAI:
                     return
 
                 spec = parent._handler(body)
+                if "http_status" in spec:
+                    self.send_response(spec["http_status"])
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 if body.get("stream"):
                     chunks = []
                     if spec.get("tool_calls"):
@@ -711,5 +716,69 @@ def test_a_named_task_costs_one_call_even_when_its_title_is_taken(bridges, taken
             else:
                 assert name == (title if not taken else title + " (2)")
             assert conn.execute("SELECT count(*) FROM sessions WHERE title_source='user'").fetchone()[0] == taken
+    finally:
+        model.stop()
+
+
+@pytest.mark.parametrize("failures, state, billed", [(1, "done", 1), (3, "paused", 0), (3, "paused", 1)])
+def test_model_retries_do_not_restart_or_double_charge_a_task(bridges, failures, state, billed):
+    import sqlite3
+    from test_jobs import started, view
+
+    with_tool = state == "paused" and billed == 1
+    attempts = []
+
+    def answer(body):
+        if "<!--bip:task-rules" not in json.dumps(body["messages"]):
+            # Keep the separate hand-back on its template so it adds no usage to this task.
+            return {"http_status": 400}
+        attempts.append(body)
+        if with_tool and len(attempts) == 1:
+            todos = [{"id": "train", "content": "Check train times", "status": "in_progress"}]
+            return {"tool_calls": [{"index": 0, "id": "tc_train", "type": "function",
+                                    "function": {"name": "todo_list", "arguments": json.dumps({"todos": todos})}}]}
+        if len(attempts) <= failures + int(with_tool):
+            return {"http_status": 503}
+        return {"content": "The train leaves at eight."}
+
+    model = MockOpenAI(answer).start()
+    try:
+        bridge = _setup_rust_bridge(bridges, model.url)
+        assert bridge.get("/v1/threads/main", params={"agent": "wellness"}, headers=AUTH).is_success
+        job = started(bridge, {"title": "Train times", "instructions": "Compare the morning trains."})
+        assert wait_until(lambda: view(bridge, job["id"])["state"] == state, timeout=30), bridge.log_tail()
+        saved = view(bridge, job["id"])
+        assert saved["runs"] == 1 and len(attempts) == failures + billed
+        repeated = attempts[int(with_tool):]
+        assert all(request == repeated[0] for request in repeated)
+        assert saved["tokens"] == {"input": 100 * billed, "output": 10 * billed, "cached": 0}
+        prices = saved["prices"]
+        assert saved["eur"] == pytest.approx((100 * prices["input"] + 10 * prices["output"]) * billed / 1e6,
+                                             abs=0.0000005)
+        db = Path(bridge.config["hermes"]["home"]) / "profiles" / "wellness" / "state.db"
+        with sqlite3.connect(db) as conn:
+            row = conn.execute("SELECT api_call_count,input_tokens,output_tokens FROM sessions WHERE id=?",
+                               (job["session_id"],)).fetchone()
+            assert row == (billed, 100 * billed, 10 * billed)
+        if state == "paused":
+            assert saved["reason"] == "model"
+            # Simulate the five minutes on disk. The real scheduler must pick
+            # the task up after restart, retaining its original instructions.
+            bridge.stop()
+            path = bridge.data / "jobs" / f"{job['id']}.json"
+            paused = json.loads(path.read_text())
+            paused["waiting_since"] -= 301
+            path.write_text(json.dumps(paused))
+            bridge.start(write=False)
+            assert wait_until(lambda: view(bridge, job["id"])["state"] == "done", timeout=55), bridge.log_tail()
+            resumed = view(bridge, job["id"])
+            assert resumed["runs"] == 2 and resumed["session_id"] == job["session_id"]
+            assert len(attempts) == 4 + billed
+            messages = attempts[-1]["messages"]
+            assert sum(m.get("tool_call_id") == "tc_train" for m in messages) == int(with_tool)
+            history = json.dumps(messages)
+            assert history.count("Compare the morning trains.") == 1
+            assert "Continue the task where you stopped" in history
+            assert resumed["tokens"] == {"input": 100 * (1 + billed), "output": 10 * (1 + billed), "cached": 0}
     finally:
         model.stop()

@@ -32,6 +32,7 @@ pub struct Names {
     /// The agent's word in the conversation that asked, for a task waiting long for room (jobs.rs `tell_long_waits`):
     /// `{title}`, the task's.
     pub task_waiting: &'static str,
+    pub task_model_wait: &'static str,
     /// « Rappels » (the phone's reminders).
     pub reminders: &'static str,
     /// « Réglages ».
@@ -72,6 +73,7 @@ pub const NAMES: [Names; 4] = [
         task_done: "Tâche de fond terminée",
         task_paused: "Tâche de fond en pause",
         task_waiting: "Je n'ai pas encore pu m'y mettre : trop de choses tournent en ce moment. Je m'y mets tout seul dès qu'il y aura de la place.",
+        task_model_wait: "Le modèle est indisponible. Je reprendrai ta tâche dès son retour.",
         reminders: "Rappels",
         settings: "Réglages",
         apps_tools: "Applis et outils",
@@ -96,6 +98,7 @@ pub const NAMES: [Names; 4] = [
         task_done: "Background task done",
         task_paused: "Background task paused",
         task_waiting: "I couldn't get to it yet: too much is running right now. I'll start by myself as soon as there's room.",
+        task_model_wait: "The model is unavailable. I'll resume your task as soon as it's back.",
         reminders: "Reminders",
         settings: "Settings",
         apps_tools: "Apps and tools",
@@ -120,6 +123,7 @@ pub const NAMES: [Names; 4] = [
         task_done: "Hintergrundaufgabe erledigt",
         task_paused: "Hintergrundaufgabe pausiert",
         task_waiting: "Ich bin noch nicht dazu gekommen: Gerade läuft zu viel. Ich fange von selbst an, sobald wieder Platz ist.",
+        task_model_wait: "Das Modell ist nicht erreichbar. Ich setze deine Aufgabe fort, sobald es wieder da ist.",
         reminders: "Erinnerungen",
         settings: "Einstellungen",
         apps_tools: "Apps und Werkzeuge",
@@ -144,6 +148,7 @@ pub const NAMES: [Names; 4] = [
         task_done: "Tarea en segundo plano terminada",
         task_paused: "Tarea en segundo plano en pausa",
         task_waiting: "Todavía no he podido ponerme: ahora mismo hay demasiado en marcha. Empezaré yo solo en cuanto haya sitio.",
+        task_model_wait: "El modelo no está disponible. Retomaré tu tarea en cuanto vuelva.",
         reminders: "Recordatorios",
         settings: "Ajustes",
         apps_tools: "Apps y herramientas",

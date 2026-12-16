@@ -6749,3 +6749,50 @@ fn browser_stop_reports_the_task_and_next_step_on_one_line() {
         }
     }
 }
+
+#[tokio::test]
+async fn outage_abandoned_attempt_counts_only_toward_the_cap() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let app = Router::new().route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| {
+        let count = count.clone();
+        async move {
+            if body["stream"] != true {
+                return r#"{"choices":[{"message":{"content":"Title"}}]}"#.to_string();
+            }
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                std::future::pending::<()>().await;
+            }
+            let frame = json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],
+                               "usage":{"prompt_tokens":50,"completion_tokens":2}});
+            format!("data: {frame}\n\ndata: [DONE]\n\n")
+        }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, &format!("http://{addr}/v1"), "test-model");
+    let http = reqwest::Client::builder().no_proxy().read_timeout(Duration::from_millis(300)).build().unwrap();
+    let rt = Arc::new(RustAgentRuntime::new(http, SharedConfig::new(cfg)));
+    let sid = rt.create_session(&agent, "Test").unwrap();
+    let id = rt.start_run(&agent, json!("x".repeat(3000)), &sid, None, None, None).unwrap();
+    let mut stream = rt.run_events(&id).unwrap();
+    let mut estimates = vec![];
+    while let Some(Ok(ev)) = stream.next().await {
+        match ev.r#type.as_str() {
+            "model.interrupted_estimate" => estimates.push(ev.data),
+            "run.completed" => {
+                assert_eq!(ev.data["usage"]["input_tokens"], 50);
+                break;
+            }
+            "run.failed" => panic!("{:?}", ev.data),
+            _ => {}
+        }
+    }
+    server.abort();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(estimates.len(), 1);
+    assert!(estimates[0]["input"].as_u64().unwrap() >= 1000);
+    assert_eq!(estimates[0]["last_input"], estimates[0]["input"]);
+}
