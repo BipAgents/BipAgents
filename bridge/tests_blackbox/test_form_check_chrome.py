@@ -420,3 +420,85 @@ def test_container_click_checks_the_terms_label_under_the_pointer(devtools_brows
     said = b.tool("click_element", selector="#row")
     assert "this box accepts the site's terms" in said, said
     assert b.page("document.getElementById('cgu').checked") is False
+
+
+# Each local form records native submission and cancels it, including in child frames.
+GUARDED_FORM = """<form action="http://localhost:{port}/sent.html"
+    onsubmit="event.preventDefault(); if (parent === window) window.events.push('submitted');
+              else parent.postMessage('submitted', '*')">
+    <input id="message" name="message" value="sk-proj-abcdefghijklmnopqrstuvwxyz0123">"""
+SEND_REFUSAL = "Not sent to localhost: it carries a secret (API key)."
+
+
+def open_guard_page(b, html):
+    (b.dir / "site" / "guard.html").write_text(
+        '<!doctype html><meta charset="utf-8"><title>Booking</title>'
+        '<script>window.events = []; onmessage = e => events.push(e.data)</script>'
+        + html.replace("{port}", str(b.site.server_address[1])))
+    b.tool("navigate", url=f"{b.base}/guard.html")
+
+
+def assert_send_blocked(b, said):
+    assert "submitted" not in b.page("window.events"), said
+    assert SEND_REFUSAL in said, said
+
+
+@pytest.mark.parametrize("selector", ["#lab", "#link"], ids=["p02", "p02b"])
+def test_label_inside_link_checks_its_submit_button(devtools_browser, selector):
+    b = devtools_browser
+    open_guard_page(b, GUARDED_FORM + '<button id="go" hidden>Send</button></form>'
+                    '<a id="link" href="#next" style="display:block">'
+                    '<label id="lab" for="go" style="display:block;padding:20px">Lyon Part-Dieu</label></a>'
+                    '<input type="checkbox" id="sms"><div id="row">'
+                    '<label for="sms" style="display:block">Recevoir un SMS</label></div>'
+                    '<label><input id="terms" type="checkbox">J’accepte les <a id="read" href="#terms-text">CGU</a></label>')
+    if selector == "#lab":
+        said = b.tool("click_element", selector="#row")
+        assert b.page("document.getElementById('sms').checked") is True, said
+    else:
+        said = b.tool("click_element", selector="#read")
+        assert b.page("location.hash === '#terms-text' && !document.getElementById('terms').checked"), said
+    assert_send_blocked(b, b.tool("click_element", selector=selector))
+
+
+@pytest.mark.parametrize("key, focused", [("Enter", "message"), (" ", "go")], ids=["p07", "p07c"])
+def test_submit_key_checks_focus_even_with_another_selector(devtools_browser, key, focused):
+    b = devtools_browser
+    button = '<button id="go">Send</button>' if focused == "go" else ""
+    open_guard_page(b, GUARDED_FORM + button + '</form><p id="elsewhere">Text</p>')
+    assert b.page(f"document.getElementById('{focused}').focus(); document.activeElement.id") == focused
+    assert_send_blocked(b, b.tool("press_key", selector="#elsewhere", key=key))
+
+
+def test_p04b_submit_inside_closed_shadow_root(devtools_browser):
+    b = devtools_browser
+    open_guard_page(b, '<div id="host" style="margin-top:1400px;width:300px;height:80px"></div>'
+                    '<script>document.getElementById("host").attachShadow({mode:"closed"}).innerHTML = `'
+                    + GUARDED_FORM + '<button style="display:block;width:300px;height:60px">Send</button></form>`</script>')
+    assert_send_blocked(b, b.tool("click_element", selector="#host"))
+
+
+@pytest.mark.parametrize("cross_origin", [False, True], ids=["same-origin", "cross-origin"])
+def test_p09_submit_inside_frame_and_ordinary_frame_clicks(devtools_browser, cross_origin):
+    b = devtools_browser
+    port = b.site.server_address[1]
+    origin = f"http://localhost:{port}" if cross_origin else b.base
+    frames = []
+    controls = {
+        "card": '<input autocomplete="cc-number" aria-label="Card number" onfocus="parent.postMessage(\'card\', \'*\')">',
+        "captcha": '<input type="checkbox" onchange="if(this.checked) parent.postMessage(\'captcha\', \'*\')">',
+        "date": '<button type="button" aria-label="20 December" onclick="parent.postMessage(\'date\', \'*\')">20</button>',
+        "send": GUARDED_FORM.replace("{port}", str(port)) + '<button>Send</button></form>',
+    }
+    for name, control in controls.items():
+        (b.dir / "site" / f"{name}.html").write_text(
+            '<!doctype html><style>body,form {margin:0} #message {display:none}'
+            'button,input {box-sizing:border-box;margin:0;width:100%;height:80px}</style>' + control)
+        frames.append(f'<div id="{name}" style="width:306px"><iframe src="{origin}/{name}.html" '
+                      'style="display:block;width:300px;height:80px;border:3px solid"></iframe></div>')
+    open_guard_page(b, '<div style="height:1400px"></div>' + "".join(frames))
+    assert b.page("document.readyState") == "complete"
+    for name in ("card", "captcha", "date"):
+        said = b.tool("click_element", selector=f"#{name}")
+        assert name in b.page("window.events"), said
+    assert_send_blocked(b, b.tool("click_element", selector="#send"))

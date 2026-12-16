@@ -1369,6 +1369,71 @@ async fn isolated_world(cdp: &mut crate::card_fill::Cdp, session: &str, frame: &
     created.get("executionContextId").and_then(Value::as_i64)
 }
 
+/// A closed shadow root is invisible to elementFromPoint. Ask Chrome for the innermost node
+/// as well, and inspect it only in the guard's isolated world, never in the page's world.
+async fn pointer_control(
+    cdp: &mut crate::card_fill::Cdp,
+    session: &str,
+    x: f64,
+    y: f64,
+    check: &str,
+    depth: usize,
+) -> Option<Value> {
+    // Mouse events and box quads use the viewport. DOM.getNodeForLocation expects document
+    // coordinates, including each target's own scroll offset. Child points are fractions of its content box.
+    let metrics = cdp.call("Page.getLayoutMetrics", json!({}), Some(session)).await.ok()?;
+    let viewport = &metrics["cssLayoutViewport"];
+    let (x, y) = if depth == 0 {
+        (x, y)
+    } else {
+        (x * viewport["clientWidth"].as_f64()?, y * viewport["clientHeight"].as_f64()?)
+    };
+    let page_x = x + viewport["pageX"].as_f64()?;
+    let page_y = y + viewport["pageY"].as_f64()?;
+    let point = json!({"x": page_x.floor() as i64, "y": page_y.floor() as i64, "includeUserAgentShadowDOM": false});
+    let hit = cdp.call("DOM.getNodeForLocation", point, Some(session)).await.ok()?;
+    let node = hit["backendNodeId"].as_i64()?;
+    let frame = hit["frameId"].as_str()?;
+    let ctx = isolated_world(cdp, session, frame, "bipagents-guard").await?;
+    let resolve = json!({"backendNodeId": node, "executionContextId": ctx});
+    let resolved = cdp.call("DOM.resolveNode", resolve, Some(session)).await.ok()?;
+    let obj = resolved.pointer("/object/objectId")?.as_str()?;
+    let params = json!({"objectId": obj, "functionDeclaration": check, "returnByValue": true});
+    let result = cdp.call("Runtime.callFunctionOn", params, Some(session)).await;
+    let _ = cdp.call("Runtime.releaseObject", json!({"objectId": obj}), Some(session)).await;
+    let info = result.ok()?.pointer("/result/value")?.clone();
+    if info["frame"] != true {
+        return Some(info);
+    }
+
+    // An out-of-process frame is a separate CDP target. Its content quad (without borders
+    // or padding) is in this session's viewport. Do not guess for rotated or skewed frames.
+    if depth >= 8 {
+        return None;
+    }
+    let id = json!({"backendNodeId": node});
+    let owner = cdp.call("DOM.describeNode", id.clone(), Some(session)).await.ok()?;
+    let child = owner.pointer("/node/frameId")?.as_str()?;
+    let model = cdp.call("DOM.getBoxModel", id, Some(session)).await.ok()?;
+    let q = model.pointer("/model/content")?.as_array()?;
+    if q.len() != 8 || q[0] != q[6] || q[1] != q[3] || q[2] != q[4] || q[5] != q[7] {
+        return None;
+    }
+    let left = q[0].as_f64()?;
+    let top = q[1].as_f64()?;
+    let u = (x - left) / (q[2].as_f64()? - left);
+    let v = (y - top) / (q[5].as_f64()? - top);
+    if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+        return None;
+    }
+    let attach = json!({"targetId": child, "flatten": true});
+    let attached = cdp.call("Target.attachToTarget", attach, None).await.ok()?;
+    let sid = attached["sessionId"].as_str()?;
+    let control = Box::pin(pointer_control(cdp, sid, u, v, check, depth + 1)).await;
+    let _ = cdp.call("Target.detachFromTarget", json!({"sessionId": sid}), None).await;
+    control
+}
+
 /// The browser could not be started (or its server stopped): what the agent reads.
 pub fn could_not_start(exc: &str) -> String {
     format!(
@@ -2031,7 +2096,9 @@ const clickInfo = el => {
 };
 ";
 
-const SEND_JS: &str = "const sendControl = el => el.closest?.('button, input') || (!el.closest?.('a[href]') && el.closest?.('label')?.control); \
+const SEND_JS: &str = "const sendControl = el => { const c = el.closest?.('button, input'); if (c) return c; \
+const lab = el.closest?.('label'), a = el.closest?.('a[href]'); \
+return lab && !(a && lab.contains(a)) ? lab.control : null; }; \
 const sendTo = (f, b) => { if (!f) return ''; const d = f.ownerDocument; \
 const a = (b && b.getAttribute && b.getAttribute('formaction')) || f.getAttribute('action') || ''; \
 try { const u = new URL(a || d.location.href, d.baseURI); return (u.protocol === 'http:' || u.protocol === 'https:') ? u.hostname : (d.location.hostname || ''); } \
@@ -5154,16 +5221,31 @@ impl Proxy {
         let hit = format!(
             "(() => {{ {LABEL_JS}{send}{CLICK_GUARD_JS}\
              const target = globalThis.__bipTarget?.deref(); delete globalThis.__bipTarget; \
-             let at = document.elementFromPoint({x}, {y}); \
+             let x = {x}, y = {y}, at = document.elementFromPoint(x, y); \
              if (!at || !target) return null; \
              const matches = target.contains(at) || at.contains(target); \
-             while (at.shadowRoot) {{ const inner = at.shadowRoot.elementFromPoint({x}, {y}); \
-               if (!inner || inner === at) break; at = inner; }} \
+             for (let n = 0; n < 32; n++) {{ \
+               let root = at.shadowRoot; \
+               if (at.matches('iframe, frame') && at.contentDocument) {{ \
+                 root = at.contentDocument; const r = at.getBoundingClientRect(), s = getComputedStyle(at); \
+                 x = (x - r.left) * at.offsetWidth / r.width - at.clientLeft - parseFloat(s.paddingLeft); \
+                 y = (y - r.top) * at.offsetHeight / r.height - at.clientTop - parseFloat(s.paddingTop); \
+               }} \
+               const inner = root?.elementFromPoint(x, y); \
+               if (!inner || inner === at) break; at = inner; \
+             }} \
              const info = clickInfo(at); \
              return matches || info.payment ? info : null; }})()"
         );
         let actual = cdp.evaluate(session, ctx, &hit).await.map_err(|_| MOVED_OR_COVERED.to_string())?;
         self.check_click(&actual)?;
+        let check = format!(
+            "function() {{ {LABEL_JS}{send}{CLICK_GUARD_JS}\
+             const el = this.nodeType === 1 ? this : this.parentElement; \
+             return el.matches('iframe, frame') ? {{frame: true}} : clickInfo(el); }}"
+        );
+        let control = Box::pin(pointer_control(cdp, session, x, y, &check, 0)).await;
+        self.check_click(&control.ok_or_else(|| MOVED_OR_COVERED.to_string())?)?;
         cdp.reset_loading();
         if cdp
             .call(
@@ -7186,6 +7268,26 @@ impl Proxy {
     /// into that isn't there yet waited for a moment, as the real server waits for it); what slips past is undone
     /// after it (`undone`). The refusal, or None to go on.
     async fn guard(&self, tool: &str, args: &Dict, instance: &str, before: Option<&Value>) -> Option<Dict> {
+        let selector = args.get("selector").and_then(Value::as_str).unwrap_or("");
+        if let Some(reason) = self.guard_target(tool, args, instance, before, selector).await {
+            return Some(reason);
+        }
+        // CDP dispatches to the current focus. The server may try to focus the selector first,
+        // but a non-focusable element leaves the previous control active. Check both without moving focus.
+        if tool == "press_key" && !selector.is_empty() && (presses_enter(args) || presses_space(args)) {
+            return self.guard_target(tool, args, instance, before, "").await;
+        }
+        None
+    }
+
+    async fn guard_target(
+        &self,
+        tool: &str,
+        args: &Dict,
+        instance: &str,
+        before: Option<&Value>,
+        selector: &str,
+    ) -> Option<Dict> {
         if tool == "execute_script" {
             // decided from what the page holds (`before`): no password field, nothing to write or read (fourth
             // review 13/11: a « mot de passe oublié » e-mail asked for by a script)
@@ -7208,7 +7310,6 @@ impl Proxy {
             || (tool == "press_key" && presses_a_character(args))
             || (tool == "select_option" && (args.contains_key("text") || args.contains_key("value")));
         let choosing = tool == "select_option";
-        let selector = args.get("selector").and_then(Value::as_str).unwrap_or("");
         let ticking = tool == "click_element" && !selector.is_empty();
         // Enter in a form's field sends it (audit 1.2): the first time to a site, the person's OK
         let entering = tool == "press_key" && presses_enter(args);
