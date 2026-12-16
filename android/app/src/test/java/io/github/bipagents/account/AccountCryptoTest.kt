@@ -2,6 +2,7 @@ package io.github.bipagents.account
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** The reference vectors of guichet/tests/test_account_crypto.py: a box sealed there opens here, the code gives the
@@ -49,19 +50,31 @@ class AccountCryptoTest {
 class HomeVaultVectorTest {
     @Test fun swiftVaultOpensByCodeAndDeviceAndExcludesTheDepartingDevice() {
         val json = kotlinx.serialization.json.Json
-        val fixture = json.parseToJsonElement(java.io.File("../../contracts/homes/v2.json").readText()) as kotlinx.serialization.json.JsonObject
-        fun field(name: String) = (fixture[name] as kotlinx.serialization.json.JsonPrimitive).content
-        val fresh = AccountCrypto.newDeviceKey()
-        val first = HomeVault.open(field("sealed"), field("code"), null, "new", fresh)
-        val phone = AccountCrypto.keyOf("03".repeat(32), first.content.members.getValue("phone"))
-        val local = HomeVault.open(field("sealed"), null, null, "phone", phone)
-        assertEquals(field("proof"), local.access.proof)
-        assertEquals(first.access, local.access)
-        assertEquals("test-copy", local.content.homes.single().key)
-        val next = local.update(local.content.homes, emptyMap(), true)
-        val sealed = next.seal()
-        assertEquals(true, runCatching { HomeVault.open(sealed, null, first.access, "phone", phone) }.isFailure)
-        assertEquals(next.access, HomeVault.open(sealed, field("code"), null, "new", fresh).access)
-        assertNotEquals(first.access.proof, next.access.proof)
+        for (file in listOf("v2", "kotlin", "rust")) {
+            val path = java.io.File("../../contracts/homes/$file.json")
+            val fixture = json.parseToJsonElement(path.readText()) as kotlinx.serialization.json.JsonObject
+            fun field(name: String) = (fixture[name] as kotlinx.serialization.json.JsonPrimitive).content
+            val fresh = AccountCrypto.newDeviceKey()
+            val first = HomeVault.open(field("sealed"), field("code"), null, "new", fresh)
+            val phone = AccountCrypto.keyOf("03".repeat(32), first.content.members.getValue("phone"))
+            val local = HomeVault.open(field("sealed"), null, null, "phone", phone)
+            assertEquals(field("proof"), local.access.proof)
+            assertEquals(first.access, local.access)
+            assertEquals("test-copy", local.content.homes.single().key)
+            if (file == "v2") System.getenv("HOUSE_VECTOR")?.let {
+                java.io.File(it).writeText("""{"code":"${field("code")}","sealed":"${first.seal()}","proof":"${first.access.proof}"}""")
+            }
+            val raw = String(java.util.Base64.getDecoder().decode(field("sealed")))
+            val obj = json.parseToJsonElement(raw) as kotlinx.serialization.json.JsonObject
+            val bad = kotlinx.serialization.json.JsonObject(obj + ("publicKey" to kotlinx.serialization.json.JsonPrimitive(fresh.public)))
+            val tampered = java.util.Base64.getEncoder().encodeToString(bad.toString().toByteArray())
+            assertTrue(runCatching { HomeVault.open(tampered, null, null, "phone", phone) }.isFailure)
+            assertTrue(runCatching { HomeVault.open(field("sealed"), null, null, "phone", fresh) }.isFailure)
+            val next = local.update(local.content.homes, emptyMap(), true)
+            val sealed = next.seal()
+            assertEquals(true, runCatching { HomeVault.open(sealed, null, first.access, "phone", phone) }.isFailure)
+            assertEquals(next.access, HomeVault.open(sealed, field("code"), null, "new", fresh).access)
+            assertNotEquals(first.access.proof, next.access.proof)
+        }
     }
 }

@@ -22,17 +22,25 @@ struct Check {
             let fixture = try ["code": code, "sealed": vault.seal(), "proof": vault.access.proof]
             try JSONSerialization.data(withJSONObject: fixture, options: [.sortedKeys, .prettyPrinted]).write(to: file)
         }
-        let fixture = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: file))
-        let a = try HomeVault.open(fixture["sealed"]!, code: code, saved: nil, id: "new", mine: .init())
-        let b = try HomeVault.open(fixture["sealed"]!, code: nil, saved: nil, id: "phone", mine: device)
-        precondition(a.access == b.access && a.access.proof == fixture["proof"] && a.content.homes.first?.key == "test-copy")
-        var rotated = b
-        rotated.access = HomeVault.access(HomeVault.random())
-        rotated.content.members.removeAll()
-        let next = try rotated.seal()
-        precondition((try? HomeVault.open(next, code: nil, saved: a.access, id: "phone", mine: device)) == nil)
-        let recovered = try HomeVault.open(next, code: code, saved: nil, id: "new", mine: .init())
-        precondition(recovered.access == rotated.access && recovered.access != a.access)
-        print("Swift v2 code, device, renewal and exclusion passed")
+        for name in ["v2", "kotlin", "rust"] {
+            let file = URL(fileURLWithPath: "contracts/homes/\(name).json")
+            let fixture = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: file))
+            let a = try HomeVault.open(fixture["sealed"]!, code: code, saved: nil, id: "new", mine: .init())
+            let b = try HomeVault.open(fixture["sealed"]!, code: nil, saved: nil, id: "phone", mine: device)
+            precondition(a.access == b.access && a.access.proof == fixture["proof"] && a.content.homes.first?.key == "test-copy")
+            var altered = try JSONSerialization.jsonObject(with: Data(base64Encoded: fixture["sealed"]!)!) as! [String: Any]
+            altered["publicKey"] = AccountCrypto.publicKey(of: .init())
+            let bad = try JSONSerialization.data(withJSONObject: altered).base64EncodedString()
+            precondition((try? HomeVault.open(bad, code: nil, saved: nil, id: "phone", mine: device)) == nil)
+            precondition((try? HomeVault.open(fixture["sealed"]!, code: nil, saved: nil, id: "phone", mine: .init())) == nil)
+            var rotated = b
+            rotated.access = HomeVault.access(HomeVault.random())
+            rotated.content.members.removeAll()
+            let next = try rotated.seal()
+            precondition((try? HomeVault.open(next, code: nil, saved: a.access, id: "phone", mine: device)) == nil)
+            let recovered = try HomeVault.open(next, code: code, saved: nil, id: "new", mine: .init())
+            precondition(recovered.access == rotated.access && recovered.access != a.access)
+            print("Swift verified \(name) recovery, membership, tamper rejection and renewal")
+        }
     }
 }
