@@ -47,6 +47,81 @@ pub struct DeviceKeys {
     pub clock: Clock,
 }
 
+// The QR holder pins the account-specific verification key. A display
+// name (including the reserved name used by older clients) grants no rights.
+#[derive(Deserialize)]
+struct Permit {
+    scope: String,
+    op: String,
+    root: String,
+    next: String,
+    device: String,
+    active: Vec<String>,
+    until: i64,
+}
+
+fn authority(value: &str) -> Option<ed25519_dalek::VerifyingKey> {
+    let bytes: [u8; 32] = hex::decode(value).ok()?.try_into().ok()?;
+    ed25519_dalek::VerifyingKey::from_bytes(&bytes).ok().filter(|key| !key.is_weak())
+}
+
+fn permit(root: &Dict, wire: &str, op: &str, next: &str, now: f64) -> Option<Permit> {
+    if root.contains_key("made_by") || wire.len() > 32768 {
+        return None;
+    }
+    let public = authority(root.get("authority")?.as_str()?)?;
+    let (sig, message) = wire.split_once('.')?;
+    let signature = ed25519_dalek::Signature::from_slice(&hex::decode(sig).ok()?).ok()?;
+    let bytes = hex::decode(message).ok()?;
+    public.verify_strict(&bytes, &signature).ok()?;
+    let p: Permit = serde_json::from_slice(&bytes).ok()?;
+    (p.scope == "bip-home-v1"
+        && p.op == op
+        && p.root == root["hash"]
+        && p.next == next
+        && p.until >= now as i64
+        && p.until <= now as i64 + 90
+        && !p.device.is_empty()
+        && p.active.contains(&p.device))
+    .then_some(p)
+}
+
+fn prune(rows: &mut Vec<Dict>, mut gone: Vec<String>) -> Vec<String> {
+    let mut index = 0;
+    while index < gone.len() {
+        for row in rows.iter() {
+            if row.get("made_by").and_then(Value::as_str) == Some(&gone[index]) {
+                let id = crate::py::py_str(&row["id"]);
+                if !gone.contains(&id) {
+                    gone.push(id);
+                }
+            }
+        }
+        index += 1;
+    }
+    rows.retain(|row| !gone.iter().any(|id| row["id"] == *id));
+    gone
+}
+
+fn stop(gone: &[String], config: &Config) {
+    for id in gone {
+        crate::data_export::device_removed(config, id);
+        crate::phone_exit::close_tunnels(Some(id));
+    }
+}
+
+fn rejected(err: anyhow::Error) -> HttpError {
+    if err.is::<MakerGone>() {
+        HttpError::new(401, "unauthorized")
+    } else if err.is::<GrantRequired>() {
+        HttpError::new(403, "home authorization required")
+    } else if err.is::<std::io::Error>() {
+        HttpError::new(500, "device keys not written")
+    } else {
+        HttpError::new(409, "key conflict or device limit")
+    }
+}
+
 impl DeviceKeys {
     pub fn new(path: PathBuf) -> Self {
         DeviceKeys { path, clock: crate::py::wall_clock() }
@@ -121,11 +196,52 @@ impl DeviceKeys {
     /// bridge key), noted as its maker. Err (Python's `ValueError`): too many devices; [MakerGone]: the key that asks
     /// was removed meanwhile (what it would make would outlive it).
     pub fn mint(&self, name: &str, by: Option<&str>) -> anyhow::Result<(String, String)> {
+        let (id, key, _) = self.issue(name, by, None, None)?;
+        Ok((id, key))
+    }
+
+    fn issue(
+        &self,
+        name: &str,
+        by: Option<&str>,
+        pin: Option<&str>,
+        ticket: Option<&str>,
+    ) -> anyhow::Result<(String, String, Vec<String>)> {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut rows = self.read();
+        let mut owner = None;
+        let mut gone = Vec::new();
+        if let Some(public) = pin {
+            if by.is_some() || authority(public).is_none() {
+                return Err(GrantRequired.into());
+            }
+            // The QR holder replaces the account's root: an older one (maybe taken while its maker was still a
+            // member) goes with every key below it, in the same write.
+            let roots =
+                rows.iter().filter(|r| r.contains_key("authority")).map(|r| crate::py::py_str(&r["id"])).collect();
+            gone = prune(&mut rows, roots);
+        }
         if let Some(by) = by {
-            if !rows.iter().any(|r| r.get("id") == Some(&json!(by))) {
-                return Err(MakerGone.into());
+            let maker = rows.iter().find(|r| r["id"] == by).ok_or(MakerGone)?;
+            if maker.contains_key("owner") {
+                return Err(GrantRequired.into());
+            }
+            if maker.contains_key("authority") {
+                let p = permit(maker, ticket.ok_or(GrantRequired)?, "mint", "", (self.clock)()).ok_or(GrantRequired)?;
+                let stale = rows
+                    .iter()
+                    .filter(|r| {
+                        r.get("made_by").and_then(Value::as_str) == Some(by)
+                            && r.get("owner")
+                                .and_then(Value::as_str)
+                                .is_none_or(|id| id == p.device || !p.active.iter().any(|x| x == id))
+                    })
+                    .map(|r| crate::py::py_str(&r["id"]))
+                    .collect();
+                gone = prune(&mut rows, stale);
+                owner = Some(p.device);
+            } else if ticket.is_some() {
+                return Err(GrantRequired.into());
             }
         }
         if rows.len() >= MAX_DEVICES {
@@ -142,61 +258,92 @@ impl DeviceKeys {
         if let Some(by) = by {
             row.insert("made_by".into(), json!(by));
         }
+        if let Some(owner) = owner {
+            row.insert("owner".into(), json!(owner));
+        }
+        if let Some(pin) = pin {
+            row.insert("authority".into(), json!(pin));
+        }
         rows.push(row);
         self.write(&rows)?;
-        Ok((device, key))
+        Ok((device, key, gone))
     }
 
-    /// The successor is already sealed in the account. Replace this root and
-    /// reparent its children in one durable write, even at the device limit.
-    /// Never promote a descendant to an independent root, even if named like one.
-    fn rotate_copy(&self, caller: &str, successor: &str) -> anyhow::Result<String> {
+    /// Reparent only certified, still active children. Purge everything
+    /// else below the old root in the same durable write, even at capacity.
+    fn change_copy(
+        &self,
+        caller: &str,
+        successor: Option<&str>,
+        ticket: &str,
+    ) -> anyhow::Result<(String, Vec<String>)> {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut rows = self.read();
-        let digest = hash(successor);
+        let digest = successor.map(hash).unwrap_or_default();
+        let root = rows.iter().find(|r| r["id"] == caller).ok_or(MakerGone)?;
+        let op = if successor.is_some() { "rotate" } else { "drop" };
+        let p = permit(root, ticket, op, &digest, (self.clock)()).ok_or(GrantRequired)?;
+        if successor.is_none() {
+            let gone = prune(&mut rows, vec![caller.to_string()]);
+            self.write(&rows)?;
+            return Ok((String::new(), gone));
+        }
         if rows.iter().any(|r| r["hash"] == digest) {
             anyhow::bail!("key already in use");
         }
-        let root = rows.iter_mut().find(|r| r["id"] == caller && !r.contains_key("made_by")
-            && r.get("name").and_then(Value::as_str) == Some("Compte BipAgents")).ok_or(MakerGone)?;
         let id = crate::py::token_hex(6);
-        root.insert("hash".into(), json!(digest));
-        root.insert("id".into(), json!(id));
-        root.insert("created".into(), json!((self.clock)()));
-        root.insert("seen".into(), Value::Null);
-        for row in &mut rows {
-            if row.get("made_by").and_then(Value::as_str) == Some(caller) {
-                row.insert("made_by".into(), json!(id));
+        let mut replacement = root.clone();
+        replacement.insert("hash".into(), json!(digest));
+        replacement.insert("id".into(), json!(id));
+        replacement.insert("created".into(), json!((self.clock)()));
+        replacement.insert("seen".into(), Value::Null);
+        let mut survivors = Vec::new();
+        for row in &rows {
+            if row.get("made_by").and_then(Value::as_str) == Some(caller)
+                && row.get("owner").and_then(Value::as_str).is_some_and(|owner| p.active.iter().any(|x| x == owner))
+            {
+                let mut child = row.clone();
+                child.insert("made_by".into(), json!(id));
+                survivors.push(child);
             }
         }
+        let mut gone = prune(&mut rows, vec![caller.to_string()]);
+        gone.retain(|x| !survivors.iter().any(|row| row["id"] == *x));
+        rows.push(replacement);
+        rows.extend(survivors);
         self.write(&rows)?;
-        Ok(id)
+        Ok((id, gone))
     }
 
-    /// `device`'s key goes, and with it every key it made, and the ones those made in turn. The ids that went, that
-    /// device's first; empty: no such device. Err: the file not written, every key still valid (nothing went).
     pub fn remove(&self, device: &str) -> std::io::Result<Vec<String>> {
+        self.remove_as(device, None)
+    }
+
+    fn remove_as(&self, device: &str, caller: Option<&str>) -> std::io::Result<Vec<String>> {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let rows = self.read();
-        let id_of = |r: &Dict| r.get("id").map(crate::py::py_str).unwrap_or_default();
-        if !rows.iter().any(|r| id_of(r) == device) {
-            return Ok(Vec::new());
-        }
-        let mut gone = vec![device.to_string()];
-        loop {
-            let made: Vec<String> = rows
-                .iter()
-                .filter(|r| !gone.contains(&id_of(r)))
-                .filter(|r| r.get("made_by").and_then(Value::as_str).is_some_and(|by| gone.iter().any(|g| g == by)))
-                .map(id_of)
-                .collect();
-            if made.is_empty() {
-                break;
+        let mut rows = self.read();
+        let Some(target) = rows.iter().find(|r| r["id"] == device) else { return Ok(Vec::new()) };
+        if let Some(who) = caller {
+            let deny = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+            let me = rows.iter().find(|r| r["id"] == who).ok_or_else(deny)?;
+            if target.contains_key("authority")
+                || (target.contains_key("owner") && who != device)
+                || (who != device && (me.contains_key("owner") || me.contains_key("authority")))
+            {
+                return Err(deny());
             }
-            gone.extend(made);
+            let mut row = me;
+            for _ in 0..rows.len() {
+                let Some(parent) = row.get("made_by").and_then(Value::as_str) else { break };
+                if parent == device {
+                    return Err(deny());
+                }
+                let Some(next) = rows.iter().find(|r| r["id"] == parent) else { break };
+                row = next;
+            }
         }
-        let kept: Vec<Dict> = rows.into_iter().filter(|r| !gone.contains(&id_of(r))).collect();
-        self.write(&kept)?;
+        let gone = prune(&mut rows, vec![device.to_string()]);
+        self.write(&rows)?;
         Ok(gone)
     }
 
@@ -228,6 +375,17 @@ impl DeviceKeys {
 #[derive(Debug)]
 pub struct MakerGone;
 
+#[derive(Debug)]
+struct GrantRequired;
+
+impl std::fmt::Display for GrantRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("home authorization required")
+    }
+}
+
+impl std::error::Error for GrantRequired {}
+
 impl std::fmt::Display for MakerGone {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("unauthorized")
@@ -244,6 +402,8 @@ pub fn of(config: &Config) -> DeviceKeys {
 #[derive(Debug, Deserialize)]
 struct NewDevice {
     name: String,
+    authority: Option<String>,
+    ticket: Option<String>,
 }
 
 impl Validate for NewDevice {
@@ -260,27 +420,24 @@ async fn listed(State(state): State<AppState>, caller: Caller) -> Response {
 /// Only a paired device mints one: the bridge key or a device key are the only callers since the web console went
 /// (1.1; it was refused here, audit 11/11 BA-6). A device key that mints is noted as the new key's maker.
 async fn mint(State(state): State<AppState>, caller: Caller, Json(body): Json<NewDevice>) -> ApiResult<Response> {
-    minted(of(&state.config()), body.name, caller.device).await
-}
-
-/// The answer to a mint: 401 for a maker removed meanwhile, 500 for a file not written (no key made), 409 for too
-/// many devices.
-async fn minted(keys: DeviceKeys, name: String, by: Option<String>) -> ApiResult<Response> {
-    match tokio::task::spawn_blocking(move || keys.mint(&name, by.as_deref())).await.map_err(anyhow::Error::from)? {
-        Ok((device, key)) => Ok(web::ok(json!({"id": device, "key": key}))),
-        Err(exc) if exc.is::<MakerGone>() => Err(HttpError::new(401, "unauthorized")),
-        Err(exc) if exc.is::<std::io::Error>() => {
-            tracing::error!(exc = %exc, "device keys not written");
-            Err(HttpError::new(500, "the key can't be made right now (this computer's disk?)"))
-        }
-        Err(exc) => Err(HttpError::new(409, exc.to_string())),
-    }
+    let keys = of(&state.config());
+    let (id, key, gone) = tokio::task::spawn_blocking(move || {
+        keys.issue(&body.name, caller.device.as_deref(), body.authority.as_deref(), body.ticket.as_deref())
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+    .map_err(rejected)?;
+    stop(&gone, &state.config());
+    Ok(web::ok(json!({"id":id,"key":key})))
 }
 
 /// That device's key goes, and every key it made with it (`DeviceKeys::remove`). Its tunnels and archive downloads
 /// stop only once the file is written: a 500 otherwise, every key still valid, the app tries again.
-async fn removed(State(state): State<AppState>, Path(device): Path<String>) -> ApiResult<Response> {
-    let gone = of(&state.config()).remove(&device).map_err(|exc| {
+async fn removed(State(state): State<AppState>, Path(device): Path<String>, caller: Caller) -> ApiResult<Response> {
+    let gone = of(&state.config()).remove_as(&device, caller.device.as_deref()).map_err(|exc| {
+        if exc.kind() == std::io::ErrorKind::PermissionDenied {
+            return HttpError::new(403, "protected key");
+        }
         tracing::error!(exc = %exc, device = %device, "device keys not written");
         HttpError::new(500, "the device can't be removed right now (this computer's disk?)")
     })?;
@@ -302,6 +459,7 @@ async fn removed(State(state): State<AppState>, Path(device): Path<String>) -> A
 #[derive(Deserialize)]
 struct ChangeCopy {
     successor: String,
+    ticket: Option<String>,
 }
 
 impl Validate for ChangeCopy {
@@ -311,24 +469,45 @@ impl Validate for ChangeCopy {
     }
 }
 
-async fn rotate_copy(State(state): State<AppState>, caller: Caller, Json(body): Json<ChangeCopy>) -> ApiResult<Response> {
+async fn rotate_copy(
+    State(state): State<AppState>,
+    caller: Caller,
+    Json(body): Json<ChangeCopy>,
+) -> ApiResult<Response> {
     let old = caller.device.ok_or_else(|| HttpError::new(403, "account key required"))?;
     if !body.successor.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(HttpError::new(400, "invalid successor"));
     }
-    let id = of(&state.config()).rotate_copy(&old, &body.successor).map_err(|e| {
-        if e.is::<MakerGone>() { HttpError::new(403, "account root required") }
-        else if e.is::<std::io::Error>() { HttpError::new(500, "device keys not written") }
-        else { HttpError::new(409, "key already in use") }
-    })?;
-    crate::data_export::device_removed(&state.config(), &old);
-    crate::phone_exit::close_tunnels(Some(&old));
+    let (id, gone) = of(&state.config())
+        .change_copy(&old, Some(&body.successor), body.ticket.as_deref().unwrap_or_default())
+        .map_err(rejected)?;
+    stop(&gone, &state.config());
     Ok(web::ok(json!({"id": id})))
+}
+
+#[derive(Deserialize)]
+struct DropCopy {
+    ticket: String,
+}
+impl Validate for DropCopy {
+    fn validate(&self, errors: &mut Vec<FieldError>) {
+        check_max_len(errors, "ticket", Some(&self.ticket), 32768);
+    }
+}
+async fn drop_copy(State(state): State<AppState>, caller: Caller, Json(body): Json<DropCopy>) -> ApiResult<Response> {
+    let old = caller.device.ok_or_else(|| HttpError::new(403, "account key required"))?;
+    let (_, gone) = of(&state.config()).change_copy(&old, None, &body.ticket).map_err(rejected)?;
+    stop(&gone, &state.config());
+    Ok(web::ok(json!({"ok":true})))
 }
 
 /// `device_keys_router()` (mounted under /v1 with the bridge key).
 pub fn router() -> Router<AppState> {
-    Router::new().route("/device-keys/rotate-copy", axum::routing::post(rotate_copy)).route("/device-keys", get(listed).post(mint)).route("/device-keys/{device}", delete(removed))
+    Router::new()
+        .route("/device-keys/drop-copy", axum::routing::post(drop_copy))
+        .route("/device-keys/rotate-copy", axum::routing::post(rotate_copy))
+        .route("/device-keys", get(listed).post(mint))
+        .route("/device-keys/{device}", delete(removed))
 }
 
 #[cfg(test)]
@@ -405,7 +584,7 @@ mod tests {
         assert_eq!(keys.listed(None), Vec::<Dict>::new());
     }
 
-    /// The same as an HTTP answer: 401, not the 409 of too many devices. Through the route's own answer (`minted`):
+    /// The same as an HTTP answer: 401, not the 409 of too many devices. Through the route's error mapping:
     /// over the real server the key would have to go between the auth's read and the mint's, which nothing can order.
     #[tokio::test]
     async fn a_key_removed_meanwhile_is_answered_401() {
@@ -414,7 +593,7 @@ mod tests {
         let keys = DeviceKeys::new(path.clone());
         let (mac, _) = keys.mint("Mac", None).unwrap();
         keys.remove(&mac).unwrap();
-        let refused = minted(DeviceKeys::new(path.clone()), "iPhone".into(), Some(mac)).await.unwrap_err();
+        let refused = rejected(keys.issue("iPhone", Some(&mac), None, None).unwrap_err());
         assert_eq!(refused.status.as_u16(), 401);
         assert_eq!(keys.listed(None), Vec::<Dict>::new());
     }
@@ -434,7 +613,7 @@ mod tests {
         assert_eq!(keys.match_key(Some(&mac_key)), Some(mac.clone()));
         assert_eq!(keys.match_key(Some(&spare_key)), Some(spare));
         assert!(keys.mint("iPad", None).unwrap_err().is::<std::io::Error>());
-        let refused = minted(DeviceKeys::new(path.clone()), "iPad".into(), None).await.unwrap_err();
+        let refused = rejected(keys.issue("iPad", None, None, None).unwrap_err());
         assert_eq!(refused.status.as_u16(), 500);
         assert_eq!(keys.listed(None).len(), 2);
     }

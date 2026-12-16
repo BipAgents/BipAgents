@@ -76,24 +76,228 @@ async fn the_accounts_copy_key_changes_and_takes_what_was_made_with_the_old_one(
 }
 
 #[tokio::test]
-async fn rotation_preserves_restored_devices_without_promoting_descendants() {
+async fn certified_children_only_and_signed_root_changes_even_at_capacity() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use sha2::{Digest, Sha256};
     let dir = tempfile::tempdir().unwrap();
     let app = TestApp::new(config(dir.path(), &Urls::default()));
-    let (header, phone) = auth();
-    let (_, root) = mint(&app, &phone, "Compte BipAgents").await;
-    let (_, child) = mint(&app, &root, "Compte BipAgents").await;
-    let (_, grandchild) = mint(&app, &child, "restored").await;
-    let body = json!({"successor":"7f".repeat(32)});
-    let path = "/v1/device-keys/rotate-copy";
-    assert_eq!(app.send_json("POST", path, &[(header, &child)], &body).await.status, 403);
-    let response = app.send_json("POST", path, &[(header, &root)], &body).await;
-    assert_eq!(response.status, 200, "{}", response.text());
+    let (h, qr) = auth();
+    let signer = SigningKey::from_bytes(&[3; 32]);
+    let pin = hex::encode(signer.verifying_key().to_bytes());
+    let keys = "/v1/device-keys";
+    let rotate = "/v1/device-keys/rotate-copy";
+    let made =
+        app.send_json("POST", keys, &[(h, &qr)], &json!({"name":"Compte BipAgents","authority":pin})).await.json();
+    let root = format!("Bearer {}", made["key"].as_str().unwrap());
+    let id = made["id"].as_str().unwrap();
+    let hash = |s: &str| hex::encode(Sha256::digest(s.as_bytes()));
+    let grant = |op: &str, device: &str, active: Vec<String>, next: &str, offset: i64| {
+        let bytes = serde_json::to_vec(&json!({"scope":"bip-home-v1","op":op,"device":device,"active":active,
+            "root":hash(&root[7..]),"next":if next.is_empty(){String::new()}else{hash(next)},
+            "until":bipbridge::py::time_time() as i64+offset}))
+        .unwrap();
+        format!("{}.{}", hex::encode(signer.sign(&bytes).to_bytes()), hex::encode(bytes))
+    };
+    let active = (0..19).map(|i| format!("device{i}")).collect::<Vec<_>>();
+    let mut children = Vec::new();
+    for device in &active {
+        let ticket = grant("mint", device, active.clone(), "", 45);
+        let got = app.send_json("POST", keys, &[(h, &root)], &json!({"name":"Phone [device0]","ticket":ticket})).await;
+        assert_eq!(got.status, 200, "{}", got.text());
+        children.push(format!("Bearer {}", got.json()["key"].as_str().unwrap()));
+    }
+    for caller in [&root, &children[1]] {
+        assert_eq!(app.send_json("POST", keys, &[(h, caller)], &json!({"name":"spare"})).await.status, 403);
+        assert_eq!(app.request("DELETE", &format!("{keys}/{id}"), &[(h, caller)], None).await.status, 403);
+    }
+    let next = "7f".repeat(32);
+    let issue = |s: &str, time| grant("rotate", "device0", vec!["device0".into()], s, time);
+    let body = json!({"successor":next,"ticket":issue(&next,45)});
+    let wrong = issue(&next, 45);
+    let invalid = format!("{}.{}", "00".repeat(64), wrong.split_once('.').unwrap().1);
+    for (caller, bad) in [
+        (&root, json!({"successor":next,"ticket":invalid})),
+        (&root, json!({"successor":next})),
+        (&children[0], body.clone()),
+        (&root, json!({"successor":next,"ticket":issue(&next,-5)})),
+        (&root, json!({"successor":"88".repeat(32),"ticket":issue(&next,45)})),
+    ] {
+        assert_eq!(app.send_json("POST", rotate, &[(h, caller)], &bad).await.status, 403);
+    }
+    for bad in ["abcd".into(), "xy".repeat(32)] {
+        assert!(!app
+            .send_json("POST", rotate, &[(h, &root)], &json!({"successor":bad,"ticket":issue(&bad,45)}))
+            .await
+            .status
+            .is_success());
+    }
+    assert_eq!(app.send_json("POST", rotate, &[(h, &root)], &body).await.status, 200);
     assert_eq!(status(&app, &root).await, 401);
-    assert_eq!(status(&app, &format!("Bearer {}", "7f".repeat(32))).await, 200);
-    assert_eq!(status(&app, &child).await, 200);
-    assert_eq!(status(&app, &grandchild).await, 200);
-    let id = response.json()["id"].as_str().unwrap().to_string();
-    assert_eq!(app.request("DELETE", &format!("/v1/device-keys/{id}"), &[(header, &phone)], None).await.status, 200);
-    assert_eq!(status(&app, &grandchild).await, 401);
+    assert_eq!(status(&app, &children[0]).await, 200);
+    for child in &children[1..] {
+        assert_eq!(status(&app, child).await, 401);
+    }
+    let current = format!("Bearer {next}");
+    assert_eq!(app.send_json("POST", rotate, &[(h, &current)], &body).await.status, 403);
+    let bytes =
+        serde_json::to_vec(&json!({"scope":"bip-home-v1","op":"rotate","device":"device0","active":["device0"],
+        "root":hash(&next),"next":hash(&next),"until":bipbridge::py::time_time() as i64+45}))
+        .unwrap();
+    let duplicate = format!("{}.{}", hex::encode(signer.sign(&bytes).to_bytes()), hex::encode(bytes));
+    assert_eq!(
+        app.send_json("POST", rotate, &[(h, &current)], &json!({"successor":next,"ticket":duplicate})).await.status,
+        409
+    );
+    let (ordinary, parent) = mint(&app, &qr, "Compte BipAgents").await;
+    assert_eq!(app.send_json("POST", rotate, &[(h, &parent)], &body).await.status, 403);
+    assert_eq!(app.send_json("POST", keys, &[(h, &parent)], &json!({"name":"copy","authority":pin})).await.status, 403);
+    let (_, leaf) = mint(&app, &parent, "child").await;
+    let (_, nested) = mint(&app, &leaf, "nested").await;
+    assert_eq!(app.request("DELETE", &format!("{keys}/{ordinary}"), &[(h, &nested)], None).await.status, 403);
+    assert_eq!(app.request("DELETE", &format!("{keys}/{ordinary}"), &[(h, &leaf)], None).await.status, 403);
+    assert_eq!(
+        app.request("DELETE", &format!("{keys}/{}", made["id"].as_str().unwrap()), &[(h, &qr)], None).await.status,
+        404
+    );
+    app.shutdown().await;
+}
+
+/// A grant as the guichet signs it (accounts::home_ticket): op, root and successor digests, the asking device and the
+/// account's home members, valid 45 s.
+fn signed(
+    signer: &ed25519_dalek::SigningKey,
+    op: &str,
+    root: &str,
+    next: &str,
+    device: &str,
+    active: &[&str],
+) -> String {
+    use ed25519_dalek::Signer;
+    use sha2::{Digest, Sha256};
+    let hash = |s: &str| if s.is_empty() { String::new() } else { hex::encode(Sha256::digest(s.as_bytes())) };
+    let bytes = serde_json::to_vec(&json!({"scope":"bip-home-v1","op":op,"device":device,"active":active,
+        "root":hash(root.trim_start_matches("Bearer ")),"next":hash(next),"until":bipbridge::py::time_time() as i64+45}))
+    .unwrap();
+    format!("{}.{}", hex::encode(signer.sign(&bytes).to_bytes()), hex::encode(bytes))
+}
+
+/// Fable's probes 1 to 3 (16/12) replayed under the signed protocol: a device taken off the account keeps nothing at
+/// the bridge, under any name, cannot take the root first nor cut the others; one key per device; drop-copy and a new
+/// pin from the QR code replace the whole tree.
+#[tokio::test]
+async fn a_removed_member_keeps_nothing_and_cannot_take_or_cut_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = TestApp::new(config(dir.path(), &Urls::default()));
+    let (h, qr) = auth();
+    let signer = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+    let pin = hex::encode(signer.verifying_key().to_bytes());
+    let keys = "/v1/device-keys";
+    let rotate = "/v1/device-keys/rotate-copy";
+    let drop = "/v1/device-keys/drop-copy";
+    let made =
+        app.send_json("POST", keys, &[(h, &qr)], &json!({"name":"Compte BipAgents","authority":pin})).await.json();
+    let (root_id, root) =
+        (made["id"].as_str().unwrap().to_string(), format!("Bearer {}", made["key"].as_str().unwrap()));
+    let own = |device: &'static str, active: &'static [&'static str]| {
+        let ticket = signed(&signer, "mint", &root, "", device, active);
+        let app = &app;
+        let root = root.clone();
+        async move {
+            let got = app.send_json("POST", keys, &[(h, &root)], &json!({"name":"x","ticket":ticket})).await;
+            assert_eq!(got.status, 200, "{}", got.text());
+            format!("Bearer {}", got.json()["key"].as_str().unwrap())
+        }
+    };
+    let a = own("device-a", &["device-a", "device-b"]).await;
+    let b = own("device-b", &["device-a", "device-b"]).await;
+    // one key per device: B's second key takes the place of its first
+    let b2 = own("device-b", &["device-a", "device-b"]).await;
+    assert_eq!(status(&app, &b).await, 401);
+    assert_eq!(status(&app, &b2).await, 200);
+    // B, still a member, tries to stash keys: with the copy's key without a grant, under A's name, with its own key
+    for (bearer, body) in [
+        (&root, json!({"name":"iPhone de A [device-a]"})),
+        (&b2, json!({"name":"z"})),
+        (&b2, json!({"name":"z","ticket":signed(&signer, "mint", &b2, "", "device-b", &["device-b"])})),
+        (&root, json!({"name":"x","ticket":signed(&signer, "rotate", &root, "", "device-b", &["device-b"])})),
+        (&root, json!({"name":"x","authority":pin})),
+        // a grant for a device that is not among the members it lists
+        (&root, json!({"name":"x","ticket":signed(&signer, "mint", &root, "", "device-c", &["device-a", "device-b"])})),
+    ] {
+        assert_eq!(app.send_json("POST", keys, &[(h, bearer)], &body).await.status, 403, "{body}");
+    }
+    // probe 3: B cuts the root (or A's key) with its own key, or with the copy's: refused
+    let a_id =
+        app.get(keys, &[(h, &a)]).await.json()["devices"].as_array().unwrap().iter().find(|d| d["me"] == true).unwrap()
+            ["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    // nor with an ordinary key the QR phone made for another device (paired the usual way)
+    let (_, plain) = mint(&app, &qr, "Mac [device-m]").await;
+    for (bearer, target) in
+        [(&b2, &root_id), (&root, &root_id), (&b2, &a_id), (&root, &a_id), (&plain, &a_id), (&plain, &root_id)]
+    {
+        assert_eq!(app.request("DELETE", &format!("{keys}/{target}"), &[(h, bearer)], None).await.status, 403);
+    }
+    // probe 2: B, taken off (no grant from the guichet any more), rotates first: without a grant, with a grant for
+    // another operation, with a forged one
+    let hijack = "b0".repeat(32);
+    let forged = ed25519_dalek::SigningKey::from_bytes(&[6; 32]);
+    for ticket in [
+        None,
+        Some(signed(&signer, "mint", &root, "", "device-b", &["device-b"])),
+        Some(signed(&signer, "drop", &root, "", "device-b", &["device-b"])),
+        Some(signed(&forged, "rotate", &root, &hijack, "device-b", &["device-b"])),
+    ] {
+        let body = json!({"successor":hijack,"ticket":ticket});
+        assert_eq!(app.send_json("POST", rotate, &[(h, &root)], &body).await.status, 403);
+    }
+    assert_eq!(
+        app.send_json(
+            "POST",
+            drop,
+            &[(h, &root)],
+            &json!({"ticket":signed(&signer, "mint", &root, "", "device-a", &["device-a"])})
+        )
+        .await
+        .status,
+        403
+    );
+    // probe 1: A's rotation, B no longer among the members: B keeps nothing, A goes on
+    let next = "5a".repeat(32);
+    let ticket = signed(&signer, "rotate", &root, &next, "device-a", &["device-a"]);
+    assert_eq!(
+        app.send_json("POST", rotate, &[(h, &root)], &json!({"successor":next,"ticket":ticket})).await.status,
+        200
+    );
+    for gone in [&root, &b2, &format!("Bearer {hijack}")] {
+        assert_eq!(status(&app, gone).await, 401);
+    }
+    assert_eq!(status(&app, &a).await, 200);
+    // drop-copy needs a drop grant for the current root, then takes the whole tree
+    let current = format!("Bearer {next}");
+    assert_eq!(
+        app.send_json(
+            "POST",
+            drop,
+            &[(h, &a)],
+            &json!({"ticket":signed(&signer, "drop", &a, "", "device-a", &["device-a"])})
+        )
+        .await
+        .status,
+        403
+    );
+    // a new pin from the QR code replaces the root, and every key below it
+    let again =
+        app.send_json("POST", keys, &[(h, &qr)], &json!({"name":"Compte BipAgents","authority":pin})).await.json();
+    let fresh = format!("Bearer {}", again["key"].as_str().unwrap());
+    assert_eq!(status(&app, &current).await, 401);
+    assert_eq!(status(&app, &a).await, 401);
+    assert_eq!(status(&app, &fresh).await, 200);
+    let dropped = signed(&signer, "drop", &fresh, "", "device-a", &["device-a"]);
+    assert_eq!(app.send_json("POST", drop, &[(h, &fresh)], &json!({"ticket":dropped})).await.status, 200);
+    assert_eq!(status(&app, &fresh).await, 401);
+    assert_eq!(status(&app, &qr).await, 200, "the QR code's key stays");
     app.shutdown().await;
 }
