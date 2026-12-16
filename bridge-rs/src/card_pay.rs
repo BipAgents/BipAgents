@@ -1372,7 +1372,19 @@ async fn pay(state: &AppState, agent: &AgentConfig, arguments: &Dict, asker: &As
     // a background task with a browser of its own never pays there (Alex 20/11): handed over to the agent's main
     // conversation, which pays in the agent's browser with the person's usual approval
     if let Some(settings) = crate::browsers::task_of_call(&config, &agent.name) {
-        let total = format!("{} {}", arg(arguments, "amount"), arg(arguments, "currency")).trim().to_string();
+        let cents = match cards::amount_cents(arguments.get("amount").unwrap_or(&Value::Null)) {
+            Ok(c) => c,
+            Err(why) => return Ok(refusal(&why)),
+        };
+        let Some(currency) = cards::currency(&arg(arguments, "currency")) else {
+            return Ok(refusal("Give the currency as its 3-letter code, e.g. EUR."));
+        };
+        match crate::handover::verify_quote(&config, &agent.name, None, cents, &currency).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(refusal("No readable total. Use hand_over_payment so the person can check it.")),
+            Err(why) => return Ok(refusal(&why)),
+        }
+        let total = format!("{} {currency}", cards::format_cents(cents));
         let ask = crate::jobs::Ask {
             kind: crate::jobs::AskKind::Pay,
             what: [merchant.clone(), total].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", "),
@@ -1552,8 +1564,11 @@ async fn pay(state: &AppState, agent: &AgentConfig, arguments: &Dict, asker: &As
         cents,
         currency: currency.clone(),
     };
-    let code = match approval(&entry.payment, asker, &message, on_phone.then(|| meta.clone()), Some(about.clone())).await
-    {
+    let answer = approval(&entry.payment, asker, &message, on_phone.then(|| meta.clone()), Some(about.clone())).await;
+    if answer.is_ok() || matches!(answer, Err("denied" | "no_code" | "too_late")) {
+        crate::handover::answered(&config, &agent.name);
+    }
+    let code = match answer {
         Ok(code) => {
             // the details its card named: given with the person's yes (contact_sites.rs)
             crate::contact_sites::give_all(&config, &agent.name, &given_sites);
@@ -1715,7 +1730,10 @@ async fn read_total(config: &Config, agent: &str, entry: &Held, page: &mut Page,
             return PageTotal::Unread(Default::default());
         }
     };
-    let mut texts = texts;
+    total_from_texts(agent, entry, texts, typed)
+}
+
+fn total_from_texts(agent: &str, entry: &Held, mut texts: Vec<crate::page_total::PageText>, typed: bool) -> PageTotal {
     let total = crate::page_total::page_total_of(&texts, entry.cents, &entry.currency);
     let frames = texts.len();
     let chars = texts.iter().map(|t| t.all.chars().count()).sum::<usize>();
@@ -1772,7 +1790,29 @@ fn next_step(cents: i64, currency: &str) -> String {
 /// « approved »; else the payment handed over at once (« Panier prêt », the person's line), what the agent is told.
 async fn read_before_asking(state: &AppState, agent: &AgentConfig, entry: &Held, page: &mut Page) -> Option<Dict> {
     let config = state.config();
-    let total = read_total(&config, &agent.name, entry, page, false).await;
+    let rule = card_fill::Frames::new(&entry.url).with_tests(&config);
+    let texts = page.page_texts(&rule, None).await.unwrap_or_default();
+    let readable = crate::page_total::has_visible_quote(&texts);
+    let quote = crate::page_total::check_quote(&texts, entry.cents, &entry.currency);
+    let total = total_from_texts(&agent.name, entry, texts, false);
+    if let Err(why) = quote {
+        journal(&config, entry, &agent.name, "failed");
+        if !readable {
+            return Some(stop_for(state, agent, entry, &PageTotal::Doubt(crate::page_total::Doubt::Unclear)).await);
+        }
+        // A readable contradiction must never become an unverified quote.
+        if matches!(total, PageTotal::Other(_)) {
+            let mut answer = stop_for(state, agent, entry, &total).await;
+            if let Some(Value::String(text)) = answer.get_mut("content").and_then(|v| v.pointer_mut("/0/text")) {
+                text.push(' ');
+                text.push_str(&why);
+            }
+            return Some(answer);
+        }
+        let lang = crate::handback::language_of(&config, agent);
+        crate::pay_line::note(state, &agent.name, &crate::pay_line::unverified(&lang));
+        return Some(refusal(&format!("{why} No card was issued and nothing was typed.")));
+    }
     if total == PageTotal::Approved {
         return None;
     }
@@ -1883,7 +1923,11 @@ async fn bridge_stops(
     let placed = crate::pay_line::note(state, &agent.name, line);
     let about = About {
         message: String::new(),
-        merchant: entry.merchant.clone(),
+        merchant: if outcome == "handed_over" {
+            crate::handover::to_verify(&crate::handback::language_of(&config, agent), &entry.merchant)
+        } else {
+            entry.merchant.clone()
+        },
         site: entry.hosted.as_ref().map_or_else(|| entry.site.clone(), |(shop, _)| shop.clone()),
         url: entry.url.clone(),
         cents: cart_cents,

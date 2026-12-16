@@ -518,25 +518,28 @@ async fn empty_reply_triggers_changed_retries_and_never_finishes_empty() {
         extra_body: serde_json::Map::new(),
         max_turns: 4,
     };
-    let mut usage_calls = 0usize;
-    let resp = super::llm::chat_with_resilience(
-        &reqwest::Client::new(),
-        &ep,
-        &[json!({"role": "user", "content": "Bonjour"})],
-        &[],
-        &[],
-        None,
-        true,
-        &HashSet::new(),
-        None,
-        |_| {},
-        |_| usage_calls += 1,
-    )
-    .await
-    .unwrap();
+    for reasoning in [None, Some(json!({"enabled":true, "effort":"high"}))] {
+        calls.store(0, Ordering::SeqCst);
+        let mut usage_calls = 0usize;
+        let resp = super::llm::chat_with_resilience(
+            &reqwest::Client::new(),
+            &ep,
+            &[json!({"role": "user", "content": "Bonjour"})],
+            &[],
+            &[],
+            reasoning,
+            true,
+            &HashSet::new(),
+            None,
+            |_| {},
+            |_| usage_calls += 1,
+        )
+        .await
+        .unwrap();
 
-    assert_eq!(resp.content, "Réponse de secours propre.");
-    assert_eq!(usage_calls, 2);
+        assert_eq!(resp.content, "Réponse de secours propre.");
+        assert_eq!(usage_calls, 2);
+    }
 }
 
 #[test]
@@ -6240,6 +6243,10 @@ fn navigation_guidance_keeps_short_actions_inline_and_uses_page_state() {
     assert!(!system.contains("Keep calling tools until:"));
     for rule in [
         "short interactive",
+        "explicit background requests",
+        "room type",
+        "online payment on the selected rate",
+        "including cents",
         "fields",
         "then_click",
         "call with actions",
@@ -6290,6 +6297,10 @@ fn navigation_catalog_keeps_actions_and_search_without_changing_permissions() {
         "mcp__bipagents_pay__confirm_payment",
         "mcp__bipagents_vault__vault_create_login",
         "mcp__bipagents_connectors__ask_secret",
+        "mcp__stealth__query_elements",
+        "mcp__stealth__wait_for_element",
+        "mcp__stealth__get_element_state",
+        "mcp__stealth__list_tabs",
         "mcp__stealth__get_page_links",
         "todo_list",
         "mcp__bipagents_vault__vault_login",
@@ -6333,6 +6344,10 @@ fn navigation_catalog_keeps_actions_and_search_without_changing_permissions() {
         "clarify",
     ] {
         assert!(visible(name), "{name}");
+    }
+    for reader in ["query_elements", "wait_for_element", "get_element_state", "list_tabs"] {
+        let name = format!("mcp__stealth__{reader}");
+        assert!(web.direct_schemas.iter().any(|tool| tool["function"]["name"] == name), "{name}");
     }
     assert_eq!(web.all_names, full.all_names);
     assert!(!visible("mcp__bipagents__mail_search"));
@@ -6433,7 +6448,7 @@ async fn navigation_cold_catalog_exposes_grouped_fields_and_guardrails() {
     for tool in crate::tool_diet::BROWSER_DIRECT {
         let def = defs.iter().find(|t| t.name == format!("mcp__stealth__{tool}")).unwrap();
         if matches!(tool, "navigate" | "click_element" | "type_text") {
-            assert_eq!(def.input_schema["properties"]["actions"]["type"], "array");
+            assert_eq!(def.input_schema["properties"]["actions"]["type"], json!(["array", "null"]));
         }
         if tool == "navigate" {
             assert_eq!(def.input_schema["properties"]["public_trip"]["type"], "object");
@@ -6465,6 +6480,10 @@ async fn navigation_cold_catalog_exposes_grouped_fields_and_guardrails() {
         web.direct_schemas.len(),
         web.all_names.len()
     );
+    for reader in ["query_elements", "wait_for_element", "get_element_state", "list_tabs"] {
+        let name = format!("mcp__stealth__{reader}");
+        assert!(web.direct_schemas.iter().any(|tool| tool["function"]["name"] == name), "{name}");
+    }
     assert_eq!(web.all_names, full.all_names);
     assert!(size(&web) < size(&full));
 }
@@ -6619,8 +6638,8 @@ async fn navigation_preserves_cached_pages_prices_and_links_in_chat_and_tasks() 
         pages.push(text);
     }
     let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
-    let options = json!({"reasoning":{"effort":"medium"},"browser_reasoning":{"effort":"low"}});
-    for (index, text) in ["Give me the links", "Read my notes", "Open the browser", "Open the browser"].iter().enumerate() {
+    let options = json!({"reasoning":{"effort":"medium"},"browser_reasoning":{"enabled":true,"effort":"high"}});
+    for (index, text) in ["Give me the links", "Read my notes", "Open https://example.org in the browser", "Open the browser"].iter().enumerate() {
         let mut options = options.clone();
         if index == 2 {
             db.append_message(&sid, "user", Some(&"history ".repeat(4200)), None, None, None, None, None, None, None).unwrap();
@@ -6640,8 +6659,9 @@ async fn navigation_preserves_cached_pages_prices_and_links_in_chat_and_tasks() 
     assert!(has(0, "mcp__stealth__get_page_links") && has(0, "tool_search"));
     assert!(!has(0, "memory") && has(1, "memory"));
     assert!(has(2, "memory") && !has(3, "memory"));
-    assert_eq!(requests[0]["reasoning"]["effort"], "low");
-    assert_eq!(requests[1]["reasoning"]["effort"], "medium");
+    for (i, effort) in ["medium", "medium", "high", "high"].into_iter().enumerate() {
+        assert_eq!(requests[i]["reasoning"]["effort"], effort, "request {i}");
+    }
     for request in requests.iter() {
         let sent: Vec<_> = request["messages"].as_array().unwrap().iter()
             .filter(|m| m["role"] == "tool")

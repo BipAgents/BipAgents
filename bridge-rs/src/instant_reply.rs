@@ -248,7 +248,20 @@ static GO_ON: LazyLock<Regex> = LazyLock::new(|| {
 /// 6. else (a short question, a remark): only where this agent's turns in this conversation were slow to say their
 ///    first words lately (`slow_here`: tools, searches); a fast back-and-forth or no measure yet: no.
 pub fn wants_line(words: &str, files: bool, slow_here: Option<bool>) -> bool {
+    // The parallel model has no copy of the main model's earlier proposal.
+    static SINGLE_REPLY: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
+        r"(?i)\b(?:propose(?:-moi)? (?:un|une)|suggest (?:a|one)|come up with (?:a|one)|",
+        r"(?:nom|titre|choix|devise) (?:déjà )?proposé[e]?|(?:quel|quelle) était (?:le nom|la devise|ton choix)|",
+        r"what (?:was (?:the |your )?(?:name|choice|suggestion)|did you suggest)|previous (?:answer|choice|suggestion)|",
+        r"traduis|traduisez|translate|übersetze|traduce|traduci|vertaal)\b"
+    )).unwrap());
     if trivial(words, files) {
+        return false;
+    }
+    if crate::turn_thinking::browser_request(words) {
+        return true;
+    }
+    if !files && SINGLE_REPLY.is_match(words) {
         return false;
     }
     let lower = words.to_lowercase();
@@ -1112,6 +1125,21 @@ Their new message: plutôt le samedi");
         }
         // a photo with « ok »: something to look at
         assert!(!trivial("ok", true));
+    }
+
+    #[test]
+    fn parallel_first_line_never_competes_with_a_single_suggestion() {
+        for text in ["Sans outil ni recherche, propose un nom de deux mots pour un café de quartier.",
+                     "Suggest a title for this story",
+                     "Quel était le nom proposé ? Ajoute une devise en cinq mots maximum.",
+                     "Traduis cette devise en anglais, sans autre commentaire.",
+                     "What was your previous suggestion? Add a tagline.", "Translate that into Dutch."] {
+            assert!(!wants_line(text, false, Some(true)));
+        }
+        assert!(first_system("Bip", "", "English", "now").contains("answer it directly"));
+        assert!(wants_line("Propose-moi un hôtel à Rome", false, None));
+        assert!(wants_line("What was the capital of Italy in 1865?", false, Some(true)));
+        assert!(wants_line("Open the browser at https://example.test", false, None));
     }
 
     #[test]

@@ -208,6 +208,60 @@ fn arg(arguments: &Dict, key: &str) -> String {
     arguments.get(key).filter(|v| !v.is_null()).map(py::py_str).unwrap_or_default().trim().to_string()
 }
 
+/// A fresh opaque generation lets the browser proxy retire a checkout lock
+/// after an answer. It grants no right to pay or to click a final control.
+pub(crate) const ANSWER_FILE: &str = "checkout.answered";
+
+pub(crate) fn answered(config: &Config, agent: &str) {
+    let path = crate::browsers::task_of_call(config, agent)
+        .map(|p| p.with_file_name(ANSWER_FILE))
+        .unwrap_or_else(|| crate::browsers::folder(config, agent).join(ANSWER_FILE));
+    let _ = std::fs::write(path, py::uuid4_hex());
+}
+
+// Put the warning first in the existing items field. Both apps parse the
+// numeric prefix of the hand-over and truncate long item descriptions.
+pub(crate) fn to_verify(lang: &str, items: &str) -> String {
+    let label = match lang {
+        "fr" => "Montant à vérifier",
+        "de" => "Betrag prüfen",
+        "es" => "Verificar importe",
+        "it" => "Verifica importo",
+        "nl" => "Bedrag controleren",
+        _ => "Check total",
+    };
+    format!("{label} — {items}")
+}
+
+/// False means no readable currency amount on this checkout. Only a
+/// clearly labelled manual hand-over may proceed in this case.
+pub(crate) async fn verify_quote(
+    config: &Config, agent: &str, site: Option<&str>, cents: i64, currency: &str,
+) -> Result<bool, String> {
+    let unread = "Cannot verify the total. Open the checkout in your browser and read the page again.";
+    let task = crate::browsers::task_of_call(config, agent);
+    let browser = match task.as_ref() {
+        Some(path) => path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str())
+            .filter(|s| crate::browsers::task_browser_agent(s) == Some(agent)).ok_or(unread)?,
+        None => agent,
+    };
+    let port = crate::browsers::ports_of(config, browser).and_then(|p| p.get("cdp").copied()).ok_or(unread)?;
+    let mut page = crate::card_fill::Page::open(port, None).await.map_err(|_| unread)?;
+    let url = page.url().await.map_err(|_| unread)?;
+    if let Some(site) = site {
+        checkout_of(site, &url)?;
+    }
+    let rule = crate::card_fill::Frames::new(&url).with_tests(config);
+    let texts = page.page_texts(&rule, None).await.map_err(|_| unread)?;
+    if page.url().await.ok().as_deref() != Some(url.as_str()) {
+        return Err(unread.into());
+    }
+    if !crate::page_total::has_visible_quote(&texts) {
+        return Ok(false);
+    }
+    crate::page_total::check_quote(&texts, cents, currency).map(|()| true)
+}
+
 async fn hand_over(state: &AppState, agent: &AgentConfig, arguments: &Dict, asker: &Asker) -> anyhow::Result<Dict> {
     let items = cards::quoted(&arg(arguments, "items"), 120);
     if items.is_empty() {
@@ -224,15 +278,22 @@ async fn hand_over(state: &AppState, agent: &AgentConfig, arguments: &Dict, aske
         Ok(found) => found,
         Err(why) => return Ok(tool_text(&why, true)),
     };
+    let verified = match verify_quote(&state.config(), &agent.name, Some(&host), cents, &currency).await {
+        Ok(verified) => verified,
+        Err(why) => return Ok(tool_text(&why, true)),
+    };
+    let items = if verified { items } else { to_verify(&crate::handback::language_of(&state.config(), agent), &items) };
     let id = format!("hov_{}", &py::uuid4_hex()[..12]);
     asked().insert(id.clone(), agent.name.clone());
     tracing::info!(agent = %agent.name, site = %host, "payment handed over to the person");
     let accepted = asker.ask(&approval_message(&id, cents, &currency, &host, &items, &url)).await;
     asked().remove(&id);
+    answered(&state.config(), &agent.name);
     let way = ways().remove(&id).filter(|(owner, _, _)| owner == &agent.name).map(|(_, way, _)| way);
     let chosen = outcome(accepted, way.as_deref());
     tracing::info!(agent = %agent.name, site = %host, way = chosen, "payment hand-over answered");
-    let amount = format!("{} {currency}", cards::format_cents(cents));
+    let amount = if verified { format!("{} {currency}", cards::format_cents(cents)) }
+        else { "the amount they must verify on the page".to_string() };
     let config = state.config();
     let text = match chosen {
         "phone" => format!(

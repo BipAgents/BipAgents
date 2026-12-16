@@ -86,7 +86,8 @@
         !/manage|preferences|parametrer|personnaliser|refuser|decline|reject|choices|mes choix|\b(?:conditions?|terms|cgu|cgv)\b/.test(words);
       const settings = controls.find(e => /^(?:parametrer|personnaliser|gerer mes choix|mes choix|manage preferences|cookie settings|manage cookies|more options)$/.test(label(e)));
       const target = reject || close || (onlyAccept && controls[0]) || (initial && settings && controls.some(e => positive.test(label(e))) && settings);
-      if (target && safe(target)) {
+      // A manager id alone does not make an order action a consent choice.
+      if (target && safe(target) && !/\b(?:ajouter|add|upgrade|bagages?|luggage|insurance|assurance|quantite|quantity|supplement)\b/.test(label(target))) {
         target.click();
         return target === settings ? 'settings' : 'handled';
       }

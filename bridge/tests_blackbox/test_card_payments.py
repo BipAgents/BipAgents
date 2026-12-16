@@ -1345,3 +1345,71 @@ def test_terra_moka_a_gift_card_on_a_cafes_ordering_platform_asks_only_the_payme
         assert cards() == [], cards()
     finally:
         chrome.stop()
+
+
+def test_manual_handover_rejects_a_readable_mismatch(bridges, fakes):
+    chrome = FakeChrome()
+    try:
+        bridge = pay_bridge(bridges, fakes, chrome)
+        chrome.page_text = "Total 6,88 €"
+        arguments = {"site": "shop.example", "checkout_url": chrome.url, "items": "Ticket",
+                     "amount": "8.27", "currency": "EUR"}
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "hand_over_payment", "arguments": arguments}}
+        result = bridge.post("/v1/agent-tools/checkout", json=body,
+                             headers={"Authorization": f"Bearer {TOKEN}"}).json()["result"]
+        assert "6.88 EUR" in result["content"][0]["text"] and not_done(result), result
+    finally:
+        chrome.stop()
+
+
+def test_payment_task_reads_its_own_total_before_handing_over(bridges, fakes):
+    main, task = FakeChrome(), FakeChrome()
+    try:
+        bridge = pay_bridge(bridges, fakes, main)
+        turn_on(bridge)
+        main.page_text = "Total 8,27 €"
+        task.page_text = "Total 6,88 €"
+        folder = bridge.data / "browsers" / "vie--task1"
+        folder.mkdir(parents=True)
+        (folder / "ports.json").write_text(json.dumps({"cdp": task.port, "vnc": task.port + 1}))
+        settings = folder / "mcp.json"
+        settings.write_text("{}")
+        (folder.parent / "vie" / "sessions.json").write_text(json.dumps({"api_task": str(settings)}))
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "pay_with_card", "_meta": {"hermes-agent/session_id": "api_task"},
+                           "arguments": {**ARGS, "amount": "8.27", "currency": "EUR"}}}
+        result = bridge.post(PAY, json=body, headers={"Authorization": f"Bearer {TOKEN}"}).json()["result"]
+        assert "6.88 EUR" in result["content"][0]["text"] and not_done(result), result
+        assert not task.typed and not main.typed
+    finally:
+        main.stop()
+        task.stop()
+
+
+def test_manual_handover_flags_a_total_without_readable_currency(bridges, fakes):
+    chrome = FakeChrome()
+    try:
+        bridge = pay_bridge(bridges, fakes, chrome)
+        chrome.page_text = "Total 6,88"
+        arguments = {"site": "shop.example", "checkout_url": chrome.url, "items": "Ticket",
+                     "amount": "6.88", "currency": "EUR"}
+        body = {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": {"name": "hand_over_payment", "arguments": arguments}}
+        headers = {"Authorization": f"Bearer {TOKEN}", "Accept": "application/json, text/event-stream"}
+        endpoint = bridge.url + "/v1/agent-tools/checkout"
+        with httpx.Client(timeout=20) as client, client.stream("POST", endpoint, json=body, headers=headers) as resp:
+            for line in resp.iter_lines():
+                if not line.startswith("data: "):
+                    continue
+                message = json.loads(line[6:])
+                if message.get("method") == "elicitation/create":
+                    question = message["params"]["message"]
+                    assert "Check total" in question or "Montant à vérifier" in question, question
+                    answer = {"jsonrpc": "2.0", "id": message["id"], "result": {"action": "decline", "content": {}}}
+                    assert client.post(endpoint, json=answer, headers=headers).status_code == 202
+                    assert chrome.typed == []
+                    return
+            raise AssertionError("manual check was not offered")
+    finally:
+        chrome.stop()

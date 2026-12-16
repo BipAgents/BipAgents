@@ -282,6 +282,23 @@ impl McpBridge {
             {"name":"take_screenshot", "description":"Capture the current tab.", "annotations":{"readOnlyHint":true}},
             {"name":"go_back", "description":"Go back to the previous page."}
         ]});
+        // The first browser request has no server cache yet. Keep the same
+        // four read-only operations available before and after the first page.
+        for (name, description) in [
+            ("query_elements", "List matching elements."),
+            ("wait_for_element", "Wait for a matching element."),
+            ("get_element_state", "Read a matching element's state."),
+            ("list_tabs", "List open tabs."),
+        ] {
+            let schema = if name == "list_tabs" {
+                json!({"type":"object","properties":{}})
+            } else {
+                json!({"type":"object","properties":{"selector":{"type":"string"}},"required":["selector"]})
+            };
+            fallback["tools"].as_array_mut().unwrap().push(json!({
+                "name":name, "description":description, "inputSchema":schema, "annotations":{"readOnlyHint":true}
+            }));
+        }
         crate::browser_mcp::tame_tool_list(&mut fallback);
         Self::parse_tool_list(fallback["tools"].as_array().unwrap(), spec, None, true)
     }

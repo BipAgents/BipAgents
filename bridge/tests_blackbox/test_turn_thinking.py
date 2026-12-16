@@ -79,11 +79,14 @@ def test_a_new_agent_is_automatic(bridges, fakes):
     assert bridge2.get("/v1/agents/coach/thinking", headers=AUTH).json() == {"id": "coach", "thinking": "auto"}
 
 
-def test_glm_through_eurouter_keeps_its_floor_on_every_turn(bridges, fakes):
+def test_glm_through_eurouter_keeps_its_floor_outside_navigation(bridges, fakes):
     # « none » makes GLM answer nothing there; « medium » only made it slower (bench 9/11)
     bridge, _ = start(bridges, fakes, EUROUTER)
     assert options(bridge, fakes, 1, "Le resto fait 87,50 € avec 15 % de pourboire, divisé par 3 ?") == GLM_FLOOR
     assert options(bridge, fakes, 2, "Merci beaucoup") == GLM_FLOOR
+    assert options(bridge, fakes, 3, "Trouve-moi un bus Grenoble–Lyon demain") == {
+        "reasoning": {"enabled": True, "effort": "high"}}
+    assert options(bridge, fakes, 4, "Merci beaucoup") == GLM_FLOOR
 
 
 def test_a_thinking_turn_without_an_answer_stops_thinking_for_the_next_turns(bridges, fakes):

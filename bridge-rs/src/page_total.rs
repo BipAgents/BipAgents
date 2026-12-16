@@ -762,6 +762,66 @@ fn pick(labelled: &[&Read]) -> Option<i64> {
     labelled.iter().max_by_key(rank).map(|r| r.amount.cents)
 }
 
+pub(crate) fn has_visible_quote(texts: &[PageText]) -> bool {
+    // A fee or an old price next to an image is not a readable order total.
+    read_all(texts, true).iter().any(|r| !r.closed && r.amount.class >= Class::None
+        && r.amount.codes != ORPHAN && r.amount.codes != BARE)
+}
+
+/// Before proposing a payment, quote only visible money, never arbitrary page text.
+/// Prefer an explicit amount due over a subtotal, fee or rounded listing price.
+/// This does not authorize payment: page_total_of still checks the entire page.
+pub(crate) fn check_quote(texts: &[PageText], cents: i64, currency: &str) -> Result<(), String> {
+    let mut visible = read_all(texts, true);
+    visible.retain(|r| r.amount.codes != ORPHAN && r.amount.codes != BARE && !r.closed);
+    visible.sort_by_key(|r| std::cmp::Reverse(r.amount.class));
+    let best = visible.iter().find(|r| r.amount.codes.contains(&currency)).map(|r| r.amount.class);
+    if visible.iter().any(|r| {
+        let a = &r.amount;
+        a.cents == cents && a.codes.contains(&currency) && a.class >= Class::None
+            && best.is_some_and(|rank| rank <= a.class)
+    }) {
+        return Ok(());
+    }
+    let mut seen = Vec::new();
+    for r in visible {
+        let money = format!("{} {}", crate::cards::format_cents(r.amount.cents), r.amount.codes.join("/"));
+        if !seen.contains(&money) {
+            seen.push(money);
+        }
+        if seen.len() == 12 {
+            break;
+        }
+    }
+    let list = if seen.is_empty() { "none".into() } else { seen.join(", ") };
+    Err(format!("No matching total for {} {currency}. Visible amounts: {list}. Read the exact total again, without rounding or adding fees.",
+        crate::cards::format_cents(cents)))
+}
+
+#[test]
+fn checkout_quote_requires_exact_visible_money() {
+    for (page, wrong, right) in [
+        ("Total (TTC) 6,88 €\nFrais de service 1,39 €", 827, 688),
+        ("Total €\u{a0}73,87", 7400, 7387),
+        ("Total 53,47 EUR", 5300, 5347),
+        ("Total 1\u{202f}234,56 €", 1234560, 123456),
+        ("Total EUR 6.88\nUSD 8.27", 827, 688),
+    ] {
+        let text = [PageText::plain(page)];
+        let err = check_quote(&text, wrong, "EUR").unwrap_err();
+        assert!(err.contains(&format!("{} EUR", crate::cards::format_cents(right))), "{err}");
+        assert_eq!(check_quote(&text, right, "EUR"), Ok(()), "{page}");
+    }
+    let mut text = PageText::plain("Total 53,47 €");
+    text.shown = "Total 53,47 USD".into();
+    assert!(check_quote(&[text], 5347, "EUR").unwrap_err().contains("53.47 USD"));
+    assert!(check_quote(&[], 5347, "EUR").is_err());
+    assert!(!has_visible_quote(&[PageText::plain("Total 6,88")]));
+    assert!(!has_visible_quote(&[PageText::plain("Sous-total 5,49 €")]));
+    assert!(has_visible_quote(&[PageText::plain("Total 6,88 €")]));
+    assert!(check_quote(&[PageText::plain("Fee 1,39 €\nTotal 6,88 €")], 139, "EUR").is_err());
+}
+
 /// What the page's texts say of the total of a payment of `cents` in `currency` (the rule: this module's head).
 pub fn page_total_of(texts: &[PageText], cents: i64, currency: &str) -> PageTotal {
     let shown = read_all(texts, true);

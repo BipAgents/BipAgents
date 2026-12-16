@@ -2510,8 +2510,9 @@ pub fn task_turn_options(config: &Config, agent: &AgentConfig) -> Option<Value> 
 /// An agent whose thinking the bridge decides turn by turn (turn_thinking.rs).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AutoThinking {
-    /// Keep automatic foreground turns at low (GLM on EUrouter and DeepSeek Flash).
+    /// Keep automatic turns at low on models that cannot answer with thinking off.
     pub floor: bool,
+    pub glm: bool,
 }
 
 /// Whether the bridge decides `agent`'s thinking turn by turn: a model it sets (provider `custom` with an address,
@@ -2526,7 +2527,7 @@ pub fn auto_thinking(config: &Config, agent: &AgentConfig) -> Option<AutoThinkin
 
 /// [`auto_thinking`] of a config, `chosen` the person's level.
 pub fn auto_thinking_of(data: &Yaml, chosen: Option<&str>) -> Option<AutoThinking> {
-    if chosen.is_some() {
+    if chosen.is_some() || data.get("model").and_then(|m| m.get("reasoning_effort")).is_some() {
         return None;
     }
     thinking_of(data, None)?;
@@ -2537,7 +2538,9 @@ pub fn auto_thinking_of(data: &Yaml, chosen: Option<&str>) -> Option<AutoThinkin
     if matches!(written.as_deref(), Some("high" | "xhigh")) || (written.as_deref() == Some("none") && entry) {
         return None;
     }
-    Some(AutoThinking { floor: thinking_floor(data) || flash_profile(data) })
+    let glm = data.get("model").and_then(|m| m.get("default")).and_then(Yaml::as_str)
+        .is_some_and(crate::agent_runtime::llm::is_glm_model);
+    Some(AutoThinking { floor: thinking_floor(data) || flash_profile(data), glm })
 }
 
 fn profile_config_path(config: &Config, agent: &AgentConfig) -> PathBuf {
