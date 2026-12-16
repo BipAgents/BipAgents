@@ -1369,6 +1369,143 @@ async fn isolated_world(cdp: &mut crate::card_fill::Cdp, session: &str, frame: &
     created.get("executionContextId").and_then(Value::as_i64)
 }
 
+/// A closed shadow root is invisible to elementFromPoint. Ask Chrome for the innermost node
+/// as well, and inspect it only in the guard's isolated world, never in the page's world.
+async fn pointer_control(
+    cdp: &mut crate::card_fill::Cdp,
+    session: &str,
+    x: f64,
+    y: f64,
+    check: &str,
+    depth: usize,
+    child_frame: Option<&str>,
+) -> Option<Value> {
+    // Mouse events and box quads use the viewport. DOM.getNodeForLocation expects document
+    // coordinates, including each target's own scroll offset. Child points are fractions of its content box.
+    let metrics = cdp.call("Page.getLayoutMetrics", json!({}), Some(session)).await.ok()?;
+    let viewport = &metrics["cssLayoutViewport"];
+    let (x, y) = if let Some(frame) = child_frame {
+        // clientWidth/Height exclude scrollbars, but the parent's content quad includes them.
+        let ctx = isolated_world(cdp, session, frame, "bipagents-guard").await?;
+        let size = cdp.evaluate(session, ctx, "[innerWidth, innerHeight]").await.ok()?;
+        (x * size[0].as_f64()?, y * size[1].as_f64()?)
+    } else {
+        (x, y)
+    };
+    let page_x = x + viewport["pageX"].as_f64()?;
+    let page_y = y + viewport["pageY"].as_f64()?;
+    let point = json!({"x": page_x.floor() as i64, "y": page_y.floor() as i64, "includeUserAgentShadowDOM": false});
+    let hit = cdp.call("DOM.getNodeForLocation", point, Some(session)).await.ok()?;
+    let node = hit["backendNodeId"].as_i64()?;
+    let frame = hit["frameId"].as_str()?;
+    let ctx = isolated_world(cdp, session, frame, "bipagents-guard").await?;
+    let resolve = json!({"backendNodeId": node, "executionContextId": ctx});
+    let resolved = cdp.call("DOM.resolveNode", resolve, Some(session)).await.ok()?;
+    let obj = resolved.pointer("/object/objectId")?.as_str()?;
+    let params = json!({"objectId": obj, "functionDeclaration": check, "returnByValue": true});
+    let result = cdp.call("Runtime.callFunctionOn", params, Some(session)).await;
+    let _ = cdp.call("Runtime.releaseObject", json!({"objectId": obj}), Some(session)).await;
+    let info = result.ok()?.pointer("/result/value")?.clone();
+    if info["frame"] != true {
+        return Some(info);
+    }
+
+    // An out-of-process frame is a separate CDP target. Its content quad (without borders
+    // or padding) is in this session's viewport. Do not guess for rotated or skewed frames.
+    if depth >= 8 {
+        return None;
+    }
+    let id = json!({"backendNodeId": node});
+    let owner = cdp.call("DOM.describeNode", id.clone(), Some(session)).await.ok()?;
+    let child = owner.pointer("/node/frameId")?.as_str()?;
+    let model = cdp.call("DOM.getBoxModel", id, Some(session)).await.ok()?;
+    let q = model.pointer("/model/content")?.as_array()?;
+    if q.len() != 8 || q[0] != q[6] || q[1] != q[3] || q[2] != q[4] || q[5] != q[7] {
+        return None;
+    }
+    let left = q[0].as_f64()?;
+    let top = q[1].as_f64()?;
+    let u = (x - left) / (q[2].as_f64()? - left);
+    let v = (y - top) / (q[5].as_f64()? - top);
+    if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+        return None;
+    }
+    let attach = json!({"targetId": child, "flatten": true});
+    let attached = cdp.call("Target.attachToTarget", attach, None).await.ok()?;
+    let sid = attached["sessionId"].as_str()?;
+    let control = Box::pin(pointer_control(cdp, sid, u, v, check, depth + 1, Some(child))).await;
+    let _ = cdp.call("Target.detachFromTarget", json!({"sessionId": sid}), None).await;
+    control
+}
+
+const FOCUS_UNAVAILABLE: &str = "Key not sent: the focused control could not be checked.";
+
+/// Follow Chrome's actual key recipient, including author shadow roots and embedded documents.
+/// Keep node handles in isolated worlds. All handles and child sessions are released on early exits too.
+async fn focused_control(cdp: &mut crate::card_fill::Cdp, session: &str, ctx: i64, vt: &Value) -> Option<Value> {
+    let mut sessions = vec![session.to_string()];
+    let result = async {
+        let mut ctx = ctx;
+        let mut root: Option<i64> = None;
+        for _ in 0..32 {
+            let session = sessions.last()?.as_str();
+            let previous_root = root.take();
+            // The host itself may have focus. If its root has no active element,
+            // inspect the host once instead of descending into the same root again.
+            let active = if let Some(node) = previous_root {
+                let params = json!({"backendNodeId": node, "executionContextId": ctx, "objectGroup": "bip-focus"});
+                let resolved = cdp.call("DOM.resolveNode", params, Some(session)).await.ok()?;
+                let obj = resolved.pointer("/object/objectId")?.as_str()?;
+                let read = "function(){return this.activeElement || this.host}";
+                let params = json!({"objectId": obj, "functionDeclaration": read});
+                cdp.call("Runtime.callFunctionOn", params, Some(session)).await.ok()?
+            } else {
+                let params =
+                    json!({"expression": "document.activeElement", "contextId": ctx, "objectGroup": "bip-focus"});
+                cdp.call("Runtime.evaluate", params, Some(session)).await.ok()?
+            };
+            let obj = active.pointer("/result/objectId")?.as_str()?;
+            let params = json!({"objectId": obj, "depth": 0, "pierce": true});
+            let description = cdp.call("DOM.describeNode", params, Some(session)).await.ok()?;
+            let node = &description["node"];
+            if let Some(frame) = node["frameId"].as_str() {
+                if let Some(local) = isolated_world(cdp, session, frame, "bipagents-guard").await {
+                    ctx = local;
+                } else {
+                    let params = json!({"targetId": frame, "flatten": true});
+                    let attached = cdp.call("Target.attachToTarget", params, None).await.ok()?;
+                    sessions.push(attached["sessionId"].as_str()?.to_string());
+                    ctx = isolated_world(cdp, sessions.last()?, frame, "bipagents-guard").await?;
+                }
+                continue;
+            }
+            if let Some(shadow) = node["shadowRoots"].as_array().and_then(|roots| {
+                roots.iter().find(|r| matches!(r["shadowRootType"].as_str(), Some("open" | "closed")))
+            }) {
+                let id = shadow["backendNodeId"].as_i64()?;
+                if previous_root != Some(id) {
+                    root = Some(id);
+                    continue;
+                }
+            }
+            let script = target_script_from("", vt, "this");
+            let check = format!("function() {{ return {script}; }}");
+            let params = json!({"objectId": obj, "functionDeclaration": check, "returnByValue": true});
+            let result = cdp.call("Runtime.callFunctionOn", params, Some(session)).await.ok()?;
+            return serde_json::from_str(result.pointer("/result/value")?.as_str()?).ok();
+        }
+        None
+    }
+    .await;
+    for sid in sessions.iter().rev() {
+        let _ = cdp.call("Runtime.releaseObjectGroup", json!({"objectGroup": "bip-focus"}), Some(sid)).await;
+        if sid != session {
+            let _ = cdp.call("Target.detachFromTarget", json!({"sessionId": sid}), None).await;
+        }
+    }
+    result
+}
+
 /// The browser could not be started (or its server stopped): what the agent reads.
 pub fn could_not_start(exc: &str) -> String {
     format!(
@@ -1881,6 +2018,10 @@ pub fn presses_a_character(args: &Dict) -> bool {
 /// reads it, a label tied to nothing after the box included: fourth review 13/11; a web component: its one input in its
 /// shadow root, fifth). `invalid`: a selector the page can't read. Read only; the selector passed as a JSON string.
 pub fn target_script(selector: &str, vt: &Value) -> String {
+    target_script_from(selector, vt, "document.activeElement")
+}
+
+fn target_script_from(selector: &str, vt: &Value, focus: &str) -> String {
     let selector = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into());
     let cards = card_js();
     let send = send_js(vt);
@@ -1888,7 +2029,7 @@ pub fn target_script(selector: &str, vt: &Value) -> String {
         "(() => {{ const sel = {selector}; let el = null; {LABEL_JS}{cards}{send}\
 if (sel) {{ try {{ el = /^\\(*\\//.test(sel) ? document.evaluate(sel, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue \
 : document.querySelector(sel); }} catch (e) {{ return JSON.stringify({{found: false, invalid: true, url: location.href, ref: document.referrer}}); }} }} \
-else {{ el = document.activeElement; while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement; }} \
+else {{ el = {focus}; while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement; }} \
 for (let n = 0; el && (el.tagName === 'IFRAME' || el.tagName === 'FRAME') && n < 5; n++) {{ let d = null; try {{ d = el.contentDocument; }} catch (x) {{}} \
 if (!d) break; let a = d.activeElement; while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement; \
 if (!a || a === d.body || a === d.documentElement) break; el = a; }} \
@@ -2031,7 +2172,9 @@ const clickInfo = el => {
 };
 ";
 
-const SEND_JS: &str = "const sendControl = el => el.closest?.('button, input') || (!el.closest?.('a[href]') && el.closest?.('label')?.control); \
+const SEND_JS: &str = "const sendControl = el => { const c = el.closest?.('button, input'); if (c) return c; \
+const lab = el.closest?.('label'), a = el.closest?.('a[href]'); \
+return lab && !(a && lab.contains(a)) ? lab.control : null; }; \
 const sendTo = (f, b) => { if (!f) return ''; const d = f.ownerDocument; \
 const a = (b && b.getAttribute && b.getAttribute('formaction')) || f.getAttribute('action') || ''; \
 try { const u = new URL(a || d.location.href, d.baseURI); return (u.protocol === 'http:' || u.protocol === 'https:') ? u.hostname : (d.location.hostname || ''); } \
@@ -2797,8 +2940,18 @@ fn cdp_key_spec(raw: &str, mods: i64) -> (&str, &'static str, i64, Option<&str>)
 /// Type text into the currently focused element at human keystroke cadence (`keyDown`/`keyUp` per character).
 /// Whether every key went through: typing stops at the first one DevTools refused (a connection the relay closed for a
 /// hold, a tab gone), never reported as typed (review of the combination 07/12).
-async fn cdp_type_human(cdp: &mut crate::card_fill::Cdp, session: &str, text: &str) -> bool {
+async fn cdp_type_human(
+    proxy: &Proxy,
+    cdp: &mut crate::card_fill::Cdp,
+    session: &str,
+    ctx: i64,
+    text: &str,
+) -> Result<bool, String> {
     for ch in text.chars() {
+        // Re-read the live form after the preceding characters, including in a multi-field fill.
+        if matches!(ch, '\r' | '\n') {
+            Box::pin(proxy.check_focused_key(cdp, session, ctx, true)).await?;
+        }
         let s = ch.to_string();
         let (key, payload_text) = if ch == '\n' { ("Enter", "\r") } else { (s.as_str(), s.as_str()) };
         let down = cdp
@@ -2812,14 +2965,14 @@ async fn cdp_type_human(cdp: &mut crate::card_fill::Cdp, session: &str, text: &s
             .call("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": key}), Some(session))
             .await;
         if down.is_err() || up.is_err() {
-            return false;
+            return Ok(false);
         }
         human_pause(HUMAN_KEY_MIN_MS, HUMAN_KEY_MAX_MS).await;
         if matches!(ch, ' ' | '@' | ',' | '.') {
             human_pause(20, 45).await;
         }
     }
-    true
+    Ok(true)
 }
 
 /// Parse optional `then_click` from tool arguments, ignoring empty or sentinel strings ("", "none", "null", "n/a").
@@ -4958,6 +5111,28 @@ impl Proxy {
         shot.get("data").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
     }
 
+    async fn check_focused_key(
+        &self,
+        cdp: &mut crate::card_fill::Cdp,
+        session: &str,
+        ctx: i64,
+        enter: bool,
+    ) -> Result<(), String> {
+        let mut info = Box::pin(focused_control(cdp, session, ctx, &self.vault_typed_now()))
+            .await
+            .filter(|v| v["found"] == true)
+            .ok_or_else(|| FOCUS_UNAVAILABLE.to_string())?;
+        if enter {
+            if info["enterPayment"] == true || info["card"].as_str().is_some_and(|s| !s.is_empty()) {
+                return Err(PAYMENT_REFUSED.into());
+            }
+            if info["send"] == "" {
+                info["send"] = info["enter"].take();
+            }
+        }
+        self.check_click(&info)
+    }
+
     fn check_click(&self, info: &Value) -> Result<(), String> {
         if info["payment"] == true {
             return Err(PAYMENT_REFUSED.into());
@@ -5148,22 +5323,28 @@ impl Proxy {
             return Ok(false);
         }
         human_pause(HUMAN_HOVER_MIN_MS, HUMAN_HOVER_MAX_MS).await;
-        // Resolve the actual hit in the guard's isolated world, immediately before mouse-down.
+        // Check containment in the top document. Chrome resolves the innermost node below,
+        // including same-process frames, open and closed shadow roots and CSS pseudo-elements.
         // Never fall back to an unchecked click when the target moved or the check failed.
         let send = send_js(&self.vault_typed_now());
         let hit = format!(
             "(() => {{ {LABEL_JS}{send}{CLICK_GUARD_JS}\
              const target = globalThis.__bipTarget?.deref(); delete globalThis.__bipTarget; \
-             let at = document.elementFromPoint({x}, {y}); \
+             const at = document.elementFromPoint({x}, {y}); \
              if (!at || !target) return null; \
              const matches = target.contains(at) || at.contains(target); \
-             while (at.shadowRoot) {{ const inner = at.shadowRoot.elementFromPoint({x}, {y}); \
-               if (!inner || inner === at) break; at = inner; }} \
              const info = clickInfo(at); \
              return matches || info.payment ? info : null; }})()"
         );
         let actual = cdp.evaluate(session, ctx, &hit).await.map_err(|_| MOVED_OR_COVERED.to_string())?;
         self.check_click(&actual)?;
+        let check = format!(
+            "function() {{ {LABEL_JS}{send}{CLICK_GUARD_JS}\
+             const el = this.nodeType === 1 ? this : (this.element || this.parentElement); \
+             return el.matches('iframe, frame, object, embed') ? {{frame: true}} : clickInfo(el); }}"
+        );
+        let control = Box::pin(pointer_control(cdp, session, x, y, &check, 0, None)).await;
+        self.check_click(&control.ok_or_else(|| MOVED_OR_COVERED.to_string())?)?;
         cdp.reset_loading();
         if cdp
             .call(
@@ -5344,9 +5525,13 @@ impl Proxy {
                         )
                         .await;
                 }
-                if !cdp_type_human(cdp, &session, t).await {
-                    errors.push(format!("{sel}: typing stopped (the browser stopped answering)"));
-                    break;
+                match cdp_type_human(self, cdp, &session, ctx, t).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        errors.push(format!("{sel}: typing stopped (the browser stopped answering)"));
+                        break;
+                    }
+                    Err(reason) => return Some(refused(&reason)),
                 }
                 let commit_js = format!(
                     "(() => {{ const el = document.querySelector({sel_json}); \
@@ -5519,6 +5704,9 @@ impl Proxy {
                 if let Some(enter) = now.get("enter").and_then(Value::as_str).filter(|e| !e.trim().is_empty()) {
                     enter_hosts = vec![enter.to_string()];
                 }
+            }
+            if let Err(reason) = Box::pin(self.check_focused_key(cdp, &session, ctx, true)).await {
+                return Some(refused(&reason));
             }
             if let Some(text) = self.first_refused(&enter_hosts) {
                 msg.push_str("\n\n");
@@ -6094,6 +6282,13 @@ impl Proxy {
         if let Some(t) = text {
             down["text"] = json!(t);
             down["unmodifiedText"] = json!(t);
+        }
+        if submits {
+            let check = self.check_focused_key(&mut slot.cdp, &session, slot.guard_ctx, presses_enter(args));
+            if let Err(reason) = Box::pin(check).await {
+                self.release_call_cdp(slot);
+                return Some(refused(&reason));
+            }
         }
         if slot.cdp.call("Input.dispatchKeyEvent", down, Some(&session)).await.is_err() {
             return None;
@@ -7186,6 +7381,26 @@ impl Proxy {
     /// into that isn't there yet waited for a moment, as the real server waits for it); what slips past is undone
     /// after it (`undone`). The refusal, or None to go on.
     async fn guard(&self, tool: &str, args: &Dict, instance: &str, before: Option<&Value>) -> Option<Dict> {
+        let selector = args.get("selector").and_then(Value::as_str).unwrap_or("");
+        if let Some(reason) = self.guard_target(tool, args, instance, before, selector).await {
+            return Some(reason);
+        }
+        // CDP dispatches to the current focus. The server may try to focus the selector first,
+        // but a non-focusable element leaves the previous control active. Check both without moving focus.
+        if tool == "press_key" && !selector.is_empty() && (presses_enter(args) || presses_space(args)) {
+            return self.guard_target(tool, args, instance, before, "").await;
+        }
+        None
+    }
+
+    async fn guard_target(
+        &self,
+        tool: &str,
+        args: &Dict,
+        instance: &str,
+        before: Option<&Value>,
+        selector: &str,
+    ) -> Option<Dict> {
         if tool == "execute_script" {
             // decided from what the page holds (`before`): no password field, nothing to write or read (fourth
             // review 13/11: a « mot de passe oublié » e-mail asked for by a script)
@@ -7208,10 +7423,10 @@ impl Proxy {
             || (tool == "press_key" && presses_a_character(args))
             || (tool == "select_option" && (args.contains_key("text") || args.contains_key("value")));
         let choosing = tool == "select_option";
-        let selector = args.get("selector").and_then(Value::as_str).unwrap_or("");
         let ticking = tool == "click_element" && !selector.is_empty();
         // Enter in a form's field sends it (audit 1.2): the first time to a site, the person's OK
-        let entering = tool == "press_key" && presses_enter(args);
+        let entering = (tool == "press_key" && presses_enter(args))
+            || (tool == "type_text" && typed_text(tool, args).contains(['\r', '\n']));
         // and Space on its send button (review R2, 18/11)
         let spacing = tool == "press_key" && presses_space(args);
         // a card's number is never typed, wherever (unless the field says it's something else: a SIRET…)
@@ -7292,7 +7507,6 @@ impl Proxy {
         let other = target.get("other").and_then(Value::as_bool) == Some(true);
         if ((ticking && text_match.is_empty() || spacing) && target["payment"] == true)
             || (entering && (target["enterPayment"] == true || card_field))
-            || (tool == "type_text" && typed_text(tool, args).contains(['\r', '\n']) && target["enterPayment"] == true)
         {
             return Some(refused(PAYMENT_REFUSED));
         }
@@ -8729,6 +8943,24 @@ impl Proxy {
         if tool == "press_key" && !instance.is_empty() && self.cdp_capable(tool, params) {
             if let Some(resp) = Box::pin(self.cdp_press_key(&instance, &args, before.as_ref())).await {
                 return Ok(resp);
+            }
+        }
+        // A server-side key can still reach the current focus. Use the same isolated check
+        // when this browser exposes DevTools but the direct key path did not handle the call.
+        if tool == "press_key"
+            && !instance.is_empty()
+            && (presses_enter(&args) || presses_space(&args))
+            && self.devtools_port().is_some()
+            && !self.host_held()
+        {
+            let Some(mut slot) = self.acquire_call_cdp(&instance).await else {
+                return Ok(refused(FOCUS_UNAVAILABLE));
+            };
+            let check = self.check_focused_key(&mut slot.cdp, &slot.session, slot.guard_ctx, presses_enter(&args));
+            let result = Box::pin(check).await;
+            self.release_call_cdp(slot);
+            if let Err(reason) = result {
+                return Ok(refused(&reason));
             }
         }
         // Direct CDP fast path for scroll_page

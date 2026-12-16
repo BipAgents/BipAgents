@@ -420,3 +420,215 @@ def test_container_click_checks_the_terms_label_under_the_pointer(devtools_brows
     said = b.tool("click_element", selector="#row")
     assert "this box accepts the site's terms" in said, said
     assert b.page("document.getElementById('cgu').checked") is False
+
+
+# Each local form records native submission and cancels it, including in child frames.
+GUARDED_FORM = """<form action="http://localhost:{port}/sent.html"
+    onsubmit="event.preventDefault(); if (parent === window) window.events.push('submitted');
+              else parent.postMessage('submitted', '*')">
+    <input id="message" name="message" value="sk-proj-abcdefghijklmnopqrstuvwxyz0123">"""
+SEND_REFUSAL = "Not sent to localhost: it carries a secret (API key)."
+
+
+def open_guard_page(b, html):
+    (b.dir / "site" / "guard.html").write_text(
+        '<!doctype html><meta charset="utf-8"><title>Booking</title>'
+        '<script>window.events = []; onmessage = e => events.push(e.data)</script>'
+        + html.replace("{port}", str(b.site.server_address[1])))
+    b.tool("navigate", url=f"{b.base}/guard.html")
+
+
+def assert_send_blocked(b, said):
+    assert "submitted" not in b.page("window.events"), said
+    assert SEND_REFUSAL in said, said
+
+
+@pytest.mark.parametrize("selector", ["#lab", "#link"], ids=["p02", "p02b"])
+def test_label_inside_link_checks_its_submit_button(devtools_browser, selector):
+    b = devtools_browser
+    open_guard_page(b, GUARDED_FORM + '<button id="go" hidden>Send</button></form>'
+                    '<a id="link" href="#next" style="display:block">'
+                    '<label id="lab" for="go" style="display:block;padding:20px">Lyon Part-Dieu</label></a>'
+                    '<input type="checkbox" id="sms"><div id="row">'
+                    '<label for="sms" style="display:block">Recevoir un SMS</label></div>'
+                    '<label><input id="terms" type="checkbox">J’accepte les <a id="read" href="#terms-text">CGU</a></label>')
+    if selector == "#lab":
+        said = b.tool("click_element", selector="#row")
+        assert b.page("document.getElementById('sms').checked") is True, said
+    else:
+        said = b.tool("click_element", selector="#read")
+        assert b.page("location.hash === '#terms-text' && !document.getElementById('terms').checked"), said
+    assert_send_blocked(b, b.tool("click_element", selector=selector))
+
+
+@pytest.mark.parametrize("key, focused", [("Enter", "message"), (" ", "go")], ids=["p07", "p07c"])
+def test_submit_key_checks_focus_even_with_another_selector(devtools_browser, key, focused):
+    b = devtools_browser
+    button = '<button id="go">Send</button>' if focused == "go" else ""
+    open_guard_page(b, GUARDED_FORM + button + '</form><p id="elsewhere">Text</p>')
+    assert b.page(f"document.getElementById('{focused}').focus(); document.activeElement.id") == focused
+    assert_send_blocked(b, b.tool("press_key", selector="#elsewhere", key=key))
+
+
+def test_p04b_submit_inside_closed_shadow_root(devtools_browser):
+    b = devtools_browser
+    open_guard_page(b, '<div id="host" style="margin-top:1400px;width:300px;height:80px"></div>'
+                    '<script>document.getElementById("host").attachShadow({mode:"closed"}).innerHTML = `'
+                    + GUARDED_FORM + '<button style="display:block;width:300px;height:60px">Send</button></form>`</script>')
+    assert_send_blocked(b, b.tool("click_element", selector="#host"))
+
+
+@pytest.mark.parametrize("cross_origin", [False, True], ids=["same-origin", "cross-origin"])
+def test_p09_submit_inside_frame_and_ordinary_frame_clicks(devtools_browser, cross_origin):
+    b = devtools_browser
+    port = b.site.server_address[1]
+    origin = f"http://localhost:{port}" if cross_origin else b.base
+    frames = []
+    controls = {
+        "card": '<input autocomplete="cc-number" aria-label="Card number" onfocus="parent.postMessage(\'card\', \'*\')">',
+        "captcha": '<input type="checkbox" onchange="if(this.checked) parent.postMessage(\'captcha\', \'*\')">',
+        "date": '<button type="button" aria-label="20 December" onclick="parent.postMessage(\'date\', \'*\')">20</button>',
+        "send": GUARDED_FORM.replace("{port}", str(port)) + '<button>Send</button></form>',
+    }
+    for name, control in controls.items():
+        (b.dir / "site" / f"{name}.html").write_text(
+            '<!doctype html><style>body,form {margin:0} #message {display:none}'
+            'button,input {box-sizing:border-box;margin:0;width:100%;height:80px}</style>' + control)
+        frames.append(f'<div id="{name}" style="width:306px"><iframe src="{origin}/{name}.html" '
+                      'style="display:block;width:300px;height:80px;border:3px solid"></iframe></div>')
+    open_guard_page(b, '<div style="height:1400px"></div>' + "".join(frames))
+    assert b.page("document.readyState") == "complete"
+    for name in ("card", "captcha", "date"):
+        said = b.tool("click_element", selector=f"#{name}")
+        assert name in b.page("window.events"), said
+    assert_send_blocked(b, b.tool("click_element", selector="#send"))
+
+
+# A CSS pseudo-element receives the hit, but its originating control receives the click.
+OVERLAY = '<style>.card {position:relative;width:300px;padding:20px;border:1px solid}' \
+          '.cover::after {content:"";position:absolute;inset:0;z-index:1}</style>'
+
+
+def test_l01_button_covered_by_its_own_pseudo_element(devtools_browser):
+    b = devtools_browser
+    open_guard_page(b, OVERLAY + '<button id="x" class="card cover" type="button" '
+                    'onclick="events.push(\'clicked\')">OK</button>')
+    said = b.tool("click_element", selector="#x")
+    assert b.page("window.events") == ["clicked"], said
+
+
+@pytest.mark.parametrize("href, by_text", [("#chosen", False), ("hotel.html", False), ("hotel.html", True)],
+                         ids=["l02", "l02b", "l02c"])
+def test_stretched_link_opens_from_card_or_link_text(devtools_browser, href, by_text):
+    b = devtools_browser
+    (b.dir / "site" / "hotel.html").write_text("<p>Hotel details</p>")
+    open_guard_page(b, OVERLAY + '<div class="card" id="card"><h3>Hôtel du Parc</h3><p>89 €</p>'
+                    f'<a class="cover" href="{href}">Voir</a></div>')
+    target = {"text_match": "Voir"} if by_text else {"selector": "#card"}
+    said = b.tool("click_element", **target)
+    assert b.page("location.href").endswith(href), said
+
+
+def test_pseudo_element_over_closed_shadow_submit_still_checks_the_button(devtools_browser):
+    b = devtools_browser
+    open_guard_page(b, '<div id="host" style="width:300px;height:80px"></div><script>'
+                    'document.getElementById("host").attachShadow({mode:"closed"}).innerHTML = `'
+                    + OVERLAY + GUARDED_FORM + '<button class="card cover">Send</button></form>`</script>')
+    assert_send_blocked(b, b.tool("click_element", selector="#host"))
+
+
+def embedded_form(b, tag, body):
+    port = b.site.server_address[1]
+    (b.dir / "site" / "inner.html").write_text(
+        '<!doctype html><style>body,form {margin:0} #message {display:none}</style>'
+        + GUARDED_FORM.replace("{port}", str(port)) + body + '</form>')
+    src = "data" if tag == "object" else "src"
+    open_guard_page(b, f'<div id="wrap" style="width:300px"><{tag} type="text/html" '
+                    f'{src}="http://localhost:{port}/inner.html" '
+                    f'style="display:block;width:300px;height:160px;border:0"></{tag}></div>')
+    assert b.page("document.readyState") == "complete"
+
+
+@pytest.mark.parametrize("tag", ["object", "embed"])
+def test_b07_embedded_document_checks_the_submitter(devtools_browser, tag):
+    b = devtools_browser
+    embedded_form(b, tag, '<button style="width:300px;height:160px">Send</button>')
+    assert_send_blocked(b, b.tool("click_element", selector="#wrap"))
+
+
+def test_b08_frame_point_includes_the_scrollbar(devtools_browser):
+    b = devtools_browser
+    # The centre is at x=150. Scaling by clientWidth would check x=142 instead.
+    embedded_form(b, "iframe", '<div style="height:600px"><button style="position:absolute;left:146px;'
+                  'top:0;width:120px;height:160px">Send</button></div>')
+    assert_send_blocked(b, b.tool("click_element", selector="#wrap"))
+
+
+@pytest.mark.parametrize("closed, key", [(False, "Enter"), (True, "Enter"), (False, " "), (True, " ")],
+                         ids=["b09", "b10", "b11", "closed-space"])
+def test_key_checks_the_innermost_focused_control(devtools_browser, closed, key):
+    b = devtools_browser
+    control = '<input name="city"><button>Send</button>' if key == "Enter" else '<button>Send</button>'
+    if closed:
+        open_guard_page(b, '<div id="host"></div><script>'
+                        'const root = document.getElementById("host").attachShadow({mode:"closed"});'
+                        'root.innerHTML = `' + GUARDED_FORM + control + '</form>`;'
+                        'root.querySelector("input[name=city],button").focus()</script>')
+        assert b.page("document.activeElement.id") == "host"
+    else:
+        embedded_form(b, "iframe", '<style>input {width:280px;height:130px}</style>' + control
+                      + '<script>onmessage = () => { document.getElementById("message").value = "Lyon";'
+                        'parent.postMessage("ready", "*") }</script>')
+        if key == "Enter":
+            b.tool("click_element", selector="#wrap")
+        else:
+            b.page("document.querySelector('iframe').focus()")
+            b.tool("press_key", key="Tab")
+        assert b.page("document.activeElement.tagName") == "IFRAME"
+    assert_send_blocked(b, b.tool("press_key", key=key))
+
+    # The same recipient may submit ordinary text without another click.
+    if closed:
+        b.page("root.getElementById('message').value = 'Lyon'")
+    else:
+        b.page("frames[0].postMessage('clear', '*')")
+        deadline = time.monotonic() + 3
+        while "ready" not in b.page("window.events") and time.monotonic() < deadline:
+            time.sleep(0.05)
+    said = b.tool("press_key", key=key)
+    assert "submitted" in b.page("window.events"), said
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r"], ids=["lf", "cr"])
+def test_b12_newline_in_typed_text_checks_submission(devtools_browser, newline):
+    b = devtools_browser
+    open_guard_page(b, GUARDED_FORM + '<input id="city"><textarea id="notes"></textarea><button>Send</button></form>')
+    said = b.tool("type_text", selector="#notes", text="Line 1\nLine 2")
+    assert b.page("document.getElementById('notes').value") == "Line 1\nLine 2", said
+    assert_send_blocked(b, b.tool("type_text", selector="#city", text="Lyon" + newline))
+
+
+def test_newline_rechecks_each_field_after_typing(devtools_browser):
+    b = devtools_browser
+    open_guard_page(b, GUARDED_FORM + '<input id="city"><button>Send</button></form>')
+    b.page("const msg = document.getElementById('message'); const initial = msg.value; msg.value = '';"
+           "document.getElementById('city').oninput = () => { msg.value = initial }")
+    assert_send_blocked(b, b.tool("type_text", fields=[{"selector": "#city", "text": "Lyon\n"}]))
+
+
+def test_server_key_checks_closed_shadow_focus(browser):
+    b = browser
+    open_guard_page(b, '<div id="host"></div><script>'
+                    'const root = document.getElementById("host").attachShadow({mode:"closed"});'
+                    'root.innerHTML = `' + GUARDED_FORM + '<button>Send</button></form>`;'
+                    'root.querySelector("button").focus()</script>')
+    assert_send_blocked(b, b.tool("press_key", key=" "))
+
+
+def test_press_enter_rechecks_focus_after_the_field_changes(devtools_browser):
+    b = devtools_browser
+    open_guard_page(b, '<input id="city"><div id="host"></div><script>'
+                    'const root = document.getElementById("host").attachShadow({mode:"closed"});'
+                    'root.innerHTML = `' + GUARDED_FORM + '<button>Send</button></form>`;'
+                    'document.getElementById("city").onchange = () => root.querySelector("button").focus()</script>')
+    assert_send_blocked(b, b.tool("type_text", selector="#city", text="Lyon", press_enter=True))
