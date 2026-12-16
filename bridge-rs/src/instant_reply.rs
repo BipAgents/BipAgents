@@ -250,9 +250,16 @@ static GO_ON: LazyLock<Regex> = LazyLock::new(|| {
 pub fn wants_line(words: &str, files: bool, slow_here: Option<bool>) -> bool {
     // A parallel line cannot know the main answer. Leave a self-contained
     // request for a single choice to the conversation, even in a slow thread.
-    static SINGLE_REPLY: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-        r"(?i)\b(?:sans outils?|sans recherche|without (?:any )?tools?|no tools?|ohne (?:tools|werkzeuge)|sin herramientas|senza strumenti|zonder hulpmiddelen|propose(?:-moi)? (?:un|une)|suggest (?:a|one)|come up with (?:a|one))\b"
-    ).unwrap());
+    // The parallel model sees only the person's messages. It cannot
+    // recall, extend or translate an earlier proposal by the main model.
+    static SINGLE_REPLY: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
+        r"(?i)\b(?:sans outils?|sans recherche|without (?:any )?tools?|no tools?|ohne (?:tools|werkzeuge)|",
+        r"sin herramientas|senza strumenti|zonder hulpmiddelen|propose(?:-moi)? (?:un|une)|suggest (?:a|one)|",
+        r"come up with (?:a|one)|quel(?:le)? était|déjà proposé|(?:nom|titre|choix) proposé|",
+        r"what (?:was|did you)|which (?:one|name) did|previous (?:answer|choice|suggestion)|",
+        r"traduis|traduisez|translate|übersetze|traduce|traduci|vertaal|sans (?:autre )?commentaire|",
+        r"no (?:other )?commentary|(?:mots|words) (?:maximum|max)|at most \w+ words)\b"
+    )).unwrap());
     if trivial(words, files) || !files && SINGLE_REPLY.is_match(words) {
         return false;
     }
@@ -1121,7 +1128,10 @@ Their new message: plutôt le samedi");
     #[test]
     fn parallel_first_line_never_competes_with_a_single_suggestion() {
         for text in ["Sans outil ni recherche, propose un nom de deux mots pour un café de quartier.",
-                     "Suggest a title for this story", "Write a poem without tools"] {
+                     "Suggest a title for this story", "Write a poem without tools",
+                     "Quel était le nom proposé ? Ajoute une devise en cinq mots maximum.",
+                     "Traduis cette devise en anglais, sans autre commentaire.",
+                     "What was your previous suggestion? Add a tagline.", "Translate that into Dutch."] {
             assert!(!wants_line(text, false, Some(true)));
         }
         assert!(first_system("Bip", "", "English", "now").contains("Never give an answer"));

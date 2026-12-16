@@ -197,3 +197,21 @@ def test_a_question_about_the_agent_itself_gets_no_line(bridges, fakes):
     gate.set()
     assert wait_until(lambda: page(bridge, thread)["pending"]["run"] is None, timeout=15)
     assert instant(bridge, thread, cid) is None
+
+
+def test_a_choice_recalled_and_translated_has_one_speaker_even_in_a_slow_thread(bridges, fakes):
+    bridge, thread = setup(bridges, fakes)
+    fakes.model.first_answer = "Another suggestion"
+    for n, (prompt, answer) in enumerate([
+        ("Sans outil, propose un nom pour un café.", "Le Square"),
+        ("Quel était le nom proposé ? Ajoute une devise en cinq mots maximum.", "Le Square. Rendez-vous ici."),
+        ("Traduis cette devise en anglais, sans autre commentaire.", "Meet here."),
+    ], 1):
+        run = f"r{n}"
+        fakes.hermes.runs[run] = [sse("run.completed", run_id=run, output=answer)]
+        cid = f"F1D00000-0000-4000-8000-0000000001D{n}"
+        send(bridge, thread, cid, prompt, instant_first=True)
+        assert wait_until(lambda: page(bridge, thread)["pending"]["run"] is None, timeout=10)
+        assert instant(bridge, thread, cid) is None
+        assert MARK not in str(fakes.hermes.started[run]["input"])
+    assert not first_chats(fakes)
