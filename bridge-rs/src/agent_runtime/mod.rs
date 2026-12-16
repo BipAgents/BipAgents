@@ -125,6 +125,7 @@ struct RunState {
     todo_revision: u64,
     last_page: Option<u64>,
     model_calls: u64,
+    estimated: (usize, usize),
     usage: CallUsage,
 }
 
@@ -229,7 +230,27 @@ fn browser_frame(url: String) -> Value {
     ]})
 }
 
+// All model requests made by a run (including nested tool futures) report
+// abandoned prompts to the same cap. Detached title generation binds it too.
+tokio::task_local! { static ACTIVE_RUN: Arc<RunHandle>; }
+
 impl RunHandle {
+    // Separate cumulative snapshots so reconnects cannot inflate the cap or
+    // change the provider's recorded usage. Assume uncached input.
+    fn estimate(&self, messages: &[Value], tools: &[Value], output_bytes: usize) {
+        let input = messages.iter().chain(tools).map(|m| m.to_string().len()).sum::<usize>().div_ceil(3);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.estimated.0 += input;
+        st.estimated.1 += output_bytes.div_ceil(3);
+        let mut data = Map::new();
+        data.insert("input".into(), json!(st.estimated.0));
+        data.insert("output".into(), json!(st.estimated.1));
+        data.insert("last_input".into(), json!(input));
+        st.push_event("model.interrupted_estimate", data);
+        drop(st);
+        self.notify.notify_waiters();
+    }
+
     async fn wait_for_stop(&self) {
         loop {
             let notified = self.stream_wake.notified();
@@ -745,6 +766,7 @@ impl RustAgentRuntime {
                 todo_revision: 0,
                 last_page: None,
                 model_calls: 0,
+                estimated: (0, 0),
                 usage: CallUsage::default(),
             }),
             notify: Notify::new(),
@@ -1265,6 +1287,7 @@ impl RustAgentRuntime {
                 todo_revision: 0,
                 last_page: None,
                 model_calls: 0,
+                estimated: (0, 0),
                 usage: CallUsage::default(),
             }),
             notify: Notify::new(),
@@ -1308,9 +1331,9 @@ impl RustAgentRuntime {
                 }
                 let _ = started.send(());
             }
-            rt.clone().execute_run(
+            ACTIVE_RUN.scope(handle.clone(), rt.clone().execute_run(
                 handle, agent_cloned, input, sid, inst, model_options, guest_allow, input_uid, routine, report, live_notes,
-            ).await;
+            )).await;
             panic_guard.armed = false;
             rt.prune_finished(rid);
         });
@@ -1800,7 +1823,7 @@ impl RustAgentRuntime {
                 let msg_t = display_user_text.clone();
                 let tracker = usage_tracker.clone();
                 tokio::spawn(async move {
-                    let (title, usage) = generate_title(&http_t, &ep_t, &msg_t).await;
+                    let (title, usage) = ACTIVE_RUN.scope(tracker.handle.clone(), generate_title(&http_t, &ep_t, &msg_t)).await;
                     if let Some(title) = title {
                         let _ = tracker.db.set_llm_title(&tracker.session_id, &title);
                     }
@@ -1891,7 +1914,6 @@ impl RustAgentRuntime {
             let st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
             StateDb::reply_uid(&st.agent_name, &st.session_id, &st.run_id)
         };
-        let (mut estimated_input, mut estimated_output) = (0usize, 0usize);
         let mut frame_index = None;
         for _step in 0..profile.model.max_turns {
             if handle.cancelled.load(Ordering::SeqCst) {
@@ -2004,16 +2026,7 @@ impl RustAgentRuntime {
             if (resp.interrupted_by_cancel || resp.interrupted_by_steer) && !resp.interrupted_during_backoff
                 && resp.usage.total_tokens() == 0
             {
-                let input = messages.iter().chain(toolset.direct_schemas.iter())
-                    .map(|m| m.to_string().len()).sum::<usize>();
-                let output = resp.content.len() + resp.reasoning.len();
-                estimated_input += input.div_ceil(3);
-                estimated_output += output.div_ceil(3);
-                let mut d = Map::new();
-                d.insert("input".into(), json!(estimated_input));
-                d.insert("output".into(), json!(estimated_output));
-                d.insert("last_input".into(), json!(input.div_ceil(3)));
-                handle.emit("model.interrupted_estimate", d);
+                handle.estimate(&messages, &toolset.direct_schemas, resp.content.len() + resp.reasoning.len());
             }
 
             if let Some(index) = frame_index.take() {

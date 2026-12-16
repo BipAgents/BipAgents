@@ -497,18 +497,33 @@ async fn chat<F>(
     tools: &[Value],
     opts: &CallOptions,
     allowed_recovery_tools: &HashSet<String>,
-    on_delta: F,
+    mut on_delta: F,
 ) -> Result<LlmResponse, String>
 where
     F: FnMut(&str),
 {
-    if is_anthropic_endpoint(endpoint) {
-        return chat_once_anthropic(call, endpoint, messages, tools, opts, on_delta).await;
+    // Each changed prompt for an empty reply has its own transport window.
+    // The total number of requests is still shared, including those recoveries.
+    let start = tokio::time::Instant::now();
+    loop {
+        let result = if is_anthropic_endpoint(endpoint) {
+            chat_once_anthropic(call, endpoint, messages, tools, opts, &mut on_delta).await
+        } else if is_codex_responses_endpoint(endpoint) {
+            chat_once_openai_responses(call, endpoint, messages, tools, opts, &mut on_delta).await
+        } else {
+            chat_once_openai(call, endpoint, messages, tools, opts, allowed_recovery_tools, &mut on_delta).await
+        };
+        let failure = match result {
+            Ok(reply) => return Ok(reply),
+            Err(failure) => failure,
+        };
+        if failure.abandoned {
+            let _ = super::ACTIVE_RUN.try_with(|run| run.estimate(messages, tools, 0));
+        }
+        if let Some(stop) = call.wait(failure, start, opts).await? {
+            return Ok(stop);
+        }
     }
-    if is_codex_responses_endpoint(endpoint) {
-        return chat_once_openai_responses(call, endpoint, messages, tools, opts, on_delta).await;
-    }
-    chat_once_openai(call, endpoint, messages, tools, opts, allowed_recovery_tools, on_delta).await
 }
 
 // The native text adapters also receive Runs API arrays. Keep their text
@@ -530,7 +545,7 @@ async fn chat_once_openai_responses<F>(
     tools: &[Value],
     opts: &CallOptions,
     mut on_delta: F,
-) -> Result<LlmResponse, String>
+) -> Result<LlmResponse, retry::Failure>
 where
     F: FnMut(&str),
 {
@@ -697,7 +712,7 @@ where
                 continue;
             }
             let Ok(ev) = serde_json::from_str::<Value>(data) else { continue };
-            retry::check_stream_error(&ev)?;
+            retry::check_stream_error(&ev, content.is_empty() && fc_by_item.is_empty() && finish_reason.is_none())?;
             match ev.get("type").and_then(Value::as_str).unwrap_or("") {
                 "response.output_text.delta" => {
                     if let Some(d) = ev.get("delta").and_then(Value::as_str) {
@@ -760,7 +775,7 @@ async fn chat_once_anthropic<F>(
     tools: &[Value],
     opts: &CallOptions,
     mut on_delta: F,
-) -> Result<LlmResponse, String>
+) -> Result<LlmResponse, retry::Failure>
 where
     F: FnMut(&str),
 {
@@ -959,7 +974,7 @@ where
                 continue;
             }
             let Ok(ev) = serde_json::from_str::<Value>(data) else { continue };
-            retry::check_stream_error(&ev)?;
+            retry::check_stream_error(&ev, content.is_empty() && tc_acc.is_empty() && finish_reason.is_none())?;
             match ev.get("type").and_then(Value::as_str).unwrap_or("") {
                 "message_start" => {
                     if let Some(u) = ev.get("message").and_then(|m| m.get("usage")) {
@@ -1075,7 +1090,7 @@ async fn chat_once_openai<F>(
     opts: &CallOptions,
     allowed_recovery_tools: &HashSet<String>,
     mut on_delta: F,
-) -> Result<LlmResponse, String>
+) -> Result<LlmResponse, retry::Failure>
 where
     F: FnMut(&str),
 {
@@ -1252,7 +1267,7 @@ where
         buf.extend_from_slice(&bytes);
         while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
             let frame: Vec<_> = buf.drain(..=nl).collect();
-            let line = std::str::from_utf8(&frame).map_err(|_| "invalid UTF-8 in model stream")?
+            let line = std::str::from_utf8(&frame).map_err(|_| "invalid UTF-8 in model stream".to_string())?
                 .trim_end_matches(['\r', '\n']);
             if line.is_empty() || line.starts_with(':') {
                 continue;
@@ -1268,7 +1283,7 @@ where
                 clean = false;
                 continue;
             };
-            retry::check_stream_error(&v)?;
+            retry::check_stream_error(&v, raw_content.is_empty() && tc_acc.is_empty() && finish_reason.is_none())?;
             clean = clean && !done
                 && v["choices"].as_array().is_some_and(|a| a.len() == 1 || (a.is_empty() && v["usage"].is_object()));
             let u = extract_usage(&v);
