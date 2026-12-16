@@ -11,6 +11,8 @@ mod watch;
 mod group;
 #[cfg(test)]
 mod mix;
+#[cfg(test)]
+mod publication_tests;
 
 use crate::profile_files;
 use serde::{Deserialize, Serialize};

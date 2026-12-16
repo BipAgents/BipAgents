@@ -18,7 +18,9 @@ function read(status, path, text, guest = false, signedPair = null) {
     baseURI: location.href,
     body: {
       innerText: text,
-      querySelectorAll: () => [1, 2].map(() => ({getClientRects: () => [1], querySelector: () => true})),
+      querySelectorAll: selector => selector.includes('[role=listitem]') && /^2 results/.test(text)
+        ? [1, 2].map(() => ({getClientRects: () => [1], querySelector: () => true}))
+        : [],
     },
     querySelector: () => null,
     querySelectorAll: selector => selector.startsWith('script')
@@ -27,17 +29,19 @@ function read(status, path, text, guest = false, signedPair = null) {
     forms: [],
   };
   const performance = { getEntriesByType: () => [{ responseStatus: status }] };
-  const result = runInNewContext(source, { URL, URLSearchParams, location, document, performance, signedPair, signedDateFields: ["when"] });
+  const result = runInNewContext(source, { URL, URLSearchParams, location, document, performance, signedPair, following: false, expectedTrip: null, signedDateFields: ["when"] });
   return JSON.parse(JSON.stringify(result));
 }
 
 test('signed-in failures contain only shape and outcome, never the entered value', () => {
   for (const status of [400, 404, 410, 422]) {
     assert.deepEqual(read(status, '/search?q=private', 'Sign out'), {
-      guest: false, host: 'www.example.org', path: '/search', keys: ['q'], status, empty: false,
+      guest: false, host: 'www.example.org', path: '/search', keys: ['q'], status,
     });
   }
-  assert.equal(read(404, '/search?q=private', 'Sign out. No results').empty, true);
+  // An HTTP failure is definitive even when the error page also says "no results".
+  assert.equal(read(404, '/search?q=private', 'Sign out. No results').empty, undefined);
+  assert.equal(read(200, '/search?q=private', 'No results', true).empty, true);
   assert.equal(read(404, '/search?q=private&session=value', 'Sign out'), null);
   assert.equal(read(200, '/search?q=private', 'Sign out. Results'), null);
   assert.equal(read(200, '/search?q=private', 'Sign in to continue', true), null);
@@ -46,7 +50,7 @@ test('signed-in failures contain only shape and outcome, never the entered value
 test('only a guest home page supplies a search declaration', () => {
   assert.deepEqual(read(200, '/', 'Search', true).declared, ['/search', 'q']);
   assert.deepEqual(read(200, '/', 'Sign out', true), {
-    guest: false, host: 'www.example.org', path: '/', keys: [], status: 200,
+    guest: false, host: 'www.example.org', path: '/', keys: [], status: 200, redirected: false,
   });
 });
 

@@ -1,4 +1,12 @@
 +fr.wikipedia.org /w/index.php search:term
 +shop.flixbus.fr /search _locale:locale adult:adults arrivalCity:toId arrivalCountryCode:toCountry departureCity:fromId departureCountryCode:fromCountry rideDate:date route:pair-
++www.amazon.fr /s k:term
 +www.backmarket.fr /fr-fr/search q:term
++www.booking.com /searchresults.fr.html ss:term
++www.cinematheque.fr /recherche t:term
++www.cuisineaz.com /recettes/recherche_terme.aspx recherche:term
++www.decathlon.fr /search Ntt:term
++www.economie.gouv.fr /recherche-resultat search_api_views_fulltext:term
 +www.marmiton.org /recettes/recherche.aspx aqt:term
++www.service-public.gouv.fr /particuliers/recherche keyword:term
++www.vie-publique.fr /recherche search_api_fulltext:term

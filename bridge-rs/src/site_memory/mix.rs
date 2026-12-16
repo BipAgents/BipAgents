@@ -399,18 +399,32 @@ mod regression;
 fn reviewed_cells_use_the_verified_dictionary_and_no_unlisted_words() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let catalog = super::catalog::Catalog::load(dir.path());
-    let line = include_str!("../../assets/site-memory.txt").trim();
-    let policy = Policy::reviewed(line, catalog.words().clone())?;
-    let block = policy.cell(line, true).unwrap();
-    assert_eq!(block.len(), WIDTH);
-    assert_eq!(block[4] & 127, 8);
-    assert!(policy.cell(line, false).is_none());
-    let unknown = format!("{line} unseen");
-    assert!(policy.cell(&unknown, false).is_none());
+    let published = include_str!("../../assets/site-memory.txt");
+    let policy = Policy::reviewed(published, catalog.words().clone())?;
     let other = Policy::reviewed("", Default::default())?;
     let same_list = Policy::reviewed("", catalog.words().clone())?;
     assert_ne!(other.fingerprint(), same_list.fingerprint());
-    assert!(other.cell(line, false).is_none());
+    let mut shared = 0;
+    let mut private = 0;
+    for line in published.lines() {
+        let (source, target, route) = policy.words.row(line).unwrap();
+        assert!(policy.cell(line, false).is_none());
+        let cell = policy.cell(line, true);
+        if [source, target].iter().all(|h| policy.sites.iter().any(|s| s == h)) {
+            let block = cell.unwrap();
+            assert_eq!(block.len(), WIDTH);
+            assert_eq!(usize::from(block[4] & 127), route.split_whitespace().count() - 1);
+            shared += 1;
+        } else {
+            assert!(cell.is_none());
+            private += 1;
+        }
+    }
+    assert!(shared > 0 && private > 0);
+    let line =
+        published.lines().find(|line| policy.cell(line, true).is_some() && other.cell(line, false).is_none()).unwrap();
+    let unknown = format!("{line} unseen");
+    assert!(policy.cell(&unknown, false).is_none());
     enable(dir.path(), true)?;
     enqueue(dir.path(), &policy.words, &unknown, false)?;
     assert!(transaction(dir.path(), |j| Ok(j.pending.is_empty()))?);
