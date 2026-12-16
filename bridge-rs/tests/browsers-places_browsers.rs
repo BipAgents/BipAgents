@@ -298,7 +298,8 @@ fn downloads_go_to_the_profile_through_a_read_only_policy() {
         read_json(&policy),
         json!({"DownloadDirectory": "/home/bip/profile/Downloads", "PromptForDownloadLocation": false,
                "DefaultAutomaticDownloadsSetting": 1, "GenAILocalFoundationalModelSettings": 1,
-               "ComponentUpdatesEnabled": false, "TranslateEnabled": false})
+               "ComponentUpdatesEnabled": false, "TranslateEnabled": false,
+               "WebRtcIPHandling": "disable_non_proxied_udp"})
     );
     let ports = [("cdp".to_string(), 1), ("vnc".to_string(), 2)].into_iter().collect();
     let args = browsers::run_args(&s.config, "budget", &ports, "/usr/bin/podman", false, None);
@@ -513,16 +514,70 @@ fn with_a_gpu_and_docker() {
 }
 
 #[test]
-fn through_the_agents_proxy_webrtc_kept_to_it() {
+fn existing_browser_policy_is_upgraded_in_place_for_webrtc() {
+    let s = setup();
+    let place = s.tmp.join("browsers/budget");
+    let policy = browsers::downloads_policy(&place);
+    std::fs::create_dir_all(policy.parent().unwrap()).unwrap();
+    std::fs::write(&policy, r#"{"TranslateEnabled":false}"#).unwrap();
+    // Existing containers bind-mount this file. Keep their inode when refreshing the policy.
+    let mut mounted = std::fs::File::open(&policy).unwrap();
+    browsers::refresh_downloads(&s.config, "budget");
+    let updated: serde_json::Value = serde_json::from_reader(&mut mounted).unwrap();
+    assert_eq!(updated["WebRtcIPHandling"], "disable_non_proxied_udp");
+    assert_eq!(updated["TranslateEnabled"], false);
+}
+
+/// A task still running through an update keeps its browser (the bridge only follows it): its mounted policy file is
+/// brought up to date in place at the start, so it stops leaking WebRTC outside the relay (review 16/12, P1).
+#[tokio::test]
+async fn a_running_tasks_browser_gets_the_webrtc_policy_at_start() {
+    let s = setup();
+    let place = s.tmp.join("browsers").join(browsers::task_browser("budget", "t0000000000a1"));
+    let policy = browsers::downloads_policy(&place);
+    std::fs::create_dir_all(policy.parent().unwrap()).unwrap();
+    std::fs::write(&policy, r#"{"TranslateEnabled":false}"#).unwrap();
+    let mut mounted = std::fs::File::open(&policy).unwrap();
+    let job = json!({"id": "t0000000000a1", "kind": "task", "agent": "budget", "title": "Bus", "prompt": "Trouve un bus.",
+                     "state": "running", "created": 1.0});
+    bipbridge::jobs::save(&s.config, job.as_object().unwrap()).unwrap();
+    bipbridge::jobs::sweep_task_browsers(&s.config).await;
+    assert!(place.is_dir(), "a running task's browser was removed");
+    let updated: Value = serde_json::from_reader(&mut mounted).unwrap();
+    assert_eq!(updated["WebRtcIPHandling"], "disable_non_proxied_udp");
+}
+
+#[test]
+fn refresh_removes_only_the_obsolete_webrtc_switch_from_the_saved_command() {
+    let s = setup();
+    let place = s.tmp.join("browsers/budget");
+    std::fs::create_dir_all(&place).unwrap();
+    let egress =
+        ("bipagents-browsers:ip=10.233.82.10".to_string(), "--proxy-server=http://10.233.82.2:3128".to_string());
+    let args = browsers::run_args(&s.config, "budget", &Default::default(), "podman", false, Some(&egress));
+    let unit = browsers::systemd_unit("budget", "podman", &args);
+    let stale = unit.replace("--disable-features=", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp;--disable-features=");
+    assert_ne!(stale, unit);
+    let file = place.join("mcp.json");
+    std::fs::write(&file, json!({"unit":{"text":stale}}).to_string()).unwrap();
+    for _ in 0..2 {
+        browsers::refresh_downloads(&s.config, "budget");
+        assert_eq!(read_json(&file)["unit"]["text"], unit);
+    }
+}
+
+#[test]
+fn through_the_agents_proxy_with_managed_webrtc_policy() {
     let s = setup();
     let ports = [("cdp".to_string(), 9600), ("vnc".to_string(), 9601)].into_iter().collect();
     let flags = |args: &[String]| -> Vec<String> {
         let line = args.iter().find(|a| a.starts_with("STEALTH_BROWSER_ARGS=")).unwrap();
         line["STEALTH_BROWSER_ARGS=".len()..].split(';').map(str::to_string).collect()
     };
-    // straight out (no isolated sandboxes here): WebRTC limited all the same
+    // The policy is mounted with or without a proxy. No obsolete WebRTC switch.
     let direct = browsers::run_args(&s.config, "budget", &ports, "/usr/bin/podman", false, None);
-    assert!(flags(&direct).contains(&browsers::WEBRTC_FLAG.to_string()));
+    assert!(!flags(&direct).iter().any(|f| f.starts_with("--force-webrtc-ip-handling-policy")));
+    assert!(direct.iter().any(|a| a.ends_with("/etc/opt/chrome/policies/managed/bipagents-downloads.json:ro,Z")));
     assert!(!flags(&direct).iter().any(|f| f.starts_with("--proxy-server")));
     // no back/forward cache (fix review 11/11, B2: « back » never brings a card payment's page again)
     assert!(flags(&direct).contains(&"--disable-back-forward-cache".to_string()));
@@ -535,7 +590,8 @@ fn through_the_agents_proxy_webrtc_kept_to_it() {
     assert_eq!(args[at + 1], "bipagents-browsers:ip=10.233.82.10");
     assert!(at + 2 < args.len() && args.last().unwrap() == &s.config.browser.image);
     assert!(flags(&args).contains(&"--proxy-server=http://10.233.82.2:3128".to_string()));
-    assert!(flags(&args).contains(&browsers::WEBRTC_FLAG.to_string()));
+    assert!(!flags(&args).iter().any(|f| f.starts_with("--force-webrtc-ip-handling-policy")));
+    assert!(args.iter().any(|a| a.ends_with("/etc/opt/chrome/policies/managed/bipagents-downloads.json:ro,Z")));
     assert!(!args.iter().any(|a| a.contains("ignore-certificate") || a.contains("cert")));
 }
 

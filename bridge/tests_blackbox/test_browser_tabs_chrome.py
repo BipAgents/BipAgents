@@ -39,7 +39,7 @@ PAGES = {"login.html": "<title>Connexion</title><h1>Se connecter</h1>",
 # The flags the bridge gives the container (bridge-rs/src/browsers.rs `run_args`): its own --disable-features last.
 BRIDGE_ARGS = ("--start-maximized;--no-first-run;--no-default-browser-check;--disable-dev-shm-usage;"
                "--ignore-gpu-blocklist;--test-type;--hide-crash-restore-bubble;--disable-back-forward-cache;"
-               "--accept-lang=fr-FR,fr;--force-webrtc-ip-handling-policy=disable_non_proxied_udp;"
+               "--accept-lang=fr-FR,fr;"
                "--disable-features=IsolateOrigins,site-per-process,OptimizationGuideModelDownloading,"
                "OptimizationHintsFetching,OptimizationTargetPrediction,OptimizationHints;"
                "--disable-gpu-compositing;about:blank")
