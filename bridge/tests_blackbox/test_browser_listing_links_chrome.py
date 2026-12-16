@@ -57,7 +57,7 @@ def test_listing_links_mark_changed_dates_guests_and_nearby_sections():
     browser = Session()
     try:
         (browser.dir / "site" / "results.html").write_text("""
-            <meta charset="utf-8"><main>
+            <meta charset="utf-8"><main><h1>Dates flexibles</h1>
             <a href="/a?check_in=2026-12-22&check_out=2026-12-23&adults=2">Exact</a>
             <a href="/b?arrival=20261221&departure=20261224&group_adults=1">Other</a>
             <section><h2>Dates voisines</h2><a href="/c">Suggested</a></section>

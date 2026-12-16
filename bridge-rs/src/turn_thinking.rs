@@ -163,18 +163,23 @@ pub fn decide(agent: &str, words: &str, phone: Option<bool>) -> bool {
 /// Explicit navigation, or a request to find/book an offer before any URL is known.
 /// Do not count boilerplate appended to background instructions.
 pub(crate) fn browser_request(words: &str) -> bool {
+    static INTENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
+        r"(?i)\b(?:ouvre|ouvrir|va sur|navigue|visite|consulte|trouve|cherche|recherche|réserve|reserve|réserver|achète|acheter|propose|choisis|choisir|utilise le navigateur|",
+        r"open|visit|browse|go to|find|search|book|buy|suggest|choose|use the browser|suche|öffne|buche|busca|abre|reserva|cerca|apri|prenota|zoek|boek)\b"
+    )).unwrap());
     static OFFER: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-        r"(?i)\b(?:trouve|cherche|reserve|réserve|achète|find|search|book|buy|suche|buche|busca|reserva|cerca|prenota|zoek|boek)\b.{0,90}\b(?:bus|train|vol|flight|ticket|billet|hôtel|hotel|room|chambre|logement|zimmer|flug|vuelo|habitacion|camera|kamer|trajet)\b"
+        r"(?i)\b(?:bus|train|vol|flight|ticket|billet|hôtel|hotel|room|chambre|logement|zimmer|flug|vuelo|habitacion|camera|kamer|trajet)\b"
     ).unwrap());
     let request = words.split("<!--bip:").next().unwrap_or_default();
-    crate::browsers::wants_browser(request) || OFFER.is_match(request)
+    INTENT.is_match(request) && (crate::browsers::wants_browser(request) || OFFER.is_match(request))
 }
 
 /// Absent when the person chose a level. The runtime latches this override on the
 /// first browser step, independently of catalogue size and intermediate tools.
 pub(crate) fn browser_reasoning(agent: &str, auto: Option<crate::agents_admin::AutoThinking>) -> Option<Value> {
-    let floor = auto?.floor;
-    if (floor && !GLM_HIGH_NAVIGATION) || paused(agent) {
+    let auto = auto?;
+    let floor = auto.floor;
+    if (auto.glm && !GLM_HIGH_NAVIGATION) || paused(agent) {
         return Some(options(false, floor)["reasoning"].clone());
     }
     Some(json!({"enabled":true, "effort":"high"}))
@@ -213,21 +218,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn navigation_uses_high_and_simple_chat_stays_off() {
+    fn navigation_uses_high_and_flash_chat_stays_low() {
         let data = crate::agents_admin::pyyaml::load("model:\n  provider: custom\n  default: deepseek-v4.1-flash-1214\n  base_url: https://example.test/v1\n").unwrap();
         let auto = crate::agents_admin::auto_thinking_of(&data, None).unwrap();
-        assert!(!auto.floor);
+        assert!(auto.floor && !auto.glm);
         assert!(browser_request("Trouve-moi un bus Grenoble–Lyon demain"));
         assert!(browser_request("Open the browser"));
         assert!(!browser_request("Merci <!--bip:task-rules use the browser -->"));
-        assert_eq!(options(decide("simple", "Bonjour", None), auto.floor)["reasoning"]["enabled"], false);
+        assert_eq!(options(decide("simple", "Bonjour", None), auto.floor)["reasoning"]["effort"], "low");
+        for text in ["Merci pour le lien https://example.com", "C’est quoi ce site ?", "Tu connais example.org ?"] {
+            assert!(!browser_request(text), "{text}");
+        }
         assert_eq!(browser_reasoning("travel", Some(auto)).unwrap()["effort"], "high");
         assert!(thought(Some(&json!({"reasoning":{"effort":"high"}}))));
     }
 
     #[test]
     fn navigation_preserves_the_floor_and_explicit_levels() {
-        let glm = Some(crate::agents_admin::AutoThinking { floor: true });
+        let glm = Some(crate::agents_admin::AutoThinking { floor: true, glm: true });
         assert_eq!(browser_reasoning("glm", glm).unwrap()["effort"], if GLM_HIGH_NAVIGATION { "high" } else { "low" });
         record_no_reply("glm-paused");
         assert_eq!(browser_reasoning("glm-paused", glm).unwrap()["effort"], "low");
@@ -239,7 +247,7 @@ mod tests {
     fn empty_navigation_turn_pauses_high_reasoning() {
         thinking_run("unanswered-nav");
         run_ended("nav-empty", "unanswered-nav", false);
-        let auto = crate::agents_admin::AutoThinking {floor:false};
+        let auto = crate::agents_admin::AutoThinking {floor:false, glm:false};
         assert_eq!(browser_reasoning("nav-empty", Some(auto)).unwrap()["enabled"], false);
     }
 
@@ -334,14 +342,14 @@ mod tests {
         let eu = "model:\n  provider: custom\n  default: glm-5.3-flash\n  base_url: https://api.eurouter.ai/api/v1\n";
         let spark = "model:\n  provider: custom\n  default: GLM-5.3-Flash-EXL3\n  base_url: http://sparks:8888/v1\n";
         let load = |s: &str| pyyaml::load(s).unwrap();
-        assert_eq!(auto_thinking_of(&load(eu), None), Some(AutoThinking { floor: true }));
-        // The GLM floor applies to the model on every route.
-        assert_eq!(auto_thinking_of(&load(spark), None), Some(AutoThinking { floor: true }));
+        assert_eq!(auto_thinking_of(&load(eu), None), Some(AutoThinking { floor: true, glm: true }));
+        // Local GLM keeps its own automatic policy.
+        assert_eq!(auto_thinking_of(&load(spark), None), Some(AutoThinking { floor: false, glm: true }));
         // Hermes' template « medium » and GLM's floor are not the person's
         let medium = format!("{spark}agent:\n  reasoning_effort: medium\n");
-        assert_eq!(auto_thinking_of(&load(&medium), None), Some(AutoThinking { floor: true }));
+        assert_eq!(auto_thinking_of(&load(&medium), None), Some(AutoThinking { floor: false, glm: true }));
         let low = format!("{eu}agent:\n  reasoning_effort: low\n");
-        assert_eq!(auto_thinking_of(&load(&low), None), Some(AutoThinking { floor: true }));
+        assert_eq!(auto_thinking_of(&load(&low), None), Some(AutoThinking { floor: true, glm: true }));
         // a chosen level stays every turn's
         assert_eq!(auto_thinking_of(&load(spark), Some("none")), None);
         assert_eq!(auto_thinking_of(&load(eu), Some("medium")), None);

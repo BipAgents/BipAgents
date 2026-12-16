@@ -762,6 +762,10 @@ fn pick(labelled: &[&Read]) -> Option<i64> {
     labelled.iter().max_by_key(rank).map(|r| r.amount.cents)
 }
 
+pub(crate) fn has_visible_money(texts: &[PageText]) -> bool {
+    read_all(texts, true).iter().any(|r| r.amount.codes != ORPHAN && r.amount.codes != BARE && !r.closed)
+}
+
 /// Before proposing a payment, quote only visible money, never arbitrary page text.
 /// Prefer an explicit amount due over a subtotal, fee or rounded listing price.
 /// This does not authorize payment: page_total_of still checks the entire page.

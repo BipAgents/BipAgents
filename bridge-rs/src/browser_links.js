@@ -47,8 +47,13 @@
     function warning(a, url) {
         const diff = filters(url).filter(([k,v]) => search.has(k) && search.get(k) !== v).map(([k]) => k);
         if (sections.some(h => {
-            const scope = h.closest('section,[role=region],main') || document.body;
-            return scope.contains(a) && (h.compareDocumentPosition(a) & Node.DOCUMENT_POSITION_FOLLOWING);
+            const scope = h.closest('section,[role=region]') || h.parentElement;
+            if (!scope || scope.matches('body,main,[role=main]') || !scope.contains(a)) return false;
+            if (!(h.compareDocumentPosition(a) & Node.DOCUMENT_POSITION_FOLLOWING)) return false;
+            return ![...scope.querySelectorAll('h1,h2,h3,[role=heading]')].some(next =>
+                next !== h && !next.closest('article,li,[role=listitem]') &&
+                (h.compareDocumentPosition(next) & Node.DOCUMENT_POSITION_FOLLOWING) &&
+                (next.compareDocumentPosition(a) & Node.DOCUMENT_POSITION_FOLLOWING));
         })) diff.push('nearby dates');
         return diff.length ? '[Different search: '+[...new Set(diff)].join(', ')+'. Exclude] ' : '';
     }

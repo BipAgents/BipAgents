@@ -6638,8 +6638,8 @@ async fn navigation_preserves_cached_pages_prices_and_links_in_chat_and_tasks() 
         pages.push(text);
     }
     let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
-    let options = json!({"reasoning":{"effort":"medium"},"browser_reasoning":{"effort":"low"}});
-    for (index, text) in ["Give me the links", "Read my notes", "Open the browser", "Open the browser"].iter().enumerate() {
+    let options = json!({"reasoning":{"effort":"medium"},"browser_reasoning":{"enabled":true,"effort":"high"}});
+    for (index, text) in ["Give me the links", "Read my notes", "Open https://example.org in the browser", "Open the browser"].iter().enumerate() {
         let mut options = options.clone();
         if index == 2 {
             db.append_message(&sid, "user", Some(&"history ".repeat(4200)), None, None, None, None, None, None, None).unwrap();
@@ -6659,8 +6659,9 @@ async fn navigation_preserves_cached_pages_prices_and_links_in_chat_and_tasks() 
     assert!(has(0, "mcp__stealth__get_page_links") && has(0, "tool_search"));
     assert!(!has(0, "memory") && has(1, "memory"));
     assert!(has(2, "memory") && !has(3, "memory"));
-    assert_eq!(requests[0]["reasoning"]["effort"], "low");
-    assert_eq!(requests[1]["reasoning"]["effort"], "medium");
+    for (i, effort) in ["medium", "medium", "high", "high"].into_iter().enumerate() {
+        assert_eq!(requests[i]["reasoning"]["effort"], effort, "request {i}");
+    }
     for request in requests.iter() {
         let sent: Vec<_> = request["messages"].as_array().unwrap().iter()
             .filter(|m| m["role"] == "tool")

@@ -1,44 +1,75 @@
 // Runs in the guard's isolated world. Never include field values in a snapshot.
-(indexed => {
+(({capture, selectors = [], indexed, point, active}) => {
   const visible = e => e.getClientRects().length && e.checkVisibility({opacityProperty:true, visibilityProperty:true});
   const clean = s => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\s+/g,' ').trim().toLowerCase();
-  const buttons = [...document.querySelectorAll('button,[role=button],input[type=submit],input[type=button],input[type=image],a[href]')];
-  const fields = [...document.querySelectorAll('input:not([type=hidden]),select,textarea')].filter(visible);
+  const control = 'button,[role=button],a[href],input,select,textarea,[role=option],[role=checkbox],[role=radio],[role=combobox],[role=spinbutton],label';
+  const all = [...document.querySelectorAll(control)];
   const title = [...document.querySelectorAll('h1,[role=heading][aria-level="1"],[aria-current=step]')].filter(visible)
     .map(e => clean(e.innerText).slice(0,120)).join('|');
-  const contact = fields.filter(e => /\b(?:given-name|family-name|first.?name|last.?name|prenom|nom|surname|e-?mail|tel|phone|telephone|address|adresse|postal-code)\b/.test(
-    clean([e.autocomplete,e.name,e.type,e.placeholder,e.getAttribute('aria-label'),e.labels?.[0]?.innerText].join(' '))));
-  const headings = [...document.querySelectorAll('h1,h2,h3,legend,[role=heading]')].filter(visible).map(e => clean(e.innerText));
-  const details = /(?:coordonnees|vos informations personnelles|contact details|your details|guest details|passenger details|kontaktdaten|datos de contacto|dati personali|contactgegevens)/;
-  const money = /(?:[€$£]|\b(?:EUR|USD|GBP|CHF)\b)/.test(document.body?.innerText || '');
-  const checkout = buttons.some(e => {
-    if (!visible(e)) return false;
+  const contact = all.some(e => e.matches('input,textarea') && visible(e) &&
+    /\b(?:given-name|family-name|first.?name|last.?name|prenom|nom|surname|e-?mail|tel|phone|telephone|address|adresse|postal-code)\b/.test(
+      clean([e.autocomplete,e.name,e.type,e.placeholder,e.getAttribute('aria-label'),e.labels?.[0]?.innerText].join(' '))));
+  const headings = [...document.querySelectorAll('h1,h2,h3,legend,[role=heading],[aria-current=step]')].filter(visible).map(e => clean(e.innerText));
+  const details = /(?:coordonnees|vos informations|contact details|your details|guest details|passenger details|kontaktdaten|datos de contacto|dati personali|contactgegevens)/;
+  const text = clean(document.body?.innerText);
+  const total = /\b(?:total|gesamt|totaal|totale)\b.{0,45}(?:[€$£]|\b(?:eur|usd|gbp|chf)\b)/.test(text);
+  const payment = all.some(e => {
+    if (!e.matches('button,[role=button],input[type=submit],input[type=button],input[type=image],a[href]') || !visible(e)) return false;
     if (finalPayment(e)) return true;
     if (!e.disabled && e.getAttribute('aria-disabled') !== 'true') return false;
     const enabled = e.cloneNode(true);
     enabled.removeAttribute('disabled');
     enabled.removeAttribute('aria-disabled');
     return finalPayment(enabled);
-  }) || (money && fields.some(e => e.matches('[autocomplete~=cc-number],[autocomplete~=cc-csc]'))) ||
-    (contact.length && (headings.some(h => details.test(h)) ||
-      (contact.length >= 2 && money &&
-       (contact.some(e => e.required || e.getAttribute('aria-required') === 'true') ||
-        /(?:total|checkout|reservation|booking|commande|order)/i.test(document.body.innerText)))));
-  // A transient re-render (e.g. hiding the pay button during recalculation)
-  // cannot unlock this checkout. Only a new document starts a new view.
-  if (checkout) globalThis.__bipCheckout = true;
-  const screen = [performance.timeOrigin, location.href, title];
-  if (indexed) {
-    // Include hidden siblings in the order, as XPath does. A changed offer
-    // around an identically labelled button must invalidate its position too.
-    let hash = 2166136261;
-    for (const e of [...buttons,...fields]) {
-      const row = e.closest('article,li,tr,[role=listitem],[role=row]');
-      const key = [e.localName,e.id,e.name,e.getAttribute('aria-label'),e.innerText?.slice(0,100),
-        row?.innerText?.slice(0,180)].join('|');
-      for (let i=0; i<key.length; i++) hash = Math.imul(hash ^ key.charCodeAt(i),16777619);
+  });
+  const checkout = payment || all.some(e => e.matches('[autocomplete~=cc-number],[autocomplete~=cc-csc]') && visible(e)) ||
+    (contact && (total || headings.some(h => /checkout|recapitulatif de la commande|order summary|votre panier|your cart/.test(h))) &&
+      (headings.some(h => details.test(h)) || !!document.querySelector('[aria-current=step]') ||
+       /\b(?:continuer vers le paiement|continue to payment|mode de paiement|payment method)\b/.test(text)));
+  const targets = new Set();
+  if (point) {
+    let hit = document.elementFromPoint(...point);
+    while (hit?.shadowRoot) {
+      const inner = hit.shadowRoot.elementFromPoint(...point);
+      if (!inner || inner === hit) break;
+      hit = inner;
     }
-    screen.push(hash);
+    if (hit) targets.add(hit.closest(control) || hit);
   }
-  return {screen, checkout:!!globalThis.__bipCheckout};
+  for (const selector of selectors) {
+    try {
+      const e = /^\(*\//.test(selector)
+        ? document.evaluate(selector,document,null,XPathResult.FIRST_ORDERED_NODE_TYPE,null).singleNodeValue
+        : document.querySelector(selector);
+      if (e?.nodeType === 1) targets.add(e.closest(control) || e);
+    } catch {}
+  }
+  if (active && !targets.size && document.activeElement) targets.add(document.activeElement);
+  const changesOrder = e => {
+    const words = clean([e.id,e.name,e.getAttribute('aria-label'),e.title,e.placeholder,e.innerText?.slice(0,160),
+      e.labels?.[0]?.innerText,e.closest('label')?.innerText,e.getAttribute('data-testid')].join(' ')).replace(/[_-]/g,' ');
+    if (/\bcookies?\b|carte bancaire|pay by card|payment method|mode de paiement/.test(words)) return false;
+    const row = e.closest('article,li,tr,[role=listitem],[role=row],fieldset');
+    const context = words + ' ' + clean(row?.innerText?.slice(0,220));
+    const extra = /\b(?:add|remove|upgrade|ajouter|retirer|supprimer|bagages?|bag(?:s|gage)?|luggage|gepack|equipaje|bagagli|assurance|insurance|versicherung|seguro|assicurazione|supplements?|extras?|add ons?|options?|quantity|quantite|qty|count|anzahl|cantidad|aantal|seats?|sieges?|adults?|adultes?|rooms?|chambres?|tarif|fare|offre|offer|increase|decrease|augmenter|diminuer)\b/;
+    return extra.test(words) || /^[+\-−]$/.test(e.innerText?.trim()) ||
+      (extra.test(context) && e.matches('button,select,[role=button],input[type=checkbox],input[type=radio],[role=checkbox],[role=radio]')) ||
+      e.matches('[role=spinbutton],input[type=number][step="1"]') ||
+      (/[€$£]\s*\d|\d\s*[€$£]/.test(context) && e.matches('[role=checkbox],input[type=checkbox],select,[role=option]'));
+  };
+  // The key is an ordinal within this tag, as in (//button)[n]. Compare only
+  // requested controls with the last read, never the whole set of siblings.
+  const controls = {}, counts = new Map();
+  if (capture || indexed) for (const e of all) {
+    const tag = e.localName, index = counts.get(tag) || 0;
+    counts.set(tag,index+1);
+    if (!capture && !targets.has(e)) continue;
+    const row = e.closest('article,li,tr,[role=listitem],[role=row]');
+    const key = [e.id,e.name,e.getAttribute('aria-label'),e.getAttribute('href'),e.innerText?.slice(0,100),
+      row?.innerText?.slice(0,180)].join('|').replace(/\b\d{1,2}:\d{2}\s*(?:min|remaining|restant)/gi,'');
+    let hash = 2166136261;
+    for (let i=0; i<key.length; i++) hash = Math.imul(hash ^ key.charCodeAt(i),16777619);
+    controls[tag+index] = hash;
+  }
+  return {screen:[performance.timeOrigin,location.href,title],controls,checkout,orderChange:checkout && [...targets].some(changesOrder)};
 })

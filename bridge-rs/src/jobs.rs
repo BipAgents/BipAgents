@@ -843,6 +843,33 @@ pub struct Jobs {
     pub credit_file: Option<PathBuf>,
 }
 
+fn task_reasoning(options: &mut Value, agent: &str, text: &str, auto: Option<crate::agents_admin::AutoThinking>) {
+    if let Some(level) = crate::turn_thinking::browser_reasoning(agent, auto) {
+        if crate::turn_thinking::browser_request(text) || crate::turn_thinking::paused(agent) {
+            options["reasoning"] = level.clone();
+        }
+        // Keep task_turn_options (including GLM medium) until the first browser operation.
+        options["browser_reasoning"] = level;
+    } else {
+        options.as_object_mut().unwrap().remove("reasoning");
+    }
+}
+
+#[test]
+fn task_navigation_preserves_normal_task_levels_and_explicit_choices() {
+    let glm = Some(crate::agents_admin::AutoThinking {floor: true, glm: true});
+    for (request, level) in [("Read the notes", "medium"), ("Open the browser", "high")] {
+        let mut opts = json!({"reasoning":{"effort":"medium"}});
+        task_reasoning(&mut opts, "test-task", request, glm);
+        let high = if crate::turn_thinking::GLM_HIGH_NAVIGATION { "high" } else { "low" };
+        assert_eq!(opts["reasoning"]["effort"], if level == "high" { high } else { level });
+        assert_eq!(opts["browser_reasoning"]["effort"], high);
+    }
+    let mut opts = json!({"reasoning":{"effort":"medium"}});
+    task_reasoning(&mut opts, "test-task", "Open the browser", None);
+    assert_eq!(opts, json!({}));
+}
+
 impl Jobs {
     pub fn new(
         config: SharedConfig,
@@ -1588,17 +1615,7 @@ impl Jobs {
             let options = turn.options.get_or_insert_with(|| json!({}));
             options["bip_task"] = json!(true);
             let auto = crate::agents_admin::auto_thinking(&config, &agent);
-            if let Some(level) = crate::turn_thinking::browser_reasoning(&agent.name, auto) {
-                if crate::turn_thinking::browser_request(text) || crate::turn_thinking::paused(&agent.name) {
-                    options["reasoning"] = level.clone();
-                } else if auto.is_some_and(|a| a.floor) {
-                    options["reasoning"] = crate::turn_thinking::options(false, true)["reasoning"].clone();
-                }
-                options["browser_reasoning"] = level;
-            } else {
-                // A configured level takes precedence over the generic task default.
-                options.as_object_mut().unwrap().remove("reasoning");
-            }
+            task_reasoning(options, &agent.name, text, auto);
         }
         turn.busy_wait = 0.0; // its own conversation: a route never waits here
         // Browser setup and pricing can take long enough to cross a freeze.

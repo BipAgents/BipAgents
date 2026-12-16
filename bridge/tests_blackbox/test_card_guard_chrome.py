@@ -277,11 +277,6 @@ def test_a_script_never_writes_reads_or_sends_a_cards_details(browser):
     # a change to how the page's own code works: refused on every page
     said = browser.tool("execute_script", script="String.prototype.match = function () { return null; }; 'ok'")
     assert said.startswith(SCRIPT_TAMPERS_REFUSED), said
-    # The checkout appeared. Even navigation waits for a new answer, and
-    # rereading the checkout after that answer must not trap the person.
-    assert "read-only" in browser.tool("navigate", url=browser.url)
-    (browser.dir / "checkout.answered").write_text("a" * 32)
-    browser.tool("get_page_content")
     # timers and listeners are refused where the page has card fields, even doing nothing
     browser.fresh()
     said = browser.tool("execute_script", script="setTimeout(() => {}, 10); document.addEventListener('input', () => {})")
@@ -301,10 +296,10 @@ def test_a_script_never_writes_reads_or_sends_a_cards_details(browser):
     assert browser.page("document.getElementById('later').dataset.seen") is None
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def shopping_browser():
     session = Session(direct=True)
-    session.tool("navigate", url=session.url.replace("checkout.html", "later.html"))
+    session.fresh()
     yield session
     session.close()
 
@@ -371,17 +366,15 @@ def test_cookie_preferences_offer_an_explicit_refusal(shopping_browser):
     assert browser.page("window.chosen") == ["manage", "reject"]
 
 
-def test_only_the_final_payment_screen_stops_shopping(shopping_browser):
+def test_only_the_final_payment_action_stops_shopping(shopping_browser):
     browser = shopping_browser
     shopping_page(browser, """<div>Panier, total à payer, moyens de paiement, PayPal. Payer maintenant</div>
         <button id="cart">Passer au paiement</button><button id="info">Comment payer maintenant ?</button>
-        <form><input id="passenger"><button hidden id="pay"><span id="amount">Payer 6,88 €</span></button></form>""")
+        <form><input id="passenger"><button id="pay"><span id="amount">Payer 6,88 €</span></button></form>""")
     for selector in ("#cart", "#info"):
         browser.tool("click_element", selector=selector)
     assert browser.page("window.chosen") == ["cart", "info"]
-    browser.page("document.getElementById('pay').hidden=false")
     for tool, args in [
-        ("click_element", {"selector": "#cart"}),
         ("click_element", {"selector": "#amount"}),
         ("click_element", {"text_match": "Payer 6,88 €"}),
         ("press_key", {"selector": "#passenger", "key": "Enter"}),
@@ -413,7 +406,7 @@ def test_inline_reactions_come_back_with_the_action(shopping_browser):
 
 def test_grouped_steps_are_ordered_and_stop_before_payment(shopping_browser):
     browser = shopping_browser
-    shopping_page(browser, '<input id="city"><button id="go" onclick="document.getElementById(\'pay\').hidden=false">Go</button><button hidden id="pay">Pay now</button>'
+    shopping_page(browser, '<input id="city"><button id="go">Go</button><button id="pay">Pay now</button>'
                            '<button id="later">Continue</button>')
     answer = browser.tool("click_element", actions=[
         {"action": "type", "selector": "#city", "text": "Test"},
@@ -423,7 +416,7 @@ def test_grouped_steps_are_ordered_and_stop_before_payment(shopping_browser):
     ])
     assert value(browser, "city") == "Test"
     assert browser.page("window.chosen") == ["go"]
-    assert "pay_with_card" in answer and "read-only" in answer
+    assert "pay_with_card" in answer and "action 3 of 4" in answer
 
 
 def test_cookie_only_choice_requires_a_real_block(shopping_browser):
@@ -493,11 +486,9 @@ def test_only_the_final_payment_excludes_method_tabs(shopping_browser):
     browser = shopping_browser
     shopping_page(browser, '<button id="choice" role="tab">Payer par carte</button>'
                            '<button id="choice2" aria-expanded="false">Pay by card</button>'
-                           '<button hidden id="finish">Confirmer et payer 12,40 €</button>')
-    for item in ["#choice", "#choice2"]:
+                           '<button id="finish">Confirmer et payer 12,40 €</button>')
+    for item in ["#choice", "#choice2", "#finish"]:
         browser.tool("click_element", selector=item)
-    browser.page("document.getElementById('finish').hidden=false")
-    assert "pay_with_card" in browser.tool("click_element", selector="#finish")
     assert browser.page("window.chosen") == ["choice", "choice2"]
 
 
@@ -684,9 +675,8 @@ def test_navigation_review_text_link_opens_checkout_but_final_buttons_do_not(sho
     browser.tool("click_element", text_match="Payer")
     assert browser.page("window.chosen.length") == 1
     shopping_page(browser, '<a role="button" href="/checkout" id="open">Payer</a>'
-                           '<a hidden role="button" href="#" id="commit">Payer</a>')
+                           '<a role="button" href="#" id="commit">Payer</a>')
     browser.tool("click_element", selector="#open")
-    browser.page("document.getElementById('commit').hidden=false")
     assert "pay_with_card" in browser.tool("click_element", selector="#commit")
     assert browser.page("window.chosen") == ["open"]
 

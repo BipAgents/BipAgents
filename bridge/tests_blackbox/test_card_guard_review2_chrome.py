@@ -15,7 +15,7 @@ HERE = Path(__file__).parent / "fixtures" / "card_guard"   # rw_fixtures in the 
 UATP = "1354 1001 4004 955"   # UATP's published test number
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def browser():
     session = Session()
     yield session

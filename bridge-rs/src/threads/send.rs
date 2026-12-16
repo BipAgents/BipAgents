@@ -994,6 +994,7 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
     let phone = body.phone.as_deref().and_then(crate::reminders::phone_named);
     // a family agent's one conversation (family_thread.rs): each message framed with who writes, the creator's too
     let config = state.config();
+    crate::handover::answered(&config, &agent.name);
     // a message that likely needs the agent's browser wakes it while the model reads it (nav-speed, 3/12)
     crate::browsers::preheat(&config, &agent.name, &words);
     let creator = state.households.name();
@@ -1360,6 +1361,7 @@ fn line_beside(state: &AppState, agent: &AgentConfig, thread: &Thread, run: &str
 pub async fn stop(state: &AppState, agent: &AgentConfig, thread: &Thread) -> ApiResult<Value> {
     let threads = threads_of(state);
     let segments = threads.line(agent, thread).await.map_err(unavailable)?;
+    crate::handover::answered(&state.config(), &agent.name);
     let tip = segments.last().map(|s| s.session_id.clone());
     let run = tip.as_deref().and_then(|t| state.hub.session_run(&agent.name, t));
     if let Some(run) = &run {

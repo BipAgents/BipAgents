@@ -21,7 +21,7 @@ IBAN = "FR98 0378 3840 1165 3551 5752 774"   # synthetic, valid check digits; ho
 NIR = "1 48 10 09 262 121 10"                # synthetic, valid key; 15 digits starting with 1 (« UATP »)
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def browser():
     session = Session()
     handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(HERE))

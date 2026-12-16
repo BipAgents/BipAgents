@@ -2512,6 +2512,7 @@ pub fn task_turn_options(config: &Config, agent: &AgentConfig) -> Option<Value> 
 pub struct AutoThinking {
     /// Keep automatic turns at low on models that cannot answer with thinking off.
     pub floor: bool,
+    pub glm: bool,
 }
 
 /// Whether the bridge decides `agent`'s thinking turn by turn: a model it sets (provider `custom` with an address,
@@ -2539,7 +2540,7 @@ pub fn auto_thinking_of(data: &Yaml, chosen: Option<&str>) -> Option<AutoThinkin
     }
     let glm = data.get("model").and_then(|m| m.get("default")).and_then(Yaml::as_str)
         .is_some_and(crate::agent_runtime::llm::is_glm_model);
-    Some(AutoThinking { floor: glm || thinking_floor(data) })
+    Some(AutoThinking { floor: thinking_floor(data) || flash_profile(data), glm })
 }
 
 fn profile_config_path(config: &Config, agent: &AgentConfig) -> PathBuf {

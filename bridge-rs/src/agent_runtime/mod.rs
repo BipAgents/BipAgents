@@ -1749,7 +1749,7 @@ impl RustAgentRuntime {
         let initial_browser = !guest_turn && !routine && navigation::starts_browsing(&display_user_text, &history);
         let small = allow_small && initial_browser;
         let mut may_switch = allow_small && !small;
-        let mut browsing = initial_browser || (!guest_turn && !routine && crate::turn_thinking::browser_request(&display_user_text));
+        let mut browsing = !guest_turn && !routine && crate::turn_thinking::browser_request(&display_user_text);
         let mut toolset = tools::resolve_for_turn(
             &profile, all_tools, guest_allow.as_ref(), &history_called_tools, small,
         );
@@ -1945,7 +1945,7 @@ impl RustAgentRuntime {
                 toolset = tools::resolve_for_turn(&profile, defs, guest_allow.as_ref(), &history_called_tools, true);
             }
             let reasoning = navigation::step_reasoning(
-                &mut browsing, browser_step, model_options.as_ref(), base_reasoning.as_ref(),
+                &mut browsing, navigation::browser_step(&messages[prefix_len..], false), model_options.as_ref(), base_reasoning.as_ref(),
             );
             if browsing && reasoning.is_some_and(|r| r["effort"] == "high")
                 && model_options.as_ref().is_some_and(|o| o["browser_reasoning"]["effort"] == "high")

@@ -1487,7 +1487,7 @@ fn automatic_thinking_is_everyones_default_and_a_choice_back() {
         assert_eq!(agents_admin::choose_thinking(&c, &agent, "auto").unwrap(), "auto");
         assert_eq!(agents_admin::chosen_thinking(&folder), None);
         assert_eq!(shown().as_deref(), Some("auto"));
-        assert_eq!(auto(), Some(agents_admin::AutoThinking { floor: false }));
+        assert_eq!(auto(), Some(agents_admin::AutoThinking { floor: false, glm: false }));
         let data = load(&path);
         assert_eq!(data["agent"]["reasoning_effort"], "medium");
         assert!(data.get("providers").is_none(), "{level}: the thinking entry stayed after « auto »");
@@ -1504,7 +1504,7 @@ fn automatic_thinking_is_everyones_default_and_a_choice_back() {
     assert_eq!(shown().as_deref(), Some("medium"));
     agents_admin::choose_thinking(&c, &agent, "auto").unwrap();
     assert_eq!(load(&path)["agent"]["reasoning_effort"], "low");
-    assert_eq!(auto(), Some(agents_admin::AutoThinking { floor: true }));
+    assert_eq!(auto(), Some(agents_admin::AutoThinking { floor: true, glm: true }));
     bipbridge::profile_files::reconcile_all(&c);
     assert_eq!(shown().as_deref(), Some("auto"));
     // set up by hand: its level is its administrator's, never automatic
@@ -2883,10 +2883,7 @@ fn automatic_navigation_respects_the_model_floor_and_the_persons_choice() {
         let trip = turn_options(&c, &agent, request, None).unwrap();
         assert_eq!(trip["reasoning"]["effort"], if floor && !GLM_HIGH_NAVIGATION { "low" } else { "high" });
         let chat = turn_options(&c, &agent, "Bonjour", None).unwrap();
-        assert_eq!(chat["reasoning"]["enabled"], floor);
-        if floor {
-            assert_eq!(chat["reasoning"]["effort"], "low");
-        }
+        assert_eq!(chat["reasoning"]["effort"], "low");
         let phone = turn_options(&c, &agent, request, Some(false)).unwrap();
         assert_eq!(phone["reasoning"], chat["reasoning"]);
         assert!(phone.get("browser_reasoning").is_none());

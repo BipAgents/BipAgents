@@ -228,16 +228,17 @@ def test_checkout_screen_stale_position_and_live_order_lock():
         session.page("document.body.insertAdjacentHTML('beforeend', '<p>Total 6,88 €</p><button>Pay now</button>')")
         assert "read-only" in session.tool("click_element", selector=target)
         assert "6,88" in session.tool("get_page_content")
-        session.page("document.querySelectorAll('button')[1].hidden=true")
         for tool, args in [
             ("select_option", {"selector": "#count", "value": "1"}),
             ("press_key", {"selector": "button", "key": "Enter"}),
             ("click_element", {"actions": [{"action": "click", "selector": "button"}]}),
-            ("navigate", {"url": session.base + "/cart.html"}),
         ]:
             assert "read-only" in session.tool(tool, **args)
         assert session.page("document.title") == ""
         assert session.page("document.querySelector('select').value") == "0"
+        assert "read-only" not in session.tool("navigate", url=session.base + "/cart.html", tab="other")
+        assert "read-only" not in session.tool("navigate", url=session.base + "/cart.html")
+        assert session.page("location.pathname") == "/cart.html"
     finally:
         session.close()
 
@@ -251,7 +252,92 @@ def test_checkout_screen_contact_step_and_numbered_select():
         session.tool("navigate", url=session.base + "/quantity.html")
         session.tool("select_option", selector="(//select)[1]", text="1", fields=None, actions=None, tab="")
         assert session.page("document.querySelector('select').value") == "one"
-        session.page("document.body.insertAdjacentHTML('beforeend', '<h1>Contact details</h1><input type=email required>')")
+        session.page("document.body.insertAdjacentHTML('beforeend', '<h1>Contact details</h1><p>Total 12.50 EUR</p><input type=email required>')")
+        session.tool("get_page_content")
         assert "read-only" in session.tool("click_element", text_match="Extra", selector=None, then_click=None)
     finally:
         session.close()
+
+
+@pytest.fixture
+def checkout_session():
+    session = browser.Session(settings={"exec": ["true", "exec", "test"]})
+    try:
+        def open_page(html):
+            (session.dir / "site" / "guard.html").write_text("<meta charset=utf-8>" + html)
+            session.tool("navigate", url=session.base + "/guard.html")
+            return session
+        yield open_page
+    finally:
+        session.close()
+
+
+def test_hover_changes_checkout_before_mouse_down(checkout_session):
+    s = checkout_session("""
+        <h1>Review</h1><p>Total 7,88 €</p>
+        <button id="action" onmouseenter="this.innerText='Add luggage';document.getElementById('pay').hidden=false"
+                onclick="document.title='wrong'">Continue</button><button id="pay" hidden>Pay now</button>""")
+    answer = s.tool("click_element", selector="#action")
+    assert "read-only" in answer, answer
+    assert s.page("document.title") == ""
+
+
+def test_checkout_pick_and_date_do_not_edit_the_offer(checkout_session):
+    s = checkout_session("""
+        <h1>Payment</h1><p>Total 7,88 €</p><button>Pay now</button>
+        <input id="offer" placeholder="Offer"><button id="extra">Extra date</button>""")
+    for action, selector, text in [("pick", "#offer", "Other"), ("date", "#extra", "2027-01-02")]:
+        result = s.tool("click_element", actions=[{"action": action, "selector": selector, "text": text}])
+        assert "read-only" in result, result
+        assert s.page("document.getElementById('offer').value") == ""
+
+
+def test_checkout_consent_only_clicks_consent(checkout_session):
+    s = checkout_session("""
+        <p>Total 7,88 €</p><button>Pay now</button><div id="cookie-banner">
+        Cookies <button data-testid="cookie-banner-reject" onclick="document.title='wrong'">Add luggage</button>
+        <button>Accept all</button></div>""")
+    s.tool("get_page_content")
+    assert s.page("document.title") == ""
+    s.page("document.querySelector('[data-testid]').innerText='Reject all'")
+    s.tool("get_page_content")
+    assert s.page("document.title") == "wrong"
+
+
+def test_checkout_allows_contact_method_and_new_instruction(checkout_session):
+    s = checkout_session("""
+        <h1>Vos coordonnées</h1><p>Total 7,88 €</p>
+        <label>Prénom<input id="first" autocomplete="given-name"></label><input type=email>
+        <button id="extra" onclick="document.title='added'">Ajouter un bagage</button>
+        <button id="next" onclick="document.title='next'">Continuer vers le paiement</button>""")
+    assert "read-only" in s.tool("click_element", selector="#extra")
+    s.tool("type_text", selector="#first", text="Example")
+    assert s.page("document.querySelector('#first').value") == "Example"
+    s.tool("click_element", selector="#next")
+    assert s.page("document.title") == "next"
+    (s.dir / "checkout.answered").write_text("a" * 32)
+    s.tool("get_page_content")
+    s.tool("click_element", selector="#extra")
+    assert s.page("document.title") == "added"
+
+
+def test_newsletter_and_unrelated_page_changes_do_not_block_shopping(checkout_session):
+    s = checkout_session("""
+        <h1>Product</h1><p>Price 49,90 €</p>
+        <article><span>Offer A</span><button onclick="document.title='cart'">Add to cart</button></article>
+        <form><input name="nom"><input type=email required><button>Subscribe to newsletter</button></form>
+        <p>Order ships tomorrow</p>""")
+    s.page("document.body.insertAdjacentHTML('beforeend','<article><button>Advert</button></article>')")
+    s.tool("click_element", selector="(//button)[1]")
+    assert s.page("document.title") == "cart"
+    s.page("document.querySelector('article span').innerText='Offer B'")
+    assert "Read the page again" in s.tool("click_element", selector="(//button)[1]")
+
+
+def test_custom_numeric_choice_matches_a_whole_number(checkout_session):
+    s = checkout_session("""
+        <button id="rooms" role="combobox" aria-expanded="true" aria-controls="choices">Rooms</button>
+        <div id="choices" role="listbox"><div role="option" onclick="document.title='ten'">10 rooms</div>
+        <div role="option" onclick="document.title='one'">1 room</div></div>""")
+    result = s.tool("select_option", selector="#rooms", text="1")
+    assert s.page("document.title") == "one", result

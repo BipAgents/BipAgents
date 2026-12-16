@@ -89,20 +89,20 @@ def test_another_total_on_the_page_is_cancelled_by_the_bridge_and_the_person_tol
         shop.shutdown()
 
 
-def test_no_total_on_the_page_never_creates_a_card_or_types(bridges, fakes):
-    # An unverified quote must never reach the person, even on a manual hand-off.
+def test_no_total_on_the_page_returns_a_manual_cart_without_typing(bridges, fakes):
+    # An unreadable amount goes only to a person who must check it.
     shop, browser, bridge = start(bridges, fakes, "selects.html?total=")   # a form with no amount at all
     try:
-        result, _ = pay(bridge, ARGS)
+        result, asked = pay(bridge, ARGS)
         said = result["content"][0]["text"]
-        assert not_done(result) and "nothing was typed" in said and "Visible amounts: none" in said, said
+        assert asked is None and not_done(result) and "nothing was typed" in said and "Panier prêt" in said, said
         assert "If the total you read" not in said and "confirm_payment" not in said, said
         line = "Payment stopped: BipAgents could not check the page's total. Nothing was paid."
         assert [l["text"] for l in lines(bridge)] == [line], lines(bridge)
         assert browser.values()["selects.html"]["numero"] == ""
         carts = [i for i in bridge.get("/v1/approvals", headers=AUTH, params={"agent": "vie"}).json()["items"]
                  if i["run_id"].startswith("bip-cart-")]
-        assert not carts, carts
+        assert len(carts) == 1 and "Check total" in carts[0]["command"], carts
     finally:
         browser.stop()
         shop.shutdown()

@@ -609,11 +609,12 @@ on their phone or by taking over your browser in the app. Nothing was typed.";
 const MISSED_CONTROL: &str = "Not clicked: no visible control matched. Use the current controls below.";
 const PAYMENT_JS: &str = include_str!("../assets/browser_payment.js");
 const SCREEN_JS: &str = include_str!("../assets/browser_screen.js");
-const CHECKOUT_LOCKED: &str = "Not done: payment or contact details are on screen. The order is read-only. Read the page again for the exact total. Only hand_over_payment or pay_with_card with the person's approval can finish checkout.";
+const CHECKOUT_LOCKED: &str = "Not done: the order is read-only at checkout. Do not change the offer, quantity or extras. Read the page again and ask the person before changing the order.";
 const STALE_SCREEN: &str = "Not done: the page or its controls changed. Read the page again with get_page_content and choose a current target.";
+const CHECKOUT_TTL: Duration = Duration::from_secs(10 * 60);
 
-fn screen_script(indexed: bool) -> String {
-    format!("(() => {{ {PAYMENT_JS} return ({SCREEN_JS})({indexed}); }})()")
+fn screen_script(probe: Value) -> String {
+    format!("(() => {{ {PAYMENT_JS} return ({SCREEN_JS})({probe}); }})()")
 }
 
 fn positional(selector: &str) -> bool {
@@ -622,14 +623,10 @@ fn positional(selector: &str) -> bool {
 }
 
 fn screen_refusal(previous: Option<&Value>, now: &Value, indexed: bool) -> Option<&'static str> {
-    if now["checkout"] == true {
-        return Some(CHECKOUT_LOCKED);
-    }
-    let current = now["screen"].as_array()?;
-    let Some(previous) = previous.and_then(Value::as_array) else {
-        return indexed.then_some(STALE_SCREEN);
-    };
-    (previous.get(..current.len()) != Some(current.as_slice())).then_some(STALE_SCREEN)
+    let Some(previous) = previous else { return indexed.then_some(STALE_SCREEN) };
+    let changed = indexed && now["controls"].as_object().is_some_and(|targets|
+        targets.iter().any(|(key, value)| previous["controls"].get(key) != Some(value)));
+    (previous["screen"] != now["screen"] || changed).then_some(STALE_SCREEN)
 }
 
 const PAYMENT_REFUSED: &str = "Not done: this control confirms a payment. Stop here. Only pay_with_card with the \
@@ -3955,10 +3952,17 @@ impl Server {
 type Pending = HashMap<i64, oneshot::Sender<Result<Dict, String>>>;
 type Starting = Shared<BoxFuture<'static, Result<(), String>>>;
 
+struct Checkout {
+    document: Value,
+    answer: String,
+    since: std::time::Instant,
+    released: bool,
+}
+
 #[derive(Default)]
 struct BrowserTab {
     screen: Mutex<Option<Value>>,
-    checkout_generation: Mutex<Option<String>>,
+    checkout: Mutex<Option<Checkout>>,
     order: Arc<tokio::sync::RwLock<()>>,
     target: Mutex<Option<String>>,
     url: Mutex<String>,
@@ -5396,7 +5400,8 @@ impl Proxy {
         self.check_click(&control.ok_or_else(|| MOVED_OR_COVERED.to_string())?)?;
         // Includes follow-up clicks, suggestion and calendar controls.
         let indexed = info["indexed"] == true;
-        let state = cdp.evaluate(session, ctx, &screen_script(indexed)).await.map_err(|_| STALE_SCREEN.to_string())?;
+        let probe = screen_script(json!({"indexed":indexed, "point":[x,y]}));
+        let state = cdp.evaluate(session, ctx, &probe).await.map_err(|_| STALE_SCREEN.to_string())?;
         if let Some(reason) = self.check_screen(&state, indexed) {
             return Err(reason.into());
         }
@@ -5478,11 +5483,12 @@ impl Proxy {
                     return Some(refused(STOPPED_MID_CALL));
                 }
             }
-            if idx > 0 {
-                let Ok(state) = cdp.evaluate(&session, ctx, &screen_script(false)).await else {
+            {
+                let probe = screen_script(json!({"indexed":positional(sel), "selectors":[sel]}));
+                let Ok(state) = cdp.evaluate(&session, ctx, &probe).await else {
                     return Some(refused(STALE_SCREEN));
                 };
-                if let Some(reason) = self.check_screen(&state, false) {
+                if let Some(reason) = self.check_screen(&state, positional(sel)) {
                     return Some(refused(reason));
                 }
             }
@@ -7667,73 +7673,63 @@ impl Proxy {
 
     /// Attach `Current controls (page data):` (and login blocker metadata if present) to an answer using the open `CallCdp`.
     fn state_script(report: bool) -> String {
-        let screen = screen_script(true);
+        let screen = screen_script(json!({"capture":true}));
         format!("(() => {{ const state = {ACTION_STATE}({report}); return {{...state, ...{screen}}}; }})()")
     }
 
-    // A replacement document cannot lose the lock. The payment tools use a
-    // separate, approved CDP path. An answer only retires the previous lock.
+    // A decision (including a new instruction), or expiry, retires this
+    // checkout until it is left. Reads must never restart the timeout.
     fn checkout_locked(&self, state: &Value) -> bool {
-        self.checkout_pending(state, false)
-    }
-
-    fn checkout_pending(&self, state: &Value, leaving: bool) -> bool {
-        let mut locked = self.current_tab.checkout_generation.lock().unwrap_or_else(|e| e.into_inner());
-        if locked.is_none() && state["checkout"] != true {
+        let mut slot = self.current_tab.checkout.lock().unwrap_or_else(|e| e.into_inner());
+        if state["checkout"] != true {
+            *slot = None;
             return false;
         }
         let answer = self.config.get("busy").and_then(Value::as_str)
             .and_then(|b| std::fs::read_to_string(Path::new(b).with_file_name(crate::handover::ANSWER_FILE)).ok())
-            .filter(|s| s.len() == 32);
-        if locked.is_some() && answer.is_some() && answer != *locked {
-            // Reading the same checkout must not consume the person's answer.
-            // Keep its controls protected, but allow leaving after the decision.
-            if !leaving && state["checkout"] == true {
-                return true;
-            }
-            *locked = None;
-            return false;
+            .filter(|s| s.len() == 32).unwrap_or_default();
+        let document = &state["screen"][0];
+        let lock = slot.get_or_insert_with(|| Checkout {
+            document: document.clone(), answer: answer.clone(), since: std::time::Instant::now(), released: false,
+        });
+        if lock.document != *document {
+            *lock = Checkout { document: document.clone(), answer, since: std::time::Instant::now(), released: false };
+        } else if lock.answer != answer || lock.since.elapsed() >= CHECKOUT_TTL {
+            lock.released = true;
         }
-        if state["checkout"] == true {
-            *locked = Some(answer.unwrap_or_default());
-        }
-        locked.is_some()
+        !lock.released
     }
 
     fn remember_screen(&self, state: &Value, report: bool, answer: &mut Dict) {
         let mut previous = self.current_tab.screen.lock().unwrap_or_else(|e| e.into_inner());
         if state["screen"].is_array() && (report || previous.is_none()) {
-            *previous = Some(state["screen"].clone());
+            *previous = Some(json!({"screen":state["screen"], "controls":state["controls"]}));
         }
+        drop(previous);
         if self.checkout_locked(state) {
-            add_line(answer, "Checkout is read-only. Report the exact displayed total, including cents. Do not add fees again. Only pay_with_card or hand_over_payment can finish checkout.");
-            set_blocker(answer, "checkout");
+            add_line(answer, "Checkout: keep the offer, extras and quantity unchanged. Report the exact total including cents. Do not add fees again.");
         }
     }
 
     fn check_screen(&self, state: &Value, indexed: bool) -> Option<&'static str> {
-        if self.checkout_locked(state) { return Some(CHECKOUT_LOCKED); }
+        if self.checkout_locked(state) && state["orderChange"] == true { return Some(CHECKOUT_LOCKED); }
         let previous = self.current_tab.screen.lock().unwrap_or_else(|e| e.into_inner());
         screen_refusal(previous.as_ref(), state, indexed)
     }
 
     async fn before_gesture(&self, instance: &str, tool: &str, args: Option<&Dict>) -> Option<Dict> {
         self.devtools_port()?;
-        let indexed = args.is_some_and(|a| call_selectors(a).iter().any(|s| positional(s)));
-        let state = self.isolated(instance, &screen_script(indexed)).await.ok().flatten();
-        match state {
-            Some(s) if s["screen"].is_array() => {
-                if tool == "navigate" {
-                    if self.checkout_pending(&s, true) {
-                        return Some(refused(CHECKOUT_LOCKED));
-                    }
-                    *self.current_tab.screen.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    return None;
-                }
-                self.check_screen(&s, indexed).map(refused)
-            }
-            _ if self.checkout_locked(&Value::Null) => Some(refused(CHECKOUT_LOCKED)),
-            _ if indexed || self.managed_chrome() && tool != "navigate" => Some(refused(STALE_SCREEN)),
+        if matches!(tool, "navigate" | "go_back" | "go_forward" | "close_tab" | "new_tab" | "reload_page") {
+            *self.current_tab.screen.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return None;
+        }
+        let selectors = args.map(call_selectors).unwrap_or_default();
+        let indexed = selectors.iter().any(|s| positional(s));
+        let probe = screen_script(json!({"indexed":indexed, "selectors":selectors,
+            "active":matches!(tool,"press_key" | "paste_text" | "type_text")}));
+        match self.isolated(instance, &probe).await.ok().flatten() {
+            Some(s) if s["screen"].is_array() => self.check_screen(&s, indexed).map(refused),
+            _ if indexed || self.managed_chrome() => Some(refused(STALE_SCREEN)),
             _ => None,
         }
     }
@@ -8584,10 +8580,10 @@ impl Proxy {
         if self.host_held() || self.in_flight_cancelled() {
             return false;
         }
-        if self.checkout_locked(&self.isolated(instance, &screen_script(false)).await.ok().flatten().unwrap_or_default()) {
-            return false;
-        }
-        let mut result = self.isolated(instance, CONSENT_JS).await;
+        // Even a recognised consent manager cannot repurpose its reject
+        // button for an order change. Ordinary cookie choices remain available.
+        let consent = CONSENT_JS;
+        let mut result = self.isolated(instance, consent).await;
         if matches!(&result, Ok(Some(Value::String(s))) if s == "settings") {
             if self.host_held() || self.in_flight_cancelled() {
                 return true;
@@ -12034,31 +12030,37 @@ themselves). Do not use the browser until they hand it back: tell them you are w
     }
 
     #[test]
-    fn checkout_lock_survives_a_replacement_document_until_answered() {
+    fn checkout_is_local_and_released_by_a_new_instruction_or_timeout() {
         let dir = tempfile::tempdir().unwrap();
         let proxy = contact_proxy(dir.path(), &[]);
-        let shop = json!({"checkout":false,"screen":[1,"/shop","cart"]});
-        assert!(!proxy.checkout_locked(&shop));
-        assert!(proxy.checkout_locked(&json!({"checkout":true})));
-        assert_eq!(proxy.check_screen(&shop, false), Some(CHECKOUT_LOCKED));
-        std::fs::write(dir.path().join(crate::handover::ANSWER_FILE), crate::py::uuid4_hex()).unwrap();
+        let checkout = json!({"checkout":true,"orderChange":true,"screen":[1,"https://shop.test/","pay"]});
+        let shop = json!({"checkout":false,"screen":[2,"https://other.test/","cart"]});
+        assert_eq!(proxy.check_screen(&checkout, false), Some(CHECKOUT_LOCKED));
         assert_eq!(proxy.check_screen(&shop, false), None);
-        assert!(proxy.checkout_locked(&json!({"checkout":true})));
-        assert!(proxy.checkout_locked(&shop));
+        assert!(proxy.checkout_locked(&checkout));
+        std::fs::write(dir.path().join(crate::handover::ANSWER_FILE), crate::py::uuid4_hex()).unwrap();
+        assert!(!proxy.checkout_locked(&checkout));
+        assert!(!proxy.checkout_locked(&checkout));
+        assert!(!proxy.checkout_locked(&shop));
+        assert!(proxy.checkout_locked(&checkout));
+        proxy.current_tab.checkout.lock().unwrap().as_mut().unwrap().since -= CHECKOUT_TTL;
+        assert!(!proxy.checkout_locked(&checkout));
+        assert!(!proxy.checkout_locked(&checkout));
     }
 
     #[test]
     fn checkout_screen_rejects_replaced_targets_and_locks_orders() {
-        let seen = json!([1,"/shop","offers",7]);
-        let old = Some(&seen);
+        let seen = json!({"screen":[1,"/shop","offers"],"controls":{"button0":7, "button1":9}});
         for changed in [json!([2,"/shop","offers"]), json!([1,"/cart","offers"]), json!([1,"/shop","cart"])] {
-            assert_eq!(screen_refusal(old, &json!({"screen":changed}), false), Some(STALE_SCREEN));
+            assert_eq!(screen_refusal(Some(&seen), &json!({"screen":changed}), false), Some(STALE_SCREEN));
         }
         assert!(positional("(//button)[49]") && positional("li:nth-child(3)>button"));
-        assert_eq!(screen_refusal(old, &json!({"screen":[1,"/shop","offers",8]}), true), Some(STALE_SCREEN));
-        assert_eq!(screen_refusal(old, &json!({"screen":seen}), true), None);
-        assert_eq!(screen_refusal(old, &json!({"screen":seen,"checkout":true}), true), Some(CHECKOUT_LOCKED));
-        assert_eq!(screen_refusal(None, &json!({"screen":seen,"checkout":true}), false), Some(CHECKOUT_LOCKED));
+        let mut now = seen.clone();
+        now["controls"] = json!({"button0":7});
+        assert_eq!(screen_refusal(Some(&seen), &now, true), None);
+        now["controls"]["button0"] = json!(8);
+        assert_eq!(screen_refusal(Some(&seen), &now, true), Some(STALE_SCREEN));
+        assert_eq!(screen_refusal(None, &now, true), Some(STALE_SCREEN));
     }
 
     /// Google review #16: a purchase under way on the shop carries on to its checkout or payment service on another

@@ -34,7 +34,7 @@ WAYS = {
 }
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def browser():
     session = Session()
     yield session

@@ -219,10 +219,25 @@ pub(crate) fn answered(config: &Config, agent: &str) {
     let _ = std::fs::write(path, py::uuid4_hex());
 }
 
-/// Read the browser that made this call, including an isolated background task.
+// Put the warning first in the existing items field. Both apps parse the
+// numeric prefix of the hand-over and truncate long item descriptions.
+pub(crate) fn to_verify(lang: &str, items: &str) -> String {
+    let label = match lang {
+        "fr" => "Montant à vérifier",
+        "de" => "Betrag prüfen",
+        "es" => "Verificar importe",
+        "it" => "Verifica importo",
+        "nl" => "Bedrag controleren",
+        _ => "Check total",
+    };
+    format!("{label} — {items}")
+}
+
+/// False means no readable currency amount on this checkout. Only a
+/// clearly labelled manual hand-over may proceed in this case.
 pub(crate) async fn verify_quote(
     config: &Config, agent: &str, site: Option<&str>, cents: i64, currency: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let unread = "Cannot verify the total. Open the checkout in your browser and read the page again.";
     let task = crate::browsers::task_of_call(config, agent);
     let browser = match task.as_ref() {
@@ -241,7 +256,10 @@ pub(crate) async fn verify_quote(
     if page.url().await.ok().as_deref() != Some(url.as_str()) {
         return Err(unread.into());
     }
-    crate::page_total::check_quote(&texts, cents, currency)
+    if !crate::page_total::has_visible_money(&texts) {
+        return Ok(false);
+    }
+    crate::page_total::check_quote(&texts, cents, currency).map(|()| true)
 }
 
 async fn hand_over(state: &AppState, agent: &AgentConfig, arguments: &Dict, asker: &Asker) -> anyhow::Result<Dict> {
@@ -260,9 +278,11 @@ async fn hand_over(state: &AppState, agent: &AgentConfig, arguments: &Dict, aske
         Ok(found) => found,
         Err(why) => return Ok(tool_text(&why, true)),
     };
-    if let Err(why) = verify_quote(&state.config(), &agent.name, Some(&host), cents, &currency).await {
-        return Ok(tool_text(&why, true));
-    }
+    let verified = match verify_quote(&state.config(), &agent.name, Some(&host), cents, &currency).await {
+        Ok(verified) => verified,
+        Err(why) => return Ok(tool_text(&why, true)),
+    };
+    let items = if verified { items } else { to_verify(&crate::handback::language_of(&state.config(), agent), &items) };
     let id = format!("hov_{}", &py::uuid4_hex()[..12]);
     asked().insert(id.clone(), agent.name.clone());
     tracing::info!(agent = %agent.name, site = %host, "payment handed over to the person");
@@ -272,7 +292,8 @@ async fn hand_over(state: &AppState, agent: &AgentConfig, arguments: &Dict, aske
     let way = ways().remove(&id).filter(|(owner, _, _)| owner == &agent.name).map(|(_, way, _)| way);
     let chosen = outcome(accepted, way.as_deref());
     tracing::info!(agent = %agent.name, site = %host, way = chosen, "payment hand-over answered");
-    let amount = format!("{} {currency}", cards::format_cents(cents));
+    let amount = if verified { format!("{} {currency}", cards::format_cents(cents)) }
+        else { "the amount they must verify on the page".to_string() };
     let config = state.config();
     let text = match chosen {
         "phone" => format!(

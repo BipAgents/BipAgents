@@ -248,19 +248,20 @@ static GO_ON: LazyLock<Regex> = LazyLock::new(|| {
 /// 6. else (a short question, a remark): only where this agent's turns in this conversation were slow to say their
 ///    first words lately (`slow_here`: tools, searches); a fast back-and-forth or no measure yet: no.
 pub fn wants_line(words: &str, files: bool, slow_here: Option<bool>) -> bool {
-    // A parallel line cannot know the main answer. Leave a self-contained
-    // request for a single choice to the conversation, even in a slow thread.
-    // The parallel model sees only the person's messages. It cannot
-    // recall, extend or translate an earlier proposal by the main model.
+    // The parallel model has no copy of the main model's earlier proposal.
     static SINGLE_REPLY: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
-        r"(?i)\b(?:sans outils?|sans recherche|without (?:any )?tools?|no tools?|ohne (?:tools|werkzeuge)|",
-        r"sin herramientas|senza strumenti|zonder hulpmiddelen|propose(?:-moi)? (?:un|une)|suggest (?:a|one)|",
-        r"come up with (?:a|one)|quel(?:le)? était|déjà proposé|(?:nom|titre|choix) proposé|",
-        r"what (?:was|did you)|which (?:one|name) did|previous (?:answer|choice|suggestion)|",
-        r"traduis|traduisez|translate|übersetze|traduce|traduci|vertaal|sans (?:autre )?commentaire|",
-        r"no (?:other )?commentary|(?:mots|words) (?:maximum|max)|at most \w+ words)\b"
+        r"(?i)\b(?:propose(?:-moi)? (?:un|une)|suggest (?:a|one)|come up with (?:a|one)|",
+        r"(?:nom|titre|choix|devise) (?:déjà )?proposé[e]?|(?:quel|quelle) était (?:le nom|la devise|ton choix)|",
+        r"what (?:was (?:the |your )?(?:name|choice|suggestion)|did you suggest)|previous (?:answer|choice|suggestion)|",
+        r"traduis|traduisez|translate|übersetze|traduce|traduci|vertaal)\b"
     )).unwrap());
-    if trivial(words, files) || !files && SINGLE_REPLY.is_match(words) {
+    if trivial(words, files) {
+        return false;
+    }
+    if crate::turn_thinking::browser_request(words) {
+        return true;
+    }
+    if !files && SINGLE_REPLY.is_match(words) {
         return false;
     }
     let lower = words.to_lowercase();
@@ -362,8 +363,9 @@ calendar, files or memory): 1 or 2 short sentences saying what you are starting 
 dates, people, criteria). Example: « Je compare les trains Lyon–Paris de samedi matin, en évitant les correspondances. » \
 Say only what you start on now (searching, comparing, reading), never what you will deliver, prepare, send or book \
 (no « je te prépare… », « je t'envoie… », « je réserve… »).\n\
-- Never give an answer, suggested name, choice, calculation or translation here. For a self-contained reply, \
-write a single -. Money, health and legal questions are never quick: say what you will look at.\n\
+- If you can fully answer it now in 1 to 3 short sentences from general knowledge and the conversation alone (a word, \
+a definition, a quick calculation, a simple tip): answer it directly. Money, health and legal questions are never \
+quick: say what you will look at.\n\
 - If it needs no words from you yet (thanks, ok, a greeting, a short reaction) or you are unsure: reply with a single -\n\
 {NOT_ABOUT_ITSELF} Never invent what you cannot know here: prices, times, schedules, availability, opening hours, \
 news, weather, search results, anything from their mail, calendar, files, accounts or your memory. Never say that \
@@ -1128,13 +1130,15 @@ Their new message: plutôt le samedi");
     #[test]
     fn parallel_first_line_never_competes_with_a_single_suggestion() {
         for text in ["Sans outil ni recherche, propose un nom de deux mots pour un café de quartier.",
-                     "Suggest a title for this story", "Write a poem without tools",
+                     "Suggest a title for this story",
                      "Quel était le nom proposé ? Ajoute une devise en cinq mots maximum.",
                      "Traduis cette devise en anglais, sans autre commentaire.",
                      "What was your previous suggestion? Add a tagline.", "Translate that into Dutch."] {
             assert!(!wants_line(text, false, Some(true)));
         }
-        assert!(first_system("Bip", "", "English", "now").contains("Never give an answer"));
+        assert!(first_system("Bip", "", "English", "now").contains("answer it directly"));
+        assert!(wants_line("Propose-moi un hôtel à Rome", false, None));
+        assert!(wants_line("What was the capital of Italy in 1865?", false, Some(true)));
         assert!(wants_line("Open the browser at https://example.test", false, None));
     }
 
