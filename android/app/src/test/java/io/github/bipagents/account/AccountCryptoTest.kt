@@ -32,6 +32,10 @@ class AccountCryptoTest {
         assertEquals(code, AccountCrypto.normalize("k7qf-9xz2-ma4d-on8h-pqrs-2345"))
         assertEquals("K7QF-9XZ2-MA4D-0N8H-PQRS-2345", AccountCrypto.shown(code))
         assertEquals(24, AccountCrypto.newRecoveryCode().length)
+        // the installs at home's key (KeptHomes, 10/12): HKDF-SHA256(code, « bipagents-recovery », « homes »), as on the
+        // iPhone and the computer
+        assertEquals("2bda3aa068b8d625c795515588566df8c405e2317eec9d4464101f279319bb3e",
+            AccountCrypto.homesKey(code).joinToString("") { "%02x".format(it) })
     }
 
     /** The comparison code's vector (AccountCrypto.swift asserts the same in debug builds). */

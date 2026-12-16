@@ -143,6 +143,18 @@ object AccountCrypto {
     /** The escrow's key (kept on the person's approved devices, to seal the escrow again when places change). */
     fun escrowKey(code: String): ByteArray = drawn(code, "escrow")
 
+    /** The key of the installs at home kept with the account ([KeptHomes], Alex 10/12): drawn from the code alone, never
+     *  handed from one device to another: only a device that has the code opens them. */
+    fun homesKey(code: String): ByteArray = drawn(code, "homes")
+
+    /** What the guichet checks to read or write the installs at home: drawn from the code too, never the verifier (which
+     *  takes the account over: review 10/12, 4). */
+    fun homesProof(code: String): String = drawn(code, "homes-proof").joinToString("") { "%02x".format(it) }
+
+    /** The copy's access drawn from the code: what « Oui » and « Autoriser » hand over, never the code. */
+    fun homesAccess(code: String): KeptHomes.Access =
+        KeptHomes.Access(Base64.getEncoder().encodeToString(homesKey(code)), homesProof(code))
+
     fun sealEscrow(plaintext: ByteArray, key: ByteArray): String {
         val nonce = ByteArray(12).also { random.nextBytes(it) }
         return Base64.getEncoder().encodeToString(nonce + gcm(Cipher.ENCRYPT_MODE, key, nonce, plaintext))

@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import HermesKit
 
 /// The account's boxes and recovery code (the reference and its vectors: guichet/tests/test_account_crypto.py; the
 /// Android app's AccountCrypto.kt is the same). A box is sealed by one of the person's devices for another's P-256 key,
@@ -8,7 +9,8 @@ import Foundation
 ///     box     ephemeral public key (65) · nonce (12) · AES-256-GCM ciphertext · tag, base64; its key is HKDF-SHA256
 ///             over the ECDH secret, salt = ephemeral key · recipient's key, info « bipagents-box-v1 »
 ///     code    24 characters of Crockford's alphabet, shown in groups of four; the guichet keeps only a verifier of it,
-///             and the escrow (the places' backup keys) sealed with another key drawn from it
+///             the escrow (the places' backup keys) sealed with another key drawn from it, and the installs at home
+///             (KeptHomes) sealed with a third
 ///     check   a device's comparison code (deviceCode): the waiting device shows it from its own key, the approving one
 ///             from the key the guichet gave; the same on both, or the guichet handed another key
 nonisolated enum AccountCrypto {
@@ -137,6 +139,24 @@ nonisolated enum AccountCrypto {
     /// The key of the escrow (kept on the person's approved devices, to seal the escrow again when places change).
     static func escrowKey(_ code: String) -> Data {
         drawn(code, "escrow").withUnsafeBytes { Data($0) }
+    }
+
+    /// The key of the installs at home kept with the account (KeptHomes, Alex 10/12): drawn from the code alone, never
+    /// handed from one device to another (the escrow's key is, to a device let in by an e-mail code too): only a device
+    /// that has the code opens them.
+    static func homesKey(_ code: String) -> Data {
+        drawn(code, "homes").withUnsafeBytes { Data($0) }
+    }
+
+    /// What the guichet checks to read or write the installs at home (its hash kept): drawn from the code too, and not
+    /// the verifier, which takes the account over (review 10/12, 4).
+    static func homesProof(_ code: String) -> String {
+        drawn(code, "homes-proof").withUnsafeBytes { Data($0) }.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// The copy's access drawn from the code: what « Oui » and « Autoriser » hand over, never the code.
+    static func homesAccess(_ code: String) -> KeptHomes.Access {
+        KeptHomes.Access(key: homesKey(code).base64EncodedString(), proof: homesProof(code))
     }
 
     static func sealEscrow(_ plaintext: Data, key: Data) throws -> String {
