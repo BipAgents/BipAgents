@@ -2001,7 +2001,9 @@ impl RustAgentRuntime {
             // A provider can omit its final usage chunk after a stream cut.
             // Send a separate estimate for the cap only, never for billing or
             // the stored provider counters. Totals keep stream replays idempotent.
-            if (resp.interrupted_by_cancel || resp.interrupted_by_steer) && resp.usage.total_tokens() == 0 {
+            if (resp.interrupted_by_cancel || resp.interrupted_by_steer) && !resp.interrupted_before_response
+                && resp.usage.total_tokens() == 0
+            {
                 let input = messages.iter().chain(toolset.direct_schemas.iter())
                     .map(|m| m.to_string().len()).sum::<usize>();
                 let output = resp.content.len() + resp.reasoning.len();

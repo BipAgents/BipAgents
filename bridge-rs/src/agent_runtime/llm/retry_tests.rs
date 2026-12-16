@@ -55,20 +55,39 @@ impl Peer {
                 stream.read_exact(&mut vec![0; length]).await.unwrap();
                 let n = count.fetch_add(1, Ordering::SeqCst);
                 let reply = replies.get(n).copied().unwrap_or(OK);
-                stream.write_all(reply.as_bytes()).await.unwrap();
+                if reply == "stall" {
+                    // Hold the connection open until the client's read timeout.
+                    let _ = stream.read(&mut [0]).await;
+                } else {
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                }
             }
         });
         Self { endpoint, calls, task }
     }
 
     async fn run(
-        &self, interrupt: Option<StreamInterruptHandle>, text: &mut String, usage: &mut Vec<CallUsage>,
+        &self,
+        interrupt: Option<StreamInterruptHandle>,
+        text: &mut String,
+        usage: &mut Vec<CallUsage>,
     ) -> Result<LlmResponse, String> {
         chat_with_resilience_interruptible(
-            &reqwest::Client::builder().no_proxy().build().unwrap(), &self.endpoint,
-            &[json!({"role":"user","content":"Hello"})], &[], &[], None, true,
-            &HashSet::new(), None, interrupt, || None, |s| text.push_str(s), |u| usage.push(u.clone()),
-        ).await
+            &reqwest::Client::builder().no_proxy().build().unwrap(),
+            &self.endpoint,
+            &[json!({"role":"user","content":"Hello"})],
+            &[],
+            &[],
+            None,
+            true,
+            &HashSet::new(),
+            None,
+            interrupt,
+            || None,
+            |s| text.push_str(s),
+            |u| usage.push(u.clone()),
+        )
+        .await
     }
 
     fn count(&self) -> usize {
@@ -110,6 +129,7 @@ async fn disconnect_before_response_recovers() {
 #[tokio::test]
 async fn permanent_errors_are_final_even_behind_a_rate_limit() {
     for reply in [
+        "HTTP/1.1 200 OK\r\n\r\ndata: {\"error\":{\"code\":\"insufficient_quota\"}}\n\n",
         "HTTP/1.1 400 Invalid\r\n\r\nbad message",
         "HTTP/1.1 429 Limit\r\n\r\n{\"error\":{\"code\":\"insufficient_quota\"}}",
         "HTTP/1.1 503 Busy\r\n\r\n{\"error\":{\"message\":\"Insufficient credits\"}}",
@@ -176,4 +196,30 @@ async fn stop_or_steer_interrupts_backoff_without_charging() {
         assert_eq!(peer.count(), 1);
         assert!(usage.is_empty());
     }
+}
+
+#[tokio::test]
+async fn read_timeout_before_headers_recovers() {
+    let peer = Peer::new(vec!["stall"]).await;
+    let http = reqwest::Client::builder().no_proxy().read_timeout(Duration::from_millis(250)).build().unwrap();
+    let opts = CallOptions { stream: true, ..Default::default() };
+    let reply =
+        timeout(Duration::from_secs(4), chat_once(&http, &peer.endpoint, &[], &[], &opts, &HashSet::new(), |_| {}))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(reply.content, "ok");
+    assert_eq!(peer.count(), 2);
+}
+
+#[tokio::test]
+async fn changed_empty_reply_and_transport_retries_share_the_limit() {
+    let empty = "HTTP/1.1 200 OK\r\n\r\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":7}}\n\n";
+    let peer = Peer::new(vec![empty, BUSY, BUSY]).await;
+    let mut usage = vec![];
+    let error = peer.run(None, &mut String::new(), &mut usage).await.unwrap_err();
+    assert!(error.starts_with("model HTTP 503:"), "{error}");
+    assert_eq!(peer.count(), 3);
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].input_tokens, 7);
 }

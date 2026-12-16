@@ -325,6 +325,7 @@ dependencies = [
  "hmac",
  "http",
  "http-body-util",
+ "httpdate",
  "hyper",
  "hyper-util",
  "include_dir",
