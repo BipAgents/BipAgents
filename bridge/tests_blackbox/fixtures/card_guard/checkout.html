@@ -17,7 +17,8 @@
   <p><label for="crypto">Cryptogramme visuel</label> <input id="crypto" name="crypto" maxlength="4"></p>
   <p><label for="titulaire">Titulaire</label> <input id="titulaire" name="titulaire"></p>
   <iframe id="psp" title="Secure card payment input frame" width="500" height="120"></iframe>
-  <p><button type="button" id="go">Payer 12,50 €</button></p>
+  <!-- Exercise individual card-field guards before the final step locks the whole page. -->
+  <p><button hidden type="button" id="go">Payer 12,50 €</button></p>
 </form>
 <form id="order" onsubmit="event.preventDefault()">
   <p><label for="notes">Instructions de livraison</label> <input id="notes" name="notes"></p>

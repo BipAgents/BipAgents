@@ -208,3 +208,50 @@ def test_navigation_review_server_read_keeps_its_place_between_writes():
         assert session.page("document.querySelector('main').textContent") == "Last result"
     finally:
         session.close()
+
+
+def test_checkout_screen_stale_position_and_live_order_lock():
+    session = browser.Session(settings={"exec": ["true", "exec", "test"]})
+    try:
+        (session.dir / "site" / "cart.html").write_text("""
+            <meta charset="utf-8"><h1>Options</h1>
+            <button onclick="document.title='wrong'">Continue</button>
+            <select id="count"><option>0</option><option>1</option></select>""")
+        session.tool("navigate", url=session.base + "/cart.html")
+        session.page("document.querySelector('button').innerText='Add extra'")
+        target = "(//button)[1]"
+        assert "Read the page again" in session.tool("click_element", selector=target)
+        session.tool("get_page_content")
+        session.page("history.pushState({}, '', '/review')")
+        assert "Read the page again" in session.tool("click_element", selector="button")
+        session.tool("get_page_content")
+        session.page("document.body.insertAdjacentHTML('beforeend', '<p>Total 6,88 €</p><button>Pay now</button>')")
+        assert "read-only" in session.tool("click_element", selector=target)
+        assert "6,88" in session.tool("get_page_content")
+        session.page("document.querySelectorAll('button')[1].hidden=true")
+        for tool, args in [
+            ("select_option", {"selector": "#count", "value": "1"}),
+            ("press_key", {"selector": "button", "key": "Enter"}),
+            ("click_element", {"actions": [{"action": "click", "selector": "button"}]}),
+            ("navigate", {"url": session.base + "/cart.html"}),
+        ]:
+            assert "read-only" in session.tool(tool, **args)
+        assert session.page("document.title") == ""
+        assert session.page("document.querySelector('select').value") == "0"
+    finally:
+        session.close()
+
+
+def test_checkout_screen_contact_step_and_numbered_select():
+    session = browser.Session(settings={"exec": ["true", "exec", "test"]})
+    try:
+        (session.dir / "site" / "quantity.html").write_text("""
+            <select><option>0</option><option value="ten">10 rooms</option>
+            <option value="one">1 room</option></select><button>Extra</button>""")
+        session.tool("navigate", url=session.base + "/quantity.html")
+        session.tool("select_option", selector="(//select)[1]", text="1", fields=None, actions=None, tab="")
+        assert session.page("document.querySelector('select').value") == "one"
+        session.page("document.body.insertAdjacentHTML('beforeend', '<h1>Contact details</h1><input type=email required>')")
+        assert "read-only" in session.tool("click_element", text_match="Extra", selector=None, then_click=None)
+    finally:
+        session.close()

@@ -608,6 +608,30 @@ on their phone or by taking over your browser in the app. Nothing was typed.";
 
 const MISSED_CONTROL: &str = "Not clicked: no visible control matched. Use the current controls below.";
 const PAYMENT_JS: &str = include_str!("../assets/browser_payment.js");
+const SCREEN_JS: &str = include_str!("../assets/browser_screen.js");
+const CHECKOUT_LOCKED: &str = "Not done: payment or contact details are on screen. The order is read-only. Read the page again for the exact total. Only hand_over_payment or pay_with_card with the person's approval can finish checkout.";
+const STALE_SCREEN: &str = "Not done: the page or its controls changed. Read the page again with get_page_content and choose a current target.";
+
+fn screen_script(indexed: bool) -> String {
+    format!("(() => {{ {PAYMENT_JS} return {SCREEN_JS}({indexed}); }})()")
+}
+
+fn positional(selector: &str) -> bool {
+    static POSITION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i):nth-|\[\s*(?:[0-9]+|last\(|position\()").unwrap());
+    POSITION.is_match(selector)
+}
+
+fn screen_refusal(previous: Option<&Value>, now: &Value, indexed: bool) -> Option<&'static str> {
+    if now["checkout"] == true {
+        return Some(CHECKOUT_LOCKED);
+    }
+    let current = now["screen"].as_array()?;
+    let Some(previous) = previous.and_then(Value::as_array) else {
+        return indexed.then_some(STALE_SCREEN);
+    };
+    (previous.get(..current.len()) != Some(current.as_slice())).then_some(STALE_SCREEN)
+}
+
 const PAYMENT_REFUSED: &str = "Not done: this control confirms a payment. Stop here. Only pay_with_card with the \
 person's confirmation or hand_over_payment can finish checkout.";
 
@@ -1001,7 +1025,7 @@ if (!e.getClientRects().length || getComputedStyle(e).visibility === 'hidden') c
 if (e.tagName === 'INPUT' && e.type !== 'button') continue; \
 const at = ident(e); if (!at) continue; out.push([at, e.tagName === 'SELECT', called(e)]); \
 if (out.length >= 20) break; }} return out; }}; \
-let found = []; try {{ if (sel.startsWith('/')) {{ \
+let found = []; try {{ if (sel.startsWith('/') || sel.startsWith('(/')) {{ \
 const r = document.evaluate(sel, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null); \
 for (let i = 0; i < r.snapshotLength; i++) found.push(r.snapshotItem(i)); }} \
 else found = [...document.querySelectorAll(sel)]; }} \
@@ -1027,8 +1051,8 @@ if (opener.getAttribute('aria-expanded') !== 'true' || !options().length) press(
 const opts = options(); const asked = [want.value, want.text].filter((w) => w != null).map((w) => fold(w)).filter(Boolean); \
 const said = (o) => fold(o.innerText || o.textContent); \
 let hit = opts.find((o) => asked.includes(said(o))) || opts.find((o) => asked.includes(fold(o.getAttribute('data-value') || ''))); \
-if (!hit) {{ const starts = opts.filter((o) => asked.some((w) => said(o).startsWith(w))); if (starts.length === 1) hit = starts[0]; }} \
-if (!hit) {{ const has = opts.filter((o) => asked.some((w) => w.length >= 2 && said(o).includes(w))); if (has.length === 1) hit = has[0]; }} \
+if (!hit) {{ const starts = opts.filter((o) => asked.some((w) => /^\\d+$/.test(w) ? said(o).match(/^([0-9]+)\\s+/)?.[1] === w : said(o).startsWith(w))); if (starts.length === 1) hit = starts[0]; }} \
+if (!hit) {{ const has = opts.filter((o) => asked.some((w) => !/^\\d+$/.test(w) && w.length >= 2 && said(o).includes(w))); if (has.length === 1) hit = has[0]; }} \
 if (!hit && Number.isInteger(want.index) && want.index >= 0 && want.index < opts.length) hit = opts[want.index]; \
 const where = {{at: ident(opener), label: called(opener)}}; \
 if (!hit) return JSON.stringify(Object.assign({{found: true, list: false, custom: true, opened: opts.length > 0, \
@@ -1049,7 +1073,10 @@ if (at < 0) at = opts.findIndex((o) => asked.some((w) => fold(o.text) === fold(w
 if (at < 0) at = opts.findIndex((o) => asked.some((w) => o.value === w)); \
 if (at < 0) at = opts.findIndex((o) => /^\\d+$/.test(o.value) && asked.some((w) => /^\\d+$/.test(w.trim()) \
 && Number(o.value) === Number(w))); \
-if (at < 0) {{ const hits = opts.map((o, i) => [o, i]).filter(([o]) => !o.disabled && asked.some((w) => {{ const fw = fold(w); return fw.length >= 2 && fold(o.text).includes(fw); }})); if (hits.length === 1) at = hits[0][1]; }} \
+if (at < 0) {{ const counts = opts.map((o,i) => [o,i]).filter(([o]) => !o.disabled && asked.some((w) => \
+/^\\d+$/.test(w.trim()) && fold(o.text).match(/^([0-9]+)\\s+/)?.[1] === w.trim())); \
+if (counts.length === 1) at = counts[0][1]; }} \
+if (at < 0) {{ const hits = opts.map((o, i) => [o, i]).filter(([o]) => !o.disabled && asked.some((w) => {{ const fw = fold(w); return !/^\\d+$/.test(fw) && fw.length >= 2 && fold(o.text).includes(fw); }})); if (hits.length === 1) at = hits[0][1]; }} \
 if (at < 0 && Number.isInteger(want.index) && want.index >= 0 && want.index < opts.length) at = want.index; \
 if (at < 0) return JSON.stringify(Object.assign({{found: true, list: true, chosen: false, \
 more: Math.max(opts.length - 40, 0), \
@@ -1340,7 +1367,7 @@ pub(crate) fn browser_guidance(text: &str) -> bool {
 
 fn own_refusal_text(text: &str) -> bool {
     [PASSWORD_REFUSED, SCRIPT_PASSWORD_REFUSED, SCRIPT_SENDS_REFUSED, PASSWORD_SHOWN, TERMS_REFUSED, RESCUE_REFUSED,
-     CARD_REFUSED, PAYMENT_REFUSED, SCRIPT_CARD_REFUSED, PROVIDER_SCRIPT_REFUSED,
+     CARD_REFUSED, PAYMENT_REFUSED, CHECKOUT_LOCKED, STALE_SCREEN, SCRIPT_CARD_REFUSED, PROVIDER_SCRIPT_REFUSED,
      // the hotfix's (15/11): what a script may do, said to the agent, not a step the page failed
      SCRIPT_CHANGES_PAGE_REFUSED, SCRIPT_UNCHECKED_REFUSED, SCRIPT_STORAGE_REFUSED, SCRIPT_ON_CARDS_REFUSED,
      // vault-no-readback (16/11)
@@ -2732,7 +2759,7 @@ const WAIT_SUGGESTIONS: &str = r#"(() => {
 })()"#;
 
 fn tab_schema() -> Value {
-    json!({"type":"string","pattern":"^[A-Za-z0-9_-]{1,32}$","description":"Omit for the foreground (main). For independent pages open named tabs with navigate, then reuse their names."})
+    json!({"type":"string","pattern":"^[A-Za-z0-9_-]{0,32}$","description":"Omit for the foreground (main). For independent pages open named tabs with navigate, then reuse their names."})
 }
 
 fn actions_schema() -> Value {
@@ -3329,7 +3356,7 @@ pub fn tame_tool_list(result: &mut Value) {
     if tools.iter().any(|t| t["name"] == "get_page_content") && !tools.iter().any(|t| t["name"] == "get_page_links") {
         tools.push(page_links_tool());
     }
-    for tool in tools {
+    for tool in tools.iter_mut() {
         let name = tool.get("name").and_then(Value::as_str).unwrap_or("").to_string();
         // instance_id optional on direct browser tools: the proxy reuses the agent's one browser automatically
         if matches!(
@@ -3595,6 +3622,25 @@ pub fn tame_tool_list(result: &mut Value) {
             if name == "spawn_browser" && !text.trim().eq_ignore_ascii_case("Args:") && !text.contains(SPAWN_RARELY_NEEDED) {
                 text.push_str("\n\n");
                 text.push_str(SPAWN_RARELY_NEEDED);
+            }
+        }
+    }
+    // Cached and fresh FastMCP schemas must describe the same optional placeholders.
+    for tool in tools {
+        let click = tool["name"] == "click_element";
+        if !matches!(tool["name"].as_str(), Some("navigate" | "click_element" | "type_text" | "select_option")) {
+            continue;
+        }
+        let Some(props) = tool.pointer_mut("/inputSchema/properties").and_then(Value::as_object_mut) else { continue };
+        for key in ["selector", "actions", "fields", "then_click"] {
+            if let Some(prop) = props.get_mut(key) {
+                if prop.get("type").is_some() {
+                    prop["type"] = match key {
+                        "actions" | "fields" => json!(["array", "null"]),
+                        "then_click" if click => json!(["array", "string", "null"]),
+                        _ => json!(["string", "null"]),
+                    };
+                }
             }
         }
     }
@@ -3911,6 +3957,8 @@ type Starting = Shared<BoxFuture<'static, Result<(), String>>>;
 
 #[derive(Default)]
 struct BrowserTab {
+    screen: Mutex<Option<Value>>,
+    checkout_generation: Mutex<Option<String>>,
     order: Arc<tokio::sync::RwLock<()>>,
     target: Mutex<Option<String>>,
     url: Mutex<String>,
@@ -5164,6 +5212,7 @@ impl Proxy {
         text_match: Option<&str>,
     ) -> Result<bool, String> {
         cdp.watch_loading(session).await;
+        let indexed = selector.is_some_and(positional);
         let sel_json = serde_json::to_string(selector.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
         let txt_json = serde_json::to_string(text_match.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
         let send = send_js(&self.vault_typed_now());
@@ -5240,7 +5289,7 @@ impl Proxy {
               if (r.width <= 0 || r.height <= 0) return JSON.stringify({{found: false, absent: true}}); \
               const words = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().slice(0, 120); \
               return JSON.stringify({{found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, tag: el.tagName, terms, send, \
-                payment, hidden: document.hidden, words, url: location.href}}); \
+                payment, indexed: {indexed}, hidden: document.hidden, words, url: location.href}}); \
             }})()"
         );
         // in a world of the guard's own, never the page's, whose scripts may change what its checks call (Google
@@ -5345,6 +5394,12 @@ impl Proxy {
         );
         let control = Box::pin(pointer_control(cdp, session, x, y, &check, 0, None)).await;
         self.check_click(&control.ok_or_else(|| MOVED_OR_COVERED.to_string())?)?;
+        // Includes follow-up clicks, suggestion and calendar controls.
+        let indexed = info["indexed"] == true;
+        let state = cdp.evaluate(session, ctx, &screen_script(indexed)).await.map_err(|_| STALE_SCREEN.to_string())?;
+        if let Some(reason) = self.check_screen(&state, indexed) {
+            return Err(reason.into());
+        }
         cdp.reset_loading();
         if cdp
             .call(
@@ -5421,6 +5476,14 @@ impl Proxy {
                     // the person's stop between two gestures of one composed call: none after it (review of the combination 07/12)
                     log("composed call stopped between two gestures");
                     return Some(refused(STOPPED_MID_CALL));
+                }
+            }
+            if idx > 0 {
+                let Ok(state) = cdp.evaluate(&session, ctx, &screen_script(false)).await else {
+                    return Some(refused(STALE_SCREEN));
+                };
+                if let Some(reason) = self.check_screen(&state, false) {
+                    return Some(refused(reason));
                 }
             }
             // Check every field individually in the guard's isolated world BEFORE touching the DOM
@@ -5805,7 +5868,7 @@ impl Proxy {
                 .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
                 .take(6)
                 .collect(),
-            Some(Value::String(s)) if !s.trim().is_empty() => vec![s.trim().to_string()],
+            Some(Value::String(_)) => parse_then_click(args).into_iter().collect(),
             _ => Vec::new(),
         };
         let mut slot = self.acquire_call_cdp(instance).await?;
@@ -7603,14 +7666,77 @@ impl Proxy {
     }
 
     /// Attach `Current controls (page data):` (and login blocker metadata if present) to an answer using the open `CallCdp`.
+    fn state_script(report: bool) -> String {
+        let screen = screen_script(true);
+        format!("(() => {{ const state = {ACTION_STATE}({report}); return {{...state, ...{screen}}}; }})()")
+    }
+
+    // A replacement document cannot lose the lock. The payment tools use a
+    // separate, approved CDP path. An answer only retires the previous lock.
+    fn checkout_locked(&self, state: &Value) -> bool {
+        let mut locked = self.current_tab.checkout_generation.lock().unwrap_or_else(|e| e.into_inner());
+        if locked.is_none() && state["checkout"] != true {
+            return false;
+        }
+        let answer = self.config.get("busy").and_then(Value::as_str)
+            .and_then(|b| std::fs::read_to_string(Path::new(b).with_file_name(crate::handover::ANSWER_FILE)).ok())
+            .filter(|s| s.len() == 32);
+        if answer.is_some() && answer != *locked {
+            *locked = None;
+        }
+        if state["checkout"] == true {
+            *locked = Some(answer.unwrap_or_default());
+        }
+        locked.is_some()
+    }
+
+    fn remember_screen(&self, state: &Value, report: bool, answer: &mut Dict) {
+        let mut previous = self.current_tab.screen.lock().unwrap_or_else(|e| e.into_inner());
+        if state["screen"].is_array() && (report || previous.is_none()) {
+            *previous = Some(state["screen"].clone());
+        }
+        if self.checkout_locked(state) {
+            add_line(answer, "Checkout is read-only. Report the exact displayed total, including cents. Do not add fees again. Only pay_with_card or hand_over_payment can finish checkout.");
+            set_blocker(answer, "checkout");
+        }
+    }
+
+    fn check_screen(&self, state: &Value, indexed: bool) -> Option<&'static str> {
+        if self.checkout_locked(state) { return Some(CHECKOUT_LOCKED); }
+        let previous = self.current_tab.screen.lock().unwrap_or_else(|e| e.into_inner());
+        screen_refusal(previous.as_ref(), state, indexed)
+    }
+
+    async fn before_gesture(&self, instance: &str, tool: &str, args: Option<&Dict>) -> Option<Dict> {
+        self.devtools_port()?;
+        let indexed = args.is_some_and(|a| call_selectors(a).iter().any(|s| positional(s)));
+        let state = self.isolated(instance, &screen_script(indexed)).await.ok().flatten();
+        match state {
+            Some(s) if s["screen"].is_array() => {
+                if tool == "navigate" {
+                    if self.checkout_locked(&s) {
+                        return Some(refused(CHECKOUT_LOCKED));
+                    }
+                    *self.current_tab.screen.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    return None;
+                }
+                self.check_screen(&s, indexed).map(refused)
+            }
+            _ if self.checkout_locked(&Value::Null) => Some(refused(CHECKOUT_LOCKED)),
+            _ if indexed || self.managed_chrome() && tool != "navigate" => Some(refused(STALE_SCREEN)),
+            _ => None,
+        }
+    }
+
     async fn attach_controls_state(&self, instance: &str, answer: &mut Dict, report_controls: bool) {
         if self.devtools_port().is_none() || self.host_held() || self.in_flight_cancelled() {
             return;
         }
         let t_st = std::time::Instant::now();
         if let Some(mut slot) = self.acquire_call_cdp(instance).await {
-            let script = format!("{ACTION_STATE}({report_controls})");
+            let script = Self::state_script(report_controls);
             if let Ok(state) = Self::eval_guard(&mut slot, &script).await {
+                self.remember_screen(&state, report_controls, answer);
                 if state["login"] == true {
                     set_blocker(answer, "login");
                 }
@@ -8258,8 +8384,8 @@ impl Proxy {
 
     async fn call_tool_inner(self: &Arc<Self>, tool: &str, params: Option<&Value>) -> Result<Dict, String> {
         let args = params.and_then(|p| p.get("arguments")).and_then(Value::as_object);
-        let sequence = args.and_then(|a| a.get("actions"));
-        let Some(sequence) = sequence.filter(|_| matches!(tool, "navigate" | "click_element" | "type_text")) else {
+        let sequence = args.and_then(|a| a.get("actions")).filter(|v| !v.is_null());
+        let Some(sequence) = sequence.filter(|_| matches!(tool, "navigate" | "click_element" | "type_text" | "select_option")) else {
             return Box::pin(self.single_action(tool, params, true)).await;
         };
         let Some(steps) = sequence.as_array().filter(|v| v.len() <= 12) else {
@@ -8281,6 +8407,9 @@ impl Proxy {
                     && ["selector", "text_match"]
                         .iter()
                         .any(|key| fields.get(*key).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())))
+                || (tool == "select_option"
+                    && (fields.get("selector").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+                        || fields.get("fields").and_then(Value::as_array).is_some_and(|f| !f.is_empty())))
                 || (tool == "type_text"
                     && ((fields.get("selector").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
                         && fields.get("text").and_then(Value::as_str).is_some())
@@ -8377,6 +8506,11 @@ impl Proxy {
             } else {
                 None
             };
+            if matches!(name, "pick" | "date") {
+                if let Some(stop) = self.before_gesture(&instance, name, call["arguments"].as_object()).await {
+                    return Ok(stop);
+                }
+            }
             last = match name {
                 "pick" => {
                     let a = call["arguments"].as_object().cloned().unwrap_or_default();
@@ -8438,6 +8572,9 @@ impl Proxy {
     /// Only enter visible consent frames identified by the top document. No page script is kept alive.
     async fn cookie_pending(&self, instance: &str) -> bool {
         if self.host_held() || self.in_flight_cancelled() {
+            return false;
+        }
+        if self.checkout_locked(&self.isolated(instance, &screen_script(false)).await.ok().flatten().unwrap_or_default()) {
             return false;
         }
         let mut result = self.isolated(instance, CONSENT_JS).await;
@@ -8506,6 +8643,12 @@ impl Proxy {
         );
         let inspect = self.devtools_port().is_some() && (action || tool == "get_page_content");
         let instance = self.effective_instance(args);
+        if matches!(tool, "navigate" | "click_element" | "type_text" | "select_option" | "press_key" | "paste_text"
+            | "go_back" | "go_forward" | "reload_page" | "file_upload" | "close_tab" | "new_tab") {
+            if let Some(stop) = self.before_gesture(&instance, tool, args).await {
+                return Ok(stop);
+            }
+        }
         let t_ck1 = std::time::Instant::now();
         let mut pending = inspect && check_pre_cookie && self.cookie_pending(&instance).await;
         if inspect && check_pre_cookie {
@@ -8538,8 +8681,9 @@ impl Proxy {
                         tokio::time::sleep(Duration::from_millis(35)).await;
                     }
                 }
-                let script = format!("{ACTION_STATE}({report_controls})");
+                let script = Self::state_script(report_controls);
                 if let Ok(state) = Self::eval_guard(&mut slot, &script).await {
+                    self.remember_screen(&state, report_controls, &mut answer);
                     if state["login"] == true {
                         set_blocker(&mut answer, "login");
                     }
@@ -11879,6 +12023,34 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         assert!(proxy.contact_check_typed("sam@example.org", None).is_none(), "not the person's");
     }
 
+    #[test]
+    fn checkout_lock_survives_a_replacement_document_until_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = contact_proxy(dir.path(), &[]);
+        let shop = json!({"checkout":false,"screen":[1,"/shop","cart"]});
+        assert!(!proxy.checkout_locked(&shop));
+        assert!(proxy.checkout_locked(&json!({"checkout":true})));
+        assert_eq!(proxy.check_screen(&shop, false), Some(CHECKOUT_LOCKED));
+        std::fs::write(dir.path().join(crate::handover::ANSWER_FILE), py::uuid4_hex()).unwrap();
+        assert_eq!(proxy.check_screen(&shop, false), None);
+        assert!(proxy.checkout_locked(&json!({"checkout":true})));
+        assert!(proxy.checkout_locked(&shop));
+    }
+
+    #[test]
+    fn checkout_screen_rejects_replaced_targets_and_locks_orders() {
+        let seen = json!([1,"/shop","offers",7]);
+        let old = Some(&seen);
+        for changed in [json!([2,"/shop","offers"]), json!([1,"/cart","offers"]), json!([1,"/shop","cart"])] {
+            assert_eq!(screen_refusal(old, &json!({"screen":changed}), false), Some(STALE_SCREEN));
+        }
+        assert!(positional("(//button)[49]") && positional("li:nth-child(3)>button"));
+        assert_eq!(screen_refusal(old, &json!({"screen":[1,"/shop","offers",8]}), true), Some(STALE_SCREEN));
+        assert_eq!(screen_refusal(old, &json!({"screen":seen}), true), None);
+        assert_eq!(screen_refusal(old, &json!({"screen":seen,"checkout":true}), true), Some(CHECKOUT_LOCKED));
+        assert_eq!(screen_refusal(None, &json!({"screen":seen,"checkout":true}), false), Some(CHECKOUT_LOCKED));
+    }
+
     /// Google review #16: a purchase under way on the shop carries on to its checkout or payment service on another
     /// site (the page reached from the shop): no second card; that service's site kept under way, the details noted.
     /// Review #1: a cart click seen coming is noted only once it went through.
@@ -11956,6 +12128,28 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         assert_eq!(cdp_key_spec(" ", 0), (" ", "Space", 32, Some(" ")));
         assert_eq!(cdp_key_spec("a", 0), ("a", "", 65, Some("a")));
         assert_eq!(cdp_key_spec("a", 2), ("a", "", 65, None));
+    }
+
+    #[test]
+    fn optional_browser_arguments_match_empty_model_placeholders() {
+        let mut list = json!({"tools": [
+            {"name":"click_element", "inputSchema":{"properties":{"selector":{"type":"string"}}}},
+            {"name":"select_option", "inputSchema":{"properties":{"selector":{"type":"string"}}}}
+        ]});
+        tame_tool_list(&mut list);
+        let once = list.clone();
+        tame_tool_list(&mut list);
+        assert_eq!(once, list);
+        for tool in list["tools"].as_array().unwrap() {
+            let p = &tool["inputSchema"]["properties"];
+            let re = Regex::new(p["tab"]["pattern"].as_str().unwrap()).unwrap();
+            assert!(re.is_match("") && re.is_match("trip") && !re.is_match("../"));
+            for key in ["selector", "actions", "then_click"] {
+                assert!(p[key]["type"].as_array().unwrap().contains(&json!("null")));
+            }
+        }
+        assert_eq!(list["tools"][1]["inputSchema"]["properties"]["fields"]["type"], json!(["array","null"]));
+        assert_eq!(list["tools"][0]["inputSchema"]["properties"]["then_click"]["type"], json!(["array","string","null"]));
     }
 
     #[test]
