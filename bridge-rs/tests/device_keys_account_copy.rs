@@ -301,3 +301,42 @@ async fn a_removed_member_keeps_nothing_and_cannot_take_or_cut_the_root() {
     assert_eq!(status(&app, &qr).await, 200, "the QR code's key stays");
     app.shutdown().await;
 }
+
+/// Reserve 1 (17/12): the bridge names the account key it pinned in its reply (the apps keep no copy without it: a
+/// bridge from before ignores `authority` and makes an ordinary key). Reserve 3: a grant signed right but out of its
+/// time here (this computer's clock off by more than its 45 s) is refused as « home clock off », which the apps say to
+/// the person; anything else wrong stays « home authorization required ».
+#[tokio::test]
+async fn the_pin_is_confirmed_and_a_clock_off_is_told_apart() {
+    use ed25519_dalek::Signer;
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let app = TestApp::new(config(dir.path(), &Urls::default()));
+    let (h, qr) = auth();
+    let signer = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let pin = hex::encode(signer.verifying_key().to_bytes());
+    let keys = "/v1/device-keys";
+    let plain = app.send_json("POST", keys, &[(h, &qr)], &json!({"name":"Mac"})).await.json();
+    assert!(plain.get("authority").is_none(), "an ordinary key names no account key: {plain}");
+    let made = app.send_json("POST", keys, &[(h, &qr)], &json!({"name":"Compte BipAgents","authority":pin})).await.json();
+    assert_eq!(made["authority"], json!(pin), "{made}");
+    let root = format!("Bearer {}", made["key"].as_str().unwrap());
+    let hash = |s: &str| hex::encode(Sha256::digest(s.trim_start_matches("Bearer ").as_bytes()));
+    let at = |signer: &ed25519_dalek::SigningKey, until: i64| {
+        let bytes = serde_json::to_vec(&json!({"scope":"bip-home-v1","op":"mint","device":"device-a",
+            "active":["device-a"],"root":hash(&root),"next":"","until":bipbridge::py::time_time() as i64 + until}))
+        .unwrap();
+        format!("{}.{}", hex::encode(signer.sign(&bytes).to_bytes()), hex::encode(bytes))
+    };
+    for until in [-60, 600] {
+        let late = app.send_json("POST", keys, &[(h, &root)], &json!({"name":"a","ticket":at(&signer, until)})).await;
+        assert_eq!((late.status.as_u16(), late.json()["detail"].clone()), (403u16, json!("home clock off")), "{until}: {}", late.text());
+    }
+    let other = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
+    let forged = app.send_json("POST", keys, &[(h, &root)], &json!({"name":"a","ticket":at(&other, -60)})).await;
+    assert_eq!((forged.status.as_u16(), forged.json()["detail"].clone()), (403u16, json!("home authorization required")));
+    let good = app.send_json("POST", keys, &[(h, &root)], &json!({"name":"a","ticket":at(&signer, 45)})).await;
+    assert_eq!(good.status, 200, "{}", good.text());
+    assert!(good.json().get("authority").is_none());
+    app.shutdown().await;
+}

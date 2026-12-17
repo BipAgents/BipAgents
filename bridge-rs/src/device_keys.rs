@@ -65,7 +65,26 @@ fn authority(value: &str) -> Option<ed25519_dalek::VerifyingKey> {
     ed25519_dalek::VerifyingKey::from_bytes(&bytes).ok().filter(|key| !key.is_weak())
 }
 
-fn permit(root: &Dict, wire: &str, op: &str, next: &str, now: f64) -> Option<Permit> {
+/// The grant `wire` for `op` at `root`, if the account signed it for this root and successor and it is valid now.
+/// Err([GrantRequired]) for anything else; Err([ClockOff]) for a grant right in every way but its time: this
+/// computer's clock is off (the grant lives 45 s from the guichet's time; reserve 3, 17/12), said to the person.
+fn permit(root: &Dict, wire: &str, op: &str, next: &str, now: f64) -> anyhow::Result<Permit> {
+    let p = signed_permit(root, wire).filter(|p| {
+        p.scope == "bip-home-v1"
+            && p.op == op
+            && p.root == root["hash"]
+            && p.next == next
+            && !p.device.is_empty()
+            && p.active.contains(&p.device)
+    });
+    match p {
+        None => Err(GrantRequired.into()),
+        Some(p) if p.until < now as i64 || p.until > now as i64 + 90 => Err(ClockOff.into()),
+        Some(p) => Ok(p),
+    }
+}
+
+fn signed_permit(root: &Dict, wire: &str) -> Option<Permit> {
     if root.contains_key("made_by") || wire.len() > 32768 {
         return None;
     }
@@ -74,16 +93,7 @@ fn permit(root: &Dict, wire: &str, op: &str, next: &str, now: f64) -> Option<Per
     let signature = ed25519_dalek::Signature::from_slice(&hex::decode(sig).ok()?).ok()?;
     let bytes = hex::decode(message).ok()?;
     public.verify_strict(&bytes, &signature).ok()?;
-    let p: Permit = serde_json::from_slice(&bytes).ok()?;
-    (p.scope == "bip-home-v1"
-        && p.op == op
-        && p.root == root["hash"]
-        && p.next == next
-        && p.until >= now as i64
-        && p.until <= now as i64 + 90
-        && !p.device.is_empty()
-        && p.active.contains(&p.device))
-    .then_some(p)
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn prune(rows: &mut Vec<Dict>, mut gone: Vec<String>) -> Vec<String> {
@@ -115,6 +125,9 @@ fn rejected(err: anyhow::Error) -> HttpError {
         HttpError::new(401, "unauthorized")
     } else if err.is::<GrantRequired>() {
         HttpError::new(403, "home authorization required")
+    } else if err.is::<ClockOff>() {
+        // the apps say « L'horloge de ton serveur n'est pas à l'heure. » on this one (reserve 3, 17/12)
+        HttpError::new(403, "home clock off")
     } else if err.is::<std::io::Error>() {
         HttpError::new(500, "device keys not written")
     } else {
@@ -227,7 +240,7 @@ impl DeviceKeys {
                 return Err(GrantRequired.into());
             }
             if maker.contains_key("authority") {
-                let p = permit(maker, ticket.ok_or(GrantRequired)?, "mint", "", (self.clock)()).ok_or(GrantRequired)?;
+                let p = permit(maker, ticket.ok_or(GrantRequired)?, "mint", "", (self.clock)())?;
                 let stale = rows
                     .iter()
                     .filter(|r| {
@@ -282,7 +295,7 @@ impl DeviceKeys {
         let digest = successor.map(hash).unwrap_or_default();
         let root = rows.iter().find(|r| r["id"] == caller).ok_or(MakerGone)?;
         let op = if successor.is_some() { "rotate" } else { "drop" };
-        let p = permit(root, ticket, op, &digest, (self.clock)()).ok_or(GrantRequired)?;
+        let p = permit(root, ticket, op, &digest, (self.clock)())?;
         if successor.is_none() {
             let gone = prune(&mut rows, vec![caller.to_string()]);
             self.write(&rows)?;
@@ -378,6 +391,18 @@ pub struct MakerGone;
 #[derive(Debug)]
 struct GrantRequired;
 
+/// A grant signed right, out of its time here: this computer's clock is off.
+#[derive(Debug)]
+struct ClockOff;
+
+impl std::fmt::Display for ClockOff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("home clock off")
+    }
+}
+
+impl std::error::Error for ClockOff {}
+
 impl std::fmt::Display for GrantRequired {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("home authorization required")
@@ -419,8 +444,13 @@ async fn listed(State(state): State<AppState>, caller: Caller) -> Response {
 
 /// Only a paired device mints one: the bridge key or a device key are the only callers since the web console went
 /// (1.1; it was refused here, audit 11/11 BA-6). A device key that mints is noted as the new key's maker.
+///
+/// With `authority` (the QR phone's root for the copy kept with the account): the reply names the account key pinned,
+/// which a bridge from before it (that ignores it and makes an ordinary key) never does; the apps keep no copy without
+/// it (reserve 1, 17/12).
 async fn mint(State(state): State<AppState>, caller: Caller, Json(body): Json<NewDevice>) -> ApiResult<Response> {
     let keys = of(&state.config());
+    let pinned = body.authority.clone();
     let (id, key, gone) = tokio::task::spawn_blocking(move || {
         keys.issue(&body.name, caller.device.as_deref(), body.authority.as_deref(), body.ticket.as_deref())
     })
@@ -428,7 +458,11 @@ async fn mint(State(state): State<AppState>, caller: Caller, Json(body): Json<Ne
     .map_err(anyhow::Error::from)?
     .map_err(rejected)?;
     stop(&gone, &state.config());
-    Ok(web::ok(json!({"id":id,"key":key})))
+    let mut reply = json!({"id":id,"key":key});
+    if let Some(pinned) = pinned {
+        reply["authority"] = json!(pinned);
+    }
+    Ok(web::ok(reply))
 }
 
 /// That device's key goes, and every key it made with it (`DeviceKeys::remove`). Its tunnels and archive downloads
