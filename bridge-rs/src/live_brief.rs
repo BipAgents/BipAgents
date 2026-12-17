@@ -1113,7 +1113,11 @@ pub async fn message_notes(state: &AppState, agent: &AgentConfig, session: &str,
                 named(crate::storage_watch::take_note(&config, &agent.name)), // the place's space (storage_watch.rs)
                 // what is coming with no plan: an appointment, a trip (plans/sources.rs), told once
                 crate::plans::sources::take_note(&config, &agent.name, &session),
-                crate::feature_tips::on_message(&config, &agent.name, &session, &text, &kinds, &moment, crate::py::time_time()),
+                if shown.as_ref().is_some_and(|t| t.hidden || t.kind == "routine") {
+                    None
+                } else {
+                    crate::feature_tips::on_message(&config, &agent.name, &session, &text, &kinds, &moment, crate::py::time_time())
+                },
                 // its background tasks under way from here: it routes the person's words (tell_task / stop_task)
                 crate::jobs::under_way_note(&config, &agent.name, &sessions, main, now),
                 // a voice message: its reply will be listened to (spoken.rs, the radio rules)

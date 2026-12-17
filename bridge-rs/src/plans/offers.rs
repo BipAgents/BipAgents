@@ -81,6 +81,9 @@ use crate::tools_knowledge::tool_text;
 use crate::web::{self, ApiResult, HttpError};
 use crate::{py, Dict};
 
+pub(crate) mod existing;
+pub use existing::already_has;
+
 pub const TOOL_NAME: &str = "offer_act";
 /// The offer's card (`/v1/approvals`, `/v1/approve`).
 pub const RUN_PREFIX: &str = "bip-offer-";
@@ -2039,7 +2042,7 @@ pub fn card_item(config: &Config, offer: &Offer) -> Dict {
 pub fn pending_items(config: &Config, agent: Option<&str>) -> Vec<Dict> {
     let now = py::time_time();
     let mut offers: Vec<Offer> =
-        load(config).offers.into_iter().filter(|o| !gone_now(o, now) && agent.is_none_or(|a| o.agent == a)).collect();
+        load(config).offers.into_iter().filter(|o| !gone_now(config, o, now) && agent.is_none_or(|a| o.agent == a)).collect();
     offers.sort_by(|a, b| a.made.total_cmp(&b.made));
     offers.iter().map(|o| card_item(config, o)).collect()
 }
@@ -2053,7 +2056,7 @@ pub fn pill_lines(config: &Config, plan: &str, lang: &str) -> Vec<String> {
     load(config)
         .offers
         .iter()
-        .filter(|o| o.pill && o.plan.as_deref() == Some(plan) && o.expires > now)
+        .filter(|o| o.pill && o.plan.as_deref() == Some(plan) && !gone_now(config, o, now))
         .map(|o| format!("{also} {} — {}", o.label, detail(lang, o, person)))
         .collect()
 }
@@ -2064,7 +2067,7 @@ pub fn pills_of(config: &Config, plan: &str) -> Vec<String> {
     load(config)
         .offers
         .into_iter()
-        .filter(|o| o.pill && o.plan.as_deref() == Some(plan) && o.expires > now)
+        .filter(|o| o.pill && o.plan.as_deref() == Some(plan) && !gone_now(config, o, now))
         .map(|o| o.id)
         .collect()
 }
@@ -2080,7 +2083,7 @@ pub fn pill_views(config: &Config, plan: &super::Plan) -> Vec<Value> {
     let mut rows: Vec<(String, f64, Value)> = load(config)
         .offers
         .into_iter()
-        .filter(|o| o.pill && o.plan.as_deref() == Some(plan.id.as_str()) && o.expires > now)
+        .filter(|o| o.pill && o.plan.as_deref() == Some(plan.id.as_str()) && !gone_now(config, o, now))
         .map(|o| (o.id.clone(), o.made, pill_view(&o.id, "waiting", o.label.clone())))
         .collect();
     for done in &plan.pills {
@@ -2223,6 +2226,7 @@ pub async fn call(
 /// `offer` kept and counted, if the caps and the rules allow it (`run`: the person's turn it is made in, with
 /// `offer.asked`); the agent's first card marked. Err: the refusal, in the agent's words.
 pub fn keep_made(config: &Config, offer: &mut Offer, run: Option<&str>, now: f64) -> Result<(), String> {
+    existing::check(config, offer, now)?;
     let person = person_zone(config);
     let plans = super::load(config);
     let asked = offer.asked;
@@ -2397,6 +2401,9 @@ pub fn withdraw_plan(config: &Config, plan: &str) -> Vec<Offer> {
 /// The answer kept: the offer taken out (None: no such offer of `agent` waiting, or the store could not be saved),
 /// counted for its kind.
 pub fn answer(config: &Config, agent: &str, id: &str, yes: bool, now: f64) -> Option<Offer> {
+    if load(config).offers.iter().any(|o| o.agent == agent && o.id == id && already_has(config, o, now)) {
+        return None;
+    }
     try_change(config, |s| {
         let at = s.offers.iter().position(|o| o.agent == agent && o.id == id && o.expires > now)?;
         let offer = s.offers.remove(at);
@@ -2431,7 +2438,7 @@ pub fn not_waiting(config: &Config, agent: &str, id: &str, now: f64) -> NotWaiti
     }
     if let Some(o) = store.offers.iter().find(|o| o.agent == agent && o.id == id) {
         // still there: past its time (the next look takes it as expired), or its answer not saved
-        return if o.expires <= now { NotWaiting::Gone } else { NotWaiting::NotKept };
+        return if gone_now(config, o, now) { NotWaiting::Gone } else { NotWaiting::NotKept };
     }
     if store.answered.iter().any(|t| t.id == id) {
         NotWaiting::Answered
@@ -2442,19 +2449,25 @@ pub fn not_waiting(config: &Config, agent: &str, id: &str, now: f64) -> NotWaiti
 
 /// An offer past its time, or of a 1.1 kind that only informed (`INFORMED`: a route, a search) still waiting at the
 /// update: it goes (review R-C: closed cleanly, nothing done, its decision « expired » like any other).
-fn gone_now(offer: &Offer, now: f64) -> bool {
-    offer.expires <= now || INFORMED.contains(&offer.kind.as_str())
+fn gone_now(config: &Config, offer: &Offer, now: f64) -> bool {
+    offer.expires <= now || INFORMED.contains(&offer.kind.as_str()) || already_has(config, offer, now)
 }
 
 /// The offers past their time taken out, counted as expired (a 1.1 route or search still waiting too: `gone_now`).
 pub fn expire(config: &Config, now: f64) -> Vec<Offer> {
-    if !load(config).offers.iter().any(|o| gone_now(o, now)) {
+    // Check other stores before taking the offers lock.
+    // A superseded card is withdrawn without teaching the agent a refusal, even if its time also ran out.
+    let expired: std::collections::HashMap<_, _> = load(config).offers.into_iter().filter_map(|o| {
+        let covered = already_has(config, &o, now);
+        (covered || o.expires <= now || INFORMED.contains(&o.kind.as_str())).then_some((o.id, covered))
+    }).collect();
+    if expired.is_empty() {
         return Vec::new();
     }
     try_change(config, |s| {
-        let (gone, kept): (Vec<Offer>, Vec<Offer>) = std::mem::take(&mut s.offers).into_iter().partition(|o| gone_now(o, now));
+        let (gone, kept): (Vec<Offer>, Vec<Offer>) = std::mem::take(&mut s.offers).into_iter().partition(|o| expired.contains_key(&o.id));
         s.offers = kept;
-        for o in &gone {
+        for o in gone.iter().filter(|o| !expired[&o.id]) {
             record(s, &o.agent, &learn_key(o), subject_of(o), EXPIRED, now);
             if let Some(theme) = theme_of(o) {
                 record(s, &o.agent, theme, subject_of(o), EXPIRED, now);
@@ -3211,6 +3224,9 @@ pub async fn at_moment(state: &AppState, agent: &AgentConfig, r: &crate::routine
         tracing::info!(target: "bipbridge::offers", agent = %agent.name, plan = %plan.id, why = %why, "moment's offer not placed");
         return Some("offer not placed".into());
     }
+    if already_has(&config, &offer, now) {
+        return Some("offer not placed".into());
+    }
     offer.plan = Some(plan.id.clone());
     let plans = super::load(&config);
     let made = match mutate(&config, |s| {
@@ -3278,6 +3294,7 @@ pub async fn place_bridge(state: &AppState, agent: &AgentConfig, mut offer: Offe
     }
     let config = state.config();
     let (now, person) = (py::time_time(), person_zone(&config));
+    existing::check(&config, &offer, now).map_err(|why| (why, false))?;
     let plans = super::load(&config);
     let made = match mutate(&config, |s| {
         if let Some(why) = rule_refusal(s, &offer, now) {

@@ -1102,8 +1102,6 @@ impl Pipeline {
         let agent = &d.agent;
         // a report that carries the code word besides what it tells (27/11): told without it, its push and Boîte line
         let said = if code_word_in(&d.text) { without_code_word(&d.text) } else { d.text.clone() };
-        // a report or a moment: a smart agent's next pass of the day may be due (offer_ideas.rs)
-        crate::offer_ideas::noted(&self.config.get(), &agent.name, &d.key);
         let source = source.or_else(|| (original.session != d.session).then_some(original.session.as_str()));
         match lab_delivery::deliver(self, d, source).await {
             Ok(Some(sent)) => return sent,

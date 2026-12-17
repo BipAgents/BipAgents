@@ -35,6 +35,7 @@ use sha2::{Digest, Sha256};
 
 use crate::app::AppState;
 use crate::config::Config;
+use crate::plans::offers::existing::{known_request, known_tip};
 use crate::web::{self, ApiResult, FieldError, HttpError, Json, Validate};
 use crate::{py, Dict};
 
@@ -705,10 +706,13 @@ fn queue(store: &mut Store, id: &str, service: Option<String>, now: f64) {
 }
 
 /// The signals of one message counted and the moments queued; the text is not kept.
-fn notice(store: &mut Store, text: &str, kinds: &[String], now: f64) {
+fn notice(config: &Config, store: &mut Store, text: &str, kinds: &[String], now: f64) {
     let today = day_of(now);
     let hour = hour_of(now);
     for (id, key) in signals(text, kinds, hour) {
+        if known_request(config, id, text, now) {
+            continue;
+        }
         match key {
             None => queue(store, id, None, now),
             Some(key) => {
@@ -740,7 +744,7 @@ fn notice(store: &mut Store, text: &str, kinds: &[String], now: f64) {
             seen.push((today.clone(), hour));
         }
         let near = seen.iter().filter(|(_, h)| (*h as i64 - hour as i64).abs() <= 1).count();
-        if near >= 3 {
+        if near >= 3 && !known_request(config, "routine", text, now) {
             queue(store, "routine", None, now);
         }
         // the oldest go
@@ -784,16 +788,17 @@ fn proposer(store: &Store, config: &Config, moment: &Moment, fallback: &str) -> 
 }
 
 /// The next feature not seen, in the table's order.
-fn next_unseen(store: &Store, now: f64) -> Option<&'static str> {
+fn next_unseen(config: &Config, store: &Store, now: f64) -> Option<&'static str> {
     FEATURES
         .iter()
         .map(|f| f.id)
-        .find(|id| store.features.get(*id).is_none_or(|s| s.proposed_at.is_none()) && store.eligible(id, now))
+        .find(|id| store.features.get(*id).is_none_or(|s| s.proposed_at.is_none()) && store.eligible(id, now)
+            && !known_tip(config, id, None, now))
 }
 
 /// What to propose now: a noticed moment first, then Friday's podcast, then the calendar. (feature, service, week).
-fn pick(store: &mut Store, now: f64) -> Option<(&'static str, Option<String>, bool)> {
-    store.queued.retain(|q| now - q.at < QUEUE_TTL);
+fn pick(config: &Config, store: &mut Store, now: f64) -> Option<(&'static str, Option<String>, bool)> {
+    store.queued.retain(|q| now - q.at < QUEUE_TTL && !known_tip(config, &q.feature, q.service.as_deref(), now));
     let queued: Vec<Queued> = store.queued.clone();
     for q in queued {
         if let Some(f) = feature(&q.feature).filter(|f| store.eligible(f.id, now)) {
@@ -810,6 +815,7 @@ fn pick(store: &mut Store, now: f64) -> Option<(&'static str, Option<String>, bo
         days.len()
     };
     if weekday_of(now) == store.podcast_day.unwrap_or(PODCAST_DAY) && active_days >= 3 && store.eligible("podcast", now)
+        && !known_tip(config, "podcast", None, now)
     {
         return Some(("podcast", None, false));
     }
@@ -824,19 +830,19 @@ fn pick(store: &mut Store, now: f64) -> Option<(&'static str, Option<String>, bo
         }
     }
     let (id, week) = match step.1 {
-        "week" => (next_unseen(store, now)?, true),
-        "next" => (next_unseen(store, now)?, false),
+        "week" => (next_unseen(config, store, now)?, true),
+        "next" => (next_unseen(config, store, now)?, false),
         "family"
             if store.features.get("family").is_some_and(|s| s.tried_at.is_some()) || !store.eligible("family", now) =>
         {
             if store.eligible("project", now) {
                 ("project", false)
             } else {
-                (next_unseen(store, now)?, false)
+                (next_unseen(config, store, now)?, false)
             }
         }
-        id if store.eligible(id, now) => (feature(id)?.id, false),
-        _ => (next_unseen(store, now)?, false),
+        id if store.eligible(id, now) && !known_tip(config, id, None, now) => (feature(id)?.id, false),
+        _ => (next_unseen(config, store, now)?, false),
     };
     Some((id, None, week))
 }
@@ -941,7 +947,7 @@ pub fn on_message(
     now: f64,
 ) -> Option<String> {
     if session.starts_with("cron_") {
-        return None; // a routine's run: never
+        return None;
     }
     let text: String = text.chars().take(TEXT_MAX).collect();
     // the notes in English, the app's parts by their names in the agent's language (names.rs)
@@ -953,11 +959,11 @@ pub fn on_message(
         }
         store.started_at.get_or_insert(now);
         count_talk(store, agent, now);
-        notice(store, &text, kinds, now);
+        notice(config, store, &text, kinds, now);
         // the cards left unanswered go (as « Plus tard »)
         let expired: Vec<String> =
             store.cards.iter().filter(|c| now - c.at >= CARD_TTL).map(|c| c.feature.clone()).collect();
-        store.cards.retain(|c| now - c.at < CARD_TTL);
+        store.cards.retain(|c| now - c.at < CARD_TTL && !known_tip(config, &c.feature, c.service.as_deref(), now));
         for id in expired {
             store.state(&id).later_until = Some(now + LATER);
         }
@@ -969,7 +975,7 @@ pub fn on_message(
             && store.cards.is_empty()
             && proposer(store, config, moment, agent) == agent;
         if allowed {
-            if let Some((id, service, week)) = pick(store, now) {
+            if let Some((id, service, week)) = pick(config, store, now) {
                 let f = feature(id)?;
                 let card = Card {
                     id: py::token_hex(6),
@@ -1026,6 +1032,7 @@ pub fn pending_items(config: &Config, agent: Option<&str>) -> Vec<Dict> {
         .cards
         .iter()
         .filter(|c| agent.is_none_or(|a| a == c.agent) && now - c.at < CARD_TTL)
+        .filter(|c| !known_tip(config, &c.feature, c.service.as_deref(), now))
         .filter_map(|c| item_of(config, c))
         .collect()
 }
@@ -1076,6 +1083,9 @@ pub fn answer(config: &Config, agent: &str, id: &str, choice: &str, via: &str) -
     let done = change(config, |store| {
         let card = store.cards.iter().find(|c| c.id == id && c.agent == agent).cloned()?;
         store.cards.retain(|c| c.id != id);
+        if known_tip(config, &card.feature, card.service.as_deref(), now) {
+            return None;
+        }
         let f = feature(&card.feature)?;
         let out = match choice.as_str() {
             "try" => {
@@ -1369,6 +1379,19 @@ mod tests {
         answer(&config, "vie", &id, "never", "app").unwrap().unwrap();
         let note = say(&config, "vie", "merci", &[], at(1, 10)).unwrap();
         assert!(note.contains("doesn't want Le coffre (« Pas pour moi »)"), "{note}");
+    }
+
+    #[test]
+    fn a_known_brief_leaves_the_slot_for_another_tip() {
+        let (_dir, config) = setup();
+        no_podcast_day(&config);
+        let busy = Moment { busy: true, guide: None };
+        on_message(&config, "vie", "s1", "Ma météo ?", &[], &busy, at(0, 9));
+        crate::routines::create(&config, "max", "Bonjour", "every day at 08:00",
+            "Fais le point météo et agenda.", None, crate::routines::Maker::Person { muted: false }).unwrap();
+        assert!(say(&config, "vie", "Mon agenda ?", &[], at(0, 10)).is_none());
+        assert!(pending_items(&config, None).is_empty());
+        assert!(say(&config, "vie", "Chaque jour, rappelle-moi de courir", &[], at(0, 10)).unwrap().contains("routine"));
     }
 
     #[test]

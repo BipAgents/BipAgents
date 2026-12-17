@@ -497,11 +497,8 @@ def test_a_watched_mailbox_starts_with_the_plan(bridges, fakes):
     assert wait_until(lambda: [m for m in boite_items(bridge) if m.get("text") == failed], timeout=20)
 
 
-def test_a_plan_in_a_turn_another_agent_asked_for_is_unasked_and_lands_in_the_main_conversation(bridges, fakes):
-    """Review 1 (B1, and the caps after « Initiative »'s B1): Quotidien asks Coach (« message_agent », their pair's
-    hidden conversation) and Coach proposes a plan in that turn. Its person asked nothing: unasked (one card waiting at a
-    time, two a day); its card shows in Coach's main conversation, and its moments are said there, never in the pair's
-    hidden thread (nor would « a bougé / annulé » be)."""
+def test_another_agent_cannot_propose_a_plan_for_the_person(bridges, fakes):
+    """The pair's hidden turn must not create a plan. The person can still get it in their own conversation."""
     from concurrent.futures import ThreadPoolExecutor
     from test_agent_messages import TOKENS as PAIR_TOKENS, ask
     from test_agent_pairs import linked
@@ -523,10 +520,9 @@ def test_a_plan_in_a_turn_another_agent_asked_for_is_unasked_and_lands_in_the_ma
         time.sleep(0.5)
         pair = fakes.hermes.started[run_id]["session_id"]
         try:
-            propose(bridge, trip(), token=coach, session=pair)
-            # unasked: one card waiting at a time (asked, it would say « one plan per reply »)
-            second = call(bridge, "plan_propose", trip(title="Porto"), token=coach, session=pair)
-            assert not_done(second) and "already waits" in text_of(second), text_of(second)
+            refused = call(bridge, "plan_propose", trip(), token=coach, session=pair)
+            assert not_done(refused) and "own conversation" in text_of(refused)
+            assert plan_cards(bridge) == []
             # review 2 (R12): any card made in the pair's turn (here a routine Coach proposes) is shown to the person
             # in its main conversation, never in the pair's hidden one (card_place.rs `report_of`)
             routine = call(bridge, "routine_schedule", {"action": "create", "name": "Point du soir",
@@ -537,6 +533,7 @@ def test_a_plan_in_a_turn_another_agent_asked_for_is_unasked_and_lands_in_the_ma
             gate.set()
             fakes.hermes.rounds = 1
         asked.result(timeout=60)
+    propose(bridge, trip(), token=coach)
     kept = json.loads((bridge.state_dir / "plans.json").read_text())
     assert [m["asked"] for m in kept["made"]] == [False]
     [card] = plan_cards(bridge)

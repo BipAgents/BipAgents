@@ -706,9 +706,6 @@ async fn commit(
         Ok(Some((event, pointer, prepared.settled, version, spoken, posted, work, key)))
     }).await?;
     if let Some((event, pointer, settled, version, spoken, posted, work, key)) = result {
-        if native_routine(&key, work.run.as_deref()) && !key.ends_with(":interrupted") {
-            crate::offer_ideas::noted(&p.config.get(), &agent.name, &key);
-        }
         if posted {
             let data = &work.payload;
             if let Err(err) = crate::posted::keep(&p.config.get().data_dir(), &agent.name, &work.thread,

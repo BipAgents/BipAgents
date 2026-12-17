@@ -590,9 +590,8 @@ def test_choice4_an_unasked_plans_pills_count_in_the_day(bridges, fakes):
     assert not_done(third) and "already made 2" in text_of(third), text_of(third)
 
 
-def test_a_routines_turn_still_ends_with_an_offer(bridges, fakes):
-    """Review of tasks-one-conversation (10/12): only a background TASK's run proposes nothing on its own; a routine's
-    turn (a long one too, `background` for the hub) may still end with an offer."""
+def test_a_routines_run_never_proposes_a_card(bridges, fakes):
+    """Even a different offer needs the person's own turn."""
     bridge = place(bridges, fakes)
     fakes.hermes.rounds = 10_000
     # its run followed by the hub while it goes on (a long turn: `background` for the hub)
@@ -609,7 +608,34 @@ def test_a_routines_turn_still_ends_with_an_offer(bridges, fakes):
     time.sleep(0.5)
     try:
         said = call(bridge, "offer_act", luggage(), token=TOKEN, session=run["session_id"])
-        assert done(said) and "background task proposes nothing" not in text_of(said), text_of(said)
-        assert offer_cards(bridge)
+        assert not_done(said), text_of(said)
+        assert not offer_cards(bridge)
     finally:
         gate.set()
+
+
+def test_a_direct_room_reply_can_offer_but_a_relay_cannot(bridges, fakes):
+    from test_rooms import room_of, runs_of, send
+
+    bridge = three(bridges, fakes)
+    room = room_of(bridge, "coach", "vie")
+    fakes.hermes.rounds = 10_000
+    fakes.hermes.run_outputs = {"r1": "Voici mes conseils.\nNEXT: @vie — Les visites", "r2": "D'accord.\nNEXT: person"}
+    gates = [threading.Event(), threading.Event()]
+    for rid, gate in zip(("r1", "r2"), gates):
+        fakes.hermes.runs[rid] = [gate, sse("run.completed", run_id=rid, output=fakes.hermes.run_outputs[rid])]
+    try:
+        assert send(bridge, room["id"], "@coach Je pars à Lisbonne dimanche.").is_success
+        assert wait_until(lambda: fakes.hermes.seen("/p/coach/v1/runs/r1/events"), timeout=20)
+        make(bridge, luggage(), session=runs_of(fakes, "coach")[0]["session_id"])
+        [card] = offer_cards(bridge)
+        assert answer(bridge, card, "deny").is_success
+        gates[0].set()
+        fakes.hermes.started["r1"]["polls"] = fakes.hermes.rounds
+        assert wait_until(lambda: fakes.hermes.seen("/p/vie/v1/runs/r2/events"), timeout=20)
+        said = call(bridge, "offer_act", luggage(about="Porto"), token=VIE, session=runs_of(fakes, "vie")[0]["session_id"])
+        assert not_done(said) and "own conversation turn" in text_of(said), text_of(said)
+        assert not offer_cards(bridge, "vie")
+    finally:
+        for gate in gates:
+            gate.set()

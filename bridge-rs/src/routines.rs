@@ -537,6 +537,46 @@ pub fn cron_matches(expr: &str, at: &NaiveDateTime) -> Option<bool> {
     Some(minute && hour && month && days)
 }
 
+/// Compare local dates separately from times, including adjacent dates across midnight.
+/// Daily and Monday-Friday briefs share the morning window on their common dates.
+pub(crate) fn cron_overlap(a: &str, b: &str, from: chrono::NaiveDate, through: chrono::NaiveDate, briefs: bool) -> bool {
+    let clock = |expr: &str| {
+        let f: Vec<_> = expr.split_whitespace().collect();
+        if f.len() != 5 {
+            return None;
+        }
+        let minutes: Vec<_> = (0..60).filter(|m| in_field(f[0], *m, 0, 59, &[]) == Some(true)).collect();
+        let times = (0..24).filter(|h| in_field(f[1], *h, 0, 23, &[]) == Some(true))
+            .flat_map(|h| minutes.iter().map(move |m| h * 60 + m)).collect::<Vec<_>>();
+        Some((times, format!("0 0 {}", f[2..].join(" "))))
+    };
+    let (Some((left, days)), Some((right, other))) = (clock(a), clock(b)) else { return false };
+    let morning = |times: &[u32], days: &str| {
+        let Some(dow) = days.strip_prefix("0 0 * * ") else { return false };
+        times.len() == 1 && (6..=10).contains(&(times[0] / 60))
+            && (1..=5).all(|d| in_field(dow, d, 0, 7, &DAYS) == Some(true))
+            && in_field(dow, 0, 0, 7, &DAYS) == in_field(dow, 6, 0, 7, &DAYS)
+    };
+    let close = (briefs && morning(&left, &days) && morning(&right, &other)) || left.iter().any(|m| {
+        let i = right.partition_point(|n| n + 60 < *m);
+        right.get(i).is_some_and(|n| *n <= m + 60)
+    });
+    let overnight = |late: &[u32], early: &[u32]| {
+        late.last().zip(early.first()).is_some_and(|(a, b)| 1440 + b <= a + 60)
+    };
+    let (forward, backward) = (overnight(&left, &right), overnight(&right, &left));
+    if !close && !forward && !backward {
+        return false;
+    }
+    let on = |days: &str, date: chrono::NaiveDate| cron_matches(days, &date.and_time(chrono::NaiveTime::MIN)) == Some(true);
+    from.iter_days().take(366).take_while(|d| *d <= through).any(|d| {
+        (close && on(&days, d) && on(&other, d))
+            || d.succ_opt().filter(|next| *next <= through).is_some_and(|next| {
+                (forward && on(&days, d) && on(&other, next)) || (backward && on(&other, d) && on(&days, next))
+            })
+    })
+}
+
 /// Routine `r`'s next run strictly after `after`: its schedule's, shifted « vers » (`approx`: task_frame.rs) for a
 /// schedule at a time of day.
 pub fn next_run_of(r: &Routine, after: f64, zone: Tz) -> Option<f64> {
