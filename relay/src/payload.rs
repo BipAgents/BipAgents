@@ -53,6 +53,8 @@ const GUICHET_BODIES: &[&str] = &[
     "Ton compte est en cours de récupération sur un autre appareil : si ce n’est pas toi, arrête-la dans l’app.",
     // a device let in by an e-mail code (the guichet's account_otp.rs)
     "Un nouvel appareil s’est connecté à ton compte. Ce n’était pas toi ? Retire-le dans l’app.",
+    // a device taken off the account by one that is no member of the copy (the guichet's accounts.rs, B5 17/12)
+    "Un appareil a été retiré de ton compte. Ce n’était pas toi ? Ouvre l’app.",
     "Quelqu’un de ta famille veut relier ses agents aux tiens : accepte ou refuse dans l’app.",
     // a free week ends in two days (the guichet's trial_notices.rs): bought on the website, then in a store
     "Ta semaine gratuite finit après-demain : rien n’est prélevé si tu l’arrêtes avant. Le prix et le lien pour l’arrêter sont dans tes e-mails.",
