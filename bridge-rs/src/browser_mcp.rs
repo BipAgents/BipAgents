@@ -610,6 +610,7 @@ const MISSED_CONTROL: &str = "Not clicked: no visible control matched. Use the c
 const PAYMENT_JS: &str = include_str!("../assets/browser_payment.js");
 const SCREEN_JS: &str = include_str!("../assets/browser_screen.js");
 const CHECKOUT_LOCKED: &str = "Not done: the order is read-only at checkout. Do not change the offer, quantity or extras. Read the page again and ask the person before changing the order.";
+const FRAME_EDIT_REFUSED: &str = "Not done: the embedded offer, quantity and extras are read-only on this page. Read the page again and ask the person before changing the order.";
 const KEY_CHANGED: &str = "Key interrupted: the page, focus or form changed. Do not retry automatically. Read the page again with get_page_content.";
 const CLICK_CHANGED: &str = "Click interrupted: the page changed during the gesture. Read the page again with get_page_content before deciding what to do.";
 const STALE_SCREEN: &str = "Not done: the page or its controls changed. Read the page again with get_page_content and choose a current target.";
@@ -5279,9 +5280,12 @@ impl Proxy {
                     return Err(KEY_CHANGED.into());
                 }
                 let embedded = frame != session || world != ctx;
-                let parent = screen_script(json!({}));
+                let parent = screen_script(json!({"frameParent":true}));
                 if embedded {
                     let state = cdp.evaluate(session, ctx, &parent).await.map_err(|_| KEY_CHANGED.to_string())?;
+                    if info["frameEdit"] == true && state["cart"] == true {
+                        return Err(FRAME_EDIT_REFUSED.into());
+                    }
                     if state["checkout"] != false || state["contactStep"] != false {
                         return Err(PAYMENT_REFUSED.into());
                     }
@@ -5306,7 +5310,8 @@ impl Proxy {
                     }
                     if embedded {
                         let state = cdp.evaluate(session, ctx, &parent).await.map_err(|_| KEY_CHANGED.to_string())?;
-                        if state["checkout"] != false || state["contactStep"] != false {
+                        if state["checkout"] != false || state["contactStep"] != false
+                            || (info["frameEdit"] == true && state["cart"] != false) {
                             return Err(KEY_CHANGED.into());
                         }
                     }
@@ -5523,7 +5528,6 @@ impl Proxy {
         let Some(x) = info.get("x").and_then(Value::as_f64) else { return Ok(false) };
         let Some(y) = info.get("y").and_then(Value::as_f64) else { return Ok(false) };
         let indexed = info["indexed"] == true;
-        let probe = screen_script(json!({"indexed":indexed, "point":[x,y]}));
         if cdp.move_pointer(session, x, y, info["hidden"] == true).await.is_err() {
             return Ok(false);
         }
@@ -5564,6 +5568,8 @@ impl Proxy {
             if Box::pin(ax_payment(cdp, &control.session, control.ctx, "globalThis.__bipHit?.button")).await? {
                 return Err(PAYMENT_REFUSED.into());
             }
+            let embedded = control.session != session || control.ctx != ctx;
+            let probe = screen_script(json!({"indexed":indexed, "point":[x,y], "frameParent":embedded}));
             let state = cdp.evaluate(session, ctx, &probe).await.map_err(|_| CLICK_CHANGED.to_string())?;
             if let Some(reason) = self.check_screen(&state, indexed) {
                 return Err(reason.into());
@@ -5664,7 +5670,10 @@ impl Proxy {
                 if armed["orderChange"] == true {
                     return Err(CHECKOUT_LOCKED.into());
                 }
-                let probe = screen_script(json!({"indexed":indexed, "point":[x,y]}));
+                if armed["frameEdit"] == true && state["cart"] == true {
+                    return Err(FRAME_EDIT_REFUSED.into());
+                }
+                let probe = screen_script(json!({"indexed":indexed, "point":[x,y], "frameParent":true}));
                 let check = format!("(() => {{ const now = {probe}; return globalThis.__bipTargetValid?.(now) && \
                     document.elementFromPoint({x},{y}) === globalThis.__bipTopHit?.deref() && now; }})()");
                 if cdp.evaluate(session, ctx, &check).await.ok().as_ref() != Some(state) {

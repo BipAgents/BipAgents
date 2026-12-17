@@ -114,19 +114,24 @@ def test_timed_change(shop, kind):
     assert outcomes["early"] + outcomes["refused"] == 60, outcomes
 
 
-def test_unchanged_click_latency(shop):
-    open_cart(shop, """window.times=[]; plus.addEventListener('pointerdown',()=>window.down=performance.now());
-        plus.addEventListener('click',()=>times.push(performance.now()-down))""")
+@pytest.mark.parametrize("rows,clicks", [(0, 60), (4000, 15)])
+def test_unchanged_click_latency(shop, rows, clicks):
+    markup = CART.replace("position:absolute", "position:fixed") + '<div id=big></div>'
+    open_cart(shop, f"""let html='';
+        for(let i=0;i<{rows};i++) html+='<div><a href="#'+i+'">Link '+i+'</a> '+
+            'Lorem ipsum dolor sit amet '.repeat(6)+'<button>B'+i+'</button><input name=f'+i+'></div>';
+        big.innerHTML=html;window.times=[]; plus.addEventListener('pointerdown',()=>window.down=performance.now());
+        plus.addEventListener('click',()=>times.push(performance.now()-down))""", markup)
     elapsed = []
-    for _ in range(60):
+    for _ in range(clicks):
         start = time.perf_counter()
         answer = shop.tool("click_element", selector="#plus")
         elapsed.append((time.perf_counter() - start) * 1000)
         assert "Clicked element." in answer, answer
     holds = shop.page("times")
-    assert len(holds) == 60
+    assert len(holds) == clicks
     for name, samples in [("tool", elapsed), ("press to click", holds)]:
-        print(f"{name} ms: mean={statistics.mean(samples):.2f}, median={statistics.median(samples):.2f}")
+        print(f"{rows} rows, {name} ms: mean={statistics.mean(samples):.2f}, median={statistics.median(samples):.2f}")
 
 
 def test_navigation_on_press_is_not_a_successful_click(shop):

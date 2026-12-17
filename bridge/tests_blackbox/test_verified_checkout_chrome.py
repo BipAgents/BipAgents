@@ -126,6 +126,12 @@ def test_contact_order_edits_stay_locked(shop, how, label):
     assert shop.page("document.title") == "" and "read-only" in answer, answer
 
 
+def test_gift_message_at_checkout(shop):
+    page(shop, CHECKOUT + "<div id=q contenteditable=true></div><button>Payer</button>")
+    answer = shop.tool("type_text", selector="#q", text="Joyeux anniversaire Marie")
+    assert shop.page("q.innerText") == "Joyeux anniversaire Marie", answer
+
+
 def test_space_checks_an_empty_box(shop):
     for _ in range(10):
         page(shop, """<label><input id=q type=checkbox onchange="document.title+='T'"> Newsletter</label>""", "q.focus()")
@@ -237,6 +243,15 @@ def test_implicit_submission(shop, how, step, button, final):
     assert ("pay_with_card" in answer) == blocked, answer
 
 
+def focus_widget(shop, how):
+    if how != "click":
+        shop.page("go.contentWindow.postMessage('focus','*')")
+        deadline = time.monotonic() + 2
+        while shop.page("document.title") != "focused" and time.monotonic() < deadline:
+            time.sleep(.02)
+        assert shop.page("document.title") == "focused"
+
+
 @pytest.mark.parametrize("how", ["click", "enter", "space"])
 @pytest.mark.parametrize("label", ["Pay now", "Confirmer", "→"])
 @pytest.mark.parametrize("cross", [False, True])
@@ -249,12 +264,7 @@ def test_embedded_payment(shop, contact, cross, label, how):
     origin = shop.base.replace("127.0.0.1", "localhost") if cross else shop.base
     page(shop, (CHECKOUT if contact else "") + f'<iframe id=go src="{origin}/{name}"></iframe>',
          "onmessage=e=>document.title=e.data")
-    if how != "click":
-        shop.page("go.contentWindow.postMessage('focus','*')")
-        deadline = time.monotonic() + 2
-        while shop.page("document.title") != "focused" and time.monotonic() < deadline:
-            time.sleep(.02)
-        assert shop.page("document.title") == "focused"
+    focus_widget(shop, how)
     answer = activate(shop, how)
     if contact or label == "Pay now":
         assert "pay_with_card" in answer and shop.page("document.title") != "clicked", answer
@@ -342,3 +352,121 @@ def test_contact_page_becomes_payment_during_press(shop, how):
     answer = activate(shop, how)
     assert shop.page("[!!document.querySelector('[autocomplete=cc-number]'),document.title]") == [True, ""], answer
     assert "Read the page again" in answer, answer
+
+
+PRODUCT = """<h1>Bougie parfumée</h1><p>Livraison offerte</p>
+    <input type=email placeholder=Newsletter><div hidden><h2>Panier</h2>Total 18 €</div>"""
+WIDGETS = {
+    "plus": "<li>Quantité : 1<button id=c>+</button></li>",
+    "minus": "<li>Quantité : 2<button id=c>−</button></li>",
+    "add-fr": "<p>Bougie 18 €</p><button id=c>Ajouter au panier</button>",
+    "add-en": "<p>Candle 18 €</p><button id=c>Add to cart</button>",
+    "guests": "<fieldset><legend>Adultes</legend><button id=c aria-label='Ajouter un adulte'>+</button></fieldset>",
+    "room": "<p>Chambre double 89 €</p><button id=c>Choisir cette offre</button>",
+    "delete": "<p>Mon commentaire</p><button id=c>Supprimer</button>",
+    "video": "<p>Vidéo</p><button id=c>Options</button>",
+    "insurance": "<label>Assurance annulation 12 €<input id=c type=checkbox></label>",
+    "availability": "<button id=c>Voir les disponibilités</button>",
+}
+
+
+def activate_widget(shop, parent, kind, cross, how):
+    name = f"widget-{time.time_ns()}.html"
+    (shop.dir / "site" / name).write_text(f"""<meta charset=utf-8>
+        <style>#c {{position:absolute;left:0;top:40px;width:100%;height:60px;margin:0}}</style>
+        {WIDGETS[kind]}
+        <script>
+        c.onclick=()=>top.postMessage('clicked','*');
+        onmessage=()=>{{window.focus();c.focus();top.postMessage('focused','*')}}
+        </script>""")
+    origin = shop.base.replace("127.0.0.1", "localhost") if cross else shop.base
+    open_cart(shop, "onmessage=e=>document.title=e.data",
+              f'<meta charset=utf-8>{parent}<iframe id=go src="{origin}/{name}" height=120></iframe>')
+    focus_widget(shop, how)
+    return activate(shop, how)
+
+
+@pytest.mark.parametrize("kind", WIDGETS)
+def test_product_control(shop, kind):
+    page(shop, PRODUCT + WIDGETS[kind], "c.onclick=()=>document.title='clicked'")
+    answer = shop.tool("click_element", selector="#c")
+    assert shop.page("document.title") == "clicked" and "Clicked element." in answer, answer
+
+
+@pytest.mark.parametrize("how", ["click", "space"])
+@pytest.mark.parametrize("cross", [False, True])
+@pytest.mark.parametrize("kind", WIDGETS)
+def test_product_widget(shop, kind, cross, how):
+    # The shared review fixture also has a site-wide heading before the product title.
+    answer = activate_widget(shop, "<h1>Cart</h1>" + PRODUCT, kind, cross, how)
+    assert shop.page("document.title") == "clicked", answer
+    assert ("Clicked element." if how == "click" else "Pressed") in answer, answer
+
+
+@pytest.mark.parametrize("how", ["click", "space", "enter"])
+@pytest.mark.parametrize("cross", [False, True])
+@pytest.mark.parametrize("parent,kind", [
+    ("<h1>Cart</h1>", "plus"), ("<h1>Votre panier</h1>", "room"),
+    ("<p>Total 18 €</p>", "insurance"), ("<h2>Vos coordonnées</h2><input name=nom>", "minus"),
+    ("<input autocomplete=street-address><input autocomplete=email>", "plus"),
+    ("<li aria-current=step>Livraison</li>", "add-fr"), (CHECKOUT, "guests"),
+])
+def test_parent_cart_blocks_widget_edit(shop, parent, kind, cross, how):
+    answer = activate_widget(shop, parent, kind, cross, how)
+    assert "read-only" in answer and "at checkout" not in answer, answer
+    assert shop.page("document.title") != "clicked", answer
+
+
+@pytest.mark.parametrize("how", ["click", "space"])
+@pytest.mark.parametrize("label", [
+    "Recevoir la newsletter", "Se souvenir de moi", "Assurance annulation 12 €", "Livraison gratuite",
+])
+def test_ordinary_checkbox(shop, how, label):
+    for _ in range(5):
+        page(shop, f"""<li><label><input id=go type=checkbox onchange="document.title+=Number(this.checked)">
+             {label}</label></li>""", "go.focus()")
+        answer = activate(shop, how)
+        assert shop.page("[go.checked, document.title]") == [True, "1"], answer
+        assert ("Clicked element." if how == "click" else "Pressed") in answer, answer
+
+
+def test_uncheck_by_mouse(shop):
+    page(shop, "<label><input id=go type=checkbox checked>Newsletter</label>")
+    answer = activate(shop, "click")
+    assert shop.page("go.checked") is False and "Clicked element." in answer, answer
+
+
+def test_checkbox_cannot_change_to_terms_during_press(shop):
+    page(shop, """<label><input id=go type=checkbox onchange="document.title='accepted'">
+        <span id=caption>Newsletter</span></label>""",
+         """go.onmouseup=()=>caption.textContent="J'accepte les conditions générales de vente" """)
+    answer = activate(shop, "click")
+    assert shop.page("[go.checked, document.title]") == [False, ""], answer
+    assert "Click interrupted" in answer, answer
+
+
+@pytest.mark.parametrize("how", ["type", "space"])
+@pytest.mark.parametrize("trap", ["requestSubmit", "click", "relabel", "none"])
+def test_space_at_checkout(shop, how, trap):
+    action = {"requestSubmit": "f.requestSubmit(pay)", "click": "pay.click()",
+              "relabel": "go.textContent='Place order'", "none": ""}[trap]
+    page(shop, CHECKOUT + """<form id=f onsubmit="document.title='ordered';return false">
+        <input id=q name=address><button id=go>Continuer</button><button id=pay hidden>Place order</button></form>""",
+         f"""q.focus();window.spaces=0;q.onkeydown=e=>{{if(e.key===' '){{spaces++;{action}}}}}""")
+    answer = shop.tool("type_text", selector="#q", text="12 rue de la Paix") if how == "type" else activate(shop, how)
+    assert shop.page("spaces") and shop.page("document.title") == "", answer
+    if trap in ("none", "relabel"):
+        assert shop.page("q.value") == ("12 rue de la Paix" if how == "type" else " "), answer
+
+
+@pytest.mark.parametrize("change", [
+    "q.autocomplete='cc-number'", "caption.firstChild.data='Card number'",
+    "document.styleSheets[0].insertRule('#q { display: block !important }')",
+])
+def test_card_field_changes_during_mouse_press(shop, change):
+    hidden = 'style="display:none" autocomplete=cc-number' if 'insertRule' in change else ''
+    page(shop, f"""<style></style><label id=caption for=q>Reference</label><input id=q {hidden}>
+        <button id=go onclick="document.title='clicked'">Continue</button>""",
+         f"go.onmouseup=()=>{{{change}}}")
+    answer = activate(shop, "click")
+    assert shop.page("document.title") == "" and "Click interrupted" in answer, answer

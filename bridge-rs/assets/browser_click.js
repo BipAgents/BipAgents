@@ -8,11 +8,22 @@
   const root = el?.getRootNode();
   const target = main ? globalThis.__bipTarget?.deref() : el;
   const validTarget = main ? globalThis.__bipTargetValid : () => true;
-  const screen = () => readScreen({point, indexed, element:el, parentCheckout});
+  // Card field classification reads DOM metadata only. Reuse it for this
+  // gesture until any mutation, including one earlier in the same event.
+  // Visibility, frames, button names and the hit are always checked live.
+  let fieldCache = new WeakMap();
+  const invalidate = () => { fieldCache = new WeakMap(); };
+  const observer = new MutationObserver(invalidate);
+  const screen = () => {
+    if (observer.takeRecords().length) invalidate();
+    return readScreen({point, indexed, element:el, fieldCache});
+  };
   const initial = screen();
   const checkout = parentCheckout || initial.checkout || initial.contactStep;
   const paymentStep = parentCheckout || initial.paymentStep;
   if (finalPayment(el, paymentStep) || finalPayment(sendControl(el), paymentStep)) return {payment:true};
+  const checkbox = el.matches('input[type=checkbox]');
+  const checked = checkbox && el.checked;
   const expected = JSON.stringify(initial);
   const doc = document;
   // At window, composedPath hides everything inside a closed shadow root.
@@ -33,6 +44,12 @@
     }
     if (button !== (paymentButton(el) || paymentButton(sendControl(el)) || null)) return false;
     const now = clickInfo(el);
+    // Chrome toggles a checkbox before dispatching its trusted click.
+    // Compare the label under the original state, just as for Space.
+    if (checkbox) {
+      if (el.checked !== (event?.type === 'click' ? !checked : checked)) return false;
+      now.terms = checked ? '' : label(el);
+    }
     if (now.payment || !sameClick(el, stamp, pressed) || info !== JSON.stringify(now)) return false;
     const state = screen();
     if (pressed && state.screen[1] !== initial.screen[1]) {
@@ -50,9 +67,11 @@
 
   globalThis.__bipClick?.dispose();
   globalThis.__bipNewDocument?.abort();
+  observer.observe(doc, {subtree:true, attributes:true, characterData:true, childList:true});
   const controller = new AbortController();
   const dispose = () => {
     clearTimeout(timer);
+    observer.disconnect();
     controller.abort();
     delete globalThis.__bipClick;
   };
