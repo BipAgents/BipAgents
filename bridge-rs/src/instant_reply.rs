@@ -855,7 +855,8 @@ pub struct Call {
 
 /// The request's body: 60 tokens, no thinking (GLM through EUrouter can't switch it off: its floor, with room).
 pub fn body(call: &Call, system: &str, user: &str, provider_order: &[String]) -> Value {
-    let mut body = json!({"model": call.model, "temperature": 0.3, "max_tokens": MAX_TOKENS,
+    // Let the provider set temperature. Some reasoning models reject an override even without an explicit effort.
+    let mut body = json!({"model": call.model, "max_tokens": MAX_TOKENS,
                           "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]});
     // asked not to think (a thinking model answered nothing; DeepSeek V4.1 Flash thought ~160 tokens, +1 s: bench
     // 19/11), one sentence of 15 words at most; GLM through EUrouter keeps « low », about one token of thinking on so
@@ -1084,14 +1085,18 @@ Their new message: plutôt le samedi");
         let eu = Call { base_url: "https://api.eurouter.ai/api/v1".into(), key: "k".into(), model: "glm-5.3-flash".into() };
         let b = body(&eu, "s", "u", &[]);
         assert_eq!(b["max_tokens"], 400);
+        assert_eq!(b["reasoning_effort"], "low");
+        assert!(b.get("temperature").is_none());
         assert!(b.get("chat_template_kwargs").is_none());
         let ds = Call { base_url: "https://api.eurouter.ai/api/v1".into(), key: "k".into(), model: "deepseek-v4.1-flash".into() };
         let b = body(&ds, "s", "u", &[]);
         assert_eq!(b["chat_template_kwargs"]["enable_thinking"], false);
         assert_eq!(b["reasoning_effort"], "none");
+        assert!(b.get("temperature").is_none());
         // a server of the person's: only the template's switch (an unknown field may be refused)
         let own = Call { base_url: "http://192.168.1.20:8888/v1".into(), key: String::new(), model: "GLM-5.3-Flash".into() };
         let b = body(&own, "s", "u", &[]);
+        assert!(b.get("temperature").is_none());
         assert!(b.get("reasoning_effort").is_none() && b["chat_template_kwargs"]["enable_thinking"] == false);
     }
 
@@ -1158,7 +1163,10 @@ Their new message: plutôt le samedi");
         let ds = Call { base_url: "https://api.eurouter.ai/api/v1".into(), key: "k".into(), model: "deepseek-v4.1-flash".into() };
         assert_eq!(first_body(&ds, "s", "u", &[])["max_tokens"], FIRST_MAX_TOKENS);
         let glm = Call { base_url: "https://api.eurouter.ai/api/v1".into(), key: "k".into(), model: "glm-5.3-flash".into() };
-        assert_eq!(first_body(&glm, "s", "u", &[])["max_tokens"], 400);
+        let b = first_body(&glm, "s", "u", &[]);
+        assert_eq!(b["max_tokens"], 400);
+        assert_eq!(b["reasoning_effort"], "low");
+        assert!(b.get("temperature").is_none());
     }
 
     #[test]
