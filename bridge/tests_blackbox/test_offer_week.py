@@ -48,7 +48,7 @@ def test_a_week_with_a_morning_routine(bridges, fakes, light):
         ("On part en voyage, je pense aux bagages", 3, "bagages", {"tool": "create_page"}),
     ]:
         next_day(bridge)
-        rows.extend(talk(1 if light else count, words=words))
+        rows.extend({**row, "timestamp": time.time()} for row in talk(1 if light else count, words=words))
         rows.append({"role": "assistant", "content": "Point du matin : météo à Bordeaux Lac et agenda."})
         add(fakes, "s1", rows)
         fakes.model.idea_lines = [] if not topic else [

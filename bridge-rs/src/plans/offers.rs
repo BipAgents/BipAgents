@@ -1583,8 +1583,8 @@ pub fn tool(kinds: &[&str], learning: Option<&str>) -> Value {
     let lines: Vec<String> = kinds.iter().map(|k| format!("- {k}: {}", kind_line(k))).collect();
     let mut description = format!(
         "Offer your person to do something for them, on ONE card they answer « Oui » or « Non merci »: when they speak \
-of something to come in their own life and a clear next step would help. Only in reply to their own words. Never \
-during a routine, watcher, trigger or task, or for work already set up. label: the question, short, in \
+of something to come in their own life and a clear next step would help, or to end a routine's, a watcher's or a \
+trigger's turn when what you found calls for an action, rather than with a question. label: the question, short, in \
 their language (« Je te fais la liste de bagages ? »); about: what it is about, a few words (« Lisbonne »). Nothing is \
 done before their yes; then the app does it itself, or you get your prompt to do, exactly as written: drafts only, never \
 book, pay or send (each of those keeps its own card later). What only informs (the weather, a travel time, a simple \

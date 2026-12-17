@@ -538,7 +538,7 @@ pub fn cron_matches(expr: &str, at: &NaiveDateTime) -> Option<bool> {
 }
 
 /// Compare local dates separately from times, including adjacent dates across midnight.
-/// Only two daily briefs can share the entire morning window.
+/// Daily and Monday-Friday briefs share the morning window on their common dates.
 pub(crate) fn cron_overlap(a: &str, b: &str, from: chrono::NaiveDate, through: chrono::NaiveDate, briefs: bool) -> bool {
     let clock = |expr: &str| {
         let f: Vec<_> = expr.split_whitespace().collect();
@@ -551,16 +551,16 @@ pub(crate) fn cron_overlap(a: &str, b: &str, from: chrono::NaiveDate, through: c
         Some((times, format!("0 0 {}", f[2..].join(" "))))
     };
     let (Some((left, days)), Some((right, other))) = (clock(a), clock(b)) else { return false };
-    let close = left.iter().any(|m| {
+    let morning = |times: &[u32], days: &str| {
+        let Some(dow) = days.strip_prefix("0 0 * * ") else { return false };
+        times.len() == 1 && (6..=10).contains(&(times[0] / 60))
+            && (1..=5).all(|d| in_field(dow, d, 0, 7, &DAYS) == Some(true))
+            && in_field(dow, 0, 0, 7, &DAYS) == in_field(dow, 6, 0, 7, &DAYS)
+    };
+    let close = (briefs && morning(&left, &days) && morning(&right, &other)) || left.iter().any(|m| {
         let i = right.partition_point(|n| n + 60 < *m);
         right.get(i).is_some_and(|n| *n <= m + 60)
     });
-    let morning = |times: &[u32], days: &str| {
-        days == "0 0 * * *" && times.len() == 1 && (6..=10).contains(&(times[0] / 60))
-    };
-    if briefs && morning(&left, &days) && morning(&right, &other) {
-        return from <= through;
-    }
     let overnight = |late: &[u32], early: &[u32]| {
         late.last().zip(early.first()).is_some_and(|(a, b)| 1440 + b <= a + 60)
     };

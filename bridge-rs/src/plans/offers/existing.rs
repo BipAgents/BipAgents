@@ -62,7 +62,8 @@ fn terms(text: &str) -> BTreeSet<String> {
 }
 
 fn brief(words: &BTreeSet<String>) -> bool {
-    words.contains("weather") && words.contains("calendar")
+    // The plural stemmer turns French "temps" into "temp".
+    (words.contains("weather") || words.contains(stem("temps"))) && words.contains("calendar")
         || words.contains("brief") && words.iter().all(|w| matches!(w.as_str(), "brief" | "weather" | "calendar"))
 }
 
@@ -190,7 +191,7 @@ fn triggered(config: &Config, now: f64, matches: impl Fn(&triggers::Trigger) -> 
 
 /// Does any action on this offer already exist? Read the relevant local registries
 /// afresh for personal agents only, without a model, secrets or writes. Compare
-/// routine/reminder instructions and clocks (daily briefs share a morning), watcher
+/// routine/reminder instructions and clocks (daily and weekday briefs share a morning), watcher
 /// descriptions, conditions and cadence, enabled trigger instructions and mail
 /// filters, reply watches by account, connector registrations by description, and
 /// active tasks by exact prompt on the same agent. Labels and topics are not evidence.

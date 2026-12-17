@@ -296,7 +296,6 @@ fn the_learning_line_reaches_the_offer_description_and_the_passes() {
     let description = tool["description"].as_str().unwrap();
     assert!(description.ends_with(&line), "{description}");
     assert!(description.contains(SMART_RULE) && description.contains("{\"connector\": \"garmin\"} Garmin"), "{description}");
-    assert!(description.contains("Only in reply to their own words") && !description.contains("to end a routine"));
     assert!(!description.contains("strava"), "a connector off is not offered");
     let props = &tool["inputSchema"]["properties"];
     assert!(props["uses"].is_object() && props["later"]["items"]["enum"] == json!(LATER) && props["topic"].is_object());
@@ -324,6 +323,54 @@ fn a_pass_needs_new_words_or_an_independent_calendar_or_notebook_change() {
     assert_eq!(due(&Look { since_pass: 1.5 * HOUR, ..busy() }, &s), Some("too soon"));
     assert_eq!(due(&Look { held: true, ..busy() }, &s), Some("caps"), "a card waits, or the day's caps");
     assert_eq!(due(&Look { budget: false, ..busy() }, &s), Some("budget of the day"));
+}
+
+#[tokio::test]
+async fn an_evening_message_waits_until_seven_unless_the_person_writes_today() {
+    let at = |day, hour, minute| PARIS.with_ymd_and_hms(2026, 12, day, hour, minute, 0).unwrap().timestamp() as f64;
+    let last_pass = at(16, 20, 0);
+    let evening = at(16, 23, 15);
+    let midnight = at(17, 0, 5);
+    for role in ["none", "assistant", "user"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_in(dir.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        config.notebook.base_url = format!("{base}/v1");
+        config.agents.get_mut("coach").unwrap().hermes_url = base;
+        let agent = &config.agents["coach"];
+        let state = AppState(std::sync::Arc::new(crate::app::Services::new(config.clone()).unwrap()));
+        let mut messages = vec![json!({"role":"user", "content":"Je pars à Lisbonne.", "timestamp":evening})];
+        if role != "none" {
+            messages.push(json!({"role":role, "content":"Et les bagages ?", "timestamp":at(17, 0, 1)}));
+        }
+        let sessions = json!([{"id":"s1", "last_active":messages.last().unwrap()["timestamp"], "message_count":messages.len()}]);
+        let routes = Router::new()
+            .route("/api/sessions", get(move || async move { axum::Json(sessions) }))
+            .route("/api/sessions/s1/messages", get(move || async move { axum::Json(messages) }));
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        change(&config, |s| {
+            let a = s.agents.entry("coach".into()).or_default();
+            a.started = last_pass - HOUR;
+            a.last_pass = last_pass;
+            a.passes.push(last_pass);
+        });
+        if role == "none" {
+            let mut g = gather(&state, &config, agent, midnight, PARIS).await.unwrap().unwrap();
+            assert_eq!(g.look.new_messages, 1);
+            let record = pass(&state, &config, &mut g, midnight, PARIS).await;
+            assert_eq!(record["reason"], "nothing new");
+            assert_eq!(record["model_called"], false);
+            assert_eq!(record["placed"], false);
+            assert!(offers::load(&config).offers.is_empty());
+            assert_eq!(load(&config).agents["coach"].last_pass, last_pass);
+        }
+        for (hour, minute) in [(0, 30), (6, 59), (7, 0)] {
+            let g = gather(&state, &config, agent, at(17, hour, minute), PARIS).await.unwrap().unwrap();
+            assert_eq!(due(&g.look, &config.proactive).is_none(), role == "user" || hour >= 7, "{role} at {hour}:{minute}");
+        }
+        server.abort();
+    }
 }
 
 /// A day of an agent: (minute of the day, new messages then, an event then). The scheduler looks every 15 min.
@@ -1111,7 +1158,14 @@ fn daily_morning_briefs_share_a_window_but_work_mail_and_weekly_reviews_do_not()
         assert!(!covered("every day at 18:30", text), "{text}");
         assert!(!covered("every sunday at 06:30", text), "{text}");
     }
-    assert!(!covered("every day at 08:30", "Point boulot : mes mails et mon agenda pro"));
+    assert!(covered("every day at 07:30", "Quel temps fera-t-il et mes rendez-vous"));
+    assert!(covered("weekdays at 06:30", "Mon point quotidien"));
+    assert!(covered("30 6 * * MON-FRI", "Météo et agenda"));
+    for other in ["Point boulot : mes mails et mon agenda pro", "Actualités", "Mes médicaments",
+                  "Citation du jour", "Point entraînement", "Temps de trajet pour aller au travail"] {
+        assert!(!covered("every day at 08:30", other), "{other}");
+        assert!(!covered("weekdays at 06:30", other), "{other}");
+    }
     assert!(!covered("every day at 06:30", "Temps de trajet pour aller au travail"));
     assert!(!covered("not a clock", "Mon point quotidien"));
 }

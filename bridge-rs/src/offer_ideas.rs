@@ -69,7 +69,7 @@ use axum::extract::State;
 use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
-use chrono::{Datelike, TimeZone};
+use chrono::{Datelike, TimeZone, Timelike};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -986,8 +986,7 @@ pub fn capabilities(have: &Have) -> Vec<String> {
 
 /// The smart rules of `offer_act` (§3b.2 n° 1): in its description, never in the personality.
 pub const SMART_RULE: &str = "Your person set your « Initiative » to smart: you may offer ANY next step you can really \
-do here with your tools, only in reply to your person's own words. Never ask in plain text if the card is refused. \
-When a clear next step would help them with something to come in \
+do here with your tools, not only the kinds above. When a clear next step would help them with something to come in \
 their own life and you can really do it, offer it at the end of your reply with the free form: label (the question, \
 short, in their language), prompt (exactly what you'll do at their yes, plain text: shown to them under « i »), topic \
 (1 to 3 words), uses (what you'll do it with: each item one of {\"tool\": <one of your tools>}, {\"connector\": <id>}, \
@@ -1322,7 +1321,7 @@ pub fn spend_of(state: &PassState, month: &str) -> Spend {
 pub struct Look {
     /// The person's new messages in its own conversations since its last pass.
     pub new_messages: usize,
-    /// A new local day since the first look, with no pass yet today.
+    /// Eligible for the first pass of a new local day (older messages wait until 07:00).
     pub first_of_day: bool,
     /// Independent calendar or notebook changes only. Never a work report.
     pub events: usize,
@@ -1422,7 +1421,7 @@ fn hermes_wrote(message: &Dict) -> bool {
 /// Scheduled work can have a plain `user` prompt *before* its hidden instructions.
 /// Check the raw row before stripping notes. A report posted in a real conversation
 /// may follow a person's turn, so never attach assistant rows to that turn.
-pub fn new_turns(messages: &[Dict]) -> Vec<String> {
+fn person_turns(messages: &[Dict]) -> impl Iterator<Item = (&Dict, String)> {
     messages.iter().filter_map(|m| {
         if m.get("role").and_then(Value::as_str) != Some("user")
             || m.get("display_kind").and_then(Value::as_str) == Some("hidden")
@@ -1438,8 +1437,12 @@ pub fn new_turns(messages: &[Dict]) -> Vec<String> {
         }
         let words = crate::threads::timeline::person_text(&crate::instant_reply::without_note(&raw))?;
         let text = tk::squeeze(&words);
-        (!text.is_empty()).then_some(text)
-    }).collect()
+        (!text.is_empty()).then_some((m, text))
+    })
+}
+
+pub fn new_turns(messages: &[Dict]) -> Vec<String> {
+    person_turns(messages).map(|(_, text)| text).collect()
 }
 
 /// The data markers: what is between them is never instructions.
@@ -1673,6 +1676,10 @@ async fn gather(state: &AppState, config: &Config, agent: &AgentConfig, now: f64
     let mut conversations = Vec::new();
     let mut new = 0;
     let mut last_active: f64 = 0.0;
+    let today = today_of(zone, now);
+    // Session activity can also come from a report. Before 07:00 only the
+    // person's own new words from today can unlock the lower threshold.
+    let mut catch_up = zone.timestamp_opt(now as i64, 0).single().is_some_and(|t| t.hour() >= 7);
     // An agent with « Santé »: none of its conversations goes to a pass (its memory, another conversation, a compacted
     // one may say the figures again), only the calendar and the Carnet's dates — the Carnet's pass's rule
     // (notebook/tidy.rs). Its turns are counted, the cursors move: nothing of them is read later either.
@@ -1698,7 +1705,11 @@ async fn gather(state: &AppState, config: &Config, agent: &AgentConfig, now: f64
         let messages = state.hermes.session_messages(agent, &id).await?;
         let start = before.unwrap_or(0).min(messages.len());
         cursors.insert(id.clone(), messages.len());
-        let turns = new_turns(&messages[start..]);
+        let mut turns = Vec::new();
+        for (row, text) in person_turns(&messages[start..]) {
+            catch_up |= crate::live_brief::seconds(row.get("timestamp")).is_some_and(|at| today_of(zone, at) == today);
+            turns.push(text);
+        }
         new += turns.len();
         if !health && !turns.is_empty() {
             conversations.push((id, turns));
@@ -1707,7 +1718,7 @@ async fn gather(state: &AppState, config: &Config, agent: &AgentConfig, now: f64
     let events_now = week_events(config, &agent.name, now, zone);
     let event_lines: Vec<String> = events_now.iter().map(|(_, l)| l.clone()).collect();
     let calendar = print_of(&event_lines);
-    let dates = carnet_dates(config, &agent.name, today_of(zone, now));
+    let dates = carnet_dates(config, &agent.name, today);
     let dates_print = print_of(&dates);
     if first {
         change(config, |s| {
@@ -1726,11 +1737,10 @@ async fn gather(state: &AppState, config: &Config, agent: &AgentConfig, now: f64
     if !kept.dates.is_empty() && kept.dates != dates_print {
         events += 1;
     }
-    let today = today_of(zone, now);
     let passes_today = kept.passes.iter().filter(|p| today_of(zone, **p) == today).count();
     let look = Look {
         new_messages: new,
-        first_of_day: passes_today == 0 && today_of(zone, kept.started) < today,
+        first_of_day: catch_up && passes_today == 0 && today_of(zone, kept.started) < today,
         events,
         since_pass: if kept.last_pass > 0.0 { now - kept.last_pass } else { f64::INFINITY },
         passes_today,

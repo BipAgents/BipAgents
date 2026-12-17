@@ -94,13 +94,13 @@ suggestions the bridge hands you in a note are not yours: pass them on as the no
 /// the tools' descriptions, where the models never followed it alone (3 cards in 48 useful cases; DeepSeek asked in
 /// words « Tu veux que je te mette un rappel ? » 11 times of 16). Short (115 to 120 tokens measured, 35 more when
 /// smart: a call is about 19 000), in English, the same words each time (the prompt cache).
-pub const BASIC_RULE: &str = "Your « Initiative » is on. Only when your person mentions their future in their own \
-chat (an appointment, a trip, a habit), end with the card, not a question in words (« Tu veux que je te mette un \
+pub const BASIC_RULE: &str = "Your « Initiative » is on. When your person speaks of something to come in their own \
+life (an appointment, a trip, a habit), end with the card, not a question in words (« Tu veux que je te mette un \
 rappel ? »): plan_propose for its reminders, offer_act for one reminder or event. Not for the past, a « maybe », \
 someone else's life, or what they just declined. Add to their calendar only when asked; else offer it.";
 /// What « Intelligente » adds to `BASIC_RULE`.
-pub const SMART_RULE: &str = "Only in your person's own chat, use offer_act for one useful next step. Never ask in \
-words if refused or in reports. Give weather or search results directly.";
+pub const SMART_RULE: &str = "Also end with one offer_act for a clear next step you can really do here (a page, a \
+draft, a routine), when it clearly helps; the weather or a search: look it up and say it.";
 
 /// The personality without the block.
 pub fn split_block(soul: &str) -> (String, bool) {
@@ -364,8 +364,7 @@ mod tests {
         set_level(&config, "vie", Level::Smart).unwrap();
         let smart = with_block(&config, "vie", soul);
         assert!(smart.contains(BASIC_RULE) && smart.contains(SMART_RULE));
-        assert!(SMART_RULE.contains("Only in your person's own chat") && SMART_RULE.contains("offer_act"));
-        assert!(SMART_RULE.contains("Never ask in words if refused or in reports"));
+        assert!(SMART_RULE.contains("offer_act"));
         set_level(&config, "vie", Level::Off).unwrap();
         let off = with_block(&config, "vie", soul);
         assert!(!off.contains("plan_propose") && !off.contains(SMART_RULE));
