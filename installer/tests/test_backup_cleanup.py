@@ -1,6 +1,7 @@
 """Backups and cleanup take turns, even when restic holds an exclusive lock."""
 import fcntl
 import subprocess
+from types import SimpleNamespace
 
 from bipinstall import backup
 from test_backup import LockedRepository, T
@@ -74,6 +75,8 @@ def test_after_two_stops_the_backup_waits_without_holding_the_server_lock(tmp_pa
     status = home / backup.THIN_STATE
     backup.write_private(status, {"thin_preemptions": 2, "thin_started_at": T})
     with backup.repository_access(home, cleaning=True) as acquired:
+        assert acquired is not None
+
         def finish(seconds):
             assert not repo.calls
             with server.open() as other:
@@ -81,7 +84,8 @@ def test_after_two_stops_the_backup_waits_without_holding_the_server_lock(tmp_pa
             backup.write_private(status, {"pruned": T, "retention": backup.RETENTION})
             fcntl.flock(acquired, fcntl.LOCK_UN)
 
-        monkeypatch.setattr(backup.time, "sleep", finish)
+        # Only the lock wait ends cleanup. subprocess may also sleep while waiting for Git in manifest().
+        monkeypatch.setattr(backup, "time", SimpleNamespace(monotonic=lambda: 0, sleep=finish))
         assert backup.run(home, now=T + 60)["last_ok"] == T + 60
         assert backup.read_json(status)["pruned"] == T
         assert repo.calls == ["unlock", "cat", "backup"]
