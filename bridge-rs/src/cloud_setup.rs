@@ -337,6 +337,7 @@ impl Challenges {
 pub struct ModelChoice {
     pub provider: String,
     pub name: String,
+    pub navigation_model: Option<String>,
     pub base_url: Option<String>,
     pub key: String,
     pub vision: bool,
@@ -462,6 +463,11 @@ impl ClaimRequest {
             false,
         )?;
         let name = check_str(model.get("name"), &Str { min: Some(1), max: Some(200), pattern: None }, false)?;
+        let navigation_model = check_str(
+            model.get("navigation_model"),
+            &Str { min: Some(1), max: Some(200), pattern: Some(r"^\S+$") },
+            true,
+        )?;
         let base_url = check_str(
             model.get("base_url"),
             &Str { min: None, max: Some(300), pattern: Some(r"^https://[^\s]+$") },
@@ -506,6 +512,7 @@ impl ClaimRequest {
             model: ModelChoice {
                 provider: provider.unwrap_or_default(),
                 name: name.unwrap_or_default(),
+                navigation_model,
                 base_url,
                 key: key.unwrap_or_default(),
                 vision,
@@ -1003,6 +1010,11 @@ pub fn write_model_files(folder: &Path, model: &ModelChoice, order: &[String]) -
             }
             section.insert("provider", Yaml::str(&model.provider));
             section.insert("default", Yaml::str(&model.name));
+            if let Some(name) = &model.navigation_model {
+                section.insert("navigation_model", Yaml::str(name));
+            } else {
+                section.remove("navigation_model");
+            }
             if let Some(url) = model_base_url(model) {
                 section.insert("base_url", Yaml::str(url));
             }
@@ -1697,6 +1709,26 @@ mod tests {
             challenges.issue();
         }
         assert!(challenges.items.lock().unwrap().len() <= 65);
+    }
+
+    #[test]
+    fn navigation_model_follows_the_claim_and_is_cleared_on_rekey() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let mut request = serde_json::json!({"model": {
+            "provider":"custom", "name":"nano", "key":"test-key", "base_url":"https://eurouter.test/v1",
+            "navigation_model":"flash"
+        }});
+        let choice = ClaimRequest::from_value(&request).unwrap().model;
+        write_model_files(dir.path(), &choice, &[]).unwrap();
+        let read = || crate::profile_files::load(&path).unwrap().get("model").unwrap().clone();
+        assert_eq!(read().get("navigation_model").unwrap().as_str(), Some("flash"));
+        assert_eq!(read().get("default").unwrap().as_str(), Some("nano"));
+        request["model"].as_object_mut().unwrap().remove("navigation_model");
+        let single = ClaimRequest::from_value(&request).unwrap().model;
+        write_model_files(dir.path(), &single, &[]).unwrap();
+        assert!(read().get("navigation_model").is_none());
+        assert_eq!(std::fs::read_to_string(dir.path().join(".env")).unwrap().lines().count(), 1);
     }
 
     #[test]

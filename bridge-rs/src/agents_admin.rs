@@ -4004,6 +4004,7 @@ mod tests {
             provider: "openrouter".into(),
             name: "test-model-2".into(),
             key: "sk-rekeyed".into(),
+            navigation_model: None,
             base_url: None,
             vision: false,
         };

@@ -1533,6 +1533,17 @@ impl RustAgentRuntime {
             &profile.model.api_key,
         )
         .await;
+        // Clone only after token refresh. Tool history belongs to the thread,
+        // while provider routing and usage are specific to the model on this step.
+        let navigation_endpoint = profile.navigation_model.as_ref().map(|name| {
+            let mut endpoint = profile.model.clone();
+            endpoint.model.clone_from(name);
+            endpoint.extra_body.remove("model");
+            if let Some(route) = crate::model_route::routing(&cfg.model_provider_order, &endpoint.base_url, name) {
+                endpoint.extra_body.insert("provider".into(), route);
+            }
+            endpoint
+        });
         let guest_turn = guest_allow.is_some();
         let closed_tools = ClosedTools::from_model_options(model_options.as_ref());
         if routine && (guest_turn || !crate::threads::lab::enabled() || profile.coexist_hermes
@@ -1639,8 +1650,10 @@ impl RustAgentRuntime {
         };
         let task = model_options.as_ref().is_some_and(|o| o["bip_task"] == true);
         let allow_small = !guest_turn && !routine && (task || navigation::short_history(&history));
-        let flash = llm::is_deepseek_flash(&profile.model.model);
-        let reasoning_chars = if flash {
+        // Prior messages have no model tag. In a mixed thread preserve tool calls
+        // and results, but only replay private reasoning within the current turn.
+        let replay_reasoning = navigation_endpoint.is_none() && llm::is_deepseek_flash(&profile.model.model);
+        let reasoning_chars = if replay_reasoning {
             history.iter().filter_map(|m| m.reasoning.as_ref()).map(String::len).sum()
         } else {
             0
@@ -1802,7 +1815,7 @@ impl RustAgentRuntime {
                 if !matches!(m.role.as_str(), "user" | "assistant" | "tool") {
                     continue;
                 }
-                let mut row = stored_to_api_message(m, flash);
+                let mut row = stored_to_api_message(m, replay_reasoning);
                 if m.role == "user" && m.api_content.is_some() {
                     if let Some(original) = m.content.as_deref() {
                         memory_context::project_user(&mut row["content"], original, &built.live, removed);
@@ -1979,7 +1992,9 @@ impl RustAgentRuntime {
             }
             let h_delta = handle.clone();
             let tracker_step = usage_tracker.clone();
-            let model_step = profile.model.model.clone();
+            let endpoint = navigation_endpoint.as_ref().filter(|_| browsing).unwrap_or(&profile.model);
+            let flash = llm::is_deepseek_flash(&endpoint.model);
+            let model_step = endpoint.model.clone();
 
             let dump_dir = profile.profile_dir.join("sessions");
             let can_fold_steer = _step + 1 < profile.model.max_turns;
@@ -2012,7 +2027,7 @@ impl RustAgentRuntime {
                 .search.as_mut().and_then(sources::Search::next_hint);
             let resp = match chat_with_resilience_interruptible(
                 &self.http,
-                &profile.model,
+                endpoint,
                 &messages,
                 &toolset.direct_schemas,
                 &toolset.expanded_schemas,
