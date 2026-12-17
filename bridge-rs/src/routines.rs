@@ -537,10 +537,9 @@ pub fn cron_matches(expr: &str, at: &NaiveDateTime) -> Option<bool> {
     Some(minute && hour && month && days)
 }
 
-/// Whether two recurring clocks share a day and a time within an hour. Use the
-/// scheduler's field semantics (lists, ranges, weekdays, Sunday 0/7). Compare
-/// dates separately so a sparse clock never costs a year's worth of minutes.
-pub(crate) fn cron_overlap(a: &str, b: &str, from: chrono::NaiveDate, through: chrono::NaiveDate) -> bool {
+/// Compare local dates separately from times, including adjacent dates across midnight.
+/// Only two daily briefs can share the entire morning window.
+pub(crate) fn cron_overlap(a: &str, b: &str, from: chrono::NaiveDate, through: chrono::NaiveDate, briefs: bool) -> bool {
     let clock = |expr: &str| {
         let f: Vec<_> = expr.split_whitespace().collect();
         if f.len() != 5 {
@@ -556,9 +555,25 @@ pub(crate) fn cron_overlap(a: &str, b: &str, from: chrono::NaiveDate, through: c
         let i = right.partition_point(|n| n + 60 < *m);
         right.get(i).is_some_and(|n| *n <= m + 60)
     });
-    close && from.iter_days().take(366).take_while(|d| *d <= through).any(|d| {
-        let midnight = d.and_time(chrono::NaiveTime::MIN);
-        cron_matches(&days, &midnight) == Some(true) && cron_matches(&other, &midnight) == Some(true)
+    let morning = |times: &[u32], days: &str| {
+        days == "0 0 * * *" && times.len() == 1 && (6..=10).contains(&(times[0] / 60))
+    };
+    if briefs && morning(&left, &days) && morning(&right, &other) {
+        return from <= through;
+    }
+    let overnight = |late: &[u32], early: &[u32]| {
+        late.last().zip(early.first()).is_some_and(|(a, b)| 1440 + b <= a + 60)
+    };
+    let (forward, backward) = (overnight(&left, &right), overnight(&right, &left));
+    if !close && !forward && !backward {
+        return false;
+    }
+    let on = |days: &str, date: chrono::NaiveDate| cron_matches(days, &date.and_time(chrono::NaiveTime::MIN)) == Some(true);
+    from.iter_days().take(366).take_while(|d| *d <= through).any(|d| {
+        (close && on(&days, d) && on(&other, d))
+            || d.succ_opt().filter(|next| *next <= through).is_some_and(|next| {
+                (forward && on(&days, d) && on(&other, next)) || (backward && on(&other, d) && on(&days, next))
+            })
     })
 }
 

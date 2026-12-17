@@ -18,6 +18,11 @@ fn terms(text: &str) -> BTreeSet<String> {
         "tous",
         "every",
         "daily",
+        "quotidien",
+        "quotidienne",
+        "matinal",
+        "matinale",
+        "journee",
         "weekly",
         "creer",
         "create",
@@ -38,13 +43,17 @@ fn terms(text: &str) -> BTreeSet<String> {
         "remind",
     ];
     let mut words = BTreeSet::new();
-    for word in folded(text).split_whitespace().map(stem) {
+    let text = folded(&crate::tools_knowledge::spaced_punctuation(text))
+        .replace("le temps qu il fera", "brief meteo")
+        .replace("programme du jour", "agenda")
+        .replace("ce qui m attend aujourd hui", "brief");
+    for word in text.split_whitespace().map(stem) {
         if word.len() < 3 || SETUP.contains(&word) || NOT_ABOUT.iter().any(|w| stem(w) == word) {
             continue;
         }
         let term = match word {
             "rdv" | "rendez" | "appointment" | "termin" | "cita" | "planning" => "calendar",
-            "briefing" | "brief" | "point" | "recap" | "resume" | "summary" | "bilan" => "brief",
+            "briefing" | "brief" | "point" | "recap" | "recapitulatif" | "resume" | "summary" | "bilan" => "brief",
             _ => WHAT_WORDS.iter().find(|(_, words)| words.contains(&word)).map_or(word, |(name, _)| name),
         };
         words.insert(term.to_string());
@@ -54,7 +63,7 @@ fn terms(text: &str) -> BTreeSet<String> {
 
 fn brief(words: &BTreeSet<String>) -> bool {
     words.contains("weather") && words.contains("calendar")
-        || words.contains("brief") && (words.len() == 1 || words.contains("weather") || words.contains("calendar"))
+        || words.contains("brief") && words.iter().all(|w| matches!(w.as_str(), "brief" | "weather" | "calendar"))
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -62,11 +71,13 @@ fn same(a: &str, b: &str) -> bool {
         return true;
     }
     let (a, b) = (terms(a), terms(b));
+    if brief(&a) || brief(&b) {
+        return brief(&a) && brief(&b);
+    }
     let common = a.intersection(&b).count();
     let shorter = a.len().min(b.len());
     // A generic action alone ("track", "brief", "price") does not identify a subject.
-    brief(&a) && brief(&b)
-        || common >= 2 && common * 2 >= shorter
+    common >= 2 && common * 2 >= shorter
         || common == 1
             && shorter == 1
             && a.intersection(&b).any(|w| w != "brief" && !WHAT_WORDS.iter().any(|(name, _)| w.as_str() == *name))
@@ -78,14 +89,19 @@ fn overlaps(config: &Config, r: &Routine, schedule: &Schedule, now: f64, until: 
     let end = r.frame.until.into_iter().chain(until).fold(now + 366. * 86400., f64::min);
     let zone = routines::zone(config);
     let date = |at: f64| zone.timestamp_opt(at as i64, 0).single().map(|d| d.date_naive()).unwrap_or_default();
+    // Callers have already established the same kind of work.
+    let briefs = brief(&terms(&r.prompt));
     match (&r.schedule, schedule) {
         (Once { at: a }, Once { at: b }) => (*a - *b).abs() <= 600.,
         (Once { .. }, _) | (_, Once { .. }) => false,
-        (Cron { expr: a }, Cron { expr: b }) => routines::cron_overlap(a, b, date(now), date(end)),
+        (Cron { expr: a }, Cron { expr: b }) => routines::cron_overlap(a, b, date(now), date(end), briefs),
         (Interval { minutes: a }, Interval { minutes: b }) => a.max(b) <= &a.min(b).saturating_mul(2),
         // For a fixed daily interval, compare its actual phase. A check every
         // 24 hours in the evening does not cover the following morning.
         (Interval { minutes }, Cron { expr }) | (Cron { expr }, Interval { minutes }) => {
+            if *minutes == 0 || !matches!(routines::parse(expr, zone), Ok(Cron { .. })) {
+                return false;
+            }
             if *minutes <= 120 {
                 return true;
             }
@@ -97,7 +113,7 @@ fn overlaps(config: &Config, r: &Routine, schedule: &Schedule, now: f64, until: 
             let offset = (t.hour() * 60 + t.minute()) % minutes;
             (offset..1440)
                 .step_by(*minutes as usize)
-                .any(|m| routines::cron_overlap(&format!("{} {} * * *", m % 60, m / 60), expr, date(now), date(end)))
+                .any(|m| routines::cron_overlap(&format!("{} {} * * *", m % 60, m / 60), expr, date(now), date(end), briefs && *minutes == 1440))
         }
     }
 }
@@ -115,29 +131,75 @@ fn routines_of(config: &Config, now: f64) -> std::io::Result<Vec<Routine>> {
     Ok(rows)
 }
 
-fn watching(config: &Config, now: f64, matches: impl Fn(&str) -> bool) -> bool {
+/// Keep the entire object and condition in order, including short model names,
+/// directions, negations and thresholds. Only remove wording used to request the watch.
+/// A price drop or availability alone cannot identify the object.
+fn same_monitor(installed: &str, requested: &str) -> bool {
+    fn words(text: &str) -> Vec<String> {
+        let text = text.replace(['<', '≤'], " less ").replace(['>', '≥'], " greater ");
+        let text = folded(&crate::tools_knowledge::spaced_punctuation(&text));
+        let tickets = text.split_whitespace().any(|w| matches!(w, "billets" | "billet"));
+        text.split_whitespace()
+            .filter_map(|word| match word {
+                "le" | "la" | "les" | "des" | "du" | "de" | "un" | "une" | "a" | "au" | "aux" | "mon" | "mes"
+                | "je" | "te" | "moi" | "quand" | "si" | "sont" | "en" | "surveille" | "surveiller" | "previens"
+                | "watch" | "monitor" | "notify" | "me" | "the" | "when" => None,
+                // Watching concert tickets without another condition means their sale.
+                "vente" if tickets => None,
+                "trie" | "classe" => Some("classer".into()),
+                other => Some(other.into()),
+            })
+            .collect()
+    }
+    let installed = words(installed);
+    if installed != words(requested) {
+        return false;
+    }
+    let identifiers: BTreeSet<_> = installed.iter().map(String::as_str).filter(|word| {
+        !matches!(*word,
+            "nouveau" | "nouveaux" | "nouvelle" | "nouvelles" | "baisse" | "hausse" | "dispo" | "disponible"
+            | "prix" | "price" | "drop" | "drops" | "new" | "available" | "classer" | "less" | "greater"
+            | "d" | "ce" | "cet" | "cette" | "produit" | "article" | "sur" | "this" | "item" | "product"
+        )
+    }).collect();
+    identifiers.len() >= 2
+}
+
+fn watching(config: &Config, now: f64, prompt: &str, every: Option<&str>) -> bool {
     let shared = crate::vault::others_facing_agents(config);
     connectors::all(config).into_iter().any(|(agent, c)| {
-        !shared.contains(&agent)
-            && c.watch.is_some_and(|w| {
-                w.until.is_none_or(|t| t > now)
-                    && (matches(&c.description) || matches(&c.name) || w.purchase.is_some_and(|p| matches(&p.what)))
-            })
+        !shared.contains(&agent) && c.watch.is_some_and(|w| {
+            w.until.is_none_or(|t| t > now)
+                && every.is_none_or(|interval| {
+                    // A more frequent check already covers the proposed cadence.
+                    matches!((crate::watchers::parse_every(&w.every), crate::watchers::parse_every(interval)),
+                        (Ok(current), Ok(wanted)) if current <= wanted)
+                })
+                && same_monitor(&c.description, prompt)
+                && w.purchase.is_none_or(|p| folded(prompt).contains(&folded(&p.what)))
+        })
     })
 }
 
 fn triggered(config: &Config, now: f64, matches: impl Fn(&triggers::Trigger) -> bool) -> bool {
     let shared = crate::vault::others_facing_agents(config);
-    triggers::snapshot(config).map_or(true, |s| {
-        s.triggers.iter().any(|t| !shared.contains(&t.agent) && t.ends.is_none_or(|end| end > now) && matches(t))
+    triggers::snapshot(config).is_ok_and(|s| {
+        s.triggers.iter().any(|t| t.enabled && !shared.contains(&t.agent) && t.ends.is_none_or(|end| end > now) && matches(t))
     })
 }
 
-/// Every use counts, even when the first one (weather, calendar…) gives the
-/// offer another family, or a page read removed the routine's automatic grant.
+/// Does any action on this offer already exist? Read the relevant local registries
+/// afresh for personal agents only, without a model, secrets or writes. Compare
+/// routine/reminder instructions and clocks (daily briefs share a morning), watcher
+/// descriptions, conditions and cadence, enabled trigger instructions and mail
+/// filters, reply watches by account, connector registrations by description, and
+/// active tasks by exact prompt on the same agent. Labels and topics are not evidence.
+/// An unreadable registry or invalid schedule gives no match for that action. A
+/// separate confirmed match still counts. Pending offers, tips and plans are ignored:
+/// callers must check their own proposal history separately.
 pub fn already_has(config: &Config, offer: &Offer, now: f64) -> bool {
     let routine = |schedule: &Schedule, words: &str, until| {
-        routines_of(config, now).map_or(true, |rows| {
+        routines_of(config, now).is_ok_and(|rows| {
             rows.iter().any(|r| same(&r.prompt, words) && overlaps(config, r, schedule, now, until))
         })
     };
@@ -151,23 +213,28 @@ pub fn already_has(config: &Config, offer: &Offer, now: f64) -> bool {
     {
         return true;
     }
-    let matches = |s: &str| same(s, &offer.prompt) || same(s, &offer.about) || same(s, &offer.label);
     for u in &offer.uses {
         let tool = u.get("tool").and_then(|v| v.as_str()).unwrap_or_default();
         let duplicate = if let Some(r) = u.get("routine") {
             let zone = crate::dates::load(config).zone();
-            let Ok(schedule) = routines::parse(r["schedule"].as_str().unwrap_or_default(), zone) else { return true };
+            let Ok(schedule) = routines::parse(r["schedule"].as_str().unwrap_or_default(), zone) else { continue };
             let words = r["prompt"].as_str().filter(|s| !s.is_empty()).unwrap_or(&offer.prompt);
             routine(&schedule, words, offer.routine.as_ref().and_then(|a| a.until))
-        } else if u.get("watcher").is_some() {
-            watching(config, now, matches)
+        } else if let Some(w) = u.get("watcher") {
+            w["every"].as_str().is_some_and(|every| watching(config, now, &offer.prompt, Some(every)))
         } else if tool == connectors::REGISTER {
             connectors::all(config).into_iter().any(|(agent, c)| {
-                (matches(&c.name) || matches(&c.description)) && crate::agent_proactive::has_setting(config, &agent)
+                c.watch.is_none() && same_monitor(&c.description, &offer.prompt)
+                    && crate::agent_proactive::has_setting(config, &agent)
             })
         } else if tool == triggers::TOOL_NAME {
             triggered(config, now, |t| {
-                matches(&t.prompt) || t.mail.as_ref().is_some_and(|m| matches(&m.words) || matches(&m.from))
+                same_monitor(&t.prompt, &offer.prompt) && t.mail.as_ref().is_none_or(|m| {
+                    let prompt = offer.prompt.to_lowercase();
+                    let filters = [&m.from, &m.words];
+                    filters.iter().flat_map(|f| f.split(',')).all(|v| prompt.contains(&v.trim().to_lowercase()))
+                        && (m.account.is_empty() || offer.uses.iter().any(|u| u["mailbox"].as_str() == Some(&m.account)))
+                })
             })
         } else if u.get("task").is_some() || tool == crate::jobs::START_TASK {
             crate::jobs::same_task(config, &offer.agent, &offer.prompt).is_some()
@@ -212,7 +279,7 @@ fn requested_clock(text: &str) -> Option<Schedule> {
 /// Another watcher or routine on this place is no reason to skip it.
 pub(crate) fn known_request(config: &Config, id: &str, text: &str, now: f64) -> bool {
     match id {
-        "routine" => routines_of(config, now).map_or(true, |rows| {
+        "routine" => routines_of(config, now).is_ok_and(|rows| {
             let clock = requested_clock(text);
             rows.iter().any(|r| {
                 !matches!(r.schedule, Schedule::Once { .. })
@@ -220,7 +287,8 @@ pub(crate) fn known_request(config: &Config, id: &str, text: &str, now: f64) -> 
                     && clock.as_ref().is_none_or(|c| overlaps(config, r, c, now, None))
             })
         }),
-        "watchers" => watching(config, now, |s| same(s, text)) || triggered(config, now, |t| same(&t.prompt, text)),
+        "watchers" => watching(config, now, text, None)
+            || triggered(config, now, |t| t.mail.is_none() && same_monitor(&t.prompt, text)),
         _ => false,
     }
 }
@@ -228,7 +296,7 @@ pub(crate) fn known_request(config: &Config, id: &str, text: &str, now: f64) -> 
 /// Fixed suggestions can also become obsolete while queued or displayed.
 pub(crate) fn known_tip(config: &Config, id: &str, service: Option<&str>, now: f64) -> bool {
     match id {
-        "morning_brief" | "podcast" => routines_of(config, now).map_or(true, |rows| {
+        "morning_brief" | "podcast" => routines_of(config, now).is_ok_and(|rows| {
             rows.iter().any(|r| {
                 let words = terms(&r.prompt);
                 let expr = match id {
@@ -253,7 +321,7 @@ pub(crate) fn known_tip(config: &Config, id: &str, service: Option<&str>, now: f
 /// Plans also schedule work without passing through offer_act. Keep the
 /// remaining moments and senders when only part of a plan already exists.
 pub(crate) fn remaining(config: &Config, plan: &mut crate::plans::Plan, now: f64) -> bool {
-    let Ok(rows) = routines_of(config, now) else { return false };
+    let rows = routines_of(config, now).unwrap_or_default();
     let covered = |words: &str, schedule: Schedule| {
         rows.iter().any(|r| same(&r.prompt, words) && overlaps(config, r, &schedule, now, None))
     };

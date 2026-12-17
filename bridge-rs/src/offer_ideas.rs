@@ -27,7 +27,7 @@
 //!   them as it counts the basic kinds (`learn_key`): two « Non merci » in a row, or 5 offers and under 20 % yes, quiet
 //!   30 days; the learning line reaches the tool's description and the passes.
 //! - **The day's passes** (§3b.2 n° 3): every `tick_seconds` (15 min) a free pre-filter (`due`), no model: something new
-//!   since the agent's last pass (3 messages of its person in its own conversations, or a new date on the
+//!   since the agent's last pass (3 messages of its person, one on a new day, or a new date on the
 //!   calendar or in the Carnet), 2 h since its last pass and 4 passes at most today, conversations quiet for 20 min with no turn
 //!   running, none of its offers waiting and the day's caps not reached, and the place's budget of the day not spent.
 //!   Then ONE call to the small model of the Carnet's pass (`[notebook] model`, at the agent's own provider; the local
@@ -986,7 +986,8 @@ pub fn capabilities(have: &Have) -> Vec<String> {
 
 /// The smart rules of `offer_act` (§3b.2 n° 1): in its description, never in the personality.
 pub const SMART_RULE: &str = "Your person set your « Initiative » to smart: you may offer ANY next step you can really \
-do here with your tools, not only the kinds above. When a clear next step would help them with something to come in \
+do here with your tools, only in reply to your person's own words. Never ask in plain text if the card is refused. \
+When a clear next step would help them with something to come in \
 their own life and you can really do it, offer it at the end of your reply with the free form: label (the question, \
 short, in their language), prompt (exactly what you'll do at their yes, plain text: shown to them under « i »), topic \
 (1 to 3 words), uses (what you'll do it with: each item one of {\"tool\": <one of your tools>}, {\"connector\": <id>}, \
@@ -1321,6 +1322,8 @@ pub fn spend_of(state: &PassState, month: &str) -> Spend {
 pub struct Look {
     /// The person's new messages in its own conversations since its last pass.
     pub new_messages: usize,
+    /// A new local day since the first look, with no pass yet today.
+    pub first_of_day: bool,
     /// Independent calendar or notebook changes only. Never a work report.
     pub events: usize,
     /// Seconds since its last pass (f64::INFINITY: none yet).
@@ -1338,7 +1341,10 @@ pub struct Look {
 
 /// Why no pass now (None: one is due). A quiet day has no new messages and no event: no pass.
 pub fn due(look: &Look, s: &Settings) -> Option<&'static str> {
-    if look.new_messages < s.min_messages && look.events == 0 {
+    // Give light writers one chance each day, independently of any routine delivery.
+    // Keep an explicitly higher message threshold and all the usual quiet time and spending limits.
+    let catch_up = look.first_of_day && look.new_messages > 0 && s.min_messages <= Settings::default().min_messages;
+    if !catch_up && look.new_messages < s.min_messages && look.events == 0 {
         return Some("nothing new");
     }
     if look.passes_today >= s.passes_per_day {
@@ -1724,6 +1730,7 @@ async fn gather(state: &AppState, config: &Config, agent: &AgentConfig, now: f64
     let passes_today = kept.passes.iter().filter(|p| today_of(zone, **p) == today).count();
     let look = Look {
         new_messages: new,
+        first_of_day: passes_today == 0 && today_of(zone, kept.started) < today,
         events,
         since_pass: if kept.last_pass > 0.0 { now - kept.last_pass } else { f64::INFINITY },
         passes_today,

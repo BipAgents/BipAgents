@@ -1309,7 +1309,7 @@ last error: {}) and keeps trying, less often. Find out why with your tools: if a
 for it again with ask_secret; if the site changed, fix its program and call connector_update (one that uses a password \
 of theirs is approved again on its card). Change nothing any other way, never remove nor switch it off (your person decides that), never \
 a site that forbids automatic checks. Then tell your person, \
-in their language, in one or two short plain sentences, what you found and what you did or propose. Never write the \
+in their language, in one or two short plain sentences, what you found and what you did. Do not offer more work. Never write the \
 error's technical words, file names or tool names.\n-->",
         tk::in_note_line(&conn.name),
         tk::in_note_line(message),
@@ -1521,6 +1521,7 @@ mod tests {
         let note = change_note(&conn, &watch, None, &sly);
         assert_eq!(note.matches("-->").count(), 1);
         assert!(note.contains("(its first check)"));
+        assert!(repair_note(&conn, 4, "Erreur").contains("Do not offer more work."));
         assert!(broken_note(&conn, 4, "Erreur").contains("failed 4 times in a row"));
         assert_eq!(template("fr", "Colis", "Arrivé au dépôt", false), "Du nouveau pour « Colis » : Arrivé au dépôt");
         assert_eq!(template("en", "Parcel", "", false), "Something new for “Parcel”.");

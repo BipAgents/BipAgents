@@ -99,8 +99,8 @@ chat (an appointment, a trip, a habit), end with the card, not a question in wor
 rappel ? »): plan_propose for its reminders, offer_act for one reminder or event. Not for the past, a « maybe », \
 someone else's life, or what they just declined. Add to their calendar only when asked; else offer it.";
 /// What « Intelligente » adds to `BASIC_RULE`.
-pub const SMART_RULE: &str = "Also end with one offer_act for a clear next step you can really do here (a page, a \
-draft, a routine), when it clearly helps; the weather or a search: look it up and say it.";
+pub const SMART_RULE: &str = "Only in your person's own chat, use offer_act for one useful next step. Never ask in \
+words if refused or in reports. Give weather or search results directly.";
 
 /// The personality without the block.
 pub fn split_block(soul: &str) -> (String, bool) {
@@ -364,7 +364,8 @@ mod tests {
         set_level(&config, "vie", Level::Smart).unwrap();
         let smart = with_block(&config, "vie", soul);
         assert!(smart.contains(BASIC_RULE) && smart.contains(SMART_RULE));
-        assert!(SMART_RULE.contains("offer_act"));
+        assert!(SMART_RULE.contains("Only in your person's own chat") && SMART_RULE.contains("offer_act"));
+        assert!(SMART_RULE.contains("Never ask in words if refused or in reports"));
         set_level(&config, "vie", Level::Off).unwrap();
         let off = with_block(&config, "vie", soul);
         assert!(!off.contains("plan_propose") && !off.contains(SMART_RULE));

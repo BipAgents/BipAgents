@@ -1,9 +1,13 @@
 """One fake week, one place. Move yesterday's counters back, keeping cursors and learning."""
 import json
+import time
+
+import pytest
+
 from bbkit.common import AUTH
 from test_offers import offer_cards
 from test_plans import answer
-from test_smart_offers import add, look, smart_place, talk
+from test_smart_offers import add, look, passes, smart_place, talk
 
 
 def next_day(bridge):
@@ -16,12 +20,16 @@ def next_day(bridge):
             for row in data.get(key, []):
                 row["at"] -= 86400
         for agent in data.get("agents", {}).values():
+            agent["started"] -= 86400
+            # 1.3 stored the time of each delivered report. New bridges ignore this legacy field.
+            agent["events"] = [time.time() - 1800]
             agent["last_pass"] = max(0, agent.get("last_pass", 0) - 86400)
             agent["passes"] = [t - 86400 for t in agent.get("passes", [])]
         path.write_text(json.dumps(data))
 
 
-def test_a_week_with_a_morning_routine(bridges, fakes):
+@pytest.mark.parametrize("light", [False, True], ids=["normal", "one-message-a-day"])
+def test_a_week_with_a_morning_routine(bridges, fakes, light):
     bridge = smart_place(bridges, fakes)
     body = {"name": "Point du matin", "schedule": "every day at 08:00",
             "prompt": "Météo à Bordeaux Lac, mes rendez-vous et la semaine."}
@@ -40,7 +48,7 @@ def test_a_week_with_a_morning_routine(bridges, fakes):
         ("On part en voyage, je pense aux bagages", 3, "bagages", {"tool": "create_page"}),
     ]:
         next_day(bridge)
-        rows.extend(talk(count, words=words))
+        rows.extend(talk(1 if light else count, words=words))
         rows.append({"role": "assistant", "content": "Point du matin : météo à Bordeaux Lac et agenda."})
         add(fakes, "s1", rows)
         fakes.model.idea_lines = [] if not topic else [
@@ -52,11 +60,13 @@ def test_a_week_with_a_morning_routine(bridges, fakes):
             [card] = offer_cards(bridge)
             assert card["bip_offer"]["about"] == topic
             assert answer(bridge, card, "deny").is_success
-    assert results == ["placed", "nothing new", "placed", "refused", "placed", "nothing", "placed"], results
+    print(f"week: light={light}, offers={results.count('placed')}, analyses={len(passes(fakes))}, {results}")
+    assert len(passes(fakes)) == 7
+    assert results == ["placed", "nothing", "placed", "refused", "placed", "nothing", "placed"], results
 
 
 def test_work_alone_never_starts_a_pass_and_a_duplicate_leaves_the_next_idea(bridges, fakes):
-    from test_smart_offers import page_offer, passes
+    from test_smart_offers import page_offer
 
     bridge = smart_place(bridges, fakes)
     body = {"name": "Point du matin", "schedule": "every day at 08:00", "prompt": "Météo et agenda du jour"}
@@ -68,6 +78,7 @@ def test_work_alone_never_starts_a_pass_and_a_duplicate_leaves_the_next_idea(bri
         {"role": "user", "content": "Tâche cachée\n<!--bip:task-rules\nRules\n-->"},
         {"role": "user", "content": "⚡ Suivi caché\n<!--bip:trigger\nEvent\n-->"},
     ]
+    next_day(bridge)
     add(fakes, "s1", work)
     [run] = look(bridge)
     assert run["reason"] == "nothing new" and passes(fakes) == []

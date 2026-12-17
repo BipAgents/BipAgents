@@ -306,13 +306,18 @@ fn the_learning_line_reaches_the_offer_description_and_the_passes() {
 }
 
 fn busy() -> Look {
-    Look { new_messages: 3, events: 0, since_pass: f64::INFINITY, passes_today: 0, quiet_for: 3600.0, running: false, held: false, budget: true }
+    Look { first_of_day: false, new_messages: 3, events: 0, since_pass: f64::INFINITY, passes_today: 0, quiet_for: 3600.0, running: false, held: false, budget: true }
 }
 
 #[test]
 fn a_pass_needs_new_words_or_an_independent_calendar_or_notebook_change() {
     let s = Settings::default();
     assert_eq!(due(&busy(), &s), None);
+    let light = Look { first_of_day: true, new_messages: 1, ..busy() };
+    assert_eq!(due(&light, &s), None);
+    assert_eq!(due(&Look { new_messages: 0, ..light.clone() }, &s), Some("nothing new"));
+    assert_eq!(due(&Look { budget: false, ..light.clone() }, &s), Some("budget of the day"));
+    assert_eq!(due(&light, &Settings { min_messages: 5, ..s.clone() }), Some("nothing new"));
     assert_eq!(due(&Look { new_messages: 2, ..busy() }, &s), Some("nothing new"));
     assert_eq!(due(&Look { new_messages: 0, events: 1, ..busy() }, &s), None, "a calendar change alone");
     assert_eq!(due(&Look { new_messages: 0, ..busy() }, &s), Some("nothing new"));
@@ -334,7 +339,7 @@ fn passes_in(day: &[(u32, usize, bool)]) -> usize {
                 last_message = *at as f64 * 60.0;
             }
         }
-        let look = Look { new_messages: new, events, since_pass: t - last_pass, passes_today: passes, quiet_for: t - last_message,
+        let look = Look { first_of_day: passes == 0, new_messages: new, events, since_pass: t - last_pass, passes_today: passes, quiet_for: t - last_message,
                           running: false, held: false, budget: true };
         if due(&look, &s).is_none() {
             (passes, last_pass, new, events) = (passes + 1, t, 0, 0);
@@ -344,10 +349,12 @@ fn passes_in(day: &[(u32, usize, bool)]) -> usize {
 }
 
 #[test]
-fn a_quiet_day_makes_at_most_one_pass_a_busy_day_at_most_four() {
+fn light_writers_get_one_pass_before_any_independent_events_and_busy_days_at_most_four() {
     assert_eq!(passes_in(&[]), 0, "nothing: no pass");
-    assert_eq!(passes_in(&[(9 * 60, 1, false), (18 * 60, 1, false)]), 0, "two messages: no pass");
-    assert_eq!(passes_in(&[(9 * 60, 1, false), (11 * 60, 0, true)]), 1, "an appointment coming: one");
+    assert_eq!(passes_in(&[(9 * 60, 1, false), (18 * 60, 1, false)]), 1, "two messages on a new day: one pass");
+    assert_eq!(passes_in(&[(9 * 60, 1, false)]), 1, "one message on a new day");
+    assert_eq!(passes_in(&[(9 * 60, 1, false), (9 * 60 + 15, 0, true)]), 1, "appointment before the first pass");
+    assert_eq!(passes_in(&[(9 * 60, 1, false), (11 * 60, 0, true)]), 2, "a later appointment is independent");
     // a normal day: a dozen messages in two moments, an event
     let normal = [(8 * 60, 6, false), (8 * 60 + 5, 0, true), (19 * 60, 6, false)];
     assert_eq!(passes_in(&normal), 2);
@@ -1068,9 +1075,168 @@ fn setup_after_a_card_was_placed_hides_it_and_stops_a_stale_yes() {
     let mut offer = offer_of(&check(&vie(), &semi(&day(30)), "fr", PARIS, at).unwrap(), "vie", at);
     offers::keep_made(&config, &mut offer, None, at).unwrap();
     assert_eq!(offers::pending_items(&config, None).len(), 1);
+    assert!(!offers::already_has(&config, &offer, at), "a pending card is not installed work");
     crate::routines::create(&config, "vie", "Autre titre", "every sunday at 19:30",
         "Fais le point de la semaine d'entraînement.", None, crate::routines::Maker::Agent).unwrap();
     assert!(offers::pending_items(&config, None).is_empty());
     assert!(offers::answer(&config, "vie", &offer.id, true, at).is_none());
+    assert!(offers::answer(&config, "vie", &offer.id, false, at).is_none());
     assert_eq!(offers::expire(&config, at).len(), 1);
+    let store = offers::load(&config);
+    assert!(store.offers.is_empty() && store.answers.is_empty() && store.topics.is_empty());
+}
+
+#[test]
+fn daily_morning_briefs_share_a_window_but_work_mail_and_weekly_reviews_do_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(dir.path());
+    let at = now();
+    crate::routines::create(&config, "coach", "Point du matin", "every day at 08:00",
+        "Météo à Bordeaux Lac, mes rendez-vous et la semaine.", None, crate::routines::Maker::Agent).unwrap();
+    let covered = |schedule: &str, prompt: &str| {
+        let offer = offers::Offer {
+            agent: "vie".into(),
+            uses: vec![json!({"routine": {"schedule": schedule, "prompt": prompt}})],
+            ..Default::default()
+        };
+        offers::already_has(&config, &offer, at)
+    };
+    for text in [
+        "Mon point quotidien", "Un récapitulatif chaque matin de ma journée", "Mon récapitulatif matinal",
+        "Le temps qu'il fera et mon programme du jour", "Ce qui m'attend aujourd'hui", "Brief météo et agenda",
+        "Le temps qu’il fera…", "Ce qui m’attend aujourd’hui", "Récapitulatif",
+    ] {
+        assert!(covered("every day at 06:30", text), "{text}");
+        assert!(covered("every day at 08:30", text), "{text}");
+        assert!(!covered("every day at 18:30", text), "{text}");
+        assert!(!covered("every sunday at 06:30", text), "{text}");
+    }
+    assert!(!covered("every day at 08:30", "Point boulot : mes mails et mon agenda pro"));
+    assert!(!covered("every day at 06:30", "Temps de trajet pour aller au travail"));
+    assert!(!covered("not a clock", "Mon point quotidien"));
+}
+
+#[test]
+fn adjacent_weekdays_overlap_across_midnight_only_in_order() {
+    let monday = chrono::NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+    let overlaps = |a, b| crate::routines::cron_overlap(a, b, monday, monday.succ_opt().unwrap(), false);
+    assert!(overlaps("45 23 * * MON", "15 0 * * TUE"));
+    assert!(overlaps("15 0 * * TUE", "45 23 * * MON"));
+    assert!(!overlaps("45 23 * * MON", "15 0 * * MON"));
+    assert!(!overlaps("45 23 * * MON", "50 0 * * TUE"));
+}
+
+fn distinct_monitors(installed: &str, topic: &str, prompt: &str) {
+    use crate::{connectors, triggers};
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(dir.path());
+    let at = now();
+    let connector = connectors::Connector {
+        id: "c1".into(), name: topic.into(), description: installed.into(), enabled: true,
+        status: connectors::APPROVED.into(), ..Default::default()
+    };
+    let watch = connectors::Connector {
+        id: "c2".into(), watch: Some(connectors::Watch { every: "1h".into(), ..Default::default() }),
+        ..connector.clone()
+    };
+    connectors::change(&config, |s| { s.agents.insert("coach".into(), vec![connector, watch]); }).unwrap();
+    triggers::change(&config, |s| s.triggers.push(triggers::Trigger {
+        id: "t1".into(), agent: "coach".into(), enabled: true, prompt: installed.into(), ..Default::default()
+    }));
+    for item in [json!({"watcher":{"every":"1h"}}), json!({"tool":triggers::TOOL_NAME}), json!({"tool":connectors::REGISTER})] {
+        let mut offer = offers::Offer {
+            agent: "vie".into(), prompt: prompt.into(), about: topic.into(),
+            label: "Je te préviens si le prix baisse ?".into(), uses: vec![item.clone()], ..Default::default()
+        };
+        assert!(!offers::already_has(&config, &offer, at), "{item}: {prompt}");
+        offer.prompt = installed.into();
+        assert!(offers::already_has(&config, &offer, at), "{item}: {installed}");
+    }
+}
+
+#[test]
+fn paris_alone_is_not_a_concert_watch() {
+    distinct_monitors("Concerts à Paris", "Paris", "Paris");
+}
+
+#[test]
+fn bordeaux_alone_is_not_an_apartment_watch() {
+    distinct_monitors("Annonces d'appartements à Bordeaux", "Bordeaux", "Bordeaux");
+}
+
+#[test]
+fn a_shared_price_drop_question_does_not_identify_the_product() {
+    distinct_monitors("Prix du vélo Decathlon, préviens-moi si le prix baisse", "Vélo",
+        "Prix du vélo Trek, préviens-moi si le prix baisse");
+}
+
+#[test]
+fn a_shared_city_and_price_do_not_identify_a_route() {
+    distinct_monitors("Prix des trains Paris Lyon", "Paris", "Prix des vols Paris Lisbonne");
+}
+
+#[test]
+fn new_episodes_can_be_about_different_shows() {
+    distinct_monitors("Nouveaux épisodes du podcast X", "Épisodes", "Nouveaux épisodes de la série Y");
+}
+
+#[test]
+fn monitoring_needs_the_same_condition_and_enough_checks() {
+    use crate::{connectors, triggers};
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(dir.path());
+    let at = now();
+    let prompt = "Vélo Decathlon si le prix baisse sous 500 euros";
+    let c = connectors::Connector {
+        id: "c1".into(), description: prompt.into(), enabled: true, status: connectors::APPROVED.into(),
+        watch: Some(connectors::Watch { every: "1h".into(), ..Default::default() }), ..Default::default()
+    };
+    connectors::change(&config, |s| { s.agents.insert("coach".into(), vec![c]); }).unwrap();
+    let covered = |words: &str, every: &str| {
+        let offer = offers::Offer {
+            agent: "vie".into(), prompt: words.into(), uses: vec![json!({"watcher":{"every":every}})], ..Default::default()
+        };
+        offers::already_has(&config, &offer, at)
+    };
+    assert!(covered(prompt, "60m"));
+    assert!(!covered(prompt, "15m"));
+    assert!(!covered(prompt, "bad"));
+    assert!(!covered(&prompt.replace("500", "450"), "1h"));
+    assert!(!covered(&prompt.replace("sous", "au-dessus de"), "1h"));
+    assert!(!covered(&prompt.replace("baisse", "monte"), "1h"));
+    let offer = offers::Offer {
+        agent: "vie".into(), prompt: "Trie les factures du garage".into(),
+        uses: vec![json!({"tool":triggers::TOOL_NAME})], ..Default::default()
+    };
+    triggers::change(&config, |s| s.triggers.push(triggers::Trigger {
+        id: "t1".into(), agent: "coach".into(), enabled: false, prompt: offer.prompt.clone(), ..Default::default()
+    }));
+    assert!(!offers::already_has(&config, &offer, at));
+    triggers::change(&config, |s| {
+        s.triggers[0].enabled = true;
+        s.triggers[0].mail = Some(triggers::MailFilter { from: "shop.example".into(), ..Default::default() });
+    });
+    assert!(!offers::already_has(&config, &offer, at));
+}
+
+#[test]
+fn unreadable_registries_and_invalid_schedules_do_not_suppress_other_ideas() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(dir.path());
+    let at = now();
+    for file in ["routines.json", "triggers.json"] {
+        std::fs::write(dir.path().join(file), "{").unwrap();
+    }
+    let mut offer = offers::Offer {
+        agent: "vie".into(), prompt: "Trie les factures du garage".into(),
+        uses: vec![json!({"routine":{"schedule":"every day at 08:00"}}), json!({"tool":crate::triggers::TOOL_NAME})],
+        ..Default::default()
+    };
+    assert!(!offers::already_has(&config, &offer, at));
+    std::fs::remove_file(dir.path().join("triggers.json")).unwrap();
+    crate::triggers::change(&config, |s| s.triggers.push(crate::triggers::Trigger {
+        id: "t1".into(), agent: "coach".into(), enabled: true, prompt: offer.prompt.clone(), ..Default::default()
+    }));
+    offer.uses[0] = json!({"routine":{"schedule":"invalid"}});
+    assert!(offers::already_has(&config, &offer, at));
 }

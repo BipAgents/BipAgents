@@ -2521,7 +2521,8 @@ async fn mcp_call(
             return Ok(answer(tool_text(TASK_PROPOSES_NOTHING, false)));
         }
         let work = match turn_run.as_deref() {
-            Some(run) => !persons_own_call(&state, &agent.name, &name, Some(run))
+            Some(run) => !(state.hub.proposal_turn(&agent.name, run)
+                && matches!(crate::shared_pages::who(&state, &agent.name, &name), crate::shared_pages::Who::Owner))
                 && !(name == crate::plans::TOOL_NAME && crate::plans::offers::from_offer(&agent.name, run)
                     && crate::plans::sources::granted(&config, &agent.name, py::time_time())),
             None => {

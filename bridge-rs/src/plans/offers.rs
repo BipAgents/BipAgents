@@ -2401,7 +2401,7 @@ pub fn withdraw_plan(config: &Config, plan: &str) -> Vec<Offer> {
 /// The answer kept: the offer taken out (None: no such offer of `agent` waiting, or the store could not be saved),
 /// counted for its kind.
 pub fn answer(config: &Config, agent: &str, id: &str, yes: bool, now: f64) -> Option<Offer> {
-    if yes && load(config).offers.iter().any(|o| o.agent == agent && o.id == id && already_has(config, o, now)) {
+    if load(config).offers.iter().any(|o| o.agent == agent && o.id == id && already_has(config, o, now)) {
         return None;
     }
     try_change(config, |s| {
@@ -2456,14 +2456,18 @@ fn gone_now(config: &Config, offer: &Offer, now: f64) -> bool {
 /// The offers past their time taken out, counted as expired (a 1.1 route or search still waiting too: `gone_now`).
 pub fn expire(config: &Config, now: f64) -> Vec<Offer> {
     // Check other stores before taking the offers lock.
-    let expired: Vec<_> = load(config).offers.into_iter().filter(|o| gone_now(config, o, now)).map(|o| o.id).collect();
+    // A superseded card is withdrawn without teaching the agent a refusal, even if its time also ran out.
+    let expired: std::collections::HashMap<_, _> = load(config).offers.into_iter().filter_map(|o| {
+        let covered = already_has(config, &o, now);
+        (covered || o.expires <= now || INFORMED.contains(&o.kind.as_str())).then_some((o.id, covered))
+    }).collect();
     if expired.is_empty() {
         return Vec::new();
     }
     try_change(config, |s| {
-        let (gone, kept): (Vec<Offer>, Vec<Offer>) = std::mem::take(&mut s.offers).into_iter().partition(|o| expired.contains(&o.id));
+        let (gone, kept): (Vec<Offer>, Vec<Offer>) = std::mem::take(&mut s.offers).into_iter().partition(|o| expired.contains_key(&o.id));
         s.offers = kept;
-        for o in &gone {
+        for o in gone.iter().filter(|o| !expired[&o.id]) {
             record(s, &o.agent, &learn_key(o), subject_of(o), EXPIRED, now);
             if let Some(theme) = theme_of(o) {
                 record(s, &o.agent, theme, subject_of(o), EXPIRED, now);

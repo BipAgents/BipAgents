@@ -801,6 +801,8 @@ pub struct SubscriptionState {
     pub rescued: bool,
     /// The group discussion whose hidden conversation runs this (rooms.rs): its approvals open the room.
     pub room_id: Option<String>,
+    /// A direct answer to the person's room message, excluding relays and wrap-ups.
+    room_reply: bool,
     /// The phone the person's message came from (« ios », « android »: threads/send.rs), when it said: where a
     /// reminder asked in this turn goes (reminders.rs `phone_for`).
     pub phone: Option<String>,
@@ -947,6 +949,7 @@ impl Default for SubscriptionState {
             bridge_calls: Vec::new(),
             rescued: false,
             room_id: None,
+            room_reply: false,
             phone: None,
             used_browser: false,
             read_page: false,
@@ -1311,9 +1314,15 @@ impl RunHub {
     /// The run is a turn of a group discussion (rooms.rs): its approvals carry `room_id`, in the push and in
     /// `/v1/approvals`, so tapping them opens the room. Also marks what it already waits for.
     pub fn set_room(&self, agent: &str, run_id: &str, room_id: &str) {
+        self.set_room_turn(agent, run_id, room_id, false);
+    }
+
+    pub(crate) fn set_room_turn(&self, agent: &str, run_id: &str, room_id: &str, direct: bool) {
         let mut inner = lock(&self.inner);
         if let Some(sub) = inner.subs.get(&(agent.to_string(), run_id.to_string())) {
-            lock(&sub.state).room_id = Some(room_id.to_string());
+            let mut st = lock(&sub.state);
+            st.room_id = Some(room_id.to_string());
+            st.room_reply = direct;
         }
         for ((a, r, _), item) in inner.pending.iter_mut() {
             if a == agent && r == run_id {
@@ -3812,6 +3821,16 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
     }
 
     pub fn persons_own_turn(&self, agent: &str, run_id: &str) -> bool {
+        self.person_turn(agent, run_id, false)
+    }
+
+    /// The person can also receive an unsolicited card in a direct room reply. This does
+    /// not grant the privileges of a private chat or authorize analysis of the room.
+    pub(crate) fn proposal_turn(&self, agent: &str, run_id: &str) -> bool {
+        self.person_turn(agent, run_id, true)
+    }
+
+    fn person_turn(&self, agent: &str, run_id: &str, allow_room_reply: bool) -> bool {
         let Some(sub) = lock(&self.inner).subs.get(&(agent.to_string(), run_id.to_string())).cloned() else {
             return false;
         };
@@ -3823,7 +3842,7 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
             && !st.unattended
             && !st.background
             && !st.resumed
-            && st.room_id.is_none()
+            && (st.room_id.is_none() || (allow_room_reply && st.room_reply))
             && !st.guest
             && st.rescue_of.is_none()
             && st.loop_rescue.is_none()
@@ -6330,11 +6349,17 @@ mod tests {
         hub.mark_background("vie", "task");
         // another agent asked for this turn (« message_agent »): it runs in their pair's conversation
         assert!(crate::agent_pairs::is_pair_session(&hub.config.as_ref().unwrap().get(), "vie", "api_pair"));
-        lock(&room.state).room_id = Some("r1".into());
+        hub.set_room_turn("vie", &room.run_id, "r1", true);
+        assert!(hub.proposal_turn("vie", "room"));
+        assert!(!hub.persons_own_turn("vie", "room"));
+        hub.set_room_turn("vie", &room.run_id, "r1", false);
+        lock(&run("rescue").state).rescue_of = Some("chat".into());
         lock(&guest.state).guest = true;
         lock(&resumed.state).resumed = true;
         assert!(hub.persons_own_turn("vie", "chat"));
-        for other in ["routine", "task", "pair", "room", "guest", "resumed", "gone"] {
+        assert!(hub.proposal_turn("vie", "chat"));
+        for other in ["routine", "task", "pair", "room", "guest", "resumed", "rescue", "gone"] {
+            assert!(!hub.proposal_turn("vie", other), "{other}");
             assert!(!hub.persons_own_turn("vie", other), "{other}");
         }
         assert!(!hub.persons_own_turn("budget", "chat"), "another agent's run");

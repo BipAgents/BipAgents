@@ -1642,7 +1642,7 @@ impl Rooms {
         if let Some(hub) = &self.hub {
             // approvals and questions nobody follows are pushed (the Boîte); the reply is told here, not by the hub
             hub.watch(&agent, &run_id, Some(&session), false);
-            hub.set_room(&agent.name, &run_id, id);
+            hub.set_room_turn(&agent.name, &run_id, id, turn.hop == 0 && turn.cause != 0 && turn.run_id.is_none());
         }
         let started = turn.started.unwrap_or_else(now);
         // team work: one turn at most `team_turn_tokens` (and what the message's budget has left), its wrap-up's room
