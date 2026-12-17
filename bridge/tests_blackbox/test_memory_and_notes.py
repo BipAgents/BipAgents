@@ -75,6 +75,7 @@ def test_a_memory_in_the_old_language_is_translated_once_and_can_be_put_back(bri
     assert bridge.get("/v1/agents/coach/memory", headers=AUTH).json()["notes"]["entries"] == NOTES_EN
     assert (folder / "memories" / "MEMORY.md.before-translation").read_text() == "\n§\n".join(NOTES_FR)
     [chat] = fakes.model.chats
+    assert "temperature" not in chat["body"]
     assert chat["authorization"] == "Bearer sk-test-key" and "into English" in chat["body"]["messages"][0]["content"]
     assert "memory translated" in bridge.log_path.read_text()
 

@@ -301,3 +301,29 @@ async fn the_routes_answer_as_python() {
     assert_eq!(bad.status, 422);
     assert_eq!(bad.json()["detail"][0]["type"], "string_pattern_mismatch");
 }
+
+#[tokio::test]
+async fn thinking_through_the_limit_is_charged_without_marking_the_mail_as_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = spawn_fake(Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            assert!(body.get("temperature").is_none());
+            assert_eq!(body["max_tokens"], 800);
+            Json(json!({"choices":[{"finish_reason":"length","message":{"content":null}}],
+                        "usage":{"prompt_tokens":250,"completion_tokens":800}}))
+        }),
+    )).await;
+    let (config, agent, _) = setup(dir.path(), &url);
+    let log: Log = Default::default();
+    let scans = Arc::new(Scans::new(Some(opener(&log)), Some(reqwest::Client::new()), None));
+    scans.start(&config, &agent, "a1").unwrap();
+    scans.wait("coach").await;
+    scans.step(&config, &agent, "2026-07-21", "2026-10-21", 2000).unwrap();
+    scans.wait("coach").await;
+    let job = mail_scan::load(&config, "coach").unwrap();
+    assert_eq!(job["state"], "failed");
+    assert_eq!(job["processed"], 0);
+    assert_eq!(job["tokens"]["output"], 800);
+    assert_eq!(job["step"]["tokens"]["input"], 250);
+}

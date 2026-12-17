@@ -196,9 +196,8 @@ pub const CLEARLY_OTHER: usize = 2;
 /// The router model's prompt: the message cut to this, each agent's line to `ROLE_CHARS`.
 pub const ROUTER_MESSAGE_CHARS: usize = 600;
 pub const ROLE_CHARS: usize = 160;
-pub const ROUTER_MAX_TOKENS: i64 = 20;
-/// The small calls to a model that may think anyway (not GLM through EUrouter), at least this many tokens.
-pub const SMALL_THINKING_TOKENS: i64 = 600;
+/// The ID list is short, but hidden reasoning also counts towards the limit.
+pub const ROUTER_MAX_TOKENS: i64 = 600;
 pub const SESSION_TITLE: &str = "BipAgents · discussion";
 pub const ROUTER_INSTRUCTIONS: &str = "You route a message of a group chat to the agents who should answer it. Reply \
 with only the ids of 1 to 3 agents, comma-separated, the most concerned first.";
@@ -1334,46 +1333,25 @@ impl Rooms {
             }
             calls.1 += 1;
         }
-        let mut body = json!({"model": model, "temperature": 0, "max_tokens": max_tokens,
+        let mut body = json!({"model": model, "max_tokens": max_tokens,
                               "messages": [{"role": "system", "content": system},
                                            {"role": "user", "content": user}]});
-        if !crate::agents_admin::keeps_thinking_on(&model, &base) {
-            // a thinking model (DeepSeek, a local server) spent the few tokens thinking and answered nothing, or its
-            // thoughts became the goal (lab, 2026-10-31): asked not to think, as Hermes' patch 0010 does, with room
-            // to answer if it thinks anyway
-            body["chat_template_kwargs"] = json!({"enable_thinking": false, "thinking": false});
-            body["max_tokens"] = json!(max_tokens.max(SMALL_THINKING_TOKENS));
-        }
+        crate::model_route::no_thinking(&base, &mut body);
         crate::model_route::add_to_body(&config.model_provider_order, &base, &mut body);
-        let mut request = self.http.post(format!("{base}/chat/completions")).json(&body).timeout(Duration::from_secs(20));
+        let mut request = self.http.post(format!("{base}/chat/completions")).timeout(Duration::from_secs(20));
         if !key.is_empty() {
             request = request.header("Authorization", format!("Bearer {key}"));
         }
-        let resp = match request.send().await {
+        let (status, data) = match crate::model_route::send_short(request, &body).await {
             Ok(resp) => resp,
             Err(err) => {
                 tracing::info!(error = %crate::hermes::httpx_error_name(&err), "rooms: the router model can't be reached");
                 return None;
             }
         };
-        let status = resp.status().as_u16();
-        let data: Value = resp.json().await.unwrap_or(Value::Null);
         if status >= 400 {
             tracing::info!(status = status, "rooms: the router model refused");
             return None;
-        }
-        let message = data.get("choices").and_then(|c| c.get(0)).and_then(|c| c.get("message"));
-        let mut answer = message.and_then(|m| m.get("content")).and_then(Value::as_str).unwrap_or("").to_string();
-        let router = system == relay::ROUTER_ONE_INSTRUCTIONS || system == ROUTER_INSTRUCTIONS;
-        if answer.trim().is_empty() && router {
-            // a thinking model that spent its tokens thinking: its reasoning's last line may still name someone (the
-            // router only: its answer must be ids; a goal or the conductor's why taken from thoughts was nonsense)
-            answer = message
-                .and_then(|m| m.get("reasoning_content").or_else(|| m.get("reasoning")))
-                .and_then(Value::as_str)
-                .and_then(|r| r.lines().rev().find(|l| !l.trim().is_empty()))
-                .unwrap_or("")
-                .to_string();
         }
         let usage = data.get("usage");
         let n = |k: &str| usage.and_then(|u| u.get(k)).and_then(Value::as_i64).unwrap_or(0);
@@ -1386,7 +1364,13 @@ impl Rooms {
                 r.small_tokens.add(&used);
             });
         }
-        Some(answer)
+        // Never route a message using hidden reasoning after the answer was cut.
+        if crate::model_route::cut_before_answer(&data) {
+            tracing::info!("rooms: token limit reached before the answer");
+            return None;
+        }
+        let answer = data.pointer("/choices/0/message/content").and_then(Value::as_str)?;
+        (!answer.trim().is_empty()).then(|| answer.to_string())
     }
 
     /// The person's message (`POST /v1/threads/room:<id>/messages`, docs/conversations.md §6.7): kept at once (other

@@ -91,11 +91,12 @@ pub(super) struct Failure {
     message: String,
     delay: Option<Duration>,
     pub(super) abandoned: bool,
+    pub(super) mandatory_reasoning: bool,
 }
 
 impl From<String> for Failure {
     fn from(message: String) -> Self {
-        Self { message, delay: None, abandoned: false }
+        Self { message, delay: None, abandoned: false, mandatory_reasoning: false }
     }
 }
 
@@ -105,6 +106,7 @@ impl Failure {
             message: format!("{provider} request failed: operation timed out"),
             delay: Some(Duration::ZERO),
             abandoned: true,
+            mandatory_reasoning: false,
         }
     }
 
@@ -121,6 +123,7 @@ impl Failure {
             message: format!("{provider} request failed: {error}"),
             delay: retry.then_some(Duration::ZERO),
             abandoned: false,
+            mandatory_reasoning: false,
         }
     }
 }
@@ -137,6 +140,7 @@ fn http_failure(provider: &str, status: u16, body: &str, delay: Option<Duration>
         message: format!("{provider} HTTP {status}: {snippet}"),
         delay: (transient(status) && refusal.is_none()).then_some(delay.unwrap_or_default()),
         abandoned: false,
+        mandatory_reasoning: crate::model_route::mandatory_reasoning(status, body),
     }
 }
 
@@ -185,6 +189,7 @@ async fn attempt(request: RequestBuilder, provider: &str, stream: bool) -> Resul
         message: format!("{provider} response read failed: {e}"),
         delay: None,
         abandoned: e.is_timeout(),
+        mandatory_reasoning: false,
     })?;
     let bytes = match first {
         Some(head) if bytes.is_empty() => head,
@@ -250,17 +255,19 @@ pub(super) fn check_stream_error(frame: &Value, before_output: bool) -> Result<(
         message: format!("model stream {kind}: {}", body.chars().take(500).collect::<String>()),
         delay: retry.then_some(Duration::ZERO),
         abandoned: false,
+        mandatory_reasoning: false,
     })
 }
 
 pub(super) struct Call<'a> {
     pub(super) http: &'a reqwest::Client,
     attempts: u32,
+    pub(super) needs_reasoning: bool,
 }
 
 impl<'a> Call<'a> {
     pub(super) fn new(http: &'a reqwest::Client) -> Self {
-        Self { http, attempts: 0 }
+        Self { http, attempts: 0, needs_reasoning: false }
     }
 
     pub(super) fn exhausted(&self) -> bool {

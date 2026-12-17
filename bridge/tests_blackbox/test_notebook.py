@@ -478,6 +478,7 @@ def test_the_nightly_pass_files_what_the_agents_missed_and_counts_its_cost(bridg
     assert (run["reason"], run["turns_seen"], run["turns_kept"], run["model_called"]) == ("filed", 3, 1, True)
     assert (run["tokens_in"], run["tokens_out"], run["eur"], run["applied"], run["model"]) == (3000, 300, 0.00195, 1, "small-eu")  # 0.50 € / 1.50 € a million (defaults)
     chat = fakes.model.chats[-1]
+    assert "temperature" not in chat["body"]
     assert chat["authorization"] == "Bearer sk-nb" and chat["body"]["model"] == "small-eu"
     sent = chat["body"]["messages"][1]["content"]
     assert "Mon frère Paul arrive le 3 novembre" in sent and "Marc" not in sent and "merci" not in sent

@@ -42,6 +42,7 @@ def test_a_custom_server_is_tried_then_applied_and_its_key_never_comes_back(brid
     assert put.status_code == 200, put.text
     assert KEY not in put.text and put.json()["key_hint"] == "…abcd" and put.json()["choice"] == "own"
     # tried once with the key (a word, then a word about an image)
+    assert [c["body"]["max_tokens"] for c in fakes.model.chats] == [400, 400]
     assert fakes.model.chats and all(c["authorization"] == f"Bearer {KEY}" for c in fakes.model.chats)
     data = yaml.safe_load((folder / "config.yaml").read_text())
     assert data["model"] == {"provider": "custom", "default": "qwen3-32b", "base_url": f"{fakes.model.url}/v1",

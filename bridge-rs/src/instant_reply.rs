@@ -6,9 +6,8 @@
 //! (`queued` while a turn runs: files, « Après », a family member's message during someone else's turn), the bridge
 //! asks the agent's own model (its address and key, as the voice escalation does: the offer's GLM through EUrouter,
 //! a self-install's own model) for ONE short sentence in the conversation's language that restates what was added and
-//! says it is taken into account (or « right after » when it waits). No tools, no thinking, 60 tokens (GLM through EUrouter
-//! thinks at its floor: 400), `TIMEOUT`; past it the request is dropped, its connection closed (a server of the
-//! person's stops generating).
+//! says it is taken into account (or « right after » when it waits). No tools. The 400 tokens include any mandatory
+//! reasoning. At `TIMEOUT` the request is dropped and the connection closed.
 //! A failed, empty, too long or questioning answer, or a model the bridge can't call: a sentence from a small table
 //! (`CANNED`), turning. A turn restarted with the words (turn_restart.rs) answers by itself at once: nothing here.
 //!
@@ -79,12 +78,10 @@ pub const TIMEOUT: Duration = Duration::from_millis(3000);
 pub const GAP_SECONDS: f64 = 20.0;
 /// The longest sentence kept (characters); a longer answer is not one short sentence.
 pub const SENTENCE_MAX: usize = 140;
-/// The sentence's tokens at most (a model that cannot be told not to think gets its floor instead: GLM via EUrouter).
-pub const MAX_TOKENS: i64 = 60;
+/// Include room for hidden reasoning. The prompt and cleaning still bound the visible sentence.
+pub const MAX_TOKENS: i64 = 400;
 /// The longest first-message line kept (characters): 1 to 3 short sentences.
 pub const FIRST_MAX: usize = 360;
-/// A first-message line's tokens at most (non-GLM: no thinking).
-pub const FIRST_MAX_TOKENS: i64 = 160;
 /// A turn's steps watched for the stored row this long at most after a steer.
 const TAKEN_WATCH: Duration = Duration::from_secs(15 * 60);
 
@@ -545,15 +542,6 @@ pub fn about_itself(text: &str) -> bool {
     ABOUT_ITSELF.is_match(&text.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
-/// The first message's request body: 1 to 3 sentences, no thinking (GLM through EUrouter: its floor, with room).
-pub fn first_body(call: &Call, system: &str, user: &str, provider_order: &[String]) -> Value {
-    let mut b = body(call, system, user, provider_order);
-    if !crate::agents_admin::keeps_thinking_on(&call.model, &call.base_url) {
-        b["max_tokens"] = json!(FIRST_MAX_TOKENS);
-    }
-    b
-}
-
 /// The answer to a first message's ask, when it came: the line (None: « - », a cut or unusable answer).
 #[derive(Debug, Clone, PartialEq)]
 pub struct FirstLine {
@@ -582,7 +570,7 @@ pub fn first(state: &AppState, agent: &AgentConfig, thread: &Thread, client_id: 
             let now = crate::dates::now::line(&config, &agent);
             let now = now.trim_start_matches(crate::dates::now::OPEN).trim_end_matches("-->");
             let system = first_system(&shown, agent.category.as_deref().unwrap_or(""), crate::souls::language_name(&lang), now);
-            let body = first_body(&call, &system, &user_message(&lines, &words), &config.model_provider_order);
+            let body = body(&call, &system, &user_message(&lines, &words), &config.model_provider_order);
             ask_raw(&state.http, &call, &body).await
         };
         let got = tokio::time::timeout(LATE, asked).await;
@@ -853,17 +841,12 @@ pub struct Call {
     pub model: String,
 }
 
-/// The request's body: 60 tokens, no thinking (GLM through EUrouter can't switch it off: its floor, with room).
+/// The same output allowance for the first message and for later additions.
 pub fn body(call: &Call, system: &str, user: &str, provider_order: &[String]) -> Value {
     // Let the provider set temperature. Some reasoning models reject an override even without an explicit effort.
     let mut body = json!({"model": call.model, "max_tokens": MAX_TOKENS,
                           "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]});
-    // asked not to think (a thinking model answered nothing; DeepSeek V4.1 Flash thought ~160 tokens, +1 s: bench
-    // 19/11), one sentence of 15 words at most; GLM through EUrouter keeps « low », about one token of thinking on so
-    // short a task (agents_admin.rs), with room to answer all the same
-    if !crate::model_route::no_thinking(&call.base_url, &mut body) {
-        body["max_tokens"] = json!(400);
-    }
+    crate::model_route::no_thinking(&call.base_url, &mut body);
     crate::model_route::add_to_body(provider_order, &call.base_url, &mut body);
     body
 }
@@ -887,7 +870,10 @@ fn dash(answer: &str) -> bool {
 
 /// One call: the sentence (cleaned; None for `no_line`: none at all) and the tokens, or None (no usable answer).
 pub async fn ask(http: &reqwest::Client, call: &Call, body: &Value) -> Option<(Option<String>, i64, i64)> {
-    let (raw, input, output, _) = ask_raw(http, call, body).await?;
+    let (raw, input, output, cut) = ask_raw(http, call, body).await?;
+    if cut {
+        return None; // use the existing canned reply, never a partial sentence
+    }
     if no_line(&raw) {
         return Some((None, input, output));
     }
@@ -897,17 +883,15 @@ pub async fn ask(http: &reqwest::Client, call: &Call, body: &Value) -> Option<(O
 /// One call: the model's words as they came, the tokens, and whether its token cap cut them; None (refused,
 /// unreachable).
 pub async fn ask_raw(http: &reqwest::Client, call: &Call, body: &Value) -> Option<(String, i64, i64, bool)> {
-    let mut request = http.post(format!("{}/chat/completions", call.base_url.trim_end_matches('/'))).json(body);
+    let mut request = http.post(format!("{}/chat/completions", call.base_url.trim_end_matches('/')));
     if !call.key.is_empty() {
         request = request.header("Authorization", format!("Bearer {}", call.key));
     }
-    let response = request.send().await.ok()?;
-    let status = response.status().as_u16();
+    let (status, data) = crate::model_route::send_short(request, body).await.ok()?;
     if status >= 400 {
         tracing::info!(status, "instant reply: the agent's model refused");
         return None;
     }
-    let data: Value = response.json().await.ok()?;
     let n = |k: &str| data.pointer(&format!("/usage/{k}")).and_then(Value::as_i64).unwrap_or(0);
     let said = data.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or("").to_string();
     let cut = data.pointer("/choices/0/finish_reason").and_then(Value::as_str) == Some("length");
@@ -1090,7 +1074,7 @@ Their new message: plutôt le samedi");
         assert!(b.get("chat_template_kwargs").is_none());
         let ds = Call { base_url: "https://api.eurouter.ai/api/v1".into(), key: "k".into(), model: "deepseek-v4.1-flash".into() };
         let b = body(&ds, "s", "u", &[]);
-        assert_eq!(b["chat_template_kwargs"]["enable_thinking"], false);
+        assert!(b.get("chat_template_kwargs").is_none());
         assert_eq!(b["reasoning_effort"], "none");
         assert!(b.get("temperature").is_none());
         // a server of the person's: only the template's switch (an unknown field may be refused)
@@ -1161,9 +1145,9 @@ Their new message: plutôt le samedi");
                 && s.ends_with("It is now vendredi 20 novembre 2026, 17:05."));
         assert!(first_system("Vie", " ", "French", "x").starts_with("You are Vie, a personal"));
         let ds = Call { base_url: "https://api.eurouter.ai/api/v1".into(), key: "k".into(), model: "deepseek-v4.1-flash".into() };
-        assert_eq!(first_body(&ds, "s", "u", &[])["max_tokens"], FIRST_MAX_TOKENS);
+        assert_eq!(body(&ds, "s", "u", &[])["max_tokens"], MAX_TOKENS);
         let glm = Call { base_url: "https://api.eurouter.ai/api/v1".into(), key: "k".into(), model: "glm-5.3-flash".into() };
-        let b = first_body(&glm, "s", "u", &[]);
+        let b = body(&glm, "s", "u", &[]);
         assert_eq!(b["max_tokens"], 400);
         assert_eq!(b["reasoning_effort"], "low");
         assert!(b.get("temperature").is_none());

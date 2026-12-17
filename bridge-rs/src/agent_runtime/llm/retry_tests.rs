@@ -12,6 +12,7 @@ const OK: &str = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\ndata: {\"choices\"
 struct Peer {
     endpoint: ModelEndpoint,
     calls: Arc<AtomicUsize>,
+    bodies: Arc<std::sync::Mutex<Vec<Value>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -41,6 +42,8 @@ impl Peer {
         };
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received = bodies.clone();
         let task = tokio::spawn(async move {
             loop {
                 let (socket, _) = listener.accept().await.unwrap();
@@ -56,7 +59,9 @@ impl Peer {
                         length = size.trim().parse().unwrap();
                     }
                 }
-                stream.read_exact(&mut vec![0; length]).await.unwrap();
+                let mut bytes = vec![0; length];
+                stream.read_exact(&mut bytes).await.unwrap();
+                received.lock().unwrap().push(serde_json::from_slice(&bytes).unwrap());
                 let n = count.fetch_add(1, Ordering::SeqCst);
                 let (delay, first, pause, reply) = replies.get(n).copied().unwrap_or((0, "", 0, OK));
                 if delay > 0 {
@@ -74,7 +79,7 @@ impl Peer {
                 }
             }
         });
-        Self { endpoint, calls, task }
+        Self { endpoint, calls, bodies, task }
     }
 
     async fn run(
@@ -320,4 +325,72 @@ async fn outage_empty_recovery_never_starts_a_fourth_request() {
     let reply = peer.run(None, &mut String::new(), &mut vec![]).await.unwrap();
     assert!(reply.content.is_empty());
     assert_eq!(peer.count(), 3);
+}
+
+const REQUIRED: &str = "HTTP/1.1 400 Invalid\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"Reasoning is mandatory for this endpoint and cannot be disabled.\"}}";
+
+#[tokio::test]
+async fn mandatory_reasoning_stream_retries_once_and_keeps_low_during_recovery() {
+    let mut peer = Peer::new(vec![REQUIRED, "HTTP/1.1 200 OK\r\n\r\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n", JSON]).await;
+    peer.endpoint.default_reasoning_effort = Some("none".into());
+    let mut usage = vec![];
+    let reply = peer.run(None, &mut String::new(), &mut usage).await.unwrap();
+    assert_eq!(reply.content, "ok");
+    assert_eq!(usage.len(), 2);
+    let bodies = peer.bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 3);
+    assert_eq!(bodies[0]["reasoning"]["effort"], "none");
+    assert_eq!(bodies[1]["stream"], true);
+    assert_eq!(bodies[2]["stream"], false);
+    for body in &bodies[1..] {
+        assert_eq!(body["reasoning"], json!({"effort":"low"}));
+        assert!(body.get("chat_template_kwargs").is_none());
+    }
+}
+
+#[tokio::test]
+async fn mandatory_reasoning_never_retries_low_or_a_second_refusal() {
+    for (effort, count) in [("none", 2), ("low", 1), ("high", 1)] {
+        let mut peer = Peer::new(vec![REQUIRED, REQUIRED]).await;
+        peer.endpoint.default_reasoning_effort = Some(effort.into());
+        assert!(peer.run(None, &mut String::new(), &mut vec![]).await.is_err());
+        assert_eq!(peer.count(), count);
+    }
+}
+
+#[tokio::test]
+async fn mandatory_reasoning_short_calls_preserve_the_body_and_stop_after_one_retry() {
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    for (first, last, expected, count) in [
+        (REQUIRED, JSON, 200, 2),
+        (REQUIRED, REQUIRED, 400, 2),
+        ("HTTP/1.1 400 Invalid\r\n\r\nMissing reasoning_content", JSON, 400, 1),
+        ("HTTP/1.1 429 Busy\r\n\r\nReasoning is mandatory", JSON, 429, 1),
+    ] {
+        let peer = Peer::new(vec![first, last]).await;
+        let base = "https://api.eurouter.ai/api/v1";
+        let mut body = crate::offer_ideas::pass_body("unknown-model", base, "test", &["first".into()]);
+        let request = http.post(&peer.endpoint.base_url);
+        let (status, _) = crate::model_route::send_short(request, &body).await.unwrap();
+        assert_eq!((status, peer.count()), (expected, count));
+        let bodies = peer.bodies.lock().unwrap();
+        assert_eq!(bodies[0], body);
+        if count == 2 {
+            body["reasoning_effort"] = json!("low");
+            assert_eq!(bodies[1], body);
+        }
+    }
+}
+
+#[tokio::test]
+async fn mandatory_reasoning_profile_switches_are_local_and_other_options_survive() {
+    let mut peer = Peer::new(vec![]).await;
+    peer.endpoint.base_url = "https://api.eurouter.ai/api/v1".into();
+    peer.endpoint.extra_body.insert("chat_template_kwargs".into(), json!({"enable_thinking":false,"locale":"fr"}));
+    let opts = CallOptions { disable_thinking_for_recovery: true, ..Default::default() };
+    let body = build_payload(&peer.endpoint, &[], &[], &opts);
+    assert_eq!(body["chat_template_kwargs"], json!({"locale":"fr"}));
+    assert_eq!(body["reasoning_effort"], "none");
+    assert_eq!(body["provider"]["data_collection"], "deny");
+    assert_eq!(body["provider"]["max_retention_days"], 0);
 }

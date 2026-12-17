@@ -421,13 +421,13 @@ fn usage_int(value: Option<&Value>) -> i64 {
     }
 }
 
-/// One batch of mails turned into facts, and the tokens it took.
+/// None means the limit interrupted the batch. Charge its usage without marking any mail as processed.
 pub async fn extract(
     http: &reqwest::Client,
     model: &IndexMap<String, String>,
     mails: &[Dict],
     order: &[String],
-) -> anyhow::Result<(Vec<Dict>, [i64; 3])> {
+) -> anyhow::Result<(Option<Vec<Dict>>, [i64; 3])> {
     let s = |m: &Dict, k: &str| tk::str_or_empty(m.get(k));
     let text = mails
         .iter()
@@ -445,8 +445,12 @@ pub async fn extract(
         })
         .collect::<Vec<_>>()
         .join("\n\n");
-    let mut body = json!({"model": model["model"], "temperature": 0, "max_tokens": 120 * mails.len() + 200,
+    let mut body = json!({"model": model["model"], "max_tokens": (120 * mails.len() + 200).max(800),
                           "messages": [{"role": "system", "content": INSTRUCTIONS}, {"role": "user", "content": text}]});
+    crate::model_route::short_effort(&model["base_url"], &mut body);
+    if crate::archives::records_fill::is_local(&model["base_url"]) {
+        crate::model_route::no_thinking(&model["base_url"], &mut body);
+    }
     crate::model_route::add_to_body(order, &model["base_url"], &mut body);
     let resp = http
         .post(format!("{}/chat/completions", model["base_url"]))
@@ -474,6 +478,9 @@ pub async fn extract(
         usage_int(usage.get("completion_tokens")),
         usage_int(details.get("cached_tokens")),
     ];
+    if first["finish_reason"] == "length" {
+        return Ok((None, spent));
+    }
     let mut facts = Vec::new();
     for line in crate::hermes::splitlines(&answer) {
         let line = tk::strip(&line).trim_matches(',');
@@ -498,7 +505,7 @@ pub async fn extract(
         fact.insert("commitments".into(), named(item.get("commitments").filter(|v| py::truthy(v)), "what", 3));
         facts.extend(without_health(fact));
     }
-    Ok((facts, spent))
+    Ok((Some(facts), spent))
 }
 
 /// A mail's facts without health, anyone's, whatever the model wrote (the instructions say « nor health details »;
@@ -1172,19 +1179,7 @@ impl Scans {
                     tokio::task::spawn_blocking(move || bodies(&o, &a, &f, &b)).await??
                 };
                 let (facts, spent) =
-                    if mails.is_empty() { (Vec::new(), [0, 0, 0]) } else { extract(&http, &model, &mails, &config.model_provider_order).await? };
-                if !facts.is_empty() {
-                    std::fs::create_dir_all(folder.join("raw"))?;
-                    let mut out = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(folder.join("raw").join("facts.jsonl"))?;
-                    for fact in &facts {
-                        out.write_all(
-                            format!("{}\n", py::Dumps::new().unicode().dumps(&Value::Object(fact.clone()))).as_bytes(),
-                        )?;
-                    }
-                }
+                    if mails.is_empty() { (Some(Vec::new()), [0, 0, 0]) } else { extract(&http, &model, &mails, &config.model_provider_order).await? };
                 for (i, key) in ["input", "output", "cached"].iter().enumerate() {
                     for holder in ["step", "job"] {
                         let tokens = if holder == "step" {
@@ -1196,6 +1191,21 @@ impl Scans {
                             let now = get_i64(tokens.get(*key)) + spent[i];
                             tokens.insert(key.to_string(), json!(now));
                         }
+                    }
+                }
+                let Some(facts) = facts else {
+                    return Err(scan_error("the model reached its token limit before finishing the batch"));
+                };
+                if !facts.is_empty() {
+                    std::fs::create_dir_all(folder.join("raw"))?;
+                    let mut out = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(folder.join("raw").join("facts.jsonl"))?;
+                    for fact in &facts {
+                        out.write_all(
+                            format!("{}\n", py::Dumps::new().unicode().dumps(&Value::Object(fact.clone()))).as_bytes(),
+                        )?;
                     }
                 }
                 let done = job.entry("done").or_insert_with(|| json!({}));

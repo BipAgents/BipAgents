@@ -892,7 +892,8 @@ fn a_compaction_summary_and_hermes_own_user_rows_never_reach_a_pass() {
 fn bench_a_pass_never_spends_its_tokens_thinking() {
     let deepseek = pass_body("deepseek-v4.1-flash", "https://api.eurouter.ai/api/v1", "x", &[]);
     assert_eq!(deepseek["reasoning_effort"], "none", "{deepseek}");
-    assert_eq!(deepseek["chat_template_kwargs"]["enable_thinking"], false);
+    assert!(deepseek.get("chat_template_kwargs").is_none());
+    assert!(deepseek.get("temperature").is_none());
     let spark = pass_body("GLM-5.3-Flash-EXL3", "http://100.87.65.57:8888/v1", "x", &[]);
     assert_eq!(spark["chat_template_kwargs"]["enable_thinking"], false, "the person's own model told too");
     let glm = pass_body("z-ai/glm-5.3-flash", "https://api.eurouter.ai/api/v1", "x", &[]);

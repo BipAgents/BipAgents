@@ -666,20 +666,15 @@ async fn run_inner(
         return Ok(());
     };
     record.insert("model".into(), json!(model));
-    let mut body = json!({"model": model, "temperature": 0, "max_tokens": MAX_OUTPUT_TOKENS,
+    let mut body = json!({"model": model, "max_tokens": MAX_OUTPUT_TOKENS,
                           "messages": [{"role": "system", "content": INSTRUCTIONS}, {"role": "user", "content": user}]});
+    if crate::model_route::routes_effort(&base) || crate::archives::records_fill::is_local(&base) {
+        crate::model_route::no_thinking(&base, &mut body);
+    }
     crate::model_route::add_to_body(&config.model_provider_order, &base, &mut body);
-    let resp = http
-        .post(format!("{base}/chat/completions"))
-        .header("Authorization", format!("Bearer {key}"))
-        .json(&body)
-        .timeout(Duration::from_secs(120))
-        .send()
-        .await?;
+    let request = http.post(format!("{base}/chat/completions")).bearer_auth(key).timeout(Duration::from_secs(120));
+    let (status, data) = crate::model_route::send_short(request, &body).await?;
     record.insert("model_called".into(), json!(true));
-    let status = resp.status().as_u16();
-    let raw = resp.bytes().await?;
-    let data: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
     let usage = data.get("usage").cloned().unwrap_or(json!({}));
     let tokens_in = usage
         .get("prompt_tokens")
@@ -692,6 +687,10 @@ async fn run_inner(
     if status >= 400 {
         record.insert("reason".into(), json!(format!("the model answered {status}")));
         return Ok(()); // the cursors stay: tried again next night
+    }
+    if crate::model_route::cut_before_answer(&data) {
+        record.insert("reason".into(), json!("token limit reached before the answer"));
+        return Ok(()); // keep the cursors for the next pass
     }
     let answer = data
         .get("choices")

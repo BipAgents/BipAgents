@@ -101,6 +101,7 @@ def test_a_chat_is_archived_whole_and_fills_the_carnet_then_only_its_new_part(br
     assert wait_until(lambda: status(bridge)["state"] == "done", timeout=15), status(bridge)
     assert status(bridge)["counts"] == {"people": 2, "subjects": 1, "dates": 1, "tasks": 1}
     # the model got the chat's text, without its media lines nor the card number (scrubbed, as in the archive)
+    assert "temperature" not in whatsapp_chats(fakes)[0]["body"]
     prompt = whatsapp_chats(fakes)[0]["body"]["messages"][1]["content"]
     assert "Coucou ! On fête les 7 ans de Hugo" in prompt and "Alex Dubois" in prompt and "image absente" not in prompt
     assert "4111" not in prompt

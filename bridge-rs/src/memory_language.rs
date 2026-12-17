@@ -323,10 +323,11 @@ pub async fn follow(config: &Config, http: &reqwest::Client, agent: &AgentConfig
     };
     let language = crate::souls::language_name(target);
     let user = json!({"notes": before.0, "user": before.1}).to_string();
-    let mut body = json!({"model": model["model"], "temperature": 0,
-                          "max_tokens": crate::archives::records_fill::tokens_of(tk::chars(&user)) * 2 + 400,
+    let tokens = crate::archives::records_fill::tokens_of(tk::chars(&user)) * 2 + 400;
+    let mut body = json!({"model": model["model"], "max_tokens": tokens.max(800),
                           "messages": [{"role": "system", "content": INSTRUCTIONS.replace("{LANGUAGE}", language)},
                                        {"role": "user", "content": user}]});
+    crate::model_route::short_effort(&model["base_url"], &mut body);
     crate::model_route::add_to_body(&config.model_provider_order, &model["base_url"], &mut body);
     let mut request =
         http.post(format!("{}/chat/completions", model["base_url"])).json(&body).timeout(Duration::from_secs(120));

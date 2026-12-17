@@ -104,6 +104,7 @@ def test_a_sample_reports_without_writing_then_the_full_pass_fills_the_records(b
     assert titles == {"Votre commande Vélo", "Votre abonnement Netflix", "Confirmation de réservation Lisbonne"}
     sent = "\n".join(c["body"]["messages"][1]["content"] for c in extraction_chats(fakes))
     assert "soldes" not in sent and "plage" not in sent          # the advert and the diary never sent
+    assert "temperature" not in extraction_chats(fakes)[0]["body"]
     assert extraction_chats(fakes)[0]["body"]["response_format"] == {"type": "json_object"}
     assert all(not items for items in carnet_records(bridge).values())   # a sample writes nothing
 

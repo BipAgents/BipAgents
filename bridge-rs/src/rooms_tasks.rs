@@ -39,7 +39,7 @@ pub const NOTE_CHARS: usize = 400;
 /// What the small call reads of each message, and of all of them.
 pub const NOTE_MESSAGE_CHARS: usize = 500;
 pub const NOTE_INPUT_CHARS: usize = 2400;
-pub const NOTE_MAX_TOKENS: i64 = 80;
+pub const NOTE_MAX_TOKENS: i64 = 1024;
 
 pub const NOTE_INSTRUCTIONS: &str = "Write the handover note for an agent taking over a task in a group chat: two \
 short lines, « Done: … » and « Left: … », a few words each, in the language of the messages. Nothing else.";

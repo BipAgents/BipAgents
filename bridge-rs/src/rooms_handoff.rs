@@ -42,8 +42,8 @@ pub const DONE_KEPT: usize = 5;
 pub const PING_PONG: usize = 3;
 /// An agent who spoke this many times in the round is not handed the turn again without the conductor's view.
 pub const SPOKE_MAX: usize = 2;
-pub const CONDUCTOR_MAX_TOKENS: i64 = 60;
-pub const GOAL_MAX_TOKENS: i64 = 50;
+pub const CONDUCTOR_MAX_TOKENS: i64 = 1024;
+pub const GOAL_MAX_TOKENS: i64 = 1024;
 /// What the conductor reads of the last reply and of the person's message.
 pub const CONDUCTOR_REPLY_CHARS: usize = 1200;
 pub const CONDUCTOR_MESSAGE_CHARS: usize = 400;

@@ -96,25 +96,104 @@ pub fn add_to_body(order: &[String], base_url: &str, body: &mut Value) {
     }
 }
 
-/// A short call of the bridge's that must not think (its few output tokens are for the answer): asked not to, as
-/// Hermes' patch 0010 does (`chat_template_kwargs`), and « none » at the router, which ignores the template's switch
-/// (DeepSeek V4.1 Flash spent a pass's 400 tokens thinking: bench 1.1). GLM through EUrouter can't switch it off: left
-/// to its floor ([`add_thinking_floor`]). Whether it was asked not to think.
-pub fn no_thinking(base_url: &str, body: &mut Value) -> bool {
-    let model = body.get("model").and_then(Value::as_str).unwrap_or("").to_string();
-    if crate::agents_admin::keeps_thinking_on(&model, base_url) {
+/// Routers take an effort, whereas local chat templates use their own switches.
+pub(crate) fn routes_effort(base: &str) -> bool {
+    pins(base) || url::Url::parse(base).is_ok_and(|url| url.host_str() == Some("openrouter.ai"))
+}
+
+/// For short prompts that otherwise routinely exhaust the cap, ask for "none" where available.
+pub fn no_thinking(base: &str, body: &mut Value) {
+    if !routes_effort(base) {
+        body["chat_template_kwargs"] = json!({"enable_thinking": false, "thinking": false});
+    } else {
+        let model = body["model"].as_str().unwrap_or("");
+        let floor = crate::agents_admin::keeps_thinking_on(model, base) || crate::agent_runtime::llm::is_glm_model(model);
+        body["reasoning_effort"] = if floor { json!(crate::agents_admin::GLM_THINKING) } else { json!("none") };
+    }
+}
+
+/// Keep bounded calls from spending the whole allowance on default reasoning.
+/// Don't add a router-specific parameter to an arbitrary OpenAI-compatible server.
+pub(crate) fn short_effort(base: &str, body: &mut Value) {
+    if routes_effort(base) {
+        body["reasoning_effort"] = json!("low");
+    }
+}
+
+/// Drop only the template's thinking switches, including ones from an older profile.
+pub(crate) fn remove_thinking_switches(body: &mut serde_json::Map<String, Value>) {
+    if let Some(kwargs) = body.get_mut("chat_template_kwargs").and_then(Value::as_object_mut) {
+        kwargs.remove("enable_thinking");
+        kwargs.remove("thinking");
+        if kwargs.is_empty() {
+            body.remove("chat_template_kwargs");
+        }
+    }
+}
+
+/// A missing reasoning history, invalid parameter or content refusal must never trigger this retry.
+pub(crate) fn mandatory_reasoning(status: u16, error: &str) -> bool {
+    if status != 400 {
         return false;
     }
-    body["chat_template_kwargs"] = json!({"enable_thinking": false, "thinking": false});
-    if pins(base_url) {
-        body["reasoning_effort"] = json!("none");
+    let envelope = serde_json::from_str::<Value>(error).ok();
+    let text = match &envelope {
+        Some(json) => json.pointer("/error/message").or_else(|| json.get("message")).or_else(|| json.get("error"))
+            .unwrap_or(json).as_str().unwrap_or_default(),
+        None => error,
+    };
+    let text = text.to_ascii_lowercase();
+    text.contains("reasoning is mandatory")
+        || text.contains("reasoning cannot be disabled")
+        || text.contains("reasoning is required and cannot be disabled")
+}
+
+/// Change only an explicit opt-out. Keep the route, privacy controls, tools and other profile options.
+pub(crate) fn enable_low(body: &mut Value) -> bool {
+    let Some(map) = body.as_object_mut() else { return false };
+    let flat = map.get("reasoning_effort").is_some_and(|effort| effort == "none");
+    let nested = map.get("reasoning").is_some_and(|r| r["enabled"] == false || r["effort"] == "none");
+    if !flat && !nested {
+        return false;
     }
+    if flat {
+        map.insert("reasoning_effort".into(), json!("low"));
+    }
+    if let Some(reasoning) = map.get_mut("reasoning").and_then(Value::as_object_mut).filter(|_| nested) {
+        reasoning.remove("enabled");
+        reasoning.insert("effort".into(), json!("low"));
+    }
+    remove_thinking_switches(map);
     true
 }
 
-/// The bridge's own calls to GLM through EUrouter (Carnet, rooms' router, records, mail scan, memory language) ask
-/// for « low » thinking (agents_admin::keeps_thinking_on): sent without, GLM thinks at its own default and a call with
-/// a few output tokens (the rooms' router: 20) can end before any answer. Left alone when the body sets a level.
+/// Non-streaming short calls that ask for "none". Retry only the explicit refusal, once.
+pub(crate) async fn send_short(
+    request: reqwest::RequestBuilder,
+    body: &Value,
+) -> reqwest::Result<(u16, Value)> {
+    async fn send(request: reqwest::RequestBuilder, body: &Value) -> reqwest::Result<(u16, bytes::Bytes)> {
+        let response = request.json(body).send().await?;
+        Ok((response.status().as_u16(), response.bytes().await?))
+    }
+    let retry = request.try_clone();
+    let (mut status, mut raw) = send(request, body).await?;
+    if let Some(request) = retry.filter(|_| status == 400 && mandatory_reasoning(status, &String::from_utf8_lossy(&raw))) {
+        let mut retry_body = body.clone();
+        if enable_low(&mut retry_body) {
+            (status, raw) = send(request, &retry_body).await?;
+        }
+    }
+    Ok((status, serde_json::from_slice(&raw).unwrap_or(Value::Null)))
+}
+
+pub(crate) fn cut_before_answer(data: &Value) -> bool {
+    let choice = &data["choices"][0];
+    choice["finish_reason"] == "length"
+        && choice["message"]["content"].as_str().is_none_or(|s| s.trim().is_empty())
+}
+
+/// GLM through EUrouter needs a floor even when the caller supplied no level.
 pub fn add_thinking_floor(base_url: &str, body: &mut Value) {
     let model = body.get("model").and_then(Value::as_str).unwrap_or("");
     if !crate::agents_admin::keeps_thinking_on(model, base_url) {
@@ -188,6 +267,31 @@ mod tests {
     }
 
     const EU: &str = "model:\n  provider: custom\n  default: glm-5.3-flash\n  base_url: https://api.eurouter.ai/api/v1\n";
+
+    #[test]
+    fn short_calls_keep_router_fields_out_of_local_templates() {
+        for base in ["https://openrouter.ai/api/v1", "https://api.eurouter.ai/api/v1"] {
+            for (model, expected) in [("glm-5.3-flash", "low"), ("deepseek-v4.1-flash", "none"), ("new", "none")] {
+                let mut body = json!({"model":model});
+                no_thinking(base, &mut body);
+                assert_eq!(body["reasoning_effort"], expected);
+                assert!(body.get("chat_template_kwargs").is_none());
+            }
+        }
+        let mut local = json!({"model":"local"});
+        short_effort("http://localhost/v1", &mut local);
+        assert!(local.get("reasoning_effort").is_none());
+        assert!(!mandatory_reasoning(400, r#"{"error":{"message":"invalid tools","input":"reasoning is mandatory"}}"#));
+    }
+
+    #[test]
+    fn empty_length_is_distinct_from_an_intentionally_empty_pass() {
+        for (reason, content, cut) in [("length", "  ", true), ("stop", "", false), ("length", "partial", false)] {
+            let data = json!({"choices":[{"finish_reason":reason,"message":{"content":content}}]});
+            assert_eq!(cut_before_answer(&data), cut);
+        }
+        assert!(cut_before_answer(&json!({"choices":[{"finish_reason":"length"}]})));
+    }
 
     #[test]
     fn only_eurouter_is_routed() {

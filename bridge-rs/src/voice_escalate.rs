@@ -106,9 +106,13 @@ pub async fn ask_model(
     agent_name: &str,
     language: &str,
 ) -> Option<&'static str> {
-    let mut body = json!({"model": call.model, "temperature": 0, "max_tokens": 300,
+    let mut body = json!({"model": call.model, "max_tokens": 400,
                           "messages": [{"role": "system", "content": SYSTEM},
                                        {"role": "user", "content": user_message(ask, agent_name, language)}]});
+    crate::model_route::short_effort(call.base_url, &mut body);
+    if crate::archives::records_fill::is_local(call.base_url) {
+        crate::model_route::no_thinking(call.base_url, &mut body);
+    }
     crate::model_route::add_to_body(provider_order, call.base_url, &mut body);
     let mut request = http.post(format!("{}/chat/completions", call.base_url.trim_end_matches('/'))).json(&body);
     if !call.key.is_empty() {
