@@ -636,6 +636,25 @@ share files, keys or agents. The voices' TTS server is shared (it receives text 
 > 10. **The apps' and the guichet's code** can't be checked publicly; [what the apps send](app-data.md) lists the
 >     limits of the account's encryption (keys handed out by the guichet, sign-in by e-mail code).
 > 11. **Screenshots** of a conversation shared read-only, on a viewer's phone.
+> 12. **A hacked or dishonest guichet, for the person's installs at home kept with the account** (aibox, for example).
+>     The account keeps the access to those installs, encrypted: the guichet can't open it alone. What remains
+>     (17/12/2026):
+>     - **It holds for 7 days only.** If the guichet takes the person's only device off the account and they don't come
+>       back within the week, it can reset their code on day 8. The removed device isn't told: the alert goes to the
+>       other devices and to the mailbox. A phone that already held the access still refuses the new copy.
+>     - **A former device working with the guichet.** A device that opened the copy once (a phone stolen then taken
+>       off, say) keeps its mark. With the guichet, it can have a phone that holds the code adopt a copy of its own,
+>       with no gesture from the person, and so get the access to their installs.
+>     - **A copy rolled back to an earlier version.** The guichet can serve an earlier, genuine copy again: a phone
+>       holding the code adopts it, with the old key.
+>     - **A code typed in gives everything to whoever made it.** If the person types into « Code de récupération » a
+>       code someone else sent them, their phone gives that someone the access to their installs.
+>     - **Removal alerts have no limit of their own.** An intruder who keeps taking devices off sends as many
+>       notifications and e-mails (each removal costs them a code sent by e-mail).
+>     - **A new Mac takes the access without asking.** A phone asks first; a Mac that never held it takes it from a box
+>       sent by an approved device, and connects to the servers the box names.
+>     - **Whoever holds the mailbox can block the reset of the code** (« Ce n'était pas moi » from their device). And
+>       after a reset done by an intruder, « un de tes appareils était actif cette semaine » may be about theirs.
 
 ---
 
