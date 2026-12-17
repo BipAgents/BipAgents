@@ -71,6 +71,27 @@ def test_a_slow_turn_starts_at_once_shows_the_line_then_its_real_reply(bridges, 
     assert not any("ack" in (i.get("layout") or {}) for i in items)
 
 
+def test_a_refused_first_line_leaves_the_turn_running(bridges, fakes):
+    bridge, thread = setup(bridges, fakes)
+    gate = threading.Event()
+    slow_turn(fakes, gate)
+    fakes.model.status = 400
+    cid = "F1D00000-0000-4000-8000-0000000001A2"
+    try:
+        answer = send(bridge, thread, cid, "Cherche les trains directs Paris Lille samedi matin", instant_first=True)
+        assert answer["state"] == "started"
+        assert wait_until(lambda: first_chats(fakes), timeout=3)
+        assert "temperature" not in first_chats(fakes)[0]["body"]
+        assert run_has(bridge, "r1", "tool.started", agent="coach")
+    finally:
+        gate.set()
+    assert run_has(bridge, "r1", "run.completed", agent="coach")
+    assert wait_until(lambda: page(bridge, thread)["pending"]["run"] is None, timeout=10)
+    assert len(first_chats(fakes)) == 1
+    assert instant(bridge, thread, cid) is None
+    assert not fakes.hermes.steers
+
+
 def test_a_reply_that_started_before_the_line_gets_none(bridges, fakes):
     # the turn's first words come before the line: never both, the line dropped for good, nothing steered
     bridge, thread = setup(bridges, fakes)
