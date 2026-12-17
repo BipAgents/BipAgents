@@ -668,8 +668,8 @@ clés, ni agents. Le serveur des voix est partagé (il reçoit du texte à dire,
 >     [ce que les apps envoient](app-data.fr.md) liste les limites du chiffrement du compte (clés distribuées par le
 >     guichet, connexion par code envoyé par e-mail).
 > 11. **Les captures d'écran** d'une conversation partagée en lecture, sur le téléphone d'un lecteur.
-> 12. **Un guichet piraté ou malveillant, pour tes installations chez toi gardées avec ton compte** (aibox, par
->     exemple). Le compte garde l'accès à ces installations, chiffré : le guichet ne peut pas l'ouvrir seul. Il en reste
+> 12. **Un guichet piraté ou malveillant, pour tes installations chez toi gardées avec ton compte** (ton
+>     ordinateur à la maison, par exemple). Le compte garde l'accès à ces installations, chiffré : le guichet ne peut pas l'ouvrir seul. Il en reste
 >     ces limites (17/12/2026) :
 >     - **Il ne tient que 7 jours.** Si le guichet retire ton seul appareil du compte et que tu ne reviens pas dans la
 >       semaine, il peut remettre ton code à zéro le 8e jour. L'appareil retiré n'est pas prévenu : l'alerte va à tes
@@ -685,6 +685,12 @@ clés, ni agents. Le serveur des voix est partagé (il reçoit du texte à dire,
 >       autant de notifications et d'e-mails (chaque retrait lui demande un code reçu par e-mail).
 >     - **Un Mac neuf prend l'accès sans question.** Un téléphone te demande avant ; un Mac qui ne l'a jamais tenu le
 >       prend d'une boîte venue d'un appareil approuvé, et se relie aux serveurs qu'elle nomme.
+>     - **Une carte « Accepter » au nom d'un de tes appareils.** Le nom affiché n'est pas prouvé : le guichet peut
+>       envoyer une demande au nom de ton Mac. Un téléphone qui a déjà tenu l'accès l'ignore. Un autre affiche la carte,
+>       qui dit ce qu'« Accepter » donne. Si tu acceptes, le guichet reçoit l'accès à tes installations.
+>     - **Une déconnexion que le guichet refuse.** Si tu te déconnectes pendant que le guichet dit que ton téléphone
+>       n'est plus dans le compte, ou qu'il est en attente, le téléphone garde tes agents mais oublie qu'il a tenu
+>       l'accès : il redevient un téléphone qui affiche la carte ci-dessus.
 >     - **Qui tient ta boîte e-mail peut bloquer la remise à zéro de ton code** (« Ce n'était pas moi » depuis son
 >       appareil). Et après une remise à zéro faite par un intrus, « un de tes appareils était actif cette semaine »
 >       peut parler du sien.
