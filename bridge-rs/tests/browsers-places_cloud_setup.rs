@@ -417,6 +417,12 @@ async fn a_device_key_opens_the_bridge_and_a_reopen_leaves_only_the_recovering_d
     assert_ne!(again["bridgeKey"], BRIDGE_KEY);
     assert_eq!(app.get("/v1/device-keys", &owner).await.status, 401); // the old bridge key: gone
     assert_eq!(app.get("/v1/device-keys", &ipad).await.status, 401); // the other devices: gone
+
+    // withdrawn, not wrong (review 17/12 of eeeb370e0): the devices left knock with them until they pair again, or
+    // forever for one the guichet took off after 90 days unused; never counted against their address
+    for gone in [&owner, &ipad] {
+        assert_eq!(app.get("/v1/device-keys", gone).await.json(), json!({"detail": "key withdrawn"}));
+    }
     let mine_key = format!("Bearer {}", again["bridgeKey"].as_str().unwrap());
     let mine = app.get("/v1/device-keys", &[("authorization", mine_key.as_str())]).await.json();
     let names: Vec<&Value> = mine["devices"].as_array().unwrap().iter().map(|d| &d["name"]).collect();

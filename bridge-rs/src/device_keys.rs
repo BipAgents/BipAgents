@@ -14,6 +14,13 @@
 //!     DELETE /v1/device-keys/{id}   that device can't come in any more, nor any key it made
 //!
 //!     data_dir/device-keys.json   [{id, name, hash, created, seen, made_by?}]   (chmod 600)
+//!     data_dir/retired-keys.json  [{hash, at}]                                  (chmod 600)
+//!
+//! A key that goes (removed, or every key at a reopen, when the guichet takes a device off the account: removed by the
+//! person, or unused for 90 days) leaves its SHA-256 in `retired-keys.json` for a year (the last 200). Presented again,
+//! it opens nothing and is answered 401 « key withdrawn », without counting as a wrong key (guard.rs): an iPad the
+//! guichet took off after 90 days, still knocking from the home's network, never gets that address blocked, the
+//! person's phone behind it with it (review 17/12 of eeeb370e0). Its app then asks the guichet, which says why.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -35,6 +42,11 @@ use crate::Dict;
 
 pub const MAX_DEVICES: usize = 20;
 pub const SEEN_EVERY: f64 = 3600.0;
+/// the retired keys' hashes kept: this many at most, this long at most
+pub const RETIRED_KEPT: usize = 200;
+pub const RETIRED_DAYS: f64 = 365.0;
+/// A retired key's refusal (401): never counted as a wrong key.
+pub const KEY_WITHDRAWN: &str = "key withdrawn";
 
 fn hash(key: &str) -> String {
     hex::encode(Sha256::digest(key.as_bytes()))
@@ -71,22 +83,77 @@ impl DeviceKeys {
         }
     }
 
-    /// The whole file, on the disk when it returns Ok: the temporary file synced before it takes the file's place,
-    /// the folder after (a power cut just after a 200 DELETE must not bring a removed key back). Kept here, not in
-    /// `py::write_with_mode`, which many writes share that need no sync.
+    /// The whole file, on the disk when it returns Ok (`write_synced`).
     fn write(&self, rows: &[Dict]) -> std::io::Result<()> {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let parent = self.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
-        std::fs::create_dir_all(parent)?;
-        let tmp = self.path.with_extension("tmp");
-        let text = crate::py::dumps(&Value::Array(rows.iter().cloned().map(Value::Object).collect()));
-        let mut fh = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-        fh.write_all(text.as_bytes())?;
-        fh.sync_all()?;
-        drop(fh);
-        std::fs::rename(&tmp, &self.path)?;
-        std::fs::File::open(parent)?.sync_all()
+        write_synced(&self.path, rows)
+    }
+
+    /// `retired-keys.json`, beside the keys.
+    fn retired_path(&self) -> PathBuf {
+        self.path.with_file_name("retired-keys.json")
+    }
+
+    fn retired(&self) -> Vec<Dict> {
+        let Ok(text) = std::fs::read_to_string(self.retired_path()) else { return Vec::new() };
+        match serde_json::from_str::<Value>(&text) {
+            Ok(Value::Array(rows)) => rows
+                .into_iter()
+                .filter_map(|r| match r {
+                    Value::Object(m) if m.get("hash").and_then(Value::as_str).is_some_and(|h| !h.is_empty()) => Some(m),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// These hashes of keys that went, kept as retired (the year's last [`RETIRED_KEPT`]). Called with the lock held,
+    /// after the keys' own file is written: not written, the keys are gone all the same (only the 401's words and the
+    /// wrong keys' count differ), so it is logged, never an error.
+    fn retire(&self, hashes: Vec<String>) {
+        if hashes.is_empty() {
+            return;
+        }
+        let now = (self.clock)();
+        let mut rows: Vec<Dict> = self
+            .retired()
+            .into_iter()
+            .filter(|r| now - r.get("at").and_then(Value::as_f64).unwrap_or(0.0) < RETIRED_DAYS * 86400.0)
+            .filter(|r| !hashes.iter().any(|h| r.get("hash") == Some(&json!(h))))
+            .collect();
+        for hash in hashes {
+            let mut row = Dict::new();
+            row.insert("hash".into(), json!(hash));
+            row.insert("at".into(), json!(now));
+            rows.push(row);
+        }
+        let skip = rows.len().saturating_sub(RETIRED_KEPT);
+        if let Err(exc) = write_synced(&self.retired_path(), &rows[skip..]) {
+            tracing::warn!(exc = %exc, "retired keys not written");
+        }
+    }
+
+    /// The bridge key a reopen replaces (cloud_setup::reopen), retired as the device keys.
+    pub fn retire_key(&self, key: &str) {
+        if key.is_empty() {
+            return;
+        }
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        self.retire(vec![hash(key)]);
+    }
+
+    /// Whether this key went (removed, or at a reopen) within the year: every hash compared, in constant time.
+    pub fn was_retired(&self, presented: Option<&str>) -> bool {
+        let Some(presented) = presented.filter(|p| !p.is_empty()) else { return false };
+        let wanted = hash(presented);
+        let now = (self.clock)();
+        let mut found = false;
+        for row in self.retired() {
+            let stored = row.get("hash").map(crate::py::py_str).unwrap_or_default();
+            let fresh = now - row.get("at").and_then(Value::as_f64).unwrap_or(0.0) < RETIRED_DAYS * 86400.0;
+            found |= crate::auth::constant_time_eq(stored.as_bytes(), wanted.as_bytes()) && fresh;
+        }
+        found
     }
 
     /// The device whose key this is (its id), else None. Every key compared, in constant time.
@@ -169,15 +236,20 @@ impl DeviceKeys {
             }
             gone.extend(made);
         }
-        let kept: Vec<Dict> = rows.into_iter().filter(|r| !gone.contains(&id_of(r))).collect();
-        self.write(&kept)?;
+        let (left, went): (Vec<Dict>, Vec<Dict>) = rows.into_iter().partition(|r| !gone.contains(&id_of(r)));
+        self.write(&left)?;
+        self.retire(went.iter().map(|r| r.get("hash").map(crate::py::py_str).unwrap_or_default()).collect());
         Ok(gone)
     }
 
-    /// Every key goes. Err: the file not written, every key still valid.
+    /// Every key goes (retired). Err: the file not written, every key still valid.
     pub fn clear(&self) -> std::io::Result<()> {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        self.write(&[])
+        let went: Vec<String> =
+            self.read().iter().map(|r| r.get("hash").map(crate::py::py_str).unwrap_or_default()).collect();
+        self.write(&[])?;
+        self.retire(went);
+        Ok(())
     }
 
     pub fn listed(&self, me: Option<&str>) -> Vec<Dict> {
@@ -196,6 +268,24 @@ impl DeviceKeys {
             })
             .collect()
     }
+}
+
+/// A whole JSON list, on the disk when it returns Ok: the temporary file synced before it takes the file's place, the
+/// folder after (a power cut just after a 200 DELETE must not bring a removed key back). Kept here, not in
+/// `py::write_with_mode`, which many writes share that need no sync.
+fn write_synced(path: &std::path::Path, rows: &[Dict]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let tmp = path.with_extension("tmp");
+    let text = crate::py::dumps(&Value::Array(rows.iter().cloned().map(Value::Object).collect()));
+    let mut fh = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    fh.write_all(text.as_bytes())?;
+    fh.sync_all()?;
+    drop(fh);
+    std::fs::rename(&tmp, path)?;
+    std::fs::File::open(parent)?.sync_all()
 }
 
 /// The device key that asked for a new one was removed while it asked.
@@ -384,6 +474,50 @@ mod tests {
         let refused = minted(DeviceKeys::new(path.clone()), "iPad".into(), None).await.unwrap_err();
         assert_eq!(refused.status.as_u16(), 500);
         assert_eq!(keys.listed(None).len(), 2);
+    }
+
+    /// Review 17/12 of eeeb370e0: a key that went (removed, its children with it, or every key at a reopen) is known
+    /// as retired for a year, the last 200; a key never made is not.
+    #[test]
+    fn keys_that_went_are_retired_for_a_year() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let at = Arc::new(AtomicU64::new(1_000_000));
+        let clock_at = at.clone();
+        let keys = DeviceKeys {
+            path: dir.path().join("device-keys.json"),
+            clock: Arc::new(move || clock_at.load(Ordering::SeqCst) as f64),
+        };
+        let (mac, mac_key) = keys.mint("Mac", None).unwrap();
+        let (_, child_key) = keys.mint("iPhone", Some(&mac)).unwrap();
+        let (_, ipad_key) = keys.mint("iPad", None).unwrap();
+        assert!(!keys.was_retired(Some(&mac_key)) && !keys.was_retired(Some("never made")) && !keys.was_retired(None));
+        keys.remove(&mac).unwrap();
+        assert!(keys.was_retired(Some(&mac_key)) && keys.was_retired(Some(&child_key)));
+        assert!(!keys.was_retired(Some(&ipad_key)));
+        assert_eq!(keys.match_key(Some(&mac_key)), None);
+        keys.clear().unwrap();
+        assert!(keys.was_retired(Some(&ipad_key)));
+        keys.retire_key("old bridge key");
+        assert!(keys.was_retired(Some("old bridge key")));
+        let path = dir.path().join("retired-keys.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(&mac_key) && !text.contains("old bridge key"), "only hashes");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // a year on: forgotten
+        at.fetch_add((RETIRED_DAYS * 86400.0) as u64, Ordering::SeqCst);
+        assert!(!keys.was_retired(Some(&ipad_key)) && !keys.was_retired(Some("old bridge key")));
+        // the last 200 only
+        for n in 0..RETIRED_KEPT + 5 {
+            keys.retire_key(&format!("key {n}"));
+        }
+        assert!(!keys.was_retired(Some("key 0")) && keys.was_retired(Some(&format!("key {}", RETIRED_KEPT + 4))));
+        let rows: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), RETIRED_KEPT);
     }
 
     /// Written: nothing left of the temporary file, the file chmod 600.

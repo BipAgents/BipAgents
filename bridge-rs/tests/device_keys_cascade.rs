@@ -105,3 +105,34 @@ async fn a_removal_not_written_is_never_answered_ok() {
     assert_eq!(status(&app, &spare).await, 401);
     app.shutdown().await;
 }
+
+/// Review 17/12 of eeeb370e0: a device taken off the account (removed, or unused for 90 days: the guichet's reopen
+/// drops every key) keeps knocking from the home's network. Its key, and the ones it made, are answered 401 « key
+/// withdrawn », never counted as wrong keys: 25 tries and the phone behind the same address still gets in. A key
+/// never made still counts (20 block the address).
+#[tokio::test]
+async fn a_withdrawn_key_never_blocks_the_home_s_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = TestApp::new(config(dir.path(), &Urls::default()));
+    let (k, v) = auth();
+    let phone = v.as_str();
+    let (ipad_id, ipad) = mint(&app, phone, "iPad").await;
+    let (_, spare) = mint(&app, &ipad, "iPad bis").await;
+    let removed = app.request("DELETE", &format!("/v1/device-keys/{ipad_id}"), &[(k, phone)], None).await;
+    assert_eq!(removed.status, 200);
+    for _ in 0..25 {
+        for bearer in [&ipad, &spare] {
+            let refused = app.get("/v1/agents", &[("authorization", bearer)]).await;
+            assert_eq!(refused.status, 401);
+            assert_eq!(refused.json(), json!({"detail": "key withdrawn"}));
+            assert_eq!(refused.header("www-authenticate").as_deref(), Some("Bearer"));
+        }
+    }
+    assert_eq!(status(&app, phone).await, 200, "the phone behind the same address is never blocked");
+    for _ in 0..20 {
+        let wrong = app.get("/v1/agents", &[("authorization", "Bearer never-made-by-this-bridge")]).await;
+        assert_eq!((wrong.status.as_u16(), wrong.json()), (401, json!({"detail": "unauthorized"})));
+    }
+    assert_eq!(status(&app, phone).await, 429, "keys never made still count");
+    app.shutdown().await;
+}
