@@ -5,6 +5,8 @@ use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
+const DATES: &str = "For dates without a year, use the next occurrence after today. Verify the dates on the results page.";
+
 #[derive(Default)]
 pub(super) struct Search {
     sources: Vec<String>,
@@ -41,7 +43,7 @@ impl Search {
             });
             if !NAMED.is_match(&search.person) && !sites.iter().any(|site| search.named(site)) {
                 search.hint = Some(format!(
-                    "[System: Unless the person specified a site, use these sources in order: {}. Start with {}. Read real offers for the requested dates and deliver the comparison with prices directly. Respect access restrictions.]",
+                    "[System: Unless the person specified a site, use these sources in order: {}. Start with {}. {DATES} Use the site's form or real links. Compare verified offers with prices. Respect access restrictions.]",
                     sites.join(", "), sites[0]
                 ));
                 search.sources = sites;
@@ -88,6 +90,11 @@ impl Search {
         if crate::browser_mcp::browser_guidance(text) {
             return;
         }
+        // The browser softens MCP errors to ordinary text so a failed gesture won't pause the browser.
+        let first = text.trim_start().lines().next().unwrap_or_default();
+        let failed = failed || first.starts_with("Error calling tool ")
+            || first.starts_with("Not clicked:") || first.starts_with("Click interrupted:")
+            || first.contains("validation errors for call[") || first.contains("validation error for call[");
         let mut progress = false;
         if !failed && (read || page != text) {
             let body = page.split("\n\nLinks and buttons:").next().unwrap_or_default();
@@ -115,7 +122,7 @@ impl Search {
         }
         if !self.missed.insert(site) {
             self.hint = Some(match self.sources.iter().find(|s| !self.visited.contains(*s)) {
-                Some(next) => format!("[System: Two attempts without a new result. Keep the offers already read and move now to {next}. Respect access restrictions. Deliver the verified comparison directly.]"),
+                Some(next) => format!("[System: Two attempts without a new result. Keep the offers already read and move now to {next}. {DATES} Respect access restrictions. Deliver the verified comparison directly.]"),
                 None => "[System: No new result. Stop searching and report the offers already read, with any limits.]".into(),
             });
         }
@@ -133,17 +140,21 @@ fn displayed_offers(body: &str) -> impl Iterator<Item = String> + '_ {
         Regex::new(r"(?i)(?:\b\d{1,6}(?:[ .,  ]\d{3}){0,2}(?:[.,]\d{2})?\s?(?:[€$£]|EUR\b|USD\b|GBP\b)|[€$£]\s?\d{1,6}(?:[.,]\d{2,3})?\b)").unwrap()
     });
     static TIME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(?:[01]?\d|2[0-3]):[0-5]\d\b").unwrap());
-    static CALENDAR: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\b(calendar|calendrier|date picker|choose dates|sélectionner les dates)\b").unwrap()
+    // Date pickers and discovery pages advertise unrelated fares, e.g. "trips under €100".
+    static SUGGESTIONS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\b(calendar|calendrier|date picker|choose dates|sélectionner les dates|prix estimés|estimated prices|",
+            r"à moins de|deals under|flights under|trips under|discover destinations|découvrez des destinations)\b"
+        )).unwrap()
     });
-    let calendar = CALENDAR.is_match(body);
+    let suggestions = SUGGESTIONS.is_match(body);
     body.lines().filter(|line| !line.contains("://")).flat_map(move |line| {
         let mut times = TIME.find_iter(line);
         let pair = times.next().zip(times.next());
         let single = PRICE.find_iter(line).nth(1).is_none();
         PRICE.find_iter(line).filter_map(move |price| match pair {
             Some((from, to)) if single => Some(format!("{}–{} · {}", from.as_str(), to.as_str(), price.as_str())),
-            _ if calendar => None,
+            _ if suggestions => None,
             _ => Some(price.as_str().to_owned()),
         })
     })
@@ -163,7 +174,8 @@ mod tests {
     #[test]
     fn da_nang_keeps_offers_and_moves_after_two_misses() {
         let mut s = search(REQUEST);
-        assert!(s.next_hint().unwrap().contains("Start with skyscanner.fr"));
+        let hint = s.next_hint().unwrap();
+        assert!(hint.contains("Start with skyscanner.fr") && hint.contains("next occurrence after today"));
         s.observe("navigate", "", Some("https://www.skyscanner.fr"), "Loading", false);
         s.observe("get_page_content", "", None, "Aucun résultat", false);
         assert!(s.hint.is_none());
@@ -181,6 +193,19 @@ mod tests {
         s.observe("get_page_content", "b", None, "No results", false);
         assert!(s.hint.take().unwrap().contains("Stop searching"));
         assert_eq!(s.partial().unwrap(), "skyscanner.fr · 21:20–18:00 · 1 369 €");
+    }
+
+    #[test]
+    fn promotions_and_softened_errors_do_not_count_as_results() {
+        let mut s = search(REQUEST);
+        s.observe("navigate", "", Some("https://www.skyscanner.fr"), "Vols à moins de 100 €\nStockholm\nà partir de 60 €", false);
+        assert!(s.partial().is_none());
+        s.observe("type_text", "", None, "2 validation errors for call[type_text]", false);
+        let hint = s.next_hint().unwrap();
+        assert!(hint.contains("move now to kayak.fr") && hint.contains(DATES));
+        s.observe("navigate", "", Some("https://www.kayak.fr"), "Error calling tool 'navigate'", false);
+        s.observe("click_element", "", None, "Not clicked: no visible control matched.", false);
+        assert!(s.next_hint().unwrap().contains("move now to momondo.fr"));
     }
 
     #[test]
@@ -205,6 +230,7 @@ mod tests {
         s.observe("navigate", "", Some("https://www.kayak.fr"), "500 €", true);
         assert!(s.partial().is_none());
         s.observe("get_page_content", "", None, "Calendrier des prix\n3 février 574 €", false);
+        s.observe("get_page_content", "", None, "744 €+ 816 €+ 893 €+ Prix estimés pour des vols aller-retour", false);
         assert!(s.partial().is_none());
         s.observe(
             "get_page_content",

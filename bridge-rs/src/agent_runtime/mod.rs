@@ -2033,7 +2033,7 @@ impl RustAgentRuntime {
                 || {
                     let clock = self.clock_update(&profile, &anchor);
                     match &source_hint {
-                        Some(hint) => Some(clock.map_or_else(|| hint.clone(), |line| format!("{line}\n{hint}"))),
+                        Some(hint) => Some(format!("{}\n{hint}", clock.as_deref().unwrap_or(&anchor))),
                         None => reply_hint(clock, !routine && !guest_turn && blocked_last_batch),
                     }
                 },

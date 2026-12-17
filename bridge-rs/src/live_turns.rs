@@ -261,7 +261,8 @@ impl LiveBrake {
         match event.r#type.as_str() {
             "tool.started" => {
                 let signature = crate::loop_brake::event_signature(&event.data);
-                self.turn.note(&tool, signature.as_deref(), crate::runs::browser_tool(&tool), &self.limits)
+                let query = event.data.get("query_hash").and_then(Value::as_str);
+                self.turn.note_call(&tool, signature.as_deref(), query, crate::runs::browser_tool(&tool), &self.limits)
             }
             // `chat/stream` tells a failed call apart; a run's events mark it in `tool.completed`
             "tool.failed" => self.turn.completed(&tool, true, &self.limits),
