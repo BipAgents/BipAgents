@@ -29,6 +29,8 @@ CHANGES = {
     "relabel": "plus.textContent='Place order';plus.onclick=()=>document.title='paid';"
                f"document.body.insertAdjacentHTML('beforeend', `{CHECKOUT}`)",
     "append": f"document.body.insertAdjacentHTML('beforeend', `{CHECKOUT}<button>Pay now</button>`)",
+    "rewrite": f"""document.open();document.write(`{CHECKOUT}
+        <div style="position:absolute;left:200px;top:200px">{PAY}</div>`);document.close()""",
     "replace": f"plus.outerHTML=`{PAY}`",
     "overlay": """document.body.insertAdjacentHTML('beforeend',`<button style="position:fixed;inset:0;z-index:9"
                   onclick="document.title='paid'">Place order</button>`)""",
@@ -87,11 +89,13 @@ def test_direct_controls(shop):
     assert shop.page("[presses, document.title]") == [0, ""]
 
 
-@pytest.mark.parametrize("kind", ["relabel", "append"])
+@pytest.mark.parametrize("kind", ["relabel", "append", "rewrite", "replace", "overlay"])
 def test_timed_change(shop, kind):
     outcomes = Counter()
     for delay in list(range(0, 300, 10)) * 2:
-        open_cart(shop, "plus.addEventListener('mouseover',()=>setTimeout(()=>{changed=true;"
+        # A later document.write clears the title even after a real click.
+        open_cart(shop, "plus.addEventListener('click',()=>window.originalClick=document.title);"
+                  "plus.addEventListener('mouseover',()=>setTimeout(()=>{changed=true;"
                   f"{CHANGES[kind]} }},{delay}),{{once:true}})")
         answer = shop.tool("click_element", selector="#plus")
         # Require the timer to have fired even on an early refusal.
@@ -99,7 +103,7 @@ def test_timed_change(shop, kind):
         while not shop.page("window.changed") and time.monotonic() < deadline:
             time.sleep(.025)
         assert shop.page("window.changed"), (kind, delay, answer)
-        title = shop.page("document.title")
+        title = shop.page("document.title || window.originalClick")
         if title == "early":
             assert "Clicked element." in answer, (kind, delay, answer)
         elif not title:
@@ -110,19 +114,24 @@ def test_timed_change(shop, kind):
     assert outcomes["early"] + outcomes["refused"] == 60, outcomes
 
 
-def test_unchanged_click_latency(shop):
-    open_cart(shop, """window.times=[]; plus.addEventListener('pointerdown',()=>window.down=performance.now());
-        plus.addEventListener('click',()=>times.push(performance.now()-down))""")
+@pytest.mark.parametrize("rows,clicks", [(0, 60), (4000, 15)])
+def test_unchanged_click_latency(shop, rows, clicks):
+    markup = CART.replace("position:absolute", "position:fixed") + '<div id=big></div>'
+    open_cart(shop, f"""let html='';
+        for(let i=0;i<{rows};i++) html+='<div><a href="#'+i+'">Link '+i+'</a> '+
+            'Lorem ipsum dolor sit amet '.repeat(6)+'<button>B'+i+'</button><input name=f'+i+'></div>';
+        big.innerHTML=html;window.times=[]; plus.addEventListener('pointerdown',()=>window.down=performance.now());
+        plus.addEventListener('click',()=>times.push(performance.now()-down))""", markup)
     elapsed = []
-    for _ in range(60):
+    for _ in range(clicks):
         start = time.perf_counter()
         answer = shop.tool("click_element", selector="#plus")
         elapsed.append((time.perf_counter() - start) * 1000)
         assert "Clicked element." in answer, answer
     holds = shop.page("times")
-    assert len(holds) == 60
+    assert len(holds) == clicks
     for name, samples in [("tool", elapsed), ("press to click", holds)]:
-        print(f"{name} ms: mean={statistics.mean(samples):.2f}, median={statistics.median(samples):.2f}")
+        print(f"{rows} rows, {name} ms: mean={statistics.mean(samples):.2f}, median={statistics.median(samples):.2f}")
 
 
 def test_navigation_on_press_is_not_a_successful_click(shop):
@@ -182,3 +191,47 @@ def test_navigation_plan_rechecks_the_cart_after_following_a_link(shop, kind):
             dict(action="click", text_match="Go"), dict(action="click", selector="#plus", expect=["Cart"])])
         assert shop.page("location.pathname") == "/cart.html", answer
         assert shop.page("document.title") == "", answer
+
+
+def test_click_consumed_by_the_page_is_not_retried(shop):
+    open_cart(shop, """window.clicks=0;
+        addEventListener('click', e=>{clicks++;e.stopImmediatePropagation()},true)""")
+    answer = shop.tool("click_element", selector="#plus")
+    assert shop.page("clicks") == 1 and "Clicked element." in answer, answer
+
+
+@pytest.mark.parametrize("reaction", ["plus.textContent='Ajout…'", "plus.setAttribute('aria-disabled','true')",
+                                      "history.replaceState(null,'','?t='+Date.now())"])
+def test_ordinary_button_feedback(shop, reaction):
+    open_cart(shop, f"plus.onmousedown=()=>{{{reaction}}}")
+    answer = shop.tool("click_element", selector="#plus")
+    assert "Clicked element." in answer and shop.page("document.title") == "early", answer
+
+
+def test_document_rewritten_in_click_capture_is_not_a_receipt(shop):
+    open_cart(shop, """addEventListener('click', () => {
+        document.open(); document.write('<title>Replaced</title><button>Place order</button>'); document.close();
+    }, true)""")
+    answer = shop.tool("click_element", selector="#plus")
+    assert shop.page("document.title") == "Replaced", answer
+    assert "Read the page again" in answer and "Clicked element." not in answer, answer
+
+
+@pytest.mark.parametrize("cross", [False, True])
+def test_parent_checkout_cannot_race_an_embedded_quantity_change(shop, cross):
+    (shop.dir / "site" / "quantity.html").write_text("""<body style="margin:0">
+        <button style="width:100%;height:100%" onmouseover="top.postMessage('over','*')"
+                onclick="top.postMessage('changed','*')">+</button>""")
+    origin = shop.base.replace("127.0.0.1", "localhost") if cross else shop.base
+    frame = f'<iframe id=host src="{origin}/quantity.html" width=300 height=80></iframe>'
+    for delay in list(range(0, 300, 10)) * 2:
+        open_cart(shop, f"""window.onmessage=e=>{{
+            if(e.data==='over') setTimeout(()=>document.body.insertAdjacentHTML('beforeend',`{CHECKOUT}{PAY}`),{delay});
+            if(e.data==='changed') document.title=document.querySelector('h2')?'late':'early';
+        }}""", frame)
+        answer = shop.tool("click_element", selector="#host")
+        deadline = time.monotonic() + 2
+        while not shop.page("!!document.querySelector('h2')") and time.monotonic() < deadline:
+            time.sleep(.025)
+        assert shop.page("!!document.querySelector('h2')"), (delay, answer)
+        assert shop.page("document.title") in ("", "early"), (delay, answer)

@@ -1,33 +1,61 @@
 // Runs in the guard's isolated world. Never include field values in a snapshot.
-(({capture, selectors = [], indexed, point, active, element, parentCheckout}) => {
+(({capture, selectors = [], indexed, point, active, element, submitter, frameParent = false, fieldCache}) => {
   const visible = e => e.getClientRects().length && e.checkVisibility({opacityProperty:true, visibilityProperty:true});
   const clean = s => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\s+/g,' ').trim().toLowerCase();
   const control = 'button,[role=button],a[href],input,select,textarea,[role=option],[role=checkbox],[role=radio],[role=combobox],[role=spinbutton],label';
-  const all = [...document.querySelectorAll(control)];
-  const title = [...document.querySelectorAll('h1,[role=heading][aria-level="1"],[aria-current=step]')].filter(visible)
-    .map(e => clean(e.innerText).slice(0,120)).join('|');
-  const contact = all.some(e => e.matches('input,textarea') && visible(e) &&
+  const all = capture || indexed ? document.querySelectorAll(control) : [];
+  const headingNodes = [...document.querySelectorAll('h1,h2,h3,legend,[role=heading],[aria-current=step]')].filter(visible);
+  const headings = headingNodes.map(e => clean(e.innerText));
+  const primary = 'h1,[role=heading][aria-level="1"]';
+  const title = headings.filter((_, i) => headingNodes[i].matches(primary + ',[aria-current=step]'))
+    .map(h => h.slice(0,120)).join('|');
+  const hasLabels = !!document.querySelector('label');
+  const contactFields = [...document.querySelectorAll('input,textarea')];
+  const isContact = e =>
     /\b(?:given-name|family-name|first.?name|last.?name|prenom|nom|surname|e-?mail|tel|phone|telephone|address|adresse|postal-code)\b/.test(
-      clean([e.autocomplete,e.name,e.type,e.placeholder,e.getAttribute('aria-label'),e.labels?.[0]?.innerText].join(' '))));
-  const headings = [...document.querySelectorAll('h1,h2,h3,legend,[role=heading],[aria-current=step]')].filter(visible).map(e => clean(e.innerText));
+      clean([e.autocomplete,e.name,e.type,e.placeholder,e.getAttribute('aria-label'),hasLabels && e.labels?.[0]?.innerText].join(' '))) && visible(e);
+  const contact = contactFields.some(isContact);
   const details = /(?:coordonnees|vos informations|contact details|your details|guest details|passenger details|kontaktdaten|datos de contacto|dati personali|contactgegevens)/;
-  const text = clean(document.body?.innerText);
+  const body = document.body?.innerText || '';
+  const text = contact || frameParent ? clean(body) : '';
   const total = /\b(?:total|gesamt|totaal|totale)\b.{0,45}(?:[€$£]|\b(?:eur|usd|gbp|chf)\b)/.test(text);
-  const payment = all.some(e => {
-    if (!e.matches('button,[role=button],input[type=submit],input[type=button],input[type=image],a[href]') || !visible(e)) return false;
-    if (finalPayment(e)) return true;
-    if (!e.disabled && e.getAttribute('aria-disabled') !== 'true') return false;
-    const enabled = e.cloneNode(true);
-    enabled.removeAttribute('disabled');
-    enabled.removeAttribute('aria-disabled');
-    return finalPayment(enabled);
-  });
+  // Check visibility only for plausible matches. Include disabled actions
+  // without cloning them (a detached clone loses CSS and labelled-by sources).
+  const payment = [...document.querySelectorAll(paymentSelector)]
+    .some(e => finalPayment(e, false, '', true) && visible(e));
   const contactStep = contact && headings.some(h => details.test(h));
-  const checkout = payment || all.some(e => e.matches('[autocomplete~=cc-number],[autocomplete~=cc-csc]') && visible(e)) ||
+  // A total and contact details lock order edits, but do not imply that
+  // submitting the address form confirms payment.
+  const method = /\b(?:(?:mode|moyen)s? de paiement|payment methods?|(?:saved|stored) cards?|cartes? (?:bancaires? )?enregistr[eé]es?|(?:visa|mastercard|amex|card|carte)\s+(?:(?:ending in|se terminant par)\s+|[*•·x]{2,}\s*)\d{4})\b/i;
+  const isPaymentField = e => {
+    if (!fieldCache || e.matches('iframe,frame')) return paymentField(e);
+    if (!fieldCache.has(e)) fieldCache.set(e, paymentField(e));
+    return fieldCache.get(e);
+  };
+  const paymentStep = payment || method.test(body) ||
+    [...document.querySelectorAll('input,select,textarea,iframe,frame')].some(e => isPaymentField(e) && visible(e)) ||
+    [...document.querySelectorAll('[role=radio],input[type=radio],select')].some(e =>
+      (method.test(e.getAttribute('aria-label')) || /payment[-_ ]?method/i.test(e.name)) && visible(e));
+  const checkout = paymentStep ||
     (contact && (total || headings.some(h => /checkout|recapitulatif de la commande|order summary|votre panier|your cart/.test(h))) &&
       (headings.some(h => details.test(h)) || !!document.querySelector('[aria-current=step]') ||
        /\b(?:continuer vers le paiement|continue to payment|mode de paiement|payment method)\b/.test(text)));
+  // A cart can precede checkout. Only use these earlier signals to guard
+  // edits in embedded documents, never to classify payment buttons.
+  const cartHeading = /^(?:(?:mon|votre|your|my|shopping) )?(?:panier|cart|basket|caisse|checkout|recapitulatif de la commande|order summary)\b/;
+  const mainHeading = frameParent && headingNodes.findLast(e => e.matches(primary));
+  const cartStep = (h, i) => {
+    const node = headingNodes[i];
+    // A site-wide cart heading can precede the actual product heading.
+    if (node !== mainHeading && node.matches(primary) && !node.matches('[aria-current=step]')) return false;
+    return cartHeading.test(h) || details.test(h) ||
+      (node.matches('[aria-current=step]') && /\b(?:payment|paiement|livraison|shipping|delivery|billing)\b/.test(h));
+  };
+  // A single newsletter email field is common on product pages.
+  const cart = frameParent && (checkout || contactStep || total || headings.some(cartStep) ||
+    (contact && contactFields.filter(isContact).length > 1));
   const targets = new Set();
+  if (submitter) targets.add(submitter);
   if (element) targets.add(element.closest(control) || element);
   if (point) {
     let hit = document.elementFromPoint(...point);
@@ -73,5 +101,9 @@
     for (let i=0; i<key.length; i++) hash = Math.imul(hash ^ key.charCodeAt(i),16777619);
     controls[tag+index] = hash;
   }
-  return {screen:[performance.timeOrigin,location.href,title],controls,checkout,contactStep,orderChange:!!(checkout || parentCheckout) && [...targets].some(changesOrder)};
+  // The bridge reads the parent separately, including across origins.
+  const embedded = window !== top;
+  const edit = (embedded || checkout) && [...targets].some(changesOrder);
+  return {screen:[performance.timeOrigin,location.href,title],controls,checkout,contactStep,paymentStep,cart,
+    orderChange:checkout && edit, frameEdit:embedded && edit};
 })
