@@ -289,6 +289,89 @@ fn leaked_tool_call_recovery_and_glm_floor() {
     assert!(rejected.is_empty());
 }
 
+const FLIGHT_CALLS: &str = r#"<｜DSML｜calls>
+<｜DSML｜invoke name="skill_view">
+<｜DSML｜parameter name="name" string="true">browser-assist</｜DSML｜parameter>
+</｜DSML｜invoke>
+<｜DSML｜invoke name="mcp__stealth_list_instances">
+</｜DSML｜invoke>
+</｜DSML｜calls>"#;
+
+#[tokio::test]
+async fn dsml_flight_calls_become_two_tools_without_visible_deltas() {
+    use super::llm::{chat_once, CallOptions};
+
+    let server = Router::new().route("/v1/chat/completions", post(|axum::Json(body): axum::Json<Value>| async move {
+        if body["stream"] == true {
+            let mut sse = String::new();
+            for c in FLIGHT_CALLS.chars() {
+                let event = json!({"choices":[{"delta":{"content":c.to_string()}}]});
+                sse.push_str(&format!("data: {event}\n\n"));
+            }
+            sse.push_str("data: [DONE]\n\n");
+            ([(header::CONTENT_TYPE, "text/event-stream")], sse)
+        } else {
+            let reply = json!({"choices":[{"message":{"role":"assistant","content":FLIGHT_CALLS}}]});
+            ([(header::CONTENT_TYPE, "application/json")], reply.to_string())
+        }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, &url, "deepseek");
+    let ep = load_profile(&cfg, &agent).model;
+    let http = reqwest::Client::new();
+    for stream in [false, true] {
+        for browser in ["mcp__stealth_list_instances", "mcp__stealth__list_instances"] {
+            let allowed = HashSet::from(["skill_view".to_owned(), browser.to_owned()]);
+            let opts = CallOptions { stream, ..Default::default() };
+            let mut shown = String::new();
+            let reply = chat_once(&http, &ep, &[], &[], &opts, &allowed, |s| shown.push_str(s)).await.unwrap();
+            assert!(shown.is_empty() && reply.content.is_empty());
+            let calls = reply.tool_calls;
+            assert_eq!(calls.len(), 2);
+            assert_ne!(calls[0].id, calls[1].id);
+            assert_eq!(calls[0].name, "skill_view");
+            assert_eq!(calls[0].arguments, r#"{"name":"browser-assist"}"#);
+            assert_eq!(calls[1].name, browser);
+            assert_eq!(calls[1].arguments, "{}");
+        }
+    }
+}
+
+#[test]
+fn dsml_accepts_spacing_and_attributes_but_requires_pure_markup_and_allowed_tools() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "deepseek");
+    let ep = load_profile(&cfg, &agent).model;
+    let allowed = HashSet::from(["skill_view".to_string()]);
+    let recover = |text: &str| recover_leaked_tool_calls(text, &ep, &allowed).0;
+    for bars in ["|", "｜", " | ", " ｜ "] {
+        for wrapper in ["calls", "function_calls"] {
+            let text = FLIGHT_CALLS
+                .replace('｜', bars)
+                .replace("calls", wrapper)
+                .replace("name=", "extra=\"ok\" name = ")
+                .replace("browser-assist", "123");
+            let calls = recover(&text);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].arguments, r#"{"name":"123"}"#);
+        }
+    }
+    let empty = recover(r#"<|DSML|invoke name="skill_view" />"#);
+    assert_eq!(empty[0].arguments, "{}");
+    for text in [
+        format!("Example: {FLIGHT_CALLS}"),
+        format!("{FLIGHT_CALLS} after"),
+        FLIGHT_CALLS.replace("parameter name=", "parameter broken="),
+        FLIGHT_CALLS.replace("</｜DSML｜parameter>", ""),
+        FLIGHT_CALLS.replace("skill_view", "unknown"),
+    ] {
+        assert!(recover(&text).is_empty(), "{text}");
+    }
+}
+
 #[tokio::test]
 async fn end_to_end_run_streams_french_colons_usage_todos_and_inprocess_mcp_elicitation() {
     // 1. Mock OpenAI SSE server:

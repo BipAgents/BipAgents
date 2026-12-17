@@ -49,12 +49,6 @@ static DOCUMENT: LazyLock<Regex> = LazyLock::new(|| {
 });
 static MEDIA: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^[ \t]*MEDIA:[ \t]*(\S+)[ \t]*(?:\n|$)").expect("valid regex"));
-static TOOL_MARKUP: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"<tool_call>[\s\S]*?(?:</tool_call>|$)").expect("valid regex"));
-static TOOL_TAGS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"</?(?:arg_key|arg_value|tool_call|tool_response|function_calls?|invoke|parameter)\b[^>]*>")
-        .expect("valid regex")
-});
 /// An agent renamed itself in this turn (guide.rs `rename_yourself`): `<!--bip:renamed <agent id> <name>-->`.
 static RENAMED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"<!--bip:renamed ([^\s>]+) ([^\n]*?)-->").expect("valid regex"));
@@ -223,8 +217,6 @@ pub fn visible(raw: &str, id: &str, images: usize) -> (String, Vec<Value>) {
     text = PHOTO_MARK.replace_all(&text, "").to_string();
     let saved = IMAGE_AT.find_iter(&text).count();
     text = IMAGE_AT.replace_all(&text, "").to_string();
-    text = TOOL_MARKUP.replace_all(&text, "").to_string();
-    text = TOOL_TAGS.replace_all(&text, "").to_string();
     let mut attachments = Vec::new();
     // one photo is told by its part, its `[screenshot]` mark and its saved file alike: the most of the three
     for _ in 0..images.max(marked).max(saved) {
