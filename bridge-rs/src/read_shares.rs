@@ -886,6 +886,9 @@ pub async fn sync(state: &AppState, id: &str, notify: bool) -> Result<Option<Val
             if status != 200 {
                 return Err(refused(status, &body));
             }
+            if tell {
+                crate::beta_measures::note(&config, |f| f.sharing = true);
+            }
         }
         share["sent"] = Value::Object(now_sent);
     }

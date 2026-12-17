@@ -410,3 +410,30 @@ async fn a_route_not_ported_yet_is_a_plain_500() {
         assert_eq!(resp.header("content-type").as_deref(), Some("text/plain; charset=utf-8"));
     }
 }
+
+#[tokio::test]
+async fn weekly_usage_only_marks_successful_opens_and_never_keeps_the_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path(), &Urls::default());
+    config.cloud = true;
+    let app = TestApp::new(config.clone());
+    let current = || serde_json::to_value(bipbridge::beta_measures::load(&config)).unwrap()["weekly"]["current"].clone();
+    let (key, value) = auth();
+    let headers = [(key, value.as_str())];
+    assert_eq!(app.get("/v1/notebook/summary", &[]).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(app.get("/v1/notebook/summary?space=invalid", &headers).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(app.get("/v1/notebook/index", &headers).await.status, StatusCode::OK);
+    let made = bipbridge::pages::save(&config, "wellness", "<p>private text</p>", "private title", None).unwrap();
+    assert_eq!(app.get("/v1/pages?agent=wellness", &headers).await.status, StatusCode::OK);
+    assert!(current().is_null());
+    assert_eq!(app.get("/v1/notebook/summary", &headers).await.status, StatusCode::OK);
+    assert_eq!(current()["notebook"], true);
+    assert_eq!(current()["agent_page"], false);
+    let path = format!("/v1/media?path={}", made["path"].as_str().unwrap());
+    assert_eq!(app.get(&path, &headers).await.status, StatusCode::OK);
+    assert_eq!(current(), json!({
+        "notebook": true, "sharing": false, "proposal_shown": false, "proposal_accepted": false,
+        "routine": false, "browser": false, "vault_payment": false, "voice": false, "file": false,
+        "agent_page": true
+    }));
+}

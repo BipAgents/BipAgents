@@ -2782,6 +2782,9 @@ pub async fn approve(state: &AppState, agent: &AgentConfig, id: &str, choice: &s
         // a pill: kept on its plan's card, where it was (J68)
         if let Some(o) = &offer {
             pill_answered(&c, o, if yes { YES } else { NO }, order);
+            if yes {
+                crate::beta_measures::note(&c, |f| f.proposal_accepted = true);
+            }
         }
         offer
     })

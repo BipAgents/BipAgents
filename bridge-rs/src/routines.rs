@@ -2157,6 +2157,7 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
         }
     }
     if let Some(words) = words {
+        crate::beta_measures::note(&config, |f| f.routine = true);
         // a plan's moment (plans.rs): its words as written, where its plan's card showed, no turn of the model; one
         // that offers: its card (plans/offers.rs), no turn either
         let status = match crate::plans::offers::at_moment(state, &agent, &r).await {
@@ -2254,6 +2255,9 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
             }
             if !crate::threads::lab::automation::after_pause(&state.store).await {
                 return;
+            }
+            if result.is_ok() {
+                crate::beta_measures::note(&config, |f| f.routine = true);
             }
             if let (Ok(ran), Some(household)) = (&result, &r.by) {
                 // a family member's routine: its runs are counted to her (the family's credit, per member)

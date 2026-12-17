@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::LazyLock;
 
-use axum::extract::Request;
+use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -113,11 +113,34 @@ static USED: LazyLock<Used> = LazyLock::new(|| {
     Used::new(home)
 });
 
+/// Successful app requests only. The notebook home, index and offline copy also refresh
+/// without the person opening it. Keep these separate from the idle-place clock.
+fn weekly_action(method: &Method, path: &str) -> Option<fn(&mut crate::beta_measures::Flags)> {
+    let path = path.trim_end_matches('/');
+    match (method, path) {
+        (&Method::GET, "/v1/notebook/summary" | "/v1/notebook/page" | "/v1/notebook/search")
+        | (&Method::POST, "/v1/notebook/page" | "/v1/notebook/paper" | "/v1/notebook/tasks")
+        | (&Method::PUT, "/v1/notebook/section") => Some(|f| f.notebook = true),
+        (&Method::POST, "/v1/live/calls/start") => Some(|f| f.voice = true),
+        (&Method::POST, "/v1/read-shares") => Some(|f| f.sharing = true),
+        (&Method::POST, "/v1/files") => Some(|f| f.file = true),
+        (&Method::POST, _) if path.starts_with("/v1/vault/payments/") && path.ends_with("/approve") => {
+            Some(|f| f.vault_payment = true)
+        }
+        (&Method::POST, _) if path.starts_with("/family/s/") && path.ends_with("/messages") => Some(|f| f.sharing = true),
+        _ => None,
+    }
+}
+
 /// The middleware (app.rs, around the routed app): a person's action that succeeded is noted.
-pub async fn note(request: Request, next: Next) -> Response {
+pub async fn note(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let weekly = weekly_action(request.method(), request.uri().path());
     let counted = person_action(request.method(), request.uri().path());
     let kept = request.uri().path().trim_end_matches('/') == KEEP_PATH;
     let response = next.run(request).await;
+    if let Some(edit) = weekly.filter(|_| response.status().is_success()) {
+        crate::beta_measures::note(&state.config(), edit);
+    }
     if counted && response.status().is_success() {
         let now = chrono::Utc::now().timestamp();
         if kept {
@@ -142,6 +165,21 @@ pub fn router() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weekly_actions_exclude_sync_and_declines() {
+        for path in ["/v1/notebook", "/v1/notebook/index", "/v1/notebook/offline", "/v1/notebook/pages", "/v1/pages"] {
+            assert!(weekly_action(&Method::GET, path).is_none());
+        }
+        assert!(weekly_action(&Method::POST, "/v1/vault/payments/one/deny").is_none());
+        let mut flags = crate::beta_measures::Flags::default();
+        weekly_action(&Method::GET, "/v1/notebook/summary").unwrap()(&mut flags);
+        weekly_action(&Method::POST, "/v1/vault/payments/one/approve").unwrap()(&mut flags);
+        weekly_action(&Method::POST, "/v1/live/calls/start").unwrap()(&mut flags);
+        weekly_action(&Method::POST, "/v1/files").unwrap()(&mut flags);
+        weekly_action(&Method::POST, "/family/s/a/conversations/c/messages").unwrap()(&mut flags);
+        assert!(flags.notebook && flags.vault_payment && flags.voice && flags.file && flags.sharing);
+    }
 
     fn post(path: &str) -> bool {
         person_action(&Method::POST, path)
