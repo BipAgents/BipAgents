@@ -158,9 +158,13 @@ fn is_hermes_http(err: &anyhow::Error) -> bool {
     matches!(err.downcast_ref::<HermesError>(), Some(HermesError::Http { .. }))
 }
 
+/// Remove the app's notes without interpreting the person's words as a model reply.
 pub fn visible(text: &str) -> String {
-    // a reply's spoken version out first, even one never closed (spoken.rs)
-    pystr::strip(&HIDDEN.replace_all(&crate::spoken::strip(text), "")).to_string()
+    pystr::strip(&HIDDEN.replace_all(text, "")).to_string()
+}
+
+pub(crate) fn visible_reply(text: &str) -> String {
+    visible(&crate::spoken::strip(text))
 }
 
 /// A call's recap as the apps frame it (« <!--bip:call\n…\n--> »): the turns inside may quote anything (a page, a
@@ -174,7 +178,7 @@ pub fn recap_in_note(recap: &str) -> String {
 }
 
 fn content(message: &Dict) -> String {
-    visible(&raw_content(message))
+    visible_reply(&raw_content(message))
 }
 
 /// A row's text as stored, its notes in.
@@ -596,7 +600,7 @@ impl Briefs {
             let extra = json!({"model_options": options});
             self.scratch_chat(agent, POINTS_TITLE, &request, extra, 240.0).await?
         };
-        let points = visible(&reply);
+        let points = visible_reply(&reply);
         if points.is_empty() {
             return Ok(false);
         }
@@ -1187,6 +1191,20 @@ mod tests {
         let brief = transcript(&said, 400);
         assert!(brief.contains("Marie, a member of the family") && brief.contains("Le menu de Noël ?"), "{brief}");
         assert!(!brief.contains("OUT-OF-BAND") && !brief.contains("<!--"), "{brief}");
+    }
+
+    #[test]
+    fn quoted_tool_calls_survive_the_live_brief_and_family_frame() {
+        let words = "Pourquoi Vie a écrit <｜DSML｜calls> dans le chat ? Merci de regarder.";
+        let messages: Vec<Dict> = serde_json::from_value(json!([
+            {"role": "user", "content": format!("<!--bip:now lundi-->\n{words}")},
+            {"role": "assistant", "content": "Paris<｜DSML｜calls>broken</｜DSML｜calls> → Da Nang."},
+        ])).unwrap();
+        let expected = vec![("user".to_owned(), words.to_owned()), ("assistant".to_owned(), "Paris → Da Nang.".to_owned())];
+        assert_eq!(exchanges(&messages), expected);
+        assert_eq!(crate::live_calls::call_lines(&messages).0, expected);
+        let framed = crate::family_thread::framed(&crate::family_thread::Author::creator("Alex"), words);
+        assert_eq!(crate::family_thread::unframe(&framed).unwrap().1, words);
     }
 
     #[test]

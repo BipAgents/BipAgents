@@ -49,12 +49,6 @@ static DOCUMENT: LazyLock<Regex> = LazyLock::new(|| {
 });
 static MEDIA: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^[ \t]*MEDIA:[ \t]*(\S+)[ \t]*(?:\n|$)").expect("valid regex"));
-static TOOL_MARKUP: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"<tool_call>[\s\S]*?(?:</tool_call>|$)").expect("valid regex"));
-static TOOL_TAGS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"</?(?:arg_key|arg_value|tool_call|tool_response|function_calls?|invoke|parameter)\b[^>]*>")
-        .expect("valid regex")
-});
 /// An agent renamed itself in this turn (guide.rs `rename_yourself`): `<!--bip:renamed <agent id> <name>-->`.
 static RENAMED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"<!--bip:renamed ([^\s>]+) ([^\n]*?)-->").expect("valid regex"));
@@ -217,14 +211,17 @@ fn tidy(text: &str) -> String {
 /// message's id (attachments are `<id>.a<n>`); `images`: photos in its parts.
 pub fn visible(raw: &str, id: &str, images: usize) -> (String, Vec<Value>) {
     // a spoken version after an empty mark is the rest of the reply (spoken.rs): spoken, never shown
-    let mut text = NOTES.replace_all(&crate::spoken::strip(raw), "").to_string();
+    message_parts(&crate::spoken::strip(raw), id, images)
+}
+
+/// Shared attachment and note handling. The person's words may quote any tool syntax.
+pub(crate) fn message_parts(raw: &str, id: &str, images: usize) -> (String, Vec<Value>) {
+    let mut text = NOTES.replace_all(raw, "").to_string();
     text = SYNC_LINK.replace_all(&text, "").to_string();
     let marked = PHOTO_MARK.find_iter(&text).count();
     text = PHOTO_MARK.replace_all(&text, "").to_string();
     let saved = IMAGE_AT.find_iter(&text).count();
     text = IMAGE_AT.replace_all(&text, "").to_string();
-    text = TOOL_MARKUP.replace_all(&text, "").to_string();
-    text = TOOL_TAGS.replace_all(&text, "").to_string();
     let mut attachments = Vec::new();
     // one photo is told by its part, its `[screenshot]` mark and its saved file alike: the most of the three
     for _ in 0..images.max(marked).max(saved) {
@@ -410,7 +407,7 @@ pub fn person_message(content: &Value) -> Option<bool> {
     if crate::hermes_rows::report_row(&raw, None).is_some() {
         return None;
     }
-    let (_, attachments) = visible(&raw, "m", images);
+    let (_, attachments) = message_parts(&raw, "m", images);
     let files = !attachments.is_empty();
     match person_words(&raw, true) {
         Ok(Some(_)) => Some(files),
@@ -687,13 +684,12 @@ pub fn segment_items(
                 // apps draw their card (05/12: a batch showed as the person's bubble; hermes_rows.rs `report`). Only a
                 // row Hermes may have written (`report_row`): a message the person typed stays whole (review 05/12)
                 let kind = row.display_kind.as_deref();
-                let words = match crate::hermes_rows::report(&words, kind) {
+                let (text, attachments) = match crate::hermes_rows::report(&words, kind) {
                     Some(report) if !steered && crate::hermes_rows::report_row(&raw, kind).is_some() => {
-                        report.to_string()
+                        visible(report, &id, images)
                     }
-                    _ => words,
+                    _ => message_parts(&words, &id, images),
                 };
-                let (text, attachments) = visible(&words, &id, images);
                 if text.is_empty() && attachments.is_empty() {
                     continue;
                 }
@@ -733,7 +729,7 @@ pub fn segment_items(
                     body["role"] = json!("peer");
                     body["from"] = json!(from);
                     body["from_name"] = json!(name);
-                    body["text"] = json!(words);
+                    body["text"] = json!(crate::spoken::strip(&words));
                     // a new agent's launch brief from its creator (launch.rs): drawn as that agent's message at the
                     // top of the conversation, never folded into a peer exchange (Alex 11/12)
                     if crate::launch::is_launch_note(&raw) {
@@ -1424,6 +1420,18 @@ mod tests {
 
     fn items(rows: &[Row]) -> Vec<Item> {
         segment_items("vie", 0, "s1", rows, &HashSet::new(), &mut String::new())
+    }
+
+    #[test]
+    fn only_agent_replies_hide_tool_markup() {
+        for words in [
+            "Pourquoi Vie a écrit <｜DSML｜calls> dans le chat ? Merci de regarder.",
+            "Pourquoi Vie a écrit <tool_call> dans le chat ? Merci de regarder.",
+        ] {
+            let shown = items(&[row(1, "user", json!(words)), row(2, "assistant", json!(words))]);
+            assert_eq!(shown[0].text(), words);
+            assert_eq!(shown[1].text(), "Pourquoi Vie a écrit");
+        }
     }
 
     #[test]
