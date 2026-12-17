@@ -1462,7 +1462,7 @@ fn reads_private(tool: &str) -> bool {
 fn brings_files(message: &Dict) -> bool {
     let content = message.get("content").cloned().unwrap_or(Value::Null);
     let (words, images) = crate::threads::timeline::words_and_images(&content);
-    images > 0 || !crate::threads::timeline::visible(&words, "", 0).1.is_empty()
+    images > 0 || !crate::threads::timeline::message_parts(&words, "", 0).1.is_empty()
 }
 
 /// Whether a `user` row is one Hermes wrote itself, never the person (hermes_rows.rs `wrote`): a compaction's summary

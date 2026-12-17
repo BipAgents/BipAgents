@@ -48,7 +48,8 @@ static TOOL_TAG: LazyLock<Regex> = LazyLock::new(|| {
         r"(?i)<\s*(/?)\s*(?:",
         r"[|｜]\s*DSML\s*[|｜]\s*(?<dsml>\w*)|",
         r"[|｜]\s*tool[▁_](?<native>calls?)[▁_](?:begin|(?<end>end))|[|｜]\s*tool[▁_]sep|",
-        r"(?<xml>arg_key|arg_value|tool_calls?|tool_response|function_calls?|invoke|parameter)\b)"
+        r"(?:(?<call>tool_call)|arg_key|arg_value|tool_calls|tool_response|function_calls?|invoke|parameter)",
+        r"(?:\s|/?>|$))"
     ))
 });
 
@@ -63,7 +64,8 @@ struct ToolMarkup {
 impl ToolMarkup {
     fn finish_tag(&mut self, out: &mut String) {
         if let Some(tag) = TOOL_TAG.captures(&self.partial) {
-            let name = tag.name("dsml").or(tag.name("native")).or(tag.name("xml"));
+            // Ordinary XML loses only the tag. Only a call opens a hidden block.
+            let name = tag.name("dsml").or(tag.name("native")).or(tag.name("call"));
             let name = name.map(|m| m.as_str().to_ascii_lowercase());
             if &tag[1] == "/" || tag.name("end").is_some() {
                 if self.hidden == name {
@@ -88,10 +90,13 @@ impl ToolMarkup {
                 }
             } else {
                 self.partial.push_str(part);
-                // Release comments and numeric comparisons without waiting for a closing angle bracket.
+                // A comparison like "a < b" must not hold back the next line's code fence.
                 let start = self.partial[1..].trim_start();
-                if piece.ends_with(['<', '>']) || start.starts_with('!') || start.starts_with(|c: char| c.is_ascii_digit())
-                {
+                let plain_line = piece.ends_with('\n')
+                    && !start.trim_start_matches('/').trim_start().starts_with(['|', '｜'])
+                    && !TOOL_TAG.is_match(&self.partial);
+                let ordinary = matches!(start.as_bytes().first(), Some(b'!' | b'0'..=b'9'));
+                if piece.ends_with(['<', '>']) || plain_line || ordinary {
                     self.finish_tag(&mut out);
                 }
             }
@@ -153,6 +158,7 @@ pub fn strip(text: &str) -> String {
 #[derive(Debug)]
 pub struct SayFilter {
     tools: ToolMarkup,
+    fence: Option<(char, usize)>,
     held: String,
     inside: bool,
     /// An empty mark met (`<!--bip:say-->`, 10/11: GLM wrote its spoken version after it): the rest is spoken.
@@ -177,6 +183,7 @@ impl Default for SayFilter {
     fn default() -> Self {
         SayFilter {
             tools: ToolMarkup::default(),
+            fence: None,
             held: String::new(),
             inside: false,
             rest: false,
@@ -194,6 +201,36 @@ impl Default for SayFilter {
 impl SayFilter {
     /// A piece of text as it can be shown now.
     pub fn feed(&mut self, chunk: &str) -> String {
+        if self.fence.is_none() && !chunk.contains('\n') {
+            return self.feed_line(chunk);
+        }
+        let mut out = String::new();
+        for part in chunk.split_inclusive('\n') {
+            let before = self.shown.len();
+            if self.fence.is_some() {
+                self.show(&mut out, part);
+            } else {
+                out.push_str(&self.feed_line(part));
+            }
+            // Read only completed, visible lines. A fence in a hidden tool payload
+            // cannot make its arguments visible. Delimiters can span several deltas.
+            if self.shown.len() > before && self.shown.ends_with('\n') && self.tools.hidden.is_none() {
+                let line = self.shown[..self.shown.len() - 1].rsplit('\n').next().unwrap_or("").trim();
+                if let Some(marker @ ('`' | '~')) = line.chars().next() {
+                    let rest = line.trim_start_matches(marker);
+                    let width = line.len() - rest.len();
+                    match self.fence {
+                        None if width >= 3 => self.fence = Some((marker, width)),
+                        Some((open, n)) if open == marker && width >= n && rest.is_empty() => self.fence = None,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn feed_line(&mut self, chunk: &str) -> String {
         if self.tools.partial.is_empty() && self.tools.hidden.is_none() && !chunk.contains('<') {
             return self.feed_spoken(chunk);
         }
@@ -336,16 +373,10 @@ impl SayFilter {
         Open::No
     }
 
-    /// Whether what comes after what was shown and `before` is code: in a block (``` or ~~~ fences) or inline (an odd
-    /// number of backticks before it on its line).
+    /// Fenced code bypasses this filter. An odd number of backticks on this line opens inline code.
     fn in_code(&self, before: &str) -> bool {
-        let fence = |line: &str| {
-            let line = line.trim_start();
-            line.starts_with("```") || line.starts_with("~~~")
-        };
-        let all = format!("{}{before}", self.shown);
-        let line = all.rsplit('\n').next().unwrap_or_default();
-        all.lines().filter(|l| fence(l)).count() % 2 == 1 || line.matches('`').count() % 2 == 1
+        let line = self.shown.rsplit('\n').next().unwrap_or_default();
+        (line.matches('`').count() + before.matches('`').count()) % 2 == 1
     }
 }
 
@@ -782,7 +813,7 @@ mod tests {
             "< | DSML | function_calls>unreadable</ | DSML | function_calls>",
             "<|DSML|invoke name=\"x\">secret</|DSML|invoke>",
             "<tool_call>broken\nMEDIA:/secret\n<!--bip:say secret--></tool_call>",
-            "<arg_key>key</arg_key><arg_value>secret</arg_value>",
+            "<tool_call><arg_key>key</arg_key><arg_value>secret</arg_value></tool_call>",
             "<|tool▁calls▁begin|><|tool▁call▁begin|>function<|tool▁sep|>x<|tool▁call▁end|><|tool▁calls▁end|>",
             "<｜tool_call_begin｜>secret<｜tool_call_end｜>",
         ] {
@@ -799,6 +830,60 @@ mod tests {
             assert_eq!(filter.cut(), "");
             assert_eq!(filter.feed("Next."), "Next.");
         }
+    }
+
+    fn assert_display(text: &str, expected: &str) {
+        assert_eq!(split(text), (expected.to_owned(), None));
+        for step in [1, 2, 5, 17] {
+            assert_eq!(streamed(text, step), (expected.to_owned(), None), "step {step}");
+        }
+    }
+
+    #[test]
+    fn xml_parameters_keep_their_values() {
+        assert_display(r#"En XML : <parameter name="timeout">30</parameter> puis la suite."#, "En XML : 30 puis la suite.");
+    }
+
+    #[test]
+    fn xml_in_a_code_fence_is_literal() {
+        let xml = "```xml\n<invoke>\n  <parameter name=\"timeout\">30</parameter>\n</invoke>\n```";
+        assert_display(xml, xml);
+        let after_comparison = format!("a < b\n{xml}");
+        assert_display(&after_comparison, &after_comparison);
+    }
+
+    #[test]
+    fn a_custom_element_is_not_an_invoke() {
+        let text = "Le composant <invoke-button> est cassé. Suite du message.";
+        assert_display(text, text);
+    }
+
+    #[test]
+    fn a_function_calls_tag_does_not_swallow_the_explanation() {
+        assert_display("Use <function_calls> as wrapper. Then more text.", "Use  as wrapper. Then more text.");
+    }
+
+    #[test]
+    fn mixed_case_xml_does_not_swallow_the_next_sentence() {
+        assert_display("Le texte <Parameter> majuscule. Suite.", "Le texte  majuscule. Suite.");
+    }
+
+    #[test]
+    fn only_a_real_call_hides_argument_values() {
+        let args = "<arg_key>key</arg_key><arg_value>value</arg_value>";
+        assert_display(args, "keyvalue");
+        assert_display(&format!("<tool_call>{args}</tool_call>"), "");
+        assert_display("<tool_response>text</tool_response>", "text");
+    }
+
+    #[test]
+    fn fences_protect_examples_but_not_real_calls_afterwards() {
+        for fence in ["```", "~~~~"] {
+            let code = format!("{fence}xml\n<tool_call>example</tool_call>\n<｜DSML｜calls>\n<|tool▁calls▁begin|>\n{fence}\n");
+            let reply = format!("{code}Paris<｜DSML｜calls>broken</｜DSML｜calls> → Da Nang.");
+            assert_display(&reply, &format!("{code}Paris → Da Nang."));
+        }
+        assert_display("Paris<tool_call>\n```json\n{}\n```\n</tool_call> → Da Nang.", "Paris → Da Nang.");
     }
 
     #[test]

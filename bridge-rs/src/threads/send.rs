@@ -469,12 +469,12 @@ impl Threads {
 }
 
 /// What a stored row is looked for by: the words sent as the timeline shows a person's row (`own_text`, then
-/// `visible`: the machinery's lines out, blank lines in threes or more tidied to two), each run of spaces and line breaks
+/// `message_parts`: the machinery's lines out, blank lines in threes or more tidied to two), each run of spaces and line breaks
 /// one space (`squeezed`, the row's text too). 23/11 (Alex): a blog article pasted from a web page, blank lines in threes
 /// between its blocks, never matched its row (shown tidied): the message stayed « Pas envoyé » at the end of the
 /// conversation although his agent had answered it. Words that are only machinery are looked for as they are.
 fn sought(words: &str) -> String {
-    let shown = super::timeline::own_text(words).map(|w| super::timeline::visible(&w, "s", 0).0).unwrap_or_default();
+    let shown = super::timeline::own_text(words).map(|w| super::timeline::message_parts(&w, "s", 0).0).unwrap_or_default();
     squeezed(if shown.trim().is_empty() { words } else { &shown })
 }
 
@@ -1413,6 +1413,13 @@ mod tests {
         assert_eq!(super::super::timeline::peer_of(&shown_sending(&launch)).map(|p| p.2), Some("Suis mes factures".into()));
         assert_eq!(shown_sending("<!--bip:now 9 h-->\nBonjour"), "Bonjour");
         assert_eq!(shown_sending("Le train de 9 h ?"), "Le train de 9 h ?");
+    }
+
+    #[test]
+    fn quoted_calls_match_the_stored_person_message() {
+        let words = "Pourquoi Vie a écrit <｜DSML｜calls> dans le chat ? Merci de regarder.";
+        assert_eq!(sought(words), words);
+        assert_eq!(shown_sending(words), words);
     }
 
     #[test]

@@ -239,7 +239,7 @@ pub fn snippet(text: &str, words: &[String]) -> (String, Vec<(String, bool)>) {
 pub(crate) fn message_text(content: &str) -> String {
     let text = row_text(content);
     if text.contains("bip:") || crate::spoken::has_mark(&text) {
-        crate::live_brief::visible(&text)
+        crate::live_brief::visible_reply(&text)
     } else {
         text
     }
@@ -512,13 +512,15 @@ pub fn search_store(
             continue;
         }
         let role: String = row.get(2)?;
-        let mut text = message_text(&content);
-        if role == "user" {
+        let text = if role == "user" {
             // the person's words only (threads/timeline.rs): not the bridge's words to the agent (a continuation's
             // note quoting the reply, its steers), the app's notes, Hermes' wrapper of words added during a turn, nor a
             // row Hermes wrote itself (its nudges: hermes_rows.rs, read with the row's notes in)
-            text = crate::threads::timeline::person_text(&row_text(&content)).unwrap_or_default();
-        } else if role == "assistant" && crate::hermes_rows::empty_reply(&text) {
+            crate::threads::timeline::person_text(&row_text(&content)).unwrap_or_default()
+        } else {
+            message_text(&content)
+        };
+        if role == "assistant" && crate::hermes_rows::empty_reply(&text) {
             continue; // Hermes' « (empty) » placeholder: no words of the agent's
         }
         if !matches_all(&text, words) {
