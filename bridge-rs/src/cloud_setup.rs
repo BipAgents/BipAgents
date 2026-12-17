@@ -154,12 +154,15 @@ pub fn start_restore(config: &Config, key: &str) -> std::io::Result<()> {
 pub fn reopen(state: &AppState, name: &str) -> anyhow::Result<String> {
     let config = state.config();
     let keys = crate::device_keys::of(&config);
-    // not written: every device key still valid, so no success
+    // not written: every device key still valid, so no success (each one retired: presented again, a 401 that is
+    // never a wrong key, guard.rs)
     keys.clear()?;
     // an archive being sent to a device taken off stops at once (data_export.rs; review 27/11, R3)
     crate::data_export::forget_all(&config);
     let (_, key) = keys.mint(name, None)?;
     rotate_bridge_key(state)?;
+    // the key before, retired too (`config` was read before the rotation)
+    keys.retire_key(&config.bridge_key);
     // every phone's open tunnel goes with the keys (phone_exit): each comes back with its new key
     crate::phone_exit::close_tunnels(None);
     // and any SSH key put in the account since the place started (security review 2026-11-26, E3; the app adds none

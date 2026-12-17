@@ -221,6 +221,13 @@ pub async fn require_bridge_key(State(state): State<AppState>, request: Request,
         state.sleep.awake().await;
         return next.run(Request::from_parts(parts, body)).await;
     }
+    // a key that went (a device removed, or every key at a reopen: the guichet took a device off the account,
+    // unused for 90 days or removed): not a wrong key, never counted against the address (device_keys.rs)
+    if crate::device_keys::of(&config).was_retired(presented.as_deref()) {
+        return HttpError::new(401, crate::device_keys::KEY_WITHDRAWN)
+            .with_header("www-authenticate", "Bearer")
+            .into_response();
+    }
     if presented.is_some() {
         state.guard.fail(address.as_deref(), "bridge key");
     }
