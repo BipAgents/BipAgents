@@ -2384,11 +2384,8 @@ tell them in one plain sentence that {} finished it and has its result for them;
             (_, Some(_)) => format!("{shown} stopped before finishing what I asked."),
             (_, None) => format!("{shown} finished what I asked."),
         };
-        if why == Some("loop") {
-            request.on_brake(&lang, if kept { None } else { job.get("report").and_then(Value::as_str) }, &[]);
-        }
         request.since = job.get("created").and_then(Value::as_f64);
-        request.template_only = why == Some("loop") && job.contains_key("refusal_loop");
+        request.template_only = why == Some("loop");
         request.chain = chain_of(job);
         let outcome = hb::deliver(handback, &request).await;
         tracing::info!(agent = %agent.name, asker = %asker.name, job = %id, by_agent = outcome.by_agent, kept, "a started task's report told to the agent that asked");
@@ -2511,18 +2508,13 @@ tell them in one plain sentence that {} finished it and has its result for them;
             Some(why) => {
                 let mut request =
                     hb::Request::new(agent, from, req_key, &title, hb::stopped_note(&title, why, report, &links));
-                // a browsing task stopped, or a task Hermes stopped at the third identical refusal (patch 0038): its
-                // short line names the task (and, for a loop, its first unfinished step), never another model call
-                let browsing = matches!(why, LIMIT_REASON | "loop") && job.get("used_browser") == Some(&Value::Bool(true));
-                let refused = why == "loop" && job.contains_key("refusal_loop");
-                request.template_only = browsing || refused;
-                request.fallback = if request.template_only {
-                    hb::browser_stop(&lang, &title, why, step, &links)
-                } else {
-                    hb::stopped_template(&lang, why, &links)
-                };
                 if why == "loop" {
-                    request.on_brake(&lang, job.get("report").and_then(Value::as_str), &links);
+                    request.on_brake(&lang, brake_report(job), step, &links);
+                } else if why == LIMIT_REASON && job.get("used_browser") == Some(&Value::Bool(true)) {
+                    request.template_only = true;
+                    request.fallback = hb::browser_stop(&lang, &title, why, step, &links);
+                } else {
+                    request.fallback = hb::stopped_template(&lang, why, &links);
                 }
                 request
             }
@@ -2897,6 +2889,19 @@ fn first_unfinished_step(job: &Dict) -> Option<&str> {
         .find(|item| matches!(item["status"].as_str(), Some("pending" | "in_progress")))?
         .get("text")?
         .as_str()
+}
+
+/// Only the agent's saved words or explicit findings. A plan with just step names is not a summary.
+/// Hermes' third identical refusal keeps its existing task-and-step message (patch 0038).
+fn brake_report(job: &Dict) -> Option<&str> {
+    if job.contains_key("refusal_loop") {
+        return None;
+    }
+    let report = job.get("report")?.as_str()?;
+    let has_findings = task_items(job).iter().any(|i| {
+        i["status"] == "done" && i["result"].as_str().is_some_and(|r| !r.trim().is_empty())
+    });
+    (has_findings || report != found_so_far(job, "")).then_some(report)
 }
 
 /// What a task over before its end had found (its words so far, else its done steps and what each found: the
@@ -5341,6 +5346,34 @@ mod tests {
         assert_eq!(saved["report"], "- Search: Five listings found");
         assert_eq!(saved["hand_back_due"], true);
         assert_eq!(first_unfinished_step(&saved), Some("Get links"));
+        assert!(brake_report(&saved).is_none());
+    }
+
+    #[test]
+    fn native_brake_only_delivers_written_findings_or_the_unfinished_step() {
+        let mut job = json!({"steps":{"items":[
+            {"text":"Open search", "status":"done"},
+            {"text":"Check baggage", "status":"pending"}
+        ]}}).as_object().unwrap().clone();
+        let deliver = |job: &Dict| {
+            let mut r = crate::handback::Request::new(&AgentConfig::default(), "s", "k", "Paris – Da Nang", String::new());
+            r.on_brake("en", brake_report(job), first_unfinished_step(job), &["/out/ticket.pdf".into()]);
+            assert!(r.template_only && r.fallback.ends_with("\nMEDIA:/out/ticket.pdf"));
+            assert!(r.fallback.contains("Paris – Da Nang"));
+            r.fallback
+        };
+        job.insert("report".into(), json!(found_so_far(&job, "")));
+        assert!(deliver(&job).contains("Check baggage"));
+        job.get_mut("steps").unwrap()["items"][0]["result"] = json!("Two routes found");
+        job.insert("report".into(), json!(found_so_far(&job, "")));
+        assert!(deliver(&job).contains("Two routes found"));
+        job.insert("report".into(), json!(found_so_far(&job, "Malaysia Airlines via Kuala Lumpur at 1 160 €")));
+        let text = deliver(&job);
+        assert!(text.contains("Malaysia Airlines via Kuala Lumpur at 1 160 €"));
+        assert!(!text.contains("Two routes found"));
+        job.insert("refusal_loop".into(), json!(true));
+        let text = deliver(&job);
+        assert!(text.contains("Check baggage") && !text.contains("Malaysia Airlines"));
     }
 
     #[test]

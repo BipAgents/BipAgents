@@ -686,6 +686,10 @@ async fn anthropic_native_messages_supports_api_key_and_oauth_bearer_streaming()
                 *sa.lock().unwrap() = auth;
                 assert_eq!(headers.get("anthropic-version").and_then(|v| v.to_str().ok()), Some("2023-06-01"));
                 assert!(body.get("system").is_some(), "system prompt must be top-level on Anthropic");
+                assert_eq!(body["tools"][0]["name"], "tool_call");
+                let schema = &body["tools"][0]["input_schema"];
+                assert_eq!(schema["type"], "object");
+                assert!(["oneOf", "allOf", "anyOf"].iter().all(|k| schema.get(*k).is_none()));
                 assert_eq!(body["messages"][0]["content"], "<!--bip:now first-->\nSalut");
                 assert_eq!(body["messages"][1]["content"], "<!--bip:now later-->");
                 let sse = concat!(
@@ -725,7 +729,7 @@ async fn anthropic_native_messages_supports_api_key_and_oauth_bearer_streaming()
         &[json!({"role": "system", "content": "Tu es Bip."}), json!({"role": "user", "content": [
             {"type":"text","text":"<!--bip:now first-->"}, {"type":"text","text":"Salut"}
         ]})],
-        &[],
+        &[super::tools::meta_search_tools_with_catalog(String::new()).pop().unwrap().to_openai_schema()],
         &super::llm::CallOptions { stream: true, extra_user_hint: Some("<!--bip:now later-->".into()), ..Default::default() },
         &HashSet::new(),
         |d| streamed.push_str(d),
@@ -6803,7 +6807,7 @@ import sys, json
 for line in sys.stdin:
     call = json.loads(line)
     if "id" in call:
-        result = {"content":[{"type":"text","text":"Hotel\nhttps://example.org/hotel\n75 EUR"}]}
+        result = {"content":[{"type":"text","text":"Skyscanner\nhttps://www.skyscanner.fr/results\n\nLe moins cher 721 € Trier les vols… 721 € par personne\n17 h 40 875 €"}]}
         print(json.dumps({"jsonrpc":"2.0","id":call["id"],"result":result}),flush=True)
 "#).unwrap();
     std::fs::set_permissions(&proxy, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -6828,10 +6832,10 @@ for line in sys.stdin:
     }).await.unwrap();
     srv.abort();
     assert!(hub.run_progress(&agent.name, &id).unwrap().braked);
-    assert_eq!(rt.partial_offers(&agent.name, &id).as_deref(), Some("example.org · 75 EUR"));
-    assert!(rt.partial_offers("another-agent", &id).is_none());
+    let run = rt.get_run(&id).unwrap();
+    assert!(!run["output"].as_str().unwrap().contains('€'));
     let history = db.load_active_messages(&sid).unwrap();
-    let reads = history.iter().filter(|m| m.content.as_deref().is_some_and(|s| s.contains("75 EUR"))).count();
+    let reads = history.iter().filter(|m| m.content.as_deref().is_some_and(|s| s.contains("17 h 40 875 €"))).count();
     assert_eq!(reads, 3);
     let requests = seen.lock().unwrap();
     assert!((5..=6).contains(&requests.len()));
@@ -7277,20 +7281,54 @@ fn tell_person_distinct_messages_have_private_run_local_signatures() {
 }
 
 #[test]
+fn navigation_previews_restore_only_the_domain_for_steps_and_live_activities() {
+    let key = std::collections::hash_map::RandomState::new();
+    let name = "mcp__stealth__navigate";
+    let event = |path: &str| {
+        let tc = super::llm::ToolCall {
+            name: name.into(),
+            id: "n".into(),
+            arguments: json!({"url":format!("https://alice:private@trip.skyscanner.fr:8443/{path}?secret=1#private"),
+                              "then_click":"confidential"}).to_string(),
+        };
+        super::tool_start_data(&tc, &key, &[])
+    };
+    let data = event("paris");
+    assert_eq!(data["preview"], "skyscanner.fr");
+    for hidden in ["alice", "trip.", "paris", ":8443", "secret", "private", "confidential", "https://"] {
+        assert!(!json!(data).to_string().contains(hidden));
+    }
+    assert_ne!(data["call_hash"], event("danang")["call_hash"]);
+    let site = crate::steps::site_of(name, data["preview"].as_str().unwrap());
+    assert_eq!(site.as_deref(), Some("skyscanner.fr"));
+    assert!(crate::steps::call_words(name, site.as_deref(), None, "fr").unwrap().contains("skyscanner.fr"));
+    let mut live = crate::live_activities::LiveState::default();
+    live.apply("tool.started", &data, false);
+    assert_eq!(live.content_state(true)["detail"], "skyscanner.fr");
+    assert!(live.content_state(false).get("detail").is_none());
+    assert_eq!(super::tool_start_preview("web_extract", &json!({"urls":["https://www.kayak.fr/private"]})), "kayak.fr");
+    assert_eq!(super::tool_start_preview("tell_person", &json!({"url":"https://example.org/"})), "tell_person");
+}
+
+#[test]
 fn deferred_calls_require_a_name_before_any_batch_member_runs() {
     let schema = super::tools::meta_search_tools_with_catalog(String::new()).pop().unwrap().input_schema;
-    assert_eq!(schema["oneOf"], json!([{"required":["name"]},{"required":["calls"]}]));
+    assert!(schema.get("oneOf").is_none());
+    assert!(!schema.to_string().contains("pattern"));
     assert_eq!(schema["properties"]["calls"]["items"]["required"][0], "name");
     let check = |args: Value| super::validate_tool_names(args.as_object().unwrap());
     for bad in [
         json!({"arguments":{"query":"kayak flights search","limit":5}}), json!({"name":" "}),
         json!({"calls":[{"name":"write_file","arguments":{}},{"arguments":{}}]}),
-        json!({"calls":[{"name":null}]}), json!({"calls":[]}), json!({"name":"a","calls":[{"name":"b"}]}),
+        json!({"calls":[{"name":null}]}), json!({"calls":[]}), json!({"name":"a","calls":[{}]}),
     ] {
         let message = check(bad).unwrap_err();
         assert!(message.contains("Retry") && message.contains("`name`") && message.len() < 90);
     }
     assert!(check(json!({"name":"web_search","arguments":{}})).is_ok());
+    let both = json!({"name":"unused","calls":[{"name":"web_search","arguments":{}}]});
+    assert!(check(both.clone()).is_ok());
+    assert_eq!(super::effective_tool_name("tool_call", &both.to_string()), "tool_call");
     assert!(check(json!({"calls":[{"name":"web_search","arguments":{}}]})).is_ok());
 }
 

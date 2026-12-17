@@ -248,17 +248,16 @@ pub fn meta_search_tools_with_catalog(catalog_desc: String) -> Vec<ToolDef> {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "name": {"type": "string", "pattern": "\\S", "description": "Exact tool name to invoke."},
+                                "name": {"type": "string", "description": "Exact tool name to invoke."},
                                 "arguments": {"type": "object", "description": "Arguments matching the tool schema."}
                             },
                             "required": ["name", "arguments"]
                         },
                         "description": "One or more independent deferred tool invocations."
                     },
-                    "name": {"type": "string", "pattern": "\\S", "description": "Single deferred tool name (when not using `calls`)"},
+                    "name": {"type": "string", "description": "Single deferred tool name (when not using `calls`)"},
                     "arguments": {"type": "object", "description": "JSON arguments for single tool call"}
-                },
-                "oneOf": [{"required": ["name"]}, {"required": ["calls"]}]
+                }
             }),
             source: ToolSource::Builtin,
             untrusted: false,

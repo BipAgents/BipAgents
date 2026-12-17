@@ -1107,15 +1107,6 @@ impl RustAgentRuntime {
         }
     }
 
-    pub(crate) fn partial_offers(&self, agent: &str, run: &str) -> Option<String> {
-        let handle = self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(run).cloned()?;
-        let state = handle.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.agent_name != agent {
-            return None;
-        }
-        state.search.as_ref()?.partial()
-    }
-
     pub(crate) fn reserved_write_failed(&self, agent: &str, session: &str, run: &str) -> bool {
         let handle = self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(run).cloned();
         handle.is_some_and(|h| {
@@ -1776,7 +1767,7 @@ impl RustAgentRuntime {
         all_tools.extend(self.mcp.list_tools(&self.http, &profile).await);
         if !guest_turn && !routine {
             let search = sources::Search::new(&crate::site_memory::directory(&cfg), &display_user_text, task);
-            handle.state.lock().unwrap_or_else(|e| e.into_inner()).search = Some(search);
+            handle.state.lock().unwrap_or_else(|e| e.into_inner()).search = search;
         }
         let initial_browser = !guest_turn && !routine && navigation::starts_browsing(&display_user_text, &history);
         let small = allow_small && initial_browser;
@@ -2718,10 +2709,8 @@ impl RustAgentRuntime {
                 let url = args_map.get("url").and_then(Value::as_str).map(str::to_owned);
                 let (text, failed, image) = self.mcp.call_stealth(profile, tool_name, Value::Object(args_map), session_id, vision)
                     .await.unwrap_or_else(|error| (error, true, None));
-                let secrets = browser_vault::collect_all_vault_secrets(&self.config.get(), profile);
-                let clean = scrub_vault_secrets(&text, &secrets);
                 if let Some(search) = &mut handle.state.lock().unwrap_or_else(|e| e.into_inner()).search {
-                    search.observe(tool_name, &tab, url.as_deref(), &clean, failed);
+                    search.observe(tool_name, &tab, url.as_deref(), &text, failed);
                 }
                 (text, failed, image.map(ToolExtra::Screenshot))
             }
@@ -2988,7 +2977,7 @@ fn validate_tool_names(outer: &Map<String, Value>) -> Result<(), &'static str> {
     let named = |name: Option<&Value>| name.and_then(Value::as_str).is_some_and(|n| !n.trim().is_empty());
     let valid = match outer.get("calls") {
         None => named(outer.get("name")),
-        Some(Value::Array(calls)) => !outer.contains_key("name") && !calls.is_empty()
+        Some(Value::Array(calls)) => !calls.is_empty()
             && calls.iter().all(|item| named(item.get("name"))),
         _ => false,
     };
@@ -3033,6 +3022,13 @@ fn tool_start_preview(tool_name: &str, args: &Value) -> String {
         }
         if let Some(n) = args.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             return json!({"name": n}).to_string();
+        }
+    }
+    // Only the registrable domain belongs in steps and Live Activities, never the address or a subdomain.
+    if crate::runs::browser_tool(tool_name) || tool_name == "web_extract" {
+        let url = args.get("url").or_else(|| args.get("urls")?.get(0));
+        if let Some(domain) = url.and_then(Value::as_str).and_then(crate::vault_match::site_of).and_then(|s| s.domain) {
+            return domain;
         }
     }
     tool_name.to_string()
@@ -3347,6 +3343,9 @@ async fn join_turn<F: std::future::Future>(calls: &[llm::ToolCall], work: impl I
 fn effective_tool_name(name: &str, raw_args: &str) -> String {
     if name == "tool_call" {
         let outer = parse_args_map(raw_args);
+        if outer.contains_key("calls") {
+            return name.to_string();
+        }
         if let Some(target) = outer.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             return target.to_string();
         }
