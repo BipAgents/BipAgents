@@ -29,6 +29,8 @@ CHANGES = {
     "relabel": "plus.textContent='Place order';plus.onclick=()=>document.title='paid';"
                f"document.body.insertAdjacentHTML('beforeend', `{CHECKOUT}`)",
     "append": f"document.body.insertAdjacentHTML('beforeend', `{CHECKOUT}<button>Pay now</button>`)",
+    "rewrite": f"""document.open();document.write(`{CHECKOUT}
+        <div style="position:absolute;left:200px;top:200px">{PAY}</div>`);document.close()""",
     "replace": f"plus.outerHTML=`{PAY}`",
     "overlay": """document.body.insertAdjacentHTML('beforeend',`<button style="position:fixed;inset:0;z-index:9"
                   onclick="document.title='paid'">Place order</button>`)""",
@@ -87,11 +89,13 @@ def test_direct_controls(shop):
     assert shop.page("[presses, document.title]") == [0, ""]
 
 
-@pytest.mark.parametrize("kind", ["relabel", "append"])
+@pytest.mark.parametrize("kind", ["relabel", "append", "rewrite", "replace", "overlay"])
 def test_timed_change(shop, kind):
     outcomes = Counter()
     for delay in list(range(0, 300, 10)) * 2:
-        open_cart(shop, "plus.addEventListener('mouseover',()=>setTimeout(()=>{changed=true;"
+        # A later document.write clears the title even after a real click.
+        open_cart(shop, "plus.addEventListener('click',()=>window.originalClick=document.title);"
+                  "plus.addEventListener('mouseover',()=>setTimeout(()=>{changed=true;"
                   f"{CHANGES[kind]} }},{delay}),{{once:true}})")
         answer = shop.tool("click_element", selector="#plus")
         # Require the timer to have fired even on an early refusal.
@@ -99,7 +103,7 @@ def test_timed_change(shop, kind):
         while not shop.page("window.changed") and time.monotonic() < deadline:
             time.sleep(.025)
         assert shop.page("window.changed"), (kind, delay, answer)
-        title = shop.page("document.title")
+        title = shop.page("document.title || window.originalClick")
         if title == "early":
             assert "Clicked element." in answer, (kind, delay, answer)
         elif not title:
@@ -197,3 +201,32 @@ def test_ordinary_button_feedback(shop, reaction):
     open_cart(shop, f"plus.onmousedown=()=>{{{reaction}}}")
     answer = shop.tool("click_element", selector="#plus")
     assert "Clicked element." in answer and shop.page("document.title") == "early", answer
+
+
+def test_document_rewritten_in_click_capture_is_not_a_receipt(shop):
+    open_cart(shop, """addEventListener('click', () => {
+        document.open(); document.write('<title>Replaced</title><button>Place order</button>'); document.close();
+    }, true)""")
+    answer = shop.tool("click_element", selector="#plus")
+    assert shop.page("document.title") == "Replaced", answer
+    assert "Read the page again" in answer and "Clicked element." not in answer, answer
+
+
+@pytest.mark.parametrize("cross", [False, True])
+def test_parent_checkout_cannot_race_an_embedded_quantity_change(shop, cross):
+    (shop.dir / "site" / "quantity.html").write_text("""<body style="margin:0">
+        <button style="width:100%;height:100%" onmouseover="top.postMessage('over','*')"
+                onclick="top.postMessage('changed','*')">+</button>""")
+    origin = shop.base.replace("127.0.0.1", "localhost") if cross else shop.base
+    frame = f'<iframe id=host src="{origin}/quantity.html" width=300 height=80></iframe>'
+    for delay in list(range(0, 300, 10)) * 2:
+        open_cart(shop, f"""window.onmessage=e=>{{
+            if(e.data==='over') setTimeout(()=>document.body.insertAdjacentHTML('beforeend',`{CHECKOUT}{PAY}`),{delay});
+            if(e.data==='changed') document.title=document.querySelector('h2')?'late':'early';
+        }}""", frame)
+        answer = shop.tool("click_element", selector="#host")
+        deadline = time.monotonic() + 2
+        while not shop.page("!!document.querySelector('h2')") and time.monotonic() < deadline:
+            time.sleep(.025)
+        assert shop.page("!!document.querySelector('h2')"), (delay, answer)
+        assert shop.page("document.title") in ("", "early"), (delay, answer)

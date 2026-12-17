@@ -9,29 +9,41 @@
   const button = submitter || paymentButton(el);
   const target = readTarget();
   if (submitter) target.enter = sendHost(form, submitter);
-  const textSpace = typed && !enter && (el.isContentEditable ||
-    el.matches('textarea,input:is([type=text],[type=search],[type=email],[type=tel],[type=url],:not([type]))'));
-  const screen = () => readScreen({element:el});
-  const initial = screen();
-  const checkout = initial.checkout || initial.contactStep;
-  if (checkout && !textSpace) target.payment = true;
+  const editable = () => !paymentButton(el) && (el.isContentEditable || el.tagName === 'TEXTAREA' ||
+    (el.tagName === 'INPUT' && ['text','search','email','tel','url','password'].includes(el.type)));
+  const textSpace = !enter && editable();
+  const screen = () => readScreen({element:el, submitter});
+  const initial = textSpace ? null : screen();
+  if (initial?.paymentStep && (finalPayment(button, true) || (enter && form && !button))) target.payment = true;
+  if (initial?.orderChange) target.orderChange = true;
   if (typed && el !== globalThis.__bipTyped?.deref()) target.moved = true;
-  if (target.moved || target.payment || (enter && target.enterPayment)) return target;
+  if (target.moved || target.orderChange || target.payment || (enter && target.enterPayment)) return target;
 
   const stamp = () => JSON.stringify([clickStamp(el), submitter && clickStamp(submitter),
     form?.action, form?.method, button?.formAction, button?.formMethod]);
-  const start = stamp(), expected = JSON.stringify(initial);
+  const checkbox = el.matches('input[type=checkbox]');
+  const checked = checkbox && el.checked;
+  const start = textSpace ? null : stamp(), expected = JSON.stringify(initial);
   const focused = () => {
     for (let node = el; node; node = node.getRootNode().host) {
       if (node.getRootNode().activeElement !== node) return false;
     }
     return true;
   };
-  const valid = () => {
-    if (doc !== document || !el.isConnected || el.getRootNode() !== root || !focused() ||
-        el.form !== form || implicit() !== submitter || paymentButton(el) !== (submitter ? null : button) ||
+  const valid = type => {
+    if (doc !== document || !el.isConnected || el.getRootNode() !== root || !focused()) return false;
+    // Typing may update both the editor contents and the search URL. It
+    // never authorizes a click or submission, even from a key listener.
+    if (textSpace) return type !== 'click' && type !== 'submit' && editable();
+    if (el.form !== form || implicit() !== submitter || paymentButton(el) !== (submitter ? null : button) ||
         stamp() !== start || finalPayment(button) || JSON.stringify(screen()) !== expected) return false;
     const now = readTarget();
+    // Chrome toggles the box before firing its trusted click. Check the
+    // original label even when readTarget now sees a checked box.
+    if (checkbox) {
+      if (el.checked !== (type === 'click' ? !checked : checked)) return false;
+      now.terms = checked ? '' : label(el).slice(0, 300);
+    }
     if (submitter) now.enter = sendHost(form, submitter);
     return now.found && !now.payment && (!enter || (!now.enterPayment && !now.card)) &&
       now.terms === target.terms && now.send === target.send && (!enter || now.enter === target.enter);
@@ -49,10 +61,10 @@
     if (!event.isTrusted) return;
     let allow = false;
     try {
-      if (blocked || !valid()) return;
+      if (blocked || !valid(event.type)) return;
       const type = event.type;
       if (type === 'submit') {
-        if (!down || event.target !== form || event.submitter !== (submitter || (button?.form ? button : null))) return;
+        if (!down || (!enter && !button) || event.target !== form || event.submitter !== (submitter || (button?.form ? button : null))) return;
       } else {
         const recipient = type === 'click' ? (button || el) : el;
         // A closed root hides its contents from the window. Check the real

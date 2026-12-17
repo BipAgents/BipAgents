@@ -6,6 +6,7 @@ import pytest
 from test_verified_click_chrome import CHECKOUT, open_cart, pytestmark, shop  # noqa: F401
 
 
+PAYMENT = CHECKOUT + '<input autocomplete="cc-number">'
 RELABEL = """changed=true; plus.textContent='Place order'; plus.onclick=()=>document.title='paid';"""
 DETAILS = f"document.body.insertAdjacentHTML('beforeend', `{CHECKOUT}`)"
 FORM = """<meta charset=utf-8><form onsubmit="document.title='paid';return false">
@@ -90,7 +91,7 @@ LABELS = {
 
 @pytest.mark.parametrize("kind", LABELS)
 def test_checkout_payment_label(shop, kind):
-    markup = '<meta charset=utf-8><style>#pay{width:120px;height:40px}</style>' + CHECKOUT + LABELS[kind]
+    markup = '<meta charset=utf-8><style>#pay{width:120px;height:40px}</style>' + PAYMENT + LABELS[kind]
     open_cart(shop, "window.presses=0;pay.onpointerdown=()=>presses++;pay.onclick=()=>{document.title='paid';return false}", markup)
     answer = shop.tool("click_element", selector="#pay")
     assert shop.page("[presses, document.title]") == [0, ""], answer
@@ -110,15 +111,15 @@ def test_name_changes_during_press(shop, kind):
 
 
 @pytest.mark.parametrize("key", ["Enter", "Space", "Return", "NumpadEnter", "\r", "\n"])
-def test_keys_never_activate_at_checkout(shop, key):
-    open_cart(shop, "window.keys=0;go.focus();go.onkeydown=()=>keys++", CHECKOUT + FORM)
+def test_keys_never_activate_at_payment(shop, key):
+    open_cart(shop, "window.keys=0;go.focus();go.onkeydown=()=>keys++", PAYMENT + FORM)
     answer = shop.tool("press_key", key=key)
     assert shop.page("[keys, document.title]") == [0, ""], answer
     assert "pay_with_card" in answer, answer
 
 
-def test_typed_spaces_are_text_but_enter_is_blocked_at_checkout(shop):
-    open_cart(shop, "window.keys=0;q.onkeydown=e=>{if(e.key==='Enter')keys++}", CHECKOUT + FORM)
+def test_typed_spaces_are_text_but_enter_is_blocked_at_payment(shop):
+    open_cart(shop, "window.keys=0;q.onkeydown=e=>{if(e.key==='Enter')keys++}", PAYMENT + FORM)
     answer = shop.tool("type_text", selector="#q", text="New York", press_enter=True)
     assert shop.page("[q.value, keys, document.title]") == ["New York", 0, ""], answer
     assert "pay_with_card" in answer, answer

@@ -1,5 +1,5 @@
 // Runs in the guard's isolated world. Never include field values in a snapshot.
-(({capture, selectors = [], indexed, point, active, element, parentCheckout}) => {
+(({capture, selectors = [], indexed, point, active, element, submitter, parentCheckout}) => {
   const visible = e => e.getClientRects().length && e.checkVisibility({opacityProperty:true, visibilityProperty:true});
   const clean = s => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\s+/g,' ').trim().toLowerCase();
   const control = 'button,[role=button],a[href],input,select,textarea,[role=option],[role=checkbox],[role=radio],[role=combobox],[role=spinbutton],label';
@@ -12,18 +12,27 @@
       clean([e.autocomplete,e.name,e.type,e.placeholder,e.getAttribute('aria-label'),hasLabels && e.labels?.[0]?.innerText].join(' '))) && visible(e));
   const headings = [...document.querySelectorAll('h1,h2,h3,legend,[role=heading],[aria-current=step]')].filter(visible).map(e => clean(e.innerText));
   const details = /(?:coordonnees|vos informations|contact details|your details|guest details|passenger details|kontaktdaten|datos de contacto|dati personali|contactgegevens)/;
-  const text = contact ? clean(document.body?.innerText) : '';
+  const body = document.body?.innerText || '';
+  const text = contact ? clean(body) : '';
   const total = /\b(?:total|gesamt|totaal|totale)\b.{0,45}(?:[€$£]|\b(?:eur|usd|gbp|chf)\b)/.test(text);
   // Check visibility only for plausible matches. Include disabled actions
   // without cloning them (a detached clone loses CSS and labelled-by sources).
   const payment = [...document.querySelectorAll(paymentSelector)]
     .some(e => finalPayment(e, false, '', true) && visible(e));
   const contactStep = contact && headings.some(h => details.test(h));
-  const checkout = payment || [...document.querySelectorAll('[autocomplete~=cc-number],[autocomplete~=cc-csc]')].some(visible) ||
+  // A total and contact details lock order edits, but do not imply that
+  // submitting the address form confirms payment.
+  const method = /\b(?:(?:mode|moyen)s? de paiement|payment methods?|(?:saved|stored) cards?|cartes? (?:bancaires? )?enregistr[eé]es?|(?:visa|mastercard|amex|card|carte)\s+(?:(?:ending in|se terminant par)\s+|[*•·x]{2,}\s*)\d{4})\b/i;
+  const paymentStep = payment || method.test(body) ||
+    [...document.querySelectorAll('input,select,textarea,iframe,frame')].some(e => paymentField(e) && visible(e)) ||
+    [...document.querySelectorAll('[role=radio],input[type=radio],select')].some(e =>
+      (method.test(e.getAttribute('aria-label')) || /payment[-_ ]?method/i.test(e.name)) && visible(e));
+  const checkout = paymentStep ||
     (contact && (total || headings.some(h => /checkout|recapitulatif de la commande|order summary|votre panier|your cart/.test(h))) &&
       (headings.some(h => details.test(h)) || !!document.querySelector('[aria-current=step]') ||
        /\b(?:continuer vers le paiement|continue to payment|mode de paiement|payment method)\b/.test(text)));
   const targets = new Set();
+  if (submitter) targets.add(submitter);
   if (element) targets.add(element.closest(control) || element);
   if (point) {
     let hit = document.elementFromPoint(...point);
@@ -69,5 +78,8 @@
     for (let i=0; i<key.length; i++) hash = Math.imul(hash ^ key.charCodeAt(i),16777619);
     controls[tag+index] = hash;
   }
-  return {screen:[performance.timeOrigin,location.href,title],controls,checkout,contactStep,orderChange:!!(checkout || parentCheckout) && [...targets].some(changesOrder)};
+  // The parent can enter checkout between the last CDP check and a
+  // child-frame event. Do not dispatch order edits across that boundary.
+  const orderChange = (checkout || parentCheckout || window !== top) && [...targets].some(changesOrder);
+  return {screen:[performance.timeOrigin,location.href,title],controls,checkout,contactStep,paymentStep,orderChange};
 })

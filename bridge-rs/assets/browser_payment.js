@@ -29,10 +29,10 @@ const paymentLabels = (button, generated = true) => {
   return labels.filter(Boolean);
 };
 const paymentText = s => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g,' ').trim();
-const finalPayment = (e, checkout = false, axName = '', scanning = false) => {
+const finalPayment = (e, paymentStep = false, axName = '', scanning = false) => {
   const button = scanning ? e : paymentButton(e);
   if (!button) return false;
-  const final = /^(?:(?:commander|confirmer|reserver|valider) et payer|payer(?: maintenant| ma commande)?|pay(?: now)?|(?:confirm|book) and pay|confirm (?:your )?(?:booking|reservation)|place (?:your )?order|confirmer la reservation|jetzt (?:bezahlen|zahlungspflichtig bestellen)|zahlungspflichtig bestellen|pagar(?: ahora)?|paga ora|nu betalen)(?:\s*[:–-]?\s*[(]?(?:€|£|[$]|eur|usd|gbp)?\s*\d[\d .,]*\s*(?:€|£|[$]|eur|usd|gbp)?[)]?)?$/i;
+  const final = /^(?:(?:commander|confirmer|reserver|valider) et payer|payer(?: maintenant| ma commande)?|pay(?: now)?|(?:confirm|book) and pay|confirm (?:your )?(?:booking|reservation)|place (?:your )?order|(?:order|book) now|confirm purchase|complete (?:order|purchase|booking)|confirmer (?:la reservation|la commande|ma commande)|jetzt (?:bezahlen|zahlungspflichtig bestellen)|zahlungspflichtig bestellen|pagar(?: ahora)?|paga ora|nu betalen)(?:\s*[:–-]?\s*[(]?(?:€|£|[$]|eur|usd|gbp)?\s*\d[\d .,]*\s*(?:€|£|[$]|eur|usd|gbp)?[)]?)?$/i;
   // For a plain text-only candidate the page scan needs no attribute
   // arrays, style lookups or URL resolution. The actual hit always takes
   // the complete path, including AX and generated content.
@@ -53,11 +53,11 @@ const finalPayment = (e, checkout = false, axName = '', scanning = false) => {
   // Always read it on the actual target, even when it has visible text.
   const names = paymentLabels(button, !scanning || !button.innerText).concat(axName).map(paymentText);
   if (names.some(s => final.test(s) || (submit && /^(?:acheter maintenant|buy now)$/i.test(s)))) return true;
-  if (!checkout) return false;
-  // Ambiguous submitters and icon-only actions at checkout need confirmation.
+  if (!paymentStep) return false;
+  // Ambiguous submitters and icon-only actions at the payment step need confirmation.
   // Keep explicit navigation to the next step and order edits under their own guards.
   if (names.some(s => /^(?:continue to payment|continuer vers le paiement|passer au paiement|back|retour)$/i.test(s))) return false;
-  return !!submit || names.some(s => /^(?:confirm|confirmer|commander|valider|reserver|book|buy now|acheter maintenant|passer la commande|submit|finish|complete (?:order|purchase|booking)|proceed|continue|continuer|next|suivant|confirm purchase|validate|order now|book now|ok|finaliser|terminer)$/i.test(s)) ||
+  return !!submit || names.some(s => /^(?:confirm|confirmer|commander|valider|reserver|book|buy now|acheter maintenant|passer la commande|submit|finish|proceed|continue|continuer|next|suivant|validate|ok|finaliser|terminer)$/i.test(s)) ||
     !names.some(s => /[\p{L}\p{N}]{2}|^[+−-]$/u.test(s));
 };
 // form.elements omits image inputs. The default submitter can be outside

@@ -616,7 +616,8 @@ const STALE_SCREEN: &str = "Not done: the page or its controls changed. Read the
 const CHECKOUT_TTL: Duration = Duration::from_secs(10 * 60);
 
 fn screen_script(probe: Value) -> String {
-    format!("(() => {{ {PAYMENT_JS} return ({SCREEN_JS})({probe}); }})()")
+    let fields = field_checks_js();
+    format!("(() => {{ {fields}{PAYMENT_JS} return ({SCREEN_JS})({probe}); }})()")
 }
 
 fn positional(selector: &str) -> bool {
@@ -2192,6 +2193,13 @@ pub fn send_refusal(values: &[String], danger: Option<&Path>) -> Option<String> 
     })
 }
 
+// Use the card guard's field and provider rules for payment-step detection too.
+fn field_checks_js() -> String {
+    let cards = card_js();
+    format!("const {{sendOther, paymentField}} = (() => {{ {cards}return {{sendOther:otherOf, \
+        paymentField:e => e.matches('iframe,frame') ? payFrame(e) : !!cardOf(e, false)}}; }})();")
+}
+
 /// The page's side, in `target_script`: where a form sends (`sendTo`, `sendHost`: the host of its button's
 /// `formaction`, else its `action`, else the page's — a search form's too, the quick check being silent on an ordinary
 /// search: Google review #8, `role="search"` once skipped it; with the page's host,
@@ -2200,9 +2208,9 @@ pub fn send_refusal(values: &[String], danger: Option<&Path>) -> Option<String> 
 /// exemption at submit, review 09/12), `SEP` between them, for the quick check).
 fn send_js(vt: &Value) -> String {
     let vt = serde_json::to_string(vt).unwrap_or_else(|_| "[]".into());
-    let cards = card_js();
+    let fields = field_checks_js();
     format!(
-        "const sendVT = {vt}; const sendOther = (() => {{ {cards}return otherOf; }})(); \
+        "const sendVT = {vt}; {fields} \
 const sendHash = (v) => {{ let x = 0x811c9dc5; for (let i = 0; i < v.length; i++) {{ x ^= v.charCodeAt(i); \
 x = Math.imul(x, 0x01000193) >>> 0; }} return x.toString(16); }}; \
 const sendFree = (i, v) => (i.tagName === 'INPUT' && sendVT.some((x) => x.o === i.ownerDocument.location.origin && x.h === sendHash(v))) \
@@ -2236,7 +2244,8 @@ const rememberTarget = (el, initial) => {
     globalThis.__bipTargetValid = (now, pressed) => {
         const current = node.deref();
         return current?.isConnected && sameClick(current, stamp, pressed) &&
-            now.checkout === initial.checkout && now.contactStep === initial.contactStep && JSON.stringify(now.screen) === screen;
+            now.checkout === initial.checkout && now.contactStep === initial.contactStep &&
+            now.paymentStep === initial.paymentStep && JSON.stringify(now.screen) === screen;
     };
 };
 const clickInfo = el => {
@@ -5263,6 +5272,9 @@ impl Proxy {
                     }
                 }
                 self.check_click(&info)?;
+                if info["orderChange"] == true {
+                    return Err(CHECKOUT_LOCKED.into());
+                }
                 if info["moved"] == true {
                     return Err(KEY_CHANGED.into());
                 }
@@ -5826,6 +5838,9 @@ impl Proxy {
                 }
                 if focused.get("ok").and_then(Value::as_bool) != Some(true) {
                     if items.len() == 1 {
+                        if focused["ok"] == false && (press_enter || t.contains(['\r', '\n'])) {
+                            return Some(refused(&format!("Element not found: {sel}")));
+                        }
                         return None; // single field not found: let fallback/retry handle
                     }
                     errors.push(format!("{sel}: not found"));

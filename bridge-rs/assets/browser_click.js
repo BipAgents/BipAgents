@@ -11,7 +11,8 @@
   const screen = () => readScreen({point, indexed, element:el, parentCheckout});
   const initial = screen();
   const checkout = parentCheckout || initial.checkout || initial.contactStep;
-  if (finalPayment(el, checkout) || finalPayment(sendControl(el), checkout)) return {payment:true};
+  const paymentStep = parentCheckout || initial.paymentStep;
+  if (finalPayment(el, paymentStep) || finalPayment(sendControl(el), paymentStep)) return {payment:true};
   const expected = JSON.stringify(initial);
   const doc = document;
   // At window, composedPath hides everything inside a closed shadow root.
@@ -95,7 +96,8 @@
         (!point || (Math.abs(event.clientX - point[0]) < 1 && Math.abs(event.clientY - point[1]) < 1));
     },
     delivered(token) {
-      if (token !== receipt || !seen || blocked) return false;
+      // document.open() clears the capture listeners after observe() ran.
+      if (token !== receipt || !seen || blocked || document !== doc || !el.isConnected) return false;
       dispose();
       return true;
     },
