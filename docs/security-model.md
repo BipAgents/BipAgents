@@ -613,12 +613,14 @@ even after a restart. Only devices added through the account are suspended after
 confirmation, or immediately after a restart until the guichet answers. The bridge checks every minute.
 Removing a device, including the first phone, takes effect at the next successful check. An action in
 progress can finish. Removal cannot undo past actions.
+If you remove the first phone while the computer is offline, that phone keeps local access until the bridge can check the account again.
 
 Linking renews the QR code. Other devices using the old code need to connect again. In Settings, a phone
 with a QR key can see the masked account and unlink locally even without access to the account. On the
 computer, use `bipagents home-link` to see the link and `bipagents home-link off` to cut it. This removes
 account keys and keeps local keys. If offline, the computer may still appear in the account. Remove that
 entry in Settings. It can no longer grant access.
+After you unlink locally, the QR phone keeps its key and you can only revoke it on the computer.
 
 - If the guichet rejects the bridge token (401), for instance after a database restore, the link is removed. Scan the current QR code to link again.
 - If the bridge address stops being a plain HTTPS address without a path, checks fail and account keys are suspended.
