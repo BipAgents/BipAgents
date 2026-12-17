@@ -6842,16 +6842,18 @@ async fn navigation_model_switches_in_one_thread_and_accounts_for_each_cache() {
     let srv = tokio::spawn(async move { axum::serve(socket, server).await.unwrap() });
     let tmp = tempfile::tempdir().unwrap();
     let url = format!("http://eurouter.test:{}/v1", addr.port());
-    let (cfg, agent) = make_test_place(&tmp, &url, "nano");
-    let (dir, hub) = profile::resolve_profile_dir(&cfg, &agent);
-    std::fs::write(hub.join("config.yaml"), format!("model:\n  base_url: {url}\n  navigation_model: flash\n")).unwrap();
+    let (mut cfg, agent) = make_test_place(&tmp, &url, "nano");
+    let (dir, _) = profile::resolve_profile_dir(&cfg, &agent);
+    cfg.jobs.catalogue = Some((1.0, json!({"navigation_model":{
+        "id":"flash","input_eur_per_mtok":0.2,"cached_eur_per_mtok":0.04,"output_eur_per_mtok":0.6
+    }})));
     fake_price_browser(&dir);
     let db = StateDb::open(&dir).unwrap();
     let sid = db.create_session("Prices", "bip", Some("nano")).unwrap();
     let http = reqwest::Client::builder().no_proxy().resolve("eurouter.test", addr).build().unwrap();
     let rt = Arc::new(RustAgentRuntime::new(http, SharedConfig::new(cfg)));
     // First a tool reveals the need to browse, then an explicit request, then ordinary chat.
-    for text in ["What is the price?", "Open the browser", "Thanks"] {
+    for (text, cached) in [("What is the price?", 2), ("Open the browser", 7), ("Thanks", 0)] {
         let options = json!({"reasoning":{"effort":"low"},"browser_reasoning":{"effort":"high"}});
         let id = rt.start_run(&agent, json!(text), &sid, None, Some(options), None).unwrap();
         let mut events = rt.run_events(&id).unwrap();
@@ -6859,6 +6861,9 @@ async fn navigation_model_switches_in_one_thread_and_accounts_for_each_cache() {
             if ev.r#type == "run.completed" { break; }
             assert_ne!(ev.r#type, "run.failed", "{:?}", ev.data);
         }
+        let usage = rt.get_run(&id).unwrap()["usage"].clone();
+        assert_eq!(usage["navigation_usage"]["cached"], cached);
+        assert_eq!(usage["navigation_usage"]["prices"]["input"], 0.2);
     }
     srv.abort();
     let requests = seen.lock().unwrap();

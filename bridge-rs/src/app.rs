@@ -308,6 +308,7 @@ impl AppState {
         }
         self.spawn(purge_loop(self.clone()));
         self.spawn(crate::home_link::poll(self.clone()));
+        self.spawn(crate::task_cost::sync(self.config.clone()));
         self.spawn(crate::site_memory::catalog::sync(crate::site_memory::directory(&config)));
         // the browsers set up before: their guard given the DevTools secret (browsers.rs, card-guards' second review)
         let settings = self.config.clone();

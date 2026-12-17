@@ -581,7 +581,14 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
 
     // A place can opt into a second model on its existing EUrouter route. Never
     // inherit the place's choice onto an agent's own provider.
-    let navigation_model = pick_str(&["model", "navigation_model"]).filter(|name| {
+    // Managed places require a priced route from the current regional catalogue.
+    // Before the first successful sync use only the place model.
+    let navigation_model = if config.jobs.catalogue.is_some() || crate::handover::on_offer() {
+        crate::task_cost::navigation(config).map(|(name, _)| name.to_owned())
+    } else {
+        pick_str(&["model", "navigation_model"])
+    };
+    let navigation_model = navigation_model.filter(|name| {
         !name.is_empty() && *name != model.model && model.provider == "custom"
             && crate::model_route::pins(&model.base_url)
             && agent.host_home.as_deref().is_none_or(str::is_empty)
