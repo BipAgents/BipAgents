@@ -2976,7 +2976,7 @@ const MISSING_TOOL_NAME: &str = "Retry with a non-empty `name` for the tool or f
 fn validate_tool_names(outer: &Map<String, Value>) -> Result<(), &'static str> {
     let named = |name: Option<&Value>| name.and_then(Value::as_str).is_some_and(|n| !n.trim().is_empty());
     let valid = match outer.get("calls") {
-        None => named(outer.get("name")),
+        None | Some(Value::Null) => named(outer.get("name")),
         Some(Value::Array(calls)) => !calls.is_empty()
             && calls.iter().all(|item| named(item.get("name"))),
         _ => false,

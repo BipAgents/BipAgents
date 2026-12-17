@@ -7311,6 +7311,13 @@ fn navigation_previews_restore_only_the_domain_for_steps_and_live_activities() {
 }
 
 #[test]
+fn null_calls_uses_the_single_tool_name() {
+    let check = |args: Value| super::validate_tool_names(args.as_object().unwrap());
+    assert!(check(json!({"name":"web_search","calls":null})).is_ok());
+    assert!(check(json!({"calls":null})).is_err());
+}
+
+#[test]
 fn deferred_calls_require_a_name_before_any_batch_member_runs() {
     let schema = super::tools::meta_search_tools_with_catalog(String::new()).pop().unwrap().input_schema;
     assert!(schema.get("oneOf").is_none());
