@@ -1,0 +1,99 @@
+// Arm on Chrome's actual focused node, in its own document and isolated world.
+// Enter can click during keydown and Space during keyup. A field can click a
+// different, implicit submitter. Keep guarding through the resulting submit.
+((el, key, typed, receipt) => {
+  const doc = document, root = el.getRootNode(), form = el.form;
+  const enter = key === 'Enter';
+  const implicit = () => enter ? defaultSubmitter(el) : null;
+  const submitter = implicit();
+  const button = submitter || paymentButton(el);
+  const target = readTarget();
+  if (submitter) target.enter = sendHost(form, submitter);
+  const textSpace = typed && !enter && (el.isContentEditable ||
+    el.matches('textarea,input:is([type=text],[type=search],[type=email],[type=tel],[type=url],:not([type]))'));
+  const screen = () => readScreen({element:el});
+  const initial = screen();
+  const checkout = initial.checkout || initial.contactStep;
+  if (checkout && !textSpace) target.payment = true;
+  if (typed && el !== globalThis.__bipTyped?.deref()) target.moved = true;
+  if (target.moved || target.payment || (enter && target.enterPayment)) return target;
+
+  const stamp = () => JSON.stringify([clickStamp(el), submitter && clickStamp(submitter),
+    form?.action, form?.method, button?.formAction, button?.formMethod]);
+  const start = stamp(), expected = JSON.stringify(initial);
+  const focused = () => {
+    for (let node = el; node; node = node.getRootNode().host) {
+      if (node.getRootNode().activeElement !== node) return false;
+    }
+    return true;
+  };
+  const valid = () => {
+    if (doc !== document || !el.isConnected || el.getRootNode() !== root || !focused() ||
+        el.form !== form || implicit() !== submitter || paymentButton(el) !== (submitter ? null : button) ||
+        stamp() !== start || finalPayment(button) || JSON.stringify(screen()) !== expected) return false;
+    const now = readTarget();
+    if (submitter) now.enter = sendHost(form, submitter);
+    return now.found && !now.payment && (!enter || (!now.enterPayment && !now.card)) &&
+      now.terms === target.terms && now.send === target.send && (!enter || now.enter === target.enter);
+  };
+  globalThis.__bipKey?.dispose();
+  const controller = new AbortController();
+  const dispose = () => {
+    clearTimeout(timer);
+    controller.abort();
+    delete globalThis.__bipKey;
+  };
+  const timer = setTimeout(dispose, 3000);
+  let blocked = false, down = false, up = false, activated = false;
+  const guard = event => {
+    if (!event.isTrusted) return;
+    let allow = false;
+    try {
+      if (blocked || !valid()) return;
+      const type = event.type;
+      if (type === 'submit') {
+        if (!down || event.target !== form || event.submitter !== (submitter || (button?.form ? button : null))) return;
+      } else {
+        const recipient = type === 'click' ? (button || el) : el;
+        // A closed root hides its contents from the window. Check the real
+        // recipient again in that root. Submit does not cross a shadow boundary.
+        let visible = recipient;
+        if (event.currentTarget === window) {
+          for (let r = root; r.host; r = r.host.getRootNode()) if (r.mode === 'closed') visible = r.host;
+        }
+        if (event.composedPath()[0] !== visible) return;
+        if (type === 'click') {
+          if (!down || (!enter && !up)) return;
+        } else {
+          if (event.key !== key) return;
+          if (type === 'keydown') down = true;
+          if (!down) return;
+          if (type === 'keyup') up = true;
+        }
+      }
+      if (type === 'click' || type === 'submit') {
+        activated = true;
+        globalThis.__bipClickReceipt(receipt);
+      }
+      allow = true;
+    } finally {
+      if (!allow) {
+        blocked = true;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    }
+  };
+  for (const type of ['keydown','keypress','keyup','click','submit']) {
+    const options = {capture:true, passive:false, signal:controller.signal};
+    window.addEventListener(type, guard, options);
+    if (root !== doc) root.addEventListener(type, guard, options);
+  }
+  globalThis.__bipKey = {
+    button, dispose,
+    ready:() => !blocked && valid(),
+    release:() => down && !blocked && valid(),
+    result:() => !blocked && down && (up || activated),
+  };
+  return target;
+})

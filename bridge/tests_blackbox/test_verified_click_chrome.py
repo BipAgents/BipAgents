@@ -182,3 +182,18 @@ def test_navigation_plan_rechecks_the_cart_after_following_a_link(shop, kind):
             dict(action="click", text_match="Go"), dict(action="click", selector="#plus", expect=["Cart"])])
         assert shop.page("location.pathname") == "/cart.html", answer
         assert shop.page("document.title") == "", answer
+
+
+def test_click_consumed_by_the_page_is_not_retried(shop):
+    open_cart(shop, """window.clicks=0;
+        addEventListener('click', e=>{clicks++;e.stopImmediatePropagation()},true)""")
+    answer = shop.tool("click_element", selector="#plus")
+    assert shop.page("clicks") == 1 and "Clicked element." in answer, answer
+
+
+@pytest.mark.parametrize("reaction", ["plus.textContent='Ajout…'", "plus.setAttribute('aria-disabled','true')",
+                                      "history.replaceState(null,'','?t='+Date.now())"])
+def test_ordinary_button_feedback(shop, reaction):
+    open_cart(shop, f"plus.onmousedown=()=>{{{reaction}}}")
+    answer = shop.tool("click_element", selector="#plus")
+    assert "Clicked element." in answer and shop.page("document.title") == "early", answer

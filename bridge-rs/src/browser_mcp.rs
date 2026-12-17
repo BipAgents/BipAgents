@@ -610,6 +610,7 @@ const MISSED_CONTROL: &str = "Not clicked: no visible control matched. Use the c
 const PAYMENT_JS: &str = include_str!("../assets/browser_payment.js");
 const SCREEN_JS: &str = include_str!("../assets/browser_screen.js");
 const CHECKOUT_LOCKED: &str = "Not done: the order is read-only at checkout. Do not change the offer, quantity or extras. Read the page again and ask the person before changing the order.";
+const KEY_CHANGED: &str = "Key interrupted: the page, focus or form changed. Do not retry automatically. Read the page again with get_page_content.";
 const CLICK_CHANGED: &str = "Click interrupted: the page changed during the gesture. Read the page again with get_page_content before deciding what to do.";
 const STALE_SCREEN: &str = "Not done: the page or its controls changed. Read the page again with get_page_content and choose a current target.";
 const CHECKOUT_TTL: Duration = Duration::from_secs(10 * 60);
@@ -1365,7 +1366,8 @@ pub(crate) fn browser_guidance(text: &str) -> bool {
 
 fn own_refusal_text(text: &str) -> bool {
     [PASSWORD_REFUSED, SCRIPT_PASSWORD_REFUSED, SCRIPT_SENDS_REFUSED, PASSWORD_SHOWN, TERMS_REFUSED, RESCUE_REFUSED,
-     CARD_REFUSED, PAYMENT_REFUSED, CHECKOUT_LOCKED, STALE_SCREEN, CLICK_CHANGED, SCRIPT_CARD_REFUSED, PROVIDER_SCRIPT_REFUSED,
+     CARD_REFUSED, PAYMENT_REFUSED, CHECKOUT_LOCKED, STALE_SCREEN, CLICK_CHANGED, KEY_CHANGED, FOCUS_UNAVAILABLE,
+     SCRIPT_CARD_REFUSED, PROVIDER_SCRIPT_REFUSED,
      // the hotfix's (15/11): what a script may do, said to the agent, not a step the page failed
      SCRIPT_CHANGES_PAGE_REFUSED, SCRIPT_UNCHECKED_REFUSED, SCRIPT_STORAGE_REFUSED, SCRIPT_ON_CARDS_REFUSED,
      // vault-no-readback (16/11)
@@ -1472,70 +1474,85 @@ async fn pointer_control(
 
 const FOCUS_UNAVAILABLE: &str = "Key not sent: the focused control could not be checked.";
 
-/// Follow Chrome's actual key recipient, including author shadow roots and embedded documents.
-/// Keep node handles in isolated worlds. All handles and child sessions are released on early exits too.
-async fn focused_control(cdp: &mut crate::card_fill::Cdp, session: &str, ctx: i64, vt: &Value) -> Option<Value> {
-    let mut sessions = vec![session.to_string()];
+/// Use Chrome's computed name, including slotted content and native labels.
+/// Request only the action node, never an input field or its relatives.
+async fn ax_payment(
+    cdp: &mut crate::card_fill::Cdp,
+    session: &str,
+    ctx: i64,
+    button: &str,
+) -> Result<bool, String> {
+    let params = json!({"expression":button, "contextId":ctx});
+    let reply = cdp.call("Runtime.evaluate", params, Some(session)).await.map_err(|_| STALE_SCREEN.to_string())?;
+    if reply["result"]["subtype"] == "null" {
+        return Ok(false);
+    }
+    let obj = reply["result"]["objectId"].as_str().ok_or_else(|| STALE_SCREEN.to_string())?;
     let result = async {
-        let mut ctx = ctx;
-        let mut root: Option<i64> = None;
-        for _ in 0..32 {
-            let session = sessions.last()?.as_str();
-            let previous_root = root.take();
-            // The host itself may have focus. If its root has no active element,
-            // inspect the host once instead of descending into the same root again.
-            let active = if let Some(node) = previous_root {
-                let params = json!({"backendNodeId": node, "executionContextId": ctx, "objectGroup": "bip-focus"});
-                let resolved = cdp.call("DOM.resolveNode", params, Some(session)).await.ok()?;
-                let obj = resolved.pointer("/object/objectId")?.as_str()?;
-                let read = "function(){return this.activeElement || this.host}";
-                let params = json!({"objectId": obj, "functionDeclaration": read});
-                cdp.call("Runtime.callFunctionOn", params, Some(session)).await.ok()?
+        let params = json!({"objectId":obj, "fetchRelatives":false});
+        let tree = cdp.call("Accessibility.getPartialAXTree", params, Some(session)).await
+            .map_err(|_| STALE_SCREEN.to_string())?;
+        let name = tree["nodes"][0]["name"]["value"].as_str().unwrap_or("");
+        let check = format!("function(name) {{ {PAYMENT_JS} return finalPayment(this, false, name); }}");
+        let params = json!({"objectId":obj, "functionDeclaration":check, "arguments":[{"value":name}], "returnByValue":true});
+        let reply = cdp.call("Runtime.callFunctionOn", params, Some(session)).await.map_err(|_| STALE_SCREEN.to_string())?;
+        reply["result"]["value"].as_bool().ok_or_else(|| STALE_SCREEN.to_string())
+    }.await;
+    let _ = cdp.call("Runtime.releaseObject", json!({"objectId":obj}), Some(session)).await;
+    result
+}
+
+/// Keep the innermost focus in its own world until dispatch finishes.
+async fn focused_control(
+    cdp: &mut crate::card_fill::Cdp,
+    mut ctx: i64,
+    sessions: &mut Vec<String>,
+) -> Option<(String, i64, String)> {
+    let mut root: Option<i64> = None;
+    for _ in 0..32 {
+        let session = sessions.last()?.as_str();
+        let previous_root = root.take();
+        // The host itself may have focus. If its root has no active element,
+        // inspect the host once instead of descending into the same root again.
+        let active = if let Some(node) = previous_root {
+            let params = json!({"backendNodeId": node, "executionContextId": ctx, "objectGroup": "bip-focus"});
+            let resolved = cdp.call("DOM.resolveNode", params, Some(session)).await.ok()?;
+            let obj = resolved.pointer("/object/objectId")?.as_str()?;
+            let read = "function(){return this.activeElement || this.host}";
+            let params = json!({"objectId": obj, "functionDeclaration": read});
+            cdp.call("Runtime.callFunctionOn", params, Some(session)).await.ok()?
+        } else {
+            let params =
+                json!({"expression": "document.activeElement", "contextId": ctx, "objectGroup": "bip-focus"});
+            cdp.call("Runtime.evaluate", params, Some(session)).await.ok()?
+        };
+        let obj = active.pointer("/result/objectId")?.as_str()?;
+        let params = json!({"objectId": obj, "depth": 0, "pierce": true});
+        let description = cdp.call("DOM.describeNode", params, Some(session)).await.ok()?;
+        let node = &description["node"];
+        if let Some(frame) = node["frameId"].as_str() {
+            if let Some(local) = isolated_world(cdp, session, frame, "bipagents-guard").await {
+                ctx = local;
             } else {
-                let params =
-                    json!({"expression": "document.activeElement", "contextId": ctx, "objectGroup": "bip-focus"});
-                cdp.call("Runtime.evaluate", params, Some(session)).await.ok()?
-            };
-            let obj = active.pointer("/result/objectId")?.as_str()?;
-            let params = json!({"objectId": obj, "depth": 0, "pierce": true});
-            let description = cdp.call("DOM.describeNode", params, Some(session)).await.ok()?;
-            let node = &description["node"];
-            if let Some(frame) = node["frameId"].as_str() {
-                if let Some(local) = isolated_world(cdp, session, frame, "bipagents-guard").await {
-                    ctx = local;
-                } else {
-                    let params = json!({"targetId": frame, "flatten": true});
-                    let attached = cdp.call("Target.attachToTarget", params, None).await.ok()?;
-                    sessions.push(attached["sessionId"].as_str()?.to_string());
-                    ctx = isolated_world(cdp, sessions.last()?, frame, "bipagents-guard").await?;
-                }
+                let params = json!({"targetId": frame, "flatten": true});
+                let attached = cdp.call("Target.attachToTarget", params, None).await.ok()?;
+                sessions.push(attached["sessionId"].as_str()?.to_string());
+                ctx = isolated_world(cdp, sessions.last()?, frame, "bipagents-guard").await?;
+            }
+            continue;
+        }
+        if let Some(shadow) = node["shadowRoots"].as_array().and_then(|roots| {
+            roots.iter().find(|r| matches!(r["shadowRootType"].as_str(), Some("open" | "closed")))
+        }) {
+            let id = shadow["backendNodeId"].as_i64()?;
+            if previous_root != Some(id) {
+                root = Some(id);
                 continue;
             }
-            if let Some(shadow) = node["shadowRoots"].as_array().and_then(|roots| {
-                roots.iter().find(|r| matches!(r["shadowRootType"].as_str(), Some("open" | "closed")))
-            }) {
-                let id = shadow["backendNodeId"].as_i64()?;
-                if previous_root != Some(id) {
-                    root = Some(id);
-                    continue;
-                }
-            }
-            let script = target_script_from("", vt, "this");
-            let check = format!("function() {{ return {script}; }}");
-            let params = json!({"objectId": obj, "functionDeclaration": check, "returnByValue": true});
-            let result = cdp.call("Runtime.callFunctionOn", params, Some(session)).await.ok()?;
-            return serde_json::from_str(result.pointer("/result/value")?.as_str()?).ok();
         }
-        None
+        return Some((session.to_owned(), ctx, obj.to_owned()));
     }
-    .await;
-    for sid in sessions.iter().rev() {
-        let _ = cdp.call("Runtime.releaseObjectGroup", json!({"objectGroup": "bip-focus"}), Some(sid)).await;
-        if sid != session {
-            let _ = cdp.call("Target.detachFromTarget", json!({"sessionId": sid}), None).await;
-        }
-    }
-    result
+    None
 }
 
 /// The browser could not be started (or its server stopped): what the agent reads.
@@ -1997,8 +2014,8 @@ passwords (vault_create_login, vault_login).";
 
 /// `press_key` pressing Enter (alone or with a modifier: Ctrl+Enter sends in many apps).
 pub fn presses_enter(args: &Dict) -> bool {
-    let key = args.get("key").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
-    matches!(key.as_str(), "enter" | "return" | "numpadenter" | "\r" | "\n")
+    let key = args.get("key").and_then(Value::as_str).unwrap_or("");
+    matches!(key, "\r" | "\n") || matches!(key.trim().to_ascii_lowercase().as_str(), "enter" | "return" | "numpadenter")
 }
 
 /// `press_key` pressing Space (on a button it clicks it).
@@ -2198,16 +2215,27 @@ const sendFree = (i, v) => (i.tagName === 'INPUT' && sendVT.some((x) => x.o === 
 const CLICK_GUARD_JS: &str = r"
 const clickStamp = el => {
     const button = el.closest('button,[role=button],a[href],input,label') || el;
-    return JSON.stringify([el.innerText,button.innerText,button.getAttribute('aria-label'),button.title,
-        button.getAttribute('href'),button.type,button.disabled,button.getAttribute('aria-disabled'),
-        button.matches('input[type=button],input[type=submit]') && button.value]);
+    return JSON.stringify([el.innerText, paymentLabels(button), button.getAttribute('href'), button.type,
+        button.form?.action,button.form && button.formAction,button.disabled,button.getAttribute('role')]);
+};
+const sameClick = (el, stamp, pressed) => {
+    const now = clickStamp(el);
+    if (now === stamp) return true;
+    // A transient progress caption on an ordinary button. Never relax
+    // checkout, form, price, destination or indexed target comparisons.
+    if (!pressed || !el.matches('button') || el.form || el.disabled || el.childElementCount ||
+        !/^(?:loading|adding|saving|chargement|ajout|enregistrement)\s*(?:…|\.{3})$/i.test(el.innerText.trim())) return false;
+    const before = JSON.parse(stamp), after = JSON.parse(now);
+    const labels = parts => parts[1].filter(s => s.trim() !== parts[0].trim());
+    return !/[0-9€$£]/.test(before[0]) && JSON.stringify(labels(before)) === JSON.stringify(labels(after)) &&
+        JSON.stringify(before.slice(2)) === JSON.stringify(after.slice(2));
 };
 const rememberTarget = (el, initial) => {
     const node = globalThis.__bipTarget = new WeakRef(el);
     const stamp = clickStamp(el), screen = JSON.stringify(initial.screen);
-    globalThis.__bipTargetValid = now => {
+    globalThis.__bipTargetValid = (now, pressed) => {
         const current = node.deref();
-        return current?.isConnected && clickStamp(current) === stamp &&
+        return current?.isConnected && sameClick(current, stamp, pressed) &&
             now.checkout === initial.checkout && now.contactStep === initial.contactStep && JSON.stringify(now.screen) === screen;
     };
 };
@@ -2957,11 +2985,14 @@ fn cdp_modifiers(value: Option<&Value>) -> i64 {
 
 /// Map a key name or character to `(key, code, windowsVirtualKeyCode, text)` for CDP `Input.dispatchKeyEvent`.
 fn cdp_key_spec(raw: &str, mods: i64) -> (&str, &'static str, i64, Option<&str>) {
+    if matches!(raw, "\r" | "\n") {
+        return ("Enter", "Enter", 13, Some("\r"));
+    }
     if raw == " " {
         return (" ", "Space", 32, if mods & 7 == 0 { Some(" ") } else { None });
     }
     match raw.trim().to_ascii_lowercase().as_str() {
-        "enter" | "return" | "numpadenter" | "\r" | "\n" => ("Enter", "Enter", 13, Some("\r")),
+        "enter" | "return" | "numpadenter" => ("Enter", "Enter", 13, Some("\r")),
         "escape" | "esc" => ("Escape", "Escape", 27, None),
         "tab" | "\t" => ("Tab", "Tab", 9, None),
         "backspace" => ("Backspace", "Backspace", 8, None),
@@ -2995,24 +3026,18 @@ async fn cdp_type_human(
     text: &str,
 ) -> Result<bool, String> {
     for ch in text.chars() {
-        // Re-read the live form after the preceding characters, including in a multi-field fill.
-        if matches!(ch, '\r' | '\n') {
-            Box::pin(proxy.check_focused_key(cdp, session, ctx, true)).await?;
-        }
         let s = ch.to_string();
-        let (key, payload_text) = if ch == '\n' { ("Enter", "\r") } else { (s.as_str(), s.as_str()) };
-        let down = cdp
-            .call(
-                "Input.dispatchKeyEvent",
-                json!({"type": "keyDown", "key": key, "text": payload_text, "unmodifiedText": payload_text}),
-                Some(session),
-            )
-            .await;
-        let up = cdp
-            .call("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": key}), Some(session))
-            .await;
-        if down.is_err() || up.is_err() {
-            return Ok(false);
+        let (key, payload_text) = if matches!(ch, '\n' | '\r') { ("Enter", "\r") } else { (s.as_str(), s.as_str()) };
+        let down = json!({"type": "keyDown", "key": key, "text": payload_text, "unmodifiedText": payload_text});
+        let up = json!({"type": "keyUp", "key": key});
+        if matches!(ch, '\r' | '\n' | ' ') {
+            Box::pin(proxy.dispatch_verified_key(cdp, session, ctx, down, up, true)).await?;
+        } else {
+            let down = cdp.call("Input.dispatchKeyEvent", down, Some(session)).await;
+            let up = cdp.call("Input.dispatchKeyEvent", up, Some(session)).await;
+            if down.is_err() || up.is_err() {
+                return Ok(false);
+            }
         }
         human_pause(HUMAN_KEY_MIN_MS, HUMAN_KEY_MAX_MS).await;
         if matches!(ch, ' ' | '@' | ',' | '.') {
@@ -5186,26 +5211,116 @@ impl Proxy {
         shot.get("data").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
     }
 
-    async fn check_focused_key(
+    /// Resolve and arm in one isolated world. Keep the child session and its
+    /// node handles alive until Chrome has finished implicit activation.
+    async fn dispatch_verified_key(
         &self,
         cdp: &mut crate::card_fill::Cdp,
         session: &str,
         ctx: i64,
-        enter: bool,
+        down: Value,
+        up: Value,
+        typed: bool,
     ) -> Result<(), String> {
-        let mut info = Box::pin(focused_control(cdp, session, ctx, &self.vault_typed_now()))
-            .await
-            .filter(|v| v["found"] == true)
-            .ok_or_else(|| FOCUS_UNAVAILABLE.to_string())?;
-        if enter {
-            if info["enterPayment"] == true || info["card"].as_str().is_some_and(|s| !s.is_empty()) {
-                return Err(PAYMENT_REFUSED.into());
-            }
-            if info["send"] == "" {
-                info["send"] = info["enter"].take();
+        let key = down["key"].clone();
+        let enter = key == "Enter";
+        let token = crate::py::uuid4_hex();
+        cdp.call("Page.enable", json!({}), Some(session)).await.map_err(|_| KEY_CHANGED.to_string())?;
+        let shield = include_str!("../assets/browser_key_navigation.js");
+        let navigation = json!({"worldName":"bipagents-guard", "runImmediately":true,
+            "source":format!("({shield})({key})")});
+        let script = cdp.call("Page.addScriptToEvaluateOnNewDocument", navigation, Some(session))
+            .await.map_err(|_| KEY_CHANGED.to_string())?;
+        let mut sessions = vec![session.to_string()];
+        let result = async {
+            let (frame, world, obj) = Box::pin(focused_control(cdp, ctx, &mut sessions))
+                .await.ok_or_else(|| FOCUS_UNAVAILABLE.to_string())?;
+            let result = async {
+                let binding = json!({"name":"__bipClickReceipt", "executionContextName":"bipagents-guard"});
+                cdp.call("Runtime.addBinding", binding, Some(&frame)).await.map_err(|_| KEY_CHANGED.to_string())?;
+                let vt = self.vault_typed_now();
+                let send = send_js(&vt);
+                let target = target_script_from("", &vt, "this");
+                let guard = include_str!("../assets/browser_key.js");
+                let arm = format!(
+                    "function() {{ {LABEL_JS}{send}{CLICK_GUARD_JS} const readScreen = {SCREEN_JS}; \
+                     const readTarget = () => JSON.parse({target}); \
+                     return ({guard})(this, {key}, {typed}, '{token}'); }}"
+                );
+                let params = json!({"objectId":obj, "functionDeclaration":arm, "returnByValue":true});
+                let reply = cdp.call("Runtime.callFunctionOn", params, Some(&frame)).await
+                    .map_err(|_| KEY_CHANGED.to_string())?;
+                let mut info = reply["result"]["value"].clone();
+                if info["found"] != true {
+                    return Err(KEY_CHANGED.to_string());
+                }
+                if enter {
+                    if info["enterPayment"] == true || info["card"].as_str().is_some_and(|s| !s.is_empty()) {
+                        return Err(PAYMENT_REFUSED.into());
+                    }
+                    if info["send"] == "" {
+                        info["send"] = info["enter"].take();
+                    }
+                }
+                self.check_click(&info)?;
+                if info["moved"] == true {
+                    return Err(KEY_CHANGED.into());
+                }
+                let embedded = frame != session || world != ctx;
+                let parent = screen_script(json!({}));
+                if embedded {
+                    let state = cdp.evaluate(session, ctx, &parent).await.map_err(|_| KEY_CHANGED.to_string())?;
+                    if state["checkout"] != false || state["contactStep"] != false {
+                        return Err(PAYMENT_REFUSED.into());
+                    }
+                }
+                if Box::pin(ax_payment(cdp, &frame, world, "globalThis.__bipKey?.button")).await? {
+                    return Err(PAYMENT_REFUSED.into());
+                }
+                if self.host_held() || self.in_flight_cancelled() {
+                    return Err(STOPPED_MID_CALL.into());
+                }
+                if cdp.evaluate(&frame, world, "globalThis.__bipKey?.ready()").await.ok() != Some(Value::Bool(true)) {
+                    return Err(KEY_CHANGED.into());
+                }
+                cdp.call("Input.dispatchKeyEvent", down, Some(session)).await.map_err(|_| KEY_CHANGED.to_string())?;
+                if !typed {
+                    human_pause(25, 55).await;
+                }
+                let release = cdp.evaluate(&frame, world, "globalThis.__bipKey?.release()").await;
+                if matches!(release, Ok(Value::Bool(true))) {
+                    if self.host_held() || self.in_flight_cancelled() {
+                        return Err(STOPPED_MID_CALL.into());
+                    }
+                    if embedded {
+                        let state = cdp.evaluate(session, ctx, &parent).await.map_err(|_| KEY_CHANGED.to_string())?;
+                        if state["checkout"] != false || state["contactStep"] != false {
+                            return Err(KEY_CHANGED.into());
+                        }
+                    }
+                    cdp.call("Input.dispatchKeyEvent", up, Some(session)).await.map_err(|_| KEY_CHANGED.to_string())?;
+                }
+                // A successfully activated Enter can already have navigated.
+                // Never send its release into a new document or replay the key.
+                match cdp.evaluate(&frame, world, "globalThis.__bipKey?.result()").await {
+                    Ok(Value::Bool(true)) => Ok(()),
+                    Err(_) if cdp.take_click_receipt(&frame, world, &token) => Ok(()),
+                    _ => Err(KEY_CHANGED.into()),
+                }
+            }.await;
+            let _ = cdp.evaluate(&frame, world, "globalThis.__bipKey?.dispose()").await;
+            let _ = cdp.call("Runtime.removeBinding", json!({"name":"__bipClickReceipt"}), Some(&frame)).await;
+            result
+        }.await;
+        for sid in sessions.iter().rev() {
+            let _ = cdp.call("Runtime.releaseObjectGroup", json!({"objectGroup": "bip-focus"}), Some(sid)).await;
+            if sid != session {
+                let _ = cdp.call("Target.detachFromTarget", json!({"sessionId": sid}), None).await;
             }
         }
-        self.check_click(&info)
+        let _ = cdp.call("Page.removeScriptToEvaluateOnNewDocument", script, Some(session)).await;
+        let _ = cdp.evaluate(session, ctx, "globalThis.__bipKeyShield?.abort()").await;
+        result
     }
 
     fn check_click(&self, info: &Value) -> Result<(), String> {
@@ -5258,7 +5373,7 @@ impl Proxy {
                   const push = v => {{ const n = norm(v); if (n) out.push(n); }}; \
                   if (e.matches('[role=option]')) push((e.innerText || '').split('\\n')[0]); \
                   push(e.innerText); push(e.value); push(e.getAttribute('aria-label')); push(e.getAttribute('title')); \
-                  const img = e.querySelector && e.querySelector('img[alt]'); if (img) push(img.getAttribute('alt')); \
+                  paymentLabels(e).forEach(push); \
                   return out; \
                 }}; \
                 const scoreOne = l => {{ \
@@ -5425,7 +5540,8 @@ impl Proxy {
              const el = this.nodeType === 1 ? this : (this.element || this.parentElement); \
              if (el.matches('iframe, frame, object, embed')) return {{frame:true}}; \
              const info = clickInfo(el); \
-             globalThis.__bipHit = {{node:new WeakRef(el), stamp:clickStamp(el), info:JSON.stringify(info)}}; \
+             globalThis.__bipHit = {{node:new WeakRef(el), button:paymentButton(el) || paymentButton(sendControl(el)) || null, \
+                stamp:clickStamp(el), info:JSON.stringify(info)}}; \
              return info; }}"
         );
         let mut attached = Vec::new();
@@ -5433,6 +5549,9 @@ impl Proxy {
             let control = Box::pin(pointer_control(cdp, session, x, y, &check, 0, None, &mut attached))
                 .await.ok_or_else(|| CLICK_CHANGED.to_string())?;
             self.check_click(&control.info)?;
+            if Box::pin(ax_payment(cdp, &control.session, control.ctx, "globalThis.__bipHit?.button")).await? {
+                return Err(PAYMENT_REFUSED.into());
+            }
             let state = cdp.evaluate(session, ctx, &probe).await.map_err(|_| CLICK_CHANGED.to_string())?;
             if let Some(reason) = self.check_screen(&state, indexed) {
                 return Err(reason.into());
@@ -5521,6 +5640,9 @@ impl Proxy {
                  return ({ARM})({{point:{point}, indexed:{indexed}, main:{main}, parentCheckout:{parent_checkout}, receipt:'{token}'}}); }})()"
             );
             let armed = cdp.evaluate(frame, control.ctx, &arm).await.map_err(|_| CLICK_CHANGED.to_string())?;
+            if armed["payment"] == true {
+                return Err(PAYMENT_REFUSED.into());
+            }
             if !armed.is_object() || (main && armed != *state) {
                 return Err(CLICK_CHANGED.to_string());
             }
@@ -5565,7 +5687,7 @@ impl Proxy {
             // One read in the original context also drains a late receipt when
             // navigation has already destroyed the document. Never replay input.
             if !cdp.take_click_receipt(frame, control.ctx, &token) {
-                let read = format!("globalThis.__bipLastClick === '{token}'");
+                let read = format!("globalThis.__bipLastClick === '{token}' || globalThis.__bipClick?.delivered('{token}')");
                 let confirmed = cdp.evaluate(frame, control.ctx, &read).await.ok() == Some(Value::Bool(true));
                 if !confirmed && !cdp.take_click_receipt(frame, control.ctx, &token) {
                     return Err(CLICK_CHANGED.into());
@@ -5681,13 +5803,13 @@ impl Proxy {
                       if (!el) return JSON.stringify({{ok: false}}); \
                       if (el.tagName === 'SELECT') return JSON.stringify({{ok: false, is_select: true}}); \
                       el.scrollIntoView({{block: 'center', inline: 'center', behavior: 'instant'}}); \
-                      el.focus(); \
+                      globalThis.__bipTyped = new WeakRef(el); el.focus(); \
                       if (typeof el.select === 'function') {{ try {{ el.select(); }} catch (e) {{}} }} \
                       return JSON.stringify({{ok: true, had: Boolean(el.value)}}); \
                     }})()"
                 );
                 let focused = cdp
-                    .call("Runtime.evaluate", json!({"expression": focus_js, "returnByValue": true}), Some(&session))
+                    .call("Runtime.evaluate", json!({"expression": focus_js, "contextId":ctx, "returnByValue": true}), Some(&session))
                     .await
                     .ok()
                     .and_then(|v| v.pointer("/result/value").and_then(Value::as_str).map(str::to_string))
@@ -5904,6 +6026,9 @@ impl Proxy {
             }
             // where Enter sends, read again now that the field holds what was typed (Google review #7: read before the
             // typing, the check saw empty fields)
+            if last_typed_sel.is_none() {
+                return Some(refused(FOCUS_UNAVAILABLE));
+            }
             let mut enter_hosts: Vec<String> = last_enter_host.into_iter().collect();
             if let Some(sel) = &last_typed_sel {
                 let raw = cdp.evaluate(&session, ctx, &target_script(sel, &self.vault_typed_now())).await.ok();
@@ -5919,29 +6044,17 @@ impl Proxy {
                     enter_hosts = vec![enter.to_string()];
                 }
             }
-            if let Err(reason) = Box::pin(self.check_focused_key(cdp, &session, ctx, true)).await {
-                return Some(refused(&reason));
-            }
             if let Some(text) = self.first_refused(&enter_hosts) {
                 msg.push_str("\n\n");
                 msg.push_str(&text);
             } else {
                 cdp.watch_loading(&session).await;
                 cdp.reset_loading();
-                let _ = cdp
-                    .call(
-                        "Input.dispatchKeyEvent",
-                        json!({"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "text": "\r"}),
-                        Some(&session),
-                    )
-                    .await;
-                let _ = cdp
-                    .call(
-                        "Input.dispatchKeyEvent",
-                        json!({"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13}),
-                        Some(&session),
-                    )
-                    .await;
+                let down = json!({"type":"keyDown","key":"Enter","code":"Enter","windowsVirtualKeyCode":13,"text":"\r"});
+                let up = json!({"type":"keyUp","key":"Enter","code":"Enter","windowsVirtualKeyCode":13});
+                if let Err(reason) = Box::pin(self.dispatch_verified_key(cdp, &session, ctx, down, up, true)).await {
+                    return Some(refused(&reason));
+                }
                 did_submit = true;
             }
         }
@@ -6233,9 +6346,19 @@ impl Proxy {
         let t_act = std::time::Instant::now();
         slot.cdp.watch_loading(&session).await;
         slot.cdp.reset_loading();
-        let nav = slot.cdp.call("Page.navigate", json!({"url": url}), Some(&session)).await.ok()?;
+        // A site's first capture listener may consume the click before the
+        // normal guard sees it. Record delivery, without authorizing the click.
+        let _ = slot.cdp.call("Page.enable", json!({}), Some(&session)).await;
+        let observe = json!({"worldName":"bipagents-guard", "source":
+            "window.addEventListener('click', e => globalThis.__bipClick?.observe(e), true);"});
+        let observer = slot.cdp.call("Page.addScriptToEvaluateOnNewDocument", observe, Some(&session)).await.ok();
+        let nav = slot.cdp.call("Page.navigate", json!({"url": url}), Some(&session)).await;
+        let nav = nav.ok()?;
         self.add_timing(|t| t.action += elapsed_ms(t_act));
         if let Some(err) = nav.get("errorText").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            if let Some(script) = observer {
+                let _ = slot.cdp.call("Page.removeScriptToEvaluateOnNewDocument", script, Some(&session)).await;
+            }
             log(&format!("navigate (cdp): {err}"));
             self.release_call_cdp(slot);
             if err == "net::ERR_PROXY_CONNECTION_FAILED" {
@@ -6245,6 +6368,9 @@ impl Proxy {
         }
         let (final_url, p1_loader) =
             self.cdp_wait_settled(&mut slot.cdp, &session, &prev_loader, &prev_url, false, want_shot).await;
+        if let Some(script) = observer {
+            let _ = slot.cdp.call("Page.removeScriptToEvaluateOnNewDocument", script, Some(&session)).await;
+        }
         if final_url.starts_with("http") {
             *self.current_tab.url.lock().unwrap_or_else(|e| e.into_inner()) = final_url.clone();
         }
@@ -6498,18 +6624,19 @@ impl Proxy {
             down["unmodifiedText"] = json!(t);
         }
         if submits {
-            let check = self.check_focused_key(&mut slot.cdp, &session, slot.guard_ctx, presses_enter(args));
+            let check = self.dispatch_verified_key(&mut slot.cdp, &session, slot.guard_ctx, down, up, false);
             if let Err(reason) = Box::pin(check).await {
                 self.release_call_cdp(slot);
                 return Some(refused(&reason));
             }
-        }
-        if slot.cdp.call("Input.dispatchKeyEvent", down, Some(&session)).await.is_err() {
-            return None;
-        }
-        human_pause(25, 55).await;
-        if slot.cdp.call("Input.dispatchKeyEvent", up, Some(&session)).await.is_err() {
-            return None;
+        } else {
+            if slot.cdp.call("Input.dispatchKeyEvent", down, Some(&session)).await.is_err() {
+                return None;
+            }
+            human_pause(25, 55).await;
+            if slot.cdp.call("Input.dispatchKeyEvent", up, Some(&session)).await.is_err() {
+                return None;
+            }
         }
         self.add_timing(|t| t.action += elapsed_ms(t_act));
         let mut content = vec![json!({"type": "text", "text": format!("Pressed {key}.")})];
@@ -9223,9 +9350,18 @@ impl Proxy {
             return Ok(refused(TEXT_MATCH_REFUSED));
         }
         // Direct CDP fast path for type_text (single field OR batch `fields` array, every field individually guarded!)
-        if tool == "type_text" && !instance.is_empty() && self.cdp_capable(tool, params) {
-            if let Some(resp) = Box::pin(self.cdp_type_text(&instance, &args, before.as_ref())).await {
-                return Ok(resp);
+        if tool == "type_text" && !instance.is_empty() {
+            let activates = crate::py::truthy(args.get("press_enter").unwrap_or(&Value::Null))
+                || typed_text(tool, &args).contains(['\r', '\n'])
+                || args.get("fields").and_then(Value::as_array).is_some_and(|fields|
+                    fields.iter().any(|f| f["text"].as_str().is_some_and(|s| s.contains(['\r', '\n']))));
+            if self.cdp_capable(tool, params) || (activates && self.devtools_port().is_some()) {
+                if let Some(resp) = Box::pin(self.cdp_type_text(&instance, &args, before.as_ref())).await {
+                    return Ok(resp);
+                }
+                if activates {
+                    return Ok(refused(KEY_CHANGED));
+                }
             }
         }
         // Direct CDP fast path for click_element (after all pre-click guards passed; supports chained `then_click` array!)
@@ -9234,28 +9370,16 @@ impl Proxy {
             let clicked = Box::pin(self.cdp_click_element(&instance, &args, before.as_ref(), holds, want_shot)).await;
             return Ok(clicked.unwrap_or_else(|| refused(CLICK_CHANGED)));
         }
-        // Direct CDP fast path for press_key (all captcha/card/password/payment/send guards already ran)
-        if tool == "press_key" && !instance.is_empty() && self.cdp_capable(tool, params) {
-            if let Some(resp) = Box::pin(self.cdp_press_key(&instance, &args, before.as_ref())).await {
-                return Ok(resp);
-            }
-        }
-        // A server-side key can still reach the current focus. Use the same isolated check
-        // when this browser exposes DevTools but the direct key path did not handle the call.
-        if tool == "press_key"
-            && !instance.is_empty()
-            && (presses_enter(&args) || presses_space(&args))
-            && self.devtools_port().is_some()
-            && !self.host_held()
-        {
-            let Some(mut slot) = self.acquire_call_cdp(&instance).await else {
-                return Ok(refused(FOCUS_UNAVAILABLE));
-            };
-            let check = self.check_focused_key(&mut slot.cdp, &slot.session, slot.guard_ctx, presses_enter(&args));
-            let result = Box::pin(check).await;
-            self.release_call_cdp(slot);
-            if let Err(reason) = result {
-                return Ok(refused(&reason));
+        // A server-side retry would activate the current focus without an event guard.
+        if tool == "press_key" && !instance.is_empty() {
+            let activates = presses_enter(&args) || presses_space(&args);
+            if self.cdp_capable(tool, params) || (activates && self.devtools_port().is_some()) {
+                if let Some(resp) = Box::pin(self.cdp_press_key(&instance, &args, before.as_ref())).await {
+                    return Ok(resp);
+                }
+                if activates {
+                    return Ok(refused(KEY_CHANGED));
+                }
             }
         }
         // Direct CDP fast path for scroll_page

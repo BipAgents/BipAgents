@@ -3,27 +3,23 @@
   const visible = e => e.getClientRects().length && e.checkVisibility({opacityProperty:true, visibilityProperty:true});
   const clean = s => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\s+/g,' ').trim().toLowerCase();
   const control = 'button,[role=button],a[href],input,select,textarea,[role=option],[role=checkbox],[role=radio],[role=combobox],[role=spinbutton],label';
-  const all = [...document.querySelectorAll(control)];
+  const all = capture || indexed ? document.querySelectorAll(control) : [];
   const title = [...document.querySelectorAll('h1,[role=heading][aria-level="1"],[aria-current=step]')].filter(visible)
     .map(e => clean(e.innerText).slice(0,120)).join('|');
-  const contact = all.some(e => e.matches('input,textarea') && visible(e) &&
+  const hasLabels = !!document.querySelector('label');
+  const contact = [...document.querySelectorAll('input,textarea')].some(e =>
     /\b(?:given-name|family-name|first.?name|last.?name|prenom|nom|surname|e-?mail|tel|phone|telephone|address|adresse|postal-code)\b/.test(
-      clean([e.autocomplete,e.name,e.type,e.placeholder,e.getAttribute('aria-label'),e.labels?.[0]?.innerText].join(' '))));
+      clean([e.autocomplete,e.name,e.type,e.placeholder,e.getAttribute('aria-label'),hasLabels && e.labels?.[0]?.innerText].join(' '))) && visible(e));
   const headings = [...document.querySelectorAll('h1,h2,h3,legend,[role=heading],[aria-current=step]')].filter(visible).map(e => clean(e.innerText));
   const details = /(?:coordonnees|vos informations|contact details|your details|guest details|passenger details|kontaktdaten|datos de contacto|dati personali|contactgegevens)/;
-  const text = clean(document.body?.innerText);
+  const text = contact ? clean(document.body?.innerText) : '';
   const total = /\b(?:total|gesamt|totaal|totale)\b.{0,45}(?:[€$£]|\b(?:eur|usd|gbp|chf)\b)/.test(text);
-  const payment = all.some(e => {
-    if (!e.matches('button,[role=button],input[type=submit],input[type=button],input[type=image],a[href]') || !visible(e)) return false;
-    if (finalPayment(e)) return true;
-    if (!e.disabled && e.getAttribute('aria-disabled') !== 'true') return false;
-    const enabled = e.cloneNode(true);
-    enabled.removeAttribute('disabled');
-    enabled.removeAttribute('aria-disabled');
-    return finalPayment(enabled);
-  });
+  // Check visibility only for plausible matches. Include disabled actions
+  // without cloning them (a detached clone loses CSS and labelled-by sources).
+  const payment = [...document.querySelectorAll(paymentSelector)]
+    .some(e => finalPayment(e, false, '', true) && visible(e));
   const contactStep = contact && headings.some(h => details.test(h));
-  const checkout = payment || all.some(e => e.matches('[autocomplete~=cc-number],[autocomplete~=cc-csc]') && visible(e)) ||
+  const checkout = payment || [...document.querySelectorAll('[autocomplete~=cc-number],[autocomplete~=cc-csc]')].some(visible) ||
     (contact && (total || headings.some(h => /checkout|recapitulatif de la commande|order summary|votre panier|your cart/.test(h))) &&
       (headings.some(h => details.test(h)) || !!document.querySelector('[aria-current=step]') ||
        /\b(?:continuer vers le paiement|continue to payment|mode de paiement|payment method)\b/.test(text)));
