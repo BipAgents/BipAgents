@@ -143,9 +143,6 @@ object AccountCrypto {
     /** The escrow's key (kept on the person's approved devices, to seal the escrow again when places change). */
     fun escrowKey(code: String): ByteArray = drawn(code, "escrow")
 
-    /** Only wraps the recovery private key. Never a vault read proof. */
-    fun homesKey(code: String): ByteArray = drawn(code, "homes")
-
     fun sealEscrow(plaintext: ByteArray, key: ByteArray): String {
         val nonce = ByteArray(12).also { random.nextBytes(it) }
         return Base64.getEncoder().encodeToString(nonce + gcm(Cipher.ENCRYPT_MODE, key, nonce, plaintext))

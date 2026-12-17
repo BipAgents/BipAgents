@@ -1,6 +1,5 @@
 import CryptoKit
 import Foundation
-import HermesKit
 
 /// The account's boxes and recovery code (the reference and its vectors: guichet/tests/test_account_crypto.py; the
 /// Android app's AccountCrypto.kt is the same). A box is sealed by one of the person's devices for another's P-256 key,
@@ -9,8 +8,7 @@ import HermesKit
 ///     box     ephemeral public key (65) · nonce (12) · AES-256-GCM ciphertext · tag, base64; its key is HKDF-SHA256
 ///             over the ECDH secret, salt = ephemeral key · recipient's key, info « bipagents-box-v1 »
 ///     code    24 characters of Crockford's alphabet, shown in groups of four; the guichet keeps only a verifier of it,
-///             the escrow (the places' backup keys) sealed with another key drawn from it, and the installs at home
-///             (KeptHomes) sealed with a third
+///             and the escrow (the places' backup keys) sealed with another key drawn from it
 ///     check   a device's comparison code (deviceCode): the waiting device shows it from its own key, the approving one
 ///             from the key the guichet gave; the same on both, or the guichet handed another key
 nonisolated enum AccountCrypto {
@@ -139,11 +137,6 @@ nonisolated enum AccountCrypto {
     /// The key of the escrow (kept on the person's approved devices, to seal the escrow again when places change).
     static func escrowKey(_ code: String) -> Data {
         drawn(code, "escrow").withUnsafeBytes { Data($0) }
-    }
-
-    /// Only wraps the recovery private key. Never a vault read proof.
-    static func homesKey(_ code: String) -> Data {
-        drawn(code, "homes").withUnsafeBytes { Data($0) }
     }
 
     static func sealEscrow(_ plaintext: Data, key: Data) throws -> String {
