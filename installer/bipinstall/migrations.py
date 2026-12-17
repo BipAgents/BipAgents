@@ -640,14 +640,9 @@ def _release_cap_key() -> str:
     k = rustbridge.key(REPO)
     if k:
         return k
-    ver_file = REPO / "VERSION"
-    try:
-        ver = ver_file.read_text(encoding="utf-8").strip()
-        if ver:
-            return f"v{ver}"
-    except OSError:
-        pass
-    return "local"
+    # app_version, not VERSION (not exported: a place reading it fell back to « local »)
+    from .app_version import VERSION
+    return f"v{VERSION}" if VERSION else "local"
 
 
 def _write_rust_switch_state(

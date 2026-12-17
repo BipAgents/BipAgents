@@ -20,12 +20,16 @@ from test_voice_and_approvals import register
 
 REPO = Path(__file__).resolve().parents[2]
 SQL = REPO / "bridge-rs/src/threads/lab.sql"
+# scripts/ stays private (scripts/public-paths.txt): the public repository has no laboratory migration
+LAB = REPO / "scripts/refonte-lab/migration.py"
+needs_lab = pytest.mark.skipif(not LAB.is_file(), reason="scripts/refonte-lab/ is private, not in this export")
 ANSWER = "Le plan est disponible."
 
 
+@needs_lab
 @pytest.mark.skipif(not SQL.is_file(), reason="laboratory only")
 def test_repair_keeps_native_reply_and_invalidates_cursor(bridges, fakes, monkeypatch, tmp_path):
-    spec = importlib.util.spec_from_file_location("migration", REPO / "scripts/refonte-lab/migration.py")
+    spec = importlib.util.spec_from_file_location("migration", LAB)
     lab = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(lab)
     monkeypatch.setenv("BIPAGENTS_LAB_REFONTE", "1")

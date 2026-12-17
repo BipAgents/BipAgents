@@ -500,9 +500,14 @@ def _async_val(v):
     return _c()
 
 
+HERMES_BENCH = ROOT / "scripts" / "release-battery" / "hermes_bench.py"
+
+
+# scripts/ stays private (scripts/public-paths.txt): the public repository has no release battery to check
+@pytest.mark.skipif(not HERMES_BENCH.is_file(), reason="scripts/release-battery/ is private, not in this export")
 def test_hermes_bench_version_only_detects_rust_when_engine_is_rust():
     """Battery fix: `hermes_bench.py` `version()` must NOT treat `engine='hermes', engine_ready=True` as Rust!"""
-    bench_src = (ROOT / "scripts" / "release-battery" / "hermes_bench.py").read_text(encoding="utf-8")
+    bench_src = HERMES_BENCH.read_text(encoding="utf-8")
     assert 'bhealth.get("engine") == "rust"' in bench_src
     assert 'bhealth.get("engine_ready") is not None' not in bench_src
 

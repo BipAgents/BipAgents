@@ -1597,26 +1597,27 @@ impl Jobs {
         rules = format!("{rules}\n{}", crate::key_comments::RULE);
         let mut turn = Turn::new(&agent, Kind::Task, &session_id, format!("{text}\n\n<!--bip:task-rules\n{rules}\n-->"));
         let config = self.config.get();
-        turn.options = crate::agents_admin::task_turn_options(&config, &agent);
+        // GLM through EUrouter thinks at « low » in chat since 2026-10-28; tasks stay at « medium » until measured.
+        let mut options = crate::agents_admin::task_turn_options(&config, &agent).unwrap_or_else(|| json!({}));
         if continued {
             // Keep the conversation's configured thinking level and the task's login/payment boundary.
-            turn.options = Some(json!({"closed_tools": [
+            options = json!({"closed_tools": [
                 "browser_*", "mcp__bipagents_pay__*", "mcp__bipagents_vault__vault_login",
                 "mcp__bipagents_vault__vault_create_login", "mcp__bipagents_vault__vault_confirm_login"
-            ]}));
+            ]});
         } else if own_browser {
             // Hermes' own browser tools (its vault's fill) act on the agent's Chrome (`browser.cdp_url`): closed in a
             // task that has its own (patch 0024), which browses with its `stealth` tools
-            let mut options = turn.options.take().unwrap_or_else(|| json!({}));
             options["closed_tools"] = json!(["browser_*"]);
-            turn.options = Some(options);
         }
+        // A task turn for both engines: Hermes patch 0038 stops pre-dispatch refusals before another model call; the
+        // Rust engine allows its smaller model and the task's reasoning.
+        options["bip_task"] = json!(true);
         if crate::agent_runtime::is_enabled(Some(&config), &agent.name) {
-            let options = turn.options.get_or_insert_with(|| json!({}));
-            options["bip_task"] = json!(true);
             let auto = crate::agents_admin::auto_thinking(&config, &agent);
-            task_reasoning(options, &agent.name, text, auto);
+            task_reasoning(&mut options, &agent.name, text, auto);
         }
+        turn.options = Some(options);
         turn.busy_wait = 0.0; // its own conversation: a route never waits here
         // Browser setup and pricing can take long enough to cross a freeze.
         if let Some(outbox) = self.handback.as_ref().and_then(|pipe| pipe.outbox.as_ref()).filter(|_| crate::threads::lab::enabled()) {
@@ -2070,7 +2071,13 @@ impl Jobs {
             || (outage && cap_spent(&config, job) >= task_budget(&config, job)))).then(|| json!(LIMIT_REASON));
         // the brake stopped it (the same tool again and again): « loop », and what it found told (never silence)
         let braked = (status != "completed").then(|| self.braked(agent, &run_id)).flatten();
-        let looped = braked.is_some().then(|| json!("loop"));
+        // This is a controlled end, so the Runs API reports "completed". Never infer it from model text.
+        let refusal = usage.as_ref().and_then(|u| u.get("bip_task_refusals")).and_then(Value::as_bool) == Some(true);
+        job.remove("refusal_loop");
+        if refusal {
+            job.insert("refusal_loop".into(), json!(true));
+        }
+        let looped = (braked.is_some() || refusal).then(|| json!("loop"));
         let stopping = job.get("stopping").filter(|v| py::truthy(v)).cloned().or(capped).or(looped);
         let interrupted = ["cancelled", "canceled", "interrupted"].contains(&status.as_str());
         // The first wait survives further unsuccessful resumptions and restarts.
@@ -2099,7 +2106,8 @@ impl Jobs {
             job.insert("state".into(), json!("done"));
             job.insert("reason".into(), json!(reason));
             job.insert("finished".into(), json!(now));
-            full = found_so_far(job, &output);
+            // The controlled halt's boilerplate is not a finding. Keep only completed steps.
+            full = found_so_far(job, if refusal { "" } else { &output });
             // D2: keep partial findings on disk so a restart before `hand_back` still tells them
             if reason != STOPPED_REASON {
                 let report = tk::head(&full, REPORT_CHARS).to_string();
@@ -2377,6 +2385,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
             (_, None) => format!("{shown} finished what I asked."),
         };
         request.since = job.get("created").and_then(Value::as_f64);
+        request.template_only = why == Some("loop") && job.contains_key("refusal_loop");
         request.chain = chain_of(job);
         let outcome = hb::deliver(handback, &request).await;
         tracing::info!(agent = %agent.name, asker = %asker.name, job = %id, by_agent = outcome.by_agent, kept, "a started task's report told to the agent that asked");
@@ -2484,6 +2493,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
             }
         }
         let today = hb::today(&config);
+        let step = first_unfinished_step(job);
         // A17 (#26): distinct Outbox key per run so a 2nd run's fallback/brief is never dropped against run 1
         let my_runs = int_of(job.get("runs"));
         let my_last_run = tk::str_or_empty(job.get("last_run_id"));
@@ -2498,9 +2508,13 @@ tell them in one plain sentence that {} finished it and has its result for them;
             Some(why) => {
                 let mut request =
                     hb::Request::new(agent, from, req_key, &title, hb::stopped_note(&title, why, report, &links));
-                request.template_only = matches!(why, LIMIT_REASON | "loop") && job.get("used_browser") == Some(&Value::Bool(true));
+                // a browsing task stopped, or a task Hermes stopped at the third identical refusal (patch 0038): its
+                // short line names the task (and, for a loop, its first unfinished step), never another model call
+                let browsing = matches!(why, LIMIT_REASON | "loop") && job.get("used_browser") == Some(&Value::Bool(true));
+                let refused = why == "loop" && job.contains_key("refusal_loop");
+                request.template_only = browsing || refused;
                 request.fallback = if request.template_only {
-                    hb::browser_stop(&lang, &title, why, &links)
+                    hb::browser_stop(&lang, &title, why, step, &links)
                 } else {
                     hb::stopped_template(&lang, why, &links)
                 };
@@ -2866,6 +2880,19 @@ pub fn at_work(config: &crate::config::Config) -> HashMap<String, usize> {
     out
 }
 
+fn task_items(job: &Dict) -> &[Value] {
+    job.get("steps").and_then(|s| s.get("items")).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
+}
+
+/// Keep plan order, even when a later step is already in progress.
+fn first_unfinished_step(job: &Dict) -> Option<&str> {
+    task_items(job)
+        .iter()
+        .find(|item| matches!(item["status"].as_str(), Some("pending" | "in_progress")))?
+        .get("text")?
+        .as_str()
+}
+
 /// What a task over before its end had found (its words so far, else its done steps and what each found: the
 /// « ⇒ » lines its rules ask for, steps.rs `RESULT_MARK`), for its one line (`hand_back`).
 fn found_so_far(job: &Dict, output: &str) -> String {
@@ -2873,8 +2900,7 @@ fn found_so_far(job: &Dict, output: &str) -> String {
     if !words.trim().is_empty() {
         return words;
     }
-    let items = job.get("steps").and_then(|s| s.get("items")).and_then(Value::as_array).cloned().unwrap_or_default();
-    items
+    task_items(job)
         .iter()
         .filter(|i| i.get("status").and_then(Value::as_str) == Some("done"))
         .filter_map(|i| {
@@ -5281,6 +5307,60 @@ mod tests {
         let mut told = failed.clone();
         told.insert("handed_back".into(), json!({"by_agent": true, "at": 405.0}));
         assert!(!at_work_now(&told, 410.0), "failed task already handed back should not stay at work");
+    }
+
+    #[tokio::test]
+    async fn a_controlled_refusal_keeps_completed_steps_instead_of_the_harness_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        let agent = AgentConfig { name: "daily".into(), hermes_url: "http://127.0.0.1:1".into(), ..Default::default() };
+        config.agents.insert(agent.name.clone(), agent.clone());
+        let mut job = a_task("t0000000000f8", "daily", "running", json!({
+            "run_id":"r1", "session_id":"s1",
+            "steps":{"items":[{"text":"Search", "status":"done", "result":"Five listings found"},
+                              {"text":"Get links", "status":"pending"}]}
+        }));
+        save(&config, &job).unwrap();
+        let jobs = Jobs::new(SharedConfig::new(config.clone()), HermesClient::new(reqwest::Client::new()), None, None, None);
+        jobs.ended(&agent, &mut job, End {
+            status: "completed".into(), output: "Tell me how to proceed".into(),
+            usage: Some(json!({"input_tokens":800, "output_tokens":80, "bip_task_refusals":true})),
+            ..End::default()
+        }).await;
+        let saved = load(&config, "t0000000000f8").unwrap();
+        assert_eq!(saved["state"], "done");
+        assert_eq!(saved["reason"], "loop");
+        assert_eq!(saved["refusal_loop"], true);
+        assert_eq!(saved["report"], "- Search: Five listings found");
+        assert_eq!(saved["hand_back_due"], true);
+        assert_eq!(first_unfinished_step(&saved), Some("Get links"));
+    }
+
+    #[test]
+    fn loop_notice_uses_plan_order_and_omits_missing_details() {
+        use crate::handback::browser_stop;
+        let job = json!({"steps":{"items":[
+            {"text":"Finished","status":"done"}, {"text":"Discarded","status":"cancelled"},
+            {"text":"Ouvrir la recherche Airbnb Lille 22-23 déc, 2 adultes","status":"pending"},
+            {"text":"Other step","status":"in_progress"}
+        ]}});
+        let step = first_unfinished_step(job.as_object().unwrap());
+        assert_eq!(browser_stop("fr", "Weekend Lille", "loop", step, &[]),
+                   "Je n’avançais plus sur « Weekend Lille ». Bloqué à : Ouvrir la recherche Airbnb Lille 22-23 déc, 2 adultes. Indique-moi une autre piste.");
+        assert_eq!(browser_stop("fr", "Lille", "loop", Some("Lire\nles liens."), &[]),
+                   "Je n’avançais plus sur « Lille ». Bloqué à : Lire les liens. Indique-moi une autre piste.");
+        assert_eq!(browser_stop("en", "Lille", "loop", first_unfinished_step(&Dict::new()), &[]),
+                   "I got stuck on “Lille”. Suggest another way to proceed.");
+        assert_eq!(browser_stop("en", "Lille", "loop", Some("Links"), &[]),
+                   "I got stuck on “Lille”. Stuck at: Links. Suggest another way to proceed.");
+        assert_eq!(browser_stop("de", "Lille", "loop", Some("Links"), &[]),
+                   "Bei „Lille“ kam ich nicht weiter. Hängen geblieben bei: Links. Gib mir bitte einen anderen Ansatz.");
+        assert_eq!(browser_stop("es", "Lille", "loop", Some("Enlaces"), &[]),
+                   "Me atasqué en «Lille». Me quedé en: Enlaces. Sugiere otra forma de continuar.");
+        // a cost stop never names a step
+        assert_eq!(browser_stop("en", "Lille", LIMIT_REASON, Some("Links"), &[]),
+                   "I stopped “Lille” because it cost more than planned. Try again or split the task into steps.");
     }
 
     /// D2 (#9/#10): partial `output` of a failed or interrupted task is saved into `job["report"]` so a restart

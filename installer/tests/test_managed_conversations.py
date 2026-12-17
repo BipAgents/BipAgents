@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from bipinstall import __main__ as installer
-from bipinstall import bridgeconf, cloud, conversations as conv, drain, hermes, migrations
+from bipinstall import app_version, bridgeconf, cloud, conversations as conv, drain, hermes, migrations
 from bipinstall import rustbridge, search, shared_images, space, upgrade, vault_keys
 from bipinstall.ports import Ports
 
@@ -18,7 +18,9 @@ def place(tmp_path, monkeypatch):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(migrations, "STATE", home / "migrations.json")
     monkeypatch.setattr(migrations, "REPO", home)
-    (home / "VERSION").write_text("1.3\n")
+    # no VERSION here, as in the public repository a place installs from (it is not exported: 17/12, every new 1.3
+    # place stopped at step 5); the release is the installer's own app_version
+    monkeypatch.setattr(app_version, "VERSION", "1.3")
     monkeypatch.setattr(conv.platform, "system", lambda: "Linux")
     config = home / ".config/bipagents/bridge.toml"
     config.parent.mkdir(parents=True)
@@ -247,7 +249,7 @@ def test_not_for_other_accounts_or_old_releases(place, monkeypatch, reason):
     if reason == "preexisting":
         p.config.with_name("existing-hermes.json").write_text('{"preexisting":true}')
     if reason == "version":
-        (p.home / "VERSION").write_text("1.2.2")
+        monkeypatch.setattr(app_version, "VERSION", "1.2.2")
     if reason == "keep":
         monkeypatch.setenv("BIPAGENTS_KEEP_HERMES", "1")
     if reason == "dry":

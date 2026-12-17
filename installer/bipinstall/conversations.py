@@ -12,7 +12,7 @@ from pathlib import Path
 
 import httpx
 
-from . import account, bridgeconf, drain, hermes, migrations, rustbridge, space
+from . import account, app_version, bridgeconf, drain, hermes, migrations, rustbridge, space
 
 
 class Deferred(migrations.NotYet):
@@ -195,11 +195,8 @@ def activate_if_managed(runner, home: Path, config: Path, *, upgrading=False) ->
     doc = _settings(config)
     if not _managed(home, config, doc):
         return
-    try:
-        version = (migrations.REPO / "VERSION").read_text(encoding="utf-8").strip()
-    except OSError as exc:
-        raise migrations.NotYet("Cannot check the version of this install.") from exc
-    match = re.fullmatch(r"(\d+)\.(\d+)(?:\.\d+)?", version)
+    # app_version, never VERSION: that file is not exported, and a place installs from the public repository
+    match = re.fullmatch(r"(\d+)\.(\d+)(?:\.\d+)?", app_version.VERSION)
     if not match:
         raise migrations.NotYet("Unrecognized release version.")
     if tuple(map(int, match.groups())) < (1, 3):

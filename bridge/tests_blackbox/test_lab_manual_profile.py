@@ -15,11 +15,15 @@ from test_threads_send import send
 
 REPO = Path(__file__).resolve().parents[2]
 SQL = REPO / "bridge-rs/src/threads/lab.sql"
+# scripts/ stays private (scripts/public-paths.txt): the public repository has no laboratory migration
+LAB = REPO / "scripts/refonte-lab/migration.py"
+needs_lab = pytest.mark.skipif(not LAB.is_file(), reason="scripts/refonte-lab/ is private, not in this export")
 
 
+@needs_lab
 @pytest.mark.parametrize("cut", ["reserved", "started"])
 def test_manual_profile_first_send_interrupted(bridges, fakes, monkeypatch, tmp_path, cut):
-    spec = importlib.util.spec_from_file_location("migration", REPO / "scripts/refonte-lab/migration.py")
+    spec = importlib.util.spec_from_file_location("migration", LAB)
     lab = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(lab)
     monkeypatch.setenv("BIPAGENTS_LAB_REFONTE", "1")
