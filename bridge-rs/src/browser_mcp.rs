@@ -610,6 +610,7 @@ const MISSED_CONTROL: &str = "Not clicked: no visible control matched. Use the c
 const PAYMENT_JS: &str = include_str!("../assets/browser_payment.js");
 const SCREEN_JS: &str = include_str!("../assets/browser_screen.js");
 const CHECKOUT_LOCKED: &str = "Not done: the order is read-only at checkout. Do not change the offer, quantity or extras. Read the page again and ask the person before changing the order.";
+const CLICK_CHANGED: &str = "Click interrupted: the page changed during the gesture. Read the page again with get_page_content before deciding what to do.";
 const STALE_SCREEN: &str = "Not done: the page or its controls changed. Read the page again with get_page_content and choose a current target.";
 const CHECKOUT_TTL: Duration = Duration::from_secs(10 * 60);
 
@@ -1364,7 +1365,7 @@ pub(crate) fn browser_guidance(text: &str) -> bool {
 
 fn own_refusal_text(text: &str) -> bool {
     [PASSWORD_REFUSED, SCRIPT_PASSWORD_REFUSED, SCRIPT_SENDS_REFUSED, PASSWORD_SHOWN, TERMS_REFUSED, RESCUE_REFUSED,
-     CARD_REFUSED, PAYMENT_REFUSED, CHECKOUT_LOCKED, STALE_SCREEN, SCRIPT_CARD_REFUSED, PROVIDER_SCRIPT_REFUSED,
+     CARD_REFUSED, PAYMENT_REFUSED, CHECKOUT_LOCKED, STALE_SCREEN, CLICK_CHANGED, SCRIPT_CARD_REFUSED, PROVIDER_SCRIPT_REFUSED,
      // the hotfix's (15/11): what a script may do, said to the agent, not a step the page failed
      SCRIPT_CHANGES_PAGE_REFUSED, SCRIPT_UNCHECKED_REFUSED, SCRIPT_STORAGE_REFUSED, SCRIPT_ON_CARDS_REFUSED,
      // vault-no-readback (16/11)
@@ -1393,6 +1394,12 @@ async fn isolated_world(cdp: &mut crate::card_fill::Cdp, session: &str, frame: &
     created.get("executionContextId").and_then(Value::as_i64)
 }
 
+struct PointerControl {
+    info: Value,
+    session: String,
+    ctx: i64,
+}
+
 /// A closed shadow root is invisible to elementFromPoint. Ask Chrome for the innermost node
 /// as well, and inspect it only in the guard's isolated world, never in the page's world.
 async fn pointer_control(
@@ -1403,7 +1410,8 @@ async fn pointer_control(
     check: &str,
     depth: usize,
     child_frame: Option<&str>,
-) -> Option<Value> {
+    attached_sessions: &mut Vec<String>,
+) -> Option<PointerControl> {
     // Mouse events and box quads use the viewport. DOM.getNodeForLocation expects document
     // coordinates, including each target's own scroll offset. Child points are fractions of its content box.
     let metrics = cdp.call("Page.getLayoutMetrics", json!({}), Some(session)).await.ok()?;
@@ -1431,7 +1439,7 @@ async fn pointer_control(
     let _ = cdp.call("Runtime.releaseObject", json!({"objectId": obj}), Some(session)).await;
     let info = result.ok()?.pointer("/result/value")?.clone();
     if info["frame"] != true {
-        return Some(info);
+        return Some(PointerControl { info, session: session.to_owned(), ctx });
     }
 
     // An out-of-process frame is a separate CDP target. Its content quad (without borders
@@ -1457,9 +1465,9 @@ async fn pointer_control(
     let attach = json!({"targetId": child, "flatten": true});
     let attached = cdp.call("Target.attachToTarget", attach, None).await.ok()?;
     let sid = attached["sessionId"].as_str()?;
-    let control = Box::pin(pointer_control(cdp, sid, u, v, check, depth + 1, Some(child))).await;
-    let _ = cdp.call("Target.detachFromTarget", json!({"sessionId": sid}), None).await;
-    control
+    // Keep this frame's isolated world alive through the release.
+    attached_sessions.push(sid.to_string());
+    Box::pin(pointer_control(cdp, sid, u, v, check, depth + 1, Some(child), attached_sessions)).await
 }
 
 const FOCUS_UNAVAILABLE: &str = "Key not sent: the focused control could not be checked.";
@@ -2188,6 +2196,21 @@ const sendFree = (i, v) => (i.tagName === 'INPUT' && sendVT.some((x) => x.o === 
 /// Re-evaluate the same native control checks after hover. A locator may name a container,
 /// a label or an icon, and the submitter's form and destination may have changed.
 const CLICK_GUARD_JS: &str = r"
+const clickStamp = el => {
+    const button = el.closest('button,[role=button],a[href],input,label') || el;
+    return JSON.stringify([el.innerText,button.innerText,button.getAttribute('aria-label'),button.title,
+        button.getAttribute('href'),button.type,button.disabled,button.getAttribute('aria-disabled'),
+        button.matches('input[type=button],input[type=submit]') && button.value]);
+};
+const rememberTarget = (el, initial) => {
+    const node = globalThis.__bipTarget = new WeakRef(el);
+    const stamp = clickStamp(el), screen = JSON.stringify(initial.screen);
+    globalThis.__bipTargetValid = now => {
+        const current = node.deref();
+        return current?.isConnected && clickStamp(current) === stamp &&
+            now.checkout === initial.checkout && now.contactStep === initial.contactStep && JSON.stringify(now.screen) === screen;
+    };
+};
 const clickInfo = el => {
     const ctl = sendControl(el);
     const terms = ctl?.type === 'checkbox' && !ctl.checked ? label(ctl) : '';
@@ -5289,7 +5312,7 @@ impl Proxy {
               if (!el) return JSON.stringify({{found: false, absent:true}}); \
               const {{terms, send, payment}} = clickInfo(el); \
               el.scrollIntoView({{block: 'center', inline: 'center', behavior: 'instant'}}); \
-              globalThis.__bipTarget = new WeakRef(el); const r = el.getBoundingClientRect(); \
+              rememberTarget(el, ({SCREEN_JS})({{element:el}})); const r = el.getBoundingClientRect(); \
               if (r.width <= 0 || r.height <= 0) return JSON.stringify({{found: false, absent: true}}); \
               const words = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().slice(0, 120); \
               return JSON.stringify({{found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, tag: el.tagName, terms, send, \
@@ -5312,7 +5335,7 @@ impl Proxy {
             }
         };
         let Some(mut ctx_id) = ctx.take() else {
-            log("cdp click: no world of the guard's own, the click is left to the server");
+            log("cdp click: no isolated world, click refused");
             return Ok(false);
         };
         // A missing control can be a pending suggestion. Retry the lookup, never
@@ -5372,6 +5395,8 @@ impl Proxy {
         self.check_click(info)?;
         let Some(x) = info.get("x").and_then(Value::as_f64) else { return Ok(false) };
         let Some(y) = info.get("y").and_then(Value::as_f64) else { return Ok(false) };
+        let indexed = info["indexed"] == true;
+        let probe = screen_script(json!({"indexed":indexed, "point":[x,y]}));
         if cdp.move_pointer(session, x, y, info["hidden"] == true).await.is_err() {
             return Ok(false);
         }
@@ -5382,58 +5407,178 @@ impl Proxy {
         let send = send_js(&self.vault_typed_now());
         let hit = format!(
             "(() => {{ {LABEL_JS}{send}{CLICK_GUARD_JS}\
-             const target = globalThis.__bipTarget?.deref(); delete globalThis.__bipTarget; \
+             const target = globalThis.__bipTarget?.deref(); \
              const at = document.elementFromPoint({x}, {y}); \
-             if (!at || !target) return null; \
+             if (!at || !target?.isConnected) return {{changed:true}}; \
+             globalThis.__bipTopHit = new WeakRef(at); \
              const matches = target.contains(at) || at.contains(target); \
              const info = clickInfo(at); \
              return matches || info.payment ? info : null; }})()"
         );
-        let actual = cdp.evaluate(session, ctx, &hit).await.map_err(|_| MOVED_OR_COVERED.to_string())?;
+        let actual = cdp.evaluate(session, ctx, &hit).await.map_err(|_| CLICK_CHANGED.to_string())?;
+        if actual["changed"] == true {
+            return Err(CLICK_CHANGED.into());
+        }
         self.check_click(&actual)?;
         let check = format!(
             "function() {{ {LABEL_JS}{send}{CLICK_GUARD_JS}\
              const el = this.nodeType === 1 ? this : (this.element || this.parentElement); \
-             return el.matches('iframe, frame, object, embed') ? {{frame: true}} : clickInfo(el); }}"
+             if (el.matches('iframe, frame, object, embed')) return {{frame:true}}; \
+             const info = clickInfo(el); \
+             globalThis.__bipHit = {{node:new WeakRef(el), stamp:clickStamp(el), info:JSON.stringify(info)}}; \
+             return info; }}"
         );
-        let control = Box::pin(pointer_control(cdp, session, x, y, &check, 0, None)).await;
-        self.check_click(&control.ok_or_else(|| MOVED_OR_COVERED.to_string())?)?;
-        // Includes follow-up clicks, suggestion and calendar controls.
-        let indexed = info["indexed"] == true;
-        let probe = screen_script(json!({"indexed":indexed, "point":[x,y]}));
-        let state = cdp.evaluate(session, ctx, &probe).await.map_err(|_| STALE_SCREEN.to_string())?;
-        if let Some(reason) = self.check_screen(&state, indexed) {
-            return Err(reason.into());
+        let mut attached = Vec::new();
+        let result = async {
+            let control = Box::pin(pointer_control(cdp, session, x, y, &check, 0, None, &mut attached))
+                .await.ok_or_else(|| CLICK_CHANGED.to_string())?;
+            self.check_click(&control.info)?;
+            let state = cdp.evaluate(session, ctx, &probe).await.map_err(|_| CLICK_CHANGED.to_string())?;
+            if let Some(reason) = self.check_screen(&state, indexed) {
+                return Err(reason.into());
+            }
+            Box::pin(self.dispatch_verified_click(cdp, session, ctx, &control, &state, indexed, x, y, &send)).await
+        }.await;
+        for sid in attached.iter().rev() {
+            let _ = cdp.call("Target.detachFromTarget", json!({"sessionId": sid}), None).await;
         }
-        cdp.reset_loading();
-        if cdp
-            .call(
-                "Input.dispatchMouseEvent",
-                json!({"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1}),
-                Some(session),
-            )
-            .await
-            .is_err()
-        {
-            return Ok(false);
-        }
-        human_pause(HUMAN_CLICK_MIN_MS, HUMAN_CLICK_MAX_MS).await;
-        if cdp
-            .call(
-                "Input.dispatchMouseEvent",
-                json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1}),
-                Some(session),
-            )
-            .await
-            .is_err()
-        {
-            return Ok(false);
-        }
+        result?;
         // clicked: a cart or buy button, by its own words, puts its site's purchase under way (every then_click path
         // comes here: Google review #16)
         let said = |k: &str| info.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         self.note_cart(&said("words"), &said("url"));
         Ok(true)
+    }
+
+    /// Plan integration: call after the expected words appear, then resolve
+    /// the step again. Ordinary clicks do not pay for this settling period.
+    pub async fn wait_for_stable_page(&self, instance: &str) -> Result<(), &'static str> {
+        let mut slot = self.acquire_call_cdp(instance).await.ok_or(STALE_SCREEN)?;
+        let result = self.wait_for_stable_document(&mut slot).await;
+        self.release_call_cdp(slot);
+        result
+    }
+
+    async fn wait_for_stable_document(&self, slot: &mut CallCdp) -> Result<(), &'static str> {
+        let script = format!(r#"new Promise(resolve => {{
+            let quiet;
+            const observer = new MutationObserver(reset);
+            const finish = stable => {{
+                observer.disconnect();
+                clearTimeout(quiet);
+                clearTimeout(limit);
+                resolve(stable ? {screen} : null);
+            }};
+            function reset() {{ clearTimeout(quiet); quiet = setTimeout(() => finish(true), 180); }}
+            const limit = setTimeout(() => finish(false), 900);
+            observer.observe(document, {{subtree:true, childList:true, characterData:true, attributes:true}});
+            reset();
+        }})"#, screen = screen_script(json!({})));
+        let params = json!({"expression":script, "contextId":slot.guard_ctx, "returnByValue":true, "awaitPromise":true});
+        let wait = slot.cdp.call("Runtime.evaluate", params, Some(&slot.session));
+        let reply = tokio::time::timeout(Duration::from_millis(1100), wait).await
+            .map_err(|_| STALE_SCREEN)?.map_err(|_| STALE_SCREEN)?;
+        if self.host_held() || self.in_flight_cancelled() {
+            return Err(STOPPED_MID_CALL);
+        }
+        let state = &reply["result"]["value"];
+        match state["checkout"].as_bool() {
+            Some(false) if state["contactStep"] == true => Err(CHECKOUT_LOCKED),
+            Some(false) => Ok(()),
+            Some(true) => Err(CHECKOUT_LOCKED),
+            None => Err(STALE_SCREEN),
+        }
+    }
+
+    /// Never retry an interrupted dispatch: a press handler may already have run.
+    async fn dispatch_verified_click(
+        &self,
+        cdp: &mut crate::card_fill::Cdp,
+        session: &str,
+        ctx: i64,
+        control: &PointerControl,
+        state: &Value,
+        indexed: bool,
+        x: f64,
+        y: f64,
+        send: &str,
+    ) -> Result<(), String> {
+        const ARM: &str = include_str!("../assets/browser_click.js");
+        let frame = control.session.as_str();
+        let main = frame == session && control.ctx == ctx;
+        let point = if main { json!([x,y]) } else { Value::Null };
+        let parent_checkout = !main && state["checkout"] == true;
+        let token = crate::py::uuid4_hex();
+        let on_navigation = include_str!("../assets/browser_click_navigation.js");
+        let navigation = json!({"worldName":"bipagents-guard", "source":format!("({on_navigation})({x},{y})")});
+        let script = cdp.call("Page.addScriptToEvaluateOnNewDocument", navigation, Some(session))
+            .await.map_err(|_| CLICK_CHANGED.to_string())?;
+        let result = async {
+            let binding = json!({"name":"__bipClickReceipt", "executionContextName":"bipagents-guard"});
+            cdp.call("Runtime.addBinding", binding, Some(frame)).await.map_err(|_| CLICK_CHANGED.to_string())?;
+            let arm = format!(
+                "(() => {{ {LABEL_JS}{send}{CLICK_GUARD_JS} const readScreen = {SCREEN_JS}; \
+                 return ({ARM})({{point:{point}, indexed:{indexed}, main:{main}, parentCheckout:{parent_checkout}, receipt:'{token}'}}); }})()"
+            );
+            let armed = cdp.evaluate(frame, control.ctx, &arm).await.map_err(|_| CLICK_CHANGED.to_string())?;
+            if !armed.is_object() || (main && armed != *state) {
+                return Err(CLICK_CHANGED.to_string());
+            }
+            let parent_check = if main {
+                None
+            } else {
+                if armed["orderChange"] == true {
+                    return Err(CHECKOUT_LOCKED.into());
+                }
+                let probe = screen_script(json!({"indexed":indexed, "point":[x,y]}));
+                let check = format!("(() => {{ const now = {probe}; return globalThis.__bipTargetValid?.(now) && \
+                    document.elementFromPoint({x},{y}) === globalThis.__bipTopHit?.deref() && now; }})()");
+                if cdp.evaluate(session, ctx, &check).await.ok().as_ref() != Some(state) {
+                    return Err(CLICK_CHANGED.into());
+                }
+                Some(check)
+            };
+            if self.host_held() || self.in_flight_cancelled() {
+                return Err(STOPPED_MID_CALL.into());
+            }
+            cdp.reset_loading();
+            let pressed = cdp.call("Input.dispatchMouseEvent",
+                json!({"type":"mousePressed","x":x,"y":y,"button":"left","clickCount":1}), Some(session)).await.is_ok();
+            if pressed {
+                human_pause(HUMAN_CLICK_MIN_MS, HUMAN_CLICK_MAX_MS).await;
+            }
+            // Never strand a pressed button. If the context vanished or the press
+            // was rejected, release outside the viewport with no click count.
+            let mut ready = pressed && !self.host_held() && !self.in_flight_cancelled() &&
+                cdp.evaluate(frame, control.ctx, "globalThis.__bipClick?.ready()").await.ok() == Some(Value::Bool(true));
+            if let Some(check) = parent_check {
+                ready = ready && cdp.evaluate(session, ctx, &check).await.ok().as_ref() == Some(state);
+            }
+            let (rx, ry, count) = if ready { (x, y, 1) } else { (-1.0, -1.0, 0) };
+            cdp.call("Input.dispatchMouseEvent",
+                json!({"type":"mouseReleased","x":rx,"y":ry,"button":"left","clickCount":count}), Some(session))
+                .await.map_err(|_| CLICK_CHANGED.to_string())?;
+            if !ready {
+                return Err(CLICK_CHANGED.into());
+            }
+            // Chrome can acknowledge the mouse command ahead of bindingCalled.
+            // One read in the original context also drains a late receipt when
+            // navigation has already destroyed the document. Never replay input.
+            if !cdp.take_click_receipt(frame, control.ctx, &token) {
+                let read = format!("globalThis.__bipLastClick === '{token}'");
+                let confirmed = cdp.evaluate(frame, control.ctx, &read).await.ok() == Some(Value::Bool(true));
+                if !confirmed && !cdp.take_click_receipt(frame, control.ctx, &token) {
+                    return Err(CLICK_CHANGED.into());
+                }
+            }
+            Ok(())
+        }.await;
+        if result.is_err() {
+            let _ = cdp.evaluate(frame, control.ctx, "globalThis.__bipClick?.dispose()").await;
+        }
+        let _ = cdp.call("Page.removeScriptToEvaluateOnNewDocument", script, Some(session)).await;
+        let _ = cdp.call("Runtime.removeBinding", json!({"name":"__bipClickReceipt"}), Some(frame)).await;
+        result
     }
 
     /// Direct CDP execution for `type_text` (single field OR batch `fields` array), running every password/card/terms
@@ -7896,7 +8041,7 @@ impl Proxy {
               if (!best) return JSON.stringify({{found: false, count: cand.length}}); \
               const {{terms, send, payment}} = clickInfo(best); \
               best.scrollIntoView({{block: 'nearest', inline: 'nearest', behavior: 'instant'}}); \
-              globalThis.__bipTarget = new WeakRef(best); const r = best.getBoundingClientRect(); \
+              rememberTarget(best, ({SCREEN_JS})({{element:best}})); const r = best.getBoundingClientRect(); \
               if (r.width <= 0 || r.height <= 0) return JSON.stringify({{found: false, count: cand.length}}); \
               return JSON.stringify({{found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, label: bestLabel.slice(0, 120), \
                 terms, send, payment, hidden: document.hidden, words: bestLabel.slice(0, 120), url: location.href}}); \
@@ -8184,7 +8329,7 @@ impl Proxy {
               if (!best) return JSON.stringify({{found: false}}); \
               const {{terms, send, payment}} = clickInfo(best); \
               best.scrollIntoView({{block: 'nearest', inline: 'nearest', behavior: 'instant'}}); \
-              globalThis.__bipTarget = new WeakRef(best); const r = best.getBoundingClientRect(); \
+              rememberTarget(best, ({SCREEN_JS})({{element:best}})); const r = best.getBoundingClientRect(); \
               if (r.width <= 0 || r.height <= 0) return JSON.stringify({{found: false}}); \
               const words = norm(best.getAttribute('aria-label') || best.innerText || '').slice(0, 120); \
               return JSON.stringify({{found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, terms, send, \
@@ -8212,7 +8357,7 @@ impl Proxy {
                   const l = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.title || '')).toLowerCase(); \
                   if (/(next|suivant|weiter|siguiente|volgende|month-next)/i.test(l) && !/prev|pr[eé]c|zur[uü]ck|anterior|vorige/i.test(l)) {{ \
                     const {{terms, send, payment}} = clickInfo(b); \
-                    globalThis.__bipTarget = new WeakRef(b); const rc = b.getBoundingClientRect(); \
+                    rememberTarget(b, ({SCREEN_JS})({{element:b}})); const rc = b.getBoundingClientRect(); \
                     if (rc.width > 0 && rc.height > 0) return JSON.stringify({{found: true, x: rc.left + rc.width / 2, y: rc.top + rc.height / 2, terms, send, payment, hidden: document.hidden, words: l.slice(0, 80), url: location.href}}); \
                   }} \
                 }} \
@@ -9085,9 +9230,9 @@ impl Proxy {
         }
         // Direct CDP fast path for click_element (after all pre-click guards passed; supports chained `then_click` array!)
         if tool == "click_element" && !instance.is_empty() && self.cdp_capable(tool, params) {
-            if let Some(resp) = Box::pin(self.cdp_click_element(&instance, &args, before.as_ref(), holds, want_shot)).await {
-                return Ok(resp);
-            }
+            // Never replay an unverified managed click through the selector fallback.
+            let clicked = Box::pin(self.cdp_click_element(&instance, &args, before.as_ref(), holds, want_shot)).await;
+            return Ok(clicked.unwrap_or_else(|| refused(CLICK_CHANGED)));
         }
         // Direct CDP fast path for press_key (all captcha/card/password/payment/send guards already ran)
         if tool == "press_key" && !instance.is_empty() && self.cdp_capable(tool, params) {
@@ -12027,6 +12172,69 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         let blind = says(proxy.contact_check_typed("camille@example.org", None));
         assert!(blind.starts_with(crate::contact_sites::REFUSED_START) && blind.contains("can't be read"), "{blind}");
         assert!(proxy.contact_check_typed("sam@example.org", None).is_none(), "not the person's");
+    }
+
+    // Exercise the common Rust entry point without the MCP server or a merchant.
+    async fn click_test_page(dir: &Path) -> (tokio::process::Child, CallCdp) {
+        let chrome = tokio::process::Command::new(std::env::var("BIP_CHROME").unwrap())
+            .args(["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--disable-gpu"])
+            .arg(format!("--user-data-dir={}", dir.display()))
+            .arg("about:blank")
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn().unwrap();
+        let start = tokio::time::Instant::now();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(30), "Chrome did not start");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let Ok(file) = std::fs::read_to_string(dir.join("DevToolsActivePort")) else { continue };
+            let Some(port) = file.lines().next().and_then(|s| s.parse().ok()) else { continue };
+            let Ok(mut cdp) = crate::card_fill::Cdp::connect_with(port, None, None).await else { continue };
+            let Some(tab) = crate::card_fill::tab_targets(&mut cdp).await.unwrap().pop() else { continue };
+            return (chrome, Proxy::attach_session_on(cdp, tab).await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn verified_click_refuses_a_reused_button_before_reporting_success() {
+        if std::env::var_os("BIP_CHROME").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = contact_proxy(dir.path(), &[]);
+        let (_chrome, mut slot) = click_test_page(dir.path()).await;
+        let script = r#"document.body.innerHTML = '<button>Continue</button>';
+            const b = document.querySelector('button');
+            b.onpointerdown = () => b.textContent = 'Place order';
+            b.onclick = () => document.title = 'ordered'; true"#;
+        let session = &slot.session;
+        slot.cdp.evaluate(session, slot.guard_ctx, script).await.unwrap();
+        let result = proxy.cdp_find_and_click(&mut slot.cdp, session, Some(slot.guard_ctx), Some("button"), None).await;
+        let title = slot.cdp.evaluate(session, slot.guard_ctx, "document.title").await.unwrap();
+        let _ = slot.cdp.call("Browser.close", json!({}), None).await;
+        assert_eq!(title, "");
+        let refusal = result.unwrap_err();
+        assert!(refusal.contains("Read the page again") && own_refusal_text(&refusal), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn plan_stability_wait_observes_late_checkout_and_is_bounded() {
+        if std::env::var_os("BIP_CHROME").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = contact_proxy(dir.path(), &[]);
+        let (_chrome, mut slot) = click_test_page(dir.path()).await;
+        let start = tokio::time::Instant::now();
+        assert_eq!(proxy.wait_for_stable_document(&mut slot).await, Ok(()));
+        assert!(start.elapsed() >= Duration::from_millis(170));
+        let late = "setTimeout(() => document.body.innerHTML = '<button>Pay now</button>', 90); true";
+        slot.cdp.evaluate(&slot.session, slot.guard_ctx, late).await.unwrap();
+        assert_eq!(proxy.wait_for_stable_document(&mut slot).await, Err(CHECKOUT_LOCKED));
+        let busy = "setInterval(() => document.body.textContent = performance.now(), 40); true";
+        slot.cdp.evaluate(&slot.session, slot.guard_ctx, busy).await.unwrap();
+        assert_eq!(proxy.wait_for_stable_document(&mut slot).await, Err(STALE_SCREEN));
+        let _ = slot.cdp.call("Browser.close", json!({}), None).await;
     }
 
     #[test]

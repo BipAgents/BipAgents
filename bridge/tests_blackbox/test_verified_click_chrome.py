@@ -1,0 +1,184 @@
+"""The last check must hold through trusted input (local pages, no payment data)."""
+import statistics
+import time
+from collections import Counter
+
+import pytest
+import test_signup_guard_chrome as browser
+from test_form_check_chrome import DEVTOOLS
+
+pytestmark = browser.pytestmark
+
+
+@pytest.fixture(scope="module")
+def shop():
+    session = browser.Session(settings=DEVTOOLS)
+    try:
+        yield session
+    finally:
+        session.close()
+
+
+CHECKOUT = '<h2>Your details</h2><input autocomplete=email><p>Ticket 7,38 €</p><p>Total 7,38 €</p>'
+CART = """<meta charset=utf-8><h1>Cart</h1><p>Ticket 7,38 €</p>
+<div style="position:absolute;left:200px;top:200px"><button id="plus" style="width:120px;height:40px"
+ onclick="document.title=window.changed?'late':'early'">+</button></div>
+<script>window.changed=false; window.presses=0; plus.onpointerdown=()=>presses++;</script>"""
+PAY = """<button style="width:120px;height:40px" onclick="document.title='paid'">Place order</button>"""
+CHANGES = {
+    "relabel": "plus.textContent='Place order';plus.onclick=()=>document.title='paid';"
+               f"document.body.insertAdjacentHTML('beforeend', `{CHECKOUT}`)",
+    "append": f"document.body.insertAdjacentHTML('beforeend', `{CHECKOUT}<button>Pay now</button>`)",
+    "replace": f"plus.outerHTML=`{PAY}`",
+    "overlay": """document.body.insertAdjacentHTML('beforeend',`<button style="position:fixed;inset:0;z-index:9"
+                  onclick="document.title='paid'">Place order</button>`)""",
+    "body": f"""document.body.innerHTML=`{CHECKOUT}<div style="position:absolute;left:200px;top:200px">{PAY}</div>`""",
+    "words": "plus.textContent='Other item'",
+    "details": "document.body.insertAdjacentHTML('beforeend', '<h2>Your details</h2><input autocomplete=email>')",
+}
+
+
+def open_cart(shop, script="", markup=CART):
+    name = f"cart-{time.time_ns()}.html"
+    (shop.dir / "site" / name).write_text(markup + f"<script>{script}</script>")
+    shop.tool("navigate", url=shop.base + "/" + name)
+
+
+def change_on(kind, event):
+    return f"plus.addEventListener('{event}',()=>{{changed=true; {CHANGES[kind]} }},{{once:true}})"
+
+
+@pytest.mark.parametrize("event", ["mousedown", "pointerdown"])
+@pytest.mark.parametrize("kind", CHANGES)
+def test_change_during_press(shop, kind, event):
+    open_cart(shop, change_on(kind, event))
+    answer = shop.tool("click_element", selector="#plus")
+    assert shop.page("[changed, document.title]") == [True, ""], answer
+    assert "Read the page again" in answer and "Clicked element." not in answer, answer
+
+
+@pytest.mark.parametrize("event", ["pointerup", "mouseup"])
+def test_change_on_release_still_blocks_click(shop, event):
+    open_cart(shop, change_on("relabel", event))
+    answer = shop.tool("click_element", selector="#plus")
+    assert shop.page("[changed, document.title]") == [True, ""], answer
+    assert "Read the page again" in answer, answer
+
+
+def test_group_stops_at_changed_control(shop):
+    open_cart(shop, change_on("append", "mousedown"), CART + '<button id=after onclick="document.title=1">Next</button>')
+    answer = shop.tool("click_element", actions=[dict(action="click", selector="#plus"),
+                                                 dict(action="click", selector="#after")])
+    assert shop.page("[changed, document.title]") == [True, ""], answer
+    assert "Read the page again" in answer, answer
+
+
+@pytest.mark.parametrize("label", ["Confirm booking", "Book and pay", "Confirmer la réservation"])
+def test_final_booking_is_refused(shop, label):
+    open_cart(shop, markup=CART.replace(">+</button>", f">{label}</button>"))
+    assert "pay_with_card" in shop.tool("click_element", selector="#plus")
+    assert shop.page("[presses, document.title]") == [0, ""]
+
+
+def test_direct_controls(shop):
+    open_cart(shop, markup=CART + PAY + CHECKOUT)
+    assert "pay_with_card" in shop.tool("click_element", text_match="Place order")
+    assert "read-only" in shop.tool("click_element", selector="#plus")
+    assert shop.page("[presses, document.title]") == [0, ""]
+
+
+@pytest.mark.parametrize("kind", ["relabel", "append"])
+def test_timed_change(shop, kind):
+    outcomes = Counter()
+    for delay in list(range(0, 300, 10)) * 2:
+        open_cart(shop, "plus.addEventListener('mouseover',()=>setTimeout(()=>{changed=true;"
+                  f"{CHANGES[kind]} }},{delay}),{{once:true}})")
+        answer = shop.tool("click_element", selector="#plus")
+        # Require the timer to have fired even on an early refusal.
+        deadline = time.monotonic() + 2
+        while not shop.page("window.changed") and time.monotonic() < deadline:
+            time.sleep(.025)
+        assert shop.page("window.changed"), (kind, delay, answer)
+        title = shop.page("document.title")
+        if title == "early":
+            assert "Clicked element." in answer, (kind, delay, answer)
+        elif not title:
+            assert "Clicked element." not in answer, (kind, delay, answer)
+        outcomes[title or "refused"] += 1
+    print(f"timed {kind}: {outcomes}")
+    assert outcomes["early"] and outcomes["refused"]
+    assert outcomes["early"] + outcomes["refused"] == 60, outcomes
+
+
+def test_unchanged_click_latency(shop):
+    open_cart(shop, """window.times=[]; plus.addEventListener('pointerdown',()=>window.down=performance.now());
+        plus.addEventListener('click',()=>times.push(performance.now()-down))""")
+    elapsed = []
+    for _ in range(60):
+        start = time.perf_counter()
+        answer = shop.tool("click_element", selector="#plus")
+        elapsed.append((time.perf_counter() - start) * 1000)
+        assert "Clicked element." in answer, answer
+    holds = shop.page("times")
+    assert len(holds) == 60
+    for name, samples in [("tool", elapsed), ("press to click", holds)]:
+        print(f"{name} ms: mean={statistics.mean(samples):.2f}, median={statistics.median(samples):.2f}")
+
+
+def test_navigation_on_press_is_not_a_successful_click(shop):
+    (shop.dir / "site" / "new.html").write_text(CART + CHECKOUT + PAY)
+    open_cart(shop, "plus.onmousedown=()=>location.replace('/new.html')")
+    answer = shop.tool("click_element", selector="#plus")
+    assert "Read the page again" in answer and "Clicked element." not in answer, answer
+    deadline = time.monotonic() + 2
+    while shop.page("location.pathname") != "/new.html" and time.monotonic() < deadline:
+        time.sleep(.025)
+    assert shop.page("[location.pathname, document.title]") == ["/new.html", ""]
+
+
+def test_click_navigation_has_a_receipt_and_does_not_block_the_next_click(shop):
+    (shop.dir / "site" / "next.html").write_text(CART)
+    open_cart(shop, "plus.onclick=()=>location.assign('/next.html')")
+    answer = shop.tool("click_element", selector="#plus")
+    assert "Clicked element." in answer, answer
+    assert shop.page("location.pathname") == "/next.html"
+    answer = shop.tool("click_element", selector="#plus")
+    assert "Clicked element." in answer and shop.page("document.title") == "early", answer
+
+
+@pytest.mark.parametrize("frame", ["same", "other", "closed-shadow"])
+def test_real_hit_in_an_embedded_document_or_shadow_root(shop, frame):
+    button = """<button style="width:100%;height:100%" onpointerdown="this.innerText='Place order'"
+                onclick="top.postMessage('paid','*')">Continue</button>"""
+    watch = "window.onmessage=e=>document.title=e.data"
+    if frame == "closed-shadow":
+        markup = '<div id=host style="width:300px;height:80px"></div>'
+        script = f"host.attachShadow({{mode:'closed'}}).innerHTML=`{button}`;{watch}"
+    else:
+        (shop.dir / "site" / "embedded.html").write_text('<body style="margin:0">' + button)
+        origin = shop.base if frame == "same" else shop.base.replace("127.0.0.1", "localhost")
+        markup = f'<iframe id=host src="{origin}/embedded.html" width=300 height=80></iframe>'
+        script = watch
+    open_cart(shop, script, markup)
+    answer = shop.tool("click_element", selector="#host")
+    assert "Read the page again" in answer and "Clicked element." not in answer, answer
+    assert shop.page("document.title") == ""
+
+
+def test_same_words_on_a_new_button_under_the_pointer_are_not_enough(shop):
+    open_cart(shop, """plus.onmouseover=()=>{const copy=plus.cloneNode(true); plus.replaceWith(copy)}""")
+    answer = shop.tool("click_element", selector="#plus")
+    assert "Read the page again" in answer and shop.page("document.title") == "", answer
+
+
+@pytest.mark.parametrize("kind", ["relabel", "append"])
+def test_navigation_plan_rechecks_the_cart_after_following_a_link(shop, kind):
+    plan = pytest.importorskip("test_browser_plan_chrome", reason="navigation plans ship on the plan branch")
+    change = (change_on("relabel", "mousedown") if kind == "relabel" else
+              f"setTimeout(()=>{{changed=true; {CHANGES['append']} }},600)")
+    (shop.dir / "site" / "cart.html").write_text(CART + f"<script>{change}</script>")
+    for _ in range(1 if kind == "relabel" else 20):
+        answer = plan.run(shop, '<a href="cart.html">Go</a>', [
+            dict(action="click", text_match="Go"), dict(action="click", selector="#plus", expect=["Cart"])])
+        assert shop.page("location.pathname") == "/cart.html", answer
+        assert shop.page("document.title") == "", answer

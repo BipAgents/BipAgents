@@ -1,5 +1,5 @@
 // Runs in the guard's isolated world. Never include field values in a snapshot.
-(({capture, selectors = [], indexed, point, active}) => {
+(({capture, selectors = [], indexed, point, active, element, parentCheckout}) => {
   const visible = e => e.getClientRects().length && e.checkVisibility({opacityProperty:true, visibilityProperty:true});
   const clean = s => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\s+/g,' ').trim().toLowerCase();
   const control = 'button,[role=button],a[href],input,select,textarea,[role=option],[role=checkbox],[role=radio],[role=combobox],[role=spinbutton],label';
@@ -22,11 +22,13 @@
     enabled.removeAttribute('aria-disabled');
     return finalPayment(enabled);
   });
+  const contactStep = contact && headings.some(h => details.test(h));
   const checkout = payment || all.some(e => e.matches('[autocomplete~=cc-number],[autocomplete~=cc-csc]') && visible(e)) ||
     (contact && (total || headings.some(h => /checkout|recapitulatif de la commande|order summary|votre panier|your cart/.test(h))) &&
       (headings.some(h => details.test(h)) || !!document.querySelector('[aria-current=step]') ||
        /\b(?:continuer vers le paiement|continue to payment|mode de paiement|payment method)\b/.test(text)));
   const targets = new Set();
+  if (element) targets.add(element.closest(control) || element);
   if (point) {
     let hit = document.elementFromPoint(...point);
     while (hit?.shadowRoot) {
@@ -71,5 +73,5 @@
     for (let i=0; i<key.length; i++) hash = Math.imul(hash ^ key.charCodeAt(i),16777619);
     controls[tag+index] = hash;
   }
-  return {screen:[performance.timeOrigin,location.href,title],controls,checkout,orderChange:checkout && [...targets].some(changesOrder)};
+  return {screen:[performance.timeOrigin,location.href,title],controls,checkout,contactStep,orderChange:!!(checkout || parentCheckout) && [...targets].some(changesOrder)};
 })

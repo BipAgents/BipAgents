@@ -1,0 +1,75 @@
+// Executed in the isolated world that holds Chrome's innermost hit. A click
+// does not bubble out of an iframe. A closed shadow tree retargets it to the
+// host, so also hit-test in the original root, even under pointer capture.
+(({point, indexed, main, receipt, parentCheckout}) => {
+  const {node, stamp, info} = globalThis.__bipHit;
+  delete globalThis.__bipHit;
+  const el = node.deref();
+  const root = el?.getRootNode();
+  const target = main ? globalThis.__bipTarget?.deref() : el;
+  const validTarget = main ? globalThis.__bipTargetValid : () => true;
+  const screen = () => readScreen({point, indexed, element:el, parentCheckout});
+  const initial = screen();
+  const expected = JSON.stringify(initial);
+  const doc = document;
+  // At window, composedPath hides everything inside a closed shadow root.
+  let recipient = el;
+  for (let r = root; r?.host; r = r.host.getRootNode()) {
+    if (r.mode === 'closed') recipient = r.host;
+  }
+  const valid = event => {
+    if (document !== doc || !el?.isConnected || !target?.isConnected || !validTarget(initial)) return false;
+    if (event && (event.composedPath()[0] !== recipient ||
+        (point && (Math.abs(event.clientX - point[0]) >= 1 || Math.abs(event.clientY - point[1]) >= 1)))) return false;
+    const pos = point || [event?.clientX, event?.clientY];
+    if (point || event) {
+      if (root.elementFromPoint(...pos) !== el) return false;
+      if (main && document.elementFromPoint(...pos) !== globalThis.__bipTopHit?.deref()) return false;
+    }
+    const now = clickInfo(el);
+    return !now.payment && stamp === clickStamp(el) && info === JSON.stringify(now) &&
+      JSON.stringify(screen()) === expected;
+  };
+  if (!valid()) return null;
+
+  globalThis.__bipClick?.dispose();
+  globalThis.__bipNewDocument?.abort();
+  const controller = new AbortController();
+  const dispose = () => {
+    clearTimeout(timer);
+    controller.abort();
+    delete globalThis.__bipClick;
+  };
+  // Fallback cleanup if the CDP connection goes away during the gesture.
+  const timer = setTimeout(dispose, 3000);
+  let blocked = false, down = false, up = false;
+  const guard = event => {
+    if (!event.isTrusted || event.button !== 0) return;
+    let allow = false;
+    try {
+      if (blocked || !valid(event)) return;
+      if (event.type === 'pointerdown') down = true;
+      if (!down) return;
+      if (event.type === 'pointerup') up = true;
+      if (event.type === 'click') {
+        if (!up) return;
+        // A successful click can navigate away before the CDP reply.
+        globalThis.__bipClickReceipt(receipt);
+        globalThis.__bipLastClick = receipt;
+        dispose();
+      }
+      allow = true;
+    } finally {
+      if (!allow) {
+        blocked = true;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    }
+  };
+  for (const type of ['pointerdown','mousedown','pointerup','mouseup','click']) {
+    window.addEventListener(type, guard, {capture:true, passive:false, signal:controller.signal});
+  }
+  globalThis.__bipClick = {dispose, ready:() => down && !blocked && valid()};
+  return initial;
+})
