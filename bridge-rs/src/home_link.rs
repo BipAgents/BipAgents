@@ -17,6 +17,7 @@ use crate::web::{self, ApiResult, HttpError, JsonObject};
 use crate::{device_keys, lan, py};
 
 static SYNC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static REGISTERED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 static LIVE: LazyLock<Mutex<Option<(PathBuf, Instant)>>> = LazyLock::new(Default::default);
 
 /// Never accept yesterday's membership after a restart or an extended outage.
@@ -56,11 +57,15 @@ fn prune(state: &AppState, active: &[Value], replace: Option<&str>) -> anyhow::R
     Ok(())
 }
 
+fn incomplete(link: &Value, qr: &str) -> bool {
+    link["former"] == hex::encode(Sha256::digest(qr)) || !link["token"].is_string()
+}
+
 fn read_link(state: &AppState) -> ApiResult<Value> {
     let data = std::fs::read(credential(state)).map_err(|_| missing())?;
     let link: Value = serde_json::from_slice(&data).map_err(|_| missing())?;
     // The configuration rename is the commit point. A crash before it must never enable polling.
-    if link["former"] == hex::encode(Sha256::digest(&state.config().bridge_key)) || !link["token"].is_string() {
+    if incomplete(&link, &state.config().bridge_key) {
         return Err(missing());
     }
     Ok(link)
@@ -75,6 +80,7 @@ fn cut(state: &AppState) -> ApiResult<()> {
 }
 
 async fn send(bearer: &str, body: Value) -> ApiResult<Value> {
+    let timeout = if body.get("token").is_some() { 4 } else { 8 };
     let reply = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -82,7 +88,7 @@ async fn send(bearer: &str, body: Value) -> ApiResult<Value> {
         .post(endpoint())
         .bearer_auth(bearer)
         .json(&body)
-        .timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(timeout))
         .send()
         .await
         .map_err(|_| unavailable())?;
@@ -108,6 +114,24 @@ async fn beat(state: &AppState, body: Value) -> ApiResult<Value> {
 }
 
 pub async fn poll(state: AppState) {
+    {
+        let _guard = SYNC.lock().await;
+        // A crash before the configuration rename left the original QR in service.
+        // Never let an unrelated later key change activate that unfinished link.
+        let path = credential(&state);
+        if let Ok(bytes) = std::fs::read(&path) {
+            let link: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            if incomplete(&link, &state.config().bridge_key) {
+                let keys = device_keys::of(&state.config());
+                if let Some(id) = link["local"].as_str().filter(|id| keys.is_local_qr(id)) {
+                    let _ = keys.remove(id);
+                }
+                if std::fs::remove_file(path).is_err() {
+                    tracing::warn!("could not remove incomplete home registration");
+                }
+            }
+        }
+    }
     loop {
         if credential(&state).exists() {
             let _guard = SYNC.lock().await;
@@ -115,7 +139,10 @@ pub async fn poll(state: AppState) {
             let door = json!({"bridgeURL":config.public_url,"lan":lan::lan_info(&config)});
             let _ = beat(&state, door).await;
         }
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(60)) => {},
+            _ = REGISTERED.notified() => {},
+        }
     }
 }
 
@@ -172,6 +199,9 @@ async fn link(
     let input = json!({"token":token,"bridgeURL":config.public_url,"lan":lan::lan_info(&config)});
     let grant = match send(once, input).await {
         Ok(out) => out,
+        Err(e) if e.status == 401 => {
+            return Err(HttpError::with_code(409, "registration code expired", "home_code_expired"));
+        }
         Err(e) => {
             if e.status.is_server_error() {
                 forget(token);
@@ -184,9 +214,9 @@ async fn link(
         let name = grant["name"].as_str().ok_or_else(unavailable)?;
         let device = grant["device"].as_str().ok_or_else(unavailable)?;
         let account = grant["account"].as_str().ok_or_else(unavailable)?;
-        let record =
-            json!({"token":token, "account":account, "former":hex::encode(Sha256::digest(&config.bridge_key))});
         let (id, key) = keys.mint_for(name, None, Some(device), true)?;
+        let record = json!({"token":token, "account":account, "local":id,
+            "former":hex::encode(Sha256::digest(&config.bridge_key))});
         created = Some(id);
         let mut file = std::fs::OpenOptions::new()
             .create_new(true)
@@ -211,6 +241,8 @@ async fn link(
         }
     };
     keys.retire_key(&config.bridge_key);
+    // Confirm with the new bearer immediately, without delaying the phone's local key.
+    REGISTERED.notify_one();
     Ok(web::ok(json!({"bridgeKey":key})))
 }
 
@@ -285,4 +317,17 @@ pub async fn claim(state: &AppState, challenges: &Challenges, body: Claim) -> Ap
     }
     let live = beat(state, json!({"nonce":nonce,"claimed":true})).await?;
     issue(state, &live)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_committed_qr_rotation_activates_the_link() {
+        let link = json!({"former":hex::encode(Sha256::digest("old")), "token":"test"});
+        assert!(incomplete(&link, "old"));
+        assert!(!incomplete(&link, "new"));
+        assert!(incomplete(&Value::Null, "new"));
+    }
 }
