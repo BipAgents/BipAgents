@@ -422,11 +422,14 @@ async fn weekly_usage_only_marks_successful_opens_and_never_keeps_the_page() {
     let headers = [(key, value.as_str())];
     assert_eq!(app.get("/v1/notebook/summary", &[]).await.status, StatusCode::UNAUTHORIZED);
     assert_eq!(app.get("/v1/notebook/summary?space=invalid", &headers).await.status, StatusCode::BAD_REQUEST);
+    // iOS keeps the tab mounted. Only the visible tab asks for the summary.
+    assert_eq!(app.get("/v1/notebook?lang=fr", &headers).await.status, StatusCode::OK);
+    assert_eq!(app.get("/v1/notebook/offline?lang=fr", &headers).await.status, StatusCode::OK);
     assert_eq!(app.get("/v1/notebook/index", &headers).await.status, StatusCode::OK);
     let made = bipbridge::pages::save(&config, "wellness", "<p>private text</p>", "private title", None).unwrap();
     assert_eq!(app.get("/v1/pages?agent=wellness", &headers).await.status, StatusCode::OK);
     assert!(current().is_null());
-    assert_eq!(app.get("/v1/notebook/summary", &headers).await.status, StatusCode::OK);
+    assert_eq!(app.get("/v1/notebook/summary?lang=fr", &headers).await.status, StatusCode::OK);
     assert_eq!(current()["notebook"], true);
     assert_eq!(current()["agent_page"], false);
     let path = format!("/v1/media?path={}", made["path"].as_str().unwrap());
