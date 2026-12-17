@@ -293,7 +293,9 @@ pub async fn resume(state: &AppState) -> anyhow::Result<Dict> {
     Ok(out)
 }
 
-async fn resume_route(State(state): State<AppState>) -> ApiResult<Response> {
+// Read the installer's {} even though resume takes no options. Dropping a body that hasn't arrived yet
+// makes Hyper close the HTTP/1.1 connection as the client sends its next request.
+async fn resume_route(State(state): State<AppState>, _body: Bytes) -> ApiResult<Response> {
     crate::threads::lab::automation::ready(&state.store).await?;
     Ok(web::ok(Value::Object(resume(&state).await?)))
 }

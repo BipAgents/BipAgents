@@ -4037,7 +4037,10 @@ pub fn answer_first(lang: &str) -> &'static str {
     }
 }
 
-async fn action_route(State(state): State<AppState>, UrlPath((id, action)): UrlPath<(String, String)>) -> ApiResult<Response> {
+// As on place/move/resume, consume the optional {} before answering on a persistent connection.
+async fn action_route(
+    State(state): State<AppState>, UrlPath((id, action)): UrlPath<(String, String)>, _body: Bytes,
+) -> ApiResult<Response> {
     let config = state.config();
     let current = try_load(&config).map_err(storage_http)?
         .and_then(|b| b.routines.into_iter().find(|r| r.id == id)).ok_or_else(HttpError::not_found)?;

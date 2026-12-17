@@ -3,12 +3,14 @@ import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection, parse_headers
 
 import pytest
 
 from bbkit.common import AUTH, HERMES_KEY
 from bbkit.servers import wait_until
 from test_lab_delivery import start as start_pilot
+from test_routine_context import app_routine
 from test_rust_agent_122_parity import MockOpenAI, _setup_rust_bridge
 from test_task_frame import routine_runs
 
@@ -49,6 +51,32 @@ def seed(b, jobs, plan=None):
 
 def streams(fake):
     return sum(bool(body.get("stream")) for body in fake.calls)
+
+
+@pytest.mark.parametrize("target", ["move", "routine"])
+def test_resume_reads_the_body_before_reusing_the_connection(bridge, target):
+    """Keep {} apart from the headers without a sleep. The next request must work on the same connection."""
+    path = MOVE + "/resume"
+    if target == "routine":
+        routine = app_routine(bridge, "Matin", "Donne le bilan.")
+        path = f"/v1/routines/{routine['id']}/resume"
+    client = HTTPConnection("127.0.0.1", bridge.port, timeout=5)
+    try:
+        client.request("POST", path, headers={**AUTH, "Content-Length": "2", "Expect": "100-continue"})
+        connection = client.sock
+        with connection.makefile("rb") as wire:
+            assert wire.readline().startswith(b"HTTP/1.1 100 ")
+            parse_headers(wire)
+        client.send(b"{}")
+        first = client.getresponse()
+        assert first.status == 200
+        first.read()
+        client.request("POST", MOVE + "/resume", body=b"{}", headers=AUTH)
+        again = client.getresponse()
+        assert client.sock is connection
+        assert again.status == 200 and not json.load(again)["caught_up"]
+    finally:
+        client.close()
 
 
 @pytest.mark.slow
