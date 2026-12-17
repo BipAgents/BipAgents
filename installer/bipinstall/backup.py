@@ -62,6 +62,10 @@ PRUNE = ["--max-unused", "0"]
 RETENTION = 5
 PRUNE_EVERY = 23 * 3600
 THIN_RETRY = 6 * 3600
+THIN_PREEMPTIONS = 2
+THIN_MINUTES = 45
+THIN_STOP_SECONDS = 10
+THIN_SPREAD = 15 * 60
 THIN_UNIT = "bipagents-backup-thin"
 THIN_STATE = STATE.with_name("backup-thin.json")
 THIN_LOCK = STATE.with_name("backup-thin.lock")
@@ -636,29 +640,28 @@ def _take(fd: int, until: float) -> bool:
 
 @contextlib.contextmanager
 def one_at_a_time(base: Path, wait: float, server: Optional[Path] = None) -> Iterator[Optional[str]]:
-    """This place's lock (its button's backup and its timer's never together), then the server's (one place backing
-    up at a time). Yields None once both are held, else why not: "this place" (its other backup is running: nothing
-    to add), "server" (another place's took longer than `wait` s: the server's lock is then let go, the caller
-    decides)."""
+    """Take this place's backup and repository locks before the server's: waiting for a protected cleanup
+    must never hold up another place's backup. Yield "this place" if its other backup is still running,
+    "server" if another place took too long (the caller decides whether to proceed), otherwise None."""
     server = SERVER_LOCK if server is None else server
     until = time.monotonic() + wait
     _check_staging(base, OWN_LOCK)
     own = base / OWN_LOCK
     own.parent.mkdir(parents=True, exist_ok=True)
-    fds = [os.open(own, os.O_RDWR | os.O_CREAT, 0o600)]
-    try:
-        if not _take(fds[0], until):
+    with contextlib.ExitStack() as locks:
+        local = os.open(own, os.O_RDWR | os.O_CREAT, 0o600)
+        locks.callback(os.close, local)
+        if not _take(local, until):
             yield "this place"
             return
+        locks.enter_context(repository_access(base, cleaning=False))
         try:
-            fds.append(os.open(server, os.O_RDONLY))
+            shared = os.open(server, os.O_RDONLY)
         except OSError:
             yield None   # no server lock here (not a server of the offer, or its seat agent not updated yet)
             return
-        yield None if _take(fds[1], until) else "server"
-    finally:
-        for fd in fds:
-            os.close(fd)   # closing lets the lock go
+        locks.callback(os.close, shared)
+        yield None if _take(shared, until) else "server"
 
 
 def check(base: Optional[Path] = None, config: Optional[Path] = None, now: Optional[float] = None,
@@ -708,7 +711,7 @@ def check(base: Optional[Path] = None, config: Optional[Path] = None, now: Optio
         if (read_json(base / CHECK).get("backed") or {}).get("sum") == found["sum"] and \
                 read_json(base / STATE).get("last_ok") != last_ok:
             return {"backup": False, "why": "backed up meanwhile"}
-        done = run(base, config, now=time.time() if clock else now)
+        done = _backup(base, config, now=time.time() if clock else now)
     return {"backup": True, "why": why, **done}
 
 
@@ -777,8 +780,7 @@ def _check_staging(base: Path, folder: Path) -> Optional[Path]:
 
 @contextlib.contextmanager
 def repository_access(base: Path, *, cleaning: bool) -> Iterator[Optional[int]]:
-    """Serialize maintenance with a real backup, never with an idle look or another place. A backup wins:
-    stop the entire cleanup cgroup (including a stuck restic), then let normal unlock clear stale locks."""
+    """A due backup can stop the cleanup cgroup twice. Then let one bounded attempt finish."""
     _check_staging(base, THIN_LOCK)
     path = base / THIN_LOCK
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -788,19 +790,32 @@ def repository_access(base: Path, *, cleaning: bool) -> Iterator[Optional[int]]:
             if cleaning:
                 yield None
                 return
-            try:
-                subprocess.run(["systemctl", "--user", "stop", f"{THIN_UNIT}.service"], timeout=30, check=False)
-            except subprocess.TimeoutExpired:
-                pass  # the lock below is authoritative
-            if not _take(fd, time.monotonic() + 5):
-                raise BackupError("the repository is still busy")
+            status = base / THIN_STATE
+            if read_json(status).get("thin_preemptions", 0) >= THIN_PREEMPTIONS:
+                if not _take(fd, time.monotonic() + THIN_MINUTES * 60 + THIN_STOP_SECONDS):
+                    raise BackupError("the repository is still busy")
+            else:
+                try:
+                    subprocess.run(["systemctl", "--user", "stop", f"{THIN_UNIT}.service"], timeout=30, check=False)
+                except subprocess.TimeoutExpired:
+                    pass  # the lock below is authoritative
+                if not _take(fd, time.monotonic() + 5):
+                    raise BackupError("the repository is still busy")
+                # Only after the service has let go. It may have finished normally during stop.
+                # Preserve any real incident, but leave the next timer tick free to retry.
+                state = read_json(status)
+                if state.pop("thin_started_at", None) is not None:
+                    state["thin_preemptions"] = state.get("thin_preemptions", 0) + 1
+                    write_private(status, state)
         yield fd
 
 
 def run(base: Optional[Path] = None, config: Optional[Path] = None, now: Optional[float] = None) -> Dict:
     """One backup. Maintenance runs only in its own service."""
     base = base or home()
-    with repository_access(base, cleaning=False):
+    with one_at_a_time(base, 1800) as busy:
+        if busy == "this place":
+            raise BackupError("this place is already backing up")
         return _backup(base, config, now)
 
 
@@ -897,7 +912,7 @@ def _backup(base: Path, config: Optional[Path], now: Optional[float]) -> Dict:
 
 
 def cleanup(base: Optional[Path] = None, now: Optional[float] = None) -> Dict:
-    """Only this service writes THIN_STATE. An interrupted attempt survives even SIGKILL or a reboot."""
+    """Update THIN_STATE under the repository lock. An unexpected stop survives even a reboot."""
     base = base or home()
     now = time.time() if now is None else now
     with repository_access(base, cleaning=True) as acquired:
@@ -921,12 +936,14 @@ def cleanup(base: Optional[Path] = None, now: Optional[float] = None) -> Dict:
         write_private(path, state)
         thin(state, environment(data, base), now)
         state.pop("thin_started_at", None)
+        state.pop("thin_preemptions", None)
         write_private(path, state)
         return state
 
 
 def interrupted(state: Dict) -> None:
-    """Account for a killed or preempted cleanup once, retry THIN_RETRY after it started."""
+    """Only unexpected stops leave the start marker. Count each one once."""
+    state.pop("thin_preemptions", None)
     started = state.pop("thin_started_at", None)
     if isinstance(started, (int, float)) and not isinstance(started, bool):
         state["thin_error"] = "interrupted: its process was stopped before it ended"
@@ -1006,12 +1023,15 @@ def units(repo: Path, python: Path) -> List[Tuple[str, str]]:
              f"[Timer]\nOnCalendar=*:0/5\nRandomizedDelaySec=4min\nFixedRandomDelay=true\nAccuracySec=10s\n"
              f"Unit={CHECK_UNIT}.service\n\n[Install]\nWantedBy=timers.target\n")
     cleanup_slice = f"[Unit]\nDescription=BipAgents: backup cleanup\n\n[Slice]\nMemoryHigh={THIN_HIGH_MB}M\n"
-    cleanup_service = head.format(what="clean up this place's backups", slice_name=THIN_SLICE, limit="45min") + (
-        "TimeoutStopSec=10s\nKillMode=control-group\nEnvironment=GOMEMLIMIT=192MiB\n"
+    cleanup_service = head.format(what="clean up this place's backups", slice_name=THIN_SLICE,
+                                  limit=f"{THIN_MINUTES}min") + (
+        f"TimeoutStopSec={THIN_STOP_SECONDS}s\nKillMode=control-group\nEnvironment=GOMEMLIMIT=192MiB\n"
         f"ExecStart={python} -m bipinstall.backup --quiet --thin\n")
-    # Drift relative to the 5-minute looks so even a busy place gets a turn.
+    # Spread the first cleanup across accounts updated together, without delaying subsequent retries.
+    first = 120 + secrets.randbelow(THIN_SPREAD)
     cleanup_timer = ("[Unit]\nDescription=BipAgents: check whether backup cleanup is due\n\n"
-                     "[Timer]\nOnActiveSec=2min\nOnUnitInactiveSec=7min\nRandomizedDelaySec=1min\nAccuracySec=10s\n"
+                     f"[Timer]\nOnActiveSec={first}s\nOnUnitInactiveSec=7min\n"
+                     "RandomizedDelaySec=1min\nAccuracySec=10s\n"
                      "[Install]\nWantedBy=timers.target\n")
     return [(BACKUP_SLICE, BACKUP_SLICE_UNIT), (f"{UNIT}.service", service), (f"{CHECK_UNIT}.service", looking),
             (f"{UNIT}.timer", timer), (THIN_SLICE, cleanup_slice), (f"{THIN_UNIT}.service", cleanup_service),
@@ -1760,10 +1780,7 @@ def main(argv: List[str]) -> int:
                 print(("Backed up: " if looked.get("backup") else "Nothing backed up: ") + looked["why"] + ".",
                       flush=True)
             return 0
-        with one_at_a_time(home(), 1800) as busy:   # after another place's backup, but never more than half an hour later
-            if busy == "this place":
-                raise BackupError("this place is already backing up")
-            state = run()
+        state = run()
     except BackupError as exc:
         print(f"Backup failed: {exc}", flush=True)
         return 1

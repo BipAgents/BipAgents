@@ -307,6 +307,8 @@ def test_the_seat_agent_s_heartbeat_says_only_states_a_version_a_time_and_number
     assert agent.health()["1"]["backup_warning"] == "sqlite_locked"
     assert "private directory" not in str(agent.health())
     thin = home / agent.BACKUP_THIN
+    thin.write_text('{"thin_preemptions":2}')
+    assert "backup_cleanup_failed" not in agent.health()["1"]
     thin.write_text('{"thin_failing_since":10,"thin_failed_at":10,"pruned":1}')
     assert "backup_cleanup_failed" not in agent.health()["1"]
     thin.write_text('{"thin_failing_since":10,"thin_failed_at":20,"thin_error":"private details"}')

@@ -223,7 +223,7 @@ def looks(tmp_path, monkeypatch):
         runs.append(now)
         return state
 
-    monkeypatch.setattr(backup, "run", fake_run)
+    monkeypatch.setattr(backup, "_backup", fake_run)
     return home, db, runs, tmp_path / "server.lock"
 
 
@@ -634,9 +634,13 @@ def test_no_backup_rule_keeps_anything_past_30_days():
     assert all(hours(v) <= 24 * backup.KEEP_DAYS for v in rules.values()) and backup.KEEP_DAYS == 20
     assert hours(rules["--keep-within-daily"]) == 24 * 20
     assert backup.PRUNE == ["--max-unused", "0"]
-    # Restic dates the window from the latest snapshot. Allow a daily backup, cleanup, one failure,
-    # retry, timer jitter and both 45-minute runs even if the first fails at its deadline.
-    thinning = (backup.SAFETY + backup.PRUNE_EVERY + backup.THIN_RETRY + (5 + 2 * 9 + 2 * 45) * MIN) / 86400
+    # Charge both attempts (one genuine failure, then success) for two full preemptions each.
+    # Include the 10 s stop grace, timer accuracy, the initial spread and a safety backup waiting
+    # behind a protected cleanup. Round the timer intervals up to 6 and 9 minutes respectively.
+    run = backup.THIN_MINUTES * MIN + backup.THIN_STOP_SECONDS
+    passes = 2 * (1 + backup.THIN_PREEMPTIONS)
+    thinning = (backup.SAFETY + 6 * MIN + run + backup.PRUNE_EVERY + backup.THIN_RETRY
+                + backup.THIN_SPREAD + passes * (9 * MIN + run)) / 86400
     trash_days, trash_round, versions_days = 5, 1 / 24, 2   # backup_trash_days, its purge, the bucket (1 day, late: 2)
     worst = backup.KEEP_DAYS + thinning + trash_days + trash_round + versions_days
     assert worst <= 30, worst

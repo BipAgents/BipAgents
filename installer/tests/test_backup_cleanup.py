@@ -1,4 +1,5 @@
-"""A stuck repository cleanup must yield to a backup, including its exclusive restic lock."""
+"""Backups and cleanup take turns, even when restic holds an exclusive lock."""
+import fcntl
 import subprocess
 
 from bipinstall import backup
@@ -26,33 +27,75 @@ def test_backup_never_starts_cleanup_and_cleanup_uses_one_quiet_history(tmp_path
     assert (home / backup.STATE).read_bytes() == original
 
 
-def test_cleanup_yields_its_exclusive_lock_to_a_due_backup(tmp_path, monkeypatch):
+def test_two_preemptions_yield_the_repository_without_a_failure_or_six_hour_delay(tmp_path, monkeypatch):
     home, db = a_place(tmp_path)
     repo = LockedRepository()
     monkeypatch.setattr(backup, "restic", repo)
+    monkeypatch.setattr(backup, "room_mb", lambda: None)
     backup.run(home, now=T)
+    run = subprocess.run
+
+    def stop(args, **kw):
+        if args[0] != "systemctl":
+            return run(args, **kw)
+        assert args == ["systemctl", "--user", "stop", "bipagents-backup-thin.service"]
+        assert kw["timeout"] <= 30
+        assert not repo.calls
+        fcntl.flock(acquired, fcntl.LOCK_UN)
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(subprocess, "run", stop)
+    status = home / backup.THIN_STATE
+    for attempt in (1, 2):
+        due = T + attempt * 900
+        with backup.repository_access(home, cleaning=True) as acquired:
+            assert acquired is not None
+            backup.write_private(status, dict(backup.read_json(status), thin_started_at=due - 60))
+            repo.locked = True
+            repo.calls.clear()
+            db.execute("INSERT INTO messages VALUES ('new')")
+            db.commit()
+            assert backup.check(home, now=due, server=tmp_path / "lock")["backup"]
+            assert repo.calls == ["unlock", "cat", "backup"]
+        state = backup.read_json(status)
+        assert state == {"thin_preemptions": attempt}
+        assert backup.thin_due(state, due + 7 * 60)
+    retried = backup.cleanup(home, due + 8 * 60)
+    assert retried == {"pruned": due + 8 * 60, "retention": backup.RETENTION}
+
+
+def test_after_two_stops_the_backup_waits_without_holding_the_server_lock(tmp_path, monkeypatch):
+    home, db = a_place(tmp_path)
+    server = tmp_path / "server.lock"
+    server.touch()
+    repo = LockedRepository()
+    monkeypatch.setattr(backup, "restic", repo)
+    monkeypatch.setattr(backup, "SERVER_LOCK", server)
+    status = home / backup.THIN_STATE
+    backup.write_private(status, {"thin_preemptions": 2, "thin_started_at": T})
     with backup.repository_access(home, cleaning=True) as acquired:
-        assert acquired
-        repo.locked = True
-        repo.calls.clear()
-        db.execute("INSERT INTO messages VALUES ('new')")
-        db.commit()
-
-        run = subprocess.run
-
-        def stop(args, **kw):
-            if args[0] != "systemctl":
-                return run(args, **kw)
-            assert args == ["systemctl", "--user", "stop", "bipagents-backup-thin.service"]
-            assert kw["timeout"] <= 30
+        def finish(seconds):
             assert not repo.calls
-            import fcntl
+            with server.open() as other:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            backup.write_private(status, {"pruned": T, "retention": backup.RETENTION})
             fcntl.flock(acquired, fcntl.LOCK_UN)
-            return subprocess.CompletedProcess(args, 0)
 
-        monkeypatch.setattr(subprocess, "run", stop)
-        assert backup.check(home, now=T + 900, server=tmp_path / "lock")["backup"]
+        monkeypatch.setattr(backup.time, "sleep", finish)
+        assert backup.run(home, now=T + 60)["last_ok"] == T + 60
+        assert backup.read_json(status)["pruned"] == T
         assert repo.calls == ["unlock", "cat", "backup"]
+
+
+def test_only_the_initial_cleanup_is_spread_across_places(tmp_path, monkeypatch):
+    for delay in (0, 899):
+        def draw(limit):
+            assert limit == 900
+            return delay
+        monkeypatch.setattr(backup.secrets, "randbelow", draw)
+        timer = dict(backup.units(tmp_path, tmp_path / "python"))["bipagents-backup-thin.timer"]
+        assert f"OnActiveSec={120 + delay}s\n" in timer
+        assert "OnUnitInactiveSec=7min\nRandomizedDelaySec=1min\nAccuracySec=10s" in timer
 
 
 def test_storage_poll_in_an_encrypted_data_directory_does_not_trigger_a_snapshot(tmp_path, monkeypatch):
