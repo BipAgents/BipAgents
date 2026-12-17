@@ -24,8 +24,8 @@ back up at once. One backup at a time per server, all places together (`one_at_a
 Nothing is backed up before the app has claimed the place (nothing of anyone is here yet). SQLite databases are
 copied consistently first (a gateway may be writing), into the stage folder, and the copies go instead of the live
 files. Only a locked database defers the backup, for at most half an hour. A locked browser file goes as it is
-after 2 s, its others at once (never waited for: the server's lock). Each day, the history is thinned: everything of
-the last two hours, then every hour for two days, every day for a month, every week for three months. A place moved
+after 2 s, its others at once (never waited for: the server's lock). Each day, the history is thinned (`KEEP`):
+everything of the last two hours, then every hour for two days, every day for 21 days. A place moved
 after an outage gets the same repository and its phone gives it the key back (restore)."""
 from __future__ import annotations
 
