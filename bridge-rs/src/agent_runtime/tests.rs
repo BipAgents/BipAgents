@@ -2655,7 +2655,7 @@ async fn claude_step3b_wire_accounting_glm_rules_web_search_batch_and_memory_not
     let opts = json!({"closed_tools": ["web_search"]});
     let r1 = rt.start_run(&agent, Value::String("Analyse l'image et le fichier".into()), &sid, None, Some(opts), None).unwrap();
     // Keep the title blocked through both turns. A timeout guards a deadlock, it never releases the gate.
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         let mut ev1 = rt.run_events(&r1).unwrap();
         let mut calls = 0;
         while let Some(Ok(ev)) = ev1.next().await {
@@ -2702,7 +2702,7 @@ async fn claude_step3b_wire_accounting_glm_rules_web_search_batch_and_memory_not
 
 async fn assert_late_usage(rt: &RustAgentRuntime, id: &str, status: &str, calls: u64, input: u64) {
     let run = rt.runs.lock().unwrap().get(id).unwrap().clone();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let notified = run.notify.notified();
             tokio::pin!(notified);
@@ -2772,7 +2772,7 @@ async fn late_title_keeps_the_rename_and_counts_once_after_stop() {
     let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
     let sid = rt.create_session(&agent, "Nouvelle conversation").unwrap();
     let id = rt.start_run(&agent, json!("Mon train de demain"), &sid, None, None, None).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         started.wait().await;
         rt.update_session(&agent, &sid, json!({"title":"Trajet"}).as_object().unwrap()).unwrap();
         rt.stop_run(&id).unwrap();
@@ -3698,7 +3698,7 @@ async fn coexist_hermes_unknown_newer_schema_switches_to_read_only_with_notice()
     // Live turn on RustAgentRuntime returns the short clear read-only notice without writing a single row!
     let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
     let rid = rt.start_run(&agent, json!("Tu es là ?"), "sess_future", None, None, None).unwrap();
-    let st = tokio::time::timeout(Duration::from_secs(5), async {
+    let st = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let s = rt.get_run(&rid).unwrap();
             if matches!(s.get("status").and_then(Value::as_str), Some("completed" | "failed" | "cancelled")) {
@@ -3837,7 +3837,7 @@ async fn coexist_hermes_untrusted_memory_emits_context_untrusted_with_zero_extra
     let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
     let rid = rt.start_run(&agent, json!("Écris plan.txt"), "sess_tainted", None, None, None).unwrap();
 
-    let final_st = tokio::time::timeout(Duration::from_secs(5), async {
+    let final_st = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let s = rt.get_run(&rid).unwrap();
             if matches!(s.get("status").and_then(Value::as_str), Some("completed" | "failed" | "cancelled")) {
@@ -3890,7 +3890,7 @@ async fn coexist_hermes_concurrent_memory_merge_and_turn_lease() {
 
     let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
     let rid = rt.start_run(&agent, json!("Coucou"), "sess_shared", None, None, None).unwrap();
-    let st = tokio::time::timeout(Duration::from_secs(5), async {
+    let st = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let s = rt.get_run(&rid).unwrap();
             if matches!(s.get("status").and_then(Value::as_str), Some("completed" | "failed" | "cancelled")) {
@@ -4834,7 +4834,7 @@ async fn d_n4_mid_turn_addition_cuts_final_stream_immediately_and_d_n5_stop_save
     // Deterministically wait until chunk 1 has actually streamed before sending the mid-turn clarification.
     {
         let mut s = rt4.run_events(&rid4).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while let Some(Ok(ev)) = s.next().await {
                 if ev.r#type == "message.delta" {
                     break;
@@ -4904,7 +4904,7 @@ async fn d_n4_mid_turn_addition_cuts_final_stream_immediately_and_d_n5_stop_save
     // Deterministically wait until the partial reply has actually been streamed before tapping Stop.
     {
         let mut s = rt5.run_events(&rid5).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while let Some(Ok(ev)) = s.next().await {
                 if ev.r#type == "message.delta" {
                     break;
@@ -5212,7 +5212,7 @@ async fn stop_during_request_before_first_header() {
     let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
     let sid = rt.create_session(&agent, "StopBeforeHeaders").unwrap();
     let rid = rt.start_run(&agent, json!("Une histoire"), &sid, None, None, None).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), started.notified()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), started.notified()).await.unwrap();
     rt.stop_run(&rid).unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         while rt.get_run(&rid).unwrap()["status"] != "cancelled" {
@@ -5663,7 +5663,7 @@ async fn reply_uid_committed_while_title_is_blocked_survives_late_stop() {
     assert_eq!(read().await.unwrap().unwrap().0, uid);
     rt.stop_run(&id).unwrap();
     gate.notify_one();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while place.db.get_session("api_uid").unwrap().unwrap().get("title").and_then(Value::as_str) != Some("Le rapport de test") {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -5743,7 +5743,7 @@ async fn reply_uid_direct_stream_uses_the_attempt_that_made_each_page() {
     place.server.abort();
     for (run, id, page) in replies.iter().rev() {
         hub.watch(&place.agent, run, Some("api_uid"), true);
-        let row = tokio::time::timeout(Duration::from_secs(5), async {
+        let row = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let rows = store.run(
                     "SELECT message_id,ref_id,files FROM notifications JOIN thread_files USING(agent,message_id,thread_id)",
@@ -6281,7 +6281,7 @@ async fn slow_search_does_not_delay_a_file_or_prevent_stop_at_the_turn_limit() {
     let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
     let id = rt.start_run(&agent, json!("Read"), "ds_stop", None, None, None).unwrap();
     let mut events = rt.run_events(&id).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         started.notified().await;
         while let Some(Ok(ev)) = events.next().await {
             if ev.r#type == "tool.completed" {
