@@ -865,10 +865,8 @@ pub fn purge(config: &Config, retention_days: i64, now: Option<f64>) -> usize {
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map(|d| d.as_secs_f64())
                     .unwrap_or(f64::MAX);
-                if meta.is_file() && mtime < cutoff {
-                    if expire(&file.path()).is_ok() {
-                        removed += 1;
-                    }
+                if meta.is_file() && mtime < cutoff && expire(&file.path()).is_ok() {
+                    removed += 1;
                 }
             }
             let _ = std::fs::remove_dir(key.path()); // only when empty

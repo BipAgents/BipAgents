@@ -1402,6 +1402,7 @@ struct PointerControl {
 
 /// A closed shadow root is invisible to elementFromPoint. Ask Chrome for the innermost node
 /// as well, and inspect it only in the guard's isolated world, never in the page's world.
+#[allow(clippy::too_many_arguments)]
 async fn pointer_control(
     cdp: &mut crate::card_fill::Cdp,
     session: &str,
@@ -5491,6 +5492,7 @@ impl Proxy {
     }
 
     /// Never retry an interrupted dispatch: a press handler may already have run.
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_verified_click(
         &self,
         cdp: &mut crate::card_fill::Cdp,
