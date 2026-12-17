@@ -556,8 +556,9 @@ def test_weekly_usage_sends_only_ten_booleans_once_even_when_idle(tmp_path, monk
                            "browser", "vault_payment", "voice", "file", "agent_page"), False)
     monkeypatch.setattr(agent, "WEEKLY_SENT", str(tmp_path / "sent.json"))
     monkeypatch.setattr(agent.pwd, "getpwnam", lambda _: SimpleNamespace(pw_dir=str(tmp_path)))
-    received = []
+    received, weeks = [], []
     def call(conf, method, path, body):
+        weeks.append(body.get("usage_week"))
         received.append(body["places"]["1"].get("measures", {}).get("weekly"))
         return {"weekly_received": len(received) != 4}
     monkeypatch.setattr(agent, "call", call)
@@ -576,10 +577,16 @@ def test_weekly_usage_sends_only_ten_booleans_once_even_when_idle(tmp_path, monk
     send(monday + agent.WEEK, idle)
     send(monday + agent.WEEK, idle)
     assert received == [None, None, None, empty, empty, None]
+    assert weeks == [None, None, None, "2025-08-04", "2025-08-04", None]
+    # Even if the local receipt was lost, there is no catch-up once the guichet closes the week.
+    (tmp_path / "sent.json").unlink()
+    send(monday + agent.WEEK + 86400, idle)
+    assert received[-1] is None and weeks[-1] is None
     next_week = monday + 2 * agent.WEEK
     private = dict(empty, file=True, text="private", site="private", amount=12)
     data = {"weekly": {"monday": next_week, "current": empty, "previous": private}}
     send(next_week, data)
+    assert weeks[-1] == "2025-08-11"
     assert received[-1] == dict(empty, file=True)
     assert all(type(v) is bool for v in received[-1].values())
     assert agent.weekly_flags(data, next_week + 2 * agent.WEEK) == empty

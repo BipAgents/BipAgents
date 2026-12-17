@@ -3543,13 +3543,13 @@ def weekly_flags(found, monday):
 
 
 def send_beat(conf, beat, now=None):
-    """Only the main beat sends weekly usage. Remember acknowledged places across timer runs.
-    The guichet infers the week too, so leave a margin around midnight on Monday."""
+    """Send only on Monday UTC. The guichet closes the week on Tuesday.
+    Label the beat once so even a replay next Monday cannot enter a different week."""
     now = int(time.time() if now is None else now)
     monday = now - (now + 3 * 86400) % WEEK
-    sent = read_json(WEEKLY_SENT)
     pending = {}
-    if 120 <= now - monday < WEEK - 120:
+    if 120 <= now - monday < 86400:
+        sent = {n: t for n, t in read_json(WEEKLY_SENT).items() if t == monday}
         for number, place in beat.get("places", {}).items():
             if not place.get("measures") or sent.get(number) == monday:
                 continue
@@ -3561,6 +3561,8 @@ def send_beat(conf, beat, now=None):
             if flags is not None:
                 place["measures"]["weekly"] = flags
                 pending[number] = monday
+    if pending:
+        beat["usage_week"] = time.strftime("%Y-%m-%d", time.gmtime(monday - WEEK))
     answer = call(conf, "POST", "/v1/server/beat", beat)
     # An older guichet ignores the addition. Do not send it again on every heartbeat.
     if pending and answer.get("weekly_received", True) is True:
