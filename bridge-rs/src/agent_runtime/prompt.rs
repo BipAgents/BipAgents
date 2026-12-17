@@ -506,7 +506,7 @@ pub fn build_prompt(
     } else if profile.terminal.backend == "docker" || profile.terminal.backend == "podman" || profile.sandboxed {
         "Terminal backend: docker. Your `terminal`, `read_file`, `write_file`, `patch`, and `search_files` tools all operate inside this isolated sandbox environment (never directly on the host machine)."
     } else {
-        "File tools are confined to your agent workspace and authorized shared folders."
+        "File tools are confined to your agent workspace and authorized shared folders. Keep temporary files and routine drafts in brouillons/ under your workspace. Use relative paths for shell commands and code. To clean up your own drafts, use a separate rm command with their exact names."
     };
     sections.push(format!(
         "# Runtime environment\nActive profile: `{}`\n{sandbox_line}",

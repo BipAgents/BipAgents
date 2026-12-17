@@ -6816,3 +6816,74 @@ async fn outage_abandoned_attempt_counts_only_toward_the_cap() {
     assert!(estimates[0]["input"].as_u64().unwrap() >= 1000);
     assert_eq!(estimates[0]["last_input"], estimates[0]["input"]);
 }
+
+#[tokio::test]
+async fn private_cleanup_survives_a_restart_and_protects_deliveries_and_mixed_requests() {
+    use super::{builtin_tools, sandbox_exec::exec_sandboxed_terminal};
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut cfg, mut agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
+    cfg.hermes.expert_unsandboxed = true;
+    cfg.hermes.isolated = false;
+    agent.sandboxed = false;
+    agent.isolated = false;
+    let profile = load_profile(&cfg, &agent);
+    let work = &profile.terminal.cwd;
+    let write = |path| json!({"path": path, "content": "work"});
+    for path in ["brouillons/old file.txt", "keep/report.txt", "draft.tmp", ".tmp/temp"] {
+        builtin_tools::exec_write_file(&profile, write(path).as_object().unwrap()).await.unwrap();
+    }
+    crate::sent_files::capture(&cfg, &agent, "/workspace/keep/report.txt").unwrap();
+    assert_eq!(crate::sent_files::purge(&cfg, 30, Some(crate::py::time_time() + 31.0 * 86400.0)), 1);
+    let profile = load_profile(&cfg, &agent);
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("contract.txt"), "keep").unwrap();
+    std::os::unix::fs::symlink(&outside, work.join("link")).unwrap();
+    for command in [
+        "rm -f /workspace/keep/report.txt", "rm keep/report.txt", "rm -rf keep",
+        "echo checking && rm keep/report.txt", "rm /workspace/vault.json",
+        "rm draft.tmp keep/report.txt", "rm /workspace/link/contract.txt", "rm /workspace/../contract.txt",
+        "rm -rf /workspace", "rm -rf /tmp/unknown", "rm /partage/report.txt", "rm /fichiers/report.txt",
+        "rm /workspace/draft.tmp && rm /fichiers/report.txt", "rm -f /workspace/*.tmp",
+        "rm -rf /workspace/draft.tmp; echo other", "rm -rf /workspace/draft.tmp $(echo x)",
+    ] {
+        let args = json!({"command": command});
+        assert!(exec_sandboxed_terminal(&cfg, &profile, args.as_object().unwrap(), None).await.is_err(), "{command}");
+    }
+    let code = json!({"code": "import os; os.remove('keep/report.txt')"});
+    assert!(builtin_tools::exec_code(&cfg, &profile, code.as_object().unwrap(), None).await.is_err());
+    assert!(work.join("keep/report.txt").exists());
+    assert!(work.join("draft.tmp").exists());
+    assert!(outside.join("contract.txt").exists());
+    for command in ["rm -f '/workspace/brouillons/old file.txt'", "rm -rf brouillons", "rm -f -- draft.tmp", "rm \"$TMPDIR/temp\""] {
+        let args = json!({"command": command});
+        let out = exec_sandboxed_terminal(&cfg, &profile, args.as_object().unwrap(), None).await.unwrap();
+        assert!(out.contains("exit_code: 0"), "{command}: {out}");
+    }
+    for path in ["brouillons", "draft.tmp", ".tmp/temp"] {
+        assert!(!work.join(path).exists());
+    }
+}
+
+
+#[tokio::test]
+async fn a_container_temp_file_is_private_only_until_delivered_or_mounted() {
+    use super::sandbox_exec::exec_sandboxed_terminal;
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
+    let mut profile = load_profile(&cfg, &agent);
+    profile.terminal.backend = "docker".into();
+    // An empty image stops execution after the decision. No container or host shell starts.
+    profile.terminal.docker_image.clear();
+    let args = json!({"command": "rm /tmp/veille.pdf"});
+    let args = args.as_object().unwrap();
+    let run = |p| exec_sandboxed_terminal(&cfg, p, args, None);
+    assert!(run(&profile).await.unwrap_err().contains("forbidden"));
+    let mut mounted = profile.clone();
+    mounted.terminal.docker_volumes.push("/shared:/tmp:rw".into());
+    assert!(run(&mounted).await.unwrap_err().contains("refusé"));
+    let copy = crate::sent_files::copy_path(&cfg, &agent.name, "/tmp/veille.pdf").unwrap();
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::write(copy, "sent").unwrap();
+    assert!(run(&profile).await.unwrap_err().contains("refusé"));
+}

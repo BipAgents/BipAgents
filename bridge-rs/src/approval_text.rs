@@ -243,6 +243,86 @@ fn deletes(description: &str) -> bool {
     DELETES.is_match(description)
 }
 
+/// Only use the actual gate's target. In a batch the last tool preview can
+/// describe another call. Dates come from bridge-owned records, never the model.
+pub(crate) fn file_removal(
+    config: &crate::config::Config,
+    agent: &crate::config::AgentConfig,
+    name: &str,
+    lang: &str,
+    data: &Map<String, Value>,
+) -> Option<String> {
+    use crate::agent_runtime::{profile, work_files};
+    use std::path::Path;
+
+    let gate = crate::approval_level::trust_gate(data);
+    let shared = gate.as_ref().is_some_and(|(t, s)| s == crate::sandbox::SERVER_NAME && t == crate::sandbox::DELETE);
+    let (targets, recursive) = if shared {
+        (vec![crate::approval_level::gate_arguments(data)?.get("path")?.as_str()?.to_owned()], false)
+    } else if gate.is_none() && crate::approval_level::classify_hermes(data) == "command" {
+        let removal = work_files::Removal::parse(text(data, "command"))?;
+        (removal.targets, removal.recursive)
+    } else {
+        return None;
+    };
+    let cwd = if config.hermes.coexist_hermes {
+        profile::coexist_workspace(Path::new(&config.data_dir()), &agent.name)
+    } else {
+        profile::resolve_profile_dir(config, agent).0.join("workspace")
+    };
+    let day = |t| {
+        let when = chrono::DateTime::<chrono::Utc>::from(t).with_timezone(&crate::dates::load(config).zone());
+        when.format(if lang == "fr" { "%d/%m/%Y" } else { "%Y-%m-%d" }).to_string()
+    };
+    let describe = |raw: &str| -> Option<String> {
+        let path = Path::new(raw);
+        let mut file = path.file_name()?.to_str()?;
+        let stat = |root: &Path, rel: &Path| {
+            crate::beneath::Dir::open(root).ok()?.sub(rel.parent()?).ok()?.stat(rel.file_name()?).ok()
+        };
+        let upload = [agent.upload_dir_host.as_deref(), agent.upload_dir_container.as_deref()]
+            .into_iter().flatten().filter(|root| !root.is_empty()).find_map(|root| path.strip_prefix(root).ok());
+        let origin = if let Some(rel) = upload.filter(|_| !shared) {
+            let at = stat(Path::new(agent.upload_dir_host.as_deref()?), rel)?;
+            if crate::files::STORED_NAME.is_match(file) {
+                file = &file[13..];
+            }
+            format!("{} {}", pick(lang, "reçu le", "received on", "erhalten am", "recibido el"), day(at.modified()))
+        } else if shared || path.starts_with("/partage") {
+            let rel = crate::sandbox::plain_relative(raw.strip_prefix("/partage/").filter(|_| !shared).unwrap_or(raw))?;
+            let label = pick(lang, "dossier partagé de", "shared folder of", "geteilter Ordner von", "carpeta compartida de");
+            let mut source = format!("{label} {name}");
+            if let Some(at) = stat(&crate::shares::share_dir(config, &agent.name), &rel) {
+                source.push_str(&format!(", {} {}", pick(lang, "modifié le", "modified on", "geändert am", "modificado el"), day(at.modified())));
+                if at.kind == crate::beneath::Kind::Dir {
+                    source.push_str(pick(lang, ", contenu inclus", ", including contents", ", mit Inhalt", ", incluido el contenido"));
+                }
+            }
+            source
+        } else if let Some(meta) = work_files::relative(&cwd, raw)
+            .and_then(|rel| work_files::handed_over(config, &agent.name, &cwd, &rel).ok().flatten()) {
+            format!("{} {name} {} {}", pick(lang, "envoyé par", "sent by", "gesendet von", "enviado por"),
+                    pick(lang, "le", "on", "am", "el"), day(meta.modified().ok()?))
+        } else {
+            // A folder name is useful context, never proof of its creator or date.
+            let folder = path.parent()?.file_name()?.to_str()?;
+            let contents = if recursive {
+                pick(lang, ", contenu inclus", ", including contents", ", mit Inhalt", ", incluido el contenido")
+            } else {
+                ""
+            };
+            return Some(format!("{} ({}{contents})", quoted(lang, &cut(file, 80)), cut(folder, 48)));
+        };
+        Some(format!("{} ({origin})", quoted(lang, &cut(file, 80))))
+    };
+    let mut items = targets.iter().take(3).map(|p| describe(p)).collect::<Option<Vec<_>>>()?;
+    if targets.len() > items.len() {
+        items.push(format!("+{}", targets.len() - items.len()));
+    }
+    let template = pick(lang, "{n} veut supprimer {x}", "{n} wants to delete {x}", "{n} möchte {x} löschen", "{n} quiere borrar {x}");
+    Some(visible(&template.replace("{n}", name).replace("{x}", &items.join(", "))).split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
 /// The sentence and detail for an `approval.request` of agent `name`, in `lang` (« fr », « en », « de », « es »);
 /// `last`: the tool Hermes started just before; `place`: where its programs run (a script stays « dans son espace »
 /// only in its own sandbox, audit #14). None: nothing recognised, the apps keep their own reading. Every word the agent,
@@ -754,4 +834,23 @@ mod tests {
         }
     }
 
+}
+
+#[test]
+fn file_cards_name_the_actual_shared_target_even_without_a_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = crate::config::Config::with_key("test-bridge-key");
+    config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+    let agent = crate::config::AgentConfig { name: "vie".into(), ..Default::default() };
+    let folder = crate::shares::share_dir(&config, "vie");
+    std::fs::create_dir_all(folder.join("budget")).unwrap();
+    std::fs::write(folder.join("budget/mars.pdf"), "test").unwrap();
+    let mut gate = crate::approval_level::hermes_gate(crate::sandbox::DELETE, crate::sandbox::SERVER_NAME);
+    let head = gate["command"].as_str().unwrap();
+    gate.insert("command".into(), serde_json::json!(format!("{head}\n\nArguments:\n{{\"path\":\"budget/mars.pdf\"}}")));
+    let said = file_removal(&config, &agent, "Vie", "fr", &gate).unwrap();
+    assert!(said.starts_with("Vie veut supprimer « mars.pdf » (dossier partagé de Vie, modifié le "), "{said}");
+    assert!(!said.contains('\n'));
+    assert_eq!(crate::approval_level::classify_hermes(&gate), "files_delete");
+    assert!(crate::approval_level::auto_hermes(&config, "vie", "run", &gate).is_none());
 }

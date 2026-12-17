@@ -334,7 +334,7 @@ const PLAIN_WRITES: &[(&str, &[&str])] = &[("notion", &["create", "update", "pat
 
 /// The call's arguments as Hermes words its gate (the JSON after « Arguments: » in the command); None when the gate
 /// shows none or cuts them short (not whole JSON).
-fn gate_arguments(data: &Map<String, Value>) -> Option<Value> {
+pub(crate) fn gate_arguments(data: &Map<String, Value>) -> Option<Value> {
     let command = data.get("command").and_then(Value::as_str).unwrap_or("");
     let (_, args) = command.split_once("Arguments:")?;
     serde_json::from_str::<Value>(args.trim()).ok().filter(Value::is_object)

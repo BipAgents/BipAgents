@@ -21,6 +21,7 @@ mod sandbox_home;
 mod skill_files;
 pub mod state_db;
 pub mod tools;
+pub(crate) mod work_files;
 
 #[cfg(test)]
 mod tests;
@@ -2627,7 +2628,13 @@ impl RustAgentRuntime {
                 if def.untrusted && !def.read_only_hint {
                     let approved = handle
                         .ask_approval(
-                            format!("MCP tool '{tool_name}' on UNTRUSTED server '{server}' wants to run."),
+                            if server == crate::sandbox::SERVER_NAME && tool_name == crate::sandbox::DELETE {
+                                // Bind a held grant to this path even in a batch with no matching tool.started.
+                                let path = json!({"path": args_map.get("path")});
+                                format!("MCP tool '{tool_name}' on UNTRUSTED server '{server}' wants to run.\n\nArguments:\n{path}")
+                            } else {
+                                format!("MCP tool '{tool_name}' on UNTRUSTED server '{server}' wants to run.")
+                            },
                             format!(
                                 "Server '{server}' is configured 'trust: untrusted'. Approve to run '{tool_name}' once, or deny to block it."
                             ),

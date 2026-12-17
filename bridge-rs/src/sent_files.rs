@@ -38,6 +38,7 @@
 //! No Python counterpart.
 
 use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -759,6 +760,13 @@ pub fn capture_reply(config: &Config, agent: &AgentConfig, text: &str) {
     }
 }
 
+/// Keep only the path hash and the time when the copy expires. The name
+/// and bytes still go. A later cleanup must not mistake a delivered file
+/// for a private draft. The marker goes with the agent in `forget`.
+pub(crate) fn delivery_marker(copy: &Path) -> PathBuf {
+    copy.parent().expect("a sent copy has a folder").with_extension("delivered")
+}
+
 /// Copies older than `retention_days` removed (by when they were made). Returns how many.
 pub fn purge(config: &Config, retention_days: i64, now: Option<f64>) -> usize {
     let now = now.unwrap_or_else(crate::py::time_time);
@@ -777,8 +785,18 @@ pub fn purge(config: &Config, retention_days: i64, now: Option<f64>) -> usize {
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map(|d| d.as_secs_f64())
                     .unwrap_or(f64::MAX);
-                if meta.is_file() && mtime < cutoff && std::fs::remove_file(file.path()).is_ok() {
-                    removed += 1;
+                if meta.is_file() && mtime < cutoff {
+                    if crate::agent_runtime::is_enabled(Some(config), &agent.file_name().to_string_lossy()) {
+                        let marker = delivery_marker(&file.path());
+                        let saved = std::fs::OpenOptions::new().write(true).create(true).truncate(false)
+                            .custom_flags(libc::O_NOFOLLOW).open(marker).and_then(|f| f.set_modified(meta.modified()?));
+                        if let Err(e) = saved {
+                            tracing::warn!(error = %e, "could not retain delivery time");
+                        }
+                    }
+                    if std::fs::remove_file(file.path()).is_ok() {
+                        removed += 1;
+                    }
                 }
             }
             let _ = std::fs::remove_dir(key.path()); // only when empty

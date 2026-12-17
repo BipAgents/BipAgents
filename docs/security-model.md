@@ -136,6 +136,13 @@ typed into a site that never had them, once per site (below); the person's choic
 repair) and the agents' questions. No site needs the person's OK otherwise (since 09/12/2026: see
 [prompt injection](#%EF%B8%8F-prompt-injection)).
 
+- **Private drafts.** With the Rust engine, an agent can clean up its private working files without a card,
+  including during a routine. On an unsandboxed machine the bridge handles simple removals directly in that agent’s
+  private workspace. A filename or a location in the machine’s shared temporary directory is insufficient. Received,
+  shared and delivered files remain protected. When a delivered copy expires, the bridge retains a hash of the path
+  and the delivery time until the agent is removed. Checking recognizable commands cannot predict the effects of
+  arbitrary programs. The protections after reading a page or an email still apply.
+
 - **A purchase or a browse asks one card at most: the payment** (owner decision 09/12/2026, after a gift card bought
   on a café's site showed seven « Accordé » lines, three site cards and two asks in words: « 1 carte au maximum et
   seulement au paiement. Je veux qu'on arrête de bloquer autant »). On the way to the payment nothing asks: no site

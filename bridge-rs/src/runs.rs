@@ -4576,8 +4576,11 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         else {
             return event;
         };
+        let summary = self.config.as_ref().and_then(|shared| {
+            crate::approval_text::file_removal(&shared.get(), &sub.agent, name, &lang, &event.data)
+        }).unwrap_or(described.summary);
         let mut data = event.data;
-        data.insert("bip_summary".into(), json!(described.summary));
+        data.insert("bip_summary".into(), json!(summary));
         if let Some(detail) = described.detail {
             data.insert("bip_detail".into(), json!(detail));
         }

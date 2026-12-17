@@ -142,6 +142,14 @@ adresse tapés sur un site qui ne les a jamais eus, une fois par site (plus bas)
 offre, une réparation) et les questions des agents. Aucun site ne demande ton accord sinon (depuis le 09/12/2026 : voir
 [injection de consignes](#%EF%B8%8F-injection-de-consignes)).
 
+- **Les brouillons privés de l’agent.** Avec le moteur Rust, l’agent peut effacer ses fichiers de travail sans
+  carte, y compris pendant une routine. Sur une machine sans bac à sable, le bridge reconnaît les suppressions simples
+  dans le dossier privé de cet agent et les exécute directement dans ce dossier. Le nom d’un fichier ou sa présence
+  dans le dossier temporaire commun de la machine ne suffit pas. Les fichiers reçus, partagés ou déjà remis à la
+  personne restent protégés. À l’expiration de la copie d’un fichier remis, le bridge garde l’empreinte du chemin et la
+  date de remise jusqu’à la suppression de l’agent. Ce contrôle des commandes reconnues ne permet pas de déduire ce
+  que fera un programme arbitraire. Les protections après la lecture d’une page ou d’un mail restent les mêmes.
+
 - **Tout le reste, l'agent le fait** (décision du 10/12/2026). Ce qui n'est pas critique, le bridge y répond tout de
   suite, par le même code que ton « Oui » : pas de carte, pas de notification, pas d'« Annuler », jamais de ligne dans
   la conversation ; une ligne dans « Ce que tes agents font tout seuls ». Par exemple : ranger, étiqueter ou déplacer
