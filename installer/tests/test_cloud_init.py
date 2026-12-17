@@ -71,6 +71,7 @@ def test_the_user_data_the_apps_send_sets_up_the_server_and_runs_the_cloud_insta
         "systemctl start dev-zram0.swap")
     assert commands.index(zram) < next(i for i, c in enumerate(commands) if "/swapfile" in c) < commands.index(install)
     assert "SystemMaxUse=200M" in files["/etc/systemd/journald.conf.d/60-bipagents.conf"]["content"]
+    assert "MaxRetentionSec=30day" in files["/etc/systemd/journald.conf.d/60-bipagents.conf"]["content"]
 
 
 def test_no_model_key_or_other_secret_has_a_place_in_it():

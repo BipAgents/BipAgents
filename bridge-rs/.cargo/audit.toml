@@ -13,4 +13,8 @@ ignore = [
     # the bridge's own catalog, the notebook's front matter and memory files. To replace with a maintained YAML crate
     # in a change of its own (the parsing of every file it reads to compare).
     "RUSTSEC-2024-0449",
+    # curve25519-dalek 4.1 (wrong scalar multiplication in the AVX-512 backend): only under the dev-dependencies
+    # x25519-dalek and ed25519-dalek (the site-memory group trials), and 4.1's AVX-512 backend exists only when built
+    # with a nightly compiler; every build here is stable. The fix is 5.1, a new major version for those two crates.
+    "RUSTSEC-2026-0620",
 ]

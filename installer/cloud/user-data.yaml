@@ -79,9 +79,11 @@ write_files:
       PasswordAuthentication no
   - path: /etc/systemd/journald.conf.d/60-bipagents.conf
     content: |
-      # The logs of all the server's places stay under 200 MB together.
+      # The logs of all the server's places stay under 200 MB together, and none is kept past 30 days (the retention
+      # the CASA file states: docs/security/casa/logging-and-retention.md).
       [Journal]
       SystemMaxUse=200M
+      MaxRetentionSec=30day
   - path: /etc/apt/apt.conf.d/20auto-upgrades
     content: |
       APT::Periodic::Update-Package-Lists "1";
