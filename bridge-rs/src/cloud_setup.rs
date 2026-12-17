@@ -80,7 +80,7 @@ pub fn secret_of(config: &Config) -> Option<Vec<u8>> {
 }
 
 /// The guichet's `pair` (urlsafe base64) as bytes; None when it is not a usable secret.
-fn decode_pair(value: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_pair(value: &str) -> Option<Vec<u8>> {
     // Python's urlsafe_b64decode (non-strict): characters outside the alphabet dropped, the padding added.
     let clean: String = value.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect();
     if clean.len() % 4 == 1 {
@@ -174,7 +174,7 @@ pub fn reopen(state: &AppState, name: &str) -> anyhow::Result<String> {
 }
 
 /// A new bridge key, in bridge.toml and in the running config: the old one opens nothing any more. Returns it.
-fn rotate_bridge_key(state: &AppState) -> anyhow::Result<String> {
+pub(crate) fn rotate_bridge_key(state: &AppState) -> anyhow::Result<String> {
     static BRIDGE_KEY_LINE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?m)^bridge_key\s*=.*$").expect("valid regex"));
     let config = state.config();
@@ -1392,6 +1392,9 @@ async fn setup_state(
     q: QueryMap,
 ) -> ApiResult<Response> {
     let nonce = nonce_query(&q)?;
+    if state.config().setup_file.is_none() && !state.config().cloud && !state.guard.blocked(address.as_deref()) {
+        return crate::home_link::setup(&state, &shared.challenges, &nonce).await;
+    }
     let config = guarded(&state, address.as_deref())?;
     let Some(secret) = secret_of(&config) else {
         let Some((secret, _)) = recovery_of(&config) else {
@@ -1435,6 +1438,9 @@ async fn setup_state(
 }
 
 async fn claim(shared: Arc<Shared>, state: AppState, address: Option<String>, body: Claim) -> ApiResult<Response> {
+    if state.config().setup_file.is_none() && !state.config().cloud && !state.guard.blocked(address.as_deref()) {
+        return crate::home_link::claim(&state, &shared.challenges, body).await;
+    }
     let config = guarded(&state, address.as_deref())?;
     let agents = {
         let _lock = shared.lock.lock().await;

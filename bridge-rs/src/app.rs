@@ -307,6 +307,7 @@ impl AppState {
             self.spawn(Arc::new(watcher).run());
         }
         self.spawn(purge_loop(self.clone()));
+        self.spawn(crate::home_link::poll(self.clone()));
         self.spawn(crate::site_memory::catalog::sync(crate::site_memory::directory(&config)));
         // the browsers set up before: their guard given the DevTools secret (browsers.rs, card-guards' second review)
         let settings = self.config.clone();
@@ -2269,6 +2270,7 @@ pub(crate) fn assemble(state: &AppState) -> Router {
         .merge(import_admin)
         .merge(crate::ssh_keys::router())
         .merge(crate::device_keys::router())
+        .merge(crate::home_link::router())
         .merge(crate::memory_edit::router())
         .merge(crate::mailbox::router())
         .merge(crate::agent_email::router())

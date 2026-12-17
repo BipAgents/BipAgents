@@ -627,6 +627,20 @@ clés, ni agents. Le serveur des voix est partagé (il reçoit du texte à dire,
 
 ## 🌐 Réseau et appareils
 
+**Le lien avec ton compte est facultatif.** Sans lien, il faut le QR de ton ordinateur pour ajouter un appareil.
+Si tu choisis Oui, ton ordinateur fait confiance à ton compte comme une place de l’offre. Une personne qui
+peut se connecter à ton compte peut ajouter un appareil sans ton ancien téléphone. Elle doit aussi pouvoir
+joindre l’ordinateur sur ton réseau local ou par Tailscale. Connaître ton adresse e-mail ne suffit pas.
+Une personne qui lit tes e-mails peut utiliser le code de connexion, sauf si ton compte demande aussi le
+code de ton application d’authentification.
+
+Le pont communique ses adresses et l’empreinte de son certificat local au Guichet en HTTPS sortant.
+Le Guichet autorise l’ajout et sait quels appareils ont rejoint l’ordinateur. Le pont donne directement
+à chaque appareil sa propre clé. Le lien remplace la clé du QR. Les autres appareils qui utilisaient ce
+QR doivent se reconnecter. Tu peux retirer un appareil depuis l’avis ou couper le lien dans Réglages.
+Le pont vérifie le compte au démarrage puis toutes les minutes. Sans réponse pendant 150 secondes,
+les clés du compte cessent de fonctionner. Après avoir coupé le lien, utilise un nouveau QR.
+
 | | À la maison | Sur l'offre |
 |---|---|---|
 | Où écoutent le bridge et Hermes | sur `127.0.0.1`, joignables par `tailscale serve` depuis tes appareils, avec un vrai certificat ; rien n'est publié sur Internet | à la porte de chaque place, en HTTPS sur le port 443 (un routeur SNI devant les portes des places) |

@@ -303,6 +303,7 @@ pub mod page_snapshot;
 pub mod page_total;
 pub mod pay_line;
 pub mod handover;
+mod home_link;
 pub mod script_shape; // what an agent's script does, from its syntax (browser_mcp.rs)
 pub mod limited_use;
 pub mod link_wallet;

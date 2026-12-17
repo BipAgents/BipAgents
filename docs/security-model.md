@@ -596,6 +596,19 @@ share files, keys or agents. The voices' TTS server is shared (it receives text 
 
 ## 🌐 Network and devices
 
+**Linking a home computer is optional.** Without a link, a new device needs the computer's QR code.
+If you choose Yes, the computer trusts your account just like an offer place. Someone who can sign in to
+your account can add a device without your old phone. They still need a route to the computer over your
+local network or Tailscale. Knowing the email address alone is insufficient. Someone who reads your mail
+can use a sign-in code unless your account also requires an authenticator.
+
+The bridge sends its addresses and local certificate fingerprint to the guichet over outbound HTTPS.
+The guichet authorizes pairing and knows which devices joined. The bridge gives each device its own key
+directly. Linking replaces the old QR key. Other devices using that QR need to connect again. You can
+remove a new device from its notice or unlink the computer in Settings. The bridge checks at startup
+and every minute. If a check fails, account keys stop working after 150 seconds without confirmation.
+After unlinking, use a fresh QR code.
+
 | | At home | On the offer |
 |---|---|---|
 | Where the bridge and Hermes listen | `127.0.0.1`, reached through `tailscale serve` from the person's own devices, with a real certificate; nothing published on the internet | each place's door, HTTPS on port 443 (an SNI router in front of the places' doors) |
