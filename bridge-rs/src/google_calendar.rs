@@ -1175,7 +1175,9 @@ pub async fn write_call(state: &AppState, agent: &AgentConfig, name: &str, argum
     };
     detail += &format!(" ({place})\n{}", crate::cards::quoted(&planned.title, 300));
     let delete = planned.tool == "calendar_delete";
-    let summary = sentence(&lang, planned.tool, &shown, &planned.title);
+    let summary = if delete {
+        crate::approval_text::event_removal(&config, &shown, &lang, &planned.title, &place, &planned.when)
+    } else { sentence(&lang, planned.tool, &shown, &planned.title) };
     // a deletion is asked each time (audit 1.3); adds and changes may be allowed for good (Alex 23/11), in the primary
     // calendar only: another one (shared by someone else) is asked each time (review 2, 21/11). The family's agent and
     // a project agent never get here (`offered`), and grant_always refuses them.

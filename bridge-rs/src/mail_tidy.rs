@@ -1081,22 +1081,35 @@ pub fn sentence(lang: &str, agent: &str, card: &Job) -> String {
     let n = mails(lang, c);
     let one = c == 1;
     let action = card.action.clone().unwrap_or(Action::Archive);
+    if action == Action::Trash {
+        // Keep subjects out of notifications. The detail has the full sample.
+        let mut origin = crate::approval_text::pick(lang, "corbeille", "trash", "Papierkorb", "papelera").to_owned();
+        for (sender, _) in card.groups.iter().take(2) {
+            origin.push_str(&format!(", {}", tk::head(sender, 36)));
+        }
+        if card.groups.len() > 2 { origin.push_str(&format!(", +{}", card.groups.len() - 2)); }
+        if one {
+            if let Some((date, _)) = card.sample.first().and_then(|line| line.split_once(" · ")) {
+                if !date.is_empty() { origin.push_str(&format!(", {}", tk::head(date, 24))); }
+            }
+        }
+        if card.everything {
+            origin.push_str(crate::approval_text::pick(lang, ", tout le dossier", ", whole folder", ", ganzer Ordner", ", toda la carpeta"));
+        }
+        return crate::approval_text::deletion_line(agent, lang, &format!("{n} ({origin})"));
+    }
     let verb = match (lang, &action) {
         ("fr", Action::MarkRead) => format!("marquer {n} comme {}", if one { "lu" } else { "lus" }),
         ("fr", Action::Move(f)) => format!("déplacer {n} vers « {f} »"),
-        ("fr", Action::Trash) => format!("mettre {n} à la corbeille"),
         ("fr", _) => format!("archiver {n}"),
         ("de", Action::MarkRead) => format!("{n} als gelesen markieren"),
         ("de", Action::Move(f)) => format!("{n} nach „{f}“ verschieben"),
-        ("de", Action::Trash) => format!("{n} in den Papierkorb legen"),
         ("de", _) => format!("{n} archivieren"),
         ("es", Action::MarkRead) => format!("marcar {n} como {}", if one { "leído" } else { "leídos" }),
         ("es", Action::Move(f)) => format!("mover {n} a «{f}»"),
-        ("es", Action::Trash) => format!("mover {n} a la papelera"),
         ("es", _) => format!("archivar {n}"),
         (_, Action::MarkRead) => format!("mark {n} as read"),
         (_, Action::Move(f)) => format!("move {n} to “{f}”"),
-        (_, Action::Trash) => format!("put {n} in the trash"),
         _ => format!("archive {n}"),
     };
     let wants = crate::approval_text::pick(lang, "veut", "wants to", "möchte", "quiere");

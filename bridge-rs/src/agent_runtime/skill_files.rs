@@ -269,6 +269,39 @@ pub(super) fn view(p: &LoadedProfile, args: &Map<String, Value>, mode: Option<Sa
     .to_string())
 }
 
+/// Only skills created through this profile's tool have proof of ownership.
+/// A new directory at the same name must not inherit that proof.
+fn provenance(p: &LoadedProfile, relative: &Path, dir: &Dir) -> io::Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let st = dir.stat_self()?;
+    let key = format!("{}:{}:{}:{}", p.agent_name, relative.display(), st.dev, st.ino);
+    Ok(p.data_dir.join("authored-skills").join(hex::encode(Sha256::digest(key))))
+}
+
+pub(super) fn protected_change(config: &crate::config::Config, p: &LoadedProfile, args: &crate::Dict) -> Option<(String, crate::beneath::Stat)> {
+    let action = field(args, "action").ok()?;
+    if !matches!(action, "delete" | "edit" | "patch" | "write_file") { return None; }
+    let skill = find(p, identifier(args).ok()?)?;
+    if skill.home != p.profile_dir { return None; }
+    let dir = source(p, &skill).ok()?;
+    if action == "delete" {
+        if provenance(p, &skill.relative, &dir).is_ok_and(|marker| marker.is_file()) { return None; }
+    } else {
+        // Old local skills predate the author's marker. Only a known incoming
+        // library version (including a restore by the person) needs a card.
+        let library = crate::skill_library::load(config);
+        let entry = library.skills.get(&skill.meta.name)?;
+        let holder = entry.holders.get(&p.agent_name)?;
+        if holder.gone || Path::new(&holder.folder) != skill.relative { return None; }
+        let author = entry.versions.iter().find(|v| v.n == holder.version)
+            .map_or(&entry.made_by, |v| &v.agent);
+        if author == &p.agent_name { return None; }
+    }
+    let file = if action == "delete" { Path::new(GUIDE) } else { target(args, true).ok()? };
+    let (parent, name) = dir.parent_of(file).ok()?;
+    Some((skill.meta.name, parent.stat(&name).ok()?))
+}
+
 pub(super) fn manage(p: &LoadedProfile, args: &Map<String, Value>, guest: bool) -> Result<String, String> {
     if guest {
         return Err("Skills cannot be modified during guest turns.".into());
@@ -306,9 +339,11 @@ pub(super) fn manage(p: &LoadedProfile, args: &Map<String, Value>, guest: bool) 
         }
     }
     if action == "delete" {
-        root.sub(&relative).map_err(|e| e.to_string())?;
+        let dir = root.sub(&relative).map_err(|e| e.to_string())?;
+        let marker = provenance(p, &relative, &dir);
         let (parent, leaf) = root.parent_of(&relative).map_err(|e| e.to_string())?;
         parent.remove(&leaf).map_err(|e| e.to_string())?;
+        if let Ok(marker) = marker { let _ = std::fs::remove_file(marker); }
         return Ok(format!("Deleted skill `{name}`."));
     }
     let file = target(args, action != "write_file")?;
@@ -349,6 +384,11 @@ pub(super) fn manage(p: &LoadedProfile, args: &Map<String, Value>, guest: bool) 
         _ => return Err("Skill file already exists or is not a regular file.".into()),
     };
     parent.write_file(leaf, mode, None, |f| f.write_all(content.as_bytes())).map_err(|e| e.to_string())?;
+    if action == "create" {
+        if let Ok(marker) = provenance(p, &relative, &parent) {
+            let _ = std::fs::create_dir_all(marker.parent().unwrap()).and_then(|_| std::fs::write(marker, []));
+        }
+    }
     Ok(format!("Saved `{}` in skill `{name}`.", file.display()))
 }
 

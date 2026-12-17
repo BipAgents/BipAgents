@@ -64,8 +64,8 @@ pub fn tool() -> Value {
     or `file`), or a NEW VERSION of a file there (`replace`, with `text` or `file`; the old version stays in the service's \
     history). Never deletes, moves or renames anything, never writes over a file, never a file that runs, installs, \
     connects or fetches something by itself when opened (programs, scripts, shortcuts, links, macros, old Office files). \
-    Your person sees it on a card and says yes first; only a new document or picture (text, PDF, Office, OpenDocument, \
-    photo) may go through at once when they chose so.",
+    Documents and pictures (text, PDF, Office, OpenDocument, photos) can be saved at once, including new versions. \
+    Other allowed formats require your person's approval on a card.",
         "inputSchema": {"type": "object", "properties": {
             "folder": {"type": "string", "description": format!("the folder to save in: {reference}")},
             "name": {"type": "string", "description": "the new file's name, e.g. « Compte rendu.md »", "maxLength": NAME_MAX},
@@ -522,11 +522,11 @@ pub fn card_sentence(lang: &str, replace: bool, file: &str, place: &str) -> Stri
     let said = if replace {
         pick5(
             lang,
-            "Nouvelle version de « {f} » dans {p} ?",
-            "New version of « {f} » in {p}?",
-            "Neue Version von « {f} » in {p}?",
-            "¿Nueva versión de « {f} » en {p}?",
-            "Nieuwe versie van « {f} » in {p}?",
+            "Remplacer « {f} » dans {p} ?",
+            "Replace « {f} » in {p}?",
+            "« {f} » in {p} ersetzen?",
+            "¿Reemplazar « {f} » en {p}?",
+            "« {f} » in {p} vervangen?",
         )
     } else {
         pick5(

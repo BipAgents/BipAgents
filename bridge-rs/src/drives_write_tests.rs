@@ -482,7 +482,8 @@ fn the_words_of_the_card_and_of_the_line() {
         card_sentence("fr", false, "Compte rendu.md", "Dropbox › Work"),
         "Enregistrer « Compte rendu.md » dans Dropbox › Work ?"
     );
-    assert_eq!(card_sentence("en", true, "a.md", "OneDrive › Docs"), "New version of « a.md » in OneDrive › Docs?");
+    assert_eq!(card_sentence("en", true, "a.md", "OneDrive › Docs"), "Replace « a.md » in OneDrive › Docs?");
+    assert_eq!(card_sentence("fr", true, "page.html", "Drive"), "Remplacer « page.html » dans Drive ?");
     assert_eq!(card_sentence("nl", false, "a.md", "Dropbox"), "« a.md » opslaan in Dropbox?");
     assert_eq!(card_sentence("de", false, "a.md", "Dropbox"), "« a.md » in Dropbox speichern?");
     assert_eq!(card_sentence("es", false, "a.md", "Dropbox"), "¿Guardar « a.md » en Dropbox?");

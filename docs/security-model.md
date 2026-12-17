@@ -136,6 +136,27 @@ typed into a site that never had them, once per site (below); the person's choic
 repair) and the agents' questions. No site needs the person's OK otherwise (since 09/12/2026: see
 [prompt injection](#%EF%B8%8F-prompt-injection)).
 
+- **Files in 1.3.1.** The agent can delete private drafts without asking. It asks before deleting files you
+  gave it, received from it, shared or keep in a service. It also asks before replacing or emptying a received
+  file. It can rewrite its own report, even after sending it to you. The card distinguishes “replace” from “delete”.
+
+  The bridge treats the private workspace as the agent’s own. It cannot identify a file you put there by hand.
+  In a shared folder it recognizes the version the agent wrote with `shared_files_write`. If it cannot identify
+  that version, replacement asks for approval. Replacing a skill received from the library also asks. An old local
+  skill with no creation record can be edited, but deleting it asks.
+
+  Opening an attachment kept by the bridge returns the saved copy even if the working file changed or disappeared.
+  A new delivery by the same agent at the same path updates that copy. A delivery record survives expiry of the copy.
+  Reopening the message after expiry can rebuild the copy from the current working file, which may have changed.
+
+  The Rust runtime checks tools and the file operations it recognizes in commands and scripts before execution.
+  Even in a sandbox this check does not guarantee a card. It recognizes simple commands with a full path.
+  As in 1.3, `cd /partage && rm x`, loops, `xargs` and programs that compute their target can change or delete
+  a writable file without a card.
+  Write-time checks on mounted folders are planned for **1.3.2**. The legacy Hermes gateway decides which
+  commands to submit to the bridge. Home installs still allow local execution without a sandbox. The app
+  flags it in the agent’s advanced settings.
+
 - **A purchase or a browse asks one card at most: the payment** (owner decision 09/12/2026, after a gift card bought
   on a café's site showed seven « Accordé » lines, three site cards and two asks in words: « 1 carte au maximum et
   seulement au paiement. Je veux qu'on arrête de bloquer autant »). On the way to the payment nothing asks: no site
@@ -145,8 +166,7 @@ repair) and the agents' questions. No site needs the person's OK otherwise (sinc
   tes agents font tout seuls » (kinds `terms_consent`, `vault_account`), never in the conversation; an approval the
   bridge let through by itself is never a line in the conversation either (`threads/mod.rs` `answered_line_shown`).
   The payment card stays, one per payment, never asked twice (the agents' rule: what a card asks is never asked in
-  words too). Commands and scripts in an agent's isolated sandbox already never ask (Hermes skips its prompts for a
-  container without host folders, `sandbox.rs`). What still asks the person on the way: a password the vault doesn't
+  words too). The file checks above still apply to commands and scripts in the Rust runtime’s sandbox. What still asks the person on the way: a password the vault doesn't
   have (`ask_secret`: the person types it, it is input, not an approval), a captcha (theirs to solve).
   **What we give up:** a steered agent can accept a site's terms or open an account there in the person's name
   (with a strong vault password, their e-mail or details from « Coordonnées ») without the person seeing it before;
@@ -166,9 +186,9 @@ repair) and the agents' questions. No site needs the person's OK otherwise (sinc
   exact words with or without its `pattern_key`, as the card payment is: a conversation's run comes without the key
   since Hermes 0.23, and until 10/12 such a write was asked each time; any other service's write, GitHub's included,
   and a server the person set up in their own Hermes keep their card); a note in Obsidian, new, added to or changed
-  (a copy is kept first; removing most of a note is a delete and asks); a document or a picture in their
-  online documents, new or a new version (the old one stays in the service's history; another type, an HTML page or an
-  archive that may fetch something when opened, still asks, review B1); a contact in Outlook; files in the agent's own
+  (a copy is kept first; removing most of a note is a delete and asks); a document or picture in an authorized online
+  folder, including a new version (Drive, OneDrive, Dropbox). The service keeps the previous version in its history.
+  Other formats including HTML pages and archives require approval. Other examples include a contact in Outlook; files in the agent's own
   space; a routine, a trigger or a watcher its agent makes or changes in the person's own conversation (below).
   **Critical kinds are never answered by
   the bridge.**
@@ -205,7 +225,7 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
 
 | | Enforced by code | Relies on the model |
 |---|---|---|
-| Paying, passwords, sending in your name, deleting | ✅ always a card | |
+| Paying, passwords, sending in your name, deleting through protected tools | ✅ always a card | |
 | Vault passwords and saved cards reaching the model | ✅ never: the vault types them itself | |
 | A known-bad site; a key, card number or encoded blob the browser types or opens (naive leaks) | ✅ refused, the agent says it | |
 | What the sandbox's programs send (inside TLS) | ❌ opaque, apart from the phishing lists and data-carrying names | |
@@ -538,11 +558,11 @@ sees the site and can watch the live browser; the per-payment cap and the virtua
   can't be set up, the sandbox gets no network at all, never the open internet.
 - **No keys in the sandbox.** The agent's Hermes key, the bridge key, mailbox passwords and the vault stay outside.
   Mailboxes are reached through the bridge's tools, not from the sandbox (`mailbox.rs`).
-- **Inside an isolated sandbox, the sandbox is the wall, not a prompt.** Hermes treats a sandbox with no folder of the
-  machine as contained and asks nothing before commands, and the bridge lets the agent run its own code (scripts,
-  `python -c`) without asking. The person's own `approvals.deny` rules still apply. What the code reads can be sent to
+- **Sandbox commands.** The Rust runtime also applies the file checks described above inside the sandbox.
+  The legacy Hermes gateway skips prompts for commands in containers without host folders.
+  The person's own `approvals.deny` rules still apply. What the code reads can be sent to
   a site (see [prompt injection](#%EF%B8%8F-prompt-injection)); everything that leaves the space by another way (mail,
-  payments, messages to other agents, a connector, deleting a shared file) still asks.
+  payments, messages to other agents, a connector, deleting through `shared_files_delete`) still asks.
 - On macOS, with docker, or with `isolate = "off"`, there is no such network and folder isolation and no egress proxy
   (no check of what programs send): Hermes asks before risky commands as upstream, one card each, wherever folders of
   the machine are mounted, and the bridge never answers those cards for the person (`approval_level.rs`
@@ -631,8 +651,9 @@ share files, keys or agents. The voices' TTS server is shared (it receives text 
 >    protects against the wrong site, not a good site gone bad.
 > 8. **Plain-text leaks to a site not on the lists** (no volume limit since 09/12/2026), what a page's own scripts
 >    send, and data spelt into hostnames in pieces too short for the check.
-> 9. **Installs without isolation** (macOS, docker, `isolate = "off"`): agents' commands run without the sandbox's
->    network and folder limits.
+> 9. **Local execution without a sandbox** gives programs the session’s file permissions.
+>    On a Mac the Rust runtime normally uses Seatbelt. With Docker or `isolate = "off"`, the sandbox’s network
+>    restrictions do not apply.
 > 10. **The apps' and the guichet's code** can't be checked publicly; [what the apps send](app-data.md) lists the
 >     limits of the account's encryption (keys handed out by the guichet, sign-in by e-mail code).
 > 11. **Screenshots** of a conversation shared read-only, on a viewer's phone.

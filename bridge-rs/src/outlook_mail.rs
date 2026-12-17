@@ -949,7 +949,11 @@ async fn bulk(state: &AppState, agent: &AgentConfig, account: AccountId, api: &A
     // a move to the Deleted Items is the trash, whatever its name (review R7): critical, as `trash`
     let to_trash = matches!(action, Action::Move(_)) && moved_to_trash(&dest, known_folder(api, "deleteditems").await);
     let kind = if to_trash { "mail_trash" } else { kind_of(&action) };
-    let summary = crate::mail_tidy::sentence(&lang, &shown, &planned.job);
+    let summary = if to_trash {
+        let mut trash = planned.job.clone();
+        trash.action = Some(Action::Trash);
+        crate::mail_tidy::sentence(&lang, &shown, &trash)
+    } else { crate::mail_tidy::sentence(&lang, &shown, &planned.job) };
     let address = outlook::address(&config, account);
     // 1.1 (Alex 24/11): the person's level as for an IMAP box's card (approval_level.rs `at_once`): « Seulement le
     // critique », or their « Toujours » for this kind, lets it through with no card; the trash never

@@ -10,7 +10,7 @@
 //!
 //! **Temporary** (the whole list; nothing else is ever removed here):
 //!
-//! - an entry of the agent's drafts folder, `/workspace/brouillons` (each of its Hermes sandboxes:
+//! - an entry of the agent's drafts folder, `/workspace/brouillons` (the private Rust workspace or a Hermes sandbox:
 //!   `<profile>/sandboxes/docker/<key>/workspace/brouillons`), with no change anywhere inside it for `scratch_days`
 //!   (7);
 //! - a background task's own folder there (`brouillons/t<12 hex>`, its job id): once the task is over (done or failed)
@@ -248,13 +248,20 @@ fn sandboxes(config: &Config, agent: &AgentConfig) -> Vec<PathBuf> {
     out
 }
 
-fn drafts(config: &Config, agent: &str, workspace: &Path, now: f64, freed: &mut Freed) {
+fn drafts(config: &Config, agent: &str, workspace: &Path, now: f64, freed: &mut Freed,
+          native: Option<&crate::agent_runtime::profile::LoadedProfile>) {
     let Ok(root) = Dir::open(workspace) else { return };
     // the drafts folder itself, never through a link
     let Ok(scratch) = root.sub_one(OsStr::new(SCRATCH)) else { return };
     let Ok(entries) = scratch.entries() else { return };
     let days = config.tidy.scratch_days * DAY;
     for (name, st) in entries {
+        let paths = [Path::new(SCRATCH).join(&name)];
+        let private = match native {
+            Some(profile) => crate::agent_runtime::work_files::private(config, profile, &root, &paths),
+            None => crate::agent_runtime::work_files::undelivered_tree(config, agent, workspace, &root, &paths, true),
+        };
+        if !private.unwrap_or(false) { continue; }
         if let Some(id) = task_id(&name) {
             if st.kind == Kind::Dir {
                 if let Some(bytes) =
@@ -316,8 +323,12 @@ pub fn pass(config: &Config, now: f64) -> Vec<Freed> {
     let mut out = Vec::new();
     for agent in config.agents.values() {
         let mut freed = Freed { agent: agent.name.clone(), at: now, ..Freed::default() };
+        if crate::agent_runtime::is_enabled(Some(config), &agent.name) {
+            let profile = crate::agent_runtime::profile::load_profile(config, agent);
+            drafts(config, &agent.name, &profile.terminal.cwd, now, &mut freed, Some(&profile));
+        }
         for sandbox in sandboxes(config, agent) {
-            drafts(config, &agent.name, &sandbox.join("workspace"), now, &mut freed);
+            drafts(config, &agent.name, &sandbox.join("workspace"), now, &mut freed, None);
             caches(config, &agent.name, &sandbox.join("home"), now, &mut freed);
         }
         downloads(config, &agent.name, now, &mut freed);
@@ -491,6 +502,34 @@ mod tests {
         assert_eq!((s.scratch_days, s.task_hours, s.enabled), (1.0, 0.0, false));
         assert!(s.every_hours > 0.0, "never a busy loop");
         assert_eq!(place().config.tidy, Settings::default());
+    }
+
+    #[test]
+    fn native_drafts_keep_deliveries_even_after_expiry() {
+        let mut p = place();
+        p.config.hermes.rust_agent = true;
+        let agent = &p.config.agents["vie"];
+        let dir = crate::agent_runtime::profile::load_profile(&p.config, agent).terminal.cwd.join(SCRATCH);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("old.txt"), "draft").unwrap();
+        std::fs::write(dir.join("sent.txt"), "report").unwrap();
+        crate::sent_files::capture(&p.config, agent, "./brouillons/sent.txt").unwrap();
+        assert_eq!(crate::sent_files::purge(&p.config, 30, Some(days(90.0))), 1);
+        assert!(pass(&p.config, days(1.0)).is_empty());
+        assert_eq!(pass(&p.config, days(90.0))[0].kinds["drafts"].0, 1);
+        assert!(!dir.join("old.txt").exists() && dir.join("sent.txt").exists());
+    }
+
+    #[test]
+    fn legacy_draft_folder_keeps_a_delivery_after_expiry() {
+        let p = place();
+        p.write("workspace/brouillons/out/report.txt", 10);
+        let copy = crate::sent_files::copy_path(&p.config, "vie", "/workspace/brouillons/out/report.txt").unwrap();
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(&copy, "report").unwrap();
+        crate::sent_files::expire(&copy).unwrap();
+        assert!(pass(&p.config, days(100.0)).is_empty());
+        assert!(p.sandbox().join("workspace/brouillons/out/report.txt").exists());
     }
 
     #[test]

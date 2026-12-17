@@ -877,6 +877,44 @@ fn record_by_id(config: &Config, kind: Option<&'static super::records::Kind>, id
     None
 }
 
+/// Trace this row through the existing page history. A neighbouring row's
+/// author says nothing about this one. Missing history and outside edits ask.
+fn own_record(config: &Config, agent: &str, kind: &super::records::Kind, path: &str, record: &Dict) -> bool {
+    let mut expected = record.clone();
+    let row = |version: &str| {
+        let text = super::version_text(config, version)?;
+        super::records::parse(kind, &super::Page::parse(&text, "").body).rows.into_iter()
+            .find(|r| r.get("id") == record.get("id"))
+    };
+    for entry in super::history(config, Some(Part::Main), Some(path), 256) {
+        if row(&s(&entry, "after")).as_ref() != Some(&expected) { return false; }
+        let before = row(&s(&entry, "before"));
+        if before.as_ref() == Some(&expected) { continue; }
+        if s(&entry, "by") != agent { return false; }
+        match before {
+            Some(previous) => expected = previous,
+            None => return s(&entry, "action") == "record_add",
+        }
+    }
+    false
+}
+
+pub(crate) fn removal_card(config: &Config, agent: &str, args: &Dict) -> Option<crate::person_ok::Card> {
+    use sha2::{Digest, Sha256};
+    if s(args, "action") != "remove" { return None; }
+    let id = s(args, "id");
+    let (kind, record, archived) = record_by_id(config, super::records::kind(&s(args, "type")), &id)?;
+    let lang = super::language(config);
+    let path = if archived { super::records::archive_path_of(&lang, kind) } else { super::records::path_of(&lang, kind) };
+    if own_record(config, agent, kind, &path, &record) { return None; }
+    let digest = hex::encode(Sha256::digest(serde_json::to_vec(&(kind.id, &record)).ok()?));
+    let title = short_line(kind, &record);
+    let summary = crate::approval_text::service_removal(config, &crate::mail_tidy::shown_agent(config, agent),
+        &lang, &title, crate::approval_text::pick(&lang, "Carnet", "Notebook", "Notizbuch", "Cuaderno"), None);
+    Some(crate::person_ok::Card { kind: "files_delete", tool: RECORD, command: format!("{RECORD} remove {digest}"),
+        summary, detail: title })
+}
+
 fn record_page_id(config: &Config, kind: &super::records::Kind, archived: bool) -> String {
     let lang = super::language(config);
     let path =
@@ -1028,6 +1066,21 @@ mod tests {
         })
         .unwrap();
         (dir, config)
+    }
+
+    #[test]
+    fn record_removal_checks_the_author_of_this_row() {
+        use crate::notebook::records;
+        let (_dir, config) = setup();
+        let kind = records::kind("purchase").unwrap();
+        for (writer, protected) in [(Who::you(&config), true), (Who::agent(&config, "quotidien"), false)] {
+            let fields = json!({"item":writer.by, "date":"2026-12-17"});
+            let (row, _) = records::upsert(&config, kind, "", fields.as_object().unwrap(), false, &writer).unwrap();
+            let args = json!({"action":"remove", "type":"purchase", "id":row["id"]});
+            let card = removal_card(&config, "quotidien", args.as_object().unwrap());
+            assert_eq!(card.is_some(), protected);
+            if let Some(card) = card { assert!(card.summary.contains("(Carnet)")); }
+        }
     }
 
     fn run(config: &Config, agent: &str, name: &str, arguments: Value, turn: &Turn) -> (String, bool) {

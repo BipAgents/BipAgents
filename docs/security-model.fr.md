@@ -142,6 +142,30 @@ adresse tapés sur un site qui ne les a jamais eus, une fois par site (plus bas)
 offre, une réparation) et les questions des agents. Aucun site ne demande ton accord sinon (depuis le 09/12/2026 : voir
 [injection de consignes](#%EF%B8%8F-injection-de-consignes)).
 
+- **Fichiers en 1.3.1.** L’agent peut effacer ses brouillons privés sans demander. Pour effacer un fichier
+  que tu lui as donné, qu’il t’a remis, que tu partages ou que tu gardes dans un service, il demande ton accord.
+  Pour remplacer ou vider un fichier reçu, il demande aussi. Il peut réécrire son propre rapport, même après te
+  l’avoir envoyé. La carte distingue « remplacer » et « supprimer ».
+
+  Le bridge considère l’espace de travail privé comme celui de l’agent. Il ne sait pas reconnaître un fichier que
+  tu y déposes à la main. Dans le dossier partagé, il reconnaît la version écrite par l’agent avec
+  `shared_files_write`. S’il ne la reconnaît pas, le remplacement demande ton accord. Une compétence reçue de la
+  bibliothèque demande aussi ton accord pour être remplacée. Une ancienne compétence locale sans trace de création
+  peut être retouchée, mais sa suppression demande.
+
+  Quand tu rouvres une pièce jointe conservée par le bridge, tu retrouves la copie gardée, même si le fichier de
+  travail a changé ou a disparu. Une nouvelle remise au même chemin par le même agent met cette copie à jour.
+  Après expiration, la trace de remise reste. Si tu rouvres le message, le bridge peut recréer la copie à partir
+  du fichier de travail actuel, qui a pu changer.
+
+  Le moteur Rust vérifie les outils et les opérations qu’il reconnaît dans les commandes et les scripts avant leur
+  exécution. Même en bac à sable, ce contrôle ne garantit pas une carte. Il reconnaît les commandes simples
+  qui donnent le chemin complet. Comme en 1.3, `cd /partage && rm x`, une boucle, `xargs` ou un programme qui
+  calcule sa cible peuvent modifier ou effacer un fichier accessible en écriture sans carte.
+  Le contrôle au moment de l’écriture sur les dossiers montés est prévu pour la **1.3.2**.
+  L’ancienne passerelle Hermes choisit les commandes qu’elle soumet au bridge. À la maison, l’exécution sans bac
+  à sable reste possible. L’app le signale dans les réglages avancés de l’agent.
+
 - **Tout le reste, l'agent le fait** (décision du 10/12/2026). Ce qui n'est pas critique, le bridge y répond tout de
   suite, par le même code que ton « Oui » : pas de carte, pas de notification, pas d'« Annuler », jamais de ligne dans
   la conversation ; une ligne dans « Ce que tes agents font tout seuls ». Par exemple : ranger, étiqueter ou déplacer
@@ -153,9 +177,9 @@ offre, une réparation) et les questions des agents. Aucun site ne demande ton a
   de confiance de Hermes reconnue à ses mots exacts avec ou sans sa `pattern_key`, comme le paiement ; jusqu'au 10/12
   une telle écriture était demandée à chaque fois ; l'écriture de tout autre service, GitHub compris, et d'un serveur
   que tu as ajouté toi-même dans ton Hermes garde sa carte) ; une note Obsidian, nouvelle, complétée ou modifiée (une
-  copie est gardée avant ; vider l'essentiel d'une note est une suppression et demande) ; un document ou une image dans tes documents en ligne, nouveau ou en nouvelle
-  version (l'ancienne reste dans l'historique du service ; un autre type, une page HTML ou une archive qui peut aller
-  chercher quelque chose à l'ouverture, demande encore) ; un contact Outlook ; des fichiers dans l'espace de l'agent ;
+  copie est gardée avant ; vider l'essentiel d'une note est une suppression et demande) ; un document ou une image dans un
+  dossier en ligne autorisé, y compris une nouvelle version (Drive, OneDrive, Dropbox). Le service garde l’ancienne
+  version dans son historique. Les autres formats, dont les pages HTML et les archives, demandent ton accord ; un contact Outlook ; des fichiers dans l'espace de l'agent ;
   une routine, un déclencheur ou un veilleur que l'agent crée ou change dans ta propre conversation (voir plus bas).
   **Le bridge ne répond jamais à
   une sorte critique.**
@@ -194,7 +218,7 @@ comptent sont donc celles du code.
 
 | | Imposé par le code | Repose sur le modèle |
 |---|---|---|
-| Payer, mots de passe, envoyer en ton nom, supprimer | ✅ toujours une carte | |
+| Payer, mots de passe, envoyer en ton nom, supprimer via les outils protégés | ✅ toujours une carte | |
 | Mots de passe du coffre et cartes enregistrées qui arrivent au modèle | ✅ jamais : le coffre les tape lui-même | |
 | Un site connu comme dangereux ; une clé, un numéro de carte ou un bloc codé que le navigateur tape ou ouvre (fuites naïves) | ✅ refusé, l'agent le dit | |
 | Ce qu'envoient les programmes du bac à sable (dans TLS) | ❌ invisible, à part les listes d'hameçonnage et les noms qui transportent des données | |
@@ -560,12 +584,12 @@ carte virtuelle bornent une erreur.
 - **Aucune clé dans le bac à sable.** La clé Hermes de l'agent, la clé du bridge, les mots de passe des boîtes mail et
   le coffre restent dehors. Les boîtes mail sont atteintes par les outils du bridge, pas depuis le bac à sable
   (`mailbox.rs`).
-- **Dans un bac à sable isolé, c'est le bac à sable qui fait mur, pas une question.** Hermes considère qu'un bac à
-  sable sans dossier de la machine est confiné et ne demande rien avant les commandes, et le bridge laisse l'agent
-  exécuter son propre code (scripts, `python -c`) sans demander. Tes règles `approvals.deny` s'appliquent toujours. Ce
+- **Commandes dans le bac à sable.** Le moteur Rust applique aussi les vérifications de fichiers décrites plus
+  haut. L’ancienne passerelle Hermes laisse passer les commandes dans un bac sans dossier de la machine.
+  Tes règles `approvals.deny` s'appliquent toujours. Ce
   que le code lit peut partir vers un site (voir [injection de consignes](#%EF%B8%8F-injection-de-consignes)) ;
   tout ce qui sort de l'espace par un autre chemin
-  (mail, paiements, messages à d'autres agents, un connecteur, la suppression d'un fichier partagé)
+  (mail, paiements, messages à d'autres agents, un connecteur, une suppression par `shared_files_delete`)
   demande toujours.
 - Sur macOS, avec docker, ou avec `isolate = "off"`, cet isolement du réseau et des dossiers n'existe pas, ni le
   proxy de sortie (rien ne vérifie ce que les programmes envoient) : Hermes demande avant les commandes risquées comme
@@ -662,8 +686,9 @@ clés, ni agents. Le serveur des voix est partagé (il reçoit du texte à dire,
 > 8. **Les fuites en clair vers un site absent des listes** (sans limite de volume depuis le 09/12/2026), ce
 >    qu'envoient les scripts d'une page eux-mêmes, et les données épelées dans des noms d'hôtes en morceaux trop
 >    courts pour la vérification.
-> 9. **Les installations sans isolement** (macOS, docker, `isolate = "off"`) : les commandes des agents tournent sans
->    les limites de réseau et de dossiers du bac à sable.
+> 9. **L’exécution locale sans bac à sable** donne aux programmes les droits de la session sur les fichiers.
+>    Sur Mac, le moteur Rust utilise normalement Seatbelt. Avec Docker ou `isolate = "off"`, les restrictions
+>    réseau du bac ne s’appliquent pas.
 > 10. **Le code des apps et du guichet** ne peut pas être vérifié publiquement ;
 >     [ce que les apps envoient](app-data.fr.md) liste les limites du chiffrement du compte (clés distribuées par le
 >     guichet, connexion par code envoyé par e-mail).

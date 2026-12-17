@@ -514,6 +514,7 @@ pub async fn forget(config: &Config, agent: &str, run: &Run) -> anyhow::Result<(
     }
     let root = shares_root(config);
     let _ = std::fs::remove_dir_all(root.join(agent));
+    let _ = std::fs::remove_dir_all(PathBuf::from(config.data_dir()).join("authored-shares").join(hex::encode(agent)));
     if let Ok(entries) = std::fs::read_dir(&root) {
         let backup = format!("{agent}{BACKUP_SUFFIX}");
         for entry in entries.flatten() {

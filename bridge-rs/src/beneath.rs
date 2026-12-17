@@ -493,6 +493,15 @@ impl Dir {
         modified: Option<SystemTime>,
         fill: impl FnOnce(&mut File) -> io::Result<()>,
     ) -> io::Result<()> {
+        self.publish_file(name, mode, modified, true, fill)
+    }
+
+    /// A creation without overwrite consent must remain a creation even
+    /// if another writer publishes the same name while we prepare it.
+    pub(crate) fn publish_file(
+        &self, name: &OsStr, mode: u32, modified: Option<SystemTime>, replace: bool,
+        fill: impl FnOnce(&mut File) -> io::Result<()>,
+    ) -> io::Result<()> {
         name_of(name)?;
         if self.stat(name).is_ok_and(|st| st.kind == Kind::Dir) {
             return Err(io::Error::other("a folder has this name"));
@@ -507,7 +516,7 @@ impl Dir {
                 out.set_modified(time)?;
             }
             drop(out);
-            self.rename(&tmp, self, name)
+            if replace { self.rename(&tmp, self, name) } else { self.rename_new(&tmp, name) }
         })();
         if result.is_err() {
             let _ = self.unlink(&tmp);

@@ -377,7 +377,7 @@ def test_the_shared_folders_are_volumes_and_the_file_tools_follow_the_links(brid
     give_tokens(bridge, ["vie", "wellness", "budget"])
     listed = rpc(bridge, "vie", "tools/list").json()["result"]["tools"]
     hints = {t["name"]: t["annotations"]["readOnlyHint"] for t in listed}
-    # Writing in its own shared folder is never asked (it writes it directly anyway); deleting is.
+    # The write tool asks about replacements itself. Deletion goes through the MCP gate.
     assert hints == {"shared_files_list": True, "shared_files_get": True, "shared_files_write": True,
                      "shared_files_delete": False, "send_file_to_service": False}
     assert bridge.post(FILES_PATH, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
@@ -983,3 +983,38 @@ def test_a_holder_that_cannot_be_made_leaves_its_agent_its_own_folder(bridges, f
     assert "bipagents-share-vie:/partage" in vie["docker_volumes"]
     assert not any(a.startswith("--volumes-from=") for a in vie["docker_extra_args"])
     assert not any("/lecture/" in v for v in vie["docker_volumes"])
+
+
+def test_shared_file_creation_append_and_approved_replacement(bridges, fakes):
+    from concurrent.futures import ThreadPoolExecutor
+
+    bridge, hub, volumes = isolated(bridges, fakes, agents=("vie", "wellness"))
+    started(bridge, hub, ["vie", "wellness"])
+    assert wait_until(lambda: holder_of(bridge, "vie") == ["bipagents-share-wellness:/lecture/wellness:ro"], timeout=15)
+    give_tokens(bridge, ["wellness"])
+    assert bridge.patch("/v1/notebook/settings", json={"language": "fr"}, headers=AUTH).is_success
+    path = "budget.txt"
+    target = volumes[("share", "wellness")] / path
+    assert not call(bridge, "wellness", "shared_files_write", path=path, content="first")[1]
+    assert not call(bridge, "wellness", "shared_files_write", path=path, content=" part", append=True)[1]
+
+    def cards():
+        return [c for c in bridge.get("/v1/approvals", headers=AUTH).json()["items"]
+                if c.get("bip_ok", {}).get("kind") == "files_delete"]
+
+    assert target.read_text() == "first part" and not cards()
+    assert not call(bridge, "wellness", "shared_files_write", path=path, content="updated report")[1]
+    assert target.read_text() == "updated report" and not cards()
+    # A change made outside the agent's tool must not inherit its ownership.
+    target.write_text("first part")
+    with ThreadPoolExecutor(1) as pool:
+        for answer, text in [("deny", ""), ("once", "approved")]:
+            result = pool.submit(call, bridge, "wellness", "shared_files_write", path=path, content=text)
+            assert wait_until(cards, timeout=15)
+            [card] = cards()
+            assert "remplacer « budget.txt »" in card["bip_summary"] and "\n" not in card["bip_summary"]
+            assert target.read_text() == "first part"
+            assert bridge.post("/v1/approve", headers=AUTH,
+                               json={"agent": "wellness", "run_id": card["run_id"], "choice": answer}).is_success
+            result.result(timeout=15)
+            assert target.read_text() == ("first part" if answer == "deny" else "approved")

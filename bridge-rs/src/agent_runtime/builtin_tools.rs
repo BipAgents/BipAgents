@@ -1038,7 +1038,7 @@ fn relative_within_root(root: &Path, raw: &str, accept_workspace_alias: bool) ->
     Some(clean)
 }
 
-fn workspace_relative(profile: &LoadedProfile, raw: &str) -> Option<PathBuf> {
+pub(super) fn workspace_relative(profile: &LoadedProfile, raw: &str) -> Option<PathBuf> {
     if profile.outbox_alias() {
         if let Some(rel) = raw.trim().strip_prefix("/envoi/") {
             return relative_within_root(&profile.terminal.cwd, rel, false);

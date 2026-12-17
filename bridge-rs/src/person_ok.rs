@@ -60,6 +60,9 @@ pub const RUN_PREFIX: &str = "bip-ok-";
 /// wait instead of a loop (runs.rs' brake); a Google Calendar card shows in the conversation all the same.
 pub const HOLDS_THE_CALL: &[&str] = &[
     "calendar_delete",
+    crate::sandbox::WRITE,
+    crate::notebook::tools::RECORD,
+    crate::storage_watch::TOOL_NAME,
     "obsidian_create",
     "obsidian_append",
     "obsidian_edit",
@@ -133,6 +136,7 @@ fn asks() -> std::sync::MutexGuard<'static, HashMap<String, Ask>> {
 pub fn kind_of(item: &Dict) -> &'static str {
     match item.get("bip_ok").and_then(|o| o.get("kind")).and_then(Value::as_str) {
         Some(CALENDAR_DELETE) => CALENDAR_DELETE,
+        Some("files_delete") => "files_delete",
         Some(NOTES_WRITE) => NOTES_WRITE,
         Some(NOTES_CHANGE) => NOTES_CHANGE,
         Some(NOTES_DELETE) => NOTES_DELETE,
@@ -146,7 +150,7 @@ pub fn kind_of(item: &Dict) -> &'static str {
         Some("mail_trash") => "mail_trash",
         // an Outlook contact added or changed (outlook_contacts.rs)
         Some(CONTACTS_WRITE) => CONTACTS_WRITE,
-        // a file saved in the person's online documents (drives_write.rs): a new one, or a new version (critical)
+        // a file saved in the person's online documents (drives_write.rs): a new file or version whose format requires a card
         Some(crate::drives_write::KIND_CREATE) => crate::drives_write::KIND_CREATE,
         Some(crate::drives_write::KIND_REPLACE) => crate::drives_write::KIND_REPLACE,
         _ => CALENDAR_DELETE,

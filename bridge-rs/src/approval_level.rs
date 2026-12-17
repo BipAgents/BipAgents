@@ -125,7 +125,7 @@ pub const TABLE: &[Rule] = &[
     rule("files_delete", true, false, "Hermes: bipagents_files shared_files_delete", "deletes files for good (a shared folder others read)"),
     rule("service_send", true, false, "Hermes: any MCP tool but PLAIN_WRITES' (GitHub, a server set up in the person's own Hermes…)", "sends, deletes, pays, reaches other people or runs code in an outside service in the person's name"),
     rule("elicitation", true, false, "Hermes: an MCP server's own question", "an outside server asks the person directly"),
-    rule("command", true, false, "Hermes: terminal command, script", "runs a command on the person's machine (an isolated sandbox never asks)"),
+    rule("command", true, false, "Hermes: terminal command, script", "runs a sensitive host command or changes a protected file"),
     rule("own_instructions", true, false, "Hermes: protected_instruction_file", "the agent changing its own instructions"),
     rule("plugin_rule", true, false, "Hermes: a plugin's rule", "a rule the person or a plugin set to always ask"),
     rule("computer_use", true, false, "Hermes: cua:", "acts on the person's computer screen"),
@@ -334,10 +334,15 @@ const PLAIN_WRITES: &[(&str, &[&str])] = &[("notion", &["create", "update", "pat
 
 /// The call's arguments as Hermes words its gate (the JSON after « Arguments: » in the command); None when the gate
 /// shows none or cuts them short (not whole JSON).
-fn gate_arguments(data: &Map<String, Value>) -> Option<Value> {
+pub(crate) fn gate_arguments(data: &Map<String, Value>) -> Option<Value> {
     let command = data.get("command").and_then(Value::as_str).unwrap_or("");
     let (_, args) = command.split_once("Arguments:")?;
     serde_json::from_str::<Value>(args.trim()).ok().filter(Value::is_object)
+}
+
+pub(crate) fn removes_content(tool: &str, args: &Value) -> bool {
+    args.get("destructive") == Some(&Value::Bool(true)) || WORDS.split(&tool.to_lowercase()).any(|w| matches!(w, "delete" | "remove" | "trash" | "unlink" | "destroy" | "purge"))
+        || BINNED.is_match(&args.to_string().to_lowercase()) || erases(args)
 }
 
 /// A plain write of an allowlisted service (`PLAIN_WRITES`): one of its verbs, nothing risky in the tool's name
@@ -354,7 +359,7 @@ fn plain_write(server: &str, tool: &str, arguments: Option<&Value>) -> bool {
     let changing = words.iter().any(|w| ["update", "patch"].contains(w));
     match arguments {
         None => !changing,
-        Some(args) => !BINNED.is_match(&args.to_string().to_lowercase()) && !(changing && erases(args)),
+        Some(args) => args.get("destructive") != Some(&Value::Bool(true)) && !BINNED.is_match(&args.to_string().to_lowercase()) && !(changing && erases(args)),
     }
 }
 

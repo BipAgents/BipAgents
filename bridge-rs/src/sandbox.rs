@@ -22,7 +22,7 @@
 //!   tools of a second MCP entry, `bipagents_files` (trust « untrusted »: Hermes asks the person before a tool not
 //!   marked read-only): `shared_files_list`, `shared_files_get` (copies a file into `/fichiers/partages/<agent>/…`),
 //!   `shared_files_write` (from `/envoi`, a second named volume it writes in, or a short text; into its own shared
-//!   folder only, which it writes directly anyway: marked read-only, so never asked), `shared_files_delete` (asked).
+//!   folder only, with a replacement check at the endpoint), `shared_files_delete` (asked by the MCP gate).
 //!   The links' permissions are checked at each call. Every file of these folders is reached through folder
 //!   descriptors, one name at a time and never through a link (beneath.rs; security audit 2026-10-27, H1): the
 //!   sandbox writes in them and can swap a folder for a link at any moment.
@@ -1564,13 +1564,12 @@ pub fn tools() -> Vec<Value> {
             }, "required": ["path"]},
             "annotations": read_only,
         }),
-        // Only into the agent's own shared folder, which its sandbox mounts read-write anyway (/partage): marked
-        // read-only so that Hermes doesn't ask the person (a routine shares at night, 2026-10-23).
+        // The bridge asks only when the destination would be overwritten.
         json!({
             "name": WRITE,
             "description": format!("Put a file in your shared folder (/partage), for the agents the person allowed \
         (under salons/<discussion>/: for the agents of that group discussion; they only read it). Copy the file right into {OUTBOX} (no folder) and give its path as `from`, or give a short text as \
-        `content`; a long text in parts: the first, then each next one with `append`. No approval needed."),
+        `content`; a long text in parts: the first, then each next one with `append`. You can update your own output. Replacing other files needs approval."),
             "inputSchema": {"type": "object", "properties": {
                 "path": {"type": "string", "description": "where in your shared folder, e.g. resume/semaine.md"},
                 "from": {"type": "string", "description": format!("{OUTBOX}/<name>: a file you copied there")},
@@ -1690,8 +1689,57 @@ failure): {}.",
     )]
 }
 
+/// The bridge checks the destination, including for Hermes clients whose
+/// discovery cache advertises shared_files_write as read-only.
+fn shared_revision(config: &Config, agent: &AgentConfig, arguments: &Dict) -> Option<beneath::Stat> {
+    let relative = plain_relative(arguments.get("path")?.as_str()?)?;
+    let own = beneath::Dir::open(&shares::share_dir(config, &agent.name)).ok()?;
+    let (parent, name) = own.parent_of(&relative).ok()?;
+    parent.stat(&name).ok()
+}
+
+/// Keep the revision produced by the tool outside the writable share. A
+/// different file under the same name must not inherit the exemption.
+fn output_marker(config: &Config, agent: &str, relative: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let key = hex::encode(Sha256::digest(relative.as_os_str().as_encoded_bytes()));
+    PathBuf::from(config.data_dir()).join("authored-shares").join(hex::encode(agent)).join(key)
+}
+
+fn output_revision(st: &beneath::Stat) -> String {
+    format!("{}:{}:{}:{}:{}", st.dev, st.ino, st.mtime, st.mtime_nsec, st.size)
+}
+
+fn authored(config: &Config, agent: &str, relative: &Path, st: &beneath::Stat) -> bool {
+    st.kind == beneath::Kind::File && st.nlink == 1
+        && std::fs::read_to_string(output_marker(config, agent, relative)).is_ok_and(|v| v == output_revision(st))
+}
+
+pub(crate) fn own_shared_output(config: &Config, agent: &str, relative: &Path) -> bool {
+    let Ok(root) = beneath::Dir::open(&shares::share_dir(config, agent)) else { return false };
+    let Ok((dir, name)) = root.parent_of(relative) else { return false };
+    dir.stat(&name).is_ok_and(|st| authored(config, agent, relative, &st))
+}
+
+fn shared_replacement(config: &Config, agent: &AgentConfig, arguments: &Dict, st: beneath::Stat) -> Option<crate::person_ok::Card> {
+    use sha2::{Digest, Sha256};
+    let append = arguments.get("append").and_then(Value::as_bool) == Some(true)
+        && arguments.get("from").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty());
+    if append || st.kind == beneath::Kind::Dir { return None; }
+    let path = plain_relative(arguments.get("path")?.as_str()?)?;
+    if authored(config, &agent.name, &path, &st) { return None; }
+    let lang = crate::mail_tidy::language(config, &agent.name);
+    let shown = crate::mail_tidy::shown_agent(config, &agent.name);
+    let summary = crate::approval_text::service_replacement(config, &shown, &lang, path.file_name()?.to_str()?,
+        crate::approval_text::pick(&lang, "dossier partagé", "shared folder", "geteilter Ordner", "carpeta compartida"),
+        Some(st.modified()));
+    let hash = hex::encode(Sha256::digest(serde_json::to_vec(&(arguments, st.dev, st.ino, st.mtime, st.mtime_nsec, st.size)).ok()?));
+    Some(crate::person_ok::Card { kind: "files_delete", tool: WRITE, command: format!("{WRITE} {hash}"),
+        summary, detail: path.display().to_string() })
+}
+
 /// One call of a file tool, for `agent` (blocking: files only).
-pub fn call(config: &Config, agent: &AgentConfig, name: &str, arguments: &Dict) -> Dict {
+fn call(config: &Config, agent: &AgentConfig, name: &str, arguments: &Dict, revision: Option<beneath::Stat>) -> Dict {
     let reads = shares::load(config);
     let mates = crate::rooms::mates(config, &agent.name);
     let text = |key: &str| arguments.get(key).and_then(Value::as_str).unwrap_or("").to_string();
@@ -1831,6 +1879,7 @@ shared_files_list shows them)",
                     Err(exc) => error(&format!("could not delete it: {exc}")),
                 };
             }
+            let own_output = revision.is_none_or(|st| authored(config, &agent.name, &relative, &st));
             let (from, content) = (text("from"), arguments.get("content").and_then(Value::as_str));
             let written = if !from.trim().is_empty() {
                 let Some(rest) = from.trim().strip_prefix(OUTBOX).filter(|r| r.starts_with('/')) else {
@@ -1850,7 +1899,7 @@ shared_files_list shows them)",
                     Ok(_) => return error("this file is too large to share"),
                     Err(_) => return error(&format!("no such file in {OUTBOX}")),
                 };
-                write_into(&own, &relative, |out| {
+                write_into(&own, &relative, revision, |out| {
                     use std::io::Read;
                     let copied = std::io::copy(&mut input.take(limit + 1), out)?;
                     if copied > limit {
@@ -1881,7 +1930,7 @@ shared_files_list shows them)",
                         return error("this file would be too large to share");
                     }
                 }
-                write_into(&own, &relative, |out| {
+                write_into(&own, &relative, revision, |out| {
                     out.write_all(&before)?;
                     out.write_all(content.as_bytes())
                 })
@@ -1889,7 +1938,15 @@ shared_files_list shows them)",
                 return error(&format!("give `from` (a file under {OUTBOX}) or `content`"));
             };
             match written {
-                Ok(()) => {
+                Ok(written) => {
+                    // Appending to, or approving a change to, a received file
+                    // never turns it into this agent's output.
+                    if own_output {
+                        let marker = output_marker(config, &agent.name, &relative);
+                        let _ = std::fs::create_dir_all(marker.parent().unwrap()).and_then(|_| {
+                            crate::profile_files::write_atomic(&marker, written.as_bytes())
+                        });
+                    }
                     shares::mirror_one(config, &agent.name);
                     tracing::info!(target: "bipbridge::sandbox", agent = %agent.name, path = %relative.to_string_lossy(), "shared file written");
                     tool_text(&format!("In your shared folder: {}", relative.to_string_lossy()), false)
@@ -1909,17 +1966,31 @@ shared_files_list shows them)",
 fn write_into(
     own: &beneath::Dir,
     relative: &Path,
+    revision: Option<beneath::Stat>,
     fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
-) -> std::io::Result<()> {
+) -> std::io::Result<String> {
     let (dir_mode, file_mode) = shares::open_modes();
     let (folder, name) = split_last(relative);
-    own.make_dirs(&folder, Some(dir_mode))?.write_file(&name, file_mode, None, fill)
+    let parent = own.make_dirs(&folder, Some(dir_mode))?;
+    let mut written = String::new();
+    parent.publish_file(&name, file_mode, None, revision.is_some(), |out| {
+        fill(out)?;
+        if let Some(expected) = revision {
+            if parent.stat(&name)? != expected { return Err(std::io::Error::other("shared file changed")); }
+        }
+        // Use the descriptor we wrote, never a later occupant of this path.
+        use std::os::unix::fs::MetadataExt;
+        let m = out.metadata()?;
+        written = format!("{}:{}:{}:{}:{}", m.dev(), m.ino(), m.mtime(), m.mtime_nsec(), m.len());
+        Ok(())
+    })?;
+    Ok(written)
 }
 
 const INSTRUCTIONS: &str = "BipAgents files: the files your person sends you are in /fichiers (read-only). Shared \
-folders between agents, where the person set them up: yours at /partage (write there directly, no approval), the \
+folders between agents, where the person set them up: yours at /partage (save with shared_files_write), the \
 ones shared with you at /lecture/<agent> (read-only). shared_files_list, shared_files_get and shared_files_write reach \
-them too; the person approves each shared_files_delete. To give files to one of your \
+them too; the person approves replacing other files and each shared_files_delete. To give files to one of your \
 other agents, put them in /envoi then use send_files_to_agent (bipagents tools). To give a file to your person, \
 save it in /envoi and give it with give_file; a page goes through create_page. To give a file (a PDF your browser \
 downloaded: /telechargements) to one of your services, use send_file_to_service, never its content in a tool. Your \
@@ -1985,8 +2056,19 @@ async fn mcp(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> 
             if name == crate::service_files::TOOL_NAME {
                 return Ok(reply(crate::service_files::call(&config, &agent, &arguments).await));
             }
+            let revision = if name == WRITE { shared_revision(&config, &agent, &arguments) } else { None };
+            if let Some(st) = revision {
+                if let Some(card) = shared_replacement(&config, &agent, &arguments, st) {
+                    if crate::person_ok::ask(&state, &agent, card).await != crate::person_ok::Answer::Once {
+                        return Ok(reply(error("No approval to replace this shared file. Nothing was written.")));
+                    }
+                }
+                if revision != shared_revision(&config, &agent, &arguments) {
+                    return Ok(reply(error("The shared file changed. Nothing was written.")));
+                }
+            }
             let tool = name.clone();
-            let result = match tokio::task::spawn_blocking(move || call(&config, &agent, &name, &arguments)).await {
+            let result = match tokio::task::spawn_blocking(move || call(&config, &agent, &name, &arguments, revision)).await {
                 Ok(result) => result,
                 Err(err) => failed(&tool, err),
             };
@@ -2431,7 +2513,7 @@ mod tests {
 
     fn tool(config: &Config, agent: &AgentConfig, name: &str, arguments: Value) -> (bool, String) {
         let Value::Object(arguments) = arguments else { panic!() };
-        let out = call(config, agent, name, &arguments);
+        let out = call(config, agent, name, &arguments, shared_revision(config, agent, &arguments));
         let text = out["content"][0]["text"].as_str().unwrap_or_default().to_string();
         (out.get("isError").and_then(Value::as_bool).unwrap_or(false), text)
     }

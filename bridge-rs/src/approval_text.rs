@@ -243,6 +243,174 @@ fn deletes(description: &str) -> bool {
     DELETES.is_match(description)
 }
 
+pub(crate) fn deletion_line(name: &str, lang: &str, items: &str) -> String {
+    change_line(name, lang, items, false)
+}
+
+fn change_line(name: &str, lang: &str, items: &str, replace: bool) -> String {
+    let template = match (replace, lang) {
+        (true, "nl") => "{n} wil {x} vervangen",
+        (false, "nl") => "{n} wil {x} verwijderen",
+        (true, _) => pick(lang, "{n} veut remplacer {x}", "{n} wants to replace {x}", "{n} möchte {x} ersetzen", "{n} quiere reemplazar {x}"),
+        (false, _) => pick(lang, "{n} veut supprimer {x}", "{n} wants to delete {x}", "{n} möchte {x} löschen", "{n} quiere borrar {x}"),
+    };
+    visible(&template.replace("{n}", name).replace("{x}", items)).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn day(config: &crate::config::Config, lang: &str, date: std::time::SystemTime) -> String {
+    let when = chrono::DateTime::<chrono::Utc>::from(date).with_timezone(&crate::dates::load(config).zone());
+    when.format(if lang == "fr" { "%d/%m/%Y" } else { "%Y-%m-%d" }).to_string()
+}
+
+fn removal_item(config: &crate::config::Config, lang: &str, file: &str, source: &str,
+                modified: Option<std::time::SystemTime>) -> String {
+    let clean = |s: &str| cut(&visible(s).replace(quote_like, " "), 72);
+    let mut origin = clean(source);
+    if let Some(t) = modified {
+        if !origin.is_empty() { origin.push_str(", "); }
+        let label = if lang == "nl" { "gewijzigd op" } else { pick(lang, "modifié le", "modified on", "geändert am", "modificado el") };
+        origin.push_str(&format!("{label} {}", day(config, lang, t)));
+    }
+    let file = quoted(lang, &clean(file));
+    if origin.is_empty() { file } else { format!("{file} ({origin})") }
+}
+
+pub(crate) fn service_removal(config: &crate::config::Config, name: &str, lang: &str, file: &str, source: &str,
+                              modified: Option<std::time::SystemTime>) -> String {
+    deletion_line(name, lang, &removal_item(config, lang, file, source, modified))
+}
+
+pub(crate) fn service_replacement(config: &crate::config::Config, name: &str, lang: &str, file: &str, source: &str,
+                                  modified: Option<std::time::SystemTime>) -> String {
+    change_line(name, lang, &removal_item(config, lang, file, source, modified), true)
+}
+
+pub(crate) fn event_removal(config: &crate::config::Config, name: &str, lang: &str,
+                            title: &str, calendar: &str, when: &str) -> String {
+    let title = if title.trim().is_empty() {
+        pick(lang, "Événement sans titre", "Untitled event", "Termin ohne Titel", "Evento sin título")
+    } else { title };
+    service_removal(config, name, lang, title, &format!("{calendar}, {when}"), None)
+}
+
+/// Only use the gate's target. In a batch the previous preview may describe
+/// another call. Dates come from the bridge or provider, never the model.
+pub(crate) fn file_removal(
+    config: &crate::config::Config,
+    agent: &crate::config::AgentConfig,
+    name: &str,
+    lang: &str,
+    data: &Map<String, Value>,
+) -> Option<String> {
+    use crate::agent_runtime::{profile, work_files};
+    use std::path::Path;
+    let cwd = if config.hermes.coexist_hermes {
+        profile::coexist_workspace(Path::new(&config.data_dir()), &agent.name)
+    } else { profile::resolve_profile_dir(config, agent).0.join("workspace") };
+    let gate = crate::approval_level::trust_gate(data);
+    let shared = gate.as_ref().is_some_and(|(t, s)| s == crate::sandbox::SERVER_NAME && t == crate::sandbox::DELETE);
+    let command = text(data, "command");
+    use work_files::Operand;
+    let (targets, recursive) = if shared {
+        (vec![Operand::remove(crate::approval_level::gate_arguments(data)?.get("path")?.as_str()?.to_owned())], false)
+    } else if let Some((tool, server)) = gate {
+        let args = crate::approval_level::gate_arguments(data)?;
+        if !crate::approval_level::removes_content(&tool, &args) { return None; }
+        let title = ["path", "file", "name", "title", "page_id", "block_id", "id"].iter()
+            .find_map(|k| args.get(k)?.as_str()).and_then(|s| Path::new(s).file_name()?.to_str())?;
+        return Some(service_removal(config, name, lang, title, &server_name(&server), None));
+    } else if text(data, "pattern_key") == "file_removal" {
+        let request: Value = serde_json::from_str(command).ok()?;
+        let path = request.get("path")?.as_str()?;
+        let replace = request.get("replace").and_then(Value::as_bool).unwrap_or(false);
+        if request.get("tool")?.as_str()? == "skill_manage" {
+            let describe = if replace { service_replacement } else { service_removal };
+            return Some(describe(config, name, lang, path, pick(lang, "compétence", "skill", "Fähigkeit", "habilidad"),
+                request.get("modified").and_then(Value::as_u64).map(|t| std::time::UNIX_EPOCH + std::time::Duration::from_secs(t))));
+        }
+        (vec![if replace { Operand::write(path.to_owned()) } else { Operand::remove(path.to_owned()) }], false)
+    } else if crate::approval_level::classify_hermes(data) == "command" {
+        match work_files::Removal::parse(command) {
+            // The command description already names a literal folder and
+            // explicitly warns that its entire contents will go.
+            Some(op) if op.recursive && op.targets.len() == 1 && op.targets[0].ends_with('/')
+                && work_files::relative(&cwd, &op.targets[0]).is_some() => return None,
+            Some(op) => (op.targets.into_iter().map(Operand::remove).collect(), op.recursive),
+            None if crate::agent_runtime::sandbox_exec::sensitive_action(command) => return None,
+            None => {
+                let volumes = crate::shares::docker_volumes(&profile::resolve_profile_dir(config, agent).0);
+                let space = work_files::FileSpace { config, agent: &agent.name, cwd: &cwd, volumes: &volumes };
+                let mut ops = space.resolve(work_files::file_operands(&cwd, command));
+                // Unknown expansions get the ordinary command card. Never
+                // present shell syntax as a name or a creation as replacement.
+                if ops.iter().any(|op| op.unresolved || op.path.contains(['*', '?', '[', '$', '`'])) { return None; }
+                ops.retain(|op| {
+                    let path = Path::new(&op.path);
+                    if !op.replace { return true; }
+                    if let Some(kind) = space.kind(path) { return kind != crate::beneath::Kind::Dir; }
+                    agent.upload_dir_host.as_deref().is_some_and(|root| {
+                        path.strip_prefix(root).ok().is_some_and(|rel| {
+                            crate::beneath::Dir::open(Path::new(root)).and_then(|d| d.parent_of(rel))
+                                .and_then(|(d, name)| d.stat(&name)).is_ok()
+                        })
+                    })
+                });
+                (ops, false)
+            },
+        }
+    } else { return None; };
+    if targets.is_empty() { return None; }
+    let describe = |raw: &str| -> String {
+        let path = Path::new(raw);
+        let mut file = path.file_name().and_then(|n| n.to_str()).unwrap_or(raw);
+        let stat = |root: &Path, rel: &Path| {
+            crate::beneath::Dir::open(root).ok()?.sub(rel.parent()?).ok()?.stat(rel.file_name()?).ok()
+        };
+        let host_path = work_files::relative(&cwd, raw).map(|p| cwd.join(p));
+        let upload = [agent.upload_dir_host.as_deref(), agent.upload_dir_container.as_deref(), Some("/fichiers")]
+            .into_iter().flatten().filter(|root| !root.is_empty()).find_map(|root| path.strip_prefix(root).ok()
+                .or_else(|| host_path.as_ref()?.strip_prefix(root).ok()));
+        let mut modified = None;
+        let origin = if let Some(rel) = upload.filter(|_| !shared) {
+            let at = agent.upload_dir_host.as_deref().and_then(|root| stat(Path::new(root), rel));
+            if crate::files::STORED_NAME.is_match(file) { file = &file[13..]; }
+            match at {
+                Some(at) => format!("{} {}", pick(lang, "reçu le", "received on", "erhalten am", "recibido el"), day(config, lang, at.modified())),
+                None => pick(lang, "fichier reçu", "received file", "empfangene Datei", "archivo recibido").into(),
+            }
+        } else if shared || path.starts_with("/partage") || path.starts_with("$TMPDIR/partage") {
+            let root = crate::shares::share_dir(config, &agent.name);
+            let rel = if shared { Some(path) } else { path.strip_prefix("/partage").or_else(|_| path.strip_prefix("$TMPDIR/partage")).ok() };
+            modified = rel.and_then(|r| stat(&root, r)).map(|st| st.modified());
+            pick(lang, "dossier partagé", "shared folder", "geteilter Ordner", "carpeta compartida").into()
+        } else {
+            let rel = work_files::relative(&cwd, raw);
+            let at = rel.as_deref().unwrap_or(path);
+            if let Some(meta) = work_files::handed_over(config, &agent.name, &cwd, at).ok().flatten() {
+                let sent = pick(lang, "envoyé le", "sent on", "gesendet am", "enviado el");
+                meta.modified().map(|t| format!("{sent} {}", day(config, lang, t))).unwrap_or_default()
+            } else {
+                modified = rel.as_deref().and_then(|r| stat(&cwd, r)).map(|st| st.modified());
+                if recursive && modified.is_none() {
+                    pick(lang, "contenu inclus", "including contents", "mit Inhalt", "incluido el contenido").into()
+                } else if rel.is_none() && path.is_absolute() {
+                    path.parent().and_then(Path::file_name).and_then(|n| n.to_str()).unwrap_or_default().into()
+                } else { String::new() }
+            }
+        };
+        removal_item(config, lang, file, &origin, modified)
+    };
+    let mut lines = Vec::new();
+    for replace in [false, true] {
+        let group: Vec<_> = targets.iter().filter(|op| op.replace == replace).collect();
+        if group.is_empty() { continue; }
+        let mut items: Vec<_> = group.iter().take(3).map(|op| describe(&op.path)).collect();
+        if group.len() > items.len() { items.push(format!("+{}", group.len() - items.len())); }
+        lines.push(change_line(name, lang, &items.join(", "), replace));
+    }
+    Some(lines.join(" · "))
+}
+
 /// The sentence and detail for an `approval.request` of agent `name`, in `lang` (« fr », « en », « de », « es »);
 /// `last`: the tool Hermes started just before; `place`: where its programs run (a script stays « dans son espace »
 /// only in its own sandbox, audit #14). None: nothing recognised, the apps keep their own reading. Every word the agent,
@@ -754,4 +922,23 @@ mod tests {
         }
     }
 
+}
+
+#[test]
+fn file_cards_name_the_actual_shared_target_even_without_a_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = crate::config::Config::with_key("test-bridge-key");
+    config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+    let agent = crate::config::AgentConfig { name: "vie".into(), ..Default::default() };
+    let folder = crate::shares::share_dir(&config, "vie");
+    std::fs::create_dir_all(folder.join("budget")).unwrap();
+    std::fs::write(folder.join("budget/mars.pdf"), "test").unwrap();
+    let mut gate = crate::approval_level::hermes_gate(crate::sandbox::DELETE, crate::sandbox::SERVER_NAME);
+    let head = gate["command"].as_str().unwrap();
+    gate.insert("command".into(), serde_json::json!(format!("{head}\n\nArguments:\n{{\"path\":\"budget/mars.pdf\"}}")));
+    let said = file_removal(&config, &agent, "Vie", "fr", &gate).unwrap();
+    assert!(said.starts_with("Vie veut supprimer « mars.pdf » (dossier partagé, modifié le "), "{said}");
+    assert!(!said.contains('\n'));
+    assert_eq!(crate::approval_level::classify_hermes(&gate), "files_delete");
+    assert!(crate::approval_level::auto_hermes(&config, "vie", "run", &gate).is_none());
 }

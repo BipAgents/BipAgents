@@ -1061,7 +1061,7 @@ pub async fn media_file(
             };
             let (c, p) = (config.clone(), path.clone());
             let found = tokio::task::spawn_blocking(move || match &agent_cfg {
-                Some(agent) => crate::sent_files::capture(&c, agent, &p),
+                Some(agent) => crate::sent_files::for_media(&c, agent, &p),
                 None => crate::sent_files::find_unique(&c, &p).ok_or_else(|| "no agent named, no single copy".into()),
             })
             .await

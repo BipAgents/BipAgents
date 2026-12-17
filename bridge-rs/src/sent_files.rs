@@ -32,12 +32,13 @@
 //! The bridge copies the file into a store of its own when the run that names it ends (runs.rs) or when the app first
 //! asks for it (`GET /v1/media?path=…&agent=…`): `<data>/sent-files/<agent>/<16 hex of the path>/<name>`, kept as
 //! long as the person's files (files_kept.rs), and serves that copy, so the file stays when the sandbox is reset. A
-//! newer file at the same path replaces the copy. Each path is opened one name at a time without following a link
+//! new delivery to the same path replaces the copy. Reading it never does. Each path is opened one name at a time without following a link
 //! (`agent_files::open_beneath`): a link made in a sandbox never leads to this machine's files.
 //!
 //! No Python counterpart.
 
 use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -60,10 +61,55 @@ pub fn root(config: &Config) -> PathBuf {
 
 /// `<root>/<agent>/<16 hex of the path>/<name>`: where the copy of `path` lives (None for a path with no plain name).
 pub(crate) fn copy_path(config: &Config, agent: &str, path: &str) -> Option<PathBuf> {
+    // Normalize only redundant separators and dots. Keep /root and /workspace
+    // distinct: Hermes can have a different file under each of them.
+    let clean: PathBuf = Path::new(path).components().filter(|c| *c != std::path::Component::CurDir).collect();
+    raw_copy_path(config, agent, clean.to_str()?)
+}
+
+pub(crate) fn raw_copy_path(config: &Config, agent: &str, path: &str) -> Option<PathBuf> {
     let name = path.rsplit('/').next().filter(|n| plain_relative(n).is_some_and(|r| r.components().count() == 1))?;
     let key = hex::encode(Sha256::digest(path.as_bytes()))[..16].to_string();
     plain_relative(agent).filter(|r| r.components().count() == 1)?;
     Some(root(config).join(agent).join(key).join(name))
+}
+
+/// A second key follows renames and aliases. Use the open file's identity
+/// (including birth time where available, to avoid inode reuse), never its contents.
+pub(crate) fn identity_marker(config: &Config, agent: &str, meta: &std::fs::Metadata) -> PathBuf {
+    let birth = meta.created().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let id = format!("{}:{}:{birth}", meta.dev(), meta.ino());
+    root(config).join(agent).join(format!(".{:x}.delivered", Sha256::digest(id)))
+}
+
+fn mark(marker: &Path, when: SystemTime) -> std::io::Result<()> {
+    match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW).open(marker) {
+        Ok(f) => f.set_modified(when),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && marker.symlink_metadata()?.is_file() => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Both age and quota eviction keep the first delivery date. Never evict
+/// the last proof of delivery when the marker cannot be saved.
+pub(crate) fn expire(copy: &Path) -> std::io::Result<()> {
+    mark(&delivery_marker(copy), copy.symlink_metadata()?.modified()?)?;
+    std::fs::remove_file(copy)
+}
+
+fn remember(config: &Config, agent: &str, target: &Path, meta: Option<&std::fs::Metadata>) -> Result<PathBuf, String> {
+    let record = || -> std::io::Result<()> {
+        let when = target.symlink_metadata()?.modified()?;
+        mark(&delivery_marker(target), when)?;
+        if let Some(meta) = meta {
+            mark(&identity_marker(config, agent, meta), when)?;
+        }
+        Ok(())
+    };
+    record().map_err(|e| format!("could not retain delivery time: {e}"))?;
+    Ok(target.to_owned())
 }
 
 /// Why a hidden or secret-looking file is not handed out (`secret_looking`): give_file.rs tells it apart from a file
@@ -336,6 +382,22 @@ enum NotHere {
     Missing(&'static str),
 }
 
+/// A workspace alias may name another public file inside the very same
+/// workspace. Resolve names only, then reopen the real target from the
+/// original descriptor without links. Never follow a link to read bytes.
+pub(crate) fn workspace_file(root: &Path, relative: &Path) -> std::io::Result<std::fs::File> {
+    let dir = crate::beneath::Dir::open_exact(root)?;
+    match dir.open_file(relative) {
+        Ok(file) => Ok(file),
+        Err(original) => {
+            let at = root.join(relative).canonicalize()?;
+            let Ok(real) = at.strip_prefix(root) else { return Err(original) };
+            if secret_looking(real) || real.extension() != relative.extension() { return Err(original); }
+            dir.open_file(real)
+        }
+    }
+}
+
 /// The agent's file behind `path`, opened (the newest when several sandboxes have one; the longest place first).
 fn open_source(config: &Config, agent: &AgentConfig, path: &str, restricted: bool) -> Result<std::fs::File, NotHere> {
     let mut why = NotHere::Missing(NOT_IN_PLACES);
@@ -345,7 +407,13 @@ fn open_source(config: &Config, agent: &AgentConfig, path: &str, restricted: boo
         if secret_looking(&relative) {
             return Err(NotHere::Refused(NEVER_SENT));
         }
-        let newest = folders.iter().filter_map(|folder| open_beneath(folder, &relative).ok()).max_by_key(modified);
+        let newest = folders.iter().filter_map(|folder| {
+            if prefix == "/workspace" && crate::agent_runtime::is_enabled(Some(config), &agent.name) {
+                workspace_file(folder, &relative).ok()
+            } else {
+                open_beneath(folder, &relative).ok()
+            }
+        }).max_by_key(modified);
         match newest {
             Some(file) => return Ok(file),
             None => why = NotHere::Missing("no such file in the agent's places (or a link)"),
@@ -434,17 +502,24 @@ pub(crate) fn open_working(
     Err(why)
 }
 
-/// The copy of the agent's file behind `path`, made or refreshed now: Err(why) when there is none.
+/// Only a delivery (give_file or MEDIA) can replace an existing snapshot.
 pub fn capture(config: &Config, agent: &AgentConfig, path: &str) -> Result<PathBuf, String> {
+    capture_with(config, agent, path, true)
+}
+
+/// An old message may never have been captured. Seed its copy once, without
+/// replacing a concurrent delivery, even if the original has since changed.
+pub fn for_media(config: &Config, agent: &AgentConfig, path: &str) -> Result<PathBuf, String> {
     capture_with(config, agent, path, false)
 }
 
-/// `capture`; `fresh`: at the end of a run, the sandbox is asked again even when a copy exists.
 fn capture_with(config: &Config, agent: &AgentConfig, path: &str, fresh: bool) -> Result<PathBuf, String> {
     if crate::media::content_type_of(path).is_none() {
         return Err("not a type of file the apps open".into());
     }
     let target = copy_path(config, &agent.name, path).ok_or("not a plain path")?;
+    // Backward compatibility for copies made before path normalization.
+    let legacy = raw_copy_path(config, &agent.name, path).filter(|p| *p != target && p.is_file());
     let existing = std::fs::metadata(&target).ok().filter(|m| m.is_file());
     let mut why = "not a plain path";
     let mut source = None;
@@ -459,16 +534,18 @@ fn capture_with(config: &Config, agent: &AgentConfig, path: &str, fresh: bool) -
             Err(NotHere::Missing(reason)) => why = reason,
         }
     }
-    let Some(source) = source else {
-        if existing.is_some() && !fresh {
-            return Ok(target); // the sandbox reset since: the copy stays
+    if !fresh {
+        if let Some(copy) = existing.as_ref().map(|_| &target).or(legacy.as_ref()) {
+            return remember(config, &agent.name, copy, None);
         }
+    }
+    let Some(source) = source else {
         if restricted {
             return Err(WORKSPACE_MISSING.to_string());
         }
         let mut sandbox_why = String::from("not tried");
         for candidate in meant(path) {
-            match from_sandbox(config, agent, &candidate, &target) {
+            match from_sandbox(config, agent, &candidate, &target, fresh) {
                 Ok(container) => {
                     tracing::info!(
                         target: "bipbridge::media",
@@ -477,38 +554,33 @@ fn capture_with(config: &Config, agent: &AgentConfig, path: &str, fresh: bool) -
                         container = %container,
                         "file copied out of the agent's sandbox (podman cp)"
                     );
-                    return Ok(target);
+                    return remember(config, &agent.name, &target, None);
                 }
                 Err(reason) => sandbox_why = reason,
             }
         }
         if existing.is_some() {
-            return Ok(target);
+            return remember(config, &agent.name, &target, None);
         }
         return Err(format!("{why}; its sandbox: {sandbox_why}"));
     };
     let meta = source.metadata().map_err(|e| e.to_string())?;
-    if let Some(copy) = &existing {
-        let copied = copy.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        if copy.len() == meta.len() && meta.modified().unwrap_or(SystemTime::UNIX_EPOCH) <= copied {
-            return Ok(target);
-        }
-    }
     let limit = config.limits.upload_max_bytes;
     if meta.len() > limit {
         return Err(format!("too large ({} bytes, at most {limit})", meta.len()));
     }
-    store(&target, |out| {
+    store(&target, fresh, |out| {
         let copied = std::io::copy(&mut source.take(limit + 1), out)?;
         if copied > limit {
             return Err(std::io::Error::other("too large"));
         }
         Ok(())
-    })
+    })?;
+    remember(config, &agent.name, &target, Some(&meta))
 }
 
 /// `target` written through a temporary file beside it (removed on any error).
-fn store(target: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> Result<PathBuf, String> {
+fn store(target: &Path, fresh: bool, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> Result<PathBuf, String> {
     let folder = target.parent().ok_or("no folder")?;
     std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     let tmp = folder.join(format!(".{}.part", crate::py::token_urlsafe(6)));
@@ -516,7 +588,16 @@ fn store(target: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Resul
         let mut out = std::fs::File::create(&tmp)?;
         write(&mut out)?;
         out.flush()?;
-        std::fs::rename(&tmp, target)
+        if fresh {
+            std::fs::rename(&tmp, target)
+        } else {
+            match std::fs::hard_link(&tmp, target) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && target.symlink_metadata()?.is_file() => (),
+                Err(e) => return Err(e),
+            }
+            std::fs::remove_file(&tmp)
+        }
     })();
     if let Err(exc) = result {
         let _ = std::fs::remove_file(&tmp);
@@ -657,7 +738,7 @@ pub(crate) fn copy_into(podman: &str, container: &str, source: &Path, target: &s
 
 /// The agent's file at `path` in its sandbox, copied to `target` (`podman cp <container>:<path> -`, a tar stream
 /// read here). Ok: the container it came from.
-fn from_sandbox(config: &Config, agent: &AgentConfig, path: &str, target: &Path) -> Result<String, String> {
+fn from_sandbox(config: &Config, agent: &AgentConfig, path: &str, target: &Path, fresh: bool) -> Result<String, String> {
     if path.split('/').any(|p| p == "..") {
         return Err("not a plain path".into());
     }
@@ -676,7 +757,7 @@ fn from_sandbox(config: &Config, agent: &AgentConfig, path: &str, target: &Path)
     for id in containers {
         let mut child = spawn(&[podman.clone(), "cp".into(), format!("{id}:{seen}"), "-".into()])?;
         let Some(stdout) = child.stdout.take() else { continue };
-        let result = store(target, |out| untar_one(stdout, out, limit));
+        let result = store(target, fresh, |out| untar_one(stdout, out, limit));
         let _ = child.kill();
         let _ = child.wait();
         let short: String = id.chars().take(12).collect();
@@ -744,7 +825,7 @@ pub fn capture_reply(config: &Config, agent: &AgentConfig, text: &str) {
         if crate::agent_tools::served_media(config, &path).is_some() {
             continue;
         }
-        match capture_with(config, agent, &path, true) {
+        match capture(config, agent, &path) {
             Ok(_) => {
                 tracing::info!(target: "bipbridge::media", agent = %agent.name, path = %path, "file the agent sent kept")
             }
@@ -757,6 +838,13 @@ pub fn capture_reply(config: &Config, agent: &AgentConfig, text: &str) {
             ),
         }
     }
+}
+
+/// Keep only the path hash and the time when the copy expires. The name
+/// and bytes still go. A later cleanup must not mistake a delivered file
+/// for a private draft. The marker goes with the agent in `forget`.
+pub(crate) fn delivery_marker(copy: &Path) -> PathBuf {
+    copy.parent().expect("a sent copy has a folder").with_extension("delivered")
 }
 
 /// Copies older than `retention_days` removed (by when they were made). Returns how many.
@@ -777,8 +865,10 @@ pub fn purge(config: &Config, retention_days: i64, now: Option<f64>) -> usize {
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map(|d| d.as_secs_f64())
                     .unwrap_or(f64::MAX);
-                if meta.is_file() && mtime < cutoff && std::fs::remove_file(file.path()).is_ok() {
-                    removed += 1;
+                if meta.is_file() && mtime < cutoff {
+                    if expire(&file.path()).is_ok() {
+                        removed += 1;
+                    }
                 }
             }
             let _ = std::fs::remove_dir(key.path()); // only when empty
@@ -814,6 +904,18 @@ mod tests {
     }
 
     #[test]
+    fn a_first_read_cannot_overwrite_a_concurrent_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.txt");
+        store(&path, false, |out| {
+            out.write_all(b"working copy")?;
+            std::fs::write(&path, b"delivered")
+        }).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"delivered");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn copies_from_the_agents_own_places_only() {
         let (dir, config, agent) = setup();
         let outbox = crate::agent_files::external_outbox(&config, "wellness");
@@ -831,10 +933,11 @@ mod tests {
         {
             assert!(capture(&config, &agent, refused).is_err(), "{refused}");
         }
-        // The sandbox reset: the copy stays; a newer file replaces it.
+        // A reset or rewrite leaves the copy alone until a new delivery.
         std::fs::remove_file(outbox.join("courses.xlsx")).unwrap();
-        assert_eq!(std::fs::read(capture(&config, &agent, "/envoi/courses.xlsx").unwrap()).unwrap(), b"PK-xlsx");
+        assert_eq!(std::fs::read(for_media(&config, &agent, "/envoi/courses.xlsx").unwrap()).unwrap(), b"PK-xlsx");
         std::fs::write(outbox.join("courses.xlsx"), b"PK-xlsx-2").unwrap();
+        assert_eq!(std::fs::read(for_media(&config, &agent, "/envoi/courses.xlsx").unwrap()).unwrap(), b"PK-xlsx");
         assert_eq!(std::fs::read(capture(&config, &agent, "/envoi/courses.xlsx").unwrap()).unwrap(), b"PK-xlsx-2");
         // Another agent never gets it; an app naming no agent does while only one agent has that path.
         let other = AgentConfig { name: "vie".into(), shares: "external".into(), ..AgentConfig::default() };
