@@ -590,9 +590,8 @@ def test_choice4_an_unasked_plans_pills_count_in_the_day(bridges, fakes):
     assert not_done(third) and "already made 2" in text_of(third), text_of(third)
 
 
-def test_a_routines_turn_still_ends_with_an_offer(bridges, fakes):
-    """Review of tasks-one-conversation (10/12): only a background TASK's run proposes nothing on its own; a routine's
-    turn (a long one too, `background` for the hub) may still end with an offer."""
+def test_a_routines_run_never_proposes_a_card(bridges, fakes):
+    """Even a different offer needs the person's own turn."""
     bridge = place(bridges, fakes)
     fakes.hermes.rounds = 10_000
     # its run followed by the hub while it goes on (a long turn: `background` for the hub)
@@ -609,7 +608,7 @@ def test_a_routines_turn_still_ends_with_an_offer(bridges, fakes):
     time.sleep(0.5)
     try:
         said = call(bridge, "offer_act", luggage(), token=TOKEN, session=run["session_id"])
-        assert done(said) and "background task proposes nothing" not in text_of(said), text_of(said)
-        assert offer_cards(bridge)
+        assert not_done(said), text_of(said)
+        assert not offer_cards(bridge)
     finally:
         gate.set()

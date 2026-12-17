@@ -534,7 +534,7 @@ mod tests {
     /// A pass's input as `offer_ideas::input` writes it.
     fn pass_input(lang: &str, turns: &[&str], events: &[&str], dates: &[&str]) -> String {
         let can_use = vec!["{\"tool\": \"web_search\"} web search".to_string(), "{\"tool\": \"weather\"} the weather".to_string()];
-        let conversations = vec![("s1".to_string(), turns.iter().map(|t| (t.to_string(), String::new())).collect::<Vec<_>>())];
+        let conversations = vec![("s1".to_string(), turns.iter().map(|t| t.to_string()).collect::<Vec<_>>())];
         let events: Vec<String> = events.iter().map(|e| e.to_string()).collect();
         let dates: Vec<String> = dates.iter().map(|d| d.to_string()).collect();
         super::super::input("Sunday 2026-12-06 03:10 (Europe/Paris)", lang, &can_use, None, &conversations, &events, &dates, 3500)
@@ -643,7 +643,7 @@ mod tests {
         // the year's end: « samedi 2 janvier » from the 30th of December
         let end = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
         let brunch = |turns: &[&str], events: &[&str]| {
-            let conversations = vec![("s1".to_string(), turns.iter().map(|t| (t.to_string(), String::new())).collect::<Vec<_>>())];
+            let conversations = vec![("s1".to_string(), turns.iter().map(|t| t.to_string()).collect::<Vec<_>>())];
             let events: Vec<String> = events.iter().map(|e| e.to_string()).collect();
             super::super::input("Wednesday 2026-12-30 09:00 (Europe/Paris)", "fr", &[], None, &conversations, &events, &[], 3500)
         };

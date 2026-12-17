@@ -149,6 +149,24 @@ fn what_the_agent_writes_is_checked_before_any_card() {
 }
 
 #[test]
+fn an_existing_habit_leaves_the_other_time_in_the_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(dir.path());
+    let case = example("water");
+    let now = at(case["now"].as_str().unwrap());
+    let mut plan = draft(&args(&case["arguments"]), "vie", PARIS, PARIS, now).unwrap().plan;
+    for clock in ["weekdays at 10:30", "weekdays at 15:00"] {
+        crate::routines::create(&config, "coach", "Hydration", clock, &plan.moments[0].say, None,
+            crate::routines::Maker::Person { muted: false }).unwrap();
+        let kept = offers::existing::remaining(&config, &mut plan, now);
+        assert_eq!(kept, clock.ends_with("10:30"));
+        if kept {
+            assert_eq!(plan.repeat.as_ref().unwrap().times, ["15:00"]);
+        }
+    }
+}
+
+#[test]
 fn a_habit_runs_vers_its_times_and_stops_after_its_weeks() {
     let case = example("water");
     let now = at(case["now"].as_str().unwrap());

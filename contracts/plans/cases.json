@@ -42,7 +42,7 @@
   ]
  },
  "caps": {
-  "about": "Help without bothering (D2 A, §3.2). « Asked »: made in a turn of the person's own conversation with no relative's or other household's turn going on (agent_tools.rs `persons_own_call`, the same as « Initiative »'s off switch: runs.rs `persons_own_turn`, shared_pages.rs `who`); anything else (a routine's, a watcher's, a trigger's, a task's turn, another agent's ask by « message_agent », no turn at all) is « unasked ». The day is the person's (their zone).",
+  "about": "Help without bothering (D2 A, §3.2). « Asked »: made in a turn of the person's own conversation with no relative's or other household's turn going on (agent_tools.rs `persons_own_call`, the same as « Initiative »'s off switch: runs.rs `persons_own_turn`, shared_pages.rs `who`); work turns and agent-to-agent turns cannot propose. Standalone calls outside a tracked turn keep the unasked limits. The day is the person's (their zone).",
   "per_reply": 1,
   "unasked_per_agent_per_day": 2,
   "unasked_per_place_per_day": 4,
@@ -70,7 +70,7 @@
  ],
  "after": {
   "routines": "Each moment is a routine `once` in « Ce que tes agents font tout seuls » (an app 1.0 lists it as any « Une seule fois »), its job view with `plan` (the plan's id), `say` (the words it delivers) and `urgent`. `GET /v1/autonomous?plan=<id>` lists only that plan's: its moments and its e-mail watch (a `trigger` item).",
-  "moment": "At its time the bridge delivers `say` (+ `link`) as written: one Boîte message where the card showed for the person (card_place.rs `report`: their conversation; never a hidden one, a routine's run or another agent's ask, review 1, B1: the main conversation then), pushed as a `boite` (urgent: the `urgent` variant of contracts/notifications/types/boite.json, background_turn.rs `deliver_urgent`), no turn of the model, even with the month's credit used. The « a bougé / annulé » lines and those of « Prévoir » land there too.",
+  "moment": "At its time the bridge delivers `say` (+ `link`) as written: one Boîte message where the card showed for the person (card_place.rs `report`: their conversation; never a hidden one, even for an older card: the main conversation then), pushed as a `boite` (urgent: the `urgent` variant of contracts/notifications/types/boite.json, background_turn.rs `deliver_urgent`), no turn of the model, even with the month's credit used. The « a bougé / annulé » lines and those of « Prévoir » land there too.",
   "moved": "The phone's calendar copy shows the event at another time: every moment moves by the same delta, one Boîte line texts.<lang>.moved, no model.",
   "cancelled": "The event is gone from a copy that covers its day: the plan, its routines and its trigger go, one Boîte line texts.<lang>.cancelled, no model.",
   "end": "One day after its last moment (a habit: after its last run), the plan, its routines and its trigger go without a word.",

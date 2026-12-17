@@ -26,8 +26,8 @@
 //! - **Only from an agent that may propose** (agent_proactive.rs `proposes`): « Initiative » not off
 //!   (contracts/proactive), the person's own agent (never one other people talk to); its « Routines » on.
 //! - **The caps** (D2 A): one plan per reply in the person's own turn (agent_tools.rs `persons_own_call`, as
-//!   « Initiative »'s off switch); unasked (a routine's, a watcher's, a trigger's, a task's turn, another agent's ask,
-//!   a relative's turn, or none) one card waiting per agent, 2 a day per agent, 4 a day for the place. Its card shows
+//!   « Initiative »'s off switch). Work turns cannot propose. For unasked cards the limits remain one waiting
+//!   per agent, 2 a day per agent, 4 a day for the place. Its card shows
 //!   where the person sees it (card_place.rs `report`: a hidden conversation's card in the main one), and so do its
 //!   moments and lines (B1). « Non merci » forgets the plan and keeps its title's print 14 days: the same plan is
 //!   refused.
@@ -1016,14 +1016,7 @@ pub fn draft(arguments: &Dict, agent: &str, person: Tz, routines: Tz, now: f64) 
         (true, Some(r)) => {
             let r = read_repeat(r, moments[0].at, routines, now).map_err(|e| format!("{e} ({REPEAT_EXAMPLE})"))?;
             // its moment: its first run (the card says its rhythm)
-            let after = first_midnight(&r, routines).max(now) - 1.0;
-            moments[0].at = habit_schedules(&r, 0)
-                .into_iter()
-                .filter_map(|(expr, _)| crate::routines::next_after(&crate::routines::Schedule::Cron { expr }, after, routines))
-                .fold(f64::INFINITY, f64::min);
-            if !moments[0].at.is_finite() {
-                moments[0].at = first_midnight(&r, routines);
-            }
+            moments[0].at = first_habit_run(&r, routines, now);
             Some(r)
         }
         (true, None) => return Err(format!("repeat: a habit needs its rhythm ({REPEAT_EXAMPLE})")),
@@ -1257,6 +1250,15 @@ pub fn habit_schedules(r: &Repeat, shift: i64) -> Vec<(String, u32)> {
 pub fn approx_shift(id: &str) -> i64 {
     let digest = Sha256::digest(id.as_bytes());
     i64::from(digest[0]) % 21 - 10
+}
+
+fn first_habit_run(r: &Repeat, routines: Tz, now: f64) -> f64 {
+    let after = first_midnight(r, routines).max(now) - 1.0;
+    habit_schedules(r, 0)
+        .into_iter()
+        .filter_map(|(expr, _)| crate::routines::next_after(&crate::routines::Schedule::Cron { expr }, after, routines))
+        .min_by(f64::total_cmp)
+        .unwrap_or_else(|| first_midnight(r, routines))
 }
 
 /// The first midnight of a habit (its first day, on the routines' clock).
@@ -1714,6 +1716,9 @@ pub async fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict, asked
     if let Err(why) = resolve_routes(state, &config, &mut draft, lang) {
         return refusal(&format!("Not done: {why}. Nothing was made."));
     }
+    if !offers::existing::remaining(&config, &mut draft.plan, now) {
+        return refusal("Not done: no new reminders to offer. Check what is already scheduled.");
+    }
     // its offers (plans/offers.rs): only the kinds offer_act lists for this agent; a wrong one refuses the plan
     let kinds = offers::kinds_for(&config, agent);
     let specs = arguments.get("offers").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -1728,6 +1733,7 @@ pub async fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict, asked
             return refusal(&format!("Not done: moment {}: offer: {why} Nothing was made.", i + 1));
         }
     }
+    pills.retain(|p| !offers::already_has(&config, p, now));
     if let Err(why) = offers::make_pills(state, agent, &mut pills, asked, run, person, now) {
         return refusal(&format!("{why} Nothing was made."));
     }
@@ -1855,7 +1861,7 @@ pub async fn approve(state: &AppState, agent: &AgentConfig, id: &str, choice: &s
     let place = crate::card_place::of(&config, &format!("{RUN_PREFIX}{id}")).unwrap_or_default();
     let waiting = get(&config, id).filter(|p| p.agent == agent.name && p.state == WAITING);
     // where the card showed for the person (card_place.rs `report`): the conversation they asked in; none, the main
-    // one, for a card nobody asked for (a routine's run, another agent's ask in their pair's hidden conversation):
+    // one, for a card nobody asked for (including older cards made in a hidden conversation):
     // its moments and lines never go to a hidden conversation (review 1, B1)
     let asked = waiting.as_ref().is_some_and(|p| p.asked);
     let origin = if asked { place.report.unwrap_or_default() } else { String::new() };

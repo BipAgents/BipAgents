@@ -2513,15 +2513,32 @@ async fn mcp_call(
         }
         return Ok(answer(refused));
     }
-    // a background task proposes nothing on its own (a plan, an offer's card): during a purchase the payment is the
-    // person's one card (owner 09/12; lab journey 10/12: a task's « rappel pour le concert ? » beside the payment);
-    // its report may suggest it, the conversation's agent proposes it
-    // (a task's run only: the hub's `background` is every long turn's — a routine's, a trigger's, a watcher's, after a
-    // call — which end with an offer: plans/offers.rs; review of 10/12)
-    if crate::agent_proactive::PROPOSING_TOOLS.contains(&name.as_str())
-        && crate::jobs::task_of_call(&state.config(), &agent.name, turn_run.as_deref()).is_some()
-    {
-        return Ok(answer(tool_text(TASK_PROPOSES_NOTHING, false)));
+    // Both forms of offer_act, and plan_propose (including its pills). The hub marks
+    // scheduled work unattended even when the report goes to the person's own chat.
+    if crate::agent_proactive::PROPOSING_TOOLS.contains(&name.as_str()) {
+        let config = state.config();
+        if crate::jobs::task_of_call(&config, &agent.name, turn_run.as_deref()).is_some() {
+            return Ok(answer(tool_text(TASK_PROPOSES_NOTHING, false)));
+        }
+        let work = match turn_run.as_deref() {
+            Some(run) => !persons_own_call(&state, &agent.name, &name, Some(run))
+                && !(name == crate::plans::TOOL_NAME && crate::plans::offers::from_offer(&agent.name, run)
+                    && crate::plans::sources::granted(&config, &agent.name, py::time_time())),
+            None => {
+                // Older standalone MCP calls have no run. Never guess between live runs,
+                // or accept a work session after its subscription has disappeared.
+                let session = crate::runs::CALL_SESSION.try_with(Clone::clone).ok().flatten();
+                match session {
+                    Some(id) => crate::jobs::caller_session(Some(&state.hub), &config, &agent.name, None).is_none()
+                        || crate::triggers::outside_session(&config, &agent.name, &id)
+                        || crate::threads::threads_of(&state).thread_of(&agent, &id).await.is_some_and(|t| t.hidden || t.kind == "routine"),
+                    None => state.hub.agent_running(&agent.name),
+                }
+            }
+        };
+        if work {
+            return Ok(answer(tool_text("Not done: only propose in your person's own conversation turn. Finish the work without an offer.", false)));
+        }
     }
     let wrote = move |agent: &str, name: &str, arguments: &Dict, result: &mut Dict| {
         if !result.get("isError").map(py::truthy).unwrap_or(false) {
@@ -2767,15 +2784,14 @@ async fn mcp_call(
     if name == crate::plans::TOOL_NAME {
         // ONE card for the whole plan (plans.rs), in this turn's conversation and pushed; nothing to tell the agent
         // when it is answered (`taken`): « Prévoir » runs no model. Asked only in its person's own words
-        // (`persons_own_call`, as « Initiative »'s off switch): another agent's ask, a relative's turn… are unasked
+        // (`persons_own_call`, as « Initiative »'s off switch).
         let asked = persons_own_call(&state, &agent.name, &name, turn_run.as_deref());
         let cards_before = crate::card_place::waiting(&state, &agent.name);
         let called = crate::plans::call(&state, &agent, &arguments, asked, turn_run.as_deref()).await;
         let mut result = called.result;
         if let Some((line, id)) = called.card {
             let run_id = format!("{}{id}", crate::plans::RUN_PREFIX);
-            // asked: in the person's conversation; unasked, the main one (review 1, B1: a routine's run, another
-            // agent's ask in their pair's hidden conversation, which card_place.rs doesn't know as hidden)
+            // Asked in the person's conversation, otherwise in the main one.
             let shown_in = if asked { turn_run.as_deref() } else { None };
             crate::card_place::place_new(&state, &agent, &cards_before, shown_in).await;
             crate::card_place::taken(&state.config(), &run_id);

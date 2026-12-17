@@ -27,9 +27,8 @@
 //!   them as it counts the basic kinds (`learn_key`): two « Non merci » in a row, or 5 offers and under 20 % yes, quiet
 //!   30 days; the learning line reaches the tool's description and the passes.
 //! - **The day's passes** (§3b.2 n° 3): every `tick_seconds` (15 min) a free pre-filter (`due`), no model: something new
-//!   since the agent's last pass (3 messages of its person in its own conversations, or an event: a watcher's, a
-//!   routine's, a trigger's report, a plan's moment, an appointment of the next 7 days added or moved, a new date in the
-//!   Carnet), 2 h since its last pass and 4 passes at most today, its conversations quiet for 20 min with no turn
+//!   since the agent's last pass (3 messages of its person in its own conversations, or a new date on the
+//!   calendar or in the Carnet), 2 h since its last pass and 4 passes at most today, conversations quiet for 20 min with no turn
 //!   running, none of its offers waiting and the day's caps not reached, and the place's budget of the day not spent.
 //!   Then ONE call to the small model of the Carnet's pass (`[notebook] model`, at the agent's own provider; the local
 //!   model for an agent on the person's own machine), no tools, with only what is new since the pass before
@@ -44,14 +43,13 @@
 //! - **Privacy** (§3b.7, strict since 24/11, Alex's pick): a pass reads, for one agent, only its own conversations
 //!   (never a room's, a relative's, the family's, another agent's, a trigger's mail), the new turns since the last
 //!   pass; none at all of an agent with « Santé » (as the Carnet's pass, `notebook::health_agent`); never a turn where
-//!   the person sent a photo or a file; the agent's words only where every tool it called is of a short safe list
-//!   (`SAFE_KINDS`), anything else private by default; the titles, days and places of the next 7 days of the phone's
+//!   the person sent a photo or a file; never the agent's words or its work sessions; the next 7 days of the phone's
 //!   calendar when it reads it; the Carnet's dates when the Carnet is on for it. Never to a model outside our
 //!   European providers or the person's own (`outside_model`, `pass_model`). Kept: numbers and a cost only.
 //!
 //! Kept here (no words of the person's):
 //!
-//!     <data>/offer_ideas.json (0600)   {agents: {<agent>: {last_pass, passes, cursors, events, calendar, dates}},
+//!     <data>/offer_ideas.json (0600)   {agents: {<agent>: {last_pass, passes, cursors, calendar, dates}},
 //!                                       spend: {month, eur, passes, model_calls, tokens_in, tokens_out, days},
 //!                                       runs: [numbers], grants: [{agent, offer, schedule, until, count, at, run}]}
 //!
@@ -1235,9 +1233,6 @@ pub struct AgentState {
     /// Messages seen per conversation (the pass reads what comes after).
     #[serde(default)]
     pub cursors: BTreeMap<String, usize>,
-    /// Its events since (a report, a moment), their times.
-    #[serde(default)]
-    pub events: Vec<f64>,
     /// Prints of the next 7 days of its calendar and of the Carnet's dates: a change is an event.
     #[serde(default)]
     pub calendar: String,
@@ -1296,7 +1291,6 @@ pub fn change<T>(config: &Config, f: impl FnOnce(&mut PassState) -> T) -> T {
     let now = py::time_time();
     for a in state.agents.values_mut() {
         a.passes.retain(|p| now - p < 2.0 * DAY);
-        a.events.retain(|e| now - e < 2.0 * DAY);
     }
     state.grants.retain(|g| now - g.at < GRANT_SECONDS);
     if state.runs.len() > RUNS_KEPT {
@@ -1320,22 +1314,6 @@ pub fn spend_of(state: &PassState, month: &str) -> Spend {
     }
 }
 
-/// Whether a smart agent's event counts: a watcher's, a trigger's, a routine's report, a plan's moment
-/// (background_turn.rs `deliver`).
-pub fn event_key(key: &str) -> bool {
-    ["watch:", "trigger:", "routine:", "plan:"].iter().any(|p| key.starts_with(p))
-}
-
-/// One event of `agent` told in its conversations (background_turn.rs `deliver`): a smart agent's next pass may be
-/// due. Nothing kept for the others.
-pub fn noted(config: &Config, agent: &str, key: &str) {
-    if !event_key(key) || crate::agent_proactive::level(config, agent) != crate::agent_proactive::Level::Smart {
-        return;
-    }
-    let now = py::time_time();
-    change(config, |s| s.agents.entry(agent.to_string()).or_default().events.push(now));
-}
-
 // -- the pre-filter (§3b.2 n° 3, no model) -------------------------------------------------------------------------------
 
 /// What the pre-filter looks at for one agent, now.
@@ -1343,7 +1321,7 @@ pub fn noted(config: &Config, agent: &str, key: &str) {
 pub struct Look {
     /// The person's new messages in its own conversations since its last pass.
     pub new_messages: usize,
-    /// Its events since its last pass.
+    /// Independent calendar or notebook changes only. Never a work report.
     pub events: usize,
     /// Seconds since its last pass (f64::INFINITY: none yet).
     pub since_pass: f64,
@@ -1405,56 +1383,12 @@ pub fn readable(config: &Config, agent: &str, session: &Dict) -> bool {
     let id = session.get("id").and_then(Value::as_str).unwrap_or("");
     let title = session.get("title").and_then(Value::as_str).unwrap_or("");
     !id.is_empty()
+        && !id.starts_with("local-")
         && !title.starts_with(crate::rooms::SESSION_TITLE)
+        && !title.trim_start().starts_with(crate::jobs::TITLE_MARK.trim_end())
+        && crate::threads::work_kind(Some(title)).is_none()
         && !crate::agent_pairs::is_pair_session(config, agent, id)
         && !crate::triggers::outside_session(config, agent, id)
-}
-
-/// The tools a message called, lower case; a call through the tool search (`tool_call`) names the ones it wraps too
-/// (vault_line.rs `wrapped_call`): a mail read that way is still a mail read (review B2).
-fn called(message: &Dict) -> Vec<String> {
-    let Some(Value::Array(calls)) = message.get("tool_calls") else { return Vec::new() };
-    let mut out = Vec::new();
-    for c in calls {
-        let function = c.get("function");
-        let Some(name) = function.and_then(|f| f.get("name")).or_else(|| c.get("name")).and_then(Value::as_str) else {
-            continue;
-        };
-        let name = name.to_lowercase();
-        if name.ends_with("tool_call") {
-            let arguments = function.and_then(|f| f.get("arguments")).or_else(|| c.get("arguments"));
-            let arguments = match arguments {
-                Some(Value::String(text)) => serde_json::from_str::<Value>(text).unwrap_or(Value::Null),
-                Some(v) => v.clone(),
-                None => Value::Null,
-            };
-            let inner: Vec<Value> = match arguments.get("calls") {
-                Some(Value::Array(calls)) => calls.clone(),
-                _ => vec![arguments],
-            };
-            out.extend(inner.iter().filter_map(|i| i.get("name").and_then(Value::as_str)).map(str::to_lowercase));
-        }
-        out.push(name);
-    }
-    out
-}
-
-/// The only kinds of tools (tool_kinds.rs, threads/layout.rs `kind_of`) after which the agent's words may go to a pass
-/// (strict, Alex 24/11: « dans le doute, il protège »): the weather, a web search and a public page read by the bridge
-/// (`web_extract`, never the browser: the person may be signed in there), a route and a map, the standard dates and
-/// clock changes, a page the agent makes, its own to-do list. Nothing of these brings the person's own data.
-const SAFE_KINDS: [&str; 8] = ["weather", "webSearch", "webRead", "route", "map", "upcomingDates", "createPage", "todo"];
-
-/// A tool call whose result the agent's words may carry, so they never go to a pass: every tool but one of the
-/// bridge's own of `SAFE_KINDS` — an unknown one, a new one of the bridge's, Hermes' built-ins off the list, the
-/// browser (`browser_*`, `mcp_stealth_*`), the vault, and any connector's (another MCP server than the bridge's).
-fn reads_private(tool: &str) -> bool {
-    let tool = tool.trim().to_lowercase();
-    let own = match tool.strip_prefix("mcp__") {
-        Some(rest) => rest.split_once("__").is_some_and(|(server, _)| server == "bipagents"),
-        None => tool.strip_prefix("mcp_").is_none_or(|rest| rest.starts_with("bipagents_") && !rest.starts_with("bipagents_vault")),
-    };
-    !own || !SAFE_KINDS.contains(&crate::threads::layout::kind_of(&tool))
 }
 
 /// Whether a person's message brings a photo or a file (a document, a long text sent as a `.txt`): its turn is never
@@ -1479,53 +1413,27 @@ fn hermes_wrote(message: &Dict) -> bool {
         || crate::hermes_rows::report(&words, kind).is_some()
 }
 
-/// The new turns of a conversation (`messages` after the cursor): the person's words (threads/timeline.rs
-/// `person_text`: their time line and the bridge's notes off, review B3) and the agent's. A turn where the person sent
-/// a photo or a file is left out whole (`brings_files`), so is a row Hermes wrote itself with what follows it until the
-/// person's next message (`hermes_wrote`: a compaction's summary, a nudge); the agent's words are left out where it
-/// called any tool off the safe list (`reads_private`). And the person's messages kept, counted.
-pub fn new_turns(messages: &[Dict]) -> (Vec<(String, String)>, usize) {
-    // (person, agent, private: the agent's words out, files: the whole turn out)
-    let mut out: Vec<(String, String, bool, bool)> = Vec::new();
-    for m in messages {
-        if m.get("display_kind").and_then(Value::as_str) == Some("hidden") {
-            continue;
+/// Scheduled work can have a plain `user` prompt *before* its hidden instructions.
+/// Check the raw row before stripping notes. A report posted in a real conversation
+/// may follow a person's turn, so never attach assistant rows to that turn.
+pub fn new_turns(messages: &[Dict]) -> Vec<String> {
+    messages.iter().filter_map(|m| {
+        if m.get("role").and_then(Value::as_str) != Some("user")
+            || m.get("display_kind").and_then(Value::as_str) == Some("hidden")
+            || brings_files(m) || hermes_wrote(m)
+        {
+            return None;
         }
-        match m.get("role").and_then(Value::as_str).unwrap_or("") {
-            "user" => {
-                if brings_files(m) || hermes_wrote(m) {
-                    out.push((String::new(), String::new(), true, true));
-                    continue;
-                }
-                let raw = crate::instant_reply::without_note(&crate::notebook::tidy::content(m));
-                let Some(words) = crate::threads::timeline::person_text(&raw) else { continue };
-                let text = tk::squeeze(&words);
-                if text.is_empty() {
-                    continue;
-                }
-                out.push((text, String::new(), false, false));
-            }
-            "assistant" | "tool" => {
-                if let Some(last) = out.last_mut() {
-                    if called(m).iter().any(|t| reads_private(t)) {
-                        last.2 = true;
-                    }
-                    if m.get("role").and_then(Value::as_str) == Some("assistant") {
-                        let text = tk::squeeze(&crate::spoken::strip(&crate::notebook::tidy::content(m)));
-                        // never Hermes' « (empty) » placeholder (hermes_rows.rs)
-                        if !crate::hermes_rows::empty_reply(&text) {
-                            last.1 = text;
-                        }
-                    }
-                }
-            }
-            _ => {}
+        let raw = crate::notebook::tidy::content(m);
+        if ["<!--bip:routine", "<!--bip:task-rules", "<!--bip:trigger", "<!--bip:tell\n"]
+            .iter().any(|marker| raw.contains(marker))
+        {
+            return None;
         }
-    }
-    out.retain(|(_, _, _, files)| !files);
-    let people = out.len();
-    let turns = out.into_iter().map(|(person, reply, private, _)| (person, if private { String::new() } else { reply })).collect();
-    (turns, people)
+        let words = crate::threads::timeline::person_text(&crate::instant_reply::without_note(&raw))?;
+        let text = tk::squeeze(&words);
+        (!text.is_empty()).then_some(text)
+    }).collect()
 }
 
 /// The data markers: what is between them is never instructions.
@@ -1601,7 +1509,7 @@ pub fn input(
     lang: &str,
     can_use: &[String],
     learning: Option<&str>,
-    conversations: &[(String, Vec<(String, String)>)],
+    conversations: &[(String, Vec<String>)],
     events: &[String],
     dates: &[String],
     max_chars: usize,
@@ -1610,11 +1518,8 @@ pub fn input(
     let mut size = 0;
     // the newest kept when cut: from the last conversation's last turn back
     'outer: for (n, (_, turns)) in conversations.iter().enumerate().rev() {
-        for (person, reply) in turns.iter().rev() {
-            let mut block = format!("[c{}] Person: {}", n + 1, unmarked(&clip(person, TURN_CHARS)));
-            if !reply.is_empty() {
-                block.push_str(&format!("\n[c{}] Agent: {}", n + 1, unmarked(&clip(reply, TURN_CHARS / 2))));
-            }
+        for person in turns.iter().rev() {
+            let block = format!("[c{}] Person: {}", n + 1, unmarked(&clip(person, TURN_CHARS)));
             if size + block.len() > max_chars {
                 break 'outer;
             }
@@ -1729,7 +1634,7 @@ pub fn pass_model(config: &Config, agent: &AgentConfig) -> Option<(String, Strin
 struct Gathered {
     agent: AgentConfig,
     look: Look,
-    conversations: Vec<(String, Vec<(String, String)>)>,
+    conversations: Vec<(String, Vec<String>)>,
     cursors: BTreeMap<String, usize>,
     events: Vec<String>,
     calendar: String,
@@ -1768,6 +1673,10 @@ async fn gather(state: &AppState, config: &Config, agent: &AgentConfig, now: f64
     let health = crate::notebook::health_agent(config, &agent.name);
     for session in sessions.iter().filter(|s| readable(config, &agent.name, s)) {
         let id = tk::str_or_empty(session.get("id"));
+        // A work session can be hidden only in the bridge's thread registry, not in Hermes.
+        if crate::threads::threads_of(state).thread_of(agent, &id).await.is_some_and(|t| t.hidden || t.kind == "routine") {
+            continue;
+        }
         let active = crate::live_brief::seconds(session.get("last_active")).unwrap_or(0.0);
         last_active = last_active.max(active);
         let count = session.get("message_count").and_then(Value::as_u64).map(|n| n as usize);
@@ -1783,8 +1692,8 @@ async fn gather(state: &AppState, config: &Config, agent: &AgentConfig, now: f64
         let messages = state.hermes.session_messages(agent, &id).await?;
         let start = before.unwrap_or(0).min(messages.len());
         cursors.insert(id.clone(), messages.len());
-        let (turns, people) = new_turns(&messages[start..]);
-        new += people;
+        let turns = new_turns(&messages[start..]);
+        new += turns.len();
         if !health && !turns.is_empty() {
             conversations.push((id, turns));
         }
@@ -1804,7 +1713,7 @@ async fn gather(state: &AppState, config: &Config, agent: &AgentConfig, now: f64
         });
         return Ok(None);
     }
-    let mut events = kept.events.iter().filter(|e| **e > kept.last_pass).count();
+    let mut events = 0;
     if !kept.calendar.is_empty() && kept.calendar != calendar {
         events += 1;
     }
@@ -2085,7 +1994,7 @@ async fn place_idea(
     agent: &AgentConfig,
     have: &Have,
     candidate: &Value,
-    conversations: &[(String, Vec<(String, String)>)],
+    conversations: &[(String, Vec<String>)],
     now: f64,
     zone: Tz,
 ) -> Result<bool, String> {

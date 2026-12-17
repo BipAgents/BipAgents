@@ -537,6 +537,31 @@ pub fn cron_matches(expr: &str, at: &NaiveDateTime) -> Option<bool> {
     Some(minute && hour && month && days)
 }
 
+/// Whether two recurring clocks share a day and a time within an hour. Use the
+/// scheduler's field semantics (lists, ranges, weekdays, Sunday 0/7). Compare
+/// dates separately so a sparse clock never costs a year's worth of minutes.
+pub(crate) fn cron_overlap(a: &str, b: &str, from: chrono::NaiveDate, through: chrono::NaiveDate) -> bool {
+    let clock = |expr: &str| {
+        let f: Vec<_> = expr.split_whitespace().collect();
+        if f.len() != 5 {
+            return None;
+        }
+        let minutes: Vec<_> = (0..60).filter(|m| in_field(f[0], *m, 0, 59, &[]) == Some(true)).collect();
+        let times = (0..24).filter(|h| in_field(f[1], *h, 0, 23, &[]) == Some(true))
+            .flat_map(|h| minutes.iter().map(move |m| h * 60 + m)).collect::<Vec<_>>();
+        Some((times, format!("0 0 {}", f[2..].join(" "))))
+    };
+    let (Some((left, days)), Some((right, other))) = (clock(a), clock(b)) else { return false };
+    let close = left.iter().any(|m| {
+        let i = right.partition_point(|n| n + 60 < *m);
+        right.get(i).is_some_and(|n| *n <= m + 60)
+    });
+    close && from.iter_days().take(366).take_while(|d| *d <= through).any(|d| {
+        let midnight = d.and_time(chrono::NaiveTime::MIN);
+        cron_matches(&days, &midnight) == Some(true) && cron_matches(&other, &midnight) == Some(true)
+    })
+}
+
 /// Routine `r`'s next run strictly after `after`: its schedule's, shifted « vers » (`approx`: task_frame.rs) for a
 /// schedule at a time of day.
 pub fn next_run_of(r: &Routine, after: f64, zone: Tz) -> Option<f64> {
