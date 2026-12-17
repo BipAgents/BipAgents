@@ -310,7 +310,8 @@ fn dates_lists_each_date_not_its_page() {
     assert!(recent.len() > 20, "no limit of 20 any more: {}", recent.len());
     // never a task, a page, a file, an archived note, a mark read as a day
     assert!(recent.iter().all(|i| i["kind"] == "line" || i["kind"] == "record"), "{recent:?}");
-    assert!(!lines.iter().any(|l| l.contains("8/10") || l.starts_with("Départ le")), "{lines:?}");
+    // the film's mark by its own words: a date 70 days back can read « 08/10/2026 », which holds « 8/10 » (17/12)
+    assert!(!lines.iter().any(|l| l.starts_with("Note du film") || l.starts_with("Départ le")), "{lines:?}");
     assert!(recent.iter().all(|i| i["archived"] == false && i["title"] != "Payer la cantine"));
     // to come the soonest first, then the past
     let f = nb::index::finder(&config, &fr());
