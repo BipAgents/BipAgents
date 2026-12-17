@@ -432,7 +432,7 @@ pub fn call_lines_with(messages: &[Dict], said: &[(f64, String)]) -> (Vec<(Strin
         let text = if role == "user" {
             crate::threads::timeline::person_text(&words).map(|w| visible(&w)).unwrap_or_default()
         } else {
-            visible(&words)
+            crate::live_brief::visible_reply(&words)
         };
         // nor Hermes' « (empty) » placeholder of a reply without words (hermes_rows.rs)
         if !text.is_empty() && !(role == "assistant" && crate::hermes_rows::empty_reply(&text)) {
