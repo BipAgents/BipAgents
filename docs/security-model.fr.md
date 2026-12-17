@@ -155,11 +155,14 @@ offre, une réparation) et les questions des agents. Aucun site ne demande ton a
 
   Quand tu rouvres une pièce jointe conservée par le bridge, tu retrouves la copie gardée, même si le fichier de
   travail a changé ou a disparu. Une nouvelle remise au même chemin par le même agent met cette copie à jour.
-  Le bridge garde une trace de la remise après l’expiration de la copie.
+  Après expiration, la trace de remise reste. Si tu rouvres le message, le bridge peut recréer la copie à partir
+  du fichier de travail actuel, qui a pu changer.
 
   Le moteur Rust vérifie les outils et les opérations qu’il reconnaît dans les commandes et les scripts avant leur
-  exécution. Un programme qui calcule sa cible peut encore modifier ou effacer un fichier accessible en écriture
-  sans carte. Le contrôle au moment de l’écriture sur les dossiers montés est prévu pour la **1.3.2**.
+  exécution. Même en bac à sable, ce contrôle ne garantit pas une carte. Il reconnaît les commandes simples
+  qui donnent le chemin complet. Comme en 1.3, `cd /partage && rm x`, une boucle, `xargs` ou un programme qui
+  calcule sa cible peuvent modifier ou effacer un fichier accessible en écriture sans carte.
+  Le contrôle au moment de l’écriture sur les dossiers montés est prévu pour la **1.3.2**.
   L’ancienne passerelle Hermes choisit les commandes qu’elle soumet au bridge. À la maison, l’exécution sans bac
   à sable reste possible. L’app le signale dans les réglages avancés de l’agent.
 
@@ -684,7 +687,8 @@ clés, ni agents. Le serveur des voix est partagé (il reçoit du texte à dire,
 >    qu'envoient les scripts d'une page eux-mêmes, et les données épelées dans des noms d'hôtes en morceaux trop
 >    courts pour la vérification.
 > 9. **L’exécution locale sans bac à sable** donne aux programmes les droits de la session sur les fichiers.
->    Sur Mac, le moteur Rust utilise normalement Seatbelt.
+>    Sur Mac, le moteur Rust utilise normalement Seatbelt. Avec Docker ou `isolate = "off"`, les restrictions
+>    réseau du bac ne s’appliquent pas.
 > 10. **Le code des apps et du guichet** ne peut pas être vérifié publiquement ;
 >     [ce que les apps envoient](app-data.fr.md) liste les limites du chiffrement du compte (clés distribuées par le
 >     guichet, connexion par code envoyé par e-mail).

@@ -6983,7 +6983,10 @@ async fn file_policy_mounted_files_ask_before_execution() {
     let mut profile = load_profile(&cfg, &agent);
     profile.terminal.backend = "docker".into();
     profile.terminal.docker_image.clear();
-    profile.terminal.docker_volumes.extend(["/shared:/partage:rw".into(), "/pics:/photos:rw".into()]);
+    let photos = tmp.path().join("photos");
+    std::fs::create_dir(&photos).unwrap();
+    std::fs::write(photos.join("a"), "original").unwrap();
+    profile.terminal.docker_volumes.extend(["/shared:/partage:rw".into(), format!("{}:/photos:rw", photos.display())]);
     let mut missed = vec![];
     for source in [r#"rm -rf "$TMPDIR/partage""#, r#"rm -rf "$TMPDIR/photos""#, "find /partage -mindepth 1 -delete",
         "rm -rf /partage/budget", "echo x > /partage/budget", "mv /partage/budget x", "rm /workspace/x && rm /photos/a"] {
@@ -6992,8 +6995,12 @@ async fn file_policy_mounted_files_ask_before_execution() {
         if !err.contains("refusé") { missed.push(source); }
     }
     let gate = json!({"command":"echo v2 > /photos/notes.txt"});
-    let summary = crate::approval_text::file_removal(&cfg, &agent, "Bip", "fr", gate.as_object().unwrap()).unwrap();
-    assert_eq!(summary, "Bip veut remplacer « notes.txt » (photos)");
+    let args = gate.as_object().unwrap();
+    let err = super::sandbox_exec::exec_sandboxed_terminal(&cfg, &profile, args, None).await.unwrap_err();
+    assert!(err.contains("forbidden"), "creation should reach the missing-image check: {err}");
+    assert!(crate::approval_text::file_removal(&cfg, &agent, "Bip", "fr", args).is_none());
+    std::fs::write(photos.join("notes.txt"), "original").unwrap();
+    assert!(super::sandbox_exec::exec_sandboxed_terminal(&cfg, &profile, args, None).await.unwrap_err().contains("refusé"));
     assert!(missed.is_empty(), "{missed:?}");
 }
 
@@ -7005,7 +7012,7 @@ fn file_policy_only_the_agents_own_outbox_allows_report_rewrites() {
     let mut profile = load_profile(&cfg, &agent);
     let root = profile.workspace().unwrap();
     profile.terminal.docker_volumes = vec!["bipagents-envoi-bip:/envoi".into(), "/pics:/envoi/photos:rw".into()];
-    for (source, ask) in [("echo v2 > /envoi/report.txt", false), ("rm /envoi/report.txt", true),
+    for (source, ask) in [("echo v2 > /envoi/report.txt", false), ("rm /envoi/report.txt", false),
                           ("echo v2 > /envoi/photos/notes.txt", true)] {
         assert_eq!(needs_file_approval(&cfg, &profile, &root, SandboxMode::Podman, source, None), ask);
     }
@@ -7059,8 +7066,8 @@ async fn file_policy_aliases_and_overwrites_share_one_decision() {
         }
     }
     std::fs::write(work.join("clean.py"), "import os\nos.remove('report.txt')").unwrap();
-    for source in ["python3 clean.py", r#"file=report.txt; rm "$file""#, "rm report.txt", "rm alias.txt", "echo ok && rm report.txt", "mv report.txt a", "mv -t other report.txt",
-        "os.remove('report.txt')", "os.rename('report.txt', 'x')"] {
+    for source in ["python3 clean.py", r#"file=report.txt; rm "$file""#, "rm report.txt", "rm alias.txt", "echo ok && rm report.txt", "mv report.txt received/contract.txt",
+        "os.remove('report.txt')", "os.rename('report.txt', 'received/contract.txt')"] {
         let args = json!({"command":source});
         let err = sandbox_exec::exec_sandboxed_terminal(&cfg, &profile, args.as_object().unwrap(), None).await.unwrap_err();
         assert!(err.contains("refusé"), "{source}");
@@ -7148,3 +7155,7 @@ fn file_policy_service_removals_retain_the_target_without_the_document() {
         assert!(crate::approval_level::auto_hermes(&cfg, &agent.name, "run", &gate).is_none());
     }
 }
+
+
+#[path = "file_policy_tests.rs"]
+mod file_policy_tests;

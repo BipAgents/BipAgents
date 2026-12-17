@@ -147,9 +147,12 @@ repair) and the agents' questions. No site needs the person's OK otherwise (sinc
 
   Opening an attachment kept by the bridge returns the saved copy even if the working file changed or disappeared.
   A new delivery by the same agent at the same path updates that copy. A delivery record survives expiry of the copy.
+  Reopening the message after expiry can rebuild the copy from the current working file, which may have changed.
 
   The Rust runtime checks tools and the file operations it recognizes in commands and scripts before execution.
-  A program that computes its target at runtime can still change or delete a writable file without a card.
+  Even in a sandbox this check does not guarantee a card. It recognizes simple commands with a full path.
+  As in 1.3, `cd /partage && rm x`, loops, `xargs` and programs that compute their target can change or delete
+  a writable file without a card.
   Write-time checks on mounted folders are planned for **1.3.2**. The legacy Hermes gateway decides which
   commands to submit to the bridge. Home installs still allow local execution without a sandbox. The app
   flags it in the agent’s advanced settings.
@@ -649,7 +652,8 @@ share files, keys or agents. The voices' TTS server is shared (it receives text 
 > 8. **Plain-text leaks to a site not on the lists** (no volume limit since 09/12/2026), what a page's own scripts
 >    send, and data spelt into hostnames in pieces too short for the check.
 > 9. **Local execution without a sandbox** gives programs the session’s file permissions.
->    On a Mac the Rust runtime normally uses Seatbelt.
+>    On a Mac the Rust runtime normally uses Seatbelt. With Docker or `isolate = "off"`, the sandbox’s network
+>    restrictions do not apply.
 > 10. **The apps' and the guichet's code** can't be checked publicly; [what the apps send](app-data.md) lists the
 >     limits of the account's encryption (keys handed out by the guichet, sign-in by e-mail code).
 > 11. **Screenshots** of a conversation shared read-only, on a viewer's phone.

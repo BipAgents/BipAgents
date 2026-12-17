@@ -584,13 +584,30 @@ pub(super) fn needs_file_approval(config: &Config, profile: &LoadedProfile, root
                                  mode: SandboxMode, source: &str, removal: Option<&super::work_files::Removal>) -> bool {
     let targets = removal.map(|op| op.targets.iter().cloned().map(super::work_files::Operand::remove).collect())
         .unwrap_or_else(|| super::work_files::file_operands(&profile.terminal.cwd, source));
-    targets.iter().any(|op| protected_operand(config, profile, root, mode, &op.path, op.replace))
+    let space = super::work_files::FileSpace { config, agent: &profile.agent_name, cwd: &profile.terminal.cwd,
+        volumes: &profile.terminal.docker_volumes };
+    space.resolve(targets).iter().any(|op| {
+        if let Some(dest) = &op.moved_to {
+            // Moving within a private tree keeps the original. The destination
+            // still gets its own overwrite check, including links and mounts.
+            let private = |p: &str| !p.contains(['$', '`', '*', '?', '['])
+                && super::work_files::relative(space.cwd, p).is_some_and(|rel| {
+                    super::work_files::private_output(profile, root, &rel)
+                });
+            if (private(&op.path) && private(dest)) || (space.own_outbox(Path::new(&op.path))
+                && space.own_outbox(Path::new(dest)) && !dest.contains(['$', '`', '*', '?', '['])
+                && !Path::new(dest).components().any(|c| c == std::path::Component::ParentDir)) {
+                return false;
+            }
+        }
+        protected_operand(&space, profile, root, mode, op)
+    })
 }
 
-fn protected_operand(config: &Config, profile: &LoadedProfile, root: &crate::beneath::Dir,
-                     mode: SandboxMode, raw: &str, replace: bool) -> bool {
+fn protected_operand(space: &super::work_files::FileSpace<'_>, profile: &LoadedProfile, root: &crate::beneath::Dir,
+                     mode: SandboxMode, op: &super::work_files::Operand) -> bool {
     use super::work_files;
-    let cwd = &profile.terminal.cwd;
+    let (config, cwd, raw, replace) = (space.config, space.cwd, op.path.as_str(), op.replace);
     let expanded;
     let target = if mode == SandboxMode::Podman && (raw.starts_with("$TMPDIR/") || raw.starts_with("${TMPDIR}/")) {
         // Podman does not necessarily define TMPDIR. With no value the
@@ -601,23 +618,12 @@ fn protected_operand(config: &Config, profile: &LoadedProfile, root: &crate::ben
     } else { raw };
     let path = Path::new(target);
     if path.components().any(|c| c == std::path::Component::ParentDir) { return true; }
-    if replace && mode == SandboxMode::Podman && (path.starts_with("/envoi") || path.starts_with("/partage")) {
-        // Only exempt our own named volume. A nested or custom mount can
-        // point at an entirely different file with the same relative path.
-        let mut mounts = profile.terminal.docker_volumes.iter().filter_map(|spec| {
-            let mut fields = spec.split(':');
-            let (src, dst) = (fields.next()?, Path::new(fields.next()?));
-            (path.starts_with(dst) || dst.starts_with(path)).then_some((src, dst))
-        });
-        if let (Some((src, dst)), None) = (mounts.next(), mounts.next()) {
-            if dst == Path::new("/envoi") && src == crate::sandbox::outbox_volume(&profile.agent_name) {
-                return false;
-            }
-            if dst == Path::new("/partage") && src == crate::shares::volume_name(&profile.agent_name)
-                && path.strip_prefix(dst).is_ok_and(|rel| crate::sandbox::own_shared_output(config, &profile.agent_name, rel))
-            {
-                return false;
-            }
+    if mode != SandboxMode::ExpertUnsandboxed {
+        if space.own_outbox(path) {
+            return !replace && space.outbox_delivery(path);
+        }
+        if replace && !op.unresolved && (space.creation(path) || space.own_shared_output(path)) {
+            return false;
         }
     }
     if path.is_absolute() && (overlaps_mount(profile, path) || shared_folder_mounts(profile).iter()
@@ -627,18 +633,7 @@ fn protected_operand(config: &Config, profile: &LoadedProfile, root: &crate::ben
         .filter(|_| !target.starts_with("$TMPDIR/")).or_else(|| work_files::relative(cwd, target));
     if let Some(rel) = rel {
         if rel.as_os_str().is_empty() { return true; }
-        if target.contains(['*', '?', '[']) {
-            // Expand the last component through the directory descriptor.
-            // Never use a host glob on a path supplied by a sandbox.
-            let Some(parent) = rel.parent() else { return true };
-            if parent.to_string_lossy().contains(['*', '?', '[']) { return true; }
-            let Some(pattern) = rel.file_name().and_then(|n| n.to_str()).and_then(|s| glob::Pattern::new(s).ok())
-                else { return true };
-            let Ok((entries, false)) = root.sub(parent).and_then(|d| d.entries_at_most(4096)) else { return true };
-            let paths: Vec<_> = entries.keys().filter(|n| pattern.matches_path(Path::new(n))).map(|n| parent.join(n)).collect();
-            if replace { return paths.iter().any(|p| !work_files::private_output(profile, root, p)); }
-            return !work_files::private(config, profile, root, &paths).unwrap_or(false);
-        }
+        if target.contains(['*', '?', '[']) { return true; }
         if replace { return !work_files::private_output(profile, root, &rel); }
         return !work_files::private(config, profile, root, &[rel]).unwrap_or(false);
     }

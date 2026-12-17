@@ -123,12 +123,18 @@ pub(crate) fn handed_over(
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     };
-    if rel.is_relative() {
-        // Never follow a link outside the workspace to inspect a file.
-        if let Ok(file) = crate::sent_files::workspace_file(cwd, rel) {
-            let key = crate::sent_files::identity_marker(config, agent, &file.metadata()?);
-            if let Some(m) = lookup(&key)? { return Ok(Some(m)); }
-        }
+    // A rename within a named outbox preserves the same identity as well.
+    let file = if rel.is_relative() {
+        crate::sent_files::workspace_file(cwd, rel).ok()
+    } else {
+        rel.strip_prefix("/envoi").ok().and_then(|path| {
+            let (_, base) = crate::sandbox::volumes_of(config, agent)?;
+            crate::beneath::open_file(&base, path).ok()
+        })
+    };
+    if let Some(file) = file {
+        let key = crate::sent_files::identity_marker(config, agent, &file.metadata()?);
+        if let Some(m) = lookup(&key)? { return Ok(Some(m)); }
     }
     // Older copies did not have an inode marker. Keep their exact spelling
     // readable even after an engine switch or a retention pass.
@@ -164,6 +170,11 @@ pub(crate) fn private(config: &Config, profile: &LoadedProfile, root: &Dir, path
 /// It must still keep the whole draft if any descendant has been delivered.
 pub(crate) fn undelivered_tree(config: &Config, agent: &str, cwd: &Path, root: &Dir, paths: &[PathBuf],
                               unlink_only: bool) -> io::Result<bool> {
+    check_tree(root, paths, unlink_only, |rel| Ok(handed_over(config, agent, cwd, rel)?.is_some()))
+}
+
+fn check_tree(root: &Dir, paths: &[PathBuf], unlink_only: bool,
+              delivered: impl Fn(&Path) -> io::Result<bool>) -> io::Result<bool> {
     fn check(parent: &Dir, rel: &Path, left: &mut usize, allow_link: bool,
              delivered: &impl Fn(&Path) -> io::Result<bool>) -> io::Result<bool> {
         if *left == 0 || rel.components().count() > crate::beneath::MAX_DEPTH {
@@ -197,7 +208,6 @@ pub(crate) fn undelivered_tree(config: &Config, agent: &str, cwd: &Path, root: &
             _ => Ok(false),
         }
     }
-    let delivered = |rel: &Path| Ok(handed_over(config, agent, cwd, rel)?.is_some());
     let mut left = 4096;
     for rel in paths {
         let parent = match root.sub(rel.parent().unwrap()) {
@@ -218,16 +228,196 @@ pub(crate) fn undelivered_tree(config: &Config, agent: &str, cwd: &Path, root: &
     Ok(true)
 }
 
-/// Moving a file removes its source, but can also replace a different destination.
+/// Keep the two ends of a transfer together until the destination directory
+/// has been resolved. A move inside the same private space preserves the file.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Operand {
     pub path: String,
     pub replace: bool,
+    pub moved_to: Option<String>,
+    transfer_from: Option<String>,
+    find_name: Option<String>,
+    files_only: bool,
+    pub unresolved: bool,
 }
 
 impl Operand {
-    pub(crate) fn remove(path: String) -> Self { Self { path, replace: false } }
-    fn write(path: String) -> Self { Self { path, replace: true } }
+    pub(crate) fn remove(path: String) -> Self {
+        Self { path, replace: false, moved_to: None, transfer_from: None, find_name: None, files_only: false, unresolved: false }
+    }
+    pub(crate) fn write(path: String) -> Self { Self { replace: true, ..Self::remove(path) } }
+    fn transfer(from: String, to: String, moving: bool) -> Self {
+        if moving {
+            Self { moved_to: Some(to), ..Self::remove(from) }
+        } else {
+            Self { transfer_from: Some(from), ..Self::write(to) }
+        }
+    }
+}
+
+/// Map only bridge-owned locations and declared mounts. Never treat a path
+/// supplied by a container as a host path to enumerate.
+pub(crate) struct FileSpace<'a> {
+    pub config: &'a Config,
+    pub agent: &'a str,
+    pub cwd: &'a Path,
+    pub volumes: &'a [String],
+}
+
+impl FileSpace<'_> {
+    pub fn own_outbox(&self, path: &Path) -> bool {
+        path.starts_with("/envoi") && self.mount(path).is_some_and(|(src, dst)| {
+            dst == Path::new("/envoi") && src == crate::sandbox::outbox_volume(self.agent)
+        })
+    }
+
+    pub fn outbox_delivery(&self, path: &Path) -> bool {
+        let delivered = |p: &Path| -> io::Result<bool> { Ok(handed_over(self.config, self.agent, self.cwd, p)?.is_some()) };
+        if delivered(path).unwrap_or(true) { return true; }
+        let Some((base, rel)) = self.location(path) else { return false };
+        if self.kind(path) != Some(Kind::Dir) { return false; }
+        !Dir::open(&base).and_then(|dir| {
+            let paths = if rel.as_os_str().is_empty() {
+                let (entries, more) = dir.entries_at_most(4096)?;
+                if more { return Ok(false); }
+                entries.into_keys().map(PathBuf::from).collect()
+            } else { vec![rel] };
+            check_tree(&dir, &paths, true, |child| delivered(&Path::new("/envoi").join(child)))
+        }).unwrap_or(false)
+    }
+
+    pub fn own_shared_output(&self, path: &Path) -> bool {
+        self.mount(path).is_some_and(|(src, dst)| {
+            dst == Path::new("/partage") && src == crate::shares::volume_name(self.agent)
+                && path.strip_prefix(dst).is_ok_and(|rel| crate::sandbox::own_shared_output(self.config, self.agent, rel))
+        })
+    }
+
+    fn mount(&self, path: &Path) -> Option<(&str, &Path)> {
+        let mut mounts = self.volumes.iter().filter_map(|spec| {
+            let mut fields = spec.split(':');
+            let (src, dst) = (fields.next()?, Path::new(fields.next()?));
+            (path.starts_with(dst) || dst.starts_with(path)).then_some((src, dst))
+        });
+        let first = mounts.next()?;
+        mounts.next().is_none().then_some(first)
+    }
+
+    fn location(&self, path: &Path) -> Option<(PathBuf, PathBuf)> {
+        if path.components().any(|c| c == Component::ParentDir) { return None; }
+        if let Some((src, dst)) = self.mount(path) {
+            let rel = path.strip_prefix(dst).ok()?.to_owned();
+            let host = if Path::new(src).is_absolute() { PathBuf::from(src) }
+                else if self.own_outbox(path) { crate::sandbox::volumes_of(self.config, self.agent)?.1 }
+                else if dst == Path::new("/partage") && src == crate::shares::volume_name(self.agent) {
+                    crate::shares::share_dir(self.config, self.agent)
+                } else { return None };
+            return Some((host, rel));
+        }
+        if self.volumes.iter().any(|s| s.split(':').nth(1).is_some_and(|d| path.starts_with(d))) { return None; }
+        for spec in self.volumes {
+            let Some((src, _)) = spec.split_once(':') else { continue };
+            if Path::new(src).is_absolute() {
+                if let Ok(rel) = path.strip_prefix(src) { return Some((src.into(), rel.into())); }
+            }
+        }
+        if let Ok(rel) = path.strip_prefix("/partage") {
+            return Some((crate::shares::share_dir(self.config, self.agent), rel.to_owned()));
+        }
+        if let Ok(rel) = path.strip_prefix("/envoi") {
+            return Some((crate::sandbox::volumes_of(self.config, self.agent)?.1, rel.to_owned()));
+        }
+        let rel = if path == Path::new("/workspace") || path == self.cwd || path == Path::new(".") {
+            PathBuf::new()
+        } else { relative(self.cwd, path.to_str()?)? };
+        Some((self.cwd.to_owned(), rel))
+    }
+
+    pub fn kind(&self, path: &Path) -> Option<Kind> {
+        let (base, rel) = self.location(path)?;
+        if rel.as_os_str().is_empty() { return Some(Kind::Dir); }
+        let (parent, name) = Dir::open(&base).ok()?.parent_of(&rel).ok()?;
+        Some(parent.stat(&name).ok()?.kind)
+    }
+
+    pub fn creation(&self, path: &Path) -> bool {
+        let Some((base, rel)) = self.location(path) else { return false };
+        let Ok(dir) = Dir::open(&base) else { return false };
+        dir.parent_of(&rel).and_then(|(d, name)| d.stat(&name)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    }
+
+    /// A bounded, descriptor-relative walk for shell globs and simple find -name.
+    /// No following links or running the command to discover its targets.
+    fn matches(&self, folder: &Path, pattern: &str, recursive: bool, files_only: bool) -> Option<Vec<String>> {
+        let (base, rel) = self.location(folder)?;
+        let pattern = glob::Pattern::new(pattern).ok()?;
+        let root = Dir::open(&base).ok()?.sub(&rel).ok()?;
+        let device = root.stat_self().ok()?.dev;
+        let mut stack = vec![(root, folder.to_owned())];
+        let mut left = 4096;
+        let mut found = Vec::new();
+        while let Some((dir, path)) = stack.pop() {
+            if path.components().count() > crate::beneath::MAX_DEPTH { return None; }
+            let (entries, more) = dir.entries_at_most(left).ok()?;
+            if more { return None; }
+            left -= entries.len();
+            for (name, st) in entries {
+                let child = path.join(&name);
+                if st.dev != device { return None; }
+                if (!files_only || st.kind == Kind::File) && pattern.matches_with(name.to_str()?, glob::MatchOptions {
+                    require_literal_leading_dot: !recursive, ..Default::default()
+                }) {
+                    found.push(child.to_str()?.to_owned());
+                }
+                if recursive && st.kind == Kind::Dir {
+                    stack.push((dir.sub_one(&name).ok()?, child));
+                }
+            }
+        }
+        Some(found)
+    }
+
+    pub fn resolve(&self, targets: Vec<Operand>) -> Vec<Operand> {
+        let mut result = Vec::new();
+        for mut op in targets {
+            if op.moved_to.is_some() || op.transfer_from.is_some() {
+                let src = op.transfer_from.as_deref().unwrap_or(&op.path);
+                let dest = op.moved_to.as_deref().unwrap_or(&op.path);
+                let mut target = PathBuf::from(dest);
+                if dest.ends_with('/') || self.kind(&target) == Some(Kind::Dir) {
+                    if let Some(name) = Path::new(src).file_name() { target.push(name); }
+                }
+                let dest = target.to_string_lossy().into_owned();
+                if op.moved_to.is_some() {
+                    op.moved_to = Some(dest.clone());
+                    result.push(op);
+                }
+                op = Operand::write(dest);
+            }
+            let path = Path::new(&op.path);
+            let expansion = if let Some(name) = &op.find_name {
+                Some(self.matches(path, name, true, op.files_only))
+            } else if op.path.contains(['*', '?', '[']) {
+                Some(path.parent().zip(path.file_name()).and_then(|(folder, name)| {
+                    self.matches(if folder.as_os_str().is_empty() { Path::new(".") } else { folder }, name.to_str()?, false, false)
+                }))
+            } else { None };
+            if let Some(Some(names)) = expansion {
+                for path in names {
+                    // A find predicate applies separately to every entry. A
+                    // matching directory cannot remove non-matching children.
+                    if op.find_name.is_some() && self.kind(Path::new(&path)) == Some(Kind::Dir)
+                        && self.own_outbox(Path::new(&path)) { continue; }
+                    result.push(if op.replace { Operand::write(path) } else { Operand::remove(path) });
+                }
+            } else {
+                op.unresolved |= expansion.is_some() || op.path.contains(['$', '`']);
+                result.push(op);
+            }
+        }
+        result.dedup();
+        result
+    }
 }
 
 /// A delivery does not transfer ownership of the working original. Only
@@ -310,16 +500,26 @@ fn operands(source: &str) -> Vec<Operand> {
                 || matches!(method, Some(("write_text" | "write_bytes", _)));
             if writes {
                 result.extend(resolve(first).map(Operand::write));
-            } else if two || matches!(method, Some(("unlink" | "rename" | "replace" | "rmdir", _)))
+            } else if two || matches!(method, Some(("rename" | "replace", _))) {
+                let dest = method.map_or(rest, |(_, d)| d.split(')').next().unwrap_or(""));
+                match (resolve(first), resolve(dest)) {
+                    (Some(src), Some(dst)) => result.push(Operand::transfer(src, dst, true)),
+                    (Some(src), None) => result.push(Operand::remove(src)),
+                    (None, Some(dst)) => result.push(Operand::write(dst)),
+                    _ => {}
+                }
+            } else if matches!(method, Some(("unlink" | "rmdir", _)))
                 || matches!(call, "remove" | "unlink" | "rmdir" | "rmtree" | "removedirs" |
                     "unlinkSync" | "rm" | "rmSync" | "rmdirSync") {
                 result.extend(resolve(first).map(Operand::remove));
             }
-            if two || matches!(call, "copy" | "copy2" | "copyFile" | "copyFileSync") {
-                result.extend(resolve(rest).map(Operand::write));
-            }
-            if let Some(("rename" | "replace", dest)) = method {
-                result.extend(resolve(dest.split(')').next().unwrap_or("")).map(Operand::write));
+            if matches!(call, "copy" | "copy2" | "copyFile" | "copyFileSync") {
+                if let Some(dst) = resolve(rest) {
+                    result.push(match resolve(first) {
+                        Some(src) => Operand::transfer(src, dst, false),
+                        None => Operand::write(dst),
+                    });
+                }
             }
         }
         let Some(words) = shlex::split(part) else { continue };
@@ -332,38 +532,70 @@ fn operands(source: &str) -> Vec<Operand> {
         let paths = || args.iter().copied().filter(|x| !x.starts_with('-') && !x.is_empty());
         match command.rsplit('/').next().unwrap_or("") {
             "rm" | "rmdir" | "unlink" | "shred" => result.extend(paths().map(|p| Operand::remove(p.into()))),
-            "mv" => {
-                let mut operands = paths();
-                // With -t the last operand is still a source. Do not lose
-                // its deletion check by treating it as a destination.
-                let explicit = args.iter().any(|a| a.starts_with("-t") || a.starts_with("--target-directory"));
-                let dest = if explicit { None } else { operands.next_back() };
-                result.extend(operands.map(|p| Operand::remove(p.into())));
-                result.extend(dest.map(|p| Operand::write(p.into())));
+            tool @ ("mv" | "cp" | "install") => {
+                let mut sources = Vec::new();
+                let mut dest = None;
+                let mut args = args.iter().copied();
+                while let Some(arg) = args.next() {
+                    match arg {
+                        "-t" | "--target-directory" => dest = args.next(),
+                        "-m" | "--mode" | "-o" | "--owner" | "-g" | "--group" if tool == "install" => { args.next(); }
+                        _ if arg.starts_with("-t") => dest = Some(&arg[2..]),
+                        _ if arg.starts_with("--target-directory=") => dest = arg.split_once('=').map(|p| p.1),
+                        _ if !arg.starts_with('-') => sources.push(arg),
+                        _ => {}
+                    }
+                }
+                if let Some(to) = dest.or_else(|| sources.pop()) {
+                    result.extend(sources.into_iter().map(|from| Operand::transfer(from.into(), to.into(), tool == "mv")));
+                }
             }
-            "truncate" | "tee" => result.extend(paths().map(|p| Operand::write(p.into()))),
+            "truncate" => {
+                let mut args = args.iter().copied();
+                while let Some(arg) = args.next() {
+                    if matches!(arg, "-s" | "--size" | "-r" | "--reference") { args.next(); }
+                    else if !arg.starts_with('-') { result.push(Operand::write(arg.into())); }
+                }
+            }
+            "tee" if !args.iter().any(|a| matches!(*a, "-a" | "--append")) =>
+                result.extend(paths().map(|p| Operand::write(p.into()))),
             "find" if args.contains(&"-delete") || args.iter().any(|x| matches!(*x, "rm" | "unlink" | "rmdir")) => {
-                result.extend(args.iter().take_while(|x| !x.starts_with('-')).map(|x| Operand::remove(x.to_string())));
+                for folder in args.iter().take_while(|x| !x.starts_with('-')) {
+                    let mut op = Operand::remove(folder.to_string());
+                    match args.as_slice() {
+                        [_, "-name", name, "-delete"] => op.find_name = Some(name.to_string()),
+                        [_, "-type", "f", "-name", name, "-delete"] | [_, "-name", name, "-type", "f", "-delete"] => {
+                            op.find_name = Some(name.to_string());
+                            op.files_only = true;
+                        }
+                        [_, "-type", "f", "-delete"] => {
+                            op.find_name = Some("*".into());
+                            op.files_only = true;
+                        }
+                        [_, "-delete"] | [_, "-mindepth", "1", "-delete"] => op.find_name = Some("*".into()),
+                        _ => op.unresolved = true,
+                    }
+                    result.push(op);
+                }
             }
-            "cp" | "install" => result.extend(paths().next_back().map(|p| Operand::write(p.into()))),
             "dd" => result.extend(args.iter().filter_map(|x| x.strip_prefix("of=")).map(|p| Operand::write(p.into()))),
             "sed" | "perl" if args.iter().any(|x| x.starts_with("-i")) =>
                 result.extend(paths().skip(1).map(|p| Operand::write(p.into()))),
             _ => {}
         }
-        for redirect in part.split('>').skip(1) {
+        for (i, _) in part.match_indices('>') {
+            let redirect = &part[i + 1..];
+            if part[..i].ends_with('>') || redirect.starts_with('>') { continue; }
             if let Some(mut words) = shlex::split(redirect) {
                 if !words.is_empty() && words[0] != "/dev/null" { result.push(Operand::write(words.remove(0))); }
             }
         }
         for operand in &mut result[before..] {
-            let target = &mut operand.path;
-            if let Some(var) = target.strip_prefix('$') {
+            for target in std::iter::once(&mut operand.path).chain(operand.moved_to.iter_mut()) {
+                let Some(var) = target.strip_prefix('$') else { continue };
                 let var = var.strip_prefix('{').and_then(|v| v.strip_suffix('}')).unwrap_or(var);
-                if let Some(value) = bindings.get(var) {
-                    if let Some(words) = shlex::split(value) {
-                        if words.len() == 1 { *target = words[0].clone(); }
-                    }
+                if let Some(words) = bindings.get(var).and_then(|value| shlex::split(value)) {
+                    if words.len() == 1 { *target = words[0].clone(); }
                 }
             }
         }

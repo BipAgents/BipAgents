@@ -328,7 +328,7 @@ pub(crate) fn file_removal(
             return Some(describe(config, name, lang, path, pick(lang, "compétence", "skill", "Fähigkeit", "habilidad"),
                 request.get("modified").and_then(Value::as_u64).map(|t| std::time::UNIX_EPOCH + std::time::Duration::from_secs(t))));
         }
-        (vec![Operand { path: path.to_owned(), replace }], false)
+        (vec![if replace { Operand::write(path.to_owned()) } else { Operand::remove(path.to_owned()) }], false)
     } else if crate::approval_level::classify_hermes(data) == "command" {
         match work_files::Removal::parse(command) {
             // The command description already names a literal folder and
@@ -337,7 +337,26 @@ pub(crate) fn file_removal(
                 && work_files::relative(&cwd, &op.targets[0]).is_some() => return None,
             Some(op) => (op.targets.into_iter().map(Operand::remove).collect(), op.recursive),
             None if crate::agent_runtime::sandbox_exec::sensitive_action(command) => return None,
-            None => (work_files::file_operands(&cwd, command), command.contains("-delete")),
+            None => {
+                let volumes = crate::shares::docker_volumes(&profile::resolve_profile_dir(config, agent).0);
+                let space = work_files::FileSpace { config, agent: &agent.name, cwd: &cwd, volumes: &volumes };
+                let mut ops = space.resolve(work_files::file_operands(&cwd, command));
+                // Unknown expansions get the ordinary command card. Never
+                // present shell syntax as a name or a creation as replacement.
+                if ops.iter().any(|op| op.unresolved || op.path.contains(['*', '?', '[', '$', '`'])) { return None; }
+                ops.retain(|op| {
+                    let path = Path::new(&op.path);
+                    if !op.replace { return true; }
+                    if let Some(kind) = space.kind(path) { return kind != crate::beneath::Kind::Dir; }
+                    agent.upload_dir_host.as_deref().is_some_and(|root| {
+                        path.strip_prefix(root).ok().is_some_and(|rel| {
+                            crate::beneath::Dir::open(Path::new(root)).and_then(|d| d.parent_of(rel))
+                                .and_then(|(d, name)| d.stat(&name)).is_ok()
+                        })
+                    })
+                });
+                (ops, false)
+            },
         }
     } else { return None; };
     if targets.is_empty() { return None; }
