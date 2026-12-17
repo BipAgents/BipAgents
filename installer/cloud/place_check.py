@@ -32,7 +32,7 @@ LOGIN_FILES = (".bash_profile", ".bash_login", ".profile", ".bashrc", ".bash_log
 # The user units BipAgents and Hermes write (installer/bipinstall, bridge-rs/src/browsers.rs, Hermes' gateway).
 UNIT = re.compile(r"(bipagents-[A-Za-z0-9@._-]+|hermes-gateway[A-Za-z0-9@._-]*)\.(service|timer|path|socket)$")
 # BipAgents' own user slices (since 1.2.1): the bridge's door and the backups, each out of the agents' memory share
-OUR_SLICES = ("bipagents_door.slice", "bipagents_backup.slice")
+OUR_SLICES = ("bipagents_door.slice", "bipagents_backup.slice", "bipagents_thin.slice")
 WANTS = re.compile(r"[A-Za-z0-9@._-]+\.(wants|requires)$")
 # What a unit of ours starts (the program's name, never its arguments).
 EXEC_OK = {"python3", "python", "python3.12", "python3.13", "python3.14", "bipbridge", "hermes", "podman", "bash", "kill",

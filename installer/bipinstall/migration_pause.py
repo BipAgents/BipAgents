@@ -23,7 +23,7 @@ from . import migration_restore as restore
 from . import space
 
 _HUBS = {"hermes-gateway.service", "bipagents-hermes.service"}
-_JOBS = {"bipagents-backup.service", "bipagents-backup-check.service",
+_JOBS = {"bipagents-backup.service", "bipagents-backup-check.service", "bipagents-backup-thin.service",
          "bipagents-refresh-browser.service", "bipagents-update.service"}
 _RECORD = "pause-v1"
 

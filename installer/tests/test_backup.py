@@ -52,12 +52,12 @@ def test_a_paired_place_is_backed_up_encrypted_without_caches(tmp_path, monkeypa
     assert not (tmp_path / "repo").exists()
     (home / ".config" / "bipagents" / "setup.json").unlink()     # the app paired it
     first = backup.run(home, now=T)
-    assert first["last_ok"] == T and first["snapshot"] and first["pruned"] == T
+    assert first["last_ok"] == T and first["snapshot"] and backup.cleanup(home, T)["pruned"] == T
     db.execute("INSERT INTO messages VALUES ('au revoir')")      # written meanwhile, in the WAL
     db.commit()
     (home / ".hermes" / "memories" / "MEMORY.md").write_text("Alex aime le thé.\n")
     second = backup.run(home, now=T + 3600)
-    assert second["snapshot"] != first["snapshot"] and second["pruned"] == T   # thinned once a day
+    assert second["snapshot"] != first["snapshot"] and backup.cleanup(home, T + 3600)["pruned"] == T   # thinned once a day
     env = backup.environment(backup.settings(home), home)
     listed = subprocess.run(["restic", "ls", "latest"], env=env, capture_output=True, text=True).stdout
     assert str(home / ".hermes" / "memories" / "MEMORY.md") in listed
@@ -90,9 +90,10 @@ def test_the_guichet_s_address_carries_the_token_and_the_units_run_at_low_priori
     assert backup.repository(data) == "rest:https://place:tok@guichet.test/v1/backup/"
     env = backup.environment(data, tmp_path)
     assert env["RESTIC_PASSWORD"] == "pw" and "tok" in env["RESTIC_REPOSITORY"]
-    (_, own), (service, unit), (looking, look), (timer, text) = backup.units(tmp_path / "repo", tmp_path / "python")
+    units = dict(backup.units(tmp_path / "repo", tmp_path / "python"))
+    unit, text = units["bipagents-backup.service"], units["bipagents-backup.timer"]
     assert "Nice=19" in unit and "IOSchedulingClass=idle" in unit and "-m bipinstall backup --quiet" in unit
-    for made in (unit, look, text):
+    for made in units.values():
         assert "pw" not in made and "tok" not in made                                 # no secret in the units
     assert "OnCalendar=*:0/5" in text and "FixedRandomDelay=true" in text   # test_backup_activity.py: the rest
 
@@ -188,14 +189,15 @@ def test_a_thinning_that_fails_never_stops_the_backups_says_why_and_comes_back(t
     monkeypatch.setattr(backup, "restic", prune_killed)
     done = backup.run(home, now=T)
     assert done["last_ok"] == T and "pruned" not in done
+    done = backup.cleanup(home, T)
     assert done["thin_error"].startswith("prune: exit -9") and done["thin_failing_since"] == T
     assert calls[-2:] == ["forget", "prune"]   # the snapshots out of the rules forgotten first, apart
     calls.clear()
     later = backup.run(home, now=T + 3600)   # the lock lifted, the backup goes on, the prune not tried again yet
     assert later["last_ok"] == T + 3600 and "last_error" not in later
-    assert calls[0] == "unlock" and "prune" not in calls and later["thin_failing_since"] == T
+    assert calls[0] == "unlock" and "prune" not in calls and backup.cleanup(home, T + 3600)["thin_failing_since"] == T
     monkeypatch.setattr(backup, "restic", restic)
-    again = backup.run(home, now=T + backup.THIN_RETRY)
+    again = backup.cleanup(home, T + backup.THIN_RETRY)
     assert again["pruned"] == T + backup.THIN_RETRY
     assert not {"thin_error", "thin_failed_at", "thin_failing_since"} & set(again)
 
@@ -214,9 +216,10 @@ def test_the_prune_waits_for_room_in_a_place_nearly_full(tmp_path, monkeypatch):
     monkeypatch.setattr(backup, "room_mb", lambda: 93)
     done = backup.run(home, now=T)
     assert done["last_ok"] == T and "pruned" not in done and "prune" not in restic.calls
+    done = backup.cleanup(home, T)
     assert "forget" in restic.calls and done["thin_error"].startswith("prune: exit 1: postponed: the place has 93 MB")
     monkeypatch.setattr(backup, "room_mb", lambda: 600)
-    again = backup.run(home, now=T + backup.THIN_RETRY)
+    again = backup.cleanup(home, T + backup.THIN_RETRY)
     assert again["pruned"] == T + backup.THIN_RETRY and "prune" in restic.calls and "thin_error" not in again
 
 
@@ -292,6 +295,7 @@ def test_a_backup_that_worked_is_recorded_before_the_thinning_and_a_killed_thinn
         os.environ["KILL_THE_THINNING"] = "1"
         try:
             backup.run(home, now=T)
+            backup.cleanup(home, T)
         finally:
             os._exit(0)
     _, status = os.waitpid(child, 0)
@@ -317,8 +321,9 @@ def test_a_backup_that_worked_is_recorded_before_the_thinning_and_a_killed_thinn
     # a backup now (the app's button): recorded, the thinning not tried again before THIN_RETRY, and why it is said
     later = backup.run(home, now=T + 600)
     assert later["last_ok"] == T + 600 and "forget" not in calls
-    assert later["thin_error"].startswith("interrupted") and later["thin_failing_since"] == T
-    again = backup.run(home, now=T + backup.THIN_RETRY)
+    later = backup.cleanup(home, T + 600)
+    assert later["thin_error"].startswith("interrupted") and backup.cleanup(home, T + 3600)["thin_failing_since"] == T
+    again = backup.cleanup(home, T + backup.THIN_RETRY)
     assert "forget" in calls and again["pruned"] == T + backup.THIN_RETRY and "thin_error" not in again
 
 

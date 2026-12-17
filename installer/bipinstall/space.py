@@ -38,7 +38,8 @@ GATED = ("hermes-gateway*.service", "bipagents-hermes.service", "bipagents-backu
          "bipagents-space-*.service")
 BRIDGE = "bipagents-bridge.service"
 MOUNTER = "bipagents-space-open.service"  # transient gocryptfs unit, never a gateway
-TIMERS = ("bipagents-backup.timer", "bipagents-refresh-browser.timer", "bipagents-update.timer")
+TIMERS = ("bipagents-backup.timer", "bipagents-refresh-browser.timer", "bipagents-update.timer",
+          "bipagents-backup-thin.timer")
 HOLD = "99-bipagents-space-migration.conf"
 # Among them, those running all the time: started by the bridge once the folder is open (the others are timers' or
 # started when needed).
@@ -181,7 +182,8 @@ def _inventory(runner) -> List[str]:
         if (not re.fullmatch(r"[a-zA-Z0-9_.-]+", name)
                 or name.startswith("hermes-gateway") and name != "hermes-gateway.service"
                 or name.startswith("bipagents-backup") and name not in (
-                    "bipagents-backup.service", "bipagents-backup-check.service", "bipagents-backup.timer")):
+                    "bipagents-backup.service", "bipagents-backup-check.service", "bipagents-backup.timer",
+                    "bipagents-backup-thin.service", "bipagents-backup-thin.timer")):
             raise MigrationError(f"cannot identify a managed service: {name}")
     return sorted(found)
 

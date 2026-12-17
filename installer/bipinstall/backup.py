@@ -8,8 +8,9 @@ app: GET /v1/backup). The guichet only stores what it can't read; restic sends w
 
     ~/.config/bipagents/backup.json         {url, token, password} (chmod 600): the guichet's address and this
                                             place's token (from its setup), the key
-    ~/.local/state/bipagents/backup.json    {last_ok, last_error, snapshot, files, bytes, pruned}: the seat agent
+    ~/.local/state/bipagents/backup.json    {last_ok, last_error, snapshot, files, bytes}: the seat agent
                                             tells the guichet the time and a raw-copy warning, never paths
+    ~/.local/state/bipagents/backup-thin.json   separate retention and failure state for the cleanup timer
     ~/.local/state/bipagents/backup-check.json  the timer's looks: what the place looked like at its last backup that
                                             worked (`backed`), at the last look, when it last changed, and when a look
                                             last found it all in that backup (`current_at`, also told the guichet)
@@ -24,8 +25,8 @@ back up at once. One backup at a time per server, all places together (`one_at_a
 Nothing is backed up before the app has claimed the place (nothing of anyone is here yet). SQLite databases are
 copied consistently first (a gateway may be writing), into the stage folder, and the copies go instead of the live
 files. Only a locked database defers the backup, for at most half an hour. A locked browser file goes as it is
-after 2 s, its others at once (never waited for: the server's lock). Each day, the history is thinned: everything of
-the last two hours, then every hour for two days, every day for a month, every week for three months. A place moved
+after 2 s, its others at once (never waited for: the server's lock). A separate timer thins the history daily: everything
+of the last two hours, then every hour for two days, every day for twenty days. A place moved
 after an outage gets the same repository and its phone gives it the key back (restore)."""
 from __future__ import annotations
 
@@ -50,26 +51,20 @@ STATE = Path(".local") / "state" / "bipagents" / "backup.json"
 STAGE = Path(".local") / "state" / "bipagents" / "backup-stage"
 HOST = "place"                      # the same on every server the place lives on: restic finds its last backup
 # « Oublie ça » says « Disparaît aussi des sauvegardes sous 30 jours » (bridge-rs notebook/forget.rs; Alex 10/11,
-# option B: really within 30 days, every copy counted). What a place forgets leaves its backups in four steps:
-#   its last snapshot holding it, kept 21 days (KEEP_DAYS)                                          21 d
-#   the next thinning, at a backup once a day (PRUNE_EVERY; a quiet place backs up once a day)      + 1 d 5 min
-#   the guichet's trash for what a place deletes (guichet `backup_trash_days` 5, purged hourly)     + 5 d 1 h
-#   the bucket's replaced or deleted versions (guichet `backups versions --apply`: 1 day; counted 2,  + 2 d
-#   as Scaleway doesn't say when its daily pass runs)
-#   worst case, the place running                                                                     29 d 1 h 5 min
-# `RETENTION` is the rule's version: a place whose last thinning was made under another one thins at its next backup,
-# without waiting a day. Calendar-bounded rules only (--keep-within-*, restic >= 0.13; Ubuntu 24.04 has 0.16, Debian 13
-# 0.18): « the last 21 days that have a snapshot » would keep older ones on a place that was off or moving for some
-# days. `PRUNE` (--max-unused 0): the prune repacks every pack holding anything no snapshot needs any more (restic's
-# default leaves up to 5 % unused, so a forgotten piece could stay, with no bound in time, in a pack still partly
-# used). Its price: each daily thinning downloads and uploads again the still-used part of those packs (mostly the
-# packs written on the day that just left the 21 days; more after a day of big changes).
-KEEP = ["--keep-within", "2h", "--keep-within-hourly", "48h", "--keep-within-daily", "21d"]
-KEEP_DAYS = 21
+# option B: every copy counted). Restic measures --keep-within from the newest snapshot, not from today.
+# Allow 20 days, one daily safety backup, one daily cleanup, a failed attempt and its 6 h retry, then the
+# guichet's trash (5 days + hourly sweep) and the bucket's old versions (allow 2 days). See the budget test.
+# Group by host alone: --files-from-raw lists every file. Otherwise each changed path set starts a separate
+# history whose newest snapshot never expires. Repack even partly used packs to remove every forgotten blob.
+KEEP_DAYS = 20
+KEEP = ["--keep-within", "2h", "--keep-within-hourly", "48h", "--keep-within-daily", f"{KEEP_DAYS}d"]
 PRUNE = ["--max-unused", "0"]
-RETENTION = 4
-PRUNE_EVERY = 23 * 3600            # once a day: a quiet place's daily backup comes a minute early, never a day late
-THIN_RETRY = 6 * 3600              # a thinning that failed: tried again this much later, not at every backup
+RETENTION = 5
+PRUNE_EVERY = 23 * 3600
+THIN_RETRY = 6 * 3600
+THIN_UNIT = "bipagents-backup-thin"
+THIN_STATE = STATE.with_name("backup-thin.json")
+THIN_LOCK = STATE.with_name("backup-thin.lock")
 THIN_ROOM_MB = 192                 # the prune only when the place has this much room left (`room_mb`): see memory_env
 SQLITE = b"SQLite format 3\x00"
 UNIT = "bipagents-backup"          # .service: a backup now (the app's button, `bipagents backup`)
@@ -165,6 +160,9 @@ RESTIC_GOGC = "25"
 # prune holds ~174 MB whatever its GOMEMLIMIT, a backup 145-210 MB, this module 30-60 MB: BACKUP_HIGH_MB fits them).
 BACKUP_SLICE = "bipagents_backup.slice"
 BACKUP_HIGH_MB = 320
+# 155 snapshots of 16k paths: quiet forget still peaks at 379 MiB. The backup can preempt this slice.
+THIN_SLICE = "bipagents_thin.slice"
+THIN_HIGH_MB = 512
 BACKUP_PYTHON_MB = 64
 BACKUP_SLICE_UNIT = ("[Unit]\nDescription=BipAgents: this place's backups, beside its agents' memory share\n\n"
                      f"[Slice]\nMemoryHigh={BACKUP_HIGH_MB}M\n")
@@ -194,7 +192,10 @@ def _backup_slice(cgroup_file: Path, root: Path) -> Optional[Path]:
     except (OSError, IndexError):
         return None
     parts = line.split("::", 1)[-1].strip("/").split("/")
-    return root.joinpath(*parts[:parts.index(BACKUP_SLICE) + 1]) if BACKUP_SLICE in parts else None
+    for name in (BACKUP_SLICE, THIN_SLICE):
+        if name in parts:
+            return root.joinpath(*parts[:parts.index(name) + 1])
+    return None
 
 
 def _limit_bytes(path: Path) -> Optional[int]:
@@ -444,7 +445,7 @@ def _walk(inv, root: Path) -> Iterator[Path]:
 # is alive (state/gateway.heartbeat) and its channels' list's time (channel_directory.json), its skills' curator its
 # own schedule in each profile (skills/.curator_state: an hour after the gateway starts, then at each run); the bridge
 # notes the app's last request (sleep.json, every ten minutes while an app is open), measures the place's space
-# (storage.json, every 30 minutes) and the sandboxes' proxy its day's counts (reports/usage.json). Seen on a real
+# (storage.json, seat_check every minute) and the sandboxes' proxy its day's counts (reports/usage.json). Seen on a real
 # place, 2026-11-02: without these, a place nobody used backed up every quarter of an hour. Still backed up; only
 # their changes alone don't call for a backup. Hermes' daily archiving of old conversations writes state.db: that
 # counts (one backup a day at most, like the safety one).
@@ -453,14 +454,16 @@ NOISE = {".tick.lock", "sleep.json", "ticker_heartbeat", "ticker_last_success", 
 NOISE_SUFFIXES = (".lock", ".pid", "-shm")
 # counts.json: the proxy's counts kept for its own restarts (written only when they moved); a restored place starting
 # them from zero is fine, they are a day's allowances, not the person's data.
-NOISE_PATHS = ("/bipagents/storage.json", "/sandbox-proxy/reports/usage.json", "/sandbox-proxy/reports/counts.json")
+# Resolve against data_dir: an encrypted place uses space/open/data, not the original .../bipagents.
+# The same names inside a person's folders must still count.
+NOISE_PATHS = ("storage.json", "sandbox-proxy/reports/usage.json", "sandbox-proxy/reports/counts.json")
 
 
 def noise(path: str, st: os.stat_result) -> bool:
     """Whether this file's change alone calls for no backup. An empty write-ahead log too: SQLite makes one when a
     database is opened and removes it when closed (Hermes' cron opens its executions.db at every tick), nothing in it."""
     name = path.rpartition("/")[2]
-    return (name in NOISE or name.endswith(NOISE_SUFFIXES) or path.endswith(NOISE_PATHS)
+    return (name in NOISE or name.endswith(NOISE_SUFFIXES)
             or (st.st_size == 0 and name.endswith("-wal")))
 
 
@@ -560,9 +563,11 @@ def fingerprint(inv, base: Path) -> Dict:
     areas: Dict[str, _Area] = {}
     newest = 0.0
 
+    runtime = {str(inv.data_dir / name) for name in NOISE_PATHS}
+
     def note(area: str, path: str, st: os.stat_result) -> None:
         nonlocal newest
-        if noise(path, st):
+        if path in runtime or noise(path, st):
             return
         found = areas.get(area)
         if found is None:
@@ -708,7 +713,10 @@ def check(base: Optional[Path] = None, config: Optional[Path] = None, now: Optio
 
 
 def restic(args: List[str], env: Dict[str, str], timeout: float = 3600) -> subprocess.CompletedProcess:
-    return subprocess.run(["restic", *args], env=env, capture_output=True, text=True, timeout=timeout)
+    # A verbose forget prints the paths of every snapshot. communicate() can hold that list three times
+    # (chunks, joined bytes, decoded text) after restic has already released its lock. Never collect it.
+    stdout = subprocess.DEVNULL if args[0] in ("forget", "prune") else subprocess.PIPE
+    return subprocess.run(["restic", *args], env=env, stdout=stdout, stderr=subprocess.PIPE, text=True, timeout=timeout)
 
 
 def _initialized(env: Dict[str, str]) -> bool:
@@ -767,14 +775,44 @@ def _check_staging(base: Path, folder: Path) -> Optional[Path]:
         raise BackupError("Cannot verify the encrypted space for backup or restore staging.") from exc
 
 
+@contextlib.contextmanager
+def repository_access(base: Path, *, cleaning: bool) -> Iterator[Optional[int]]:
+    """Serialize maintenance with a real backup, never with an idle look or another place. A backup wins:
+    stop the entire cleanup cgroup (including a stuck restic), then let normal unlock clear stale locks."""
+    _check_staging(base, THIN_LOCK)
+    path = base / THIN_LOCK
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), "r+") as lock:
+        fd = lock.fileno()
+        if not _take(fd, time.monotonic()):
+            if cleaning:
+                yield None
+                return
+            try:
+                subprocess.run(["systemctl", "--user", "stop", f"{THIN_UNIT}.service"], timeout=30, check=False)
+            except subprocess.TimeoutExpired:
+                pass  # the lock below is authoritative
+            if not _take(fd, time.monotonic() + 5):
+                raise BackupError("the repository is still busy")
+        yield fd
+
+
 def run(base: Optional[Path] = None, config: Optional[Path] = None, now: Optional[float] = None) -> Dict:
-    """One backup (and the history thinned once a day). Returns the state written."""
-    from . import moving
+    """One backup. Maintenance runs only in its own service."""
     base = base or home()
+    with repository_access(base, cleaning=False):
+        return _backup(base, config, now)
+
+
+def _backup(base: Path, config: Optional[Path], now: Optional[float]) -> Dict:
+    from . import moving
     _check_staging(base, STAGE)
     data = settings(base)
     state_path = base / STATE
     state = read_json(state_path)
+    if (base / THIN_STATE).exists():
+        # The cleanup timer has imported the old fields. Only the backup writes this file.
+        state = {k: v for k, v in state.items() if not k.startswith("thin_") and k not in ("pruned", "retention")}
     if not data.get("url") or not data.get("token") or not data.get("password"):
         raise BackupError("this place has no backups set up")
     if not claimed(base):
@@ -849,16 +887,6 @@ def run(base: Optional[Path] = None, config: Optional[Path] = None, now: Optiona
         # the lock changes neither the file nor its journal.
         looked["backed"] = {"sum": None if locks.warning else found["sum"], "areas": found["areas"], "at": now}
         write_private(base / CHECK, looked)
-        # Recorded at once, before the thinning: on 02/12 a thinning whose process was stopped with the look's lost
-        # the backup that had worked (the state was written at the end), so the guichet's backup_at stayed old and
-        # every look backed up again.
-        interrupted(state)
-        write_private(state_path, state)
-        if thin_due(state, now):
-            state["thin_started_at"] = now   # still there at the next run: this thinning was stopped mid-way
-            write_private(state_path, state)
-            thin(state, env, now)
-            state.pop("thin_started_at", None)
     except BackupError as exc:
         state["last_error"] = str(exc)
         state["failed_at"] = now
@@ -868,9 +896,37 @@ def run(base: Optional[Path] = None, config: Optional[Path] = None, now: Optiona
     return state
 
 
+def cleanup(base: Optional[Path] = None, now: Optional[float] = None) -> Dict:
+    """Only this service writes THIN_STATE. An interrupted attempt survives even SIGKILL or a reboot."""
+    base = base or home()
+    now = time.time() if now is None else now
+    with repository_access(base, cleaning=True) as acquired:
+        if acquired is None or not claimed(base) or (base / MARKER).exists():
+            return {}
+        data = settings(base)
+        backed = read_json(base / STATE)
+        if not backed.get("last_ok") or not all(data.get(k) for k in ("url", "token", "password")):
+            return {}
+        path = base / THIN_STATE
+        state = read_json(path)
+        if not state:
+            # Upgrade from inline maintenance. Keep the start of an ongoing incident.
+            state = {k: v for k, v in backed.items() if k.startswith("thin_") or k in ("pruned", "retention")}
+        if "thin_started_at" in state:
+            interrupted(state)
+            write_private(path, state)
+        if not thin_due(state, now):
+            return state
+        state["thin_started_at"] = now
+        write_private(path, state)
+        thin(state, environment(data, base), now)
+        state.pop("thin_started_at", None)
+        write_private(path, state)
+        return state
+
+
 def interrupted(state: Dict) -> None:
-    """A thinning whose process was stopped mid-way (the look's unit stopped, killed with it: 02/12) counts as one
-    that failed: said, tried again THIN_RETRY after it started."""
+    """Account for a killed or preempted cleanup once, retry THIN_RETRY after it started."""
     started = state.pop("thin_started_at", None)
     if isinstance(started, (int, float)) and not isinstance(started, bool):
         state["thin_error"] = "interrupted: its process was stopped before it ended"
@@ -879,7 +935,7 @@ def interrupted(state: Dict) -> None:
 
 
 def thin_due(state: Dict, now: float) -> bool:
-    """Whether this backup thins the history too: once a day, or at once under a new rule (`RETENTION`); THIN_RETRY
+    """Whether maintenance is due: once a day, or at once under a new rule (`RETENTION`); THIN_RETRY
     after a thinning that failed."""
     failed = state.get("thin_failed_at")
     if isinstance(failed, (int, float)) and now - failed < THIN_RETRY:
@@ -888,7 +944,7 @@ def thin_due(state: Dict, now: float) -> bool:
 
 
 def thin(state: Dict, env: Dict[str, str], now: float) -> None:
-    """The history thinned, in two steps: the snapshots out of the rules forgotten (light: the snapshots' list only),
+    """The history thinned, in two steps: the snapshots outside the retention window forgotten,
     then what no snapshot needs any more pruned (heavy: the repository's index in memory, bounded by `memory_env`;
     only when the place has THIN_ROOM_MB of room left).
     A step that fails never stops the backups: why is kept (`thin_error`, `thin_failing_since`), it is tried again
@@ -899,7 +955,11 @@ def thin(state: Dict, env: Dict[str, str], now: float) -> None:
             return restic(args, env)
         except subprocess.TimeoutExpired as exc:   # never the backup's loss: said, tried again THIN_RETRY later
             return subprocess.CompletedProcess(args, 124, "", f"timed out after {int(exc.timeout or 0)} s")
-    forgot = step(["forget", "--host", HOST, *KEEP])
+    # A previous cleanup may have been killed while the place was idle, without a backup since.
+    unlocked = step(["unlock"])
+    forgot = unlocked
+    if not unlocked.returncode:
+        forgot = step(["forget", "--quiet", "--host", HOST, "--group-by", "host", *KEEP])
     room = room_mb() if forgot.returncode == 0 else None
     if room is not None and room < THIN_ROOM_MB:
         # its memory and swap nearly full: the prune would hold it stuck at its MemoryHigh, its programs waiting (the
@@ -907,14 +967,14 @@ def thin(state: Dict, env: Dict[str, str], now: float) -> None:
         done = subprocess.CompletedProcess(["prune"], 1, "", f"postponed: the place has {room} MB of room left, the "
                                                              f"prune needs {THIN_ROOM_MB}")
     else:
-        done = step(["prune", *PRUNE]) if forgot.returncode == 0 else forgot
+        done = step(["prune", "--quiet", *PRUNE]) if forgot.returncode == 0 else forgot
     if done.returncode == 0:
         state.update(pruned=now, retention=RETENTION)
         for key in ("thin_error", "thin_failed_at", "thin_failing_since"):
             state.pop(key, None)
         return
-    step = "prune" if forgot.returncode == 0 else "forget"
-    state["thin_error"] = f"{step}: exit {done.returncode}: " + _short(done.stderr)
+    action = "unlock" if unlocked.returncode else "forget" if forgot.returncode else "prune"
+    state["thin_error"] = f"{action}: exit {done.returncode}: " + _short(done.stderr)
     state["thin_failed_at"] = now
     state.setdefault("thin_failing_since", now)
 
@@ -935,17 +995,27 @@ def units(repo: Path, python: Path) -> List[Tuple[str, str]]:
     timer's look (`check`, without the installer's command line: lighter every 5 minutes), and its timer, each place
     of a server at its own minute of the five (FixedRandomDelay: the same delay every time for this account)."""
     head = ("[Unit]\nDescription=BipAgents: {what}\nAfter=network-online.target\n\n"
-            f"[Service]\nSlice={BACKUP_SLICE}\nType=oneshot\nNice=19\nIOSchedulingClass=idle\nTimeoutStartSec=3h\n"
+            "[Service]\nSlice={slice_name}\nType=oneshot\nNice=19\nIOSchedulingClass=idle\nTimeoutStartSec={limit}\n"
             f"Environment=PYTHONPATH={repo / 'installer'}\nWorkingDirectory={repo}\n")
-    service = head.format(what="this place's backup to the guichet, now") + \
+    normal = dict(slice_name=BACKUP_SLICE, limit="3h")
+    service = head.format(**normal, what="this place's backup to the guichet, now") + \
         f"ExecStart={python} -m bipinstall backup --quiet\n"
-    looking = head.format(what="back this place up when something changed") + \
+    looking = head.format(**normal, what="back this place up when something changed") + \
         f"ExecStart={python} -m bipinstall.backup --quiet --if-needed\n"
     timer = ("[Unit]\nDescription=BipAgents: look every 5 minutes whether this place has something to back up\n\n"
              f"[Timer]\nOnCalendar=*:0/5\nRandomizedDelaySec=4min\nFixedRandomDelay=true\nAccuracySec=10s\n"
              f"Unit={CHECK_UNIT}.service\n\n[Install]\nWantedBy=timers.target\n")
+    cleanup_slice = f"[Unit]\nDescription=BipAgents: backup cleanup\n\n[Slice]\nMemoryHigh={THIN_HIGH_MB}M\n"
+    cleanup_service = head.format(what="clean up this place's backups", slice_name=THIN_SLICE, limit="45min") + (
+        "TimeoutStopSec=10s\nKillMode=control-group\nEnvironment=GOMEMLIMIT=192MiB\n"
+        f"ExecStart={python} -m bipinstall.backup --quiet --thin\n")
+    # Drift relative to the 5-minute looks so even a busy place gets a turn.
+    cleanup_timer = ("[Unit]\nDescription=BipAgents: check whether backup cleanup is due\n\n"
+                     "[Timer]\nOnActiveSec=2min\nOnUnitInactiveSec=7min\nRandomizedDelaySec=1min\nAccuracySec=10s\n"
+                     "[Install]\nWantedBy=timers.target\n")
     return [(BACKUP_SLICE, BACKUP_SLICE_UNIT), (f"{UNIT}.service", service), (f"{CHECK_UNIT}.service", looking),
-            (f"{UNIT}.timer", timer)]
+            (f"{UNIT}.timer", timer), (THIN_SLICE, cleanup_slice), (f"{THIN_UNIT}.service", cleanup_service),
+            (f"{THIN_UNIT}.timer", cleanup_timer)]
 
 
 def install_timer(runner, repo: Path, python: Path, base: Optional[Path] = None) -> None:
@@ -960,14 +1030,16 @@ def install_timer(runner, repo: Path, python: Path, base: Optional[Path] = None)
             (folder / name).write_text(text, encoding="utf-8")
     gate = folder / f"{UNIT}.service.d" / DROP_IN
     if gate.is_file():
-        runner.log.append(f"write {folder / f'{CHECK_UNIT}.service.d' / DROP_IN}")
-        if not runner.dry:
-            (folder / f"{CHECK_UNIT}.service.d").mkdir(parents=True, exist_ok=True)
-            (folder / f"{CHECK_UNIT}.service.d" / DROP_IN).write_text(gate.read_text(encoding="utf-8"),
-                                                                     encoding="utf-8")
-    runner.run(["systemctl", "--user", "daemon-reload"], check=False)
-    runner.run(["systemctl", "--user", "enable", f"{UNIT}.timer"], check=False)
-    runner.run(["systemctl", "--user", "restart", f"{UNIT}.timer"], check=False)
+        for unit in (CHECK_UNIT, THIN_UNIT):
+            target = folder / f"{unit}.service.d" / DROP_IN
+            runner.log.append(f"write {target}")
+            if not runner.dry:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(gate.read_text(encoding="utf-8"), encoding="utf-8")
+    timers = [f"{UNIT}.timer", f"{THIN_UNIT}.timer"]
+    runner.run(["systemctl", "--user", "daemon-reload"])
+    runner.run(["systemctl", "--user", "enable", *timers])
+    runner.run(["systemctl", "--user", "restart", *timers])
 
 
 # -- restore: a place moved after an outage gets its person's last backup back ---------------------------------------
@@ -1676,15 +1748,21 @@ def main(argv: List[str]) -> int:
     parser.add_argument("--quiet", action="store_true", help="say nothing when it worked (the timer)")
     parser.add_argument("--if-needed", action="store_true",
                         help="only when something changed (the timer's look, every 5 minutes): see `decide`")
+    parser.add_argument("--thin", action="store_true", help="run scheduled repository maintenance if due")
     args = parser.parse_args(argv)
     try:
+        if args.thin:
+            cleanup()
+            return 0
         if args.if_needed:
             looked = check()
             if looked.get("backup") or not args.quiet:
                 print(("Backed up: " if looked.get("backup") else "Nothing backed up: ") + looked["why"] + ".",
                       flush=True)
             return 0
-        with one_at_a_time(home(), 1800):   # after another place's backup, but never more than half an hour later
+        with one_at_a_time(home(), 1800) as busy:   # after another place's backup, but never more than half an hour later
+            if busy == "this place":
+                raise BackupError("this place is already backing up")
             state = run()
     except BackupError as exc:
         print(f"Backup failed: {exc}", flush=True)

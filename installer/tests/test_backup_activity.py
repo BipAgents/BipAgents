@@ -133,7 +133,7 @@ def test_an_idle_place_s_own_rewrites_are_no_change(tmp_path):
     (home / "data" / "sandbox-proxy" / "reports").mkdir(parents=True)
     (home / "data" / "sandbox-proxy" / "reports" / "usage.json").write_text('{"at": 1}')
     (home / "data" / "sandbox-proxy" / "reports" / "counts.json").write_text('{"v": 1, "at": 1}')
-    # data_dir's storage.json is only noise there: the path must end with bipagents/storage.json on a place
+    # The original data directory on an unencrypted place.
     (home / ".config" / "bipagents" / "bridge.toml").write_text(
         (home / ".config" / "bipagents" / "bridge.toml").read_text().replace(str(home / "data"),
                                                                               str(home / "share" / "bipagents")))
@@ -368,7 +368,7 @@ def test_with_restic_backups_follow_the_changes_and_keep_the_last_two_hours(tmp_
     for path in home.rglob("*"):
         age(path, 3600, T)
     first = backup.check(home, now=T, server=lock)
-    assert first["backup"] is True and first["pruned"] == T and first["snapshot"]
+    assert first["backup"] is True and backup.cleanup(home, T)["pruned"] == T and first["snapshot"]
     env = backup.environment(backup.settings(home), home)
 
     def snapshots():
@@ -383,8 +383,8 @@ def test_with_restic_backups_follow_the_changes_and_keep_the_last_two_hours(tmp_
         age(home / ".hermes" / name, 6 * MIN, T + 10 * MIN)
     second = backup.check(home, now=T + 10 * MIN, server=lock)
     assert second["backup"] is True and second["why"] == "nothing more changed for 5 minutes"
-    assert len(snapshots()) == 2 and second["pruned"] == T   # thinned once a day only
-    assert second["retention"] == backup.RETENTION
+    assert len(snapshots()) == 2 and backup.cleanup(home, T + 10 * MIN)["pruned"] == T   # thinned once a day only
+    assert backup.read_json(home / backup.THIN_STATE)["retention"] == backup.RETENTION
     # What restic got is the new message.
     out = tmp_path / "restored"
     subprocess.run(["restic", "restore", "latest", "--target", str(out)], env=env, check=True, capture_output=True)
@@ -397,14 +397,15 @@ def test_with_restic_backups_follow_the_changes_and_keep_the_last_two_hours(tmp_
     # then one an hour: the two of the same hour a day ago become one).
     assert backup.check(home, now=T + 15 * MIN, server=lock)["backup"] is False
     third = backup.check(home, now=T + 10 * MIN + 24 * 3600, server=lock)
-    assert third["why"] == "the day's backup (nothing changed)" and third["pruned"] == T + 10 * MIN + 24 * 3600
+    assert third["why"] == "the day's backup (nothing changed)"
+    assert backup.cleanup(home, T + 10 * MIN + 24 * 3600)["pruned"] == T + 10 * MIN + 24 * 3600
     # The day's thinning ran: restic dates the snapshots by its own clock (these three within seconds), all kept by
     # --keep-within 2h where --keep-hourly alone would keep one.
     assert len(snapshots()) == 3
     assert json.loads((home / backup.CHECK).read_text())["backed"]["at"] == T + 10 * MIN + 24 * 3600
     T2 = T + 10 * MIN + 24 * 3600 + 10 * MIN
-    # A place thinned under the old rule (12 weekly snapshots) thins at its next backup, not a day later.
-    state_file = home / backup.STATE
+    # A place thinned under the old rule (12 weekly snapshots) thins at its next cleanup check.
+    state_file = home / backup.THIN_STATE
     old_rule = json.loads(state_file.read_text())
     old_rule.pop("retention")
     state_file.write_text(json.dumps(old_rule))
@@ -413,12 +414,14 @@ def test_with_restic_backups_follow_the_changes_and_keep_the_last_two_hours(tmp_
     for name in ("state.db", "state.db-wal"):
         age(home / ".hermes" / name, 6 * MIN, T2)
     moved = backup.check(home, now=T2, server=lock)
-    assert moved["backup"] is True and moved["pruned"] == T2 and moved["retention"] == backup.RETENTION
+    cleaned = backup.cleanup(home, T2)
+    assert moved["backup"] is True and cleaned["pruned"] == T2 and cleaned["retention"] == backup.RETENTION
     db.execute("DELETE FROM messages WHERE text = 'encore'")
     db.commit()
     for name in ("state.db", "state.db-wal"):
         age(home / ".hermes" / name, 6 * MIN, T2 + 7 * MIN)
-    assert backup.check(home, now=T2 + 7 * MIN, server=lock)["pruned"] == T2   # then once a day again
+    assert backup.check(home, now=T2 + 7 * MIN, server=lock)["backup"]
+    assert backup.cleanup(home, T2 + 7 * MIN)["pruned"] == T2   # then once a day again
 
 
 @pytest.mark.skipif(shutil.which("restic") is None, reason="no restic here")
@@ -447,7 +450,12 @@ def test_the_thinning_keeps_everything_of_the_last_two_hours(tmp_path):
 def test_the_units_look_every_5_minutes_at_their_own_minute_and_the_button_still_backs_up_now(tmp_path):
     made = dict(backup.units(tmp_path / "repo", tmp_path / "python"))
     assert set(made) == {"bipagents_backup.slice", "bipagents-backup.service", "bipagents-backup-check.service",
-                         "bipagents-backup.timer"}
+                         "bipagents-backup.timer", "bipagents-backup-thin.timer", "bipagents-backup-thin.service",
+                         "bipagents_thin.slice"}
+    thin = made["bipagents-backup-thin.service"]
+    assert "TimeoutStartSec=45min" in thin and "TimeoutStopSec=10s" in thin and "--thin" in thin
+    assert "Slice=bipagents_thin.slice" in thin and "MemoryHigh=512M" in made["bipagents_thin.slice"]
+    assert "OnUnitInactiveSec=" in made["bipagents-backup-thin.timer"]
     now, look, timer = (made["bipagents-backup.service"], made["bipagents-backup-check.service"],
                         made["bipagents-backup.timer"])
     for unit in (now, look):
@@ -461,7 +469,7 @@ def test_the_units_look_every_5_minutes_at_their_own_minute_and_the_button_still
     assert "FixedRandomDelay=true\n" in timer and "Unit=bipagents-backup-check.service\n" in timer
     assert "hourly" not in timer and "Persistent" not in timer
     assert "--keep-within" in backup.KEEP and backup.KEEP[backup.KEEP.index("--keep-within") + 1] == "2h"
-    assert backup.KEEP[2:] == ["--keep-within-hourly", "48h", "--keep-within-daily", "21d"]
+    assert backup.KEEP[2:] == ["--keep-within-hourly", "48h", "--keep-within-daily", "20d"]
 
 
 def test_a_running_browser_s_databases_are_tried_once_then_go_as_they_are(tmp_path, monkeypatch):
@@ -580,8 +588,17 @@ def test_the_start_timeout_migration_keeps_an_encrypted_space_s_gate_and_skips_a
         assert "TimeoutStartSec=3h\n" in (units / name).read_text()
     assert (units / "bipagents-backup-check.service.d" / space.DROP_IN).read_text() == \
         space.drop_in(tmp_path / "space")
-    assert ran == [["systemctl", "--user", "daemon-reload"], ["systemctl", "--user", "enable", "bipagents-backup.timer"],
-                   ["systemctl", "--user", "restart", "bipagents-backup.timer"]]
+    timers = ["bipagents-backup.timer", "bipagents-backup-thin.timer"]
+    assert ran == [["systemctl", "--user", "daemon-reload"], ["systemctl", "--user", "enable", *timers],
+                   ["systemctl", "--user", "restart", *timers]]
+    assert (units / "bipagents-backup-thin.service.d" / space.DROP_IN).read_text() == space.drop_in(tmp_path / "space")
+    assert migrations.BACKUP_CLEANUP in migrations.BRIDGE_ONLY
+    assert dict(migrations.MIGRATIONS)[migrations.BACKUP_CLEANUP] == migrations.backup_cleanup
+    backup.write_private(tmp_path / backup.STATE, {"last_ok": 123, "thin_started_at": 123})
+    ran.clear()
+    migrations.backup_cleanup(runner, tmp_path)
+    assert ran[0] == ["systemctl", "--user", "stop", "bipagents-backup-check.service", "bipagents-backup.service"]
+    assert ran[-1] == ["systemctl", "--user", "restart", *timers]
     assert migrations.BACKUP_START_TIMEOUT in migrations.BRIDGE_ONLY   # BipAgents' own units
     other = tmp_path / "other"
     other.mkdir()
@@ -603,9 +620,9 @@ def test_the_history_is_thinned_once_a_day_and_at_once_under_a_new_rule():
 
 def test_no_backup_rule_keeps_anything_past_30_days():
     """« Oublie ça » says « Disparaît aussi des sauvegardes sous 30 jours », every copy counted (Alex 10/11, option B):
-    the last snapshot holding it 21 days, the next daily thinning, the guichet's trash 5 days (`backup_trash_days`,
+    the last snapshot holding it 20 days, the next daily thinning, the guichet's trash 5 days (`backup_trash_days`,
     purged hourly), the bucket's old versions 1 day (guichet `backups versions --apply`). No restic rule may keep a
-    snapshot longer than 21 calendar days, even on a place that was off for a while: --keep-within-* rules only (never
+    snapshot longer than 20 calendar days, even on a place that was off for a while: --keep-within-* rules only (never
     --keep-daily N, which counts days that have a snapshot, nor weekly, monthly, yearly or --keep-last); and the prune
     leaves no unused piece in a pack still partly used (--max-unused 0)."""
     rules = dict(zip(backup.KEEP[0::2], backup.KEEP[1::2]))
@@ -614,11 +631,12 @@ def test_no_backup_rule_keeps_anything_past_30_days():
 
     def hours(span):
         return int(span[:-1]) * {"h": 1, "d": 24}[span[-1]]
-    assert all(hours(v) <= 24 * backup.KEEP_DAYS for v in rules.values()) and backup.KEEP_DAYS == 21
-    assert hours(rules["--keep-within-daily"]) == 24 * 21
+    assert all(hours(v) <= 24 * backup.KEEP_DAYS for v in rules.values()) and backup.KEEP_DAYS == 20
+    assert hours(rules["--keep-within-daily"]) == 24 * 20
     assert backup.PRUNE == ["--max-unused", "0"]
-    # the next thinning: at most a day and a timer's look after (a quiet place backs up once a day)
-    thinning = (max(backup.PRUNE_EVERY, backup.SAFETY) + 5 * MIN) / 86400
+    # Restic dates the window from the latest snapshot. Allow a daily backup, cleanup, one failure,
+    # retry, timer jitter and both 45-minute runs even if the first fails at its deadline.
+    thinning = (backup.SAFETY + backup.PRUNE_EVERY + backup.THIN_RETRY + (5 + 2 * 9 + 2 * 45) * MIN) / 86400
     trash_days, trash_round, versions_days = 5, 1 / 24, 2   # backup_trash_days, its purge, the bucket (1 day, late: 2)
     worst = backup.KEEP_DAYS + thinning + trash_days + trash_round + versions_days
     assert worst <= 30, worst
