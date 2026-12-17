@@ -90,10 +90,18 @@ def test_a_task_runs_in_its_own_conversation_and_ends_with_its_report(bridges, f
 
 @pytest.mark.slow
 def test_repeated_refusals_report_the_first_unfinished_step_without_another_turn(bridges, fakes):
-    from bbkit.common import boite_items, sse
+    import base64
 
-    bridge = with_device(bridges)
+    from bbkit.common import sse
+    from test_sealed_push import new_key, open_enc, register
+    from test_threads_send import page
+
+    bridge = bridges.new().start()
+    give_token(bridge)
+    private, public = new_key()
+    assert register(bridge, TOKEN, base64.b64encode(public).decode()).json()["sealed"]
     french_place(bridge)
+    fakes.pocket.delay = 0.5  # the message is visible even while its audio is still being prepared
     hermes = fakes.hermes
     hermes.add_session("api_lille", [{"role": "user", "content": "Les liens ?"}], title="Lille")
     hermes.rounds = 1000  # keep the run open until the bridge has received its steps
@@ -110,9 +118,23 @@ def test_repeated_refusals_report_the_first_unfinished_step_without_another_turn
     done = tasks(bridge)[0]
     assert done["reason"] == "loop" and done["handed_back"]["by_agent"] is False
     assert len(hermes.seen("/v1/runs", "POST")) == 1
-    [message] = boite_items(bridge)
-    assert message["text"] == ("Je n’avançais plus sur « Weekend Lille ». "
-                               "Bloqué à : Ouvrir la recherche Airbnb Lille 22-23 déc, 2 adultes. Indique-moi une autre piste.")
+    # Read the conversation where the person asked. The push follows asynchronously, after audio preparation.
+    thread = bridge.get("/v1/threads/resolve", headers=AUTH, params={"agent": "wellness", "session_id": "api_lille"})
+    assert thread.status_code == 200, thread.text
+    conversation = thread.json()["thread"]["id"]
+    expected = ("Je n’avançais plus sur « Weekend Lille ». "
+                "Bloqué à : Ouvrir la recherche Airbnb Lille 22-23 déc, 2 adultes. Indique-moi une autre piste.")
+    items = page(bridge, conversation)["items"]
+    matches = [item for item in items if item.get("text") == expected]
+    assert len(matches) == 1, items
+
+    def pushes():
+        return [p for p in fakes.apns.payloads() if p.get("m") == matches[0]["id"]]
+
+    assert wait_until(pushes)
+    [push] = pushes()
+    assert push["c"] == conversation
+    assert open_enc(push["enc"], "wellness", private, public)["body"] == expected
 
 
 @pytest.mark.slow
