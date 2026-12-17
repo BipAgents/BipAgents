@@ -65,6 +65,7 @@ LIB = "/usr/local/lib/bipagents"
 # Places one server may hold at most: doors 443 to 482, accounts bip, bip2 ... bip40. How many a server really holds
 # comes from its size, decided by the guichet (pool.rs: its density rule, at most 40).
 MAX_SEATS = 40
+BACKUP_THIN = ".local/state/bipagents/backup-thin.json"
 BACKUP_STATE = ".local/state/bipagents/backup.json"
 BACKUP_CHECK = ".local/state/bipagents/backup-check.json"   # its backup timer's looks (backup.py: check)
 # Every place of this server locks it around its backups: one at a time (backup.py: one_at_a_time). Root's, readable
@@ -1082,6 +1083,13 @@ def health():
                               "locked": locked(entry.pw_dir)}
         if home_json(entry.pw_dir, BACKUP_STATE).get("sqlite_raw") is True:
             seats[str(number)]["backup_warning"] = "sqlite_locked"
+        cleanup = home_json(entry.pw_dir, BACKUP_THIN)
+        since, failed = cleanup.get("thin_failing_since"), cleanup.get("thin_failed_at")
+        # Only two distinct failures open an incident. No inference from a missing file or an attempt in progress.
+        if type(since) in (int, float) and type(failed) in (int, float) and 0 < since < failed:
+            seats[str(number)]["backup_cleanup_failed"] = True
+        elif cleanup.get("pruned") and not since:
+            seats[str(number)]["backup_cleanup_failed"] = False
         if engine == "rust":
             seats[str(number)]["engine"] = "rust"
             seats[str(number)]["engine_ok"] = bool(engine_ok)

@@ -22,7 +22,7 @@ BROWSER = "bipagents-browser-private-agent.service"
 BACKUP = "bipagents-backup.service"
 TIMERS = space.TIMERS
 ACTIVE = {BRIDGE, HUB, PROJECT, BROWSER, TIMERS[0], TIMERS[2]}
-JOBS = {BACKUP, "bipagents-backup-check.service", "bipagents-refresh-browser.service",
+JOBS = {BACKUP, "bipagents-backup-check.service", "bipagents-backup-thin.service", "bipagents-refresh-browser.service",
         "bipagents-update.service"}
 
 
@@ -220,7 +220,7 @@ class PauseTests(unittest.TestCase):
             saved = self.manager.units.pop(name)
             self.preflight()
             self.manager.units[name] = saved
-        for name in (BRIDGE, HUB, PROJECT, "bipagents-backup-check.service", "bipagents-update.service"):
+        for name in (BRIDGE, HUB, PROJECT, "bipagents-backup-check.service", "bipagents-backup-thin.service", "bipagents-update.service"):
             (self.folder / name).unlink()
             saved = self.manager.units.pop(name)
             self.preflight()

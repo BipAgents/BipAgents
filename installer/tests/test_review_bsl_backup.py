@@ -25,10 +25,8 @@ def test_review_m2_a_prune_past_its_timeout_keeps_the_backup_that_worked_and_say
             return subprocess.CompletedProcess(args, 0, out, "")
         return subprocess.CompletedProcess(args, 0, "", "")
     monkeypatch.setattr(backup, "restic", restic)
-    try:
-        backup.run(home, now=T)
-    except subprocess.TimeoutExpired:
-        pass
+    backup.run(home, now=T)
+    cleanup = backup.cleanup(home, T)
     state = backup.read_json(home / backup.STATE)
     assert state.get("last_ok") == T and state.get("snapshot") == "s9", state
-    assert state.get("thin_failed_at") == T and "prune" in state.get("thin_error", ""), state
+    assert cleanup.get("thin_failed_at") == T and "prune" in cleanup.get("thin_error", ""), cleanup
