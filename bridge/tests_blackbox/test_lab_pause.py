@@ -25,6 +25,9 @@ from test_threads_send import page, send
 
 REPO = Path(__file__).resolve().parents[2]
 SQL = REPO / "bridge-rs/src/threads/lab.sql"
+# scripts/ stays private (scripts/public-paths.txt): the public repository has no laboratory migration
+LAB = REPO / "scripts/refonte-lab/migration.py"
+needs_lab = pytest.mark.skipif(not LAB.is_file(), reason="scripts/refonte-lab/ is private, not in this export")
 
 
 @pytest.mark.parametrize("phase", ["active", "maintenance", "checking"])
@@ -162,9 +165,10 @@ def test_rv13_task_ends_during_maintenance(bridges, phase):
         fake.stop()
 
 
+@needs_lab
 @pytest.mark.parametrize("hermes", [None, 1, 6], ids=["bridge", "0.23.1", "0.23.6"])
 def test_rv13_routine_on_a_migrated_account_in_maintenance(bridges, fakes, monkeypatch, tmp_path, hermes):
-    spec = importlib.util.spec_from_file_location("migration", REPO / "scripts/refonte-lab/migration.py")
+    spec = importlib.util.spec_from_file_location("migration", LAB)
     lab = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(lab)
     monkeypatch.setenv("BIPAGENTS_LAB_REFONTE", "1")
