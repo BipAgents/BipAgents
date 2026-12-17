@@ -79,7 +79,7 @@ def test_one_card_per_decision_answered_from_the_boite_is_gone_everywhere(bridge
     assert not again.get("isError"), again   # the same sender again: counted once
     [card] = mail_cards(bridge)
     assert card["bip_mail"]["count"] == 2 and card["agent"] == "coach"
-    assert card["bip_summary"] == "Coach wants to put 2 e-mails in the trash: 1 from banque.example, 1 from shop.example"
+    assert card["bip_summary"] == "Coach wants to delete 2 e-mails (trash, banque.example, shop.example)"
     assert "Relevé d'octobre" in card["bip_detail"] and "-50 %" in card["bip_detail"]
     # one notification per card (the join is not notified again), its `ref` the card's run id
     assert wait_until(lambda: len(card_rows(bridge)) == 1), card_rows(bridge)
@@ -96,7 +96,7 @@ def test_one_card_per_decision_answered_from_the_boite_is_gone_everywhere(bridge
     # another decision: its own card, in plain words (« 1 e-mail », the sender in brackets); « Non »: gone, nothing moved
     call(bridge, "mail_bulk", {"action": "trash", "from": "sam@example.com"}, token=TOKEN)
     [other] = mail_cards(bridge)
-    assert other["bip_summary"] == "Coach wants to put 1 e-mail in the trash (from example.com)"
+    assert other["bip_summary"].startswith("Coach wants to delete 1 e-mail (trash, example.com")
     assert answer(bridge, other, "deny").status_code == 200
     assert mail_cards(bridge) == [] and "<s1@example.com>" in fakes.imap.message_ids("INBOX")
     # a move (owner 10/12): done at once, no card, no notification
@@ -231,7 +231,8 @@ def test_cards_of_the_same_kind_fold_into_one_answered_at_once(bridges, fakes):
     assert rule["bip_summary"].endswith("(+1 more of the same kind)") and len(rule["bip_folded"]) == 2
     assert "hetzner" not in rule["bip_detail"] and "banque.example" in rule["bip_detail"] and "shop.example" in rule["bip_detail"]
     assert card["run_id"] == f"bip-mail-{first['id']}" and card["bip_folded"] == [card["run_id"], "bip-mail-0123456789ab"]
-    assert card["bip_summary"] == "Coach wants to put 1 e-mail in the trash (from banque.example) (+1 more of the same kind)"
+    assert card["bip_summary"].startswith("Coach wants to delete 1 e-mail (trash, banque.example")
+    assert card["bip_summary"].endswith(" (+1 more of the same kind)")
     # one « Oui »: both rules on; one « Oui »: both in the trash
     assert answer(bridge, rule).status_code == 200
     on = bridge.get("/v1/mail/rules", headers=AUTH, params={"agent": "coach"}).json()["items"]

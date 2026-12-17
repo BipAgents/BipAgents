@@ -516,12 +516,12 @@ fn the_words_of_the_card_and_of_the_line() {
     assert!(!same_origin("http://127.0.0.1:8/x", "http://127.0.0.1:9/g"));
 }
 
-/// Owner 10/12 (one rule): a new file and a new version of a document in the person's own space are no card any more.
+/// Creating a document and replacing someone’s existing document are different actions.
 #[test]
-fn the_kinds_new_file_with_undo_and_new_version_both_not_critical() {
+fn the_kinds_new_file_with_undo_and_replacement_with_approval() {
     let create = crate::approval_level::rule_of(KIND_CREATE);
     assert!(!create.critical && create.undo);
-    assert!(!crate::approval_level::rule_of(KIND_REPLACE).critical);
+    assert!(crate::approval_level::rule_of(KIND_REPLACE).critical);
     let item = |kind: &str| json!({"run_id": "bip-ok-x", "bip_ok": {"kind": kind}}).as_object().cloned().unwrap();
     assert_eq!(crate::approval_level::classify_card(&item(KIND_CREATE)), KIND_CREATE);
     assert_eq!(crate::approval_level::classify_card(&item(KIND_REPLACE)), KIND_REPLACE);

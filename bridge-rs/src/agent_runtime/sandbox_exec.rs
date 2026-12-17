@@ -186,13 +186,20 @@ pub fn is_risky_command(source: &str, workspace: &Path) -> bool {
 }
 
 fn risks_other_actions(source: &str, workspace: &Path) -> bool {
+    static FIND_DELETE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+        regex::Regex::new(r"(?i)\bfind\b[^;\n]*\s-delete\b").expect("find delete"));
+    sensitive_action(source) || FIND_DELETE.is_match(source) || risks_host_changes(source, workspace, CHDIR.is_match(source))
+}
+
+// A file caption must never hide a concurrent upload, payment or other sensitive operation.
+pub(crate) fn sensitive_action(source: &str) -> bool {
     use regex::Regex;
     use std::sync::LazyLock;
     static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| Regex::new(
         r"(?ix)(?:^|[\n;|&(`])\s*(?:(?:\w+=\S+|exec|command|env|then|do)\s+)*(?:/[^\s;|&]*/)?
             (?:sudo|doas|mkfs|diskutil|shutdown|reboot|shred|sendmail|mailx?|scp|sftp)(?:\s|$|[;|&])
         |(?:^|/)(?:\.ssh|\.aws|\.gnupg)/|\b(?:vault\.key|vault\.json|auth\.json|bridge\.toml)\b
-        |\bgit\s+(?:push|clean|reset\s+--hard)\b|\bfind\b[^;\n]*\s-delete\b
+        |\bgit\s+(?:push|clean|reset\s+--hard)\b
         |\b(?:sendmail|send_message|sendMail|send_email|publish|charge|checkout|pay|delete|post|put|patch)\s*\(
         |\b(?:fetch|urlopen|request)\s*\([^;]*(?:body|data|method)\s*[:=]
         |\b(?:eval|exec|system|popen|execsync|execfile)\s*\(|\bsubprocess\."
@@ -200,11 +207,11 @@ fn risks_other_actions(source: &str, workspace: &Path) -> bool {
     static UPLOAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(
         r"\b(?:curl|wget)\b[^;|\n]*?\s(?:-[a-zA-Z]*[dFT]|--(?:data|form|upload-file|post|json)\b|(?:-X\s*|--(?:request|method)[=\s]+)(?i:POST|PUT|DELETE|PATCH))"
     ).expect("sends data"));
-    SENSITIVE.is_match(source) || UPLOAD.is_match(source) || risks_host_changes(source, workspace, CHDIR.is_match(source))
+    SENSITIVE.is_match(source) || UPLOAD.is_match(source)
 }
 
-/// Apply delivery and mount checks to literal deletes in scripts and compound
-/// commands too. This is separate from recognizing a command safe to replace.
+/// Additional host-only guard for unresolved shell expansions and indirect
+/// calls. Never use this heuristic inside Podman or Seatbelt.
 fn risks_deletion(source: &str, private: impl Fn(&str) -> bool) -> bool {
     use regex::Regex;
     use std::sync::LazyLock;
@@ -218,7 +225,10 @@ fn risks_deletion(source: &str, private: impl Fn(&str) -> bool) -> bool {
         r"(?:^|[\s;/|&(`])(?:rm|unlink|rmdir)\s+([^;|&\n)`]*)"
     ).expect("delete command"));
     for call in DELETE.find_iter(source) {
-        let Some(arg) = LITERAL.captures(&source[call.end()..]) else { return true };
+        let rest = &source[call.end()..];
+        if call.as_str().starts_with("remove") && (rest.starts_with(')') ||
+            rest.split_once(')').is_some_and(|(arg, _)| arg.parse::<i64>().is_ok())) { continue; }
+        let Some(arg) = LITERAL.captures(rest) else { return true };
         let Some(path) = arg.get(1).or_else(|| arg.get(2)) else { return true };
         if CHDIR.is_match(source) || !private(path.as_str()) {
             return true;
@@ -527,15 +537,92 @@ fn overlaps_mount(profile: &LoadedProfile, target: &Path) -> bool {
     })
 }
 
-fn private_local_workspace(config: &Config, profile: &LoadedProfile) -> Result<bool, String> {
-    if private_workspace(config, profile)?.is_none() {
-        return Ok(false);
+/// A label changes an entire tree, but cleanup concerns only the files
+/// named. An unrelated mount or a pre-existing Hermes installation does
+/// not change the ownership of a sibling draft.
+pub(super) fn private_targets(profile: &LoadedProfile, root: &crate::beneath::Dir, paths: &[PathBuf]) -> bool {
+    let cwd = &profile.terminal.cwd;
+    let expected = if profile.coexist_hermes {
+        super::profile::coexist_workspace(&profile.data_dir, &profile.agent_name)
+    } else {
+        profile.profile_dir.join("workspace")
+    };
+    if *cwd != expected || !cwd.is_absolute() || root.real_path().as_ref().ok() != Some(cwd)
+        || cwd.to_str().is_none_or(|s| s.contains(':'))
+        || std::env::var_os("HOME").is_some_and(|h| Path::new(&h).starts_with(cwd))
+        || !root.stat_self().is_ok_and(|st| st.uid == unsafe { libc::geteuid() }) {
+        return false;
     }
-    if cfg!(target_os = "linux") {
-        let mounts = std::fs::read("/proc/self/mountinfo").map_err(|e| e.to_string())?;
-        return Ok(!workspace_contains_mount(&profile.terminal.cwd, &mounts));
+    let mounts = if cfg!(target_os = "linux") {
+        let Ok(m) = std::fs::read("/proc/self/mountinfo") else { return false };
+        m
+    } else { Vec::new() };
+    let shares = shared_folder_mounts(profile);
+    paths.iter().all(|rel| {
+        let path = cwd.join(rel);
+        let protected = |dir: &Path| {
+            let at = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
+            path.starts_with(&at) || at.starts_with(&path)
+        };
+        !overlaps_mount(profile, &Path::new("/workspace").join(rel))
+            && !shares.iter().any(|(dir, _)| protected(dir))
+            && !profile.read_only_paths.iter().any(|dir| protected(dir))
+            && !workspace_contains_mount(&path, &mounts)
+            && !path.ancestors().skip(1).take_while(|p| p.starts_with(cwd)).any(|parent| {
+                let field = mount_field(parent);
+                mounts.split(|&b| b == b'\n').any(|line| line.split(|&b| b == b' ').nth(4) == Some(field.as_bytes()))
+            })
+    })
+}
+
+fn mount_field(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', r"\134").replace(' ', r"\040")
+        .replace('\t', r"\011").replace('\n', r"\012")
+}
+
+pub(super) fn needs_file_approval(config: &Config, profile: &LoadedProfile, root: &crate::beneath::Dir,
+                                 mode: SandboxMode, source: &str, removal: Option<&super::work_files::Removal>) -> bool {
+    let targets = removal.map(|op| op.targets.clone()).unwrap_or_else(|| super::work_files::file_operands(&profile.terminal.cwd, source));
+    targets.iter().any(|target| protected_operand(config, profile, root, mode, target))
+}
+
+fn protected_operand(config: &Config, profile: &LoadedProfile, root: &crate::beneath::Dir,
+                     mode: SandboxMode, raw: &str) -> bool {
+    use super::work_files;
+    let cwd = &profile.terminal.cwd;
+    let expanded;
+    let target = if mode == SandboxMode::Podman && (raw.starts_with("$TMPDIR/") || raw.starts_with("${TMPDIR}/")) {
+        // Podman does not necessarily define TMPDIR. With no value the
+        // following slash is the root of the container, not workspace/.tmp.
+        let temp = profile.terminal.docker_env.get("TMPDIR").map(String::as_str).unwrap_or("");
+        expanded = format!("{temp}/{}", raw.split_once('/').unwrap().1);
+        &expanded
+    } else { raw };
+    let path = Path::new(target);
+    if path.components().any(|c| c == std::path::Component::ParentDir) { return true; }
+    if path.is_absolute() && (overlaps_mount(profile, path) || shared_folder_mounts(profile).iter()
+        .any(|(host, _)| path.starts_with(host))) { return true; }
+    if ["/partage", "/fichiers", "/lecture"].iter().any(|dir| path.starts_with(dir)) { return true; }
+    let rel = super::builtin_tools::workspace_relative(profile, target)
+        .filter(|_| !target.starts_with("$TMPDIR/")).or_else(|| work_files::relative(cwd, target));
+    if let Some(rel) = rel {
+        if rel.as_os_str().is_empty() { return true; }
+        if target.contains(['*', '?', '[']) {
+            // Expand the last component through the directory descriptor.
+            // Never use a host glob on a path supplied by a sandbox.
+            let Some(parent) = rel.parent() else { return true };
+            if parent.to_string_lossy().contains(['*', '?', '[']) { return true; }
+            let Some(pattern) = rel.file_name().and_then(|n| n.to_str()).and_then(|s| glob::Pattern::new(s).ok())
+                else { return true };
+            let Ok((entries, false)) = root.sub(parent).and_then(|d| d.entries_at_most(4096)) else { return true };
+            let paths: Vec<_> = entries.keys().filter(|n| pattern.matches_path(Path::new(n))).map(|n| parent.join(n)).collect();
+            return !work_files::private(config, profile, root, &paths).unwrap_or(false);
+        }
+        return !work_files::private(config, profile, root, &[rel]).unwrap_or(false);
     }
-    Ok(true)
+    // Only sandbox-internal paths are private by construction. Host /tmp is shared.
+    mode == SandboxMode::ExpertUnsandboxed || path == Path::new("/") ||
+        work_files::handed_over(config, &profile.agent_name, cwd, path).map_or(true, |m| m.is_some())
 }
 
 /// Only the exact private directory chosen by the bridge can be labelled for a
@@ -583,8 +670,7 @@ fn private_workspace(config: &Config, profile: &LoadedProfile) -> Result<Option<
 // A bind mount can have the same device as its parent. Check mountinfo
 // before walking any directories, matching the kernel's escaped path fields.
 fn workspace_contains_mount(workspace: &Path, mounts: &[u8]) -> bool {
-    let escaped = workspace.to_string_lossy().replace('\\', r"\134").replace(' ', r"\040")
-        .replace('\t', r"\011").replace('\n', r"\012");
+    let escaped = mount_field(workspace);
     mounts.split(|&b| b == b'\n').any(|line| {
         line.split(|&b| b == b' ').nth(4).and_then(|path| path.strip_prefix(escaped.as_bytes()))
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
@@ -813,6 +899,35 @@ async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(mut reader: R, max_by
     buf
 }
 
+/// The host shell has no /workspace mount. Rewrite only unambiguous
+/// literal removal operands, never text in a script, quotes or expansions.
+fn local_aliases(command: &str) -> Option<String> {
+    if !command.contains("/workspace/") || CHDIR.is_match(command)
+        || command.contains(['\'', '"', '\\', '$', '`', '(', ')', '#', '<', '>', '|', '*', '?', '[', '{']) {
+        return None;
+    }
+    let mut result = String::new();
+    for piece in command.split_inclusive([';', '&', '\n']) {
+        let body = piece.trim_end_matches([';', '&', '\n']);
+        if body.contains("/workspace/") {
+            let op = super::work_files::Removal::parse(body)?;
+            for target in &op.targets {
+                if target.contains("/workspace/") && (!target.starts_with("/workspace/")
+                    || target.matches("/workspace/").count() != 1
+                    || super::work_files::relative(Path::new("/workspace"), target).is_none()) { return None; }
+            }
+            result.push_str(&piece.replace("/workspace/", "./"));
+        } else { result.push_str(piece); }
+    }
+    Some(result)
+}
+
+fn private_temp(root: &crate::beneath::Dir) -> Result<PathBuf, String> {
+    root.make_dirs(Path::new(".tmp"), Some(0o700))
+        .or_else(|_| root.make_dirs(Path::new(".tmp-private"), Some(0o700)))
+        .and_then(|dir| dir.real_path()).map_err(|e| format!("terminal: temp directory invalid: {e}"))
+}
+
 /// Executes a terminal command with mandatory sandboxing (persistent per-agent Podman container on Linux/aibox
 /// so `pip install` and workspace state survive across commands [Claude Re-measurement #7], Seatbelt on macOS,
 /// or explicit approval-gated host execution ONLY when `expert_unsandboxed = true` on a self-hosted home install).
@@ -839,11 +954,12 @@ pub(super) async fn exec_local_or_sandboxed(
     let zone = profile.current_zone(&crate::dates::load(config));
     let timezone = zone.name();
     let tz_quoted = shlex::try_quote(timezone).unwrap_or_else(|_| "UTC".into());
-    let wrapped = format!("export TZ={tz_quoted}; {command}");
-
     let root = profile.workspace().map_err(|e| format!("terminal: workspace invalid: {e}"))?;
     let mode = resolve_sandbox_mode(config, profile).await?;
     let mut podman_id: Option<String> = None;
+    let alias = (mode != SandboxMode::Podman && code.is_none()).then(|| local_aliases(command)).flatten();
+    let shell = alias.as_deref().unwrap_or(command);
+    let wrapped = format!("export TZ={tz_quoted}; {shell}");
     let source = code.unwrap_or(command);
     let removal = if code.is_none() { super::work_files::Removal::parse(command) } else { None };
     let local = mode == SandboxMode::ExpertUnsandboxed;
@@ -852,46 +968,17 @@ pub(super) async fn exec_local_or_sandboxed(
     }
     let cwd = &profile.terminal.cwd;
     let paths = removal.as_ref().and_then(|op| op.local(profile));
-    // Only the native local backend lacks the /workspace mount. Never execute
-    // a container's removal on the host. A mixed request is reviewed as a whole.
-    let mut cleanup = None;
-    let ask = if let (Some(op), Some(paths)) = (&removal, &paths) {
-        let managed = if local {
-            private_local_workspace(config, profile)?
-        } else {
-            !paths.iter().any(|rel| overlaps_mount(profile, &Path::new("/workspace").join(rel)))
-        };
-        let private = managed && root.real_path().is_ok_and(|at| at == *cwd)
-            && super::work_files::private(config, profile, &root, paths).unwrap_or(false);
-        if local && managed {
-            cleanup = Some((op, paths));
-        }
-        !private || (local && risks_other_actions(source, cwd))
-    } else {
-        // Keep all host checks, including shell syntax and changes of working directory.
-        (local && is_risky_command(source, cwd)) || risks_deletion(source, |target| {
-            let path = Path::new(target);
-            if mode == SandboxMode::Podman && path.starts_with("/tmp") {
-                return path != Path::new("/tmp")
-                    && !path.components().any(|c| c == std::path::Component::ParentDir)
-                    && !target.contains(['$', '`', '*', '?', '[', '{', '\\'])
-                    && !overlaps_mount(profile, path)
-                    && super::work_files::handed_over(config, &profile.agent_name, cwd, path).is_ok_and(|m| m.is_none());
-            }
-            let Some(rel) = super::work_files::relative(cwd, target) else { return false };
-            if overlaps_mount(profile, &Path::new("/workspace").join(&rel))
-                || (local && !private_local_workspace(config, profile).unwrap_or(false)) {
-                return false;
-            }
-            super::work_files::private(config, profile, &root, &[rel]).unwrap_or(false)
-        })
-    };
+    // Only the native local backend lacks the /workspace mount. Never
+    // approve a shell string as a side effect of recognizing a draft.
+    let cleanup = removal.as_ref().zip(paths.as_ref()).filter(|_| local);
+    let ask = needs_file_approval(config, profile, &root, mode, source, removal.as_ref())
+        || (local && if cleanup.is_some() { risks_other_actions(source, cwd) } else { is_risky_command(code.unwrap_or(shell), cwd) });
     if ask {
         let approved = match approve_risky {
             Some(cb) => {
                 let desc = format!("Commande système{} :\n{}", if local { " hors bac à sable (mode expert)" } else { "" },
                                    source.chars().take(400).collect::<String>());
-                cb(if removal.is_some() { source.to_owned() } else { source.chars().take(120).collect() }, desc).await
+                cb(source.to_owned(), desc).await
             }
             None => false,
         };
@@ -931,13 +1018,7 @@ pub(super) async fn exec_local_or_sandboxed(
         }
         SandboxMode::MacSeatbelt => {
             let _ = std::fs::create_dir_all(&profile.terminal.cwd);
-            let agent_tmp = if profile.coexist_hermes {
-                profile.workspace().and_then(|root| root.make_dirs(Path::new(".tmp"), Some(0o700)))
-                    .and_then(|dir| dir.real_path()).map_err(|e| format!("terminal: temp directory invalid: {e}"))?
-            } else {
-                profile.profile_dir.join("tmp")
-            };
-            let _ = std::fs::create_dir_all(&agent_tmp);
+            let agent_tmp = private_temp(&root)?;
             let shares = shared_folder_mounts(profile);
             let (skills, _) = refresh_skills(profile).await?;
             let mut sbpl = build_macos_seatbelt_profile(&profile.terminal.cwd, &agent_tmp, &shares, false);
@@ -951,8 +1032,7 @@ pub(super) async fn exec_local_or_sandboxed(
             c
         }
         SandboxMode::ExpertUnsandboxed => {
-            let tmp = root.make_dirs(Path::new(".tmp"), Some(0o700))
-                .and_then(|dir| dir.real_path()).map_err(|e| format!("terminal: temp directory invalid: {e}"))?;
+            let tmp = private_temp(&root)?;
             let mut c = Command::new("/bin/sh");
             c.kill_on_drop(true);
             c.arg("-c")

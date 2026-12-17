@@ -136,12 +136,13 @@ typed into a site that never had them, once per site (below); the person's choic
 repair) and the agents' questions. No site needs the person's OK otherwise (since 09/12/2026: see
 [prompt injection](#%EF%B8%8F-prompt-injection)).
 
-- **Private drafts.** With the Rust engine, an agent can clean up its private working files without a card,
-  including during a routine. On an unsandboxed machine the bridge handles simple removals directly in that agent’s
-  private workspace. A filename or a location in the machine’s shared temporary directory is insufficient. Received,
-  shared and delivered files remain protected. When a delivered copy expires, the bridge retains a hash of the path
-  and the delivery time until the agent is removed. Checking recognizable commands cannot predict the effects of
-  arbitrary programs. The protections after reading a page or an email still apply.
+- **File deletion rule.** The agent can delete files in its own space without asking if it has never handed them
+  over. It asks before deleting anything you gave it, received, shared or keep in one of your services.
+
+  The bridge applies this rule to operations it can identify. Emptying or replacing a protected file counts as
+  deleting it. A delivery record survives expiry of the bridge copy. A program that computes its target at runtime
+  can still change a writable file without a card. The legacy Hermes gateway decides which commands to submit
+  to the bridge.
 
 - **A purchase or a browse asks one card at most: the payment** (owner decision 09/12/2026, after a gift card bought
   on a café's site showed seven « Accordé » lines, three site cards and two asks in words: « 1 carte au maximum et
@@ -173,9 +174,8 @@ repair) and the agents' questions. No site needs the person's OK otherwise (sinc
   exact words with or without its `pattern_key`, as the card payment is: a conversation's run comes without the key
   since Hermes 0.23, and until 10/12 such a write was asked each time; any other service's write, GitHub's included,
   and a server the person set up in their own Hermes keep their card); a note in Obsidian, new, added to or changed
-  (a copy is kept first; removing most of a note is a delete and asks); a document or a picture in their
-  online documents, new or a new version (the old one stays in the service's history; another type, an HTML page or an
-  archive that may fetch something when opened, still asks, review B1); a contact in Outlook; files in the agent's own
+  (a copy is kept first; removing most of a note is a delete and asks); a new document or picture in their
+  online documents (replacing an existing file requires approval even when the service keeps version history); a contact in Outlook; files in the agent's own
   space; a routine, a trigger or a watcher its agent makes or changes in the person's own conversation (below).
   **Critical kinds are never answered by
   the bridge.**
@@ -212,7 +212,7 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
 
 | | Enforced by code | Relies on the model |
 |---|---|---|
-| Paying, passwords, sending in your name, deleting | ✅ always a card | |
+| Paying, passwords, sending in your name, deleting through protected tools | ✅ always a card | |
 | Vault passwords and saved cards reaching the model | ✅ never: the vault types them itself | |
 | A known-bad site; a key, card number or encoded blob the browser types or opens (naive leaks) | ✅ refused, the agent says it | |
 | What the sandbox's programs send (inside TLS) | ❌ opaque, apart from the phishing lists and data-carrying names | |
@@ -549,7 +549,7 @@ sees the site and can watch the live browser; the per-payment cap and the virtua
   machine as contained and asks nothing before commands, and the bridge lets the agent run its own code (scripts,
   `python -c`) without asking. The person's own `approvals.deny` rules still apply. What the code reads can be sent to
   a site (see [prompt injection](#%EF%B8%8F-prompt-injection)); everything that leaves the space by another way (mail,
-  payments, messages to other agents, a connector, deleting a shared file) still asks.
+  payments, messages to other agents, a connector, deleting through `shared_files_delete`) still asks.
 - On macOS, with docker, or with `isolate = "off"`, there is no such network and folder isolation and no egress proxy
   (no check of what programs send): Hermes asks before risky commands as upstream, one card each, wherever folders of
   the machine are mounted, and the bridge never answers those cards for the person (`approval_level.rs`

@@ -57,6 +57,20 @@ use self::tools::{
     scrub_vault_secrets, wrap_untrusted_tool_result, ClosedTools, ToolSource,
 };
 
+/// Keep the target and a digest, not a document body or credentials, on
+/// destructive service gates. Never change which writes qualify as plain.
+fn removal_gate(server: &str, tool: &str, arguments: &crate::Dict) -> String {
+    use sha2::{Digest, Sha256};
+    let head = format!("MCP tool '{tool}' on UNTRUSTED server '{server}' wants to run.");
+    let args = Value::Object(arguments.clone());
+    if !crate::approval_level::removes_content(tool, &args) { return head; }
+    let mut target = json!({"destructive":true, "digest":hex::encode(Sha256::digest(args.to_string()))});
+    for key in ["path", "file", "name", "title", "page_id", "block_id", "id"] {
+        if let Some(value) = args.get(key).and_then(Value::as_str) { target[key] = json!(value); }
+    }
+    format!("{head}\n\nArguments:\n{target}")
+}
+
 pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>;
 
 const MAX_FINISHED_RUNS_KEPT: usize = 16;
@@ -2441,6 +2455,21 @@ impl RustAgentRuntime {
             return (format!("Tool `{effective_name}` is not available for this turn."), true, None);
         };
 
+        if matches!(&def.source, ToolSource::Builtin)
+            && matches!(effective_name.as_str(), "write_file" | "patch" | "skill_manage")
+            && !(guest_turn && effective_name == "skill_manage")
+        {
+            let cfg = self.config.get();
+            let request = || work_files::replacement(&cfg, profile, &effective_name, &args_map);
+            if let Some(action) = request() {
+                let approved = handle.ask_approval(action.clone(), effective_name.clone(),
+                    "file_removal".into(), Duration::from_secs(300)).await;
+                if !approved || request().as_ref() != Some(&action) {
+                    return ("Permission denied or the file changed. Nothing was written.".into(), true, None);
+                }
+            }
+        }
+
         match &def.source {
             ToolSource::Builtin => match effective_name.as_str() {
                 "web_search" => {
@@ -2625,16 +2654,12 @@ impl RustAgentRuntime {
                 // Claude Finding #3 + Alex 10/12 rule: enforce MCP trust gate on ALL `trust: untrusted` servers,
                 // INCLUDING the bridge's own `bipagents_files` (shared/family folder writes & deletes)!
                 // Read-only tools (`readOnlyHint == true`) pass without a card; writes/deletes ask with Hermes's EXACT strings.
-                if def.untrusted && !def.read_only_hint {
+                if (def.untrusted && (!def.read_only_hint
+                    || crate::approval_level::removes_content(tool_name, &Value::Object(args_map.clone()))))
+                    || (server == crate::sandbox::SERVER_NAME && tool_name == crate::sandbox::DELETE) {
                     let approved = handle
                         .ask_approval(
-                            if server == crate::sandbox::SERVER_NAME && tool_name == crate::sandbox::DELETE {
-                                // Bind a held grant to this path even in a batch with no matching tool.started.
-                                let path = json!({"path": args_map.get("path")});
-                                format!("MCP tool '{tool_name}' on UNTRUSTED server '{server}' wants to run.\n\nArguments:\n{path}")
-                            } else {
-                                format!("MCP tool '{tool_name}' on UNTRUSTED server '{server}' wants to run.")
-                            },
+                            removal_gate(server, tool_name, &args_map),
                             format!(
                                 "Server '{server}' is configured 'trust: untrusted'. Approve to run '{tool_name}' once, or deny to block it."
                             ),
@@ -2682,10 +2707,11 @@ impl RustAgentRuntime {
             }
             ToolSource::ExternalMcp { server, url, tool_name } => {
                 // Claude Finding #3: exact Hermes trust gate words + `readOnlyHint` check (read-only skips card).
-                if def.untrusted && !def.read_only_hint {
+                if def.untrusted && (!def.read_only_hint
+                    || crate::approval_level::removes_content(tool_name, &Value::Object(args_map.clone()))) {
                     let approved = handle
                         .ask_approval(
-                            format!("MCP tool '{tool_name}' on UNTRUSTED server '{server}' wants to run."),
+                            removal_gate(server, tool_name, &args_map),
                             format!(
                                 "Server '{server}' is configured 'trust: untrusted'. Approve to run '{tool_name}' once, or deny to block it."
                             ),

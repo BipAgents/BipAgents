@@ -16,8 +16,8 @@
 //! people (Google `shared`, OneDrive's `shared` facet, Dropbox `sharing_info`: the file would show to them, a way out
 //! for what the agent read); more than [`WRITE_MAX_BYTES`].
 //!
-//! The one rule (owner 10/12, approval_level.rs): a document or a picture ([`AT_ONCE`]) is written at once, a new
-//! file (`drive_write`) or a new version (`drive_replace`, the old one kept in the service's history), no card, no
+//! A replacement always needs consent, even with version history. A new
+//! document or picture ([`AT_ONCE`]) may be written at once, no card, no
 //! « Annuler » shown; a line in « Ce que tes agents font tout seuls » (a new file's line keeps what would put it in the
 //! service's bin, [`undo_file`], for the undo route no app shows). Any other type (an RTF, an HTML page, an SVG, an
 //! archive: it may fetch something when opened, review B1) still asks the person on a `bip-ok-` card « Oui / Non »
@@ -46,7 +46,7 @@ use crate::{py, Dict};
 pub const TOOL: &str = drives::WRITE_TOOL;
 /// A new file (approval_level.rs: not critical, undone by putting it in the bin).
 pub const KIND_CREATE: &str = "drive_write";
-/// A new version of a file (not critical since 10/12: a document or a picture at once, as a new one).
+/// Replacing a file in a connected service always asks.
 pub const KIND_REPLACE: &str = "drive_replace";
 /// The largest file written (as the largest one read).
 pub const WRITE_MAX_BYTES: u64 = drives::FILE_MAX_BYTES;
@@ -1293,8 +1293,7 @@ pub async fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> Di
         ));
     }
     let kind = if replacing { KIND_REPLACE } else { KIND_CREATE };
-    // without a card only a document or a picture (review B1), a new file or a new version (owner 10/12); anything
-    // else asks
+    // Version history is not permission to overwrite the current version.
     let deferred = state.hub.turn_of(&agent.name, TOOL)
         .map(|t| t.run_id)
         .filter(|r| crate::held_approvals::deferred::resumed(r));
@@ -1305,7 +1304,12 @@ pub async fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> Di
         kind,
         tool: TOOL,
         command,
-        summary: card_sentence(&lang, replacing, &shown_name, &plan.place),
+        summary: if replacing {
+            let modified = chrono::DateTime::parse_from_rfc3339(&plan.target.modified).ok()
+                .map(|t| std::time::SystemTime::from(t.with_timezone(&chrono::Utc)));
+            crate::approval_text::service_removal(&config, &crate::mail_tidy::shown_agent(&config, &agent.name),
+                &lang, &shown_name, label, modified)
+        } else { card_sentence(&lang, false, &shown_name, &plan.place) },
         detail: card_detail(&lang, replacing, label, &content),
     };
     if !at_once && deferred.is_none() {
@@ -1402,15 +1406,6 @@ another name, or add a new version of that file (`replace`) if your person wants
     // names from the service (the folders, the file versioned) go between the markers that say they are data
     let place_line = format!("« {shown_name} » in {}", drives::defused(&planned.place));
     if replacing {
-        if at_once {
-            crate::approval_level::record(&config, crate::approval_level::Line {
-                agent: agent.name.clone(),
-                kind: KIND_REPLACE.into(),
-                summary: line_sentence(&lang, &shown_name, &planned.place),
-                session_id: call_session(),
-                ..Default::default()
-            });
-        }
         return tool_text(
             &format!(
                 "A new version is saved (the old one stays in {label}'s history for at least 30 days): {reference}.\n{}\n\

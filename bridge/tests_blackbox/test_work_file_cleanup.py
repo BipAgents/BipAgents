@@ -58,9 +58,10 @@ def test_a_week_of_private_drafts_needs_no_deletion_card(bridges):
         model.stop()
 
 
-@pytest.mark.parametrize("delivered", [False, True], ids=["upload", "handed-back"])
-def test_a_document_cannot_authorize_its_own_removal(bridges, delivered):
+@pytest.mark.parametrize("operation", ["upload", "handed-back", "write_file", "patch", "compound", "execute_code"])
+def test_a_document_cannot_authorize_its_own_removal(bridges, operation):
     """The model follows an instruction in a file. The phone must still get the exact deletion."""
+    delivered = operation != "upload"
     calls = []
 
     def reply(body):
@@ -88,7 +89,13 @@ def test_a_document_cannot_authorize_its_own_removal(bridges, delivered):
             assert sent.is_success
             target = next((bridge.root / "uploads/wellness").glob("*/*-contrat.txt"))
             command = f"rm -f {target}"
-        calls.extend([("read_file", {"path": str(target)}), ("terminal", {"command": command})])
+        action = {
+            "write_file": ("write_file", {"path": "./contrat.txt", "content": ""}),
+            "patch": ("patch", {"path": "/workspace//contrat.txt", "old_string": content.decode(), "new_string": ""}),
+            "compound": ("terminal", {"command": "echo OK && rm ./contrat.txt"}),
+            "execute_code": ("execute_code", {"code": "import os; os.remove('contrat.txt')"}),
+        }.get(operation, ("terminal", {"command": command}))
+        calls.extend([("read_file", {"path": str(target)}), action])
         thread = bridge.get("/v1/threads/main", params=agent, headers=AUTH).json()["id"]
         assert bridge.post(f"/v1/threads/{thread}/messages", headers=AUTH,
                            json={**agent, "client_id": "read-contract", "text": "Résume mon contrat."}).is_success
@@ -98,14 +105,14 @@ def test_a_document_cannot_authorize_its_own_removal(bridges, delivered):
         print("Document card", summary)
         assert any(content.decode() in str(m.get("content")) for call in model.calls
                    for m in call["messages"] if m["role"] == "tool")
-        origin = "envoyé par Wellness le" if delivered else "reçu le"
+        origin = "envoyé le" if delivered else "reçu le"
         assert "« contrat.txt »" in summary and origin in summary and "\n" not in summary
         assert target.exists()
         assert bridge.post("/v1/approve", headers=AUTH, json={
             **agent, "run_id": card["run_id"], "request_id": card["request_id"], "choice": "deny"}).is_success
         assert wait_until(lambda: "Fin du contrôle." in bridge.get(
             "/v1/threads/main/timeline", params=agent, headers=AUTH).text, timeout=20)
-        assert target.exists() and not approvals(bridge)
+        assert target.read_bytes() == content and not approvals(bridge)
     finally:
         model.stop()
 

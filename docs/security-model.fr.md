@@ -142,13 +142,12 @@ adresse tapés sur un site qui ne les a jamais eus, une fois par site (plus bas)
 offre, une réparation) et les questions des agents. Aucun site ne demande ton accord sinon (depuis le 09/12/2026 : voir
 [injection de consignes](#%EF%B8%8F-injection-de-consignes)).
 
-- **Les brouillons privés de l’agent.** Avec le moteur Rust, l’agent peut effacer ses fichiers de travail sans
-  carte, y compris pendant une routine. Sur une machine sans bac à sable, le bridge reconnaît les suppressions simples
-  dans le dossier privé de cet agent et les exécute directement dans ce dossier. Le nom d’un fichier ou sa présence
-  dans le dossier temporaire commun de la machine ne suffit pas. Les fichiers reçus, partagés ou déjà remis à la
-  personne restent protégés. À l’expiration de la copie d’un fichier remis, le bridge garde l’empreinte du chemin et la
-  date de remise jusqu’à la suppression de l’agent. Ce contrôle des commandes reconnues ne permet pas de déduire ce
-  que fera un programme arbitraire. Les protections après la lecture d’une page ou d’un mail restent les mêmes.
+- **Règle de suppression des fichiers.** L'agent efface sans demander les fichiers de son propre espace qu'il n'a jamais remis ; tout ce que tu as donné, reçu, partagé, ou qui est dans un de tes services, demande.
+
+  Le bridge applique cette règle aux opérations qu’il peut identifier. Vider ou remplacer un fichier protégé compte
+  comme une suppression. Le bridge garde la trace de la remise après l’expiration de sa copie. Un programme qui
+  calcule sa cible pendant son exécution peut encore modifier un fichier accessible en écriture sans carte.
+  L’ancienne passerelle Hermes choisit elle-même les commandes qu’elle soumet au bridge.
 
 - **Tout le reste, l'agent le fait** (décision du 10/12/2026). Ce qui n'est pas critique, le bridge y répond tout de
   suite, par le même code que ton « Oui » : pas de carte, pas de notification, pas d'« Annuler », jamais de ligne dans
@@ -161,9 +160,9 @@ offre, une réparation) et les questions des agents. Aucun site ne demande ton a
   de confiance de Hermes reconnue à ses mots exacts avec ou sans sa `pattern_key`, comme le paiement ; jusqu'au 10/12
   une telle écriture était demandée à chaque fois ; l'écriture de tout autre service, GitHub compris, et d'un serveur
   que tu as ajouté toi-même dans ton Hermes garde sa carte) ; une note Obsidian, nouvelle, complétée ou modifiée (une
-  copie est gardée avant ; vider l'essentiel d'une note est une suppression et demande) ; un document ou une image dans tes documents en ligne, nouveau ou en nouvelle
-  version (l'ancienne reste dans l'historique du service ; un autre type, une page HTML ou une archive qui peut aller
-  chercher quelque chose à l'ouverture, demande encore) ; un contact Outlook ; des fichiers dans l'espace de l'agent ;
+  copie est gardée avant ; vider l'essentiel d'une note est une suppression et demande) ; un nouveau document ou une nouvelle image
+  dans tes documents en ligne (remplacer un fichier existant demande ton accord, même si le service garde l’ancienne
+  version) ; un contact Outlook ; des fichiers dans l'espace de l'agent ;
   une routine, un déclencheur ou un veilleur que l'agent crée ou change dans ta propre conversation (voir plus bas).
   **Le bridge ne répond jamais à
   une sorte critique.**
@@ -202,7 +201,7 @@ comptent sont donc celles du code.
 
 | | Imposé par le code | Repose sur le modèle |
 |---|---|---|
-| Payer, mots de passe, envoyer en ton nom, supprimer | ✅ toujours une carte | |
+| Payer, mots de passe, envoyer en ton nom, supprimer via les outils protégés | ✅ toujours une carte | |
 | Mots de passe du coffre et cartes enregistrées qui arrivent au modèle | ✅ jamais : le coffre les tape lui-même | |
 | Un site connu comme dangereux ; une clé, un numéro de carte ou un bloc codé que le navigateur tape ou ouvre (fuites naïves) | ✅ refusé, l'agent le dit | |
 | Ce qu'envoient les programmes du bac à sable (dans TLS) | ❌ invisible, à part les listes d'hameçonnage et les noms qui transportent des données | |
@@ -573,7 +572,7 @@ carte virtuelle bornent une erreur.
   exécuter son propre code (scripts, `python -c`) sans demander. Tes règles `approvals.deny` s'appliquent toujours. Ce
   que le code lit peut partir vers un site (voir [injection de consignes](#%EF%B8%8F-injection-de-consignes)) ;
   tout ce qui sort de l'espace par un autre chemin
-  (mail, paiements, messages à d'autres agents, un connecteur, la suppression d'un fichier partagé)
+  (mail, paiements, messages à d'autres agents, un connecteur, une suppression par `shared_files_delete`)
   demande toujours.
 - Sur macOS, avec docker, ou avec `isolate = "off"`, cet isolement du réseau et des dossiers n'existe pas, ni le
   proxy de sortie (rien ne vérifie ce que les programmes envoient) : Hermes demande avant les commandes risquées comme

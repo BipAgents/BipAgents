@@ -418,7 +418,12 @@ pub fn items(config: &Config, agent: &str, kind: &str) -> Vec<Item> {
     let mut out = Vec::new();
     match kind {
         "audio" => files_in(&crate::agent_tools::audio_root(config).join(agent), false, &mut out),
-        "made" => files_in(&crate::sent_files::root(config).join(agent), true, &mut out),
+        "made" => {
+            let root = crate::sent_files::root(config).join(agent);
+            files_in(&root, true, &mut out);
+            // Hash markers are siblings of the copy folders, never user files.
+            out.retain(|i| i.path.parent() != Some(root.as_path()) || i.path.extension().is_none_or(|e| e != "delivered"));
+        }
         "archives" => files_in(&archives_root(config).join(agent), true, &mut out),
         "pages" => {
             let folder = crate::pages::root(config).join(agent);
@@ -441,6 +446,7 @@ pub fn items(config: &Config, agent: &str, kind: &str) -> Vec<Item> {
 fn remove_item(config: &Config, agent: &str, item: &Item) -> bool {
     match &item.page {
         Some(id) => crate::pages::delete(config, agent, id),
+        None if item.path.starts_with(crate::sent_files::root(config)) => crate::sent_files::expire(&item.path).is_ok(),
         None => std::fs::remove_file(&item.path).is_ok(),
     }
 }
@@ -1391,6 +1397,27 @@ pub fn tool() -> Value {
     })
 }
 
+/// Setting a new retention limit is a decision about existing and future
+/// deliveries. A periodic pass under a limit already chosen needs no card.
+pub(crate) fn retention_card(config: &Config, agent: &str, args: &Dict) -> Option<crate::person_ok::Card> {
+    if !matches!(args.get("kind")?.as_str()?, "made" | "files") { return None; }
+    let keep = tk::as_py_int(args.get("keep_last")).or_else(|| args.get("keep_last")?.as_f64().map(|n| n as i64))?
+        .clamp(0, KEEP_MAX as i64) as u32;
+    if keep == 0 || rules(config).get(agent).and_then(|r| r.get("made")).is_some_and(|r| r.keep_last == keep) {
+        return None;
+    }
+    let lang = crate::mail_tidy::language(config, agent);
+    let shown = crate::mail_tidy::shown_agent(config, agent);
+    let summary = crate::approval_text::pick(&lang,
+        "{n} veut supprimer les fichiers envoyés sauf les {k} derniers",
+        "{n} wants to delete all but the last {k} files sent",
+        "{n} möchte alle gesendeten Dateien außer den letzten {k} löschen",
+        "{n} quiere borrar los archivos enviados excepto los últimos {k}")
+        .replace("{n}", &shown).replace("{k}", &keep.to_string());
+    Some(crate::person_ok::Card { kind: "files_delete", tool: TOOL_NAME, command: format!("{TOOL_NAME} files {keep}"),
+        detail: summary.clone(), summary })
+}
+
 pub fn call(config: &Config, agent: &str, arguments: &Dict) -> Dict {
     let kind = match tk::str_or_empty(arguments.get("kind")).as_str() {
         "audio" => "audio",
@@ -1802,4 +1829,28 @@ mod tests {
         assert!(!is_paused(&config, "vie") && !is_paused(&config, "max"));
         assert!(take_note(&config, "max").unwrap().contains("room again"));
     }
+}
+
+#[test]
+fn both_evictions_preserve_legacy_deliveries_without_counting_markers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::with_key("test");
+    cfg.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+    cfg.hermes.rust_agent = false;
+    let copies = ["a.txt", "b.txt"].map(|name| {
+        let copy = crate::sent_files::copy_path(&cfg, "bip", name).unwrap();
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(&copy, name).unwrap();
+        copy
+    });
+    let args = json!({"kind":"files", "keep_last":1});
+    let card = retention_card(&cfg, "bip", args.as_object().unwrap()).unwrap();
+    assert_eq!(card.kind, "files_delete");
+    assert_eq!(keep_newest(&cfg, "bip", "made", 1).0, 1);
+    assert_eq!(items(&cfg, "bip", "made").len(), 1);
+    assert_eq!(crate::sent_files::purge(&cfg, 0, Some(crate::py::time_time() + 5.0)), 1);
+    for copy in copies {
+        assert!(!copy.exists() && crate::sent_files::delivery_marker(&copy).is_file());
+    }
+    assert!(items(&cfg, "bip", "made").is_empty());
 }

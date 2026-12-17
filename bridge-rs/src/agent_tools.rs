@@ -1654,7 +1654,8 @@ async fn delete_card(state: &AppState, agent: &AgentConfig, arguments: &Dict) ->
         kind: crate::person_ok::CALENDAR_DELETE,
         tool: "calendar_delete",
         command: format!("calendar_delete {id}"),
-        summary: crate::calendar::delete_sentence(&lang, &shown, &title),
+        summary: crate::approval_text::event_removal(&config, &shown, &lang, &title,
+            crate::approval_text::pick(&lang, "agenda", "calendar", "Kalender", "calendario"), &when),
         detail: format!("{when}\n{}", crate::cards::quoted(&title, 300)),
     };
     match crate::person_ok::ask(state, agent, card).await {
@@ -2810,6 +2811,20 @@ async fn mcp_call(
         }
         wrote(&agent.name, &name, &arguments, &mut result);
         return Ok(answer(result));
+    }
+    if name == crate::notebook::tools::RECORD || name == crate::storage_watch::TOOL_NAME {
+        let request = || if name == crate::notebook::tools::RECORD {
+            crate::notebook::tools::removal_card(&state.config(), &agent.name, &arguments)
+        } else {
+            crate::storage_watch::retention_card(&state.config(), &agent.name, &arguments)
+        };
+        if let Some(card) = request() {
+            let command = card.command.clone();
+            if crate::person_ok::ask(&state, &agent, card).await != crate::person_ok::Answer::Once
+                || request().is_none_or(|current| current.command != command) {
+                return Ok(answer(tool_text("No matching approval. Nothing was removed.", true)));
+            }
+        }
     }
     if name == "calendar_delete" {
         // critical (audit 1.3, Alex 17/11: as mail_trash): a card before each event deleted (person_ok.rs)

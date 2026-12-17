@@ -729,7 +729,9 @@ pub async fn write_call(state: &AppState, agent: &AgentConfig, name: &str, argum
     let delete = planned.tool == "calendar_delete";
     let address = outlook::address(&config, account);
     let named = address.as_deref().filter(|_| outlook::several(&config));
-    let summary = sentence(&lang, planned.tool, &shown, &planned.title, named);
+    let summary = if delete {
+        crate::approval_text::event_removal(&config, &shown, &lang, &planned.title, &place, &planned.when)
+    } else { sentence(&lang, planned.tool, &shown, &planned.title, named) };
     // adds and changes in the account's default calendar may be allowed for good (its own key, each account's apart);
     // deletions and another calendar: asked each time
     let may_always = !delete && planned.calendar_name.is_none();

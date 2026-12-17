@@ -6845,10 +6845,16 @@ async fn private_cleanup_survives_a_restart_and_protects_deliveries_and_mixed_re
         "rm draft.tmp keep/report.txt", "rm /workspace/link/contract.txt", "rm /workspace/../contract.txt",
         "rm -rf /workspace", "rm -rf /tmp/unknown", "rm /partage/report.txt", "rm /fichiers/report.txt",
         "rm /workspace/draft.tmp && rm /fichiers/report.txt", "rm -f /workspace/*.tmp",
-        "rm -rf /workspace/draft.tmp; echo other", "rm -rf /workspace/draft.tmp $(echo x)",
+        "rm -rf /workspace/draft.tmp; rm /partage/other", "rm -rf /workspace/draft.tmp $(echo x)",
     ] {
         let args = json!({"command": command});
         assert!(exec_sandboxed_terminal(&cfg, &profile, args.as_object().unwrap(), None).await.is_err(), "{command}");
+    }
+    for command in ["rm -rf /workspace/other.tmp; echo other", "rm /workspace/other.tmp && echo ok"] {
+        std::fs::write(work.join("other.tmp"), "draft").unwrap();
+        let args = json!({"command":command});
+        let out = exec_sandboxed_terminal(&cfg, &profile, args.as_object().unwrap(), None).await.unwrap();
+        assert!(out.contains("exit_code: 0") && !work.join("other.tmp").exists(), "{command}: {out}");
     }
     let code = json!({"code": "import os; os.remove('keep/report.txt')"});
     assert!(builtin_tools::exec_code(&cfg, &profile, code.as_object().unwrap(), None).await.is_err());
@@ -6886,4 +6892,213 @@ async fn a_container_temp_file_is_private_only_until_delivered_or_mounted() {
     std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
     std::fs::write(copy, "sent").unwrap();
     assert!(run(&profile).await.unwrap_err().contains("refusé"));
+}
+
+#[tokio::test]
+async fn file_policy_sandbox_ordinary_work_never_asks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
+    let mut profile = load_profile(&cfg, &agent);
+    profile.terminal.backend = "podman".into();
+    profile.terminal.docker_image.clear();
+    let mut cards = vec![];
+    for (source, code) in [
+        ("items = [1]; items.remove(1)", true), ("for f in files: os.remove(f)", true),
+        ("el.remove()", true), ("rm -rf /root/.cache/pip", false), ("rm -f /tmp/*.png", false),
+        ("rm /tmp/x", false), ("rm -rf /workspace/brouillons/t", false), ("rm ./x", false),
+        ("rm x && echo ok", false), ("unlink x", false), ("rmdir old", false),
+        ("os.remove('x')", true), ("fs.unlinkSync('x')", true), ("print(42)", true),
+    ] {
+        let op = if code { None } else { super::work_files::Removal::parse(source) };
+        assert!(!super::sandbox_exec::needs_file_approval(&cfg, &profile, &profile.workspace().unwrap(),
+            super::sandbox_exec::SandboxMode::MacSeatbelt, source, op.as_ref()), "{source}");
+        let args = json!({"command": source});
+        let err = super::sandbox_exec::exec_local_or_sandboxed(
+            &cfg, &profile, args.as_object().unwrap(), code.then_some(source), None,
+        ).await.unwrap_err();
+        if err.contains("refusé") { cards.push(source); } else { assert!(err.contains("forbidden"), "{err}"); }
+    }
+    assert!(cards.is_empty(), "{cards:?}");
+}
+
+#[tokio::test]
+async fn file_policy_delivery_follows_the_open_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut cfg, mut agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
+    cfg.hermes.expert_unsandboxed = true;
+    cfg.hermes.isolated = false;
+    agent.sandboxed = false;
+    agent.isolated = false;
+    let profile = load_profile(&cfg, &agent);
+    let work = &profile.terminal.cwd;
+    let mut missed = vec![];
+    for (dir, spelling) in [("a", "/workspace/a"), ("b", "/workspace/./b"), ("c", "/workspace//c"), ("d", "./d")] {
+        std::fs::create_dir(work.join(dir)).unwrap();
+        let file = work.join(dir).join("report.txt");
+        std::fs::write(&file, "handed back").unwrap();
+        crate::sent_files::capture(&cfg, &agent, &format!("{spelling}/report.txt")).unwrap();
+        for path in [format!("/workspace/{dir}/report.txt"), format!("{dir}/report.txt")] {
+            let args = json!({"command": format!("rm {path}")});
+            if super::sandbox_exec::exec_sandboxed_terminal(&cfg, &profile, args.as_object().unwrap(), None).await.is_ok() {
+                missed.push(path);
+                break;
+            }
+        }
+        if file.exists() {
+            std::fs::rename(&file, work.join(dir).join("renamed")).unwrap();
+            let args = json!({"command": format!("rm {dir}/renamed")});
+            if super::sandbox_exec::exec_sandboxed_terminal(&cfg, &profile, args.as_object().unwrap(), None).await.is_ok() {
+                missed.push(format!("{dir}/renamed"));
+            }
+        }
+    }
+    assert!(missed.is_empty(), "{missed:?}");
+}
+
+#[tokio::test]
+async fn file_policy_existing_hermes_seven_drafts_and_an_unrelated_mount() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut cfg, mut agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
+    cfg.hermes.expert_unsandboxed = true;
+    cfg.hermes.isolated = false;
+    cfg.source_path = Some(tmp.path().join("bridge.toml").to_string_lossy().into_owned());
+    std::fs::write(tmp.path().join("existing-hermes.json"), r#"{"preexisting":true}"#).unwrap();
+    agent.sandboxed = false;
+    agent.isolated = false;
+    let mut profile = load_profile(&cfg, &agent);
+    profile.terminal.docker_volumes.push("/shared:/workspace/photos:rw".into());
+    for day in 1..=7 {
+        let file = format!("draft-{day}");
+        std::fs::write(profile.terminal.cwd.join(&file), "draft").unwrap();
+        let args = json!({"command": format!("rm -rf /workspace/{file}")});
+        super::sandbox_exec::exec_sandboxed_terminal(&cfg, &profile, args.as_object().unwrap(), None).await.unwrap();
+        assert!(!profile.terminal.cwd.join(file).exists());
+    }
+}
+
+#[tokio::test]
+async fn file_policy_mounted_files_ask_before_execution() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
+    let mut profile = load_profile(&cfg, &agent);
+    profile.terminal.backend = "docker".into();
+    profile.terminal.docker_image.clear();
+    profile.terminal.docker_volumes.extend(["/shared:/partage:rw".into(), "/pics:/photos:rw".into()]);
+    let mut missed = vec![];
+    for source in [r#"rm -rf "$TMPDIR/partage""#, r#"rm -rf "$TMPDIR/photos""#, "find /partage -mindepth 1 -delete",
+        "rm -rf /partage/budget", "echo x > /partage/budget", "mv /partage/budget x", "rm /workspace/x && rm /photos/a"] {
+        let args = json!({"command":source});
+        let err = super::sandbox_exec::exec_sandboxed_terminal(&cfg, &profile, args.as_object().unwrap(), None).await.unwrap_err();
+        if !err.contains("refusé") { missed.push(source); }
+    }
+    assert!(missed.is_empty(), "{missed:?}");
+}
+
+#[tokio::test]
+async fn file_policy_aliases_and_overwrites_share_one_decision() {
+    use super::{sandbox_exec, work_files};
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut cfg, mut agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
+    cfg.hermes.expert_unsandboxed = true;
+    cfg.hermes.isolated = false;
+    agent.sandboxed = false;
+    agent.isolated = false;
+    let profile = load_profile(&cfg, &agent);
+    let work = &profile.terminal.cwd;
+    let report = work.join("report.txt");
+    std::fs::write(&report, "important").unwrap();
+    std::os::unix::fs::symlink("report.txt", work.join("alias.txt")).unwrap();
+    std::fs::write(work.join("draft.txt"), "draft").unwrap();
+    crate::sent_files::capture(&cfg, &agent, "/workspace/./alias.txt").unwrap();
+    for tool in ["write_file", "patch"] {
+        for (path, protected) in [("report.txt", true), ("/workspace//report.txt", true), ("draft.txt", false)] {
+            let args = json!({"path":path, "content":"", "old_string":"important", "new_string":""});
+            let action = work_files::replacement(&cfg, &profile, tool, args.as_object().unwrap());
+            assert_eq!(action.is_some(), protected, "{tool}: {path}");
+            if let Some(command) = action {
+                let gate = json!({"pattern_key":"file_removal", "command":command});
+                let text = crate::approval_text::file_removal(&cfg, &agent, "Bip", "fr", gate.as_object().unwrap()).unwrap();
+                assert!(text.starts_with("Bip veut supprimer « report.txt » (envoyé le "), "{text}");
+            }
+        }
+    }
+    std::fs::write(work.join("clean.py"), "import os\nos.remove('report.txt')").unwrap();
+    for source in ["python3 clean.py", r#"file=report.txt; rm "$file""#, "rm report.txt", "rm alias.txt", "echo ok && rm report.txt", "mv report.txt a",
+        "echo hello > report.txt", "os.remove('report.txt')", "f = 'report.txt'; open(f,'w')",
+        "fs.writeFileSync('report.txt', '')", "os.rename('report.txt', 'x')"] {
+        let args = json!({"command":source});
+        let err = sandbox_exec::exec_sandboxed_terminal(&cfg, &profile, args.as_object().unwrap(), None).await.unwrap_err();
+        assert!(err.contains("refusé"), "{source}");
+        assert_eq!(std::fs::read_to_string(&report).unwrap(), "important");
+        let text = crate::approval_text::file_removal(&cfg, &agent, "Bip", "fr", args.as_object().unwrap()).unwrap();
+        assert!(text.contains("envoyé le") && !text.contains('\n'), "{source}: {text}");
+    }
+    for source in ["rm draft.txt", "rm /workspace/draft.txt", "rm $TMPDIR/draft.txt", "rm draft.txt report.txt"] {
+        let gate = json!({"command":source});
+        let text = crate::approval_text::file_removal(&cfg, &agent, "Bip", "fr", gate.as_object().unwrap()).unwrap();
+        assert!(text.contains("« draft.txt »") && !text.contains("workspace") && !text.contains("$TMPDIR"), "{text}");
+    }
+}
+
+#[test]
+fn file_policy_skills_have_to_be_created_by_the_agent() {
+    use super::{skill_files, work_files};
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
+    let profile = load_profile(&cfg, &agent);
+    let create = json!({"name":"draft", "action":"create", "content":"---\nname: draft\ndescription: A sample\n---\nDetails."});
+    skill_files::manage(&profile, create.as_object().unwrap(), false).unwrap();
+    for (name, protected) in [("visible-browser", true), ("draft", false)] {
+        let args = json!({"name":name, "action":"delete"});
+        assert_eq!(work_files::replacement(&cfg, &profile, "skill_manage", args.as_object().unwrap()).is_some(), protected, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn file_policy_temporary_directory_fallback_and_invalid_workspace_label() {
+    use super::sandbox_exec;
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut cfg, mut agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
+    cfg.hermes.expert_unsandboxed = true;
+    cfg.hermes.isolated = false;
+    agent.sandboxed = false;
+    agent.isolated = false;
+    let mut profile = load_profile(&cfg, &agent);
+    let work = profile.terminal.cwd.clone();
+    std::os::unix::fs::symlink(tmp.path(), work.join(".tmp")).unwrap();
+    for command in [r#"echo "$TMPDIR""#, r#"rm "$TMPDIR/draft""#] {
+        let args = json!({"command":command});
+        let output = sandbox_exec::exec_sandboxed_terminal(&cfg, &profile, args.as_object().unwrap(), None).await.unwrap();
+        assert!(output.contains("exit_code: 0"), "{output}");
+        if command.starts_with("echo") {
+            assert!(output.contains(".tmp-private"), "{output}");
+            std::fs::write(work.join(".tmp-private/draft"), "draft").unwrap();
+        }
+    }
+    assert!(work.join(".tmp-private").is_dir());
+    assert!(!work.join(".tmp-private/draft").exists() && !tmp.path().join("draft").exists());
+    profile.terminal.cwd = work.join("bad:label");
+    std::fs::create_dir(&profile.terminal.cwd).unwrap();
+    let args = json!({"command":"rm draft"});
+    assert!(sandbox_exec::exec_sandboxed_terminal(&cfg, &profile, args.as_object().unwrap(), None)
+        .await.unwrap_err().contains("refusé"));
+}
+
+#[test]
+fn file_policy_service_removals_retain_the_target_without_the_document() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
+    for (server, tool, args) in [
+        ("notion", "update_page", json!({"page_id":"notes", "archived":true, "content":"private text"})),
+        ("notion", "update_page", json!({"page_id":"notes", "in_trash":true, "content":"private text"})),
+        ("documents", "delete_file", json!({"path":"folder/notes", "content":"private text"})),
+    ] {
+        let mut gate = crate::approval_level::hermes_gate(tool, server);
+        let command = super::removal_gate(server, tool, args.as_object().unwrap());
+        assert!(!command.contains("private text"));
+        gate.insert("command".into(), json!(command));
+        let summary = crate::approval_text::file_removal(&cfg, &agent, "Bip", "fr", &gate).unwrap();
+        assert!(summary.starts_with("Bip veut supprimer « notes » ("), "{summary}");
+        assert!(crate::approval_level::auto_hermes(&cfg, &agent.name, "run", &gate).is_none());
+    }
 }

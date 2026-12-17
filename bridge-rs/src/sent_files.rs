@@ -38,7 +38,7 @@
 //! No Python counterpart.
 
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -61,10 +61,55 @@ pub fn root(config: &Config) -> PathBuf {
 
 /// `<root>/<agent>/<16 hex of the path>/<name>`: where the copy of `path` lives (None for a path with no plain name).
 pub(crate) fn copy_path(config: &Config, agent: &str, path: &str) -> Option<PathBuf> {
+    // Normalize only redundant separators and dots. Keep /root and /workspace
+    // distinct: Hermes can have a different file under each of them.
+    let clean: PathBuf = Path::new(path).components().filter(|c| *c != std::path::Component::CurDir).collect();
+    raw_copy_path(config, agent, clean.to_str()?)
+}
+
+pub(crate) fn raw_copy_path(config: &Config, agent: &str, path: &str) -> Option<PathBuf> {
     let name = path.rsplit('/').next().filter(|n| plain_relative(n).is_some_and(|r| r.components().count() == 1))?;
     let key = hex::encode(Sha256::digest(path.as_bytes()))[..16].to_string();
     plain_relative(agent).filter(|r| r.components().count() == 1)?;
     Some(root(config).join(agent).join(key).join(name))
+}
+
+/// A second key follows renames and aliases. Use the open file's identity
+/// (including birth time where available, to avoid inode reuse), never its contents.
+pub(crate) fn identity_marker(config: &Config, agent: &str, meta: &std::fs::Metadata) -> PathBuf {
+    let birth = meta.created().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let id = format!("{}:{}:{birth}", meta.dev(), meta.ino());
+    root(config).join(agent).join(format!(".{:x}.delivered", Sha256::digest(id)))
+}
+
+fn mark(marker: &Path, when: SystemTime) -> std::io::Result<()> {
+    match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW).open(marker) {
+        Ok(f) => f.set_modified(when),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && marker.symlink_metadata()?.is_file() => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Both age and quota eviction keep the first delivery date. Never evict
+/// the last proof of delivery when the marker cannot be saved.
+pub(crate) fn expire(copy: &Path) -> std::io::Result<()> {
+    mark(&delivery_marker(copy), copy.symlink_metadata()?.modified()?)?;
+    std::fs::remove_file(copy)
+}
+
+fn remember(config: &Config, agent: &str, target: &Path, meta: Option<&std::fs::Metadata>) -> Result<PathBuf, String> {
+    let record = || -> std::io::Result<()> {
+        let when = target.symlink_metadata()?.modified()?;
+        mark(&delivery_marker(target), when)?;
+        if let Some(meta) = meta {
+            mark(&identity_marker(config, agent, meta), when)?;
+        }
+        Ok(())
+    };
+    record().map_err(|e| format!("could not retain delivery time: {e}"))?;
+    Ok(target.to_owned())
 }
 
 /// Why a hidden or secret-looking file is not handed out (`secret_looking`): give_file.rs tells it apart from a file
@@ -337,6 +382,22 @@ enum NotHere {
     Missing(&'static str),
 }
 
+/// A workspace alias may name another public file inside the very same
+/// workspace. Resolve names only, then reopen the real target from the
+/// original descriptor without links. Never follow a link to read bytes.
+pub(crate) fn workspace_file(root: &Path, relative: &Path) -> std::io::Result<std::fs::File> {
+    let dir = crate::beneath::Dir::open_exact(root)?;
+    match dir.open_file(relative) {
+        Ok(file) => Ok(file),
+        Err(original) => {
+            let at = root.join(relative).canonicalize()?;
+            let Ok(real) = at.strip_prefix(root) else { return Err(original) };
+            if secret_looking(real) || real.extension() != relative.extension() { return Err(original); }
+            dir.open_file(real)
+        }
+    }
+}
+
 /// The agent's file behind `path`, opened (the newest when several sandboxes have one; the longest place first).
 fn open_source(config: &Config, agent: &AgentConfig, path: &str, restricted: bool) -> Result<std::fs::File, NotHere> {
     let mut why = NotHere::Missing(NOT_IN_PLACES);
@@ -346,7 +407,13 @@ fn open_source(config: &Config, agent: &AgentConfig, path: &str, restricted: boo
         if secret_looking(&relative) {
             return Err(NotHere::Refused(NEVER_SENT));
         }
-        let newest = folders.iter().filter_map(|folder| open_beneath(folder, &relative).ok()).max_by_key(modified);
+        let newest = folders.iter().filter_map(|folder| {
+            if prefix == "/workspace" && crate::agent_runtime::is_enabled(Some(config), &agent.name) {
+                workspace_file(folder, &relative).ok()
+            } else {
+                open_beneath(folder, &relative).ok()
+            }
+        }).max_by_key(modified);
         match newest {
             Some(file) => return Ok(file),
             None => why = NotHere::Missing("no such file in the agent's places (or a link)"),
@@ -446,6 +513,8 @@ fn capture_with(config: &Config, agent: &AgentConfig, path: &str, fresh: bool) -
         return Err("not a type of file the apps open".into());
     }
     let target = copy_path(config, &agent.name, path).ok_or("not a plain path")?;
+    // Backward compatibility for copies made before path normalization.
+    let legacy = raw_copy_path(config, &agent.name, path).filter(|p| *p != target && p.is_file());
     let existing = std::fs::metadata(&target).ok().filter(|m| m.is_file());
     let mut why = "not a plain path";
     let mut source = None;
@@ -461,8 +530,11 @@ fn capture_with(config: &Config, agent: &AgentConfig, path: &str, fresh: bool) -
         }
     }
     let Some(source) = source else {
+        if let Some(copy) = legacy.filter(|_| existing.is_none() && !fresh) {
+            return remember(config, &agent.name, &copy, None);
+        }
         if existing.is_some() && !fresh {
-            return Ok(target); // the sandbox reset since: the copy stays
+            return remember(config, &agent.name, &target, None); // the sandbox reset since: the copy stays
         }
         if restricted {
             return Err(WORKSPACE_MISSING.to_string());
@@ -478,13 +550,13 @@ fn capture_with(config: &Config, agent: &AgentConfig, path: &str, fresh: bool) -
                         container = %container,
                         "file copied out of the agent's sandbox (podman cp)"
                     );
-                    return Ok(target);
+                    return remember(config, &agent.name, &target, None);
                 }
                 Err(reason) => sandbox_why = reason,
             }
         }
         if existing.is_some() {
-            return Ok(target);
+            return remember(config, &agent.name, &target, None);
         }
         return Err(format!("{why}; its sandbox: {sandbox_why}"));
     };
@@ -492,7 +564,7 @@ fn capture_with(config: &Config, agent: &AgentConfig, path: &str, fresh: bool) -
     if let Some(copy) = &existing {
         let copied = copy.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         if copy.len() == meta.len() && meta.modified().unwrap_or(SystemTime::UNIX_EPOCH) <= copied {
-            return Ok(target);
+            return remember(config, &agent.name, &target, Some(&meta));
         }
     }
     let limit = config.limits.upload_max_bytes;
@@ -505,7 +577,8 @@ fn capture_with(config: &Config, agent: &AgentConfig, path: &str, fresh: bool) -
             return Err(std::io::Error::other("too large"));
         }
         Ok(())
-    })
+    })?;
+    remember(config, &agent.name, &target, Some(&meta))
 }
 
 /// `target` written through a temporary file beside it (removed on any error).
@@ -786,15 +859,7 @@ pub fn purge(config: &Config, retention_days: i64, now: Option<f64>) -> usize {
                     .map(|d| d.as_secs_f64())
                     .unwrap_or(f64::MAX);
                 if meta.is_file() && mtime < cutoff {
-                    if crate::agent_runtime::is_enabled(Some(config), &agent.file_name().to_string_lossy()) {
-                        let marker = delivery_marker(&file.path());
-                        let saved = std::fs::OpenOptions::new().write(true).create(true).truncate(false)
-                            .custom_flags(libc::O_NOFOLLOW).open(marker).and_then(|f| f.set_modified(meta.modified()?));
-                        if let Err(e) = saved {
-                            tracing::warn!(error = %e, "could not retain delivery time");
-                        }
-                    }
-                    if std::fs::remove_file(file.path()).is_ok() {
+                    if expire(&file.path()).is_ok() {
                         removed += 1;
                     }
                 }

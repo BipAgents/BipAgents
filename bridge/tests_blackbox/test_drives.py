@@ -744,11 +744,15 @@ def test_dropbox_writes_after_the_persons_yes_only_where_its_switch_is_on(bridge
         assert "(revision r1:" in read, read
         said, failed = write_tool(bridge, replace="dropbox:id:f", text="x", seen="r0")
         assert failed and "changed in Dropbox since you read it" in said and not cards(bridge), said
-        # a new version of a document: on the revision read, at once (owner 10/12), a line, no card
-        write_now(bridge, replace="dropbox:id:f", text="plan v2", seen="r1")
+        # The approval covers the exact revision read, even when the provider keeps history.
+        before = service.dropbox_content["id:f"]
+        _, denied = write_answered(bridge, "deny", replace="dropbox:id:f", text=".", seen="r1")
+        assert "Dropbox" in denied["bip_summary"] and service.dropbox_content["id:f"] == before
+        _, card = write_answered(bridge, "once", replace="dropbox:id:f", text="plan v2", seen="r1")
+        assert card["bip_ok"]["kind"] == "drive_replace"
         assert service.dropbox_content["id:f"] == b"plan v2" and service.dropbox["id:f"]["rev"] != "r1"
         lines = bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "wellness"}).json()["items"]
-        assert "drive_replace" in [l["kind"] for l in lines], lines
+        assert "drive_replace" not in [l["kind"] for l in lines], lines
         # never outside: the look-alike, a path for a name
         said, failed = write_tool(bridge, folder="dropbox:id:ws", name="x.md", text="x")
         assert failed and not cards(bridge), said
@@ -764,7 +768,7 @@ def test_dropbox_writes_after_the_persons_yes_only_where_its_switch_is_on(bridge
 
 
 def test_a_new_document_is_saved_at_once_and_the_undo_route_puts_it_in_the_bin(bridges, fakes):
-    """Owner 10/12 (one rule): a document in the person's own space, new or a new version, is no card; the line's
+    """Owner 10/12 (one rule): a new document in the person's own space has no card; the line's
     undo route (no app shows an « Annuler » any more) still puts a new one in the service's bin."""
     service = FakeDrives()
     try:
@@ -788,8 +792,8 @@ def test_a_new_document_is_saved_at_once_and_the_undo_route_puts_it_in_the_bin(b
         # not a document or a picture: a card
         result, card = write_answered(bridge, "deny", folder="dropbox:id:w", name="page.html", text="<p>x</p>")
         assert card["bip_ok"]["kind"] == "drive_write", card
-        # a new version of a document: at once too
-        write_now(bridge, replace="dropbox:id:f", text="v2")
+        # An existing file needs approval.
+        write_answered(bridge, "once", replace="dropbox:id:f", text="v2")
         assert service.dropbox_content["id:f"] == b"v2"
     finally:
         service.close()

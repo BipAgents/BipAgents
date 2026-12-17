@@ -1159,7 +1159,7 @@ replaced and written): change a smaller passage at a time."), true);
         }
     };
     let title = title_of(&relative);
-    let summary = card_sentence(&lang, &who, what, &title);
+
     let shown_full = if what == Write::Create && !template.is_empty() && !exists { new_text.clone() } else { shown_text };
     let detail = card_detail(&lang, what, &relative, &shown_full, if what == Write::Append { &heading } else { "" }, &before);
     let tool: &'static str = match name {
@@ -1171,6 +1171,10 @@ replaced and written): change a smaller passage at a time."), true);
     let emptied = what == Write::Edit
         && (emptied(&current, &new_text)
             || first_copy_within(&config, &relative, EMPTIED_WINDOW_SECONDS).is_some_and(|first| emptied(&first, &new_text)));
+    let summary = if emptied {
+        crate::approval_text::service_removal(&config, &who, &lang, &title, "Obsidian",
+            path.symlink_metadata().and_then(|m| m.modified()).ok())
+    } else { card_sentence(&lang, &who, what, &title) };
     if let Some(refused) = approved(state, agent, tool, what, &relative, &new_text, emptied, summary, detail).await {
         return refused;
     }
