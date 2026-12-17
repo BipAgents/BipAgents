@@ -678,10 +678,11 @@ pub fn apply_answer(config: &Config, candidates: &[Candidate], answer: &str) -> 
     Ok(filed)
 }
 
-/// A call's body: the instructions, the numbered notes, the provider's routing and GLM's thinking floor.
+/// Ask the router for low effort so the numbered categories fit within the reserved output budget.
 pub(crate) fn request_body(config: &Config, base: &str, model: &str, user: &str) -> Value {
-    let mut body = json!({"model": model, "temperature": 0, "max_tokens": OUT_MAX,
+    let mut body = json!({"model": model, "max_tokens": OUT_MAX,
                           "messages": [{"role": "system", "content": INSTRUCTIONS}, {"role": "user", "content": user}]});
+    crate::model_route::short_effort(base, &mut body);
     crate::model_route::add_to_body(&config.model_provider_order, base, &mut body);
     body
 }
@@ -902,6 +903,10 @@ pub async fn night(config: &Config, http: &reqwest::Client, record: &mut Dict) -
         settle(config, &batch, tokens_in, tokens_out, cost, true, once.is_some())?;
         if status >= 400 {
             record.insert("categories_reason".into(), json!(format!("the model answered {status}")));
+            break;
+        }
+        if crate::model_route::cut_before_answer(&data) {
+            record.insert("categories_reason".into(), json!("token limit reached before the answer"));
             break;
         }
         let answer = data["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
@@ -1854,6 +1859,15 @@ mod tests {
         config.notebook.key = Some("sk-lab".into());
         config.notebook.model = "small-eu".into();
         config
+    }
+
+    #[test]
+    fn categorization_keeps_its_reserved_limit_with_low_effort() {
+        let config = Config::with_key("test");
+        let body = request_body(&config, "https://api.eurouter.ai/api/v1", "unknown", "1. Note");
+        assert_eq!(body["max_tokens"], OUT_MAX);
+        assert_eq!(body["reasoning_effort"], "low");
+        assert!(body.get("temperature").is_none());
     }
 
     #[test]

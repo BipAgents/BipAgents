@@ -87,6 +87,9 @@ impl Imap for FakeImap {
         entry.extend(args.iter().map(|a| a.to_string()));
         self.log.lock().unwrap().push(entry);
         if command == "SEARCH" {
+            if self.mails.len() == 15 {
+                return Ok(("OK".into(), vec![Data::Line(b"1 2 3 4 5 6 7 8 9 10 11 12 13 14 15".to_vec())]));
+            }
             if args[0] == "ALL" {
                 return Ok(("OK".into(), vec![Data::Line(b"1 2 3 4".to_vec())]));
             }
@@ -300,4 +303,77 @@ async fn the_routes_answer_as_python() {
         .await;
     assert_eq!(bad.status, 422);
     assert_eq!(bad.json()["detail"][0]["type"], "string_pattern_mismatch");
+}
+
+#[tokio::test]
+async fn thinking_through_the_limit_is_charged_without_marking_the_mail_as_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = spawn_fake(Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            assert!(body.get("temperature").is_none());
+            assert_eq!(body["max_tokens"], 800);
+            Json(json!({"choices":[{"finish_reason":"length","message":{"content":null}}],
+                        "usage":{"prompt_tokens":250,"completion_tokens":800}}))
+        }),
+    )).await;
+    let (config, agent, _) = setup(dir.path(), &url);
+    let log: Log = Default::default();
+    let scans = Arc::new(Scans::new(Some(opener(&log)), Some(reqwest::Client::new()), None));
+    scans.start(&config, &agent, "a1").unwrap();
+    scans.wait("coach").await;
+    scans.step(&config, &agent, "2026-07-21", "2026-10-21", 2000).unwrap();
+    scans.wait("coach").await;
+    let job = mail_scan::load(&config, "coach").unwrap();
+    assert_eq!(job["state"], "failed");
+    assert_eq!(job["processed"], 0);
+    assert_eq!(job["tokens"]["output"], 800);
+    assert_eq!(job["step"]["tokens"]["input"], 250);
+}
+
+#[tokio::test]
+async fn a_cut_glm_batch_commits_seven_complete_lines_then_reads_only_the_other_eight() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = spawn_fake(Router::new().route("/v1/chat/completions", post(|Json(body): Json<Value>| async move {
+        let prompt = body["messages"][1]["content"].as_str().unwrap();
+        let size = prompt.matches("E-mail ").count();
+        let cut = size == 15;
+        assert_eq!(size, if cut { 15 } else { 8 });
+        assert_eq!(body["max_tokens"], if cut { 2000 } else { 1160 });
+        assert_eq!(prompt.contains("Meeting #15"), cut);
+        assert!(prompt.contains("Meeting #8"));
+        let mut lines = (1..=if cut { 7 } else { 8 }).map(|n| json!({
+            "n":n, "people":[{"name":"Sam"}], "facts":["Invoice of 540 euros due on 25 October"],
+            "commitments":[{"what":"Bring the signed contract", "due":"2026-10-25"}]
+        }).to_string()).collect::<Vec<_>>();
+        if cut {
+            lines.push(r#"{"n":8,"facts":["Invoice of 54"#.into());
+        }
+        Json(json!({"choices":[{"finish_reason":if cut {"length"} else {"stop"},
+            "message":{"content":lines.join("\n")}}],"usage":{"prompt_tokens":250,"completion_tokens":if cut {2000} else {900}}}))
+    }))).await;
+    let (config, agent, profile) = setup(dir.path(), &url);
+    let rich: Connect = Arc::new(|_| {
+        let mails = (1..=15).map(|id| mail(&id.to_string(), "Sam <sam@example.com>", &format!("Meeting #{id}"),
+            "Sun, 18 Oct 2026 10:00:00 +0200", "Meet Pat on 25 October. Bring the signed contract and pay 540 euros.", false)).collect();
+        Ok(Box::new(FakeImap { log: Log::default(), mails }))
+    });
+    let scans = Arc::new(Scans::new(Some(rich), Some(reqwest::Client::new()), None));
+    scans.start(&config, &agent, "a1").unwrap();
+    scans.wait("coach").await;
+    scans.step(&config, &agent, "2026-07-21", "2026-10-21", 2000).unwrap();
+    scans.wait("coach").await;
+    let job = mail_scan::load(&config, "coach").unwrap();
+    assert_eq!(job["state"], "paused");
+    assert_eq!(job["processed"], 7);
+    assert_eq!(job["done"]["[Gmail]/All Mail"], json!(["15","14","13","12","11","10","9"]));
+    let facts = || std::fs::read_to_string(profile.join("knowledge/mail/raw/facts.jsonl")).unwrap();
+    assert_eq!(facts().lines().count(), 7);
+    scans.resume(&config, &agent, Some(100_000)).unwrap();
+    scans.wait("coach").await;
+    let job = mail_scan::load(&config, "coach").unwrap();
+    assert_eq!(job["state"], "done");
+    assert_eq!(job["processed"], 15);
+    assert_eq!(facts().lines().count(), 15);
+    assert_eq!(job["tokens"]["output"], 2900);
 }

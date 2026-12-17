@@ -604,6 +604,9 @@ pub struct JobsConfig {
     /// The offer's region whose model prices the guichet gives (task_cost.rs).
     #[serde(skip)]
     pub region: String,
+    /// Last successful regional price and routing sync. Never written to bridge.toml.
+    #[serde(skip)]
+    pub catalogue: Option<(f64, Value)>,
     /// Euros per million tokens a task is counted at where the guichet doesn't say (0: the `[notebook]` prices).
     #[serde(skip)]
     pub price_in: f64,
@@ -628,6 +631,7 @@ impl Default for JobsConfig {
             browser_floor_mb: 512,
             key_comment_hold_seconds: crate::key_comments::HOLD,
             region: "eu".into(),
+            catalogue: None,
             price_in: 0.0,
             price_cached: 0.0,
             price_out: 0.0,
@@ -1943,6 +1947,7 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
         browser_floor_mb: i(jobs_t, "browser_floor_mb", jd.browser_floor_mb as i64)?.clamp(0, 1 << 20) as u64,
         key_comment_hold_seconds: f(jobs_t, "key_comment_hold_seconds", jd.key_comment_hold_seconds)?.clamp(0.0, 3600.0),
         region: s(jobs_t, "region", &jd.region),
+        catalogue: None,
         price_in: f(jobs_t, "price_in", 0.0)?.clamp(0.0, 1000.0),
         price_cached: f(jobs_t, "price_cached", 0.0)?.clamp(0.0, 1000.0),
         price_out: f(jobs_t, "price_out", 0.0)?.clamp(0.0, 1000.0),

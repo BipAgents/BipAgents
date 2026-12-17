@@ -674,7 +674,12 @@ pub fn task_budget(config: &crate::config::Config, job: &Dict) -> f64 {
 
 /// What the task took so far, in euros (task_cost.rs).
 pub fn eur_spent(config: &crate::config::Config, job: &Dict) -> f64 {
-    prices_of(config, job).of_tokens(job.get("tokens"))
+    job.get("mixed_eur").and_then(Value::as_f64)
+        .unwrap_or_else(|| prices_of(config, job).of_tokens(job.get("tokens")))
+}
+
+fn before_cost(prices: Prices, job: &Dict) -> f64 {
+    job.get("before_eur").and_then(Value::as_f64).unwrap_or_else(|| prices.of_tokens(job.get("before")))
 }
 
 // Only confirmed usage appears in the task's bill. The cap also reserves
@@ -700,7 +705,7 @@ fn browser_budget(offer: bool, limit: f64, spent: f64) -> Option<f64> {
 
 /// What the task's current run may take, in euros: its budget less what its earlier runs took.
 fn left_for_run(config: &crate::config::Config, job: &Dict) -> f64 {
-    task_budget(config, job) - prices_of(config, job).of_tokens(job.get("before")) - estimated_eur(job)
+    task_budget(config, job) - before_cost(prices_of(config, job), job) - estimated_eur(job)
 }
 
 pub fn task_view(job: &Dict) -> Dict {
@@ -1537,8 +1542,13 @@ impl Jobs {
                 _ => job_error("the agent can't be reached"),
             }
         };
-        // its prices: the router's for its model now (task_cost.rs), its earlier runs counted at them too
-        job.insert("prices".into(), task_cost::for_agent(&self.config.get(), &agent).await.to_value());
+        // Keep the confirmed cost of previous mixed runs, including their own price snapshots.
+        let prior = eur_spent(&self.config.get(), job);
+        let prices = task_cost::for_task(&self.config, &agent).await;
+        if job.contains_key("mixed_eur") || task_cost::navigation(&self.config.get()).is_some() {
+            job.insert("mixed_eur".into(), json!(prior));
+        }
+        job.insert("prices".into(), prices.to_value());
         let pipeline = self.pipeline();
         // Hermes refuses a title another conversation holds (a task asked again after it was cancelled): numbered
         let kept = tk::str_or_empty(job.get("session_id"));
@@ -1653,6 +1663,10 @@ impl Jobs {
         }
         let now = py::time_time();
         let before = job.get("tokens").cloned().unwrap_or(json!({}));
+        job.remove("run_navigation");
+        if let Some(prior) = job.get("mixed_eur").cloned() {
+            job.insert("before_eur".into(), prior);
+        }
         let started = job.get("started").filter(|v| py::truthy(v)).cloned().unwrap_or(json!(now));
         let runs = int_of(job.get("runs")) + 1;
         for (key, value) in [
@@ -1853,7 +1867,7 @@ impl Jobs {
                 if let Some(hub) = &self.hub {
                     let prices = prices_of(&config, &job);
                     let browser = browser_budget(crate::handover::on_offer(), config.jobs.browser_limit_eur,
-                        prices.of_tokens(job.get("before")) + estimated_eur(&job));
+                        before_cost(prices, &job) + estimated_eur(&job));
                     hub.limit_cost(&agent.name, &run_id, prices, left_for_run(&config, &job), browser);
                 }
                 // its chain made again (agent_hops.rs: the chains live in memory)
@@ -2060,7 +2074,8 @@ impl Jobs {
         // answer is done)
         let config = self.config.get();
         if let Some(progress) = self.hub.as_ref().and_then(|hub| hub.run_progress(&agent.name, &run_id)) {
-            let estimate = prices_of(&config, job).of_usage(&progress.interrupted_estimate);
+            let active = progress.usage.unwrap_or_default().active_prices(prices_of(&config, job), progress.used_browser);
+            let estimate = active.of_usage(&progress.interrupted_estimate);
             if estimate > 0.0 {
                 job.insert("estimated_eur".into(), json!(estimated_eur(job) + estimate));
             }
@@ -2964,6 +2979,18 @@ fn count(job: &mut Dict, session: &Dict, usage: Option<&Dict>) {
         r
     };
     if !session.is_empty() || usage.is_some_and(|u| !u.is_empty()) {
+        // A poll or replay replaces this run's cumulative split. Keep it across a
+        // restart where only the session's aggregate counters are still available.
+        if let Some(nav) = usage.and_then(task_cost::NavigationUsage::read) {
+            job.insert("run_navigation".into(), json!(nav));
+        }
+        if job.contains_key("mixed_eur") || job.contains_key("run_navigation") {
+            if let Some(prices) = Prices::of_job(job) {
+                let nav = job.get("run_navigation").and_then(|v| serde_json::from_value(v.clone()).ok());
+                let cost = prices.split_cost(int_of(run.get("input")), int_of(run.get("cached")), int_of(run.get("output")), nav);
+                job.insert("mixed_eur".into(), json!(before_cost(prices, job) + cost));
+            }
+        }
         let tokens: Dict = ["input", "output", "cached"]
             .iter()
             .map(|k| (k.to_string(), json!(int_of(before.get(*k)) + int_of(run.get(*k)))))
@@ -2984,6 +3011,9 @@ fn count_turn(job: &mut Dict, tokens: i64, split: crate::background_turn::TurnTo
     } else {
         return false;
     };
+    if let (Some(prior), Some(prices)) = (job.get("mixed_eur").and_then(Value::as_f64), Prices::of_job(job)) {
+        job.insert("mixed_eur".into(), json!(prior + prices.cost(split.input, split.cached, split.output)));
+    }
     let mut kept = job.get("tokens").and_then(Value::as_object).cloned().unwrap_or_default();
     for (key, more) in [("input", split.input), ("cached", split.cached.min(split.input)), ("output", split.output)] {
         kept.insert(key.into(), json!(int_of(kept.get(key)) + more));
@@ -4876,6 +4906,28 @@ mod tests {
         let waits = load(&config, "t0000000000a3").unwrap();
         assert_eq!((waits["state"].as_str(), waits["reason"].as_str()), (Some("paused"), Some(SPACE_REASON)), "goes on by itself");
         assert_eq!(forget_shown_tasks(&config), 0, "once");
+    }
+
+    #[test]
+    fn mixed_task_cost_survives_replay_resume_and_removing_navigation() {
+        let config = crate::config::Config::with_key("k");
+        let nano = Prices { input: 0.1, cached: 0.02, output: 0.3 };
+        let flash = Prices { input: 0.2, cached: 0.04, output: 0.6 };
+        let nav = task_cost::NavigationUsage { input:400_000, cached:100_000, output:20_000, last_input:100_000, prices:flash };
+        let mut job = json!({"budget_eur":0.1,"prices":nano,"before":{"input":0},"before_eur":0.0}).as_object().unwrap().clone();
+        let usage = json!({"input_tokens":450_000,"cache_read_tokens":110_000,"output_tokens":21_000,"navigation_usage":nav});
+        let expected = nano.cost(50_000,10_000,1_000) + flash.cost(400_000,100_000,20_000);
+        for _ in 0..2 {
+            count(&mut job, &Dict::new(), usage.as_object());
+            assert!((eur_spent(&config, &job) - expected).abs() < 1e-10);
+        }
+        let mut saved: Dict = serde_json::from_str(&serde_json::to_string(&job).unwrap()).unwrap();
+        saved.insert("before".into(), saved["tokens"].clone());
+        saved.insert("before_eur".into(), saved["mixed_eur"].clone());
+        saved.remove("run_navigation");
+        assert!((left_for_run(&config, &saved) - (0.1 - expected)).abs() < 1e-10);
+        count(&mut saved, &Dict::new(), json!({"input_tokens":10_000}).as_object());
+        assert!((eur_spent(&config, &saved) - expected - 0.001).abs() < 1e-10);
     }
 
     #[test]

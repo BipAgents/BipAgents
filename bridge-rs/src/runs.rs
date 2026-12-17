@@ -79,7 +79,7 @@ pub const BUSY_MARKER: &str = ".local/state/bipagents/busy";
 
 /// A run's real tokens so far, from its last `model.usage` event (Hermes patch 0020). An older Hermes gives a run's
 /// tokens only at its end, none for a run stopped before it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct RunUsage {
     /// The run's model calls so far.
     pub calls: u32,
@@ -89,6 +89,7 @@ pub struct RunUsage {
     pub cached: i64,
     /// What the last call read: the next one reads at least as much (a turn's conversation only grows).
     pub last_input: i64,
+    pub navigation: Option<crate::task_cost::NavigationUsage>,
 }
 
 impl RunUsage {
@@ -102,7 +103,12 @@ impl RunUsage {
             output: n(totals, "output_tokens"),
             cached: n(totals, "cache_read_tokens"),
             last_input: n(data, "input_tokens"),
+            navigation: crate::task_cost::NavigationUsage::read(totals),
         })
+    }
+
+    pub fn active_prices(&self, place: crate::task_cost::Prices, browser: bool) -> crate::task_cost::Prices {
+        self.navigation.filter(|nav| browser || nav.input > 0).map_or(place, |nav| nav.prices)
     }
 
     pub fn total(&self) -> i64 {
@@ -120,12 +126,15 @@ impl RunUsage {
         usage.insert("input_tokens".into(), json!(self.input));
         usage.insert("output_tokens".into(), json!(self.output));
         usage.insert("cache_read_tokens".into(), json!(self.cached));
+        if let Some(nav) = self.navigation {
+            usage.insert("navigation_usage".into(), json!(nav));
+        }
         usage
     }
 }
 
 /// What the hub knows of a run it follows (a room's turn, rooms.rs; a background task, jobs.rs).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct RunProgress {
     pub used_browser: bool,
     /// Its tool steps so far (`SubscriptionState::tool_steps`).
@@ -2664,7 +2673,17 @@ impl RunHub {
         let past_tokens = st.token_limit.is_some_and(|limit| usage.after_next_call() >= limit);
         let past_cost = st.cost_limit.is_some_and(|(p, euros)| {
             let limit = if st.background && st.used_browser { euros.min(st.browser_budget.unwrap_or(euros)) } else { euros };
-            p.of_usage(&usage) + p.next_call(&usage) >= limit
+            if usage.navigation.is_none() {
+                return p.of_usage(&usage) + p.next_call(&usage) >= limit;
+            }
+            let confirmed = st.usage.unwrap_or_default();
+            let next = match confirmed.navigation {
+                // A first browser action switches models. No Nano cache discount on Flash.
+                Some(nav) if st.used_browser && nav.input == 0 => nav.prices.cost(usage.last_input, 0, 0),
+                _ => p.next_call(&usage),
+            };
+            let estimate = confirmed.active_prices(p, st.used_browser).of_usage(&st.interrupted_estimate);
+            p.of_usage(&confirmed) + estimate + next >= limit
         });
         if st.capped || st.finished || !(past_tokens || past_cost) {
             return;
@@ -6550,6 +6569,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_first_browser_step_cannot_borrow_the_place_models_cache_discount() {
+        use crate::task_cost::{NavigationUsage, Prices};
+        let hub = RunHub::new(HermesClient::new(reqwest::Client::new()), None, 7200, None);
+        let nano = Prices { input: 0.1, cached: 0.02, output: 0.3 };
+        let flash = Prices { input: 0.2, cached: 0.04, output: 0.6 };
+        let agent = AgentConfig { name: "daily".into(), ..Default::default() };
+        let sub = Arc::new(RunSubscription::new(agent, "cold"));
+        lock(&hub.inner).subs.insert(sub.key(), sub.clone());
+        lock(&sub.state).background = true;
+        hub.limit_cost("daily", "cold", nano, 0.02, None);
+        // Nano read 100k cached for 0.002. Flash would read them fresh for 0.020.
+        hub.dispatch(&sub, review2_event(MODEL_USAGE, json!({
+            "call":1, "input_tokens":100_000, "totals":{
+                "input_tokens":100_000, "output_tokens":0, "cache_read_tokens":100_000,
+                "navigation_usage":NavigationUsage::new(flash)
+            }
+        })));
+        assert!(!lock(&sub.state).capped);
+        hub.dispatch(&sub, review2_event("tool.started",json!({"tool":"mcp__stealth__navigate","preview":"shop"})));
+        assert!(lock(&sub.state).capped);
+    }
+
+    #[tokio::test]
+    async fn mixed_task_caps_charge_flash_before_the_next_call() {
+        use crate::task_cost::{NavigationUsage, Prices};
+        let hub = RunHub::new(HermesClient::new(reqwest::Client::new()), None, 7200, None);
+        let nano = Prices { input: 0.1, cached: 0.02, output: 0.3 };
+        let flash = Prices { input: 0.2, cached: 0.04, output: 0.6 };
+        for (id, task, browser) in [("task", 0.10, None), ("browser", 1.0, Some(0.10))] {
+            let agent = AgentConfig { name: "daily".into(), ..Default::default() };
+            let sub = Arc::new(RunSubscription::new(agent, id));
+            lock(&hub.inner).subs.insert(sub.key(), sub.clone());
+            lock(&sub.state).background = true;
+            hub.limit_cost("daily", id, nano, task, browser);
+            // 0.005 on Nano. Each Flash call adds 0.020. The next one crosses 0.10.
+            for step in 1..=4 {
+                let nav = NavigationUsage { input: step * 100_000, last_input: 100_000, ..NavigationUsage::new(flash) };
+                let event = json!({"call":step+1,"input_tokens":100_000, "totals":{
+                    "input_tokens":50_000 + nav.input,"output_tokens":0,"cache_read_tokens":0,"navigation_usage":nav}});
+                hub.dispatch(&sub, review2_event(MODEL_USAGE, event.clone()));
+                hub.dispatch(&sub, review2_event(MODEL_USAGE, event));
+                hub.dispatch(&sub, review2_event("tool.started",json!({"tool":"mcp__stealth__navigate","preview":step.to_string()})));
+                let state = lock(&sub.state);
+                assert_eq!(state.capped, step == 4, "{id} step {step}");
+                assert!((nano.of_usage(&state.usage.unwrap()) - (0.005 + step as f64 * 0.020)).abs() < 1e-10);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn browser_tasks_stop_on_failures_or_stagnation_but_not_progress() {
         let hub = RunHub::new(HermesClient::new(reqwest::Client::new()), None, 7200, None);
         let agent = AgentConfig { name: "daily".into(), ..Default::default() };
@@ -6627,7 +6696,7 @@ mod tests {
         hub.dispatch(&turn, started());
         let progress = hub.run_progress("front", "run_turn").unwrap();
         assert!(!progress.capped, "106k and a call of 45k: still under 170k");
-        assert_eq!(progress.usage, Some(RunUsage { calls: 3, input: 106_000, output: 1_200, cached: 1000, last_input: 45_000 }));
+        assert_eq!(progress.usage, Some(RunUsage { calls: 3, input: 106_000, output: 1_200, cached: 1000, last_input: 45_000, navigation: None }));
         // its 4th call ends at 156k: a 5th would read 50k at least, past 170k; stopped as it asks for tools
         hub.dispatch(&turn, usage(4, 50_000, 156_000, 1_600));
         assert!(!hub.run_progress("front", "run_turn").unwrap().capped, "not before it asks for tools: may be its answer");

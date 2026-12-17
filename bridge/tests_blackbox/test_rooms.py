@@ -260,7 +260,8 @@ def test_the_rule_then_the_small_model_then_the_fallback_pick_who_answers(bridge
     asked = fakes.model.chats[0]
     assert asked["authorization"] == "Bearer sk-nb"
     # asked not to think, with room to answer if it thinks anyway (DeepSeek spent its 20 tokens thinking, 2026-10-31);
-    # only GLM through EUrouter keeps its thinking and its 20 tokens (agents_admin.rs `keeps_thinking_on`)
+    # the prompt limits the visible answer, the cap leaves room for hidden reasoning
+    assert "temperature" not in asked["body"]
     assert asked["body"]["model"] == "small-eu" and asked["body"]["max_tokens"] == 600
     assert asked["body"]["chat_template_kwargs"] == {"enable_thinking": False, "thinking": False}
     assert asked["body"]["messages"][0]["content"].startswith("You route a message of a group chat")

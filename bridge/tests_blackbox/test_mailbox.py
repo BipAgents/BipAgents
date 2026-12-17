@@ -258,7 +258,8 @@ def test_a_mailbox_is_counted_free_then_read_by_steps_into_pages(bridges, fakes)
     assert job["processed"] == 2 and job["facts"] == 2 and job["tokens"] == {"input": 1000, "output": 100, "cached": 400}
     chat = fakes.model.chats[-1]
     assert chat["authorization"] == "Bearer sk-test-key" and chat["body"]["model"] == "glm-5.3-flash"
-    assert chat["body"]["temperature"] == 0 and "tools" not in chat["body"]
+    assert "temperature" not in chat["body"] and "tools" not in chat["body"]
+    assert chat["body"]["max_tokens"] == 800
     assert chat["body"]["messages"][0]["content"].startswith("You turn e-mails into short facts for the person's own memory.")
     assert "ancien message cité" not in chat["body"]["messages"][1]["content"]
     pages = folder / "knowledge" / "mail"

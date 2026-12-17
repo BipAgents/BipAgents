@@ -498,6 +498,9 @@ pub fn build_payload(
     for (k, v) in &endpoint.extra_body {
         body.insert(k.clone(), v.clone());
     }
+    if crate::model_route::routes_effort(&endpoint.base_url) {
+        crate::model_route::remove_thinking_switches(&mut body);
+    }
     if on_eurouter {
         let mut val = Value::Object(body);
         // Ensure `provider` object with `data_collection: deny`, `max_retention_days: 0` is ALWAYS present on EUrouter!
@@ -1152,7 +1155,10 @@ where
     F: FnMut(&str),
 {
     let url = format!("{}/chat/completions", endpoint.base_url.trim_end_matches('/'));
-    let payload = build_payload(endpoint, messages, tools, opts);
+    let mut payload = build_payload(endpoint, messages, tools, opts);
+    if call.needs_reasoning {
+        crate::model_route::enable_low(&mut payload);
+    }
 
     // Optional request dump for `token-lab` (`HERMES_DUMP_REQUESTS=1`).
     // Never persist a transient browser frame, even in a lab request dump.
@@ -1193,18 +1199,28 @@ where
         let _ = crate::py::write_with_mode(&path, body.as_bytes(), 0o600);
     }
 
-    let mut req = call.http
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .timeout(Duration::from_secs(180))
-        .json(&payload);
-    if !endpoint.api_key.is_empty() {
-        req = req.header("Authorization", format!("Bearer {}", endpoint.api_key));
-    }
+    let http = call.http;
+    let request = |body: &Value| {
+        let mut req = http.post(&url).timeout(Duration::from_secs(180)).json(body);
+        if !endpoint.api_key.is_empty() {
+            req = req.bearer_auth(&endpoint.api_key);
+        }
+        req
+    };
+    // Share the transport budget and cancellation checks with all other retries.
+    // Remember the refusal for the rest of this call, including empty-stream recovery.
+    let reply = match call.send(request(&payload), opts, "model").await {
+        Err(err) if err.mandatory_reasoning && !call.needs_reasoning && !call.exhausted()
+            && crate::model_route::enable_low(&mut payload) => {
+            call.needs_reasoning = true;
+            call.send(request(&payload), opts, "model").await?
+        }
+        result => result?,
+    };
 
     let offered = !opts.drop_tools && tools.last().is_some_and(|t| t["function"]["name"] == FINISH)
         && !allowed_recovery_tools.contains(FINISH);
-    let mut byte_stream = match call.send(req, opts, "model").await? {
+    let mut byte_stream = match reply {
         Reply::Finished(reply) => return Ok(reply),
         Reply::Stream(stream) => stream,
         Reply::Json(val) => {

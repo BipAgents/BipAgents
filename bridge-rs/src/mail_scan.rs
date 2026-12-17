@@ -18,7 +18,7 @@
 //!     POST   /v1/agents/{id}/mail-scan/pause | resume      resume: {max_tokens?} a bigger budget
 //!     DELETE /v1/agents/{id}/mail-scan                 the job forgotten (its pages stay)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -421,13 +421,20 @@ fn usage_int(value: Option<&Value>) -> i64 {
     }
 }
 
-/// One batch of mails turned into facts, and the tokens it took.
-pub async fn extract(
+#[derive(Default)]
+struct Extraction {
+    facts: Vec<Dict>,
+    spent: [i64; 3],
+    // On truncation only complete numbered lines count, including explicit skips.
+    completed: Option<HashSet<String>>,
+}
+
+async fn extract(
     http: &reqwest::Client,
     model: &IndexMap<String, String>,
     mails: &[Dict],
     order: &[String],
-) -> anyhow::Result<(Vec<Dict>, [i64; 3])> {
+) -> anyhow::Result<Extraction> {
     let s = |m: &Dict, k: &str| tk::str_or_empty(m.get(k));
     let text = mails
         .iter()
@@ -445,8 +452,12 @@ pub async fn extract(
         })
         .collect::<Vec<_>>()
         .join("\n\n");
-    let mut body = json!({"model": model["model"], "temperature": 0, "max_tokens": 120 * mails.len() + 200,
+    let mut body = json!({"model": model["model"], "max_tokens": (120 * mails.len() + 200).max(800),
                           "messages": [{"role": "system", "content": INSTRUCTIONS}, {"role": "user", "content": text}]});
+    crate::model_route::short_effort(&model["base_url"], &mut body);
+    if crate::archives::records_fill::is_local(&model["base_url"]) {
+        crate::model_route::no_thinking(&model["base_url"], &mut body);
+    }
     crate::model_route::add_to_body(order, &model["base_url"], &mut body);
     let resp = http
         .post(format!("{}/chat/completions", model["base_url"]))
@@ -474,6 +485,7 @@ pub async fn extract(
         usage_int(usage.get("completion_tokens")),
         usage_int(details.get("cached_tokens")),
     ];
+    let mut completed = (first["finish_reason"] == "length").then(HashSet::new);
     let mut facts = Vec::new();
     for line in crate::hermes::splitlines(&answer) {
         let line = tk::strip(&line).trim_matches(',');
@@ -482,10 +494,18 @@ pub async fn extract(
         }
         let Ok(Value::Object(item)) = serde_json::from_str::<Value>(line) else { continue };
         let Some(n) = tk::as_py_int(item.get("n")) else { continue };
-        if n < 1 || n as usize > mails.len() || item.get("skip").is_some_and(py::truthy) {
+        if n < 1 || n as usize > mails.len() {
             continue;
         }
         let source = &mails[n as usize - 1];
+        if let Some(done) = &mut completed {
+            if !done.insert(s(source, "uid")) {
+                continue;
+            }
+        }
+        if item.get("skip").is_some_and(py::truthy) {
+            continue;
+        }
         let mut fact = Dict::new();
         fact.insert("date".into(), json!(s(source, "day")));
         fact.insert("from".into(), json!(s(source, "from")));
@@ -498,7 +518,7 @@ pub async fn extract(
         fact.insert("commitments".into(), named(item.get("commitments").filter(|v| py::truthy(v)), "what", 3));
         facts.extend(without_health(fact));
     }
-    Ok((facts, spent))
+    Ok(Extraction { facts, spent, completed })
 }
 
 /// A mail's facts without health, anyone's, whatever the model wrote (the instructions say « nor health details »;
@@ -1144,8 +1164,9 @@ impl Scans {
                 Some(Value::Array(items)) => items.iter().map(py::py_str).collect(),
                 _ => HashSet::new(),
             };
-            let todo: Vec<String> = uids.into_iter().filter(|u| !done.contains(u)).collect();
-            for batch in todo.chunks(self.batch.max(1)) {
+            let mut todo: VecDeque<String> = uids.into_iter().filter(|u| !done.contains(u)).collect();
+            while !todo.is_empty() {
+                let mut batch: Vec<_> = todo.drain(..todo.len().min(self.batch.max(1))).collect();
                 // the agent isolated (« Isoler »), or out of this mailbox, while the step runs: it stops before the next
                 // batch, nothing more read for it (review perso of fix-perso-isoler)
                 if !crate::triggers::reads_mailbox(config, &agent.name, &account_id) {
@@ -1171,20 +1192,11 @@ impl Scans {
                     let (o, a, f, b) = (opener.clone(), account.clone(), folder_name.clone(), batch.to_vec());
                     tokio::task::spawn_blocking(move || bodies(&o, &a, &f, &b)).await??
                 };
-                let (facts, spent) =
-                    if mails.is_empty() { (Vec::new(), [0, 0, 0]) } else { extract(&http, &model, &mails, &config.model_provider_order).await? };
-                if !facts.is_empty() {
-                    std::fs::create_dir_all(folder.join("raw"))?;
-                    let mut out = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(folder.join("raw").join("facts.jsonl"))?;
-                    for fact in &facts {
-                        out.write_all(
-                            format!("{}\n", py::Dumps::new().unicode().dumps(&Value::Object(fact.clone()))).as_bytes(),
-                        )?;
-                    }
-                }
+                let Extraction { facts, spent, completed } = if mails.is_empty() {
+                    Extraction::default()
+                } else {
+                    extract(&http, &model, &mails, &config.model_provider_order).await?
+                };
                 for (i, key) in ["input", "output", "cached"].iter().enumerate() {
                     for holder in ["step", "job"] {
                         let tokens = if holder == "step" {
@@ -1196,6 +1208,29 @@ impl Scans {
                             let now = get_i64(tokens.get(*key)) + spent[i];
                             tokens.insert(key.to_string(), json!(now));
                         }
+                    }
+                }
+                if let Some(completed) = completed {
+                    // Retry the missing UIDs in order, through the same credit and budget checks.
+                    // Each retry must make progress, even if the answer has out-of-order lines.
+                    if completed.is_empty() {
+                        return Err(scan_error("the model reached its token limit before answering"));
+                    }
+                    for uid in batch.iter().rev().filter(|uid| !completed.contains(*uid)) {
+                        todo.push_front(uid.clone());
+                    }
+                    batch.retain(|uid| completed.contains(uid));
+                }
+                if !facts.is_empty() {
+                    std::fs::create_dir_all(folder.join("raw"))?;
+                    let mut out = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(folder.join("raw").join("facts.jsonl"))?;
+                    for fact in &facts {
+                        out.write_all(
+                            format!("{}\n", py::Dumps::new().unicode().dumps(&Value::Object(fact.clone()))).as_bytes(),
+                        )?;
                     }
                 }
                 let done = job.entry("done").or_insert_with(|| json!({}));

@@ -168,7 +168,7 @@ static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
 
 /// One call: (its answer, tokens in, tokens out). Err: why.
 pub async fn ask(model: &Model, user: &str) -> Result<(String, i64, i64), String> {
-    let mut body = json!({"model": model.name, "temperature": 0, "max_tokens": MAX_OUTPUT_TOKENS,
+    let mut body = json!({"model": model.name, "max_tokens": MAX_OUTPUT_TOKENS,
                           "response_format": {"type": "json_object"},
                           "messages": [{"role": "system", "content": INSTRUCTIONS}, {"role": "user", "content": user}]});
     if let (Some(route), Some(map)) = (&model.route, body.as_object_mut()) {
@@ -176,7 +176,7 @@ pub async fn ask(model: &Model, user: &str) -> Result<(String, i64, i64), String
     }
     // GLM through EUrouter thinks at its own default without it, and its 1,200 tokens ended before any answer (carnet
     // review's lab, 2026-11-03: « no JSON object in the answer », a family chat imported with nobody in the Carnet)
-    crate::model_route::add_thinking_floor(&model.base, &mut body);
+    crate::model_route::short_effort(&model.base, &mut body);
     let (mut spent_in, mut spent_out) = (0, 0);
     let mut format_dropped = false;
     for _ in 0..3 {

@@ -559,6 +559,42 @@ async fn a_task_is_stopped_on_its_real_tokens_before_a_call_past_its_budget() {
     assert_eq!(g.runs.len(), 1);
 }
 
+#[tokio::test]
+async fn a_mixed_task_stops_before_a_fifth_flash_call_and_saves_the_real_bill() {
+    let dir = tempfile::tempdir().unwrap();
+    let (fake, url) = gateway(10_000, 0).await;
+    let (mut config, agent) = setup(dir.path(), &url);
+    limited(&mut config, 0.10);
+    config.jobs.catalogue = Some((1.0, json!({
+        "default":"nano", "models":[{"id":"nano","input_eur_per_mtok":0.1,"output_eur_per_mtok":0.3}],
+        "navigation_model":{"id":"flash","input_eur_per_mtok":0.2,"output_eur_per_mtok":0.6}
+    })));
+    let flash = json!({"input":0.2,"cached":0.2,"output":0.6});
+    let mut events = Vec::new();
+    for step in 0..=4 {
+        let input = if step == 0 { 50_000 } else { 100_000 };
+        events.push(json!({"event":"model.usage","call":step+1,"input_tokens":input,
+            "totals":{"input_tokens":50_000 + step*100_000,"output_tokens":0,"cache_read_tokens":0,
+                "navigation_usage":{"prices":flash,"input":step*100_000,"cached":0,"output":0,
+                    "last_input":if step == 0 { 0 } else { input }}}}));
+        events.push(json!({"event":"tool.started","tool":"mcp__stealth__navigate","preview":step.to_string()}));
+    }
+    fake.lock().unwrap().events = events;
+    let client = HermesClient::new(reqwest::Client::new());
+    let hub = Arc::new(RunHub::new(client.clone(), None, 7200, None));
+    let mut board = Jobs::new(SharedConfig::new(config.clone()), client, Some(hub), None, None);
+    board.poll = 0.05;
+    let board = Arc::new(board);
+    let id = id_of(&create(&board, &agent, "Shopping", "Compare prices.").await.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(20), board.wait(&id)).await.expect("the task stopped");
+    let saved = jobs::load(&config, &id).unwrap();
+    assert_eq!(saved["reason"], "limit");
+    assert_eq!(saved["budget_eur"], 0.10);
+    assert_eq!(saved["tokens"]["input"], 450_000);
+    assert!((saved["eur"].as_f64().unwrap() - 0.085).abs() < 1e-6);
+    assert_eq!(fake.lock().unwrap().runs["r1"]["status"], "cancelled");
+}
+
 /// Without patch 0020 (no `model.usage`) and with Hermes' counters still until the run's end, nothing tells the bridge
 /// a run's tokens before it ends: it is counted at its end, with its own usage, past its budget. Kept to say why the
 /// stop needs Hermes 0020 (the installer's patches).

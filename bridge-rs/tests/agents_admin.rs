@@ -697,6 +697,7 @@ fn a_claims_model_files_give_glm_low_over_the_template() {
     let model = bipbridge::cloud_setup::ModelChoice {
         provider: "custom".into(),
         name: "glm-5.3-flash".into(),
+        navigation_model: None,
         base_url: Some("https://api.eurouter.ai/api/v1".into()),
         key: "k".into(),
         vision: true,
@@ -1011,6 +1012,7 @@ async fn routes_for_settings_thinking_and_model() {
             "toolsets",
             "isolated",
             "protected",
+            "unsandboxed",
             "services",
             "skills",
             "browser",

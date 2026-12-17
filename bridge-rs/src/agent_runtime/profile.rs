@@ -78,6 +78,7 @@ pub struct LoadedProfile {
     pub hermes_profile_name: String,
     pub env: HashMap<String, String>,
     pub model: ModelEndpoint,
+    pub navigation_model: Option<String>,
     pub vision_model: Option<ModelEndpoint>,
     pub image_endpoint: Option<ModelEndpoint>,
     pub timezone: String,
@@ -578,6 +579,23 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
         max_turns,
     };
 
+    // A place can opt into a second model on its existing EUrouter route. Never
+    // inherit the place's choice onto an agent's own provider.
+    // Managed places require a priced route from the current regional catalogue.
+    // Before the first successful sync use only the place model.
+    let navigation_model = if config.jobs.catalogue.is_some() || crate::handover::on_offer() {
+        crate::task_cost::navigation(config).map(|(name, _)| name.to_owned())
+    } else {
+        pick_str(&["model", "navigation_model"])
+    };
+    let navigation_model = navigation_model.filter(|name| {
+        !name.is_empty() && *name != model.model && model.provider == "custom"
+            && crate::model_route::pins(&model.base_url)
+            && agent.host_home.as_deref().is_none_or(str::is_empty)
+            && crate::model_choice::chosen_in(&profile_dir).is_none()
+            && str_at(&hub_cfg, &["model", "base_url"]).is_none_or(|url| url == model.base_url)
+    });
+
     // Optional auxiliary vision endpoint.
     let vision_model = cfg.get("auxiliary").and_then(|a| a.get("vision")).and_then(|v| {
         let m = str_at(v, &["model"])?.to_string();
@@ -887,6 +905,7 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
         hermes_profile_name,
         env,
         model,
+        navigation_model,
         vision_model,
         image_endpoint,
         timezone: timezone.name().into(),

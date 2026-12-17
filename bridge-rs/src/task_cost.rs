@@ -25,12 +25,12 @@
 //! to 25 % of fresh input. A place of the offer whose guichet is away keeps the cache at the input price (on the
 //! high side, as before: there it is the person's credit).
 
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::config::{AgentConfig, Config};
+use crate::config::{AgentConfig, Config, SharedConfig};
 use crate::runs::RunUsage;
 use crate::Dict;
 
@@ -38,11 +38,32 @@ use crate::Dict;
 pub const REFRESH_SECONDS: f64 = 3600.0;
 
 /// Euros per million tokens: fresh input, input read from the router's cache, output.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Prices {
     pub input: f64,
     pub cached: f64,
     pub output: f64,
+}
+
+/// The navigation calls within cumulative usage. Carry the price snapshot with
+/// the counters so a catalogue refresh or an event replay cannot reprice them.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct NavigationUsage {
+    pub prices: Prices,
+    pub input: i64,
+    pub cached: i64,
+    pub output: i64,
+    pub last_input: i64,
+}
+
+impl NavigationUsage {
+    pub fn new(prices: Prices) -> Self {
+        Self { prices, input: 0, cached: 0, output: 0, last_input: 0 }
+    }
+
+    pub fn read(usage: &Dict) -> Option<Self> {
+        serde_json::from_value(usage.get("navigation_usage")?.clone()).ok()
+    }
 }
 
 impl Prices {
@@ -56,12 +77,23 @@ impl Prices {
 
     /// A run's calls so far.
     pub fn of_usage(&self, usage: &RunUsage) -> f64 {
-        self.cost(usage.input, usage.cached, usage.output)
+        self.split_cost(usage.input, usage.cached, usage.output, usage.navigation)
+    }
+
+    pub fn split_cost(&self, input: i64, cached: i64, output: i64, navigation: Option<NavigationUsage>) -> f64 {
+        let Some(nav) = navigation else { return self.cost(input, cached, output) };
+        self.cost(input - nav.input, cached - nav.cached, output - nav.output)
+            + nav.prices.cost(nav.input, nav.cached, nav.output)
     }
 
     /// What the run's next call costs at least: it reads what the last one read (from the cache in the same share),
     /// its answer left out.
     pub fn next_call(&self, usage: &RunUsage) -> f64 {
+        if let Some(nav) = usage.navigation.filter(|nav| nav.input > 0) {
+            // A title or a delegated call on the place model must not shrink this forecast.
+            let cached = (nav.last_input as f64 * nav.cached as f64 / nav.input as f64).round() as i64;
+            return nav.prices.cost(nav.last_input, cached, 0);
+        }
         let share = if usage.input > 0 { (usage.cached as f64 / usage.input as f64).clamp(0.0, 1.0) } else { 0.0 };
         let last = usage.last_input.max(0) as f64;
         (last * (1.0 - share) * self.input + last * share * self.cached) / 1e6
@@ -140,51 +172,90 @@ pub fn from_catalogue(list: &Value, model: Option<&str>) -> Option<Prices> {
     let item = model
         .and_then(|m| find(m).or_else(|| find(m.rsplit('/').next().unwrap_or(m))))
         .or_else(|| list.get("default").and_then(Value::as_str).and_then(find))?;
+    catalogue_prices(item)
+}
+
+fn catalogue_prices(item: &Value) -> Option<Prices> {
     let n = |k: &str| item.get(k).and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0);
     let input = n("input_eur_per_mtok")?;
     Some(Prices { input, cached: n("cached_eur_per_mtok").unwrap_or(input), output: n("output_eur_per_mtok")? })
 }
 
-static CATALOGUE: LazyLock<Mutex<Option<(f64, Value)>>> = LazyLock::new(|| Mutex::new(None));
+/// The route and its prices are one snapshot. A missing entry disables navigation
+/// overrides, even when an old claim still names a model in the agent's YAML.
+pub(crate) fn navigation(config: &Config) -> Option<(&str, Prices)> {
+    let item = config.jobs.catalogue.as_ref()?.1.get("navigation_model")?;
+    let id = item.get("id")?.as_str()?;
+    if id.is_empty() || id.chars().count() > 200 || id.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some((id, catalogue_prices(item)?))
+}
+
 static HTTP: LazyLock<reqwest::Client> =
     LazyLock::new(|| reqwest::Client::builder().timeout(Duration::from_secs(5)).build().unwrap_or_default());
 
-async fn catalogue(config: &Config) -> Option<Value> {
-    let now = crate::py::time_time();
-    let held = CATALOGUE.lock().ok().and_then(|c| c.clone());
-    if let Some((at, list)) = &held {
-        if now - at < REFRESH_SECONDS {
-            return Some(list.clone());
-        }
+async fn read_catalogue(url: &str, region: &str) -> Option<Value> {
+    let resp = HTTP.get(format!("{url}/v1/models")).query(&[("region", region)]).send().await.ok()?;
+    let list = resp.error_for_status().ok()?.json::<Value>().await.ok()?;
+    list.get("models")?.as_array()?;
+    list.get("default")?.as_str()?;
+    Some(list)
+}
+
+async fn refresh(shared: &SharedConfig, url: &str, now: f64) {
+    let config = shared.get();
+    if config.jobs.catalogue.as_ref().is_some_and(|(at, _)| now - at < REFRESH_SECONDS) {
+        return;
     }
-    let url = format!("{}/v1/models", crate::templates::guichet_url(config));
-    let read = HTTP.get(url).query(&[("region", config.jobs.region.as_str())]).send().await;
-    match read {
-        Ok(resp) if resp.status().is_success() => {
-            let list = resp.json::<Value>().await.ok()?;
-            if let Ok(mut c) = CATALOGUE.lock() {
-                *c = Some((now, list.clone()));
-            }
-            Some(list)
+    let Some(list) = read_catalogue(url, &config.jobs.region).await else {
+        tracing::info!("the guichet's catalogue unread: keeping the last snapshot");
+        return;
+    };
+    shared.update(|current| {
+        if current.jobs.region == config.jobs.region
+            && current.jobs.catalogue.as_ref().is_none_or(|(at, _)| *at < now)
+        {
+            current.jobs.catalogue = Some((now, list));
         }
-        _ => {
-            tracing::info!("the guichet's model prices unread: the last ones, else the install's");
-            held.map(|(_, list)| list)
+    });
+}
+
+/// Refresh existing places too, even if nobody starts a background task.
+pub(crate) async fn sync(shared: SharedConfig) {
+    loop {
+        if crate::handover::on_offer() {
+            let url = crate::templates::guichet_url(&shared.get());
+            refresh(&shared, &url, crate::py::time_time()).await;
         }
+        tokio::time::sleep(Duration::from_secs(60)).await;
     }
 }
 
-/// The prices `agent`'s task is counted at (the module's doc).
-pub async fn for_agent(config: &Config, agent: &AgentConfig) -> Prices {
+pub(crate) async fn for_task(shared: &SharedConfig, agent: &AgentConfig) -> Prices {
     if crate::handover::on_offer() {
-        if let Some(list) = catalogue(config).await {
-            let model = crate::health::model_of(config, agent);
-            if let Some(prices) = from_catalogue(&list, model.as_deref()) {
+        let url = crate::templates::guichet_url(&shared.get());
+        refresh(shared, &url, crate::py::time_time()).await;
+    }
+    current_prices(&shared.get(), agent)
+}
+
+fn current_prices(config: &Config, agent: &AgentConfig) -> Prices {
+    config.jobs.catalogue.as_ref().and_then(|(_, list)| {
+        from_catalogue(list, crate::health::model_of(config, agent).as_deref())
+    }).unwrap_or_else(|| configured(config))
+}
+
+/// The prices of other calls such as offer ideas, using the same regional snapshot.
+pub async fn for_agent(config: &Config, agent: &AgentConfig) -> Prices {
+    if config.jobs.catalogue.is_none() && crate::handover::on_offer() {
+        if let Some(list) = read_catalogue(&crate::templates::guichet_url(config), &config.jobs.region).await {
+            if let Some(prices) = from_catalogue(&list, crate::health::model_of(config, agent).as_deref()) {
                 return prices;
             }
         }
     }
-    configured(config)
+    current_prices(config, agent)
 }
 
 #[cfg(test)]
@@ -192,6 +263,51 @@ mod tests {
     use super::*;
 
     const GLM: Prices = Prices { input: 0.10, cached: 0.02, output: 0.35 };
+
+    #[tokio::test]
+    async fn a_claimed_place_switches_both_ways_on_catalogue_sync() {
+        use axum::{routing::get, Json, Router};
+        use crate::agent_runtime::profile::load_profile;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("test");
+        config.hermes.home = dir.path().to_string_lossy().into_owned();
+        let agent = AgentConfig { name: "default".into(), ..Default::default() };
+        let request = crate::cloud_setup::ClaimRequest::from_value(&json!({"model":{
+            "name":"nano","provider":"custom","base_url":"https://eurouter.test/v1","key":"test-key"
+        }})).unwrap();
+        crate::cloud_setup::write_model_files(dir.path(), &request.model, &[]).unwrap();
+        let shared = SharedConfig::new(config);
+        let model = || load_profile(&shared.get(), &agent);
+        assert!(model().navigation_model.is_none());
+
+        let list = json!({"default":"nano","models":[{"id":"nano","input_eur_per_mtok":0.1,"output_eur_per_mtok":0.3}]});
+        let mut enabled = list.clone();
+        enabled["navigation_model"] = json!({"id":"flash","input_eur_per_mtok":0.2,"cached_eur_per_mtok":0.04,"output_eur_per_mtok":0.6});
+        let replies = std::sync::Arc::new(std::sync::Mutex::new(vec![list, json!({}), enabled]));
+        let mock = Router::new().route("/v1/models", get(move || async move {
+            Json(replies.lock().unwrap().pop().unwrap())
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+        refresh(&shared, &url, 1.0).await;
+        assert_eq!(model().navigation_model.as_deref(), Some("flash"));
+        assert_eq!(navigation(&shared.get()).unwrap().1, Prices { input: 0.2, cached: 0.04, output: 0.6 });
+        refresh(&shared, &url, REFRESH_SECONDS).await;
+        assert_eq!(model().navigation_model.as_deref(), Some("flash"));
+        refresh(&shared, &url, REFRESH_SECONDS + 1.0).await;
+        assert_eq!(model().navigation_model.as_deref(), Some("flash"), "ignore an invalid catalogue");
+        refresh(&shared, &url, REFRESH_SECONDS + 61.0).await;
+        assert!(model().navigation_model.is_none());
+        assert_eq!(model().model.model, "nano");
+        assert_eq!(model().model.api_key, "test-key");
+        // A place claimed while the option was set may still have the old field on disk.
+        let mut stale = request.model;
+        stale.navigation_model = Some("old".into());
+        crate::cloud_setup::write_model_files(dir.path(), &stale, &[]).unwrap();
+        assert!(model().navigation_model.is_none());
+        server.abort();
+    }
 
     #[test]
     fn cache_reads_cost_what_the_router_bills() {
@@ -206,7 +322,7 @@ mod tests {
 
     #[test]
     fn the_next_call_at_the_last_ones_cache_share() {
-        let usage = RunUsage { calls: 3, input: 100_000, output: 2_000, cached: 90_000, last_input: 40_000 };
+        let usage = RunUsage { calls: 3, input: 100_000, output: 2_000, cached: 90_000, last_input: 40_000, navigation: None };
         assert!((GLM.of_usage(&usage) - (0.001 + 0.0018 + 0.0007)).abs() < 1e-9);
         assert!((GLM.next_call(&usage) - (4_000.0 * 0.10 + 36_000.0 * 0.02) / 1e6).abs() < 1e-12);
     }

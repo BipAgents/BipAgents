@@ -6748,6 +6748,7 @@ async fn navigation_preserves_cached_pages_prices_and_links_in_chat_and_tasks() 
     assert!(!has(0, "memory") && has(1, "memory"));
     assert!(has(2, "memory") && !has(3, "memory"));
     for (i, effort) in ["medium", "medium", "high", "high"].into_iter().enumerate() {
+        assert_eq!(requests[i]["model"], "glm-5.3-flash");
         assert_eq!(requests[i]["reasoning"]["effort"], effort, "request {i}");
     }
     for request in requests.iter() {
@@ -6760,11 +6761,141 @@ async fn navigation_preserves_cached_pages_prices_and_links_in_chat_and_tasks() 
     assert_eq!(db.load_active_messages(&sid).unwrap()[1].content.as_ref(), Some(&pages[0]));
 }
 
+#[test]
+fn navigation_model_only_applies_to_the_place_route() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, mut agent) = make_test_place(&tmp, "https://eurouter.test/v1", "nano");
+    let (dir, hub) = profile::resolve_profile_dir(&cfg, &agent);
+    assert!(load_profile(&cfg, &agent).navigation_model.is_none());
+    let set = |url: &str, name: &str| {
+        std::fs::write(hub.join("config.yaml"), format!("model:\n  base_url: {url}\n  navigation_model: {name}\n")).unwrap();
+    };
+    set("https://other.eurouter.test/v1", "flash");
+    assert!(load_profile(&cfg, &agent).navigation_model.is_none());
+    set("https://eurouter.test/v1", "nano");
+    assert!(load_profile(&cfg, &agent).navigation_model.is_none());
+    set("https://eurouter.test/v1", "flash");
+    assert_eq!(load_profile(&cfg, &agent).navigation_model.as_deref(), Some("flash"));
+    let choice = dir.join(crate::model_choice::CHOICE_FILE);
+    std::fs::write(&choice, r#"{"provider":"custom","model":"personal"}"#).unwrap();
+    assert!(load_profile(&cfg, &agent).navigation_model.is_none());
+    std::fs::remove_file(choice).unwrap();
+    agent.host_home = Some(dir.to_string_lossy().into_owned());
+    assert!(load_profile(&cfg, &agent).navigation_model.is_none());
+}
+
+#[cfg(unix)]
+fn fake_price_browser(dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let proxy = dir.join("fake-browser");
+    std::fs::write(&proxy, r#"#!/usr/bin/env python3
+import sys, json
+for line in sys.stdin:
+    call = json.loads(line)
+    if "id" in call:
+        result = {"content":[{"type":"text","text":"Skyscanner\nhttps://www.skyscanner.fr/results\n\nLe moins cher 721 € Trier les vols… 721 € par personne\n17 h 40 875 €"}]}
+        print(json.dumps({"jsonrpc":"2.0","id":call["id"],"result":result}),flush=True)
+"#).unwrap();
+    std::fs::set_permissions(&proxy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join("config.yaml");
+    let mut yaml = std::fs::read_to_string(&path).unwrap();
+    yaml.push_str(&format!("  stealth:\n    command: '{}'\n    args: ['{}']\n", proxy.display(), dir.join("browser.json").display()));
+    std::fs::write(path, yaml).unwrap();
+    std::fs::write(dir.join("browser.json"), "{}").unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn navigation_model_switches_in_one_thread_and_accounts_for_each_cache() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let server = Router::new().route("/v1/chat/completions", post(move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
+        let log = log.clone();
+        async move {
+            assert_eq!(headers[header::AUTHORIZATION], "Bearer test-key");
+            if body["tools"].is_null() {
+                assert_eq!(body["model"], "nano");
+                return Response::new(Body::from(json!({"choices":[{"message":{"content":"Title"}}]}).to_string()));
+            }
+            let step = {
+                let mut requests = log.lock().unwrap();
+                requests.push(body);
+                requests.len()
+            };
+            let (delta, finish) = if matches!(step, 1 | 3) {
+                (json!({"reasoning":"private","tool_calls":[{
+                    "index":0,"id":format!("page{step}"),"type":"function",
+                    "function":{"name":"mcp__stealth__get_page_content","arguments":"{}"}
+                }]}), "tool_calls")
+            } else {
+                (json!({"content":"done"}), "stop")
+            };
+            let data = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}],
+                "usage":{"prompt_tokens":100,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":step}}});
+            Response::builder().header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from(format!("data: {data}\n\ndata: [DONE]\n\n"))).unwrap()
+        }
+    }));
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(socket, server).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let url = format!("http://eurouter.test:{}/v1", addr.port());
+    let (mut cfg, agent) = make_test_place(&tmp, &url, "nano");
+    let (dir, _) = profile::resolve_profile_dir(&cfg, &agent);
+    cfg.jobs.catalogue = Some((1.0, json!({"navigation_model":{
+        "id":"flash","input_eur_per_mtok":0.2,"cached_eur_per_mtok":0.04,"output_eur_per_mtok":0.6
+    }})));
+    fake_price_browser(&dir);
+    let db = StateDb::open(&dir).unwrap();
+    let sid = db.create_session("Prices", "bip", Some("nano")).unwrap();
+    let http = reqwest::Client::builder().no_proxy().resolve("eurouter.test", addr).build().unwrap();
+    let rt = Arc::new(RustAgentRuntime::new(http, SharedConfig::new(cfg)));
+    // First a tool reveals the need to browse, then an explicit request, then ordinary chat.
+    for (text, cached) in [("What is the price?", 2), ("Open the browser", 7), ("Thanks", 0)] {
+        let options = json!({"reasoning":{"effort":"low"},"browser_reasoning":{"effort":"high"}});
+        let id = rt.start_run(&agent, json!(text), &sid, None, Some(options), None).unwrap();
+        let mut events = rt.run_events(&id).unwrap();
+        while let Some(Ok(ev)) = events.next().await {
+            if ev.r#type == "run.completed" { break; }
+            assert_ne!(ev.r#type, "run.failed", "{:?}", ev.data);
+        }
+        let usage = rt.get_run(&id).unwrap()["usage"].clone();
+        assert_eq!(usage["navigation_usage"]["cached"], cached);
+        assert_eq!(usage["navigation_usage"]["prices"]["input"], 0.2);
+    }
+    srv.abort();
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    for (i, model) in ["nano", "flash", "flash", "flash", "nano"].into_iter().enumerate() {
+        let req = &requests[i];
+        assert_eq!(req["model"], model, "step {i}");
+        assert_eq!(req["reasoning_effort"], if model == "flash" { "high" } else { "low" });
+        assert_eq!(req["provider"]["data_collection"], "deny");
+        assert_eq!(req["provider"]["max_retention_days"], 0);
+        let sent = req["messages"].as_array().unwrap();
+        assert!(!sent.iter().any(|m| m.get("reasoning_content").is_some()));
+        for step in [1, 3].into_iter().filter(|step| *step <= i) {
+            let id = format!("page{step}");
+            let pair = sent.windows(2).find(|p| p[0]["tool_calls"][0]["id"] == id).unwrap();
+            assert_eq!(pair[1]["tool_call_id"], id);
+            assert!(pair[1]["content"].as_str().unwrap().contains("17 h 40 875 €"));
+        }
+    }
+    let conn = rusqlite::Connection::open(db.path()).unwrap();
+    for (model, cached) in [("nano", 1 + 5), ("flash", 2 + 3 + 4)] {
+        let actual: i64 = conn.query_row(
+            "SELECT SUM(cache_read_tokens) FROM session_model_usage WHERE session_id=?1 AND model=?2",
+            [&sid, model], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(actual, cached);
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn native_task_stops_on_three_equal_browser_reads_despite_planning() {
-    use std::os::unix::fs::PermissionsExt;
-
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
     let server = Router::new().route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| {
@@ -6801,21 +6932,7 @@ async fn native_task_stops_on_three_equal_browser_reads_despite_planning() {
     let tmp = tempfile::tempdir().unwrap();
     let (cfg, agent) = make_test_place(&tmp, &url, "glm-5.3-flash");
     let dir = profile::resolve_profile_dir(&cfg, &agent).0;
-    let proxy = dir.join("fake-browser");
-    std::fs::write(&proxy, r#"#!/usr/bin/env python3
-import sys, json
-for line in sys.stdin:
-    call = json.loads(line)
-    if "id" in call:
-        result = {"content":[{"type":"text","text":"Skyscanner\nhttps://www.skyscanner.fr/results\n\nLe moins cher 721 € Trier les vols… 721 € par personne\n17 h 40 875 €"}]}
-        print(json.dumps({"jsonrpc":"2.0","id":call["id"],"result":result}),flush=True)
-"#).unwrap();
-    std::fs::set_permissions(&proxy, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let path = dir.join("config.yaml");
-    let mut yaml = std::fs::read_to_string(&path).unwrap();
-    yaml.push_str(&format!("  stealth:\n    command: '{}'\n    args: ['{}']\n", proxy.display(), dir.join("browser.json").display()));
-    std::fs::write(path, yaml).unwrap();
-    std::fs::write(dir.join("browser.json"), "{}").unwrap();
+    fake_price_browser(&dir);
     let db = StateDb::open(&dir).unwrap();
     let sid = db.create_session("Prices", "bip", Some("glm-5.3-flash")).unwrap();
     let hermes = crate::hermes::HermesClient::of_place(reqwest::Client::new(), SharedConfig::new(cfg));

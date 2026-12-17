@@ -144,18 +144,23 @@ struct RunState {
     model_calls: u64,
     estimated: (usize, usize),
     usage: CallUsage,
+    navigation_usage: Option<crate::task_cost::NavigationUsage>,
 }
 
 impl RunState {
     fn usage_json(&self) -> Value {
-        json!({
+        let mut usage = json!({
             "input_tokens": self.usage.input_tokens,
             "output_tokens": self.usage.output_tokens,
             "total_tokens": self.usage.total_tokens(),
             "cache_read_tokens": self.usage.cache_read_tokens,
             "cache_write_tokens": self.usage.cache_write_tokens,
             "reasoning_tokens": self.usage.reasoning_tokens,
-        })
+        });
+        if let Some(nav) = self.navigation_usage {
+            usage["navigation_usage"] = json!(nav);
+        }
+        usage
     }
 
     fn push_event(&mut self, event_name: &str, mut data: Map<String, Value>) {
@@ -568,12 +573,10 @@ struct RunUsageTracker {
     handle: Arc<RunHandle>,
     db: StateDb,
     session_id: String,
+    navigation_model: Option<String>,
 }
 
 impl RunUsageTracker {
-    fn new(handle: Arc<RunHandle>, db: StateDb, session_id: String) -> Self {
-        Self { handle, db, session_id }
-    }
 
     fn record(&self, model: &str, call_u: &CallUsage) {
         let _ = self.db.add_usage_for_model(
@@ -590,6 +593,14 @@ impl RunUsageTracker {
         let mut st = self.handle.state.lock().unwrap_or_else(|e| e.into_inner());
         st.model_calls += 1;
         st.usage.add(call_u);
+        if self.navigation_model.as_deref() == Some(model) {
+            if let Some(nav) = &mut st.navigation_usage {
+                nav.input += call_u.input_tokens;
+                nav.cached += call_u.cache_read_tokens;
+                nav.output += call_u.output_tokens;
+                nav.last_input = call_u.input_tokens;
+            }
+        }
         let mut d = Map::new();
         d.insert("call".into(), json!(st.model_calls));
         d.insert("input_tokens".into(), json!(call_u.input_tokens));
@@ -786,6 +797,7 @@ impl RustAgentRuntime {
                 model_calls: 0,
                 estimated: (0, 0),
                 usage: CallUsage::default(),
+                navigation_usage: None,
             }),
             notify: Notify::new(),
             stream_wake: Arc::new(Notify::new()),
@@ -1308,6 +1320,7 @@ impl RustAgentRuntime {
                 model_calls: 0,
                 estimated: (0, 0),
                 usage: CallUsage::default(),
+                navigation_usage: None,
             }),
             notify: Notify::new(),
             stream_wake: Arc::new(Notify::new()),
@@ -1533,6 +1546,17 @@ impl RustAgentRuntime {
             &profile.model.api_key,
         )
         .await;
+        // Clone only after token refresh. Tool history belongs to the thread,
+        // while provider routing and usage are specific to the model on this step.
+        let navigation_endpoint = profile.navigation_model.as_ref().map(|name| {
+            let mut endpoint = profile.model.clone();
+            endpoint.model.clone_from(name);
+            endpoint.extra_body.remove("model");
+            if let Some(route) = crate::model_route::routing(&cfg.model_provider_order, &endpoint.base_url, name) {
+                endpoint.extra_body.insert("provider".into(), route);
+            }
+            endpoint
+        });
         let guest_turn = guest_allow.is_some();
         let closed_tools = ClosedTools::from_model_options(model_options.as_ref());
         if routine && (guest_turn || !crate::threads::lab::enabled() || profile.coexist_hermes
@@ -1639,8 +1663,10 @@ impl RustAgentRuntime {
         };
         let task = model_options.as_ref().is_some_and(|o| o["bip_task"] == true);
         let allow_small = !guest_turn && !routine && (task || navigation::short_history(&history));
-        let flash = llm::is_deepseek_flash(&profile.model.model);
-        let reasoning_chars = if flash {
+        // Prior messages have no model tag. In a mixed thread preserve tool calls
+        // and results, but only replay private reasoning within the current turn.
+        let replay_reasoning = navigation_endpoint.is_none() && llm::is_deepseek_flash(&profile.model.model);
+        let reasoning_chars = if replay_reasoning {
             history.iter().filter_map(|m| m.reasoning.as_ref()).map(String::len).sum()
         } else {
             0
@@ -1802,7 +1828,7 @@ impl RustAgentRuntime {
                 if !matches!(m.role.as_str(), "user" | "assistant" | "tool") {
                     continue;
                 }
-                let mut row = stored_to_api_message(m, flash);
+                let mut row = stored_to_api_message(m, replay_reasoning);
                 if m.role == "user" && m.api_content.is_some() {
                     if let Some(original) = m.content.as_deref() {
                         memory_context::project_user(&mut row["content"], original, &built.live, removed);
@@ -1824,7 +1850,14 @@ impl RustAgentRuntime {
         let mut messages = project_context(&built, api_user_content, &mut removed);
         let prefix_len = messages.len();
 
-        let usage_tracker = Arc::new(RunUsageTracker::new(handle.clone(), db.clone(), session_id.clone()));
+        if let Some((_, prices)) = crate::task_cost::navigation(&cfg).filter(|_| navigation_endpoint.is_some()) {
+            handle.state.lock().unwrap_or_else(|e| e.into_inner()).navigation_usage =
+                Some(crate::task_cost::NavigationUsage::new(prices));
+        }
+        let usage_tracker = Arc::new(RunUsageTracker {
+            handle: handle.clone(), db: db.clone(), session_id: session_id.clone(),
+            navigation_model: profile.navigation_model.clone(),
+        });
 
         // A title has its own lifetime. Its request never holds the session lease or delays Stop.
         if !guest_turn
@@ -1979,7 +2012,9 @@ impl RustAgentRuntime {
             }
             let h_delta = handle.clone();
             let tracker_step = usage_tracker.clone();
-            let model_step = profile.model.model.clone();
+            let endpoint = navigation_endpoint.as_ref().filter(|_| browsing).unwrap_or(&profile.model);
+            let flash = llm::is_deepseek_flash(&endpoint.model);
+            let model_step = endpoint.model.clone();
 
             let dump_dir = profile.profile_dir.join("sessions");
             let can_fold_steer = _step + 1 < profile.model.max_turns;
@@ -2012,7 +2047,7 @@ impl RustAgentRuntime {
                 .search.as_mut().and_then(sources::Search::next_hint);
             let resp = match chat_with_resilience_interruptible(
                 &self.http,
-                &profile.model,
+                endpoint,
                 &messages,
                 &toolset.direct_schemas,
                 &toolset.expanded_schemas,

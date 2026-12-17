@@ -361,10 +361,12 @@ async fn check_model(http: &reqwest::Client, preset: &Preset, base_url: &str, mo
     }
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     // OpenAI's own models take max_completion_tokens (its reasoning models refuse max_tokens)
-    let (limit, tokens) = if preset.id == "openai" { ("max_completion_tokens", 64) } else { ("max_tokens", 8) };
+    let limit = if preset.id == "openai" { "max_completion_tokens" } else { "max_tokens" };
     let send = |content: Value| {
         let mut body = json!({"model": model, "messages": [{"role": "user", "content": content}]});
-        body[limit] = json!(tokens);
+        // Even a one-word probe may need a few hundred hidden tokens first.
+        body[limit] = json!(400);
+        crate::model_route::short_effort(base_url, &mut body);
         // EUrouter: no training, zero retention, on this test call too (model_route::privacy)
         if let Some(provider) = crate::model_route::routing(&[], base_url, model) {
             body["provider"] = provider;
@@ -379,11 +381,18 @@ async fn check_model(http: &reqwest::Client, preset: &Preset, base_url: &str, mo
     if !resp.status().is_success() {
         return Err(failed(status_problem(resp.status()), Some(resp.status().as_u16())));
     }
+    let answered = |data: Value| {
+        data.pointer("/choices/0/message/content").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+    };
+    if !resp.json::<Value>().await.is_ok_and(answered) {
+        return Err(failed("model", None));
+    }
     // a tiny red square: a model that refuses images answers 400 (installer/bipinstall/models.py's check)
     let png = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC";
     let image = json!([{"type": "text", "text": "Quelle couleur ? Un mot."},
                        {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{png}")}}]);
-    Ok(send(image).await.is_ok_and(|r| r.status().is_success()))
+    let Ok(resp) = send(image).await else { return Ok(false) };
+    Ok(resp.status().is_success() && resp.json::<Value>().await.is_ok_and(answered))
 }
 
 // -- routes --------------------------------------------------------------------------------------------------------
@@ -589,6 +598,27 @@ pub fn router() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reasoning_alone_never_confirms_text_or_image_support() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let app = Router::new().route("/v1/chat/completions", post(|axum::Json(body): axum::Json<Value>| async move {
+            let text = body["model"] == "text-only" && body["messages"][0]["content"].is_string();
+            let reply = if text {
+                json!({"message":{"content":"OK"},"finish_reason":"stop"})
+            } else {
+                json!({"message":{"content":null,"reasoning":"thinking"},"finish_reason":"length"})
+            };
+            axum::Json(json!({"choices":[reply]}))
+        }));
+        let peer = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let custom = preset("custom").unwrap();
+        assert!(check_model(&http, custom, &base, "empty", None).await.is_err());
+        assert_eq!(check_model(&http, custom, &base, "text-only", None).await, Ok(false));
+        peer.abort();
+    }
 
     #[test]
     fn a_model_s_connector_is_known_by_its_host() {

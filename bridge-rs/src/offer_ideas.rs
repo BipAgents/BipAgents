@@ -1876,19 +1876,11 @@ async fn pass(state: &AppState, config: &Config, g: &mut Gathered, now: f64, zon
     }
     record["model_called"] = json!(true);
     let body = pass_body(&name, &base, &user, &config.model_provider_order);
-    let sent = state
-        .http
-        .post(format!("{base}/chat/completions"))
-        .header("Authorization", format!("Bearer {key}"))
-        .json(&body)
-        .timeout(Duration::from_secs(if local { 180 } else { 60 }))
-        .send()
-        .await;
-    let (status, data) = match sent {
-        Ok(resp) => {
-            let status = resp.status().as_u16();
-            (status, resp.json::<Value>().await.unwrap_or(Value::Null))
-        }
+    let request = state.http.post(format!("{base}/chat/completions"))
+        .bearer_auth(key)
+        .timeout(Duration::from_secs(if local { 180 } else { 60 }));
+    let (status, data) = match crate::model_route::send_short(request, &body).await {
+        Ok(reply) => reply,
         Err(err) => {
             tracing::info!(target: "bipbridge::offer_ideas", agent = %agent.name, error = %tk::head(&err.to_string(), 200), "a pass's model unreachable");
             (0, Value::Null)
@@ -1980,7 +1972,7 @@ async fn pass(state: &AppState, config: &Config, g: &mut Gathered, now: f64, zon
 /// 10 days). GLM through EUrouter keeps its « low » floor (about 150 tokens out in all; without it, its default
 /// thinking took 300 to over 2 000 tokens and was cut 19 times in 20 at the old 400: glm-offers-truncation 07/12).
 pub fn pass_body(model: &str, base: &str, user: &str, provider_order: &[String]) -> Value {
-    let mut body = json!({"model": model, "temperature": 0, "max_tokens": MAX_OUTPUT_TOKENS,
+    let mut body = json!({"model": model, "max_tokens": MAX_OUTPUT_TOKENS,
                           "messages": [{"role": "system", "content": INSTRUCTIONS}, {"role": "user", "content": user}]});
     crate::model_route::no_thinking(base, &mut body);
     crate::model_route::add_to_body(provider_order, base, &mut body);
