@@ -41,9 +41,72 @@ links, or over 150 words) ends with its hidden spoken version, read aloud when i
 the mark: <!--bip:say 2 or 3 short spoken sentences, what is there and the essential, never the list itself-->. Any \
 other reply has none (a short answer, a number, thanks, small talk), nor a voice call.";
 
-/// Whether a text may hold a spoken version, in any of its forms (`bip:say` in any case).
+// Both engines' live deltas and saved replies pass through SayFilter before display.
+// Keep tool payloads out of the spoken version and attachment extraction too.
+static TOOL_TAG: LazyLock<Regex> = LazyLock::new(|| {
+    re(concat!(
+        r"(?i)<\s*(/?)\s*(?:",
+        r"[|｜]\s*DSML\s*[|｜]\s*(?<dsml>\w*)|",
+        r"[|｜]\s*tool[▁_](?<native>calls?)[▁_](?:begin|(?<end>end))|[|｜]\s*tool[▁_]sep|",
+        r"(?<xml>arg_key|arg_value|tool_calls?|tool_response|function_calls?|invoke|parameter)\b)"
+    ))
+});
+
+/// Suppress a whole call, even if malformed or split across deltas. Only its outer
+/// closing tag resumes display. A missing close discards the rest of this message.
+#[derive(Debug, Default)]
+struct ToolMarkup {
+    partial: String,
+    hidden: Option<String>,
+}
+
+impl ToolMarkup {
+    fn finish_tag(&mut self, out: &mut String) {
+        if let Some(tag) = TOOL_TAG.captures(&self.partial) {
+            let name = tag.name("dsml").or(tag.name("native")).or(tag.name("xml"));
+            let name = name.map(|m| m.as_str().to_ascii_lowercase());
+            if &tag[1] == "/" || tag.name("end").is_some() {
+                if self.hidden == name {
+                    self.hidden = None;
+                }
+            } else if self.hidden.is_none() && !self.partial.ends_with("/>") {
+                self.hidden = name;
+            }
+        } else if self.hidden.is_none() {
+            out.push_str(&self.partial);
+        }
+        self.partial.clear();
+    }
+
+    fn feed(&mut self, chunk: &str) -> String {
+        let mut out = String::new();
+        for piece in chunk.split_inclusive(['<', '>']) {
+            let part = piece.strip_suffix('<').unwrap_or(piece);
+            if self.partial.is_empty() {
+                if self.hidden.is_none() {
+                    out.push_str(part);
+                }
+            } else {
+                self.partial.push_str(part);
+                // Release comments and numeric comparisons without waiting for a closing angle bracket.
+                let start = self.partial[1..].trim_start();
+                if piece.ends_with(['<', '>']) || start.starts_with('!') || start.starts_with(|c: char| c.is_ascii_digit())
+                {
+                    self.finish_tag(&mut out);
+                }
+            }
+            if piece.ends_with('<') {
+                self.partial.push('<');
+            }
+        }
+        out
+    }
+}
+
+/// Whether the shared display filter may have something to remove.
 pub fn has_mark(text: &str) -> bool {
     text.as_bytes().windows(NAME.len()).any(|w| w.eq_ignore_ascii_case(NAME.as_bytes()))
+        || (text.contains('<') && TOOL_TAG.is_match(text))
 }
 
 /// A text without its spoken versions, and those (joined; a mark never closed takes the rest of the text). A text
@@ -67,8 +130,12 @@ pub fn split(text: &str) -> (String, Option<String>) {
 /// no mark left open at its end but the soul's own note (`<!--bip:say …`, cut as before). Another form never closed
 /// may be words naming the mark: shown, it is cut all the same, but read again each time from the words kept.
 pub fn closed(text: &str) -> bool {
+    // The display filter must not cause old reports with tool markup to be rewritten on disk.
+    if TOOL_TAG.is_match(text) {
+        return false;
+    }
     let mut filter = SayFilter::default();
-    filter.feed(text);
+    filter.feed_spoken(text);
     !(filter.inside || filter.rest) || filter.form == Form::Note
 }
 
@@ -85,6 +152,7 @@ pub fn strip(text: &str) -> String {
 /// only marks (no words of its own) shows their words: its text and its spoken version alike, never an empty bubble.
 #[derive(Debug)]
 pub struct SayFilter {
+    tools: ToolMarkup,
     held: String,
     inside: bool,
     /// An empty mark met (`<!--bip:say-->`, 10/11: GLM wrote its spoken version after it): the rest is spoken.
@@ -108,6 +176,7 @@ pub struct SayFilter {
 impl Default for SayFilter {
     fn default() -> Self {
         SayFilter {
+            tools: ToolMarkup::default(),
             held: String::new(),
             inside: false,
             rest: false,
@@ -125,6 +194,14 @@ impl Default for SayFilter {
 impl SayFilter {
     /// A piece of text as it can be shown now.
     pub fn feed(&mut self, chunk: &str) -> String {
+        if self.tools.partial.is_empty() && self.tools.hidden.is_none() && !chunk.contains('<') {
+            return self.feed_spoken(chunk);
+        }
+        let clean = self.tools.feed(chunk);
+        self.feed_spoken(&clean)
+    }
+
+    fn feed_spoken(&mut self, chunk: &str) -> String {
         let mut text = std::mem::take(&mut self.held);
         text.push_str(chunk);
         let mut out = String::new();
@@ -182,8 +259,13 @@ impl SayFilter {
     /// The end of the text: what was held back and never became a mark (a mark never closed is spoken, not shown);
     /// the marks' words when the text has none of its own.
     pub fn finish(&mut self) -> String {
+        let mut tail = String::new();
+        if !self.tools.partial.is_empty() {
+            self.tools.finish_tag(&mut tail);
+        }
+        self.tools.hidden = None;
+        let mut out = if tail.is_empty() { tail } else { self.feed_spoken(&tail) };
         let held = std::mem::take(&mut self.held);
-        let mut out = String::new();
         if self.inside || self.rest {
             self.said(&held);
         } else {
@@ -694,6 +776,32 @@ mod tests {
     }
 
     #[test]
+    fn tool_payloads_never_reach_display_or_speech_even_across_deltas() {
+        for call in [
+            "<｜DSML｜calls>\n<｜DSML｜invoke name=\"x\">secret</｜DSML｜invoke>\n</｜DSML｜calls>",
+            "< | DSML | function_calls>unreadable</ | DSML | function_calls>",
+            "<|DSML|invoke name=\"x\">secret</|DSML|invoke>",
+            "<tool_call>broken\nMEDIA:/secret\n<!--bip:say secret--></tool_call>",
+            "<arg_key>key</arg_key><arg_value>secret</arg_value>",
+            "<|tool▁calls▁begin|><|tool▁call▁begin|>function<|tool▁sep|>x<|tool▁call▁end|><|tool▁calls▁end|>",
+            "<｜tool_call_begin｜>secret<｜tool_call_end｜>",
+        ] {
+            let text = format!("Before{call} after.");
+            assert_eq!(split(&text), ("Before after.".into(), None));
+            assert_eq!(strip(call), "");
+            for step in [1, 2, 5, 17] {
+                assert_eq!(streamed(&text, step), split(&text), "{call}, step {step}");
+            }
+        }
+        for broken in ["<tool_call>unfinished", "< | DSML | calls>bad", "<arg_key", "<|tool▁calls▁begin|>"] {
+            let mut filter = SayFilter::default();
+            assert_eq!(filter.feed(&format!("Before{broken}")), "Before");
+            assert_eq!(filter.cut(), "");
+            assert_eq!(filter.feed("Next."), "Next.");
+        }
+    }
+
+    #[test]
     fn the_spoken_version_never_shows_whatever_the_cuts() {
         let reply =
             "Trois hôtels :\n- A, 95 €\n- B, 120 €\n- C, 140 €\n\n<!--bip:say J'ai trouvé trois hôtels. Le moins \
@@ -863,6 +971,7 @@ chiffres — cela me prend quelques minutes.";
             assert!(closed(text), "{text}");
         }
         for text in [
+            "Unfinished <tool_call>",
             "La marque <bip:say> n'est pas la bonne. Voici la suite.",
             "Le nom :\nbip:say est la marque.\nLa suite reste.",
             "Voilà <!--bip:sayX la suite",

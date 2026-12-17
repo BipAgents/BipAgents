@@ -93,12 +93,13 @@ def test_exhausted_custom_model_keeps_the_thread_and_memory(bridges, queued, alw
         fake.stop()
 
 
-@pytest.mark.parametrize("parts", [
-    ["<", "tool_call>", "health_read", "</tool_call>", " est une balise."],
-    ["Exemple ", "<tool_call>health_read</tool_call>"],
-    ["<think>", "secret", "</think>", "Bonjour", " :", " oui."],
+@pytest.mark.parametrize("parts,expected", [
+    (["<", "tool_call>", "health_read", "</tool_call>", " est une balise."], " est une balise."),
+    (["Exemple ", "<tool_call>health_read</tool_call>"], "Exemple "),
+    (["Paris", "<", "｜DSML｜calls>", "broken", "</｜DSML｜calls>", " → Da Nang."], "Paris → Da Nang."),
+    (["<think>", "secret", "</think>", "Bonjour", " :", " oui."], "Bonjour : oui."),
 ])
-def test_examples_and_normal_text_stay_visible_once(bridges, parts):
+def test_only_prose_stays_visible_once(bridges, parts, expected):
     fake = MockOpenAI(lambda _: {"parts": parts, "content": "".join(parts)}).start()
     try:
         bridge = _setup_rust_bridge(bridges, fake.url)
@@ -106,12 +107,9 @@ def test_examples_and_normal_text_stay_visible_once(bridges, parts):
         turn = send(bridge, thread, "example-test-1", "Peux-tu me donner un exemple ?").json()
         with bridge.stream("GET", f"/v1/runs/{turn['run_id']}/events?agent=wellness", headers=AUTH) as resp:
             events = list(read_sse(resp))
-        expected = "".join(parts).removeprefix("<think>secret</think>")
         assert "".join(v["delta"] for k, v in events if k == "message.delta") == expected, events
         assert [v.get("output") for k, v in events if k == "run.completed"] == [expected]
         idle(bridge, thread)
-        # Timeline::visible has always removed raw calls from history, preserving the prose.
-        visible = expected.replace("<tool_call>health_read</tool_call>", "").strip()
-        assert [i["text"] for i in page(bridge, thread)["items"]][1:] == [visible]
+        assert [i["text"] for i in page(bridge, thread)["items"]][1:] == [expected.strip()]
     finally:
         fake.stop()

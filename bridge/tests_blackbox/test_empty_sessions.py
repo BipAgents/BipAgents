@@ -3,9 +3,9 @@ import threading
 
 import pytest
 
-from bbkit.common import AUTH, sse
+from bbkit.common import AUTH, read_sse, sse
 from bbkit.servers import wait_until
-from test_threads_send import SESSION, page, send, setup
+from test_threads_send import SESSION, agent, page, send, setup, stored, user
 
 EMPTY = "⚠️ No reply: custom didn't produce a reply this time, even after retries. Send `continue` to try again."
 
@@ -30,6 +30,25 @@ def turn(bridge, thread, n, **extra):
 
 def idle(bridge, thread):
     assert wait_until(lambda: page(bridge, thread)["pending"].get("run") is None, timeout=15)
+
+
+def test_hermes_raw_calls_disappear_from_live_and_stored_messages(bridges, fakes):
+    bridge, thread = setup(bridges, fakes)
+    call = '< | DSML | calls>< | DSML | invoke name="broken">private</ | DSML | invoke></ | DSML | calls>'
+    reply = f"Paris{call} → Da Nang."
+    fakes.hermes.runs["r1"] = [
+        sse("run.started", run_id="r1"),
+        *(sse("message.delta", run_id="r1", delta=c) for c in reply),
+        sse("run.completed", run_id="r1", output=reply),
+    ]
+    turn(bridge, thread, 1)
+    with bridge.stream("GET", "/v1/runs/r1/events?agent=wellness", headers=AUTH) as response:
+        events = read_sse(response)
+    assert "".join(v["delta"] for k, v in events if k == "message.delta") == "Paris → Da Nang."
+    assert [v["output"] for k, v in events if k == "run.completed"] == ["Paris → Da Nang."]
+    stored(fakes, user("Tour 1"), agent(call), agent(reply))
+    idle(bridge, thread)
+    assert [i["text"] for i in page(bridge, thread)["items"]] == ["Bonjour", "Salut", "Tour 1", "Paris → Da Nang."]
 
 
 @pytest.mark.parametrize("queued", [False, True])

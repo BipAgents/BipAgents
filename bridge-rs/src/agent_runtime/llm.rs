@@ -182,13 +182,87 @@ static THINK_BLOCK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)<think>.*?</think>").expect("valid regex"));
 static TOOL_CALL_TAG: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)<tool_call>\s*(\{.*?\})\s*</tool_call>").expect("valid regex"));
+
+// Servers emit both ASCII and full-width bars, sometimes with spaces between tokens.
+fn dsml(pattern: &str) -> Regex {
+    Regex::new(&pattern.replace("DSML", r"\s*[|｜]\s*DSML\s*[|｜]\s*")).expect("valid regex")
+}
+
+static DSML_WRAPPER: LazyLock<Regex> = LazyLock::new(|| {
+    dsml(r"(?is)^<DSML((?:function_)?calls)\b[^>]*>(.*)<\s*/DSML((?:function_)?calls)\s*>$")
+});
 static DSML_INVOKE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?is)<[|｜]DSML[|｜]invoke\s+name="([^"]+)"[^>]*>(.*?)</[|｜]DSML[|｜]invoke>"#).expect("valid regex")
+    dsml(r"(?is)^<DSMLinvoke\b([^<>]*?)(?:/>|>(.*?)<\s*/DSMLinvoke\s*>)")
 });
 static DSML_PARAM: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?is)<[|｜]DSML[|｜]parameter\s+name="([^"]+)"[^>]*>(.*?)</[|｜]DSML[|｜]parameter>"#)
-        .expect("valid regex")
+    dsml(r"(?is)^<DSMLparameter\b([^<>]*)>(.*?)<\s*/DSMLparameter\s*>")
 });
+static DSML_ATTR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^\s+([\w:.-]+)\s*=\s*"([^"]*)""#).expect("valid regex")
+});
+
+fn dsml_attributes(mut attrs: &str) -> Option<(&str, bool)> {
+    let mut name = None;
+    let mut string = false;
+    while !attrs.trim().is_empty() {
+        let attr = DSML_ATTR.captures(attrs)?;
+        match &attr[1] {
+            "name" if name.is_some() => return None,
+            "name" => name = Some(attr.get(2)?.as_str().trim()),
+            "string" => string = attr[2].eq_ignore_ascii_case("true"),
+            _ => {}
+        }
+        attrs = &attrs[attr[0].len()..];
+    }
+    Some((name.filter(|s| !s.is_empty())?, string))
+}
+
+/// Consume the entire block, including each invoke's body. A broken parameter or prose
+/// must never turn into a call with missing arguments.
+fn dsml_calls(mut text: &str, allowed: &HashSet<String>) -> Option<Vec<ToolCall>> {
+    if let Some(wrapper) = DSML_WRAPPER.captures(text) {
+        if !wrapper[1].eq_ignore_ascii_case(&wrapper[3]) {
+            return None;
+        }
+        text = wrapper.get(2)?.as_str().trim();
+    }
+    let mut calls = Vec::new();
+    while !text.is_empty() {
+        let invoke = DSML_INVOKE.captures(text)?;
+        let (mut name, _) = dsml_attributes(&invoke[1])?;
+        let mut body = invoke.get(2).map_or("", |m| m.as_str().trim());
+        let mut args = Map::new();
+        while !body.is_empty() {
+            let param = DSML_PARAM.captures(body)?;
+            let (key, string) = dsml_attributes(&param[1])?;
+            let value = &param[2];
+            let parsed = if string {
+                Value::String(value.to_owned())
+            } else {
+                serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.trim().to_owned()))
+            };
+            if args.insert(key.to_owned(), parsed).is_some() {
+                return None;
+            }
+            body = body[param[0].len()..].trim_start();
+        }
+        // The observed browser call lost one underscore. Only accept this exact spelling
+        // for the registered read operation, never infer an arbitrary MCP name.
+        if name == "mcp__stealth_list_instances" && !allowed.contains(name) {
+            name = "mcp__stealth__list_instances";
+        }
+        if allowed.contains(name) {
+            calls.push(ToolCall {
+                id: format!("call_rec_{}", uuid::Uuid::new_v4().simple()),
+                name: name.to_owned(),
+                arguments: Value::Object(args).to_string(),
+            });
+        }
+        text = text[invoke[0].len()..].trim_start();
+    }
+    Some(calls)
+}
+
 static DEEPSEEK_CALL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?is)<[|｜]tool[▁_]call[▁_]begin[|｜]>\s*function<[|｜]tool[▁_]sep[|｜]>([A-Za-z0-9_.:-]+)\s*```(?:json)?\s*(\{.*?\})\s*```\s*<[|｜]tool[▁_]call[▁_]end[|｜]>")
         .expect("valid regex")
@@ -197,7 +271,7 @@ static ANY_MARKUP_TAG: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)</?(?:tool_call|arg_key|arg_value|function_call|[|｜]DSML|[|｜]tool)").expect("valid regex"));
 
 /// Attempts strict markup-only recovery of leaked tool calls (patch 0010 security invariant: ONLY when non-`<think>`
-/// content is 100% markup with zero prose, and ONLY for exact tool names in `allowed_tools`).
+/// content is 100% markup with zero prose, and ONLY for tools registered in `allowed_tools`).
 pub fn recover_leaked_tool_calls(
     raw: &str,
     endpoint: &ModelEndpoint,
@@ -210,10 +284,15 @@ pub fn recover_leaked_tool_calls(
     }
 
     let mut recovered = Vec::new();
-    let mut remainder = trimmed.to_string();
 
     if allows_leaked_tool_recovery(endpoint) {
-        // 1. <tool_call>{"name": "...", "arguments": {...}}</tool_call>
+        // DSML, with or without a calls/function_calls envelope.
+        if let Some(calls) = dsml_calls(trimmed, allowed_tools) {
+            let retry = calls.is_empty();
+            return (calls, retry);
+        }
+
+        // <tool_call>{"name": "...", "arguments": {...}}</tool_call>
         for cap in TOOL_CALL_TAG.captures_iter(trimmed) {
             if let Ok(v) = serde_json::from_str::<Value>(&cap[1]) {
                 if let Some(name) = v.get("name").and_then(Value::as_str) {
@@ -231,9 +310,9 @@ pub fn recover_leaked_tool_calls(
                 }
             }
         }
-        remainder = TOOL_CALL_TAG.replace_all(&remainder, "").to_string();
+        let remainder = TOOL_CALL_TAG.replace_all(trimmed, "");
 
-        // 2. DeepSeek V3 native <|tool_call_begin|>
+        // DeepSeek V3 native <|tool_call_begin|>
         for cap in DEEPSEEK_CALL.captures_iter(trimmed) {
             let name = cap[1].trim();
             if allowed_tools.contains(name) {
@@ -244,30 +323,7 @@ pub fn recover_leaked_tool_calls(
                 });
             }
         }
-        remainder = DEEPSEEK_CALL.replace_all(&remainder, "").to_string();
-
-        // 3. DSML invoke blocks
-        for cap in DSML_INVOKE.captures_iter(trimmed) {
-            let name = cap[1].trim();
-            if allowed_tools.contains(name) {
-                let mut obj = Map::new();
-                for pcap in DSML_PARAM.captures_iter(&cap[2]) {
-                    let k = pcap[1].trim().to_string();
-                    let raw_v = pcap[2].trim();
-                    let val = serde_json::from_str::<Value>(raw_v).unwrap_or_else(|_| Value::String(raw_v.to_string()));
-                    obj.insert(k, val);
-                }
-                recovered.push(ToolCall {
-                    id: format!("call_rec_{}", uuid::Uuid::new_v4().simple()),
-                    name: name.to_string(),
-                    arguments: Value::Object(obj).to_string(),
-                });
-            }
-        }
-        remainder = DSML_INVOKE.replace_all(&remainder, "").to_string();
-        // Strip outer DSML wrapper tags if present
-        let dsml_wrap = Regex::new(r"(?is)</?[|｜]DSML[|｜]function_calls>").unwrap();
-        remainder = dsml_wrap.replace_all(&remainder, "").to_string();
+        let remainder = DEEPSEEK_CALL.replace_all(&remainder, "");
 
         // Security audit invariant (patch 0010): if ANY non-markup prose remains alongside recovered calls, reject!
         if !recovered.is_empty() && !remainder.trim().is_empty() {
