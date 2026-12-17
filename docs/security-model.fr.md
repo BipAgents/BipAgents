@@ -634,12 +634,27 @@ joindre l’ordinateur sur ton réseau local ou par Tailscale. Connaître ton ad
 Une personne qui lit tes e-mails peut utiliser le code de connexion, sauf si ton compte demande aussi le
 code de ton application d’authentification.
 
-Le pont communique ses adresses et l’empreinte de son certificat local au Guichet en HTTPS sortant.
-Le Guichet autorise l’ajout et sait quels appareils ont rejoint l’ordinateur. Le pont donne directement
-à chaque appareil sa propre clé. Le lien remplace la clé du QR. Les autres appareils qui utilisaient ce
-QR doivent se reconnecter. Tu peux retirer un appareil depuis l’avis ou couper le lien dans Réglages.
-Le pont vérifie le compte au démarrage puis toutes les minutes. Sans réponse pendant 150 secondes,
-les clés du compte cessent de fonctionner. Après avoir coupé le lien, utilise un nouveau QR.
+**Le serveur de Kerfy peut faire entrer un appareil sur un ordinateur lié.** Il connaît ses adresses,
+l’empreinte de son certificat local et les appareils ajoutés. Le pont appelle le Guichet en HTTPS sortant.
+Une place vérifie aussi la signature des ordres. À la maison, le pont se fie au seul HTTPS. Quelqu’un
+qui se fait passer pour le Guichet avec un certificat valide et peut joindre le pont peut obtenir un accès.
+Qui contrôle ton compte peut aussi retirer tes appareils et couper le lien à distance.
+
+**Sans Internet**, le téléphone qui a scanné le QR et choisi Oui fonctionne toujours sur le réseau local,
+même après un redémarrage. Seuls les appareils ajoutés par le compte sont suspendus après 150 secondes
+sans confirmation, ou dès le redémarrage tant que le Guichet ne répond pas. Le pont vérifie le compte
+toutes les minutes. Quand tu retires un appareil, même le premier téléphone, le pont applique le retrait
+à la prochaine vérification réussie. Une action en cours peut finir. Les actions passées restent faites.
+
+Le lien renouvelle le QR. Les autres appareils qui utilisaient ce QR doivent se reconnecter. Dans Réglages,
+un téléphone avec une clé QR peut voir le compte masqué et couper le lien sur place, même sans ce compte.
+Sur l’ordinateur, utilise `bipagents home-link` pour voir le lien et `bipagents home-link off` pour le couper.
+Les clés ajoutées par le compte sont retirées. Les clés locales restent. Sans réseau, l’ordinateur peut
+encore apparaître dans le compte. Retire cette entrée dans Réglages. Elle ne donne plus accès au pont.
+
+- Si le Guichet refuse le jeton du pont (401), par exemple après une restauration de sa base, le lien est supprimé. Pour le refaire, scanne le QR actuel.
+- Si l’adresse du pont cesse d’être une simple adresse HTTPS sans chemin, les vérifications échouent et les clés du compte sont suspendues.
+- Si le jeton du pont est volé, quelqu’un peut changer l’adresse annoncée aux nouveaux appareils. Coupe le lien sur place et refais-le pour changer ce jeton.
 
 | | À la maison | Sur l'offre |
 |---|---|---|

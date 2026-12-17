@@ -687,6 +687,13 @@ async fn tunnel_route(
     }
     let presented = crate::auth::bearer_of(&headers);
     let Some(device) = admitted(&config, presented.as_deref()) else {
+        let keys = crate::device_keys::of(&config);
+        if keys.waiting_for_account(presented.as_deref()) {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        if keys.was_retired(presented.as_deref()) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
         // only a key that was presented and refused makes a phone « not accepted » (review of c6dd00d31: an address
         // probed without any key must not make the agent say so: `not_started` then)
         if presented.is_some() {

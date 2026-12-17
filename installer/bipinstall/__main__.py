@@ -305,6 +305,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if argv and argv[0] == "bridge":   # rustbridge.py: which bridge runs, its binaries fetched again
         from .rustbridge import main as bridge_main
         return bridge_main(argv[1:])
+    if argv and argv[0] == "home-link":
+        return home_link_main(argv[1:])
     if argv and argv[0] == "qr":   # the code to scan in the app again, from the bridge
         return qr_main(argv[1:])
     if argv and argv[0] in ("export", "import", "resume"):   # moving.py: to another machine, or a backup
@@ -1005,6 +1007,27 @@ def checks_and_end(
     subprocess.run(rustbridge.cli(inst.home, REPO) + ["qr", "--config", str(inst.bridge_config)], cwd=REPO / "bridge",
                    check=False)
     return 0
+
+
+def home_link_main(argv: List[str]) -> int:
+    """Ask the running local bridge. No account session or Internet connection needed."""
+    from .drain import address
+    parser = argparse.ArgumentParser(prog="bipagents home-link", description="Show or disconnect the linked account")
+    parser.add_argument("action", choices=["status", "off"], nargs="?", default="status")
+    args = parser.parse_args(argv)
+    try:
+        base, key = address(Path.home() / ".config/bipagents/bridge.toml")
+        if not key or httpx.URL(base).host not in {"127.0.0.1", "::1", "localhost"}:
+            say("Check the local bridge address and key.")
+            return 1
+        response = httpx.request("DELETE" if args.action == "off" else "GET", base + "/v1/device-keys/account",
+                                 headers={"Authorization": f"Bearer {key}"}, trust_env=False, timeout=15)
+        result = response.raise_for_status().json()
+        say(f"Linked to {result['account']}" if result["linked"] else "QR only")
+        return 0
+    except (OSError, ValueError, KeyError, httpx.HTTPError):
+        say("Cannot check the link. Make sure the local bridge is running and up to date.")
+        return 1
 
 
 def qr_main(argv: List[str]) -> int:

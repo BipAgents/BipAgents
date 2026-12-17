@@ -165,6 +165,7 @@ impl DeviceKeys {
         let wanted = hash(key);
         self.read().iter().any(|r| {
             r.contains_key("account_device")
+                && !r.contains_key("local_qr")
                 && r.get("hash")
                     .and_then(Value::as_str)
                     .is_some_and(|h| crate::auth::constant_time_eq(h.as_bytes(), wanted.as_bytes()))
@@ -184,7 +185,10 @@ impl DeviceKeys {
             }
         }
         let found = found?;
-        if found.contains_key("account_device") && !crate::home_link::fresh(&self.path) {
+        if found.contains_key("account_device")
+            && !found.contains_key("local_qr")
+            && !crate::home_link::fresh(&self.path)
+        {
             return None;
         }
         let now = (self.clock)();
@@ -206,7 +210,27 @@ impl DeviceKeys {
     /// bridge key), noted as its maker. Err (Python's `ValueError`): too many devices; [MakerGone]: the key that asks
     /// was removed meanwhile (what it would make would outlive it).
     pub fn mint(&self, name: &str, by: Option<&str>) -> anyhow::Result<(String, String)> {
-        self.mint_for(name, by, None)
+        self.mint_for(name, by, None, false)
+    }
+
+    pub(crate) fn is_local_qr(&self, id: &str) -> bool {
+        self.read().iter().any(|r| r.get("id").and_then(Value::as_str) == Some(id) && r.contains_key("local_qr"))
+    }
+
+    /// The scanning phone follows explicit device removals while linked, but remains local after unlink.
+    pub(crate) fn detach_qr(&self) -> std::io::Result<()> {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rows = self.read();
+        let mut changed = false;
+        for row in &mut rows {
+            if row.contains_key("local_qr") {
+                changed |= row.remove("account_device").is_some();
+            }
+        }
+        if changed {
+            self.write(&rows)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn account_keys(&self) -> Vec<(String, String)> {
@@ -223,6 +247,7 @@ impl DeviceKeys {
         name: &str,
         by: Option<&str>,
         account: Option<&str>,
+        local_qr: bool,
     ) -> anyhow::Result<(String, String)> {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut rows = self.read();
@@ -247,6 +272,9 @@ impl DeviceKeys {
         }
         if let Some(device) = account {
             row.insert("account_device".into(), json!(device));
+        }
+        if local_qr {
+            row.insert("local_qr".into(), json!(true));
         }
         rows.push(row);
         self.write(&rows)?;
@@ -415,7 +443,7 @@ mod tests {
     fn account_keys_need_a_recent_beat_and_cannot_create_independent_keys() {
         let dir = tempfile::tempdir().unwrap();
         let keys = DeviceKeys::new(dir.path().join("device-keys.json"));
-        let (id, key) = keys.mint_for("Tablet", None, Some("dev-2")).unwrap();
+        let (id, key) = keys.mint_for("Tablet", None, Some("dev-2"), false).unwrap();
         let (_, other) = keys.mint("Tablet", None).unwrap();
         assert_eq!(keys.account_keys(), vec![("dev-2".into(), id.clone())]);
         assert!(keys.match_key(Some(&key)).is_none());
@@ -427,6 +455,22 @@ mod tests {
         keys.remove(&id).unwrap();
         assert!(!keys.waiting_for_account(Some(&key)));
         assert!(keys.was_retired(Some(&key)));
+    }
+
+    #[test]
+    fn only_the_scanning_phone_keeps_local_access_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = DeviceKeys::new(dir.path().join("device-keys.json"));
+        let (id, qr) = keys.mint_for("Phone", None, Some("first"), true).unwrap();
+        let (other, key) = keys.mint_for("Phone", None, Some("second"), false).unwrap();
+        std::fs::write(dir.path().join("home-link"), "test").unwrap();
+        assert_eq!(keys.match_key(Some(&qr)), Some(id.clone()));
+        assert!(keys.is_local_qr(&id) && !keys.is_local_qr(&other));
+        assert!(!keys.waiting_for_account(Some(&qr)) && keys.waiting_for_account(Some(&key)));
+        assert_eq!(keys.account_keys().len(), 2);
+        keys.detach_qr().unwrap();
+        assert_eq!(keys.account_keys(), vec![("second".into(), other)]);
+        assert_eq!(keys.match_key(Some(&qr)), Some(id));
     }
 
     #[test]

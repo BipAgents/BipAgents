@@ -1393,7 +1393,11 @@ async fn setup_state(
 ) -> ApiResult<Response> {
     let nonce = nonce_query(&q)?;
     if state.config().setup_file.is_none() && !state.config().cloud && !state.guard.blocked(address.as_deref()) {
-        return crate::home_link::setup(&state, &shared.challenges, &nonce).await;
+        let result = crate::home_link::setup(&state, &shared.challenges, &nonce).await;
+        if result.as_ref().is_err_and(|e| e.status == 404 && e.detail == "account pairing unavailable") {
+            state.guard.fail(address.as_deref(), "pairing code");
+        }
+        return result;
     }
     let config = guarded(&state, address.as_deref())?;
     let Some(secret) = secret_of(&config) else {
@@ -1439,7 +1443,11 @@ async fn setup_state(
 
 async fn claim(shared: Arc<Shared>, state: AppState, address: Option<String>, body: Claim) -> ApiResult<Response> {
     if state.config().setup_file.is_none() && !state.config().cloud && !state.guard.blocked(address.as_deref()) {
-        return crate::home_link::claim(&state, &shared.challenges, body).await;
+        let result = crate::home_link::claim(&state, &shared.challenges, body).await;
+        if result.as_ref().is_err_and(|e| e.status == 401) {
+            state.guard.fail(address.as_deref(), "pairing proof");
+        }
+        return result;
     }
     let config = guarded(&state, address.as_deref())?;
     let agents = {
