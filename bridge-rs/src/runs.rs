@@ -2477,7 +2477,7 @@ impl RunHub {
         if kind == "tool.started" {
             let tool = event.data.get("tool").or_else(|| event.data.get("name")).and_then(Value::as_str).unwrap_or("");
             let preview = event.data.get("preview").and_then(Value::as_str).unwrap_or("");
-            if page_read(tool, preview) || wrapped_names(&event.data).iter().any(|w| page_read(w, "")) {
+            if event.data.get("page_read") == Some(&Value::Bool(true)) || page_read(tool, preview) || wrapped_names(&event.data).iter().any(|w| page_read(w, "")) {
                 self.mark_read(&sub.agent.name, &mut st);
             }
             if !crate::turn_restart::read_only(&crate::loop_brake::event_tool(&event.data)) {
@@ -2779,7 +2779,8 @@ impl RunHub {
         let rescuing = st.rescue_of.is_some();
         let limits = Self::turn_limits(st, &settings, browser);
         let signature = crate::loop_brake::event_signature(&event.data);
-        let noted = st.turn.note(&tool, signature.as_deref(), browser, &limits);
+        let query = event.data.get("query_hash").and_then(Value::as_str);
+        let noted = st.turn.note_call(&tool, signature.as_deref(), query, browser, &limits);
         // a limit getting close (about two thirds): the agent is told once, in a steer (after its current tool calls,
         // whichever tools they are: Hermes' own as the bridge's), before any stop. Not in a rescue turn (tight).
         if let (Some(warning), true) = (st.turn.take_warning(), settings.warn && !rescuing && noted.is_none()) {
@@ -4888,7 +4889,7 @@ pub fn wrapped_names(data: &serde_json::Map<String, Value>) -> Vec<String> {
 fn wrapped_full_names(data: &serde_json::Map<String, Value>) -> Vec<String> {
     static NAME: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r#""name"\s*:\s*"([^"\\]+)""#).expect("name pattern"));
-    let Some(text) = crate::loop_brake::event_signature(data) else { return Vec::new() };
+    let Some(text) = crate::loop_brake::event_preview(data) else { return Vec::new() };
     match serde_json::from_str::<Value>(&text) {
         Ok(args) => match args.get("calls").and_then(Value::as_array) {
             Some(calls) => {

@@ -219,6 +219,10 @@ fn looks_like_web(tool: &str) -> bool {
 
 /// The host of the first web address in a tool's preview, « www. » dropped (never the user's part before an `@`).
 pub fn site(preview: &str) -> Option<String> {
+    // Native previews contain just the public domain. Hermes still sends addresses.
+    if preview.len() <= 80 && preview.contains('.') && preview.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-')) {
+        return crate::vault_match::registrable(preview);
+    }
     let start = preview.find("http://").map(|i| i + 7).or_else(|| preview.find("https://").map(|i| i + 8))?;
     // the address's authority (up to its path), and in it what follows a user's part (`nom.prenom@hote`, review R9)
     let rest = &preview[start..];

@@ -809,8 +809,8 @@ pub struct Request {
     /// Tokens left in the work's budget, maybe below zero (None: no budget of its own, a sub-agent's report).
     pub budget: Option<i64>,
     pub fallback: String,
-    /// A stopped browsing task, or a task Hermes stopped at the third identical refusal (patch 0038), already has its
-    /// short report: a controlled stop never funds a new model turn, even after a delivery retry.
+    /// A controlled stop (browser limit, native brake or Hermes' third identical refusal) already has its
+    /// short report. Never fund a new model turn for it, even after a delivery retry.
     pub template_only: bool,
     /// Kept for the conversation's next message when the agent could not write (a task's report).
     pub recap: Option<String>,
@@ -831,6 +831,27 @@ pub struct Request {
 }
 
 impl Request {
+    /// Reuse the saved partial report even after a restart. No extra model turn.
+    pub(crate) fn on_brake(&mut self, lang: &str, report: Option<&str>, step: Option<&str>, links: &[String]) {
+        self.template_only = true;
+        let (words, _) = crate::media::extract_media(report.unwrap_or_default());
+        let words = tk::strip(&words).split_whitespace().collect::<Vec<_>>().join(" ");
+        if words.is_empty() {
+            self.fallback = browser_stop(lang, &self.title, "loop", step, links);
+            return;
+        }
+        let line = match lang {
+            "fr" => "J’ai dû m’arrêter. Résultats partiels",
+            "de" => "Ich musste aufhören. Bisherige Ergebnisse",
+            "es" => "Tuve que parar. Resultados parciales",
+            _ => "I had to stop. Partial results",
+        };
+        self.fallback = format!("{line} — {} — {}", tk::squeeze(&self.title), cut(&words, 250));
+        for link in links {
+            self.fallback.push_str(&format!("\nMEDIA:{link}"));
+        }
+    }
+
     pub fn new(agent: &AgentConfig, session: &str, key: impl Into<String>, title: &str, note: String) -> Self {
         Request {
             agent: agent.clone(),

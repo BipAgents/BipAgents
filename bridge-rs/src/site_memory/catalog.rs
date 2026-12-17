@@ -43,6 +43,7 @@ struct Index {
     vocabulary: bool,
     words: Vocabulary,
     approved: HashSet<String>,
+    sources: HashMap<String, Vec<String>>,
     values: HashMap<String, String>,
     tables: HashMap<String, Table>,
     routes: HashMap<String, (String, String)>,
@@ -53,6 +54,26 @@ fn parse(text: &str) -> Option<Index> {
     for line in text.lines() {
         if line == vocabulary {
             index.vocabulary = true;
+        }
+        // A public source is a suggestion, never permission to observe or learn on this host.
+        if let Some(row) = line.strip_prefix('>') {
+            let (needs, sites) = row.split_once(' ')?;
+            if row.len() > 1024 {
+                return None;
+            }
+            let sites: Vec<_> = sites.split(' ').map(str::to_owned).collect();
+            let mut seen = HashSet::new();
+            for site in &sites {
+                if host_root(site)? != site || !seen.insert(site) {
+                    return None;
+                }
+            }
+            for word in needs.split('|') {
+                if word.is_empty() || !word.chars().all(char::is_alphabetic)
+                    || index.sources.insert(word.to_owned(), sites.clone()).is_some() {
+                    return None;
+                }
+            }
         }
         if let Some(host) = line.strip_prefix('@').filter(|h| host_root(h).is_some()) {
             index.approved.insert(host.to_owned());
@@ -251,6 +272,21 @@ impl Catalog {
     }
 }
 
+/// The embedded seed never changes within a process. A configured feed must still
+/// pass the normal signature and freshness checks, with no fallback to the seed.
+pub(crate) fn sources(dir: &Path, words: &str) -> Option<Vec<String>> {
+    static BUNDLED: std::sync::LazyLock<Option<Index>> =
+        std::sync::LazyLock::new(|| verified(SEED, PUBLISHER_PIN).map(|(_, i)| i));
+    let feed;
+    let index = if dir.join("feed.json").exists() {
+        feed = Catalog::load(dir);
+        feed.current(now()).then_some(&feed.index)?
+    } else {
+        BUNDLED.as_ref().filter(|index| index.authority.is_none())?
+    };
+    words.split(|c: char| !c.is_alphabetic()).find_map(|w| index.sources.get(w).cloned())
+}
+
 pub fn install(dir: &Path, bytes: &[u8], pin: &str) -> anyhow::Result<bool> {
     let (version, index) = verified(bytes, pin).ok_or_else(|| anyhow::anyhow!("invalid site catalog"))?;
     anyhow::ensure!(index.authority.as_ref().is_none_or(|a| a.issued <= now()), "future publication");
@@ -322,7 +358,12 @@ mod tests {
         let pin = PUBLISHER_PIN;
         let bytes = SEED;
         let (version, index) = verified(bytes, pin).unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
+        let mut text = String::new();
+        GzDecoder::new(&bytes[76..]).read_to_string(&mut text).unwrap();
+        let rows: Vec<_> = text.lines().filter(|l| l.starts_with('>')).collect();
+        assert_eq!(rows.join("\n"), include_str!("../../assets/site-sources.txt").trim_end());
+        assert_eq!(index.sources["vols"], ["skyscanner.fr", "kayak.fr", "momondo.fr"]);
         assert!(index.authority.is_none());
         assert!(index.vocabulary);
         assert_eq!(index.routes.len(), include_str!("../../assets/site-memory.txt").lines().count());

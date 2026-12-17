@@ -239,12 +239,12 @@ pub fn meta_search_tools_with_catalog(catalog_desc: String) -> Vec<ToolDef> {
         },
         ToolDef {
             name: "tool_call".into(),
-            description: "Invoke deferred tools: `calls` is an array of {name, arguments}, one entry per invocation (batch independent calls; results come back in order). Arguments match the schema from `tool_describe`; approvals and hooks apply as usual.".into(),
+            description: "Invoke a deferred tool with name and arguments, or batch deferred tools: `calls` is an array of {name, arguments}, one entry per invocation (batch independent calls; results come back in order). Arguments match the schema from `tool_describe`; approvals and hooks apply as usual.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "calls": {
-                        "type": "array",
+                        "type": "array", "minItems": 1,
                         "items": {
                             "type": "object",
                             "properties": {

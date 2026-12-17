@@ -19,6 +19,7 @@ pub mod provider_auth;
 pub mod sandbox_exec;
 mod sandbox_home;
 mod skill_files;
+mod sources;
 pub mod state_db;
 pub mod tools;
 pub(crate) mod work_files;
@@ -139,6 +140,7 @@ struct RunState {
     steer_queue: VecDeque<(String, Option<String>)>,
     todo_revision: u64,
     last_page: Option<u64>,
+    search: Option<sources::Search>,
     model_calls: u64,
     estimated: (usize, usize),
     usage: CallUsage,
@@ -780,6 +782,7 @@ impl RustAgentRuntime {
                 steer_queue: VecDeque::new(),
                 todo_revision: 0,
                 last_page: None,
+                search: None,
                 model_calls: 0,
                 estimated: (0, 0),
                 usage: CallUsage::default(),
@@ -1301,6 +1304,7 @@ impl RustAgentRuntime {
                 steer_queue: VecDeque::new(),
                 todo_revision: 0,
                 last_page: None,
+                search: None,
                 model_calls: 0,
                 estimated: (0, 0),
                 usage: CallUsage::default(),
@@ -1761,6 +1765,10 @@ impl RustAgentRuntime {
         // Assemble tool definitions: built-ins + in-process bridge MCP + cached stealth browser + external MCP.
         let mut all_tools = builtin_tools::builtin_tool_defs(&profile);
         all_tools.extend(self.mcp.list_tools(&self.http, &profile).await);
+        if !guest_turn && !routine {
+            let search = sources::Search::new(&crate::site_memory::directory(&cfg), &display_user_text, task);
+            handle.state.lock().unwrap_or_else(|e| e.into_inner()).search = search;
+        }
         let initial_browser = !guest_turn && !routine && navigation::starts_browsing(&display_user_text, &history);
         let small = allow_small && initial_browser;
         let mut may_switch = allow_small && !small;
@@ -1930,6 +1938,7 @@ impl RustAgentRuntime {
             let st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
             StateDb::reply_uid(&st.agent_name, &st.session_id, &st.run_id)
         };
+        let call_hash = std::collections::hash_map::RandomState::new();
         let mut frame_index = None;
         for _step in 0..profile.model.max_turns {
             if handle.cancelled.load(Ordering::SeqCst) {
@@ -1999,6 +2008,8 @@ impl RustAgentRuntime {
                     StreamInterrupt::None
                 }),
             };
+            let source_hint = handle.state.lock().unwrap_or_else(|e| e.into_inner())
+                .search.as_mut().and_then(sources::Search::next_hint);
             let resp = match chat_with_resilience_interruptible(
                 &self.http,
                 &profile.model,
@@ -2010,10 +2021,13 @@ impl RustAgentRuntime {
                 &toolset.all_names,
                 Some((dump_dir.as_path(), session_id.as_str())),
                 Some(stream_interrupt),
-                || reply_hint(
-                    self.clock_update(&profile, &anchor),
-                    !routine && !guest_turn && blocked_last_batch,
-                ),
+                || {
+                    let clock = self.clock_update(&profile, &anchor);
+                    match &source_hint {
+                        Some(hint) => Some(format!("{}\n{hint}", clock.as_deref().unwrap_or(&anchor))),
+                        None => reply_hint(clock, !routine && !guest_turn && blocked_last_batch),
+                    }
+                },
                 |delta| {
                     let mut d = Map::new();
                     d.insert("delta".into(), json!(delta));
@@ -2239,13 +2253,7 @@ impl RustAgentRuntime {
                 let live_cfg_pre = self.config.get();
                 let pre_secrets = browser_vault::collect_all_vault_secrets(&live_cfg_pre, &profile);
                 for tc in batch {
-                    let args_val: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
-                    let safe_preview = scrub_vault_secrets(&tool_start_preview(&tc.name, &args_val), &pre_secrets);
-                    let mut start_d = Map::new();
-                    start_d.insert("tool".into(), json!(tc.name));
-                    start_d.insert("tool_name".into(), json!(tc.name));
-                    start_d.insert("tool_call_id".into(), json!(tc.id));
-                    start_d.insert("preview".into(), json!(safe_preview));
+                    let start_d = tool_start_data(tc, &call_hash, &pre_secrets);
                     handle.emit("tool.started", start_d);
                 }
 
@@ -2361,7 +2369,7 @@ impl RustAgentRuntime {
         }
         // Support Hermes' batched `tool_call(calls=[{name, arguments}, ...])` with full fail-closed `closed_tools`,
         // `guest_turn`, secret scrubbing, and `<untrusted_tool_result>` wrapping on EVERY inner call!
-        if name == "tool_call" {
+        let (effective_name, args_map) = if name == "tool_call" {
             if let Some(refusal) = closed.refusal_for("tool_call") {
                 return (refusal, true, None);
             }
@@ -2369,16 +2377,17 @@ impl RustAgentRuntime {
                 return ("Tool `tool_call` is not available for this turn.".into(), true, None);
             }
             let outer = parse_args_map(raw_args);
+            // Reject the whole batch before any side effect. A corrected retry must not run a write twice.
+            if let Err(message) = validate_tool_names(&outer) {
+                return (message.into(), true, None);
+            }
             if let Some(Value::Array(calls)) = outer.get("calls") {
-                if calls.is_empty() {
-                    return ("tool_call: `calls` array is empty.".into(), true, None);
-                }
                 let mut results = Vec::with_capacity(calls.len());
                 let mut any_err = false;
                 let mut frame = None;
-                let reads = calls.iter().all(|item| independent_read(toolset, item["name"].as_str().unwrap_or("")));
+                let reads = calls.iter().all(|item| independent_read(toolset, item["name"].as_str().expect("validated tool name")));
                 let work = calls.iter().map(|item| async {
-                    let target = item["name"].as_str().unwrap_or("");
+                    let target = item["name"].as_str().expect("validated tool name");
                     if target == "tool_call" {
                         return (json!({"name":target, "is_error":true, "result":"Nested `tool_call` is not permitted."}), true, None);
                     }
@@ -2404,12 +2413,8 @@ impl RustAgentRuntime {
                 }
                 return (serde_json::to_string_pretty(&results).unwrap_or_default(), any_err, frame);
             }
-        }
-
-        // Unwrap single `tool_call` indirection cleanly so closed_tools & guest_turn apply to the underlying tool too!
-        let (effective_name, args_map) = if name == "tool_call" {
-            let outer = parse_args_map(raw_args);
-            let target = outer.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            // A single call still goes through the underlying tool's access checks below.
+            let target = outer["name"].as_str().expect("validated tool name").to_string();
             let inner = outer
                 .get("arguments")
                 .and_then(Value::as_object)
@@ -2700,10 +2705,14 @@ impl RustAgentRuntime {
                     && profile.model.supports_vision
                     && !llm::is_anthropic_endpoint(&profile.model)
                     && !llm::is_codex_responses_endpoint(&profile.model);
-                match self.mcp.call_stealth(profile, tool_name, Value::Object(args_map), session_id, vision).await {
-                    Ok((txt, err, image)) => (txt, err, image.map(ToolExtra::Screenshot)),
-                    Err(e) => (e, true, None),
+                let tab = args_map.get("tab").and_then(Value::as_str).unwrap_or_default().to_owned();
+                let url = args_map.get("url").and_then(Value::as_str).map(str::to_owned);
+                let (text, failed, image) = self.mcp.call_stealth(profile, tool_name, Value::Object(args_map), session_id, vision)
+                    .await.unwrap_or_else(|error| (error, true, None));
+                if let Some(search) = &mut handle.state.lock().unwrap_or_else(|e| e.into_inner()).search {
+                    search.observe(tool_name, &tab, url.as_deref(), &text, failed);
                 }
+                (text, failed, image.map(ToolExtra::Screenshot))
             }
             ToolSource::ExternalMcp { server, url, tool_name } => {
                 // Claude Finding #3: exact Hermes trust gate words + `readOnlyHint` check (read-only skips card).
@@ -2962,6 +2971,40 @@ fn stored_to_api_message(m: &state_db::StoredMessage, replay_reasoning: bool) ->
     Value::Object(obj)
 }
 
+const MISSING_TOOL_NAME: &str = "Retry with a non-empty `name` for the tool or for each entry in `calls`.";
+
+fn validate_tool_names(outer: &Map<String, Value>) -> Result<(), &'static str> {
+    let named = |name: Option<&Value>| name.and_then(Value::as_str).is_some_and(|n| !n.trim().is_empty());
+    let valid = match outer.get("calls") {
+        None => named(outer.get("name")),
+        Some(Value::Array(calls)) => !calls.is_empty()
+            && calls.iter().all(|item| named(item.get("name"))),
+        _ => false,
+    };
+    if valid { Ok(()) } else { Err(MISSING_TOOL_NAME) }
+}
+
+// A different random key per run prevents correlating low-entropy arguments across runs.
+fn tool_start_data(tc: &llm::ToolCall, key: &std::collections::hash_map::RandomState, secrets: &[String]) -> Map<String, Value> {
+    use std::hash::BuildHasher;
+    let args = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| Value::String(tc.arguments.clone()));
+    let canonical = crate::loop_brake::canonical(&args);
+    let digest = |text: &str| format!("{:016x}", key.hash_one((&tc.name, text)));
+    let mut data = Map::new();
+    data.insert("tool".into(), json!(tc.name));
+    data.insert("tool_name".into(), json!(tc.name));
+    data.insert("tool_call_id".into(), json!(tc.id));
+    data.insert("call_hash".into(), json!(digest(&canonical)));
+    data.insert("preview".into(), json!(scrub_vault_secrets(&tool_start_preview(&tc.name, &args), secrets)));
+    if crate::loop_brake::discovery_tool(&tc.name) {
+        data.insert("query_hash".into(), json!(digest(&crate::loop_brake::discovery_query(&canonical))));
+    }
+    if crate::runs::page_read(&tc.name, &canonical) {
+        data.insert("page_read".into(), json!(true));
+    }
+    data
+}
+
 /// Generates a concise, non-sensitive preview string for `tool.started` events (`steps.rs`, `runs.rs::page_read`).
 /// For `tool_call`, emits only the sanitized tool name(s) as JSON (`{"name":...}` or `{"calls":[{"name":...}]}`)
 /// with zero secret arguments so `runs.rs::wrapped_names` detects every wrapped external/page read!
@@ -2981,17 +3024,14 @@ fn tool_start_preview(tool_name: &str, args: &Value) -> String {
             return json!({"name": n}).to_string();
         }
     }
-    let pick = |k: &str| args.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-    let hint = pick("query")
-        .or_else(|| pick("url"))
-        .or_else(|| pick("path"))
-        .or_else(|| pick("goal"))
-        .or_else(|| pick("command"))
-        .or_else(|| pick("code"))
-        .or_else(|| pick("action"))
-        .or_else(|| pick("name"))
-        .unwrap_or(tool_name);
-    hint.chars().take(120).collect()
+    // Only the registrable domain belongs in steps and Live Activities, never the address or a subdomain.
+    if crate::runs::browser_tool(tool_name) || tool_name == "web_extract" {
+        let url = args.get("url").or_else(|| args.get("urls")?.get(0));
+        if let Some(domain) = url.and_then(Value::as_str).and_then(crate::vault_match::site_of).and_then(|s| s.domain) {
+            return domain;
+        }
+    }
+    tool_name.to_string()
 }
 
 /// N12-bis: distinguishes genuinely malformed-request HTTP codes (`model HTTP 400:` / `model HTTP 422:` — engine
@@ -3239,7 +3279,7 @@ fn finish_tool(
 /// A normal browser result must not invite the model to stop. The browser reports some
 /// terminal checks as text rather than MCP errors. Only recognize its own leading markers.
 fn needs_blocker_hint(name: &str, is_error: bool, output: &str) -> bool {
-    is_error
+    (is_error && !(name == "tool_call" && output == MISSING_TOOL_NAME))
         || ((output.starts_with(crate::browser_mcp::BLOCKER_PREFIX)
             || output.starts_with(crate::browser_mcp::CHECK_STOP_START)
             || output.starts_with(crate::browser_mcp::CHECK_REFUSED_START))
@@ -3303,6 +3343,9 @@ async fn join_turn<F: std::future::Future>(calls: &[llm::ToolCall], work: impl I
 fn effective_tool_name(name: &str, raw_args: &str) -> String {
     if name == "tool_call" {
         let outer = parse_args_map(raw_args);
+        if outer.contains_key("calls") {
+            return name.to_string();
+        }
         if let Some(target) = outer.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             return target.to_string();
         }
