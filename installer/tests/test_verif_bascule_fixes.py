@@ -425,7 +425,9 @@ def test_d4_rust_switch_attempt_cap_enforced_without_git(monkeypatch, tmp_path):
     # Simulate non-git environment (e.g., aibox build copy without `.git`): `rustbridge.key` returns None.
     monkeypatch.setattr(rustbridge, "key", lambda *a, **kw: None)
     monkeypatch.setattr(migrations, "REPO", tmp_path)
-    (tmp_path / "VERSION").write_text("1.3.0\n", encoding="utf-8")
+    # the public repository has no VERSION (not exported): the key comes from the installer's own app_version
+    monkeypatch.setattr("bipinstall.app_version.VERSION", "1.3.0")
+    assert not (tmp_path / "VERSION").exists()
 
     cfg_dir = tmp_path / ".config" / "bipagents"
     cfg_dir.mkdir(parents=True)
