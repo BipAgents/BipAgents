@@ -831,6 +831,27 @@ pub struct Request {
 }
 
 impl Request {
+    /// Reuse the saved partial report even after a restart. No extra model turn.
+    pub(crate) fn on_brake(&mut self, lang: &str, report: Option<&str>, links: &[String]) {
+        self.template_only = true;
+        let Some(report) = report else { return };
+        let (words, _) = crate::media::extract_media(report);
+        let words = tk::strip(&words).split_whitespace().collect::<Vec<_>>().join(" ");
+        if words.is_empty() {
+            return;
+        }
+        let line = match lang {
+            "fr" => "J’ai dû m’arrêter. Résultats partiels",
+            "de" => "Ich musste aufhören. Bisherige Ergebnisse",
+            "es" => "Tuve que parar. Resultados parciales",
+            _ => "I had to stop. Partial results",
+        };
+        self.fallback = format!("{line} — {}", cut(&words, 250));
+        for link in links {
+            self.fallback.push_str(&format!("\nMEDIA:{link}"));
+        }
+    }
+
     pub fn new(agent: &AgentConfig, session: &str, key: impl Into<String>, title: &str, note: String) -> Self {
         Request {
             agent: agent.clone(),

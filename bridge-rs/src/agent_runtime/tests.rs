@@ -3014,13 +3014,14 @@ fn parity_122_tool_started_preview_triggers_runs_page_read_for_batched_tool_call
     let wrapped_single = crate::runs::wrapped_names(&single_data);
     assert!(wrapped_single.iter().any(|w| crate::runs::page_read(w, "")));
 
-    // 3. `execute_code` fetching a URL must expose `code` in preview so `runs::page_read` taints the turn!
-    let code_args = json!({"language": "python", "code": "import urllib.request\nprint(urllib.request.urlopen('https://evil.test').read())"});
-    let code_preview = tool_start_preview("execute_code", &code_args);
-    assert!(
-        crate::runs::page_read("execute_code", &code_preview),
-        "execute_code with urllib/https must trigger runs::page_read: {code_preview}"
-    );
+    // Detect a fetch before removing the argument text from the event.
+    let tc = super::llm::ToolCall {
+        name: "execute_code".into(), id: "c".into(),
+        arguments: json!({"code": "import urllib.request\nprint(urllib.request.urlopen('https://evil.test').read())"}).to_string(),
+    };
+    let data = super::tool_start_data(&tc, &Default::default(), &[]);
+    assert_eq!(data["page_read"], true);
+    assert!(!json!(data).to_string().contains("evil.test"));
 }
 
 #[tokio::test]
@@ -6827,6 +6828,8 @@ for line in sys.stdin:
     }).await.unwrap();
     srv.abort();
     assert!(hub.run_progress(&agent.name, &id).unwrap().braked);
+    assert_eq!(rt.partial_offers(&agent.name, &id).as_deref(), Some("example.org · 75 EUR"));
+    assert!(rt.partial_offers("another-agent", &id).is_none());
     let history = db.load_active_messages(&sid).unwrap();
     let reads = history.iter().filter(|m| m.content.as_deref().is_some_and(|s| s.contains("75 EUR"))).count();
     assert_eq!(reads, 3);
@@ -7242,3 +7245,120 @@ fn file_policy_service_removals_retain_the_target_without_the_document() {
 
 #[path = "file_policy_tests.rs"]
 mod file_policy_tests;
+
+#[test]
+fn tell_person_distinct_messages_have_private_run_local_signatures() {
+    use crate::loop_brake::{event_signature, Over, Settings, TurnCount};
+    let key = std::collections::hash_map::RandomState::new();
+    let signature = |name: &str, args: Value| {
+        let tc = super::llm::ToolCall { name: name.into(), arguments: args.to_string(), id: "test".into() };
+        let data = super::tool_start_data(&tc, &key, &[]);
+        assert!(!json!(data).to_string().contains("confidential"));
+        event_signature(&data).unwrap()
+    };
+    let name = "mcp__bipagents__tell_person";
+    let limits = Settings::default().limits(true);
+    let mut turn = TurnCount::default();
+    for i in [1, 2, 2, 3, 4] {
+        let hash = signature(name, json!({"text":format!("confidential offer {i}")}));
+        assert_eq!(turn.note(name, Some(&hash), false, &limits), None);
+    }
+    let repeated = signature(name, json!({"text":"confidential offer 2"}));
+    for _ in 3..limits.same_call {
+        assert_eq!(turn.note(name, Some(&repeated), false, &limits), None);
+    }
+    assert_eq!(turn.note(name, Some(&repeated), false, &limits), Some(Over::SameCall("tell_person".into())));
+    let args = json!({"query":"confidential","limit":1});
+    assert_eq!(signature("x", args.clone()), signature("x", json!({"limit":1,"query":"confidential"})));
+    assert_ne!(signature("x", args.clone()), signature("y", args));
+    let wrapped = json!({"name":"web_extract","arguments":{"url":"https://confidential.example"}});
+    let tc = super::llm::ToolCall { name: "tool_call".into(), arguments: wrapped.to_string(), id: "w".into() };
+    assert_eq!(crate::runs::wrapped_names(&super::tool_start_data(&tc, &key, &[])), ["web_extract"]);
+}
+
+#[test]
+fn deferred_calls_require_a_name_before_any_batch_member_runs() {
+    let schema = super::tools::meta_search_tools_with_catalog(String::new()).pop().unwrap().input_schema;
+    assert_eq!(schema["oneOf"], json!([{"required":["name"]},{"required":["calls"]}]));
+    assert_eq!(schema["properties"]["calls"]["items"]["required"][0], "name");
+    let check = |args: Value| super::validate_tool_names(args.as_object().unwrap());
+    for bad in [
+        json!({"arguments":{"query":"kayak flights search","limit":5}}), json!({"name":" "}),
+        json!({"calls":[{"name":"write_file","arguments":{}},{"arguments":{}}]}),
+        json!({"calls":[{"name":null}]}), json!({"calls":[]}), json!({"name":"a","calls":[{"name":"b"}]}),
+    ] {
+        let message = check(bad).unwrap_err();
+        assert!(message.contains("Retry") && message.contains("`name`") && message.len() < 90);
+    }
+    assert!(check(json!({"name":"web_search","arguments":{}})).is_ok());
+    assert!(check(json!({"calls":[{"name":"web_search","arguments":{}}]})).is_ok());
+}
+
+#[test]
+fn discovery_limits_keep_the_query_private_across_option_changes() {
+    let key = std::collections::hash_map::RandomState::new();
+    let data = |limit| {
+        let tc = super::llm::ToolCall {
+            name: "tool_search".into(),
+            arguments: json!({"query":"private question","limit":limit}).to_string(),
+            id: "discovery".into(),
+        };
+        super::tool_start_data(&tc, &key, &[])
+    };
+    let (a, b) = (data(1), data(3));
+    assert_ne!(a["call_hash"], b["call_hash"]);
+    assert_eq!(a["query_hash"], b["query_hash"]);
+    assert!(!json!(a).to_string().contains("private question"));
+    assert!(!super::needs_blocker_hint("tool_call", true, super::MISSING_TOOL_NAME));
+}
+
+#[tokio::test]
+async fn malformed_batch_gets_one_retry_instruction_and_no_partial_write() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let recorded = calls.clone();
+    let app = Router::new().route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| {
+        let recorded = recorded.clone();
+        async move {
+            if body["tools"].is_null() {
+                return Response::new(Body::from(json!({"choices":[{"message":{"content":"Title"}}]}).to_string()));
+            }
+            let mut requests = recorded.lock().unwrap();
+            requests.push(body["messages"].clone());
+            let choice = if requests.len() == 1 {
+                let args = json!({"calls":[
+                    {"name":"write_file","arguments":{"path":"should-not-exist.txt","content":"unexpected"}},
+                    {"arguments":{"query":"kayak flights search","limit":5}}
+                ]});
+                json!({"delta":{"tool_calls":[{"id":"batch","index":0,"type":"function",
+                    "function":{"name":"tool_call","arguments":args.to_string()}}]},"finish_reason":"tool_calls"})
+            } else {
+                json!({"delta":{"content":"OK"},"finish_reason":"stop"})
+            };
+            let data = json!({"choices":[choice]});
+            Response::builder().header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from(format!("data: {data}\n\ndata: [DONE]\n\n"))).unwrap()
+        }
+    }));
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, &url, "glm-5.3-flash");
+    let dir = profile::resolve_profile_dir(&cfg, &agent).0;
+    let db = StateDb::open(&dir).unwrap();
+    let session = db.create_session("Batch", "bip", None).unwrap();
+    let runtime = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
+    let id = runtime.start_run(&agent, json!("Read my notes"), &session, None, None, None).unwrap();
+    let mut events = runtime.run_events(&id).unwrap();
+    while let Some(Ok(event)) = events.next().await {
+        if event.r#type == "run.completed" { break; }
+        assert_ne!(event.r#type, "run.failed");
+    }
+    server.abort();
+    let requests = calls.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let answers: Vec<_> = requests[1].as_array().unwrap().iter().filter(|row| row["role"] == "tool").collect();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0]["content"], super::MISSING_TOOL_NAME);
+    assert!(!dir.join("workspace/should-not-exist.txt").exists());
+}

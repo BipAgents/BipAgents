@@ -2384,6 +2384,9 @@ tell them in one plain sentence that {} finished it and has its result for them;
             (_, Some(_)) => format!("{shown} stopped before finishing what I asked."),
             (_, None) => format!("{shown} finished what I asked."),
         };
+        if why == Some("loop") {
+            request.on_brake(&lang, if kept { None } else { job.get("report").and_then(Value::as_str) }, &[]);
+        }
         request.since = job.get("created").and_then(Value::as_f64);
         request.template_only = why == Some("loop") && job.contains_key("refusal_loop");
         request.chain = chain_of(job);
@@ -2518,6 +2521,9 @@ tell them in one plain sentence that {} finished it and has its result for them;
                 } else {
                     hb::stopped_template(&lang, why, &links)
                 };
+                if why == "loop" {
+                    request.on_brake(&lang, job.get("report").and_then(Value::as_str), &links);
+                }
                 request
             }
         };

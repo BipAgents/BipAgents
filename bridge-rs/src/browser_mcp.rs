@@ -8150,9 +8150,10 @@ impl Proxy {
         let choice_json = serde_json::to_string(choice).unwrap_or_else(|_| "\"\"".into());
         let send = send_js(&self.vault_typed_now());
         // Search ONLY inside open suggestion/listbox containers bound to the input (never global dropdowns or nav links).
+        let suggestion = include_str!("../assets/browser_suggestion.js");
         let locate_opt = format!(
             "(() => {{ {LABEL_JS}{send}{CLICK_GUARD_JS}\
-              const sel = {sel_json}.trim(); const want = {choice_json}.trim(); const low = want.toLowerCase(); \
+              const sel = {sel_json}.trim(); const want = {choice_json}.trim(); const scoreSuggestion = ({suggestion})(want); \
               const norm = s => (s || '').replace(/\\s+/g, ' ').trim(); \
               const vis = e => {{ if (!e?.getClientRects?.().length || e.closest('[inert],[aria-hidden=true]')) return false; \
                 const s = getComputedStyle(e); return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0'; }}; \
@@ -8179,15 +8180,7 @@ impl Proxy {
                 const full = norm(e.innerText || e.textContent || e.getAttribute('aria-label') || ''); \
                 if (!full || full.length > 220) continue; \
                 const first = norm((e.innerText || e.textContent || '').split('\\n')[0] || ''); \
-                let sc = 0; \
-                for (const txt of [first, full]) {{ \
-                  const ll = txt.toLowerCase(); \
-                  if (!ll) continue; \
-                  if (txt === want) sc = Math.max(sc, 140); \
-                  else if (ll === low) sc = Math.max(sc, 130); \
-                  else if (ll.startsWith(low)) sc = Math.max(sc, 100 - Math.min(40, txt.length - want.length)); \
-                  else if (ll.includes(low)) sc = Math.max(sc, 65 - Math.min(35, txt.length - want.length)); \
-                }} \
+                let sc = Math.max(scoreSuggestion(first), scoreSuggestion(full)); \
                 if (sc > 0 && e.matches('[role=option]')) sc += 15; \
                 if (sc > bestScore) {{ bestScore = sc; best = e; bestLabel = first || full; }} \
               }} \

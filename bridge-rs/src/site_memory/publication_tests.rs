@@ -840,3 +840,25 @@ process.stdout.write(JSON.stringify([page("Aucun résultat pour train"),page("Co
     }
     assert!(m.observe(&home, true).is_none());
 }
+
+#[test]
+fn signed_source_order_is_data_and_grants_no_observation_rights() {
+    let dir = tempdir().unwrap();
+    let key = signer(42);
+    let pin = hex::encode(key.public_key().as_ref());
+    fs::write(dir.path().join("feed.json"), json!({"url":"https://example.net/list","public_key":pin}).to_string())
+        .unwrap();
+    assert!(catalog::sources(dir.path(), "vols").is_none());
+    let text = "@example.net\n>books|livres example.org example.com\n";
+    let mut bytes = signed_text(&key, 1, text);
+    assert!(catalog::install(dir.path(), &bytes, &pin).unwrap());
+    assert_eq!(catalog::sources(dir.path(), "compare les livres").unwrap(), ["example.org", "example.com"]);
+    assert!(!catalog::Catalog::load(dir.path()).approved(dir.path(), "example.org"));
+    bytes[0] ^= 1;
+    fs::write(dir.path().join("catalog.v1"), bytes).unwrap();
+    assert!(catalog::sources(dir.path(), "books").is_none());
+    for row in [">books example.org example.org", ">books https://example.org/", ">books example.org\n>books example.net"] {
+        let bytes = signed_text(&key, 2, &format!("@example.net\n{row}"));
+        assert!(catalog::install(dir.path(), &bytes, &pin).is_err());
+    }
+}

@@ -860,6 +860,10 @@ impl TurnCount {
     /// arguments, else the event's short preview; None: nothing to tell calls apart). `browser`: one of the visible
     /// browser's tools. The first limit passed, if any.
     pub fn note(&mut self, tool: &str, signature: Option<&str>, browser: bool, limits: &Limits) -> Option<Over> {
+        self.note_call(tool, signature, None, browser, limits)
+    }
+
+    pub fn note_call(&mut self, tool: &str, signature: Option<&str>, query_hash: Option<&str>, browser: bool, limits: &Limits) -> Option<Over> {
         let name = bare(tool).to_string();
         self.total += 1;
         let key = signature.filter(|s| !s.trim().is_empty()).map(|s| format!("{name}\u{1f}{s}"));
@@ -908,7 +912,7 @@ impl TurnCount {
         if discovery_tool(&name) {
             self.discovery += 1;
             let discovery = self.discovery;
-            if let Some(query) = signature.filter(|s| !s.trim().is_empty()).map(discovery_query) {
+            if let Some(query) = query_hash.or(signature).filter(|s| !s.trim().is_empty()).map(discovery_query) {
                 let again = self.per_query.entry(query).or_insert(0);
                 *again += 1;
                 let again = *again;
@@ -1869,8 +1873,12 @@ pub fn event_tool(data: &serde_json::Map<String, Value>) -> String {
         .to_string()
 }
 
-/// The run event's call signature: its arguments when it has them, else its preview.
+/// Native runs only disclose a run-local fingerprint. Hermes has arguments or a short preview.
 pub fn event_signature(data: &serde_json::Map<String, Value>) -> Option<String> {
+    data.get("call_hash").and_then(Value::as_str).map(str::to_owned).or_else(|| event_preview(data))
+}
+
+pub fn event_preview(data: &serde_json::Map<String, Value>) -> Option<String> {
     match data.get("args").or_else(|| data.get("arguments")) {
         Some(args @ Value::Object(map)) if !map.is_empty() => return Some(canonical(args)),
         Some(Value::String(text)) if !text.trim().is_empty() => return Some(text.clone()),

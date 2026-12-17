@@ -239,25 +239,26 @@ pub fn meta_search_tools_with_catalog(catalog_desc: String) -> Vec<ToolDef> {
         },
         ToolDef {
             name: "tool_call".into(),
-            description: "Invoke deferred tools: `calls` is an array of {name, arguments}, one entry per invocation (batch independent calls; results come back in order). Arguments match the schema from `tool_describe`; approvals and hooks apply as usual.".into(),
+            description: "Invoke a deferred tool with name and arguments, or batch deferred tools: `calls` is an array of {name, arguments}, one entry per invocation (batch independent calls; results come back in order). Arguments match the schema from `tool_describe`; approvals and hooks apply as usual.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "calls": {
-                        "type": "array",
+                        "type": "array", "minItems": 1,
                         "items": {
                             "type": "object",
                             "properties": {
-                                "name": {"type": "string", "description": "Exact tool name to invoke."},
+                                "name": {"type": "string", "pattern": "\\S", "description": "Exact tool name to invoke."},
                                 "arguments": {"type": "object", "description": "Arguments matching the tool schema."}
                             },
                             "required": ["name", "arguments"]
                         },
                         "description": "One or more independent deferred tool invocations."
                     },
-                    "name": {"type": "string", "description": "Single deferred tool name (when not using `calls`)"},
+                    "name": {"type": "string", "pattern": "\\S", "description": "Single deferred tool name (when not using `calls`)"},
                     "arguments": {"type": "object", "description": "JSON arguments for single tool call"}
-                }
+                },
+                "oneOf": [{"required": ["name"]}, {"required": ["calls"]}]
             }),
             source: ToolSource::Builtin,
             untrusted: false,
