@@ -548,6 +548,53 @@ def test_the_beat_carries_the_beta_measures_times_and_counts_only(tmp_path):
     assert "measures" not in agent.activity(str(home), now=1793000000)
 
 
+def test_weekly_usage_sends_only_ten_booleans_once_even_when_idle(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    agent = _seat_agent()
+    monday = 4 * 86400 + 2900 * agent.WEEK
+    empty = dict.fromkeys(("notebook", "sharing", "proposal_shown", "proposal_accepted", "routine",
+                           "browser", "vault_payment", "voice", "file", "agent_page"), False)
+    monkeypatch.setattr(agent, "WEEKLY_SENT", str(tmp_path / "sent.json"))
+    monkeypatch.setattr(agent.pwd, "getpwnam", lambda _: SimpleNamespace(pw_dir=str(tmp_path)))
+    received, weeks = [], []
+    def call(conf, method, path, body):
+        weeks.append(body.get("usage_week"))
+        received.append(body["places"]["1"].get("measures", {}).get("weekly"))
+        return {"weekly_received": len(received) != 4}
+    monkeypatch.setattr(agent, "call", call)
+    path = tmp_path / agent.MEASURES
+    path.parent.mkdir(parents=True)
+    def send(at, data, enabled=True):
+        path.write_text(json.dumps({"team_proposed": 0, **data}))
+        place = agent.activity(str(tmp_path), now=at) if enabled else {}
+        agent.send_beat({}, {"places": {"1": place}}, now=at + 300)
+
+    idle = {"weekly": {"monday": monday, "current": empty, "previous": None}}
+    send(monday, idle)  # no week before installation
+    send(monday + agent.WEEK, {})  # old bridge
+    send(monday + agent.WEEK, idle, enabled=False)
+    send(monday + agent.WEEK, idle)  # no acknowledgement
+    send(monday + agent.WEEK, idle)
+    send(monday + agent.WEEK, idle)
+    assert received == [None, None, None, empty, empty, None]
+    assert weeks == [None, None, None, "2025-08-04", "2025-08-04", None]
+    # Even if the local receipt was lost, there is no catch-up once the guichet closes the week.
+    (tmp_path / "sent.json").unlink()
+    send(monday + agent.WEEK + 86400, idle)
+    assert received[-1] is None and weeks[-1] is None
+    next_week = monday + 2 * agent.WEEK
+    private = dict(empty, file=True, text="private", site="private", amount=12)
+    data = {"weekly": {"monday": next_week, "current": empty, "previous": private}}
+    send(next_week, data)
+    assert weeks[-1] == "2025-08-11"
+    assert received[-1] == dict(empty, file=True)
+    assert all(type(v) is bool for v in received[-1].values())
+    assert agent.weekly_flags(data, next_week + 2 * agent.WEEK) == empty
+    for bad in (1, "private", None, [], {}):
+        private["file"] = bad
+        assert agent.weekly_flags(data, next_week) is None
+
+
 def test_only_fresh_anonymous_egress_results_from_the_running_bridge(tmp_path):
     import json
     import os

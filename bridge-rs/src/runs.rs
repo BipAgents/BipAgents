@@ -2448,15 +2448,22 @@ impl RunHub {
             st.last_tool = crate::loop_brake::bare(&tool).to_string();
             st.last_tool_at = crate::py::time_time();
             st.last_wrapped = if st.last_tool == "tool_call" { wrapped_names(&event.data) } else { Vec::new() };
-            st.used_browser |= browser_tool(&tool) || st.last_wrapped.iter().any(|name| browser_tool(name));
+            let first_browser = !st.used_browser && (browser_tool(&tool) || st.last_wrapped.iter().any(|name| browser_tool(name)));
+            st.used_browser |= first_browser;
             self.cap(sub, &mut st);
             self.brake(sub, &mut st, &event);
             // a use of a feature to discover (feature_tips.rs: a podcast made, the Carnet filled…)
-            if let (Some(shared), true) = (self.config.clone(), crate::feature_tips::feature_for_tool(&tool).is_some()) {
+            let tip = crate::feature_tips::feature_for_tool(&tool).is_some();
+            if let (Some(shared), true) = (self.config.clone(), first_browser || tip) {
                 self.spawn(async move {
                     let config = shared.get();
                     let _ = tokio::task::spawn_blocking(move || {
-                        crate::feature_tips::tool_used(&config, &tool, crate::py::time_time())
+                        if first_browser {
+                            crate::beta_measures::note(&config, |f| f.browser = true);
+                        }
+                        if tip {
+                            crate::feature_tips::tool_used(&config, &tool, crate::py::time_time());
+                        }
                     })
                     .await;
                 });

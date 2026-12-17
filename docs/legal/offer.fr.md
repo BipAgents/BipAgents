@@ -2,7 +2,7 @@
 
 # Conditions générales de vente de l'offre tout compris
 
-> Dernière mise à jour : 1er décembre 2026.
+> Dernière mise à jour : 17 décembre 2026.
 
 ## 1. Objet
 
@@ -298,6 +298,7 @@ temps de le remplir, puis effacé ([politique de confidentialité](privacy.fr.md
   le logiciel de chaque place tourne et s'il est en pleine tâche, sa version, l'heure de sa dernière sauvegarde, ton
   fuseau horaire) et, les premiers jours d'une place, quelques mesures d'usage ([politique de
   confidentialité](privacy.fr.md), sections 5.6 et 5.12), jamais de contenu.
+  Chaque semaine, ta place indique aussi quelles fonctions ont été utilisées (section 5.13 de la même politique).
 - Garde une copie de ce qui compte pour toi : le bouton « Télécharger mes données », dans les Réglages de l'app, te
   donne à tout moment une archive de tes données (conversations, Carnet, fichiers, mémoire de tes agents), sans les
   secrets, comme les mots de passe et les clés d'accès. Il est disponible à partir de la version 1.1.1 de l'app ; avant,

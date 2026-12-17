@@ -2,17 +2,18 @@ English · [Français](privacy.fr.md) · [Deutsch](privacy.de.md) · [Español](
 
 # BipAgents privacy policy
 
-> Last updated: 29 November 2026.
+> Last updated: 17 December 2026.
 
 ## In short
 
 - BipAgents connects your phone to **your own AI agents**, built on Hermes Agent. They run either **on your own computer or server**, or, with the **all-included offer**, on **your server**, an account on a machine that Kerfy Studio rents
   from a hosting partner. Your conversations, files, voice and your agents' memory stay on that server and with the AI
   model provider that answers them. **Kerfy Studio, the app's publisher, does not read them.**
-- No ads, no tracking across apps or websites. We only count where our subscribers come from, per campaign and per
-  week (section 5.11), and, with the all-included offer, a few measures of a server's first days, without any content
-  (section 5.12). On Android, the Google services built into the app (maps, document scanner) send Google their
-  own technical data (section 7). No account with your own server; an account for the all-included offer.
+- No ads, no tracking across apps or websites. We count where our subscribers come from, per campaign and per week
+  (section 5.11). With the all-included offer, we also measure a server's first days and which features are used each
+  week, without any content (sections 5.12 and 5.13). On Android, the Google services built into the app (maps,
+  document scanner) send Google their own technical data (section 7). No account with your own server; an account
+  for the all-included offer.
 - With your own server, Kerfy Studio can receive only five things:
   1. what it takes to deliver your **notifications** through its relay: a sealed device token, never the text of your
      messages in clear;
@@ -112,7 +113,7 @@ that conversation.
 - **Who decides.** The agent's creator chooses its members and its tools, and can remove a member. On their own server,
   they are responsible towards the other members.
 - **During the beta**, what the members write to the agent counts as use of the server that hosts it. If that server
-  is freed anyway (section 5.14), the shared conversation, kept with the agent's creator, stops for all members until
+  is freed anyway (section 5.15), the shared conversation, kept with the agent's creator, stops for all members until
   the creator takes their server back; the same goes for the read-only shares of their agents.
 
 **A personal agent shared with your relatives.** You can let them read your conversations with one of your agents
@@ -458,7 +459,7 @@ account deletion date, if you asked for it. Not your photo, never the keys to yo
 **Purposes.** Signing you in, linking your subscription and your servers, approving your devices, recovering your
 account, sending you sign-in codes, security notices (new device, recovery in progress), the confirmation of your
 purchase, the acknowledgement of a withdrawal, the deletion notices, the day-5 notice of a beta server nobody writes
-to (section 5.14) and the end-of-beta notice, handling invitations. No promotional email: a
+to (section 5.15) and the end-of-beta notice, handling invitations. No promotional email: a
 commercial message would only be sent if you ticked a box to agree to it.
 **Legal basis.** Performance of the contract (GDPR article 6(1)(b)).
 **Retention.** As long as your account exists. When you delete it, it is erased **30 days** after your request (your
@@ -756,7 +757,22 @@ subscription). With your own server, none of this leaves.
 to the day's totals, in which no one appears, kept 2 years. Erased at once when the server is reinstalled, removed or
 given to someone else.
 
-### 5.13 Asking for a beta code on the website
+### 5.13 Features used each week
+
+Once a week, your server sends the guichet ten **yes or no** answers with the technical monitoring (section 5.6).
+Did you open or write in your Notebook? Use a family or shared agent, or a shared conversation? Did the app show
+you a suggestion? Did you accept one? Did a routine run? Did an agent use its browser? Did you approve a payment
+with the vault? Send a voice note or start a Live call? Send or receive a file? Open a page made by an agent?
+
+The answers are sent **without any content**. No names, text, websites, amounts or message counts. This applies only
+to servers of the offer (beta code, free week, paid subscription). With your own server, none of this leaves.
+
+**Legal basis.** Kerfy Studio's legitimate interest in knowing which features are used (GDPR article 6(1)(f)).
+**Retention.** The guichet keeps the answers **per server** until the weekly count (8 days at most). It erases
+them at once if the server is reinstalled, removed or given to someone else. After the count, it keeps only the
+week's totals, in which no one appears, for 13 weeks.
+
+### 5.14 Asking for a beta code on the website
 
 On bipagents.com, "Get a code" asks for your email address and has your browser do a small calculation against bots
 (ALTCHA, served and checked by Kerfy Studio, which stores nothing on your device: no cookie, no storage). An address
@@ -769,7 +785,7 @@ keep a fingerprint of your address, computed with a secret key, to check that an
 and the anti-bot calculation: Kerfy Studio's legitimate interest in preventing abuse and sharing the beta's spots fairly (article 6(1)(f)). **Retention.** The address's fingerprint, until the end of the beta, 31 December 2026 at the
 latest. If you then create an account, section 5.2 applies to your account.
 
-### 5.14 Unused beta servers
+### 5.15 Unused beta servers
 
 For the 7-day rule (beta terms), your server sends the guichet only the time someone last wrote to your agents, never
 its content: a message, a voice note, a photo or a file sent to an agent, a Live call, a card answered, or "Keep my
@@ -792,7 +808,8 @@ someone writes, erased with the server; the encrypted copy: 30 days after the se
 ## 6. What Kerfy Studio does not do
 
 - No ads, no advertising identifier, no tracking across apps or websites. No analytics tool in the app: only the count
-  of our campaigns (section 5.11) and, with the offer, the measures of a server's first days (section 5.12). No account, except for the all-included offer.
+  of our campaigns (section 5.11) and, with the offer, measures of a server's first days and of which features are used each week
+  (sections 5.12 and 5.13). No account, except for the all-included offer.
 - No selling or renting of data.
 - No training of AI models on your data by Kerfy Studio.
 - No access to your own server, to the content of your server with the offer, to your conversations or to your files.
@@ -982,6 +999,7 @@ of the applicable safeguards.
 | OVHcloud's daily image | One point per day, replaced within about a day after the server is reinstalled |
 | Machines' technical data | Latest values; each server's memory, hour by hour: 7 days |
 | Measures of a server's first days (section 5.12) | Per server, 11 days at most, then up to 30 days in the encrypted copies of the database; totals per day, with no one in them: 2 years |
+| Features used each week (section 5.13) | Per server, until the weekly count (8 days at most), then only the week's totals, with no one in them, for 13 weeks |
 | The guichet's event log (including "beta code used", with your account) | 12 months |
 | Metadata at EUrouter | Up to 12 months, according to EUrouter |
 | Your agents' e-mail (all-included offer) | 90 days per mail (may be shortened); the whole mailbox at once when you remove the address or the agent, when the server is erased or when the account is erased |
@@ -1014,7 +1032,8 @@ You can ask for access to your data, its correction, its erasure, the restrictio
 portability, and give instructions about your data after your death (French law).
 
 **Right to object.** You can object at any time, on grounds relating to your particular situation, to processing
-based on our legitimate interest (limiting abuse, emails, reports, crash reports, limiting free weeks, measuring our campaigns, measures of a server's first days).
+based on our legitimate interest (limiting abuse, emails, reports, crash reports, limiting free weeks, measuring our
+campaigns, a server's first days and which features are used each week).
 
 **Withdrawing your consent.** For Health, Calendar, Contacts, Reminders, the location of reminders by place and
 Android's document scanner, you withdraw your consent whenever you like, as easily as you gave it: turn the tool off on

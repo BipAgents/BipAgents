@@ -1872,6 +1872,7 @@ async fn local_page(
     };
     crate::bg_work::saw(&agent.name, &thread.id, subagents.len(), now);
     let background = crate::bg_work::entries(&launched, &subagents, &agent.name, now);
+    let showing_offer = approvals.iter().any(|a| a.get("bip_offer").is_some());
     let pending = json!({"run": run, "queue": queue, "tasks": tasks, "background": background,
                          "approvals": approvals, "questions": questions});
     let common = crate::family_thread::is_common(&config, &agent.name) && thread.kind == "main";
@@ -1915,6 +1916,9 @@ async fn local_page(
     } else if lab::scope(state, &agent, &thread) {
         // Scope changed while resolving the line. Start again with its own clocks.
         return Err(lab::changed());
+    }
+    if showing_offer {
+        crate::beta_measures::note(&config, |f| f.proposal_shown = true);
     }
     Ok(web::ok(answer))
 }
@@ -2638,13 +2642,29 @@ async fn send_route(
     UrlPath(id): UrlPath<String>,
     Json(body): Json<send::NewMessage>,
 ) -> ApiResult<Response> {
+    let voice = body.kinds.iter().any(|k| k == "voice");
+    let file = !body.attachments.is_empty();
+    let sent = |sharing: bool| {
+        if voice || file || sharing {
+            crate::beta_measures::note(&state.config(), |f| {
+                f.voice |= voice;
+                f.file |= file;
+                f.sharing |= sharing;
+            });
+        }
+    };
     if let Some(room) = crate::rooms::of_thread(&id) {
         if !body.attachments.is_empty() {
             return Err(HttpError::new(422, "a discussion takes words only"));
         }
-        return Ok(web::ok(crate::rooms::rooms_of(&state).post(room, &body.text, &body.client_id).await?));
+        let answer = crate::rooms::rooms_of(&state).post(room, &body.text, &body.client_id).await?;
+        sent(false);
+        return Ok(web::ok(answer));
     }
     if let Some(relayed) = crate::agent_shares::relay_send(&state, body.agent.as_deref(), &id, &body).await {
+        if relayed.as_ref().is_ok_and(|r| r.status().is_success()) {
+            sent(true);
+        }
         return relayed;
     }
     let agent = crate::app::agent_or_404(&state.config(), body.agent.as_deref())?;
@@ -2661,10 +2681,13 @@ async fn send_route(
     }
     // an agent still being made: into its queue, answered at once, started once it is made (review n5)
     if let Some(answer) = send::queue_while_made(&state, &agent, &id, &body).await? {
+        sent(false);
         return Ok(web::ok(answer));
     }
     let thread = send_thread(&state, &agent, &id).await?;
-    Ok(web::ok(send::send(&state, &agent, thread, body).await?))
+    let answer = send::send(&state, &agent, thread, body).await?;
+    sent(crate::family_thread::is_common(&state.config(), &agent.name));
+    Ok(web::ok(answer))
 }
 
 /// The conversation a message goes to: `new` (none yet: send.rs makes it), else the one named.

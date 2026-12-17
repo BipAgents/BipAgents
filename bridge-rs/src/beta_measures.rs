@@ -8,6 +8,7 @@
 //!     team_proposed / team_accepted / team_refused / team_ticked
 //!                        « Équipe proposée » cards: shown, accepted, said no to, and the agents made by those accepted
 //!     routine_at         the first routine reply delivered (a morning point or any other routine)
+//!     weekly           the current and previous UTC week, ten yes/no flags each on hosted places
 //!     data_dir/measures.json   (0600)
 //!
 //! No message, no name, no agent: times rounded to the hour where they repeat, and counts. No Python counterpart.
@@ -30,6 +31,8 @@ static LOCK: Mutex<()> = Mutex::new(());
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Measures {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    weekly: Option<Weekly>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guide_message_at: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_accept_at: Option<f64>,
@@ -45,6 +48,59 @@ pub struct Measures {
     pub team_ticked: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routine_at: Option<f64>,
+}
+
+/// The only data in the weekly addition to a heartbeat. Nothing identifies the action.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Flags {
+    pub notebook: bool,
+    pub sharing: bool,
+    pub proposal_shown: bool,
+    pub proposal_accepted: bool,
+    pub routine: bool,
+    pub browser: bool,
+    pub vault_payment: bool,
+    pub voice: bool,
+    pub file: bool,
+    pub agent_page: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Weekly {
+    monday: i64,
+    current: Flags,
+    previous: Option<Flags>,
+}
+
+const WEEK: i64 = 7 * 86400;
+
+fn update_week(config: &Config, now: i64, edit: impl FnOnce(&mut Flags)) {
+    if !config.cloud {
+        return;
+    }
+    // Unix epoch was Thursday. Keep the just-ended week across restarts and Monday's first action.
+    let monday = now - (now + 3 * 86400).rem_euclid(WEEK);
+    change(config, |m| {
+        let w = m.weekly.get_or_insert_with(|| Weekly { monday, ..Default::default() });
+        if monday > w.monday {
+            let last = std::mem::take(&mut w.current);
+            w.previous = Some(if monday == w.monday + WEEK { last } else { Flags::default() });
+            w.monday = monday;
+        }
+        if monday == w.monday {
+            edit(&mut w.current);
+        }
+    });
+}
+
+/// On startup, mark even an idle place as supporting weekly reports.
+pub(crate) fn start(config: &Config) {
+    note(config, |_| {});
+}
+
+pub(crate) fn note(config: &Config, edit: impl FnOnce(&mut Flags)) {
+    update_week(config, chrono::Utc::now().timestamp(), edit);
 }
 
 fn path(config: &Config) -> PathBuf {
@@ -164,5 +220,35 @@ mod tests {
         // the hours older than 10 days go
         person_message(&config, false, t + 11.0 * 86400.0);
         assert_eq!(load(&config).message_hours, vec![hour_of(t + 11.0 * 86400.0)]);
+    }
+
+    #[test]
+    fn weekly_flags_are_boolean_only_and_roll_over_at_monday_utc() {
+        let (_dir, mut config) = config();
+        let monday = 4 * 86400 + 2900 * WEEK;
+        config.cloud = false;
+        update_week(&config, monday, |f| f.browser = true);
+        assert!(load(&config).weekly.is_none());
+        config.cloud = true;
+        update_week(&config, monday, |_| {});
+        let idle = load(&config).weekly.unwrap();
+        assert_eq!(idle.monday, monday);
+        assert!(idle.previous.is_none());
+        let empty = serde_json::json!({
+            "notebook": false, "sharing": false, "proposal_shown": false, "proposal_accepted": false,
+            "routine": false, "browser": false, "vault_payment": false, "voice": false, "file": false,
+            "agent_page": false
+        });
+        assert_eq!(serde_json::to_value(idle.current).unwrap(), empty);
+        for _ in 0..2 {
+            update_week(&config, monday + WEEK - 1, |f| f.notebook = true);
+        }
+        update_week(&config, monday + WEEK, |f| f.voice = true);
+        update_week(&config, monday + WEEK, |_| {});
+        let next = load(&config).weekly.unwrap();
+        assert_eq!(next.previous.unwrap(), Flags { notebook: true, ..Default::default() });
+        assert_eq!(next.current, Flags { voice: true, ..Default::default() });
+        update_week(&config, monday + 3 * WEEK, |_| {});
+        assert_eq!(serde_json::to_value(load(&config).weekly.unwrap().previous).unwrap(), empty);
     }
 }

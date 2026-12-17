@@ -2,7 +2,7 @@
 
 # Allgemeine Verkaufsbedingungen des Alles-inklusive-Angebots
 
-> Zuletzt aktualisiert: 1. Dezember 2026.
+> Zuletzt aktualisiert: 17. Dezember 2026.
 
 ## 1. Gegenstand
 
@@ -304,6 +304,7 @@ Abschnitt 5.10).
   die Software jedes Servers läuft und ob sie gerade eine Aufgabe erledigt, ihre Version, die Uhrzeit ihrer letzten
   Sicherung, deine Zeitzone) und, in den ersten Tagen eines Servers, einige Nutzungsmesswerte
   ([Datenschutzerklärung](privacy.de.md), Abschnitte 5.6 und 5.12), nie Inhalte.
+  Dein Server meldet auch, welche Funktionen jede Woche genutzt wurden (Abschnitt 5.13 der Datenschutzerklärung).
 - Bewahre eine Kopie dessen auf, was dir wichtig ist: Die Schaltfläche „Meine Daten herunterladen“ in den Einstellungen
   der App gibt dir jederzeit ein Archiv deiner Daten (Unterhaltungen, Notizbuch, Dateien, Gedächtnis deiner Agenten),
   ohne Geheimnisse wie Passwörter und Zugangsschlüssel. Sie ist ab Version 1.1.1 der App verfügbar; davor kannst du in

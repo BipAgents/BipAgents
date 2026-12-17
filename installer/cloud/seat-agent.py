@@ -3520,6 +3520,59 @@ def measures(home):
     return out
 
 
+WEEK = 7 * 86400
+WEEKLY_SENT = "/var/lib/bipagents/weekly-sent.json"
+WEEKLY_KEYS = ("notebook", "sharing", "proposal_shown", "proposal_accepted", "routine",
+               "browser", "vault_payment", "voice", "file", "agent_page")
+
+
+def weekly_flags(found, monday):
+    """Only last week's ten booleans. A bridge that slept through it has an older bucket."""
+    data = found.get("weekly")
+    if not isinstance(data, dict):
+        return None
+    start = data.get("monday")
+    if type(start) is not int or start <= 0 or start > monday or (monday - start) % WEEK:
+        return None
+    if start < monday - WEEK:
+        return dict.fromkeys(WEEKLY_KEYS, False)
+    flags = data.get("current" if start < monday else "previous")
+    if isinstance(flags, dict) and all(type(flags.get(k)) is bool for k in WEEKLY_KEYS):
+        return {k: flags[k] for k in WEEKLY_KEYS}
+    return None
+
+
+def send_beat(conf, beat, now=None):
+    """Send only on Monday UTC. The guichet closes the week on Tuesday.
+    Label the beat once so even a replay next Monday cannot enter a different week."""
+    now = int(time.time() if now is None else now)
+    monday = now - (now + 3 * 86400) % WEEK
+    pending = {}
+    if 120 <= now - monday < 86400:
+        sent = {n: t for n, t in read_json(WEEKLY_SENT).items() if t == monday}
+        for number, place in beat.get("places", {}).items():
+            if not place.get("measures") or sent.get(number) == monday:
+                continue
+            try:
+                home = pwd.getpwnam(account(int(number))).pw_dir
+                flags = weekly_flags(home_json(home, MEASURES), monday)
+            except (KeyError, OSError, ValueError):
+                continue
+            if flags is not None:
+                place["measures"]["weekly"] = flags
+                pending[number] = monday
+    if pending:
+        beat["usage_week"] = time.strftime("%Y-%m-%d", time.gmtime(monday - WEEK))
+    answer = call(conf, "POST", "/v1/server/beat", beat)
+    # An older guichet ignores the addition. Do not send it again on every heartbeat.
+    if pending and answer.get("weekly_received", True) is True:
+        try:
+            write_json(WEEKLY_SENT, {**sent, **pending})
+        except OSError:
+            pass  # the guichet also deduplicates
+    return answer
+
+
 SPACES = os.path.join(BRIDGE_DATA, "spaces")         # its bridge's agents in their own space (bridge-rs/src/spaces.rs)
 
 
@@ -4523,7 +4576,7 @@ def main(argv=()):
     memory_settled(server)
     disk = disk_settled()
     try:
-        answer = call(conf, "POST", "/v1/server/beat", beat_of(server, disk))
+        answer = send_beat(conf, beat_of(server, disk))
         orders = answer.get("orders") or []
     except (OSError, ValueError) as exc:
         log("guichet unreachable: %s" % exc)

@@ -2,7 +2,7 @@
 
 # Condiciones generales de venta de la oferta todo incluido
 
-> Última actualización: 1 de diciembre de 2026.
+> Última actualización: 17 de diciembre de 2026.
 
 ## 1. Objeto
 
@@ -291,6 +291,7 @@ y luego se borra ([política de privacidad](privacy.es.md), sección 5.10).
   de cada servidor funciona y si está en plena tarea, su versión, la hora de su última copia de seguridad, tu zona
   horaria) y, en los primeros días de un servidor, algunas mediciones de uso ([política de privacidad](privacy.es.md),
   secciones 5.6 y 5.12), nunca contenido.
+  Tu servidor también indica qué funciones se han usado cada semana (sección 5.13 de la misma política).
 - Guarda una copia de lo que te importa: el botón «Descargar mis datos», en los Ajustes de la app, te da en cualquier
   momento una copia de tus datos (conversaciones, Cuaderno, archivos, memoria de tus agentes) en un solo archivo, sin
   los secretos, como las contraseñas y las claves de acceso. Está disponible a partir de la versión 1.1.1 de la app;

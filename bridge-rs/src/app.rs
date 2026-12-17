@@ -290,6 +290,7 @@ impl AppState {
     /// Python's `start_background()`.
     pub fn start_background(&self) {
         let config = self.config();
+        crate::beta_measures::start(&config);
         if config.cron_watch {
             // the agents' turns no run of ours carries: Bot Chat replies, sub-agents' reports (cronwatch.rs)
             let mut watcher = CronWatcher::new(
@@ -1022,10 +1023,18 @@ async fn get_media(State(state): State<AppState>, q: QueryMap, headers: HeaderMa
     let path = web::query_str(&q, "path", true, Some(1024))?.unwrap_or_default();
     let agent = web::query_str(&q, "agent", false, Some(200))?.filter(|a| !a.is_empty());
     // a page of a relative's family agent: from its owner's bridge (agent_shares.rs)
-    if let Some(answer) = crate::agent_shares::relay_page(&state, &path).await {
-        return answer;
+    let response = match crate::agent_shares::relay_page(&state, &path).await {
+        Some(answer) => answer?,
+        None => media_file(&state, &path, agent, &headers, true).await?,
+    };
+    if response.status().is_success() {
+        if crate::page_store::page_of_path(&path).is_some() {
+            crate::beta_measures::note(&state.config(), |f| f.agent_page = true);
+        } else if !path.starts_with(crate::agent_tools::MEDIA_PREFIX) && !path.starts_with(crate::maps::PREFIX) {
+            crate::beta_measures::note(&state.config(), |f| f.file = true);
+        }
     }
-    media_file(&state, &path, agent, &headers, true).await
+    Ok(response)
 }
 
 /// The file `/v1/media` serves for `path` (of agent `agent`): also what a relative opens of a personal agent shared
@@ -1871,6 +1880,9 @@ async fn approvals(State(state): State<AppState>, q: QueryMap) -> ApiResult<Resp
         let when = chrono::DateTime::<chrono::Utc>::from_timestamp_micros(micros).unwrap_or_default();
         item.insert("created_at".into(), json!(iso(when)));
     }
+    if items.iter().any(|i| i.contains_key("bip_offer")) {
+        crate::beta_measures::note(&config, |f| f.proposal_shown = true);
+    }
     Ok(web::ok(json!({"items": items, "questions": questions})))
 }
 
@@ -2378,7 +2390,7 @@ pub(crate) fn assemble(state: &AppState) -> Router {
         .fallback_service(inner)
         .layer(middleware::from_fn(method_not_allowed_detail))
         // a person's action that succeeded: the place is used (used.rs, freed beta places)
-        .layer(middleware::from_fn(crate::used::note))
+        .layer(middleware::from_fn_with_state(state.clone(), crate::used::note))
         // a request that may have changed an agent's tools: its open MCP streams look now (mcp_sessions.rs)
         .layer(middleware::from_fn(crate::mcp_sessions::poke_after_change))
         .layer(middleware::from_fn_with_state(state.clone(), crate::place_move::guard))

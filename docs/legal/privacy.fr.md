@@ -2,7 +2,7 @@
 
 # Politique de confidentialité de BipAgents
 
-> Dernière mise à jour : 29 novembre 2026.
+> Dernière mise à jour : 17 décembre 2026.
 
 ## En bref
 
@@ -11,11 +11,11 @@
   Studio loue à un hébergeur partenaire. Tes conversations, tes fichiers, ta voix et la mémoire de tes agents restent
   sur ce serveur et chez le fournisseur de modèle d'IA qui leur répond. **Kerfy Studio, l'éditeur de l'app, ne les lit
   pas.**
-- Pas de publicité, pas de pistage entre apps ou sites. Nous comptons seulement d'où viennent nos abonnés, par campagne
-  et par semaine (section 5.11), et, avec l'offre tout compris, quelques mesures des premiers jours d'une place, sans
-  aucun contenu (section 5.12). Sur Android, les services Google intégrés à l'app (cartes, scanner de documents)
-  envoient à Google leurs propres données techniques (section 7). Pas de compte avec ton propre serveur ; un compte pour
-  l'offre tout compris.
+- Pas de publicité, pas de pistage entre apps ou sites. Nous comptons d'où viennent nos abonnés, par campagne et par
+  semaine (section 5.11). Avec l'offre tout compris, nous mesurons aussi les premiers jours d'une place et les fonctions
+  utilisées chaque semaine, sans aucun contenu (sections 5.12 et 5.13). Sur Android, les services Google intégrés à
+  l'app (cartes, scanner de documents) envoient à Google leurs propres données techniques (section 7). Pas de compte
+  avec ton propre serveur ; un compte pour l'offre tout compris.
 - Avec ton propre serveur, Kerfy Studio ne peut recevoir que cinq choses :
   1. de quoi acheminer tes **notifications** par son relais : un jeton d'appareil scellé, jamais le texte de tes
      messages en clair ;
@@ -117,7 +117,7 @@ routines qu'il fait arrivent dans cette conversation.
 - **Qui en décide.** La personne qui crée l'agent choisit ses membres et ses outils, et peut retirer un membre. Sur son
   propre serveur, elle en est responsable vis-à-vis des autres membres.
 - **Pendant la bêta**, ce que les membres écrivent à l'agent compte comme usage de la place qui l'héberge. Si cette
-  place est quand même libérée (section 5.14), la conversation commune, gardée chez la personne qui a créé l'agent,
+  place est quand même libérée (section 5.15), la conversation commune, gardée chez la personne qui a créé l'agent,
   s'arrête pour tous les membres jusqu'à ce qu'elle reprenne sa place ; il en va de même pour les partages en lecture
   de ses agents.
 
@@ -493,7 +493,7 @@ du compte, si tu l'as demandée. Pas ta photo, jamais les clés de ta place.
 **Finalités.** Te connecter, relier ton abonnement et tes places, approuver tes appareils, récupérer ton compte,
 t'envoyer les codes de connexion, les avis de sécurité (nouvel appareil, récupération en cours), la confirmation de ton
 achat, l'accusé de réception d'une rétractation, les avis de suppression, l'avis du 5e jour d'une place bêta à laquelle
-personne n'écrit (section 5.14) et l'avis de fin de la bêta, gérer les invitations. Aucun e-mail
+personne n'écrit (section 5.15) et l'avis de fin de la bêta, gérer les invitations. Aucun e-mail
 publicitaire : un message commercial ne partirait qu'avec ton accord coché.
 **Base légale.** Exécution du contrat (article 6.1.b du RGPD).
 **Durée.** Tant que ton compte existe. Quand tu le supprimes, il est effacé **30 jours** après ta demande (tes places
@@ -802,7 +802,24 @@ payé). Avec ton propre serveur, rien de cela ne part.
 ajoutées aux totaux du jour, où personne n'apparaît, gardés 2 ans. Effacées aussitôt quand la place est réinstallée, retirée ou donnée à quelqu'un
 d'autre.
 
-### 5.13 Demander un code bêta sur le site
+### 5.13 Les fonctions utilisées chaque semaine
+
+Une fois par semaine, ta place envoie au guichet dix réponses, **oui ou non**, avec la surveillance technique
+(section 5.6). As-tu ouvert le Carnet ou écrit dedans ? Utilisé un agent familial ou partagé, ou une conversation
+partagée ? L'app t'a-t-elle présenté une proposition ? En as-tu accepté une ? Une routine a-t-elle tourné ? Un agent
+a-t-il utilisé son navigateur ? As-tu validé un paiement avec le coffre ? Envoyé un message vocal ou lancé un appel
+Live ? Envoyé ou reçu un fichier ? Ouvert une page créée par un agent ?
+
+Ces réponses partent **sans aucun contenu**. Ni nom, ni texte, ni site, ni montant, ni nombre de messages. Cela vaut
+seulement pour les places de l'offre (code bêta, semaine gratuite, abonnement payé). Avec ton propre serveur, rien de
+cela ne part.
+
+**Base légale.** Intérêt légitime de Kerfy Studio à savoir quelles fonctions sont utilisées (article 6.1.f du RGPD).
+**Durée.** Le guichet garde les réponses **par place** jusqu'au comptage de la semaine (8 jours au plus). Il les
+efface aussitôt si la place est réinstallée, retirée ou donnée à quelqu'un d'autre. Après le comptage, il ne garde
+que les totaux de la semaine, où personne n'apparaît, pendant 13 semaines.
+
+### 5.14 Demander un code bêta sur le site
 
 Sur bipagents.com, « Obtenir un code » te demande ton adresse e-mail et fait faire à ton navigateur un petit calcul
 contre les robots (ALTCHA, servi et vérifié par Kerfy Studio, qui ne dépose rien sur ton appareil : ni cookie, ni
@@ -817,7 +834,7 @@ réseau et le calcul contre les robots : intérêt légitime de Kerfy Studio à 
 équitablement les places de la bêta (article 6.1.f). **Durée.** L'empreinte de l'adresse, jusqu'à la fin de la bêta, au plus tard le 31 décembre 2026.
 Si tu crées ensuite un compte, la section 5.2 s'applique à ton compte.
 
-### 5.14 Les places bêta inutilisées
+### 5.15 Les places bêta inutilisées
 
 Pour la règle des 7 jours (conditions de la bêta), ton serveur envoie au guichet seulement l'heure de la dernière fois
 que quelqu'un a écrit à tes agents, jamais son contenu : un message, une note vocale, une photo ou un fichier envoyé à
@@ -844,7 +861,8 @@ fois que quelqu'un écrit, effacée avec la place ; la copie chiffrée : 30 jour
 
 - Pas de publicité, pas d'identifiant publicitaire, pas de pistage entre apps ou sites. Pas d'outil de statistiques
   dans l'app : seulement le décompte de nos campagnes (section 5.11) et, avec l'offre, les mesures des premiers jours
-  d'une place (section 5.12). Pas de compte, sauf pour l'offre tout compris.
+  d'une place et les fonctions utilisées chaque semaine (sections 5.12 et 5.13). Pas de compte, sauf pour l'offre
+  tout compris.
 - Pas de vente ni de location de données.
 - Pas d'entraînement de modèles d'IA sur tes données par Kerfy Studio.
 - Pas d'accès à ton serveur, au contenu de ta place, à tes conversations ni à tes fichiers.
@@ -1045,6 +1063,7 @@ l'Union. Tu peux nous demander une copie des garanties applicables.
 | Image quotidienne d'OVHcloud | Un point par jour, remplacé dans la journée environ après la réinstallation de la place |
 | Données techniques des serveurs | Dernières valeurs ; mémoire de chaque place, heure par heure : 7 jours |
 | Mesures des premiers jours d'une place (section 5.12) | Par place, 11 jours au plus, puis jusqu'à 30 jours dans les copies chiffrées de la base ; totaux par jour, sans personne : 2 ans |
+| Fonctions utilisées chaque semaine (section 5.13) | Par place, jusqu'au comptage (8 jours au plus), puis seulement les totaux de la semaine, sans personne, pendant 13 semaines |
 | Journal des événements du guichet (dont « code bêta utilisé », avec ton compte) | 12 mois |
 | Métadonnées chez EUrouter | Jusqu'à 12 mois, selon EUrouter |
 | E-mails de tes agents (offre tout compris) | 90 jours par e-mail (durée qui peut être raccourcie) ; la boîte entière d'un coup quand tu supprimes l'adresse ou l'agent, quand la place est effacée ou quand le compte est effacé |
@@ -1081,7 +1100,8 @@ portabilité, et donner des directives sur le sort de tes données après ton d�
 
 **Droit d'opposition.** Tu peux t'opposer à tout moment, pour des raisons tenant à ta situation particulière, aux
 traitements fondés sur notre intérêt légitime (limitation des abus, e-mails, signalements, rapports de plantage,
-limite des semaines gratuites, mesure de nos campagnes, mesures des premiers jours d'une place).
+limite des semaines gratuites, mesure de nos campagnes, mesures des premiers jours d'une place et des fonctions
+utilisées chaque semaine).
 
 **Retirer ton consentement.** Pour Santé, Calendrier, Contacts, Rappels, la localisation des rappels par lieu et le
 scanner de documents d'Android, tu retires ton accord quand tu veux, aussi simplement que tu l'as donné : désactive
