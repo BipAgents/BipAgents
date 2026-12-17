@@ -726,17 +726,27 @@ plain words. {BLOCKED_RULE} No list, no tools, no question about going on, no am
     )
 }
 
-/// Name the actual task (a purchase, a form, a comparison...) without guessing how far it got.
-pub(crate) fn browser_stop(lang: &str, title: &str, why: &str, links: &[String]) -> String {
+/// Name the actual task (a purchase, a form, a comparison...) without guessing how far it got. A loop (the brake,
+/// or Hermes stopping a task at the third identical refusal, patch 0038) also names the plan's first unfinished
+/// step, when the task has a plan (jobs.rs `first_unfinished_step`).
+pub(crate) fn browser_stop(lang: &str, title: &str, why: &str, step: Option<&str>, links: &[String]) -> String {
     let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out = match (lang, why) {
-        ("fr", "loop") => format!("Je n’avançais plus sur « {title} ». Indique-moi une autre piste."),
-        ("fr", _) => format!("J’ai arrêté « {title} » car la tâche coûtait plus que prévu. Relance-la ou demande-moi une étape à la fois."),
-        ("de", "loop") => format!("Bei „{title}“ kam ich nicht weiter. Gib mir bitte einen anderen Ansatz."),
-        ("de", _) => format!("Ich habe „{title}“ gestoppt, weil es teurer wurde als geplant. Starte neu oder teile die Aufgabe auf."),
-        ("es", "loop") => format!("Me atasqué en «{title}». Sugiere otra forma de continuar."),
-        ("es", _) => format!("Paré «{title}» porque costaba más de lo previsto. Vuelve a intentarlo o divide la tarea."),
-        (_, "loop") => format!("I got stuck on “{title}”. Suggest another way to proceed."),
+    let step = step.map(tk::squeeze).filter(|s| !s.is_empty()).map(|s| {
+        let s = cut(&s, POINT_CHARS);
+        s.trim_end_matches(['.', '!', '?', '…']).to_string()
+    });
+    let mut out = match (lang, why, step) {
+        ("fr", "loop", Some(s)) => format!("Je n’avançais plus sur « {title} ». Bloqué à : {s}. Indique-moi une autre piste."),
+        ("fr", "loop", None) => format!("Je n’avançais plus sur « {title} ». Indique-moi une autre piste."),
+        ("fr", _, _) => format!("J’ai arrêté « {title} » car la tâche coûtait plus que prévu. Relance-la ou demande-moi une étape à la fois."),
+        ("de", "loop", Some(s)) => format!("Bei „{title}“ kam ich nicht weiter. Hängen geblieben bei: {s}. Gib mir bitte einen anderen Ansatz."),
+        ("de", "loop", None) => format!("Bei „{title}“ kam ich nicht weiter. Gib mir bitte einen anderen Ansatz."),
+        ("de", _, _) => format!("Ich habe „{title}“ gestoppt, weil es teurer wurde als geplant. Starte neu oder teile die Aufgabe auf."),
+        ("es", "loop", Some(s)) => format!("Me atasqué en «{title}». Me quedé en: {s}. Sugiere otra forma de continuar."),
+        ("es", "loop", None) => format!("Me atasqué en «{title}». Sugiere otra forma de continuar."),
+        ("es", _, _) => format!("Paré «{title}» porque costaba más de lo previsto. Vuelve a intentarlo o divide la tarea."),
+        (_, "loop", Some(s)) => format!("I got stuck on “{title}”. Stuck at: {s}. Suggest another way to proceed."),
+        (_, "loop", None) => format!("I got stuck on “{title}”. Suggest another way to proceed."),
         _ => format!("I stopped “{title}” because it cost more than planned. Try again or split the task into steps."),
     };
     for link in links {
@@ -799,7 +809,8 @@ pub struct Request {
     /// Tokens left in the work's budget, maybe below zero (None: no budget of its own, a sub-agent's report).
     pub budget: Option<i64>,
     pub fallback: String,
-    /// A stopped browsing task already has a short report. Do not spend another model call.
+    /// A stopped browsing task, or a task Hermes stopped at the third identical refusal (patch 0038), already has its
+    /// short report: a controlled stop never funds a new model turn, even after a delivery retry.
     pub template_only: bool,
     /// Kept for the conversation's next message when the agent could not write (a task's report).
     pub recap: Option<String>,
@@ -990,7 +1001,7 @@ pub(crate) async fn deliver_reserved(pipeline: &Pipeline, request: &Request, key
     };
     let ran = match idle {
         Err(why) => Err(why),
-        Ok(()) if request.template_only => Err("browser task stopped".to_string()),
+        Ok(()) if request.template_only => Err("controlled stop: its short line only".to_string()),
         Ok(()) => pipeline.run_reserved(&turn, joined, key).await.map_err(|why| why.to_string()),
     };
     let delivered;

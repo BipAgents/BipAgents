@@ -6759,7 +6759,7 @@ for line in sys.stdin:
 #[test]
 fn browser_stop_reports_the_task_and_next_step_on_one_line() {
     for lang in ["fr", "en", "de", "es"] {
-        let message = |why| crate::handback::browser_stop(lang, "Formulaire\nA", why, &["/envoi/test.pdf".into()]);
+        let message = |why| crate::handback::browser_stop(lang, "Formulaire\nA", why, None, &["/envoi/test.pdf".into()]);
         assert_ne!(message("loop"), message("limit"));
         for why in ["loop", "limit"] {
             let text = message(why);
