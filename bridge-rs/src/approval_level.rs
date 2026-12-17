@@ -108,8 +108,8 @@ pub const TABLE: &[Rule] = &[
     rule("vault_account", false, false, "vault_create_login (vault_logins.rs)", "owner 09/12: an account made on a site with a password of the vault (never seen by the agent), no card; was the `vault_login` card since 23/10"),
     // owner 10/12 (one rule): no card any more, the agent does it and says so
     rule("notes_change", false, false, "bip-ok- notes_change (obsidian.rs)", "owner 10/12: changes text already in one of the person's Obsidian notes (a copy is kept first); was critical since 20/11"),
+    rule("drive_replace", false, false, "bip-ok- drive_replace (drives_write.rs)", "owner 10/12: a new version of a file of the person's online documents (the old one stays in the service's history); was critical since 23/11"),
     // -- critical: always asked
-    rule("drive_replace", true, false, "bip-ok- drive_replace (drives_write.rs)", "replacing a file in a connected service"),
     rule("payment", true, false, "Hermes: card_pay, Link, hand-over elicitations", "spends money or uses a payment card"),
     rule("secret", true, false, "bip-secret-", "a password, key or code typed for the agent"),
     rule("connector", true, false, "bip-conn- (with secrets, or from a template)", "runs new code with the person's secrets (owner 10/12: a connector or watcher its agent made that uses none goes through at once, connectors.rs)"),
@@ -1334,12 +1334,12 @@ mod tests {
         for kind in ["payment", "secret", "held_mail", "family_send", "mail_trash", "mail_rule_trash", "files_delete",
                      "calendar_delete", "calendar_write", "service_send", "connector", "meet", "command", "phone_exit",
                      "agent_hops", "guide_proposal", "plan", "offer", "task_fix", "question", "elicitation", "notes_delete",
-                     "trigger", "routine_way", "routine_change", "contact_site", "drive_replace"] {
+                     "trigger", "routine_way", "routine_change", "contact_site"] {
             assert!(rule_of(kind).critical, "{kind}");
         }
         // everything else the agent just does: its own services, mail filed, notes and files in its space
         for kind in ["mail_archive", "mail_move", "mail_mark_read", "mail_rule", "files_write", "service_write",
-                     "contacts_write", "drive_write", "notes_change", "terms_consent", "vault_account"] {
+                     "contacts_write", "drive_write", "drive_replace", "notes_change", "terms_consent", "vault_account"] {
             assert!(!rule_of(kind).critical, "{kind}");
         }
         assert!(rule_of("never heard of").critical);

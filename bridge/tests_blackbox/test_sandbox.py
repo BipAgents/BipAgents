@@ -992,6 +992,7 @@ def test_shared_file_creation_append_and_approved_replacement(bridges, fakes):
     started(bridge, hub, ["vie", "wellness"])
     assert wait_until(lambda: holder_of(bridge, "vie") == ["bipagents-share-wellness:/lecture/wellness:ro"], timeout=15)
     give_tokens(bridge, ["wellness"])
+    assert bridge.patch("/v1/notebook/settings", json={"language": "fr"}, headers=AUTH).is_success
     path = "budget.txt"
     target = volumes[("share", "wellness")] / path
     assert not call(bridge, "wellness", "shared_files_write", path=path, content="first")[1]
@@ -1002,12 +1003,16 @@ def test_shared_file_creation_append_and_approved_replacement(bridges, fakes):
                 if c.get("bip_ok", {}).get("kind") == "files_delete"]
 
     assert target.read_text() == "first part" and not cards()
+    assert not call(bridge, "wellness", "shared_files_write", path=path, content="updated report")[1]
+    assert target.read_text() == "updated report" and not cards()
+    # A change made outside the agent's tool must not inherit its ownership.
+    target.write_text("first part")
     with ThreadPoolExecutor(1) as pool:
         for answer, text in [("deny", ""), ("once", "approved")]:
             result = pool.submit(call, bridge, "wellness", "shared_files_write", path=path, content=text)
             assert wait_until(cards, timeout=15)
             [card] = cards()
-            assert "budget.txt" in card["bip_summary"] and "\n" not in card["bip_summary"]
+            assert "remplacer « budget.txt »" in card["bip_summary"] and "\n" not in card["bip_summary"]
             assert target.read_text() == "first part"
             assert bridge.post("/v1/approve", headers=AUTH,
                                json={"agent": "wellness", "run_id": card["run_id"], "choice": answer}).is_success

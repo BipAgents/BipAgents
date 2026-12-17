@@ -2757,10 +2757,12 @@ pub fn record_floored_none(folder: &Path) -> anyhow::Result<()> {
 /// Exposes ONLY toolsets that the Rust runtime actually implements (D2/D-b: no unimplemented `tts` tile,
 /// canonical `image_gen` name matching Hermes & `tool_asks.rs`, and accurate `configured` flags so the app never
 /// shows an inert switch).
-async fn rust_toolsets_view(config: &Config, agent: &AgentConfig) -> Vec<Value> {
+async fn rust_toolsets_view(config: &Config, agent: &AgentConfig) -> (Vec<Value>, bool) {
+    use crate::agent_runtime::sandbox_exec::{resolve_sandbox_mode, SandboxMode};
     let prof = crate::agent_runtime::profile::load_profile(config, agent);
-    crate::agent_runtime::sandbox_exec::prepare_coexist_sandbox(&prof).await;
-    rust_tiles(config, agent, &prof)
+    // Resolving the mode also prepares the cohabitation probe used by rust_tiles.
+    let local = matches!(resolve_sandbox_mode(config, &prof).await, Ok(SandboxMode::ExpertUnsandboxed));
+    (rust_tiles(config, agent, &prof), local)
 }
 
 // The form needs no sandbox probe. It cannot change any sandbox tool.
@@ -2815,16 +2817,27 @@ pub async fn read_settings(config: &Config, agent: &AgentConfig, http: &reqwest:
     let record = soul_record(config, agent)?;
     let (soul, lang) = (record.personality.unwrap_or_default(), record.language);
     let guide = json!({"on": crate::guide::is_guide(config, &agent.name)});
+    // The installation's old "protected" flag cannot distinguish Seatbelt,
+    // a container and a home machine falling back to local execution.
+    let (native_tools, unsandboxed) = if crate::agent_runtime::is_enabled(Some(config), &agent.name) {
+        let (tools, local) = rust_toolsets_view(config, agent).await;
+        (Some(tools), local)
+    } else {
+        let local = !config.cloud && !crate::handover::on_offer() && !config.hermes.isolated
+            && !agent.sandboxed && !agent.isolated
+            && crate::shares::terminal_backend(&profile_folder(config, agent)).is_none_or(|b| b == "local");
+        (None, local)
+    };
     if agent.host_home.as_deref().is_some_and(|h| !h.is_empty()) {
         // set up by hand: its tools are its administrator's
         return Ok(with_proactive(config, agent, json!({"id": agent.name, "name": agent.display_name, "soul": soul.trim(), "language": lang,
                          "thinking": shown_thinking(config, agent), "model": null, "by_hand": true, "toolsets": [],
                          "isolated": agent.isolated, "guide": guide,
                          "answer_style": crate::answer_style::view(agent),
-                         "protected": true, "services": []})));
+                         "protected": true, "unsandboxed": unsandboxed, "services": []})));
     }
-    let toolsets: Vec<Value> = if crate::agent_runtime::is_enabled(Some(config), &agent.name) {
-        rust_toolsets_view(config, agent).await
+    let toolsets: Vec<Value> = if let Some(tools) = native_tools {
+        tools
     } else {
         let resp = http
             .get(format!("{}/v1/toolsets", agent.hermes_url))
@@ -2867,7 +2880,7 @@ pub async fn read_settings(config: &Config, agent: &AgentConfig, http: &reqwest:
     Ok(with_proactive(config, agent, json!({"id": agent.name, "name": agent.display_name, "soul": soul.trim(), "language": lang,
               "thinking": shown_thinking(config, agent), "model": read_model(config, agent), "toolsets": toolsets,
               "isolated": agent.isolated,
-              "protected": config.hermes.isolated,
+              "protected": config.hermes.isolated, "unsandboxed": unsandboxed,
               "services": crate::services::listing(config, agent), "skills": crate::skill_library::annotate(config, &agent.name, crate::own_skills::listing(&profile_folder(config, agent))),
               "browser": browser_settings(config, agent),
               "health": {"on": crate::health::enabled(config, agent.name.as_str()),
@@ -4063,7 +4076,7 @@ mod tests {
             hermes_home: Some(new_folder.to_string_lossy().into_owned()),
             ..Default::default()
         };
-        let tiles = rust_toolsets_view(&config, &agent).await;
+        let (tiles, _) = rust_toolsets_view(&config, &agent).await;
         assert!(tiles.iter().all(|t| t["name"] != "tts"), "D2: tts must not appear in Rust tool tiles");
         assert!(tiles.iter().all(|t| t["name"] != "image_generation"), "D2: canonical name is image_gen");
         let img = tiles.iter().find(|t| t["name"] == "image_gen").expect("image_gen tile present");
@@ -4085,7 +4098,8 @@ mod tests {
             ..Default::default()
         };
         std::fs::write(personal_dir.join(".env"), "TERMINAL_ENV=podman\nHERMES_DOCKER_BINARY=no-such-runtime\n").unwrap();
-        let tools = rust_toolsets_view(&config, &perso).await;
+        let (tools, local) = rust_toolsets_view(&config, &perso).await;
+        assert!(!local, "a missing required sandbox never runs commands on the host");
         let terminal = tools.iter().find(|t| t["name"] == "terminal").unwrap();
         assert_eq!(terminal["enabled"], true, "missing sandbox must not erase a preference");
         assert_eq!(terminal["configured"], false);

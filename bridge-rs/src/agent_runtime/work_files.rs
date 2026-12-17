@@ -218,9 +218,31 @@ pub(crate) fn undelivered_tree(config: &Config, agent: &str, cwd: &Path, root: &
     Ok(true)
 }
 
+/// Moving a file removes its source, but can also replace a different destination.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Operand {
+    pub path: String,
+    pub replace: bool,
+}
+
+impl Operand {
+    pub(crate) fn remove(path: String) -> Self { Self { path, replace: false } }
+    fn write(path: String) -> Self { Self { path, replace: true } }
+}
+
+/// A delivery does not transfer ownership of the working original. Only
+/// deletion needs the delivery history. Keep links and mounts protected.
+pub(super) fn private_output(profile: &LoadedProfile, root: &Dir, rel: &Path) -> bool {
+    if !super::sandbox_exec::private_targets(profile, root, &[rel.to_owned()]) { return false; }
+    match root.parent_of(rel).and_then(|(dir, name)| dir.stat(&name)) {
+        Ok(st) => st.kind == Kind::File && st.nlink == 1 && root.stat_self().is_ok_and(|r| r.dev == st.dev),
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    }
+}
+
 /// A short script passed by name uses the same workspace as inline code.
 /// Inspect only plain agent scripts. Never print their body or follow a link.
-pub(crate) fn file_operands(cwd: &Path, source: &str) -> Vec<String> {
+pub(crate) fn file_operands(cwd: &Path, source: &str) -> Vec<Operand> {
     use std::io::Read;
     let mut found = operands(source);
     let Some(words) = shlex::split(source) else { return found };
@@ -246,7 +268,7 @@ pub(crate) fn file_operands(cwd: &Path, source: &str) -> Vec<String> {
 /// Resolve file operands for the terminal and for the description of its request.
 /// A method without a path (e.g. DOM remove or a list operation) is not a file.
 /// This is for known operations, not a way to confine an arbitrary program.
-fn operands(source: &str) -> Vec<String> {
+fn operands(source: &str) -> Vec<Operand> {
     let mut result = Vec::new();
     let mut bindings = std::collections::HashMap::<&str, &str>::new();
     let literal = |s: &str| -> Option<String> {
@@ -282,14 +304,22 @@ fn operands(source: &str) -> Vec<String> {
             let opening = matches!(call, "open" | "openSync") && (rest.contains("O_TRUNC")
                 || literal(rest.trim().trim_start_matches("mode").trim_start_matches([' ', '=']).trim())
                     .is_some_and(|mode| mode.contains(['w', '+'])));
-            let path_method = matches!(call, "Path" | "PurePath") && part[i+1..].split_once(')').is_some_and(|(_, tail)|
-                [".unlink(", ".write_text(", ".write_bytes(", ".rename(", ".replace(", ".rmdir("].iter().any(|m| tail.starts_with(m)));
-            if two || opening || path_method || matches!(call, "remove" | "unlink" | "rmdir" | "rmtree" | "removedirs" |
-                "unlinkSync" | "rm" | "rmSync" | "rmdirSync" | "writeFile" | "writeFileSync" | "truncate" | "truncateSync" | "createWriteStream") {
-                result.extend(resolve(first));
+            let method = matches!(call, "Path" | "PurePath").then(|| part[i+1..].split_once(')'))
+                .flatten().and_then(|(_, tail)| tail.strip_prefix('.')?.split_once('('));
+            let writes = opening || matches!(call, "writeFile" | "writeFileSync" | "truncate" | "truncateSync" | "createWriteStream")
+                || matches!(method, Some(("write_text" | "write_bytes", _)));
+            if writes {
+                result.extend(resolve(first).map(Operand::write));
+            } else if two || matches!(method, Some(("unlink" | "rename" | "replace" | "rmdir", _)))
+                || matches!(call, "remove" | "unlink" | "rmdir" | "rmtree" | "removedirs" |
+                    "unlinkSync" | "rm" | "rmSync" | "rmdirSync") {
+                result.extend(resolve(first).map(Operand::remove));
             }
             if two || matches!(call, "copy" | "copy2" | "copyFile" | "copyFileSync") {
-                result.extend(resolve(rest));
+                result.extend(resolve(rest).map(Operand::write));
+            }
+            if let Some(("rename" | "replace", dest)) = method {
+                result.extend(resolve(dest.split(')').next().unwrap_or("")).map(Operand::write));
             }
         }
         let Some(words) = shlex::split(part) else { continue };
@@ -301,21 +331,33 @@ fn operands(source: &str) -> Vec<String> {
         let before = result.len();
         let paths = || args.iter().copied().filter(|x| !x.starts_with('-') && !x.is_empty());
         match command.rsplit('/').next().unwrap_or("") {
-            "rm" | "rmdir" | "unlink" | "mv" | "truncate" | "tee" | "shred" => result.extend(paths().map(str::to_owned)),
-            "find" if args.contains(&"-delete") || args.iter().any(|x| matches!(*x, "rm" | "unlink" | "rmdir")) => {
-                result.extend(args.iter().take_while(|x| !x.starts_with('-')).map(|x| x.to_string()));
+            "rm" | "rmdir" | "unlink" | "shred" => result.extend(paths().map(|p| Operand::remove(p.into()))),
+            "mv" => {
+                let mut operands = paths();
+                // With -t the last operand is still a source. Do not lose
+                // its deletion check by treating it as a destination.
+                let explicit = args.iter().any(|a| a.starts_with("-t") || a.starts_with("--target-directory"));
+                let dest = if explicit { None } else { operands.next_back() };
+                result.extend(operands.map(|p| Operand::remove(p.into())));
+                result.extend(dest.map(|p| Operand::write(p.into())));
             }
-            "cp" | "install" => result.extend(paths().next_back().map(str::to_owned)),
-            "dd" => result.extend(args.iter().filter_map(|x| x.strip_prefix("of=")).map(str::to_owned)),
-            "sed" | "perl" if args.iter().any(|x| x.starts_with("-i")) => result.extend(paths().skip(1).map(str::to_owned)),
+            "truncate" | "tee" => result.extend(paths().map(|p| Operand::write(p.into()))),
+            "find" if args.contains(&"-delete") || args.iter().any(|x| matches!(*x, "rm" | "unlink" | "rmdir")) => {
+                result.extend(args.iter().take_while(|x| !x.starts_with('-')).map(|x| Operand::remove(x.to_string())));
+            }
+            "cp" | "install" => result.extend(paths().next_back().map(|p| Operand::write(p.into()))),
+            "dd" => result.extend(args.iter().filter_map(|x| x.strip_prefix("of=")).map(|p| Operand::write(p.into()))),
+            "sed" | "perl" if args.iter().any(|x| x.starts_with("-i")) =>
+                result.extend(paths().skip(1).map(|p| Operand::write(p.into()))),
             _ => {}
         }
         for redirect in part.split('>').skip(1) {
             if let Some(mut words) = shlex::split(redirect) {
-                if !words.is_empty() && words[0] != "/dev/null" { result.push(words.remove(0)); }
+                if !words.is_empty() && words[0] != "/dev/null" { result.push(Operand::write(words.remove(0))); }
             }
         }
-        for target in &mut result[before..] {
+        for operand in &mut result[before..] {
+            let target = &mut operand.path;
             if let Some(var) = target.strip_prefix('$') {
                 let var = var.strip_prefix('{').and_then(|v| v.strip_suffix('}')).unwrap_or(var);
                 if let Some(value) = bindings.get(var) {
@@ -335,14 +377,14 @@ fn operands(source: &str) -> Vec<String> {
 pub(super) fn replacement(config: &Config, profile: &LoadedProfile, tool: &str, args: &crate::Dict) -> Option<String> {
     use sha2::{Digest, Sha256};
     let (path, st) = match tool {
-        "skill_manage" => super::skill_files::protected_change(profile, args)?,
+        "skill_manage" => super::skill_files::protected_change(config, profile, args)?,
         "write_file" | "patch" => {
             let path = args.get("path")?.as_str()?;
             let rel = super::builtin_tools::workspace_relative(profile, path)?;
             let root = profile.workspace().ok()?;
             let (parent, leaf) = root.parent_of(&rel).ok()?;
             let st = parent.stat(&leaf).ok()?;
-            if st.kind != Kind::File || private(config, profile, &root, &[rel.clone()]).unwrap_or(false) {
+            if st.kind != Kind::File || private_output(profile, &root, &rel) {
                 return None;
             }
             (format!("/workspace/{}", rel.display()), st)
@@ -350,6 +392,7 @@ pub(super) fn replacement(config: &Config, profile: &LoadedProfile, tool: &str, 
         _ => return None,
     };
     let digest = hex::encode(Sha256::digest(serde_json::to_vec(args).ok()?));
-    Some(serde_json::json!({"tool":tool, "path":path, "digest":digest, "modified":st.mtime,
+    let replace = tool != "skill_manage" || args.get("action")?.as_str()? != "delete";
+    Some(serde_json::json!({"tool":tool, "replace":replace, "path":path, "digest":digest, "modified":st.mtime,
         "revision":[st.dev,st.ino,st.mtime_nsec,st.size]}).to_string())
 }

@@ -582,12 +582,13 @@ fn mount_field(path: &Path) -> String {
 
 pub(super) fn needs_file_approval(config: &Config, profile: &LoadedProfile, root: &crate::beneath::Dir,
                                  mode: SandboxMode, source: &str, removal: Option<&super::work_files::Removal>) -> bool {
-    let targets = removal.map(|op| op.targets.clone()).unwrap_or_else(|| super::work_files::file_operands(&profile.terminal.cwd, source));
-    targets.iter().any(|target| protected_operand(config, profile, root, mode, target))
+    let targets = removal.map(|op| op.targets.iter().cloned().map(super::work_files::Operand::remove).collect())
+        .unwrap_or_else(|| super::work_files::file_operands(&profile.terminal.cwd, source));
+    targets.iter().any(|op| protected_operand(config, profile, root, mode, &op.path, op.replace))
 }
 
 fn protected_operand(config: &Config, profile: &LoadedProfile, root: &crate::beneath::Dir,
-                     mode: SandboxMode, raw: &str) -> bool {
+                     mode: SandboxMode, raw: &str, replace: bool) -> bool {
     use super::work_files;
     let cwd = &profile.terminal.cwd;
     let expanded;
@@ -600,6 +601,25 @@ fn protected_operand(config: &Config, profile: &LoadedProfile, root: &crate::ben
     } else { raw };
     let path = Path::new(target);
     if path.components().any(|c| c == std::path::Component::ParentDir) { return true; }
+    if replace && mode == SandboxMode::Podman && (path.starts_with("/envoi") || path.starts_with("/partage")) {
+        // Only exempt our own named volume. A nested or custom mount can
+        // point at an entirely different file with the same relative path.
+        let mut mounts = profile.terminal.docker_volumes.iter().filter_map(|spec| {
+            let mut fields = spec.split(':');
+            let (src, dst) = (fields.next()?, Path::new(fields.next()?));
+            (path.starts_with(dst) || dst.starts_with(path)).then_some((src, dst))
+        });
+        if let (Some((src, dst)), None) = (mounts.next(), mounts.next()) {
+            if dst == Path::new("/envoi") && src == crate::sandbox::outbox_volume(&profile.agent_name) {
+                return false;
+            }
+            if dst == Path::new("/partage") && src == crate::shares::volume_name(&profile.agent_name)
+                && path.strip_prefix(dst).is_ok_and(|rel| crate::sandbox::own_shared_output(config, &profile.agent_name, rel))
+            {
+                return false;
+            }
+        }
+    }
     if path.is_absolute() && (overlaps_mount(profile, path) || shared_folder_mounts(profile).iter()
         .any(|(host, _)| path.starts_with(host))) { return true; }
     if ["/partage", "/fichiers", "/lecture"].iter().any(|dir| path.starts_with(dir)) { return true; }
@@ -616,13 +636,15 @@ fn protected_operand(config: &Config, profile: &LoadedProfile, root: &crate::ben
                 else { return true };
             let Ok((entries, false)) = root.sub(parent).and_then(|d| d.entries_at_most(4096)) else { return true };
             let paths: Vec<_> = entries.keys().filter(|n| pattern.matches_path(Path::new(n))).map(|n| parent.join(n)).collect();
+            if replace { return paths.iter().any(|p| !work_files::private_output(profile, root, p)); }
             return !work_files::private(config, profile, root, &paths).unwrap_or(false);
         }
+        if replace { return !work_files::private_output(profile, root, &rel); }
         return !work_files::private(config, profile, root, &[rel]).unwrap_or(false);
     }
     // Only sandbox-internal paths are private by construction. Host /tmp is shared.
     mode == SandboxMode::ExpertUnsandboxed || path == Path::new("/") ||
-        work_files::handed_over(config, &profile.agent_name, cwd, path).map_or(true, |m| m.is_some())
+        (!replace && work_files::handed_over(config, &profile.agent_name, cwd, path).map_or(true, |m| m.is_some()))
 }
 
 /// Only the exact private directory chosen by the bridge can be labelled for a

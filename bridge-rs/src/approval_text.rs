@@ -244,9 +244,15 @@ fn deletes(description: &str) -> bool {
 }
 
 pub(crate) fn deletion_line(name: &str, lang: &str, items: &str) -> String {
-    let template = match lang {
-        "nl" => "{n} wil {x} verwijderen",
-        _ => pick(lang, "{n} veut supprimer {x}", "{n} wants to delete {x}", "{n} möchte {x} löschen", "{n} quiere borrar {x}"),
+    change_line(name, lang, items, false)
+}
+
+fn change_line(name: &str, lang: &str, items: &str, replace: bool) -> String {
+    let template = match (replace, lang) {
+        (true, "nl") => "{n} wil {x} vervangen",
+        (false, "nl") => "{n} wil {x} verwijderen",
+        (true, _) => pick(lang, "{n} veut remplacer {x}", "{n} wants to replace {x}", "{n} möchte {x} ersetzen", "{n} quiere reemplazar {x}"),
+        (false, _) => pick(lang, "{n} veut supprimer {x}", "{n} wants to delete {x}", "{n} möchte {x} löschen", "{n} quiere borrar {x}"),
     };
     visible(&template.replace("{n}", name).replace("{x}", items)).split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -274,6 +280,11 @@ pub(crate) fn service_removal(config: &crate::config::Config, name: &str, lang: 
     deletion_line(name, lang, &removal_item(config, lang, file, source, modified))
 }
 
+pub(crate) fn service_replacement(config: &crate::config::Config, name: &str, lang: &str, file: &str, source: &str,
+                                  modified: Option<std::time::SystemTime>) -> String {
+    change_line(name, lang, &removal_item(config, lang, file, source, modified), true)
+}
+
 pub(crate) fn event_removal(config: &crate::config::Config, name: &str, lang: &str,
                             title: &str, calendar: &str, when: &str) -> String {
     let title = if title.trim().is_empty() {
@@ -299,8 +310,9 @@ pub(crate) fn file_removal(
     let gate = crate::approval_level::trust_gate(data);
     let shared = gate.as_ref().is_some_and(|(t, s)| s == crate::sandbox::SERVER_NAME && t == crate::sandbox::DELETE);
     let command = text(data, "command");
+    use work_files::Operand;
     let (targets, recursive) = if shared {
-        (vec![crate::approval_level::gate_arguments(data)?.get("path")?.as_str()?.to_owned()], false)
+        (vec![Operand::remove(crate::approval_level::gate_arguments(data)?.get("path")?.as_str()?.to_owned())], false)
     } else if let Some((tool, server)) = gate {
         let args = crate::approval_level::gate_arguments(data)?;
         if !crate::approval_level::removes_content(&tool, &args) { return None; }
@@ -310,14 +322,20 @@ pub(crate) fn file_removal(
     } else if text(data, "pattern_key") == "file_removal" {
         let request: Value = serde_json::from_str(command).ok()?;
         let path = request.get("path")?.as_str()?;
+        let replace = request.get("replace").and_then(Value::as_bool).unwrap_or(false);
         if request.get("tool")?.as_str()? == "skill_manage" {
-            return Some(service_removal(config, name, lang, path, pick(lang, "compétence", "skill", "Fähigkeit", "habilidad"),
+            let describe = if replace { service_replacement } else { service_removal };
+            return Some(describe(config, name, lang, path, pick(lang, "compétence", "skill", "Fähigkeit", "habilidad"),
                 request.get("modified").and_then(Value::as_u64).map(|t| std::time::UNIX_EPOCH + std::time::Duration::from_secs(t))));
         }
-        (vec![path.to_owned()], false)
+        (vec![Operand { path: path.to_owned(), replace }], false)
     } else if crate::approval_level::classify_hermes(data) == "command" {
         match work_files::Removal::parse(command) {
-            Some(op) => (op.targets, op.recursive),
+            // The command description already names a literal folder and
+            // explicitly warns that its entire contents will go.
+            Some(op) if op.recursive && op.targets.len() == 1 && op.targets[0].ends_with('/')
+                && work_files::relative(&cwd, &op.targets[0]).is_some() => return None,
+            Some(op) => (op.targets.into_iter().map(Operand::remove).collect(), op.recursive),
             None if crate::agent_runtime::sandbox_exec::sensitive_action(command) => return None,
             None => (work_files::file_operands(&cwd, command), command.contains("-delete")),
         }
@@ -329,8 +347,10 @@ pub(crate) fn file_removal(
         let stat = |root: &Path, rel: &Path| {
             crate::beneath::Dir::open(root).ok()?.sub(rel.parent()?).ok()?.stat(rel.file_name()?).ok()
         };
+        let host_path = work_files::relative(&cwd, raw).map(|p| cwd.join(p));
         let upload = [agent.upload_dir_host.as_deref(), agent.upload_dir_container.as_deref(), Some("/fichiers")]
-            .into_iter().flatten().filter(|root| !root.is_empty()).find_map(|root| path.strip_prefix(root).ok());
+            .into_iter().flatten().filter(|root| !root.is_empty()).find_map(|root| path.strip_prefix(root).ok()
+                .or_else(|| host_path.as_ref()?.strip_prefix(root).ok()));
         let mut modified = None;
         let origin = if let Some(rel) = upload.filter(|_| !shared) {
             let at = agent.upload_dir_host.as_deref().and_then(|root| stat(Path::new(root), rel));
@@ -354,14 +374,22 @@ pub(crate) fn file_removal(
                 modified = rel.as_deref().and_then(|r| stat(&cwd, r)).map(|st| st.modified());
                 if recursive && modified.is_none() {
                     pick(lang, "contenu inclus", "including contents", "mit Inhalt", "incluido el contenido").into()
+                } else if rel.is_none() && path.is_absolute() {
+                    path.parent().and_then(Path::file_name).and_then(|n| n.to_str()).unwrap_or_default().into()
                 } else { String::new() }
             }
         };
         removal_item(config, lang, file, &origin, modified)
     };
-    let mut items: Vec<_> = targets.iter().take(3).map(|p| describe(p)).collect();
-    if targets.len() > items.len() { items.push(format!("+{}", targets.len() - items.len())); }
-    Some(deletion_line(name, lang, &items.join(", ")))
+    let mut lines = Vec::new();
+    for replace in [false, true] {
+        let group: Vec<_> = targets.iter().filter(|op| op.replace == replace).collect();
+        if group.is_empty() { continue; }
+        let mut items: Vec<_> = group.iter().take(3).map(|op| describe(&op.path)).collect();
+        if group.len() > items.len() { items.push(format!("+{}", group.len() - items.len())); }
+        lines.push(change_line(name, lang, &items.join(", "), replace));
+    }
+    Some(lines.join(" · "))
 }
 
 /// The sentence and detail for an `approval.request` of agent `name`, in `lang` (« fr », « en », « de », « es »);

@@ -278,13 +278,25 @@ fn provenance(p: &LoadedProfile, relative: &Path, dir: &Dir) -> io::Result<PathB
     Ok(p.data_dir.join("authored-skills").join(hex::encode(Sha256::digest(key))))
 }
 
-pub(super) fn protected_change(p: &LoadedProfile, args: &crate::Dict) -> Option<(String, crate::beneath::Stat)> {
+pub(super) fn protected_change(config: &crate::config::Config, p: &LoadedProfile, args: &crate::Dict) -> Option<(String, crate::beneath::Stat)> {
     let action = field(args, "action").ok()?;
     if !matches!(action, "delete" | "edit" | "patch" | "write_file") { return None; }
     let skill = find(p, identifier(args).ok()?)?;
     if skill.home != p.profile_dir { return None; }
     let dir = source(p, &skill).ok()?;
-    if provenance(p, &skill.relative, &dir).is_ok_and(|marker| marker.is_file()) { return None; }
+    if action == "delete" {
+        if provenance(p, &skill.relative, &dir).is_ok_and(|marker| marker.is_file()) { return None; }
+    } else {
+        // Old local skills predate the author's marker. Only a known incoming
+        // library version (including a restore by the person) needs a card.
+        let library = crate::skill_library::load(config);
+        let entry = library.skills.get(&skill.meta.name)?;
+        let holder = entry.holders.get(&p.agent_name)?;
+        if holder.gone || Path::new(&holder.folder) != skill.relative { return None; }
+        let author = entry.versions.iter().find(|v| v.n == holder.version)
+            .map_or(&entry.made_by, |v| &v.agent);
+        if author == &p.agent_name { return None; }
+    }
     let file = if action == "delete" { Path::new(GUIDE) } else { target(args, true).ok()? };
     let (parent, name) = dir.parent_of(file).ok()?;
     Some((skill.meta.name, parent.stat(&name).ok()?))

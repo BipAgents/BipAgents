@@ -227,7 +227,8 @@ def test_settings_and_delete(bridges, fakes):
     assert data["toolsets"] == [{"name": "web", "label": "Web", "description": "Search", "enabled": True, "configured": True}]
     assert data["id"] == "budget" and data["name"] == "Budget" and data["thinking"] is None and data["model"] is None
     assert data["isolated"] is False and data["protected"] is False and data["skills"] == []
-    assert set(data) - {"health", "base", "notebook", "group", "guide", "proactive", "isolation"} == {"id", "name", "soul", "language", "thinking", "model", "toolsets",
+    assert data["unsandboxed"] is True
+    assert set(data) - {"health", "base", "notebook", "group", "guide", "proactive", "isolation", "unsandboxed"} == {"id", "name", "soul", "language", "thinking", "model", "toolsets",
                                                "isolated", "protected", "services", "skills", "browser",
                                                "answer_style", "model_choice"}   # Rust: +3
     # its model chosen at home (model_choice.rs): its install's default (test_model_choice.py)
@@ -420,7 +421,7 @@ def test_an_agent_set_up_by_hand_gets_its_personality_and_thinking_changed(bridg
     settings = bridge.get("/v1/agents/vie/settings", headers=AUTH)
     # its personality got the bridge's rules at start (every agent talks plainly), in the place's language
     assert settings.json() == {"id": "vie", "name": "Vie", "soul": "Tu es Vie.", "language": "en", "thinking": "medium",
-                               "model": None, "by_hand": True, "toolsets": [], "isolated": True, "protected": True,
+                               "model": None, "by_hand": True, "toolsets": [], "isolated": True, "protected": True, "unsandboxed": False,
                                "services": [], "guide": {"on": False},   # 1.2: « notify » always on, no key
                                "answer_style": {"style": "short", "custom": "", "custom_max": 300},
                                "proactive": {"level": "smart", "smart_ok": False},   # 1.2: always « Intelligente »

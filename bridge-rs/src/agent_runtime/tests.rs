@@ -6991,7 +6991,26 @@ async fn file_policy_mounted_files_ask_before_execution() {
         let err = super::sandbox_exec::exec_sandboxed_terminal(&cfg, &profile, args.as_object().unwrap(), None).await.unwrap_err();
         if !err.contains("refusé") { missed.push(source); }
     }
+    let gate = json!({"command":"echo v2 > /photos/notes.txt"});
+    let summary = crate::approval_text::file_removal(&cfg, &agent, "Bip", "fr", gate.as_object().unwrap()).unwrap();
+    assert_eq!(summary, "Bip veut remplacer « notes.txt » (photos)");
     assert!(missed.is_empty(), "{missed:?}");
+}
+
+#[test]
+fn file_policy_only_the_agents_own_outbox_allows_report_rewrites() {
+    use super::sandbox_exec::{needs_file_approval, SandboxMode};
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
+    let mut profile = load_profile(&cfg, &agent);
+    let root = profile.workspace().unwrap();
+    profile.terminal.docker_volumes = vec!["bipagents-envoi-bip:/envoi".into(), "/pics:/envoi/photos:rw".into()];
+    for (source, ask) in [("echo v2 > /envoi/report.txt", false), ("rm /envoi/report.txt", true),
+                          ("echo v2 > /envoi/photos/notes.txt", true)] {
+        assert_eq!(needs_file_approval(&cfg, &profile, &root, SandboxMode::Podman, source, None), ask);
+    }
+    profile.terminal.docker_volumes = vec!["/reports:/envoi:rw".into()];
+    assert!(needs_file_approval(&cfg, &profile, &root, SandboxMode::Podman, "echo v2 > /envoi/report.txt", None));
 }
 
 #[tokio::test]
@@ -7003,29 +7022,45 @@ async fn file_policy_aliases_and_overwrites_share_one_decision() {
     cfg.hermes.isolated = false;
     agent.sandboxed = false;
     agent.isolated = false;
-    let profile = load_profile(&cfg, &agent);
+    let mut profile = load_profile(&cfg, &agent);
     let work = &profile.terminal.cwd;
     let report = work.join("report.txt");
     std::fs::write(&report, "important").unwrap();
     std::os::unix::fs::symlink("report.txt", work.join("alias.txt")).unwrap();
     std::fs::write(work.join("draft.txt"), "draft").unwrap();
     crate::sent_files::capture(&cfg, &agent, "/workspace/./alias.txt").unwrap();
+    let received = work.join("received");
+    std::fs::create_dir(&received).unwrap();
+    std::fs::write(received.join("contract.txt"), "important").unwrap();
+    profile.read_only_paths.push(received.clone());
+    agent.upload_dir_host = Some(received.to_string_lossy().into_owned());
     for tool in ["write_file", "patch"] {
-        for (path, protected) in [("report.txt", true), ("/workspace//report.txt", true), ("draft.txt", false)] {
+        for (path, protected) in [("report.txt", false), ("/workspace//report.txt", false),
+                                  ("draft.txt", false), ("received/contract.txt", true)] {
             let args = json!({"path":path, "content":"", "old_string":"important", "new_string":""});
             let action = work_files::replacement(&cfg, &profile, tool, args.as_object().unwrap());
             assert_eq!(action.is_some(), protected, "{tool}: {path}");
             if let Some(command) = action {
                 let gate = json!({"pattern_key":"file_removal", "command":command});
                 let text = crate::approval_text::file_removal(&cfg, &agent, "Bip", "fr", gate.as_object().unwrap()).unwrap();
-                assert!(text.starts_with("Bip veut supprimer « report.txt » (envoyé le "), "{text}");
+                assert!(text.starts_with("Bip veut remplacer « contract.txt » (reçu le "), "{text}");
             }
         }
     }
+    let root = profile.workspace().unwrap();
+    for mode in [sandbox_exec::SandboxMode::ExpertUnsandboxed, sandbox_exec::SandboxMode::Podman,
+                 sandbox_exec::SandboxMode::MacSeatbelt] {
+        for source in ["echo hello > report.txt", "f = 'report.txt'; open(f,'w')",
+                       "fs.writeFileSync('report.txt', '')", "cp draft.txt report.txt", "mv draft.txt report.txt",
+                       "Path('report.txt').write_text('v2')"] {
+            assert!(!sandbox_exec::needs_file_approval(&cfg, &profile, &root, mode, source, None), "{source}");
+            let external = source.replace("report.txt", "received/contract.txt");
+            assert!(sandbox_exec::needs_file_approval(&cfg, &profile, &root, mode, &external, None), "{source}");
+        }
+    }
     std::fs::write(work.join("clean.py"), "import os\nos.remove('report.txt')").unwrap();
-    for source in ["python3 clean.py", r#"file=report.txt; rm "$file""#, "rm report.txt", "rm alias.txt", "echo ok && rm report.txt", "mv report.txt a",
-        "echo hello > report.txt", "os.remove('report.txt')", "f = 'report.txt'; open(f,'w')",
-        "fs.writeFileSync('report.txt', '')", "os.rename('report.txt', 'x')"] {
+    for source in ["python3 clean.py", r#"file=report.txt; rm "$file""#, "rm report.txt", "rm alias.txt", "echo ok && rm report.txt", "mv report.txt a", "mv -t other report.txt",
+        "os.remove('report.txt')", "os.rename('report.txt', 'x')"] {
         let args = json!({"command":source});
         let err = sandbox_exec::exec_sandboxed_terminal(&cfg, &profile, args.as_object().unwrap(), None).await.unwrap_err();
         assert!(err.contains("refusé"), "{source}");
@@ -7052,6 +7087,17 @@ fn file_policy_skills_have_to_be_created_by_the_agent() {
         let args = json!({"name":name, "action":"delete"});
         assert_eq!(work_files::replacement(&cfg, &profile, "skill_manage", args.as_object().unwrap()).is_some(), protected, "{name}");
     }
+    let edit = json!({"name":"visible-browser", "action":"edit", "content":"updated"});
+    let request = || work_files::replacement(&cfg, &profile, "skill_manage", edit.as_object().unwrap());
+    assert!(request().is_none(), "a legacy skill has no author marker");
+    let library = crate::skill_library::root(&cfg);
+    std::fs::create_dir_all(&library).unwrap();
+    std::fs::write(library.join("library.json"), json!({"skills":{"visible-browser":{
+        "made_by":"other", "created":1, "holders":{"bip":{"version":1,"folder":"browser/visible-browser","hash":"h"}}
+    }}}).to_string()).unwrap();
+    let gate = json!({"pattern_key":"file_removal", "command":request().unwrap()});
+    let text = crate::approval_text::file_removal(&cfg, &agent, "Bip", "fr", gate.as_object().unwrap()).unwrap();
+    assert!(text.starts_with("Bip veut remplacer « visible-browser »"), "{text}");
 }
 
 #[tokio::test]

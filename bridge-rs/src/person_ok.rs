@@ -150,7 +150,7 @@ pub fn kind_of(item: &Dict) -> &'static str {
         Some("mail_trash") => "mail_trash",
         // an Outlook contact added or changed (outlook_contacts.rs)
         Some(CONTACTS_WRITE) => CONTACTS_WRITE,
-        // a file saved in the person's online documents (drives_write.rs): a new one, or a new version (critical)
+        // a file saved in the person's online documents (drives_write.rs): a new file or version whose format requires a card
         Some(crate::drives_write::KIND_CREATE) => crate::drives_write::KIND_CREATE,
         Some(crate::drives_write::KIND_REPLACE) => crate::drives_write::KIND_REPLACE,
         _ => CALENDAR_DELETE,
