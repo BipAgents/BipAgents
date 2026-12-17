@@ -8,7 +8,7 @@ const finalPayment = e => {
   if (button.matches('a[href]') && raw && !raw.startsWith('#') && /^https?:$/.test(button.protocol) &&
       button.href.split('#')[0] !== button.ownerDocument.URL.split('#')[0] && !button.hasAttribute('onclick')) return false;
   if (button.matches('[role=tab],[role=radio],[role=option]')) return false;
-  const final = /^(?:(?:commander|confirmer|reserver|valider) et payer|payer(?: maintenant| ma commande)?|pay(?: now)?|confirm and pay|place (?:your )?order|confirmer la reservation|jetzt (?:bezahlen|zahlungspflichtig bestellen)|zahlungspflichtig bestellen|pagar(?: ahora)?|paga ora|nu betalen)(?:\s*[:–-]?\s*[(]?(?:€|£|[$]|eur|usd|gbp)?\s*\d[\d .,]*\s*(?:€|£|[$]|eur|usd|gbp)?[)]?)?$/i;
+  const final = /^(?:(?:commander|confirmer|reserver|valider) et payer|payer(?: maintenant| ma commande)?|pay(?: now)?|(?:confirm|book) and pay|confirm (?:your )?(?:booking|reservation)|place (?:your )?order|confirmer la reservation|jetzt (?:bezahlen|zahlungspflichtig bestellen)|zahlungspflichtig bestellen|pagar(?: ahora)?|paga ora|nu betalen)(?:\s*[:–-]?\s*[(]?(?:€|£|[$]|eur|usd|gbp)?\s*\d[\d .,]*\s*(?:€|£|[$]|eur|usd|gbp)?[)]?)?$/i;
   // A product's buy-now shortcut can still lead to a cart. Only classify
   // this ambiguous wording on an actual form submission.
   const submit = button.form && (button.type === 'submit' || button.type === 'image');

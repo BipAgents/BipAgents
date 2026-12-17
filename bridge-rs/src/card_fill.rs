@@ -359,6 +359,8 @@ pub struct Cdp {
     ws: Box<Ws>,
     next: u64,
     events: VecDeque<Value>,
+    // A trusted click can destroy its context before mouseReleased returns.
+    click_receipt: Option<(String, i64, String)>,
     // Optional on the short-lived navigation connection only. Never retain headers, URLs or bodies.
     requests: Option<Box<Loading>>,
 
@@ -478,7 +480,7 @@ impl Cdp {
             .await
             .map_err(|_| FillError::Unreachable)?
             .map_err(|_| FillError::Unreachable)?;
-        Ok(Cdp { ws: Box::new(ws), next: 0, events: VecDeque::new(), requests: None, leave: false })
+        Ok(Cdp { ws: Box::new(ws), next: 0, events: VecDeque::new(), click_receipt: None, requests: None, leave: false })
     }
 
     /// An event read while waiting: a « leave this page? » answered when `leave`, everything else kept for `frames`.
@@ -516,6 +518,14 @@ impl Cdp {
                 }
             }
         }
+        if method == "Runtime.bindingCalled" && event["params"]["name"] == "__bipClickReceipt" {
+            let p = &event["params"];
+            if let (Some(session), Some(ctx), Some(token)) =
+                (event["sessionId"].as_str(), p["executionContextId"].as_i64(), p["payload"].as_str())
+            {
+                self.click_receipt = Some((session.to_owned(), ctx, token.to_owned()));
+            }
+        }
         if method.starts_with("Target.") {
             self.events.push_back(event);
         }
@@ -551,6 +561,10 @@ impl Cdp {
                 _ => continue,
             }
         }
+    }
+
+    pub(crate) fn take_click_receipt(&mut self, session: &str, ctx: i64, token: &str) -> bool {
+        self.click_receipt.take().is_some_and(|(s, c, t)| s == session && c == ctx && t == token)
     }
 
     /// Background Chrome queues pointer movement until the next paint, often five seconds away.
