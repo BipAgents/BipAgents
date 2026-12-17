@@ -17,6 +17,11 @@ _bipagents_install_main() {
 # Desktop accounts often inherit 0002. Keep any stricter mask, but never
 # create group-writable install files (including uv's parent directories).
 umask go-w
+# The local account switch must work without Internet, even when uv cannot refresh its cache.
+if [ "${1:-}" = home-link ]; then
+  installer="$(dirname "${BASH_SOURCE[0]:-$HOME/BipAgents/install.sh}")/installer"
+  exec env PYTHONPATH="$installer" "$installer/.venv/bin/python" -m bipinstall "$@"
+fi
 # Retired option. Return before fetching code, switching channels or setting up uv.
 if [ "${1:-}" = update ]; then
   for arg in "$@"; do

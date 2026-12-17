@@ -1,0 +1,288 @@
+//! A linked home only calls out. The one-time registration credential is exchanged for a
+//! bearer generated here. It never gives the bridge the phone's account session.
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::{extract::State, response::Response, routing::post, Router};
+use serde_json::{json, Value};
+
+use crate::app::AppState;
+use crate::auth::Caller;
+use crate::cloud_setup::{self, Challenges, Claim, CLAIM_CONTEXT, SETUP_CONTEXT};
+use crate::web::{self, ApiResult, HttpError, JsonObject};
+use crate::{device_keys, lan, py};
+
+static SYNC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static LIVE: LazyLock<Mutex<Option<(PathBuf, Instant)>>> = LazyLock::new(Default::default);
+
+/// Never accept yesterday's membership after a restart or an extended outage.
+pub fn fresh(path: &Path) -> bool {
+    LIVE.lock().unwrap().as_ref().is_some_and(|(file, at)| file == path && at.elapsed() < Duration::from_secs(150))
+}
+
+fn credential(state: &AppState) -> PathBuf {
+    PathBuf::from(state.config().data_dir()).join("home-link")
+}
+
+fn unavailable() -> HttpError {
+    HttpError::new(503, "account unavailable")
+}
+fn missing() -> HttpError {
+    HttpError::new(404, "not linked")
+}
+
+fn endpoint() -> String {
+    #[cfg(debug_assertions)]
+    if let Ok(port) = std::env::var("BIP_TEST_HOME_GUICHET_PORT").unwrap_or_default().parse::<u16>() {
+        return format!("http://127.0.0.1:{port}/v1/home/beat");
+    }
+    format!("{}/v1/home/beat", crate::templates::DEFAULT_GUICHET)
+}
+
+fn prune(state: &AppState, active: &[Value], replace: Option<&str>) -> anyhow::Result<()> {
+    let keys = device_keys::of(&state.config());
+    for (device, id) in keys.account_keys() {
+        if Some(device.as_str()) == replace || !active.iter().any(|d| d == &device) {
+            for gone in keys.remove(&id)? {
+                crate::data_export::device_removed(&state.config(), &gone);
+                crate::phone_exit::close_tunnels(Some(&gone));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_link(state: &AppState) -> ApiResult<Value> {
+    let data = std::fs::read(credential(state)).map_err(|_| missing())?;
+    let link: Value = serde_json::from_slice(&data).map_err(|_| missing())?;
+    // The configuration rename is the commit point. A crash before it must never enable polling.
+    if link["former"] == hex::encode(Sha256::digest(&state.config().bridge_key)) || !link["token"].is_string() {
+        return Err(missing());
+    }
+    Ok(link)
+}
+
+fn cut(state: &AppState) -> ApiResult<()> {
+    *LIVE.lock().unwrap() = None;
+    device_keys::of(&state.config()).detach_qr().map_err(anyhow::Error::from)?;
+    prune(state, &[], None)?;
+    std::fs::remove_file(credential(state)).map_err(anyhow::Error::from)?;
+    Ok(())
+}
+
+async fn send(bearer: &str, body: Value) -> ApiResult<Value> {
+    let reply = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| unavailable())?
+        .post(endpoint())
+        .bearer_auth(bearer)
+        .json(&body)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .map_err(|_| unavailable())?;
+    if !reply.status().is_success() {
+        return Err(HttpError::new(reply.status().as_u16(), "account pairing unavailable"));
+    }
+    reply.json().await.map_err(|_| unavailable())
+}
+
+async fn beat(state: &AppState, body: Value) -> ApiResult<Value> {
+    let link = read_link(state)?;
+    let out = match send(link["token"].as_str().ok_or_else(missing)?, body).await {
+        Err(e) if e.status == 401 => {
+            cut(state)?;
+            return Err(missing());
+        }
+        other => other?,
+    };
+    let active = out["active"].as_array().ok_or_else(unavailable)?;
+    prune(state, active, None)?;
+    *LIVE.lock().unwrap() = Some((device_keys::of(&state.config()).path, Instant::now()));
+    Ok(out)
+}
+
+pub async fn poll(state: AppState) {
+    loop {
+        if credential(&state).exists() {
+            let _guard = SYNC.lock().await;
+            let config = state.config();
+            let door = json!({"bridgeURL":config.public_url,"lan":lan::lan_info(&config)});
+            let _ = beat(&state, door).await;
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+}
+
+fn issue(state: &AppState, grant: &Value) -> ApiResult<Response> {
+    let device = grant["device"].as_str().ok_or_else(unavailable)?;
+    let name = grant["name"].as_str().ok_or_else(unavailable)?;
+    prune(state, grant["active"].as_array().ok_or_else(unavailable)?, Some(device))?;
+    let config = state.config();
+    let (_, key) = device_keys::of(&config).mint_for(name, None, Some(device), false)?;
+    Ok(web::ok(
+        json!({"bridgeURL":config.public_url,"bridgeKey":key,"fingerprint":lan::fingerprint(&config).unwrap_or_default(),"agents":[],"reopened":true}),
+    ))
+}
+
+async fn link(
+    State(state): State<AppState>,
+    caller: Caller,
+    headers: axum::http::HeaderMap,
+    JsonObject(body): JsonObject,
+) -> ApiResult<Response> {
+    let _guard = SYNC.lock().await;
+    let config = state.config();
+    if config.cloud
+        || config.setup_file.is_some()
+        || caller.device.is_some()
+        || !crate::auth::key_matches(&config.bridge_key, crate::auth::bearer_of(&headers).as_deref())
+    {
+        return Err(HttpError::new(403, "scan the install QR code"));
+    }
+    let path = credential(&state);
+    if path.exists() {
+        if read_link(&state).is_ok() {
+            return Err(HttpError::new(409, "already linked"));
+        }
+        // An interrupted registration that never changed the QR.
+        cut(&state)?;
+    }
+    let once = body.get("once").and_then(Value::as_str).filter(|v| v.len() == 43).ok_or_else(missing)?;
+    let keys = device_keys::of(&config);
+    if keys.listed(None).len() >= device_keys::MAX_DEVICES {
+        return Err(HttpError::new(409, "too many devices: remove one first"));
+    }
+    let source = Path::new(config.source_path.as_deref().ok_or_else(unavailable)?);
+    let probe = |file: &Path| -> std::io::Result<()> {
+        let temp = file.with_extension(format!("{}.probe", py::token_hex(8)));
+        std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&temp)?;
+        std::fs::remove_file(temp)
+    };
+    if !source.is_file() || (keys.path.exists() && !keys.path.is_file()) {
+        return Err(unavailable());
+    }
+    probe(source).and_then(|_| probe(&path)).map_err(anyhow::Error::from)?;
+    let token = py::token_urlsafe(32);
+    let input = json!({"token":token,"bridgeURL":config.public_url,"lan":lan::lan_info(&config)});
+    let grant = match send(once, input).await {
+        Ok(out) => out,
+        Err(e) => {
+            if e.status.is_server_error() {
+                forget(token);
+            }
+            return Err(e);
+        }
+    };
+    let mut created = None;
+    let mut commit = || -> ApiResult<String> {
+        let name = grant["name"].as_str().ok_or_else(unavailable)?;
+        let device = grant["device"].as_str().ok_or_else(unavailable)?;
+        let account = grant["account"].as_str().ok_or_else(unavailable)?;
+        let record =
+            json!({"token":token, "account":account, "former":hex::encode(Sha256::digest(&config.bridge_key))});
+        let (id, key) = keys.mint_for(name, None, Some(device), true)?;
+        created = Some(id);
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(anyhow::Error::from)?;
+        file.write_all(record.to_string().as_bytes()).and_then(|_| file.sync_all()).map_err(anyhow::Error::from)?;
+        // Last fallible operation. update_source atomically renames the new configuration.
+        cloud_setup::rotate_bridge_key(&state)?;
+        Ok(key)
+    };
+    let key = match commit() {
+        Ok(key) => key,
+        Err(e) => {
+            let _ = std::fs::remove_file(&path);
+            if let Some(id) = created {
+                let _ = keys.remove(&id);
+            }
+            forget(token);
+            return Err(e);
+        }
+    };
+    keys.retire_key(&config.bridge_key);
+    Ok(web::ok(json!({"bridgeKey":key})))
+}
+
+// Local removal never waits for the Internet. This bearer can only remove its own registration.
+fn forget(token: String) {
+    tokio::spawn(async move {
+        let _ = send(&token, json!({"unlink":true})).await;
+    });
+}
+
+async fn local(
+    State(state): State<AppState>,
+    caller: Caller,
+    headers: axum::http::HeaderMap,
+    method: axum::http::Method,
+) -> ApiResult<Response> {
+    let _guard = SYNC.lock().await;
+    let config = state.config();
+    let root = crate::auth::key_matches(&config.bridge_key, crate::auth::bearer_of(&headers).as_deref());
+    if config.cloud
+        || config.setup_file.is_some()
+        || !(root || caller.device.is_some_and(|id| device_keys::of(&config).is_local_qr(&id)))
+    {
+        return Err(HttpError::new(403, "scan the install QR code"));
+    }
+    if let Ok(link) = read_link(&state) {
+        if method != axum::http::Method::DELETE {
+            return Ok(web::ok(json!({"linked":true,"account":link["account"]})));
+        }
+        cut(&state)?;
+        forget(link["token"].as_str().ok_or_else(missing)?.into());
+    }
+    Ok(web::ok(json!({"linked":false})))
+}
+
+pub fn router() -> Router<AppState> {
+    Router::new().route("/device-keys/account", post(link).get(local).delete(local))
+}
+
+pub async fn setup(state: &AppState, challenges: &Challenges, nonce: &str) -> ApiResult<Response> {
+    if nonce.len() != 32 || !credential(state).exists() {
+        return Err(missing());
+    }
+    // Anonymous requests must never queue ahead of the scheduled poll.
+    static SETUP: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let _slot = SETUP.try_acquire().map_err(|_| HttpError::new(429, "pairing busy"))?;
+    let _guard = SYNC.lock().await;
+    let grant = beat(state, json!({"nonce":nonce})).await?;
+    let secret = grant["pair"].as_str().and_then(cloud_setup::decode_pair).ok_or_else(missing)?;
+    let challenge = format!("{nonce}{}", challenges.issue());
+    let fp = lan::fingerprint(&state.config()).unwrap_or_default();
+    Ok(web::ok(json!({"state":"ready","fingerprint":fp,"challenge":challenge,
+        "proof":cloud_setup::proof(&secret,&[SETUP_CONTEXT,nonce,&fp,&challenge])})))
+}
+
+pub async fn claim(state: &AppState, challenges: &Challenges, body: Claim) -> ApiResult<Response> {
+    let _guard = SYNC.lock().await;
+    if body.challenge.len() != 64
+        || !body.challenge.bytes().all(|b| b.is_ascii_hexdigit())
+        || !challenges.take(&body.challenge[32..])
+    {
+        return Err(missing());
+    }
+    let nonce = &body.challenge[..32];
+    let grant = beat(state, json!({"nonce":nonce})).await?;
+    let secret = grant["pair"].as_str().and_then(cloud_setup::decode_pair).ok_or_else(missing)?;
+    let expected = cloud_setup::proof(&secret, &[CLAIM_CONTEXT, &body.challenge, &body.request]);
+    if !crate::auth::constant_time_eq(expected.as_bytes(), body.mac.as_bytes())
+        || !serde_json::from_str::<Value>(&body.request).is_ok_and(|v| v["reopen"].is_object())
+    {
+        return Err(HttpError::new(401, "wrong pairing proof"));
+    }
+    let live = beat(state, json!({"nonce":nonce,"claimed":true})).await?;
+    issue(state, &live)
+}

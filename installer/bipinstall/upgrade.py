@@ -216,6 +216,8 @@ COMMAND_HELP = """BipAgents, in this account:
   bipagents conversations status
   bipagents conversations rollback [--hermes]
                              restore the previous timeline before any write (also the engine with --hermes)
+  bipagents home-link        show the linked account on this computer (masked)
+  bipagents home-link off    disconnect this computer from that account, even without Internet
   bipagents qr [ACCOUNT]     show the code to scan in the app again (ACCOUNT: another install, with sudo)
   bipagents voice            connect your own voice model (a TTS server on the network)
   bipagents hermes-auto-update on|off

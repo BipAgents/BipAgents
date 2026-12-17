@@ -156,6 +156,22 @@ impl DeviceKeys {
         found
     }
 
+    /// A valid account key while the bridge cannot confirm membership. The app should retry, not sign out.
+    pub fn waiting_for_account(&self, presented: Option<&str>) -> bool {
+        let Some(key) = presented.filter(|k| !k.is_empty()) else { return false };
+        if crate::home_link::fresh(&self.path) || !self.path.with_file_name("home-link").exists() {
+            return false;
+        }
+        let wanted = hash(key);
+        self.read().iter().any(|r| {
+            r.contains_key("account_device")
+                && !r.contains_key("local_qr")
+                && r.get("hash")
+                    .and_then(Value::as_str)
+                    .is_some_and(|h| crate::auth::constant_time_eq(h.as_bytes(), wanted.as_bytes()))
+        })
+    }
+
     /// The device whose key this is (its id), else None. Every key compared, in constant time.
     pub fn match_key(&self, presented: Option<&str>) -> Option<String> {
         let presented = presented.filter(|p| !p.is_empty())?;
@@ -169,6 +185,12 @@ impl DeviceKeys {
             }
         }
         let found = found?;
+        if found.contains_key("account_device")
+            && !found.contains_key("local_qr")
+            && !crate::home_link::fresh(&self.path)
+        {
+            return None;
+        }
         let now = (self.clock)();
         let seen = found.get("seen").and_then(Value::as_f64).unwrap_or(0.0);
         if now - seen > SEEN_EVERY {
@@ -188,10 +210,49 @@ impl DeviceKeys {
     /// bridge key), noted as its maker. Err (Python's `ValueError`): too many devices; [MakerGone]: the key that asks
     /// was removed meanwhile (what it would make would outlive it).
     pub fn mint(&self, name: &str, by: Option<&str>) -> anyhow::Result<(String, String)> {
+        self.mint_for(name, by, None, false)
+    }
+
+    pub(crate) fn is_local_qr(&self, id: &str) -> bool {
+        self.read().iter().any(|r| r.get("id").and_then(Value::as_str) == Some(id) && r.contains_key("local_qr"))
+    }
+
+    /// The scanning phone follows explicit device removals while linked, but remains local after unlink.
+    pub(crate) fn detach_qr(&self) -> std::io::Result<()> {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rows = self.read();
+        let mut changed = false;
+        for row in &mut rows {
+            if row.contains_key("local_qr") {
+                changed |= row.remove("account_device").is_some();
+            }
+        }
+        if changed {
+            self.write(&rows)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn account_keys(&self) -> Vec<(String, String)> {
+        self.read()
+            .into_iter()
+            .filter_map(|row| {
+                Some((row.get("account_device")?.as_str()?.to_owned(), row.get("id")?.as_str()?.to_owned()))
+            })
+            .collect()
+    }
+
+    pub(crate) fn mint_for(
+        &self,
+        name: &str,
+        by: Option<&str>,
+        account: Option<&str>,
+        local_qr: bool,
+    ) -> anyhow::Result<(String, String)> {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut rows = self.read();
         if let Some(by) = by {
-            if !rows.iter().any(|r| r.get("id") == Some(&json!(by))) {
+            if !rows.iter().any(|r| r.get("id") == Some(&json!(by)) && !r.contains_key("account_device")) {
                 return Err(MakerGone.into());
             }
         }
@@ -208,6 +269,12 @@ impl DeviceKeys {
         row.insert("seen".into(), Value::Null);
         if let Some(by) = by {
             row.insert("made_by".into(), json!(by));
+        }
+        if let Some(device) = account {
+            row.insert("account_device".into(), json!(device));
+        }
+        if local_qr {
+            row.insert("local_qr".into(), json!(true));
         }
         rows.push(row);
         self.write(&rows)?;
@@ -371,6 +438,40 @@ pub fn router() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_keys_need_a_recent_beat_and_cannot_create_independent_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = DeviceKeys::new(dir.path().join("device-keys.json"));
+        let (id, key) = keys.mint_for("Tablet", None, Some("dev-2"), false).unwrap();
+        let (_, other) = keys.mint("Tablet", None).unwrap();
+        assert_eq!(keys.account_keys(), vec![("dev-2".into(), id.clone())]);
+        assert!(keys.match_key(Some(&key)).is_none());
+        assert!(keys.match_key(Some(&other)).is_some());
+        assert!(keys.mint("copy", Some(&id)).is_err());
+        std::fs::write(dir.path().join("home-link"), "test").unwrap();
+        assert!(keys.waiting_for_account(Some(&key)));
+        assert!(!keys.waiting_for_account(Some(&other)));
+        keys.remove(&id).unwrap();
+        assert!(!keys.waiting_for_account(Some(&key)));
+        assert!(keys.was_retired(Some(&key)));
+    }
+
+    #[test]
+    fn only_the_scanning_phone_keeps_local_access_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = DeviceKeys::new(dir.path().join("device-keys.json"));
+        let (id, qr) = keys.mint_for("Phone", None, Some("first"), true).unwrap();
+        let (other, key) = keys.mint_for("Phone", None, Some("second"), false).unwrap();
+        std::fs::write(dir.path().join("home-link"), "test").unwrap();
+        assert_eq!(keys.match_key(Some(&qr)), Some(id.clone()));
+        assert!(keys.is_local_qr(&id) && !keys.is_local_qr(&other));
+        assert!(!keys.waiting_for_account(Some(&qr)) && keys.waiting_for_account(Some(&key)));
+        assert_eq!(keys.account_keys().len(), 2);
+        keys.detach_qr().unwrap();
+        assert_eq!(keys.account_keys(), vec![("second".into(), other)]);
+        assert_eq!(keys.match_key(Some(&qr)), Some(id));
+    }
 
     #[test]
     fn a_device_key_matches_and_is_seen() {

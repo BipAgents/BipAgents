@@ -596,6 +596,34 @@ share files, keys or agents. The voices' TTS server is shared (it receives text 
 
 ## 🌐 Network and devices
 
+**Linking a home computer is optional.** Without a link, a new device needs the computer's QR code.
+If you choose Yes, the computer trusts your account just like an offer place. Someone who can sign in to
+your account can add a device without your old phone. They still need a route to the computer over your
+local network or Tailscale. Knowing the email address alone is insufficient. Someone who reads your mail
+can use a sign-in code unless your account also requires an authenticator.
+
+**Kerfy’s server can let a device into a linked computer.** It knows the computer’s addresses, local
+certificate fingerprint and added devices. The bridge calls the guichet over outbound HTTPS. A place also
+checks signed orders. At home the bridge trusts HTTPS alone. Someone who impersonates the guichet with a
+valid certificate and can reach the bridge can gain access. Whoever controls your account can also remove
+your devices and unlink the computer remotely.
+
+**Without Internet**, the phone that scanned the QR code and chose Yes still works on the local network,
+even after a restart. Only devices added through the account are suspended after 150 seconds without
+confirmation, or immediately after a restart until the guichet answers. The bridge checks every minute.
+Removing a device, including the first phone, takes effect at the next successful check. An action in
+progress can finish. Removal cannot undo past actions.
+
+Linking renews the QR code. Other devices using the old code need to connect again. In Settings, a phone
+with a QR key can see the masked account and unlink locally even without access to the account. On the
+computer, use `bipagents home-link` to see the link and `bipagents home-link off` to cut it. This removes
+account keys and keeps local keys. If offline, the computer may still appear in the account. Remove that
+entry in Settings. It can no longer grant access.
+
+- If the guichet rejects the bridge token (401), for instance after a database restore, the link is removed. Scan the current QR code to link again.
+- If the bridge address stops being a plain HTTPS address without a path, checks fail and account keys are suspended.
+- Someone who steals the bridge token can change the address sent to new devices. Unlink locally and link again to replace that token.
+
 | | At home | On the offer |
 |---|---|---|
 | Where the bridge and Hermes listen | `127.0.0.1`, reached through `tailscale serve` from the person's own devices, with a real certificate; nothing published on the internet | each place's door, HTTPS on port 443 (an SNI router in front of the places' doors) |
