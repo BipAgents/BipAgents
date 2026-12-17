@@ -21,6 +21,7 @@ name = "bip-browser-mcp"
 path = "src/bin/bip-browser-mcp.rs"
 
 [dependencies]
+ed25519-dalek = { version = "2", features = ["rand_core"] }
 anyhow = "1"
 arc-swap = "1"
 async-stream = "0.3"
@@ -123,7 +124,6 @@ calamine = { version = "0.39", default-features = false }
 # Synthetic site-memory group trials. No contribution transport in the shipping bridge.
 x25519-dalek = { version = "2", features = ["reusable_secrets"] }
 chacha20 = { version = "0.9", features = ["zeroize"] }
-ed25519-dalek = { version = "2", features = ["rand_core"] }
 rsa = { version = "0.9", features = ["pem"] }
 # tests/notifications_sealed.rs opens the sealed notifications as the phones do (the bridge only seals, with ring)
 p256 = { version = "0.13", default-features = false, features = ["ecdh", "std"] }
