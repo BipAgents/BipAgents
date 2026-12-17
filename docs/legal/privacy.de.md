@@ -2,7 +2,7 @@
 
 # Datenschutzerklärung von BipAgents
 
-> Zuletzt aktualisiert: 29. November 2026.
+> Zuletzt aktualisiert: 17. Dezember 2026.
 
 ## Kurz gesagt
 
@@ -11,11 +11,11 @@
   einem Konto auf einer Maschine, die Kerfy Studio bei einem Hosting-Partner mietet. Deine Unterhaltungen, deine Dateien,
   deine Stimme und das Gedächtnis deiner Agenten bleiben auf diesem Server und beim KI-Modellanbieter, der ihnen
   antwortet. **Kerfy Studio, der Herausgeber der App, liest sie nicht.**
-- Keine Werbung, kein Tracking über Apps oder Websites hinweg. Wir zählen nur, woher unsere Abonnenten kommen, pro
-  Kampagne und pro Woche (Abschnitt 5.11), und, mit dem Alles-inklusive-Angebot, einige Messwerte der ersten Tage
-  eines Servers, ohne jeden Inhalt (Abschnitt 5.12). Unter Android senden die in die App eingebauten Google-Dienste (Karten,
-  Dokumentenscanner) Google ihre eigenen technischen Daten (Abschnitt 7). Kein Konto mit deinem eigenen Server; ein
-  Konto für das Alles-inklusive-Angebot.
+- Keine Werbung, kein Tracking über Apps oder Websites hinweg. Wir zählen, woher unsere Abonnenten kommen, pro
+  Kampagne und pro Woche (Abschnitt 5.11). Beim Alles-inklusive-Angebot erfassen wir auch, wie die ersten Tage eines
+  Servers verlaufen und welche Funktionen jede Woche genutzt werden, ohne jeden Inhalt (Abschnitte 5.12 und 5.13).
+  Unter Android senden die in die App eingebauten Google-Dienste (Karten, Dokumentenscanner) Google ihre eigenen
+  technischen Daten (Abschnitt 7). Kein Konto mit deinem eigenen Server; ein Konto für das Alles-inklusive-Angebot.
 - Mit deinem eigenen Server kann Kerfy Studio nur fünf Dinge erhalten:
   1. was nötig ist, um deine **Benachrichtigungen** über sein Relay zuzustellen: ein versiegeltes Gerätetoken, nie
      den Text deiner Nachrichten im Klartext;
@@ -122,7 +122,7 @@ Seiten, Audios und Routinen, die er erstellt, erscheinen in dieser Unterhaltung.
 - **Wer entscheidet.** Die Person, die den Agenten erstellt, wählt seine Mitglieder und seine Werkzeuge und kann ein
   Mitglied entfernen. Auf ihrem eigenen Server ist sie den anderen Mitgliedern gegenüber dafür verantwortlich.
 - **Während der Beta** zählt, was die Mitglieder dem Agenten schreiben, als Nutzung des Servers, der ihn hostet. Wird
-  dieser Server trotzdem freigegeben (Abschnitt 5.14), endet die gemeinsame Unterhaltung, die bei der Person liegt, die
+  dieser Server trotzdem freigegeben (Abschnitt 5.15), endet die gemeinsame Unterhaltung, die bei der Person liegt, die
   den Agenten erstellt hat, für alle Mitglieder, bis sie ihren Server zurückholt; dasselbe gilt für das Teilen ihrer
   Agenten zum Lesen.
 
@@ -521,7 +521,7 @@ Foto, nie die Schlüssel zu deinem Server.
 **Zwecke.** Dich anmelden, dein Abo und deine Server verbinden, deine Geräte freigeben, dein Konto wiederherstellen, dir
 Anmeldecodes, Sicherheitshinweise (neues Gerät, laufende Wiederherstellung), die Bestätigung deines Kaufs, die
 Eingangsbestätigung eines Widerrufs, die Hinweise zur Löschung, den Hinweis am 5. Tag für einen Beta-Server, dem
-niemand schreibt (Abschnitt 5.14), und den Hinweis zum Ende der Beta schicken, die Einladungen verwalten. Keine
+niemand schreibt (Abschnitt 5.15), und den Hinweis zum Ende der Beta schicken, die Einladungen verwalten. Keine
 Werbe-E-Mails: Eine kommerzielle Nachricht würde nur verschickt, wenn du dein Einverständnis angekreuzt hast.
 **Rechtsgrundlage.** Erfüllung des Vertrags (Art. 6 Abs. 1 lit. b DSGVO).
 **Dauer.** Solange dein Konto besteht. Wenn du seine Löschung beantragst, wird es **30 Tage** danach gelöscht (deine
@@ -845,7 +845,26 @@ Abs. 1 lit. f DSGVO).
 in die Summen des Tages eingerechnet, in denen niemand vorkommt, 2 Jahre aufbewahrt. Sofort gelöscht, wenn der Server
 neu installiert, entfernt oder jemand anderem gegeben wird.
 
-### 5.13 Einen Beta-Code auf der Website anfordern
+### 5.13 Welche Funktionen jede Woche genutzt werden
+
+Einmal pro Woche schickt dein Server dem Guichet zusammen mit den Daten der technischen Überwachung (Abschnitt 5.6)
+zehn Antworten, jeweils **Ja oder Nein**. Hast du das Notizbuch geöffnet oder etwas hineingeschrieben? Hast du einen
+Familienagenten, einen geteilten Agenten oder eine geteilte Unterhaltung genutzt? Hat dir die App einen Vorschlag
+gezeigt? Hast du einen angenommen? Ist eine Routine gelaufen? Hat ein Agent seinen Browser benutzt? Hast du eine
+Zahlung mit dem Tresor freigegeben? Hast du eine Sprachnachricht geschickt oder einen Live-Anruf gestartet? Hast du
+eine Datei geschickt oder erhalten? Hast du eine Seite geöffnet, die ein Agent erstellt hat?
+
+Diese Antworten werden **ohne jeden Inhalt** verschickt. Weder Namen noch Texte, Websites, Beträge oder die Zahl
+der Nachrichten werden mitgeschickt. Das gilt nur für die Server des Angebots (Beta-Code, kostenlose Woche,
+bezahltes Abo). Mit deinem eigenen Server verlässt nichts davon den Server.
+
+**Rechtsgrundlage.** Berechtigtes Interesse von Kerfy Studio daran, zu wissen, welche Funktionen genutzt werden
+(Art. 6 Abs. 1 lit. f DSGVO).
+**Dauer.** Der Guichet bewahrt die Antworten **pro Server** bis zur wöchentlichen Auszählung auf (höchstens 8 Tage).
+Er löscht sie sofort, wenn der Server neu installiert, entfernt oder jemand anderem gegeben wird. Nach der Auszählung
+bewahrt er 13 Wochen lang nur die Wochensummen auf, in denen niemand vorkommt.
+
+### 5.14 Einen Beta-Code auf der Website anfordern
 
 Auf bipagents.com fragt dich „Einen Code holen“ nach deiner E-Mail-Adresse und lässt deinen Browser eine kleine
 Rechenaufgabe gegen Roboter lösen (ALTCHA, bereitgestellt und geprüft von Kerfy Studio, das nichts auf deinem Gerät
@@ -860,7 +879,7 @@ Grenze pro Netz und die Rechenaufgabe gegen Roboter: berechtigtes Interesse von 
 Plätze der Beta fair zu verteilen (Art. 6 Abs. 1 lit. f). **Dauer.** Der Fingerabdruck der Adresse bis zum Ende der Beta, spätestens bis
 zum 31. Dezember 2026. Wenn du danach ein Konto erstellst, gilt für dein Konto Abschnitt 5.2.
 
-### 5.14 Ungenutzte Beta-Server
+### 5.15 Ungenutzte Beta-Server
 
 Für die 7-Tage-Regel (Beta-Bedingungen) schickt dein Server dem Guichet nur die Uhrzeit, zu der jemand deinen Agenten
 zuletzt geschrieben hat, nie den Inhalt: eine Nachricht, eine Sprachnachricht, ein Foto oder eine Datei, die einem
@@ -887,8 +906,9 @@ Servers.
 ## 6. Was Kerfy Studio nicht tut
 
 - Keine Werbung, keine Werbe-ID, kein Tracking über Apps oder Websites hinweg. Kein Statistik-Tool in der App: nur die
-  Zählung unserer Kampagnen (Abschnitt 5.11) und, mit dem Angebot, die Messwerte der ersten Tage eines Servers
-  (Abschnitt 5.12). Kein Konto, außer für das Alles-inklusive-Angebot.
+  Zählung unserer Kampagnen (Abschnitt 5.11) und, mit dem Angebot, die Messwerte der ersten Tage eines Servers und
+  Angaben dazu, welche Funktionen jede Woche genutzt werden (Abschnitte 5.12 und 5.13). Kein Konto, außer für das
+  Alles-inklusive-Angebot.
 - Kein Verkauf und keine Vermietung von Daten.
 - Kein Training von KI-Modellen mit deinen Daten durch Kerfy Studio.
 - Kein Zugriff auf deinen eigenen Server, auf den Inhalt deines Servers beim Angebot, auf deine Unterhaltungen oder deine Dateien.
@@ -1080,6 +1100,7 @@ des Guichets und des Relays: OVHcloud, in Frankreich. Hoster der Sicherungen: Sc
 | Tägliches Abbild von OVHcloud | Ein Punkt pro Tag, innerhalb von etwa einem Tag nach der Neuinstallation des Servers ersetzt |
 | Technische Daten der Maschinen | Die letzten Werte; Arbeitsspeicher jedes Servers, Stunde für Stunde: 7 Tage |
 | Messwerte der ersten Tage eines Servers (Abschnitt 5.12) | Pro Server höchstens 11 Tage, danach bis zu 30 Tage in den verschlüsselten Kopien der Datenbank; Summen pro Tag, ohne Personen: 2 Jahre |
+| Wöchentlich genutzte Funktionen (Abschnitt 5.13) | Pro Server bis zur Auszählung (höchstens 8 Tage), danach 13 Wochen lang nur die Wochensummen ohne Angaben zu Personen |
 | Ereignisprotokoll des Guichet (darunter „Beta-Code eingelöst“, mit deinem Konto) | 12 Monate |
 | Metadaten bei EUrouter | Bis zu 12 Monate, laut EUrouter |
 | E-Mails deiner Agenten (Alles-inklusive-Angebot) | 90 Tage pro E-Mail (kann verkürzt werden); das ganze Postfach auf einmal, wenn du die Adresse oder den Agenten entfernst, wenn der Server gelöscht wird oder wenn das Konto gelöscht wird |
@@ -1115,7 +1136,7 @@ Recht).
 **Widerspruchsrecht.** Du kannst jederzeit aus Gründen, die sich aus deiner besonderen Situation ergeben, den
 Verarbeitungen widersprechen, die auf unserem berechtigten Interesse beruhen (Begrenzung von Missbrauch, E-Mails,
 Meldungen, Absturzberichte, Begrenzung der kostenlosen Wochen, Messung unserer Kampagnen, Messwerte der ersten Tage
-eines Servers).
+eines Servers und Angaben dazu, welche Funktionen jede Woche genutzt werden).
 
 **Deine Einwilligung widerrufen.** Für Gesundheit, Kalender, Kontakte, Erinnerungen, den Standort der Erinnerungen an
 Orten und den Dokumentenscanner unter Android widerrufst du deine Einwilligung jederzeit, so einfach, wie du sie

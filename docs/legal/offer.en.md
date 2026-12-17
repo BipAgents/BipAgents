@@ -2,7 +2,7 @@ English · [Français](offer.fr.md) · [Deutsch](offer.de.md) · [Español](offe
 
 # Terms of sale of the all-included offer
 
-> Last updated: 1 December 2026.
+> Last updated: 17 December 2026.
 
 ## 1. Purpose
 
@@ -284,6 +284,7 @@ policy](privacy.en.md), section 5.10).
   software runs and whether it is in the middle of a task, its version, the time of its latest backup, your time zone)
   and, in a server's first days, a few usage measures ([privacy policy](privacy.en.md), sections 5.6 and 5.12), never
   any content.
+  Your server also reports which features were used each week (section 5.13 of the same policy).
 - Keep a copy of what matters to you: the "Download my data" button, in the app's Settings, gives you at any time an
   archive of your data (conversations, Notebook, files, your agents' memory), without secrets such as passwords and
   access keys. It is available from version 1.1.1 of the app; before that, the app already lets you export your

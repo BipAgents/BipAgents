@@ -2,7 +2,7 @@
 
 # Política de privacidad de BipAgents
 
-> Última actualización: 29 de noviembre de 2026.
+> Última actualización: 17 de diciembre de 2026.
 
 ## En resumen
 
@@ -11,11 +11,11 @@
   Studio alquila a un proveedor de alojamiento socio. Tus conversaciones, tus archivos, tu voz y la memoria de tus
   agentes se quedan en ese servidor y en el proveedor de modelos de IA que les responde. **Kerfy Studio, el editor de
   la app, no los lee.**
-- Sin publicidad, sin rastreo entre apps o sitios. Solo contamos de dónde vienen nuestros suscriptores, por campaña y
-  por semana (sección 5.11), y, con la oferta todo incluido, algunas mediciones de los primeros días de un servidor, sin
-  ningún contenido (sección 5.12). En Android, los servicios de Google integrados en la app (mapas, escáner de documentos)
-  envían a Google sus propios datos técnicos (sección 7). Sin cuenta con tu propio servidor; una cuenta para la oferta
-  todo incluido.
+- Sin publicidad, sin rastreo entre apps o sitios. Contamos de dónde vienen nuestros suscriptores, por campaña y por
+  semana (sección 5.11). Con la oferta todo incluido, también medimos cómo van los primeros días de un servidor y qué
+  funciones se usan cada semana, sin ningún contenido (secciones 5.12 y 5.13). En Android, los servicios de Google
+  integrados en la app (mapas, escáner de documentos) envían a Google sus propios datos técnicos (sección 7). Sin
+  cuenta con tu propio servidor; una cuenta para la oferta todo incluido.
 - Con tu propio servidor, Kerfy Studio solo puede recibir cinco cosas:
   1. lo necesario para entregar tus **notificaciones** a través de su relé: un token de dispositivo sellado, nunca el
      texto de tus mensajes en claro;
@@ -116,7 +116,7 @@ rutinas que hace llegan a esa conversación.
 - **Quién decide.** La persona que crea el agente elige sus miembros y sus herramientas, y puede retirar a un miembro.
   En su propio servidor, es responsable frente a los demás miembros.
 - **Durante la beta**, lo que los miembros escriben al agente cuenta como uso del servidor que lo aloja. Si ese servidor se
-  libera de todos modos (sección 5.14), la conversación común, guardada en casa de la persona que creó el agente, se
+  libera de todos modos (sección 5.15), la conversación común, guardada en casa de la persona que creó el agente, se
   detiene para todos los miembros hasta que recupere su servidor; lo mismo vale para los usos compartidos en lectura de
   sus agentes.
 
@@ -483,7 +483,7 @@ la has solicitado. Ni tu foto, nunca las claves de tu servidor.
 **Finalidades.** Iniciar tu sesión, vincular tu suscripción y tus servidores, aprobar tus dispositivos, recuperar tu
 cuenta, enviarte los códigos de inicio de sesión, los avisos de seguridad (dispositivo nuevo, recuperación en curso),
 la confirmación de tu compra, el acuse de recibo de un desistimiento, los avisos de eliminación, el aviso del 5.º día
-de un servidor beta al que nadie escribe (sección 5.14) y el aviso de fin de la beta, gestionar las invitaciones. Ningún correo publicitario: un mensaje comercial solo se enviaría si das tu acuerdo marcando una casilla.
+de un servidor beta al que nadie escribe (sección 5.15) y el aviso de fin de la beta, gestionar las invitaciones. Ningún correo publicitario: un mensaje comercial solo se enviaría si das tu acuerdo marcando una casilla.
 **Base jurídica.** Ejecución del contrato (artículo 6.1.b del RGPD).
 **Plazo.** Mientras exista tu cuenta. Cuando la eliminas, se borra **30 días** después de tu solicitud (tus servidores se
 detienen desde la solicitud, y puedes cambiar de opinión hasta entonces), con sus servidores y sus copias de seguridad,
@@ -786,7 +786,25 @@ sin las horas: solo si escribiste al día siguiente y una semana después. Esto 
 solo sumadas a los totales del día, en los que no aparece nadie, guardados 2 años. Borradas en el acto cuando el servidor
 se reinstala, se retira o se da a otra persona.
 
-### 5.13 Pedir un código beta en el sitio
+### 5.13 Las funciones que se usan cada semana
+
+Una vez por semana, tu servidor envía al guichet diez respuestas, **sí o no**, junto con los datos de la supervisión
+técnica (sección 5.6). ¿Has abierto el Cuaderno o escrito en él? ¿Has usado un agente de la familia, un agente
+compartido o una conversación compartida? ¿Te ha mostrado la app una propuesta? ¿Has aceptado alguna? ¿Se ha
+ejecutado alguna rutina? ¿Ha usado un agente su navegador? ¿Has aprobado un pago con la caja fuerte? ¿Has enviado
+una nota de voz o iniciado una llamada Live? ¿Has enviado o recibido un archivo? ¿Has abierto una página creada por
+un agente?
+
+Estas respuestas se envían **sin ningún contenido**. Ni nombres, ni textos, ni sitios web, ni importes, ni número
+de mensajes. Esto solo se aplica a los servidores de la oferta (código beta, semana gratis, suscripción de pago).
+Con tu propio servidor, nada de esto sale.
+
+**Base jurídica.** Interés legítimo de Kerfy Studio en saber qué funciones se usan (artículo 6.1.f del RGPD).
+**Plazo.** El guichet guarda las respuestas **por servidor** hasta el recuento semanal (8 días como máximo). Las borra
+en el acto si el servidor se reinstala, se retira o se da a otra persona. Tras el recuento, solo guarda los totales
+de la semana, en los que no aparece nadie, durante 13 semanas.
+
+### 5.14 Pedir un código beta en el sitio
 
 En bipagents.com, «Obtener un código» te pide tu dirección de correo y hace que tu navegador haga un pequeño cálculo
 contra los robots (ALTCHA, servido y verificado por Kerfy Studio, que no deja nada en tu dispositivo: ni cookie, ni
@@ -800,7 +818,7 @@ red y el cálculo contra los robots: interés legítimo de Kerfy Studio en preve
 plazas de la beta (artículo 6.1.f). **Plazo.** La huella de la dirección, hasta el final de la beta, como muy tarde el 31 de diciembre de
 2026. Si después creas una cuenta, la sección 5.2 se aplica a tu cuenta.
 
-### 5.14 Los servidores beta sin usar
+### 5.15 Los servidores beta sin usar
 
 Para la regla de los 7 días (condiciones de la beta), tu servidor solo envía al guichet la hora de la última vez que
 alguien escribió a tus agentes, nunca su contenido: un mensaje, una nota de voz, una foto o un archivo enviado a un
@@ -827,7 +845,8 @@ cada vez que alguien escribe y se borra con el servidor; la copia cifrada: 30 d�
 
 - Sin publicidad, sin identificador publicitario, sin rastreo entre apps o sitios. Ninguna herramienta de estadísticas
   en la app: solo el recuento de nuestras campañas (sección 5.11) y, con la oferta, las mediciones de los primeros
-  días de un servidor (sección 5.12). Sin cuenta, salvo para la oferta todo incluido.
+  días de un servidor y de las funciones que se usan cada semana (secciones 5.12 y 5.13). Sin cuenta, salvo para la
+  oferta todo incluido.
 - Sin venta ni alquiler de datos.
 - Sin entrenamiento de modelos de IA con tus datos por parte de Kerfy Studio.
 - Sin acceso a tu propio servidor, al contenido de tu servidor de la oferta, a tus conversaciones ni a tus archivos.
@@ -1015,6 +1034,7 @@ Scaleway, en Francia, sin transferencia fuera de la Unión. Puedes pedirnos una 
 | Imagen diaria de OVHcloud | Un punto por día, sustituido en un día aproximadamente después de reinstalar el servidor |
 | Datos técnicos de las máquinas | Los últimos valores; memoria de cada servidor, hora a hora: 7 días |
 | Mediciones de los primeros días de un servidor (sección 5.12) | Por servidor, 11 días como máximo, luego hasta 30 días en las copias cifradas de la base; totales por día, sin nadie: 2 años |
+| Funciones que se usan cada semana (sección 5.13) | Por servidor, hasta el recuento (8 días como máximo), luego solo los totales de la semana, en los que no aparece nadie, durante 13 semanas |
 | Registro de eventos del guichet (incluido «código beta usado», con tu cuenta) | 12 meses |
 | Metadatos en EUrouter | Hasta 12 meses, según EUrouter |
 | Correos de tus agentes (oferta todo incluido) | 90 días por correo (puede acortarse); el buzón entero de una vez cuando quitas la dirección o el agente, cuando se borra el servidor o cuando se borra la cuenta |
@@ -1047,7 +1067,8 @@ portabilidad, y dar instrucciones sobre el destino de tus datos después de tu f
 
 **Derecho de oposición.** Puedes oponerte en cualquier momento, por motivos relacionados con tu situación particular,
 a los tratamientos basados en nuestro interés legítimo (limitación de abusos, correos, denuncias, informes de
-fallos, límite de las semanas gratis, medición de nuestras campañas, mediciones de los primeros días de un servidor).
+fallos, límite de las semanas gratis, medición de nuestras campañas, mediciones de los primeros días de un servidor
+y de las funciones que se usan cada semana).
 
 **Retirar tu consentimiento.** Para Salud, Calendario, Contactos, Recordatorios, la ubicación de los recordatorios por
 lugar y el escáner de documentos de Android, retiras tu consentimiento cuando quieras, tan fácilmente como lo diste:
