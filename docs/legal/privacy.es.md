@@ -2,7 +2,7 @@
 
 # Política de privacidad de BipAgents
 
-> Última actualización: 17 de diciembre de 2026.
+> Última actualización: 18 de diciembre de 2026.
 
 ## En resumen
 
@@ -380,8 +380,8 @@ hablan directamente.
   más abajo); si no, no podemos responderte. No se envía nada hasta que pulsas «Enviar». El relé ve de paso la
   dirección IP de tu teléfono y solo la usa para limitar abusos (sección 4.1).
 - **Denunciar este mensaje** (mantener pulsado el mensaje de otra persona, en un agente de la familia o un agente
-  compartido, sección 2 bis) envía la denuncia desde la app, a través del relé de Kerfy Studio, y después por correo
-  solo a Kerfy Studio, a través de su proveedor de correo (Proton AG, Suiza); Proton guarda el mensaje enviado hasta que lo borramos de la bandeja de salida. Contiene el motivo, tus
+  compartido, sección 2 bis) envía la denuncia a través del relé de Kerfy Studio. El guichet la envía por correo
+  solo a Kerfy Studio a través de Scaleway TEM (Francia, sección 5.9). Contiene el motivo, tus
   precisiones opcionales, **el texto del mensaje, el nombre de pila que se muestra de su autor y el nombre del agente**.
   Ni tu nombre; tu dirección de correo solo si rellenas el mismo campo opcional o si la envías por correo (más
   abajo). Al autor no se le avisa de tu denuncia. Kerfy Studio no lee la conversación y no puede borrar ese mensaje.
@@ -406,7 +406,7 @@ Denuncia de una respuesta: 1 año después de su tramitación. Denuncia de un me
 incluido el correo recibido en Proton, se borra en cuanto se tramita, y como muy tarde 6 meses después de recibirlo;
 después solo se guarda una ficha sin el mensaje (fecha, motivo, decisión y sus motivos) durante 1 año después de la
 tramitación, más tiempo si un litigio o una autoridad lo exige.
-**Destinatarios.** Kerfy Studio y sus encargados del tratamiento: su proveedor de correo (Proton AG, Suiza) y el proveedor de alojamiento del relé y del guichet, por los que pasan las denuncias y los mensajes enviados desde la app.
+**Destinatarios.** Kerfy Studio y sus encargados del tratamiento: Scaleway TEM (Francia) para el envío, Proton AG (Suiza) para la recepción y el proveedor de alojamiento del relé y del guichet, por los que pasan las denuncias y los mensajes enviados desde la app.
 
 ### 4.3 Los informes de fallos
 
@@ -524,11 +524,11 @@ guarda también la dirección de correo escrita, en claro, y una huella de la di
 **Tu contrato.** La fecha de inicio, la del correo de confirmación y, si desistes del contrato, la fecha y la hora de
 tu desistimiento.
 
-**Crédito de IA usado.** El importe que la clave de IA de cada servidor ha gastado en el mes, consultado en el enrutador
-de IA una vez por minuto como máximo, y el crédito traspasado: un importe, nunca tus mensajes.
+**Crédito de IA usado.** El importe que la clave de IA de cada servidor ha gastado en la semana, consultado en el
+enrutador de IA una vez por minuto como máximo: un importe, nunca tus mensajes.
 
 **En un plan Duo o Familia**, el crédito de IA es compartido: la persona que paga ve en su app el importe que cada
-servidor ha usado en el mes (y su estimación en mensajes) y el límite mensual que le haya dado. Una persona invitada ve
+servidor ha usado esta semana (y su estimación en mensajes) y el límite semanal que le haya dado. Una persona invitada ve
 lo que queda para todos, lo que ha usado y su límite, nunca lo que han usado los demás. Estos importes no dicen nada
 del contenido: **nadie ve lo que escribe cada uno ni lo que hacen sus agentes**. Finalidad: permitir a la persona que
 paga seguir el crédito de la familia y fijar límites, y a cada persona saber lo que le queda; base jurídica: la
@@ -620,9 +620,7 @@ almacenamiento de objetos en París, región fr-par) sin poder leerlas: las de l
 21 días, nada más antiguo. Se borran con tu servidor. Lo que un servidor borra de sus copias, el guichet lo aparta primero 5 días (contra un borrado malintencionado) y
 luego se borra; en Scaleway, una versión sustituida o borrada de un archivo se guarda 1 día y luego se borra. Así, lo que borras o pides a un agente que olvide ha salido de las copias de seguridad, todas sus copias incluidas, **en 30 días**. Los datos se quedan en la Unión Europea.
 
-**Las copias de seguridad del guichet.** El guichet (tu cuenta, tu suscripción, los datos técnicos de los servidores)
-también se guarda en Scaleway, en copias que Kerfy Studio cifra antes de enviarlas; las versiones antiguas se borran
-a los 30 días.
+**Las copias de seguridad del guichet.** El guichet (tu cuenta, tu suscripción, los datos técnicos de los servidores) también se guarda en Scaleway, en copias que Kerfy Studio cifra antes de enviarlas. Las copias habituales se borran a los 30 días. Para restaurar la base de datos en cualquier momento de los últimos 32 días, Kerfy Studio conserva también la última copia completa anterior a ese período y los registros de cambios posteriores, todo cifrado. Por eso, esa copia puede tener más de 32 días.
 
 **La imagen diaria de OVHcloud.** En sus máquinas, OVHcloud hace además una imagen diaria de la máquina entera, que
 guarda en sus instalaciones: un punto de restauración por día, no cifrado por Kerfy Studio. Cuando un servidor se
@@ -637,7 +635,8 @@ responde, si su Hermes Agent funciona o duerme, su versión de BipAgents, la hor
 correcta, la memoria que usa, si hay una tarea en curso, el número de sus agentes que tienen su propio espacio y tu
 zona horaria (la hora de su última solicitud de la app y de su próxima rutina también se envían, pero el guichet no
 las guarda). **Nunca contenido.** Estos datos sirven para detectar una avería, trasladar los servidores (durante tu noche,
-nunca en plena tarea), hacer las actualizaciones por oleadas y avisar a Kerfy Studio.
+nunca en plena tarea), recargar tu crédito de IA el lunes a las 4:00 a tu hora, hacer las actualizaciones por oleadas
+y avisar a Kerfy Studio.
 
 Cuando la máquina de tu servidor se avería, se traslada o vuelve, tus teléfonos reciben un aviso a través del relé de
 notificaciones, con un texto genérico: para ello, el guichet guarda los tokens sellados de tus teléfonos vinculados a
@@ -714,7 +713,8 @@ no borra nada en él y Kerfy Studio no guarda nada de él.
 | Scaleway SAS (París, Francia) | Almacenamiento de objetos de las copias de seguridad (región fr-par, París) | Copias de seguridad cifradas de los servidores, ilegibles para él y para Kerfy Studio; copias cifradas de la base de datos del guichet; una versión sustituida o borrada se guarda 1 día | Unión Europea (Francia) |
 | Scaleway SAS (París, Francia) | Servicio de claves de la caja fuerte (keys.bipagents.com): guarda una mitad de la clave de la caja fuerte de cada servidor cuya caja fuerte está sellada; la otra mitad se queda en el servidor, y ninguna de las dos abre la caja fuerte por sí sola | Para cada servidor sellado: su mitad de la clave, una huella de su token, la dirección IP de su máquina y el registro de sus solicitudes (hora, dirección, resultado), guardado 90 días; el nombre de un servidor borrado y la huella de su token se quedan, para rechazar cualquier nueva solicitud | Unión Europea (Países Bajos) |
 | OVHcloud (OVH SAS, Roubaix, Francia) | Aloja el guichet y el relé, en un VPS en Francia | Cuenta, suscripción, datos técnicos; tokens sellados y los registros del relé (secciones 4.1 y 5.6) | Francia |
-| Proton AG (Ginebra, Suiza) | Envía, desde una dirección bipagents.com, los códigos, los avisos de seguridad, las invitaciones, la confirmación de compra, el acuse de desistimiento, los avisos de eliminación, el aviso del 5.º día de un servidor beta sin usar y el aviso de fin de la beta; también aloja el buzón de soporte (sección 4.2) | Dirección de correo, contenido de esos correos; Proton guarda el mensaje enviado hasta que lo borramos de la bandeja de salida | Suiza (decisión de adecuación, sección 11) |
+| Scaleway SAS (TEM, Francia) | Correos del guichet con códigos, invitaciones, confirmaciones, avisos, soporte y alertas | El contenido se borra al entregarse o rechazarse definitivamente, tras 36 horas de intentos fallidos, a las 72 horas para el correo no deseado o a los 15 días para dominios bloqueados. Las copias cifradas duran 7 días. Direcciones, asunto, IP de envío, fechas, resultados y registros se guardan mientras el dominio de envío esté activo. | Francia |
+| Proton AG (Ginebra, Suiza) | Buzones de contacto y soporte | Direcciones, mensajes recibidos y respuestas | Suiza (sección 11) |
 | Stripe Payments Europe, Ltd. (Dublín, Irlanda) | Pago de las compras en el sitio bipagents.com, cálculo de impuestos, controles contra el fraude, facturas | Dirección de correo, dirección o país de facturación, datos de tarjeta, dirección IP | Unión Europea; posiblemente fuera de la Unión (sección 11) |
 
 Están vinculados a Kerfy Studio por un contrato conforme al artículo 28 del RGPD; Stripe actúa además como responsable
@@ -809,14 +809,12 @@ de la semana, en los que no aparece nadie, durante 13 semanas.
 En bipagents.com, «Obtener un código» te pide tu dirección de correo y hace que tu navegador haga un pequeño cálculo
 contra los robots (ALTCHA, servido y verificado por Kerfy Studio, que no deja nada en tu dispositivo: ni cookie, ni
 almacenamiento). Cada dirección recibe un solo código, las direcciones desechables se rechazan, y el número de códigos
-está limitado por día y por red. Tu dirección se lee un instante, solo para enviarte tu código a través de Proton AG
-(Suiza, sección 11), desde una dirección bipagents.com. No la guardamos, y Proton guarda el mensaje enviado hasta que lo borramos de la bandeja de salida. Solo guardamos una huella de tu
+está limitado por día y por red. El guichet transmite tu dirección a Scaleway para enviarte el código desde bipagents.com. La sección 5.9 describe los registros de envío. En el guichet solo guardamos una huella de tu
 dirección, calculada con una clave secreta, para comprobar que una dirección recibe un solo código: es un dato seudonimizado, y por tanto sigue siendo un dato personal. Tu código también aparece en la pantalla, con un ticket al azar que la página guarda en tu navegador (almacenamiento local de bipagents.com) un día como máximo. Si vuelves a pedir tu código desde este navegador, la página reenvía ese ticket y aparece el mismo código. Para ello, guardamos junto al código, un día como máximo, una segunda huella hecha con tu dirección y ese ticket, calculada con una clave secreta; se borra antes si se usa el código. No guardamos el ticket: sin él, esta huella no permite llegar a tu dirección. Tu dirección IP nunca se guarda en claro: solo su huella sirve para el límite por red, 2 días como máximo (sección 5.3).
 
 **Bases jurídicas.** Enviarte el código que pides (artículo 6.1.b del RGPD). Un solo código por dirección, el límite por
 red y el cálculo contra los robots: interés legítimo de Kerfy Studio en prevenir los abusos y repartir de forma justa las
-plazas de la beta (artículo 6.1.f). **Plazo.** La huella de la dirección, hasta el final de la beta, como muy tarde el 31 de diciembre de
-2026. Si después creas una cuenta, la sección 5.2 se aplica a tu cuenta.
+plazas de la beta (artículo 6.1.f). **Plazo.** La huella de la dirección, hasta el final de la beta, como muy tarde el 5 de enero de 2027. Si después creas una cuenta, la sección 5.2 se aplica a tu cuenta.
 
 ### 5.15 Los servidores beta sin usar
 
@@ -978,8 +976,7 @@ El modelo del Live se descarga desde GitHub (GitHub, Inc., Estados Unidos), cert
 Framework» (sección 9). Las imágenes de los mapas y Nominatim los sirve la Fundación OpenStreetMap, en el Reino Unido,
 país que la Comisión Europea reconoce como proveedor de una protección adecuada (sección 7).
 
-Proveedor de correo, que también envía los correos del guichet (códigos, avisos de seguridad, invitaciones,
-confirmaciones, avisos de eliminación): Proton AG, en Suiza, país que la Comisión Europea reconoce como con un nivel
+Scaleway envía los correos automáticos del guichet desde Francia. Los buzones de contacto y soporte se alojan en Proton AG, en Suiza, país que la Comisión Europea reconoce como con un nivel
 de protección adecuado (Decisión 2000/518/CE, mantenida en vigor por el artículo 45, apartado 9, del RGPD). Proveedor
 de alojamiento del guichet y del relé: OVHcloud, en Francia. Proveedor de alojamiento de las copias de seguridad:
 Scaleway, en Francia, sin transferencia fuera de la Unión. Puedes pedirnos una copia de las garantías aplicables.
@@ -1020,13 +1017,13 @@ Scaleway, en Francia, sin transferencia fuera de la Unión. Puedes pedirnos una 
 | Archivos enviados al agente de la familia | En el servidor de la persona que lo creó, hasta que quien los envió los elimina, deja de usar el agente, es retirado de él o deja la familia, o el agente se elimina; como muy tarde, el plazo elegido allí para los archivos (30 días por defecto) |
 | Nombre de campaña (sección 5.11) | 13 meses después de su registro, o con la cuenta o la suscripción |
 | Dirección IP al reservar una semana gratis | Nunca se guarda en claro; en memoria, como huella, 15 minutos como máximo |
-| Dirección de correo dada para «Obtener un código» | En claro: solo el tiempo de enviar el código; su huella: hasta el final de la beta, como muy tarde el 31 de diciembre de 2026 |
+| Dirección de correo dada para «Obtener un código» | En el guichet, en claro: solo el tiempo de enviar el código; su huella: hasta el final de la beta, como muy tarde el 5 de enero de 2027 |
 | Huella de la dirección IP (códigos beta, «Obtener un código», página de baja del sitio, denuncias de agentes compartidos) | 2 días como máximo; hasta 30 días en las copias cifradas de la base |
 | Huella de la dirección de correo y de un ticket guardado por tu navegador, junto a un código dado en el sitio («Obtener un código») | Un día como máximo, borrada en cuanto se usa el código; hasta 30 días en las copias cifradas de la base. El ticket se queda en tu navegador, un día |
 | Baja en el sitio: la declaración (correo, número, motivo, fecha de fin, fecha y hora) | 3 años |
 | Baja en el sitio: la dirección de correo escrita, para limitar los intentos | 2 días como máximo |
 | Contenido de tu servidor | Durante la suscripción y después 30 días (3 días después de una semana gratis que no continuó) |
-| Servidor beta liberado (7 días sin mensajes a tus agentes, o final del mes de regalo el 31 de diciembre de 2026 sin suscripción) | Servidor puesto a cero; solo se guarda la copia cifrada de sus copias de seguridad (21 días de historial como máximo), 30 días después de la liberación, y después se borra para siempre |
+| Servidor beta liberado (7 días sin mensajes a tus agentes, o final del mes de regalo el 5 de febrero de 2027 sin suscripción) | Servidor puesto a cero; solo se guarda la copia cifrada de sus copias de seguridad (21 días de historial como máximo), 30 días después de la liberación, y después se borra para siempre |
 | Hora de la última vez que alguien escribió a tus agentes (servidor beta) | Se sustituye cada vez que alguien escribe; se borra con el servidor |
 | Copias de seguridad | 2 horas (todas), luego 48 horas (por hora), 21 días (diarias), nada más antiguo; se borran con el servidor; lo que borras ha salido de ellas en 30 días, todas las copias incluidas |
 | Archivos de copia que un servidor borra, apartados por el guichet | 5 días |

@@ -2,7 +2,7 @@
 
 # Beta-Bedingungen
 
-> Zuletzt aktualisiert: 2. Dezember 2026.
+> Zuletzt aktualisiert: 18. Dezember 2026.
 
 Mit der öffentlichen Beta von BipAgents kannst du die App und das Alles-inklusive-Angebot ausprobieren, bevor die Abos
 starten. Sie wird von Kerfy Studio angeboten, dem Herausgeber von BipAgents.
@@ -12,9 +12,10 @@ starten. Sie wird von Kerfy Studio angeboten, dem Herausgeber von BipAgents.
 - **Kostenlos.** Die Beta kostet nichts: Es wird kein Zahlungsmittel verlangt, und während der Beta ist in der App kein
   Kauf möglich. (Wenn du Zahlungen durch deine Agenten einschaltest, sind das deine eigenen Einkäufe, mit deiner Karte
   bezahlt: siehe [Datenschutzerklärung](privacy.de.md), Abschnitt 5.10.)
-- **Das geschenkte KI-Guthaben.** 5 € Nutzung des Modells pro Person und pro Monat, mit einer festen Obergrenze. Ist
-  dieses Guthaben verbraucht, rufen deine Agenten das Modell bis zum nächsten Monat nicht mehr auf: Dir wird nichts
-  berechnet. Es kann weder verkauft noch erstattet werden.
+- **Das geschenkte KI-Guthaben.** 1,20 € Nutzung des Modells pro Person und pro Woche. Es kommt jeden Montag um
+  4 Uhr neu, Uhrzeit deines Servers; was übrig ist, geht nicht in die nächste Woche über. Ist dieses Guthaben
+  verbraucht, gehen deine Gespräche auf einem kleinen Spielraum weiter; Routinen, der Browser und Hintergrundaufgaben
+  warten bis Montag. Dir wird nichts berechnet. Es kann weder verkauft noch erstattet werden.
 - **Ungenutzter Server.** Die Plätze der Beta sind begrenzt. Wenn 7 Tage lang niemand deinen Agenten schreibt, wird
   dein Server für jemand anderen freigegeben. Deinen Agenten schreiben heißt: einem Agenten eine Nachricht, eine
   Sprachnachricht, ein Foto oder eine Datei schicken, einen Live-Anruf führen oder auf eine Karte antworten; Routinen,
@@ -31,7 +32,8 @@ starten. Sie wird von Kerfy Studio angeboten, dem Herausgeber von BipAgents.
   In diesen 30 Tagen bringt „Meinen Server zurückholen“ sie auf einen neuen Server, wenn noch ein Platz frei ist. Wenn du
   weder dein Telefon noch deinen Wiederherstellungscode mehr hast, lässt sie sich nicht öffnen, und du fängst von vorn
   an. Exportiere deine Daten vor der Freigabe: Danach ist kein Export mehr möglich.
-- **Ende der Beta.** Die Beta endet am 30. November 2026. Dein Server bleibt danach bis zum 31. Dezember 2026
+- **Ende der Beta.** Die Beta endet am Abend des 5. Januar 2027 (Pariser Zeit). Dein Server bleibt danach
+  für 31 Tage vom 6. Januar bis einschließlich 5. Februar 2027
   geschenkt. Er wird nie kostenpflichtig, ohne dass du ein Abo wählst. Hast du bis zu diesem Datum kein Abo, wird dein
   Server wie oben freigegeben: Nur seine verschlüsselte Kopie wird 30 Tage aufbewahrt, und wenn du in diesen 30 Tagen
   ein Abo abschließt, bekommst du deine Agenten zurück. Wir sagen dir mindestens 7 Tage vorher per E-Mail und in der App

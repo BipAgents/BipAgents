@@ -2,7 +2,7 @@
 
 # Conditions de la bêta
 
-> Dernière mise à jour : 2 décembre 2026.
+> Dernière mise à jour : 18 décembre 2026.
 
 La bêta publique de BipAgents permet d'essayer l'app et l'offre tout compris avant l'ouverture des abonnements. Elle
 est proposée par Kerfy Studio, l'éditeur de BipAgents.
@@ -12,9 +12,10 @@ est proposée par Kerfy Studio, l'éditeur de BipAgents.
 - **Gratuite.** La bêta ne coûte rien : aucun moyen de paiement n'est demandé et aucun achat n'est possible dans l'app
   pendant la bêta. (Si tu actives les paiements par tes agents, ce sont tes propres achats, payés avec ta carte : voir
   la [politique de confidentialité](privacy.fr.md), section 5.10.)
-- **Le crédit d'IA offert.** 5 € d'utilisation du modèle par personne et par mois, avec un plafond strict. Une fois ce
-  crédit utilisé, tes agents n'appellent plus le modèle jusqu'au mois suivant : rien ne t'est facturé. Il ne se revend
-  pas et ne se rembourse pas.
+- **Le crédit d'IA offert.** 1,20 € d'utilisation du modèle par personne et par semaine. Il revient chaque lundi à
+  4 h, heure de ta place ; ce qui reste ne passe pas à la semaine suivante. Une fois ce crédit utilisé, tes discussions
+  continuent sur une petite marge ; les routines, le navigateur et les tâches de fond attendent lundi. Rien ne t'est
+  facturé. Il ne se revend pas et ne se rembourse pas.
 - **Place inutilisée.** Les places de la bêta sont limitées. Si personne n'écrit à tes agents pendant 7 jours, ta place
   est libérée pour quelqu'un d'autre. Écrire à tes agents, c'est envoyer un message, une note vocale, une photo ou un
   fichier à un agent, passer un appel Live ou répondre à une carte ; les routines qui tournent seules ne comptent pas.
@@ -30,7 +31,8 @@ est proposée par Kerfy Studio, l'éditeur de BipAgents.
   Pendant ces 30 jours, « Reprendre ma place » la remet sur une nouvelle place, s'il en reste une libre. Si tu n'as plus
   ni ton téléphone ni ton code de récupération, elle ne peut pas être ouverte et tu repars de zéro. Exporte tes données
   avant la libération : après, l'export n'est plus possible.
-- **Fin de la bêta.** La bêta se termine le 30 novembre 2026. Ta place reste ensuite offerte jusqu'au 31 décembre 2026.
+- **Fin de la bêta.** La bêta se termine le 5 janvier 2027 au soir, heure de Paris. Ta place reste ensuite
+  offerte pendant 31 jours, du 6 janvier au 5 février 2027 inclus.
   Elle ne devient jamais payante sans que tu choisisses un abonnement. Sans abonnement à cette date, ta place est libérée
   comme ci-dessus : seule sa copie chiffrée est gardée 30 jours, et t'abonner pendant ces 30 jours ramène tes agents.
   Nous te prévenons par e-mail et dans l'app au moins 7 jours avant.

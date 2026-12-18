@@ -2,7 +2,7 @@
 
 # Datenschutzerklärung von BipAgents
 
-> Zuletzt aktualisiert: 17. Dezember 2026.
+> Zuletzt aktualisiert: 18. Dezember 2026.
 
 ## Kurz gesagt
 
@@ -406,9 +406,9 @@ danach sprechen ihre Bridges direkt miteinander.
   tippst. Das Relay sieht dabei die IP-Adresse deines Telefons und nutzt sie nur, um Missbrauch zu begrenzen
   (Abschnitt 4.1).
 - **Diese Nachricht melden** (lange auf die Nachricht einer anderen Person drücken, in einem Familienagenten oder einem
-  geteilten Agenten, Abschnitt 2 bis) schickt die Meldung aus der App, über das Relay von Kerfy Studio, dann per E-Mail
-  nur an Kerfy Studio, über seinen E-Mail-Anbieter (Proton AG, Schweiz); Proton bewahrt die gesendete Nachricht auf,
-  bis wir sie aus dem Postausgang löschen. Sie enthält den Grund, deine optionalen Angaben, **den Text der Nachricht,
+  geteilten Agenten, Abschnitt 2 bis) schickt die Meldung über das Relay von Kerfy Studio. Der Guichet sendet
+  sie per E-Mail über Scaleway TEM (Frankreich, Abschnitt 5.9) nur an Kerfy Studio. Sie enthält den Grund,
+  deine optionalen Angaben, **den Text der Nachricht,
   den angezeigten Vornamen ihres Verfassers und den Namen des Agenten**. Nicht deinen Namen; deine E-Mail-Adresse nur,
   wenn du dasselbe freiwillige Feld ausfüllst oder die Meldung per E-Mail schickst (siehe unten). Der
   Verfasser wird über deine Meldung nicht benachrichtigt. Kerfy Studio liest die Unterhaltung nicht und kann diese
@@ -436,7 +436,7 @@ einer Antwort: 1 Jahr nach ihrer Bearbeitung. Meldung einer Nachricht einer ande
 Proton eingegangene E-Mail, wird gelöscht, sobald sie bearbeitet ist, spätestens 6 Monate nach ihrem Eingang; danach wird
 nur ein Eintrag ohne die Nachricht (Datum, Grund, Entscheidung und ihre Gründe) 1 Jahr nach der Bearbeitung aufbewahrt,
 länger, wenn ein Rechtsstreit oder eine Behörde es verlangt.
-**Empfänger.** Kerfy Studio und seine Auftragsverarbeiter: sein E-Mail-Anbieter (Proton AG, Schweiz) und der
+**Empfänger.** Kerfy Studio und seine Auftragsverarbeiter: Scaleway TEM (Frankreich) für den Versand, Proton AG (Schweiz) für den Empfang und der
 Hoster des Relays und des Guichets, über die die Meldungen und die aus der App gesendeten Nachrichten laufen.
 
 ### 4.3 Absturzberichte
@@ -566,11 +566,11 @@ Fingerabdruck der IP-Adresse (unten) höchstens 2 Tage auf.
 **Dein Vertrag.** Das Datum des Beginns, das Datum der Bestätigungs-E-Mail und, wenn du den Vertrag widerrufst, Datum
 und Uhrzeit deines Widerrufs.
 
-**Genutztes KI-Guthaben.** Der Betrag, den der KI-Schlüssel jedes Servers im Monat ausgegeben hat, höchstens einmal
-pro Minute beim KI-Router abgefragt, und das übertragene Guthaben: ein Betrag, nie deine Nachrichten.
+**Genutztes KI-Guthaben.** Der Betrag, den der KI-Schlüssel jedes Servers in der Woche ausgegeben hat, höchstens
+einmal pro Minute beim KI-Router abgefragt: ein Betrag, nie deine Nachrichten.
 
 **Bei einem Duo- oder Familien-Tarif** ist das KI-Guthaben geteilt: Die Person, die zahlt, sieht in ihrer App den
-Betrag, den jeder Server im Monat verbraucht hat (und seine Schätzung in Nachrichten), und das monatliche Limit, das
+Betrag, den jeder Server in dieser Woche verbraucht hat (und seine Schätzung in Nachrichten), und das wöchentliche Limit, das
 sie ihm gegeben hat. Eine eingeladene Person sieht, was für alle übrig ist, was sie verbraucht hat und ihr Limit, nie,
 was die anderen verbraucht haben. Diese Beträge sagen nichts über den Inhalt: **Niemand sieht, was jemand schreibt
 oder was seine Agenten tun**. Zweck: der Person, die zahlt, ermöglichen, das Guthaben der Familie zu verfolgen und
@@ -670,9 +670,7 @@ Was ein Server aus seinen Sicherungen löscht, legt der Guichet zuerst 5 Tage be
 dann wird es gelöscht; bei Scaleway wird eine ersetzte oder gelöschte Version einer Datei 1 Tag aufbewahrt und dann gelöscht. So ist, was du löschst oder einen Agenten vergessen lässt, **innerhalb von 30 Tagen**
 aus den Sicherungen verschwunden, alle ihre Kopien eingeschlossen. Die Daten bleiben in der Europäischen Union.
 
-**Die Sicherungen des Guichets.** Der Guichet (dein Konto, dein Abo, die technischen Daten der Server) wird ebenfalls
-bei Scaleway gesichert, in Kopien, die Kerfy Studio vor dem Versand verschlüsselt; alte Versionen werden nach 30 Tagen
-gelöscht.
+**Die Sicherungen des Guichets.** Der Guichet (dein Konto, dein Abo, die technischen Daten der Server) wird ebenfalls bei Scaleway gesichert, in Kopien, die Kerfy Studio vor dem Versand verschlüsselt. Die regulären Kopien werden nach 30 Tagen gelöscht. Um die Datenbank zu einem beliebigen Zeitpunkt der letzten 32 Tage wiederherzustellen, bewahrt Kerfy Studio zusätzlich die letzte vollständige Sicherung vor diesem Zeitraum und die nachfolgenden Änderungsprotokolle verschlüsselt auf. Diese Sicherung kann daher älter als 32 Tage sein.
 
 **Das tägliche Abbild von OVHcloud.** Auf seinen Maschinen erstellt OVHcloud außerdem ein tägliches Abbild der ganzen
 Maschine, das es bei sich aufbewahrt: ein Wiederherstellungspunkt pro Tag, nicht von Kerfy Studio verschlüsselt. Wird
@@ -687,8 +685,8 @@ jeden Server, ob seine Bridge antwortet, ob sein Hermes Agent läuft oder schlä
 Uhrzeit seiner letzten erfolgreichen Sicherung, den Arbeitsspeicher, den er nutzt, ob darin gerade eine Aufgabe läuft,
 die Zahl seiner Agenten mit eigenem Bereich und deine Zeitzone (die Uhrzeit seiner letzten Anfrage der App und seiner
 nächsten Routine werden auch geschickt, aber der Guichet bewahrt sie nicht auf). **Nie Inhalte.** Diese Daten dienen
-dazu, einen Ausfall zu erkennen, Server zu verlegen (in deiner Nacht, nie mitten in einer Aufgabe), Updates in Wellen
-auszurollen und Kerfy Studio zu alarmieren.
+dazu, einen Ausfall zu erkennen, Server zu verlegen (in deiner Nacht, nie mitten in einer Aufgabe), dein KI-Guthaben
+montags um 4 Uhr deiner Zeit aufzuladen, Updates in Wellen auszurollen und Kerfy Studio zu alarmieren.
 
 Wenn die Maschine deines Servers ausfällt, verlegt wird oder zurückkommt, werden deine Telefone über das Relay für
 Benachrichtigungen informiert, mit einem allgemeinen Text: Dafür bewahrt der Guichet die versiegelten Tokens deiner
@@ -767,7 +765,8 @@ dieses Anbieters, BipAgents löscht darin nichts, und Kerfy Studio bewahrt nicht
 | Scaleway SAS (Paris, Frankreich) | Objektspeicher für die Sicherungen (Region fr-par, Paris) | Verschlüsselte Sicherungen der Server, für ihn und für Kerfy Studio unlesbar; verschlüsselte Kopien der Datenbank des Guichets; eine ersetzte oder gelöschte Version wird 1 Tag aufbewahrt | Europäische Union (Frankreich) |
 | Scaleway SAS (Paris, Frankreich) | Schlüsseldienst des Tresors (keys.bipagents.com): bewahrt eine Hälfte des Tresorschlüssels jedes Servers auf, dessen Tresor versiegelt ist; die andere Hälfte bleibt auf dem Server, und keine der beiden öffnet den Tresor allein | Für jeden versiegelten Server: seine Schlüsselhälfte, ein Fingerabdruck seines Tokens, die IP-Adresse seiner Maschine und das Protokoll seiner Anfragen (Uhrzeit, Adresse, Ergebnis), 90 Tage aufbewahrt; der Name eines gelöschten Servers und der Fingerabdruck seines Tokens bleiben, um jede neue Anfrage abzulehnen | Europäische Union (Niederlande) |
 | OVHcloud (OVH SAS, Roubaix, Frankreich) | Hostet den Guichet und das Relay, auf einem VPS in Frankreich | Konto, Abo, technische Daten; versiegelte Tokens und die Protokolle des Relays (Abschnitte 4.1 und 5.6) | Frankreich |
-| Proton AG (Genf, Schweiz) | Verschickt von einer bipagents.com-Adresse die Codes, die Sicherheitshinweise, die Einladungen, die Kaufbestätigung, die Eingangsbestätigung eines Widerrufs, die Hinweise zur Löschung, den Hinweis am 5. Tag für einen ungenutzten Beta-Server und den Hinweis zum Ende der Beta; hostet auch das Support-Postfach (Abschnitt 4.2) | E-Mail-Adresse, Inhalt dieser E-Mails; Proton bewahrt die gesendete Nachricht auf, bis wir sie aus dem Postausgang löschen | Schweiz (Angemessenheitsbeschluss, Abschnitt 11) |
+| Scaleway SAS (TEM, Frankreich) | E-Mails des Guichets mit Codes, Einladungen, Bestätigungen, Hinweisen, Supportanfragen und Benachrichtigungen | Löschung des Inhalts bei Zustellung oder endgültiger Ablehnung, nach 36 Stunden erfolgloser Versuche, bei Spam nach 72 Stunden und bei gesperrter Domain nach 15 Tagen. Verschlüsselte Sicherungen bleiben 7 Tage. Adressen, Betreff, Absender-IP, Zeiten, Ergebnisse und Protokolle bleiben, solange die Versanddomain aktiv ist. | Frankreich |
+| Proton AG (Genf, Schweiz) | Kontakt- und Supportpostfächer | Adressen, empfangene Nachrichten und Antworten | Schweiz (Abschnitt 11) |
 | Stripe Payments Europe, Ltd. (Dublin, Irland) | Zahlung der Käufe auf der Website bipagents.com, Steuerberechnung, Betrugsprüfung, Rechnungen | E-Mail-Adresse, Rechnungsadresse oder -land, Kartendaten, IP-Adresse | Europäische Union; möglicherweise außerhalb der Union (Abschnitt 11) |
 
 Sie sind mit Kerfy Studio durch einen Vertrag nach Art. 28 DSGVO verbunden; Stripe handelt außerdem für seine eigenen
@@ -870,14 +869,13 @@ Auf bipagents.com fragt dich „Einen Code holen“ nach deiner E-Mail-Adresse u
 Rechenaufgabe gegen Roboter lösen (ALTCHA, bereitgestellt und geprüft von Kerfy Studio, das nichts auf deinem Gerät
 ablegt: weder Cookie noch Speicher). Eine Adresse erhält nur einen Code, Wegwerfadressen werden abgelehnt, und die
 Zahl der Codes ist pro Tag und pro Netz begrenzt. Deine Adresse wird nur kurz gelesen, nur um dir deinen Code über
-Proton AG (Schweiz, Abschnitt 11) von einer bipagents.com-Adresse zu schicken. Wir bewahren sie nicht auf, und Proton
-bewahrt die gesendete Nachricht auf, bis wir sie aus dem Postausgang löschen. Wir behalten nur einen Fingerabdruck
+Scaleway von einer bipagents.com-Adresse zu schicken. Abschnitt 5.9 beschreibt die Versandprotokolle. Im Guichet behalten wir nur einen Fingerabdruck
 deiner Adresse, mit einem geheimen Schlüssel berechnet, um zu prüfen, dass eine Adresse nur einen Code erhält: Das ist ein pseudonymes Datum, also weiterhin ein personenbezogenes Datum. Dein Code wird auch auf dem Bildschirm angezeigt, zusammen mit einem zufälligen Ticket, das die Seite höchstens einen Tag lang in deinem Browser speichert (lokaler Speicher von bipagents.com). Forderst du deinen Code in diesem Browser erneut an, schickt die Seite dieses Ticket zurück und derselbe Code wird angezeigt. Dafür behalten wir neben dem Code höchstens einen Tag lang einen zweiten Fingerabdruck aus deiner Adresse und diesem Ticket, mit einem geheimen Schlüssel berechnet; er wird früher gelöscht, wenn der Code benutzt wird. Das Ticket behalten wir nicht: Ohne es führt dieser Fingerabdruck nicht zu deiner Adresse zurück. Deine IP-Adresse wird nie im Klartext gespeichert: Nur ihr Fingerabdruck dient der Grenze pro Netz, höchstens 2 Tage (Abschnitt 5.3).
 
 **Rechtsgrundlagen.** Dir den Code schicken, den du anforderst (Art. 6 Abs. 1 lit. b DSGVO). Ein Code pro Adresse, die
 Grenze pro Netz und die Rechenaufgabe gegen Roboter: berechtigtes Interesse von Kerfy Studio, Missbrauch zu verhindern und die
 Plätze der Beta fair zu verteilen (Art. 6 Abs. 1 lit. f). **Dauer.** Der Fingerabdruck der Adresse bis zum Ende der Beta, spätestens bis
-zum 31. Dezember 2026. Wenn du danach ein Konto erstellst, gilt für dein Konto Abschnitt 5.2.
+zum 5. Januar 2027. Wenn du danach ein Konto erstellst, gilt für dein Konto Abschnitt 5.2.
 
 ### 5.15 Ungenutzte Beta-Server
 
@@ -1044,8 +1042,7 @@ Das Live-Modell wird von GitHub geladen (GitHub, Inc., USA), zertifiziert nach d
 (Abschnitt 9). Die Kartenbilder und Nominatim stellt die OpenStreetMap Foundation bereit, im Vereinigten Königreich,
 einem Land, dem die Europäische Kommission ein angemessenes Schutzniveau zuerkennt (Abschnitt 7).
 
-E-Mail-Anbieter, der auch die E-Mails des Guichets verschickt (Codes, Sicherheitshinweise, Einladungen,
-Bestätigungen, Hinweise zur Löschung): Proton AG, in der Schweiz, einem Land, dem die Europäische Kommission ein
+Scaleway versendet die automatischen E-Mails des Guichets aus Frankreich. Kontakt- und Supportpostfächer liegen bei Proton AG, in der Schweiz, einem Land, dem die Europäische Kommission ein
 angemessenes Schutzniveau bescheinigt (Entscheidung 2000/518/EG, nach Art. 45 Abs. 9 DSGVO weiter in Kraft). Hoster
 des Guichets und des Relays: OVHcloud, in Frankreich. Hoster der Sicherungen: Scaleway, in Frankreich, ohne
 Übermittlung außerhalb der Union. Du kannst bei uns eine Kopie der geltenden Garantien anfordern.
@@ -1086,13 +1083,13 @@ des Guichets und des Relays: OVHcloud, in Frankreich. Hoster der Sicherungen: Sc
 | Dateien, die an den Familienagenten gesendet werden | Auf dem Server der Person, die ihn erstellt hat, bis der Absender sie löscht, den Agenten nicht mehr nutzt, aus ihm entfernt wird oder die Familie verlässt, oder der Agent gelöscht wird; spätestens die dort für Dateien gewählte Frist (standardmäßig 30 Tage) |
 | Kampagnenname (Abschnitt 5.11) | 13 Monate nach der Aufzeichnung, oder mit dem Konto oder dem Abo |
 | IP-Adresse bei der Reservierung einer kostenlosen Woche | Nie im Klartext gespeichert; im Arbeitsspeicher, als Fingerabdruck, höchstens 15 Minuten |
-| Für „Einen Code holen“ angegebene E-Mail-Adresse | Im Klartext: nur so lange, bis der Code verschickt ist; ihr Fingerabdruck: bis zum Ende der Beta, spätestens bis zum 31. Dezember 2026 |
+| Für „Einen Code holen“ angegebene E-Mail-Adresse | Im Guichet im Klartext: nur so lange, bis der Code verschickt ist; ihr Fingerabdruck: bis zum Ende der Beta, spätestens bis zum 5. Januar 2027 |
 | Fingerabdruck der IP-Adresse (Beta-Codes, „Einen Code holen“, Kündigungsseite der Website, Meldungen geteilter Agenten) | Höchstens 2 Tage; bis zu 30 Tage in den verschlüsselten Kopien der Datenbank |
 | Fingerabdruck der E-Mail-Adresse und eines von deinem Browser gespeicherten Tickets, neben einem auf der Website ausgegebenen Code („Einen Code holen“) | Höchstens einen Tag, gelöscht, sobald der Code benutzt wird; bis zu 30 Tage in den verschlüsselten Kopien der Datenbank. Das Ticket selbst bleibt einen Tag in deinem Browser |
 | Kündigung auf der Website: die Erklärung (E-Mail, Nummer, Grund, gewünschtes Ende, Datum und Uhrzeit) | 3 Jahre |
 | Kündigung auf der Website: die eingegebene E-Mail-Adresse, um die Versuche zu begrenzen | Höchstens 2 Tage |
 | Inhalt deines Servers | Während des Abos, dann 30 Tage (3 Tage nach einer nicht fortgesetzten kostenlosen Woche) |
-| Freigegebener Beta-Server (7 Tage ohne Nachricht an deine Agenten oder Ende des geschenkten Monats am 31. Dezember 2026 ohne Abo) | Server zurückgesetzt; nur die verschlüsselte Kopie seiner Sicherungen (höchstens 21 Tage Verlauf) wird aufbewahrt, 30 Tage nach der Freigabe, dann endgültig gelöscht |
+| Freigegebener Beta-Server (7 Tage ohne Nachricht an deine Agenten oder Ende des geschenkten Monats am 5. Februar 2027 ohne Abo) | Server zurückgesetzt; nur die verschlüsselte Kopie seiner Sicherungen (höchstens 21 Tage Verlauf) wird aufbewahrt, 30 Tage nach der Freigabe, dann endgültig gelöscht |
 | Uhrzeit, zu der jemand deinen Agenten zuletzt geschrieben hat (Beta-Server) | Jedes Mal ersetzt, wenn jemand schreibt; mit dem Server gelöscht |
 | Sicherungen | 2 Stunden (alle), dann 48 Stunden (stündlich), 21 Tage (täglich), nichts Älteres; mit dem Server gelöscht; was du löschst, ist innerhalb von 30 Tagen daraus verschwunden, alle Kopien eingeschlossen |
 | Sicherungsdateien, die ein Server löscht, vom Guichet beiseitegelegt | 5 Tage |

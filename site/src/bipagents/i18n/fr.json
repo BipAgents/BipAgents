@@ -180,7 +180,7 @@
     "cancel": "Résiliable à tout moment : ton espace est gardé 30 jours, le temps de tout récupérer (3 jours après une semaine gratuite sans suite).",
     "includedTitle": "Compris dans chaque formule",
     "inc1": "Tes Bips, tes agents IA, prêts en une minute",
-    "inc2": "Un crédit d’IA chaque mois, commun en Duo et Famille, reporté s’il en reste",
+    "inc2": "Environ 1 800 messages d’IA par personne et par semaine, rechargés chaque lundi, communs en Duo et Famille",
     "inc3": "Live, les voix des Bips et le podcast du matin",
     "inc4": "Carnet, mails, agenda, rappels, navigateur et tâches de fond",
     "inc5": "Une sauvegarde chiffrée après chaque activité",
@@ -297,8 +297,8 @@
       "a": "Oui : une semaine gratuite pour commencer, si tu n’en as jamais eu. On te dit avant de payer quand elle finit et le prix qui suit. Arrête avant la fin et rien n’est prélevé."
     },
     "3": {
-      "q": "Combien de messages par mois ?",
-      "a": "Chaque formule a son crédit d’IA du mois : environ 7 000 messages pour Solo, 13 000 pour Duo, 24 000 pour Famille avec le modèle par défaut, commun à toutes ses personnes. L’app te l’affiche en nombre estimé de messages avec ton modèle : un échange simple en compte un, une tâche dans le navigateur bien plus (souvent plusieurs dizaines). En Duo et Famille, la personne qui paie voit combien chacun en utilise, jamais ce qu’il écrit, et peut mettre une limite par personne. Ce qui reste passe au mois suivant. Besoin de plus : du crédit en plus dans l’app, qui ne périme jamais. Crédit du mois utilisé : tes discussions continuent, les routines et le navigateur reprennent le mois suivant ou dès que tu ajoutes du crédit."
+      "q": "Combien de messages par semaine ?",
+      "a": "Chaque formule a son crédit d’IA de la semaine : environ 1 800 messages pour Solo, 3 600 pour Duo, 10 800 pour Famille avec le modèle par défaut, commun à toutes ses personnes. Il se recharge chaque lundi à 4 h, à ton heure. L’app te l’affiche en nombre estimé de messages avec ton modèle : un échange simple en compte un, une tâche dans le navigateur bien plus (souvent plusieurs dizaines). En Duo et Famille, la personne qui paie voit combien chacun en utilise, jamais ce qu’il écrit, et peut mettre une limite par personne et par semaine. Ce qui reste ne passe pas à la semaine suivante. Besoin de plus : du crédit en plus dans l’app, qui ne périme jamais. Crédit de la semaine utilisé : tes discussions continuent, les routines et le navigateur reprennent lundi ou dès que tu ajoutes du crédit."
     },
     "4": {
       "q": "Qui peut lire mes conversations ?",

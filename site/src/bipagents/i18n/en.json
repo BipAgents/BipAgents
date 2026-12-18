@@ -180,7 +180,7 @@
     "cancel": "Cancel anytime: your server is kept 30 days so you can take everything with you (3 days after a free week you didn’t continue).",
     "includedTitle": "Included in every plan",
     "inc1": "Your Bips, your AI agents, ready in a minute",
-    "inc2": "AI credit every month, shared in Duo and Family, carried over if some is left",
+    "inc2": "About 1,800 AI messages per person per week, refilled every Monday, shared in Duo and Family",
     "inc3": "Live, the Bips’ voices and the morning podcast",
     "inc4": "Notebook, email, calendar, reminders, browser and background tasks",
     "inc5": "An encrypted backup after each activity",
@@ -297,8 +297,8 @@
       "a": "Yes: a free week to start, if you never had one. We tell you before you pay when it ends and the price that follows. Stop before it ends and nothing is charged."
     },
     "3": {
-      "q": "How many messages a month?",
-      "a": "Each plan has its AI credit for the month: about 7,000 messages for Solo, 13,000 for Duo, 24,000 for Family with the default model, shared by everyone in it. The app shows it as an estimated number of messages with your model: a simple exchange counts as one, a task in the browser for much more (often several dozen). In Duo and Family, the person who pays sees how much each person uses, never what they write, and can set a limit per person. What’s left carries over to the next month. Need more: extra credit in the app, and it never expires. Month’s credit used: your conversations go on; routines and the browser resume next month or as soon as you add credit."
+      "q": "How many messages a week?",
+      "a": "Each plan has its AI credit for the week: about 1,800 messages for Solo, 3,600 for Duo, 10,800 for Family with the default model, shared by everyone in it. It refills every Monday at 4 a.m., your time. The app shows it as an estimated number of messages with your model: a simple exchange counts as one, a task in the browser for much more (often several dozen). In Duo and Family, the person who pays sees how much each person uses, never what they write, and can set a weekly limit per person. What’s left doesn’t carry over to the next week. Need more: extra credit in the app, and it never expires. Week’s credit used: your conversations go on; routines and the browser resume on Monday or as soon as you add credit."
     },
     "4": {
       "q": "Who can read my conversations?",
