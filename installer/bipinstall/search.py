@@ -69,6 +69,93 @@ SERVICE_NAME = "bipagents-search.service"
 CONTAINER_NAME = "bipagents-searxng"
 SYSTEM_INSTALL_DIR = Path("/etc/bipagents/search")
 SYSTEM_UNIT_PATH = Path("/etc/systemd/system") / SERVICE_NAME
+SYSTEM_FAILURE = Path("/run/bipagents-search.failure")
+DOORS_RULES = Path("/etc/bipagents/doors.nft")
+DOORS_DROP_IN = Path("/etc/systemd/system/bipagents-doors.service.d/50-search.conf")
+
+
+def _repair_legacy_redirect(run) -> None:
+    """Keep 1.2.2's 443 router from intercepting forwarded HTTPS on the Podman bridge.
+
+    A pre-test keeps the production seat agent. Changing its generated file would make it
+    reload the old redirect at the next beat. Insert an exception in the live chain instead,
+    and after HAProxy starts again. No change to incoming doors or to the FORWARD filter.
+    """
+    try:
+        rules = DOORS_RULES.read_text(encoding="ascii")
+    except FileNotFoundError:
+        return
+    chain = ["inet", "bipagents_doors", "prerouting"]
+    exception = ["iifname", "podman0", "fib", "daddr", "type", "unicast", "tcp", "dport", "443", "return"]
+    insert = ["/usr/sbin/nft", "insert", "rule", *chain, *exception]
+    drop_in = "[Service]\nExecStartPost=-" + " ".join(insert) + "\n"
+    if "    tcp dport 443 redirect to :440" not in rules.splitlines():
+        # Retire only our own override once the new seat agent has installed its local-only rule.
+        if ("fib daddr type local tcp dport 443 redirect to :440" in rules
+                and DOORS_DROP_IN.exists() and DOORS_DROP_IN.read_text() == drop_in):
+            DOORS_DROP_IN.unlink()
+            run(["systemctl", "daemon-reload"])
+        return
+    if not DOORS_DROP_IN.exists() or DOORS_DROP_IN.read_text() != drop_in:
+        DOORS_DROP_IN.parent.mkdir(parents=True, exist_ok=True)
+        DOORS_DROP_IN.write_text(drop_in, encoding="ascii")
+        run(["systemctl", "daemon-reload"])
+    current = run(["/usr/sbin/nft", "-n", "list", "chain", *chain]).stdout
+    # Debian 13's nft -n prints RTN_UNICAST as 1, even for a rule added by name.
+    normalized = current.replace('"', "").replace("fib daddr type 1 ", "fib daddr type unicast ")
+    if " ".join(exception) not in normalized:
+        run(insert)
+
+
+def _failure_stage(exc: Exception) -> str:
+    """Only fixed labels cross from the host to places. Never forward a command or engine response."""
+    if isinstance(exc, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+        cmd = exc.cmd
+        if isinstance(cmd, (list, tuple)) and cmd:
+            program = Path(cmd[0]).name
+            if program == "nft":
+                return "door redirect repair failed"
+            if program == "ufw":
+                return "firewall rules failed"
+            if program == "podman":
+                return "Podman image pull failed"
+            if program == "systemctl":
+                return "systemd start or reload failed"
+    if isinstance(exc, FileNotFoundError):
+        return "missing host dependency"
+    text = str(exc)
+    if "0 usable results" in text:
+        if "SSL" in text:
+            return "TLS verification failed; check the 443 door redirect"
+        return "no usable search results " + ("FR" if "fr-FR" in text else "EN")
+    if "visual route" in text:
+        return "HTML isolation check failed"
+    if "Server search" in text:
+        return "systemd service identity check failed"
+    if isinstance(exc, (TimeoutError, urllib.error.URLError)) or "did not become ready" in text:
+        return "endpoint unavailable"
+    return "host setup failed"
+
+
+def _host_failure(reason: str) -> None:
+    """The 1.2.2 manager only returns a boolean. Leave the failure stage readable until repair or reboot."""
+    try:
+        if reason:
+            SYSTEM_FAILURE.write_text(reason, encoding="ascii")
+            SYSTEM_FAILURE.chmod(0o644)
+        else:
+            SYSTEM_FAILURE.unlink(missing_ok=True)
+    except OSError:
+        pass  # diagnostic only
+
+
+def _missing_reason() -> str:
+    try:
+        reason = SYSTEM_FAILURE.read_text(encoding="ascii")
+    except (OSError, UnicodeError):
+        reason = ""
+    return reason or "system unit missing; check host preparation"
+
 
 # Embedded 1-process Flask/Werkzeug runner (replaces Granian master + resource tracker + worker):
 # blocks every non-JSON / visual UI route with HTTP 404 and silences access logs completely.
@@ -510,6 +597,7 @@ def ensure_searxng_service(
     if system_service:
         from .shared_hermes import offer_server
         if offer_server():
+            _repair_legacy_redirect(exec_cmd)
             # Debian 13: ufw's FORWARD DROP still applies after netavark accepts a packet.
             # Repair existing hosts too, before checking even an unchanged unit. Keep the
             # root bridge isolated from host loopback and allow only DNS and HTTPS out.
@@ -1353,13 +1441,15 @@ def ensure_local_search(
     if os_name == "Linux" and not is_system:
         if system_unit.exists():
             cleaned = _cleanup_leftover_user_unit()
+            issue = ""
             if _is_offer_place():
                 # No per-place server: both the actual unit and usable JSON results are required
                 # before changing its engine. A 200 on port 8888 alone could be another service.
                 try:
                     _verify_system_search(system_unit, shared_url, verifier or verify_searxng_endpoint, run_cmd)
                     healthy = True
-                except Exception:
+                except Exception as exc:
+                    issue = _failure_stage(exc)
                     healthy = False
             else:
                 healthy = check_health(shared_url)
@@ -1373,7 +1463,8 @@ def ensure_local_search(
                 "leaving it to the server administrator (run `sudo bipagents search ensure --system`)."
             )
             say(msg)
-            return {"status": "shared_system_unhealthy", "url": shared_url, "port": shared_port, "cleaned_user_unit": cleaned, "message": msg}
+            return {"status": "shared_system_unhealthy", "url": shared_url, "port": shared_port,
+                    "cleaned_user_unit": cleaned, "message": msg, "issue": issue}
         if _is_offer_place():
             # D1: an offer place must NEVER install its own SearXNG; the server-wide service must be installed by root
             # (seat-agent.py `prepare_shared` / `prepare_pretest`).
@@ -1382,7 +1473,8 @@ def ensure_local_search(
                 "an offer place must not start its own SearXNG (run `sudo bipagents search ensure --system`)."
             )
             say(msg)
-            return {"status": "failed", "reason": "shared_system_missing", "url": shared_url, "port": shared_port, "message": msg}
+            return {"status": "failed", "reason": "shared_system_missing", "url": shared_url, "port": shared_port,
+                    "message": msg, "issue": _missing_reason()}
 
     # B2: per-account loopback port for self-hosted / family installs (NEVER share port 8888 across accounts).
     resolved_port = int(port) if explicit_port else (DEFAULT_PORT if is_system else account_search_port(home))
@@ -1521,8 +1613,11 @@ def ensure_local_search(
 
     # Linux: try Podman first; if Podman is absent or broken for a non-root user, fall back automatically to direct SearXNG!
     probe_fn = probe or probe_runtime
+    report_host = is_system and system_unit == SYSTEM_UNIT_PATH and os.geteuid() == 0
     rt, reason = probe_fn(runtime, system_service=is_system, run_cmd=run_cmd)
     if not rt:
+        if report_host:
+            _host_failure("Podman or systemd unavailable")
         if not is_system and reason and "systemd" not in reason.lower():
             return _run_direct(fallback_note="no container")
         msg = (
@@ -1547,6 +1642,8 @@ def ensure_local_search(
         )
     except Exception as exc:
         # Broken rootless Podman (e.g. missing subuid/subgid failing on `podman pull`) -> automatic direct SearXNG!
+        if report_host:
+            _host_failure(_failure_stage(exc))
         if not is_system and isinstance(exc, subprocess.CalledProcessError) and exc.cmd and "podman" in str(exc.cmd[0]):
             return _run_direct(fallback_note="rootless podman unavailable")
         detail = str(exc)
@@ -1563,6 +1660,8 @@ def ensure_local_search(
         return {"status": "failed", "error": detail, "message": msg}
 
     status = res.get("status")
+    if report_host:
+        _host_failure("" if status in ("updated", "unchanged") else "verification failed; restored previous service")
     if status in ("updated", "unchanged") and not is_system:
         res["config_changed"] = _persist_account_search_port(home, install_dir, host, port, dry=is_dry)
     res.setdefault("url", base_url)

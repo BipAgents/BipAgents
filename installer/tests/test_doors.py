@@ -65,9 +65,48 @@ def test_the_router_text_sends_each_name_to_its_place_with_the_clients_address()
 def test_the_redirect_file_replaces_its_table_and_only_removes_it_when_off():
     agent = _seat_agent()
     on, off = agent.doors_nft(True), agent.doors_nft(False)
-    assert "tcp dport 443 redirect to :440" in on and "type nat hook prerouting priority dstnat" in on
+    assert "fib daddr type local tcp dport 443 redirect to :440" in on
+    assert "type nat hook prerouting priority dstnat" in on
     assert off == "table inet bipagents_doors\ndelete table inet bipagents_doors\n"
     assert on.startswith(off)
+
+
+def test_legacy_router_keeps_its_generated_file_and_exempts_only_forwarded_podman_https(tmp_path, monkeypatch):
+    from bipinstall import search
+    current = _seat_agent().doors_nft(True)
+    rules, drop_in = tmp_path / "doors.nft", tmp_path / "service.d/50-search.conf"
+    monkeypatch.setattr(search, "DOORS_RULES", rules)
+    monkeypatch.setattr(search, "DOORS_DROP_IN", drop_in)
+    calls = []
+
+    def run(cmd):
+        calls.append(cmd)
+        out = ""
+        if len(calls) > 3:
+            route_type = "1" if len(calls) == 4 else "unicast"
+            out = f'iifname "podman0" fib daddr type {route_type} tcp dport 443 return'
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+    for text in (current, _seat_agent().doors_nft(False)):
+        rules.write_text(text)
+        search._repair_legacy_redirect(run)
+    assert not calls and not drop_in.exists()
+    legacy = current.replace("fib daddr type local ", "")
+    rules.write_text(legacy)
+    search._repair_legacy_redirect(run)
+    assert rules.read_text() == legacy
+    assert calls[0] == ["systemctl", "daemon-reload"]
+    expected = ("/usr/sbin/nft insert rule inet bipagents_doors prerouting "
+                "iifname podman0 fib daddr type unicast tcp dport 443 return")
+    assert " ".join(calls[2]) == expected
+    assert drop_in.read_text() == "[Service]\nExecStartPost=-" + expected + "\n"
+    search._repair_legacy_redirect(run)
+    search._repair_legacy_redirect(run)
+    assert calls[3:] == [calls[1], calls[1]]
+    rules.write_text(current)
+    search._repair_legacy_redirect(run)
+    assert not drop_in.exists()
+    assert calls[-1] == ["systemctl", "daemon-reload"]
 
 
 def test_nothing_goes_through_the_router_until_place_1_takes_the_header(tmp_path, monkeypatch):

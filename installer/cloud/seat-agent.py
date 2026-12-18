@@ -394,7 +394,9 @@ def prepare_pretest(commit, repo=None):
     subprocess.run(["git", "-C", PRETEST_REPO, "-c", "advice.detachedHead=false", "checkout", "--quiet", "--force",
                     commit], check=True, timeout=120)
     if shared_on():
-        env = dict(os.environ, PYTHONPATH=os.path.join(PRETEST_REPO, "installer"), BIPAGENTS_OFFER_SERVER="1")
+        # Unlike 1.2.2 we check even an existing unit below. Skip the compatibility repair in shared_hermes.
+        env = dict(os.environ, PYTHONPATH=os.path.join(PRETEST_REPO, "installer"), BIPAGENTS_OFFER_SERVER="1",
+                   BIPAGENTS_SEARCH_FOLLOWS="1")
         with open("/var/log/bipagents-shared-hermes.log", "a") as out:
             done = subprocess.run(["python3", "-m", "bipinstall.shared_hermes", "build"], env=env, stdout=out,
                                   stderr=out, timeout=3600, cwd=PRETEST_REPO)
@@ -4124,7 +4126,8 @@ def doors_nft(active):
         text += ("table inet %s {\n"
                  "  chain prerouting {\n"
                  "    type nat hook prerouting priority dstnat; policy accept;\n"
-                 "    tcp dport 443 redirect to :%d\n"
+                 # Forwarded HTTPS (notably Podman's search traffic) is not for a place's door.
+                 "    fib daddr type local tcp dport 443 redirect to :%d\n"
                  "  }\n"
                  "}\n") % (DOORS_TABLE, DOORS_PORT)
     return text

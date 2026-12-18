@@ -753,3 +753,59 @@ def test_seat_search_interruption_partial_and_recovery(tmp_path, monkeypatch):
     assert all("--strict" in cmd for cmd in commands)
     assert not json.loads(state.read_text()).get("retry_at")
     assert len(commands) == 4 and logs[-1].endswith("ready")
+
+
+def test_host_search_failure_reaches_legacy_beat_without_engine_details(tmp_path, monkeypatch):
+    cfg = tmp_path / ".config/bipagents/bridge.toml"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text('cloud = true\n[hermes]\nrust_agent = false\n')
+    unit = tmp_path / search.SERVICE_NAME
+    note = tmp_path / "host.failure"
+    monkeypatch.setattr(search, "SYSTEM_FAILURE", note)
+    monkeypatch.setattr(search, "SYSTEM_UNIT_PATH", unit)
+    monkeypatch.setattr(search.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(migrations, "STATE", tmp_path / "migrations.json")
+    original = search.ensure_local_search
+
+    def host(*args, **kw):
+        raise RuntimeError("fr-FR returned 0 usable results (SSL, private engine detail)")
+
+    monkeypatch.setattr(search, "ensure_searxng_service", host)
+    opts = dict(system_os="Linux", system_unit=unit, probe=lambda *a, **k: ("podman", None))
+    result = original(tmp_path, system_service=True, **opts, say=lambda _: None)
+    assert result["status"] == "failed"
+    monkeypatch.setattr(search, "ensure_local_search", lambda h, **kw: original(h, **opts, **kw))
+    with pytest.raises(migrations.NotYet):
+        migrations.switch_to_rust_agent(hermes.Runner(), tmp_path)
+    beat = _seat_agent().rust_switch_beat_fields(str(tmp_path))
+    assert beat["rust_switch_failed"] == "search: TLS verification failed; check the 443 door redirect"
+    assert len(beat["rust_switch_failed"]) < 120
+    assert migrations.RUST_AGENT in migrations.pending()
+    assert not bridgeconf.rust_agent_enabled(cfg)
+    monkeypatch.setattr(search, "ensure_searxng_service", lambda **kw: {"status": "unchanged"})
+    original(tmp_path, system_service=True, **opts, say=lambda _: None)
+    assert not note.exists()
+
+
+def test_legacy_pretest_repairs_existing_unit_from_root_checkout_only(tmp_path, monkeypatch):
+    from bipinstall import shared_hermes
+    calls = []
+    monkeypatch.setenv("BIPAGENTS_OFFER_SERVER", "1")
+    monkeypatch.setattr(shared_hermes, "open", lambda *a, **kw: io.StringIO(), raising=False)
+    monkeypatch.setattr(search, "ensure_local_search", lambda *a, **kw: calls.append(kw["system_service"]))
+    monkeypatch.setattr(search, "SYSTEM_UNIT_PATH", tmp_path / search.SERVICE_NAME)
+    monkeypatch.setattr(search, "DOORS_RULES", tmp_path / "doors.nft")
+    search.DOORS_RULES.touch()
+    monkeypatch.setattr(shared_hermes, "REPO", Path("/usr/local/lib/bipagents/repo-pretest"))
+    shared_hermes._repair_pretest_search()
+    assert calls == []  # absent: 1.2.2 will invoke ensure itself
+    search.SYSTEM_UNIT_PATH.touch()
+    shared_hermes._repair_pretest_search()
+    assert calls == [True]
+    monkeypatch.setenv("BIPAGENTS_SEARCH_FOLLOWS", "1")
+    shared_hermes._repair_pretest_search()
+    assert calls == [True]
+    monkeypatch.delenv("BIPAGENTS_SEARCH_FOLLOWS")
+    monkeypatch.setattr(shared_hermes, "REPO", tmp_path)
+    shared_hermes._repair_pretest_search()
+    assert calls == [True]
