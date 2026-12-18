@@ -669,6 +669,8 @@ pub struct TurnCount {
     pub total: u32,
     pub browser: u32,
     browser_requests: u32,
+    pub(crate) browser_failures: u32,
+    pub(crate) unchanged_reads: u32,
     pub page_reads: u32,
     per_tool: HashMap<String, u32>,
     per_call: HashMap<String, u32>,
@@ -975,6 +977,35 @@ impl TurnCount {
     /// The limit the last call brought close (once per kind and tool in a turn), for the note the agent gets.
     pub fn take_warning(&mut self) -> Option<Warning> {
         self.warning.take()
+    }
+
+    /// The hub and native loops must agree on retries, outages and idempotent memory writes.
+    pub(crate) fn completed_event(
+        &mut self, tool: &str, error: bool, data: &Dict, limits: &Limits, browser: bool, gestures: bool,
+    ) -> Option<Over> {
+        let preview = data.get("preview").and_then(Value::as_str).unwrap_or_default();
+        let guidance = browser && crate::browser_mcp::browser_guidance(preview);
+        let failed = !guidance && (error || completed_with_error(data));
+        if gestures {
+            // The proxy softens MCP errors. A suggestion to use the vault, payment
+            // flow or a different control is not a failed gesture.
+            let error = failed || preview.starts_with("Not done in time:");
+            self.browser_failures = if browser && error { self.browser_failures + 1 } else { 0 };
+            self.unchanged_reads = if browser && !error && !guidance && data.get("unchanged_page") == Some(&Value::Bool(true)) {
+                self.unchanged_reads + 1
+            } else { 0 };
+            if self.browser_failures >= 3 || self.unchanged_reads >= 2 {
+                return Some(if self.unchanged_reads >= 2 { Over::PageReads } else { Over::Browser });
+            }
+        }
+        if failed && failure_counted(tool) && !self.is_uncounted(tool) && transient_failure(data) {
+            return self.failed_transiently(tool, limits, crate::py::time_time());
+        }
+        let over = self.completed(tool, failed, limits);
+        if !failed && already_there(data) {
+            self.confirmed(tool);
+        }
+        over
     }
 
     /// The turn's call of `tool` answered (`tool.completed`): `failed` when with an error. The limit it passed, if

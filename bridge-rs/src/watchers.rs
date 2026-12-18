@@ -835,12 +835,13 @@ async fn alert(state: &AppState, agent: &AgentConfig, conn: &Connector, text: St
 
 /// ONE turn of the agent with `note` in the watcher's own conversation (background_turn.rs), then its message (if
 /// any) in the Boîte, pushed when urgent. Only for a change to tell, never for a failure (`failed`).
-async fn wake(state: &AppState, agent: &AgentConfig, conn: &Connector, note: String, fallback: String, key: &str) -> Told {
+pub(crate) async fn wake(state: &AppState, agent: &AgentConfig, conn: &Connector, note: String, fallback: String, key: &str) -> Told {
     let config = state.config();
     let pipeline = Pipeline::of(state);
     let session = conversation(state, &pipeline, agent, conn).await;
     // the brake's line when it stopped the turn
     let mut stopped = None;
+    let mut loop_notice = None;
     let turn = match &session {
         Some(session) => {
             let mut turn = Turn::new(agent, Kind::Watcher, session, note);
@@ -849,6 +850,7 @@ async fn wake(state: &AppState, agent: &AgentConfig, conn: &Connector, note: Str
             match pipeline.run(&turn).await {
                 Ok(ran) if ran.answered() => Ok(ran.text),
                 Ok(ran) => {
+                    loop_notice = pipeline.loop_notice(agent, &ran, &conn.name);
                     stopped = ran.stopped;
                     Err(format!("the agent's turn ended {}", ran.status))
                 }
@@ -862,7 +864,7 @@ async fn wake(state: &AppState, agent: &AgentConfig, conn: &Connector, note: Str
         Err(why) => {
             tracing::info!(target: "bipbridge::watchers", agent = %agent.name, watcher = %conn.id, why = %why, "the agent did not write: template");
             // a watcher with no words of its own: the brake's line rather than silence
-            let fallback = if fallback.is_empty() { stopped.unwrap_or_default() } else { fallback };
+            let fallback = loop_notice.unwrap_or_else(|| if fallback.is_empty() { stopped.unwrap_or_default() } else { fallback });
             (false, (!fallback.is_empty()).then_some((false, fallback)))
         }
     };

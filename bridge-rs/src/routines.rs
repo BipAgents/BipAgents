@@ -2269,20 +2269,41 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
                 }
                 native_run = Some((ran.run_id.clone(), generation));
             }
-            match (protocol, result) {
+            let loop_notice = result.as_ref().ok().and_then(|ran| pipeline.loop_notice(&agent, ran, &r.name));
+            match (protocol, result, loop_notice) {
                 // the month's credit: its own note (credit.rs)
-                (_, Err(why @ crate::background_turn::NotRun::Credit)) => {
+                (_, Err(why @ crate::background_turn::NotRun::Credit), _) => {
                     counted = false;
                     why.to_string()
                 }
-                (_, Err(why)) => {
+                (_, Err(why), _) => {
                     failure = Some((Ended::NotStarted, not_started(), ran_in.clone()));
                     why.to_string()
                 }
                 // A failed started() may already have published the attempt. Leave it to receipt
                 // recovery, never turn an uncertain start into a retry or retire the attempt here.
-                (Some(_), Ok(ran)) if ran.error == "request_storage_failed" => return,
-                (Some(generation), Ok(ran)) if matches!(ran.status.as_str(), "completed" | "gone") => {
+                (Some(_), Ok(ran), _) if ran.error == "request_storage_failed" => return,
+                // A controlled loop stop belongs to this occurrence alone. No failure
+                // retry, repair card or pause. Even a muted routine gets the one quiet line.
+                (_, Ok(ran), Some(line)) => {
+                    counted = false;
+                    if get(&config, id).is_none_or(|x| x.agent != r.agent || x.origin != r.origin
+                        || x.last_session != ran.session || x.prompt != r.prompt || x.muted != r.muted)
+                    {
+                        return;
+                    }
+                    if let Some(generation) = protocol {
+                        if lab_delivery::check_routine(&pipeline, &agent, &r, &ran.session, generation).await.is_err() {
+                            return;
+                        }
+                    }
+                    if tell_ended(state, &pipeline, &agent, &r, &ran.run_id, &ran.session, &line).await {
+                        "ended looping, told".into()
+                    } else {
+                        "ended looping".into()
+                    }
+                }
+                (Some(generation), Ok(ran), _) if matches!(ran.status.as_str(), "completed" | "gone") => {
                     match lab_delivery::finish_report(&pipeline, &agent, &r, &ran, generation).await {
                         Ok("not delivered") => {
                             tracing::warn!(routine=%r.id, "delivery pending");
@@ -2296,8 +2317,8 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
                     }
                 }
                 // Compatibility for turns launched with the legacy note only.
-                (None, Ok(ran)) if ran.status == "completed" && ran.text.is_empty() => format!("ended {}", ran.status),
-                (Some(_), Ok(ran)) if !r.muted && ran.status == "failed" && ran.error == "reply_storage_failed"
+                (None, Ok(ran), _) if ran.status == "completed" && ran.text.is_empty() => format!("ended {}", ran.status),
+                (Some(_), Ok(ran), _) if !r.muted && ran.status == "failed" && ran.error == "reply_storage_failed"
                     && pipeline.hermes.rust_runtime().is_some_and(|rt|
                         rt.reserved_write_failed(&agent.name, &ran.session, &ran.run_id)) =>
                 {
@@ -2306,7 +2327,7 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
                     }
                     return;
                 }
-                (_, Ok(ran)) if !ran.answered() => {
+                (_, Ok(ran), _) if !ran.answered() => {
                     // A changed instruction can itself have prevented reservation.
                     // Leave the exact attempt to recovery before counting failures,
                     // scheduling retries or raising a repair card for the new task.
@@ -2345,10 +2366,10 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
                     failure = Some((why, ran.run_id.clone(), ran.session.clone()));
                     format!("ended {}", ran.status)
                 }
-                (None, Ok(ran)) if is_silent(&ran.text) => "silent".into(),
+                (None, Ok(ran), _) if is_silent(&ran.text) => "silent".into(),
                 // muted: the report stays in the run's own conversation, nothing in the person's, no push
-                (_, Ok(_)) if r.muted => "muted".into(),
-                (_, Ok(ran)) => deliver(state, &pipeline, &agent, &r, &ran).await,
+                (_, Ok(_), _) if r.muted => "muted".into(),
+                (_, Ok(ran), _) => deliver(state, &pipeline, &agent, &r, &ran).await,
             }
         }
     };
@@ -2933,7 +2954,7 @@ async fn tell_ended(state: &AppState, pipeline: &Pipeline, agent: &AgentConfig, 
         as_written: false,
         seen: false,
         run_id: None,
-        notify: true,
+        notify: !r.muted,
         files: Vec::new(),
     };
     pipeline.deliver_routine(&delivery, ran_in).await

@@ -296,7 +296,7 @@ impl Kind {
     }
 
     /// The brake's higher limits for long work (loop_brake.rs).
-    fn long(self) -> bool {
+    pub(crate) fn long(self) -> bool {
         matches!(self, Kind::Task | Kind::Trigger | Kind::Routine | Kind::AfterCall)
     }
 }
@@ -727,7 +727,7 @@ impl Pipeline {
             }
             self.hermes.start_card_followup(agent, &text, &session, options).await
         } else {
-            self.hermes.start_run_with(agent, &text, &session, None, options).await
+            self.hermes.start_background_turn(agent, &text, &session, options, turn.kind).await
         };
         let run_id = started.map_err(|e| {
             if e.start_session_gone(turn.kind == Kind::AfterCall) { NotRun::Gone } else { NotRun::Refused(e) }
@@ -917,12 +917,27 @@ impl Pipeline {
         }
     }
 
+    /// The native brake may finish before the hub has read its last event.
+    /// Use the producer's title and a localized tool label, never model arguments.
+    pub(crate) fn loop_notice(&self, agent: &AgentConfig, ran: &Ran, title: &str) -> Option<String> {
+        if !self.hermes.is_rust_agent(agent) || ran.answered()
+            || (ran.error != "loop_stopped" && ran.stopped.is_none())
+        {
+            return None;
+        }
+        let lang = crate::handback::language_of(&self.config.get(), agent);
+        let step = self.hermes.rust_runtime()?.loop_tool(&ran.run_id)
+            .and_then(|tool| crate::steps::call_words(&tool, None, None, &lang));
+        Some(crate::handback::browser_stop(&lang, title, "loop", step.as_deref(), &[]))
+    }
+
     /// A turn the brake stopped whose person gets no other word (a set-up turn, a routine run by its link, the turn
     /// after a call, a card's answer told): the brake's plain line in its conversation, as a Boîte message, pushed
     /// (13/11: « Créer un compte » cut by the brake left the person with nothing). False: not stopped by the brake, or
     /// nothing could be put there.
     pub async fn tell_stopped(&self, agent: &AgentConfig, ran: &Ran, title: &str, key: &str) -> bool {
-        let Some(text) = ran.stopped.clone().filter(|t| !t.trim().is_empty()) else { return false };
+        let line = key.starts_with("trigger:").then(|| self.loop_notice(agent, ran, title)).flatten();
+        let Some(text) = line.or_else(|| ran.stopped.clone()).filter(|t| !t.trim().is_empty()) else { return false };
         let delivery = Delivery {
             agent: agent.clone(),
             session: ran.session.clone(),

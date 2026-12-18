@@ -892,8 +892,6 @@ pub struct SubscriptionState {
     /// A background task's run (jobs.rs): the euros it may take at its prices (task_cost.rs), checked the same way.
     pub cost_limit: Option<(crate::task_cost::Prices, f64)>,
     browser_budget: Option<f64>,
-    browser_failures: u32,
-    unchanged_reads: u32,
     pub capped: bool,
     /// The reply's `MEDIA:` lines, out of what the apps get (media.rs).
     pub media: crate::media::MediaFilter,
@@ -992,8 +990,6 @@ impl Default for SubscriptionState {
             token_limit: None,
             cost_limit: None,
             browser_budget: None,
-            browser_failures: 0,
-            unchanged_reads: 0,
             capped: false,
             media: Default::default(),
             acted: false,
@@ -2731,43 +2727,12 @@ impl RunHub {
         let tool = crate::loop_brake::event_tool(&event.data);
         let browser = browser_tool(&tool)
             || (tool == "tool_call" && st.last_wrapped.iter().any(|name| browser_tool(name)));
-        let preview = event.data.get("preview").and_then(Value::as_str).unwrap_or_default();
-        let guidance = browser && crate::browser_mcp::browser_guidance(preview);
-        let failed = !guidance && (event.r#type == "tool.failed" || crate::loop_brake::completed_with_error(&event.data));
         let settings = self.config.as_ref().map(|c| c.get().brake.clone()).unwrap_or_default();
         let limits = Self::turn_limits(st, &settings, browser_tool(&tool));
         let planning = tool == "todo_list" || (tool == "tool_call" && st.last_wrapped.as_slice() == ["todo_list"]);
-        if settings.enabled && st.background && !planning && !st.braked && !st.finished && st.delegating == 0 && st.subagents == 0 {
-            // The proxy softens MCP errors to keep the server available. A suggestion to
-            // use the vault, payment flow or a different control is not a failed gesture.
-            let error = failed || preview.starts_with("Not done in time:");
-            st.browser_failures = if browser && error { st.browser_failures + 1 } else { 0 };
-            st.unchanged_reads = if browser && !error && !guidance && event.data.get("unchanged_page") == Some(&Value::Bool(true)) {
-                st.unchanged_reads + 1
-            } else { 0 };
-            // Three failed gestures, or three consecutive identical page reads.
-            if st.browser_failures >= 3 || st.unchanged_reads >= 2 {
-                let over = if st.unchanged_reads >= 2 { crate::loop_brake::Over::PageReads } else { crate::loop_brake::Over::Browser };
-                self.stop_looping(sub, st, over, false, &settings);
-                return;
-            }
-        }
-        // a network error is no broken tool (27/11: a Wi-Fi cut of a few seconds stopped a turn): counted apart
-        // (never for the tools whose failure is work output, nor the browser: a slow page is no Internet cut)
-        let over = if failed
-            && crate::loop_brake::failure_counted(&tool)
-            && !st.turn.is_uncounted(&tool)
-            && crate::loop_brake::transient_failure(&event.data)
-        {
-            st.turn.failed_transiently(&tool, &limits, crate::py::time_time())
-        } else {
-            let over = st.turn.completed(&tool, failed, &limits);
-            // « already there » (Hermes' memory, 27/11): the same call again to check it is no loop, and it is told so
-            if !failed && crate::loop_brake::already_there(&event.data) {
-                st.turn.confirmed(&tool);
-            }
-            over
-        };
+        let gestures = settings.enabled && st.background && !planning && !st.braked && !st.finished
+            && st.delegating == 0 && st.subagents == 0;
+        let over = st.turn.completed_event(&tool, event.r#type == "tool.failed", &event.data, &limits, browser, gestures);
         if !settings.enabled || st.braked || st.finished || st.delegating > 0 || st.subagents > 0 {
             let _ = st.turn.take_warning();
             return;
@@ -6565,7 +6530,7 @@ mod tests {
             hub.dispatch(&sub, review2_event("tool.completed", json!({"tool":tool, "preview":rendered})));
         }
         let st = lock(&sub.state);
-        assert!(!st.braked, "REVIEW132: Hermes-rendered routing advice stopped the task (failures={})", st.browser_failures);
+        assert!(!st.braked, "REVIEW132: Hermes-rendered routing advice stopped the task (failures={})", st.turn.browser_failures);
     }
 
     #[tokio::test]
@@ -6584,7 +6549,7 @@ mod tests {
                 "tool":tool, "error":true, "preview":hint, "unchanged_page":i > 5
             })));
             let st = lock(&sub.state);
-            assert!(!st.braked && st.browser_failures == 0 && st.unchanged_reads == 0, "{hint}");
+            assert!(!st.braked && st.turn.browser_failures == 0 && st.turn.unchanged_reads == 0, "{hint}");
         }
     }
 
