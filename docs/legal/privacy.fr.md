@@ -629,9 +629,7 @@ Kerfy Studio garde ces sauvegardes chez **Scaleway** (Scaleway SAS, France ; sto
 sans pouvoir les lire : celles des 2 dernières heures, puis une par heure pendant 48 heures, une par jour pendant 21 jours, rien au-delà. Elles sont effacées avec ta place. Ce qu'une place efface de ses sauvegardes est d'abord mis de côté 5 jours par le guichet (contre un effacement
 malveillant), puis effacé ; chez Scaleway, une version remplacée ou effacée d'un fichier est gardée 1 jour, puis effacée. Ainsi, ce que tu effaces ou demandes à un agent d'oublier a quitté les sauvegardes, toutes leurs copies comprises, **sous 30 jours**. Les données restent dans l'Union européenne.
 
-**Les sauvegardes du guichet.** Le guichet (ton compte, ton abonnement, les données techniques des places) est
-sauvegardé lui aussi chez Scaleway, en copies chiffrées par Kerfy Studio avant de partir ; les anciennes versions sont
-effacées au bout de 30 jours.
+**Les sauvegardes du guichet.** Le guichet (ton compte, ton abonnement, les données techniques des places) est sauvegardé lui aussi chez Scaleway, en copies chiffrées par Kerfy Studio avant de partir. Les copies courantes sont effacées au bout de 30 jours. Pour restaurer la base à un instant précis sur les 32 derniers jours, Kerfy Studio conserve aussi, sous forme chiffrée, la dernière sauvegarde complète précédant cette période et les journaux de modifications qui suivent. Cette sauvegarde peut donc avoir plus de 32 jours.
 
 **L'image quotidienne d'OVHcloud.** Sur ses serveurs, OVHcloud fait aussi une image quotidienne du serveur entier,
 qu'il garde chez lui : un point de restauration par jour, qui n'est pas chiffré par Kerfy Studio. Quand une place est

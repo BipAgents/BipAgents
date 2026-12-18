@@ -670,9 +670,7 @@ Was ein Server aus seinen Sicherungen löscht, legt der Guichet zuerst 5 Tage be
 dann wird es gelöscht; bei Scaleway wird eine ersetzte oder gelöschte Version einer Datei 1 Tag aufbewahrt und dann gelöscht. So ist, was du löschst oder einen Agenten vergessen lässt, **innerhalb von 30 Tagen**
 aus den Sicherungen verschwunden, alle ihre Kopien eingeschlossen. Die Daten bleiben in der Europäischen Union.
 
-**Die Sicherungen des Guichets.** Der Guichet (dein Konto, dein Abo, die technischen Daten der Server) wird ebenfalls
-bei Scaleway gesichert, in Kopien, die Kerfy Studio vor dem Versand verschlüsselt; alte Versionen werden nach 30 Tagen
-gelöscht.
+**Die Sicherungen des Guichets.** Der Guichet (dein Konto, dein Abo, die technischen Daten der Server) wird ebenfalls bei Scaleway gesichert, in Kopien, die Kerfy Studio vor dem Versand verschlüsselt. Die regulären Kopien werden nach 30 Tagen gelöscht. Um die Datenbank zu einem beliebigen Zeitpunkt der letzten 32 Tage wiederherzustellen, bewahrt Kerfy Studio zusätzlich die letzte vollständige Sicherung vor diesem Zeitraum und die nachfolgenden Änderungsprotokolle verschlüsselt auf. Diese Sicherung kann daher älter als 32 Tage sein.
 
 **Das tägliche Abbild von OVHcloud.** Auf seinen Maschinen erstellt OVHcloud außerdem ein tägliches Abbild der ganzen
 Maschine, das es bei sich aufbewahrt: ein Wiederherstellungspunkt pro Tag, nicht von Kerfy Studio verschlüsselt. Wird

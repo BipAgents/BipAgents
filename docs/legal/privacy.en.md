@@ -594,8 +594,7 @@ backups at **Scaleway** (Scaleway SAS, France; object storage in Paris, region f
 those of the last 2 hours, then one per hour for 48 hours, one per day for 21 days, nothing older. They are erased with your server. What a server deletes from its backups is first set aside 5 days by the guichet (against a malicious deletion), then
 erased; at Scaleway, a replaced or deleted version of a file is kept 1 day, then erased. So what you delete or ask an agent to forget has left the backups, every copy of them included, **within 30 days**. The data stays in the European Union.
 
-**The guichet's backups.** The guichet (your account, your subscription, the servers' technical data) is backed up at
-Scaleway too, in copies Kerfy Studio encrypts before they leave; old versions are erased after 30 days.
+**The guichet's backups.** The guichet (your account, your subscription, the servers' technical data) is backed up at Scaleway too, in copies Kerfy Studio encrypts before they leave. Routine copies are erased after 30 days. To restore the database to any point in the last 32 days, Kerfy Studio also keeps the last full backup before that period and the subsequent change logs, all encrypted. That backup can therefore be more than 32 days old.
 
 **OVHcloud's daily image.** On its machines, OVHcloud also makes a daily image of the whole machine, which it keeps on
 its premises: one restore point per day, not encrypted by Kerfy Studio. When a server is reinstalled for someone else,

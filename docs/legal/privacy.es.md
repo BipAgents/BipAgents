@@ -620,9 +620,7 @@ almacenamiento de objetos en París, región fr-par) sin poder leerlas: las de l
 21 días, nada más antiguo. Se borran con tu servidor. Lo que un servidor borra de sus copias, el guichet lo aparta primero 5 días (contra un borrado malintencionado) y
 luego se borra; en Scaleway, una versión sustituida o borrada de un archivo se guarda 1 día y luego se borra. Así, lo que borras o pides a un agente que olvide ha salido de las copias de seguridad, todas sus copias incluidas, **en 30 días**. Los datos se quedan en la Unión Europea.
 
-**Las copias de seguridad del guichet.** El guichet (tu cuenta, tu suscripción, los datos técnicos de los servidores)
-también se guarda en Scaleway, en copias que Kerfy Studio cifra antes de enviarlas; las versiones antiguas se borran
-a los 30 días.
+**Las copias de seguridad del guichet.** El guichet (tu cuenta, tu suscripción, los datos técnicos de los servidores) también se guarda en Scaleway, en copias que Kerfy Studio cifra antes de enviarlas. Las copias habituales se borran a los 30 días. Para restaurar la base de datos en cualquier momento de los últimos 32 días, Kerfy Studio conserva también la última copia completa anterior a ese período y los registros de cambios posteriores, todo cifrado. Por eso, esa copia puede tener más de 32 días.
 
 **La imagen diaria de OVHcloud.** En sus máquinas, OVHcloud hace además una imagen diaria de la máquina entera, que
 guarda en sus instalaciones: un punto de restauración por día, no cifrado por Kerfy Studio. Cuando un servidor se
