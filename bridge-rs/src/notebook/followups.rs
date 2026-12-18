@@ -218,6 +218,78 @@ pub fn answer(config: &Config, id: &str, choice: &str, lang: &str) -> anyhow::Re
     Ok(Ok(view(&card, lang).unwrap_or_else(|| json!({"kind": "carnet_card", "card": "follow", "id": id, "state": "never"}))))
 }
 
+/// Unlike a question offered in chat, the daily review needs no incoming
+/// message. Use the same ownership, importance and reminder checks.
+pub(crate) async fn deadlines(
+    state: &crate::app::AppState,
+    agents: &[crate::config::AgentConfig],
+    today: NaiveDate,
+) {
+    use crate::plans::offers::daily;
+    let cfg = state.config();
+    if !super::root(&cfg).is_dir() {
+        return;
+    }
+    let book = super::read_state(&cfg);
+    let off = |book: &Dict| book.get("followups").and_then(|f| f.get("off")).is_some_and(py::truthy);
+    if off(&book) {
+        return;
+    }
+    let mut tasks = super::open_tasks(&cfg, Part::Main);
+    tasks.sort_by(|a, b| a.due.cmp(&b.due));
+    for task in tasks {
+        let Ok(due) = NaiveDate::parse_from_str(&task.due, "%Y-%m-%d") else { continue };
+        let days = (due - today).num_days();
+        let alert = days == 1;
+        if !(1..=WITHIN_DAYS).contains(&days) {
+            continue;
+        }
+        let Some(agent) =
+            agents.iter().find(|a| super::enabled(&cfg, &a.name) && eligible(&cfg, &book, &a.name, &task, today))
+        else {
+            continue;
+        };
+        let lang = crate::handback::language_of(&cfg, agent);
+        let title = crate::plans::sources::clean(&task.title, 120);
+        let text = if alert {
+            sentence(&lang, &title, &task.due, today)
+        } else {
+            let date = due.format(if lang == "de" { "%d.%m." } else { "%d/%m" });
+            match lang.as_str() {
+                "fr" => format!("« {title} » est prévu pour le {date}."),
+                "es" => format!("«{title}» vence el {date}."),
+                "de" => format!("„{title}“ ist am {date} fällig."),
+                _ => format!("“{title}” is due on {due}."),
+            }
+        };
+        let key = format!("task:{}:{}", task.id, task.due);
+        let sent = daily::fact(state, agent, &key, &text, &task.title, daily::Fact::Deadline { tomorrow: alert }, |c| {
+            let fresh = super::read_state(c);
+            !off(&fresh)
+                && super::enabled(c, &agent.name)
+                && super::open_tasks(c, Part::Main).iter().any(|t| {
+                    t.id == task.id
+                        && t.title == task.title
+                        && t.due == task.due
+                        && eligible(c, &fresh, &agent.name, t, today)
+                })
+        })
+        .await;
+        if sent {
+            let _guard = super::lock();
+            let _ = super::update_state(&cfg, |s| {
+                let mut f = s.get("followups").and_then(Value::as_object).cloned().unwrap_or_default();
+                let mut done = super::strings(f.get("done"));
+                done.push(task.id.clone());
+                done.drain(..done.len().saturating_sub(500));
+                f.insert("done".into(), json!(done));
+                s.insert("followups".into(), Value::Object(f));
+            });
+            break;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,77 +414,5 @@ mod tests {
         })
         .unwrap();
         assert!(!on_message(&config, "maison", "s4", false, at(8, 14)).unwrap());
-    }
-}
-
-/// Unlike a question offered in chat, the daily review needs no incoming
-/// message. Use the same ownership, importance and reminder checks.
-pub(crate) async fn deadlines(
-    state: &crate::app::AppState,
-    agents: &[crate::config::AgentConfig],
-    today: NaiveDate,
-) {
-    use crate::plans::offers::daily;
-    let cfg = state.config();
-    if !super::root(&cfg).is_dir() {
-        return;
-    }
-    let book = super::read_state(&cfg);
-    let off = |book: &Dict| book.get("followups").and_then(|f| f.get("off")).is_some_and(py::truthy);
-    if off(&book) {
-        return;
-    }
-    let mut tasks = super::open_tasks(&cfg, Part::Main);
-    tasks.sort_by(|a, b| a.due.cmp(&b.due));
-    for task in tasks {
-        let Ok(due) = NaiveDate::parse_from_str(&task.due, "%Y-%m-%d") else { continue };
-        let days = (due - today).num_days();
-        let alert = days == 1;
-        if !(1..=WITHIN_DAYS).contains(&days) {
-            continue;
-        }
-        let Some(agent) =
-            agents.iter().find(|a| super::enabled(&cfg, &a.name) && eligible(&cfg, &book, &a.name, &task, today))
-        else {
-            continue;
-        };
-        let lang = crate::handback::language_of(&cfg, agent);
-        let title = crate::plans::sources::clean(&task.title, 120);
-        let text = if alert {
-            sentence(&lang, &title, &task.due, today)
-        } else {
-            let date = due.format(if lang == "de" { "%d.%m." } else { "%d/%m" });
-            match lang.as_str() {
-                "fr" => format!("« {title} » est prévu pour le {date}."),
-                "es" => format!("«{title}» vence el {date}."),
-                "de" => format!("„{title}“ ist am {date} fällig."),
-                _ => format!("“{title}” is due on {due}."),
-            }
-        };
-        let key = format!("task:{}:{}", task.id, task.due);
-        let sent = daily::fact(state, agent, &key, &text, &task.title, daily::Fact::Deadline { tomorrow: alert }, |c| {
-            let fresh = super::read_state(c);
-            !off(&fresh)
-                && super::enabled(c, &agent.name)
-                && super::open_tasks(c, Part::Main).iter().any(|t| {
-                    t.id == task.id
-                        && t.title == task.title
-                        && t.due == task.due
-                        && eligible(c, &fresh, &agent.name, t, today)
-                })
-        })
-        .await;
-        if sent {
-            let _guard = super::lock();
-            let _ = super::update_state(&cfg, |s| {
-                let mut f = s.get("followups").and_then(Value::as_object).cloned().unwrap_or_default();
-                let mut done = super::strings(f.get("done"));
-                done.push(task.id.clone());
-                done.drain(..done.len().saturating_sub(500));
-                f.insert("done".into(), json!(done));
-                s.insert("followups".into(), Value::Object(f));
-            });
-            break;
-        }
     }
 }

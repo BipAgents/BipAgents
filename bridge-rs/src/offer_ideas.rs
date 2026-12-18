@@ -1730,8 +1730,7 @@ async fn gather(state: &AppState, config: &Config, agent: &AgentConfig, now: f64
                 {
                     today_turns.push((id.clone(), text.clone()));
                 }
-                // A failed private comparison is not an invitation to draft
-                // mail, make a list.
+                // A failed private comparison must not trigger an unrelated action.
                 if !practical::needs_local_proof(&text) {
                     turns.push(text);
                 }

@@ -183,7 +183,7 @@ pub fn listing(config: &Config, agent: &AgentConfig) -> Vec<Dict> {
 }
 
 /// The MCP servers a profile's `config.yaml` lists (`listing`'s, read from any profile, e.g. the one an agent set up
-/// by hand runs: plans/offers.rs `direct_closed_tools`).
+/// by hand runs).
 pub fn listing_at(path: &std::path::Path) -> Vec<Dict> {
     let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
     let Ok(data) = pyyaml::load(&text) else { return Vec::new() };
