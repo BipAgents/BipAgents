@@ -2414,6 +2414,16 @@ impl RunHub {
                 push.live_event(&sub.agent.name, &sub.run_id, st.room_id.as_deref(), &event.r#type, &event.data, followed);
             }
         }
+        if direct_turn(&st) && !st.braked && !st.stop_asked {
+            if let (Some(config), Some(end)) = (&self.config, shown.iter().find(|e| e.r#type == "run.completed")) {
+                let (config, agent, answer) = (config.get(), sub.agent.name.clone(), end.final_text());
+                if let Some(session) = st.session_id.clone() {
+                    tokio::task::spawn_blocking(move || {
+                        crate::plans::sources::visible_answer(&config, &agent, &session, &answer)
+                    });
+                }
+            }
+        }
         if delta || shown.is_empty() {
             return; // its words and files passed on: nothing else to do with a delta
         }

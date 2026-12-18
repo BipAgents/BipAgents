@@ -49,8 +49,11 @@ def clock(lang, hhmm):
     return f"{h}\u00a0h" if m == 0 else f"{h}\u00a0h\u00a0{m:02d}"
 
 
-def place(bridges, fakes, agents=("coach",), change=None):
+def place(bridges, fakes, agents=("coach",), change=None, clock_hour=None):
     bridge = bridges.new()
+    if clock_hour is not None:
+        from bbkit.idea_clock import IdeaClock
+        bridge.clock = fakes.hermes.idea_clock = IdeaClock(bridge, clock_hour)
     # a phone to push to
     bridge.seed_db([("INSERT INTO devices (token, environment, agent_ids, created_at, updated_at) VALUES (?,?,?,?,?)",
                      (DEVICE, "sandbox", "[]", NOW, NOW))])
