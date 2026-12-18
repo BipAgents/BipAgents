@@ -161,6 +161,11 @@ pub struct Hint {
     pub event: Option<EventRef>,
     #[serde(default)]
     pub told: bool,
+    /// Handing context to a model is not a delivery to the person.
+    #[serde(default)]
+    pub noted: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note_session: String,
     #[serde(default)]
     pub carded: bool,
     pub at: f64,
@@ -579,6 +584,7 @@ pub fn clean(text: &str, max: usize) -> String {
 /// An event of a calendar, as the look keeps it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Found {
+    pub device: String,
     pub source: String,
     pub id: String,
     pub calendar: String,
@@ -604,7 +610,11 @@ pub async fn events_of(config: &Config, agent: &str, from: NaiveDate, to: NaiveD
     let mut events: Vec<Value> = Vec::new();
     if crate::calendar::reads(config, agent) {
         let copy = crate::calendar::read(config);
-        events.extend(copy.get("events").and_then(Value::as_array).cloned().unwrap_or_default());
+        let device = super::copy_source(&copy);
+        for mut row in copy.get("events").and_then(Value::as_array).cloned().unwrap_or_default() {
+            if row.is_object() && !device.is_empty() { row["device"] = json!(device) }
+            events.push(row);
+        }
     }
     let (c, a) = (config.clone(), agent.to_string());
     let sources = tokio::task::spawn_blocking(move || crate::caldav::sources(&c, &a)).await.unwrap_or_default();
@@ -637,8 +647,8 @@ pub fn upcoming(events: &[Value], zone: Tz, today: NaiveDate) -> Vec<Found> {
             let repeats = counts.get(&id).copied().unwrap_or(0) > 1 || e.get("recurring").is_some_and(py::truthy);
             let all_day = e.get("all_day").is_some_and(py::truthy);
             let (title, place) = (text_of(e, "title"), text_of(e, "location"));
-            (!id.is_empty() && !repeats && !all_day && !title.is_empty() && !place.is_empty() && (1..=LOOK_DAYS).contains(&ahead))
-                .then(|| Found { source: source_of(&id).into(), id, calendar: text_of(e, "calendar"), title, place, start })
+            (e["cancelled"] != true && !id.is_empty() && !repeats && !all_day && !title.is_empty() && !place.is_empty() && (1..=LOOK_DAYS).contains(&ahead))
+                .then(|| Found { source: source_of(&id).into(), device: text_of(e, "device"), id, calendar: text_of(e, "calendar"), title, place, start })
         })
         .collect();
     out.sort_by(|a, b| a.start.total_cmp(&b.start));
@@ -710,7 +720,7 @@ pub fn hint_planned(plans: &super::Store, hint: &Hint, zone: Tz) -> bool {
     match (&hint.event, hint.source.as_str()) {
         (Some(e), _) => planned(
             plans,
-            &Found { source: e.source.clone(), id: e.id.clone(), calendar: e.calendar.clone(), title: hint.title.clone(),
+            &Found { source: e.source.clone(), device: e.device.clone(), id: e.id.clone(), calendar: e.calendar.clone(), title: hint.title.clone(),
                      place: String::new(), start: hint.start },
         ),
         (None, TRIP) => match (day_of(hint.start, zone), day_of(hint.end, zone)) {
@@ -730,7 +740,9 @@ fn day_of(at: f64, zone: Tz) -> Option<NaiveDate> {
 /// A hint's card is due today: no exchange told it, and it is the day before an appointment (or later, before it), two
 /// days before a trip (or later, before it starts).
 pub fn card_due(hint: &Hint, today: NaiveDate, zone: Tz, now: f64) -> bool {
-    if hint.told || hint.carded || hint.start <= now {
+    // Two scheduled passes, including retries. This is not a restriction on alerts.
+    let Some(local) = zone.timestamp_opt(now as i64, 0).single() else { return false };
+    if !matches!(local.hour(), 8 | offers::daily::REVIEW_HOUR) || hint.told || hint.carded || hint.start <= now {
         return false;
     }
     let Some(day) = day_of(hint.start, zone) else { return false };
@@ -740,27 +752,85 @@ pub fn card_due(hint: &Hint, today: NaiveDate, zone: Tz, now: f64) -> bool {
 
 // -- the hint at the next exchange --------------------------------------------------------------------------------------------
 
+/// A visible answer has to identify the appointment, not just mention
+/// a common word. A displayed plan is also checked by `hint_planned`.
+pub(crate) fn visible_answer(config: &Config, agent: &str, session: &str, answer: &str) {
+    if !path(config).exists() || answer.is_empty() {
+        return;
+    }
+    let plain = |s: &str| {
+        crate::tools_knowledge::ascii_fold(&s.to_lowercase())
+            .replace(|c: char| !c.is_alphanumeric(), " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let answer = format!(" {} ", plain(answer));
+    let matches = |h: &Hint| {
+        let title = plain(&h.title);
+        h.agent == agent
+            && h.noted
+            && h.note_session == session
+            && !h.told
+            && !h.carded
+            && title.len() >= 4
+            && answer.contains(&format!(" {title} "))
+    };
+    if load(config).hints.iter().any(matches) {
+        let told = change(config, |s| {
+            // A bare title cannot distinguish two appointments of the same name.
+            let index = s.hints.iter().position(matches)?;
+            let title = plain(&s.hints[index].title);
+            if s.hints.iter().filter(|h| h.agent == agent && plain(&h.title) == title).count() != 1 {
+                return None;
+            }
+            let h = &mut s.hints[index];
+            h.told = true;
+            h.place.clear();
+            h.note_session.clear();
+            h.title.clear();
+            Some(())
+        });
+        if told.is_some() {
+            offers::daily::mentioned(config, py::time_time());
+        }
+    }
+}
+
 fn quoted(text: &str) -> String {
-    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())
+    // Keep an event identifier inside the hidden note, preserving its JSON value.
+    serde_json::to_string(text).map(|s| s.replace('>', r"\u003e")).unwrap_or_else(|_| "\"\"".into())
 }
 
 /// Whether others read `session` of `agent`: a live read-only share of it (or of the agent's whole thread,
 /// read_shares.rs), or one of the agent's rooms (rooms.rs).
-fn seen_by_others(config: &Config, agent: &str, session: &str) -> bool {
+pub(crate) fn seen_by_others(config: &Config, agent: &str, session: &str) -> bool {
     !crate::read_shares::shares_for(config, agent, session).is_empty()
         || !crate::read_shares::thread_shares(config, agent).is_empty()
         || crate::rooms::all(config).iter().any(|r| r.sessions.get(agent).is_some_and(|s| s == session))
 }
 
-/// The hidden line the person's next message to `agent` carries: what is coming with no plan, told once (its words
-/// dropped then). None: nothing to tell, or not here (a routine's conversation, the family's common one).
+/// The hidden line the person's next message to `agent` carries: what is coming with no plan, noted once. None: nothing to tell, or not here (a routine's conversation, the family's common one).
 pub fn take_note(config: &Config, agent: &str, session: &str) -> Option<String> {
     if session.starts_with("cron_") || crate::family_thread::is_common(config, agent) || !may(config, agent) {
         return None;
     }
     let now = py::time_time();
-    let waiting = |h: &Hint| h.agent == agent && !h.told && !h.carded && h.start > now;
-    if !path(config).exists() || !load(config).hints.iter().any(waiting) {
+    if !path(config).exists() {
+        return None;
+    }
+    let prefs = offers::load(config);
+    if prefs.doubt != offers::Doubt::None || !prefs.daily.available(person_zone(config), now) {
+        return None;
+    }
+    let waiting = |h: &Hint| {
+        h.agent == agent
+            && !h.told
+            && !h.noted
+            && !h.carded
+            && h.start > now
+    };
+    if !load(config).hints.iter().any(waiting) {
         return None;
     }
     // a conversation others see (shown read-only to friends, a room of agents): kept for a conversation of the
@@ -772,10 +842,10 @@ pub fn take_note(config: &Config, agent: &str, session: &str) -> Option<String> 
     let lang = lang_of(config, agent);
     let hints = change(config, |store| {
         let mut taken = Vec::new();
-        for h in store.hints.iter_mut().filter(|h| waiting(h)) {
+        if let Some(h) = store.hints.iter_mut().filter(|h| waiting(h)).min_by(|a, b| a.start.total_cmp(&b.start)) {
             taken.push(h.clone());
-            h.told = true;
-            (h.title, h.place) = (String::new(), String::new());
+            h.noted = true;
+            h.note_session = session.to_owned();
         }
         taken
     });
@@ -886,9 +956,9 @@ pub fn appointment_offer(config: &Config, hint: &Hint, now: f64) -> Offer {
     let place = clean(&hint.place, 120);
     let detail = appointment_detail(lang, &title, &place, hint.start, zone, now);
     let mut offer = bridge_offer(&hint.agent, APPOINTMENT, CALENDAR, label, clean(&title, offers::ABOUT_MAX), detail, (now, hint.start - 2.0 * 3600.0));
-    let event = hint.event.clone().unwrap_or_default();
-    offer.params = Some(json!({"event": {"source": event.source, "id": event.id, "calendar": event.calendar,
-                                         "start": hint.start}, "title": title, "place": place}));
+    let mut event = hint.event.clone().unwrap_or_default();
+    event.start = hint.start;
+    offer.params = Some(json!({"event": event, "title": title, "place": place}));
     offer.subject = hint.key.clone();
     offer
 }
@@ -1017,8 +1087,10 @@ pub async fn morning(state: &AppState) {
                 end: 0.0,
                 title: f.title.clone(),
                 place: f.place.clone(),
-                event: Some(EventRef { source: f.source.clone(), id: f.id.clone(), start: f.start, calendar: f.calendar.clone() }),
+                event: Some(EventRef { source: f.source.clone(), device: f.device.clone(), id: f.id.clone(), start: f.start, calendar: f.calendar.clone() }),
                 told: false,
+                noted: false,
+                note_session: String::new(),
                 carded: false,
                 at: now,
             });
@@ -1036,25 +1108,124 @@ pub async fn morning(state: &AppState) {
                 place: t.path.clone(),
                 event: None,
                 told: false,
+                noted: false,
+                note_session: String::new(),
                 carded: false,
                 at: now,
             });
         }
     }
-    let due: Vec<Hint> = change(&config, |s| {
+    let mut due: Vec<Hint> = change(&config, |s| {
         // an agent that no longer may: its hints go; one planned since (its agent proposed it meanwhile) too
         s.hints.retain(|h| may(&config, &h.agent) && !hint_planned(&plans, h, zone));
         for h in new {
-            if !s.hints.iter().any(|o| o.key == h.key) {
+            if let Some(old) = s.hints.iter_mut().find(|o| o.key == h.key) {
+                if old.start != h.start {
+                    *old = h;
+                } else if !old.carded && !old.told {
+                    *old = Hint { noted: old.noted, note_session: old.note_session.clone(), ..h };
+                }
+            } else {
                 s.hints.push(h);
             }
         }
-        s.hints.iter().filter(|h| card_due(h, today, zone, now)).cloned().collect()
+        s.hints.iter().filter(|h| card_due(h, today, zone, now) && h.at == now).cloned().collect()
     });
+    due.sort_by(|a, b| a.start.total_cmp(&b.start));
     for hint in due {
         card_for(state, &hint, now).await;
     }
     consent_cards(state, now).await;
+}
+
+/// A held source is tried again, only while its appointment or trip still exists.
+pub(crate) async fn retry_due(state: &AppState, now: f64, credit: bool) {
+    let c = state.config();
+    let zone = person_zone(&c);
+    let Some(today) = day_of(now, zone) else { return };
+    let mut due: Vec<_> = load(&c)
+        .hints
+        .into_iter()
+        .filter(|h| {
+            card_due(h, today, zone, now) && may(&c, &h.agent) && !crate::read_shares::has_live_share(&c, &h.agent)
+        })
+        .collect();
+    due.sort_by(|a, b| a.start.total_cmp(&b.start));
+    for h in due {
+        if !offers::load(&c).daily.available(zone, now) {
+            break;
+        }
+        let current = if h.source == TRIP {
+            crate::notebook::enabled(&c, &h.agent)
+                && trips(&c, today).iter().any(|t| {
+                    t.path == h.place
+                        && t.city == h.title
+                        && midnight(t.start, zone) == h.start
+                        && midnight(t.end, zone) == h.end
+                })
+        } else if let Some(e) = &h.event {
+            if !reads_calendar(&c, &h.agent) {
+                continue;
+            }
+            let events = if e.source == "phone" {
+                if !crate::calendar::reads(&c, &h.agent) {
+                    continue;
+                }
+                let copy = crate::calendar::read(&c);
+                if e.device != super::copy_source(&copy) { continue }
+                copy.get("events").and_then(Value::as_array).cloned().unwrap_or_default()
+            } else {
+                events_of(&c, &h.agent, today, today + chrono::Duration::days(LOOK_DAYS)).await.0
+            };
+            upcoming(&events, zone, today)
+                .iter()
+                .any(|f| f.id == e.id && f.start == h.start && f.title == h.title && f.place == h.place)
+        } else {
+            false
+        };
+        if !current || !load(&c).hints.contains(&h) {
+            continue;
+        }
+        if credit {
+            card_for(state, &h, py::time_time()).await;
+        }
+        // Even without a route or model, a verified appointment with an
+        // actual destination can still be useful the evening before.
+        let Some(agent) = c.agent(Some(&h.agent)) else { continue };
+        if h.source != CALENDAR
+            || !zone.timestamp_opt(now as i64, 0).single().is_some_and(|t| t.hour() >= offers::daily::REVIEW_HOUR)
+            || !offers::load(&c).daily.available(zone, now)
+        {
+            continue;
+        }
+        let probe = appointment_offer(&c, &h, now);
+        if offers::rule_refusal(&offers::load(&c), &probe, now).is_some() {
+            continue;
+        }
+        let lang = lang_of(&c, &h.agent);
+        let title = clean(&h.title, 60);
+        let place = clean(&h.place, 80);
+        let time = clock_in(lang, h.start, zone);
+        let text = match lang {
+            "fr" => format!("« {title} » est prévu demain à {time} · {place}."),
+            "de" => format!("Morgen um {time} Uhr ist „{title}“ in {place}."),
+            "es" => format!("Mañana a las {time} tienes «{title}» en {place}."),
+            _ => format!("Tomorrow at {time} you have “{title}” at {place}."),
+        };
+        if offers::daily::fact(state, agent, &h.key, &text, &h.title, offers::daily::Fact::Idea, |cfg| {
+            reads_calendar(cfg, &h.agent) && load(cfg).hints.contains(&h) && !hint_planned(&super::load(cfg), &h, zone)
+        })
+        .await
+        {
+            change(&c, |s| {
+                for hint in s.hints.iter_mut().filter(|old| old.key == h.key) {
+                    hint.told = true;
+                    hint.title.clear();
+                    hint.place.clear();
+                }
+            });
+        }
+    }
 }
 
 /// The card of a hint not told by its day: placed when the caps allow (an appointment's only with the person's home
@@ -1062,17 +1233,29 @@ pub async fn morning(state: &AppState) {
 async fn card_for(state: &AppState, hint: &Hint, now: f64) {
     let config = state.config();
     let Some(agent) = config.agent(Some(&hint.agent)).cloned() else { return };
-    let offer = if hint.source == TRIP {
+    if !load(&config).hints.contains(hint) {
+        return;
+    }
+    if !may(&config, &hint.agent)
+        || crate::read_shares::has_live_share(&config, &hint.agent)
+        || !offers::load(&config).daily.available(person_zone(&config), now)
+        || offers::daily::busy(state)
+        || crate::credit::now_at(None).paused()
+        || hint_planned(&super::load(&config), hint, person_zone(&config))
+    {
+        return;
+    }
+    let mut offer = if hint.source == TRIP {
         trip_offer(&config, hint, now)
     } else {
         let home = super::home_address(state, &config, &agent.name).is_some();
         if !home || config.maps.streets == "off" {
             tracing::info!(target: "bipbridge::plans", agent = %agent.name, "an appointment's card not made: no home or no streets");
-            change(&config, |s| s.hints.iter_mut().filter(|h| h.key == hint.key).for_each(|h| h.carded = true));
             return;
         }
         appointment_offer(&config, hint, now)
     };
+    offer.idea = true;
     match offers::place_bridge(state, &agent, offer).await {
         Ok(id) => {
             tracing::info!(target: "bipbridge::plans", agent = %agent.name, offer = %id, source = %hint.source, "a source's card placed");
@@ -1085,9 +1268,6 @@ async fn card_for(state: &AppState, hint: &Hint, now: f64) {
         }
         Err((why, held)) => {
             tracing::info!(target: "bipbridge::plans", agent = %agent.name, why = %why, held, "a source's card not placed");
-            if !held {
-                change(&config, |s| s.hints.iter_mut().filter(|h| h.key == hint.key).for_each(|h| h.carded = true));
-            }
         }
     }
 }
@@ -1730,7 +1910,7 @@ pub async fn appointment_yes(state: &AppState, agent: &AgentConfig, offer: &Offe
     let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let start = e.get("start").and_then(Value::as_f64).unwrap_or(0.0);
     let (title, place) = (s(&p, "title"), s(&p, "place"));
-    let event = EventRef { source: s(&e, "source"), id: s(&e, "id"), start, calendar: s(&e, "calendar") };
+    let event = EventRef { source: s(&e, "source"), id: s(&e, "id"), start, calendar: s(&e, "calendar"), device: s(&e, "device") };
     let t = texts(lang);
     let mut moments = Vec::new();
     if let Some(eve) = eve_of(start, zone).filter(|eve| *eve > now + 60.0) {
@@ -1831,6 +2011,10 @@ pub async fn remote_news(config: &Config, agent: &str, event: &EventRef, zone: T
     let from = today - chrono::Duration::days(1);
     let to = day_of(event.start.max(now), zone).unwrap_or(today) + chrono::Duration::days(60);
     let (events, remote) = events_of(config, agent, from, to).await;
+    confirmed_news(event, &events, &remote, zone)
+}
+
+fn confirmed_news(event: &EventRef, events: &[Value], remote: &crate::caldav::Remote, zone: Tz) -> super::EventNews {
     let ours: Vec<&Value> = events.iter().filter(|e| text_of(e, "id") == event.id).collect();
     if let Some(start) = ours.iter().find_map(|e| super::event_start(e, zone)) {
         if ours.len() > 1 {
@@ -1843,6 +2027,9 @@ pub async fn remote_news(config: &Config, agent: &str, event: &EventRef, zone: T
         };
     }
     let listed = remote.calendars.iter().any(|c| text_of(c, "id") == event.calendar);
+    if events.iter().any(|e| super::event_start(e, zone) == Some(event.start)) {
+        return super::EventNews::Same;
+    }
     if remote.failed.is_empty() && listed && !event.calendar.is_empty() {
         super::EventNews::Cancelled
     } else {
@@ -1865,7 +2052,54 @@ pub async fn follow(state: &AppState) {
         *last = now;
     }
     let zone = person_zone(&config);
-    for plan in super::load(&config).plans {
+    let plans = super::load(&config);
+    // A hinted appointment can move before its offer is accepted. Check
+    // remote calendars once per authorized agent on the existing clock.
+    let mut by_agent: BTreeMap<String, Vec<Hint>> = BTreeMap::new();
+    for h in load(&config).hints {
+        if h.start > now
+            && h.event.as_ref().is_some_and(|e| matches!(e.source.as_str(), "google" | "caldav"))
+            && !hint_planned(&plans, &h, zone)
+            && may(&config, &h.agent)
+            && reads_calendar(&config, &h.agent)
+        {
+            by_agent.entry(h.agent.clone()).or_default().push(h);
+        }
+    }
+    let Some(today) = day_of(now, zone) else { return };
+    for (name, hints) in by_agent {
+        let Some(agent) = config.agent(Some(&name)) else { continue };
+        let (events, remote) =
+            events_of(&config, &name, today - chrono::Duration::days(1), today + chrono::Duration::days(60)).await;
+        for h in hints {
+            let Some(event) = h.event.as_ref() else { continue };
+            let news = confirmed_news(event, &events, &remote, zone);
+            if news == super::EventNews::Same { continue }
+            super::changes::invalidate(&config, &[h.key.clone()].into_iter().collect());
+            if !events.iter().any(|row| text_of(row, "id") == event.id && row["external"] == true) {
+                change(&config, |s| s.hints.retain(|old| old != &h));
+                continue;
+            }
+            // After a visible message or card the stored title is gone. Use
+            // the fresh title, or the original time for a cancellation.
+            let title = if !h.title.is_empty() {
+                clean(&h.title, 100)
+            } else if let Some(row) = events.iter().find(|row| text_of(row, "id") == event.id) {
+                clean(&text_of(row, "title"), 100)
+            } else {
+                let (day, time) = super::day_and_time(lang_of(&config, &name), h.start, zone);
+                format!("{day} · {time}")
+            };
+            if super::changes::alert(state, agent, event, &title, &news, |c| {
+                reads_calendar(c, &name) && !hint_planned(&super::load(c), &h, zone) && load(c).hints.contains(&h)
+            })
+            .await
+            {
+                change(&config, |s| s.hints.retain(|old| old != &h));
+            }
+        }
+    }
+    for plan in plans.plans {
         let Some(event) = plan.event.clone().filter(|e| e.source == "google" || e.source == "caldav") else { continue };
         let news = remote_news(&config, &plan.agent, &event, zone).await;
         super::apply_news(state, &plan, news, zone).await;

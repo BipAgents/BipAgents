@@ -294,7 +294,8 @@ class ScriptedModel:
         rows.append(row)
         meta = self.hermes.sessions.setdefault(agent, {}).setdefault(session, {"id": session, "title": "Discussion"})
         meta["message_count"] = len(rows)
-        meta["last_active"] = time.time()
+        clock = getattr(self.hermes, "idea_clock", None)
+        meta["last_active"] = clock.now.timestamp() if clock else time.time()
 
     # -- the turn ------------------------------------------------------------------------------------------------
     def say(self, run: Run, text: str, gap: Optional[float] = None) -> str:
