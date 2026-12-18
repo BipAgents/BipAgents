@@ -1075,7 +1075,10 @@ pub async fn urgent(state: &AppState, agent: &AgentConfig, run_id: &str, session
     if calm {
         tracing::info!(agent = %agent.name, run_id, "card payment of an offer's work: pushed as a plain notification");
     }
-    state.push.notify_payment_urgent(&agent.name, &card, &id, &line, place.report.as_deref(), false, calm).await;
+    // An accepted offer continues in its original session. A background task instead
+    // notifies the conversation where the bridge placed its card.
+    let session = if calm { session } else { place.report };
+    state.push.notify_payment_urgent(&agent.name, &card, &id, &line, session.as_deref(), false, calm).await;
     true
 }
 
