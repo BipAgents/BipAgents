@@ -246,7 +246,7 @@ aucun ne faisait tourner les NOUVELLES applis face à un pont PLUS ANCIEN (ce qu
 les stores mettent les applis à jour avant que la personne mette à jour son serveur). Alex, 05/12 : « Ok pour tes
 points » (point 2 : batterie en conditions réelles).
 
-Trois voies, dans la batterie avec `--real-conditions` (en option d'abord), après les parcours et les tests UI :
+La commande `scripts/release-battery.sh release` inclut ces trois voies après les parcours et les tests UI.
 
 | Voie (suite) | Commande seule | Ce qu'elle fait |
 |---|---|---|
