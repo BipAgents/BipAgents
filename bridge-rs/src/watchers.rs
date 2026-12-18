@@ -841,7 +841,6 @@ pub(crate) async fn wake(state: &AppState, agent: &AgentConfig, conn: &Connector
     let session = conversation(state, &pipeline, agent, conn).await;
     // the brake's line when it stopped the turn
     let mut stopped = None;
-    let mut loop_notice = None;
     let turn = match &session {
         Some(session) => {
             let mut turn = Turn::new(agent, Kind::Watcher, session, note);
@@ -850,8 +849,9 @@ pub(crate) async fn wake(state: &AppState, agent: &AgentConfig, conn: &Connector
             match pipeline.run(&turn).await {
                 Ok(ran) if ran.answered() => Ok(ran.text),
                 Ok(ran) => {
-                    loop_notice = pipeline.loop_notice(agent, &ran, &conn.name);
-                    stopped = ran.stopped;
+                    if fallback.is_empty() {
+                        stopped = pipeline.loop_notice(agent, &ran, &conn.name).or(ran.stopped);
+                    }
                     Err(format!("the agent's turn ended {}", ran.status))
                 }
                 Err(why) => Err(why.to_string()),
@@ -863,8 +863,8 @@ pub(crate) async fn wake(state: &AppState, agent: &AgentConfig, conn: &Connector
         Ok(text) => (true, read_reply(&text)),
         Err(why) => {
             tracing::info!(target: "bipbridge::watchers", agent = %agent.name, watcher = %conn.id, why = %why, "the agent did not write: template");
-            // a watcher with no words of its own: the brake's line rather than silence
-            let fallback = loop_notice.unwrap_or_else(|| if fallback.is_empty() { stopped.unwrap_or_default() } else { fallback });
+            // The template carries the change that a successful delivery marks as told.
+            let fallback = stopped.unwrap_or(fallback);
             (false, (!fallback.is_empty()).then_some((false, fallback)))
         }
     };

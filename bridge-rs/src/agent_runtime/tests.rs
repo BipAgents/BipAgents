@@ -7685,19 +7685,20 @@ async fn native_brake_routine_allows_repeated_success_and_obeys_configured_limit
 }
 
 #[tokio::test]
-async fn native_brake_watch_delivers_its_line_instead_of_the_fallback() {
+async fn native_brake_watch_delivers_the_change_once() {
     use crate::{app::{AppState, Services}, connectors::Connector, watchers};
     let (place, script) = brake_place(vec![brake_call("web_extract", "{}"); 3]).await;
     let (_, store, _threads) = place.delivery().await;
     let state = AppState(Arc::new(Services::new((*place.config.get()).clone()).unwrap()));
     let conn = Connector { id: "train".into(), name: "Train".into(), ..Default::default() };
-    let told = watchers::wake(&state, &place.agent, &conn, "Vérifie".into(), "Fallback".into(), "train:1").await;
+    let alert = watchers::template("fr", &conn.name, "retard de 20 min", false);
+    let told = watchers::wake(&state, &place.agent, &conn, "Vérifie".into(), alert.clone(), "train:1").await;
     assert_eq!(script.requests.lock().unwrap().len(), 3);
-    assert!(told.sent && !told.urgent);
+    assert!(told.sent && !told.urgent && !told.by_agent);
     let rows = store.run("SELECT session_id,text FROM outbox", vec![]).await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["session_id"], "api_uid");
-    assert!(rows[0]["text"].as_str().unwrap().starts_with("Je n’avançais plus sur « Train ». Bloqué à : "));
+    assert_eq!(rows[0]["text"], alert);
     state.stop().await;
 }
 
