@@ -23,10 +23,18 @@ def tool(name, args, index):
 
 @pytest.mark.parametrize("scenario", [
     "purchase", "separate", "declined", "expired", "no-card", "no-call", "wrong-total", "no-place",
+    "sold-out", "higher-price",
 ])
 def test_native_task_payment(bridges, fakes, tmp_path, scenario):
     separate = scenario == "separate"
     shop = LabShop(tmp_path)
+    if scenario == "sold-out":
+        (shop.dir / "stock.txt").write_text("rupture\n")
+    limit = 40 if scenario == "higher-price" else 45
+    findings = {
+        "sold-out": "Le concert de Stromae du 12 mars à Paris est complet.",
+        "higher-price": "Le billet coûte 45 €, au-dessus de ta limite de 40 €.",
+    }
     browser = Browser(shop.base + "/produit.html")
     other = Browser(shop.base + "/paiement.html") if separate else None
     ready = threading.Event()
@@ -56,19 +64,29 @@ def test_native_task_payment(bridges, fakes, tmp_path, scenario):
     def model(body):
         if not body.get("stream"):
             return {"content": "Billet"}
-        last = next(m for m in reversed(body["messages"]) if m["role"] == "tool"
-                    or (m["role"] == "user" and not str(m.get("content")).startswith("[System:")))
+        # A long wait on the card can append a clock-only note after the tool result.
+        def relevant(message):
+            if message["role"] == "tool":
+                return True
+            content = str(message.get("content", "")).strip()
+            if content.startswith("<!--bip:now "):
+                content = content.partition("-->")[2].strip()
+            return message["role"] == "user" and content and not content.startswith("[System:")
+
+        last = next(m for m in reversed(body["messages"]) if relevant(m))
         calls.append((last["role"], str(last["content"])[-500:] if last["role"] == "tool" else str(last["content"])[:240]))
         if len(calls) == 1:
             return {"tool_calls": [{"index": 0, "id": "tc_start", "type": "function",
                                     "function": {"name": "mcp__bipagents__start_task",
-                                                 "arguments": json.dumps({"title": "Billet", "instructions": "Achète le billet à 45 €.", "purchase": not separate})}}]}
+                                                 "arguments": json.dumps({"title": "Billet", "instructions": f"Achète le billet à {limit} € maximum.", "purchase": not separate})}}]}
         if last.get("tool_call_id") == "tc_start":
             return {"content": "La recherche a commencé."}
         if "bip:task-rules" in str(last):
             ready.wait(20)
             if scenario == "no-call":
                 return {"content": claim}
+            if scenario in findings:
+                return {"content": findings[scenario]}
             return tool("pay_with_card", dict(ARGS, amount="40") if scenario == "wrong-total" else ARGS, 1)
         if last["role"] == "tool" and "Now call confirm_payment" in last["content"]:
             typed.set()
@@ -89,7 +107,7 @@ def test_native_task_payment(bridges, fakes, tmp_path, scenario):
         if scenario != "no-card":
             assert b.post("/v1/vault", headers=AUTH, json=card).status_code == 201
         root = b.get("/v1/threads/main", headers=AUTH, params={"agent": "wellness"}).json()["id"]
-        first = send(b, root, "purchase", "Bonjour, achète pour moi le billet Stromae à 45 € avec ma carte Petits achats.")
+        first = send(b, root, "purchase", f"Bonjour, achète pour moi le billet Stromae à {limit} € maximum avec ma carte Petits achats.")
         assert first.status_code == 200
         assert wait_until(lambda: tasks(b) and tasks(b)[0].get("run_id"), timeout=15), calls
         job, = tasks(b)
@@ -97,6 +115,10 @@ def test_native_task_payment(bridges, fakes, tmp_path, scenario):
             folder = b.data / "browsers" / ("wellness--" + job["id"])
             assert folder.exists()
             (folder / "ports.json").write_text(json.dumps({"cdp": other.port, "vnc": other.port + 1}))
+        elif scenario in findings:
+            product = browser.run("document.body.innerText", "/produit.html")
+            assert ("Rupture de stock" if scenario == "sold-out" else "En stock") in product
+            assert "45,00 €" in product
         else:
             assert job["browser"] == "agent"
             browser.open(shop.base + "/paiement.html")
@@ -117,15 +139,24 @@ def test_native_task_payment(bridges, fakes, tmp_path, scenario):
         def journal():
             return [e["outcome"] for e in b.get("/v1/vault/payments", headers=AUTH).json()["journal"]]
 
-        if scenario in ("separate", "no-card", "no-call", "wrong-total", "no-place"):
+        if scenario in findings or scenario in ("separate", "no-card", "no-call", "wrong-total", "no-place"):
             assert wait_until(delivered, timeout=40), str(calls)
             assert not cards() and not urgent_pushes(fakes)
             assert journal().count("asked") == int(scenario == "no-place")
-            assert claim not in texts() and not any("bip:handover" in call[1] for call in calls), str(calls)
-            need = {"no-card": "carte utilisable", "wrong-total": "total vérifiable",
-                    "no-place": "validation n’a pas pu aboutir"}.get(scenario, "navigateur principal")
-            assert need in tasks(b)[0]["report"]
-            assert any(need in (t or "") for t in texts()), texts()
+            assert not any(claim in (t or "") or "navigateur principal" in (t or "") for t in texts()), texts()
+            assert not any("bip:handover" in call[1] for call in calls), str(calls)
+            report = tasks(b)[0]["report"]
+            if scenario in findings or scenario == "no-call":
+                expected = "Je n’ai rien payé, aucune demande de paiement n’est partie."
+                if scenario in findings:
+                    expected += "\n\n" + findings[scenario]
+                assert report == expected
+                assert texts().count(expected) == 1, texts()
+                assert "task_payment" not in tasks(b)[0]
+            else:
+                need = {"no-card": "carte utilisable", "wrong-total": "total vérifiable",
+                        "no-place": "validation n’a pas pu aboutir", "separate": "page de paiement"}[scenario]
+                assert need in report and report in texts(), texts()
             assert not any(line.startswith("POST") for line in shop.log())
             return
 
@@ -143,6 +174,10 @@ def test_native_task_payment(bridges, fakes, tmp_path, scenario):
         assert not any(browser.values()["paiement.html"].values())
         assert not any(line.startswith("POST") for line in shop.log())
         if scenario == "purchase":
+            busy = b.data / "browsers" / "wellness" / "busy"
+            previous = busy.stat().st_mtime_ns
+            assert wait_until(lambda: busy.stat().st_mtime_ns > previous, timeout=20)
+            assert cards()[0]["request_id"] == payment
             assert b.post(f"/v1/vault/payments/{payment}/approve", headers=AUTH, json={"code": CODE}).status_code == 204
         if scenario != "expired":
             choice = "once" if scenario == "purchase" else "deny"

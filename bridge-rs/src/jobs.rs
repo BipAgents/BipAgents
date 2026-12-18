@@ -1942,6 +1942,10 @@ impl Jobs {
                 return;
             };
             let (run_id, session_id) = (tk::str_or_empty(job.get("run_id")), tk::str_or_empty(job.get("session_id")));
+            // A late approval still needs the checkout tab. Refresh its idle timer only while the card waits.
+            if job.contains_key("task_payment") && crate::card_pay::urgent_waiting(&agent.name) {
+                crate::browsers::busy(&config, &agent.name);
+            }
             let end = self.pipeline().status(&agent, &run_id, &session_id).await;
             match self.hermes.session(&agent, &session_id).await {
                 Ok(session) => {
@@ -2150,11 +2154,14 @@ impl Jobs {
                 job.insert("report".into(), json!(report));
             }
         }
-        if is_over(job) && reason != STOPPED_REASON {
-            if let Some(block) = payment::blocked(job) {
-                full = block.line(&crate::handback::language_of(&config, agent)).to_string();
-                job.insert("report".into(), json!(full));
-            }
+        let why = if state_of(job) == "failed" { Some("failed") } else { (!reason.is_empty()).then_some(reason.as_str()) };
+        if is_over(job) && reason != STOPPED_REASON && payment::controlled_report(job) {
+            let lang = crate::handback::language_of(&config, agent);
+            full = match payment::blocked(job) {
+                Some(block) => block.line(&lang).to_string(),
+                None => payment::without_request(&lang, &full, why),
+            };
+            job.insert("report".into(), json!(tk::head(&full, REPORT_CHARS)));
         }
         // its last run, whose made files (made_files.rs: a page, an audio) its message hands over (`hand_back`)
         if !run_id.is_empty() {
@@ -2190,7 +2197,6 @@ impl Jobs {
         // words passed on that its run never took (Hermes' `pending_steer` at its end, runs.rs `untaken`): its
         // status may come before its event stream's end, which carries them (review of 11/12)
         self.untaken_at_end(agent, job, &run_id).await;
-        let why = if state_of(job) == "failed" { Some("failed") } else { (!reason.is_empty()).then_some(reason.as_str()) };
         self.tell_end(agent, job, &full, why).await;
     }
 
@@ -2288,7 +2294,8 @@ impl Jobs {
         let untaken = load(&self.config.get(), &tk::str_or_empty(job.get("id")))
             .and_then(|j| j.get("untaken").and_then(Value::as_str).map(str::to_string))
             .filter(|u| !u.trim().is_empty());
-        let full = match &untaken {
+        let controlled = payment::controlled_report(job);
+        let full = match untaken.filter(|_| !controlled) {
             Some(words) => format!(
                 "{full}\n\nCame too late for this work, NOT taken into account (say so in one sentence and offer to do it now): « {} »",
                 tk::head(words.trim(), 400)
@@ -2298,9 +2305,7 @@ impl Jobs {
         // A failed checkout has no actionable approval. Neither a model report nor a held comment
         // can turn that into a request to pay, including after a restart.
         let held = self.fold_held(&tk::str_or_empty(job.get("id")));
-        let full = if let Some(block) = payment::blocked(job) {
-            block.line(&crate::handback::language_of(&self.config.get(), agent)).to_string()
-        } else if held.is_empty() {
+        let full = if held.is_empty() || controlled {
             full
         } else {
             format!("{full}\n\n{}", held.join("\n"))
@@ -2455,6 +2460,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
         let id = tk::str_or_empty(job.get("id"));
         let title = tk::str_or_empty(job.get("title"));
         let lang = hb::language_of(&config, agent);
+        let controlled = payment::controlled_report(job).then_some(report);
         let (_, mut links) = crate::media::extract_media(report);
         // the work's files wherever it wrote them, not only its `MEDIA:` lines (Alex 07/12: Wellness's report written
         // in /partage, its message « le rapport est là » with nothing in the conversation): what the bridge made for
@@ -2545,9 +2551,9 @@ tell them in one plain sentence that {} finished it and has its result for them;
                 request
             }
         };
-        if let Some(block) = payment::blocked(job) {
+        if let Some(summary) = controlled {
             request.template_only = true;
-            request.fallback = block.line(&lang).to_string();
+            request.fallback = summary.to_string();
             request.recap = Some(hb::recap(&title, &request.fallback));
         } else if job.contains_key("task_payment") {
             // The checkout already asked the person. Do not start a second model turn for it.
@@ -3314,7 +3320,7 @@ pub async fn tell_person_call(jobs: Option<&Arc<Jobs>>, agent: &AgentConfig, arg
     let verdict = {
         let _held = writes();
         let Some(mut latest) = load(&config, &id) else { return tool_text(kc::ONLY_TASKS, true) };
-        if payment::blocked(&latest).is_some() {
+        if payment::controlled_report(&latest) {
             return tool_text(kc::NOT_NOW, false);
         }
         let mine = kc::told_of(&latest);
@@ -3502,7 +3508,7 @@ impl Jobs {
                 tracing::info!(agent = %agent.name, job = %job_id, "a task's key comment left to its result");
                 return;
             };
-            if payment::blocked(&job).is_some() || !matches!(state_of(&job).as_str(), "running" | "new" | "paused") {
+            if payment::controlled_report(&job) || !matches!(state_of(&job).as_str(), "running" | "new" | "paused") {
                 return;
             }
             entry["state"] = json!("told");
@@ -4610,6 +4616,16 @@ mod tests {
     }
 
     #[test]
+    fn a_purchase_without_a_payment_keeps_the_findings_and_stop_reason() {
+        let findings = "La boutique exige une connexion. Elle a envoyé un code de validation.";
+        let report = format!("{findings} Je t’ai envoyé la validation du paiement.");
+        let result = payment::without_request("fr", &report, Some(LIMIT_REASON));
+        assert!(result.starts_with("Je n’ai rien payé, aucune demande de paiement n’est partie."));
+        assert!(result.contains("budget"));
+        assert!(result.ends_with(findings));
+    }
+
+    #[test]
     fn payment_reservation_survives_a_stale_watch_and_competing_calls() {
         use payment::{Attempt, Block};
         let dir = tempfile::tempdir().unwrap();
@@ -4620,7 +4636,8 @@ mod tests {
             "session_id": "api_task", "run_id": "run_1", "launched": {"purchase": true}
         }));
         save(&config, &job).unwrap();
-        assert_eq!(payment::blocked(&job), Some(Block::Checkout));
+        assert!(payment::controlled_report(&job));
+        assert_eq!(payment::blocked(&job), None);
         let start = |agent| crate::runs::CALL_SESSION.sync_scope(Some("api_task".into()), || Attempt::new(&config, agent));
         assert!(!start("coach").unwrap().in_task());
         let mut first = start("vie").unwrap();

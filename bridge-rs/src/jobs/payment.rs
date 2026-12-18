@@ -23,7 +23,7 @@ pub(crate) enum Block {
 impl Block {
     pub(super) fn line(self, lang: &str) -> &'static str {
         match (lang, self) {
-            ("fr", Self::Checkout) => "Je n’ai pas pu préparer le paiement. Il me manque la page de paiement dans mon navigateur principal.",
+            ("fr", Self::Checkout) => "Je n’ai pas pu préparer le paiement. Je n’ai pas accès à la page de paiement de cette commande.",
             ("fr", Self::Card) => "Je n’ai pas pu préparer le paiement. Il me faut une carte utilisable pour cet achat.",
             ("fr", Self::Total) => "Je n’ai pas pu préparer le paiement. Il me faut un total vérifiable sur la page du marchand.",
             ("fr", Self::Details) => "Je n’ai pas pu préparer le paiement. Il me manque les détails de la commande ou de la livraison.",
@@ -86,10 +86,50 @@ pub(crate) fn pressed(config: &Config, agent: &str, id: &str) {
 }
 
 pub(super) fn blocked(job: &Dict) -> Option<Block> {
-    match job.get("task_payment") {
-        Some(record) => serde_json::from_value(record.get("block")?.clone()).ok(),
-        None => purchase(job).then_some(Block::Checkout),
+    serde_json::from_value(job.get("task_payment")?.get("block")?.clone()).ok()
+}
+
+pub(super) fn controlled_report(job: &Dict) -> bool {
+    (purchase(job) && !job.contains_key("task_payment")) || blocked(job).is_some()
+}
+
+/// Keep the task's findings verbatim, but never relay a claim that the app sent an approval
+/// when the task never called the payment tool.
+pub(super) fn without_request(lang: &str, report: &str, why: Option<&str>) -> String {
+    let (notice, budget) = match lang {
+        "fr" => ("Je n’ai rien payé, aucune demande de paiement n’est partie.", "J’ai atteint la limite de budget de cette tâche."),
+        "de" => ("Ich habe nichts bezahlt und keine Zahlungsanfrage gesendet.", "Das Budget für diese Aufgabe ist aufgebraucht."),
+        "es" => ("No he pagado nada ni enviado ninguna solicitud de pago.", "He agotado el presupuesto de esta tarea."),
+        "nl" => ("Ik heb niets betaald en geen betaalverzoek verstuurd.", "Het budget voor deze taak is op."),
+        _ => ("I haven’t paid anything or sent a payment request.", "I reached the budget limit for this task."),
+    };
+    let mut result = notice.to_string();
+    if let Some(reason) = why {
+        let line = if reason == super::LIMIT_REASON {
+            budget.to_string()
+        } else {
+            crate::handback::stopped_template(lang, reason, &[])
+        };
+        result.push_str(&format!("\n\n{line}"));
     }
+    let findings: String = report
+        .split_inclusive(['.', '!', '?', '\n'])
+        .filter(|sentence| {
+            let lower = sentence.to_lowercase();
+            let mentions = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+            let approval = mentions(&[
+                "la validation", "validation du paiement", "demande de paiement", "approval", "payment request",
+                "freigabe", "zahlungsanfrage", "solicitud de pago", "autorización", "betaalverzoek", "goedkeuring",
+            ]);
+            let sent = mentions(&["envoy", "transmis", "attend dans", "sent", "waiting in", "gesendet", "enviad", "verstuurd"]);
+            !(approval && sent)
+        })
+        .collect();
+    if !findings.trim().is_empty() {
+        result.push_str("\n\n");
+        result.push_str(findings.trim());
+    }
+    result
 }
 
 pub(crate) struct Attempt {
