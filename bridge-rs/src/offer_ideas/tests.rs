@@ -122,7 +122,7 @@ fn a_missing_tool_connector_skill_or_right_is_refused_with_what_is_missing() {
     have.phone_calendar = (true, false);
     let why = check(&have, &base(json!([{"calendar": "phone", "do": "write"}])), "fr", PARIS, now()).unwrap_err();
     assert!(why.contains("a calendar you may write in") && why.contains("took that right back"), "{why}");
-    // no browser, no routines, no watchers, no tasks, the month's credit used
+    // no browser, no routines, no watchers, no tasks, no AI credit left
     let mut have = vie();
     (have.browser, have.routines, have.watchers, have.tasks) = (false, false, false, false);
     for (uses, says) in [(json!([{"browser": true}]), "your browser"), (json!([{"routine": {"schedule": "every day at 8:00", "ends": 3}}]), "your routines"),

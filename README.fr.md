@@ -86,9 +86,11 @@ Rien à installer : tu télécharges l'app, tu choisis une formule, tes Bips te 
 propre espace privé sur un serveur dans l'Union européenne**, entretenu par Kerfy Studio (mises à jour, sauvegardes
 chiffrées après chaque activité, assistance).
 
-- **Solo**, **Duo** ou **Famille** (jusqu'à 6 personnes, chacune avec son espace, ses agents et sa vie privée).
-- **Crédit IA inclus chaque mois**, partagé par toute la formule ; l'app l'affiche en nombre estimé de messages (une
-  tâche dans le navigateur en utilise plus qu'un simple message). Le crédit non utilisé est reporté d'un mois.
+- Chaque semaine, **Solo** inclut 1,20 € de **crédit IA**, **Duo** 2,40 € et **Famille** 7,20 € (jusqu'à 6 personnes).
+  En Duo et en Famille, le crédit est partagé. L'app estime le nombre de messages que ça représente.
+  Une tâche dans le navigateur consomme plus qu'un simple message.
+- Le crédit se renouvelle le lundi à 4 h, à l'heure de la place de la personne qui paie.
+  Le reste du crédit de la semaine expire à ce moment-là. Tu gardes tes recharges achetées.
 - **Moins cher sur le site** que sur l'App Store et Google Play ; une semaine offerte peut ouvrir la formule.
 
 **Pas encore en vente** : les apps sont en test (TestFlight, Google Play) et le paiement sur le site est fermé. Pendant

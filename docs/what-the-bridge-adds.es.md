@@ -149,8 +149,8 @@ solo programa en Rust, `bipbridge`). Esta página recoge lo que añade, área po
 - `model_route.rs` fija un proveedor en EUrouter para que funcione su caché (entrada en caché a un 17,5 % del precio,
   aproximadamente); `model_choice.rs` deja elegir un modelo por agente a quien se aloja a sí mismo.
 - El parche 0020 informa del consumo de cada llamada al modelo, que `jobs.rs` y `runs.rs` usan para parar una tarea
-  antes de que supere su presupuesto. `credit.rs` pausa lo que funciona solo cuando se agota el crédito del mes, nunca
-  las conversaciones.
+  antes de que supere su presupuesto. Cuando se agota el crédito de la semana, `credit.rs` pausa las tareas
+  automáticas. Las conversaciones pueden continuar.
 - `sleep.rs` detiene Hermes en un espacio que nadie usa desde hace días y lo despierta con la siguiente petición.
 
 ## Instalación, copias y mudanzas

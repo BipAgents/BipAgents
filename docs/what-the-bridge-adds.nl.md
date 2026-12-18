@@ -147,7 +147,8 @@ toevoegt, met de modules (`bridge-rs/src/<naam>.rs`) die het doen, en wat hij be
 - `model_route.rs` legt één aanbieder vast bij EUrouter zodat diens promptcache werkt (invoer uit de cache tegen
   ongeveer 17,5 % van de prijs); `model_choice.rs` laat zelfhosters per agent een model kiezen.
 - Patch 0020 meldt het verbruik van elke modelaanroep, waarmee `jobs.rs` en `runs.rs` een taak stoppen voordat die
-  haar budget overschrijdt. `credit.rs` pauzeert wat vanzelf loopt als het maandtegoed op is, nooit de gesprekken.
+  haar budget overschrijdt. Als het weektegoed op is, pauzeert `credit.rs` automatische taken.
+  Gesprekken kunnen doorgaan.
 - `sleep.rs` stopt Hermes op een plek die al dagen niemand gebruikt en wekt hem bij het volgende verzoek.
 
 ## Installatie, back-ups en verhuizen

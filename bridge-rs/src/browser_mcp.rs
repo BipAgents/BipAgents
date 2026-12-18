@@ -1332,7 +1332,7 @@ pub fn fitting(schema: &Value, text: &str) -> Value {
 }
 
 /// An answer that is one of the proxy's own refusals (a password field, the terms, the brake's rescue turn, the
-/// month's credit): not counted in the streak of failed steps (`STREAK_HINT`).
+/// AI credit): not counted in the streak of failed steps (`STREAK_HINT`).
 pub fn own_refusal(response: &Dict) -> bool {
     let text = response
         .get("result")

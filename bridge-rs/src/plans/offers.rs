@@ -2903,7 +2903,7 @@ pub fn still_writes(config: &Config, agent: &str, offer: &Offer) -> bool {
 }
 
 /// « Oui » to an offer the agent does: ONE turn in the offer's conversation with exactly its prompt (`yes_note`), its
-/// reply there; it could not run (the month's credit, busy, unreachable): one line, no model.
+/// reply there; it could not run (out of AI credit, busy, unreachable): one line, no model.
 async fn turn(state: &AppState, agent: &AgentConfig, offer: &Offer, place: &crate::card_place::Place) {
     let pipeline = Pipeline::of(state);
     // a day's pass's idea placed in a conversation: its turn there (offer_ideas.rs)

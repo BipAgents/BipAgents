@@ -285,7 +285,7 @@ mod tests {
         assert!(e[0].get("title").is_none(), "no raw title on the wire");
     }
 
-    /// Review 04/12: a wait without an end never keeps the line spinning: the credit (a pack, the next month) never;
+    /// Review 04/12: a wait without an end never keeps the line spinning: the credit (a pack or the weekly refill) never;
     /// room only until the person is told it goes once there is room (`WAIT_TOLD_AFTER`); a move while it lasts.
     #[test]
     fn a_long_wait_does_not_keep_the_line_spinning() {

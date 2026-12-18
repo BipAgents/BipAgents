@@ -11,8 +11,8 @@
 //! person, then the first step, within its usual tools and cards; long work as one background task.
 //!
 //! That turn is a turn like any (threads/send.rs: the approval cards, the credit's guard, its end pushed): nothing is
-//! sent, paid or deleted without the person. The turns go one at a time across the place, never when the month's
-//! credit is used (they are skipped, the agent waits for its person). An agent made by hand (the form) is not
+//! sent, paid or deleted without the person. The turns go one at a time across the place, never when the AI
+//! credit is used up (they are skipped, the agent waits for its person). An agent made by hand (the form) is not
 //! launched: its welcome opens its conversation (welcome.rs). `[guide] first_turns = false` launches none.
 //!
 //! The team card's « Premiers pas » turn of before (guide_team.rs, a conversation of its own and the Boîte) is this
@@ -205,7 +205,7 @@ pub fn spawn(state: &AppState, from: &AgentConfig, agents: Vec<(AgentConfig, Bri
         for (agent, brief) in agents {
             let _one = TURNS.lock().await;
             if crate::credit::now_at(None).paused() {
-                tracing::info!(target: "bipbridge::guide", agent = %agent.name, "launch skipped: the month's credit is used");
+                tracing::info!(target: "bipbridge::guide", agent = %agent.name, "launch skipped: AI credit used up");
                 continue;
             }
             launch(&state, &from, &agent, &brief, &lang).await;

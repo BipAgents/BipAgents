@@ -140,7 +140,7 @@ that do it, and what it deliberately leaves to Hermes.
 - `model_route.rs` pins one provider at EUrouter so its prompt cache works (cached input at about 17.5 % of the
   price); `model_choice.rs` lets self-hosters pick a model per agent.
 - Patch 0020 reports each model call's usage, which `jobs.rs` and `runs.rs` use to stop a task before it passes its
-  budget. `credit.rs` pauses what runs by itself when the month's credit is used, never the conversations.
+  budget. `credit.rs` pauses automatic tasks when the week's credit runs out. Conversations can continue.
 - `sleep.rs` stops Hermes on a place nobody used for days and wakes it on the next request.
 
 ## Install, backups and moves
