@@ -101,7 +101,9 @@ def _repair_legacy_redirect(run) -> None:
         DOORS_DROP_IN.write_text(drop_in, encoding="ascii")
         run(["systemctl", "daemon-reload"])
     current = run(["/usr/sbin/nft", "-n", "list", "chain", *chain]).stdout
-    if " ".join(exception) not in current.replace('"', ""):
+    # Debian 13's nft -n prints RTN_UNICAST as 1, even for a rule added by name.
+    normalized = current.replace('"', "").replace("fib daddr type 1 ", "fib daddr type unicast ")
+    if " ".join(exception) not in normalized:
         run(insert)
 
 

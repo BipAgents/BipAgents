@@ -81,7 +81,10 @@ def test_legacy_router_keeps_its_generated_file_and_exempts_only_forwarded_podma
 
     def run(cmd):
         calls.append(cmd)
-        out = 'iifname "podman0" fib daddr type unicast tcp dport 443 return' if len(calls) > 3 else ""
+        out = ""
+        if len(calls) > 3:
+            route_type = "1" if len(calls) == 4 else "unicast"
+            out = f'iifname "podman0" fib daddr type {route_type} tcp dport 443 return'
         return subprocess.CompletedProcess(cmd, 0, out, "")
 
     for text in (current, _seat_agent().doors_nft(False)):
@@ -98,7 +101,8 @@ def test_legacy_router_keeps_its_generated_file_and_exempts_only_forwarded_podma
     assert " ".join(calls[2]) == expected
     assert drop_in.read_text() == "[Service]\nExecStartPost=-" + expected + "\n"
     search._repair_legacy_redirect(run)
-    assert calls[3:] == [calls[1]]
+    search._repair_legacy_redirect(run)
+    assert calls[3:] == [calls[1], calls[1]]
     rules.write_text(current)
     search._repair_legacy_redirect(run)
     assert not drop_in.exists()
