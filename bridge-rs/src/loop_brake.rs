@@ -1873,6 +1873,24 @@ pub fn event_tool(data: &serde_json::Map<String, Value>) -> String {
         .to_string()
 }
 
+/// Patch 0038 stops a task on its third consecutive refusal of the same call.
+/// Count in dispatch order, before another model request. A success, an ordinary
+/// failure or an unsigned call breaks the streak, independently of same_failure.
+pub(crate) fn third_task_refusal(streak: &mut Option<(String, u8)>, refused: Option<String>) -> bool {
+    let Some(signature) = refused else {
+        *streak = None;
+        return false;
+    };
+    if let Some((last, count)) = streak {
+        if *last == signature {
+            *count += 1;
+            return *count == 3;
+        }
+    }
+    *streak = Some((signature, 1));
+    false
+}
+
 /// Native runs only disclose a run-local fingerprint. Hermes has arguments or a short preview.
 pub fn event_signature(data: &serde_json::Map<String, Value>) -> Option<String> {
     data.get("call_hash").and_then(Value::as_str).map(str::to_owned).or_else(|| event_preview(data))

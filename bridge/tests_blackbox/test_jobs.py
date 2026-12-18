@@ -89,35 +89,68 @@ def test_a_task_runs_in_its_own_conversation_and_ends_with_its_report(bridges, f
 
 
 @pytest.mark.slow
-def test_repeated_refusals_report_the_first_unfinished_step_without_another_turn(bridges, fakes):
+@pytest.mark.parametrize("engine", ["hermes", "rust"])
+def test_repeated_refusals_report_the_first_unfinished_step_without_another_turn(bridges, fakes, engine, request):
     import base64
 
     from bbkit.common import sse
     from test_sealed_push import new_key, open_enc, register
     from test_threads_send import page
 
-    bridge = bridges.new().start()
-    give_token(bridge)
+    todos = [{"id": "1", "content": "Ouvrir la recherche Airbnb Lille 22-23 déc, 2 adultes", "status": "in_progress"},
+             {"id": "2", "content": "Collecter les liens", "status": "pending"}]
+    if engine == "rust":
+        import sqlite3
+        from pathlib import Path
+        from test_rust_agent_122_parity import MockOpenAI, _setup_rust_bridge
+
+        def answer(body):
+            n = len(model.calls)
+            if n > 4:
+                return {"content": "Unexpected extra model call."}
+            # The bridge answers this invalid request with a plain refusal (isError false).
+            name, args = ("todo_list", {"todos": todos}) if n == 1 else (
+                "mcp__bipagents__start_task", {"title": "x", "instructions": "No"})
+            return {"tool_calls": [{"index": 0, "id": f"tc_{n}", "type": "function",
+                                    "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+        model = MockOpenAI(answer).start()
+        request.addfinalizer(model.stop)
+        bridge = _setup_rust_bridge(bridges, model.url)
+        assert bridge.get("/v1/threads/main", headers=AUTH, params={"agent": "wellness"}).is_success
+        db = Path(bridge.config["hermes"]["home"]) / "profiles" / "wellness" / "state.db"
+        with sqlite3.connect(db) as conn:
+            conn.execute("INSERT INTO sessions(id,title,profile_name,started_at,message_count) "
+                         "VALUES('api_lille','Lille','wellness',1,1)")
+            conn.execute("INSERT INTO messages(session_id,role,content,timestamp) VALUES('api_lille','user','Les liens ?',1)")
+    else:
+        bridge = bridges.new().start()
+        give_token(bridge)
+        hermes = fakes.hermes
+        hermes.add_session("api_lille", [{"role": "user", "content": "Les liens ?"}], title="Lille")
+        hermes.rounds = 1000  # keep the run open until the bridge has received its steps
+        hermes.run_usage = {"input_tokens": 800, "output_tokens": 80, "bip_task_refusals": True}
+        hermes.run_output = "Tell me how to proceed."
+        hermes.runs["r1"] = [sse("run.started", run_id="r1"), sse("todo.updated", run_id="r1", todos=todos, revision=1)]
     private, public = new_key()
     assert register(bridge, TOKEN, base64.b64encode(public).decode()).json()["sealed"]
     french_place(bridge)
     fakes.pocket.delay = 0.5  # the message is visible even while its audio is still being prepared
-    hermes = fakes.hermes
-    hermes.add_session("api_lille", [{"role": "user", "content": "Les liens ?"}], title="Lille")
-    hermes.rounds = 1000  # keep the run open until the bridge has received its steps
-    hermes.run_usage = {"input_tokens": 800, "output_tokens": 80, "bip_task_refusals": True}
-    hermes.run_output = "Tell me how to proceed."
-    todos = [{"id": "1", "content": "Ouvrir la recherche Airbnb Lille 22-23 déc, 2 adultes", "status": "in_progress"},
-             {"id": "2", "content": "Collecter les liens", "status": "pending"}]
-    hermes.runs["r1"] = [sse("run.started", run_id="r1"), sse("todo.updated", run_id="r1", todos=todos, revision=1)]
     task = {"title": "Weekend Lille", "instructions": "Donne-moi cinq liens directs."}
     assert not call(bridge, "start_task", task, session="api_lille")["isError"]
     assert wait_until(lambda: tasks(bridge)[0].get("steps", {}).get("total") == 2, timeout=30)
-    hermes.rounds = 1
+    if engine == "hermes":
+        hermes.rounds = 1
     assert wait_until(lambda: tasks(bridge)[0].get("handed_back"), timeout=45)
     done = tasks(bridge)[0]
     assert done["reason"] == "loop" and done["handed_back"]["by_agent"] is False
-    assert len(hermes.seen("/v1/runs", "POST")) == 1
+    if engine == "rust":
+        assert len(model.calls) == 4  # plan, then three refusals, no report turn
+        assert done["refusal_loop"] and done["tokens"]["output"] == 40
+        replies = [m for m in model.calls[-1]["messages"] if m["role"] == "tool" and m["tool_call_id"] != "tc_1"]
+        assert len(replies) == 2 and all("Not " in m["content"] for m in replies)
+    else:
+        assert len(hermes.seen("/v1/runs", "POST")) == 1
     # Read the conversation where the person asked. The push follows asynchronously, after audio preparation.
     thread = bridge.get("/v1/threads/resolve", headers=AUTH, params={"agent": "wellness", "session_id": "api_lille"})
     assert thread.status_code == 200, thread.text

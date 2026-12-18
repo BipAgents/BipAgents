@@ -49,6 +49,17 @@ pub const FAILED_AGAIN: &str = " It failed again: stop calling these tools in th
 /// The `isError` answers in a row each server sent each agent (server, agent).
 static STREAKS: LazyLock<Mutex<HashMap<(String, String), u32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+// A native MCP call runs in process. Keep its refusal bit across settle() without
+// changing the wire response or guessing from text supplied by a tool or a site.
+tokio::task_local! { static REFUSED: std::cell::Cell<bool>; }
+
+pub(crate) async fn with_refusal<T>(call: impl std::future::Future<Output = T>) -> (T, bool) {
+    REFUSED.scope(std::cell::Cell::new(false), async {
+        let result = call.await;
+        (result, REFUSED.with(std::cell::Cell::get))
+    }).await
+}
+
 /// A real failure of the bridge itself (not a refusal): `isError` kept on the wire, with `FAILED`. `what` goes to the
 /// log only (paths and the person's words stay out of the agent's view).
 pub fn internal_failure(server: &str, tool: &str, what: &str) -> Dict {
@@ -152,6 +163,7 @@ pub fn settle(server: &str, agent: &str, result: &mut Dict) -> bool {
     }
     streaks.remove(&key);
     drop(streaks);
+    let _ = REFUSED.try_with(|flag| flag.set(true));
     result.insert("isError".into(), Value::Bool(false));
     say_not_done(result);
     true
@@ -281,6 +293,20 @@ mod tests {
         let mut done = tool_text("Saved: Léa Martin › tastes (1 fact).", false);
         settle("bipagents", "a-refusal", &mut done);
         assert_eq!(done, tool_text("Saved: Léa Martin › tastes (1 fact).", false));
+    }
+
+    #[tokio::test]
+    async fn native_refusals_are_per_call_and_exclude_failures_and_successful_text() {
+        let call = |mut answer| with_refusal(async move {
+            settle("bipagents", "native-refusal", &mut answer);
+            tokio::task::yield_now().await;
+        });
+        let (denied, success) = tokio::join!(call(tool_text("Not saved: x", true)), call(tool_text("Not saved: x", false)));
+        assert!(denied.1);
+        assert!(!success.1);
+        for _ in 0..3 {
+            assert!(!call(internal_failure("bipagents", "x", "offline")).await.1);
+        }
     }
 
     #[test]
