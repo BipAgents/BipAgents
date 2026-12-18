@@ -89,6 +89,7 @@ def test_combine_errands_only_at_the_same_relay_without_tools(bridges, point):
             return
         assert runs[-1]["reason"] == "told"
         line = "Le relais où tu vas chercher ton colis accepte aussi ton retour."
+        assert wait_until(lambda: boite_items(bridge), timeout=10)
         assert [i["text"] for i in boite_items(bridge)] == [line]
         assert not bridge.post(path, headers=AUTH).json()["runs"]
     finally:
