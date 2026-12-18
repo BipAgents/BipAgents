@@ -52,6 +52,17 @@ def share_calendar(bridge, *events, agent="Coach", token=TOKEN):
     assert bridge.put("/v1/calendar", json=copy_of(*events), headers=AUTH).status_code == 200
 
 
+def scheduled_event(bridge, title="Dentiste", days=1, location="Cabinet du Dr Martin, 12 rue Exemple, Lyon"):
+    schedule = bridge.clock
+    assert bridge.put("/v1/calendar/agents", json={"agents": ["Coach"]}, headers=AUTH).is_success
+    copy = {"from": schedule.date(-7).isoformat(), "to": schedule.date(60).isoformat(),
+            "calendars": [{"id": "C1", "title": "Perso"}],
+            "events": [{"id": "e1", "calendar": "C1", "title": title, "all_day": False,
+                        "start": schedule.at(days, 15).isoformat(), "end": schedule.at(days, 15, 45).isoformat(),
+                        "location": location}]}
+    assert bridge.put("/v1/calendar", json=copy, headers=AUTH).is_success
+
+
 def offer_cards(bridge, agent="coach", source=None):
     items = bridge.get("/v1/approvals", headers=AUTH, params={"agent": agent}).json()["items"]
     return [c for c in items if c["run_id"].startswith("bip-offer-")
@@ -68,11 +79,14 @@ def lang_of(card):
     raise AssertionError(card["bip_offer"]["label"])
 
 
-def sources_home_place(bridges, fakes):
+def sources_home_place(bridges, fakes, clock_hour=None):
     """test_plans.home_place with the sources looked at every tick: Coach in its own container, « Perso » its home
     (« Coordonnées »), the streets by the fake OSRM (25 min on foot)."""
     from test_vault_contacts import ANSWER
     bridge = bridges.new()
+    if clock_hour is not None:
+        from bbkit.idea_clock import IdeaClock
+        bridge.clock = IdeaClock(bridge, clock_hour)
     bridge.config["agents"]["Coach"] = {
         "hermes_url": fakes.down.url, "hermes_key": "k" * 32, "isolated": True,
         "python": f"{bridge.fakebin}/podman exec -i hermes-coach python", "hermes_home": "/home/hermes/.hermes"}
@@ -170,8 +184,9 @@ def state_of(bridge, fakes):
 
 
 def test_without_an_exchange_the_day_before_one_card_and_yes_sets_the_plan_without_the_model(bridges, fakes):
-    bridge = sources_home_place(bridges, fakes)
-    share_calendar(bridge, event("e1", "Dentiste", 1))
+    bridge = sources_home_place(bridges, fakes, clock_hour=8)
+    schedule = bridge.clock
+    scheduled_event(bridge)
     why = lambda: state_of(bridge, fakes)  # noqa: E731
     # the day before (tomorrow's event) and no exchange: ONE card placed by the bridge
     assert wait_until(lambda: offer_cards(bridge, source="calendar"), timeout=20), why()
@@ -205,16 +220,12 @@ def test_without_an_exchange_the_day_before_one_card_and_yes_sets_the_plan_witho
     assert route is not None, why()
     assert route["say"] == PLAN_TEXTS[lang_of(card)]["route"].format(
         place="Cabinet du Dr Martin, 12 rue Exemple, Lyon", n=25, mode=walking), why()
-    start = datetime.datetime.fromisoformat(at(1, 15)).timestamp()
+    start = schedule.at(1, 15).timestamp()
     assert datetime.datetime.fromisoformat(route["next_run_at"]).timestamp() == start - 30 * 60, why()
-    eve = datetime.datetime.fromisoformat(at(0, 19)).timestamp()
     reminders = [j for j in jobs if not j["urgent"]]
-    if eve > time.time() + 60:
-        assert len(reminders) == 1, why()
-        assert reminders[0]["say"] == texts["calendar_reminder"].format(
-            title="Dentiste", time=clock(lang_of(card), "15:00")), why()
-    else:
-        assert reminders == [], why()   # the day before at 19:00 had passed: only when to leave
+    assert len(reminders) == 1, why()
+    assert reminders[0]["say"] == texts["calendar_reminder"].format(
+        title="Dentiste", time=clock(lang_of(card), "15:00")), why()
     # the home and the place went to the geocoder only now; no model at all
     assert fakes.maps.seen("/search"), why()
     assert fakes.hermes.started == {}, why()
@@ -224,10 +235,10 @@ def test_without_an_exchange_the_day_before_one_card_and_yes_sets_the_plan_witho
 
 
 def test_a_trip_in_the_carnet_is_offered_two_days_before_and_yes_is_one_turn_that_may_propose_its_plan(bridges, fakes):
-    bridge = place(bridges, fakes, change=with_sources)
+    bridge = place(bridges, fakes, change=with_sources, clock_hour=17)
     folder = bridge.state_dir / "notebook" / "carnet" / "Voyages"
     folder.mkdir(parents=True, exist_ok=True)
-    start, end = (datetime.datetime.now(PARIS).date() + datetime.timedelta(days=d) for d in (2, 5))
+    start, end = bridge.clock.date(2), bridge.clock.date(5)
     (folder / "Lisbonne.md").write_text(f"---\ntype: trip\nid: t1\nstart: {start}\nend: {end}\ndestination: Lisbonne\n"
                                         "---\n# Lisbonne\n\n## Transports\n- Vol TP 433 Orly → Lisbonne à 9 h 15\n")
     assert wait_until(lambda: offer_cards(bridge, source="trip"), timeout=20)
@@ -249,7 +260,7 @@ def test_a_trip_in_the_carnet_is_offered_two_days_before_and_yes_is_one_turn_tha
     assert "Lisbonne" in turn["input"]
     # the plan it proposes now is the person's ask (a yes to « Je prépare ton voyage ? »): made, counted as asked
     trip_plan = {"kind": "trip", "title": "Lisbonne", "zone": "Europe/Lisbon", "city": "Lisbonne",
-                 "moments": [{"at": local(1, 9, 15), "what": "Enregistrement en ligne",
+                 "moments": [{"at": bridge.clock.at(1, 9, 15).strftime("%Y-%m-%dT%H:%M"), "what": "Enregistrement en ligne",
                               "say": "L’enregistrement en ligne du TP 433 est ouvert."}]}
     made = call(bridge, "plan_propose", trip_plan, token=TOKEN, session=turn["session_id"])
     assert done(made), text_of(made)

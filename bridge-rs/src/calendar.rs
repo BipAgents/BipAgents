@@ -1037,6 +1037,11 @@ pub struct Event {
     pub notes: String,
     #[serde(default, deserialize_with = "web::lax::bool", skip_serializing_if = "std::ops::Not::not")]
     pub recurring: bool,
+    // Derived on the device. Never upload attendee or organizer addresses.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancelled: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1050,6 +1055,8 @@ pub struct CalendarInfo {
 
 #[derive(Debug, Deserialize)]
 pub struct Snapshot {
+    #[serde(default)]
+    pub calendar_source: String,
     #[serde(default)]
     pub from: String,
     #[serde(default)]
@@ -1065,6 +1072,7 @@ pub struct Snapshot {
 
 impl Validate for Snapshot {
     fn validate(&self, errors: &mut Vec<FieldError>) {
+        web::check_max_len(errors, "calendar_source", Some(&self.calendar_source), 64);
         web::check_max_len(errors, "from", Some(&self.from), 40);
         web::check_max_len(errors, "to", Some(&self.to), 40);
         web::check_max_len(errors, "hash", self.hash.as_deref(), 128);
@@ -1139,9 +1147,11 @@ async fn status(State(state): State<AppState>) -> ApiResult<Response> {
 
 async fn snapshot(State(state): State<AppState>, Json(body): Json<Snapshot>) -> ApiResult<Response> {
     let config = state.config();
-    let events = blocking(move || {
+    let (events, previous, copy) = blocking(move || {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut data = read(&config);
+        let previous = data.clone();
+        data.insert("calendar_source".into(), json!(body.calendar_source));
         data.insert("calendars".into(), Value::Array(body.calendars.iter().map(dump).collect()));
         data.insert("events".into(), Value::Array(body.events.iter().map(dump).collect()));
         data.insert("from".into(), json!(body.from));
@@ -1154,9 +1164,12 @@ async fn snapshot(State(state): State<AppState>, Json(body): Json<Snapshot>) -> 
             .collect();
         data.insert("queue".into(), Value::Array(queue));
         write(&config, &data)?;
-        Ok(body.events.len())
+        Ok((body.events.len(), previous, data))
     })
     .await?;
+    tokio::spawn(async move {
+        crate::plans::changes::snapshot(&state, previous, copy).await;
+    });
     Ok(web::ok(json!({"events": events})))
 }
 

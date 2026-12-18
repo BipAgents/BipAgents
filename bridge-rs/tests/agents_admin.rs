@@ -1011,6 +1011,7 @@ async fn routes_for_settings_thinking_and_model() {
             "toolsets",
             "isolated",
             "protected",
+            "unsandboxed",
             "services",
             "skills",
             "browser",

@@ -57,7 +57,7 @@ def test_the_protocol_and_the_tokens(bridge):
                                           "notebook_search", "notebook_read", "notebook_write", "notebook_task",
                                           "notebook_record", "notebook_fill",
                                           # the weather, every agent's (1.2: the socle, tool_access.rs)
-                                          "weather",
+                                          "weather", "daily_ideas_settings",
                                           # a plan it proposes on its own (plans.rs: « Initiative » not off)
                                           "plan_propose",
                                           # an offer to act, of the kinds it can do here (plans/offers.rs)

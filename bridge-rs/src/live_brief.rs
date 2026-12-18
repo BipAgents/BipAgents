@@ -1070,6 +1070,7 @@ pub async fn message_notes(state: &AppState, agent: &AgentConfig, session: &str,
     let household_name = state.households.name();
     // a feature to discover, at a good moment (feature_tips.rs): the message's signals, the agent busy or not
     // (busy too while its background work from here is under way: no tip beside a purchase's payment, lab 10/12)
+    let hold_ideas = crate::plans::offers::daily::busy(state);
     let working = !crate::jobs::launched_from(&config, &agent.name, &sessions, main).is_empty();
     let moment = crate::feature_tips::Moment {
         busy: working || crate::feature_tips::busy(state, &agent.name, &session),
@@ -1084,6 +1085,14 @@ pub async fn message_notes(state: &AppState, agent: &AgentConfig, session: &str,
         // the Carnet: whether the message talked about health or money (a question of the day needs it; the text is
         // dropped), and a follow-up due put at the head of the answer (notebook/ask.rs, followups.rs)
         let now = crate::py::time_time();
+        let private = !session.starts_with("cron_")
+            && !crate::vault::others_facing(&config, &agent.name)
+            && !crate::family_thread::is_common(&config, &agent.name)
+            && !shown.as_ref().is_some_and(|t| t.hidden || t.kind == "routine")
+            && !crate::plans::sources::seen_by_others(&config, &agent.name, &session);
+        if private && kinds.is_empty() {
+            crate::plans::offers::daily::discoveries::interest(&config, &agent.name, &text, now);
+        }
         crate::notebook::ask::on_message(&agent.name, &session, &text, now);
         if crate::notebook::enabled(&config, &agent.name) {
             if let Err(err) = crate::notebook::followups::on_message(&config, &agent.name, &session, moment.busy, now) {
@@ -1116,7 +1125,7 @@ pub async fn message_notes(state: &AppState, agent: &AgentConfig, session: &str,
                 crate::friends_cards::take_note(&config, &agent.name), // friends' taps on its cards (friends_cards.rs)
                 named(crate::storage_watch::take_note(&config, &agent.name)), // the place's space (storage_watch.rs)
                 // what is coming with no plan: an appointment, a trip (plans/sources.rs), told once
-                crate::plans::sources::take_note(&config, &agent.name, &session),
+                (private && main && !hold_ideas).then(|| crate::plans::sources::take_note(&config, &agent.name, &session)).flatten(),
                 if shown.as_ref().is_some_and(|t| t.hidden || t.kind == "routine") {
                     None
                 } else {

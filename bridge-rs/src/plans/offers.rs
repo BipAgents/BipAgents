@@ -83,6 +83,7 @@ use crate::{py, Dict};
 
 pub(crate) mod existing;
 pub use existing::already_has;
+pub mod daily;
 
 pub const TOOL_NAME: &str = "offer_act";
 /// The offer's card (`/v1/approvals`, `/v1/approve`).
@@ -505,6 +506,8 @@ pub struct Quiet {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Store {
     #[serde(default)]
+    pub daily: daily::Pace,
+    #[serde(default)]
     pub offers: Vec<Offer>,
     #[serde(default)]
     pub made: Vec<Made>,
@@ -790,6 +793,7 @@ fn parse(text: &str, now: f64) -> Option<Store> {
     let (same, same_lost) = each(&kept, "same");
     let lost = kept.get("lost").and_then(Value::as_f64).unwrap_or(0.0);
     Some(Store {
+        daily: serde_json::from_value(kept.get("daily").cloned().unwrap_or(json!({}))).ok()?,
         offers: each(&kept, "offers").0,
         made,
         answers: each(&kept, "answers").0,
@@ -1910,9 +1914,11 @@ pub fn rule_refusal(store: &Store, offer: &Offer, now: f64) -> Option<String> {
     // (what only informs is one class: its print alone never makes the weather and the way there one thing)
     let does_the_same = |p: &Print| p.what.is_empty() || what.is_empty() || p.what.iter().any(|w| what.contains(w));
     let said = store.same.iter().any(|p| {
-        p.agent == agent
+        (p.agent == agent || offer.idea)
             && now - p.at < SAME_DAYS * DAY
-            && ((prints.contains(&p.print) && does_the_same(p))
+            && (((prints.contains(&p.print)
+                || (offer.idea && p.print == same_print(key, &p.agent, &learn_key(offer), subject)))
+                && does_the_same(p))
                 || (p.class == class
                     && !(p.plan.is_some() && p.plan == offer.plan)
                     && same_words(&p.about, &p.what, &about, &what)))
@@ -1930,7 +1936,11 @@ pub fn rule_refusal(store: &Store, offer: &Offer, now: f64) -> Option<String> {
         ));
     }
     let topics = [topic_print(key, agent, subject), unkeyed_print(&[agent, "topic", &folded_subject])];
-    if store.topics.iter().any(|p| p.agent == agent && topics.contains(&p.print) && now - p.at < QUIET_DAYS * DAY) {
+    if store.topics.iter().any(|p| {
+        ((p.agent == agent && topics.contains(&p.print))
+            || (offer.idea && p.print == topic_print(key, &p.agent, subject)))
+            && now - p.at < QUIET_DAYS * DAY
+    }) {
         return Some(format!(
             "Not done: your person said no to an offer about « {} » lately. Don't offer it again for now.",
             offer.about
@@ -1995,6 +2005,9 @@ pub fn card_item(config: &Config, offer: &Offer) -> Dict {
             .collect();
     let under = |with_lines: bool| {
         let mut out = detail(lang, offer, person_zone(config));
+        if offer.idea {
+            out.push_str(&format!("\n\n{}", daily::help(lang)));
+        }
         if with_lines && !lines.is_empty() {
             out = format!("{out}\n{}", lines.join("\n"));
         }
@@ -2015,6 +2028,9 @@ pub fn card_item(config: &Config, offer: &Offer) -> Dict {
                       "top": if offer.top.is_empty() { top(lang, &shown, &offer.about) } else { offer.top.clone() }},
     });
     // the bridge's own cards (plans/sources.rs, contracts/plans-sources): additions an app 1.0 ignores
+    if offer.idea {
+        item["bip_offer"]["idea"] = json!(true);
+    }
     if !offer.source.is_empty() {
         let more = &mut item["bip_offer"];
         more["source"] = json!(offer.source);
@@ -2235,6 +2251,7 @@ pub fn keep_made(config: &Config, offer: &mut Offer, run: Option<&str>, now: f64
         if let Some(why) = refused(s, &plans, &kept, run, person, now) {
             return Err(why);
         }
+        daily::admit(s, &kept, person, now)?;
         remember(s, &kept, now);
         s.made.push(Made { agent: kept.agent.clone(), at: now, asked, run: run.map(str::to_string), pill: false });
         // what only informs waits for nobody: no card (counted and remembered all the same)
@@ -2406,7 +2423,13 @@ pub fn answer(config: &Config, agent: &str, id: &str, yes: bool, now: f64) -> Op
     }
     try_change(config, |s| {
         let at = s.offers.iter().position(|o| o.agent == agent && o.id == id && o.expires > now)?;
+        if daily::excludes(s, &s.offers[at]) {
+            return None;
+        }
         let offer = s.offers.remove(at);
+        if offer.idea {
+            s.daily.answer(id, yes);
+        }
         s.answered.push(Taken { id: offer.id.clone(), at: now });
         let outcome = if yes { YES } else { NO };
         record(s, agent, &learn_key(&offer), subject_of(&offer), outcome, now);
@@ -2467,6 +2490,9 @@ pub fn expire(config: &Config, now: f64) -> Vec<Offer> {
     try_change(config, |s| {
         let (gone, kept): (Vec<Offer>, Vec<Offer>) = std::mem::take(&mut s.offers).into_iter().partition(|o| expired.contains_key(&o.id));
         s.offers = kept;
+        for o in gone.iter().filter(|o| expired[&o.id]) {
+            s.daily.withdraw(&o.id);
+        }
         for o in gone.iter().filter(|o| !expired[&o.id]) {
             record(s, &o.agent, &learn_key(o), subject_of(o), EXPIRED, now);
             if let Some(theme) = theme_of(o) {
@@ -3239,6 +3265,7 @@ pub async fn at_moment(state: &AppState, agent: &AgentConfig, r: &crate::routine
         if let Some(why) = unasked_refusal(s, &plans, &agent.name, person, now) {
             return Err((why, true));
         }
+        daily::admit(s, &offer, person, now).map_err(|why| (why, true))?;
         remember(s, &offer, now);
         s.made.push(Made { agent: offer.agent.clone(), at: now, asked: false, run: None, pill: false });
         s.offers.push(offer.clone());
@@ -3299,6 +3326,9 @@ pub async fn place_bridge(state: &AppState, agent: &AgentConfig, mut offer: Offe
     let (now, person) = (py::time_time(), person_zone(&config));
     existing::check(&config, &offer, now).map_err(|why| (why, false))?;
     let plans = super::load(&config);
+    if offer.idea && (daily::busy(state) || crate::credit::now_at(None).paused()) {
+        return Err(("Not a good time".into(), true));
+    }
     let made = match mutate(&config, |s| {
         if let Some(why) = rule_refusal(s, &offer, now) {
             return Err((why, false));
@@ -3306,6 +3336,7 @@ pub async fn place_bridge(state: &AppState, agent: &AgentConfig, mut offer: Offe
         if let Some(why) = unasked_refusal(s, &plans, &agent.name, person, now) {
             return Err((why, true));
         }
+        daily::admit(s, &offer, person, now).map_err(|why| (why, true))?;
         remember(s, &offer, now);
         s.made.push(Made { agent: offer.agent.clone(), at: now, asked: false, run: None, pill: false });
         s.offers.push(offer.clone());
@@ -3324,7 +3355,8 @@ pub async fn place_bridge(state: &AppState, agent: &AgentConfig, mut offer: Offe
     crate::card_place::place_for(state, agent, &run_id, None).await;
     crate::card_place::taken(&config, &run_id);
     let lang = lang_of(&config, &agent.name);
-    state.push.notify_bridge_card(&agent.name, &bridge_line(lang, &offer), PUSH_KEY, &run_id).await;
+    let line = if offer.idea { daily::notice(lang).to_owned() } else { bridge_line(lang, &offer) };
+    state.push.notify_bridge_card(&agent.name, &line, PUSH_KEY, &run_id).await;
     Ok(offer.id)
 }
 
@@ -3346,6 +3378,7 @@ pub async fn tick(state: &AppState) {
                 .into_iter()
                 .partition(|o| !crate::agent_proactive::proposes(&config, &o.agent));
             s.offers = kept;
+            for o in &gone { s.daily.withdraw(&o.id); }
             gone.len()
         }) {
             tracing::info!(target: "bipbridge::offers", gone, "offers withdrawn: Initiative off");

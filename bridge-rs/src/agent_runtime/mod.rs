@@ -1195,6 +1195,13 @@ impl RustAgentRuntime {
         Ok(())
     }
 
+    /// Only the person's actual reply to this run's question can confirm a setting.
+    pub(crate) async fn confirm_choice(&self, run: &str, question: &str, yes: &str, no: &str) -> Option<bool> {
+        let handle = self.runs.lock().ok()?.get(run).cloned()?;
+        let answer = handle.ask_clarify(question.into(), vec![yes.into(), no.into()], Duration::from_secs(300)).await;
+        Some(!handle.cancelled.load(Ordering::SeqCst) && answer.trim().eq_ignore_ascii_case(yes))
+    }
+
     pub fn answer_prompt(
         &self,
         run_id: &str,
@@ -2237,6 +2244,12 @@ impl RustAgentRuntime {
                 return;
             }
 
+            // The question and final status are supplied by the bridge. Do not
+            // keep any model-written preamble as a confirmation in history.
+            let preference = !routine && !guest_turn && matches!(resp.tool_calls.as_slice(), [tc]
+                if crate::vault_line::wrapped_call(&tc.name, &tc.arguments).0.strip_prefix("mcp__bipagents__")
+                    == Some(crate::plans::offers::daily::TOOL));
+            let mut step_failed = false;
             // Persist assistant tool-calling turn.
             let tc_json: Vec<Value> = resp
                 .tool_calls
@@ -2253,7 +2266,7 @@ impl RustAgentRuntime {
             let _ = db.append_message(
                 &session_id,
                 "assistant",
-                (!resp.content.is_empty()).then_some(resp.content.as_str()),
+                (!preference && !resp.content.is_empty()).then_some(resp.content.as_str()),
                 None,
                 None,
                 Some(&tc_arr),
@@ -2334,7 +2347,7 @@ impl RustAgentRuntime {
                         }
                         other => other,
                     };
-                    tool_failed |= is_err;
+                    step_failed |= is_err;
                     let clean_output = match &fresh {
                         Some(secrets) => finish_tool(&handle, &toolset, tc, &output, is_err, todos, secrets),
                         None => output,
@@ -2378,6 +2391,19 @@ impl RustAgentRuntime {
             }
             if handle.cancelled.load(Ordering::SeqCst) {
                 handle.set_terminal("cancelled", final_output, None);
+                return;
+            }
+
+            tool_failed |= step_failed;
+            // A declined or skipped question must never become a model-written
+            // confirmation. Report the actual switch without another model call.
+            if preference {
+                use crate::plans::offers::daily;
+                let lang = crate::handback::language_for_text(&cfg, &agent, &display_user_text);
+                let line = daily::status(&lang, if step_failed { None } else { daily::enabled(&cfg) });
+                let stored = db.append_reply(&session_id, reply_uid(), line, Some("stop"), None, None);
+                self.record_real_turn_ok(&agent.name);
+                handle.finish_reply(stored.map(Some), line.into(), None);
                 return;
             }
 
