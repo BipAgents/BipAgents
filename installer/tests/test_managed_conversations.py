@@ -492,3 +492,48 @@ def test_seat_agent_reports_activation_failure_as_error_not_lock(updating, monke
     seat.update(1, "a" * 40)
     assert any("update exited 70" in line for line in logs)
     assert all("update busy" not in line for line in logs)
+
+
+def test_pinned_offer_reports_failure_before_migration_without_disclosing_command(updating, monkeypatch):
+    p = updating
+    bridgeconf.set_rust_agent(p.config, False)
+    migrations.unmark([migrations.RUST_AGENT])
+    (p.home / migrations.RUST_SWITCH_STATE).unlink()
+    monkeypatch.setenv("BIPAGENTS_TO", "a" * 40)
+    monkeypatch.setattr(upgrade, "head", lambda: "a" * 40)
+    monkeypatch.setattr(upgrade, "git", lambda *a: SimpleNamespace(stdout="browser/Containerfile\n"))
+    unit = p.home / ".config/systemd/user/bipagents-browser-test.service"
+    unit.parent.mkdir(parents=True)
+    unit.touch()
+    monkeypatch.setattr(rustbridge, "missed", lambda *a: False)
+    monkeypatch.setattr(hermes, "sandbox_runtime", lambda: "podman")
+
+    def fail(*a):
+        raise RuntimeError("private diagnostic")
+
+    monkeypatch.setattr(hermes, "build_browser", fail)
+    with pytest.raises(RuntimeError, match="private diagnostic"):
+        upgrade.main(["--auto"])
+    assert p.calls == []
+    state = migrations._read_rust_switch_state(p.home)
+    assert state["state"] == "failed"
+    assert state["error"] == "Rust not attempted: browser update failed (RuntimeError)"
+    assert not state.get("attempts")
+    assert migrations.RUST_AGENT in migrations.pending()
+    assert not bridgeconf.rust_agent_enabled(p.config)
+
+
+def test_skipped_switch_preserves_recovery_and_does_not_consume_an_attempt(place, monkeypatch):
+    p = place
+    bridgeconf.set_rust_agent(p.config, False)
+    monkeypatch.setenv("BIPAGENTS_TO", "b" * 40)
+    for state in ("rolling_back", "rolled_back", "switching", "ok"):
+        migrations._write_rust_switch_state(p.home, state, backup_dir="keep")
+        upgrade._report_skipped_switch(p.home, "test")
+        assert migrations._read_rust_switch_state(p.home)["state"] == state
+        assert migrations._read_rust_switch_state(p.home)["backup_dir"] == "keep"
+    migrations._write_rust_switch_state(p.home, "failed", phase="search", attempts=1, bridge_release="test")
+    upgrade._report_skipped_switch(p.home, "pre-existing Hermes")
+    result = migrations._read_rust_switch_state(p.home)
+    assert result["attempts"] == 1 and result["bridge_release"] == "test"
+    assert result["error"] == "Rust not attempted: pre-existing Hermes"

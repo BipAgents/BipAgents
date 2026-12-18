@@ -1373,6 +1373,24 @@ def status(base: Path) -> List[str]:
     return lines
 
 
+def _repair_pretest_search() -> None:
+    """The 1.2.2 pre-test manager only invokes search when the unit file is absent.
+
+    This is its other root entry point into the pinned pre-test checkout. Production
+    uses shared_images.pull, and a 1.3 manager always runs its own strict check.
+    """
+    if (REPO != Path("/usr/local/lib/bipagents/repo-pretest") or os.environ.get("BIPAGENTS_OFFER_SERVER") != "1"
+            or os.environ.get("BIPAGENTS_SEARCH_FOLLOWS") == "1"):
+        return
+    from . import search
+    if search.SYSTEM_UNIT_PATH.is_file():
+        try:
+            with open("/var/log/bipagents-search.log", "a") as out:
+                search.ensure_local_search(Path.home(), system_service=True, say=lambda line: print(line, file=out))
+        except Exception as exc:
+            say(f"Shared search repair failed ({type(exc).__name__}).")
+
+
 def main(argv: List[str]) -> int:
     parser = argparse.ArgumentParser(prog="bipinstall shared-hermes", description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1417,6 +1435,8 @@ def main(argv: List[str]) -> int:
         removed = gc(hermes.Runner(), base, homes(), keep=[version_id()])
         say(f"Removed: {', '.join(removed)}." if removed else "Nothing to remove.")
         return 0
+    if args.command == "build" and not args.dry_run:
+        _repair_pretest_search()
     runner = hermes.Runner(dry=args.dry_run)
     if args.command == "enable":
         base = args.root
