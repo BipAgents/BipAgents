@@ -68,43 +68,59 @@ DEFAULT_MEMORY_MAX = "160M"
 SERVICE_NAME = "bipagents-search.service"
 CONTAINER_NAME = "bipagents-searxng"
 SYSTEM_INSTALL_DIR = Path("/etc/bipagents/search")
-SYSTEM_UNIT_PATH = Path("/etc/systemd/system") / SERVICE_NAME
+SYSTEMD_DIR = Path("/etc/systemd/system")
+SYSTEM_UNIT_PATH = SYSTEMD_DIR / SERVICE_NAME
 SYSTEM_FAILURE = Path("/run/bipagents-search.failure")
 DOORS_RULES = Path("/etc/bipagents/doors.nft")
-DOORS_DROP_IN = Path("/etc/systemd/system/bipagents-doors.service.d/50-search.conf")
 
 
 def _repair_legacy_redirect(run) -> None:
     """Keep 1.2.2's 443 router from intercepting forwarded HTTPS on the Podman bridge.
 
-    A pre-test keeps the production seat agent. Changing its generated file would make it
-    reload the old redirect at the next beat. Insert an exception in the live chain instead,
-    and after HAProxy starts again. No change to incoming doors or to the FORWARD filter.
+    The old agent owns doors.nft. It can replace the table itself AFTER starting HAProxy,
+    or when recovering a missing table. Check again at the end of its oneshot service.
     """
     try:
         rules = DOORS_RULES.read_text(encoding="ascii")
     except FileNotFoundError:
-        return
+        rules = ""  # Place 1 may open its door for the first time on a later beat.
     chain = ["inet", "bipagents_doors", "prerouting"]
     exception = ["iifname", "podman0", "fib", "daddr", "type", "unicast", "tcp", "dport", "443", "return"]
     insert = ["/usr/sbin/nft", "insert", "rule", *chain, *exception]
-    drop_in = "[Service]\nExecStartPost=-" + " ".join(insert) + "\n"
-    if "    tcp dport 443 redirect to :440" not in rules.splitlines():
-        # Retire only our own override once the new seat agent has installed its local-only rule.
-        if ("fib daddr type local tcp dport 443 redirect to :440" in rules
-                and DOORS_DROP_IN.exists() and DOORS_DROP_IN.read_text() == drop_in):
-            DOORS_DROP_IN.unlink()
-            run(["systemctl", "daemon-reload"])
-        return
-    if not DOORS_DROP_IN.exists() or DOORS_DROP_IN.read_text() != drop_in:
-        DOORS_DROP_IN.parent.mkdir(parents=True, exist_ok=True)
-        DOORS_DROP_IN.write_text(drop_in, encoding="ascii")
+    # Only the unprotected legacy chain has a bare redirect as its first HTTPS rule.
+    # A preceding return (numeric or named), a local-only redirect or no chain needs nothing.
+    check = ("/usr/sbin/nft -n list chain inet bipagents_doors prerouting 2>/dev/null "
+             '| grep -m1 "tcp dport 443 " | grep -q "^[[:space:]]*tcp dport 443 redirect to :440$"')
+    overrides = {
+        "doors": "[Service]\nExecStartPost=-" + " ".join(insert) + "\n",
+        "seats": f"[Service]\nExecStartPost=-/bin/sh -c 'if {check}; then {' '.join(insert)}; fi'\n",
+    }
+    local_only = "fib daddr type local tcp dport 443 redirect to :440" in rules
+    changed = False
+    for service, content in overrides.items():
+        path = SYSTEMD_DIR / f"bipagents-{service}.service.d/50-search.conf"
+        previous = path.read_text() if path.exists() else None
+        if local_only and previous == content:
+            path.unlink()
+            changed = True
+        elif not local_only and previous is None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="ascii")
+            changed = True
+    if changed:
         run(["systemctl", "daemon-reload"])
-    current = run(["/usr/sbin/nft", "-n", "list", "chain", *chain]).stdout
-    # Debian 13's nft -n prints RTN_UNICAST as 1, even for a rule added by name.
-    normalized = current.replace('"', "").replace("fib daddr type 1 ", "fib daddr type unicast ")
-    if " ".join(exception) not in normalized:
-        run(insert)
+    if "    tcp dport 443 redirect to :440" not in rules.splitlines():
+        return
+    try:
+        current = run(["/usr/sbin/nft", "-n", "list", "chain", *chain]).stdout
+        # Debian 13's nft -n prints RTN_UNICAST as 1, even for a rule added by name.
+        normalized = current.replace('"', "").replace("fib daddr type 1 ", "fib daddr type unicast ")
+        if " ".join(exception) not in normalized:
+            run(insert)
+    except subprocess.CalledProcessError:
+        # The router may stop between listing and inserting. Only a confirmed absence is safe.
+        if "table inet bipagents_doors" in run(["/usr/sbin/nft", "list", "tables"]).stdout.splitlines():
+            raise
 
 
 def _failure_stage(exc: Exception) -> str:
