@@ -141,7 +141,7 @@ async fn the_phone_shares_its_calendar_and_does_what_the_agents_ask() {
     let ((failed, said), card) =
         tokio::join!(tool(&app, "calendar_delete", json!({"id": "e2"})), common::answer_card(&app, "bip-ok-", "once"));
     assert!(!failed, "{said}");
-    assert_eq!(card["bip_summary"], "Coach wants to delete an event from your calendar: « Salon »");
+    assert_eq!(card["bip_summary"], "Coach wants to delete “Salon” (calendar, 2026-10-23 → 2026-10-25 all day)");
     assert_eq!(card["bip_ok"]["kind"], "calendar_delete");
     assert!(card.get("bip_always").is_none(), "no « Toujours » for a deletion: {card}");
 

@@ -555,7 +555,7 @@ async fn connected_once_listed_and_every_write_asked_first() {
     assert!(!failed && said.contains("Deleted from Google Calendar"), "{said}");
     assert_eq!(card["choices"], json!(["once", "deny"]));
     assert!(card.get("bip_always").is_none(), "{card}");
-    assert_eq!(card["bip_summary"], "Coach wants to delete an event from your Google Calendar: « Dentiste »");
+    assert_eq!(card["bip_summary"], "Coach wants to delete “Dentiste” (Google Calendar, 2026-11-24 14:00–15:00)");
     assert!(!google.lock().unwrap().events.contains_key(&(PRIMARY.to_string(), "e1".to_string())));
     let deleted = writes(&google).last().cloned().unwrap();
     assert_eq!((deleted.0.as_str(), deleted.2.contains("sendUpdates=none")), ("DELETE", true));
