@@ -3307,6 +3307,7 @@ async fn n10_hermes_session_meta_rows_never_sent_to_llm() {
 
     // 2. Live follow-up turn through RustAgentRuntime succeeds with zero `session_meta` in the LLM payload.
     let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
+    *rt.test_time.lock().unwrap() = Some("2026-10-25T01:30:00Z".parse().unwrap());
     let run_id = rt.start_run(&agent, json!("Quelle ville ?"), sid, None, None, None).unwrap();
     let final_state = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
