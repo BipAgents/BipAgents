@@ -200,11 +200,19 @@ def test_ensure_local_search_offer_server_system_service_and_second_place_reuse(
 
     def fake_run(argv):
         cmds.append(argv)
+        if "chain" in argv:
+            raise subprocess.CalledProcessError(1, argv)
+        if argv[1:] == ["list", "tables"]:
+            return subprocess.CompletedProcess(argv, 0, "table inet other\n", "")
         if argv[:2] == ["systemctl", "show"]:
             return subprocess.CompletedProcess(argv, 0, _loaded_search(sys_unit), "")
         return subprocess.CompletedProcess(argv, 0, "crun\n", "")
 
     monkeypatch.setattr("bipinstall.shared_hermes.offer_server", lambda: offer)
+    monkeypatch.setattr(search, "SYSTEMD_DIR", sys_unit.parent)
+    monkeypatch.setattr(search, "DOORS_RULES", tmp_path / "doors.nft")
+    # The legacy file may outlive the table while HAProxy is down.
+    search.DOORS_RULES.write_text("    tcp dport 443 redirect to :440\n")
     # 1. Root installs the single server-wide SearXNG unit
     res_root = search.ensure_local_search(
         tmp_path,
@@ -223,6 +231,8 @@ def test_ensure_local_search_offer_server_system_service_and_second_place_reuse(
     assert rules == ([["ufw", "route", "allow", "in", "on", "podman0", "proto", proto,
                        "from", "10.88.0.0/16", "to", "any", "port", ports]
                       for proto, ports in (("udp", "53"), ("tcp", "53,443"))] if offer else [])
+    assert (["/usr/sbin/nft", "list", "tables"] in cmds) == offer
+    assert not any("insert" in cmd for cmd in cmds)
     assert sys_unit.is_file()
     assert "WantedBy=multi-user.target" in sys_unit.read_text(encoding="utf-8")
     assert any(c == ["systemctl", "enable", "--now", search.SERVICE_NAME] for c in cmds)

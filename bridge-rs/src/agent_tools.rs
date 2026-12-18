@@ -495,6 +495,9 @@ fn own_tools(config: &Config, agent: &AgentConfig, offer: bool) -> Vec<Value> {
     }
     // a plan it proposes on its own (plans.rs): « Initiative » not off, its own person's agent, its routines on; with
     // the offers it may make (plans/offers.rs)
+    if crate::agent_proactive::has_setting(config, &agent.name) {
+        tools.push(crate::plans::offers::daily::tool());
+    }
     let offer_kinds = crate::plans::offers::kinds_for(config, agent);
     if crate::plans::offered(config, &agent.name) {
         tools.push(crate::plans::tool_with(&offer_kinds));
@@ -2354,7 +2357,7 @@ async fn mcp_call(
         crate::tool_answers::settle_for(&hub, claim.as_ref(), SERVER_NAME, &caller, &mut result);
         crate::web::json_response(200, &rpc_result(&request_id, Value::Object(result)))
     };
-    if (matches!(name.as_str(), crate::plans::TOOL_NAME | crate::plans::offers::TOOL_NAME | "start_task" | "tell_task")
+    if (matches!(name.as_str(), crate::plans::TOOL_NAME | crate::plans::offers::TOOL_NAME | crate::plans::offers::daily::TOOL | "start_task" | "tell_task")
         || (name == crate::routines::TOOL_NAME && arguments.get("action").and_then(Value::as_str) == Some("run"))
         || name.starts_with("mail_"))
         && crate::threads::lab::automation::check(&state, &agent).await.is_err()
@@ -2396,13 +2399,6 @@ async fn mcp_call(
             tracing::info!(agent = %agent.name, tool = %name, "tool closed for a project agent");
             return Ok(answer(closed));
         }
-    }
-    // the turn a day's pass started for what only informs (plans/offers.rs `start_direct`): nobody read its words, so
-    // the bridge's reading tools of its list only, whatever Hermes closes (review R-B)
-    let direct_run = state.hub.turn_of(&agent.name, &name).map(|t| t.run_id);
-    if let Some(closed) = crate::plans::offers::direct_gate(&agent.name, direct_run.as_deref(), &name) {
-        tracing::info!(agent = %agent.name, tool = %name, "tool closed in the turn of what only informs");
-        return Ok(answer(tool_text(&closed, false)));
     }
     // Whose turn this call is (shared_pages.rs, 2026-11-09): the person's own turns are open everywhere, conversations
     // shown to friends included; a relative's turn keeps the person's data closed (agent_shares.rs; Hermes closes its
@@ -2513,6 +2509,42 @@ async fn mcp_call(
             }
         }
         return Ok(answer(refused));
+    }
+    if name == crate::plans::offers::daily::TOOL {
+        use crate::plans::offers::daily;
+        let config = state.config();
+        let private = |run: &str| {
+            state.hub.persons_own_turn(&agent.name, run)
+                && !state.hub.read_a_page(&agent.name, run)
+                && state.hub.subscription(&agent.name, run).and_then(|s| s.session_id()).is_some_and(|id| {
+                    !crate::triggers::outside_session(&config, &agent.name, &id)
+                        && !crate::plans::sources::seen_by_others(&config, &agent.name, &id)
+                })
+                && crate::agent_proactive::has_setting(&config, &agent.name)
+        };
+        let failed = || answer(tool_text("Not saved. Never confirm. Direct the person to Daily ideas in Settings.", true));
+        let Some(run) = turn_run.as_deref().filter(|run| private(run)) else { return Ok(failed()) };
+        let enable = match arguments.get("action").and_then(Value::as_str) {
+            Some("resume") => true,
+            Some("offer_stop") => {
+                if daily::enabled(&config) == Some(false) {
+                    return Ok(answer(tool_text("Daily ideas are already off.", false)));
+                }
+                let Some(runtime) = state.hermes.rust_runtime() else { return Ok(failed()) };
+                let (question, yes, no) = daily::question(&lang);
+                match runtime.confirm_choice(run, question, yes, no).await {
+                    Some(true) if private(run) => false,
+                    Some(false) => return Ok(answer(tool_text("No change. Do not ask again.", false))),
+                    _ => return Ok(failed()),
+                }
+            }
+            _ => return Ok(failed()),
+        };
+        return Ok(if daily::set_enabled(&config, enable) {
+            answer(tool_text(if enable { "Daily ideas switched on." } else { "Daily ideas switched off." }, false))
+        } else {
+            failed()
+        });
     }
     // Both forms of offer_act, and plan_propose (including its pills). The hub marks
     // scheduled work unattended even when the report goes to the person's own chat.

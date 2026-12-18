@@ -248,6 +248,12 @@ impl LiveCalls {
 
     /// Keep even an unnoted call on disk across the last turn and fallible reads.
     fn begin_end(&self, agent: &str, live: &str, session: &str) -> std::io::Result<Option<ClosingCall>> {
+        self.prepare_end(agent, live, session, true)
+    }
+
+    /// Check ownership before publishing a provisional record. A native turn can still
+    /// call after_call until it finishes, so leave its entry open on disk until then.
+    fn prepare_end(&self, agent: &str, live: &str, session: &str, seal: bool) -> std::io::Result<Option<ClosingCall>> {
         let _guard = lock(&FILE_LOCK);
         let mut book = self.book()?;
         let matches = |c: &OpenCall| c.agent == agent && c.live_session == live;
@@ -263,8 +269,10 @@ impl LiveCalls {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
         let call = ClosingCall { call, attempts: 0, retry_at: 0.0 };
-        book.closing.push(call.clone());
-        self.save_open(&book)?;
+        if seal {
+            book.closing.push(call.clone());
+            self.save_open(&book)?;
+        }
         Ok(Some(call))
     }
 
@@ -300,23 +308,19 @@ impl LiveCalls {
         self.save_open(&book)
     }
 
-    /// `what` noted for after the agent's call under way: the one in `live_session` if it is open, else its latest.
+    /// `what` noted for after the agent's call under way: only that session, or the latest for legacy calls without metadata.
     /// Err: no call under way for that agent (a call without a conversation isn't kept), or `AFTER_MAX` noted already.
     pub fn note_after(&self, agent: &str, live_session: Option<&str>, what: &str) -> Result<OpenCall, &'static str> {
         let _guard = lock(&FILE_LOCK);
         let mut book = self.book().map_err(|_| "not saved")?;
-        if book.closing.iter().any(|c| c.agent == agent && Some(c.live_session.as_str()) == live_session) {
-            return Err("no call under way");
-        }
         let calls = &mut book.calls;
-        let index = live_session
-            .and_then(|live| calls.iter().position(|c| c.agent == agent && c.live_session == live))
-            .or_else(|| {
-                (0..calls.len())
-                    .filter(|&i| calls[i].agent == agent)
-                    .max_by(|&a, &b| calls[a].started_at.total_cmp(&calls[b].started_at))
-            })
-            .ok_or("no call under way")?;
+        let index = match live_session {
+            Some(live) => calls.iter().position(|c| c.agent == agent && c.live_session == live),
+            None => (0..calls.len())
+                .filter(|&i| calls[i].agent == agent)
+                .max_by(|&a, &b| calls[a].started_at.total_cmp(&calls[b].started_at)),
+        }
+        .ok_or("no call under way")?;
         let call = &mut calls[index];
         if call.after.len() >= AFTER_MAX {
             return Err("full");
@@ -540,10 +544,14 @@ impl Ending {
     }
 }
 
+fn native_running(state: &AppState, agent: &AgentConfig, live: &str) -> bool {
+    state.hermes.is_rust_agent(agent) && state.hermes.rust_runtime().is_some_and(|rt| rt.session_busy(agent, live))
+}
+
 /// Is the turn under way still going on? (run status when Hermes has it, else the session's messages, else the hub)
 async fn still_running(state: &AppState, ending: &Ending) -> bool {
     let agent = &ending.agent;
-    if state.hub.session_busy(&agent.name, &ending.live_session) {
+    if native_running(state, agent, &ending.live_session) || state.hub.session_busy(&agent.name, &ending.live_session) {
         return true;
     }
     // No pending run: the final read in end_inner is enough.
@@ -594,7 +602,8 @@ async fn end_inner(state: &AppState, ending: &Ending, earlier: Option<Value>) ->
     let agent = &ending.agent;
     let lang = crate::handback::language_of(&state.config(), agent);
     let calls = LiveCalls::of(&state.briefs);
-    let opened = calls.begin_end(&agent.name, &ending.live_session, &ending.session)?;
+    let waiting = native_running(state, agent, &ending.live_session);
+    let mut opened = calls.prepare_end(&agent.name, &ending.live_session, &ending.session, !waiting)?;
     let started_hermes = match state.hermes.session(agent, &ending.live_session).await {
         Ok(s) => crate::live_brief::seconds(s.get("started_at")),
         Err(_) => None,
@@ -646,6 +655,9 @@ async fn end_inner(state: &AppState, ending: &Ending, earlier: Option<Value>) ->
         }
     }
 
+    if waiting {
+        opened = calls.begin_end(&agent.name, &ending.live_session, &ending.session)?;
+    }
     let messages = match state.hermes.session_messages(agent, &ending.live_session).await {
         Ok(m) => m,
         Err(HermesError::Http { status: 404 | 410, .. }) => {
@@ -672,13 +684,17 @@ async fn end_inner(state: &AppState, ending: &Ending, earlier: Option<Value>) ->
     told(state, ending).await;
     let (briefs, name, session, live) =
         (state.briefs.clone(), agent.name.clone(), ending.session.clone(), ending.live_session.clone());
-    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+    let saved = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         if let Some(note) = note {
             briefs.keep_recap(&name, &session, &note)?;
         }
         briefs.note_call(&name, &session, &live)
     })
-    .await??;
+    .await?;
+    if let Err(err) = saved {
+        // The transcript is durable. A brief failure must not postpone the promised work.
+        tracing::warn!(agent = %agent.name, error = %err, "live call brief update failed");
+    }
     tracing::info!(agent = %agent.name, lines = lines.len(), media = media.len(), late = late, by = ending.ended_by,
                    "live call put in its conversation");
     if let Some(call) = opened {
@@ -782,11 +798,11 @@ pub async fn end_idle(state: &AppState, now: f64) -> usize {
                 continue; // a missing or evicted record must never cause a second end
             }
         }
-        if state.hub.session_busy(&agent.name, &call.live_session) {
+        if native_running(state, &agent, &call.live_session) || state.hub.session_busy(&agent.name, &call.live_session) {
             continue;
         }
         let last = match state.hermes.session(&agent, &call.live_session).await {
-            Ok(session) => crate::live_brief::seconds(session.get("last_active")).unwrap_or(call.started_at),
+            Ok(session) => crate::live_brief::last_activity(&session).unwrap_or(call.started_at),
             Err(HermesError::Http { status: 404 | 410, .. }) => {
                 discard_idle(state, &calls, call);
                 continue;
@@ -862,14 +878,15 @@ pub const AFTER_NOTED: &str = "Noted";
 /// `after_call` asked without saying what (`after_call_answer`).
 const AFTER_NOTHING_SAID: &str = "nothing said";
 
-/// `after_call`: `what` noted on the agent's call under way (the one of the turn asking, if the hub knows it).
+/// `after_call`: `what` noted on the agent's call under way (the session identified by MCP).
 /// Only a saved note gets a receipt. The closing turn also checks for unrecorded promises.
 pub fn after_call(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> Dict {
     let what = crate::tools_knowledge::str_or_empty(arguments.get("what"));
     if what.trim().is_empty() {
         return after_call_answer(Err(AFTER_NOTHING_SAID));
     }
-    let asking = state.hub.asking_session(&agent.name);
+    // Live streams bypass the run hub. The MCP request identifies the actual caller.
+    let asking = crate::runs::CALL_SESSION.try_with(Clone::clone).ok().flatten();
     let noted = LiveCalls::of(&state.briefs).note_after(&agent.name, asking.as_deref(), &what);
     if let Ok(call) = &noted {
         tracing::info!(agent = %agent.name, live_session = %call.live_session, noted = call.after.len(),
@@ -1215,6 +1232,8 @@ mod tests {
         };
         calls.note_start(call("live_old", 1.0)).unwrap();
         calls.note_start(call("live_new", 2.0)).unwrap();
+        // A warm-up or a previous call must never note work on the latest call.
+        assert_eq!(calls.note_after("vie", Some("scratch"), "wrong"), Err("no call under way"));
         // the turn's own call, else the latest
         assert_eq!(calls.note_after("vie", Some("live_old"), "a").unwrap().live_session, "live_old");
         assert_eq!(calls.note_after("vie", None, " b ").unwrap().after, vec!["b".to_string()]);

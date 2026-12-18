@@ -2423,6 +2423,16 @@ impl RunHub {
                 push.live_event(&sub.agent.name, &sub.run_id, st.room_id.as_deref(), &event.r#type, &event.data, followed);
             }
         }
+        if direct_turn(&st) && !st.braked && !st.stop_asked {
+            if let (Some(config), Some(end)) = (&self.config, shown.iter().find(|e| e.r#type == "run.completed")) {
+                let (config, agent, answer) = (config.get(), sub.agent.name.clone(), end.final_text());
+                if let Some(session) = st.session_id.clone() {
+                    tokio::task::spawn_blocking(move || {
+                        crate::plans::sources::visible_answer(&config, &agent, &session, &answer)
+                    });
+                }
+            }
+        }
         if delta || shown.is_empty() {
             return; // its words and files passed on: nothing else to do with a delta
         }
@@ -4812,7 +4822,14 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         });
         let answering = auto.map(|(config, kind, why)| (config, kind, why, item.clone()));
         let held = item.clone();
-        inner.pending.insert((sub.agent.name.clone(), sub.run_id.clone(), dedupe.clone()), item);
+        // An unattended payment becomes one bridge card. Never expose the internal elicitation
+        // alongside it, including on an SSE replay. Keep the normal path if the worker is down.
+        let internal_payment = self.nobody_there(sub, st) && crate::card_pay::payment_of(&item).is_some();
+        if internal_payment && st.pushed.contains(&dedupe) {
+            return;
+        }
+        let pending_key = (sub.agent.name.clone(), sub.run_id.clone(), dedupe.clone());
+        inner.pending.insert(pending_key.clone(), item);
         if let Some((config, kind, why, mut fields)) = answering {
             let (hermes, agent, run_id) = (self.hermes.clone(), sub.agent.clone(), sub.run_id.clone());
             let (summary, session) = (shown.clone().unwrap_or_default(), st.session_id.clone());
@@ -4848,6 +4865,9 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
                 origin: held_origin,
             };
             if self.unattended.get().is_some_and(|tx| tx.send(request).is_ok()) {
+                if internal_payment {
+                    inner.pending.shift_remove(&pending_key);
+                }
                 st.pushed.insert(dedupe);
                 tracing::info!(agent = %sub.agent.name, run_id = %sub.run_id, "approval in a turn nobody follows: held");
                 return;

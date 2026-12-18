@@ -59,6 +59,7 @@ pub const RECENT_MESSAGES: usize = 8;
 pub const RECAPS_MAX: usize = 8000;
 /// Between two calls' recaps in their file (a recap holds line breaks).
 pub const RECAP_SEPARATOR: &str = "\u{1e}";
+static BRIEF_LOCK: Mutex<()> = Mutex::new(());
 static RECAP_LOCK: Mutex<()> = Mutex::new(());
 pub const MESSAGE_CHARS: usize = 700;
 pub const RECENT_CHARS: usize = 6000;
@@ -262,6 +263,10 @@ pub fn seconds(value: Option<&Value>) -> Option<f64> {
         }
         _ => None,
     }
+}
+
+pub(crate) fn last_activity(session: &Dict) -> Option<f64> {
+    seconds(session.get("last_active")).or_else(|| seconds(session.get("last_activity_at")))
 }
 
 fn truthy_key(session: &Dict, key: &str) -> bool {
@@ -523,6 +528,7 @@ impl Briefs {
     }
 
     pub fn note_call(&self, agent: &str, session: &str, live_session: &str) -> std::io::Result<()> {
+        let _guard = lock(&BRIEF_LOCK);
         let mut state = self.load(agent, session);
         let mut calls: Vec<Value> = state
             .get("calls")
@@ -540,7 +546,7 @@ impl Briefs {
 
     pub fn due(&self, agent: &str, session: &Dict, now: f64) -> bool {
         let count = as_int(session.get("message_count"));
-        let last = seconds(session.get("last_active"));
+        let last = last_activity(session);
         let Some(count) = count else { return false };
         if count < MIN_MESSAGES as i64 || !is_conversation(session) {
             return false;
@@ -604,6 +610,7 @@ impl Briefs {
         if points.is_empty() {
             return Ok(false);
         }
+        let _guard = lock(&BRIEF_LOCK);
         let mut state = self.load(&agent.name, session); // a call may have been noted meanwhile
         state.insert("points".into(), json!(pystr::head(&points, 4000)));
         state.insert("points_at".into(), json!(py::time_time()));
@@ -932,6 +939,18 @@ fn hermes_error(exc: HermesError) -> HttpError {
     }
 }
 
+/// A broken thread registry must not prevent a voice session from starting.
+/// Never guess another conversation when the main one cannot be resolved.
+async fn native_live_session(state: &AppState, agent: &AgentConfig) -> Option<String> {
+    match crate::threads::threads_of(state).live_main_session(agent).await {
+        Ok(session) => Some(session),
+        Err(err) => {
+            tracing::warn!(agent = %agent.name, error = %err, "Live conversation unavailable");
+            None
+        }
+    }
+}
+
 async fn live_brief(State(state): State<AppState>, q: QueryMap) -> ApiResult<Response> {
     let agent = web::query_required(&q, "agent")?;
     let session = web::query_str(&q, "session", false, None)?;
@@ -943,6 +962,8 @@ async fn live_brief(State(state): State<AppState>, q: QueryMap) -> ApiResult<Res
     let options = crate::agents_admin::quick_turn_options(&state.config(), &config);
     let chosen = match session.filter(|s| !s.is_empty()) {
         Some(s) => Some(s),
+        // Older phones need the destination here to send a hang-up at all.
+        None if state.hermes.is_rust_agent(&config) => native_live_session(&state, &config).await,
         None => state.briefs.latest(&config).await.map_err(hermes_error)?,
     };
     let Some(chosen) = chosen else {
@@ -966,14 +987,22 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> std::io::Result<T> +
 async fn live_call(State(state): State<AppState>, Json(body): Json<CallEnded>) -> ApiResult<Response> {
     let agent = setup(&state, &body.agent)?;
     crate::agent_restart::note_live(&agent.name); // not restarted for a while (agent_restart.rs)
-    let briefs = state.briefs.clone();
     let config = state.config();
-    let (name, session, live) = (agent.name.clone(), body.session.clone(), body.live_session.clone());
-    blocking(move || {
-        let _ = crate::feature_tips::used(&config, "live", crate::py::time_time()); // a Live call (feature_tips.rs)
-        briefs.note_call(&name, &session, &live)
-    })
-    .await?;
+    if state.hermes.is_rust_agent(&agent) {
+        // Queue the end before yielding to the HTTP client. The final record updates
+        // the brief once, and only for a call where something was said.
+        tokio::task::spawn_blocking(move || {
+            let _ = crate::feature_tips::used(&config, "live", crate::py::time_time());
+        });
+    } else {
+        let briefs = state.briefs.clone();
+        let (name, session, live) = (agent.name.clone(), body.session.clone(), body.live_session.clone());
+        blocking(move || {
+            let _ = crate::feature_tips::used(&config, "live", crate::py::time_time());
+            briefs.note_call(&name, &session, &live)
+        })
+        .await?;
+    }
     // The call lands in its conversation (live_calls.rs), its last turn waited for: in the background.
     let mut ending = crate::live_calls::Ending::hangup(
         agent,
@@ -994,10 +1023,12 @@ async fn live_call(State(state): State<AppState>, Json(body): Json<CallEnded>) -
 /// the apps) was refused, and the person saw « Ça n'a pas été accepté » once they spoke. Such a call gets a unique title.
 async fn create_call_session(state: &AppState, agent: &AgentConfig) -> Result<String, HermesError> {
     let title = format!("Live · {}", Local::now().format("%Y-%m-%d %H:%M:%S"));
-    match state.hermes.create_session(agent, &title).await {
+    // Keep the Live title. Automatic conversation titles would expose this scratch session.
+    let source = crate::hermes::TitleSource::Work;
+    match state.hermes.create_session_with_source(agent, &title, source).await {
         Err(HermesError::Http { status: 400, .. }) => {
             let unique = format!("{title} · {}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
-            state.hermes.create_session(agent, &unique).await
+            state.hermes.create_session_with_source(agent, &unique, source).await
         }
         made => made,
     }
@@ -1008,6 +1039,16 @@ async fn create_call_session(state: &AppState, agent: &AgentConfig) -> Result<St
 async fn live_call_start(State(state): State<AppState>, Json(body): Json<CallStarted>) -> ApiResult<Response> {
     let agent = setup(&state, &body.agent)?;
     crate::agent_restart::note_live(&agent.name);
+    // The brief is optional on the phone (it may have timed out). Resolve the same
+    // destination before opening the call, so the first tool invocation can be saved.
+    let mut session = body.session.filter(|s| !s.trim().is_empty());
+    let mut reply = json!({"ok": true});
+    if session.is_none() && state.hermes.is_rust_agent(&agent) {
+        session = native_live_session(&state, &agent).await;
+        if let Some(id) = &session {
+            reply["session"] = json!(id);
+        }
+    }
     let live_session = create_call_session(&state, &agent).await.map_err(hermes_error)?;
     if let Some(prelude) = body.prelude.filter(|p| !p.trim().is_empty()) {
         // never waited for: the first question goes whenever the person is done
@@ -1018,7 +1059,8 @@ async fn live_call_start(State(state): State<AppState>, Json(body): Json<CallSta
             }
         });
     }
-    if let Some(session) = body.session.filter(|s| !s.is_empty()) {
+    reply["live_session"] = json!(live_session);
+    if let Some(session) = session {
         let calls = crate::live_calls::LiveCalls::of(&state.briefs);
         let call = crate::live_calls::OpenCall {
             agent: agent.name.clone(),
@@ -1029,7 +1071,7 @@ async fn live_call_start(State(state): State<AppState>, Json(body): Json<CallSta
         };
         blocking(move || calls.note_start(call)).await?;
     }
-    Ok(web::ok(json!({"ok": true, "live_session": live_session})))
+    Ok(web::ok(reply))
 }
 
 /// The calls that continued a conversation, shown in it (live_calls.rs).
@@ -1070,6 +1112,7 @@ pub async fn message_notes(state: &AppState, agent: &AgentConfig, session: &str,
     let household_name = state.households.name();
     // a feature to discover, at a good moment (feature_tips.rs): the message's signals, the agent busy or not
     // (busy too while its background work from here is under way: no tip beside a purchase's payment, lab 10/12)
+    let hold_ideas = crate::plans::offers::daily::busy(state);
     let working = !crate::jobs::launched_from(&config, &agent.name, &sessions, main).is_empty();
     let moment = crate::feature_tips::Moment {
         busy: working || crate::feature_tips::busy(state, &agent.name, &session),
@@ -1084,6 +1127,14 @@ pub async fn message_notes(state: &AppState, agent: &AgentConfig, session: &str,
         // the Carnet: whether the message talked about health or money (a question of the day needs it; the text is
         // dropped), and a follow-up due put at the head of the answer (notebook/ask.rs, followups.rs)
         let now = crate::py::time_time();
+        let private = !session.starts_with("cron_")
+            && !crate::vault::others_facing(&config, &agent.name)
+            && !crate::family_thread::is_common(&config, &agent.name)
+            && !shown.as_ref().is_some_and(|t| t.hidden || t.kind == "routine")
+            && !crate::plans::sources::seen_by_others(&config, &agent.name, &session);
+        if private && kinds.is_empty() {
+            crate::plans::offers::daily::discoveries::interest(&config, &agent.name, &text, now);
+        }
         crate::notebook::ask::on_message(&agent.name, &session, &text, now);
         if crate::notebook::enabled(&config, &agent.name) {
             if let Err(err) = crate::notebook::followups::on_message(&config, &agent.name, &session, moment.busy, now) {
@@ -1116,7 +1167,7 @@ pub async fn message_notes(state: &AppState, agent: &AgentConfig, session: &str,
                 crate::friends_cards::take_note(&config, &agent.name), // friends' taps on its cards (friends_cards.rs)
                 named(crate::storage_watch::take_note(&config, &agent.name)), // the place's space (storage_watch.rs)
                 // what is coming with no plan: an appointment, a trip (plans/sources.rs), told once
-                crate::plans::sources::take_note(&config, &agent.name, &session),
+                (private && main && !hold_ideas).then(|| crate::plans::sources::take_note(&config, &agent.name, &session)).flatten(),
                 if shown.as_ref().is_some_and(|t| t.hidden || t.kind == "routine") {
                     None
                 } else {
@@ -1162,6 +1213,69 @@ fn last_call(state: &Dict) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn native_state() -> (tempfile::TempDir, AppState, AgentConfig) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::with_key("test");
+        cfg.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        cfg.hermes.home = dir.path().join("home").to_string_lossy().into_owned();
+        cfg.hermes.rust_agent = true;
+        let agent = AgentConfig { name: "daily".into(), ..Default::default() };
+        cfg.agents.insert(agent.name.clone(), agent.clone());
+        let state = AppState(std::sync::Arc::new(crate::app::Services::new(cfg).unwrap()));
+        (dir, state, agent)
+    }
+
+    #[tokio::test]
+    async fn native_call_can_start_when_the_thread_registry_is_unreadable() {
+        let (_dir, state, agent) = native_state();
+        // Only the conversation registry is unavailable. The voice session store still works.
+        state.store.run("ALTER TABLE threads RENAME TO unavailable_threads", vec![]).await.unwrap();
+        let start = live_call_start(State(state.clone()), Json(CallStarted {
+            agent: agent.name.clone(), session: None, prelude: None,
+        })).await.unwrap();
+        let bytes = axum::body::to_bytes(start.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(body["live_session"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(body.get("session").is_none());
+        assert!(crate::live_calls::LiveCalls::of(&state.briefs).open_calls().is_empty());
+
+        let brief = live_brief(State(state), QueryMap::parse(Some("agent=daily"))).await.unwrap();
+        let bytes = axum::body::to_bytes(brief.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["session"], Value::Null);
+        assert!(body["text"].as_str().unwrap().contains("<!--bip:now "));
+    }
+
+    #[tokio::test]
+    async fn native_call_without_a_brief_continues_the_same_main_conversation() {
+        let (_dir, state, agent) = native_state();
+        let start = || live_call_start(State(state.clone()), Json(CallStarted {
+            agent: agent.name.clone(), session: None, prelude: None,
+        }));
+        let (one, two) = tokio::join!(start(), start());
+        let book = crate::live_calls::LiveCalls::of(&state.briefs);
+        let calls = book.open_calls();
+        assert_eq!(calls.len(), 2);
+        let threads = crate::threads::threads_of(&state);
+        let main = threads.main(&agent).await.unwrap();
+        let line = threads.line(&agent, &main).await.unwrap();
+        assert_eq!(line.len(), 1);
+        for response in [one, two] {
+            let bytes = axum::body::to_bytes(response.unwrap().into_body(), usize::MAX).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["session"], line[0].session_id);
+            assert!(calls.iter().any(|c| c.live_session == body["live_session"] && c.session == line[0].session_id));
+        }
+        // A long call with recent native activity is not idle. Rust reports
+        // last_activity_at, whereas Hermes reports last_active.
+        let mut old = book.take_open(&agent.name, &calls[0].live_session).unwrap();
+        let now = crate::py::time_time();
+        old.started_at = now - crate::live_calls::IDLE_SECONDS - 1.0;
+        book.note_start(old).unwrap();
+        crate::live_calls::end_idle(&state, now).await;
+        assert_eq!(book.open_calls().len(), 2);
+    }
 
     #[test]
     fn suffixes_as_pathlib() {

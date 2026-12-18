@@ -794,11 +794,11 @@ async fn a_task_of_an_agent_with_a_browser_gets_a_browser_of_its_own() {
     assert!(!other.exists());
 }
 
-/// Alex 20/11: a task never pays nor logs in inside its own browser: it hands over to the agent's main conversation,
+/// A task never logs in inside its own browser. It hands login over to the agent's main conversation,
 /// which gets the request (what, which site, why) in the agent's own turn there and does it in the agent's browser
 /// with the person's usual approval. The task is told it was handed over.
 #[tokio::test]
-async fn a_tasks_payment_is_handed_over_to_the_agents_main_conversation() {
+async fn a_tasks_login_is_handed_over_to_the_agents_main_conversation() {
     let dir = tempfile::tempdir().unwrap();
     let (fake, url) = gateway(1000, 10).await;
     let (config, agent) = setup(dir.path(), &url);
@@ -806,14 +806,14 @@ async fn a_tasks_payment_is_handed_over_to_the_agents_main_conversation() {
     let board = with_handback(&config, &told);
     let job = create(&board, &agent, "Courses de la semaine", "Remplis le panier Leclerc Drive.").await.unwrap();
     let id = id_of(&job);
-    let ask = jobs::Ask { kind: jobs::AskKind::Pay, what: "le panier de la semaine, 38,40 €".into(),
-                          site: "leclercdrive.fr".into(), why: "payer la commande avant 18 h".into() };
+    let ask = jobs::Ask { what: "log in to the shop".into(),
+                          site: "leclercdrive.fr".into(), why: "see the order history".into() };
     assert!(jobs::HANDED_OVER.starts_with("Handed over"));
     let outcome = board.hand_over(&agent, &id, &ask, "api_main").await;
     assert!(outcome.is_some(), "nothing delivered");
     let run = posted_runs(&fake).into_iter().find(|r| r["session_id"] == "api_main").expect("a turn in the main conversation");
     let input = run["input"].as_str().unwrap();
-    for part in ["Courses de la semaine", "38,40 €", "leclercdrive.fr", "payer la commande avant 18 h"] {
+    for part in ["Courses de la semaine", "log in to the shop", "leclercdrive.fr", "see the order history"] {
         assert!(input.contains(part), "{part} missing: {input}");
     }
     assert!(input.contains("approval"), "the person's usual approval: {input}");
@@ -1298,10 +1298,20 @@ async fn review3_a_waiting_task_that_cant_start_never_holds_the_others_back() {
 /// A live checkout belongs to the exact conversation that is handing it off, even with ample memory.
 #[tokio::test]
 async fn navigation_handoff_keeps_the_live_tab_and_sanitized_steps() {
-    for by in ["asked", "rescue"] {
+    for (by, payments) in [("asked", false), ("rescue", false), ("asked", true)] {
         let dir = tempfile::tempdir().unwrap();
         let (fake, url) = gateway(3, 10).await;
-        let (mut config, agent) = setup(dir.path(), &url);
+        let (mut config, mut agent) = setup(dir.path(), &url);
+        if payments {
+            config.hermes.isolated = true;
+            config.payments.offer_cards = true;
+            agent.isolated = true;
+            agent.python = vec!["python3".into()];
+            agent.hermes_home = Some(config.hermes.home.clone());
+            config.agents.insert(agent.name.clone(), agent.clone());
+            bipbridge::cards::set_enabled(&config, true).unwrap();
+            assert!(bipbridge::card_pay::offered(&config, &agent));
+        }
         config.browser.root = dir.path().join("browsers").to_string_lossy().into_owned();
         let place = bipbridge::browsers::folder(&config, "coach");
         std::fs::create_dir_all(&place).unwrap();
@@ -1341,7 +1351,10 @@ async fn navigation_handoff_keeps_the_live_tab_and_sanitized_steps() {
         let input = run["input"].as_str().unwrap();
         assert!(input.contains("same tab") && input.contains("navigate, type_text, click_element"), "{input}");
         assert!(!input.contains("secret123"));
-        assert!(run["model_options"]["closed_tools"].as_array().unwrap().contains(&json!("mcp__bipagents_pay__*")));
+        let closed = run["model_options"]["closed_tools"].as_array().unwrap();
+        assert_eq!(closed.contains(&json!("mcp__bipagents_pay__*")), !payments);
+        assert!(closed.contains(&json!("mcp__bipagents_vault__vault_login")));
+        assert_eq!(input.contains("call pay_with_card"), payments);
         fake.lock().unwrap().runs.get_mut("parent").unwrap()["status"] = json!("completed");
         board.wait(&id_of(&job)).await;
         assert!(place.join("ports.json").exists());

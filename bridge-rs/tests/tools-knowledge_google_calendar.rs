@@ -555,7 +555,7 @@ async fn connected_once_listed_and_every_write_asked_first() {
     assert!(!failed && said.contains("Deleted from Google Calendar"), "{said}");
     assert_eq!(card["choices"], json!(["once", "deny"]));
     assert!(card.get("bip_always").is_none(), "{card}");
-    assert_eq!(card["bip_summary"], "Coach wants to delete an event from your Google Calendar: « Dentiste »");
+    assert_eq!(card["bip_summary"], "Coach wants to delete “Dentiste” (Google Calendar, 2026-11-24 14:00–15:00)");
     assert!(!google.lock().unwrap().events.contains_key(&(PRIMARY.to_string(), "e1".to_string())));
     let deleted = writes(&google).last().cloned().unwrap();
     assert_eq!((deleted.0.as_str(), deleted.2.contains("sendUpdates=none")), ("DELETE", true));
@@ -692,7 +692,7 @@ async fn a_plan_s_google_event_is_found_by_the_look_and_followed() {
     let id = bipbridge::google_calendar::event_ref("primary", "d1");
     assert_eq!(found.iter().map(|f| (f.title.as_str(), f.source.as_str(), f.id.as_str())).collect::<Vec<_>>(),
                [("Ostéo", "google", id.as_str())]);
-    let event = EventRef { source: "google".into(), id: id.clone(), start: found[0].start, calendar: found[0].calendar.clone() };
+    let event = EventRef { device: String::new(), source: "google".into(), id: id.clone(), start: found[0].start, calendar: found[0].calendar.clone() };
     assert_eq!(sources::remote_news(&config, "coach", &event, paris).await, EventNews::Same);
     // moved by an hour in Google Calendar
     google.lock().unwrap().events.get_mut(&(PRIMARY.to_string(), "d1".to_string())).unwrap()["start"] =

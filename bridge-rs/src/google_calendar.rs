@@ -651,12 +651,19 @@ pub fn event_of(v: &Value, calendar: &str) -> Option<Value> {
         }
     }
     let defused = |s: String, max: usize| crate::archives::defused(tk::head(&s, max));
-    Some(json!({
+    let mut row = json!({
         "id": event_ref(calendar, &id), "calendar": calendar_ref(calendar),
         "title": defused(text(v, "summary"), 300), "start": start, "end": end, "all_day": all_day,
         "location": defused(text(v, "location"), 300), "notes": defused(text(v, "description"), 2000),
         "recurring": v.get("recurringEventId").is_some() || v.get("recurrence").is_some(),
-    }))
+    });
+    if v["organizer"]["self"] != true && v["organizer"]["email"].as_str().is_some_and(|s| !s.is_empty())
+        && v["guestsCanModify"] != true && v["attendees"].as_array().is_some_and(|list| list.iter().any(|a| {
+            a["self"] == true && a["organizer"] != true && a["responseStatus"] == "accepted"
+        })) {
+        row["external"] = json!(true);
+    }
+    Some(row)
 }
 
 /// What Google's calendars add to `calendar_list` (calendar.rs): each one shown, and its events of the period, read

@@ -73,9 +73,10 @@ use crate::agents_admin::pyyaml::Yaml;
 use crate::agents_admin::Run;
 use crate::app::AppState;
 use crate::card_fill::{self, CardValues, FillError, Page};
-use crate::page_total::PageTotal;
 use crate::cards;
 use crate::config::{AgentConfig, Config};
+use crate::jobs::payment::{self, Attempt, Block};
+use crate::page_total::PageTotal;
 use crate::tools_knowledge::tool_text;
 use crate::web::{self, ApiResult, HttpError};
 use crate::{py, Dict};
@@ -125,7 +126,9 @@ pub(crate) const CALLS_DIR: &str = "/tmp/bipagents-calls";
 /// The one way to pay with a card (card-guards, 14/11), in pay_with_card's description and the refusals.
 pub const CARD_RULE: &str = "This is the only way to pay with a card: never type a card's number, expiry, holder or \
 security code yourself and never ask the person for them (the security code is given in the app's « Oui, payer », \
-nowhere else). If pay_with_card can't fill the payment form, stop and hand the payment over with hand_over_payment \
+nowhere else). In a background purchase task the app alone asks for approval. Never announce a validation, send a \
+manual cart or start another purchase. In a direct conversation, if pay_with_card can't fill the payment form, \
+stop and hand the payment over with hand_over_payment \
 (« Panier prêt »): the person pays themselves.";
 
 /// confirm_payment's `total` (card_pay.rs and link_wallet.rs): the bridge compares it with the approved amount itself.
@@ -315,6 +318,13 @@ impl Asker {
         let id = format!("bip-ask-{}", py::uuid4_hex());
         let (tx, rx) = oneshot::channel();
         waiting().insert(id.clone(), (self.agent.clone(), tx));
+        struct Question<'a>(&'a str);
+        impl Drop for Question<'_> {
+            fn drop(&mut self) {
+                waiting().remove(self.0);
+            }
+        }
+        let _question = Question(&id);
         let mut request = json!({"jsonrpc": "2.0", "id": id, "method": "elicitation/create", "params": {
             "message": message,
             "requestedSchema": {"type": "object", "properties": {}},
@@ -325,7 +335,6 @@ impl Asker {
             request["params"]["_meta"] = json!({ crate::agent_tools::CALL_SESSION_META: session });
         }
         let answer = if out.send(request).is_ok() { tokio::time::timeout(ASK_TIMEOUT, rx).await.ok() } else { None };
-        waiting().remove(&id);
         let action =
             answer.and_then(Result::ok).and_then(|a| a.get("result")?.get("action")?.as_str().map(str::to_string));
         action.as_deref() == Some("accept")
@@ -586,6 +595,9 @@ async fn amount_differs(state: &AppState, agent: &AgentConfig, entry: &Held, sho
                    "card payment: the pay button shows another amount, not pressed");
     ask_stop(&agent.name, "amount_differs");
     release(&config, &agent.name, "amount_differs").await;
+    if payment::owns_checkout(&config, &agent.name) {
+        return refusal("The total changed. Nothing was paid. Do not retry or send a manual cart.");
+    }
     let about = About {
         message: String::new(),
         merchant: entry.merchant.clone(),
@@ -1040,9 +1052,22 @@ pub async fn urgent(state: &AppState, agent: &AgentConfig, run_id: &str, session
         "card payment in a turn nobody follows: waits for the person as an urgent card");
     let Some((id, about)) = found else { return false };
     let card = format!("{URGENT_PREFIX}{id}");
-    crate::card_place::place_for(state, agent, &card, Some(run_id)).await;
-    // pay_with_card, waiting, tells the turn the answer itself: never a turn resumed with « ALLOWED » (card_place.rs)
-    crate::card_place::taken(&state.config(), &card);
+    if matches!(answered, Ok((200..=299, _))) {
+        crate::card_place::place_for(state, agent, &card, Some(run_id)).await;
+        // pay_with_card itself tells the waiting turn the answer.
+        crate::card_place::taken(&state.config(), &card);
+    }
+    // The push must point to a live, placed card, never to the task's private conversation.
+    let place = crate::card_place::of(&state.config(), &card);
+    let Some(place) = place.filter(|p| p.agent == agent.name && p.session == session && p.taken) else {
+        if let Some(entry) = pending().remove(&id) {
+            entry.notify.notify_one();
+        }
+        return false;
+    };
+    if !pending_items(Some(&agent.name)).iter().any(|item| item["run_id"] == card) {
+        return false;
+    }
     let line = crate::urgent_pay::found_line(&crate::handback::language_of(&state.config(), agent), &about);
     // the work of an offer's « Oui » (the person just touched it): a plain notification, the same card (Alex 24/11,
     // of-tour-du-oui-sans-personne B)
@@ -1050,6 +1075,9 @@ pub async fn urgent(state: &AppState, agent: &AgentConfig, run_id: &str, session
     if calm {
         tracing::info!(agent = %agent.name, run_id, "card payment of an offer's work: pushed as a plain notification");
     }
+    // An accepted offer continues in its original session. A background task instead
+    // notifies the conversation where the bridge placed its card.
+    let session = if calm { session } else { place.report };
     state.push.notify_payment_urgent(&agent.name, &card, &id, &line, session.as_deref(), false, calm).await;
     true
 }
@@ -1294,6 +1322,14 @@ async fn approval(
     phone: Option<Value>,
     about: Option<About>,
 ) -> Result<Approved, &'static str> {
+    // Dropping the waiting call (e.g. stopping a task) also withdraws the card.
+    struct LiveApproval<'a>(&'a str);
+    impl Drop for LiveApproval<'_> {
+        fn drop(&mut self) {
+            pending().remove(self.0);
+        }
+    }
+    let _live = LiveApproval(id);
     let notify = Arc::new(Notify::new());
     pending().insert(
         id.to_string(),
@@ -1317,7 +1353,7 @@ async fn approval(
         let wake = notify.notified();
         {
             let table = pending();
-            let Some(entry) = table.get(id) else { break Err("denied") };
+            let Some(entry) = table.get(id) else { break Err("unavailable") };
             if entry.denied || !hermes_yes {
                 break Err("denied");
             }
@@ -1365,34 +1401,29 @@ fn delivery_note(entries: &[crate::vault_contacts::Entry], name: &str) -> Result
 
 async fn pay(state: &AppState, agent: &AgentConfig, arguments: &Dict, asker: &Asker) -> anyhow::Result<Dict> {
     let config = state.config();
+    let mut attempt = match Attempt::new(&config, &agent.name) {
+        Ok(attempt) => attempt,
+        Err(reason) => return Ok(refusal(reason)),
+    };
+    let result = prepare_payment(state, agent, arguments, asker, &mut attempt).await;
+    if !attempt.finish(&config) {
+        tracing::warn!(agent = %agent.name, "payment outcome not saved to the calling task");
+    }
+    result
+}
+
+async fn prepare_payment(
+    state: &AppState, agent: &AgentConfig, arguments: &Dict, asker: &Asker, attempt: &mut Attempt,
+) -> anyhow::Result<Dict> {
+    let config = state.config();
     if !offered(&config, agent) || !cards::enabled(&config) {
         return Ok(refusal(off_text()));
     }
     let (label, merchant) = (arg(arguments, "card"), cards::quoted(&arg(arguments, "merchant"), 80));
-    // a background task with a browser of its own never pays there (Alex 20/11): handed over to the agent's main
-    // conversation, which pays in the agent's browser with the person's usual approval
-    if let Some(settings) = crate::browsers::task_of_call(&config, &agent.name) {
-        let cents = match cards::amount_cents(arguments.get("amount").unwrap_or(&Value::Null)) {
-            Ok(c) => c,
-            Err(why) => return Ok(refusal(&why)),
-        };
-        let Some(currency) = cards::currency(&arg(arguments, "currency")) else {
-            return Ok(refusal("Give the currency as its 3-letter code, e.g. EUR."));
-        };
-        match crate::handover::verify_quote(&config, &agent.name, None, cents, &currency).await {
-            Ok(true) => {}
-            Ok(false) => return Ok(refusal("No readable total. Use hand_over_payment so the person can check it.")),
-            Err(why) => return Ok(refusal(&why)),
-        }
-        let total = format!("{} {currency}", cards::format_cents(cents));
-        let ask = crate::jobs::Ask {
-            kind: crate::jobs::AskKind::Pay,
-            what: [merchant.clone(), total].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", "),
-            site: String::new(),
-            why: String::new(),
-        };
-        return Ok(crate::jobs::hand_over_call(state, agent, &settings, ask).await);
-    }
+    // Never reconstruct a cart from a task's description or pay in a different profile.
+    // The usual payment below keeps the task waiting while the card shows where it reports.
+    let separate = crate::browsers::task_of_call(&config, &agent.name).is_some();
+    attempt.block = Some(Block::Details);
     if merchant.is_empty() {
         return Ok(refusal("Say what you pay for (merchant), in a few words."));
     }
@@ -1403,6 +1434,7 @@ async fn pay(state: &AppState, agent: &AgentConfig, arguments: &Dict, asker: &As
             Err(why) => return Ok(refusal(&why)),
         },
     };
+    attempt.block = Some(Block::Total);
     let cents = match cards::amount_cents(arguments.get("amount").unwrap_or(&Value::Null)) {
         Ok(c) => c,
         Err(why) => return Ok(refusal(&why)),
@@ -1410,6 +1442,17 @@ async fn pay(state: &AppState, agent: &AgentConfig, arguments: &Dict, asker: &As
     let Some(currency) = cards::currency(&arg(arguments, "currency")) else {
         return Ok(refusal("Give the currency as its 3-letter code, e.g. EUR."));
     };
+    if separate {
+        return Ok(match crate::handover::verify_quote(&config, &agent.name, None, cents, &currency).await {
+            Ok(true) => {
+                attempt.block = Some(Block::Checkout);
+                refusal(payment::SEPARATE)
+            }
+            Ok(false) => refusal("No verifiable total. No payment prepared or approval sent."),
+            Err(why) => refusal(&why),
+        });
+    }
+    attempt.block = Some(Block::Card);
     if crate::urgent_pay::refuses_payment(state, &agent.name, PAY).await {
         return Ok(refusal(crate::urgent_pay::REHEARSAL_NO_PAY));
     }
@@ -1443,6 +1486,7 @@ async fn pay(state: &AppState, agent: &AgentConfig, arguments: &Dict, asker: &As
     }
     let sites: Vec<String> =
         meta.get("sites").and_then(Value::as_array).map(|s| s.iter().map(py::py_str).collect()).unwrap_or_default();
+    attempt.block = Some(Block::Checkout);
     let (mut page, port, url, host) = match checkout_page(&config, agent).await {
         Ok(found) => found,
         Err(refused) => return Ok(refused),
@@ -1477,6 +1521,7 @@ async fn pay(state: &AppState, agent: &AgentConfig, arguments: &Dict, asker: &As
         total: PageTotal::Unread(Default::default()),
         card_mark: None,
     };
+    attempt.block = Some(Block::Card);
     if let Some(why) = cards::over_cap(&meta, &card.label, cents, &currency) {
         journal(&config, &entry, &agent.name, "refused_cap");
         return Ok(refusal(&why));
@@ -1509,13 +1554,15 @@ async fn pay(state: &AppState, agent: &AgentConfig, arguments: &Dict, asker: &As
             sites.join(", ")
         )));
     }
+    attempt.block = Some(Block::Checkout);
     if let Err(refused) = form_on(&mut page, &card_fill::Frames::new(&url).with_tests(&config), &host).await {
         return Ok(refused);
     }
     // The page's total read once before the person is asked (no card involved, Relecture 4): a page whose total can't
     // be read « approved » is handed over before any approval is spent on it. Read again under the hold, before
     // typing, and right before the press.
-    if let Some(handed) = read_before_asking(state, agent, &entry, &mut page).await {
+    attempt.block = Some(Block::Total);
+    if let Some(handed) = read_before_asking(state, agent, &entry, &mut page, attempt.in_task()).await {
         return Ok(handed);
     }
     // the sites of this purchase (the paid one, a hosted payment's shop, the pages the tab came through): the person's
@@ -1530,10 +1577,14 @@ async fn pay(state: &AppState, agent: &AgentConfig, arguments: &Dict, asker: &As
         }
     }
     drop(page);
+    attempt.block = Some(Block::Checkout);
     if let Some(refused) = browser_cannot_pay(&config, &agent.name).await {
         return Ok(refused);
     }
     let message = cards::approval_message(&entry.payment, cents, &currency, &shown, &card.label, &last4, &merchant);
+    if !attempt.reserve(&config, &entry.payment) {
+        return Ok(refusal(payment::REPEAT));
+    }
     journal(&config, &entry, &agent.name, "asked");
     // Which card: « Card item_… » for the phone that keeps its numbers (the offer), « Card ref item_… » for one the
     // bridge keeps (the phone that remembers its security code finds it so).
@@ -1568,17 +1619,27 @@ async fn pay(state: &AppState, agent: &AgentConfig, arguments: &Dict, asker: &As
     if answer.is_ok() || matches!(answer, Err("denied" | "no_code" | "too_late")) {
         crate::handover::answered(&config, &agent.name);
     }
+    if matches!(answer, Err("denied" | "too_late")) {
+        attempt.block = Some(Block::Declined);
+    }
     let code = match answer {
         Ok(code) => {
             // the details its card named: given with the person's yes (contact_sites.rs)
             crate::contact_sites::give_all(&config, &agent.name, &given_sites);
             code
         }
+        Err("unavailable") => {
+            journal(&config, &entry, &agent.name, "failed");
+            return Ok(refusal("Could not place the payment card in the app. No payment made. Stop here."));
+        }
         Err("too_late") => {
             // the window is over: nothing held, nothing typed; the person buys it by hand (« Panier prêt »)
             journal(&config, &entry, &agent.name, "too_late");
             let turn = LATE.lock().unwrap_or_else(|e| e.into_inner()).remove(&entry.payment);
             let (run, session) = turn.map_or((None, None), |(r, s)| (Some(r), s));
+            if attempt.in_task() {
+                return Ok(refusal("The approval expired. Nothing paid. Do not try again or send a manual cart."));
+            }
             crate::urgent_pay::too_late(state, agent, &about, run.as_deref(), session.as_deref()).await;
             return Ok(refusal(crate::urgent_pay::TOO_LATE));
         }
@@ -1599,6 +1660,7 @@ async fn pay(state: &AppState, agent: &AgentConfig, arguments: &Dict, asker: &As
             return Ok(refusal(say));
         }
     };
+    attempt.block = Some(Block::Checkout);
     journal(&config, &entry, &agent.name, "approved");
     // read before the switch: « Suspendre » writes the switch, then counts (`stop_all`)
     entry.epoch = suspends();
@@ -1694,6 +1756,7 @@ async fn pay(state: &AppState, agent: &AgentConfig, arguments: &Dict, asker: &As
     .await;
     journal(&config, &entry, &agent.name, "typed");
     tracing::info!(agent = %agent.name, site = %host, fields = %filled.join(","), "card payment: card typed");
+    attempt.block = Some(Block::Unconfirmed);
     ending.typed = true; // watched from here until the page moves on (`Ending`)
     let mut answer = format!(
         "The person approved {} {currency} on {shown}. The card « {} » is typed into the page ({}). Your browser is \
@@ -1788,13 +1851,19 @@ fn next_step(cents: i64, currency: &str) -> String {
 
 /// The first read of the page's total, before the person is asked (no card typed, no hold yet): None when it reads
 /// « approved »; else the payment handed over at once (« Panier prêt », the person's line), what the agent is told.
-async fn read_before_asking(state: &AppState, agent: &AgentConfig, entry: &Held, page: &mut Page) -> Option<Dict> {
+async fn read_before_asking(
+    state: &AppState, agent: &AgentConfig, entry: &Held, page: &mut Page, in_task: bool,
+) -> Option<Dict> {
     let config = state.config();
     let rule = card_fill::Frames::new(&entry.url).with_tests(&config);
     let texts = page.page_texts(&rule, None).await.unwrap_or_default();
     let readable = crate::page_total::has_visible_quote(&texts);
     let quote = crate::page_total::check_quote(&texts, entry.cents, &entry.currency);
     let total = total_from_texts(&agent.name, entry, texts, false);
+    if in_task && (quote.is_err() || total != PageTotal::Approved) {
+        journal(&config, entry, &agent.name, "failed");
+        return Some(refusal("Could not verify the checkout total. No approval was sent. Do not send a manual cart."));
+    }
     if let Err(why) = quote {
         journal(&config, entry, &agent.name, "failed");
         if !readable {
@@ -1860,7 +1929,7 @@ pub(crate) async fn total_before_asking(
         total: PageTotal::Unread(Default::default()),
         card_mark: None,
     };
-    read_before_asking(state, agent, &entry, page).await
+    read_before_asking(state, agent, &entry, page, false).await
 }
 
 /// The typed card's keyed mark (page_snapshot.rs `card_mark`), kept with the payment's hold for the read before the
@@ -1920,6 +1989,9 @@ async fn bridge_stops(
     let config = state.config();
     ask_stop(&agent.name, outcome);
     release(&config, &agent.name, outcome).await;
+    if payment::owns_checkout(&config, &agent.name) {
+        return refusal(&format!("{why} Payment stopped. Do not try again or send a manual cart."));
+    }
     let placed = crate::pay_line::note(state, &agent.name, line);
     let about = About {
         message: String::new(),
@@ -2451,6 +2523,7 @@ async fn confirm(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> any
     }
     let clicked = cards::quoted(&button.text, 80);
     journal(&config, &entry, &agent.name, "clicked");
+    payment::pressed(&config, &agent.name, &entry.payment);
     tracing::info!(agent = %agent.name, site = %entry.site, "card payment: pay button clicked");
     let deadline = Instant::now() + AFTER_CLICK;
     while Instant::now() < deadline {
@@ -3262,6 +3335,18 @@ mod tests {
         let task = tokio::spawn(async move { approval(&id, &asker, "Card payment …", phone, None).await });
         let question = rx.recv().await.unwrap();
         (question["id"].as_str().unwrap().to_string(), task, rx)
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_task_withdraws_its_payment_and_question() {
+        let id = "pay_fe0000000001";
+        let (question, task, _stream) = ask(id, None).await;
+        assert!(mark_urgent(id, "lea", "run_cancelled", Some("api_task"), URGENT_WINDOW).is_some());
+        assert!(pending_items(Some("lea")).iter().any(|item| item["request_id"] == id));
+        task.abort();
+        assert!(task.await.is_err());
+        assert!(!pending().contains_key(id));
+        assert!(!waiting().contains_key(&question));
     }
 
     /// Hermes patch 0029: a call_context server's calls of several sessions run side by side, so its question names

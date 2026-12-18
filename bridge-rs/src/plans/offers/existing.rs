@@ -196,9 +196,43 @@ fn triggered(config: &Config, now: f64, matches: impl Fn(&triggers::Trigger) -> 
 /// filters, reply watches by account, connector registrations by description, and
 /// active tasks by exact prompt on the same agent. Labels and topics are not evidence.
 /// An unreadable registry or invalid schedule gives no match for that action. A
-/// separate confirmed match still counts. Pending offers, tips and plans are ignored:
-/// callers must check their own proposal history separately.
+/// separate confirmed match still counts. Daily ideas additionally compare
+/// exact plan subjects, pending actions and agent names. A word shared
+/// with a plan title is not evidence that the work is covered.
 pub fn already_has(config: &Config, offer: &Offer, now: f64) -> bool {
+    if offer.idea {
+        let exact = |text: &str| !offer.about.is_empty() && folded(text) == folded(&offer.about);
+        if crate::plans::read_store(config).is_ok_and(|plans| plans.plans.iter().any(|plan| {
+            exact(&plan.title)
+                || plan.event.as_ref().is_some_and(|e| offer.subject == format!("calendar:{}:{}", e.source, e.id))
+        })) {
+            return true;
+        }
+        let pending = super::load(config);
+        if pending.doubt != super::Doubt::None
+            || pending
+                .offers
+                .iter()
+                .any(|other| other.id != offer.id && other.expires > now && (
+                    (!offer.subject.is_empty() && other.subject == offer.subject)
+                    || (exact(&other.about) && other.kind == offer.kind && other.uses == offer.uses
+                        && other.params == offer.params && folded(&offer.prompt) == folded(&other.prompt))
+                ))
+        {
+            return true;
+        }
+        if offer.uses.iter().any(|u| u["tool"] == crate::guide::PROPOSE_AGENT) {
+            let related = exact;
+            if !crate::guide::is_guide(config, &offer.agent)
+                || config.agents.values().any(|a| {
+                    related(&a.display_name) || related(&a.name) || related(a.category.as_deref().unwrap_or(""))
+                })
+                || crate::guide::load(config).proposals.iter().any(|p| serde_json::json!(p).as_object().is_some_and(|v| v.values().filter_map(|s| s.as_str()).any(related)))
+            {
+                return true;
+            }
+        }
+    }
     let routine = |schedule: &Schedule, words: &str, until| {
         routines_of(config, now).is_ok_and(|rows| {
             rows.iter().any(|r| same(&r.prompt, words) && overlaps(config, r, schedule, now, until))

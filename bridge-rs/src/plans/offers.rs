@@ -6,12 +6,8 @@
 //! - **What only informs is no offer** (Alex 29/11: « Il m'a demandé 2 fois la même chose en 2 jours… Il devrait juste
 //!   me dire : la semaine prochaine, pour ton événement, il va faire beau »): the weather, a travel time, a simple
 //!   search, anything that changes, sends and pays nothing (offer_ideas.rs `only_informs`) makes no card (`direct`).
-//!   In a turn, the agent is told to do it now and say it in its reply; from a day's pass, the bridge starts that one
-//!   turn itself and its reply is the agent's own message where it is about (`start_direct`, `direct_note`). That
-//!   turn runs its reading tools only, a closed list (`DIRECT_OPEN`, review R-B): Hermes closes every other one
-//!   (`closed_list`, patch 0024), the bridge refuses its own in that run (`direct_gate`), and a Hermes that can't close
-//!   them gets no such turn (`closes_tools`). The caps of the day and the 14 days hold for it as for a card; the 1.1
-//!   kinds that only informed (`INFORMED`: a route, a search) are refused with that word. One still waiting at the
+//!   In a conversation the agent answers in the current turn. The daily limits and 14-day rule still apply.
+//!   The 1.1 kinds that only informed (`INFORMED`: a route, a search) are refused with that word. One still waiting at the
 //!   update goes as expired (`gone_now`), and a « Oui » to one (or cut by the update's restart) does nothing but one
 //!   plain line (`work`): never another kind's note (review R-C: the basket's).
 //! - **What it can offer**: a closed list of five kinds (`KINDS`), only those this agent can do here, now (`can`,
@@ -83,6 +79,7 @@ use crate::{py, Dict};
 
 pub(crate) mod existing;
 pub use existing::already_has;
+pub mod daily;
 
 pub const TOOL_NAME: &str = "offer_act";
 /// The offer's card (`/v1/approvals`, `/v1/approve`).
@@ -212,7 +209,7 @@ pub struct Offer {
     pub idea: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
-    /// It only informs (offer_ideas.rs `only_informs`, Alex 29/11): no card, done at once and said (`start_direct`).
+    /// It only informs (offer_ideas.rs `only_informs`, Alex 29/11): no card, answered in the current turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub direct: bool,
 }
@@ -505,6 +502,8 @@ pub struct Quiet {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Store {
     #[serde(default)]
+    pub daily: daily::Pace,
+    #[serde(default)]
     pub offers: Vec<Offer>,
     #[serde(default)]
     pub made: Vec<Made>,
@@ -790,6 +789,7 @@ fn parse(text: &str, now: f64) -> Option<Store> {
     let (same, same_lost) = each(&kept, "same");
     let lost = kept.get("lost").and_then(Value::as_f64).unwrap_or(0.0);
     Some(Store {
+        daily: serde_json::from_value(kept.get("daily").cloned().unwrap_or(json!({}))).ok()?,
         offers: each(&kept, "offers").0,
         made,
         answers: each(&kept, "answers").0,
@@ -1910,9 +1910,11 @@ pub fn rule_refusal(store: &Store, offer: &Offer, now: f64) -> Option<String> {
     // (what only informs is one class: its print alone never makes the weather and the way there one thing)
     let does_the_same = |p: &Print| p.what.is_empty() || what.is_empty() || p.what.iter().any(|w| what.contains(w));
     let said = store.same.iter().any(|p| {
-        p.agent == agent
+        (p.agent == agent || offer.idea)
             && now - p.at < SAME_DAYS * DAY
-            && ((prints.contains(&p.print) && does_the_same(p))
+            && (((prints.contains(&p.print)
+                || (offer.idea && p.print == same_print(key, &p.agent, &learn_key(offer), subject)))
+                && does_the_same(p))
                 || (p.class == class
                     && !(p.plan.is_some() && p.plan == offer.plan)
                     && same_words(&p.about, &p.what, &about, &what)))
@@ -1930,7 +1932,11 @@ pub fn rule_refusal(store: &Store, offer: &Offer, now: f64) -> Option<String> {
         ));
     }
     let topics = [topic_print(key, agent, subject), unkeyed_print(&[agent, "topic", &folded_subject])];
-    if store.topics.iter().any(|p| p.agent == agent && topics.contains(&p.print) && now - p.at < QUIET_DAYS * DAY) {
+    if store.topics.iter().any(|p| {
+        ((p.agent == agent && topics.contains(&p.print))
+            || (offer.idea && p.print == topic_print(key, &p.agent, subject)))
+            && now - p.at < QUIET_DAYS * DAY
+    }) {
         return Some(format!(
             "Not done: your person said no to an offer about « {} » lately. Don't offer it again for now.",
             offer.about
@@ -1995,6 +2001,9 @@ pub fn card_item(config: &Config, offer: &Offer) -> Dict {
             .collect();
     let under = |with_lines: bool| {
         let mut out = detail(lang, offer, person_zone(config));
+        if offer.idea {
+            out.push_str(&format!("\n\n{}", daily::help(lang)));
+        }
         if with_lines && !lines.is_empty() {
             out = format!("{out}\n{}", lines.join("\n"));
         }
@@ -2015,6 +2024,9 @@ pub fn card_item(config: &Config, offer: &Offer) -> Dict {
                       "top": if offer.top.is_empty() { top(lang, &shown, &offer.about) } else { offer.top.clone() }},
     });
     // the bridge's own cards (plans/sources.rs, contracts/plans-sources): additions an app 1.0 ignores
+    if offer.idea {
+        item["bip_offer"]["idea"] = json!(true);
+    }
     if !offer.source.is_empty() {
         let more = &mut item["bip_offer"];
         more["source"] = json!(offer.source);
@@ -2235,6 +2247,7 @@ pub fn keep_made(config: &Config, offer: &mut Offer, run: Option<&str>, now: f64
         if let Some(why) = refused(s, &plans, &kept, run, person, now) {
             return Err(why);
         }
+        daily::admit(s, &kept, person, now)?;
         remember(s, &kept, now);
         s.made.push(Made { agent: kept.agent.clone(), at: now, asked, run: run.map(str::to_string), pill: false });
         // what only informs waits for nobody: no card (counted and remembered all the same)
@@ -2406,7 +2419,13 @@ pub fn answer(config: &Config, agent: &str, id: &str, yes: bool, now: f64) -> Op
     }
     try_change(config, |s| {
         let at = s.offers.iter().position(|o| o.agent == agent && o.id == id && o.expires > now)?;
+        if daily::excludes(s, &s.offers[at]) {
+            return None;
+        }
         let offer = s.offers.remove(at);
+        if offer.idea {
+            s.daily.answer(id, yes);
+        }
         s.answered.push(Taken { id: offer.id.clone(), at: now });
         let outcome = if yes { YES } else { NO };
         record(s, agent, &learn_key(&offer), subject_of(&offer), outcome, now);
@@ -2467,6 +2486,9 @@ pub fn expire(config: &Config, now: f64) -> Vec<Offer> {
     try_change(config, |s| {
         let (gone, kept): (Vec<Offer>, Vec<Offer>) = std::mem::take(&mut s.offers).into_iter().partition(|o| expired.contains_key(&o.id));
         s.offers = kept;
+        for o in gone.iter().filter(|o| expired[&o.id]) {
+            s.daily.withdraw(&o.id);
+        }
         for o in gone.iter().filter(|o| !expired[&o.id]) {
             record(s, &o.agent, &learn_key(o), subject_of(o), EXPIRED, now);
             if let Some(theme) = theme_of(o) {
@@ -2516,167 +2538,6 @@ pub fn yes_note(offer: &Offer) -> String {
     )
 }
 
-/// What the turn of what only informs reads, hidden (Alex 29/11, « il devrait juste me dire : la semaine prochaine,
-/// pour ton événement, il va faire beau »): nobody asked, it does exactly that and says it as its own message.
-pub fn direct_note(offer: &Offer) -> String {
-    let with = offer.uses.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(", ");
-    let outside = if offer.outside { format!("\n{FROM_OUTSIDE}") } else { String::new() };
-    format!(
-        "<!--bip:offer\nNot from the person's words. Nobody asked: the app lets you tell them this on your own, now, \
-         as your own message: « {} » ({}).\nDo it now: {}{outside}\nIt only informs: use {with} and nothing else; never \
-         book, pay, send, write or change anything. Then tell them what you found in one or two short lines, plainly, in \
-         their language, as your own words (« <the day>, for <their plan>: <the weather>, <n> °C. »): no \
-         question, no offer, no card. If there is nothing useful to tell, {}\n-->",
-        offer.label,
-        offer.about,
-        offer.prompt,
-        crate::background_turn::SILENT_RULE
-    )
-}
-
-// -- what only informs: its turn's closed list (review R-B) ----------------------------------------------------------
-
-/// What the turn of what only informs may run, as Hermes names them, and nothing else (review R-B: nobody read its
-/// words, so only reading tools, a closed list; Alex 29/11's: the weather, a travel time, a web search, a web page
-/// read, a map, the coming dates, the calendar read), with Hermes' tool search to reach one of them when it is behind
-/// it (patch 0024 refuses a `tool_call` of a closed tool: it reads the tool it calls).
-pub const DIRECT_OPEN: [&str; 10] = [
-    "mcp__bipagents__weather",
-    "mcp__bipagents__route",
-    "mcp__bipagents__map_image",
-    "mcp__bipagents__upcoming_dates",
-    "mcp__bipagents__calendar_list",
-    "web_search",
-    "web_extract",
-    "tool_search",
-    "tool_describe",
-    "tool_call",
-];
-/// The bridge's own tools among them: in that turn's run, the bridge refuses any other of its tools itself
-/// (`direct_gate`), whatever Hermes closes.
-pub const DIRECT_BRIDGE: [&str; 5] = ["weather", "route", "map_image", "upcoming_dates", "calendar_list"];
-
-/// Hermes' own tools that turn never runs (its terminal and code, files, its browser and the computer, sub-agents,
-/// memory, skills, messages, schedules, media, clarify), as Hermes 0.22–0.23 names them. `closed_list` closes every
-/// first letter no open tool starts with whole; these say the others (m, t, w) and what the list means.
-pub const HERMES_CLOSED: [&str; 30] = [
-    "browser_*", "clarify", "computer_use", "cronjob", "delegate_task", "execute_code", "image_generate", "manage_catalog",
-    "memory", "mixture_of_agents", "patch", "process", "read_file", "search_files", "send_message", "session_search",
-    "skill_manage", "skill_view", "skills_list", "terminal", "text_to_speech", "todo", "todo_list", "video_generate",
-    "vision_analyze", "web_crawl", "write_file", "x_search", "xai_video_edit", "xai_video_extend",
-];
-/// The other MCP servers an agent may have, whatever its profile says (each one's tools: `mcp__<server>__<tool>`):
-/// the visible browser, the connectors (`bipconn_<slug>`), the vault, payments, the connectors' own tools, the shared
-/// files, the link, X. Its profile's other servers are closed the same way (`direct_closed_tools`).
-pub const SERVERS_CLOSED: [&str; 8] = [
-    "mcp__stealth__", "mcp__bipconn_", "mcp__bipagents_vault__", "mcp__bipagents_pay__", "mcp__bipagents_connectors__",
-    "mcp__bipagents_files__", "mcp__bipagents_link__", "mcp__bipagents_x__",
-];
-/// The most names `closed_list` gives: Hermes takes 128 (patch 0024 `MAX_NAMES`: past them it closes nothing), and
-/// the bridge may add a few to any turn (hermes.rs `with_closed_search`).
-pub const CLOSED_MAX: usize = 120;
-/// The longest single entry Hermes patch 0024 accepts (`agent/closed_tools.py` `MAX_NAME`).
-pub const CLOSED_NAME_MAX: usize = 200;
-
-/// Whether `name` satisfies Hermes patch 0024 (`agent/closed_tools.py` `parse`): 1..=200 chars and no whitespace or
-/// control character (Python's `str.isspace()` also matches U+001C..=U+001F control separators). Any single failing
-/// entry makes Hermes ignore the entire `closed_tools` list (review R-B2).
-fn closed_name_ok(name: &str) -> bool {
-    !name.is_empty() && name.len() <= CLOSED_NAME_MAX && !name.chars().any(|c| c.is_whitespace() || c.is_control())
-}
-
-/// The shortest start of `name` no open tool starts with, closed whole (`<start>*`); a name every start of which is
-/// an open tool's: itself alone (`star`: a server's, nothing then), never an open tool.
-fn closing(name: &str, star: bool, open: &[String]) -> Option<String> {
-    let ends = name.char_indices().map(|(i, c)| i + c.len_utf8());
-    for end in ends {
-        let start = &name[..end];
-        if !open.iter().any(|o| o.starts_with(start)) {
-            return Some(format!("{start}*"));
-        }
-    }
-    (!star && !open.iter().any(|o| o == name)).then(|| name.to_string())
-}
-
-/// `closed_tools` for the turn of what only informs (Hermes patch 0024): every tool `names` says (exact names,
-/// `<start>*` for a server's or a family's), every tool of tool_kinds.rs (as Hermes' and as the bridge's),
-/// `HERMES_CLOSED`, `SERVERS_CLOSED`, and every first letter (of a tool, of an MCP server, of a bridge tool) no open
-/// tool starts with; each as the shortest start that closes it without closing an open one (`closing`:
-/// « mcp__bipagents__start_task » → « mcp__bipagents__s* », « terminal » → « te* »), so what Hermes or the bridge adds
-/// later is closed too, unless it starts like an open tool. Covered names dropped, sorted. None: empty, more than
-/// `CLOSED_MAX`, or any entry that Hermes patch 0024's parser would reject (`closed_name_ok`, fail closed: review R-B2).
-pub fn closed_list(names: &[String]) -> Option<Vec<String>> {
-    let open: Vec<String> = DIRECT_OPEN.iter().map(|s| s.to_string()).collect();
-    // (tool and server names start with a letter)
-    let sweep = ('a'..='z').flat_map(|c| {
-        [c.to_string(), format!("mcp__{c}"), format!("{}{c}", crate::tool_diet::BRIDGE_PREFIX)].map(|s| format!("{s}*"))
-    });
-    // every tool the apps know by its kind (tool_kinds.rs), as Hermes' and as the bridge's
-    let prefix = crate::tool_diet::BRIDGE_PREFIX;
-    let known = crate::tool_kinds::KINDS
-        .iter()
-        .flat_map(|k| k.names.iter().map(|n| n.to_string()).chain(k.prefixes.iter().map(|p| format!("{p}*"))))
-        .flat_map(|n| [format!("{prefix}{n}"), n]);
-    let mut closed: Vec<String> = names
-        .iter()
-        .cloned()
-        .chain(known)
-        .chain(HERMES_CLOSED.iter().map(|s| s.to_string()))
-        .chain(SERVERS_CLOSED.iter().map(|s| format!("{s}*")))
-        .chain(sweep)
-        .filter_map(|n| match n.strip_suffix('*') {
-            Some(start) => closing(start, true, &open),
-            None => closing(&n, false, &open),
-        })
-        .collect();
-    closed.sort();
-    closed.dedup();
-    let covers = |p: &String, q: &String| p != q && p.strip_suffix('*').is_some_and(|start| q.starts_with(start));
-    let kept: Vec<String> = closed.iter().filter(|&q| !closed.iter().any(|p| covers(p, q))).cloned().collect();
-    let valid = !kept.is_empty() && kept.len() <= CLOSED_MAX && kept.iter().all(|n| closed_name_ok(n));
-    valid.then_some(kept)
-}
-
-/// `closed_list` for `agent` now: its bridge tools but `DIRECT_BRIDGE`, and its profile's MCP servers but the
-/// bridge's (sanitized as Hermes names them `mcp__<plain>__*`, plus raw `mcp__<name>__*` only when valid for patch
-/// 0024's parser: review R-B2). Returns `None` (fail closed) if the profile's `config.yaml` exists but can't be read.
-pub fn direct_closed_tools(config: &Config, agent: &AgentConfig) -> Option<Vec<String>> {
-    // the profile its gateway reads: its space's, its administrator's for an agent set up by hand (`host_home`), else
-    // the hub's (agents_admin.rs `home_root`)
-    let profile_config = crate::agents_admin::profile_folder(config, agent).join("config.yaml");
-    if let Err(e) = crate::profile_files::load(&profile_config) {
-        tracing::warn!(target: "bipbridge::offers", agent = %agent.name, error = %e,
-                       "profile config unreadable: direct turn refused");
-        return None;
-    }
-    let prefix = crate::tool_diet::BRIDGE_PREFIX;
-    let tools = crate::agent_tools::tools_for(config, agent);
-    let bridge = tools
-        .iter()
-        .filter_map(|t| t.get("name").and_then(Value::as_str))
-        .filter(|n| !DIRECT_BRIDGE.contains(n))
-        .map(|n| format!("{prefix}{n}"));
-    let servers = crate::services::listing_at(&profile_config)
-        .into_iter()
-        .filter_map(|s| s.get("name").and_then(Value::as_str).map(str::to_string))
-        .filter(|n| n != crate::agent_tools::SERVER_NAME)
-        .flat_map(|n| {
-            let plain = n.replace(|c: char| !c.is_ascii_alphanumeric() && c != '_', "_");
-            let plain_lower = plain.to_ascii_lowercase();
-            let raw = format!("mcp__{n}__*");
-            let mut entries = Vec::with_capacity(3);
-            if closed_name_ok(&raw) {
-                entries.push(raw);
-            }
-            entries.push(format!("mcp__{plain}__*"));
-            if plain_lower != plain && plain_lower != crate::agent_tools::SERVER_NAME {
-                entries.push(format!("mcp__{plain_lower}__*"));
-            }
-            entries
-        });
-    closed_list(&bridge.chain(servers).collect::<Vec<_>>())
-}
-
 /// Hermes patch 0024's file, and its wiring where a turn's agent is made: without them Hermes ignores
 /// `closed_tools`, and the turn of what only informs would run open.
 pub const CLOSED_TOOLS_FILE: &str = "agent/closed_tools.py";
@@ -2706,60 +2567,6 @@ pub fn closes_tools(config: &Config, agent: &AgentConfig) -> bool {
     let root = std::path::Path::new(&root);
     let (wired, mark) = CLOSED_TOOLS_WIRING;
     root.join(CLOSED_TOOLS_FILE).is_file() && std::fs::read_to_string(root.join(wired)).is_ok_and(|t| t.contains(mark))
-}
-
-/// The turn of what only informs may run for `agent` here: its Hermes closes tools, and its closed list fits.
-pub fn direct_turn_ready(config: &Config, agent: &AgentConfig) -> Option<Vec<String>> {
-    if !closes_tools(config, agent) {
-        return None;
-    }
-    direct_closed_tools(config, agent)
-}
-
-/// The runs of what only informs' turns going on (`agent/run_id`, `direct_gate`).
-static DIRECT_RUNS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
-
-fn direct_run(agent: &str, run_id: &str, on: bool) {
-    let mut set = DIRECT_RUNS.lock().unwrap_or_else(|e| e.into_inner());
-    let set = set.get_or_insert_with(Default::default);
-    let key = format!("{agent}/{run_id}");
-    if on {
-        set.insert(key);
-    } else {
-        set.remove(&key);
-    }
-}
-
-/// In the run of a turn of what only informs (`run`: the run the hub follows for the call), the refusal of any bridge
-/// tool but `DIRECT_BRIDGE` (agent_tools.rs, before anything else of the call). None: allowed, or not such a run.
-pub fn direct_gate(agent: &str, run: Option<&str>, tool: &str) -> Option<String> {
-    let run = run?;
-    let on = DIRECT_RUNS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|set| set.contains(&format!("{agent}/{run}")));
-    (on && !DIRECT_BRIDGE.contains(&tool)).then(|| {
-        "Not done: this turn only informs (the weather, a travel time, a web search or a web page, a map, the coming \
-         dates, reading the calendar): nothing else, nothing written, started or sent. Say what you found, or answer \
-         [SILENT]."
-            .to_string()
-    })
-}
-
-/// What only informs, from a day's pass (offer_ideas.rs), made and counted: its one turn now, in the conversation it
-/// is about (else the main one), kept until done (a restart meanwhile does it then); its reply is the agent's own
-/// message there, pushed as one. No card, nothing to answer. Its turn runs only the reading tools of `DIRECT_OPEN`
-/// (`direct_turn_ready`: Hermes closes every other, the bridge its own, review R-B).
-pub async fn start_direct(state: &AppState, agent: &AgentConfig, offer: Offer) {
-    let report = match offer.session.as_deref() {
-        Some(session) => crate::card_place::report_of(state, agent, session).await,
-        None => None,
-    };
-    let doing = Doing { session: offer.session.clone(), report, offer, at: py::time_time(), tries: 1 };
-    change(&state.config(), |s| s.doing.push(doing.clone()));
-    let (state, agent) = (state.clone(), agent.clone());
-    tokio::spawn(async move { work(&state, &agent, doing, None).await });
 }
 
 /// An offer's card answered (`/v1/approve`): « Oui » (`once`) or « Non merci »; 422 for any other word, `session` and
@@ -2890,7 +2697,7 @@ fn running(id: &str, on: bool) {
     }
 }
 
-/// A « Oui »'s work (an event, the agent's turn, what only informs said: `start_direct`), then forgotten. `told`: an
+/// A « Oui »'s work (an event or the agent's turn), then forgotten. `told`: an
 /// event's outcome, for its card's line (`approve`); none, or no longer waited for: a failure is one Boîte line.
 async fn work(state: &AppState, agent: &AgentConfig, doing: Doing, told: Option<tokio::sync::oneshot::Sender<Result<Done, NotDone>>>) {
     let id = doing.offer.id.clone();
@@ -2919,6 +2726,8 @@ async fn work(state: &AppState, agent: &AgentConfig, doing: Doing, told: Option<
         ..Default::default()
     };
     match doing.offer.kind.as_str() {
+        // Never resume an unattended reading left by a previous version.
+        _ if doing.offer.direct => {}
         // a 1.1 route or search said « Oui » (its card answered before the update's tick took it, or its « Oui » cut
         // by the update's restart): closed, no turn, never another kind's note (review R-C: the basket's); one plain
         // line, no model
@@ -3104,9 +2913,7 @@ async fn turn(state: &AppState, agent: &AgentConfig, offer: &Offer, place: &crat
     let config = state.config();
     // the bridge's own cards (plans/sources.rs): a trip's (its plan proposed now is the person's ask), a replies
     // card's (its turn opens those e-mails only)
-    // what only informs, from a day's pass: nobody asked, it says what it found (`direct_note`)
-    let note = super::sources::yes_note(&config, offer)
-        .unwrap_or_else(|| if offer.direct { direct_note(offer) } else { yes_note(offer) });
+    let note = super::sources::yes_note(&config, offer).unwrap_or_else(|| yes_note(offer));
     if offer.source == super::sources::TRIP {
         super::sources::grant(&config, &agent.name, py::time_time());
     }
@@ -3118,22 +2925,6 @@ async fn turn(state: &AppState, agent: &AgentConfig, offer: &Offer, place: &crat
         // closed by Hermes too, whatever the bridge knows of the turn (review C3)
         turn.options = Some(json!({"closed_tools": super::sources::REPLIES_CLOSED_TOOLS}));
     }
-    if offer.direct {
-        // « Initiative » off since, or other people talk to it now (a restart's turn, the review's remark): nothing
-        if !crate::agent_proactive::proposes(&config, &agent.name) {
-            tracing::info!(target: "bipbridge::offers", agent = %agent.name, offer = %offer.id,
-                           "what only informs not told: Initiative off");
-            return;
-        }
-        // nobody read its words: its reading tools only, closed by Hermes and by the bridge (review R-B); a Hermes
-        // that can't close them, or a list too long for it: no turn, nothing said (nobody asked)
-        let Some(closed) = direct_turn_ready(&config, agent) else {
-            tracing::warn!(target: "bipbridge::offers", agent = %agent.name, offer = %offer.id,
-                           "what only informs not told: this Hermes can't close the turn's other tools");
-            return;
-        };
-        turn.options = Some(json!({"closed_tools": closed}));
-    }
     let title = shown_agent(&config, &agent.name);
     let mut started = None;
     let ran = pipeline
@@ -3143,13 +2934,7 @@ async fn turn(state: &AppState, agent: &AgentConfig, offer: &Offer, place: &crat
             }
             // the routine a free-form offer showed may start in this run, and in no other (offer_ideas.rs, review B1)
             crate::offer_ideas::grant_run(&config, &offer.id, run);
-            // the run marked as an offer's « Oui » while it works (card_pay: its payment asks calmly); what only
-            // informs had no « Oui »: its run opens the bridge's reading tools only (`direct_gate`)
-            if offer.direct {
-                direct_run(&agent.name, run, true);
-            } else {
-                yes_run(&agent.name, run, true);
-            }
+            yes_run(&agent.name, run, true);
             if let Some(ids) = gated.clone() {
                 super::sources::set_gate(&agent.name, run, Some(ids));
             }
@@ -3158,7 +2943,6 @@ async fn turn(state: &AppState, agent: &AgentConfig, offer: &Offer, place: &crat
         .await;
     if let Some(run) = &started {
         yes_run(&agent.name, run, false);
-        direct_run(&agent.name, run, false);
         if gated.is_some() {
             super::sources::set_gate(&agent.name, run, None);
         }
@@ -3180,17 +2964,14 @@ async fn turn(state: &AppState, agent: &AgentConfig, offer: &Offer, place: &crat
             pipeline.deliver(&delivery).await;
         }
         Ok(ran) => {
-            // nobody asked for what only informs: nothing said when it gave nothing
             let told =
-                !ran.answered() && !offer.direct && pipeline.tell_stopped(agent, &ran, &title, "handback:offer").await;
+                !ran.answered() && pipeline.tell_stopped(agent, &ran, &title, "handback:offer").await;
             tracing::info!(target: "bipbridge::offers", agent = %agent.name, status = %ran.status, told, "offer turn: nothing to tell");
         }
         Err(why) => {
             tracing::info!(target: "bipbridge::offers", agent = %agent.name, offer = %offer.id, why = %why, "offer turn not run");
-            if !offer.direct {
-                let lang = lang_of(&config, &agent.name);
-                tell(state, agent, place, offer, texts(lang).not_started.to_string(), Vec::new()).await;
-            }
+            let lang = lang_of(&config, &agent.name);
+            tell(state, agent, place, offer, texts(lang).not_started.to_string(), Vec::new()).await;
         }
     }
 }
@@ -3239,6 +3020,7 @@ pub async fn at_moment(state: &AppState, agent: &AgentConfig, r: &crate::routine
         if let Some(why) = unasked_refusal(s, &plans, &agent.name, person, now) {
             return Err((why, true));
         }
+        daily::admit(s, &offer, person, now).map_err(|why| (why, true))?;
         remember(s, &offer, now);
         s.made.push(Made { agent: offer.agent.clone(), at: now, asked: false, run: None, pill: false });
         s.offers.push(offer.clone());
@@ -3299,6 +3081,9 @@ pub async fn place_bridge(state: &AppState, agent: &AgentConfig, mut offer: Offe
     let (now, person) = (py::time_time(), person_zone(&config));
     existing::check(&config, &offer, now).map_err(|why| (why, false))?;
     let plans = super::load(&config);
+    if offer.idea && (daily::busy(state) || crate::credit::now_at(None).paused()) {
+        return Err(("Not a good time".into(), true));
+    }
     let made = match mutate(&config, |s| {
         if let Some(why) = rule_refusal(s, &offer, now) {
             return Err((why, false));
@@ -3306,6 +3091,7 @@ pub async fn place_bridge(state: &AppState, agent: &AgentConfig, mut offer: Offe
         if let Some(why) = unasked_refusal(s, &plans, &agent.name, person, now) {
             return Err((why, true));
         }
+        daily::admit(s, &offer, person, now).map_err(|why| (why, true))?;
         remember(s, &offer, now);
         s.made.push(Made { agent: offer.agent.clone(), at: now, asked: false, run: None, pill: false });
         s.offers.push(offer.clone());
@@ -3324,7 +3110,8 @@ pub async fn place_bridge(state: &AppState, agent: &AgentConfig, mut offer: Offe
     crate::card_place::place_for(state, agent, &run_id, None).await;
     crate::card_place::taken(&config, &run_id);
     let lang = lang_of(&config, &agent.name);
-    state.push.notify_bridge_card(&agent.name, &bridge_line(lang, &offer), PUSH_KEY, &run_id).await;
+    let line = if offer.idea { daily::notice(lang).to_owned() } else { bridge_line(lang, &offer) };
+    state.push.notify_bridge_card(&agent.name, &line, PUSH_KEY, &run_id).await;
     Ok(offer.id)
 }
 
@@ -3346,6 +3133,7 @@ pub async fn tick(state: &AppState) {
                 .into_iter()
                 .partition(|o| !crate::agent_proactive::proposes(&config, &o.agent));
             s.offers = kept;
+            for o in &gone { s.daily.withdraw(&o.id); }
             gone.len()
         }) {
             tracing::info!(target: "bipbridge::offers", gone, "offers withdrawn: Initiative off");
