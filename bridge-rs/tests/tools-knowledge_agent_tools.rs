@@ -444,7 +444,8 @@ fn the_tools_version_is_the_pythons() {
     // app_help's optional `screen` (the button under the reply, agent-opens-screen, 2026-12-09), then tell_person, tell_task
     // and stop_task (tasks without a sub-conversation, 2026-12-09), then after_call for a written answer, links or a
     // search too, called before the promise and announced only on its « Noted » (1.3, 2026-12-14), then start_task
-    // keeping short browser interactions in the current turn (1.3, 2026-12-15).
+    // keeping short browser interactions in the current turn (1.3, 2026-12-15), then daily_ideas_settings to offer
+    // to turn daily ideas off or resume them (1.3.1, 2026-12-18).
     let expected = include_str!("golden/agent_tools_version.txt").trim();
     assert_eq!(agent_tools::tools_version(), expected);
 }
