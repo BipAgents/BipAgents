@@ -281,6 +281,7 @@ class FakeHermes(Fake):
 
     def reset(self) -> None:
         super().reset()
+        self.idea_clock = None
         self.keys: Dict[str, str] = {"": HERMES_KEY}    # agent -> its key (agents not listed: any key)
         self.runs: Dict[str, List[Any]] = {}
         self.run_status: Dict[str, int] = {}

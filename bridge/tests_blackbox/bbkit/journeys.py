@@ -150,7 +150,7 @@ JOURNEY_FLOOR = 5
 
 def journey_bridge(bridges, fakes, word_gap: float = 0.06, name: str = "journeys",
                    family_relay: Optional[str] = None, tool_asks: bool = False, browser: bool = False,
-                   proactive: Any = False, routes: Any = None) -> Journey:
+                   proactive: Any = False, routes: Any = None, clock_hour: Optional[int] = None) -> Journey:
     from test_connectors import IMAGE, SERVER
     from test_sandbox import TOKENS, isolated, started
     from conftest import profile
@@ -158,6 +158,9 @@ def journey_bridge(bridges, fakes, word_gap: float = 0.06, name: str = "journeys
     fakes.hermes.v0225 = True
     bridge, hub, _ = isolated(bridges, fakes, agents=(AGENT,))
     bridge.name = name
+    if clock_hour is not None:
+        from bbkit.idea_clock import IdeaClock
+        bridge.clock = fakes.hermes.idea_clock = IdeaClock(bridge, clock_hour)
     agent = bridge.config["agents"][AGENT]
     agent.update({"display_name": "Vie", "isolated": True, "hermes_home": "/home/hermes/.hermes",
                   "python": f"{bridge.fakebin}/podman exec -i hermes-vie python"})

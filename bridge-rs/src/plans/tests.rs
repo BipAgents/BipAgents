@@ -350,12 +350,18 @@ fn no_thanks_forgets_it_and_keeps_its_print_only() {
 #[test]
 fn a_moved_event_shifts_the_moments_and_a_cancelled_event_removes_the_plan() {
     let start = at("2026-11-26T15:00:00+01:00");
-    let event = EventRef { source: "phone".into(), id: "e1".into(), start, calendar: String::new() };
+    let event = EventRef { device: String::new(), source: "phone".into(), id: "e1".into(), start, calendar: String::new() };
     let copy = |events: Value| args(&json!({"from": "2026-11-15", "to": "2027-01-20", "events": events}));
     let same = copy(json!([{"id": "e1", "start": "2026-11-26T15:00:00+01:00"}]));
     assert_eq!(event_news(&event, &same, PARIS), EventNews::Same);
     let moved = copy(json!([{"id": "e1", "start": "2026-11-27T16:00:00+01:00"}]));
     assert_eq!(event_news(&event, &moved, PARIS), EventNews::Moved { start: start + 25.0 * 3600.0, delta: 25.0 * 3600.0 });
+    let from_phone = EventRef { device: "phone".into(), ..event.clone() };
+    let mut second_copy = moved.clone();
+    second_copy.insert("calendar_source".into(), json!("tablet"));
+    assert_eq!(event_news(&from_phone, &second_copy, PARIS), EventNews::Same);
+    second_copy.insert("calendar_source".into(), json!("phone"));
+    assert!(matches!(event_news(&from_phone, &second_copy, PARIS), EventNews::Moved { .. }));
     assert_eq!(event_news(&event, &copy(json!([])), PARIS), EventNews::Cancelled);
     // a copy that doesn't cover its day says nothing of it
     let short = args(&json!({"from": "2026-11-15", "to": "2026-11-20", "events": []}));

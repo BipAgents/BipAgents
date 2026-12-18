@@ -183,6 +183,13 @@ pub struct EventRef {
     /// Its calendar's id: a calendar taken out of the copy cancels nothing (`event_news`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub calendar: String,
+    /// Phone event ids are local to the device that produced this copy.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device: String,
+}
+
+fn copy_source(copy: &Dict) -> &str {
+    copy.get("calendar_source").and_then(Value::as_str).unwrap_or_default()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1052,7 +1059,7 @@ pub fn draft(arguments: &Dict, agent: &str, person: Tz, routines: Tz, now: f64) 
                             calendar_list gives it)"
                     .into());
             }
-            Some(EventRef { source, id, start: 0.0, calendar: String::new() })
+            Some(EventRef { source, id, ..Default::default() })
         }
     };
     let id = py::uuid4_hex()[..12].to_string();
@@ -1684,7 +1691,7 @@ fn mailbox_of(config: &Config, agent: &str) -> Option<String> {
 }
 
 /// When an event of the phone's calendar copy starts (Unix seconds; an all-day one: its day's midnight, `zone`).
-fn event_start(event: &Value, zone: Tz) -> Option<f64> {
+pub(crate) fn event_start(event: &Value, zone: Tz) -> Option<f64> {
     let start = event.get("start").and_then(Value::as_str)?;
     if let Ok(d) = DateTime::parse_from_rfc3339(start) {
         return Some(d.timestamp() as f64);
@@ -1739,10 +1746,12 @@ pub async fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict, asked
     }
     let mut notes = Vec::new();
     let mut plan = draft.plan;
-    if let Some(event) = plan.event.clone() {
+    if let Some(mut event) = plan.event.clone() {
         let found = match event.source.as_str() {
             "phone" if crate::calendar::reads(&config, &agent.name) => {
-                phone_event(&crate::calendar::read(&config), &event.id, person)
+                let copy = crate::calendar::read(&config);
+                event.device = copy_source(&copy).to_owned();
+                phone_event(&copy, &event.id, person)
             }
             // Google's and CalDAV's: read now from the calendars this agent reads (plans/sources.rs)
             "google" | "caldav" if sources::reads_calendar(&config, &agent.name) => {
@@ -2310,7 +2319,18 @@ pub fn phone_event(copy: &Dict, id: &str, zone: Tz) -> PhoneEvent {
 /// in it: a calendar the person took out of the copy cancels nothing, R5), or the same. One that became a repeating
 /// event since: only an occurrence on its own day is its own (never a move of a week, B2); none there, nothing said.
 pub fn event_news(event: &EventRef, copy: &Dict, zone: Tz) -> EventNews {
+    if event.source == "phone" && !event.device.is_empty() && event.device != copy_source(copy) {
+        return EventNews::Same;
+    }
     let events = same_id(copy, &event.id);
+    // A transfer can replace the identifier. A simultaneous replacement
+    // is enough doubt to withhold cancellation, even for an accepted plan.
+    if events.is_empty() || events.iter().any(|e| e["cancelled"] == true) {
+        if copy.get("events").and_then(Value::as_array).is_some_and(|rows| rows.iter().any(|r| {
+            r["cancelled"] != true && event_start(r, zone) == Some(event.start)
+        })) { return EventNews::Same }
+        if events.len() == 1 { return EventNews::Cancelled }
+    }
     let day_of = |at: f64| zone.timestamp_opt(at as i64, 0).single().map(|d| d.date_naive());
     let mut starts = events.iter().filter_map(|e| event_start(e, zone));
     let found = if repeats(&events) {
@@ -2366,13 +2386,13 @@ async fn tell(state: &AppState, plan: &Plan, text: String) {
     let delivery = Delivery {
         agent,
         session,
-        key: format!("plan:{}:{}", plan.id, py::time_time() as i64),
+        key: format!("plan:{}:{}", plan.id, py::uuid4_hex()),
         title: plan.title.clone(),
         text,
         as_written: false,
         seen: false,
         run_id: None,
-        notify: true,
+        notify: offers::daily::plan_notice(&config, py::time_time()),
         files: Vec::new(),
     };
     pipeline.deliver(&delivery).await;
@@ -2567,22 +2587,23 @@ pub async fn tick(state: &AppState) {
 async fn apply_news(state: &AppState, plan: &Plan, news: EventNews, person: Tz) {
     let config = state.config();
     let lang = lang_of(&config, &plan.agent);
-    match news {
-        EventNews::Same => {}
+    let line = match news {
+        EventNews::Same => return,
         EventNews::Moved { start, delta } => {
             if !matches!(shift(&config, plan, start, delta), Ok(true)) { return }
             tracing::info!(target: "bipbridge::plans", plan = %plan.id, delta, "plan's event moved");
-            if plan.state == SET {
-                tell(state, plan, moved_line(lang, &plan.title, start, person)).await;
-            }
+            moved_line(lang, &plan.title, start, person)
         }
         EventNews::Cancelled => {
             if !remove(&config, plan) { return }
             tracing::info!(target: "bipbridge::plans", plan = %plan.id, "plan's event cancelled");
-            if plan.state == SET {
-                tell(state, plan, cancelled_line(lang, &plan.title)).await;
-            }
+            cancelled_line(lang, &plan.title)
         }
+    };
+    // An accepted plan owes a receipt for its reminders, whoever changed
+    // the appointment. External attribution only gates unsolicited news.
+    if plan.state == SET {
+        tell(state, plan, line).await;
     }
 }
 
@@ -2603,6 +2624,7 @@ pub mod offers;
 
 /// The sources the bridge reads itself: the calendars, the Carnet's trips, the replies due (plans/sources.rs).
 pub mod sources;
+pub(crate) mod changes;
 
 #[cfg(test)]
 mod tests;

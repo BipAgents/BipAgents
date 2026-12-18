@@ -9,7 +9,7 @@ fn now() -> f64 {
     py::time_time().floor()
 }
 
-fn config_in(dir: &std::path::Path) -> Config {
+pub(super) fn config_in(dir: &std::path::Path) -> Config {
     let mut config = Config::with_key("k");
     config.outbox.db_path = dir.join("bridge.db").to_string_lossy().into_owned();
     // the profiles in the test's folder, never the machine's ~/.hermes
@@ -358,7 +358,7 @@ async fn an_evening_message_waits_until_seven_unless_the_person_writes_today() {
         if role == "none" {
             let mut g = gather(&state, &config, agent, midnight, PARIS).await.unwrap().unwrap();
             assert_eq!(g.look.new_messages, 1);
-            let record = pass(&state, &config, &mut g, midnight, PARIS).await;
+            let record = pass(&state, &config, &mut g, midnight, PARIS, false).await;
             assert_eq!(record["reason"], "nothing new");
             assert_eq!(record["model_called"], false);
             assert_eq!(record["placed"], false);
@@ -1019,7 +1019,7 @@ fn what_only_informs_is_told_and_what_acts_keeps_its_card() {
     // its tool and the pass say it
     let tool = smart_tool(&[], &capabilities(&have), None);
     assert!(tool["description"].as_str().unwrap().contains(DIRECT_RULE));
-    assert!(INSTRUCTIONS.starts_with("You look back over") && INSTRUCTIONS.contains("What only informs"));
+    assert!(INSTRUCTIONS.starts_with("You look back over") && INSTRUCTIONS.contains("that needs consent"));
 }
 
 #[test]
@@ -1293,4 +1293,226 @@ fn unreadable_registries_and_invalid_schedules_do_not_suppress_other_ideas() {
     }));
     offer.uses[0] = json!({"routine":{"schedule":"invalid"}});
     assert!(offers::already_has(&config, &offer, at));
+}
+
+#[tokio::test]
+async fn evening_review_keeps_private_requests_with_a_fake_model_and_no_second_read() {
+    use axum::{routing::post, Json};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config_in(dir.path());
+    c.hermes.rust_agent = false;
+    c.outbox.audio_max_chars = 0;
+    std::fs::create_dir_all(&c.hermes.home).unwrap();
+    std::fs::write(
+        dir.path().join("hermes/config.yaml"),
+        "model:\n  provider: lmstudio\n  base_url: http://127.0.0.1:1/v1\n  default: local\n",
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    c.notebook.base_url = url.clone();
+    c.notebook.model = "fake".into();
+    let agent = c.agents.get_mut("vie").unwrap();
+    agent.hermes_url = url;
+    let agent = agent.clone();
+    let router = Router::new()
+        .route("/api/sessions", get(|| async { Json(json!({"sessions":[{"id":"s","message_count":3}]})) }))
+        .route(
+            "/api/sessions/s/messages",
+            get(|| async {
+                Json(json!({"messages":[
+                    {"role":"user","content":"Je pars en randonnée vendredi."},
+                    {"role":"assistant","content":"secret-assistant"},
+                    {"role":"user","content":"Le football ce soir."}
+                ]}))
+            }),
+        )
+        .route(
+            "/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                let input = body["messages"][1]["content"].as_str().unwrap();
+                assert!(
+                    input.contains("randonnée") && input.contains("football") && !input.contains("secret-assistant")
+                );
+                Json(
+                    json!({"choices":[{"message":{"content":""}}],"usage":{"prompt_tokens":250,"completion_tokens":1}}),
+                )
+            }),
+        );
+    let fake = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let state = AppState(Arc::new(crate::app::Services::new(c.clone()).unwrap()));
+    let at = now();
+    assert!(daily::on_message(&c, "Ne me parle jamais de foot").is_none());
+    change(&c, |s| s.agents.entry("vie".into()).or_default().started = at - DAY);
+    let mut g = gather(&state, &c, &agent, at, PARIS).await.unwrap().unwrap();
+    assert_eq!(g.look.new_messages, 2);
+    let before = pass(&state, &c, &mut g, at, PARIS, false).await;
+    assert_eq!(before["model_called"], false);
+    let after = pass(&state, &c, &mut g, at, PARIS, true).await;
+    assert_eq!(after["reason"], "nothing", "{after}");
+    assert_eq!(load(&c).spend.model_calls, 1);
+    assert!(offers::load(&c).offers.is_empty());
+    fake.abort();
+}
+
+#[test]
+fn review_a_busy_week_keeps_whole_events_within_budget() {
+    let can_use: Vec<String> = [
+        r#"{"tool": "create_page"} a page for them"#, r#"{"tool": "mail_draft"} drafts in their mailbox"#,
+        r#"{"tool": "map_image"} a map"#,
+        r#"{"mailbox": "perso", "do": "read|draft"} their mailbox perso"#,
+        r#"{"calendar": "phone", "do": "read|write"} their calendar"#,
+        r#"{"routine": {"schedule": "every sunday at 19:00", "ends": "YYYY-MM-DD" or a number of runs, "prompt": what it does each time}} a routine"#,
+        r#"{"watcher": {"every": "1h", "ends": "YYYY-MM-DD"}} a watcher (a small program, its own card)"#,
+        r#"{"task": {}} a background task"#,
+    ].iter().map(|s| s.to_string()).collect();
+    let turns = vec![("s".to_string(), (0..8).map(|i| format!("{i} {}", "mot ".repeat(110))).collect::<Vec<_>>())];
+    let events: Vec<String> = (0..40).map(|i| format!("Thu 2026-12-17 14:{i:02} · Réunion d'équipe numéro {i} · Salle Lumière, 3e étage")).collect();
+    let user = input("Thursday 2026-12-17 17:05 (Europe/Paris)", "fr", &can_use, None, &turns, &events, &[], 3500);
+    let tokens = offers_tokens(INSTRUCTIONS.len() + user.len());
+    eprintln!("review: {} chars, {tokens} tokens, cap {MAX_INPUT_TOKENS}", INSTRUCTIONS.len() + user.len());
+    assert!(tokens <= MAX_INPUT_TOKENS);
+    assert!(user.contains(&events[0]) && !user.contains(&events[39]) && user.ends_with(DATA_END));
+    let light: Vec<String> = events.iter().take(12).cloned().collect();
+    let user = input("Thursday 2026-12-17 17:05 (Europe/Paris)", "fr", &can_use, None, &turns, &light, &[], 3500);
+    eprintln!("review: 12 events -> {} tokens", offers_tokens(INSTRUCTIONS.len() + user.len()));
+}
+
+/// Drive the scheduler's actual look with a task-local wall clock. The HTTP
+/// peer sees only the prompt, never prepared Offer objects or admission results.
+#[tokio::test]
+async fn seven_days_through_the_scheduler_and_model() {
+    use axum::{routing::post, Json};
+    use std::sync::{Arc, Mutex};
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config_in(dir.path());
+    c.hermes.rust_agent = false;
+    c.outbox.audio_max_chars = 0;
+    std::fs::create_dir_all(&c.hermes.home).unwrap();
+    std::fs::write(
+        dir.path().join("hermes/config.yaml"),
+        "model:\n  provider: lmstudio\n  base_url: http://127.0.0.1:1/v1\n  default: local\n",
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    c.notebook.base_url = url.clone();
+    c.notebook.model = "fake".into();
+    for agent in c.agents.values_mut() {
+        agent.hermes_url = url.clone();
+    }
+    let history = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let listing = history.clone();
+    let turns = history.clone();
+    let router = Router::new()
+        .route("/api/sessions", get(move || async move {
+            let count = listing.lock().unwrap().len();
+            Json(json!({"sessions":[{"id":"s","message_count":count}]}))
+        }))
+        .route("/api/sessions/s/messages", get(move || async move {
+            Json(json!({"messages":*turns.lock().unwrap()}))
+        }))
+        .route("/chat/completions",post(|Json(body):Json<Value>| async move {
+            let text = body["messages"][1]["content"].as_str().unwrap();
+            assert!(text.contains("17:0"),"{text}");
+            assert!(!text.contains("private answer") && !text.contains("Train pour Lisbonne"));
+            // Empty answer, vague invalid suggestion, grounded action,
+            // repeated action and an action without a tool.
+            let reply = if text.contains("menus") {
+                json!({"topic":"menus","label":"Je prépare les menus de la semaine ?","prompt":"Prépare une page de menus pour la semaine.","uses":[{"tool":"create_page"}]})
+            } else if text.contains("bagages") {
+                json!({"topic":"bagages","label":"Je prépare une liste de bagages ?","prompt":"Prépare une page pour les bagages.","uses":[{"tool":"create_page"}]})
+            } else if text.contains("Lisbonne") {
+                json!({"topic":"Lisbonne","label":"Je rassemble les musées de Lisbonne ?","prompt":"Prépare une page des musées de Lisbonne.","uses":[{"tool":"create_page"}]})
+            } else if text.contains("sport") {
+                json!({"topic":"sport","label":"Je prépare le calendrier du sport ?","prompt":"Prépare une page de sport.","uses":[]})
+            } else if text.contains("fatigué") {
+                json!({"label":"Je peux aider ?"})
+            } else { Value::Null };
+            let content = if reply.is_null() { String::new() } else { reply.to_string() };
+            Json(json!({"choices":[{"message":{"content":content}}],"usage":{"prompt_tokens":420,"completion_tokens":54}}))
+        }));
+    let fake = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let state = AppState(Arc::new(crate::app::Services::new(c.clone()).unwrap()));
+    // A second agent has no personal conversation in this fixture.
+    crate::agent_proactive::set_level(&c, "coach", crate::agent_proactive::Level::Off).unwrap();
+    let start = PARIS.with_ymd_and_hms(2026, 12, 7, 0, 5, 0).unwrap().timestamp() as f64;
+    let plan = serde_json::from_value(
+        json!({"id":"trip","agent":"vie","kind":"trip","title":"Voyage à Lisbonne",
+        "city":"Lisbonne","zone":"Europe/Paris","moments":[],"state":crate::plans::SET,"made":start-DAY}),
+    )
+    .unwrap();
+    crate::plans::change(&c, |s| s.plans.push(plan));
+    let watch = crate::connectors::Connector {
+        id: "c1".into(),
+        name: "Trajets".into(),
+        description: "Train pour Lisbonne".into(),
+        enabled: true,
+        status: crate::connectors::APPROVED.into(),
+        watch: Some(crate::connectors::Watch {
+            every: "1h".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    crate::connectors::change(&c, |s| {
+        s.agents.insert("coach".into(), vec![watch]);
+    })
+    .unwrap();
+    let mut delivered = vec![];
+    let mut reasons = vec![];
+    for (day, line) in [
+        "Merci pour ton aide.",
+        "Je voudrais organiser mes menus de la semaine.",
+        "Je suis fatigué.",
+        "Il me faut encore ces menus.",
+        "Je reprends le sport.",
+        "Je dois préparer mes bagages.",
+        "J’aimerais visiter les musées de Lisbonne.",
+    ]
+    .iter()
+    .enumerate()
+    {
+        for tick in 0..96 {
+            let at = start + day as f64 * DAY + tick as f64 * c.proactive.tick_seconds;
+            if tick == 40 {
+                history.lock().unwrap().extend([
+                    json!({"role":"user","content":line}),
+                    json!({"role":"assistant","content":"private answer"}),
+                    json!({"role":"user","content":"Train pour Lisbonne"}),
+                ]);
+            }
+            py::TEST_TIME
+                .scope(at, async {
+                    offers::expire(&c, at);
+                    for record in look(&state).await {
+                        if record["model_called"] == true {
+                            reasons.push(record["reason"].clone());
+                            assert_eq!(tick, 68, "{record}");
+                        }
+                        if record["placed"] == true {
+                            let card = offers::load(&c).offers.pop().unwrap();
+                            delivered.push(card.about.clone());
+                            if card.about == "menus" || card.about == "bagages" {
+                                assert!(offers::answer(&c, "vie", &card.id, card.about == "menus", at + 30.).is_some());
+                            }
+                        }
+                    }
+                })
+                .await;
+        }
+    }
+    let stats = view(&c);
+    eprintln!("week: {reasons:?}, {delivered:?}, {}", stats["daily"]);
+    assert_eq!(delivered, ["menus", "bagages", "Lisbonne"], "{reasons:?}");
+    assert_eq!(
+        reasons,
+        ["nothing", "placed", "refused", "refused", "refused", "placed", "placed"]
+    );
+    assert_eq!(load(&c).spend.model_calls, 7);
+    assert_eq!(stats["daily"]["declines"], 1);
+    assert_eq!(offers::load(&c).offers.len(), 1);
+    state.outbox.close().await;
+    fake.abort();
 }

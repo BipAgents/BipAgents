@@ -174,7 +174,12 @@ impl OutboxService {
         } else {
             BoiteFrom::Other
         };
-        self.push.notify_message(&agent.name, &id, &text, session_id, from, notify, urgent).await;
+        let body = if ntfy_id.starts_with("daily:") {
+            crate::plans::offers::daily::notice(&crate::handback::language_of(&self.config.get(), agent))
+        } else {
+            &text
+        };
+        self.push.notify_message(&agent.name, &id, body, session_id, from, notify, urgent).await;
     }
 
     pub async fn close(&self) {
