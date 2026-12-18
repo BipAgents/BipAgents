@@ -552,8 +552,37 @@ pub fn write_with_mode(path: &str, data: &[u8], mode: u32) -> std::io::Result<()
 /// A clock in seconds, replaceable in tests (Python's `clock=time.time` / `time.monotonic` parameters).
 pub type Clock = std::sync::Arc<dyn Fn() -> f64 + Send + Sync>;
 
-/// `time.time()`.
+// The test clock never leaks to another task.
+#[cfg(test)]
+tokio::task_local! { pub static TEST_TIME: f64; }
+
+// A black-box bridge has its own fake commands and a private clock file.
+// Advancing its calendar must keep short timeouts ticking between jumps.
+fn blackbox_time() -> Option<f64> {
+    use std::{sync::{Mutex, OnceLock}, time::Instant};
+    static FILE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    static BASE: Mutex<Option<(f64, Instant)>> = Mutex::new(None);
+    let path = FILE.get_or_init(|| {
+        std::env::var_os("BB_COMMANDS")?;
+        std::env::var_os("BB_CLOCK").map(Into::into)
+    }).as_ref()?;
+    let mut state = BASE.lock().ok()?;
+    let epoch = std::fs::read_to_string(path).ok()?.trim().parse::<f64>().ok()?;
+    let base = state.get_or_insert_with(|| (epoch, Instant::now()));
+    if base.0 != epoch {
+        *base = (epoch, Instant::now());
+    }
+    Some(base.0 + base.1.elapsed().as_secs_f64())
+}
+
 pub fn time_time() -> f64 {
+    #[cfg(test)]
+    if let Ok(now) = TEST_TIME.try_with(|t| *t) {
+        return now;
+    }
+    if let Some(now) = blackbox_time() {
+        return now;
+    }
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 

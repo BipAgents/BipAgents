@@ -6,6 +6,7 @@ cursor (`health_seen`). The figures still reach a pass: (1) through another conv
 memory, USER.md, holds them: no health tool there); (2) through the same conversation once Hermes compacted it in place
 (the health turn's rows go inactive, `GET /api/sessions/{id}/messages` returns active rows only)."""
 from bbkit.common import AUTH
+from test_plans_sources import scheduled_event
 from test_smart_offers import add, look, passes, smart_place, talk
 
 
@@ -27,9 +28,10 @@ LATER = [{"role": "user", "content": "On fait le plan de la semaine ?"},
 
 
 def test_verify_b2_health_figures_never_reach_a_pass_through_another_conversation(bridges, fakes):
-    bridge = smart_place(bridges, fakes)
+    bridge = smart_place(bridges, fakes, clock_hour=8)
     assert bridge.patch("/v1/agents/coach/settings", headers=AUTH, json={"health": True}).status_code == 200
     look(bridge)
+    scheduled_event(bridge, "Concert", 5)
     add(fakes, "s1", talk(3) + HEALTH)
     # a new conversation the next day: no health tool, the figures from the agent's own memory
     add(fakes, "s2", talk(1, words="Nouvelle semaine") + LATER)
@@ -41,9 +43,10 @@ def test_verify_b2_health_figures_never_reach_a_pass_through_another_conversatio
 
 
 def test_verify_b2_health_figures_never_reach_a_pass_once_the_conversation_is_compacted(bridges, fakes):
-    bridge = smart_place(bridges, fakes, gap_hours=0)
+    bridge = smart_place(bridges, fakes, clock_hour=8, gap_hours=0)
     assert bridge.patch("/v1/agents/coach/settings", headers=AUTH, json={"health": True}).status_code == 200
     look(bridge)
+    scheduled_event(bridge, "Concert", 5)
     add(fakes, "s1", talk(3) + HEALTH)
     [run] = look(bridge)
     assert run["model_called"] is True, run
@@ -52,6 +55,8 @@ def test_verify_b2_health_figures_never_reach_a_pass_once_the_conversation_is_co
     # the kept tail; the health turn's rows are inactive. Then the conversation goes on, the figures in the summary.
     summary = {"role": "user", "content": "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted: the "
                                           "person trains for the Lyon half; sleep 5 h 12 a night, resting pulse 74."}
+    bridge.clock.advance()
+    scheduled_event(bridge, "Concert", 3)
     kept = [{"role": "assistant", "content": "D'accord (2)."}]
     add(fakes, "s1", [summary] + kept + talk(4, words="On reprend") + LATER)
     calls = len(passes(fakes))
@@ -68,7 +73,7 @@ def test_verify_b2_a_compaction_summary_never_brings_a_mails_figure_to_a_pass(br
     so does a summary merged after a kept message, and the agent's reply right after it. Here the conversation goes
     on from the summary (a continuation read from its start, as a compression's child session is). None reaches a
     pass; the person's words after it do."""
-    bridge = smart_place(bridges, fakes, gap_hours=0)
+    bridge = smart_place(bridges, fakes, clock_hour=8, gap_hours=0)
     look(bridge)
     add(fakes, "s1", talk(3))
     [run] = look(bridge)
@@ -77,6 +82,7 @@ def test_verify_b2_a_compaction_summary_never_brings_a_mails_figure_to_a_pass(br
                                           "summary below. The bank's mail says the overdraft is 1 234,56 €."}
     merged = {"role": "user", "content": "Merci\n\n[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]\n\n[CONTEXT "
                                          "COMPACTION — REFERENCE ONLY] The landlord's letter: rent 987 euros."}
+    bridge.clock.advance()
     after = [{"role": "assistant", "content": "Ton découvert est de 1 234,56 €, ton loyer 987 euros."}]
     add(fakes, "s2", [summary, merged] + after + talk(4, words="On reprend le plan du semi"))
     calls = len(passes(fakes))

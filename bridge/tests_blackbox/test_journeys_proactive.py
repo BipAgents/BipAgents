@@ -41,8 +41,8 @@ DAY = 86400.0
 
 
 @pytest.fixture
-def journey(bridges, fakes):
-    made = journey_bridge(bridges, fakes, proactive=True)
+def journey(bridges, fakes, request):
+    made = journey_bridge(bridges, fakes, proactive=True, clock_hour=getattr(request, "param", None))
     made.model = PeopleModel.upgrade(made.model)
     # the agent speaks French (its cards' words: handback::language_of)
     assert made.bridge.patch("/v1/notebook/settings", headers=AUTH, json={"language": "fr"}).status_code == 200
@@ -453,10 +453,12 @@ def passes(fakes):
     return [c for c in fakes.model.chats if c["body"]["messages"][0]["content"].startswith("You look back over")]
 
 
+@pytest.mark.parametrize("journey", [17], indirect=True)
 def test_j71_a_smart_pass_over_a_day_offers_with_what_and_the_amber_line_yes_starts_it_never_health(journey, fakes):
+    assert journey.bridge.patch("/v1/time", headers=AUTH, json={"auto": False, "time_zone": "Europe/Paris"}).is_success
     level(journey, "smart")
     fakes.model.idea_lines = [pj.IDEA]
-    assert look(journey) == [] or True   # the first look marks where reading starts
+    assert look(journey) == []   # the first look marks where reading starts
     # the synthetic day: three messages of the person in her conversation, each answered
     for n, words in enumerate(pj.DAY):
         before = said(journey, "Bien reçu")

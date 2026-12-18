@@ -125,7 +125,10 @@ pub fn with_block(config: &Config, agent: &str, soul: &str) -> String {
         Level::Basic => BASIC_RULE.to_string(),
         Level::Smart => format!("{BASIC_RULE} {SMART_RULE}"),
     };
-    format!("{}\n\n{BLOCK_START}\n{rule}\n{BLOCK_END}\n", body.trim_end())
+    let preferences = if rule == OFF_RULE { "" } else {
+        "\nIf they dislike daily ideas, however phrased, silently call daily_ideas_settings with offer_stop. No preamble. It asks Yes/No. Only a global switch exists. Use resume for an explicit restart. Skip if already saved."
+    };
+    format!("{}\n\n{BLOCK_START}\n{rule}{preferences}\n{BLOCK_END}\n", body.trim_end())
 }
 
 /// The level changed: its personality follows (the block in or out) and its ongoing conversations take it from their

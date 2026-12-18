@@ -1,25 +1,14 @@
-"""What only informs, said at once (Alex 29/11: « Il m'a demandé 2 fois la même chose en 2 jours… Il devrait juste me
-dire : la semaine prochaine, pour ton événement, il va faire beau »; bridge-rs/src/plans/offers.rs `direct`,
-offer_ideas.rs `only_informs`; contracts/offers `direct`). An offer that changes nothing, sends nothing and pays
-nothing (the weather, a travel time, a simple search) makes no card: in a turn, the agent is told to do it now and say
-it; from a day's pass, the bridge starts that one turn itself and its reply comes as the agent's own message. The card
-stays for what acts (a reminder, the calendar, a page, a draft, a basket). The day's limits hold for both, and the same
-thing is never said twice in 14 days, whatever its words or its tool. An agent other people talk to says nothing of
-its own. A fake Hermes and a fake model only."""
+"""Direct answers still work in conversation. Scheduled suggestions require consent."""
 import threading
 import time
 
-from bbkit.common import AUTH, sse
+from bbkit.common import AUTH, boite_items, sse
 from bbkit.mcp import call, give_token, not_done, rpc, text_of
 from bbkit.servers import wait_until
 from test_agent_proactive import own_and_project
 from test_offers import kinds, offer_cards
 from test_plans import done, place, TOKEN
 from test_smart_offers import add, look, page_offer, passes, smart_place, talk
-
-#: Told at once by the pass's turn (the fake Hermes' answer).
-TOLD = "Samedi prochain, pour l'anniversaire de Léa, il fera beau : 18 °C."
-
 
 def weather(label="Je regarde la météo pour l'anniversaire de Léa ?", topic="Anniversaire Léa", tool="web_search", **extra):
     """(the web search: the test's agent has its « Météo » off; the weather's own tool is offer_ideas::tests')"""
@@ -73,35 +62,17 @@ def test_what_only_informs_makes_no_card_the_agent_does_it_now_and_says_it(bridg
     assert "Léa" not in kept and "météo" not in kept and "anniversaire" not in kept
 
 
-def test_a_pass_s_idea_that_only_informs_is_told_as_the_agent_s_own_message(bridges, fakes):
-    bridge = smart_place(bridges, fakes, gap_hours=0)
+def test_a_pass_cannot_start_a_tool_turn(bridges, fakes):
+    bridge = smart_place(bridges, fakes, clock_hour=17, gap_hours=0)
     assert look(bridge) == []
     add(fakes, "s1", talk(3, words="C'est l'anniversaire de Léa samedi prochain à Lyon"))
     fakes.model.idea_lines = [dict(weather(), conversation="c1")]
-    fakes.hermes.run_output = TOLD
     [run] = look(bridge)
-    assert (run["reason"], run["placed"], run["told"]) == ("told", False, True), run
-    # no card, no card's push: its one turn, in the conversation it is about, with what to say and how
-    assert offer_cards(bridge) == [] and card_pushes(fakes) == []
-
-    def turns():
-        return [(rid, r) for rid, r in fakes.hermes.started.items() if "Nobody asked" in (r["input"] or "")]
-    assert wait_until(turns, timeout=20)
-    [(rid, turn)] = turns()
-    assert turn["session_id"] == "s1", turn
-    note = turn["input"]
-    assert "Regarde la météo de samedi prochain à Lyon" in note and "one or two short lines" in note, note
-    assert "no question, no offer" in note and "[SILENT]" in note, note
-    # its reply is the agent's own message there, pushed as one
-    assert wait_until(lambda: [p for p in fakes.apns.payloads() if p.get("r") == rid], timeout=30)
-    # the next pass with the same, said otherwise and by another tool: not told again
-    add(fakes, "s1", talk(3, words="C'est l'anniversaire de Léa samedi prochain à Lyon") + talk(3, words="On sera dix"))
-    fakes.model.idea_lines = [dict(weather(label="Tu veux la météo pour l'anniversaire ?", topic="Météo anniversaire",
-                                           tool="web_search"), conversation="c1")]
-    [run] = look(bridge)
-    assert (run["reason"], run["refused"], run["told"]) == ("refused", 1, False), run
-    time.sleep(1)
-    assert len(turns()) == 1 and len(passes(fakes)) == 2
+    assert run["reason"] == "refused" and not run["placed"], run
+    [chat] = passes(fakes)
+    assert all("web_search" not in msg["content"] and "web_extract" not in msg["content"]
+               for msg in chat["body"]["messages"])
+    assert not fakes.hermes.started and not boite_items(bridge, "coach") and not offer_cards(bridge)
 
 
 def test_what_only_informs_keeps_the_day_s_limits_and_is_never_held_by_a_card(bridges, fakes):

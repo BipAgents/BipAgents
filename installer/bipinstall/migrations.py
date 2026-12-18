@@ -1124,7 +1124,8 @@ def switch_to_rust_agent(runner: hermes.Runner, home: Path) -> str:
         # actually responds (fail closed with NotYet instead of switching with `--skip-search`!).
         search_unhealthy = not search_ok
         if offer_place and search_unhealthy and not already:
-            clean = _clean_switch_error("search", RuntimeError(str(search_res.get("message") or "server search missing")))
+            issue = search_res.get("issue") or search_res.get("message") or "server search missing"
+            clean = _clean_switch_error("search", RuntimeError(str(issue)))
             _write_rust_switch_state(
                 home, "failed", phase="search", error=clean, attempts=prev_attempts + 1, bridge_release=rel_key
             )

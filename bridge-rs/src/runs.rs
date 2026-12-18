@@ -839,6 +839,7 @@ pub struct SubscriptionState {
     pub braked: bool,
     /// The brake's line when it stopped the run (`stop_looping`).
     pub brake_said: Option<String>,
+    pub brake_offline: bool,
     /// The brake stopped this conversation turn and a rescue turn is to follow at its end (`loop_rescue`): why, and
     /// the agent's language.
     pub loop_rescue: Option<(crate::loop_brake::Over, String)>,
@@ -892,8 +893,6 @@ pub struct SubscriptionState {
     /// A background task's run (jobs.rs): the euros it may take at its prices (task_cost.rs), checked the same way.
     pub cost_limit: Option<(crate::task_cost::Prices, f64)>,
     browser_budget: Option<f64>,
-    browser_failures: u32,
-    unchanged_reads: u32,
     pub capped: bool,
     /// The reply's `MEDIA:` lines, out of what the apps get (media.rs).
     pub media: crate::media::MediaFilter,
@@ -969,6 +968,7 @@ impl Default for SubscriptionState {
             turn: crate::loop_brake::TurnCount::default(),
             braked: false,
             brake_said: None,
+            brake_offline: false,
             loop_rescue: None,
             rescue_told: false,
             rescue_of: None,
@@ -992,8 +992,6 @@ impl Default for SubscriptionState {
             token_limit: None,
             cost_limit: None,
             browser_budget: None,
-            browser_failures: 0,
-            unchanged_reads: 0,
             capped: false,
             media: Default::default(),
             acted: false,
@@ -1354,10 +1352,14 @@ impl RunHub {
     /// The brake's line (in the agent's language) when it stopped the run, for a turn whose person gets no other word
     /// (background_turn.rs `Ran::stopped`, jobs.rs).
     pub fn brake_said(&self, agent: &str, run_id: &str) -> Option<String> {
-        let inner = lock(&self.inner);
-        let sub = inner.subs.get(&(agent.to_string(), run_id.to_string()))?;
+        self.brake_notice(agent, run_id).map(|(text, _)| text)
+    }
+
+    /// Read the line and its network cause together, before the subscription expires.
+    pub(crate) fn brake_notice(&self, agent: &str, run_id: &str) -> Option<(String, bool)> {
+        let sub = self.subscription(agent, run_id)?;
         let st = lock(&sub.state);
-        st.braked.then(|| st.brake_said.clone()).flatten()
+        Some((st.brake_said.clone()?, st.brake_offline))
     }
 
     /// A room's turn (rooms.rs) or a background task's run (jobs.rs) may take `limit` tokens: stopped by the hub before
@@ -2423,6 +2425,16 @@ impl RunHub {
                 push.live_event(&sub.agent.name, &sub.run_id, st.room_id.as_deref(), &event.r#type, &event.data, followed);
             }
         }
+        if direct_turn(&st) && !st.braked && !st.stop_asked {
+            if let (Some(config), Some(end)) = (&self.config, shown.iter().find(|e| e.r#type == "run.completed")) {
+                let (config, agent, answer) = (config.get(), sub.agent.name.clone(), end.final_text());
+                if let Some(session) = st.session_id.clone() {
+                    tokio::task::spawn_blocking(move || {
+                        crate::plans::sources::visible_answer(&config, &agent, &session, &answer)
+                    });
+                }
+            }
+        }
         if delta || shown.is_empty() {
             return; // its words and files passed on: nothing else to do with a delta
         }
@@ -2721,43 +2733,12 @@ impl RunHub {
         let tool = crate::loop_brake::event_tool(&event.data);
         let browser = browser_tool(&tool)
             || (tool == "tool_call" && st.last_wrapped.iter().any(|name| browser_tool(name)));
-        let preview = event.data.get("preview").and_then(Value::as_str).unwrap_or_default();
-        let guidance = browser && crate::browser_mcp::browser_guidance(preview);
-        let failed = !guidance && (event.r#type == "tool.failed" || crate::loop_brake::completed_with_error(&event.data));
         let settings = self.config.as_ref().map(|c| c.get().brake.clone()).unwrap_or_default();
         let limits = Self::turn_limits(st, &settings, browser_tool(&tool));
         let planning = tool == "todo_list" || (tool == "tool_call" && st.last_wrapped.as_slice() == ["todo_list"]);
-        if settings.enabled && st.background && !planning && !st.braked && !st.finished && st.delegating == 0 && st.subagents == 0 {
-            // The proxy softens MCP errors to keep the server available. A suggestion to
-            // use the vault, payment flow or a different control is not a failed gesture.
-            let error = failed || preview.starts_with("Not done in time:");
-            st.browser_failures = if browser && error { st.browser_failures + 1 } else { 0 };
-            st.unchanged_reads = if browser && !error && !guidance && event.data.get("unchanged_page") == Some(&Value::Bool(true)) {
-                st.unchanged_reads + 1
-            } else { 0 };
-            // Three failed gestures, or three consecutive identical page reads.
-            if st.browser_failures >= 3 || st.unchanged_reads >= 2 {
-                let over = if st.unchanged_reads >= 2 { crate::loop_brake::Over::PageReads } else { crate::loop_brake::Over::Browser };
-                self.stop_looping(sub, st, over, false, &settings);
-                return;
-            }
-        }
-        // a network error is no broken tool (27/11: a Wi-Fi cut of a few seconds stopped a turn): counted apart
-        // (never for the tools whose failure is work output, nor the browser: a slow page is no Internet cut)
-        let over = if failed
-            && crate::loop_brake::failure_counted(&tool)
-            && !st.turn.is_uncounted(&tool)
-            && crate::loop_brake::transient_failure(&event.data)
-        {
-            st.turn.failed_transiently(&tool, &limits, crate::py::time_time())
-        } else {
-            let over = st.turn.completed(&tool, failed, &limits);
-            // « already there » (Hermes' memory, 27/11): the same call again to check it is no loop, and it is told so
-            if !failed && crate::loop_brake::already_there(&event.data) {
-                st.turn.confirmed(&tool);
-            }
-            over
-        };
+        let gestures = settings.enabled && st.background && !planning && !st.braked && !st.finished
+            && st.delegating == 0 && st.subagents == 0;
+        let over = st.turn.completed_event(&tool, event.r#type == "tool.failed", &event.data, &limits, browser, gestures);
         if !settings.enabled || st.braked || st.finished || st.delegating > 0 || st.subagents > 0 {
             let _ = st.turn.take_warning();
             return;
@@ -2945,6 +2926,7 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         let text = data.get("text").and_then(Value::as_str).unwrap_or("").to_string();
         // the whole line (with what to do next), for a background turn whose person gets no other word
         st.brake_said = Some(crate::loop_brake::notice_text(&over, &lang));
+        st.brake_offline = matches!(over, crate::loop_brake::Over::Offline(_));
         tracing::warn!(agent = %sub.agent.name, run_id = %sub.run_id, tool_calls = st.turn.total,
             background = st.background, rescue = rescue, rescue_turn = rescuing,
             reason = %crate::loop_brake::reason(&over), "going round in circles: run stopped");
@@ -4812,7 +4794,14 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         });
         let answering = auto.map(|(config, kind, why)| (config, kind, why, item.clone()));
         let held = item.clone();
-        inner.pending.insert((sub.agent.name.clone(), sub.run_id.clone(), dedupe.clone()), item);
+        // An unattended payment becomes one bridge card. Never expose the internal elicitation
+        // alongside it, including on an SSE replay. Keep the normal path if the worker is down.
+        let internal_payment = self.nobody_there(sub, st) && crate::card_pay::payment_of(&item).is_some();
+        if internal_payment && st.pushed.contains(&dedupe) {
+            return;
+        }
+        let pending_key = (sub.agent.name.clone(), sub.run_id.clone(), dedupe.clone());
+        inner.pending.insert(pending_key.clone(), item);
         if let Some((config, kind, why, mut fields)) = answering {
             let (hermes, agent, run_id) = (self.hermes.clone(), sub.agent.clone(), sub.run_id.clone());
             let (summary, session) = (shown.clone().unwrap_or_default(), st.session_id.clone());
@@ -4848,6 +4837,9 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
                 origin: held_origin,
             };
             if self.unattended.get().is_some_and(|tx| tx.send(request).is_ok()) {
+                if internal_payment {
+                    inner.pending.shift_remove(&pending_key);
+                }
                 st.pushed.insert(dedupe);
                 tracing::info!(agent = %sub.agent.name, run_id = %sub.run_id, "approval in a turn nobody follows: held");
                 return;
@@ -6545,7 +6537,7 @@ mod tests {
             hub.dispatch(&sub, review2_event("tool.completed", json!({"tool":tool, "preview":rendered})));
         }
         let st = lock(&sub.state);
-        assert!(!st.braked, "REVIEW132: Hermes-rendered routing advice stopped the task (failures={})", st.browser_failures);
+        assert!(!st.braked, "REVIEW132: Hermes-rendered routing advice stopped the task (failures={})", st.turn.browser_failures);
     }
 
     #[tokio::test]
@@ -6564,7 +6556,7 @@ mod tests {
                 "tool":tool, "error":true, "preview":hint, "unchanged_page":i > 5
             })));
             let st = lock(&sub.state);
-            assert!(!st.braked && st.browser_failures == 0 && st.unchanged_reads == 0, "{hint}");
+            assert!(!st.braked && st.turn.browser_failures == 0 && st.turn.unchanged_reads == 0, "{hint}");
         }
     }
 

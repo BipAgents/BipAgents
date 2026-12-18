@@ -444,7 +444,11 @@ fn the_tools_version_is_the_pythons() {
     // app_help's optional `screen` (the button under the reply, agent-opens-screen, 2026-12-09), then tell_person, tell_task
     // and stop_task (tasks without a sub-conversation, 2026-12-09), then after_call for a written answer, links or a
     // search too, called before the promise and announced only on its « Noted » (1.3, 2026-12-14), then start_task
-    // keeping short browser interactions in the current turn (1.3, 2026-12-15).
+    // keeping short browser interactions in the current turn (1.3, 2026-12-15), then start_task's `purchase` that
+    // prepares one app-approved checkout (the payment card never received, 1.3.1, 2026-12-18).
+    // daily_ideas_settings (1.3.1, 2026-12-18) belongs to eligible agents only.
+    // It changes their own tool lists and leaves this shared version unchanged.
+    assert!(!agent_tools::tools().iter().any(|t| t["name"] == bipbridge::plans::offers::daily::TOOL));
     let expected = include_str!("golden/agent_tools_version.txt").trim();
     assert_eq!(agent_tools::tools_version(), expected);
 }
@@ -473,6 +477,7 @@ async fn the_common_tools_are_the_same_bytes_for_every_agent_and_every_start() {
     let config = parse_config(&dict, None).unwrap();
     let common = |agent: &str| -> String {
         let tools = agent_tools::tools_for(&config, config.agent(Some(agent)).unwrap());
+        assert!(tools.iter().any(|t| t["name"] == bipbridge::plans::offers::daily::TOOL));
         let mine: Vec<&Value> = COMMON_FIRST
             .iter()
             .filter_map(|n| n.strip_prefix(BRIDGE_PREFIX))

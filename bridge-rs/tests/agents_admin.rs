@@ -1027,6 +1027,7 @@ async fn routes_for_settings_thinking_and_model() {
             "isolation"
         ]
     );
+    assert_eq!(got.json()["unsandboxed"], true);
     // « le socle » (tool_access.rs): always there, the apps no longer list them
     assert_eq!(got.json()["base"], json!(["web", "weather", "memory", "notebook", "cronjob", "file", "archives"]));
     // « Me prévenir… » always on (1.2): no key; « Initiative » « Intelligente », fixed; its model not benched yet

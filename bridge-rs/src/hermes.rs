@@ -639,6 +639,7 @@ pub fn with_closed_delegation(config: &crate::config::Config, agent: &AgentConfi
 }
 
 enum RunOrigin<'a> {
+    Background(crate::background_turn::Kind),
     Ordinary,
     Guest(&'a [String]),
     AfterCall(&'a crate::live_calls::LiveCalls, &'a crate::live_calls::ClosingCall, &'a std::sync::atomic::AtomicBool),
@@ -1162,7 +1163,7 @@ impl HermesClient {
         self.create_session_with_source(agent, title, TitleSource::Api).await
     }
 
-    async fn create_session_with_source(
+    pub(crate) async fn create_session_with_source(
         &self,
         agent: &AgentConfig,
         title: &str,
@@ -1373,6 +1374,12 @@ impl HermesClient {
         self.start_run_body(agent, Value::String(text.to_string()), session_id, instructions, model_options, RunOrigin::Ordinary).await
     }
 
+    pub(crate) async fn start_background_turn(
+        &self, agent: &AgentConfig, text: &str, session: &str, options: Option<Value>, kind: crate::background_turn::Kind,
+    ) -> Result<String, HermesError> {
+        self.start_run_body(agent, Value::String(text.to_owned()), session, None, options, RunOrigin::Background(kind)).await
+    }
+
     /// [`Self::start_run`] with an `input` as Hermes takes it: a string, or a list of messages (photos: one user message
     /// whose content is the text and image parts, threads/send.rs), and the turn's `model_options` (its thinking:
     /// turn_thinking.rs).
@@ -1505,7 +1512,13 @@ impl HermesClient {
             let opts = self.turn_options(agent, model_options);
             let gt = guest_tools.map(guest_turn);
             origin.claim_call()?;
-            return rt.start_run(agent, input, session_id, instructions, opts, gt);
+            use crate::{agent_runtime::LabStart, background_turn::Kind};
+            let tag = match origin {
+                RunOrigin::Routine(_) => Some(LabStart::Automated(Kind::Routine)),
+                RunOrigin::Background(kind) if kind.reports_alone() => Some(LabStart::Automated(kind)),
+                _ => None,
+            };
+            return rt.start_tagged(agent, input, session_id, instructions, opts, gt, tag);
         }
         turn_ready(agent).await;
         let mut body = Map::new();

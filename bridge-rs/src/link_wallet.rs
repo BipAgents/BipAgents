@@ -733,6 +733,9 @@ fn bare(host: &str) -> String {
 
 async fn pay(state: &AppState, agent: &AgentConfig, arguments: &Dict, asker: &Asker) -> anyhow::Result<Dict> {
     let config = state.config();
+    if crate::jobs::payment::owns_checkout(&config, &agent.name) {
+        return Ok(refusal("A purchase task uses only the app's payment card. Do not start a second payment."));
+    }
     if !offered(&config, agent) {
         return Ok(refusal("Link isn't connected for you: the person connects it in the app (Applis et outils › Link)."));
     }

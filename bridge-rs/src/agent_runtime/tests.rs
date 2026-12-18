@@ -3307,6 +3307,7 @@ async fn n10_hermes_session_meta_rows_never_sent_to_llm() {
 
     // 2. Live follow-up turn through RustAgentRuntime succeeds with zero `session_meta` in the LLM payload.
     let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
+    *rt.test_time.lock().unwrap() = Some("2026-10-25T01:30:00Z".parse().unwrap());
     let run_id = rt.start_run(&agent, json!("Quelle ville ?"), sid, None, None, None).unwrap();
     let final_state = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -5437,7 +5438,11 @@ impl ReplyPlace {
     }
 
     async fn turn(&self) -> (String, Value) {
-        let id = self.runtime.start_run(&self.agent, json!("Mon rapport"), "api_uid", None, None, None).unwrap();
+        self.turn_with_options(None).await
+    }
+
+    async fn turn_with_options(&self, options: Option<Value>) -> (String, Value) {
+        let id = self.runtime.start_run(&self.agent, json!("Mon rapport"), "api_uid", None, options, None).unwrap();
         let mut events = self.runtime.run_events(&id).unwrap();
         let end = tokio::time::timeout(Duration::from_secs(10), async {
             while let Some(Ok(ev)) = events.next().await {
@@ -7523,4 +7528,276 @@ async fn malformed_batch_gets_one_retry_instruction_and_no_partial_write() {
     assert_eq!(answers.len(), 1);
     assert_eq!(answers[0]["content"], super::MISSING_TOOL_NAME);
     assert!(!dir.join("workspace/should-not-exist.txt").exists());
+}
+
+#[tokio::test]
+async fn only_a_task_stops_on_three_consecutive_refusals_of_the_same_call() {
+    let a = ("web_search", r#"{"query":"Lille","limit":2}"#);
+    let same = ("web_search", r#"{ "limit":2, "query":"Lille" }"#);
+    let b = ("web_search", r#"{"query":"Paris","limit":2}"#);
+    let bad = ("tool_call", r#"{"calls":[{"arguments":{}}]}"#);
+    let missing = ("web_extract", "{}");
+    let ok = ("skills_list", "{}");
+    for (task, calls, stopped) in [
+        (true, vec![a, same, a], true),
+        (true, vec![a, same, b, a, a], false),
+        (true, vec![a, a, ok, a, a], false),
+        (false, vec![a, same, a], false),
+        (true, vec![bad; 3], true),
+        (true, vec![missing; 3], true),
+        (true, vec![ok; 3], false),
+    ] {
+        let mut replies: Vec<_> = calls.iter().enumerate().map(|(i, (name, args))| {
+            json!({"choices":[{"delta":{"tool_calls":[{
+                "index":0,"type":"function","id":format!("call_{i}"),"function":{"name":name,"arguments":args}
+            }]},"finish_reason":"tool_calls"}]})
+        }).collect();
+        replies.push(json!({"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}));
+        let script = RoutineScript { requests: Default::default(), replies: Arc::new(replies), file_runtime: Default::default() };
+        let place = ReplyPlace::scripted(None, None, Some(script.clone())).await;
+        place.db.update_session("api_uid", json!({"title":"Test"}).as_object().unwrap()).unwrap();
+        let options = json!({"bip_task":task,"closed_tools":["web_search"]});
+        let (id, end) = place.turn_with_options(Some(options)).await;
+        let status = place.runtime.get_run(&id).unwrap();
+        assert_eq!(end["status"], "completed", "{calls:?}");
+        assert_eq!(script.requests.lock().unwrap().len(), calls.len() + usize::from(!stopped), "{task} {calls:?}");
+        assert_eq!(end["usage"], status["usage"]);
+        assert_eq!(end["usage"]["bip_task_refusals"].as_bool(), stopped.then_some(true));
+        assert_eq!(end["output"], if stopped { "" } else { "OK" });
+    }
+}
+
+#[tokio::test]
+async fn a_task_refusal_stops_before_the_next_write_in_the_same_batch() {
+    let calls: Vec<_> = (0..4).map(|i| {
+        let (name, args) = if i < 3 {
+            ("unavailable", json!({}))
+        } else {
+            ("memory", json!({"action":"add", "content":"Should not be saved"}))
+        };
+        json!({"index":i,"type":"function","id":format!("c{i}"),"function":{"name":name,"arguments":args.to_string()}})
+    }).collect();
+    let reply = json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
+    let place = ReplyPlace::with_model(None, Some(reply)).await;
+    place.db.update_session("api_uid", json!({"title":"Test"}).as_object().unwrap()).unwrap();
+    let (_, end) = place.turn_with_options(Some(json!({"bip_task":true}))).await;
+    assert_eq!(end["usage"]["bip_task_refusals"], true);
+    let rows = place.db.load_active_messages("api_uid").unwrap();
+    let tools: Vec<_> = rows.iter().filter(|m| m.role == "tool").collect();
+    assert_eq!(tools.len(), 4);
+    assert_eq!(tools[3].tool_call_id.as_deref(), Some("c3"));
+    assert_eq!(tools[3].content.as_deref(), Some("Tool cancelled."));
+}
+
+fn brake_call(name: &str, arguments: &str) -> Value {
+    json!({"choices":[{"delta":{"tool_calls":[{
+        "index":0,"type":"function","id":"step","function":{"name":name,"arguments":arguments}
+    }]},"finish_reason":"tool_calls"}]})
+}
+
+async fn brake_place(mut replies: Vec<Value>) -> (ReplyPlace, RoutineScript) {
+    for (i, event) in replies.iter_mut().enumerate() {
+        if let Some(call) = event["choices"][0]["delta"]["tool_calls"].get_mut(0) {
+            call["id"] = json!(format!("step_{i}"));
+        }
+    }
+    let script = RoutineScript { requests: Default::default(), replies: Arc::new(replies), file_runtime: Default::default() };
+    let place = ReplyPlace::scripted(None, None, Some(script.clone())).await;
+    place.db.update_session("api_uid", json!({"title":"Test"}).as_object().unwrap()).unwrap();
+    place.config.update(|cfg| cfg.outbox.audio_max_chars = 0);
+    crate::handback::note_person_language(&place.config.get(), &place.agent, "Bonjour, peux-tu me dire si le train est parti ?");
+    (place, script)
+}
+
+#[tokio::test]
+async fn native_brake_covers_each_automation_without_a_hub_and_resets_per_run() {
+    use crate::background_turn::{Kind, Turn};
+    for kind in [Kind::Routine, Kind::Watcher, Kind::Trigger] {
+        let a = brake_call("web_search", r#"{"query":"Lille","limit":2}"#);
+        let same = brake_call("web_search", r#"{ "limit":2, "query":"Lille" }"#);
+        let done = json!({"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]});
+        let (place, script) = brake_place(vec![a.clone(), same, a.clone(), a, done]).await;
+        let mut pipe = place.restarted();
+        pipe.poll = 0.01;
+        let mut turn = Turn::new(&place.agent, kind, "api_uid", "Vérifie");
+        turn.options = Some(json!({"closed_tools":["web_search"]}));
+        let ran = pipe.run(&turn).await.unwrap();
+        assert_eq!(script.requests.lock().unwrap().len(), 3, "{kind:?}");
+        assert_eq!(ran.error, "loop_stopped");
+        assert!(!ran.answered());
+        let line = pipe.loop_notice(&place.agent, &ran, "Train").unwrap();
+        assert!(line.starts_with("Je n’avançais plus sur « Train ». Bloqué à : "), "{line}");
+        assert!(!line.contains("Lille"));
+        let next = pipe.run(&turn).await.unwrap();
+        assert_eq!(next.text, "OK");
+        assert_eq!(script.requests.lock().unwrap().len(), 5);
+    }
+}
+
+#[tokio::test]
+async fn native_brake_child_stops_before_another_child_or_parent_request() {
+    let delegate = brake_call("delegate_task", r#"{"goal":"Vérifie la recherche"}"#);
+    let refused = brake_call("web_extract", "{}");
+    let (place, script) = brake_place(vec![delegate, refused.clone(), refused.clone(), refused]).await;
+    let (_, end) = place.turn().await;
+    assert_eq!(script.requests.lock().unwrap().len(), 4);
+    assert_eq!(end["status"], "completed");
+    let line = end["output"].as_str().unwrap();
+    assert!(line.starts_with("Je n’avançais plus sur « la sous-tâche ». Bloqué à : "), "{line}");
+    let rows = place.db.load_active_messages("api_uid").unwrap();
+    assert_eq!(rows.iter().filter(|m| m.content.as_deref() == Some(line)).count(), 1);
+}
+
+#[tokio::test]
+async fn native_brake_wrapped_child_skips_later_writes_in_the_same_batch() {
+    let calls = json!({"calls":[
+        {"name":"delegate_task","arguments":{"goal":"Check the missing link"}},
+        {"name":"write_file","arguments":{"path":"after.txt","content":"unexpected"}}
+    ]});
+    let delegate = brake_call("tool_call", &calls.to_string());
+    let refused = brake_call("web_extract", "{}");
+    let (place, script) = brake_place(vec![delegate, refused.clone(), refused.clone(), refused]).await;
+    let (_, end) = place.turn().await;
+    assert_eq!(script.requests.lock().unwrap().len(), 4);
+    assert!(end["output"].as_str().unwrap().contains("la sous-tâche"));
+    let root = profile::resolve_profile_dir(&place.config.get(), &place.agent).0;
+    assert!(!root.join("workspace/after.txt").exists());
+}
+
+#[tokio::test]
+async fn native_brake_routine_allows_repeated_success_and_obeys_configured_limits() {
+    use crate::background_turn::{Kind, Turn};
+    for limited in [false, true] {
+        let mut calls = vec![brake_call("skills_list", "{}"); 3];
+        calls.push(json!({"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}));
+        let (place, script) = brake_place(calls).await;
+        if limited {
+            place.config.update(|cfg| cfg.brake.task.tool_calls = 2);
+        }
+        let mut pipe = place.restarted();
+        pipe.poll = 0.01;
+        let turn = Turn::new(&place.agent, Kind::Routine, "api_uid", "Vérifie");
+        let ran = pipe.run(&turn).await.unwrap();
+        assert_eq!(script.requests.lock().unwrap().len(), if limited { 3 } else { 4 });
+        assert_eq!(ran.text, if limited { "" } else { "OK" });
+        assert_eq!(ran.error == "loop_stopped", limited);
+    }
+}
+
+#[tokio::test]
+async fn native_brake_watch_delivers_the_change_once() {
+    use crate::{app::{AppState, Services}, connectors::Connector, watchers};
+    let (place, script) = brake_place(vec![brake_call("web_extract", "{}"); 3]).await;
+    let (_, store, _threads) = place.delivery().await;
+    let state = AppState(Arc::new(Services::new((*place.config.get()).clone()).unwrap()));
+    let conn = Connector { id: "train".into(), name: "Train".into(), ..Default::default() };
+    let alert = watchers::template("fr", &conn.name, "retard de 20 min", false);
+    let told = watchers::wake(&state, &place.agent, &conn, "Vérifie".into(), alert.clone(), "train:1").await;
+    assert_eq!(script.requests.lock().unwrap().len(), 3);
+    assert!(told.sent && !told.urgent && !told.by_agent);
+    let rows = store.run("SELECT session_id,text FROM outbox", vec![]).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["session_id"], "api_uid");
+    assert_eq!(rows[0]["text"], alert);
+    state.stop().await;
+}
+
+#[tokio::test]
+async fn offline_routine_retries_once_then_reports_the_network_failure() {
+    use crate::{
+        app::{AppState, Services},
+        routines::{self, Maker, Via},
+    };
+    let (place, script) = brake_place(vec![brake_call("mcp__bipagents__notebook_read", "{}"); 4]).await;
+    place.config.update(|cfg| {
+        cfg.brake.task.offline_failures = 2;
+        cfg.brake.task.offline_seconds = 0.0;
+        cfg.brake.warn = false;
+    });
+    let (_, store, _threads) = place.delivery().await;
+    let cfg = place.config.get();
+    let state = AppState(Arc::new(Services::new((*cfg).clone()).unwrap()));
+    state.hermes.attach_mcp_router(Router::new().route(
+        "/v1/agent-tools/mcp",
+        post(|axum::Json(msg): axum::Json<Value>| async move {
+            let result = match msg["method"].as_str() {
+                Some("tools/list") => json!({"tools":[{"name":"notebook_read"}]}),
+                Some("tools/call") => json!({"isError":true,"content":[{"type":"text","text":"Error: HTTP 503"}]}),
+                _ => json!({"capabilities":{}}),
+            };
+            axum::Json(json!({"jsonrpc":"2.0","id":msg["id"],"result":result}))
+        }),
+    ));
+    let r =
+        routines::create(&cfg, "bip", "Train", "every 2h", "Vérifie", Some("api_uid"), Maker::Person { muted: false })
+            .unwrap();
+    routines::update(&cfg, &r.id, |x| {
+        x.next_run = Some(crate::py::time_time() - 3.0);
+        Ok(())
+    })
+    .unwrap();
+    routines::fire_via(&state, &r.id, Via::Schedule).await;
+    let after = routines::get(&cfg, &r.id).unwrap();
+    assert_eq!(after.frame.reason, "offline", "{}", after.last_status);
+    assert!((after.frame.retry_at.unwrap() - after.frame.failing_since - 900.0).abs() < 0.001);
+    assert!(store.run("SELECT text FROM outbox", vec![]).await.unwrap().is_empty());
+
+    routines::update(&cfg, &r.id, |x| {
+        x.frame.retry_at = Some(crate::py::time_time() - 3.0);
+        Ok(())
+    })
+    .unwrap();
+    routines::fire_via(&state, &r.id, Via::Retry).await;
+    assert_eq!(script.requests.lock().unwrap().len(), 4);
+    assert!(routines::get(&cfg, &r.id).unwrap().frame.retry_at.is_none());
+    let rows = store.run("SELECT text FROM outbox", vec![]).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0]["text"].as_str().unwrap().starts_with("Je n'arrive pas à joindre Internet"));
+    state.stop().await;
+}
+
+async fn run_looping_clock() {
+    use crate::{app::{AppState, Services}, routines::{self, Maker, Via}};
+    for muted in [false, true] {
+        let mut calls = vec![brake_call("web_extract", "{}"); 3];
+        calls.push(json!({"choices":[{"delta":{"content":"Train confirmé."},"finish_reason":"stop"}]}));
+        let (place, script) = brake_place(calls).await;
+        let (_, store, _threads) = place.delivery().await;
+        let cfg = place.config.get();
+        let state = AppState(Arc::new(Services::new((*cfg).clone()).unwrap()));
+        let r = routines::create(&cfg, "bip", "Train", "every 2h", "Vérifie", Some("api_uid"), Maker::Person { muted }).unwrap();
+        for count in [3, 4] {
+            routines::update(&cfg, &r.id, |x| { x.next_run = Some(crate::py::time_time() - 3.0); Ok(()) }).unwrap();
+            routines::fire_via(&state, &r.id, Via::Schedule).await;
+            let after = routines::get(&cfg, &r.id).unwrap();
+            assert_eq!(script.requests.lock().unwrap().len(), count, "{}", after.last_status);
+            assert!(after.enabled && after.frame.retry_at.is_none() && after.next_run.is_some());
+            assert!(routines::existing(&cfg).unwrap().attempts.is_empty());
+            let rows = store.run("SELECT session_id,text FROM outbox ORDER BY created_at", vec![]).await.unwrap();
+            assert_eq!(rows.len(), if count == 3 || muted { 1 } else { 2 }, "{}", after.last_status);
+            assert_eq!(rows[0]["session_id"], "api_uid");
+            assert!(rows[0]["text"].as_str().unwrap().starts_with("Je n’avançais plus sur « Train ». Bloqué à : "));
+            if count == 3 && muted && crate::threads::lab::enabled() {
+                let notices = store.run("SELECT push FROM notifications WHERE type='boite'", vec![]).await.unwrap();
+                assert_eq!(notices.len(), 1);
+                assert_eq!(notices[0]["push"], "skipped:muted");
+            }
+            if count == 4 && !muted {
+                assert_eq!(rows[1]["text"], "Train confirmé.");
+            }
+        }
+        state.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn native_brake_scheduled_routine_delivers_once_and_next_run_works() {
+    run_looping_clock().await;
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated lab bridge"]
+async fn native_brake_tagged_clock_delivers_once_and_next_run_works() {
+    assert!(crate::threads::lab::enabled());
+    run_looping_clock().await;
 }

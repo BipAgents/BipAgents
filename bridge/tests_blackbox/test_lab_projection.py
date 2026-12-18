@@ -125,7 +125,6 @@ def test_late_file_changed_and_detached_while_hot(bridges, model):
     assert att["size"] == len(b"platform 1")
     url = root + "/attachments/" + att["id"]
     params = {"agent": AGENT}
-    assert b.get(url, params=params, headers=AUTH, follow_redirects=True).content == b"platform 1"
     assert b.get(url, params=params).status_code in (401, 403, 404)
     file = b.root / "uploads" / "vie" / Path(doc["path"]).relative_to("/home/hermes/.hermes/profiles/vie/uploads")
     assert file.read_bytes() == b"platform 1"
@@ -133,6 +132,12 @@ def test_late_file_changed_and_detached_while_hot(bridges, model):
     changed = get(b, path, since=added["sync_cursor"], compact=1)
     updated, = changed["items"]
     assert updated["attachments"][0]["size"] == len(b"platform 123")
+    # The first download keeps a copy. Later edits must not change its bytes or its advertised size.
+    assert b.get(url, params=params, headers=AUTH, follow_redirects=True).content == b"platform 123"
+    file.write_bytes(b"platform 4")
+    assert get(b, path, since=changed["sync_cursor"], compact=1)["unchanged"]
+    b.restart()
+    assert get(b, path)["items"][-1]["attachments"][0]["size"] == len(b"platform 123")
     assert b.get(url, params=params, headers=AUTH, follow_redirects=True).content == b"platform 123"
     with closing(b.db()) as db, db:
         assert db.execute("DELETE FROM thread_files WHERE message_id=?", (target,)).rowcount == 1

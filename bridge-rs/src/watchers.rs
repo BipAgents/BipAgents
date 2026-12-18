@@ -835,7 +835,7 @@ async fn alert(state: &AppState, agent: &AgentConfig, conn: &Connector, text: St
 
 /// ONE turn of the agent with `note` in the watcher's own conversation (background_turn.rs), then its message (if
 /// any) in the Boîte, pushed when urgent. Only for a change to tell, never for a failure (`failed`).
-async fn wake(state: &AppState, agent: &AgentConfig, conn: &Connector, note: String, fallback: String, key: &str) -> Told {
+pub(crate) async fn wake(state: &AppState, agent: &AgentConfig, conn: &Connector, note: String, fallback: String, key: &str) -> Told {
     let config = state.config();
     let pipeline = Pipeline::of(state);
     let session = conversation(state, &pipeline, agent, conn).await;
@@ -849,7 +849,9 @@ async fn wake(state: &AppState, agent: &AgentConfig, conn: &Connector, note: Str
             match pipeline.run(&turn).await {
                 Ok(ran) if ran.answered() => Ok(ran.text),
                 Ok(ran) => {
-                    stopped = ran.stopped;
+                    if fallback.is_empty() {
+                        stopped = pipeline.loop_notice(agent, &ran, &conn.name).or(ran.stopped);
+                    }
                     Err(format!("the agent's turn ended {}", ran.status))
                 }
                 Err(why) => Err(why.to_string()),
@@ -861,8 +863,8 @@ async fn wake(state: &AppState, agent: &AgentConfig, conn: &Connector, note: Str
         Ok(text) => (true, read_reply(&text)),
         Err(why) => {
             tracing::info!(target: "bipbridge::watchers", agent = %agent.name, watcher = %conn.id, why = %why, "the agent did not write: template");
-            // a watcher with no words of its own: the brake's line rather than silence
-            let fallback = if fallback.is_empty() { stopped.unwrap_or_default() } else { fallback };
+            // The template carries the change that a successful delivery marks as told.
+            let fallback = stopped.unwrap_or(fallback);
             (false, (!fallback.is_empty()).then_some((false, fallback)))
         }
     };

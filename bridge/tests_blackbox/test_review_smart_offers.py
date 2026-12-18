@@ -9,6 +9,7 @@ import threading
 import httpx
 
 from bbkit.common import AUTH
+from test_plans_sources import scheduled_event
 from test_smart_offers import add, look, passes, smart_place, talk
 
 
@@ -17,7 +18,7 @@ def sent_of(fakes):
 
 
 def test_review_b2_a_pass_never_reads_the_health_figures_of_the_turns_after_a_health_turn(bridges, fakes):
-    bridge = smart_place(bridges, fakes)
+    bridge = smart_place(bridges, fakes, clock_hour=8)
     # the agent has « Santé » on (it called the health tool): the passes never read the health part (§3b.7)
     assert bridge.patch("/v1/agents/coach/settings", headers=AUTH, json={"health": True}).status_code == 200
     look(bridge)
@@ -29,6 +30,9 @@ def test_review_b2_a_pass_never_reads_the_health_figures_of_the_turns_after_a_he
               {"role": "user", "content": "Et du coup, avec mes 5 h 12 de sommeil, je cours quand même ?"},
               {"role": "assistant", "content": "Avec 5 h 12 de sommeil et un pouls au repos à 74, lève le pied cette semaine."}]
     add(fakes, "s1", talk(3) + health)
+    assert look(bridge) == [] and not passes(fakes)
+    # A legitimate calendar item still gives the pass something to analyse.
+    scheduled_event(bridge, "Concert", 4)
     [run] = look(bridge)
     assert run["model_called"] is True, run
     sent = sent_of(fakes)
@@ -39,7 +43,7 @@ def test_review_b2_a_pass_never_reads_the_health_figures_of_the_turns_after_a_he
 
 
 def test_review_b2_a_pass_never_reads_what_a_mail_or_document_search_gave_the_agent(bridges, fakes):
-    bridge = smart_place(bridges, fakes)
+    bridge = smart_place(bridges, fakes, clock_hour=8)
     look(bridge)
     mail = [{"role": "user", "content": "J'ai reçu un mail de la banque ?"},
             {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "mcp_bipagents_mail_search", "arguments": "{}"}}]},
@@ -59,7 +63,7 @@ def test_review_b2_a_pass_never_reads_what_a_mail_or_document_search_gave_the_ag
 
 
 def test_review_b5_two_looks_at_once_make_one_pass_not_two(bridges, fakes):
-    bridge = smart_place(bridges, fakes)
+    bridge = smart_place(bridges, fakes, clock_hour=8)
     look(bridge)
     add(fakes, "s1", talk(4))
     fakes.model.idea_delay = 1.5   # the model takes a moment (a real one takes seconds; the person's own 75 to 100 s)

@@ -321,6 +321,26 @@ def format_search_result(res: dict) -> Optional[str]:
     return ui.note(msg)
 
 
+def _report_skipped_switch(home: Path, reason: str) -> None:
+    """A pinned offer update may stop before the migration can leave its own record."""
+    from . import bridgeconf
+    if not os.environ.get("BIPAGENTS_TO"):
+        return
+    if not migrations.is_offer_place(home) and not Path("/etc/bipagents/guichet.json").is_file():
+        return
+    if bridgeconf.rust_agent_enabled(home / ".config/bipagents/bridge.toml"):
+        return
+    previous = migrations._read_rust_switch_state(home)
+    if previous and (previous.get("state") != "failed" or previous.get("phase") not in ("update", "search")):
+        return  # preserve an interrupted switch, a backup or an operator rollback
+    message = "Rust not attempted: " + reason
+    say(ui.note(message))
+    migrations._write_rust_switch_state(
+        home, "failed", phase="update", error=message,
+        attempts=previous.get("attempts"), bridge_release=previous.get("bridge_release"),
+    )
+
+
 def main(argv: List[str]) -> int:
     import argparse
     from .__main__ import venv
@@ -348,7 +368,16 @@ def main(argv: List[str]) -> int:
     lock_cm = contextlib.nullcontext() if (args.check or runner.dry) else migrations.update_lock(Path.home())
     try:
         with lock_cm:
-            return _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config)
+            args.before_switch = "checkout"
+            try:
+                result = _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config)
+                if result and args.auto and not runner.dry and not args.check and args.before_switch:
+                    _report_skipped_switch(Path.home(), f"{args.before_switch} failed (exit {result})")
+                return result
+            except (Exception, SystemExit) as exc:
+                if args.auto and not runner.dry and not args.check and args.before_switch:
+                    _report_skipped_switch(Path.home(), f"{args.before_switch} failed ({type(exc).__name__})")
+                raise
     except migrations.NotYet as exc:
         say(ui.note(str(exc)))
         return 75   # EX_TEMPFAIL: update did not run (another update holds update.lock)
@@ -397,6 +426,7 @@ def _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config)
         rust_sandbox.prepare(runner, Path.home(), hermes.sandbox_runtime(), say=say)
 
     # 2. What runs here (the bridge also when an earlier update ran before its release was out).
+    args.before_switch = "bridge update"
     bridge = bool(config) and (touched("bridge-rs/") or rustbridge.missed(Path.home()))
     if bridge:
         # its binaries for this version; unattended (the nightly timer, the guichet's waves), a release still being
@@ -408,6 +438,7 @@ def _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config)
         say(ui.done("Bridge restarted."))
     if touched("installer/requirements.txt") and (REPO / "installer" / ".venv").exists():
         venv(REPO / "installer", runner)   # what the timers and the bridge run the installer with
+    args.before_switch = "voice update"
     pocket = pocket_restart()
     if pocket and pocket_step(runner, touched, venv):
         runner.run(pocket, check=False)
@@ -416,6 +447,7 @@ def _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config)
         owner = pocket_owner()
         if owner and owner != os.environ.get("USER"):
             commands.append(f"# The Bips' voices run from the account {owner}: there, `bipagents update` restarts them")
+    args.before_switch = "browser update"
     browsers = sorted((Path.home() / ".config" / "systemd" / "user").glob("bipagents-browser-*.service"))
     image_changed = any(path.startswith("browser/") and not path.endswith(".md") for path in changed)
     if config and image_changed and browsers and rustbridge.missed(Path.home(), REPO):
@@ -432,12 +464,21 @@ def _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config)
             commands.append("bipagents update   # later, when the agents are not browsing")
 
     # 3. Settings a fresh install now makes.
+    args.before_switch = "migration preparation"
     activation_failed = False
     if config:
         coexist_on = bridgeconf.coexist_hermes_enabled(config)
         apply_hermes = own_hermes() and not coexist_on
+        if args.auto and not runner.dry:
+            if not apply_hermes:
+                _report_skipped_switch(Path.home(), "coexistence or pre-existing Hermes")
+            elif os.environ.get("BIPAGENTS_KEEP_HERMES") == "1":
+                _report_skipped_switch(Path.home(), "Hermes explicitly retained")
+            elif os.environ.get("BIPAGENTS_TO") and migrations.RUST_AGENT in migrations.done():
+                _report_skipped_switch(Path.home(), "migration already marked complete while Hermes is active")
         for step_status, line in migrations.run_steps(runner, own_hermes=apply_hermes):
             say(format_migration_step(step_status, line))
+        args.before_switch = None
         if apply_hermes:
             from . import conversations
             # Exit 75 belongs to update.lock. Even a failed activation must
@@ -450,6 +491,9 @@ def _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config)
                 say(ui.fail(f"Conversation activation failed. {exc}"))
                 activation_failed = True
     else:
+        args.before_switch = None
+        if args.auto and not runner.dry:
+            _report_skipped_switch(Path.home(), "bridge configuration missing")
         say(ui.note("No BipAgents install of its own in this account."))
 
     # 4. The machine's other installs, with one sudo; what no account here can do.

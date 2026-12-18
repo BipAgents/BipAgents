@@ -1,11 +1,14 @@
 """Every place's door on 443 (installer/cloud/seat-agent.py: doors): root's router by the names the clients ask for,
 and root's tools following root's checkout forward only (installer/bipinstall/server_tools.py)."""
 import json
+import shlex
 import socket
 import ssl
 import subprocess
 import threading
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -65,9 +68,112 @@ def test_the_router_text_sends_each_name_to_its_place_with_the_clients_address()
 def test_the_redirect_file_replaces_its_table_and_only_removes_it_when_off():
     agent = _seat_agent()
     on, off = agent.doors_nft(True), agent.doors_nft(False)
-    assert "tcp dport 443 redirect to :440" in on and "type nat hook prerouting priority dstnat" in on
+    assert "fib daddr type local tcp dport 443 redirect to :440" in on
+    assert "type nat hook prerouting priority dstnat" in on
     assert off == "table inet bipagents_doors\ndelete table inet bipagents_doors\n"
     assert on.startswith(off)
+
+
+def test_legacy_router_keeps_its_generated_file_and_exempts_only_forwarded_podman_https(tmp_path, monkeypatch):
+    from bipinstall import search
+    current = _seat_agent().doors_nft(True)
+    rules, drop_in = tmp_path / "doors.nft", tmp_path / "bipagents-doors.service.d/50-search.conf"
+    monkeypatch.setattr(search, "DOORS_RULES", rules)
+    monkeypatch.setattr(search, "SYSTEMD_DIR", tmp_path)
+    seats = tmp_path / "bipagents-seats.service.d/50-search.conf"
+    calls = []
+
+    def run(cmd):
+        calls.append(cmd)
+        out = ""
+        if len(calls) > 3:
+            route_type = "1" if len(calls) == 4 else "unicast"
+            out = f'iifname "podman0" fib daddr type {route_type} tcp dport 443 return'
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+    rules.write_text(current)
+    search._repair_legacy_redirect(run)
+    assert not calls and not drop_in.exists() and not seats.exists()
+    legacy = current.replace("fib daddr type local ", "")
+    rules.write_text(legacy)
+    search._repair_legacy_redirect(run)
+    assert rules.read_text() == legacy
+    assert calls[0] == ["systemctl", "daemon-reload"]
+    expected = ("/usr/sbin/nft insert rule inet bipagents_doors prerouting "
+                "iifname podman0 fib daddr type unicast tcp dport 443 return")
+    assert " ".join(calls[2]) == expected
+    assert drop_in.read_text() == "[Service]\nExecStartPost=-" + expected + "\n"
+    search._repair_legacy_redirect(run)
+    search._repair_legacy_redirect(run)
+    assert calls[3:] == [calls[1], calls[1]]
+    rules.write_text(current)
+    search._repair_legacy_redirect(run)
+    assert not drop_in.exists() and not seats.exists()
+    assert calls[-1] == ["systemctl", "daemon-reload"]
+
+
+def test_old_agent_post_start_repairs_both_direct_reloads(tmp_path, monkeypatch):
+    from bipinstall import search
+    agent = _seat_agent()
+    state = _paths(agent, tmp_path, monkeypatch)
+    rules = Path(agent.DOORS_NFT)
+    monkeypatch.setattr(search, "DOORS_RULES", rules)
+    monkeypatch.setattr(search, "SYSTEMD_DIR", tmp_path)
+    local, off = agent.doors_nft(True), agent.doors_nft(False)
+    legacy = local.replace("fib daddr type local ", "")
+    monkeypatch.setattr(agent, "doors_nft", lambda active: legacy if active else off)
+    runner = Runner(active=True, table=True)
+
+    def beat(on):
+        runner.calls.clear()
+        agent.doors({}, state, runner, probe=lambda port: on, exists=lambda n: n == 1, ready=lambda runner: True)
+        assert ("nft", "-f", str(rules)) in runner.calls
+
+    beat(True)
+    beat(False)
+    # Even installation while the router is off must protect the next start.
+    search._repair_legacy_redirect(lambda cmd: runner(*cmd))
+    drop_in = tmp_path / "bipagents-seats.service.d/50-search.conf"
+    # Run the actual post-start condition with a fake nft, never the machine's firewall.
+    nft = tmp_path / "nft"
+    nft.write_text('#!/bin/sh\nif [ "$1" = "-n" ]; then cat chain; else echo "$@" >> inserts; fi\n')
+    nft.chmod(0o755)
+    post = shlex.split(drop_in.read_text().split("ExecStartPost=-")[1].replace("/usr/sbin/nft", "./nft"))
+    inserts = tmp_path / "inserts"
+
+    def finish(chain):
+        (tmp_path / "chain").write_text(chain)
+        subprocess.run(post, cwd=tmp_path, check=True)
+
+    finish("")
+    finish(local.replace("type local", "type 2"))
+    assert not inserts.exists()
+    for active, table in ((False, False), (True, False)):
+        runner.active, runner.table = active, table
+        beat(True)  # changed file after start, then lost table while HAProxy is still active
+        assert rules.read_text() == legacy
+        finish(legacy)
+        for route in ("1", "unicast"):
+            finish(f'iifname "podman0" fib daddr type {route} tcp dport 443 return\n' + legacy)
+        assert inserts.read_text().splitlines() == [
+            "insert rule inet bipagents_doors prerouting iifname podman0 fib daddr type unicast tcp dport 443 return"]
+        inserts.unlink()
+
+
+def test_legacy_repair_propagates_nft_errors_when_table_exists(tmp_path, monkeypatch):
+    from bipinstall import search
+    rules = tmp_path / "doors.nft"
+    rules.write_text(_seat_agent().doors_nft(True).replace("fib daddr type local ", ""))
+    monkeypatch.setattr(search, "DOORS_RULES", rules)
+    monkeypatch.setattr(search, "SYSTEMD_DIR", tmp_path)
+
+    def run(cmd):
+        if "chain" in cmd:
+            raise subprocess.CalledProcessError(1, cmd)
+        return subprocess.CompletedProcess(cmd, 0, "table inet bipagents_doors\n")
+
+    with pytest.raises(subprocess.CalledProcessError):
+        search._repair_legacy_redirect(run)
 
 
 def test_nothing_goes_through_the_router_until_place_1_takes_the_header(tmp_path, monkeypatch):

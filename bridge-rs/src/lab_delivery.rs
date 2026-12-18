@@ -683,7 +683,21 @@ async fn commit(
         if let Some(hidden) = &work.source {
             if let Some((id, _)) = key.strip_prefix("routine:").filter(|_| !native_routine(&key, work.run.as_deref()))
                 .and_then(|k| k.split_once(':')) {
-                if key.ends_with(":ended") && key.starts_with(&format!("routine:{id}:{ROUTINE_RUN}")) {
+                if key.ends_with(":ended") && !data.notify {
+                    // A muted loop stop is a quiet, file-free line only. It never
+                    // grants permission to publish the run's ordinary report.
+                    let book = routines::existing(&pipe.config.get())?;
+                    let r = book.routines.iter().find(|r| r.id == id).context("deleted routine")?;
+                    ensure!(r.agent == *name && r.enabled && r.muted && !r.awaits_start
+                        && data.files.is_empty() && !data.as_written && !data.seen && work.run.is_none()
+                        && tx.query_row("SELECT source_session=? FROM lab_deliveries WHERE agent=? AND work_key=?",
+                            params![r.last_session,name,key], |row| row.get::<_, bool>(0))?, "quiet notice revoked");
+                    if key.starts_with(&format!("routine:{id}:{ROUTINE_RUN}")) {
+                        ensure!(book.attempts.get(id).is_some_and(|a| a.matches(r) && a.thread == *hidden
+                            && a.generation == work.generation && key == format!("routine:{id}:{}:ended", a.run)),
+                            "quiet attempt changed");
+                    }
+                } else if key.ends_with(":ended") && key.starts_with(&format!("routine:{id}:{ROUTINE_RUN}")) {
                     ensure!(alert_allowed(&pipe, &owner, &key)?, "routine notice revoked");
                 } else if let Some(routine) = crate::routines::get(&pipe.config.get(), id) {
                     ensure!(routine.agent == *name && !routine.muted, "routine no longer authorized");

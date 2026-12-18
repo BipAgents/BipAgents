@@ -22,12 +22,12 @@ TEXTS = CASES["texts"]
 LANGS = ("fr", "en", "de", "es")
 
 
-def smart_place(bridges, fakes, **proactive):
+def smart_place(bridges, fakes, clock_hour=None, **proactive):
     """Coach, set to « Intelligente », its passes' model the fake one (as `[notebook]` names it)."""
     def change(c):
         c.update(notebook={"base_url": fakes.model.url + "/v1", "key": "sk-nb", "model": "small-eu"},
                  proactive={"tick_seconds": 3600, **proactive})
-    bridge = place(bridges, fakes, change=change)
+    bridge = place(bridges, fakes, change=change, clock_hour=clock_hour)
     assert set_initiative(bridge, 'coach', "smart").json()["level"] == "smart"
     settle_token(bridge)
     return bridge
@@ -90,14 +90,15 @@ NOW_LINE = "<!--bip:now mardi 24 novembre 2026, 09:00, Europe/Paris (UTC+01:00)-
 
 def add(fakes, session, messages, minutes_ago=30.0, **extra):
     messages = [{**m, "content": f"{NOW_LINE}\n{m['content']}"} if m.get("role") == "user" else m for m in messages]
-    fakes.hermes.add_session(session, messages, last_active=time.time() - minutes_ago * 60, agent="coach", **extra)
+    clock = getattr(fakes.hermes, "idea_clock", None)
+    now = clock.now.timestamp() if clock else time.time()
+    fakes.hermes.add_session(session, messages, last_active=now - minutes_ago * 60, agent="coach", **extra)
 
 
-#: A page made of a search: it acts (a page), so a card; what only informs is told at once (test_offers_direct.py).
+#: A page needs the person's consent.
 IDEA = {"label": "Je te fais une page de 3 idées de cadeau pour Léa, autour de 40 € ?", "topic": "Cadeau Léa",
-        "prompt": "Cherche 3 idées de cadeau d'anniversaire pour Léa autour de 40 €, et fais-en une page avec un lien "
-                  "chacune. N'achète rien.",
-        "uses": [{"tool": "web_search"}, {"tool": "create_page"}], "conversation": "c1"}
+        "prompt": "Fais une page de 3 idées de cadeau d'anniversaire pour Léa autour de 40 €. N'achète rien.",
+        "uses": [{"tool": "create_page"}], "conversation": "c1"}
 
 
 def test_only_a_smart_agent_gets_the_free_form_and_a_basic_one_is_refused_it(bridges, fakes):
@@ -238,7 +239,7 @@ def test_two_no_thanks_in_a_family_quiet_it_and_the_line_reaches_the_tool(bridge
 
 
 def test_a_pass_is_due_only_with_something_new_and_places_one_idea_at_once(bridges, fakes):
-    bridge = smart_place(bridges, fakes, gap_hours=0)
+    bridge = smart_place(bridges, fakes, clock_hour=8, gap_hours=0)
     pushed = len(fakes.apns.payloads())
     assert look(bridge) == [], "the first look marks where reading starts"
     # a quiet day: two messages, nothing else
@@ -277,21 +278,21 @@ def test_a_pass_is_due_only_with_something_new_and_places_one_idea_at_once(bridg
     # its card waiting: no other pass (« une seule en attente »)
     add(fakes, "s1", first + talk(3, words="Nouveau message"))
     fakes.model.idea_lines = []
-    [run] = look(bridge)
-    assert run["reason"] == "caps" and len(passes(fakes)) == 1, run
+    assert look(bridge) == [] and len(passes(fakes)) == 1
     # answered: the next pass reads only what is new since the last one
     assert answer(bridge, card, "deny").status_code == 200
+    assert look(bridge) == []
+    bridge.clock.advance()
     [run] = look(bridge)
     assert run["reason"] == "nothing" and len(passes(fakes)) == 2, run
     sent = passes(fakes)[-1]["body"]["messages"][1]["content"]
     assert "Nouveau message" in sent and "anniversaire" not in sent and "Il fait beau" not in sent, sent
     # nothing new since: no other call
-    [run] = look(bridge)
-    assert run["reason"] == "nothing new" and len(passes(fakes)) == 2
+    assert look(bridge) == [] and len(passes(fakes)) == 2
 
 
 def test_never_a_pass_while_the_conversation_goes_on_and_never_more_than_the_day_allows(bridges, fakes):
-    bridge = smart_place(bridges, fakes)
+    bridge = smart_place(bridges, fakes, clock_hour=8)
     look(bridge)
     add(fakes, "s1", talk(4), minutes_ago=5)
     [run] = look(bridge)
@@ -300,15 +301,14 @@ def test_never_a_pass_while_the_conversation_goes_on_and_never_more_than_the_day
     [run] = look(bridge)
     assert run["reason"] == "nothing", run   # the model answered nothing: the most common answer
     add(fakes, "s1", talk(8), minutes_ago=30)
-    [run] = look(bridge)
-    assert run["reason"] == "too soon" and len(passes(fakes)) == 1, run
+    assert look(bridge) == [] and len(passes(fakes)) == 1
 
 
 def test_an_answer_cut_at_its_token_limit_keeps_its_finished_idea_and_never_a_broken_one(bridges, fakes):
     """glm-offers-truncation (07/12): a pass's answer cut at its `max_tokens` (`finish_reason: length`) — the idea it
     was writing is half a JSON object. Its finished idea is placed, the cut one never; a cut answer with no finished
     idea places nothing and says « cut » in its record."""
-    bridge = smart_place(bridges, fakes, gap_hours=0)
+    bridge = smart_place(bridges, fakes, clock_hour=8, gap_hours=0)
     look(bridge)
     add(fakes, "s1", talk(4, words="C'est l'anniversaire de Léa dimanche"))
     half = json.dumps(dict(IDEA, label="Je réserve un restaurant pour Léa ?"), ensure_ascii=False)[:70]
@@ -320,6 +320,7 @@ def test_an_answer_cut_at_its_token_limit_keeps_its_finished_idea_and_never_a_br
     assert passes(fakes)[-1]["body"]["max_tokens"] >= 800, "room for GLM's « low » thinking and two ideas"
     # nothing finished: nothing placed, the record says why
     assert answer(bridge, card, "deny").status_code == 200
+    bridge.clock.advance()
     add(fakes, "s1", talk(4, words="C'est l'anniversaire de Léa dimanche") + talk(3, words="Et samedi ?"))
     fakes.model.idea_lines = []
     [run] = look(bridge)
@@ -329,7 +330,7 @@ def test_an_answer_cut_at_its_token_limit_keeps_its_finished_idea_and_never_a_br
 
 
 def test_at_the_places_cap_passes_stop_silently_and_end_of_turn_offers_go_on(bridges, fakes):
-    bridge = smart_place(bridges, fakes, passes_cap=0.00001)
+    bridge = smart_place(bridges, fakes, clock_hour=8, passes_cap=0.00001)
     look(bridge)
     add(fakes, "s1", talk(4))
     pushed = len(fakes.apns.payloads())
@@ -342,7 +343,7 @@ def test_at_the_places_cap_passes_stop_silently_and_end_of_turn_offers_go_on(bri
 
 
 def test_a_pass_never_reads_health_rooms_or_mail_bodies_and_never_goes_to_a_model_outside(bridges, fakes):
-    bridge = smart_place(bridges, fakes)
+    bridge = smart_place(bridges, fakes, clock_hour=8)
     look(bridge)
     mail = [{"role": "user", "content": "Lis le mail de la mairie"},
             {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "mcp_bipagents_mail_read", "arguments": "{}"}}]},

@@ -1028,6 +1028,18 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
     crate::agent_shared_memory::guard_on_send(state.config(), agent).await;
     let tip = tip_of(state, &threads, agent, &thread, &words).await?;
     let tip = tip.as_str();
+    // The shortcut is optional. Ambiguous requests
+    // and failed writes still go to the agent without a success note.
+    use crate::plans::offers::daily;
+    let preference = daily::is_command(&words);
+    if author.is_none() && !thread.hidden && thread.kind != "routine"
+        && crate::agent_proactive::has_setting(&config, &agent.name)
+        && !crate::plans::sources::seen_by_others(&config, &agent.name, tip)
+    {
+        if let Some(saved) = daily::on_message(&config, &words) {
+            body.notes = Some([body.notes.take(), Some(saved)].into_iter().flatten().collect::<Vec<_>>().join("\n"));
+        }
+    }
     let message_id = receipt.as_ref().map(|r| format!("m_{}", r.uid));
     let answer = |state: &str, run: Option<&str>| {
         let mut ack = json!({"client_id": body.client_id, "thread": thread.id, "state": state, "run_id": run, "tip": tip});
@@ -1071,7 +1083,7 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
     // for an agent whose lines keep coming too late (instant_reply.rs `Adapt`). Its own slot (`#first`): words steered
     // into that turn a moment later still get their line
     let first_key = format!("{cap_key}#first");
-    let first_mode = (body.instant_first
+    let first_mode = (body.instant_first && !preference
         && running.is_none()
         && !waits
         && !body.after
@@ -1132,7 +1144,7 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
         }
         // words into the turn going on (Hermes takes them at its next step); answered at once by a short line
         // (instant_reply.rs), the turn told so with them, so it does not acknowledge them again
-        instant = instant || crate::instant_reply::reserve(&agent.name, &cap_key, crate::py::time_time());
+        instant = instant || !preference && crate::instant_reply::reserve(&agent.name, &cap_key, crate::py::time_time());
         let steer = if instant { crate::instant_reply::with_note(&said, Mode::Steered) } else { said.clone() };
         let steered = if let Some(receipt) = receipt.take() {
             receipt.keep(state, &thread, &body, tip, super::lab::dispatch::Input::Clarification(run)).await?;
@@ -1172,7 +1184,7 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
     };
     let notes = [waited, body.notes.clone()].into_iter().flatten().collect::<Vec<_>>().join("\n");
     // a message that waits behind a turn going on: answered at once too (« right after »), its turn told so
-    let instant = running.is_some()
+    let instant = running.is_some() && !preference
         && (instant || crate::instant_reply::reserve(&agent.name, &cap_key, crate::py::time_time()));
     let input = match instant {
         true => input_of(Some(&notes), &crate::instant_reply::with_note(&said, Mode::Queued), &body.attachments),
