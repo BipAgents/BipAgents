@@ -1033,7 +1033,7 @@ impl Threads {
         // Only JSON responses expose sizes. A redirect or a photo still needs
         // all the attachment merging, filtering and renumbering above.
         if projection != Projection::Attachment {
-            with_document_sizes(agent, &mut items).await;
+            with_document_sizes(self.config.get(), agent, &mut items).await;
         }
         Ok((items, previous, reusable.then_some(lang)))
     }
@@ -2403,7 +2403,26 @@ fn own_page<'a>(attachment: &'a Value, prefix: &str) -> Option<&'a str> {
     attachment.get("path").and_then(Value::as_str).filter(|p| p.starts_with(prefix))
 }
 
-fn document_paths(agent: &AgentConfig, items: &[Item]) -> Vec<(usize, usize, String)> {
+#[derive(Clone)]
+struct DocumentPath {
+    path: String,
+    upload: String,
+}
+
+impl DocumentPath {
+    // Follow /v1/media's precedence without creating a copy just to list the thread.
+    fn size(&self, config: &crate::config::Config, agent: &str) -> Option<u64> {
+        let size = |path: &std::path::Path| std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len());
+        if let Some(host) = crate::agent_tools::served_media(config, &self.path) {
+            return size(host.as_ref());
+        }
+        crate::sent_files::copy_path(config, agent, &self.path)
+            .and_then(|copy| size(&copy))
+            .or_else(|| size(self.upload.as_ref()))
+    }
+}
+
+fn document_paths(agent: &AgentConfig, items: &[Item]) -> Vec<(usize, usize, DocumentPath)> {
     let (Some(host), Some(seen)) = (
         agent.upload_dir_host.clone().filter(|h| !h.is_empty()),
         agent.upload_dir_container.clone().filter(|c| !c.is_empty()),
@@ -2411,7 +2430,7 @@ fn document_paths(agent: &AgentConfig, items: &[Item]) -> Vec<(usize, usize, Str
         return Vec::new();
     };
     let root = format!("{}/", seen.trim_end_matches('/'));
-    let mut wanted: Vec<(usize, usize, String)> = Vec::new();
+    let mut wanted = Vec::new();
     for (i, item) in items.iter().enumerate() {
         let Some(Value::Array(atts)) = item.body.get("attachments") else { continue };
         for (n, a) in atts.iter().enumerate() {
@@ -2420,21 +2439,23 @@ fn document_paths(agent: &AgentConfig, items: &[Item]) -> Vec<(usize, usize, Str
             if rest.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
                 continue;
             }
-            wanted.push((i, n, format!("{}/{rest}", host.trim_end_matches('/'))));
+            let upload = format!("{}/{rest}", host.trim_end_matches('/'));
+            wanted.push((i, n, DocumentPath { path: path.to_owned(), upload }));
         }
     }
     wanted
 }
 
-async fn with_document_sizes(agent: &AgentConfig, items: &mut [Item]) {
+async fn with_document_sizes(config: Arc<crate::config::Config>, agent: &AgentConfig, items: &mut [Item]) {
     let wanted = document_paths(agent, items);
     if wanted.is_empty() {
         return;
     }
+    let name = agent.name.clone();
     let sizes = tokio::task::spawn_blocking(move || {
         wanted
             .into_iter()
-            .filter_map(|(i, n, p)| std::fs::metadata(&p).ok().filter(|m| m.is_file()).map(|m| (i, n, m.len())))
+            .filter_map(|(i, n, p)| p.size(&config, &name).map(|size| (i, n, size)))
             .collect::<Vec<_>>()
     })
     .await
