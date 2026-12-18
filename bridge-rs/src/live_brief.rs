@@ -935,6 +935,18 @@ fn hermes_error(exc: HermesError) -> HttpError {
     }
 }
 
+/// A broken thread registry must not prevent a voice session from starting.
+/// Never guess another conversation when the main one cannot be resolved.
+async fn native_live_session(state: &AppState, agent: &AgentConfig) -> Option<String> {
+    match crate::threads::threads_of(state).live_main_session(agent).await {
+        Ok(session) => Some(session),
+        Err(err) => {
+            tracing::warn!(agent = %agent.name, error = %err, "Live conversation unavailable");
+            None
+        }
+    }
+}
+
 async fn live_brief(State(state): State<AppState>, q: QueryMap) -> ApiResult<Response> {
     let agent = web::query_required(&q, "agent")?;
     let session = web::query_str(&q, "session", false, None)?;
@@ -947,9 +959,7 @@ async fn live_brief(State(state): State<AppState>, q: QueryMap) -> ApiResult<Res
     let chosen = match session.filter(|s| !s.is_empty()) {
         Some(s) => Some(s),
         // Older phones need the destination here to send a hang-up at all.
-        None if state.hermes.is_rust_agent(&config) => {
-            Some(crate::threads::threads_of(&state).live_main_session(&config).await?)
-        }
+        None if state.hermes.is_rust_agent(&config) => native_live_session(&state, &config).await,
         None => state.briefs.latest(&config).await.map_err(hermes_error)?,
     };
     let Some(chosen) = chosen else {
@@ -1028,9 +1038,12 @@ async fn live_call_start(State(state): State<AppState>, Json(body): Json<CallSta
     // The brief is optional on the phone (it may have timed out). Resolve the same
     // destination before opening the call, so the first tool invocation can be saved.
     let mut session = body.session.filter(|s| !s.trim().is_empty());
-    let resolved = session.is_none() && state.hermes.is_rust_agent(&agent);
-    if resolved {
-        session = Some(crate::threads::threads_of(&state).live_main_session(&agent).await?);
+    let mut reply = json!({"ok": true});
+    if session.is_none() && state.hermes.is_rust_agent(&agent) {
+        session = native_live_session(&state, &agent).await;
+        if let Some(id) = &session {
+            reply["session"] = json!(id);
+        }
     }
     let live_session = create_call_session(&state, &agent).await.map_err(hermes_error)?;
     if let Some(prelude) = body.prelude.filter(|p| !p.trim().is_empty()) {
@@ -1042,10 +1055,7 @@ async fn live_call_start(State(state): State<AppState>, Json(body): Json<CallSta
             }
         });
     }
-    let mut reply = json!({"ok": true, "live_session": live_session});
-    if resolved {
-        reply["session"] = json!(session);
-    }
+    reply["live_session"] = json!(live_session);
     if let Some(session) = session {
         let calls = crate::live_calls::LiveCalls::of(&state.briefs);
         let call = crate::live_calls::OpenCall {
@@ -1187,8 +1197,7 @@ fn last_call(state: &Dict) -> Option<f64> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn native_call_without_a_brief_continues_the_same_main_conversation() {
+    fn native_state() -> (tempfile::TempDir, AppState, AgentConfig) {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = crate::config::Config::with_key("test");
         cfg.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
@@ -1197,6 +1206,33 @@ mod tests {
         let agent = AgentConfig { name: "daily".into(), ..Default::default() };
         cfg.agents.insert(agent.name.clone(), agent.clone());
         let state = AppState(std::sync::Arc::new(crate::app::Services::new(cfg).unwrap()));
+        (dir, state, agent)
+    }
+
+    #[tokio::test]
+    async fn native_call_can_start_when_the_thread_registry_is_unreadable() {
+        let (_dir, state, agent) = native_state();
+        // Only the conversation registry is unavailable. The voice session store still works.
+        state.store.run("ALTER TABLE threads RENAME TO unavailable_threads", vec![]).await.unwrap();
+        let start = live_call_start(State(state.clone()), Json(CallStarted {
+            agent: agent.name.clone(), session: None, prelude: None,
+        })).await.unwrap();
+        let bytes = axum::body::to_bytes(start.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(body["live_session"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(body.get("session").is_none());
+        assert!(crate::live_calls::LiveCalls::of(&state.briefs).open_calls().is_empty());
+
+        let brief = live_brief(State(state), QueryMap::parse(Some("agent=daily"))).await.unwrap();
+        let bytes = axum::body::to_bytes(brief.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["session"], Value::Null);
+        assert!(body["text"].as_str().unwrap().contains("<!--bip:now "));
+    }
+
+    #[tokio::test]
+    async fn native_call_without_a_brief_continues_the_same_main_conversation() {
+        let (_dir, state, agent) = native_state();
         let start = || live_call_start(State(state.clone()), Json(CallStarted {
             agent: agent.name.clone(), session: None, prelude: None,
         }));
