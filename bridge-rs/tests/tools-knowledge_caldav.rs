@@ -393,7 +393,7 @@ LOCATION:5 place Exemple\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!((found[0].title.as_str(), found[0].source.as_str()), ("Coiffeur", "caldav"));
     assert!(found[0].id.starts_with("mail:m1:") && found[0].id.ends_with("c1.ics"), "{}", found[0].id);
-    let event = EventRef { source: "caldav".into(), id: found[0].id.clone(), start: found[0].start,
+    let event = EventRef { device: String::new(), source: "caldav".into(), id: found[0].id.clone(), start: found[0].start,
                            calendar: found[0].calendar.clone() };
     assert_eq!(sources::remote_news(&config, "coach", &event, paris).await, EventNews::Same);
     dav.lock().unwrap().events.insert(href.into(), ics(stamp(6, 10), stamp(6, 11)));
