@@ -5437,7 +5437,11 @@ impl ReplyPlace {
     }
 
     async fn turn(&self) -> (String, Value) {
-        let id = self.runtime.start_run(&self.agent, json!("Mon rapport"), "api_uid", None, None, None).unwrap();
+        self.turn_with_options(None).await
+    }
+
+    async fn turn_with_options(&self, options: Option<Value>) -> (String, Value) {
+        let id = self.runtime.start_run(&self.agent, json!("Mon rapport"), "api_uid", None, options, None).unwrap();
         let mut events = self.runtime.run_events(&id).unwrap();
         let end = tokio::time::timeout(Duration::from_secs(10), async {
             while let Some(Ok(ev)) = events.next().await {
@@ -7406,4 +7410,63 @@ async fn malformed_batch_gets_one_retry_instruction_and_no_partial_write() {
     assert_eq!(answers.len(), 1);
     assert_eq!(answers[0]["content"], super::MISSING_TOOL_NAME);
     assert!(!dir.join("workspace/should-not-exist.txt").exists());
+}
+
+#[tokio::test]
+async fn only_a_task_stops_on_three_consecutive_refusals_of_the_same_call() {
+    let a = ("web_search", r#"{"query":"Lille","limit":2}"#);
+    let same = ("web_search", r#"{ "limit":2, "query":"Lille" }"#);
+    let b = ("web_search", r#"{"query":"Paris","limit":2}"#);
+    let bad = ("tool_call", r#"{"calls":[{"arguments":{}}]}"#);
+    let missing = ("web_extract", "{}");
+    let ok = ("skills_list", "{}");
+    for (task, calls, stopped) in [
+        (true, vec![a, same, a], true),
+        (true, vec![a, same, b, a, a], false),
+        (true, vec![a, a, ok, a, a], false),
+        (false, vec![a, same, a], false),
+        (true, vec![bad; 3], true),
+        (true, vec![missing; 3], true),
+        (true, vec![ok; 3], false),
+    ] {
+        let mut replies: Vec<_> = calls.iter().enumerate().map(|(i, (name, args))| {
+            json!({"choices":[{"delta":{"tool_calls":[{
+                "index":0,"type":"function","id":format!("call_{i}"),"function":{"name":name,"arguments":args}
+            }]},"finish_reason":"tool_calls"}]})
+        }).collect();
+        replies.push(json!({"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}));
+        let script = RoutineScript { requests: Default::default(), replies: Arc::new(replies), file_runtime: Default::default() };
+        let place = ReplyPlace::scripted(None, None, Some(script.clone())).await;
+        place.db.update_session("api_uid", json!({"title":"Test"}).as_object().unwrap()).unwrap();
+        let options = json!({"bip_task":task,"closed_tools":["web_search"]});
+        let (id, end) = place.turn_with_options(Some(options)).await;
+        let status = place.runtime.get_run(&id).unwrap();
+        assert_eq!(end["status"], "completed", "{calls:?}");
+        assert_eq!(script.requests.lock().unwrap().len(), calls.len() + usize::from(!stopped), "{task} {calls:?}");
+        assert_eq!(end["usage"], status["usage"]);
+        assert_eq!(end["usage"]["bip_task_refusals"].as_bool(), stopped.then_some(true));
+        assert_eq!(end["output"], if stopped { "" } else { "OK" });
+    }
+}
+
+#[tokio::test]
+async fn a_task_refusal_stops_before_the_next_write_in_the_same_batch() {
+    let calls: Vec<_> = (0..4).map(|i| {
+        let (name, args) = if i < 3 {
+            ("unavailable", json!({}))
+        } else {
+            ("memory", json!({"action":"add", "content":"Should not be saved"}))
+        };
+        json!({"index":i,"type":"function","id":format!("c{i}"),"function":{"name":name,"arguments":args.to_string()}})
+    }).collect();
+    let reply = json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
+    let place = ReplyPlace::with_model(None, Some(reply)).await;
+    place.db.update_session("api_uid", json!({"title":"Test"}).as_object().unwrap()).unwrap();
+    let (_, end) = place.turn_with_options(Some(json!({"bip_task":true}))).await;
+    assert_eq!(end["usage"]["bip_task_refusals"], true);
+    let rows = place.db.load_active_messages("api_uid").unwrap();
+    let tools: Vec<_> = rows.iter().filter(|m| m.role == "tool").collect();
+    assert_eq!(tools.len(), 4);
+    assert_eq!(tools[3].tool_call_id.as_deref(), Some("c3"));
+    assert_eq!(tools[3].content.as_deref(), Some("Tool cancelled."));
 }

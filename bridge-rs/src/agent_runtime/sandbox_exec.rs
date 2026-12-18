@@ -27,6 +27,8 @@ use super::profile::LoadedProfile;
 const MEMORY_STOPPED_NOTE: &str = "\n[System: Only that command was stopped because the place ran out of memory. \
     Do not retry the same heavy command; tell the user briefly and propose a lighter approach.]";
 
+pub(super) const COMMAND_DENIED: &str = "La personne a refusé cette commande.";
+
 pub type ApprovalCallback =
     Box<dyn FnOnce(String, String) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send>;
 
@@ -1000,7 +1002,7 @@ pub(super) async fn exec_local_or_sandboxed(
             None => false,
         };
         if !approved {
-            return Err("La personne a refusé cette commande.".into());
+            return Err(COMMAND_DENIED.into());
         }
     }
     if let Some((op, paths)) = cleanup {

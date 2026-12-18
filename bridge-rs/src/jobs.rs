@@ -1610,8 +1610,8 @@ impl Jobs {
             // task that has its own (patch 0024), which browses with its `stealth` tools
             options["closed_tools"] = json!(["browser_*"]);
         }
-        // A task turn for both engines: Hermes patch 0038 stops pre-dispatch refusals before another model call; the
-        // Rust engine allows its smaller model and the task's reasoning.
+        // Both engines stop on the third identical refusal before another model call (patch 0038).
+        // Rust also uses the task's model and reasoning.
         options["bip_task"] = json!(true);
         if crate::agent_runtime::is_enabled(Some(&config), &agent.name) {
             let auto = crate::agents_admin::auto_thinking(&config, &agent);
@@ -2892,7 +2892,7 @@ fn first_unfinished_step(job: &Dict) -> Option<&str> {
 }
 
 /// Only the agent's saved words or explicit findings. A plan with just step names is not a summary.
-/// Hermes' third identical refusal keeps its existing task-and-step message (patch 0038).
+/// Both engines use the task-and-step message on the third identical refusal (patch 0038).
 fn brake_report(job: &Dict) -> Option<&str> {
     if job.contains_key("refusal_loop") {
         return None;
