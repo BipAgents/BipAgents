@@ -1140,7 +1140,12 @@ async fn submission_keys_stop_when_configured_devtools_cannot_check_focus() {
     let (proxy, out) = guarded(tmp).await;
     for (id, key) in [(1, "Enter"), (2, " ")] {
         proxy.handle(tool(id, "press_key", json!({"instance_id": "i", "selector": "#message", "key": key}))).await;
-        assert_eq!(text_of(&last(&out)), "Key not sent: the focused control could not be checked.");
+        let answer = last(&out);
+        assert_eq!(answer["id"], id);
+        assert_eq!(
+            text_of(&answer),
+            "Key interrupted: the page, focus or form changed. Do not retry automatically. Read the page again with get_page_content."
+        );
     }
     assert!(!calls(tmp).iter().any(|c| c["name"] == "press_key"));
     proxy.stop_child().await;

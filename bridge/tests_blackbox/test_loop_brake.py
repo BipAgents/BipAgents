@@ -585,13 +585,17 @@ def test_a_task_the_brake_stops_is_over_and_what_it_found_told(bridges, fakes):
     """13/11, the cards lab: whatever the brake cuts, its person gets a plain line, never silence. A background task it
     stops is over « loop » (1.2: never paused for anyone, nobody sees it to go on), and the agent says in one line what
     it found, in the conversation the task reports to (its main one here)."""
-    from test_jobs import TASK, view, with_device
+    from test_jobs import TASK, french_place, view, with_device
+    from test_tasks_one_conversation import agent_texts
     fakes.hermes.v0225 = True
     fakes.hermes.add_session("api_main", [{"role": "user", "content": "Bonjour"}, {"role": "assistant", "content": "Salut"}],
                              title="Bot Chat", last_active=10, started_at=1)
     bridge = with_device(bridges)
+    french_place(bridge)
     fakes.hermes.rounds = 10**6   # the task goes on until the brake stops it
-    fakes.hermes.runs["r1"] = ([sse("tool.started", run_id="r1", tool="mcp_bipagents_notebook_search", preview=f"école {i}")
+    todos = [{"id": "1", "content": "Comparer les horaires ⇒ Deux écoles ouvrent à 8 h.", "status": "completed"}]
+    fakes.hermes.runs["r1"] = ([sse("todo.updated", run_id="r1", todos=todos, revision=1)]
+                               + [sse("tool.started", run_id="r1", tool="mcp_bipagents_notebook_search", preview=f"école {i}")
                                 for i in range(60)]
                                + [sse("run.completed", run_id="r1", output="Je cherche encore.")])
     made = call(bridge, "start_task", TASK)
@@ -601,11 +605,12 @@ def test_a_task_the_brake_stops_is_over_and_what_it_found_told(bridges, fakes):
     assert wait_until(lambda: fakes.hermes.seen("/v1/runs/r1/stop", "POST"), timeout=30)
     assert wait_until(lambda: view(bridge, job["id"])["state"] == "done", timeout=45)
     assert view(bridge, job["id"])["reason"] == "loop"
-    # the agent's one line in its main conversation: told what the task found, that it went round in circles
-    assert wait_until(lambda: [s for s in fakes.hermes.started.values() if "<!--bip:task-limit" in str(s.get("input"))],
-                      timeout=30), list(fakes.hermes.started)
-    [note] = [s for s in fakes.hermes.started.values() if "<!--bip:task-limit" in str(s.get("input"))]
-    assert "« Écoles du quartier » stopped before its end: it went round in circles" in note["input"], note["input"]
+    # The bridge reports the saved finding in the main conversation without another model turn.
+    assert wait_until(lambda: view(bridge, job["id"]).get("handed_back"), timeout=30)
+    assert view(bridge, job["id"])["handed_back"]["by_agent"] is False
+    assert list(fakes.hermes.started) == ["r1"]
+    [line] = [text for text in agent_texts(bridge) if TASK["title"] in (text or "")]
+    assert "Résultats partiels" in line and "Deux écoles ouvrent à 8 h." in line, line
 
 
 INTERRUPTED = "Operation interrupted: waiting for model response (0.0s elapsed)."

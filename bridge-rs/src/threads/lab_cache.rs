@@ -14,7 +14,7 @@ pub(super) struct View {
     config: Weak<crate::config::Config>,
     stamp: Stamp,
     pub language: String,
-    documents: Vec<(String, u64)>,
+    documents: Vec<(super::DocumentPath, u64)>,
     at: i64,
     pub segments: Vec<Segment>,
     pub items: Vec<Item>,
@@ -131,9 +131,7 @@ impl View {
         let external = tokio::task::spawn_blocking(move || {
             crate::handback::language_of(&config, &owner) == language
                 && crate::jobs::launched_all(&config, &owner.name, &sessions, true).is_empty()
-                && files.iter().all(|(path, size)| {
-                    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == *size)
-                })
+                && files.iter().all(|(path, size)| path.size(&config, &owner.name) == Some(*size))
         });
         // An owner-only follow-up can appear without advancing either SQLite clock.
         let local = Some((self.thread.kind == "main", self.language.clone()));

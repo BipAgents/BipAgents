@@ -141,6 +141,11 @@ def test_a_phone_with_its_own_device_key_carries_the_site(bridges):
     with pytest.raises(InvalidStatus) as refused:
         open_ws(bridge.ws_url("/v1/exit/tunnel"), {"Authorization": f"Bearer {device_key}"})
     assert refused.value.response.status_code == 401
+    # A retired device is refused without counting a wrong key. Only an unknown key sets phone_refused.
+    assert not bridge.logged("phone exit: tunnel refused (credentials)")
+    with pytest.raises(InvalidStatus) as unknown:
+        open_ws(bridge.ws_url("/v1/exit/tunnel"), {"Authorization": "Bearer nope"})
+    assert unknown.value.response.status_code == 401
     assert bridge.logged("phone exit: tunnel refused (credentials)")
     # a session no phone carried right after a phone was refused: `phone_refused` (it tried), told in its own words —
     # never `not_started` (no phone came) nor « paused » (the agent blamed the person's Wi-Fi, 04/12)
