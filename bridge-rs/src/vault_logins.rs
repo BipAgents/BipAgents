@@ -913,7 +913,6 @@ pub async fn call(
             let what = if name == CREATE { "create an account" } else { "log in" };
             let user = arg(arguments, "username");
             let ask = crate::jobs::Ask {
-                kind: crate::jobs::AskKind::Login,
                 what: if user.is_empty() { what.to_string() } else { format!("{what} as {user}") },
                 site: arg(arguments, "site"),
                 why: arg(arguments, "reason"),
