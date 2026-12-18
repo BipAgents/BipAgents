@@ -62,11 +62,11 @@ class MockOpenAI:
                     return
                 if body.get("stream"):
                     chunks = []
+                    for part in spec.get("parts", []):
+                        chunks.append({"choices": [{"index": 0, "delta": {"content": part}}]})
                     if spec.get("tool_calls"):
                         chunks.append({"choices": [{"index": 0, "delta": {"tool_calls": spec["tool_calls"]}, "finish_reason": "tool_calls"}]})
                     elif "parts" in spec:
-                        for part in spec["parts"]:
-                            chunks.append({"choices": [{"index": 0, "delta": {"content": part}}]})
                         chunks.append({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
                     else:
                         chunks.append({"choices": [{"index": 0, "delta": {"content": spec.get("content", "OK")}, "finish_reason": "stop"}]})
@@ -75,6 +75,11 @@ class MockOpenAI:
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.end_headers()
+                    if "after_first_chunk" in spec:
+                        first, sse_body = sse_body.split("\n\n", 1)
+                        self.wfile.write((first + "\n\n").encode())
+                        self.wfile.flush()
+                        spec["after_first_chunk"]()
                     self.wfile.write(sse_body.encode())
                 else:
                     msg: dict[str, Any] = {"role": "assistant", "content": spec.get("content", "OK")}
