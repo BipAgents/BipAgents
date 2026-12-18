@@ -2354,7 +2354,9 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
                         .as_ref()
                         .and_then(|h| h.run_progress(&agent.name, &ran.run_id))
                         .is_some_and(|p| p.braked);
-                    let why = if braked {
+                    let why = if ran.error == "offline_stopped" {
+                        Ended::Offline
+                    } else if braked {
                         Ended::Looping
                     } else if ran.status == "timeout" {
                         Ended::TooLong
@@ -2707,6 +2709,7 @@ pub fn repair_failed(config: &Config, id: &str) -> Option<String> {
 fn reason_of(why: Ended) -> &'static str {
     match why {
         Ended::Looping => "looping",
+        Ended::Offline => "offline",
         Ended::TooLong => "too_long",
         Ended::Failed => "failed",
         Ended::NotStarted => "not_started",
@@ -2789,6 +2792,7 @@ async fn tell_missed_retry(state: &AppState, r: &Routine) {
     let Some(agent) = config.agent(Some(&r.agent)).cloned() else { return };
     let why = match r.frame.reason.as_str() {
         "looping" => Ended::Looping,
+        "offline" => Ended::Offline,
         "too_long" => Ended::TooLong,
         "not_started" => Ended::NotStarted,
         _ => Ended::Failed,
@@ -2863,6 +2867,8 @@ async fn say(state: &AppState, pipeline: &Pipeline, agent: &AgentConfig, r: &Rou
 pub enum Ended {
     /// The brake stopped it (loop_brake.rs).
     Looping,
+    /// The network stayed unreachable.
+    Offline,
     /// Past its `TURN_MAX_SECONDS`.
     TooLong,
     /// Failed, cancelled, interrupted: anything else.
@@ -2904,6 +2910,7 @@ pub fn ended_notice(name: &str, why: Ended, next: Option<(f64, f64)>, zone: Tz, 
     let lang = crate::souls::agent_language(Some(lang));
     let lang = lang.as_str();
     let what = match (lang, why) {
+        (_, Ended::Offline) => crate::loop_brake::notice_head(&crate::loop_brake::Over::Offline(String::new()), lang),
         ("fr", Ended::Looping) => format!("La routine « {name} » n'a pas pu finir : elle tournait en rond."),
         ("fr", Ended::TooLong) => format!("La routine « {name} » n'a pas pu finir : elle prenait trop de temps."),
         ("fr", Ended::Failed) => format!("La routine « {name} » n'a pas pu finir : un problème l'a arrêtée."),

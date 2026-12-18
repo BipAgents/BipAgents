@@ -7702,6 +7702,60 @@ async fn native_brake_watch_delivers_the_change_once() {
     state.stop().await;
 }
 
+#[tokio::test]
+async fn offline_routine_retries_once_then_reports_the_network_failure() {
+    use crate::{
+        app::{AppState, Services},
+        routines::{self, Maker, Via},
+    };
+    let (place, script) = brake_place(vec![brake_call("mcp__bipagents__notebook_read", "{}"); 4]).await;
+    place.config.update(|cfg| {
+        cfg.brake.task.offline_failures = 2;
+        cfg.brake.task.offline_seconds = 0.0;
+        cfg.brake.warn = false;
+    });
+    let (_, store, _threads) = place.delivery().await;
+    let cfg = place.config.get();
+    let state = AppState(Arc::new(Services::new((*cfg).clone()).unwrap()));
+    state.hermes.attach_mcp_router(Router::new().route(
+        "/v1/agent-tools/mcp",
+        post(|axum::Json(msg): axum::Json<Value>| async move {
+            let result = match msg["method"].as_str() {
+                Some("tools/list") => json!({"tools":[{"name":"notebook_read"}]}),
+                Some("tools/call") => json!({"isError":true,"content":[{"type":"text","text":"Error: HTTP 503"}]}),
+                _ => json!({"capabilities":{}}),
+            };
+            axum::Json(json!({"jsonrpc":"2.0","id":msg["id"],"result":result}))
+        }),
+    ));
+    let r =
+        routines::create(&cfg, "bip", "Train", "every 2h", "Vérifie", Some("api_uid"), Maker::Person { muted: false })
+            .unwrap();
+    routines::update(&cfg, &r.id, |x| {
+        x.next_run = Some(crate::py::time_time() - 3.0);
+        Ok(())
+    })
+    .unwrap();
+    routines::fire_via(&state, &r.id, Via::Schedule).await;
+    let after = routines::get(&cfg, &r.id).unwrap();
+    assert_eq!(after.frame.reason, "offline", "{}", after.last_status);
+    assert!((after.frame.retry_at.unwrap() - after.frame.failing_since - 900.0).abs() < 0.001);
+    assert!(store.run("SELECT text FROM outbox", vec![]).await.unwrap().is_empty());
+
+    routines::update(&cfg, &r.id, |x| {
+        x.frame.retry_at = Some(crate::py::time_time() - 3.0);
+        Ok(())
+    })
+    .unwrap();
+    routines::fire_via(&state, &r.id, Via::Retry).await;
+    assert_eq!(script.requests.lock().unwrap().len(), 4);
+    assert!(routines::get(&cfg, &r.id).unwrap().frame.retry_at.is_none());
+    let rows = store.run("SELECT text FROM outbox", vec![]).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0]["text"].as_str().unwrap().starts_with("Je n'arrive pas à joindre Internet"));
+    state.stop().await;
+}
+
 async fn run_looping_clock() {
     use crate::{app::{AppState, Services}, routines::{self, Maker, Via}};
     for muted in [false, true] {

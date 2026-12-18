@@ -904,23 +904,28 @@ impl Pipeline {
         let split = self.split(agent, run_id, session, end.usage.as_ref(), before_split).await;
         tracing::info!(target: "bipbridge::background_turn", agent = %agent.name, run_id = %run_id, status = %status,
             tokens = tokens, "background turn ended");
-        let stopped = self.hub.as_ref().and_then(|h| h.brake_said(&agent.name, run_id));
-        Ran {
-            run_id: run_id.to_string(),
-            session: session.to_string(),
-            status,
-            text,
-            tokens,
-            split,
-            stopped,
-            error: end.error,
-        }
+        let notice = self.hub.as_ref().and_then(|h| h.brake_notice(&agent.name, run_id));
+        let (stopped, error) = match notice {
+            Some((text, true)) if end.error.is_empty() || end.error == "loop_stopped" => {
+                (Some(text), "offline_stopped".into())
+            }
+            Some((text, _)) => (Some(text), end.error),
+            None if end.error == "offline_stopped" => {
+                let lang = crate::handback::language_of(&self.config.get(), agent);
+                let offline = crate::loop_brake::Over::Offline(String::new());
+                (Some(crate::loop_brake::notice_text(&offline, &lang)), end.error)
+            }
+            None => (None, end.error),
+        };
+        Ran { run_id: run_id.to_string(), session: session.to_string(), status, text, tokens, split, stopped, error }
     }
 
     /// The native brake may finish before the hub has read its last event.
     /// Use the producer's title and a localized tool label, never model arguments.
     pub(crate) fn loop_notice(&self, agent: &AgentConfig, ran: &Ran, title: &str) -> Option<String> {
-        if !self.hermes.is_rust_agent(agent) || ran.answered()
+        if !self.hermes.is_rust_agent(agent)
+            || ran.answered()
+            || ran.error == "offline_stopped"
             || (ran.error != "loop_stopped" && ran.stopped.is_none())
         {
             return None;

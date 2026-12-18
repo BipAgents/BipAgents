@@ -839,6 +839,7 @@ pub struct SubscriptionState {
     pub braked: bool,
     /// The brake's line when it stopped the run (`stop_looping`).
     pub brake_said: Option<String>,
+    pub brake_offline: bool,
     /// The brake stopped this conversation turn and a rescue turn is to follow at its end (`loop_rescue`): why, and
     /// the agent's language.
     pub loop_rescue: Option<(crate::loop_brake::Over, String)>,
@@ -967,6 +968,7 @@ impl Default for SubscriptionState {
             turn: crate::loop_brake::TurnCount::default(),
             braked: false,
             brake_said: None,
+            brake_offline: false,
             loop_rescue: None,
             rescue_told: false,
             rescue_of: None,
@@ -1350,10 +1352,14 @@ impl RunHub {
     /// The brake's line (in the agent's language) when it stopped the run, for a turn whose person gets no other word
     /// (background_turn.rs `Ran::stopped`, jobs.rs).
     pub fn brake_said(&self, agent: &str, run_id: &str) -> Option<String> {
-        let inner = lock(&self.inner);
-        let sub = inner.subs.get(&(agent.to_string(), run_id.to_string()))?;
+        self.brake_notice(agent, run_id).map(|(text, _)| text)
+    }
+
+    /// Read the line and its network cause together, before the subscription expires.
+    pub(crate) fn brake_notice(&self, agent: &str, run_id: &str) -> Option<(String, bool)> {
+        let sub = self.subscription(agent, run_id)?;
         let st = lock(&sub.state);
-        st.braked.then(|| st.brake_said.clone()).flatten()
+        Some((st.brake_said.clone()?, st.brake_offline))
     }
 
     /// A room's turn (rooms.rs) or a background task's run (jobs.rs) may take `limit` tokens: stopped by the hub before
@@ -2920,6 +2926,7 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         let text = data.get("text").and_then(Value::as_str).unwrap_or("").to_string();
         // the whole line (with what to do next), for a background turn whose person gets no other word
         st.brake_said = Some(crate::loop_brake::notice_text(&over, &lang));
+        st.brake_offline = matches!(over, crate::loop_brake::Over::Offline(_));
         tracing::warn!(agent = %sub.agent.name, run_id = %sub.run_id, tool_calls = st.turn.total,
             background = st.background, rescue = rescue, rescue_turn = rescuing,
             reason = %crate::loop_brake::reason(&over), "going round in circles: run stopped");

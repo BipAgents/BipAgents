@@ -240,10 +240,21 @@ struct RunHandle {
     prompt_lock: tokio::sync::Mutex<()>,
 }
 
+struct NativeStop {
+    tool: String,
+    offline: bool,
+}
+
+impl NativeStop {
+    fn looping(tc: &llm::ToolCall) -> Self {
+        Self { tool: effective_tool_name(&tc.name, &tc.arguments), offline: false }
+    }
+}
+
 enum ToolExtra {
     // Independent of is_error: the bridge sends refusals as plain MCP answers.
     Refused,
-    ChildStopped(String),
+    ChildStopped(NativeStop),
     Todos(Value),
     Screenshot(String),
 }
@@ -2367,7 +2378,7 @@ impl RustAgentRuntime {
                     }
                     if let Some(limits) = limits {
                         if note_native_call(&mut turn, &start_d, limits, long) {
-                            stopped = Some(effective_tool_name(&tc.name, &tc.arguments));
+                            stopped = Some(NativeStop::looping(tc));
                             break;
                         }
                     }
@@ -2419,8 +2430,8 @@ impl RustAgentRuntime {
                     step_failed |= is_err;
                     let refused = matches!(extra, Some(ToolExtra::Refused));
                     let todos = match extra {
-                        Some(ToolExtra::ChildStopped(tool)) => {
-                            stopped.get_or_insert(tool);
+                        Some(ToolExtra::ChildStopped(stop)) => {
+                            stopped.get_or_insert(stop);
                             None
                         }
                         Some(ToolExtra::Screenshot(url)) => {
@@ -2434,11 +2445,11 @@ impl RustAgentRuntime {
                         None => finish_tool(&handle, &toolset, tc, &output, is_err, todos, fresh.as_deref().unwrap_or_default()),
                     };
                     if let Some(signature) = signatures.next().filter(|_| stopped.is_none()) {
-                        if loop_brake::third_task_refusal(&mut task_refusals, signature.filter(|_| refused))
-                            || limits.is_some_and(|l| completed_native_call(&mut turn, tc, &event, &l, long))
-                        {
-                            stopped = Some(effective_tool_name(&tc.name, &tc.arguments));
-                        }
+                        stopped = if loop_brake::third_task_refusal(&mut task_refusals, signature.filter(|_| refused)) {
+                            Some(NativeStop::looping(tc))
+                        } else {
+                            limits.and_then(|l| completed_native_call(&mut turn, tc, &event, &l, long))
+                        };
                     }
                     let _ = db.append_message(
                         &session_id,
@@ -2459,7 +2470,7 @@ impl RustAgentRuntime {
                         "content": clean_output,
                     }));
                 }
-                if let Some(tool) = stopped {
+                if let Some(NativeStop { tool, offline }) = stopped {
                     // The assistant row already names the whole batch. Pair every skipped
                     // call with a result without dispatching any later writes.
                     for tc in batches.flat_map(|(calls, _)| calls) {
@@ -2471,10 +2482,10 @@ impl RustAgentRuntime {
                     if handle.cancelled.load(Ordering::SeqCst) {
                         handle.terminal_locked(&mut st, "cancelled", final_output, None);
                     } else if automation.is_some() {
-                        // Only the producer knows where to deliver this line. Never certify a
-                        // routine reply, reserve its files or invite an automatic retry.
+                        // The producer decides whether to retry and where to deliver the notice.
                         st.loop_tool = Some(tool);
-                        handle.terminal_locked(&mut st, "cancelled", String::new(), Some("loop_stopped".into()));
+                        let reason = if offline { "offline_stopped" } else { "loop_stopped" };
+                        handle.terminal_locked(&mut st, "cancelled", String::new(), Some(reason.into()));
                     } else if task {
                         st.task_refusals = true;
                         handle.terminal_locked(&mut st, "completed", String::new(), None);
@@ -2841,7 +2852,7 @@ impl RustAgentRuntime {
 
                     let (summary, extra) = match summary {
                         Ok(words) => (words, None),
-                        Err(tool) => ("Sub-agent stopped.".into(), Some(ToolExtra::ChildStopped(tool))),
+                        Err(stop) => ("Sub-agent stopped.".into(), Some(ToolExtra::ChildStopped(stop))),
                     };
                     let mut cd = Map::new();
                     cd.insert("subagent_id".into(), json!(sub_id));
@@ -2957,7 +2968,7 @@ impl RustAgentRuntime {
         goal: &str,
         context: &str,
         max_steps: usize,
-    ) -> Result<String, String> {
+    ) -> Result<String, NativeStop> {
         // Exclude `delegate_task` & `clarify` from child tools so sub-agents cannot recurse or block indefinitely.
         let child_schemas: Vec<Value> = parent_toolset
             .direct_schemas
@@ -3061,7 +3072,7 @@ impl RustAgentRuntime {
                 for tc in batch {
                     let start = tool_start_data(tc, &key, &[]);
                     if settings.enabled && note_native_call(&mut turn, &start, limits, true) {
-                        return Err(effective_tool_name(&tc.name, &tc.arguments));
+                        return Err(NativeStop::looping(tc));
                     }
                     signatures.push(loop_brake::event_signature(&start));
                 }
@@ -3080,10 +3091,13 @@ impl RustAgentRuntime {
                         std::mem::replace(&mut last_page, page)
                     });
                     let refused = signature.filter(|_| matches!(extra, Some(ToolExtra::Refused)));
-                    if loop_brake::third_task_refusal(&mut refusals, refused)
-                        || (settings.enabled && completed_native_call(&mut turn, tc, &data, &limits, true))
-                    {
-                        return Err(effective_tool_name(&tc.name, &tc.arguments));
+                    if loop_brake::third_task_refusal(&mut refusals, refused) {
+                        return Err(NativeStop::looping(tc));
+                    }
+                    if settings.enabled {
+                        if let Some(stop) = completed_native_call(&mut turn, tc, &data, &limits, true) {
+                            return Err(stop);
+                        }
                     }
                     msgs.push(json!({"role": "tool", "tool_call_id": tc.id, "name": tc.name, "content": out}));
                 }
@@ -3216,10 +3230,12 @@ fn note_native_call(turn: &mut TurnCount, data: &Map<String, Value>, mut limits:
 
 fn completed_native_call(
     turn: &mut TurnCount, tc: &llm::ToolCall, data: &Map<String, Value>, limits: &loop_brake::Limits, long: bool,
-) -> bool {
+) -> Option<NativeStop> {
     let name = effective_tool_name(&tc.name, &tc.arguments);
     let browser = crate::runs::browser_tool(&name);
-    turn.completed_event(&tc.name, data["is_error"] == true, data, limits, browser, long && name != "todo_list").is_some()
+    let over =
+        turn.completed_event(&tc.name, data["is_error"] == true, data, limits, browser, long && name != "todo_list")?;
+    Some(NativeStop { tool: name, offline: matches!(over, loop_brake::Over::Offline(_)) })
 }
 
 // A different random key per run prevents correlating low-entropy arguments across runs.
