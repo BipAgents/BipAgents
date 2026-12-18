@@ -1,6 +1,6 @@
 # Mentions légales
 
-> Dernière mise à jour : 12 novembre 2026.
+> Dernière mise à jour : 18 décembre 2026.
 
 ## Éditeur
 
@@ -35,10 +35,11 @@ serveurs que Kerfy Studio loue aux hébergeurs ci-dessus ; Kerfy Studio n'accèd
 
 ## Stockage des données traitées par Kerfy Studio
 
-Article 1-1, I, 5° de la loi pour la confiance dans l'économie numérique : messagerie de contact@kerfystudio.com, support@bipagents.com, privacy@bipagents.com, security@bipagents.com et
-abuse@bipagents.com : Proton AG, Route de la Galaise 32, 1228 Plan-les-Ouates, Genève, Suisse ; e-mails de connexion, d'invitation et
-d'avis de l'offre tout compris : Proton AG (même adresse), depuis une adresse bipagents.com ; comptes et abonnements
-de l'offre tout compris : OVH SAS (adresse ci-dessus), sur un serveur en France.
+Au titre de l'article 1-1, I, 5° de la loi pour la confiance dans l'économie numérique, voici les prestataires concernés.
+
+- Proton AG, Route de la Galaise 32, 1228 Plan-les-Ouates, Genève, Suisse, héberge les boîtes de contact@kerfystudio.com, support@bipagents.com, privacy@bipagents.com, security@bipagents.com et abuse@bipagents.com.
+- Scaleway SAS (adresse ci-dessus) utilise son service Transactional Email (TEM) pour envoyer depuis la France les e-mails automatiques du guichet, dont les codes, les invitations, les confirmations et les avis, depuis une adresse bipagents.com.
+- OVH SAS (adresse ci-dessus) héberge en France les comptes et les abonnements de l'offre tout compris.
 
 ## Distribution de l'application
 

@@ -180,7 +180,7 @@
     "cancel": "Cancela cuando quieras: tu servidor se guarda 30 días para que te lleves todo (3 días tras una semana gratis que no continuaste).",
     "includedTitle": "Incluido en cada plan",
     "inc1": "Tus Bips, tus agentes de IA, listos en un minuto",
-    "inc2": "Crédito de IA cada mes, común en Dúo y Familia, y lo que sobra pasa al mes siguiente",
+    "inc2": "Unos 1.800 mensajes de IA por persona y semana, recargados cada lunes, comunes en Dúo y Familia",
     "inc3": "Live, las voces de los Bips y el pódcast de la mañana",
     "inc4": "Cuaderno, correo, agenda, recordatorios, navegador y tareas en segundo plano",
     "inc5": "Una copia de seguridad cifrada después de cada actividad",
@@ -297,8 +297,8 @@
       "a": "Sí: una semana gratis para empezar, si nunca la has tenido. Antes de pagar te decimos cuándo acaba y el precio que sigue. Si lo dejas antes, no se cobra nada."
     },
     "3": {
-      "q": "¿Cuántos mensajes al mes?",
-      "a": "Cada plan tiene su crédito de IA del mes: unos 7.000 mensajes para Solo, 13.000 para Dúo, 24.000 para Familia con el modelo por defecto, común para todas sus personas. La app te lo muestra como número estimado de mensajes con tu modelo: un intercambio sencillo cuenta uno, una tarea en el navegador mucho más (a menudo varias decenas). En Dúo y Familia, la persona que paga ve cuánto usa cada persona, nunca lo que escribe, y puede poner un límite por persona. Lo que sobra pasa al mes siguiente. ¿Necesitas más? Crédito adicional en la app, que nunca caduca. Crédito del mes usado: tus conversaciones siguen; las rutinas y el navegador vuelven el mes siguiente o en cuanto añadas crédito."
+      "q": "¿Cuántos mensajes a la semana?",
+      "a": "Cada plan tiene su crédito de IA de la semana: unos 1.800 mensajes para Solo, 3.600 para Dúo, 10.800 para Familia con el modelo por defecto, común para todas sus personas. Se recarga cada lunes a las 4:00, a tu hora. La app te lo muestra como número estimado de mensajes con tu modelo: un intercambio sencillo cuenta uno, una tarea en el navegador mucho más (a menudo varias decenas). En Dúo y Familia, la persona que paga ve cuánto usa cada persona, nunca lo que escribe, y puede poner un límite semanal por persona. Lo que sobra no pasa a la semana siguiente. ¿Necesitas más? Crédito adicional en la app, que nunca caduca. Crédito de la semana usado: tus conversaciones siguen; las rutinas y el navegador vuelven el lunes o en cuanto añadas crédito."
     },
     "4": {
       "q": "¿Quién puede leer mis conversaciones?",
