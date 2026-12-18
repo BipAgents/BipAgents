@@ -263,6 +263,9 @@ pub(crate) async fn verify_quote(
 }
 
 async fn hand_over(state: &AppState, agent: &AgentConfig, arguments: &Dict, asker: &Asker) -> anyhow::Result<Dict> {
+    if crate::jobs::payment::owns_checkout(&state.config(), &agent.name) {
+        return Ok(tool_text("A purchase task uses only the app's payment card. Do not send a manual cart.", true));
+    }
     let items = cards::quoted(&arg(arguments, "items"), 120);
     if items.is_empty() {
         return Ok(tool_text("Say what is in the cart (items), in a few words.", true));

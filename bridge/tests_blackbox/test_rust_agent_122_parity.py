@@ -103,7 +103,7 @@ class MockOpenAI:
         self._srv.server_close()
 
 
-def _setup_rust_bridge(bridges, llm_url: str, search_url: str = "http://127.0.0.1:1", *, coexist=False, local=False):
+def _setup_rust_bridge(bridges, llm_url: str, search_url: str = "http://127.0.0.1:1", *, coexist=False, local=False, prepare=None):
     def _cfg(cfg: dict[str, Any]) -> None:
         home = str(Path(cfg["hermes"]["root"]).parent / ".hermes")
         cfg.setdefault("hermes", {})["home"] = home
@@ -143,6 +143,8 @@ def _setup_rust_bridge(bridges, llm_url: str, search_url: str = "http://127.0.0.
         # Explicit container mode to test the missing image even on a Mac with Seatbelt.
         with (prof / "config.yaml").open("a") as out:
             out.write("terminal:\n  backend: podman\n")
+    if prepare:
+        prepare(b)
     return b.start()
 
 
