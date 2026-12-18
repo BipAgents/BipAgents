@@ -2,7 +2,7 @@ English · [Français](privacy.fr.md) · [Deutsch](privacy.de.md) · [Español](
 
 # BipAgents privacy policy
 
-> Last updated: 17 December 2026.
+> Last updated: 18 December 2026.
 
 ## In short
 
@@ -361,8 +361,8 @@ talk to each other directly.
   answer you. Nothing is sent until you tap "Send". On the way, the relay sees your phone's IP address and only uses it
   to limit abuse (section 4.1).
 - **Report this message** (long press on another person's message, in a family agent or a shared agent, section
-  2 bis) sends the report from the app, through Kerfy Studio's relay, then by email to Kerfy Studio only, through its
-  email provider (Proton AG, Switzerland); Proton keeps the sent message until we delete it from the outbox. It
+  2 bis) sends your report through Kerfy Studio's relay. The guichet emails it only to Kerfy Studio via
+  Scaleway TEM (France, section 5.9). It
   contains the reason, any details you add, **the message text, its author's displayed first name and the agent's
   name**. Not your name; your email address only if you fill in the same optional field or you send it by email (below). The
   author isn't told about your report. Kerfy Studio doesn't read the conversation and cannot delete the message.
@@ -387,7 +387,7 @@ of a reply: 1 year after it was handled. Report of another person's message: its
 at Proton, is deleted once handled, and at the latest 6 months after receipt; only a record without the message (date,
 reason, decision and its reasons) is then kept 1 year after handling, longer if a dispute or an authority requires
 it.
-**Recipients.** Kerfy Studio and its processors: its email provider (Proton AG, Switzerland) and the hosting provider
+**Recipients.** Kerfy Studio and its processors: Scaleway TEM (France) for sending, Proton AG (Switzerland) for receiving and the hosting provider
 of the relay and the guichet, through which reports and the messages sent from the app travel.
 
 ### 4.3 Crash reports
@@ -500,11 +500,11 @@ tries, it also keeps the email address typed, in clear, and a fingerprint of the
 **Your contract.** The start date, the date of the confirmation email and, if you withdraw from the contract, the date
 and time of your withdrawal.
 
-**AI credit used.** The amount each server's AI key spent in the month, read from the AI router once a minute at most,
-and the credit carried over: an amount, never your messages.
+**AI credit used.** The amount each server's AI key spent in the week, read from the AI router once a minute at most:
+an amount, never your messages.
 
 **On a Duo or a Family plan**, the AI credit is shared: the person who pays sees in their app the amount each server
-used in the month (and its estimate in messages) and the monthly limit they may have given it. An invited person sees
+used this week (and its estimate in messages) and the weekly limit they may have given it. An invited person sees
 what is left for everyone, what they used and their limit, never what the others used. These amounts say nothing of
 the content: **nobody sees what anyone writes or what their agents do**. Purpose: letting the person who pays follow
 the family's credit and set limits, and letting each person know what they have left; legal basis: the performance of
@@ -610,7 +610,8 @@ bridge answers, whether its Hermes Agent runs or sleeps, its BipAgents version, 
 backup, the memory it uses, whether a task is running in it, the number of its agents that have their own space and
 your time zone (the time of its latest request from the app and of its next routine are sent too, but the guichet
 does not keep them). **Never any content.** This data is used to spot an outage, move servers (during your night,
-never in the middle of a task), roll out updates in waves and alert Kerfy Studio.
+never in the middle of a task), refill your AI credit on Monday at 4 a.m. your time, roll out updates in waves and
+alert Kerfy Studio.
 
 When the machine of your server goes down, is moved or comes back, your phones are told through the notification relay, with
 a generic text: for this, the guichet keeps your phones' sealed tokens linked to your server.
@@ -685,7 +686,8 @@ Kerfy Studio keeps nothing of it.
 | Scaleway SAS (Paris, France) | Object storage for the backups (region fr-par, Paris) | The servers' encrypted backups, unreadable for it and for Kerfy Studio; encrypted copies of the guichet's database; a replaced or deleted version is kept 1 day | European Union (France) |
 | Scaleway SAS (Paris, France) | The vault's key service (keys.bipagents.com): keeps one half of the vault key of each server whose vault is sealed; the other half stays on the server, and neither half opens the vault on its own | For each sealed server: its half of the key, a fingerprint of its token, its machine's IP address and the log of its requests (time, address, outcome), kept 90 days; a deleted server's name and its token's fingerprint stay, to refuse any new request | European Union (Netherlands) |
 | OVHcloud (OVH SAS, Roubaix, France) | Hosts the guichet and the relay, on a VPS in France | Account, subscription, technical data; sealed tokens and the relay's logs (sections 4.1 and 5.6) | France |
-| Proton AG (Geneva, Switzerland) | Sends, from a bipagents.com address, the codes, the security notices, the invitations, the purchase confirmation, the withdrawal acknowledgement, the deletion notices, the day-5 notice of an unused beta server and the end-of-beta notice; also hosts the support mailbox (section 4.2) | Email address, content of these emails; Proton keeps the sent message until we delete it from the outbox | Switzerland (adequacy decision, section 11) |
+| Scaleway SAS (TEM, France) | Guichet emails including codes, invitations, confirmations, notices, support and alerts | Content is erased on delivery or permanent rejection, after 36 hours of failed attempts, after 72 hours for spam or 15 days for a blocked domain. Encrypted backups last 7 days. Addresses, subject, sending IP, times, results and logs remain while the sending domain is active. | France |
+| Proton AG (Geneva, Switzerland) | Contact and support mailboxes | Addresses, incoming messages and replies | Switzerland (section 11) |
 | Stripe Payments Europe, Ltd. (Dublin, Ireland) | Payment of purchases on the bipagents.com website, tax calculation, fraud checks, invoices | Email address, billing address or country, card details, IP address | European Union; possibly outside the Union (section 11) |
 
 They are bound to Kerfy Studio by a contract that complies with GDPR article 28; Stripe also acts as an independent
@@ -777,12 +779,11 @@ week's totals, in which no one appears, for 13 weeks.
 On bipagents.com, "Get a code" asks for your email address and has your browser do a small calculation against bots
 (ALTCHA, served and checked by Kerfy Studio, which stores nothing on your device: no cookie, no storage). An address
 gets a single code, disposable addresses are refused, and the number of codes is limited per day and per network.
-Your address is read for a moment, only to send you your code through Proton AG (Switzerland, section 11), from a
-bipagents.com address. We don't keep it, and Proton keeps the sent message until we delete it from the outbox. We only
+The guichet passes your address to Scaleway to email the code from bipagents.com. Section 5.9 describes delivery logs. At the guichet, we only
 keep a fingerprint of your address, computed with a secret key, to check that an address gets only one code: it is pseudonymous data, so still personal data. Your code is also shown on the screen, with a random ticket that the page keeps in your browser (bipagents.com's local storage) for one day at most. If you ask for your code again from this browser, the page sends this ticket back and the same code is shown. For this, we keep next to the code, for one day at most, a second fingerprint made from your address and this ticket, computed with a secret key; it is erased sooner if the code is used. We don't keep the ticket: without it, this fingerprint can't lead back to your address. Your IP address is never stored in clear: its fingerprint is used only for the per-network limit, 2 days at most (section 5.3).
 
 **Legal bases.** Sending you the code you ask for (GDPR article 6(1)(b)). One code per address, the per-network limit
-and the anti-bot calculation: Kerfy Studio's legitimate interest in preventing abuse and sharing the beta's spots fairly (article 6(1)(f)). **Retention.** The address's fingerprint, until the end of the beta, 31 December 2026 at the
+and the anti-bot calculation: Kerfy Studio's legitimate interest in preventing abuse and sharing the beta's spots fairly (article 6(1)(f)). **Retention.** The address's fingerprint, until the end of the beta, 5 January 2027 at the
 latest. If you then create an account, section 5.2 applies to your account.
 
 ### 5.15 Unused beta servers
@@ -943,8 +944,7 @@ The Live model is downloaded from GitHub (GitHub, Inc., United States), certifie
 Framework (section 9). The map images and Nominatim are served by the OpenStreetMap Foundation, in the United Kingdom,
 a country the European Commission recognises as providing adequate protection (section 7).
 
-Email provider, which also sends the guichet's emails (codes, security notices, invitations, confirmations, deletion
-notices): Proton AG, in Switzerland, a country the European Commission recognises as providing adequate protection
+Scaleway sends automated guichet emails from France. Our contact and support mailboxes are hosted by Proton AG, in Switzerland, a country the European Commission recognises as providing adequate protection
 (decision 2000/518/EC, kept in force by GDPR article 45(9)). Hosting provider of the guichet and the relay: OVHcloud,
 in France. Backup hosting provider: Scaleway, in France, with no transfer outside the Union. You can ask us for a copy
 of the applicable safeguards.
@@ -985,13 +985,13 @@ of the applicable safeguards.
 | Files sent to the family agent | On the server of the person who created it, until the person who sent them deletes them, stops using the agent, is removed from it or leaves the family, or the agent is deleted; at the latest the time chosen there for files (30 days by default) |
 | Campaign name (section 5.11) | 13 months after it was recorded, or with the account or the subscription |
 | IP address when a free week is reserved | Never stored in clear; in memory, as a fingerprint, 15 minutes at most |
-| Email address given for "Get a code" | In clear: only while the code is sent; its fingerprint: until the end of the beta, 31 December 2026 at the latest |
+| Email address given for "Get a code" | At the guichet, in clear text: only while the code is sent; its fingerprint: until the end of the beta, 5 January 2027 at the latest |
 | Fingerprint of the IP address (beta codes, "Get a code", the website's cancellation page, reports of shared agents) | 2 days at most; up to 30 days in the encrypted copies of the database |
 | Fingerprint of the e-mail address and of a ticket kept by your browser, next to a code given on the website ("Get a code") | One day at most, erased as soon as the code is used; up to 30 days in the encrypted copies of the database. The ticket itself stays in your browser, one day |
 | Cancellation on the website: the declaration (email, number, reason, end date, date and time) | 3 years |
 | Cancellation on the website: the email address typed, to limit tries | 2 days at most |
 | Content of your server | During the subscription, then 30 days (3 days after a free week that was not continued) |
-| Freed beta server (7 days without a message to your agents, or end of the free month on 31 December 2026 without a subscription) | Server reset; only the encrypted copy of its backups (21 days of history at most) is kept, 30 days after it is freed, then erased for good |
+| Freed beta server (7 days without a message to your agents, or end of the free month on 5 February 2027 without a subscription) | Server reset; only the encrypted copy of its backups (21 days of history at most) is kept, 30 days after it is freed, then erased for good |
 | Time someone last wrote to your agents (beta server) | Replaced each time someone writes; erased with the server |
 | Backups | 2 hours (all), then 48 hours (hourly), 21 days (daily), nothing older; erased with the server; what you delete is gone from them within 30 days, every copy included |
 | Backup files a server deletes, set aside by the guichet | 5 days |

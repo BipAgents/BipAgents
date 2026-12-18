@@ -2,7 +2,7 @@
 
 # Politique de confidentialité de BipAgents
 
-> Dernière mise à jour : 17 décembre 2026.
+> Dernière mise à jour : 18 décembre 2026.
 
 ## En bref
 
@@ -387,9 +387,8 @@ se parlent directement.
   « Envoyer ». Le relais voit au passage l'adresse IP de ton téléphone et ne s'en sert que pour limiter les abus
   (section 4.1).
 - **Signaler ce message** (appui long sur le message d'une autre personne, dans un agent de la famille ou un agent
-  partagé, section 2 bis) envoie le signalement depuis l'app, par le relais de Kerfy Studio, puis par e-mail à Kerfy
-  Studio seulement, par son prestataire de messagerie (Proton AG, Suisse) ; Proton garde le message envoyé le temps
-  que nous l'effacions de la boîte d'envoi. Il contient le motif, tes précisions
+  partagé, section 2 bis) envoie le signalement depuis l’app par le relais de Kerfy Studio. Le guichet le transmet
+  par e-mail à Kerfy Studio uniquement, via Scaleway TEM (France, section 5.9). Il contient le motif, tes précisions
   éventuelles, **le texte du message, le prénom affiché de son auteur et le nom de l'agent**. Ni ton nom ; ton adresse
   e-mail seulement si tu remplis le même champ facultatif ou si tu l'envoies par e-mail (ci-dessous). L'auteur n'est
   pas prévenu de ton signalement. Kerfy Studio ne lit pas la conversation et ne peut pas effacer ce message. Il peut,
@@ -416,7 +415,7 @@ d'une réponse : 1 an après son traitement. Signalement d'un message d'une autr
 l'e-mail reçu chez Proton, est effacé dès qu'il est traité, et au plus tard 6 mois après sa réception ; seule une fiche
 sans le message (date, motif, décision et ses motifs) est ensuite gardée 1 an après le traitement, plus longtemps si un
 litige ou une autorité l'exige.
-**Destinataires.** Kerfy Studio et ses sous-traitants : son prestataire de messagerie (Proton AG, Suisse) et l'hébergeur du relais et du guichet, par lesquels passent les signalements et les messages envoyés depuis l'app.
+**Destinataires.** Kerfy Studio et ses sous-traitants : Scaleway TEM (France) pour l’envoi, Proton AG (Suisse) pour la réception et l'hébergeur du relais et du guichet, par lesquels passent les signalements et les messages envoyés depuis l'app.
 
 ### 4.3 Les rapports de plantage
 
@@ -534,11 +533,11 @@ essais, il garde aussi l'adresse e-mail tapée, en clair, et une empreinte de l'
 **Ton contrat.** La date de début, celle de l'e-mail de confirmation et, si tu renonces au contrat, la date et l'heure
 de ta rétractation.
 
-**Crédit d'IA utilisé.** Le montant que la clé d'IA de chaque place a dépensé dans le mois, lu chez le routeur d'IA
-une fois par minute au plus, et le crédit reporté : un montant, jamais tes messages.
+**Crédit d'IA utilisé.** Le montant que la clé d'IA de chaque place a dépensé dans la semaine, lu chez le routeur
+d'IA une fois par minute au plus : un montant, jamais tes messages.
 
 **Sur un forfait Duo ou Famille**, le crédit d'IA est partagé : la personne qui paie voit dans son app le montant que
-chaque place a utilisé dans le mois (et son estimation en messages) et la limite mensuelle qu'elle a pu lui donner.
+chaque place a utilisé cette semaine (et son estimation en messages) et la limite par semaine qu'elle a pu lui donner.
 Une personne invitée voit ce qu'il reste pour tout le monde, ce qu'elle a utilisé et sa limite, jamais ce qu'ont
 utilisé les autres. Ces montants ne disent rien du contenu : **personne ne voit ce que chacun écrit ni ce que font ses
 agents**. Finalité : permettre à la personne qui paie de suivre le crédit de la famille et de fixer des limites, et à
@@ -647,8 +646,8 @@ si son bridge répond, si son Hermes Agent tourne ou dort, sa version de BipAgen
 sauvegarde réussie, la mémoire qu'elle utilise, si une tâche y est en cours, le nombre de ses agents qui ont leur
 propre espace et ton fuseau horaire (l'heure de sa dernière demande de l'app et de sa prochaine routine partent
 aussi, mais le guichet ne les garde pas). **Jamais de contenu.** Ces données servent
-à repérer une panne, à déplacer les places (pendant ta nuit, jamais en pleine tâche), à faire les mises à jour par
-vagues et à prévenir Kerfy Studio.
+à repérer une panne, à déplacer les places (pendant ta nuit, jamais en pleine tâche), à recharger ton crédit d'IA le
+lundi à 4 h à ton heure, à faire les mises à jour par vagues et à prévenir Kerfy Studio.
 
 Quand le serveur de ta place tombe en panne, est déplacé ou revient, tes téléphones sont prévenus par le relais de
 notifications, avec un texte générique : pour cela, le guichet garde les jetons scellés de tes téléphones liés à ta
@@ -729,7 +728,8 @@ BipAgents n'y efface rien et Kerfy Studio n'en garde rien.
 | Scaleway SAS (Paris, France) | Stockage objet des sauvegardes (région fr-par, Paris) | Sauvegardes chiffrées des places, illisibles pour lui et pour Kerfy Studio ; copies chiffrées de la base du guichet ; une version remplacée ou effacée est gardée 1 jour | Union européenne (France) |
 | Scaleway SAS (Paris, France) | Service de clés du coffre (keys.bipagents.com) : garde une moitié de la clé du coffre de chaque place dont le coffre est scellé ; l'autre moitié reste sur la place, et aucune des deux n'ouvre le coffre seule | Pour chaque place scellée : sa moitié de clé, une empreinte de son jeton, l'adresse IP de son serveur et le journal de ses demandes (heure, adresse, résultat), gardé 90 jours ; le nom d'une place supprimée et l'empreinte de son jeton restent, pour refuser toute nouvelle demande | Union européenne (Pays-Bas) |
 | OVHcloud (OVH SAS, Roubaix, France) | Héberge le guichet et le relais, sur un VPS en France | Compte, abonnement, données techniques ; jetons scellés et journaux du relais (sections 4.1 et 5.6) | France |
-| Proton AG (Genève, Suisse) | Envoie, depuis une adresse bipagents.com, les codes, les avis de sécurité, les invitations, la confirmation d'achat, l'accusé de rétractation, les avis de suppression, l'avis du 5e jour d'une place bêta inutilisée et l'avis de fin de la bêta ; héberge aussi la boîte du support (section 4.2) | Adresse e-mail, contenu de ces e-mails ; Proton garde le message envoyé le temps que nous l'effacions de la boîte d'envoi | Suisse (décision d'adéquation, section 11) |
+| Scaleway SAS (TEM, France) | E-mails du guichet, dont codes, invitations, confirmations, avis, support et alertes | Le contenu est effacé à la livraison ou au refus définitif, après 36 h d'essais infructueux, après 72 h pour un indésirable ou 15 jours pour un domaine bloqué. Les sauvegardes chiffrées durent 7 jours. Adresses, objet, IP d'envoi, dates, résultats et journaux restent tant que le domaine d'envoi est actif. | France |
+| Proton AG (Genève, Suisse) | Boîtes de contact et du support | Adresses, messages reçus et réponses | Suisse (section 11) |
 | Stripe Payments Europe, Ltd. (Dublin, Irlande) | Paiement des achats sur le site bipagents.com, calcul des taxes, contrôles contre la fraude, factures | Adresse e-mail, adresse ou pays de facturation, données de carte, adresse IP | Union européenne ; possiblement hors de l'Union (section 11) |
 
 Ils sont liés à Kerfy Studio par un contrat conforme à l'article 28 du RGPD ; Stripe agit en plus comme responsable
@@ -824,14 +824,12 @@ que les totaux de la semaine, où personne n'apparaît, pendant 13 semaines.
 Sur bipagents.com, « Obtenir un code » te demande ton adresse e-mail et fait faire à ton navigateur un petit calcul
 contre les robots (ALTCHA, servi et vérifié par Kerfy Studio, qui ne dépose rien sur ton appareil : ni cookie, ni
 stockage). Une adresse reçoit un seul code, les adresses jetables sont refusées, et le nombre de codes est limité par
-jour et par réseau. Ton adresse est lue un instant, seulement pour t'envoyer ton code par Proton AG (Suisse,
-section 11), depuis une adresse bipagents.com. Nous ne la gardons pas, et Proton garde le message envoyé le temps que
-nous l'effacions de la boîte d'envoi. Nous gardons seulement une empreinte de ton adresse, calculée avec une clé
+jour et par réseau. Le guichet transmet ton adresse à Scaleway pour t'envoyer le code depuis bipagents.com. Les journaux d'envoi sont décrits en section 5.9. Le guichet garde seulement une empreinte de ton adresse, calculée avec une clé
 secrète, pour vérifier qu'une adresse ne reçoit qu'un code : c'est une donnée pseudonyme, donc encore une donnée personnelle. Ton code s'affiche aussi à l'écran, avec un ticket tiré au hasard que la page garde dans ton navigateur (stockage local de bipagents.com) un jour au plus. Si tu redemandes ton code depuis ce navigateur, la page renvoie ce ticket et le même code s'affiche. Pour cela, nous gardons à côté du code, un jour au plus, une seconde empreinte faite de ton adresse et de ce ticket, calculée avec une clé secrète ; elle est effacée plus tôt si le code est utilisé. Nous ne gardons pas le ticket : sans lui, cette empreinte ne permet pas de retrouver ton adresse. Ton adresse IP n'est jamais enregistrée en clair : son empreinte sert seulement à la limite par réseau, 2 jours au plus (section 5.3).
 
 **Bases légales.** T'envoyer le code que tu demandes (article 6.1.b du RGPD). Un seul code par adresse, la limite par
 réseau et le calcul contre les robots : intérêt légitime de Kerfy Studio à prévenir les abus et à répartir
-équitablement les places de la bêta (article 6.1.f). **Durée.** L'empreinte de l'adresse, jusqu'à la fin de la bêta, au plus tard le 31 décembre 2026.
+équitablement les places de la bêta (article 6.1.f). **Durée.** L'empreinte de l'adresse, jusqu'à la fin de la bêta, au plus tard le 5 janvier 2027.
 Si tu crées ensuite un compte, la section 5.2 s'applique à ton compte.
 
 ### 5.15 Les places bêta inutilisées
@@ -1007,8 +1005,7 @@ Le modèle du Live est téléchargé depuis GitHub (GitHub, Inc., États-Unis), 
 Framework » (section 9). Les images des cartes et Nominatim sont servis par la Fondation OpenStreetMap, au Royaume-Uni,
 pays que la Commission européenne reconnaît comme offrant une protection adéquate (section 7).
 
-Prestataire de messagerie, qui envoie aussi les e-mails du guichet (codes, avis de sécurité, invitations,
-confirmations, avis de suppression) : Proton AG, en Suisse, pays que la Commission européenne reconnaît comme offrant
+Scaleway envoie les e-mails automatiques du guichet depuis la France. Nos boîtes de contact et de support sont hébergées par Proton AG, en Suisse, pays que la Commission européenne reconnaît comme offrant
 une protection adéquate (décision 2000/518/CE, maintenue par l'article 45, paragraphe 9, du RGPD). Hébergeur du
 guichet et du relais : OVHcloud, en France. Hébergeur des sauvegardes : Scaleway, en France, sans transfert hors de
 l'Union. Tu peux nous demander une copie des garanties applicables.
@@ -1049,13 +1046,13 @@ l'Union. Tu peux nous demander une copie des garanties applicables.
 | Fichiers envoyés à l'agent de la famille | Sur le serveur de la personne qui l'a créé, jusqu'à ce que celui qui les a envoyés les supprime, arrête d'utiliser l'agent, en est retiré ou quitte la famille, ou que l'agent soit supprimé ; au plus tard la durée choisie là-bas pour les fichiers (30 jours par défaut) |
 | Nom de campagne (section 5.11) | 13 mois après son enregistrement, ou avec le compte ou l'abonnement |
 | Adresse IP à la réservation d'une semaine gratuite | Jamais enregistrée en clair ; en mémoire, sous forme d'empreinte, 15 minutes au plus |
-| Adresse e-mail donnée pour « Obtenir un code » | En clair : seulement le temps d'envoyer le code ; son empreinte : jusqu'à la fin de la bêta, au plus tard le 31 décembre 2026 |
+| Adresse e-mail donnée pour « Obtenir un code » | Au guichet, en clair : seulement le temps d'envoyer le code ; son empreinte : jusqu'à la fin de la bêta, au plus tard le 5 janvier 2027 |
 | Empreinte de l'adresse IP (codes bêta, « Obtenir un code », page de résiliation du site, signalements d'agents partagés) | 2 jours au plus ; jusqu'à 30 jours dans les copies chiffrées de la base |
 | Empreinte de l'adresse e-mail et d'un ticket gardé par ton navigateur, à côté d'un code donné sur le site (« Obtenir un code ») | Un jour au plus, effacée dès que le code est utilisé ; jusqu'à 30 jours dans les copies chiffrées de la base. Le ticket lui-même reste dans ton navigateur, un jour |
 | Résiliation sur le site : la déclaration (e-mail, numéro, motif, date de fin, date et heure) | 3 ans |
 | Résiliation sur le site : l'adresse e-mail tapée, pour limiter les essais | 2 jours au plus |
 | Contenu de ta place | Pendant l'abonnement, puis 30 jours (3 jours après une semaine gratuite non poursuivie) |
-| Place bêta libérée (7 jours sans message à tes agents, ou fin du mois offert le 31 décembre 2026 sans abonnement) | Serveur remis à zéro ; seule la copie chiffrée de ses sauvegardes (21 jours d'historique au plus) est gardée, 30 jours après la libération, puis effacée pour de bon |
+| Place bêta libérée (7 jours sans message à tes agents, ou fin du mois offert le 5 février 2027 sans abonnement) | Serveur remis à zéro ; seule la copie chiffrée de ses sauvegardes (21 jours d'historique au plus) est gardée, 30 jours après la libération, puis effacée pour de bon |
 | Heure de la dernière fois que quelqu'un a écrit à tes agents (place bêta) | Remplacée chaque fois que quelqu'un écrit ; effacée avec la place |
 | Sauvegardes | 2 heures (toutes), puis 48 heures (horaires), 21 jours (quotidiennes), rien au-delà ; effacées avec la place ; ce que tu effaces en est parti sous 30 jours, toutes copies comprises |
 | Fichiers de sauvegarde qu'une place efface, mis de côté par le guichet | 5 jours |

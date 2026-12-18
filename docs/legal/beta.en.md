@@ -2,7 +2,7 @@ English · [Français](beta.fr.md) · [Deutsch](beta.de.md) · [Español](beta.e
 
 # Beta terms
 
-> Last updated: 2 December 2026.
+> Last updated: 18 December 2026.
 
 The BipAgents public beta lets you try the app and the all-included offer before subscriptions open. It is provided by
 Kerfy Studio, the publisher of BipAgents.
@@ -11,8 +11,10 @@ Kerfy Studio, the publisher of BipAgents.
 - **Free.** The beta costs nothing: no payment method is asked for and no purchase is possible in the app during the
   beta. (If you turn on payments by your agents, those are your own purchases, paid with your card: see the [privacy
   policy](privacy.en.md), section 5.10.)
-- **The AI credit offered.** 5 € of model use per person and per month, with a strict cap. Once this credit is used,
-  your agents no longer call the model until the next month: nothing is charged to you. It cannot be sold or refunded.
+- **The AI credit offered.** 1.20 € of model use per person and per week. It comes back every Monday at 4 a.m., your
+  server's time; what is left does not carry over to the next week. Once this credit is used, your conversations go
+  on, on a small margin; routines, the browser and background tasks wait for Monday. Nothing is charged to you. It
+  cannot be sold or refunded.
 - **Unused server.** Beta spots are limited. If nobody writes to your agents for 7 days, your server is freed for
   someone else. Writing to your agents means sending a message, a voice note, a photo or a file to an agent, making a
   Live call or answering a card; routines that run on their own don't count. What the members of a family agent you
@@ -26,7 +28,8 @@ Kerfy Studio, the publisher of BipAgents.
   During those 30 days, "Resume my server" puts it on a new server, if one is free. If you no longer have your phone nor
   your recovery code, it cannot be opened and you start from scratch. Export your data before your server is freed:
   after that, export is no longer possible.
-- **End of the beta.** The beta ends on 30 November 2026. Your server then stays free until 31 December 2026. It never
+- **End of the beta.** The beta ends at the end of 5 January 2027, Paris time. Your server stays free for the next
+  31 days, from 6 January through 5 February 2027. It never
   becomes paid unless you choose a subscription. Without a subscription by that date, your server is freed as described
   above: only its encrypted copy is kept for 30 days, and subscribing during those 30 days brings your agents back. We
   tell you by email and in the app at least 7 days before.
