@@ -1162,7 +1162,7 @@ impl HermesClient {
         self.create_session_with_source(agent, title, TitleSource::Api).await
     }
 
-    async fn create_session_with_source(
+    pub(crate) async fn create_session_with_source(
         &self,
         agent: &AgentConfig,
         title: &str,

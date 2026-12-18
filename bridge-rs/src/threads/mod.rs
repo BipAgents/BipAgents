@@ -688,6 +688,20 @@ impl Threads {
         Ok((agent, thread))
     }
 
+    /// Live can be the very first exchange. Give it a durable destination even when the
+    /// main thread has no segment yet. A warm-up or a previous call is never a destination.
+    pub(crate) async fn live_main_session(&self, agent: &AgentConfig) -> anyhow::Result<String> {
+        let main = self.main(agent).await?;
+        let _guard = self.registry.lock().await;
+        if let Some(tip) = self.line(agent, &main).await?.last() {
+            return Ok(tip.session_id.clone());
+        }
+        let session = self.hermes.create_session(agent, LEGACY_MAIN_TITLE).await?;
+        self.append(&agent.name, &main.id, &session, "root").await?;
+        self.bump(&main, "segment").await?;
+        Ok(session)
+    }
+
     /// The segments, with the continuations Hermes made since (appended).
     pub async fn line(&self, agent: &AgentConfig, thread: &Thread) -> anyhow::Result<Vec<Segment>> {
         let mut segments = self.segments(&thread.id).await?;

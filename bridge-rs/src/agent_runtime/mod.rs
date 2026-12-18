@@ -1098,9 +1098,14 @@ impl RustAgentRuntime {
         db.update_session(session_id, fields).map_err(|e| HermesError::Decode(e.to_string()))
     }
 
-    pub fn delete_session(&self, agent: &AgentConfig, session_id: &str) -> Result<(), HermesError> {
+    /// Direct streams (including Live) do not subscribe through the bridge's run hub.
+    pub(crate) fn session_busy(&self, agent: &AgentConfig, session_id: &str) -> bool {
         let skey = Self::session_key(&agent.name, session_id);
-        if self.active_sessions.lock().unwrap_or_else(|e| e.into_inner()).contains(&skey) {
+        self.active_sessions.lock().unwrap_or_else(|e| e.into_inner()).contains(&skey)
+    }
+
+    pub fn delete_session(&self, agent: &AgentConfig, session_id: &str) -> Result<(), HermesError> {
+        if self.session_busy(agent, session_id) {
             return Err(HermesError::http(409, "session_busy: cannot delete a session while a run is active"));
         }
         let db = self.db_for(agent)?;
