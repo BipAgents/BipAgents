@@ -822,6 +822,7 @@ pub async fn read_call(state: &AppState, agent: &str, arguments: &Dict) -> Dict 
     };
     match read {
         Read::Text(text) => shown(&text, ""),
+        Read::Limit => tk::tool_text(crate::doc_text::LIMIT_MESSAGE, false),
         // a scan: the text its sender's phone recognised, when it sent one
         _ if ocr.is_file() => match std::fs::read_to_string(&ocr) {
             Ok(text) if !text.trim().is_empty() => shown(&text, ", its text recognised on the phone"),

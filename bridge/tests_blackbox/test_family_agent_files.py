@@ -51,7 +51,7 @@ def office(parts):
 DOCX = office({"word/document.xml": '<w:document xmlns:w="w"><w:body><w:p><w:r><w:t>Inscription au foot : '
                                     'samedi 10 h</w:t></w:r></w:p></w:body></w:document>'})
 REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-XLSX = office({
+XLSX_PARTS = {
     "[Content_Types].xml": '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" '
                            'ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-'
                            'package.relationships+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.'
@@ -65,7 +65,8 @@ XLSX = office({
                                   f'Id="rId1" Type="{REL}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
     "xl/worksheets/sheet1.xml": '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1">'
                                 '<c r="A1" t="inlineStr"><is><t>Cotisation</t></is></c><c r="B1"><v>120</v></c></row></sheetData></worksheet>',
-})
+}
+XLSX = office(XLSX_PARTS)
 REPORT = tiny_pdf("Bulletin du premier trimestre: Mathematiques 15,5")
 SHARED = {"agent": "famille__alex"}
 
@@ -265,7 +266,9 @@ def test_limits_office_files_and_a_scans_text(bridges, fakes):
     gate = threading.Event()
     fakes.hermes.runs["r1"] = [sse("tool.started", run_id="r1", tool="mcp__bipagents__read_sent_file"), gate,
                                sse("run.completed", run_id="r1", output="Reçu.")]
-    docs = [("inscription.docx", DOCX, None), ("budget.xlsx", XLSX, None),
+    sheet = "xl/worksheets/sheet1.xml"
+    sparse = office({**XLSX_PARTS, sheet: XLSX_PARTS[sheet].replace("B1", "B2001")})
+    docs = [("inscription.docx", DOCX, None), ("budget.xlsx", XLSX, None), ("long.xlsx", sparse, None),
             ("certificat.pdf", tiny_pdf(""), "Certificat medical : apte a la pratique du football"),
             ("vieux.pdf", tiny_pdf(""), None)]
     attachments = []
@@ -282,9 +285,10 @@ def test_limits_office_files_and_a_scans_text(bridges, fakes):
     read = lambda name: text_of(call(a, "read_sent_file", {"path": paths[name]}))  # noqa: E731
     assert "Inscription au foot : samedi 10 h" in read("inscription.docx")
     assert "Cotisation\t120" in read("budget.xlsx")
+    assert "Document exceeds the reading limits." in read("long.xlsx")
     certificate = read("certificat.pdf")
     assert "apte a la pratique du football" in certificate and "recognised on the phone" in certificate
     assert "say so plainly" in read("vieux.pdf")
     gate.set()
     fakes.hermes.started["r1"]["status"] = "completed"
-    assert len(listed(c, "/v1/shared-agents/famille__alex/files")) == 4
+    assert len(listed(c, "/v1/shared-agents/famille__alex/files")) == len(docs)

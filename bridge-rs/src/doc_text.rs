@@ -5,9 +5,9 @@
 //!
 //! No Python counterpart.
 
-use std::io::Read as _;
+use std::io::{Cursor, Read as _, Write as _};
 use std::path::Path;
-use std::time::Duration;
+use std::process::{Command, Stdio};
 
 /// What reading gave.
 #[derive(Debug, PartialEq)]
@@ -17,15 +17,19 @@ pub enum Read {
     NoText,
     /// A kind this can't read.
     Unreadable,
+    /// The document exceeded a resource limit. Never return partial text.
+    Limit,
 }
 
 /// A text file read at most.
 const TEXT_FILE_MAX: u64 = 2 * 1024 * 1024;
-/// The XML of one part of an office file read at most (a huge one is cut).
-const PART_MAX: u64 = 32 * 1024 * 1024;
-/// Rows of one sheet given at most.
+const INPUT_MAX: u64 = 32 * 1024 * 1024;
+const EXPANDED_MAX: u64 = 32 * 1024 * 1024;
+const OUTPUT_MAX: usize = 8 * 1024 * 1024;
 const ROWS_MAX: usize = 2000;
-const TIMEOUT: Duration = Duration::from_secs(20);
+const CELLS_MAX: usize = 250_000;
+const TIMEOUT_SECONDS: u32 = 20;
+pub(crate) const LIMIT_MESSAGE: &str = "Document exceeds the reading limits.";
 
 fn extension(name: &str) -> String {
     name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default()
@@ -33,7 +37,17 @@ fn extension(name: &str) -> String {
 
 /// The kinds read, by extension (or the MIME type for a PDF or a text).
 pub fn document_text(path: &Path, name: &str, mime: &str) -> Read {
-    extract(path, name, mime, |p| std::fs::read(p).ok(), |p, ext| text_file(p, ext, mime))
+    extract(
+        path,
+        name,
+        mime,
+        |p| {
+            let mut bytes = Vec::new();
+            std::fs::File::open(p).ok()?.take(INPUT_MAX + 1).read_to_end(&mut bytes).ok()?;
+            Some(bytes)
+        },
+        |p, ext| text_file(p, ext, mime),
+    )
 }
 
 /// Drive already owns the download. Move it into the bounded reader without a disk round trip.
@@ -51,19 +65,25 @@ fn extract<T>(
     text: impl FnOnce(T, &str) -> Read,
 ) -> Read {
     let ext = extension(name);
-    let found = match ext.as_str() {
-        _ if ext == "pdf" || mime == "application/pdf" => read(source).map(|b| bounded(move || pdf(&b))),
-        "docx" | "docm" | "dotx" => read(source).map(|b| bounded(move || docx(&b))),
-        "pptx" | "pptm" | "ppsx" => read(source).map(|b| bounded(move || pptx(&b))),
-        "odt" | "odp" | "ott" => read(source).map(|b| bounded(move || odf(&b))),
-        "xlsx" | "xlsm" | "xls" | "xlsb" | "ods" => read(source).map(|b| bounded(move || sheets(b))),
+    let format = match ext.as_str() {
+        _ if ext == "pdf" || mime == "application/pdf" => "pdf",
+        "docx" | "docm" | "dotx" => "docx",
+        "pptx" | "pptm" | "ppsx" => "pptx",
+        "odt" | "odp" | "ott" => "odf",
+        "xlsx" | "xlsm" | "xls" | "xlsb" | "ods" => &ext,
         _ if is_text(&ext, mime) => return text(source, &ext),
         _ => return Read::Unreadable,
     };
-    match found.flatten() {
-        Some(text) if !text.trim().is_empty() => Read::Text(squeeze(&text)),
-        Some(_) => Read::NoText,
-        None => Read::Unreadable,
+    let Some(bytes) = read(source) else { return Read::Unreadable };
+    if bytes.len() as u64 > INPUT_MAX {
+        return Read::Limit;
+    }
+    // Unit tests exercise the parsers directly. The release black-box suite exercises the worker.
+    let result = if cfg!(test) { parse(&bytes, format) } else { isolated(&bytes, format) };
+    match result {
+        Ok(text) if !text.trim().is_empty() => Read::Text(squeeze(&text)),
+        Ok(_) => Read::NoText,
+        Err(error) => error,
     }
 }
 
@@ -93,25 +113,95 @@ fn text_bytes(bytes: &[u8], ext: &str, mime: &str) -> Read {
     }
 }
 
-/// `read` on its own thread, `TIMEOUT` at most, a panic of a reader taken as nothing read.
-fn bounded(read: impl FnOnce() -> Option<String> + Send + 'static) -> Option<String> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).ok().flatten();
-        let _ = tx.send(found);
-    });
-    rx.recv_timeout(TIMEOUT).ok().flatten()
+/// A short-lived copy of the bridge, with no config, environment or file paths. An eager
+/// parser (notably legacy XLS and ODS) can exhaust its own budget without taking down the bridge.
+fn isolated(bytes: &[u8], format: &str) -> Result<String, Read> {
+    let mut child = Command::new(std::env::current_exe().map_err(|_| Read::Unreadable)?)
+        .args(["--read-document", format])
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| Read::Unreadable)?;
+    let sent = child.stdin.take().unwrap().write_all(bytes);
+    let output = child.wait_with_output().map_err(|_| Read::Unreadable)?;
+    match output.status.code() {
+        Some(0) if sent.is_ok() => String::from_utf8(output.stdout).map_err(|_| Read::Unreadable),
+        Some(1) => Err(Read::Unreadable),
+        _ => Err(Read::Limit),
+    }
 }
 
-fn pdf(bytes: &[u8]) -> Option<String> {
-    pdf_extract::extract_text_from_mem(bytes).ok()
+/// Internal CLI entry point, before starting the runtime. Enforce elapsed time even inside
+/// library code. On Linux, cap the whole address space, including allocations before cell iteration.
+pub fn worker(format: &str) -> i32 {
+    // SAFETY: this is a fresh single-threaded worker. No signal handler calls into Rust.
+    unsafe {
+        libc::alarm(TIMEOUT_SECONDS);
+        let zero = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        libc::setrlimit(libc::RLIMIT_CORE, &zero);
+        #[cfg(target_os = "linux")]
+        {
+            let memory = 256 * 1024 * 1024;
+            let limit = libc::rlimit { rlim_cur: memory, rlim_max: memory };
+            if libc::setrlimit(libc::RLIMIT_AS, &limit) != 0 {
+                return 2;
+            }
+        }
+    }
+    let mut bytes = Vec::new();
+    if std::io::stdin().take(INPUT_MAX + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > INPUT_MAX {
+        return 2;
+    }
+    match parse(&bytes, format) {
+        Ok(text) if std::io::stdout().write_all(text.as_bytes()).is_ok() => 0,
+        Err(Read::Unreadable) => 1,
+        _ => 2,
+    }
+}
+
+fn parse(bytes: &[u8], format: &str) -> Result<String, Read> {
+    if !matches!(format, "pdf" | "xls") {
+        check_archive(bytes, EXPANDED_MAX)?;
+    }
+    let text = match format {
+        "pdf" => pdf_extract::extract_text_from_mem(bytes).ok(),
+        "docx" => docx(bytes),
+        "pptx" => pptx(bytes),
+        "odf" => odf(bytes),
+        _ => Some(sheets(bytes, format)?),
+    }
+    .ok_or(Read::Unreadable)?;
+    if text.len() > OUTPUT_MAX {
+        return Err(Read::Limit);
+    }
+    Ok(text)
+}
+
+/// Count actual bytes across the archive, including styles and shared strings loaded by
+/// spreadsheet readers before they expose any cells. Do not trust the directory's sizes.
+fn check_archive(bytes: &[u8], mut remaining: u64) -> Result<(), Read> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| Read::Unreadable)?;
+    if zip.len() > 4096 {
+        return Err(Read::Limit);
+    }
+    for i in 0..zip.len() {
+        let part = zip.by_index(i).map_err(|_| Read::Unreadable)?;
+        if part.size() > remaining {
+            return Err(Read::Limit);
+        }
+        let count = std::io::copy(&mut part.take(remaining + 1), &mut std::io::sink()).map_err(|_| Read::Unreadable)?;
+        remaining = remaining.checked_sub(count).ok_or(Read::Limit)?;
+    }
+    Ok(())
 }
 
 /// One part of a zip (an office file), as text.
 fn part(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str) -> Option<String> {
     let entry = zip.by_name(name).ok()?;
     let mut xml = String::new();
-    entry.take(PART_MAX).read_to_string(&mut xml).ok()?;
+    entry.take(EXPANDED_MAX).read_to_string(&mut xml).ok()?;
     Some(xml)
 }
 
@@ -147,25 +237,87 @@ fn odf(bytes: &[u8]) -> Option<String> {
     Some(xml_words(&part(&mut zip, "content.xml")?, None))
 }
 
+/// Bound the real cell coordinates before constructing any rectangular range. A workbook
+/// may omit or understate its dimensions. Count repeated references to shared text too.
+fn streamed_range<'a, E>(
+    mut next: impl FnMut() -> Result<Option<calamine::Cell<calamine::DataRef<'a>>>, E>,
+    remaining: &mut usize,
+) -> Result<calamine::Range<calamine::Data>, Read> {
+    use calamine::{Cell, Data, DataType, Range};
+    let mut cells = Vec::new();
+    let (mut rows, mut columns, mut text, mut count) = (0, 0, 0, 0);
+    while let Some(cell) = next().map_err(|_| Read::Unreadable)? {
+        count += 1;
+        let (row, column) = cell.get_position();
+        rows = rows.max(row as usize + 1);
+        columns = columns.max(column as usize + 1);
+        if count > *remaining || rows > ROWS_MAX || rows.saturating_mul(columns) > *remaining {
+            return Err(Read::Limit);
+        }
+        if !cell.get_value().is_empty() {
+            text += cell.get_value().get_string().map_or(0, str::len);
+            if text > OUTPUT_MAX {
+                return Err(Read::Limit);
+            }
+            cells.push(Cell::new((row, column), Data::from(cell.get_value().clone())));
+        }
+    }
+    *remaining -= count.max(rows * columns);
+    Range::from_sparse(cells).map_err(|_| Read::Limit)
+}
+
 /// Excel and Calc: each sheet under its name, a row a line, its cells apart by tabs.
-fn sheets(bytes: Vec<u8>) -> Option<String> {
-    use calamine::Reader;
-    let mut book = calamine::open_workbook_auto_from_rs(std::io::Cursor::new(bytes)).ok()?;
+fn sheets(bytes: &[u8], format: &str) -> Result<String, Read> {
+    use calamine::{Ods, Reader, Sheets, Xls, Xlsb, Xlsx};
+    let input = Cursor::new(bytes);
+    let mut book = match format {
+        "xlsx" | "xlsm" => Sheets::Xlsx(Xlsx::new(input).map_err(|_| Read::Unreadable)?),
+        "xlsb" => Sheets::Xlsb(Xlsb::new(input).map_err(|_| Read::Unreadable)?),
+        "xls" => Sheets::Xls(Xls::new(input).map_err(|_| Read::Unreadable)?),
+        "ods" => Sheets::Ods(Ods::new(input).map_err(|_| Read::Unreadable)?),
+        _ => return Err(Read::Unreadable),
+    };
     let mut out = String::new();
-    for name in book.sheet_names().to_vec() {
-        let Ok(range) = book.worksheet_range(&name) else { continue };
+    let mut remaining = CELLS_MAX;
+    for name in book.sheet_names() {
+        let range = match &mut book {
+            Sheets::Xlsx(book) => {
+                let mut reader = book.worksheet_cells_reader(&name).map_err(|_| Read::Unreadable)?;
+                streamed_range(|| reader.next_cell(), &mut remaining)?
+            }
+            Sheets::Xlsb(book) => {
+                let mut reader = book.worksheet_cells_reader(&name).map_err(|_| Read::Unreadable)?;
+                streamed_range(|| reader.next_cell(), &mut remaining)?
+            }
+            // These readers load their ranges at open time, inside the limited worker.
+            _ => {
+                let range = book.worksheet_range(&name).map_err(|_| Read::Unreadable)?;
+                if range.height() > ROWS_MAX {
+                    return Err(Read::Limit);
+                }
+                remaining = remaining.checked_sub(range.height().saturating_mul(range.width())).ok_or(Read::Limit)?;
+                range
+            }
+        };
         out.push_str(&format!("--- {name} ---\n"));
-        for row in range.rows().take(ROWS_MAX) {
-            let cells: Vec<String> = row.iter().map(|c| c.to_string()).collect();
-            let line = cells.join("\t");
-            if !line.trim().is_empty() {
-                out.push_str(line.trim_end());
+        for row in range.rows() {
+            let start = out.len();
+            for cell in row {
+                out.push_str(&cell.to_string());
+                out.push('\t');
+                if out.len() > OUTPUT_MAX {
+                    return Err(Read::Limit);
+                }
+            }
+            let len = out[start..].trim_end().len();
+            out.truncate(start + len);
+            if len > 0 {
                 out.push('\n');
             }
         }
         out.push('\n');
     }
-    Some(out)
+    Ok(out)
 }
 
 /// The words of an office XML part: a paragraph a line (`p`, `h`), tabs and breaks kept; `only_in`: the element the
@@ -266,6 +418,10 @@ pub mod tests {
 
     /// A minimal xlsx: one sheet, inline strings and a number.
     pub fn xlsx() -> Vec<u8> {
+        workbook("B1")
+    }
+
+    fn workbook(last: &str) -> Vec<u8> {
         zipped(&[
             (
                 "[Content_Types].xml",
@@ -285,9 +441,24 @@ pub mod tests {
             ),
             (
                 "xl/worksheets/sheet1.xml",
-                r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Cotisation</t></is></c><c r="B1"><v>120</v></c></row></sheetData></worksheet>"#,
+                &r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Cotisation</t></is></c><c r="B1"><v>120</v></c></row></sheetData></worksheet>"#.replace("B1", last),
             ),
         ])
+    }
+
+    #[test]
+    fn sparse_sheet_without_dimension_is_refused() {
+        // Keep the regression small even on a reader that builds a dense range.
+        assert_eq!(document_bytes(workbook("B2001"), "sheet.xlsx", ""), Read::Limit);
+        assert_eq!(document_bytes(workbook("DV2000"), "sheet.xlsx", ""), Read::Limit);
+        assert!(matches!(document_bytes(workbook("B2000"), "sheet.xlsx", ""), Read::Text(_)));
+    }
+
+    #[test]
+    fn slide_bytes_share_one_expansion_budget() {
+        let slides = zipped(&[("ppt/slides/slide1.xml", "first"), ("ppt/slides/slide2.xml", "second")]);
+        assert_eq!(check_archive(&slides, 11), Ok(()));
+        assert_eq!(check_archive(&slides, 10), Err(Read::Limit));
     }
 
     #[test]
