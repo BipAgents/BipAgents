@@ -5973,6 +5973,7 @@ fn model_usage_keeps_the_session_and_logs_a_broken_breakdown() {
 }
 
 mod local_time;
+mod sse_utf8;
 
 #[tokio::test]
 async fn deepseek_requires_complete_reasoning_after_tools_and_restart() {
