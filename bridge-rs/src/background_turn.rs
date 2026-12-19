@@ -6,7 +6,7 @@
 //! - **where**: the turn runs in a thread (docs/conversations.md), at its tip: the session Hermes goes on in after a
 //!   compression, never a closed segment. A starter names the thread by any of its sessions, its id or `main`;
 //!   [`Pipeline::work_session`] opens a work conversation of its own (a task's « 🧩 … », a trigger's of the day);
-//! - **whether**: the month's AI credit used up holds every starter except the ones reporting work already done
+//! - **whether**: when AI credit runs out, only reports on completed work can start
 //!   ([`Kind::needs_credit`]); a conversation (or, for a trigger, the agent) busy with another run is waited for;
 //! - **the same prompt**: never run instructions (Hermes adds them to the system prompt, which then differs from the
 //!   agent's conversations and loses the model server's prompt cache: cache audit #2, 2026-11-03); what a kind of
@@ -279,7 +279,7 @@ impl Kind {
         }
     }
 
-    /// Work the person did not just ask for stops with the month's credit; telling what is done never does.
+    /// When AI credit runs out, unsolicited work stops. Reports on completed work still go through.
     pub fn needs_credit(self) -> bool {
         !matches!(self, Kind::Handback)
     }

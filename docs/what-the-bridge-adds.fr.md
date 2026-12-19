@@ -151,8 +151,8 @@ domaine, avec les modules (`bridge-rs/src/<nom>.rs`) qui le font, et ce qu'il la
 - `model_route.rs` fixe un seul fournisseur chez EUrouter pour que son cache serve (entrée en cache à environ 17,5 %
   du prix) ; `model_choice.rs` laisse choisir un modèle par agent à qui s'auto-héberge.
 - Le patch 0020 donne la consommation de chaque appel au modèle, dont `jobs.rs` et `runs.rs` se servent pour arrêter
-  une tâche avant qu'elle dépasse son budget. `credit.rs` met en pause ce qui tourne seul quand le crédit du mois est
-  épuisé, jamais les conversations.
+  une tâche avant qu'elle dépasse son budget. Quand le crédit de la semaine et les éventuelles recharges sont
+  épuisés, `credit.rs` met en pause les tâches automatiques. Le pont laisse passer les conversations.
 - `sleep.rs` arrête Hermes sur un espace inutilisé depuis des jours et le réveille à la requête suivante.
 
 ## Installation, sauvegardes et déménagements

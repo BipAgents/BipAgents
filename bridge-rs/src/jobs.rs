@@ -10,7 +10,7 @@
 //!   28/11), under the same approvals.
 //! - The bridge starts the run, reads its tokens every few seconds (each model call's, Hermes patch 0020; else the
 //!   conversation's counters) and stops it after three hours. A hidden, hard money limit (`[jobs] limit_eur`, the
-//!   month's AI credit counting it as task_cost.rs does, five times that at home where the model is the person's
+//!   AI credit counted as in task_cost.rs, five times that at home where the model is the person's
 //!   own): the run hub stops the run before a model call that would pass it (runs.rs `cap`), this watch after a
 //!   poll past it. Then the task is over (« limit »): the agent says in ONE line what it found, and that it stopped
 //!   there (`hand_back`). Never a pause waiting for more budget.
@@ -21,7 +21,7 @@
 //!   what an agent starts again from them counts in the chain's hops, and the tasks agents start among themselves in
 //!   one chain share one money limit (`chain_left`: one task's `limit_eur` for all of them, at home too). Review of
 //!   bridge-work-1-2 (29/11): with `back`, A's report turn started B again, a new chain at zero hops and a new 1 € each
-//!   time, bounded only by the month's credit (none at home).
+//!   time, bounded only by the AI credit (none at home).
 //! - **The person's stop** of a conversation stops what was launched from it (`stop_launched`): the agent's own tasks
 //!   asked there, the tasks it started there in another agent (`launched`), what those started in turn; one starting
 //!   now or that the place pauses at the same moment too (the stop wins: `stopped_on_disk`, `TASK_WRITES`). The
@@ -1385,7 +1385,7 @@ impl Jobs {
         told
     }
 
-    /// The credit back (a pack, the new month): the tasks and mail scans paused for it go on by themselves.
+    /// Tasks and mail scans resume automatically after a top-up or the weekly refill.
     pub async fn resume_after_credit(self: &Arc<Self>, config: &crate::config::Config) {
         for job in tasks(config) {
             if state_of(&job) == "paused" && job.get("reason") == Some(&json!(crate::credit::REASON)) {
@@ -1989,7 +1989,7 @@ impl Jobs {
                 } else if now - step_started >= self.max_seconds {
                     self.stop(&agent, &mut job, "time").await;
                 } else if self.credit_used() {
-                    // the month's credit used: the run stops after its current step, paused until the credit is back
+                    // AI credit used up: the run stops after its current step, paused until the credit is back
                     self.stop(&agent, &mut job, crate::credit::REASON).await;
                 }
             } else {
@@ -2898,7 +2898,7 @@ pub const LINE_HANDBACK_MAX: f64 = 20.0 * 60.0;
 /// while running or starting, and once over until its message is written (`handed_back`), `LINE_HANDBACK_MAX` at
 /// most. Over without anything to tell (it failed, or the person stopped it): no more. Paused, only while the wait is
 /// short: a move, or room (« memory », « space ») until the person is told it goes once there is room
-/// (`WAIT_TOLD_AFTER`); never the credit (a pack or the next month): a line never spins for days (review 04/12).
+/// (`WAIT_TOLD_AFTER`); never the credit (a pack or the weekly refill): a line never spins for days (review 04/12).
 /// The Stop button still counts every wait (`launched_from`).
 pub fn at_work_now(job: &Dict, now: f64) -> bool {
     if state_of(job) == "paused" {
@@ -4688,7 +4688,7 @@ mod tests {
     }
 
     /// Review of bridge-work-1-2 (29/11): the tasks agents start among themselves in one chain share one task's
-    /// limit (`chain_left`, at home too, without the month's credit); one still under way counts at its whole limit.
+    /// limit (`chain_left`, at home too, without the AI credit); one still under way counts at its whole limit.
     #[tokio::test]
     async fn a_start_among_agents_shares_the_chains_limit() {
         let dir = tempfile::tempdir().unwrap();
@@ -4891,7 +4891,7 @@ mod tests {
         assert!(!count_turn(&mut job, 0, Default::default()), "nothing to add");
     }
 
-    /// The hidden limit (1.2, Alex 28/11: no budget shown, a hard one kept): 1 € of the month's credit a task, five
+    /// The hidden limit (1.2, Alex 28/11: no budget shown, a hard one kept): 1 € of the AI credit a task, five
     /// times that at home, never said to the agent.
     #[test]
     fn browser_ceiling_is_ten_cents_on_offer_and_counts_previous_runs() {

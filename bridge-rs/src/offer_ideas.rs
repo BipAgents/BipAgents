@@ -416,7 +416,7 @@ pub struct Have {
     pub watchers: bool,
     /// Background tasks (start_task).
     pub tasks: bool,
-    /// The month's AI credit not used up.
+    /// AI credit is available.
     pub credit: bool,
 }
 

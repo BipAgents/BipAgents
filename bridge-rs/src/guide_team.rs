@@ -30,7 +30,7 @@
 //! 26/11, launch.rs): the guide's brief in its own main conversation (its role, its mission, its first actions, the
 //! usual rule), and it starts on it at once: a short message (what it understood, what it does first), then the first
 //! step within the usual rules (cards, at most one background task). The turns run one at a time across the whole
-//! place, only after the tap, never when the month's AI credit is used (credit.rs). Until 26/11 that turn ran in a
+//! place, only after the tap, never when the AI credit is used up (credit.rs). Until 26/11 that turn ran in a
 //! conversation of its own (« Premiers pas ») and its message went to the Boîte.
 //!
 //! `[guide] agents_max` (the offer's hook, 0 = no limit): the card shows the places left, and the tool and the tap

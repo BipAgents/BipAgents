@@ -1173,7 +1173,7 @@ impl Scans {
                     return Err(scan_error("this mailbox was removed or taken from this agent"));
                 }
                 if crate::credit::now_at(self.credit_file.as_deref()).paused() {
-                    // the month's AI credit used: paused after the batch done, resumed when the credit is back
+                    // AI credit used up: paused after the batch done, resumed when the credit is back
                     job.insert("state".into(), json!("paused"));
                     job.insert("error".into(), json!(crate::credit::REASON));
                     save(config, job)?;

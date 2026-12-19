@@ -19,7 +19,7 @@
 //!   fixes it or asks them), and it keeps trying at most every `broken_every_minutes` (60); one success and it is back.
 //!   A failing watcher never runs the model (an error, a timeout, a program that fails or prints nothing readable: no
 //!   paid turn, only that line and the log; proactive agents part 5, the rule of Hermes PR #158289);
-//! - the month's AI credit used (credit.rs `full`/`stopped`, a server of the offer): the checks go on, a change waits
+//! - AI credit used up (credit.rs `full`/`stopped`, a server of the offer): the checks go on, a change waits
 //!   like one in the gap and is told once the credit is back.
 //!
 //! The cost stays near zero: a check is one short container, no model; the model runs only for a change told.
@@ -994,7 +994,7 @@ pub async fn check(state: &AppState, agent: &AgentConfig, id: &str, via: &str) -
         Ok(seen) => seen,
         Err(err) => return failed(state, agent, &conn, err, now, via).await,
     };
-    // the month's AI credit used (credit.rs): checks go on, a wake-up waits until the credit is back
+    // AI credit used up (credit.rs): checks go on, a wake-up waits until the credit is back
     let credit_paused = crate::credit::now_at(None).paused();
     // where it leads, kept at once (a wake-up's turn takes a while)
     let (step, before, changed_since_last) = change(&config, &agent.name, id, |rt| {

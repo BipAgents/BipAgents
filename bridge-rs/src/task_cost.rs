@@ -2,7 +2,7 @@
 //! « 5 % of the month » while his credit had lost under 3 %. Until then a task's budget was tokens, every token of
 //! the prompt counted at the full input price at the `[notebook]` prices (0.50 / 1.50 € per million, « on the high
 //! side »), while the router bills the prompt's cache reads at a fraction (GLM-5.3 Flash: 0.10 € fresh, 0.02 € from
-//! the cache, 0.35 € out) and the month's credit is the router's own count of the place's key (guichet
+//! the cache, 0.35 € out) and the guichet tracks AI usage from the router's readings (see
 //! credit_pool.rs). A task's work reads its whole conversation again at each step, nearly all of it from the cache:
 //! counted in full it was about two and a half times what the credit lost.
 //!
