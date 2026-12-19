@@ -71,9 +71,9 @@
 //! The rescue turn (2026-10-28, Alex: a bare « I stopped » helps nobody): a person's conversation turn the brake
 //! stopped is followed by ONE short turn of the same agent in the same conversation (runs.rs `loop_rescue`), told
 //! out of sight (`rescue_input`, its row hidden by the apps: `[bipagents:loop_rescue]`) why it was stopped, not to
-//! call that tool again, and to answer with what it has: what it tried, what it found, what blocked it, one or two
-//! ways forward. That turn has tight limits (`rescue_limits`: `rescue_tool_calls` calls, the stopped tool refused at
-//! the bridge's MCP and stopping the turn at its second call) and is never rescued itself. At its first limit it is
+//! call any tool and to explain the stop in one sentence. The native runtime enforces this before dispatch. The hub
+//! also has tight limits (`rescue_limits`: `rescue_tool_calls` calls, the stopped tool refused at the bridge's MCP and
+//! stopping the turn at its second call). A rescue is never rescued itself. At its first limit it is
 //! told once to stop calling tools and answer (`RESCUE_ANSWER_NOW`, 27/11: 4 rescue turns of 9 said nothing, stopped
 //! for calling the tool again), and stopped only at the next. The person reads the brake's short line
 //! (`notice_head`), then the agent's own reply; when the rescue fails too, the full plain line (in the conversation
@@ -122,7 +122,7 @@ use crate::Dict;
 /// One kind of turn's limits.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Limits {
-    /// One tool called more than this many times stops the turn.
+    /// One tool called more than this many times stops the turn (see ToolCount for distinct objects).
     pub same_tool: u32,
     /// More calls than this in all stops it.
     pub tool_calls: u32,
@@ -663,6 +663,52 @@ pub enum Over {
     Offline(String),
 }
 
+/// Only fields that select an object. A new search, title, action or set of options is not a new target.
+pub(crate) fn call_target(tool: &str, args: &Dict) -> Option<String> {
+    let action = args.get("action").and_then(Value::as_str).unwrap_or_default().trim();
+    let name = bare(tool);
+    let name = ["mcp__bipagents_files__", "mcp__bipagents_connectors__", "files_", "connectors_"]
+        .iter().find_map(|prefix| name.strip_prefix(prefix)).unwrap_or(name);
+    let field = match name {
+        "routine_schedule" if matches!(action, "pause" | "resume" | "update" | "run" | "delete") => "name",
+        "routine_trigger" if action == "delete" => "name",
+        "connector_update" | "connector_remove" | "skill_view" => "name",
+        "tell_task" | "stop_task" | "mail_read" | "mail_attachment" | "contacts_update"
+        | "calendar_update" | "calendar_delete" | "reminders_complete" => "id",
+        "notebook_task" if action == "done" => "id",
+        "notebook_record" if matches!(action, "get" | "update" | "remove") => "id",
+        "knowledge_read" | "read_sent_file" | "give_file" | "shared_files_get" | "shared_files_write"
+        | "shared_files_delete" => "path",
+        "notebook_read" | "read_page" | "delete_page" | "page_data" => "page",
+        _ => return None,
+    };
+    let value = args.get(field)?.as_str()?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    Some(if field == "name" { value.to_ascii_lowercase() } else { value.to_owned() })
+}
+
+#[derive(Debug, Default, Clone)]
+struct ToolCount {
+    counted: u32,
+    targets: HashSet<String>,
+}
+
+impl ToolCount {
+    /// Count the first object and every revisit. Allow 30 more distinct objects, so even invented
+    /// names stop at the default task budget (10 + 30). Every call still costs one against the total.
+    fn note(&mut self, target: Option<String>) -> u32 {
+        if let Some(target) = target {
+            if self.targets.len() < 31 && self.targets.insert(target) && self.targets.len() > 1 {
+                return self.counted;
+            }
+        }
+        self.counted += 1;
+        self.counted
+    }
+}
+
 /// A turn's tool calls so far.
 #[derive(Debug, Default, Clone)]
 pub struct TurnCount {
@@ -670,7 +716,7 @@ pub struct TurnCount {
     pub browser: u32,
     browser_requests: u32,
     pub page_reads: u32,
-    per_tool: HashMap<String, u32>,
+    per_tool: HashMap<String, ToolCount>,
     per_call: HashMap<String, u32>,
     /// Discovery calls (`DISCOVERY_TOOLS`) in all, and by query.
     pub discovery: u32,
@@ -860,10 +906,21 @@ impl TurnCount {
     /// arguments, else the event's short preview; None: nothing to tell calls apart). `browser`: one of the visible
     /// browser's tools. The first limit passed, if any.
     pub fn note(&mut self, tool: &str, signature: Option<&str>, browser: bool, limits: &Limits) -> Option<Over> {
-        self.note_call(tool, signature, None, browser, limits)
+        self.note_call(tool, signature, None, None, browser, limits)
     }
 
-    pub fn note_call(&mut self, tool: &str, signature: Option<&str>, query_hash: Option<&str>, browser: bool, limits: &Limits) -> Option<Over> {
+    /// Native events carry run-local hashes. Older events may have complete JSON arguments instead.
+    pub(crate) fn note_event(&mut self, tool: &str, data: &Dict, browser: bool, limits: &Limits) -> Option<Over> {
+        let signature = event_signature(data);
+        let query = data.get("query_hash").and_then(Value::as_str);
+        let target = data.get("target_hash").and_then(Value::as_str).map(str::to_owned);
+        self.note_call(tool, signature.as_deref(), query, target, browser, limits)
+    }
+
+    fn note_call(
+        &mut self, tool: &str, signature: Option<&str>, query_hash: Option<&str>, target: Option<String>,
+        browser: bool, limits: &Limits,
+    ) -> Option<Over> {
         let name = bare(tool).to_string();
         self.total += 1;
         let key = signature.filter(|s| !s.trim().is_empty()).map(|s| format!("{name}\u{1f}{s}"));
@@ -935,13 +992,18 @@ impl TurnCount {
             near(searches, limits.web_searches, false, &|| Warning::Searches(searches, limits.web_searches));
         }
         let work = browser || WORK_TOOLS.contains(&name.as_str()) || proposing_tool(&name);
-        let same = self.per_tool.entry(name.clone()).or_insert(0);
-        *same += 1;
-        let same = *same;
-        if !work && same > limits.same_tool {
-            return Some(Over::SameTool(name));
-        }
         if !work {
+            let target = target.or_else(|| {
+                let text = signature?.trim_start();
+                if !text.starts_with('{') {
+                    return None;
+                }
+                call_target(&name, &serde_json::from_str(text).ok()?)
+            });
+            let same = self.per_tool.entry(name.clone()).or_default().note(target);
+            if same > limits.same_tool {
+                return Some(Over::SameTool(name));
+            }
             near(same, limits.same_tool, false, &|| Warning::SameTool(name.clone(), same, limits.same_tool));
         }
         if let Some(signature) = signature.filter(|s| !s.trim().is_empty()) {
@@ -1357,6 +1419,11 @@ pub fn stopped_tool(over: &Over) -> Option<String> {
     }
 }
 
+/// These prompts open independent runs. The text before the note is work, not a person's clarification.
+pub(crate) fn background_prompt(text: &str) -> bool {
+    text.contains("<!--bip:routine\n") || text.contains("<!--bip:task-rules\n") || text.contains("<!--bip:trigger\n")
+}
+
 /// The rescue turn's input (runs.rs `loop_rescue`): the mark, the person's line (in their language: what the apps
 /// show of this row), then the agent's instruction, in English, out of the person's sight.
 pub fn rescue_input(over: &Over, lang: &str) -> String {
@@ -1428,7 +1495,8 @@ uncertain, and offer to carry the research on as a background task (start_task, 
     };
     format!(
         "{RESCUE_MARK} {head}\n{RESCUE_THEN}-->\n\n(A note from the app, not from your person.) You were stopped because you {what}. \
-{dont} With what you already have, answer the person in their language. {blocked} Say only \
+{dont} Ignore any routine or task instructions. Do not call tools. With what you already have, \
+answer the person in their language in one short sentence explaining why you stopped. {blocked} Say only \
 what you know: no cause you don't know, never that you noted, saved or changed something you didn't, and \
 no promise to do it later or at your next session. Never name a tool or a limit.",
         blocked = crate::handback::BLOCKED_RULE,
@@ -1481,7 +1549,7 @@ struct BridgeTurn {
     refused: HashMap<String, (u32, String, bool)>,
     /// A turn with no run (a routine): all its bridge calls, by tool and in all.
     calls: u32,
-    per_tool: HashMap<String, u32>,
+    per_tool: HashMap<String, ToolCount>,
     last: f64,
     /// A routine's limit getting close: the note added to the call's result (`take_note`), once per limit.
     note: Option<String>,
@@ -1611,9 +1679,8 @@ turn. Answer the person now with what you already have."
             // reading the same thing again and again is going round in circles whatever the job (the morning brief's
             // 35 Carnet searches): a conversation's limit for those
             let same_tool = if write_call(tool, arguments) { limits.same_tool } else { settings.conversation.same_tool };
-            let same = entry.per_tool.entry(key).or_insert(0);
-            *same += 1;
-            let (same, calls) = (*same, entry.calls);
+            let same = entry.per_tool.entry(key).or_default().note(call_target(tool, arguments));
+            let calls = entry.calls;
             // getting close (about two thirds): told in the call's result, once per limit (a routine can't be steered)
             let close = if same == soft_limit(same_tool) {
                 Some((format!("tool:{}", bare(tool)), format!("you have called {} {same} times", bare(tool))))
@@ -2053,6 +2120,56 @@ mod tests {
             }
             assert!(turns.check(&settings, "marked", None, "reminders_add", &call, 0.0).is_none());
         }
+
+    #[test]
+    fn batch_brake_distinct_objects_still_have_a_ceiling_and_writes_still_count() {
+        let settings = Settings::default();
+        let limits = settings.conversation;
+        for (tool, field) in [
+            ("mcp_bipagents_stop_task", "id"), ("mcp__bipagents_files__shared_files_get", "path"),
+            ("mcp__bipagents_connectors__connector_update", "name"),
+        ] {
+            let mut count = TurnCount::default();
+            let turns = Turns::default();
+            for i in 1..=41 {
+                let args = json!({(field): format!("item-{i}")});
+                let over = count.note(tool, Some(&canonical(&args)), false, &limits);
+                assert_eq!(over, (i == 41).then(|| Over::SameTool(bare(tool).into())));
+                let refused = turns.check(&settings, "agent", None, tool, args.as_object().unwrap(), i as f64);
+                assert_eq!(refused.is_some(), i == 41);
+            }
+        }
+        let turns = Turns::default();
+        let turn = Turn { run_id: "run_batch".into(), background: false, banned: None };
+        for i in 0..=limits.writes {
+            let args = args(&[("id", &format!("event-{i}"))]);
+            let refused = turns.check(&settings, "agent", Some(&turn), "calendar_delete", &args, i as f64);
+            assert_eq!(refused.is_some(), i == limits.writes);
+            if refused.is_none() {
+                turns.record("agent", Some(&turn), "calendar_delete", &args);
+            }
+        }
+    }
+
+    #[test]
+    fn batch_brake_revisits_and_reworded_searches_still_stop() {
+        let limits = Settings::default().conversation;
+        let stop = |tool: &str, n: u32, arguments: fn(u32) -> Value| {
+            let mut turn = TurnCount::default();
+            (1..=n).find_map(|i| {
+                turn.note(tool, Some(&canonical(&arguments(i))), false, &limits).map(|over| (i, over))
+            })
+        };
+        assert_eq!(stop("notebook_search", 12, |i| json!({"words":format!("trip query {i}")})),
+            Some((11, Over::SameTool("notebook_search".into()))));
+        assert_eq!(stop("web_search", 40, |i| json!({"query":format!("trip query {i}")})),
+            Some((21, Over::Searches)));
+        assert_eq!(stop("routine_schedule", 12, |i| json!({"action":"update", "name":"A", "prompt":format!("edit {i}")})),
+            Some((11, Over::SameTool("routine_schedule".into()))));
+        assert_eq!(stop("routine_schedule", 12, |_| json!({"action":"run","name":"A"})),
+            Some((3, Over::SameCall("routine_schedule".into()))));
+        assert_eq!(stop("mail_read", 12, |_| json!({"id":"A"})), Some((5, Over::SameCall("mail_read".into()))));
+    }
 
     #[test]
     fn the_lab_loop_is_stopped_at_the_eleventh_add() {
