@@ -812,18 +812,28 @@ fn public_url(raw_url: &str) -> Result<url::Url, String> {
     Ok(parsed)
 }
 
-fn checked_addresses(addrs: Vec<std::net::SocketAddr>) -> Result<reqwest::dns::Addrs, String> {
+#[derive(Debug, thiserror::Error)]
+enum PublicDnsError {
+    #[error("DNS resolution failed: {0}")]
+    Lookup(#[from] std::io::Error),
+    #[error("DNS resolution returned no addresses")]
+    Empty,
+    #[error("URL resolved to a local/private network address and was blocked")]
+    Blocked,
+}
+
+fn checked_addresses(addrs: Vec<std::net::SocketAddr>) -> Result<reqwest::dns::Addrs, PublicDnsError> {
     if addrs.is_empty() {
-        return Err("DNS resolution returned no addresses".into());
+        return Err(PublicDnsError::Empty);
     }
     if addrs.iter().any(|addr| is_private_or_local_ip(addr.ip())) {
-        return Err("URL resolved to a local/private network address and was blocked".into());
+        return Err(PublicDnsError::Blocked);
     }
     Ok(Box::new(addrs.into_iter()))
 }
 
-async fn public_addresses(host: &str) -> Result<reqwest::dns::Addrs, String> {
-    let addrs = tokio::net::lookup_host((host, 0)).await.map_err(|e| format!("DNS resolution failed: {e}"))?;
+async fn public_addresses(host: &str) -> Result<reqwest::dns::Addrs, PublicDnsError> {
+    let addrs = tokio::net::lookup_host((host, 0)).await?;
     checked_addresses(addrs.collect())
 }
 
@@ -840,7 +850,7 @@ impl reqwest::dns::Resolve for PublicDns {
 pub async fn validate_public_url(raw_url: &str) -> Result<url::Url, String> {
     let parsed = public_url(raw_url)?;
     if let Some(url::Host::Domain(host)) = parsed.host() {
-        drop(public_addresses(host).await?);
+        drop(public_addresses(host).await.map_err(|e| e.to_string())?);
     }
     Ok(parsed)
 }
@@ -892,7 +902,15 @@ async fn fetch_with_dns(
             .header("User-Agent", "Mozilla/5.0 (compatible; BipAgents/1.2)")
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                // Reqwest wraps resolver failures. Only surface our own policy decision.
+                let error = anyhow::Error::new(e);
+                if error.chain().any(|cause| matches!(cause.downcast_ref(), Some(PublicDnsError::Blocked))) {
+                    PublicDnsError::Blocked.to_string()
+                } else {
+                    error.to_string()
+                }
+            })?;
 
         let status = resp.status();
         if status.is_redirection() {
@@ -1704,8 +1722,10 @@ mod web_dns_tests {
             let result = fetch_with_dns(&url, dns.clone()).await;
             if path.is_empty() {
                 assert_eq!(result.unwrap(), (200, url, "Public page".into()));
+            } else if path == "name" {
+                assert_eq!(result.unwrap_err(), PublicDnsError::Blocked.to_string());
             } else {
-                assert!(result.is_err());
+                assert!(result.unwrap_err().contains("local/private IP addresses are blocked"));
             }
             assert_eq!(dns.1.load(Ordering::SeqCst), calls);
         }
