@@ -20,6 +20,7 @@ adjusted to this server, the place's own settings put back; on a failure, the pl
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import hmac
 import json
@@ -28,12 +29,13 @@ import re
 import secrets
 import shutil
 import ssl
+import stat
 import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import bridgeconf, hermes, moving, ui, vault_keys
+from . import bridgeconf, hermes, moving, safe_archive, ui, vault_keys
 from .existing import profile_label, read_env, read_yaml
 from .souls import RESERVED_PROFILES
 from .sealed import SealedError
@@ -47,7 +49,7 @@ CODE_LENGTH = 16                                # 80 bits: no guessing, even off
 # it, hermes_cli/profiles.py _RESERVED_NAMES; the lab's send of 19/11 lost the main profile that way).
 ROOT_AGENT = "perso"
 PROFILE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")   # Hermes' PROFILE_ID_RE (hermes_constants.py)
-FOLDER = Path(".local") / "state" / "bipagents" / "import"
+FOLDER = moving.PLACE_IMPORT
 STEPS = ("Opening your export", "Putting your agents in", "Adjusting them to this server", "Restarting your agents")
 MODEL_KEYS = ("OPENROUTER_API_KEY", "CUSTOM_MODEL_API_KEY")   # the offer's model key (bridge-rs/src/cloud_setup.rs)
 HUB_SERVER = ("API_SERVER_ENABLED", "API_SERVER_HOST", "API_SERVER_PORT")
@@ -340,11 +342,20 @@ def progress(base: Path, step: int, done: bool = False, error: Optional[str] = N
              left_out: Optional[List[str]] = None) -> None:
     """What the app shows (the bridge reads it: GET /v1/import). `left_out`: what of the agents stayed out
     (profile_guard labels: `mcp:<name>`, `hooks`, `plugins`, `sandbox`…), said by the app once done."""
-    from .backup import write_private
     label = error or (STEPS[step - 1] if 1 <= step <= len(STEPS) else "Ready")
-    write_private(base / FOLDER / "progress.json", {"step": step, "total": len(STEPS), "label": label, "done": done,
-                                                    "error": error, "at": time.time(),
-                                                    **({"left_out": left_out} if left_out else {})})
+    data = {"step": step, "total": len(STEPS), "label": label, "done": done, "error": error, "at": time.time(),
+            **({"left_out": left_out} if left_out else {})}
+    work = moving.place_work(base)
+    with safe_archive.directory(base, work.relative_to(base).parts) as top:
+        tmp = f".progress-{secrets.token_hex(8)}"
+        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600, dir_fd=top)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                json.dump(data, out)
+            os.replace(tmp, "progress.json", src_dir_fd=top, dst_dir_fd=top)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp, dir_fd=top)
 
 
 def _remove(path: Path) -> None:
@@ -394,20 +405,36 @@ class Aside:
 
 
 def _move_children(source: Path, target: Path, skip: Tuple[str, ...] = ()) -> None:
-    """`source`'s entries into `target` (merged into a folder already there)."""
+    """Merge a private staged tree without descending through existing links in the destination."""
+    def merge(src: int, dst: int, folder: Path, omit: Tuple[str, ...]) -> None:
+        for name in sorted(os.listdir(src)):
+            if name in omit:
+                continue
+            try:
+                mode = os.stat(name, dir_fd=dst, follow_symlinks=False).st_mode
+            except FileNotFoundError:
+                mode = None
+            if mode is not None and stat.S_ISDIR(mode):
+                child = safe_archive.open_dir((name,), dst, make=False)
+                try:
+                    incoming = safe_archive.open_dir((name,), src, make=False)
+                    try:
+                        merge(incoming, child, folder / name, ())
+                    finally:
+                        os.close(incoming)
+                finally:
+                    os.close(child)
+            elif mode is None or stat.S_ISREG(mode):
+                os.replace(name, name, src_dir_fd=src, dst_dir_fd=dst)
+            else:
+                say(f"Refused import destination {str(folder / name)!r}")
+                raise PlaceError(safe_archive.REFUSED)
+
     if not source.is_dir():
         return
-    target.mkdir(parents=True, exist_ok=True)
-    for entry in sorted(source.iterdir()):
-        if entry.name in skip:
-            continue
-        dest = target / entry.name
-        if dest.is_dir() and entry.is_dir() and not entry.is_symlink():
-            _move_children(entry, dest)
-            continue
-        if dest.exists() or dest.is_symlink():
-            _remove(dest)
-        entry.rename(dest)
+    target.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with safe_archive.directory(source) as src, safe_archive.directory(target) as dst:
+        merge(src, dst, target, skip)
 
 
 # A table's header, as TOML allows it: `[a.b]`, `[[a]]`, spaces and a comment after it (`[agents.coach] # x`).
@@ -618,15 +645,34 @@ def _step(runner: hermes.Runner, args: List[str], cause: str, **kwargs: Any) -> 
         raise PlaceError(cause) from exc
 
 
+def _check_destination(base: Path, work: Path, place: moving.Inventory) -> None:
+    """Only links installed by the bridge to the verified encrypted space can stand for a live root."""
+    from . import backup
+    try:
+        hub, config = place.hermes_home, place.config.parent
+        if work != base / FOLDER:
+            mount = work.parent.parent
+            hub = backup._space_folder(mount, "hermes", hub)
+            config = backup._space_folder(mount, "config", config)
+            if place.data_dir != mount / "data":
+                raise PlaceError(safe_archive.REFUSED)
+        for root in (config, hub, place.data_dir):
+            with safe_archive.checking(str(root)), safe_archive.directory(base, root.relative_to(base).parts, make=False):
+                pass
+    except (backup.BackupError, OSError, ValueError):
+        raise PlaceError(safe_archive.REFUSED) from None
+
+
 def bring_in(archive: Path, passphrase: str, runner: hermes.Runner, base: Optional[Path] = None,
              repo: Optional[Path] = None) -> Dict[str, Any]:
     """The whole import, as the bridge starts it. Returns the export's manifest."""
     import tomllib
     repo = repo or moving.REPO
     base = base or Path(os.environ.get("HOME") or Path.home())
-    work = base / FOLDER
+    work = moving.place_work(base)
     config = base / ".config" / "bipagents" / "bridge.toml"
     place = moving.read_inventory(config, base)
+    _check_destination(base, work, place)
     hub_home, profiles = place.hermes_home, place.hermes_home / "profiles"
     hub_local = str((place.toml.get("hermes") or {}).get("hub_url") or "")
     place_text = config.read_text(encoding="utf-8")
@@ -640,12 +686,42 @@ def bring_in(archive: Path, passphrase: str, runner: hermes.Runner, base: Option
     progress(base, 1)
     resealed = False
     tar, info, handle = moving.open_archive(archive, passphrase)
-    aside = Aside(work / "aside")
     scratch = work / "in"
+    aside = None
     try:
         if not info.get("for_place"):
             raise PlaceError("this export wasn't made for a place (`bipagents send`)")
         lone = bool(info.get("lone"))
+        _remove(scratch)
+        target = moving.Target(home=base, repo=repo, tailnet_name=None, lan_address=None)
+        summary = moving.restore(tar, info, target, untrusted=True)
+        exported_keys = summary.get(moving.VAULT_KEYS)
+        imported_config = scratch / "config" / "bridge.toml"
+        source_hub = scratch / "hermes"
+        if not source_hub.is_dir() or (lone and not (source_hub / "config.yaml").is_file()):
+            raise PlaceError("this export has no Hermes settings")
+        if imported_config.is_file() and imported_config.stat().st_size > safe_archive.MAX_JSON:
+            raise PlaceError(safe_archive.TOO_LARGE)
+        imported_before = imported_config.read_text(encoding="utf-8") if imported_config.is_file() else ""
+        if not lone and not imported_before:
+            raise PlaceError("the export holds no bridge config")
+        imported = tomllib.loads(imported_before)
+        source = info.get("source")
+        if (not isinstance(source, dict) or not all(isinstance(source.get(k), str) for k in ("home", "repo"))
+                or not isinstance(info.get("ports"), dict)):
+            raise PlaceError(safe_archive.REFUSED)
+        # Its paths and ports as this place's (each port once: the old and new blocks may overlap).
+        new_ports = place.ports()
+        mapping = {int(info["ports"][k]): int(new_ports[k]) for k in ("hub", "bridge", "desk")
+                   if int(info["ports"].get(k) or 0) and int(info["ports"][k]) != int(new_ports[k])}
+        marks = {old: f"BIPAGENTSPORT{i}X" for i, old in enumerate(mapping)}
+        roots = [scratch / name for name in moving.PLACE_ROOTS]
+        moving.rewrite(moving.settings_files(roots), moving.replacements(info, moving.Target(
+            home=base, repo=repo, tailnet_name=None, lan_address=None, ports=marks)),
+            [(re.compile(re.escape(mark)), str(mapping[old])) for old, mark in marks.items()])
+
+        # Reject the entire archive before pausing services or replacing any live data.
+        aside = Aside(work / "aside")
         progress(base, 2)
         for how, name in gateway_units():
             if how == "systemd":
@@ -654,25 +730,6 @@ def bring_in(archive: Path, passphrase: str, runner: hermes.Runner, base: Option
             _step(runner, bridge + ["browser", "remove", "--all", "--config", str(config)],
                   "your agents' browsers couldn't be closed", cwd=repo / "bridge")
             place_text = config.read_text(encoding="utf-8")
-        _remove(scratch)
-        unpacked = {**info, "roots": {name: str(scratch / name) for name in info["roots"]}}
-        target = moving.Target(home=base, repo=repo, tailnet_name=None, lan_address=None)
-        summary = moving.restore(tar, unpacked, target, untrusted=True)   # someone else's archive: no link
-        exported_keys = summary.pop(moving.VAULT_KEYS, None)   # a sealed place's export: its stores' keys
-        skipped_links = summary.pop(moving.SKIPPED, None)       # said in the journal by restore; the app's below
-        imported_config = scratch / "config" / "bridge.toml"
-        imported_before = imported_config.read_text(encoding="utf-8") if imported_config.is_file() else ""
-        if not lone and not imported_before:
-            raise PlaceError("the export holds no bridge config")
-        # Its paths and ports as this place's (each port once: the old and new blocks may overlap).
-        new_ports = place.ports()
-        mapping = {int(info["ports"][k]): int(new_ports[k]) for k in ("hub", "bridge", "desk")
-                   if int(info["ports"].get(k) or 0) and int(info["ports"][k]) != int(new_ports[k])}
-        marks = {old: f"BIPAGENTSPORT{i}X" for i, old in enumerate(mapping)}
-        roots = [scratch / name for name in info["roots"]]
-        moving.rewrite(moving.settings_files(roots), moving.replacements(info, moving.Target(
-            home=base, repo=repo, tailnet_name=None, lan_address=None, ports=marks)),
-            [(re.compile(re.escape(mark)), str(mapping[old])) for old, mark in marks.items()])
 
         # The place's agents out of the way; the export's in.
         aside.take(profiles)
@@ -688,27 +745,31 @@ def bring_in(archive: Path, passphrase: str, runner: hermes.Runner, base: Option
                 own |= {space.name}
                 aside.take(space / vault_keys.SPACE_FILES[0])
             aside.clear(place.data_dir, own)
-            imported_lan = Path(((tomllib.loads(imported_before).get("lan") or {}).get("cert_dir")) or "lan").name
+            imported_lan = Path(((imported.get("lan") or {}).get("cert_dir")) or "lan").name
             data_skip = tuple(own | {imported_lan, "lan"})
         progress(base, 3)
-        source_hub = scratch / "hermes"
-        profiles.mkdir(parents=True, exist_ok=True)
+        profiles.mkdir(mode=0o700, parents=True, exist_ok=True)
         _move_children(source_hub / "profiles", profiles)
         source_hermes = info["roots"].get("hermes", "")
         media: Dict[str, str] = {f"{source_hermes}/profiles": str(profiles)} if source_hermes else {}
-        for old, new in ((tomllib.loads(imported_before).get("media") or {}).get("roots") or {}).items() \
-                if imported_before else []:
-            media[str(old)] = str(moving.rehome(str(new), info, target))
-        keep, main = brought(tomllib.loads(imported_before)) if imported_before else ([], None)
+        keep, main = brought(imported)
         root = root_name(profiles, main) if lone or main else None
         if root:
             # The main profile's own (its memory, conversations, skills, routines) becomes a profile of its own,
             # served by the place's hub under /p/<root>/ with its key.
             _move_children(source_hub, profiles / root, skip=tuple(moving.HERMES_SKIP_ROOT | {"profiles"}))
-            if source_hermes:
-                media[f"{source_hermes}/media"] = str(profiles / root / "media")
         elif (source_hub / "media").is_dir():
             _move_children(source_hub / "media", hub_home / "media")
+        # Keep older media aliases only when they refer to a tree actually brought here.
+        if source_hermes:
+            media_home = (profiles / root if root else hub_home) / "media"
+            media[f"{source_hermes}/media"] = str(media_home)
+            aliases = (imported.get("media") or {}).get("roots") or {}
+            for old, new in aliases.items():
+                rel = moving._relative(Path(str(new)), Path(source_hermes))
+                if rel and rel[0] in ("media", "profiles") and ".." not in rel:
+                    dest = profiles if rel[0] == "profiles" else media_home
+                    media.setdefault(str(old), str(dest.joinpath(*rel[1:])))
         reseal = False
         if not lone:
             _move_children(scratch / "data", place.data_dir, skip=data_skip)
@@ -726,11 +787,13 @@ def bring_in(archive: Path, passphrase: str, runner: hermes.Runner, base: Option
                 out = profile_guard.strip_code(folder)
                 if out:
                     left_out[folder.name] = out
-            browser_ports = place.browsers_root / folder.name / "ports.json"
-            browser_ports.unlink(missing_ok=True)   # picked again from the place's own ports
-            # and its relay's settings (the programs bip-browser-mcp starts, the unit it writes): the bridge's
-            # `browser add` writes the place's own
-            (place.browsers_root / folder.name / "mcp.json").unlink(missing_ok=True)
+            # The bridge regenerates the ports and relay settings. Never follow a profile's old browser link.
+            with contextlib.suppress(FileNotFoundError):
+                path = (place.browsers_root / folder.name).relative_to(base)
+                with safe_archive.directory(base, path.parts, make=False) as browser:
+                    for name in ("ports.json", "mcp.json"):
+                        with contextlib.suppress(FileNotFoundError):
+                            os.unlink(name, dir_fd=browser)
         imported_text = scratch_config_text(scratch)
         # the export's agents in place of the place's (any may go), under the bridge's lock (bridgeconf)
         bridgeconf.update(config, lambda now: merged_config(now, imported_text, keep, main, root, hub_local,
@@ -740,7 +803,7 @@ def bring_in(archive: Path, passphrase: str, runner: hermes.Runner, base: Option
         for name, out in left_out.items():   # the journal's (the app's: progress.json `left_out`)
             print(f"Not brought in {name}: {', '.join(out)}", flush=True)
         info["left_out_code"] = sorted({label for out in left_out.values() for label in out}
-                                       | ({"links"} if skipped_links else set()))
+                                       | set(summary.get("left_out_code", ())))
 
         progress(base, 4)
         from . import migrations
@@ -763,6 +826,8 @@ def bring_in(archive: Path, passphrase: str, runner: hermes.Runner, base: Option
             except RuntimeError as exc:
                 say(f"Imported, but an agent's browser didn't start: {str(exc)[-300:]}")
     except BaseException:
+        if aside is None:
+            raise
         aside.put_back()
         bridgeconf.write(config, place_text, removing=bridgeconf.ANY)
         if resealed:
@@ -804,7 +869,8 @@ def import_place_main(argv: List[str]) -> int:
         info = bring_in(archive, passphrase, runner, base)
     except (PlaceError, SealedError, OSError, ValueError, KeyError) as exc:
         message = str(exc) if isinstance(exc, (PlaceError, SealedError)) else "the export couldn't be put in"
-        progress(base, 0, error=message)
+        with contextlib.suppress(SealedError, OSError):
+            progress(base, 0, error=message)
         cause = f" ({exc.__cause__})" if exc.__cause__ else ""
         print(f"Import failed: {exc}{cause}", flush=True)   # the journal's; the app shows `message`
         archive.unlink(missing_ok=True)
