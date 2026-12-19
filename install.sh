@@ -95,6 +95,13 @@ to_version() {
   # A place whose vault's keys are sealed never goes to a version without them (lots 1 and 2 of the design note
   # « Clé du coffre »): its bridge would make keys again in clear and no longer read its stores. It stays on its own.
   # The versions that carry them say so in bridge-rs/SEALED_KEYS_VERSION (installer/tests/test_review_lot3_pass2.py).
+  # A restored vault can have a different grant from the disk. An older
+  # bridge would ask for the wrong one, even with sealed keys version 1.
+  if [ -e "$HOME/.local/share/bipagents/space/vault-service.json" ] &&
+      ! git -C "$DIR" cat-file -e FETCH_HEAD:bridge-rs/RESTORED_VAULT_SERVICE 2>/dev/null; then
+    echo "BipAgents: this version cannot open the restored vault. Staying on the current version." >&2
+    return 1
+  fi
   if vault_sealed; then
     local has
     has=$(git -C "$DIR" cat-file -p FETCH_HEAD:bridge-rs/SEALED_KEYS_VERSION 2>/dev/null | sed -n 1p | tr -dc 0-9)

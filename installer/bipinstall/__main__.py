@@ -566,7 +566,8 @@ def cloud_install(args, runner: hermes.Runner, machine: Machine) -> int:
         runner.log.append(f"write {Path.home() / space.KEYS}")
         if not runner.dry:
             cloud._write_private(Path.home() / space.KEYS, setup.keys)
-            status = space.encrypt(None, say=say)
+            if space.offered(say=say) == "incomplete":
+                return 1  # never start writers over an uncertain switch
     if status == 0 and setup.vault_keys and not runner.dry:   # vault_keys.py: sealed once; a failure is noted, not fatal
         from . import vault_keys
         vault_keys.enable(setup.vault_keys, say=say)

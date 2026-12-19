@@ -170,7 +170,8 @@ def manager(tmp_path, monkeypatch):
     monkeypatch.setenv("BIPAGENTS_KEYS_TOKEN", "place-token-0123456789")
     config = tmp_path / ".config/bipagents"
     config.mkdir(parents=True)
-    (config / "bridge.toml").write_text("cloud = true\n")
+    (config / "bridge.toml").write_text(f'cloud = true\ndata_dir = "{tmp_path / space.SPACE.parent}"\n')
+    monkeypatch.setattr(space.shutil, "which", lambda _: None)
     m = Manager(tmp_path)
     _units(tmp_path, m.units)
     monkeypatch.setattr(space, "run", m.run)
@@ -329,7 +330,7 @@ def test_failed_or_uncertain_stop_never_reaches_the_bridge(manager, failure):
 
 
 @pytest.mark.parametrize("failure", ["start", "skipped", "reload"])
-def test_incomplete_recovery_does_not_claim_success_or_undo_encryption(manager, failure):
+def test_incomplete_recovery_does_not_claim_success_or_undo_encryption(manager, failure, monkeypatch):
     m = manager
     m.add(TIMER)
 
@@ -347,7 +348,10 @@ def test_incomplete_recovery_does_not_claim_success_or_undo_encryption(manager, 
     assert not any("Your space is encrypted" in s for s in m.said)
     if failure != "reload":
         assert m.units[GATEWAY] and m.units[TIMER]
+    monkeypatch.setattr(space, "encrypt", lambda *args, **kwargs: 1)
+    assert space.offered() == "service_failed"
     assert "service" in m.said[-1].lower()
+    assert (m.base / space.SPACE / "encryption-services-failed").is_file()
 
 
 def test_failure_preserves_existing_gates_and_never_resurrects_a_disabled_gateway(manager):
@@ -616,3 +620,102 @@ def test_verify_only_requests_a_reopen_and_never_finishes(tmp_path, monkeypatch)
     monkeypatch.setattr(space, "run", run)
     assert space.main(["verify"]) == 0
     assert commands == [["bipbridge", "space", "verify", "--config", str(tmp_path / ".config/bipagents/bridge.toml")]]
+
+
+def test_offer_reports_plain_failure_but_never_resumes_a_partial_switch(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("BIPAGENTS_SPACE_DIR", raising=False)
+    monkeypatch.setattr(space, "encrypt", lambda *args, **kwargs: 1)
+    assert space.offered() == "failed"
+    assert (tmp_path / space.SPACE / "encryption-failed").is_file()
+    (tmp_path / space.SPACE / "rollback").mkdir()
+    assert space.offered() == "incomplete"
+
+
+def test_cleanup_warning_releases_the_units(manager):
+    def run(args, env=None):
+        result = manager.run(args, env)
+        if args[0] == "/bin/bipbridge":
+            result.stdout = json.dumps({"state": "on", "cleanup_pending": True})
+        return result
+
+    assert space.encrypt(None, say=manager.said.append, runner=run) == 0
+    assert manager.units[BRIDGE] and manager.units[GATEWAY]
+    assert not list(space.units_dir().glob("*.d/" + HOLD))
+    assert any("cleanup" in s for s in manager.said)
+
+
+def test_stale_bridge_socket_is_removed_but_files_and_links_survive(tmp_path, monkeypatch):
+    import socket
+    import tempfile
+    monkeypatch.setenv("HOME", str(tmp_path))
+    config = tmp_path / "bridge.toml"
+    config.write_text(f'data_dir="{tmp_path}/data"')
+    item = tmp_path / "data/phone-exit/hub.sock"
+    item.parent.mkdir(parents=True)
+    item.write_text("personal")
+    space._remove_bridge_sockets(config)
+    assert item.read_text() == "personal"
+    item.unlink()
+    with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+        foreign = Path(folder) / "outside"
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.bind(str(foreign))
+        item.symlink_to(foreign)
+        space._remove_bridge_sockets(config)
+        assert item.is_symlink() and foreign.is_socket()
+        item.unlink()
+        foreign.rename(item)
+        space._remove_bridge_sockets(config)
+        assert not item.exists()
+
+
+def test_hosted_podman_volumes_must_be_idle_and_in_the_managed_store(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(space.shutil, "which", lambda _: "podman")
+    config = tmp_path / "bridge.toml"
+    config.write_text(f'cloud = true\ndata_dir = "{tmp_path / space.SPACE.parent}"\n')
+    store = tmp_path / ".local/share/containers/storage/volumes"
+    store.mkdir(parents=True)
+    (store / "witness").write_text("held")
+    answers = {"info": str(store), "ps": "abc123", "inspect": "bind /egress"}
+
+    def runner(args):
+        return subprocess.CompletedProcess(args, 0, stdout=answers[args[1]])
+
+    answers["inspect"] = f"bind {tmp_path / space.SPACE.parent}/state"
+    with pytest.raises(space.MigrationError, match="still running"):
+        space._check_volumes(config, runner)
+    answers["ps"] = ""
+    space._check_volumes(config, runner)
+    answers["info"] = "/another/store"
+    with pytest.raises(space.MigrationError, match="unexpected"):
+        space._check_volumes(config, runner)
+    assert (store / "witness").read_text() == "held"
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_buffer_backup_holds_writers_and_resumes_on_error(manager, monkeypatch, failure):
+    import hashlib
+    from bipinstall import backup, placemove, volumes
+    monkeypatch.setattr(space, "run", manager.run)
+    monkeypatch.setattr(backup, "settings", lambda _: {"token": "test"})
+    monkeypatch.setattr(volumes, "podman", lambda: None)
+
+    def save(*args, complete):
+        assert complete and not any(manager.units.values())
+        if failure:
+            raise backup.BackupError("partial")
+        return {"snapshot": "copy"}
+
+    monkeypatch.setattr(backup, "_backup", save)
+    expected = hashlib.sha256(b"test").hexdigest()
+    if failure:
+        with pytest.raises(backup.BackupError):
+            placemove.final_backup(expected)
+        assert manager.units[BRIDGE] and manager.units[GATEWAY]
+        assert not list(space.units_dir().glob("*.d/" + HOLD))
+    else:
+        assert placemove.final_backup(expected) == {"backed_up": True}
+        assert not any(manager.units.values())
+        assert list(space.units_dir().glob("*.d/" + HOLD))

@@ -142,6 +142,49 @@ fn read(p: &Path) -> String {
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
+async fn cleanup_overwrites_private_originals_in_read_only_directories_but_spares_external_links() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = SERIAL.lock().await;
+    let h = home();
+    let folder = h.home.join(".hermes/media");
+    let photo = folder.join("photo.jpg");
+    let old = std::fs::File::open(&photo).unwrap();
+    let outside = h.home.join("outside");
+    std::fs::write(&outside, "independent").unwrap();
+    std::fs::hard_link(&outside, folder.join("alias")).unwrap();
+    std::fs::set_permissions(&photo, std::fs::Permissions::from_mode(0o444)).unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let (exec, _) = recorder();
+    let report = space::enable(&options(&h, false), &h.space, &*Service::new(), &space::FakeMounter, &exec).await.unwrap();
+    assert_eq!(report["cleanup_pending"], false);
+    assert!(!h.space.join("rollback").exists());
+    assert_eq!(std::io::read_to_string(old).unwrap().as_bytes(), &[0; 4]);
+    assert_eq!(read(&photo), "jpeg");
+    assert_eq!(read(&outside), "independent");
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_cleanup_error_after_the_receipt_does_not_disable_the_space() {
+    let _guard = SERIAL.lock().await;
+    let h = home();
+    // Linux refuses to open a running executable for writing (ETXTBSY).
+    let executable = h.home.join(".hermes/running");
+    std::fs::copy("/bin/sleep", &executable).unwrap();
+    let mut child = std::process::Command::new(executable).arg("60").spawn().unwrap();
+    let (exec, _) = recorder();
+    let report = space::enable(&options(&h, false), &h.space, &*Service::new(), &space::FakeMounter, &exec).await.unwrap();
+    assert_eq!(report["state"], "on");
+    assert_eq!(report["cleanup_pending"], true);
+    let s = Space::load(&h.space).unwrap().unwrap();
+    assert!(s.settings.enabled && s.is_open() && s.settings.reopen_proof.is_some());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(s.rollback_dir().is_dir());
+}
+
+#[tokio::test]
 async fn enable_moves_everything_personal_inside_and_keeps_the_door_outside() {
     let _guard = SERIAL.lock().await;
     let h = home();
@@ -1002,4 +1045,45 @@ async fn legacy_text_marker_requires_a_real_reopen_before_cleanup() {
     space::verify(&mut s, config, &*service, &space::FakeMounter, &exec).await.unwrap();
     space::finish(&mut s).unwrap();
     assert!(!s.rollback_dir().exists());
+}
+
+#[tokio::test]
+async fn a_switch_to_rust_does_not_restart_the_old_gateways_on_unlock() {
+    let _guard = SERIAL.lock().await;
+    let h = home();
+    let service = Service::new();
+    let (exec, calls) = recorder();
+    space::enable(&options(&h, false), &h.space, &*service, &space::FakeMounter, &exec).await.unwrap();
+    let s = Space::load(&h.space).unwrap().unwrap();
+    let original = read(&h.config);
+    let rust = original.replace("[hermes]", "[hermes]\nrust_agent = true");
+    std::fs::write(&h.config, rust).unwrap();
+    calls.lock().unwrap().clear();
+    space::start_units(&s, &exec).await.unwrap();
+    assert!(calls.lock().unwrap().is_empty());
+    std::fs::write(&h.config, original).unwrap();
+    space::start_units(&s, &exec).await.unwrap();
+    assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn hosted_named_volumes_are_protected_including_the_first_one_created_later() {
+    let _guard = SERIAL.lock().await;
+    for existing in [false, true] {
+        let h = home();
+        std::fs::write(&h.config, format!("cloud = true\n{}", read(&h.config))).unwrap();
+        let volumes = h.home.join(".local/share/containers/storage/volumes");
+        if existing {
+            std::fs::create_dir_all(volumes.join("share/_data")).unwrap();
+            std::fs::write(volumes.join("share/_data/file"), "shared").unwrap();
+        }
+        let (exec, _) = recorder();
+        space::enable(&options(&h, false), &h.space, &*Service::new(), &space::FakeMounter, &exec).await.unwrap();
+        assert_eq!(std::fs::read_link(&volumes).unwrap(), h.space.join("open/volumes"));
+        if existing {
+            assert_eq!(read(&volumes.join("share/_data/file")), "shared");
+        }
+        let cfg = bipbridge::config::load_config(Some(&h.config.to_string_lossy())).unwrap();
+        assert_eq!(cfg.place_home.as_deref().map(Path::new), Some(h.home.as_path()));
+    }
 }

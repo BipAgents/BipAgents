@@ -237,17 +237,67 @@ def finish(runner, base: Optional[Path] = None, repo: Optional[Path] = None, add
     return {"finished": True, "volumes": filled, "started": started}
 
 
+def final_backup(expected: str) -> Dict:
+    """Hold all writers across reboots. Only a complete snapshot permits takeover."""
+    import hashlib
+    from . import backup, migrations, space
+    base = home()
+    with migrations.update_lock(base):
+        token = backup.settings(base).get("token")
+        if not token or hashlib.sha256(token.encode()).hexdigest() != expected or not backup.claimed(base):
+            raise ValueError("the place changed")
+        mounted = backup._check_staging(base, backup.STAGE) is not None
+        units = space._inventory(space.run, mounted=mounted)
+        active = [u for u in units if space._active(space.run, u)]
+        holds = []
+        try:
+            for unit in units:
+                space._add_guard(unit, space.HOLD, "[Unit]\nConditionPathExists=!/\n", holds)
+            space._manager(space.run, "daemon-reload")
+            if active:
+                space._manager(space.run, "stop", *active)
+
+            def stopped():
+                if (space._inventory(space.run, mounted=mounted) != units
+                        or any(space._active(space.run, u, held=True) for u in units)):
+                    raise ValueError("a service is still running")
+                from . import volumes
+                tool = volumes.podman()
+                if tool:
+                    result = space.run([tool, "ps", "-q"])
+                    if result.returncode or result.stdout.strip():
+                        raise ValueError("cannot confirm containers stopped")
+
+            stopped()
+            with backup.one_at_a_time(base, 1800) as busy:
+                if busy == "this place":
+                    raise ValueError("a backup is still running")
+                saved = backup._backup(base, None, None, complete=True)
+                if not saved.get("snapshot") or saved.get("skipped") or saved.get("last_error"):
+                    raise ValueError("incomplete backup")
+            stopped()
+        except Exception:
+            errors = space._release(holds, space.run, active, units)
+            if errors:
+                raise ValueError("backup failed and services need attention") from None
+            raise
+    return {"backed_up": True}
+
+
 def main(argv: List[str]) -> int:
     import argparse
     from . import hermes
     parser = argparse.ArgumentParser(prog="bipinstall move-out|move-in", description="A planned move of this place "
                                      "to another server (run by the servers' seat agents)")
     parser.add_argument("side", choices=["move-out", "move-in"])
-    parser.add_argument("step", choices=["plan", "stop", "prepare", "finish"])
+    parser.add_argument("step", choices=["plan", "stop", "prepare", "finish", "backup"])
+    parser.add_argument("expected", nargs="?")
     args = parser.parse_args(argv)
     runner = hermes.Runner()
     try:
-        if args.side == "move-out" and args.step == "plan":
+        if args.side == "move-out" and args.step == "backup":
+            out = final_backup(args.expected)
+        elif args.side == "move-out" and args.step == "plan":
             out = plan()
         elif args.side == "move-out" and args.step == "stop":
             out = stop(runner)

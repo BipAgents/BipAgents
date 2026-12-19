@@ -298,6 +298,13 @@ def home_kind(home, rel):
     raise MoveError("a folder of the place is a link: %s" % rel.split("/")[-1])
 
 
+def require_plain(home):
+    root = ".local/share/bipagents/space/"
+    if (any(home_kind(home, root + name) for name in ("cipher", "rollback", "share"))
+            or (home_kind(home, root + "space.json") and home_json(home, root + "space.json").get("enabled") is not False)):
+        raise MoveError("encrypted or incomplete space requires a protected restore")
+
+
 def overlap(a, b):
     return a == b or a.startswith(b + "/") or b.startswith(a + "/")
 
@@ -861,6 +868,7 @@ def listen(order_path, root=MOVES, script=None, run=subprocess.run):
     port = int(move.get("port") or 2222)
     if not 1024 <= port <= 65535 or port in range(443, 443 + MAX_SEATS):
         raise MoveError("the move's port is not one this server may open")
+    require_plain(place(seat).pw_dir)
     for other in states(root):   # an older listener on the same port (a move that ended badly) gives way
         if other.get("id") != move_id and read_json(os.path.join(root, other["id"], "state.json")).get("port") == port \
                 and other.get("role") == "in" and other.get("phase") not in ("closed",):
@@ -941,6 +949,7 @@ def serve(move_id, command=None, root=MOVES):
         print(json.dumps({"error": "missing on the target: %s" % ", ".join(state["missing"])}))
         return 1
     entry = place(int(state["seat"]))
+    require_plain(entry.pw_dir)
     words = shlex.split(command)
     if not words:
         print(json.dumps({"error": "nothing asked"}))
@@ -1158,6 +1167,29 @@ def drained(home, timeout=DRAIN_WAIT, now=time.time, sleep=time.sleep):
     return status
 
 
+def final_backup(order_path, root=MOVES):
+    """No direct copy, listener or key exchange. Only the place reads its files."""
+    order = read_json(order_path)
+    move = order["move"]
+    move_id, seat = move["id"], int(order["seat"])
+    if not ID.fullmatch(move_id) or not move_id.startswith("backup-") or order["action"] != "move_out":
+        raise MoveError("invalid backup move")
+    if read_json(os.path.join(folder(move_id, root), "state.json")).get("phase"):
+        return 0
+    save(move_id, root, role="out", seat=seat, phase="switching", started=int(time.time()))
+    try:
+        if time.time() > move["start_by"]:
+            raise MoveError("backup window closed")
+        result = as_user(place(seat), ["move-out", "backup", move["backup"]], timeout=None)
+        if result.get("backed_up") is not True:
+            raise MoveError("final backup not confirmed")
+    except Exception:
+        save(move_id, root, phase="failed", error="final backup failed")
+        return 1
+    save(move_id, root, phase="backed_up")
+    return 0
+
+
 def move_out(order_path, root=MOVES):
     order, move = order_of(order_path)
     move_id = move["id"]
@@ -1168,6 +1200,7 @@ def move_out(order_path, root=MOVES):
     seat = int(order["seat"])
     entry = place(seat)
     home = entry.pw_dir
+    require_plain(home)
     now = time.time()
     window = move.get("window") or {}
     start = float(window.get("start") or now)
@@ -1458,6 +1491,8 @@ def main(argv):
     try:
         if what == "in" and rest:
             return listen(rest[0])
+        if what == "backup" and rest:
+            return final_backup(rest[0])
         if what == "out" and rest:
             return out(rest[0])
         if what == "serve" and rest:

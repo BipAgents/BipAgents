@@ -453,7 +453,8 @@ Kerfy Studio qui gère les comptes, les abonnements et les places s'appelle le g
   agents si tu les actives, la surveillance technique et le traitement des abus.
 - **Le contenu de ta place** (tes agents, tes conversations, tes fichiers, leur mémoire, leurs routines, le coffre à
   mots de passe) : c'est toi qui décides de ce que tu y mets. Kerfy Studio l'héberge et le fait traiter par le modèle
-  d'IA uniquement pour te fournir le service (article 6.1.b du RGPD), **sans y accéder** : son logiciel ne le lit pas (les seuls ordres qu'un serveur exécute sont réinstaller une place, la mettre à jour vers une version publiée du code source ouvert de BipAgents, ou la rouvrir, et aucun ne lit son contenu). L'accès aux comptes de Kerfy Studio chez les hébergeurs est réservé à la société. Un
+  d'IA uniquement pour te fournir le service (article 6.1.b du RGPD), **sans y accéder** : son logiciel ne le lit pas.
+  Les ordres de maintenance signés peuvent aussi lancer le chiffrement sur ta place. Le guichet reçoit le résultat, sans le contenu des fichiers. L'accès aux comptes de Kerfy Studio chez les hébergeurs est réservé à la société. Un
   accès au contenu d'une place n'aurait lieu que pour répondre à une obligation légale (une réquisition judiciaire, par
   exemple), et tu en serais informé quand la loi le permet. Comme tout hébergeur, OVHcloud et Hetzner ont un accès
   physique à leurs serveurs. Si ta place contient des données de santé, celles de « Santé » ou ce que tu dis de ta
@@ -619,6 +620,12 @@ réduit sont effacées 30 jours après s'être arrêtées.
 
 ### 5.5 Les sauvegardes
 
+**Chiffrement de ta place.** Une copie du disque ne suffit pas à ouvrir le dossier chiffré. Si tes fichiers étaient déjà là, nous essayons d’écraser les originaux avant de les supprimer. Des traces lisibles peuvent rester, surtout sur un SSD. Une sauvegarde volée reste illisible sans sa propre clé. Quelqu’un qui contrôle le serveur en marche pourrait toutefois lire les données ouvertes.
+
+Le coffre, les comptes de messagerie et les connexions aux autres services ont une protection supplémentaire. Une partie de la clé reste sur ta place. Le service de clés de Kerfy Studio conserve l’autre chez Scaleway, à Amsterdam. Après un redémarrage, ta place la redemande automatiquement, sans ton téléphone. Si le service ne répond pas, l’ouverture attend.
+
+Kerfy Studio gère le service de clés et pourrait techniquement réunir les deux parties. Kerfy Studio sauvegarde le service de clés chez IONOS. Le chiffrement ne protège pas les anciennes images du disque ni les traces des fichiers supprimés avant ou pendant la migration. Les sauvegardes antérieures au scellement peuvent encore contenir les anciennes clés du coffre.
+
 Ta place se sauvegarde quelques minutes après chaque activité, et au moins une fois par jour. La sauvegarde est **chiffrée sur la place**, avant de partir, avec une clé
 qui reste sur la place et sur tes appareils, plus une copie de cette clé chiffrée par ton code de récupération
 (section 5.2), que Kerfy Studio ne peut pas ouvrir. Sur l'offre tout compris, la place est sur un serveur loué par
@@ -724,7 +731,7 @@ BipAgents n'y efface rien et Kerfy Studio n'en garde rien.
 | EUrouter B.V. (Amsterdam, Pays-Bas) | Routeur d'IA | Messages envoyés au modèle, métadonnées | Union européenne |
 | Hébergeurs des modèles, partenaires d'EUrouter | Font tourner le modèle (aujourd'hui GLM-5.3 Flash) | Messages envoyés au modèle, avec les fichiers et les photos qu'il voit | Union européenne, selon EUrouter |
 | Scaleway SAS (Paris, France) | Stockage objet des sauvegardes (région fr-par, Paris) | Sauvegardes chiffrées des places, illisibles pour lui et pour Kerfy Studio ; copies chiffrées de la base du guichet ; une version remplacée ou effacée est gardée 1 jour | Union européenne (France) |
-| Scaleway SAS (Paris, France) | Service de clés du coffre (keys.bipagents.com) : garde une moitié de la clé du coffre de chaque place dont le coffre est scellé ; l'autre moitié reste sur la place, et aucune des deux n'ouvre le coffre seule | Pour chaque place scellée : sa moitié de clé, une empreinte de son jeton, l'adresse IP de son serveur et le journal de ses demandes (heure, adresse, résultat), gardé 90 jours ; le nom d'une place supprimée et l'empreinte de son jeton restent, pour refuser toute nouvelle demande | Union européenne (Pays-Bas) |
+| Scaleway SAS (Paris, France) | Service de clés de la place et du coffre (keys.bipagents.com). Il conserve la part nécessaire à leur ouverture, séparée du disque de la place. | Pour chaque place scellée : sa moitié de clé, une empreinte de son jeton, l'adresse IP de son serveur et le journal de ses demandes (heure, adresse, résultat), gardé 90 jours ; le nom d'une place supprimée et l'empreinte de son jeton restent, pour refuser toute nouvelle demande | Union européenne (Pays-Bas) |
 | OVHcloud (OVH SAS, Roubaix, France) | Héberge le guichet et le relais, sur un VPS en France | Compte, abonnement, données techniques ; jetons scellés et journaux du relais (sections 4.1 et 5.6) | France |
 | Scaleway SAS (TEM, France) | E-mails du guichet, dont codes, invitations, confirmations, avis, support et alertes | Le contenu est effacé à la livraison ou au refus définitif, après 36 h d'essais infructueux, après 72 h pour un indésirable ou 15 jours pour un domaine bloqué. Les sauvegardes chiffrées durent 7 jours. Adresses, objet, IP d'envoi, dates, résultats et journaux restent tant que le domaine d'envoi est actif. | France |
 | Proton AG (Genève, Suisse) | Boîtes de contact et du support | Adresses, messages reçus et réponses | Suisse (section 11) |

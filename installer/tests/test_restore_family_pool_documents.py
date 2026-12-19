@@ -12,12 +12,10 @@ Restic is the only stand-in (`Snapshot`, as test_restore.py's `FakeRestic`). Not
 pool: only about the bytes of its files.
 """
 import json
-import os
-import shutil
-import subprocess
 from pathlib import Path
 
 from bipinstall import backup, moving
+from test_restore import FakeRestic as Snapshot
 
 T = 1_790_000_000.0
 HELD = Path("shared-held/famille__demo/eeeeeeeeeeee-note.txt")
@@ -25,33 +23,6 @@ POOL_LIST = "bbbbbbbbbbbb-liste.txt"
 POOL_CARD = "cccccccccccc-fiche.json"
 POOL_SCAN_TEXT = "dddddddddddd.txt"
 SHARE_VOLUME = ".local/share/containers/storage/volumes/bipagents-share-wellness/_data"
-
-
-class Snapshot:
-    """Just enough restic: a backup is a copy of the listed files at their full paths; a restore gives it back the
-    way restic does (under the target, at their full paths)."""
-
-    def __init__(self, store):
-        self.store = store
-
-    def __call__(self, args, env, timeout=3600):
-        done = lambda code=0, out="": subprocess.CompletedProcess(args, code, out, "")   # noqa: E731
-        if args[0] == "backup":
-            listing = Path(args[args.index("--files-from-raw") + 1]).read_bytes().split(b"\0")
-            shutil.rmtree(self.store, ignore_errors=True)
-            for raw in filter(None, listing):
-                path = Path(os.fsdecode(raw))
-                copy = self.store / str(path).lstrip("/")
-                copy.parent.mkdir(parents=True, exist_ok=True)
-                if path.is_symlink():
-                    os.symlink(os.readlink(path), copy)
-                else:
-                    shutil.copy2(path, copy)
-            return done(out=json.dumps({"message_type": "summary", "snapshot_id": "s1", "total_files_processed":
-                                        len(listing), "total_bytes_processed": 1, "data_added": 1}))
-        if args[0] == "restore":
-            shutil.copytree(self.store, Path(args[args.index("--target") + 1]), symlinks=True, dirs_exist_ok=True)
-        return done()
 
 
 def toml(home, port, door, address, browser_first):

@@ -15,10 +15,12 @@ beside the encrypted folder, so it must open nothing else at the guichet (audit 
 in the place's setup (cloud.py), a self-hosted install only by running this."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from fnmatch import fnmatchcase
@@ -49,13 +51,14 @@ EXPLAIN = """Your space will be encrypted on this server's disk.
 
   What changes: everything personal (your agents' memories, conversations, files, the bridge's data and keys)
   goes into an encrypted folder. Its key is in two halves: one on this server, the other at Kerfy Studio's key
-  service, at another provider. A copy of this disk (a snapshot, a disk taken out) can't be read.
+  service, at another provider. A disk image alone cannot open the folder.
+  We try to overwrite originals before deletion. Readable traces can remain, especially on SSDs.
   After a reboot, the bridge fetches the other half and opens your space by itself: nothing for you to do.
 
   What it does not protect against: Kerfy Studio (which runs the key service), someone reading the running
   server's memory, or a server's host that boots it with its own code (each opening is logged at the key service).
 
-  Your agents stop for a minute or so while it is done. Free disk needed: about as much as your data."""
+  Your agents stop during copying, verification and cleanup. Larger spaces take longer. Free disk needed: about as much as your data."""
 
 
 def home() -> Path:
@@ -116,7 +119,11 @@ def key_service(args_url: Optional[str], base: Optional[Path] = None) -> Dict[st
     base = base or home()
     saved = {}
     try:
-        saved = json.loads((base / KEYS).read_text(encoding="utf-8"))
+        from .vault_keys import space_dir
+        root = space_dir(base)
+        # Reuse the sealed vault's grant. Never substitute the backup token.
+        path = root / "keyservice.json" if (root / "vault.share").exists() else base / KEYS
+        saved = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         pass
     url = args_url or os.environ.get("BIPAGENTS_KEYS_URL") or saved.get("url") or ""
@@ -157,7 +164,7 @@ def _manager(runner, *args: str) -> str:
     return result.stdout
 
 
-def _inventory(runner) -> List[str]:
+def _inventory(runner, *, mounted=False) -> List[str]:
     # Also look at loaded units: generated services and even a deleted unit file
     # can still be running. Never pass a pattern to stop/start.
     found = {BRIDGE, *gated_units()}
@@ -174,6 +181,8 @@ def _inventory(runner) -> List[str]:
         if len(fields) < 4 or "." not in fields[0]:
             raise MigrationError("cannot read the user service inventory")
         name = fields[0]
+        if name == MOUNTER and mounted:
+            continue
         if name == MOUNTER:
             raise MigrationError(f"unexpected mount service: {name}")
         if name in TIMERS or any(fnmatchcase(name, pattern) for pattern in GATED):
@@ -317,6 +326,60 @@ def _verify_stopped(runner, units, gated, config, root, settings) -> None:
         raise MigrationError("service inventory or space configuration changed")
 
 
+def _check_volumes(config: Path, runner) -> None:
+    """The hosted Podman store can move only while its volumes have no writers.
+    Preserve subordinate ownership by refusing layouts a user copy cannot reproduce."""
+    from . import bridgeconf
+    settings = bridgeconf.tomllib.loads(config.read_text(encoding="utf-8"))
+    if not settings.get("cloud"):
+        return
+    base = home()
+    if (Path(settings.get("place_home", base)) != base
+            or Path(settings.get("data_dir", "")).expanduser() != base / SPACE.parent):
+        raise MigrationError("unexpected hosted storage layout")
+    store = base / ".local/share/containers/storage/volumes"
+    if store.resolve() != store:
+        raise MigrationError("unexpected volume link")
+    if shutil.which("podman"):
+        def podman(*args):
+            result = runner(["podman", *args])
+            if result.returncode:
+                raise MigrationError("could not check Podman volumes")
+            return result.stdout.strip()
+
+        if podman("info", "--format", "{{.Store.VolumePath}}") != str(store):
+            raise MigrationError("unexpected Podman volume store")
+        # A bind mount can write to data even without a named volume.
+        if podman("ps", "-q"):
+            raise MigrationError("a container is still running")
+    if not store.exists():
+        return
+
+    def unreadable(error):
+        raise MigrationError("could not inspect the volume store") from error
+
+    for folder, dirs, files in os.walk(store, onerror=unreadable):
+        for name in ["", *dirs, *files]:
+            meta = (Path(folder) / name).lstat()
+            if meta.st_uid != os.getuid() or meta.st_gid not in os.getgroups() + [os.getgid()]:
+                raise MigrationError("a volume needs its original container ownership")
+
+
+def _remove_bridge_sockets(config: Path) -> None:
+    """The stopped bridge leaves two Unix sockets behind. Both are recreated
+    on start. Never remove a regular file, a link or any other special file."""
+    from . import vault_keys
+    base = home()
+    data = vault_keys.data_dir(config, base)
+    for path in (base / ".local/state/bipagents/egress.sock", data / "phone-exit/hub.sock"):
+        try:
+            if (path.is_relative_to(base) and path.parent.resolve(strict=True) == path.parent
+                    and stat.S_ISSOCK(path.lstat().st_mode)):
+                path.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def _migrate(action: str, runner, say, keys=None, keep_rollback=False, allow_other=False) -> int:
     """Only enable can undo its own switch, while the verified stop still holds."""
     if action != "enable":
@@ -366,6 +429,8 @@ def _migrate(action: str, runner, say, keys=None, keep_rollback=False, allow_oth
                 resume.extend(group)
                 _manager(runner, "stop", *group)
         _verify_stopped(runner, units, gated, config, root, settings)
+        _check_volumes(config, runner)
+        _remove_bridge_sockets(config)
 
         attempted = True
         result = runner(command, env={**(keys or {}), "BRIDGE_CONFIG": str(config)})
@@ -377,6 +442,8 @@ def _migrate(action: str, runner, say, keys=None, keep_rollback=False, allow_oth
                 or not (root / "open" / MARKER).is_file()):
             raise MigrationError(f"bridge did not confirm {action}")
         completed = True
+        if reply.get("cleanup_pending"):
+            say(ui.note("Space encrypted. Unencrypted originals still need cleanup."))
     except (MigrationError, OSError, ValueError, subprocess.SubprocessError) as exc:
         errors.append(str(exc))
     finally:
@@ -393,6 +460,9 @@ def _migrate(action: str, runner, say, keys=None, keep_rollback=False, allow_oth
                 errors.append(f"check space and services before removing {HOLD}, writers left blocked")
             else:
                 errors.extend(_release(holds + ([] if completed else gates), runner, resume, units))
+    if completed and errors:
+        # Keep a durable diagnostic even if the manager cannot start a unit.
+        (root / "encryption-services-failed").touch(mode=0o600, exist_ok=True)
     if errors:
         message = f"Space {action} completed, service recovery failed" if completed else f"Space {action} failed"
         say(ui.sad(message + ": " + "; ".join(errors)))
@@ -423,9 +493,46 @@ def encrypt(url: Optional[str], keep_rollback: bool = False, allow_other: bool =
     return 0
 
 
+def offered(say=print, expected=None) -> str:
+    """Only resume a plain installation when the switch and service guards are gone."""
+    from . import migrations, vault_keys
+    root = vault_keys.space_dir()
+    failed = root / "encryption-failed"
+    try:
+        if expected is not None:
+            token = key_service(None)["BIPAGENTS_KEYS_TOKEN"]
+            config = home() / ".config/bipagents/bridge.toml"
+            if (not token or hashlib.sha256(token.encode()).hexdigest() != expected
+                    or not (vault_keys.data_dir(config) / vault_keys.SEALED).is_file()
+                    or not (root / "vault.share").is_file()):
+                return "refused"
+        with migrations.update_lock(home()):
+            if encrypt(None, allow_other=True, say=say) == 0:
+                failed.unlink(missing_ok=True)
+                return "encrypted"
+    except (OSError, ValueError, migrations.NotYet, subprocess.SubprocessError):
+        say("Space encryption could not complete.")
+    try:
+        if _settings(root)["enabled"] and (root / "encryption-services-failed").is_file():
+            return "service_failed"
+        if (_settings(root)["enabled"] or _migration_leftovers(root)
+                or any(units_dir().glob("*.d/" + HOLD))):
+            return "incomplete"
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        failed.touch(mode=0o600, exist_ok=True)
+    except (OSError, MigrationError, ValueError):
+        return "incomplete"
+    say("Space encryption failed. The original files remain available.")
+    return "failed"
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     import argparse
     argv = list(sys.argv[1:] if argv is None else argv)
+    if len(argv) == 2 and argv[0] == "--enrolled" and re.fullmatch("[0-9a-f]{64}", argv[1]):
+        state = offered(expected=argv[1])
+        print(json.dumps({"state": state}))
+        return 0 if state == "encrypted" else 1
     if argv and argv[0] in ("status", "unlock", "lock", "rollback", "verify", "finish"):
         action = argv[0]
         if action == "rollback":

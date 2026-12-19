@@ -592,6 +592,13 @@ pub async fn start_units(space: &Space, exec: &Exec) -> Result<()> {
     if space.settings.units.is_empty() {
         return Ok(());
     }
+    // A hosted installation may have switched engines since encryption.
+    // These are Hermes gateways, including the isolated agents' services.
+    // The Rust engine runs them in the bridge itself.
+    let config = space.mount().join("config/bridge.toml");
+    if crate::config::load_config(Some(&config.to_string_lossy())).is_ok_and(|c| c.hermes.rust_agent) {
+        return Ok(());
+    }
     let mut args = vec!["--user".to_string(), "start".to_string(), "--no-block".to_string()];
     args.extend(space.settings.units.iter().cloned());
     exec(args).await
@@ -952,13 +959,23 @@ pub fn plan(
         .map(Path::to_path_buf)
         .ok_or_else(|| anyhow!("no config folder"))?;
     let state_dir = home.join(".local/state/bipagents");
-    for (name, path) in [("hermes", &hermes_home), ("config", &config_dir), ("state", &state_dir)] {
+    let volumes = home.join(".local/share/containers/storage/volumes");
+    let mut folders = vec![("hermes", &hermes_home), ("config", &config_dir), ("state", &state_dir)];
+    // Hosted agents use named Podman volumes for uploads, shares and work.
+    // Keep Podman's original paths, including volumes created after enrolment.
+    if config.cloud && config.place_home.as_deref().map(Path::new) == Some(home) {
+        if resolved(&volumes) != volumes {
+            bail!("unexpected Podman volume location");
+        }
+        folders.push(("volumes", &volumes));
+    }
+    for (name, path) in folders {
         match std::fs::symlink_metadata(path) {
             Ok(m) if !m.is_dir() => bail!("{} is not a folder (already a link?)", path.display()),
             Ok(_) => {}
             // A new place may not have run its first backup yet. It still needs
             // the link for future SQLite snapshots, restores and imports.
-            Err(e) if name == "state" && e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if matches!(name, "state" | "volumes") && e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => bail!("{} can't be read: {e}", path.display()),
         }
         items.push(Item { name: name.into(), path: path.to_string_lossy().into() });
@@ -967,8 +984,9 @@ pub fn plan(
     let mut data = None;
     if data_dir.is_dir() {
         let mut entries = Vec::new();
-        for entry in std::fs::read_dir(&data_dir)?.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
+        for entry in std::fs::read_dir(&data_dir)? {
+            let entry = entry?;
+            let name = entry.file_name().into_string().map_err(|_| anyhow!("invalid data entry name"))?;
             if KEEP_OUT.contains(&name.as_str()) || entry.path() == space_dir {
                 continue;
             }
@@ -1078,7 +1096,7 @@ async fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     if !output.status.success() {
         bail!("copying {} failed: {}", from.display(), tail(&output));
     }
-    Ok(())
+    completion::check_copy(from, to)
 }
 
 fn symlink(target: &Path, link: &Path) -> Result<()> {
@@ -1210,12 +1228,12 @@ pub async fn enable(
     let (items, data) = plan(&config, &opts.config_path, &opts.home, dir)?;
     let mut total = Tally::default();
     for item in &items {
-        if item.name == "state" {
+        if matches!(item.name.as_str(), "state" | "volumes") {
             // Use the ordinary copy/switch/rollback path even for an empty
             // directory. Never accept a link in place of the original.
             py::makedirs(&item.path, 0o700)?;
             if !std::fs::symlink_metadata(&item.path)?.is_dir() {
-                bail!("the state folder changed during migration");
+                bail!("the {} folder changed during migration", item.name);
             }
         }
         let t = tally(Path::new(&item.path));
@@ -1231,11 +1249,14 @@ pub async fn enable(
     }
     py::makedirs(&dir.to_string_lossy(), 0o700)?;
     let control = completion::exclusive(dir)?;
-    let needed = total.bytes + total.bytes / 10 + 256 * 1024 * 1024;
-    if let Some(free) = free_bytes(dir) {
-        if free < needed {
-            bail!("not enough free disk: {} MB needed, {} MB free", needed / 1_000_000, free / 1_000_000);
-        }
+    // Include allocation rounding and per-file encryption overhead, including
+    // small files. An unavailable disk measurement must never start a migration.
+    let needed = total.bytes.saturating_add(total.bytes / 10)
+        .saturating_add(total.files.saturating_mul(8192))
+        .saturating_add(256 * 1024 * 1024);
+    let free = free_bytes(dir).context("could not measure free disk space")?;
+    if free < needed {
+        bail!("not enough free disk: {} MB needed, {} MB free", needed / 1_000_000, free / 1_000_000);
     }
 
     let mut space = Space::new(dir.to_path_buf());
@@ -1251,16 +1272,32 @@ pub async fn enable(
             Ok(_) => bail!("inspect {} from an earlier migration before retrying", path.display()),
         }
     }
+    // An already sealed vault must keep its original enrolment, including
+    // when an operator accidentally supplies credentials for a different seat.
+    let service_path = dir.join("keyservice.json");
+    let existing_vault = dir.join("vault.share").try_exists()?;
+    if existing_vault {
+        let enrolled = space.key_service()?;
+        if enrolled.token != opts.key_service.token || enrolled.url != opts.key_service.url {
+            bail!("space and sealed vault must use the same enrolment");
+        }
+    }
     let service_share = source.share().await.map_err(|e| anyhow!("{e}"))?;
     let server_share = new_share();
-    write_private(&dir.join("share"), B64.encode(server_share.as_slice()).as_bytes())?;
-    write_private(&dir.join("keyservice.json"), Zeroizing::new(serde_json::to_string(&opts.key_service)?).as_bytes())?;
+    if !existing_vault {
+        write_private(&service_path, Zeroizing::new(serde_json::to_string(&opts.key_service)?).as_bytes())?;
+    }
     let pass = password(&server_share, &service_share)?;
     drop(service_share);
 
     // 1. The folder, empty, opened.
-    py::makedirs(&space.cipher().to_string_lossy(), 0o700)?;
     std::fs::create_dir_all(space.mount())?;
+    require_closed(&space)?;
+    std::fs::DirBuilder::new().mode(0o700).create(space.cipher())?;
+    if let Err(e) = write_private(&dir.join("share"), B64.encode(server_share.as_slice()).as_bytes()) {
+        std::fs::remove_dir(space.cipher())?;
+        return Err(e);
+    }
     if let Err(e) = mounter.init(&space.cipher(), &pass).await {
         return Err(enable_error(e, remove_cipher(&space)));
     }
@@ -1303,6 +1340,7 @@ pub async fn enable(
                 }
             }
         }
+        std::fs::DirBuilder::new().mode(0o700).create(space.rollback_dir())?;
         Ok(())
     }
     .await;
@@ -1313,7 +1351,6 @@ pub async fn enable(
 
     // 3. The switch: originals aside, links in their place, the config pointed inside.
     let kept = space.rollback_dir();
-    std::fs::DirBuilder::new().mode(0o700).create(&kept)?;
     space.settings.items = items.clone();
     // Keep individual file names in memory only. The live switch has its own
     // undo list, and a later rollback is forbidden. space.json is plaintext.
@@ -1420,13 +1457,23 @@ pub async fn enable(
     // Recovery ends here. A failed publication must leave both copies, and
     // the persisted switch must still be ineligible for a later finish.
     space.settings.reopen_proof = Some(proof);
-    space.save().context("could not record verified reopening; inspect retained originals")?;
-    if !opts.keep_rollback {
-        completion::finish_locked(&mut space, &control)?;
+    if let Err(error) = space.save() {
+        space.settings.reopen_proof = None;
+        return Err(enable_error(error, undo_switch(&mut space, &moved, mounter, exec).await));
     }
+    // The verified switch is durable. Cleanup can no longer undo it.
+    let cleanup_pending = if opts.keep_rollback {
+        false
+    } else {
+        match completion::finish_locked(&mut space, &control) {
+            Ok(()) => false,
+            Err(e) if e.is::<completion::CleanupPending>() => true,
+            Err(e) => return Err(e),
+        }
+    };
     space.clear_locked();
     Ok(json!({
-        "state": "on", "files": total.files, "bytes": total.bytes,
+        "state": "on", "cleanup_pending": cleanup_pending, "files": total.files, "bytes": total.bytes,
         "items": items.iter().map(|i| i.path.clone()).collect::<Vec<_>>(),
         "data": data.map(|d| d.entries), "rollback": space.settings.rollback,
     }))

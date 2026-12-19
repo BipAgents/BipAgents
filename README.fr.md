@@ -71,7 +71,7 @@ Le détail, module par module, et les patches Hermes que nous portons : [ce que 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/security/who-sees-what.fr.dark.svg">
-    <img src="docs/security/who-sees-what.fr.light.svg" width="440" alt="Qui voit quoi : le modèle d'IA voit les messages auxquels il répond, jamais tes mots de passe ni tes cartes ; les sites web voient les visites de ton agent ; le relais de notifications ne voit qu'une ligne neutre ; Kerfy Studio, sur l'offre, voit ton compte et des sauvegardes qu'il ne lit pas ; le service de clés garde une moitié de clé et reste éteint tant qu'aucune place n'est scellée.">
+    <img src="docs/security/who-sees-what.fr.light.svg" width="440" alt="Qui voit quoi : le modèle d'IA voit les messages auxquels il répond, jamais tes mots de passe ni tes cartes ; les sites web voient les visites de ton agent ; le relais de notifications ne voit qu'une ligne neutre ; Kerfy Studio, sur l'offre, voit ton compte et des sauvegardes qu'il ne lit pas ; le service de clés garde une part de clé pour chaque place protégée.">
   </picture>
 </p>
 

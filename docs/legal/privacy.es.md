@@ -443,8 +443,8 @@ soporte). El servicio de Kerfy Studio que gestiona las cuentas, las suscripcione
   direcciones de correo de tus agentes si las activas, la supervisión técnica y la tramitación de los abusos.
 - **El contenido de tu servidor** (tus agentes, tus conversaciones, tus archivos, su memoria, sus rutinas, la caja fuerte
   de contraseñas): tú decides lo que pones en él. Kerfy Studio lo aloja y hace que lo trate el modelo de IA solo para
-  prestarte el servicio (artículo 6.1.b del RGPD), **sin acceder a él**: su software no lo lee
-  (las únicas órdenes que ejecuta una máquina son reinstalar un servidor, actualizarlo a una versión publicada del código abierto de BipAgents o volver a abrirlo, y ninguna lee su contenido). El acceso a las cuentas de Kerfy Studio en los proveedores de alojamiento está reservado a la sociedad. Solo
+  prestarte el servicio (artículo 6.1.b del RGPD), **sin acceder a él**: su software no lo lee.
+  Las órdenes de mantenimiento firmadas también pueden iniciar el cifrado en tu servidor. El servicio de gestión recibe el resultado sin el contenido de tus archivos. El acceso a las cuentas de Kerfy Studio en los proveedores de alojamiento está reservado a la sociedad. Solo
   se accedería al contenido de un servidor para cumplir una obligación legal (una orden judicial, por ejemplo), y se te
   informaría cuando la ley lo permita. Como todo proveedor de alojamiento, OVHcloud y Hetzner tienen acceso físico a
   sus servidores. Si tu servidor contiene datos de salud, los de Salud o lo que cuentas de tu salud a tus agentes, Kerfy
@@ -610,6 +610,12 @@ se borran 30 días después de detenerse.
 
 ### 5.5 Las copias de seguridad
 
+**Cifrado de tu servidor.** Una copia del disco no basta para abrir la carpeta cifrada. Si ya tenías archivos, intentamos sobrescribir los originales antes de borrarlos. Pueden quedar rastros legibles, sobre todo en discos SSD. Una copia de seguridad robada sigue siendo ilegible sin su propia clave. Quien controle el servidor en funcionamiento podría leer los datos mientras estén abiertos.
+
+Tu caja fuerte, tus cuentas de correo y tus conexiones a otros servicios tienen una protección adicional. Una parte de la clave permanece en tu servidor. El servicio de claves de Kerfy Studio guarda la otra en Scaleway, en Ámsterdam. Al reiniciarse, tu servidor la pide automáticamente, sin necesidad de tu teléfono. Si el servicio no responde, la apertura tendrá que esperar.
+
+Kerfy Studio gestiona el servicio de claves y técnicamente podría reunir las dos partes. Kerfy Studio guarda una copia de seguridad del servicio de claves en IONOS. El cifrado no cubre las imágenes de disco anteriores ni los rastros de archivos borrados antes o durante la migración. Las copias de seguridad previas al sellado pueden contener las antiguas claves de la caja fuerte.
+
 Tu servidor hace una copia de seguridad unos minutos después de cada actividad, y al menos una vez al día. La copia se **cifra en el servidor**, antes de salir, con una clave que
 se queda en el servidor y en tus dispositivos, más una copia de esa clave cifrada con tu código de recuperación (sección
 5.2), que Kerfy Studio no puede abrir. En la oferta todo incluido, el servidor está en una máquina que alquila Kerfy
@@ -711,7 +717,7 @@ no borra nada en él y Kerfy Studio no guarda nada de él.
 | EUrouter B.V. (Ámsterdam, Países Bajos) | Enrutador de IA | Mensajes enviados al modelo, metadatos | Unión Europea |
 | Proveedores de alojamiento de los modelos, socios de EUrouter | Hacen funcionar el modelo (hoy GLM-5.3 Flash) | Mensajes enviados al modelo, con los archivos y las fotos que ve | Unión Europea, según EUrouter |
 | Scaleway SAS (París, Francia) | Almacenamiento de objetos de las copias de seguridad (región fr-par, París) | Copias de seguridad cifradas de los servidores, ilegibles para él y para Kerfy Studio; copias cifradas de la base de datos del guichet; una versión sustituida o borrada se guarda 1 día | Unión Europea (Francia) |
-| Scaleway SAS (París, Francia) | Servicio de claves de la caja fuerte (keys.bipagents.com): guarda una mitad de la clave de la caja fuerte de cada servidor cuya caja fuerte está sellada; la otra mitad se queda en el servidor, y ninguna de las dos abre la caja fuerte por sí sola | Para cada servidor sellado: su mitad de la clave, una huella de su token, la dirección IP de su máquina y el registro de sus solicitudes (hora, dirección, resultado), guardado 90 días; el nombre de un servidor borrado y la huella de su token se quedan, para rechazar cualquier nueva solicitud | Unión Europea (Países Bajos) |
+| Scaleway SAS (París, Francia) | Servicio de claves del servidor y de la caja fuerte (keys.bipagents.com). Guarda la parte necesaria para abrirlos por separado del disco del servidor. | Para cada servidor sellado: su mitad de la clave, una huella de su token, la dirección IP de su máquina y el registro de sus solicitudes (hora, dirección, resultado), guardado 90 días; el nombre de un servidor borrado y la huella de su token se quedan, para rechazar cualquier nueva solicitud | Unión Europea (Países Bajos) |
 | OVHcloud (OVH SAS, Roubaix, Francia) | Aloja el guichet y el relé, en un VPS en Francia | Cuenta, suscripción, datos técnicos; tokens sellados y los registros del relé (secciones 4.1 y 5.6) | Francia |
 | Scaleway SAS (TEM, Francia) | Correos del guichet con códigos, invitaciones, confirmaciones, avisos, soporte y alertas | El contenido se borra al entregarse o rechazarse definitivamente, tras 36 horas de intentos fallidos, a las 72 horas para el correo no deseado o a los 15 días para dominios bloqueados. Las copias cifradas duran 7 días. Direcciones, asunto, IP de envío, fechas, resultados y registros se guardan mientras el dominio de envío esté activo. | Francia |
 | Proton AG (Ginebra, Suiza) | Buzones de contacto y soporte | Direcciones, mensajes recibidos y respuestas | Suiza (sección 11) |

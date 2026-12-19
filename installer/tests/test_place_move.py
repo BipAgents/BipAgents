@@ -197,6 +197,32 @@ def test_the_seat_agent_checks_move_orders_and_hands_them_to_place_move(tmp_path
     assert calls[-1] == ["/usr/bin/python3", "/lib/place-move.py", "in", str(tmp_path / "m-0123456" / "order.json")]
 
 
+@pytest.mark.parametrize("expired", [False, True])
+def test_buffer_backup_never_starts_a_listener_or_runs_twice(tmp_path, monkeypatch, expired):
+    agent = _load("seat_agent_backup", "seat-agent.py")
+    move_id = "backup-m-0123456"
+    move = {"id": move_id, "backup": "a" * 64, "start_by": 0 if expired else 9_999_999_999}
+    order = {"order": 4, "server": "vps-1", "seat": 2, "action": "move_out", "move": move, "expires": 9_999_999_999}
+    assert agent.accepted({"id": 4, "body": json.dumps(order)}, "vps-1", set(), 1000) == order
+    assert not agent.move_valid({**order, "move": {**move, "key": KEY}})
+    calls = []
+    agent.move(order, moves=str(tmp_path), lib="/lib", run=calls.append, tools=lambda: None)
+    assert len(calls) == 1 and calls[0][-2] == "backup"
+    path = calls[0][-1]
+    monkeypatch.setattr(pm, "place", lambda seat: seat)
+
+    def save(seat, args, timeout):
+        assert seat == 2 and args == ["move-out", "backup", move["backup"]]
+        calls.append(args)
+        return {"backed_up": True}
+
+    monkeypatch.setattr(pm, "as_user", save)
+    assert pm.final_backup(path, str(tmp_path)) == int(expired)
+    assert pm.final_backup(path, str(tmp_path)) == 0
+    assert len(calls) == (1 if expired else 2)
+    assert pm.states(str(tmp_path))[0]["phase"] == ("failed" if expired else "backed_up")
+
+
 # -- the place's own steps ------------------------------------------------------------------------------------------------
 
 def _toml(home, port, door, address, browser_first):
@@ -451,6 +477,22 @@ def _a_move_out(tmp_path, monkeypatch, drain=True):
     order = tmp_path / "order.json"
     order.write_text(json.dumps({"seat": 2, "action": "move_out", "move": move}))
     return str(order), str(tmp_path / "moves"), home, steps
+
+
+@pytest.mark.parametrize("name", ["cipher", "rollback", "space.json"])
+def test_direct_move_refuses_encryption_on_either_end(tmp_path, monkeypatch, name):
+    order, root, home, steps = _a_move_out(tmp_path, monkeypatch)
+    control = home / ".local/share/bipagents/space"
+    control.mkdir(parents=True)
+    (control / name).write_text('{"enabled":true}')
+    with pytest.raises(pm.MoveError, match="protected restore"):
+        pm.move_out(order, root)
+    incoming = {"seat": 2, "action": "move_in", "move": {
+        "id": "m-0123456", "key": KEY, "source": {"address": "198.51.100.4"}}}
+    Path(order).write_text(json.dumps(incoming))
+    with pytest.raises(pm.MoveError, match="protected restore"):
+        pm.listen(order, root)
+    assert not steps
 
 
 def test_a_bridge_down_at_the_drain_ends_the_move_in_failed_and_the_place_resumed(tmp_path, monkeypatch):
