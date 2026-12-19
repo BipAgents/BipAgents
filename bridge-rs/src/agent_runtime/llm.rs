@@ -100,6 +100,99 @@ where
     }
 }
 
+#[derive(Default)]
+struct ModelStream {
+    lines: super::sse::Lines,
+    eof: bool,
+    done: bool,
+    /// The provider said the reply ended (`finish_reason`, `response.completed`, `message_stop`).
+    finished: bool,
+    malformed: bool,
+    cancelled: bool,
+    steered: bool,
+}
+
+impl ModelStream {
+    async fn read(
+        &mut self,
+        stream: &mut futures::stream::BoxStream<'static, Result<bytes::Bytes, reqwest::Error>>,
+        opts: &CallOptions,
+        keep_text: bool,
+        error: &str,
+    ) -> Result<bool, String> {
+        if self.eof {
+            return Ok(false);
+        }
+        match next_chunk_or_interrupt(stream, opts.stream_interrupt.as_ref(), keep_text).await {
+            Ok(Some(Ok(bytes))) => self.lines.push(&bytes),
+            // A broken connection (reset, the 180 s request timeout…) is a failed turn, even after some text:
+            // a cut reply must not be saved as complete nor a routine's report delivered half-written (review
+            // 19/12 flux-utf8-131 B1). Once the provider said the reply ended (`[DONE]`, a finish reason), a
+            // missing HTTP trailer changes nothing.
+            Ok(Some(Err(e))) if !(keep_text && (self.done || self.finished)) => return Err(format!("{error}: {e}")),
+            // Some servers close without the final newline. Keep complete text events, never replay a response
+            // already being shown.
+            Ok(None | Some(Err(_))) => {
+                self.eof = true;
+                if self.lines.is_blank() {
+                    return Ok(false);
+                }
+                self.lines.push(b"\n");
+            }
+            Err(reason) => {
+                self.cancelled = reason == StreamInterrupt::Cancelled;
+                self.steered = reason == StreamInterrupt::UserSteer;
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn next_event(&mut self, keep_text: bool) -> Result<Option<Value>, String> {
+        while let Some(data) = self.lines.next_data()? {
+            if self.done || data.is_empty() {
+                self.malformed = true;
+                continue;
+            }
+            if data == "[DONE]" {
+                self.done = true;
+                continue;
+            }
+            match serde_json::from_str::<Value>(data) {
+                Ok(value) => {
+                    let ended = value["choices"].as_array().is_some_and(|c| c.iter().any(|c| !c["finish_reason"].is_null()))
+                        || matches!(value["type"].as_str(), Some("response.completed" | "message_stop"));
+                    self.finished |= ended;
+                    return Ok(Some(value));
+                }
+                // A cut inside the first tool event is not an empty reply.
+                Err(_) if self.eof && !keep_text => return Err("incomplete model stream event".into()),
+                Err(_) => self.malformed = true,
+            }
+        }
+        Ok(None)
+    }
+
+    // An unfinished call must never become a no-argument call (or let
+    // earlier actions in the same interrupted batch run on their own).
+    fn check_tools<K>(
+        &self,
+        calls: &mut BTreeMap<K, (String, String, String)>,
+        complete: bool,
+    ) -> Result<(), String> {
+        if self.cancelled || self.steered {
+            calls.clear();
+        }
+        if calls.values().any(|(_, name, args)| {
+            !complete || self.malformed || name.trim().is_empty()
+                || (!args.trim().is_empty() && !serde_json::from_str::<Value>(args).is_ok_and(|v| v.is_object()))
+        }) {
+            return Err("incomplete tool call in model stream".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LlmResponse {
     // Verified on the wire, before default arguments/IDs, markup recovery or text stripping.
@@ -740,35 +833,12 @@ where
 
     // Streaming OpenAI Responses SSE
     let mut fc_by_item: BTreeMap<String, (String, String, String)> = BTreeMap::new();
-    let mut buf = String::new();
-    let mut interrupted_by_steer = false;
-    let mut interrupted_by_cancel = false;
-    loop {
-        let allow_steer_cut = fc_by_item.is_empty() && !content.is_empty();
-        let chunk = match next_chunk_or_interrupt(&mut byte_stream, opts.stream_interrupt.as_ref(), allow_steer_cut).await {
-            Ok(Some(c)) => c,
-            Ok(None) => break,
-            Err(StreamInterrupt::UserSteer) => {
-                interrupted_by_steer = true;
-                break;
-            }
-            Err(StreamInterrupt::Cancelled) => {
-                interrupted_by_cancel = true;
-                break;
-            }
-            Err(StreamInterrupt::None) => continue,
-        };
-        let bytes = chunk.map_err(|e| format!("responses stream read error: {e}"))?;
-        buf.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(nl) = buf.find('\n') {
-            let line = buf[..nl].trim_end_matches('\r').to_string();
-            buf.drain(..=nl);
-            let Some(data) = line.strip_prefix("data:") else { continue };
-            let data = data.trim();
-            if data.is_empty() || data == "[DONE]" {
-                continue;
-            }
-            let Ok(ev) = serde_json::from_str::<Value>(data) else { continue };
+    let mut stream = ModelStream::default();
+
+    while stream.read(
+        &mut byte_stream, opts, fc_by_item.is_empty() && !content.is_empty(), "responses stream read error",
+    ).await? {
+        while let Some(ev) = stream.next_event(fc_by_item.is_empty() && !content.is_empty())? {
             retry::check_stream_error(&ev, content.is_empty() && fc_by_item.is_empty() && finish_reason.is_none())?;
             match ev.get("type").and_then(Value::as_str).unwrap_or("") {
                 "response.output_text.delta" => {
@@ -805,6 +875,7 @@ where
             }
         }
     }
+    stream.check_tools(&mut fc_by_item, finish_reason.is_some())?;
     for (_, (id, name, args)) in fc_by_item {
         if !name.is_empty() {
             tool_calls.push(ToolCall { id, name, arguments: if args.is_empty() { "{}".into() } else { args } });
@@ -819,8 +890,8 @@ where
         usage,
         content_filtered: false,
         call_markup_only: false,
-        interrupted_by_steer,
-        interrupted_by_cancel,
+        interrupted_by_steer: stream.steered,
+        interrupted_by_cancel: stream.cancelled,
         interrupted_during_backoff: false,
     })
 }
@@ -1002,35 +1073,12 @@ where
 
     // Streaming Anthropic SSE (`message_start`, `content_block_start`, `content_block_delta`, `message_delta`)
     let mut tc_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
-    let mut buf = String::new();
-    let mut interrupted_by_steer = false;
-    let mut interrupted_by_cancel = false;
-    loop {
-        let allow_steer_cut = tc_acc.is_empty() && !content.is_empty();
-        let chunk = match next_chunk_or_interrupt(&mut byte_stream, opts.stream_interrupt.as_ref(), allow_steer_cut).await {
-            Ok(Some(c)) => c,
-            Ok(None) => break,
-            Err(StreamInterrupt::UserSteer) => {
-                interrupted_by_steer = true;
-                break;
-            }
-            Err(StreamInterrupt::Cancelled) => {
-                interrupted_by_cancel = true;
-                break;
-            }
-            Err(StreamInterrupt::None) => continue,
-        };
-        let bytes = chunk.map_err(|e| format!("anthropic stream read error: {e}"))?;
-        buf.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(nl) = buf.find('\n') {
-            let line = buf[..nl].trim_end_matches('\r').to_string();
-            buf.drain(..=nl);
-            let Some(data) = line.strip_prefix("data:") else { continue };
-            let data = data.trim();
-            if data.is_empty() {
-                continue;
-            }
-            let Ok(ev) = serde_json::from_str::<Value>(data) else { continue };
+    let mut stream = ModelStream::default();
+
+    while stream.read(
+        &mut byte_stream, opts, tc_acc.is_empty() && !content.is_empty(), "anthropic stream read error",
+    ).await? {
+        while let Some(ev) = stream.next_event(tc_acc.is_empty() && !content.is_empty())? {
             retry::check_stream_error(&ev, content.is_empty() && tc_acc.is_empty() && finish_reason.is_none())?;
             match ev.get("type").and_then(Value::as_str).unwrap_or("") {
                 "message_start" => {
@@ -1088,6 +1136,7 @@ where
             }
         }
     }
+    stream.check_tools(&mut tc_acc, finish_reason.as_deref() == Some("tool_use"))?;
     for (_, (id, name, args)) in tc_acc {
         if !name.is_empty() {
             tool_calls.push(ToolCall { id, name, arguments: if args.is_empty() { "{}".into() } else { args } });
@@ -1102,8 +1151,8 @@ where
         usage,
         content_filtered: false,
         call_markup_only: false,
-        interrupted_by_steer,
-        interrupted_by_cancel,
+        interrupted_by_steer: stream.steered,
+        interrupted_by_cancel: stream.cancelled,
         interrupted_during_backoff: false,
     })
 }
@@ -1290,58 +1339,23 @@ where
     let mut raw_content = String::new();
     let mut reasoning = String::new();
     let mut clean = offered;
-    let mut done = false;
     let mut function = false;
     let mut tc_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
     let mut finish_reason: Option<String> = None;
     let mut usage = CallUsage::default();
-    let mut buf = Vec::new();
+    let mut stream = ModelStream::default();
     let mut in_think_tag = false;
     let mut inspect_opening = allows_leaked_tool_recovery(endpoint);
     let mut held_markup = false;
     let mut at_line_start = true;
     let mut pending_stream = String::new();
-    let mut interrupted_by_steer = false;
-    let mut interrupted_by_cancel = false;
 
-    loop {
-        let allow_steer_cut = tc_acc.is_empty() && !raw_content.is_empty();
-        let chunk = match next_chunk_or_interrupt(&mut byte_stream, opts.stream_interrupt.as_ref(), allow_steer_cut).await {
-            Ok(Some(c)) => c,
-            Ok(None) => break,
-            Err(StreamInterrupt::UserSteer) => {
-                interrupted_by_steer = true;
-                break;
-            }
-            Err(StreamInterrupt::Cancelled) => {
-                interrupted_by_cancel = true;
-                break;
-            }
-            Err(StreamInterrupt::None) => continue,
-        };
-        let bytes = chunk.map_err(|e| format!("model stream read failed: {e}"))?;
-        // An HTTP chunk may end in the middle of a UTF-8 code point.
-        buf.extend_from_slice(&bytes);
-        while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
-            let frame: Vec<_> = buf.drain(..=nl).collect();
-            let line = std::str::from_utf8(&frame).map_err(|_| "invalid UTF-8 in model stream".to_string())?
-                .trim_end_matches(['\r', '\n']);
-            if line.is_empty() || line.starts_with(':') {
-                continue;
-            }
-            let Some(data) = line.strip_prefix("data:") else { continue };
-            let data = data.trim();
-            if data == "[DONE]" {
-                clean = clean && !done && finish_reason.is_some();
-                done = true;
-                break;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(data) else {
-                clean = false;
-                continue;
-            };
+    while stream.read(
+        &mut byte_stream, opts, tc_acc.is_empty() && !raw_content.is_empty(), "model stream read failed",
+    ).await? {
+        while let Some(v) = stream.next_event(tc_acc.is_empty() && !raw_content.is_empty())? {
             retry::check_stream_error(&v, raw_content.is_empty() && tc_acc.is_empty() && finish_reason.is_none())?;
-            clean = clean && !done
+            clean = clean
                 && v["choices"].as_array().is_some_and(|a| a.len() == 1 || (a.is_empty() && v["usage"].is_object()));
             let u = extract_usage(&v);
             if u.input_tokens > 0 || u.output_tokens > 0 {
@@ -1453,8 +1467,11 @@ where
         on_delta(&pending_stream);
     }
 
-    let native_silence = clean && done && function && buf.iter().all(u8::is_ascii_whitespace)
-        && !interrupted_by_steer && !interrupted_by_cancel
+    let complete = matches!(finish_reason.as_deref(), Some("tool_calls" | "stop"))
+        || (stream.done && finish_reason.is_none());
+    stream.check_tools(&mut tc_acc, complete)?;
+    let native_silence = clean && stream.done && !stream.malformed && function && stream.lines.is_blank()
+        && !stream.steered && !stream.cancelled
         && finish_reason.as_deref() == Some("tool_calls")
         && tc_acc.len() == 1 && tc_acc.get(&0).is_some_and(|(id, name, args)| {
             valid_finish(id, name, args)
@@ -1501,8 +1518,8 @@ where
         usage,
         content_filtered,
         call_markup_only,
-        interrupted_by_steer,
-        interrupted_by_cancel,
+        interrupted_by_steer: stream.steered,
+        interrupted_by_cancel: stream.cancelled,
         interrupted_during_backoff: false,
     })
 }

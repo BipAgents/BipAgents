@@ -20,6 +20,7 @@ pub mod sandbox_exec;
 mod sandbox_home;
 mod skill_files;
 mod sources;
+mod sse;
 pub mod state_db;
 pub mod tools;
 pub(crate) mod work_files;

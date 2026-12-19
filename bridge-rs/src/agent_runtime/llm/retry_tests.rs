@@ -66,7 +66,15 @@ impl Peer {
                     let _ = stream.write_all(first.as_bytes()).await;
                     sleep(Duration::from_millis(pause)).await;
                 }
-                if reply == "stall" {
+                if let Some(body) = reply.strip_prefix("bytewise:") {
+                    // HTTP chunk boundaries survive TCP coalescing. Split every code point and SSE field.
+                    let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+                    for byte in body.bytes() {
+                        wire.extend_from_slice(&[b'1', b'\r', b'\n', byte, b'\r', b'\n']);
+                    }
+                    wire.extend_from_slice(b"0\r\n\r\n");
+                    stream.write_all(&wire).await.unwrap();
+                } else if reply == "stall" {
                     // Hold the connection open until the client's read timeout.
                     let _ = stream.read(&mut [0]).await;
                 } else {
@@ -162,6 +170,7 @@ async fn never_replay_a_broken_text_or_tool_stream() {
     ] {
         let peer = Peer::new(vec![first]).await;
         let mut text = String::new();
+        // the connection breaks before its end: the turn fails (never saved as complete), and is never replayed
         let error = peer.run(None, &mut text, &mut vec![]).await.unwrap_err();
         assert!(error.starts_with("model stream read failed"), "{error}");
         assert_eq!(text, expected);
@@ -320,4 +329,84 @@ async fn outage_empty_recovery_never_starts_a_fourth_request() {
     let reply = peer.run(None, &mut String::new(), &mut vec![]).await.unwrap();
     assert!(reply.content.is_empty());
     assert_eq!(peer.count(), 3);
+}
+
+#[tokio::test]
+async fn sse_utf8_bytewise_text_survives_without_finish_or_done() {
+    for (provider, body) in [
+        ("custom", "bytewise:data: {\"choices\":[{\"delta\":{\"content\":\"éç🏃\"}}]}\r\n\r\n"),
+        ("codex", "bytewise:data: {\"type\":\"response.output_text.delta\",\"delta\":\"éç🏃\"}\r\n\r\n"),
+        ("anthropic", "bytewise:data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"éç🏃\"}}\r\n\r\n"),
+    ] {
+        let mut peer = Peer::new(vec![body]).await;
+        peer.endpoint.provider = provider.into();
+        let mut text = String::new();
+        let reply = peer.run(None, &mut text, &mut vec![]).await.unwrap();
+        assert_eq!(text, "éç🏃", "{provider}");
+        assert_eq!(reply.content, text);
+        assert_eq!(peer.count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn sse_utf8_never_dispatch_or_replay_a_cut_tool_batch() {
+    for (provider, body) in [
+        ("custom", r#"bytewise:data: {"choices":[{"delta":{"tool_calls":[{"id":"a","index":0,"function":{"name":"first","arguments":"{}"}},{"id":"b","index":1,"function":{"name":"write","arguments":"{\"key\":"}}]}}]}
+
+"#),
+        ("custom", "bytewise:data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"write\"}}]}}]}\n\n"),
+        ("codex", "bytewise:data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"name\":\"write\"}}\n\n"),
+        ("anthropic", "bytewise:data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"name\":\"write\"}}\n\n"),
+    ] {
+        let mut peer = Peer::new(vec![body]).await;
+        peer.endpoint.provider = provider.into();
+        let error = peer.run(None, &mut String::new(), &mut vec![]).await.unwrap_err();
+        assert!(error.contains("incomplete tool call"), "{provider}: {error}");
+        assert_eq!(peer.count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn sse_utf8_text_is_final_with_either_marker_or_no_last_newline() {
+    for body in [
+        "bytewise:data: {\"choices\":[{\"delta\":{\"content\":\"frérot\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "bytewise:data: {\"choices\":[{\"delta\":{\"content\":\"frérot\"}}]}\n\ndata: [DONE]\n\n",
+        "bytewise:data: {\"choices\":[{\"delta\":{\"content\":\"frérot\"}}]}",
+        // the connection broken after the finish reason (no HTTP trailer): the reply is complete
+        "HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"frérot\"},\"finish_reason\":\"stop\"}]}\n\n",
+    ] {
+        let peer = Peer::new(vec![body]).await;
+        let mut text = String::new();
+        let reply = peer.run(None, &mut text, &mut vec![]).await.unwrap();
+        assert_eq!(text, "frérot");
+        assert_eq!(reply.content, text);
+        assert!(reply.tool_calls.is_empty());
+        assert_eq!(peer.count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn sse_utf8_cut_inside_first_event_is_not_an_empty_reply() {
+    let peer = Peer::new(vec![r#"bytewise:data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"write"#]).await;
+    assert!(peer.run(None, &mut String::new(), &mut vec![]).await.is_err());
+    assert_eq!(peer.count(), 1);
+}
+
+#[tokio::test]
+async fn sse_utf8_tool_arguments_need_a_complete_object_and_a_finished_batch() {
+    let good = Peer::new(vec![r#"bytewise:data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"write","arguments":"{\"word\":\"é"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ç🏃\"}"}}]},"finish_reason":"tool_calls"}]}
+
+"#]).await;
+    let reply = good.run(None, &mut String::new(), &mut vec![]).await.unwrap();
+    assert_eq!(reply.tool_calls.len(), 1);
+    assert_eq!(reply.tool_calls[0].arguments, r#"{"word":"éç🏃"}"#);
+    let broken = Peer::new(vec![r#"bytewise:data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"write","arguments":"{\"word\":\"é"}}]}}]}
+
+data: [DONE]
+
+"#]).await;
+    assert!(broken.run(None, &mut String::new(), &mut vec![]).await.is_err());
+    assert_eq!(broken.count(), 1);
 }
