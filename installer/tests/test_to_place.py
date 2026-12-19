@@ -674,7 +674,7 @@ def test_refused_export_leaves_agents_running_and_no_partial_files(place, tmp_pa
     alone = tmp_path / "computer"
     hub = alone / ".hermes"
     write(hub / "config.yaml", "{}")
-    write(hub / "profiles/test/invalid\\name", "marker")
+    write(hub / "profiles/test/invalid\nname", "marker")   # a newline in a name is never imported
     _, out = export(to_place.LoneHermes(hub, alone), tmp_path, lone=True)
     new, config = place
     before = config.read_bytes()

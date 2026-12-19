@@ -37,11 +37,14 @@ def checking(name: str) -> Iterator[None]:
         raise
 
 
-def parts(name: str) -> Tuple[str, ...]:
+def parts(name: str, posix: bool = False) -> Tuple[str, ...]:
+    """The name's components, refused when unsafe. posix: the destination is Linux, where « \\ » and a drive-like
+    « a:b » are ordinary characters (a place's import); otherwise they are refused for Windows and macOS hosts."""
     path = tuple(name.split("/"))
-    if (len(path) > 64 or len(os.fsencode(name)) > 4096 or "\\" in name or any(c in name for c in ("\0", "\r", "\n"))
+    if (len(path) > 64 or len(os.fsencode(name)) > 4096 or (not posix and "\\" in name)
+            or any(c in name for c in ("\0", "\r", "\n"))
             or any(p in ("", ".", "..") or len(os.fsencode(p)) > 255 or
-                   (len(p) >= 2 and p[1] == ":" and p[0].isalpha()) for p in path)):
+                   (not posix and len(p) >= 2 and p[1] == ":" and p[0].isalpha()) for p in path)):
         raise Refused(REFUSED)
     return path
 

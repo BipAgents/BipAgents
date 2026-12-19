@@ -110,7 +110,8 @@ def test_a_backup_put_back_brings_no_code_back_and_keeps_the_bridge_s(tmp_path, 
 
 
 def test_an_untrusted_archive_makes_no_link_and_writes_nothing_through_one(tmp_path):
-    """Reject a link pointing outside its root before installing even the safe files."""
+    """An export's link is never created nor followed, and a link already in the staging folder is never written
+    through: the import is refused and nothing lands outside."""
     import io
     import os
     import tarfile
@@ -139,7 +140,8 @@ def test_an_untrusted_archive_makes_no_link_and_writes_nothing_through_one(tmp_p
     target = moving.Target(home=place, repo=tmp_path / "repo", tailnet_name=None, lan_address=None)
     with pytest.raises(moving.SealedError):
         moving.restore(tarfile.open(fileobj=buf, mode="r|"), info, target, untrusted=True)
-    assert not (scratch / "hermes" / "profiles" / "coach").exists()
+    # the staging folder is the caller's to empty (to_place); here: no link made, nothing written through one
+    assert not os.path.islink(scratch / "hermes" / "profiles" / "coach" / "memories")
     assert list(outside.iterdir()) == []
 
 

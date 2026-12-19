@@ -913,17 +913,6 @@ def place_work(home: Path) -> Path:
         raise SealedError(safe_archive.REFUSED) from None
 
 
-def _check_place_link(member: tarfile.TarInfo, path: Tuple[str, ...]) -> None:
-    """Check a legacy shortcut lexically, without opening it or consulting the receiver's filesystem."""
-    link = member.linkname
-    if not link or member.size or len(os.fsencode(link)) > 4096 or os.path.isabs(link):
-        raise SealedError(safe_archive.REFUSED)
-    # A relative link in node_modules/.bin often starts with ../ but stays inside its export root.
-    target = os.path.normpath(os.path.join(*path[1:-1], link))
-    if target != ".":
-        safe_archive.parts(target)
-
-
 def _restore_place(tar: tarfile.TarFile, info: Dict[str, Any], home: Path) -> Dict[str, Any]:
     """The receiver alone chooses the destinations. Source paths are for rewriting settings later."""
     roots = info.get("roots")
@@ -933,6 +922,7 @@ def _restore_place(tar: tarfile.TarFile, info: Dict[str, Any], home: Path) -> Di
     if info.get("volumes") and VOLUMES not in roots:
         roots = {**roots, VOLUMES: ""}
     left_out = set()
+    links = 0
     for name, value in roots.items():
         with safe_archive.checking(name):
             if not isinstance(value, str) or len(safe_archive.parts(name)) != 1:
@@ -958,14 +948,17 @@ def _restore_place(tar: tarfile.TarFile, info: Dict[str, Any], home: Path) -> Di
                         # Internal restore results never come from the sender's summary.
                         summary.update({k: data[k] for k in ("files", "size", "skipped") if k in data})
                     continue
-                path = safe_archive.parts(member.name)
+                # A place is always Linux: « \\ » and « a:b » are ordinary name characters there (review 19/12 B1).
+                path = safe_archive.parts(member.name, posix=True)
                 root = path[0]
                 if root not in roots or (root in PLACE_ROOTS and len(path) == 1 and not member.isdir()):
                     raise SealedError(safe_archive.REFUSED)
                 if member.issym():
-                    _check_place_link(member, path)
-                    say(f"Ignored export link {member.name!r}")
-                    # Keep the app's existing category even for thousands of node_modules links.
+                    # Never created nor followed, wherever it points: a venv's python -> /usr/bin/python3 or a linked
+                    # .git must not refuse a whole export made before the sender ignored links (review 19/12 B4).
+                    links += 1
+                    if links <= 20:   # names in the journal, but not thousands of node_modules lines
+                        say(f"Ignored export link {member.name!r}")
                     left_out.add("links")
                     continue
                 if root not in PLACE_ROOTS:
@@ -975,6 +968,8 @@ def _restore_place(tar: tarfile.TarFile, info: Dict[str, Any], home: Path) -> Di
                         say(f"Ignored export path {member.name!r}")
                     continue
                 safe_archive.put(tar, member, budget, top, path, mode=0o600 | (member.mode & stat.S_IXUSR))
+    if links > 20:
+        say(f"Ignored {links} export links in all")
     if left_out:
         summary["left_out_code"] = sorted(left_out)
     return summary

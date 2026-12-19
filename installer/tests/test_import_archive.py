@@ -1,5 +1,6 @@
 """External imports write only data into the place's own staging directory."""
 import io
+import os
 import tarfile
 
 import pytest
@@ -72,7 +73,7 @@ def test_hermes_root_is_required(tmp_path, root):
 
 @pytest.mark.parametrize("name", [
     "/absolute", "hermes//absolute", "hermes/../entry", "hermes/./entry", "hermes/a/../entry",
-    "hermes/C:/entry", r"hermes/a\entry", "hermes/" + "a/" * 64 + "file", "hermes/" + "a" * 256,
+    "hermes/" + "a/" * 64 + "file", "hermes/" + "a" * 256,
     "hermes", "other/file", "data/file", moving.VOLUMES + "/volume.tar",
 ])
 def test_path_refused(tmp_path, name, caplog):
@@ -81,10 +82,23 @@ def test_path_refused(tmp_path, name, caplog):
     assert repr(name) in caplog.text and name not in str(error.value)
 
 
-@pytest.mark.parametrize("target", [b"/outside", b"../../outside", b"../.."])
-def test_a_link_outside_its_root_is_refused(tmp_path, target):
-    with pytest.raises(moving.SealedError):
-        restore(tmp_path, ("hermes/dir/link", tarfile.SYMTYPE, target))
+@pytest.mark.parametrize("name", ["hermes/C:/entry", r"hermes/a\entry", "hermes/a:b"])
+def test_linux_name_characters_import(tmp_path, name):
+    """A place is always Linux: « \\ » and « a:b » are plain characters there (review 19/12 B1)."""
+    restore(tmp_path, (name, tarfile.REGTYPE, b"marker"))
+    assert (tmp_path / to_place.FOLDER / "in" / name).read_bytes() == b"marker"
+
+
+@pytest.mark.parametrize("target", [b"/usr/bin/python3", b"/outside", b"../../outside", b"../..", b""])
+def test_a_link_is_ignored_wherever_it_points(tmp_path, target):
+    """Older senders kept links (a venv's python, a linked .git): never created nor followed, and the rest of the
+    export still imports (review 19/12 B4)."""
+    summary = restore(tmp_path, ("hermes/venv/bin/python3", tarfile.SYMTYPE, target),
+                      ("hermes/notes.txt", tarfile.REGTYPE, b"kept"))
+    root = tmp_path / to_place.FOLDER / "in/hermes"
+    assert (root / "notes.txt").read_bytes() == b"kept"
+    assert not os.path.lexists(root / "venv/bin/python3")
+    assert "links" in summary["left_out_code"]
 
 
 @pytest.mark.parametrize("root", ["", ".", "..", "/absolute", "a/b"])
@@ -101,7 +115,7 @@ def test_ignored_roots_still_need_valid_paths_and_types(tmp_path, name, kind):
                        moving.Target(tmp_path, tmp_path / "repo", None, None), untrusted=True)
 
 
-@pytest.mark.parametrize("kind", [tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE, tarfile.CHRTYPE,
+@pytest.mark.parametrize("kind", [tarfile.LNKTYPE, tarfile.FIFOTYPE, tarfile.CHRTYPE,
                                   tarfile.BLKTYPE, tarfile.CONTTYPE, b"?"])
 def test_only_regular_files_and_directories(tmp_path, kind):
     with pytest.raises(moving.SealedError):
