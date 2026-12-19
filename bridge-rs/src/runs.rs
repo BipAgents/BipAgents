@@ -1361,7 +1361,7 @@ impl RunHub {
     }
 
     /// A background task's run may take `euros` at `prices` (its calls' fresh input, cache reads and output, as the
-    /// month's credit counts them): stopped by the hub before a model call that would pass them (`cap`).
+    /// AI credit counts them): stopped by the hub before a model call that would pass them (`cap`).
     pub fn limit_cost(&self, agent: &str, run_id: &str, prices: crate::task_cost::Prices, euros: f64, browser_budget: Option<f64>) {
         let inner = lock(&self.inner);
         if let Some(sub) = inner.subs.get(&(agent.to_string(), run_id.to_string())) {

@@ -840,7 +840,7 @@ fn decision_since(config: &Config, agent: &str, run_id: &str, since: f64) -> Opt
 //   with no turn: at once.
 // `settle` looks every second (`watch`), an answer being left `TAKE_GRACE` to the call waiting for it. The answers of
 // the same conversation within `RESUME_GATHER` make one turn (a folded card's members, several at once). The turn goes
-// through background_turn.rs: the month's credit, the brake, `RESUME_BUDGET`, a busy conversation waited for (still
+// through background_turn.rs: the AI credit, the brake, `RESUME_BUDGET`, a busy conversation waited for (still
 // busy, or Hermes unreachable: tried again); its reply lands like a hand-back's (pushed unless on screen); « [SILENT] »
 // lands nothing. Exactly once: an answer leaves its place when its turn has started (`resuming` holds it meanwhile;
 // another bridge process's `resuming` is a restart before the start: resumed then).

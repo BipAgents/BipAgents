@@ -15,7 +15,7 @@
 //! `runs_per_hour` and `runs_per_day` times (what comes meanwhile waits its turn, at most `pending_max` events kept:
 //! the oldest go first). A suspended plan can defer one more queue of matching headers.
 //! Each run has a token budget of its own (`budget_tokens`, stopped by the run hub before a
-//! model call that would pass it, runs.rs `limit_tokens`), never while the month's AI credit is used up.
+//! model call that would pass it, runs.rs `limit_tokens`), never while the AI credit is used up.
 //!
 //! A run is ONE turn of the agent in the trigger's conversation of the day (« ⚡ <name> · 2/11 »): the person's words,
 //! then the events as DATA inside a hidden note (`<!--bip:trigger … -->`, marked as content written by someone else,

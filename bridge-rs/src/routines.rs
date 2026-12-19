@@ -11,7 +11,7 @@
 //! hidden conversation (« <name> · 3/11 07:00 », a `routine` thread); its report is a Boîte message (pushed),
 //! `[SILENT]` keeps it quiet. Muted (Alex 5/11, the apps' « Afficher dans la discussion » off): it still runs and its
 //! report stays in that run's hidden conversation (`last_session`, opened from the routine's page), but no Boîte
-//! message and no push. ONE control: the « Me prévenir » that only stopped the push (`notify`) is folded into it. While the month's AI credit is used up a due run is skipped (one note per agent, credit.rs).
+//! message and no push. ONE control: the « Me prévenir » that only stopped the push (`notify`) is folded into it. While the AI credit is used up a due run is skipped (one note per agent, credit.rs).
 //!
 //! The agents make them with the bridge's tool `routine_schedule` (Hermes' `cronjob` toolset is turned off in their
 //! profiles, tool_diet.rs). Owner 10/12: « Une routine qui vient d'une page doit être validée. Si c'est dans le chat
@@ -1659,7 +1659,7 @@ fn settle_change(r: &mut Routine, ch: Change, yes: bool, zone: Tz) {
     }
 }
 
-/// Why a routine due now is skipped (None: it runs): the month's AI credit used up (`credit_used`), but for a plan's
+/// Why a routine due now is skipped (None: it runs): the AI credit used up (`credit_used`), but for a plan's
 /// moment, which calls no model (plans.rs: it says its words as written); or missed while the bridge was down.
 pub fn held(r: &Routine, credit_used: bool, now: f64) -> Option<&'static str> {
     if credit_used && r.say.is_none() {
@@ -1975,7 +1975,7 @@ pub async fn scheduler(state: AppState) {
             let pilot = crate::threads::lab::enabled();
             let missed_retry = !pilot && retry_missed(&r, now);
             if via == Via::Retry && ((credit && r.say.is_none()) || missed_retry) {
-                // the month's credit used: no retry (its notice waits for the next run); missed while the bridge was
+                // AI credit used up: no retry (its notice waits for the next run); missed while the bridge was
                 // down: not run late, its failure told now (review C3 b)
                 let saved = update(&config, &r.id, |x| {
                     if pilot && (*x != r || is_running(&r.id) || crate::place_move::moving(&config)) {
@@ -1991,7 +1991,7 @@ pub async fn scheduler(state: AppState) {
                 continue;
             }
             if let Some(why) = held(&r, credit, now).filter(|why| via == Via::Schedule && (!pilot || *why != "missed")) {
-                // the month's credit used, or missed while the bridge was down: skipped, the next one kept
+                // AI credit used up, or missed while the bridge was down: skipped, the next one kept
                 let next = next_run_of(&r, now, zone);
                 let _ = update(&config, &r.id, |x| {
                     // A move reserves its old deadlines before reopening the
@@ -2179,7 +2179,7 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
     let mut failure: Option<(Ended, String, String)> = None;
     // its agent's AI didn't answer (task_frame.rs `ai_silent`)
     let mut ai = false;
-    // a run the month's credit held: neither a failure nor a success
+    // a run paused for lack of AI credit is neither a failure nor a success
     let mut counted = true;
     let not_started = || format!("{}", now as i64);
     // Two routines can be the first users of the same freshly created
@@ -2270,7 +2270,7 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
                 native_run = Some((ran.run_id.clone(), generation));
             }
             match (protocol, result) {
-                // the month's credit: its own note (credit.rs)
+                // out of AI credit: its own note (credit.rs)
                 (_, Err(why @ crate::background_turn::NotRun::Credit)) => {
                     counted = false;
                     why.to_string()
@@ -4465,7 +4465,7 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
         assert_eq!(clock_start(&r, 7200.0), Some(Via::Schedule));
     }
 
-    /// Review 1 of plans (R7): the month's credit used holds every routine but a plan's moment (no model).
+    /// Review 1 of plans (R7): no AI credit pauses every routine but a plan's moment (no model).
     #[test]
     fn the_credit_never_holds_a_plans_moment() {
         let dir = tempfile::tempdir().unwrap();

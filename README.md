@@ -79,9 +79,10 @@ Details, what is enforced by code and what isn't: [the security model](docs/secu
 Nothing to install: download the app, pick a plan, your Bips say hello. Each person gets **a private space of their
 own on a server in the European Union**, looked after by Kerfy Studio (updates, encrypted backups after each activity, support).
 
-- **Solo**, **Duo** or **Famille** (up to 6 people, each with their own space, agents and privacy).
-- **AI credit included every month**, shared by everyone in the plan; the app shows it as an estimated number of
-  messages (a task in the browser uses more than a simple message). Unused credit carries over a month.
+- **Weekly AI credit** is shared across the plan. **Solo** includes €1.20, **Duo** €2.40 and **Famille** €7.20
+  (up to 6 people). The app estimates how many messages that covers. Browser tasks use more than simple messages.
+- Credit renews on Mondays at 4 am in the time zone set for the paying member's space.
+  Unused weekly credit expires then. You keep any credit you bought until you use it.
 - **Lower prices on the website** than in the App Store and Google Play; a free week may start a plan.
 
 It is **not on sale yet**: the apps are in testing (TestFlight, Google Play) and the web checkout is off. During the
