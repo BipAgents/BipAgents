@@ -292,7 +292,14 @@ impl Threads {
     /// The thread's messages sent through the bridge: the items Hermes stored get their `client_id` (and the ones just
     /// stored are matched once, in order: the first person's message since the send holding its words), the others
     /// come as items `s_<client_id>` at the end — except those waiting in the queue (`pending.queue` shows them).
-    pub async fn with_sends(&self, agent: &AgentConfig, thread: &Thread, items: &mut Vec<Item>, queued: &[String]) -> anyhow::Result<()> {
+    pub(super) async fn with_sends(
+        &self,
+        agent: &AgentConfig,
+        thread: &Thread,
+        items: &mut Vec<Item>,
+        queued: &[String],
+        active: Option<&str>,
+    ) -> anyhow::Result<()> {
         let rows = self
             .store
             .run(
@@ -347,10 +354,40 @@ impl Threads {
         let since = |row: &crate::store::Row| {
             crate::store::parse_since(&s(row, "created_at")).map(|d| d.timestamp_micros() as f64 / 1e6).unwrap_or(0.0)
         };
+        // Native receipts reserve a message id before the turn writes its input. While a tool
+        // runs, several clarifications can still be waiting for that write. Only the current
+        // attempt may supply a provisional row. Never guess from missing history or match by text.
+        let mut pending = std::collections::HashMap::new();
+        if let Some(run) = active {
+            let bound = self.store
+                .run(
+                    "SELECT r.client_id, r.message_uid, d.target_run FROM lab_requests r
+                     JOIN lab_dispatch d USING(agent,client_id,message_uid)
+                     WHERE r.agent=? AND r.thread_id=? AND r.run_id=? AND d.phase='started'",
+                    vec![text(&agent.name), text(&thread.id), text(run)],
+                )
+                .await?;
+            for row in bound {
+                let id = format!("m_{}", s(&row, "message_uid"));
+                if claimed.get(&id) == Some(&s(&row, "client_id")) && !items.iter().any(|i| i.id == id) {
+                    pending.insert(id, row["target_run"].is_string());
+                }
+            }
+        }
         let now = utcnow().timestamp() as f64;
         let mut from = 0;
         let mut waiting = Vec::new();
-        for row in rows.iter().filter(|r| s(r, "message_id").is_empty()) {
+        for row in &rows {
+            let id = s(row, "message_id");
+            if !id.is_empty() {
+                if let Some(&added) = pending.get(&id) {
+                    let client_id = s(row, "client_id");
+                    if !queued.contains(&client_id) {
+                        waiting.push((client_id, s(row, "text"), since(row), s(row, "attachments"), added));
+                    }
+                }
+                continue;
+            }
             let (client_id, words, at) = (s(row, "client_id"), s(row, "text"), since(row));
             let words = words.trim();
             // a launch brief is sent signed as another agent (launch.rs): Hermes stores it as `role: "peer"` with the
@@ -398,7 +435,7 @@ impl Threads {
                     )
                     .await?;
             } else if now - at < SENDS_KEPT_SECONDS as f64 && !queued.contains(&client_id) {
-                waiting.push((client_id, words.to_string(), at, s(row, "attachments")));
+                waiting.push((client_id, words.to_string(), at, s(row, "attachments"), false));
             }
         }
         // the photos kept as files when sent (`keep_photos`): the stored row shows them by their file, in order
@@ -427,7 +464,7 @@ impl Threads {
             }
         }
         let last = items.last().map(|i| i.pos).unwrap_or((0, 0, 0));
-        for (n, (client_id, words, at, attachments)) in waiting.into_iter().enumerate() {
+        for (n, (client_id, words, at, attachments, added)) in waiting.into_iter().enumerate() {
             let id = format!("s_{client_id}");
             let files: Vec<Value> = serde_json::from_str::<Vec<Value>>(&attachments)
                 .unwrap_or_default()
@@ -457,6 +494,9 @@ impl Threads {
             }
             body.insert("client_id".into(), json!(client_id));
             body.insert("sending".into(), json!(true));
+            if added {
+                body.insert("added_during_run".into(), json!(true));
+            }
             if !files.is_empty() {
                 body.insert("attachments".into(), Value::Array(files));
             }
