@@ -7,7 +7,7 @@ import time
 import httpx
 import pytest
 
-from bbkit.common import AUTH
+from bbkit.common import AUTH, read_sse, sse
 from bbkit.fakes import split_brief_now, split_now, taken_notes, waiting_notes
 from bbkit.mcp import not_done
 from bbkit.servers import wait_until
@@ -148,6 +148,24 @@ def test_a_call_start_has_the_model_read_its_prelude_without_waiting(bridge, fak
     assert bridge.post("/v1/live/calls/start", headers=AUTH, json={"agent": "wellness"}).json()["live_session"] == "api_s3"
     time.sleep(1)
     assert len(hermes.chats) == 1
+
+
+def test_live_failure_is_safe_to_read_aloud_with_external_hermes(bridge, fakes):
+    agent = {"agent": "wellness"}
+    live = bridge.post("/v1/live/calls/start", headers=AUTH, json=agent).json()["live_session"]
+    for raw, words in [
+        ("state.db load error: locked", "I couldn't save that."),
+        ("clarification_storage_failed", "I couldn't save that."),
+        ({"message": "provider_error"}, "I couldn't answer."),
+        ("unknown_error", "I couldn't answer."),
+    ]:
+        fakes.hermes.stream_script = [sse("run.failed", run_id="run_l1", error=raw)]
+        with bridge.stream("POST", "/v1/live/turns", headers=AUTH,
+                           json={**agent, "live_session": live, "text": "Please check the time for me."}) as response:
+            assert response.status_code == 200
+            (event, data), = read_sse(response)
+        assert event == "run.failed" and data["run_id"] == "run_l1"
+        assert data["error"] == words
 
 
 def test_a_call_s_turns_go_through_the_bridge(bridge, fakes):
