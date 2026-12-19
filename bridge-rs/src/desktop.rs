@@ -604,10 +604,11 @@ async fn serve_handshake(
 /// audit 3.1, 17/11: a leaked page address no longer opens the desktop for as long as someone reconnects).
 pub const TICKET_MAX_SECONDS: f64 = 12.0 * 3600.0;
 
-/// Short-lived tickets for the desktop page and its stream (ticket → (agent, expiry, issued)).
+/// Agent, expiry, issue time and the device that opened the desktop.
+type Ticket = (String, f64, f64, Option<String>);
 #[derive(Default)]
 pub struct Tickets {
-    pub items: Mutex<HashMap<String, (String, f64, f64)>>,
+    pub items: Mutex<HashMap<String, Ticket>>,
     /// Tickets issued by the top Bureau (`follow=false, own=false`) on a task browser (N4 / D4).
     bureau: Mutex<std::collections::HashSet<String>>,
 }
@@ -625,11 +626,21 @@ impl Tickets {
 
     /// Like [`Self::issue`], recording whether this ticket came from the top Bureau (`from_bureau`) on a task browser.
     pub fn issue_for(&self, agent: &str, from_bureau: bool) -> String {
+        self.issue_owned(agent, from_bureau, None)
+    }
+
+    pub(crate) fn revoke(&self, gone: Option<&[String]>) {
+        let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        items.retain(|_, t| gone.is_some_and(|ids| !t.3.as_ref().is_some_and(|id| ids.contains(id))));
+        self.bureau.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| items.contains_key(k));
+    }
+
+    fn issue_owned(&self, agent: &str, from_bureau: bool, owner: Option<String>) -> String {
         let now = crate::py::time_time();
         let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
         items.retain(|_, v| now < v.2 + TICKET_MAX_SECONDS);
         let ticket = crate::py::token_urlsafe(24);
-        items.insert(ticket.clone(), (agent.to_string(), now + TICKET_SECONDS, now));
+        items.insert(ticket.clone(), (agent.to_string(), now + TICKET_SECONDS, now, owner));
         let mut bureau = self.bureau.lock().unwrap_or_else(|e| e.into_inner());
         bureau.retain(|k| items.contains_key(k));
         if from_bureau {
@@ -939,6 +950,8 @@ pub fn desktop_router() -> Router<AppState> {
 
 async fn open_desktop(
     State(state): State<AppState>,
+    caller: crate::auth::Caller,
+    headers: axum::http::HeaderMap,
     UrlPath(agent_id): UrlPath<String>,
     body: Bytes,
 ) -> ApiResult<Response> {
@@ -948,12 +961,13 @@ async fn open_desktop(
     };
     // `{"follow": true}`: the conversation's « Voir » / « Prendre la main » for work in the background (Alex 09/12)
     let ask: OpenAsk = serde_json::from_slice(&body).unwrap_or_default();
+    let _guard = crate::device_keys::registration_guard(&state, &caller, &headers)?;
     if has_vnc(&agent) {
         // One browser for the whole view (its desktop, its page, its hold: review of 09/12), named by its ticket
         // (`control` holds the ticket's browser): the agent's own, or with `follow` a background task's own.
         let shown = viewed_browser_for(&config, &agent.name, ask.follow, ask.own);
         let from_bureau = !ask.follow && !ask.own && shown != agent.name;
-        let ticket = state.desktop_tickets.issue_for(&shown, from_bureau);
+        let ticket = state.desktop_tickets.issue_owned(&shown, from_bureau, caller.device);
         let page_ticket = ticket.clone();
         // Its browser stopped while unused: started now, while the app opens the viewer.
         let (c, n) = (config.clone(), shown.clone());
@@ -978,7 +992,7 @@ async fn open_desktop(
     let Some(folder) = folder.filter(|f| f.join("rfb.sock").exists() || f.join("sandbox.json").exists()) else {
         return Err(HttpError::json(409, json!({"code": "no_desktop"})));
     };
-    let ticket = state.desktop_tickets.issue(&agent.name);
+    let ticket = state.desktop_tickets.issue_owned(&agent.name, false, caller.device);
     let lease = read_lease(&folder);
     let reason = lease.get("reason").filter(|r| crate::py::truthy(r)).cloned().unwrap_or(Value::Null);
     Ok(web::ok(json!({

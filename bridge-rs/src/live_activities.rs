@@ -276,6 +276,7 @@ impl Target {
 
 #[derive(Debug, Clone)]
 pub struct Entry {
+    owner: Option<String>,
     pub agent: String,
     pub target: Target,
     pub token: String,
@@ -333,6 +334,10 @@ impl Registry {
         while entries.len() > MAX_ENTRIES {
             entries.remove(0);
         }
+    }
+
+    pub(crate) fn revoke(&self, gone: Option<&[String]>) {
+        lock(&self.entries).retain(|e| gone.is_some_and(|ids| !e.owner.as_ref().is_some_and(|id| ids.contains(id))));
     }
 
     pub fn forget(&self, token: &str) -> bool {
@@ -672,7 +677,12 @@ fn state_so_far(state: &AppState, agent: &str, target: &Target) -> (LiveState, O
     (live, run)
 }
 
-async fn register(State(state): State<AppState>, Json(body): Json<LiveRequest>) -> ApiResult<Response> {
+async fn register(
+    State(state): State<AppState>,
+    caller: crate::auth::Caller,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<LiveRequest>,
+) -> ApiResult<Response> {
     let config = state.config();
     let agent = crate::app::agent_or_404(&config, Some(&body.agent))?;
     let targets: Vec<Target> = [
@@ -718,7 +728,9 @@ async fn register(State(state): State<AppState>, Json(body): Json<LiveRequest>) 
     }
     let (live, run) = state_so_far(&state, &agent.name, target);
     let android = environment == "fcm" || body.platform.as_deref() == Some("fcm");
+    let _guard = crate::device_keys::registration_guard(&state, &caller, &headers)?;
     let entry = Entry {
+        owner: caller.device,
         agent: agent.name.clone(),
         target: target.clone(),
         token: token.clone(),

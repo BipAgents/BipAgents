@@ -54,6 +54,33 @@ fn hash(key: &str) -> String {
 
 static LOCK: Mutex<()> = Mutex::new(());
 
+/// A slow request can pass authentication before a removal and finish after it. Check again
+/// while holding the same lock used to revoke registrations.
+pub(crate) fn registration_guard(
+    state: &AppState,
+    caller: &Caller,
+    headers: &axum::http::HeaderMap,
+) -> ApiResult<std::sync::MutexGuard<'static, ()>> {
+    let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let config = state.config();
+    let current = match &caller.device {
+        Some(id) => of(&config).read().iter().any(|row| row["id"] == *id),
+        None => crate::auth::key_matches(&config.bridge_key, crate::auth::bearer_of(headers).as_deref()),
+    };
+    if !current {
+        return Err(HttpError::new(401, KEY_WITHDRAWN));
+    }
+    Ok(guard)
+}
+
+/// A reopen changes every key, including the bridge key.
+pub(crate) fn forget_registrations(state: &AppState) -> anyhow::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    state.desktop_tickets.revoke(None);
+    state.push.live.revoke(None);
+    state.store.revoke_devices(None)
+}
+
 pub struct DeviceKeys {
     pub path: PathBuf,
     pub clock: Clock,
@@ -284,6 +311,10 @@ impl DeviceKeys {
     /// `device`'s key goes, and with it every key it made, and the ones those made in turn. The ids that went, that
     /// device's first; empty: no such device. Err: the file not written, every key still valid (nothing went).
     pub fn remove(&self, device: &str) -> std::io::Result<Vec<String>> {
+        self.remove_with(device, None)
+    }
+
+    pub(crate) fn remove_with(&self, device: &str, state: Option<&AppState>) -> std::io::Result<Vec<String>> {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let rows = self.read();
         let id_of = |r: &Dict| r.get("id").map(crate::py::py_str).unwrap_or_default();
@@ -304,7 +335,15 @@ impl DeviceKeys {
             gone.extend(made);
         }
         let (left, went): (Vec<Dict>, Vec<Dict>) = rows.into_iter().partition(|r| !gone.contains(&id_of(r)));
+        if let Some(state) = state {
+            // If SQLite is unavailable, leave the keys in place so removal can be retried.
+            state.store.revoke_devices(Some(&gone)).map_err(std::io::Error::other)?;
+        }
         self.write(&left)?;
+        if let Some(state) = state {
+            state.desktop_tickets.revoke(Some(&gone));
+            state.push.live.revoke(Some(&gone));
+        }
         self.retire(went.iter().map(|r| r.get("hash").map(crate::py::py_str).unwrap_or_default()).collect());
         Ok(gone)
     }
@@ -411,7 +450,7 @@ async fn minted(keys: DeviceKeys, name: String, by: Option<String>) -> ApiResult
 /// That device's key goes, and every key it made with it (`DeviceKeys::remove`). Its tunnels and archive downloads
 /// stop only once the file is written: a 500 otherwise, every key still valid, the app tries again.
 async fn removed(State(state): State<AppState>, Path(device): Path<String>) -> ApiResult<Response> {
-    let gone = of(&state.config()).remove(&device).map_err(|exc| {
+    let gone = of(&state.config()).remove_with(&device, Some(&state)).map_err(|exc| {
         tracing::error!(exc = %exc, device = %device, "device keys not written");
         HttpError::new(500, "the device can't be removed right now (this computer's disk?)")
     })?;

@@ -48,7 +48,7 @@ fn prune(state: &AppState, active: &[Value], replace: Option<&str>) -> anyhow::R
     let keys = device_keys::of(&state.config());
     for (device, id) in keys.account_keys() {
         if Some(device.as_str()) == replace || !active.iter().any(|d| d == &device) {
-            for gone in keys.remove(&id)? {
+            for gone in keys.remove_with(&id, Some(state))? {
                 crate::data_export::device_removed(&state.config(), &gone);
                 crate::phone_exit::close_tunnels(Some(&gone));
             }
