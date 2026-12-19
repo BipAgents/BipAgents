@@ -230,7 +230,10 @@ fn failure_line(lang: &str, error: Option<&str>) -> &'static str {
         "nl" => ("Ik kon dat niet opslaan.", "Ik kon niet antwoorden."),
         _ => ("I couldn't save that.", "I couldn't answer."),
     };
-    if error.is_some_and(|e| e.ends_with("_storage_failed") || e.starts_with("state.db ")) {
+    // A lost tool call or result comes after the action may have run: « couldn't save that » would make the
+    // person repeat it (review 19/12, ECRITURES-LIVE-131-RELECTURE.md B1).
+    let after_action = |e: &str| e.starts_with("tool_call_") || e.starts_with("tool_result_");
+    if error.is_some_and(|e| (e.ends_with("_storage_failed") && !after_action(e)) || e.starts_with("state.db ")) {
         save
     } else {
         answer
@@ -471,6 +474,17 @@ pub fn router() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lost_tool_line_never_asks_to_repeat() {
+        for code in ["request_storage_failed", "clarification_storage_failed", "reply_storage_failed", "state.db is locked"] {
+            assert_eq!(failure_line("fr", Some(code)), "Je n’ai pas pu enregistrer ça.", "{code}");
+        }
+        for code in [Some("tool_call_storage_failed"), Some("tool_result_storage_failed"), Some("provider_error"), None] {
+            assert_eq!(failure_line("fr", code), "Je n’ai pas pu répondre.", "{code:?}");
+        }
+        assert_eq!(failure_line("en", Some("tool_result_storage_failed")), "I couldn't answer.");
+    }
 
     fn closes(name: &str) -> bool {
         LIVE_CLOSED_TOOLS.iter().any(|c| match c.strip_suffix('*') {

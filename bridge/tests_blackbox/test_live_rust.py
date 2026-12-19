@@ -227,7 +227,9 @@ def test_live_failure_is_safe_to_read_aloud(bridges, failure):
         assert events[-1][0] == "run.failed", events
         end = events[-1][1]
         assert end["run_id"] and end["status"] == "failed"
-        assert end["error"] == ("Je n’ai pas pu répondre." if failure == "provider" else "Je n’ai pas pu enregistrer ça.")
+        # After the tool may have acted, never « couldn't save that »: the person would repeat it.
+        assert end["error"] == ("Je n’ai pas pu répondre." if failure in ("provider", "call", "result")
+                                else "Je n’ai pas pu enregistrer ça.")
         assert not any(e == "assistant.completed" for e, _ in events)
         if failure in ("call", "result"):
             assert any(e == "tool.started" for e, _ in events) == (failure == "result")
