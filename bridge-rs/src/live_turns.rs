@@ -174,7 +174,9 @@ async fn turn(State(state): State<AppState>, Json(body): Json<Turn>) -> ApiResul
         words => words,
     };
     let request = json!({"input": input, "model_options": live_turn_options(&config, &agent)});
-    let lang = crate::handback::language_of(&config, &agent);
+    // The prelude and note instructions are in English regardless of who is speaking.
+    let words = crate::threads::timeline::own_text(&body.text);
+    let lang = crate::handback::language_for_text(&config, &agent, words.as_deref().unwrap_or(""));
     let name = if agent.display_name.trim().is_empty() { &agent.name } else { &agent.display_name };
     let brake = LiveBrake::new(&config.brake, &lang, name, &body.live_session);
     let (tx, rx) = tokio::sync::mpsc::channel(256);
@@ -215,6 +217,27 @@ async fn turn(State(state): State<AppState>, Json(body): Json<Turn>) -> ApiResul
         response.headers_mut().insert(name, axum::http::HeaderValue::from_static(value));
     }
     Ok(response)
+}
+
+// Old phones read `error` verbatim. Never forward provider messages, nested
+// errors or diagnostics as speech. An action may have succeeded before its
+// result was lost, so don't ask the person to repeat it.
+fn failure_line(lang: &str, error: Option<&str>) -> &'static str {
+    let (save, answer) = match lang {
+        "fr" => ("Je n’ai pas pu enregistrer ça.", "Je n’ai pas pu répondre."),
+        "es" => ("No pude guardar eso.", "No pude responder."),
+        "de" => ("Ich konnte das nicht speichern.", "Ich konnte nicht antworten."),
+        "nl" => ("Ik kon dat niet opslaan.", "Ik kon niet antwoorden."),
+        _ => ("I couldn't save that.", "I couldn't answer."),
+    };
+    // A lost tool call or result comes after the action may have run: « couldn't save that » would make the
+    // person repeat it (review 19/12, ECRITURES-LIVE-131-RELECTURE.md B1).
+    let after_action = |e: &str| e.starts_with("tool_call_") || e.starts_with("tool_result_");
+    if error.is_some_and(|e| (e.ends_with("_storage_failed") && !after_action(e)) || e.starts_with("state.db ")) {
+        save
+    } else {
+        answer
+    }
 }
 
 /// A call's turn's brake (see the module's doc): its tool calls counted against the `live` limits.
@@ -295,6 +318,32 @@ impl LiveBrake {
 
     /// An event as the phone gets it once braked (None: left out), else with Hermes' halts in plain words.
     pub fn shown(&self, event: crate::hermes::SSEEvent) -> Option<crate::hermes::SSEEvent> {
+        // Both apps also accept event_type and prefer a qualified name over a
+        // bare SSE event. Check those aliases before forwarding the raw frame.
+        let failed = matches!(event.r#type.as_str(), "run.failed" | "error")
+            || ["event", "event_type"].iter().any(|key| event.data.get(*key).is_some_and(|v| v == "run.failed"))
+            || (matches!(event.r#type.as_str(), "assistant.completed" | "run.completed" | "done")
+                && (event.data.get("status").is_some_and(|v| v == "failed")
+                    || event.data.get("error").is_some_and(crate::py::truthy)));
+        if failed {
+            let mut data = serde_json::Map::new();
+            if let Some(run) = event.data.get("run_id").and_then(Value::as_str).or(self.run_id.as_deref()) {
+                data.insert("run_id".into(), json!(run));
+            }
+            // The brake already spoke. End the stream without a second voice line.
+            let kind = if self.said.is_some() {
+                data.insert("status".into(), json!("cancelled"));
+                "run.cancelled"
+            } else {
+                let words = failure_line(&self.lang, event.data.get("error").and_then(Value::as_str));
+                data.insert("status".into(), json!("failed"));
+                data.insert("error".into(), json!(words));
+                "run.failed"
+            };
+            data.insert("event".into(), json!(kind));
+            let raw = crate::py::Dumps::new().unicode().dumps(&Value::Object(data.clone()));
+            return Some(crate::hermes::SSEEvent::new(kind, data, raw));
+        }
         let final_answer = crate::hermes::is_terminal(&event.r#type) || event.r#type == "assistant.completed";
         if let Some(line) = &self.said {
             if event.r#type.ends_with(".delta") {
@@ -426,6 +475,17 @@ pub fn router() -> Router<AppState> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_lost_tool_line_never_asks_to_repeat() {
+        for code in ["request_storage_failed", "clarification_storage_failed", "reply_storage_failed", "state.db is locked"] {
+            assert_eq!(failure_line("fr", Some(code)), "Je n’ai pas pu enregistrer ça.", "{code}");
+        }
+        for code in [Some("tool_call_storage_failed"), Some("tool_result_storage_failed"), Some("provider_error"), None] {
+            assert_eq!(failure_line("fr", code), "Je n’ai pas pu répondre.", "{code:?}");
+        }
+        assert_eq!(failure_line("en", Some("tool_result_storage_failed")), "I couldn't answer.");
+    }
+
     fn closes(name: &str) -> bool {
         LIVE_CLOSED_TOOLS.iter().any(|c| match c.strip_suffix('*') {
             Some(prefix) => name.starts_with(prefix),
@@ -474,6 +534,27 @@ mod tests {
                 (kind.trim_start_matches("event: ").to_string(), serde_json::from_str(&data).unwrap_or(Value::Null))
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn live_failures_only_send_spoken_words() {
+        for (lang, words) in [
+            ("en", "I couldn't answer."),
+            ("fr", "Je n’ai pas pu répondre."),
+            ("es", "No pude responder."),
+            ("de", "Ich konnte nicht antworten."),
+            ("nl", "Ik kon niet antwoorden."),
+        ] {
+            for kind in ["run.failed", "error", "assistant.completed"] {
+                for error in [json!("future_code"), json!({"message":"HTTP 401"}), Value::Null] {
+                    let events = [(kind, json!({"run_id":"run_1","status":"failed","error":error,"content":"raw","output":"raw"}))];
+                    let got = through(&events, lang, "http://127.0.0.1:9").await;
+                    assert_eq!(got, [("run.failed".into(), json!({
+                        "event":"run.failed", "run_id":"run_1", "status":"failed", "error":words
+                    }))]);
+                }
+            }
+        }
     }
 
     /// 20/11, Alex's call with Vie: « Laisse-moi vérifier sur le web », then the web search failing again and again.
