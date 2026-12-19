@@ -34,7 +34,12 @@ def packages_server(tamper=False):
     return httpx.MockTransport(handle)
 
 
-def test_the_packages_are_downloaded_checked_and_listed(tmp_path):
+@pytest.mark.parametrize("linked_share", [False, True])
+def test_the_packages_are_downloaded_checked_and_listed(tmp_path, linked_share):
+    if linked_share:
+        (tmp_path / ".local").mkdir()
+        (tmp_path / "storage").mkdir()
+        (tmp_path / ".local/share").symlink_to(tmp_path / "storage")
     said = []
     target = voices.install(["fr", "xx"], tmp_path, hermes.Runner(dry=False), said.append,
                             base="https://voices.test/v1/", transport=packages_server())
@@ -212,3 +217,23 @@ def bridge_config(tmp_path, pocket):
     return config
 
 
+
+
+@pytest.mark.parametrize("name", ["../elsewhere", "/elsewhere", "a/b", ".", "alias"])
+def test_voice_package_directory_is_a_local_name(tmp_path, name):
+    outside = tmp_path / "other"
+    outside.mkdir()
+    target = tmp_path / "voices"
+    target.mkdir()
+    (target / "alias").symlink_to(outside)
+    with pytest.raises(ValueError):
+        voices._package(None, "https://voices.test/", name, target)
+    assert not list(outside.iterdir())
+
+
+def test_no_manifest_file_can_choose_an_absolute_path(tmp_path):
+    path = tmp_path / "outside"
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"files": {str(path): {}}}))
+    with httpx.Client(transport=transport) as client, pytest.raises(ValueError):
+        voices._package(client, "https://voices.test/", "voice", tmp_path)
+    assert not path.exists()

@@ -110,8 +110,8 @@ def test_a_backup_put_back_brings_no_code_back_and_keeps_the_bridge_s(tmp_path, 
 
 
 def test_an_untrusted_archive_makes_no_link_and_writes_nothing_through_one(tmp_path):
-    """bring_in unpacks with untrusted=True: a link member is not made at all (a later write, the agent's memory, the
-    bridge's files, would go through it); a folder already swapped for a link is never written through."""
+    """An export's link is never created nor followed, and a link already in the staging folder is never written
+    through: the import is refused and nothing lands outside."""
     import io
     import os
     import tarfile
@@ -138,10 +138,10 @@ def test_an_untrusted_archive_makes_no_link_and_writes_nothing_through_one(tmp_p
     buf.seek(0)
     info = {"roots": {"hermes": str(scratch / "hermes")}, "source": {"repo": "/Users/sam/b", "home": "/Users/sam"}}
     target = moving.Target(home=place, repo=tmp_path / "repo", tailnet_name=None, lan_address=None)
-    moving.restore(tarfile.open(fileobj=buf, mode="r|"), info, target, untrusted=True)
-    coach = scratch / "hermes" / "profiles" / "coach"
-    assert (coach / "SOUL.md").read_text() == "Tu es Coach."
-    assert not (coach / "memories").is_symlink() and (coach / "memories" / "MEMORY.md").read_text() == "x"
+    with pytest.raises(moving.SealedError):
+        moving.restore(tarfile.open(fileobj=buf, mode="r|"), info, target, untrusted=True)
+    # the staging folder is the caller's to empty (to_place); here: no link made, nothing written through one
+    assert not os.path.islink(scratch / "hermes" / "profiles" / "coach" / "memories")
     assert list(outside.iterdir()) == []
 
 

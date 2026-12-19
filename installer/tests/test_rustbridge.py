@@ -58,7 +58,12 @@ def signed_release(signer, sums: bytes, archive: bytes, asked=None):
     return opener
 
 
-def test_binaries_are_checked_against_the_release_then_kept_two_versions(tmp_path, signer):
+@pytest.mark.parametrize("linked_share", [False, True])
+def test_binaries_are_checked_against_the_release_then_kept_two_versions(tmp_path, signer, linked_share):
+    if linked_share:
+        (tmp_path / ".local").mkdir()
+        (tmp_path / "storage").mkdir()
+        (tmp_path / ".local/share").symlink_to(tmp_path / "storage")
     name = "bipbridge-linux-x86_64.tar.gz"
     good = archive({"bipbridge": b"\x7fELF bridge", "bip-browser-mcp": b"\x7fELF mcp", "../evil": b"no"})
     asked = []
