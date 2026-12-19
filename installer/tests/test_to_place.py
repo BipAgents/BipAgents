@@ -2,10 +2,12 @@
 agents; the place keeps its door, keys, model and sandbox; a failure leaves the place as it was."""
 import datetime
 import hashlib
+import io
 import json
 import os
 import sqlite3
 import ssl
+import tarfile
 import threading
 import tomllib
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -672,7 +674,7 @@ def test_refused_export_leaves_agents_running_and_no_partial_files(place, tmp_pa
     alone = tmp_path / "computer"
     hub = alone / ".hermes"
     write(hub / "config.yaml", "{}")
-    write(hub / "profiles/test/.profile", "marker")
+    write(hub / "profiles/test/invalid\\name", "marker")
     _, out = export(to_place.LoneHermes(hub, alone), tmp_path, lone=True)
     new, config = place
     before = config.read_bytes()
@@ -682,6 +684,63 @@ def test_refused_export_leaves_agents_running_and_no_partial_files(place, tmp_pa
     assert runner.log == [] and config.read_bytes() == before
     assert (new / ".hermes/profiles/assistant/memories/MEMORY.md").read_text() == "Bonjour."
     assert not (new / to_place.FOLDER / "in").exists()
+
+
+def test_send_keeps_ordinary_home_files_and_owner_execute(place, tmp_path):
+    alone = tmp_path / "computer"
+    hub = alone / ".hermes"
+    write(hub / "config.yaml", "{}")
+    names = (".bashrc", ".bash_profile", ".profile", ".ssh/config", "crontab", ".local/bin/tool",
+             ".config/systemd/user/a", ".config/autostart/entry")
+    for name in names:
+        write(hub / name, "ordinary file")
+    script = "skills/example/run.sh"
+    write(hub / script, "echo hello", 0o755)
+    _, out = export(to_place.LoneHermes(hub, alone), tmp_path, lone=True)
+    new, _ = place
+    to_place.bring_in(out, CODE, hermes.Runner(dry=True), base=new, repo=tmp_path / "repo")
+    profile = new / ".hermes/profiles/perso"
+    for name in names:
+        assert (profile / name).read_text() == "ordinary file"
+        assert (profile / name).stat().st_mode & 0o7777 == 0o600
+        assert not (new / name).exists()
+    assert (profile / script).stat().st_mode & 0o7777 == 0o700
+
+
+def test_old_export_reports_links_and_loose_files_and_imports_the_rest(place, tmp_path, capsys):
+    alone = tmp_path / "computer"
+    hub = alone / ".hermes"
+    write(hub / "config.yaml", "{}")
+    write(hub / "SOUL.md", "Hello")
+    (hub / "alias").symlink_to("SOUL.md")
+    (hub / "node_modules/.bin").mkdir(parents=True)
+    (hub / "node_modules/.bin/tool").symlink_to("../example/tool")
+    loose = alone / "extra"
+    write(loose, "not part of Hermes")
+    out = tmp_path / "legacy.bipagents"
+    machine = SimpleNamespace(system="linux", tailnet_name=PC, tailscale=None)
+    info = moving.manifest(to_place.LoneHermes(hub, alone), machine)
+    info.update(for_place=True, lone=True, volumes=["example"])
+    info["roots"]["file-0"] = str(loose)
+    with out.open("wb") as raw, moving.SealedWriter(raw, CODE) as writer, \
+            tarfile.open(fileobj=writer, mode="w|gz") as tar:
+        manifest = tarfile.TarInfo(moving.MANIFEST)
+        data = json.dumps(info).encode()
+        manifest.size = len(data)
+        tar.addfile(manifest, io.BytesIO(data))
+        tar.add(loose, arcname="file-0")
+        tar.addfile(tarfile.TarInfo(f"{moving.VOLUMES}/example.tar"))
+        tar.add(hub, arcname="hermes")
+    new, _ = place
+    result = to_place.bring_in(out, CODE, hermes.Runner(dry=True), base=new, repo=tmp_path / "repo")
+    profile = new / ".hermes/profiles/perso"
+    assert (profile / "SOUL.md").read_text() == "Hello"
+    assert not (profile / "alias").is_symlink()
+    assert not (profile / "node_modules/.bin/tool").is_symlink()
+    assert not (new / "extra").exists() and not (profile / "file-0").exists()
+    assert {"links", "file-0", moving.VOLUMES} <= set(result["left_out_code"])
+    journal = capsys.readouterr().out
+    assert "hermes/alias" in journal and "hermes/node_modules/.bin/tool" in journal and "file-0" in journal
 
 
 def test_send_omits_links_without_losing_the_profile(place, tmp_path):

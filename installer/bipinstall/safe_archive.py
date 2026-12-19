@@ -4,21 +4,19 @@ from __future__ import annotations
 import contextlib
 import errno
 import gzip
+import logging
 import os
 import tarfile
 from pathlib import Path
 from typing import BinaryIO, Iterable, Iterator, Tuple
 
-REFUSED = "This archive contains a file we can't import safely."
-TOO_LARGE = "This archive is too large to import."
+REFUSED = "This export contains a file we can't import safely."
+TOO_LARGE = "This export is too large to import."
 MAX_FILES = 100_000
 MAX_BYTES = 16 << 30
 MAX_FILE = 8 << 30
 MAX_JSON = 8 << 20
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-STARTUP = {".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".profile", ".zshrc", ".zprofile",
-           ".zlogin", ".zshenv", ".login", ".cshrc", ".ssh", ".pam_environment", ".xprofile", ".xsession",
-           "crontab", ".crontab", "cron.d", "launchagents", "launchdaemons"}
 
 
 class Refused(ValueError):
@@ -29,17 +27,21 @@ class NotBeneath(OSError):
     """A path whose folder is a link or not a folder."""
 
 
+@contextlib.contextmanager
+def checking(name: str) -> Iterator[None]:
+    """Keep the offending path in the journal and out of the error shown to the person."""
+    try:
+        yield
+    except Exception:
+        logging.getLogger(__name__).warning("Refused export path %r", name)
+        raise
+
+
 def parts(name: str) -> Tuple[str, ...]:
     path = tuple(name.split("/"))
     if (len(path) > 64 or len(os.fsencode(name)) > 4096 or "\\" in name or any(c in name for c in ("\0", "\r", "\n"))
             or any(p in ("", ".", "..") or len(os.fsencode(p)) > 255 or
                    (len(p) >= 2 and p[1] == ":" and p[0].isalpha()) for p in path)):
-        raise Refused(REFUSED)
-    lower = tuple(p.casefold() for p in path)
-    if STARTUP.intersection(lower) or any(
-        p == ".config" and child in {"systemd", "autostart", "fish", "environment.d"}
-        or p == ".local" and child == "bin" for p, child in zip(lower, lower[1:])
-    ):
         raise Refused(REFUSED)
     return path
 
@@ -157,9 +159,10 @@ def open_tar(raw: BinaryIO) -> tarfile.TarFile:
 def members(tar: tarfile.TarFile, budget: Budget) -> Iterator[tarfile.TarInfo]:
     while (member := tar.next()) is not None:
         tar.members.clear()
-        budget.check(member.size)
-        if member.sparse is not None or (member.isdir() and member.size):
-            raise Refused(REFUSED)
+        with checking(member.name):
+            budget.check(member.size)
+            if member.sparse is not None or (member.isdir() and member.size):
+                raise Refused(REFUSED)
         yield member
 
 

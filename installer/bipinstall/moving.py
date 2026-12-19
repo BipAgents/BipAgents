@@ -50,6 +50,8 @@ MANIFEST = "manifest.json"
 SUMMARY = "summary.json"
 PLACE_IMPORT = Path(".local/state/bipagents/import")
 PLACE_ROOTS = frozenset({"hermes", "config", "data"})
+# Several agents' node_modules trees can exceed 100,000 entries before reaching the byte limits.
+PLACE_MAX_FILES = 500_000
 SQLITE = b"SQLite format 3\x00"
 SMALL = 64 * 1024 * 1024        # read whole before archiving: a file growing meanwhile cannot break the archive
 SKIPPED = "skipped_links"      # in restore()'s answer only: the archive's members not put in because of a link
@@ -881,7 +883,8 @@ def open_archive(path: Path, passphrase: str) -> Tuple[tarfile.TarFile, Dict[str
         first = tar.next()
         if first is None or first.name != MANIFEST:
             raise SealedError("this export has no manifest")
-        info = _metadata(tar, first)
+        with safe_archive.checking(first.name):
+            info = _metadata(tar, first)
         if info.get("format") != FORMAT:
             raise SealedError("this export was made by a newer BipAgents: update this one first")
         stack.pop_all()   # the caller owns the stream and handle on success
@@ -904,39 +907,76 @@ def place_work(home: Path) -> Path:
     try:
         mount = backup._check_staging(home, PLACE_IMPORT)
         work = mount / "state" / PLACE_IMPORT.name if mount else home / PLACE_IMPORT
-        with safe_archive.directory(home, work.relative_to(home).parts):
+        with safe_archive.checking(str(work)), safe_archive.directory(home, work.relative_to(home).parts):
             return work
     except (backup.BackupError, OSError, ValueError):
         raise SealedError(safe_archive.REFUSED) from None
 
 
+def _check_place_link(member: tarfile.TarInfo, path: Tuple[str, ...]) -> None:
+    """Check a legacy shortcut lexically, without opening it or consulting the receiver's filesystem."""
+    link = member.linkname
+    if not link or member.size or len(os.fsencode(link)) > 4096 or os.path.isabs(link):
+        raise SealedError(safe_archive.REFUSED)
+    # A relative link in node_modules/.bin often starts with ../ but stays inside its export root.
+    target = os.path.normpath(os.path.join(*path[1:-1], link))
+    if target != ".":
+        safe_archive.parts(target)
+
+
 def _restore_place(tar: tarfile.TarFile, info: Dict[str, Any], home: Path) -> Dict[str, Any]:
     """The receiver alone chooses the destinations. Source paths are for rewriting settings later."""
     roots = info.get("roots")
-    if (not isinstance(roots, dict) or "hermes" not in roots or not roots.keys() <= PLACE_ROOTS
-            or not all(isinstance(value, str) for value in roots.values())):
+    if not isinstance(roots, dict) or "hermes" not in roots:
         raise SealedError(safe_archive.REFUSED)
-    budget = safe_archive.Budget()
+    # Older sends listed Podman volumes separately from their other roots.
+    if info.get("volumes") and VOLUMES not in roots:
+        roots = {**roots, VOLUMES: ""}
+    left_out = set()
+    for name, value in roots.items():
+        with safe_archive.checking(name):
+            if not isinstance(value, str) or len(safe_archive.parts(name)) != 1:
+                raise SealedError(safe_archive.REFUSED)
+            if name not in PLACE_ROOTS:
+                say(f"Ignored export root {name!r}")
+                left_out.add(name)
+    budget = safe_archive.Budget(count=PLACE_MAX_FILES)
     summary = {}
     seen = set()
     scratch = place_work(home) / "in"
     with safe_archive.directory(home, scratch.relative_to(home).parts) as top:
         for member in safe_archive.members(tar, budget):
-            if member.name in (SUMMARY, vault_keys.EXPORT_MEMBER):
-                if member.name in seen:
+            with safe_archive.checking(member.name):
+                if member.name in (SUMMARY, vault_keys.EXPORT_MEMBER):
+                    if member.name in seen:
+                        raise SealedError(safe_archive.REFUSED)
+                    seen.add(member.name)
+                    data = _metadata(tar, member)
+                    if member.name == vault_keys.EXPORT_MEMBER:
+                        summary[VAULT_KEYS] = data.get("keys")
+                    else:
+                        # Internal restore results never come from the sender's summary.
+                        summary.update({k: data[k] for k in ("files", "size", "skipped") if k in data})
+                    continue
+                path = safe_archive.parts(member.name)
+                root = path[0]
+                if root not in roots or (root in PLACE_ROOTS and len(path) == 1 and not member.isdir()):
                     raise SealedError(safe_archive.REFUSED)
-                seen.add(member.name)
-                data = _metadata(tar, member)
-                if member.name == vault_keys.EXPORT_MEMBER:
-                    summary[VAULT_KEYS] = data.get("keys")
-                else:
-                    # Internal restore results never come from the sender's summary.
-                    summary.update({k: data[k] for k in ("files", "size", "skipped") if k in data})
-                continue
-            path = safe_archive.parts(member.name)
-            if path[0] not in roots or (len(path) == 1 and not member.isdir()):
-                raise SealedError(safe_archive.REFUSED)
-            safe_archive.put(tar, member, budget, top, path)
+                if member.issym():
+                    _check_place_link(member, path)
+                    say(f"Ignored export link {member.name!r}")
+                    # Keep the app's existing category even for thousands of node_modules links.
+                    left_out.add("links")
+                    continue
+                if root not in PLACE_ROOTS:
+                    if not member.isdir() and member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE):
+                        raise SealedError(safe_archive.REFUSED)
+                    if len(path) > 1:
+                        say(f"Ignored export path {member.name!r}")
+                    continue
+                safe_archive.put(tar, member, budget, top, path, mode=0o600 | (member.mode & stat.S_IXUSR))
+    if left_out:
+        summary["left_out_code"] = sorted(left_out)
     return summary
 
 

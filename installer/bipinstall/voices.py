@@ -212,9 +212,7 @@ def install(languages: List[str], home: Path, runner: hermes.Runner, say: Callab
     try:
         with httpx.Client(timeout=httpx.Timeout(30, read=120), follow_redirects=True, transport=transport,
                           headers=headers) as client:
-            home.mkdir(parents=True, exist_ok=True)
-            with safe_archive.directory(home, target.relative_to(home).parts):
-                pass
+            target.mkdir(parents=True, exist_ok=True)
             if base is not None:
                 index = client.get(f"{base}index.json").raise_for_status().json()
 

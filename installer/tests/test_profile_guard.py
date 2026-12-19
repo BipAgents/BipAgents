@@ -110,7 +110,7 @@ def test_a_backup_put_back_brings_no_code_back_and_keeps_the_bridge_s(tmp_path, 
 
 
 def test_an_untrusted_archive_makes_no_link_and_writes_nothing_through_one(tmp_path):
-    """Reject the entire incoming archive at the first link, before installing even the safe files."""
+    """Reject a link pointing outside its root before installing even the safe files."""
     import io
     import os
     import tarfile

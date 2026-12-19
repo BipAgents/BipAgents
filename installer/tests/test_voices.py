@@ -34,7 +34,12 @@ def packages_server(tamper=False):
     return httpx.MockTransport(handle)
 
 
-def test_the_packages_are_downloaded_checked_and_listed(tmp_path):
+@pytest.mark.parametrize("linked_share", [False, True])
+def test_the_packages_are_downloaded_checked_and_listed(tmp_path, linked_share):
+    if linked_share:
+        (tmp_path / ".local").mkdir()
+        (tmp_path / "storage").mkdir()
+        (tmp_path / ".local/share").symlink_to(tmp_path / "storage")
     said = []
     target = voices.install(["fr", "xx"], tmp_path, hermes.Runner(dry=False), said.append,
                             base="https://voices.test/v1/", transport=packages_server())

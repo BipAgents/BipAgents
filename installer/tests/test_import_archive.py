@@ -13,6 +13,8 @@ def archive(*entries):
         for name, kind, data in entries:
             member = tarfile.TarInfo(name)
             member.type, member.mode = kind, 0o6777
+            if kind == tarfile.SYMTYPE:
+                member.linkname, data = data.decode(), b""
             member.size = len(data)
             tar.addfile(member, io.BytesIO(data))
     stream.seek(0)
@@ -48,7 +50,7 @@ def restore(home, *entries, root="hermes"):
         return moving.restore(tar, info, moving.Target(home, home / "repo", None, None), untrusted=True)
 
 
-def test_even_valid_roots_ignore_sender_paths_and_modes(tmp_path, monkeypatch):
+def test_even_valid_roots_ignore_sender_paths_and_keep_only_owner_execute(tmp_path, monkeypatch):
     def no_rehome(*args):
         pytest.fail("the sender never chooses where to extract")
 
@@ -57,13 +59,13 @@ def test_even_valid_roots_ignore_sender_paths_and_modes(tmp_path, monkeypatch):
     root = tmp_path / to_place.FOLDER / "in/hermes"
     text = root / "notes/été.txt"
     assert text.read_bytes() == b"hello"
-    assert text.stat().st_mode & 0o7777 == 0o600
+    assert text.stat().st_mode & 0o7777 == 0o700
     assert root.stat().st_mode & 0o7777 == 0o700
     assert not (tmp_path / "notes").exists()
 
 
 @pytest.mark.parametrize("root", ["", ".", "..", "unknown", "/absolute", "a/b", moving.VOLUMES])
-def test_root_must_be_known(tmp_path, root):
+def test_hermes_root_is_required(tmp_path, root):
     with pytest.raises(moving.SealedError, match="can't import safely"):
         restore(tmp_path, root=root)
 
@@ -72,12 +74,31 @@ def test_root_must_be_known(tmp_path, root):
     "/absolute", "hermes//absolute", "hermes/../entry", "hermes/./entry", "hermes/a/../entry",
     "hermes/C:/entry", r"hermes/a\entry", "hermes/" + "a/" * 64 + "file", "hermes/" + "a" * 256,
     "hermes", "other/file", "data/file", moving.VOLUMES + "/volume.tar",
-    "hermes/.bashrc", "hermes/.bash_profile", "hermes/.profile", "hermes/.config/systemd/user/a",
-    "hermes/.local/bin/tool", "hermes/crontab", "hermes/.ssh/config", "hermes/.config/autostart/entry",
 ])
-def test_path_refused(tmp_path, name):
-    with pytest.raises(moving.SealedError):
+def test_path_refused(tmp_path, name, caplog):
+    with pytest.raises(moving.SealedError, match="This export") as error:
         restore(tmp_path, (name, tarfile.REGTYPE, b"marker"))
+    assert repr(name) in caplog.text and name not in str(error.value)
+
+
+@pytest.mark.parametrize("target", [b"/outside", b"../../outside", b"../.."])
+def test_a_link_outside_its_root_is_refused(tmp_path, target):
+    with pytest.raises(moving.SealedError):
+        restore(tmp_path, ("hermes/dir/link", tarfile.SYMTYPE, target))
+
+
+@pytest.mark.parametrize("root", ["", ".", "..", "/absolute", "a/b"])
+def test_an_extra_root_still_needs_a_valid_name(tmp_path, root):
+    with archive() as tar, pytest.raises(moving.SealedError):
+        moving.restore(tar, {"roots": {"hermes": "/old", root: "/unused"}},
+                       moving.Target(tmp_path, tmp_path / "repo", None, None), untrusted=True)
+
+
+@pytest.mark.parametrize("name, kind", [("file-0/../file", tarfile.REGTYPE), ("file-0", tarfile.FIFOTYPE)])
+def test_ignored_roots_still_need_valid_paths_and_types(tmp_path, name, kind):
+    with archive((name, kind, b"")) as tar, pytest.raises(moving.SealedError):
+        moving.restore(tar, {"roots": {"hermes": "/old", "file-0": "/unused"}},
+                       moving.Target(tmp_path, tmp_path / "repo", None, None), untrusted=True)
 
 
 @pytest.mark.parametrize("kind", [tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE, tarfile.CHRTYPE,
@@ -114,10 +135,20 @@ def test_existing_hard_link_is_untouched(tmp_path):
 def test_extraction_limits(tmp_path, monkeypatch, limits):
     from bipinstall import safe_archive
     budget = safe_archive.Budget(**limits)
-    monkeypatch.setattr(safe_archive, "Budget", lambda: budget)
+    monkeypatch.setattr(safe_archive, "Budget", lambda **kwargs: budget)
     with pytest.raises(moving.SealedError, match="too large"):
         restore(tmp_path, ("hermes/a", tarfile.REGTYPE, b"abc"), ("hermes/b", tarfile.REGTYPE, b"def"))
     assert not (tmp_path / to_place.FOLDER / "in/hermes/b").exists()
+
+
+def test_ignored_entries_count_towards_the_place_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(moving, "PLACE_MAX_FILES", 2)
+    with archive(("file-0", tarfile.REGTYPE, b"x"), ("hermes/alias", tarfile.SYMTYPE, b"notes"),
+                 ("hermes/notes", tarfile.REGTYPE, b"text")) as tar, pytest.raises(moving.SealedError, match="too large"):
+        moving.restore(tar, {"roots": {"hermes": "/old", "file-0": "/unused"}},
+                       moving.Target(tmp_path, tmp_path / "repo", None, None), untrusted=True)
+    scratch = tmp_path / to_place.FOLDER / "in"
+    assert not list(scratch.iterdir())
 
 
 @pytest.mark.parametrize("name", [moving.SUMMARY, moving.vault_keys.EXPORT_MEMBER])

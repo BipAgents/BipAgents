@@ -406,7 +406,7 @@ class Aside:
 
 def _move_children(source: Path, target: Path, skip: Tuple[str, ...] = ()) -> None:
     """Merge a private staged tree without descending through existing links in the destination."""
-    def merge(src: int, dst: int, omit: Tuple[str, ...]) -> None:
+    def merge(src: int, dst: int, folder: Path, omit: Tuple[str, ...]) -> None:
         for name in sorted(os.listdir(src)):
             if name in omit:
                 continue
@@ -419,7 +419,7 @@ def _move_children(source: Path, target: Path, skip: Tuple[str, ...] = ()) -> No
                 try:
                     incoming = safe_archive.open_dir((name,), src, make=False)
                     try:
-                        merge(incoming, child, ())
+                        merge(incoming, child, folder / name, ())
                     finally:
                         os.close(incoming)
                 finally:
@@ -427,13 +427,14 @@ def _move_children(source: Path, target: Path, skip: Tuple[str, ...] = ()) -> No
             elif mode is None or stat.S_ISREG(mode):
                 os.replace(name, name, src_dir_fd=src, dst_dir_fd=dst)
             else:
+                say(f"Refused import destination {str(folder / name)!r}")
                 raise PlaceError(safe_archive.REFUSED)
 
     if not source.is_dir():
         return
     target.mkdir(mode=0o700, parents=True, exist_ok=True)
     with safe_archive.directory(source) as src, safe_archive.directory(target) as dst:
-        merge(src, dst, skip)
+        merge(src, dst, target, skip)
 
 
 # A table's header, as TOML allows it: `[a.b]`, `[[a]]`, spaces and a comment after it (`[agents.coach] # x`).
@@ -656,7 +657,7 @@ def _check_destination(base: Path, work: Path, place: moving.Inventory) -> None:
             if place.data_dir != mount / "data":
                 raise PlaceError(safe_archive.REFUSED)
         for root in (config, hub, place.data_dir):
-            with safe_archive.directory(base, root.relative_to(base).parts, make=False):
+            with safe_archive.checking(str(root)), safe_archive.directory(base, root.relative_to(base).parts, make=False):
                 pass
     except (backup.BackupError, OSError, ValueError):
         raise PlaceError(safe_archive.REFUSED) from None
@@ -801,7 +802,8 @@ def bring_in(archive: Path, passphrase: str, runner: hermes.Runner, base: Option
                           removing=bridgeconf.ANY)
         for name, out in left_out.items():   # the journal's (the app's: progress.json `left_out`)
             print(f"Not brought in {name}: {', '.join(out)}", flush=True)
-        info["left_out_code"] = sorted({label for out in left_out.values() for label in out})
+        info["left_out_code"] = sorted({label for out in left_out.values() for label in out}
+                                       | set(summary.get("left_out_code", ())))
 
         progress(base, 4)
         from . import migrations

@@ -130,9 +130,7 @@ def fetch(home: Path, release: str, name: str, opener: Opener = _download) -> Pa
     if expected is None or hashlib.sha256(archive).hexdigest() != expected:
         raise RustBridgeError(f"{name} doesn't match the release's {SUMS}: not installed")
     folder = target.parent
-    home.mkdir(parents=True, exist_ok=True)
-    with safe_archive.directory(home, BINARIES.parts):
-        pass
+    folder.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{release}-", dir=folder.parent))
     try:
         budget = safe_archive.Budget(total=512 << 20, single=384 << 20, count=32)
