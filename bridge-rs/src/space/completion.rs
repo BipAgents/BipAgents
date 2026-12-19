@@ -265,6 +265,31 @@ fn logical_digest(dir: &Dir) -> Result<String> {
     Ok(hex::encode(hash.finalize()))
 }
 
+/// Compare before rewriting bridge.toml. The later reopen check alone would
+/// accept a copy already damaged before the first observation.
+pub(super) fn check_copy(from: &Path, to: &Path) -> Result<()> {
+    fn fingerprint(path: &Path) -> Result<(Kind, String)> {
+        let parent = Dir::open_exact(path.parent().context("missing copy parent")?)?;
+        let name = path.file_name().context("missing copy name")?;
+        let st = parent.stat(name)?;
+        let digest = match st.kind {
+            Kind::Dir => logical_digest(&parent.sub_one(name)?)?,
+            Kind::Link => hex::encode(Sha256::digest(parent.read_link(name)?.as_os_str().as_bytes())),
+            Kind::File => {
+                let mut file = parent.open_file(Path::new(name))?;
+                let mut hash = Sha256::new();
+                ensure!(std::io::copy(&mut file, &mut hash)? == st.size, "file changed during copy");
+                hex::encode(hash.finalize())
+            }
+            Kind::Other => bail!("unexpected special file in copy"),
+        };
+        ensure!(parent.stat(name)? == st, "copy changed during verification");
+        Ok((st.kind, digest))
+    }
+    ensure!(fingerprint(from)? == fingerprint(to)?, "encrypted copy differs from its source");
+    Ok(())
+}
+
 fn archive_name(digest: &str) -> String {
     format!(".bipagents-originals-{digest}")
 }
@@ -416,4 +441,24 @@ pub(super) fn finish_locked(space: &mut Space, root: &Dir) -> Result<()> {
     root.rename("space.tmp".as_ref(), root, "space.json".as_ref())?;
     space.settings = done;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn copy_check_rejects_equal_size_changes_and_missing_empty_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let (a, b) = (base.join("a"), base.join("b"));
+        for folder in [&a, &b] {
+            std::fs::create_dir_all(folder.join("empty")).unwrap();
+            std::fs::write(folder.join("data"), b"abcd").unwrap();
+        }
+        super::check_copy(&a, &b).unwrap();
+        std::fs::write(b.join("data"), b"bad!").unwrap();
+        assert!(super::check_copy(&a, &b).is_err());
+        std::fs::write(b.join("data"), b"abcd").unwrap();
+        std::fs::remove_dir(b.join("empty")).unwrap();
+        assert!(super::check_copy(&a, &b).is_err());
+    }
 }

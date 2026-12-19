@@ -170,7 +170,8 @@ def manager(tmp_path, monkeypatch):
     monkeypatch.setenv("BIPAGENTS_KEYS_TOKEN", "place-token-0123456789")
     config = tmp_path / ".config/bipagents"
     config.mkdir(parents=True)
-    (config / "bridge.toml").write_text("cloud = true\n")
+    (config / "bridge.toml").write_text(f'cloud = true\ndata_dir = "{tmp_path / space.SPACE.parent}"\n')
+    monkeypatch.setattr(space.shutil, "which", lambda _: None)
     m = Manager(tmp_path)
     _units(tmp_path, m.units)
     monkeypatch.setattr(space, "run", m.run)
@@ -616,3 +617,61 @@ def test_verify_only_requests_a_reopen_and_never_finishes(tmp_path, monkeypatch)
     monkeypatch.setattr(space, "run", run)
     assert space.main(["verify"]) == 0
     assert commands == [["bipbridge", "space", "verify", "--config", str(tmp_path / ".config/bipagents/bridge.toml")]]
+
+
+def test_offer_reports_plain_failure_but_never_resumes_a_partial_switch(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("BIPAGENTS_SPACE_DIR", raising=False)
+    monkeypatch.setattr(space, "encrypt", lambda *args, **kwargs: 1)
+    assert space.offered() == "failed"
+    assert (tmp_path / space.SPACE / "encryption-failed").is_file()
+    (tmp_path / space.SPACE / "rollback").mkdir()
+    assert space.offered() == "incomplete"
+
+
+def test_stale_bridge_socket_is_removed_but_files_and_links_survive(tmp_path, monkeypatch):
+    import socket
+    import tempfile
+    monkeypatch.setenv("HOME", str(tmp_path))
+    config = tmp_path / "bridge.toml"
+    config.write_text(f'data_dir="{tmp_path}/data"')
+    item = tmp_path / "data/phone-exit/hub.sock"
+    item.parent.mkdir(parents=True)
+    item.write_text("personal")
+    space._remove_bridge_sockets(config)
+    assert item.read_text() == "personal"
+    item.unlink()
+    with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+        foreign = Path(folder) / "outside"
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.bind(str(foreign))
+        item.symlink_to(foreign)
+        space._remove_bridge_sockets(config)
+        assert item.is_symlink() and foreign.is_socket()
+        item.unlink()
+        foreign.rename(item)
+        space._remove_bridge_sockets(config)
+        assert not item.exists()
+
+
+def test_hosted_podman_volumes_must_be_idle_and_in_the_managed_store(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(space.shutil, "which", lambda _: "podman")
+    config = tmp_path / "bridge.toml"
+    config.write_text(f'cloud = true\ndata_dir = "{tmp_path / space.SPACE.parent}"\n')
+    store = tmp_path / ".local/share/containers/storage/volumes"
+    store.mkdir(parents=True)
+    (store / "witness").write_text("held")
+    answers = {"info": str(store), "ps": "abc123", "inspect": "bind /egress"}
+
+    def runner(args):
+        return subprocess.CompletedProcess(args, 0, stdout=answers[args[1]])
+
+    space._check_volumes(config, runner)
+    answers["inspect"] = "volume /agent"
+    with pytest.raises(space.MigrationError, match="still uses"):
+        space._check_volumes(config, runner)
+    answers["info"] = "/another/store"
+    with pytest.raises(space.MigrationError, match="unexpected"):
+        space._check_volumes(config, runner)
+    assert (store / "witness").read_text() == "held"

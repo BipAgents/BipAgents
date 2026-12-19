@@ -162,3 +162,98 @@ def test_restore_refuses_staged_database_over_enrolment(tmp_path, monkeypatch):
     with pytest.raises(backup.BackupError, match="encrypted space"):
         restore_from(source, base)
     assert settings.read_text() == "target"
+
+
+@pytest.mark.parametrize("sealed", [False, True])
+def test_pre_wave_hosted_backup_restores_inside_target_mount(tmp_path, monkeypatch, sealed):
+    base = tmp_path / "target"
+    monkeypatch.setenv("HOME", str(base))
+    monkeypatch.delenv("BIPAGENTS_SPACE_DIR", raising=False)
+    target = layout(base, None)
+    old = tmp_path / "old"
+    data = old / ".local/share/bipagents"
+    roots = {"config": str(old / backup.CONFIG_DIR), "hermes": str(old / ".hermes"), "data": str(data)}
+    stage = old / backup.STAGE
+    fetched = base / backup.RESTORE_TMP
+
+    def write(path, text):
+        dst = fetched / path.relative_to("/")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(text)
+
+    write(stage / "manifest.json", json.dumps({"source": {"home": str(old), "repo": str(old / "repo")},
+                                               "roots": roots, "stage": str(stage), "ports": {}}))
+    write(old / backup.CONFIG_DIR / "bridge.toml",
+          f'cloud=true\ndata_dir="{data}"\n[hermes]\nhome="{old}/.hermes"\n[outbox]\ndb_path="{data}/bridge.db"')
+    write(data / "note", "present")
+    if sealed:
+        write(data / "space/vault.share", "synthetic")
+        write(data / "space/keyservice.json", "old-service")
+        write(data / "keys.sealed.json", "{}")
+    backup.put_back(fetched, base, base / "repo", None)
+    assert (target.data_dir / "note").read_text() == "present"
+    assert not (target.data_dir / "space").exists()
+    assert moving.read_inventory(target.config, base).data_dir == target.data_dir
+    assert (base / space.SPACE / "keyservice.json").read_text() == "target"
+    if sealed:
+        assert (base / space.SPACE / "vault-service.json").read_text() == "old-service"
+
+
+def test_migrated_browser_file_is_backed_up_once_and_rehomed_without_an_alias(tmp_path, monkeypatch):
+    base = tmp_path / "target"
+    monkeypatch.setenv("HOME", str(base))
+    monkeypatch.delenv("BIPAGENTS_SPACE_DIR", raising=False)
+    target = layout(base, None)
+    source = layout(tmp_path / "source", None)
+    alias = (source.home / space.SPACE).parent / "browsers"
+    alias.symlink_to(source.data_dir / "browsers")
+    password = source.data_dir / "browsers/agent/vnc.pass"
+    password.parent.mkdir(parents=True)
+    password.write_text("synthetic")
+    source.config.write_text(source.config.read_text() +
+                             f'[agents.agent]\ndesktop_vnc_password_file="{alias}/agent/vnc.pass"\n')
+    restore_from(moving.read_inventory(source.config, source.home), base)
+    new = moving.read_inventory(target.config, base)
+    assert new.agents()["agent"]["desktop_vnc_password_file"] == str(new.data_dir / "browsers/agent/vnc.pass")
+    assert (new.data_dir / "browsers/agent/vnc.pass").is_file()
+
+
+def test_older_bridge_refused_only_when_the_restored_vault_has_its_own_grant(tmp_path):
+    import os
+    from pathlib import Path
+    import subprocess
+
+    def git(repo, *args):
+        return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
+
+    origin, installed = tmp_path / "source", tmp_path / "installed"
+    origin.mkdir()
+    git(origin, "init", "-q")
+    git(origin, "config", "user.email", "test@example.invalid")
+    git(origin, "config", "user.name", "Test")
+    (origin / "bridge-rs").mkdir()
+    (origin / "bridge-rs/SEALED_KEYS_VERSION").write_text("1")
+    git(origin, "add", ".")
+    git(origin, "commit", "-qm", "Legacy sealed vault")
+    old = git(origin, "rev-parse", "HEAD")
+    (origin / "bridge-rs/RESTORED_VAULT_SERVICE").touch()
+    git(origin, "add", ".")
+    git(origin, "commit", "-qm", "Independent boot grant")
+    new = git(origin, "rev-parse", "HEAD")
+    git(tmp_path, "clone", "-q", str(origin), str(installed))
+    home = tmp_path / "home"
+    inv = layout(home, None)
+    (inv.data_dir / "keys.sealed.json").touch()
+    service = home / space.SPACE / "vault-service.json"
+    service.touch()
+    script = (Path(__file__).resolve().parents[2] / "install.sh").read_text()
+    functions = script[script.index("to_version() {"):script.index("origin() {")]
+
+    def update(commit):
+        env = dict(os.environ, DIR=str(installed), HOME=str(home), BIPAGENTS_TO=commit, BIPAGENTS_TO_REPO="")
+        return subprocess.run(["bash", "-c", functions + "\nto_version"], env=env).returncode
+
+    assert update(old) != 0 and git(installed, "rev-parse", "HEAD") == new
+    assert update(new) == 0
+    service.unlink()
+    assert update(old) == 0 and git(installed, "rev-parse", "HEAD") == old

@@ -582,7 +582,9 @@ def fingerprint(inv, base: Path) -> Dict:
 
     for label, root in inv.roots().items():
         try:
-            if root.is_dir() and not root.is_symlink():
+            if root.is_dir() and (not root.is_symlink() or
+                                  (label in ("config", "hermes") and root.resolve() ==
+                                   vault_keys.space_dir(base) / "open" / label)):
                 for path, top, st in stat_walk(inv, root):
                     note(f"{label}/{top}" if top else label, path, st)
             elif root.exists() or root.is_symlink():
@@ -1260,6 +1262,7 @@ def _restore_space_roots(base: Path, mount: Path, info: Dict, target, fetched: P
     """Cold copy between matching hosted layouts only. Check the entire mapping
     before replacing any file. The target needs its own enrolment to reopen."""
     from . import moving
+    info.pop("_vault_files", None)
     roots = info["roots"]
     current = moving.read_inventory(base / CONFIG_DIR / "bridge.toml", base)
     if (not _bridge_root_matches(current, mount / "data") or current.hermes_home != base / ".hermes"
@@ -1267,15 +1270,21 @@ def _restore_space_roots(base: Path, mount: Path, info: Dict, target, fetched: P
             or (base / CONFIG_DIR / "existing-hermes.json").exists()):
         raise BackupError("Unexpected target settings for the encrypted space.")
     expected = {"hermes": base / ".hermes", "config": base / CONFIG_DIR, "data": mount / "data"}
-    if not expected.keys() <= roots.keys() or roots.keys() - expected.keys() - {"space-keyservice"}:
+    if not expected.keys() <= roots.keys() or roots.keys() - expected.keys() - {"space-keyservice", "space-vault", "space-vault-service"}:
         raise BackupError("Unsupported backup roots for the encrypted space.")
+    # Before the wave the standard data root contained space/ itself.
+    # Only this exact hosted layout may be translated into open/data.
+    legacy = moving.rehome(roots["data"], info, target) == mount.parent.parent
+    if legacy and set(roots) != set(expected):
+        raise BackupError("Overlapping roots in the encrypted space backup.")
     mapped = {}
     for name, dst in expected.items():
         src = _inside(fetched, roots[name])
-        if (moving.rehome(roots[name], info, target) != dst or src.is_symlink()
+        logical = mount.parent.parent if legacy and name == "data" else dst
+        if (moving.rehome(roots[name], info, target) != logical or src.is_symlink()
                 or (src.exists() and not src.is_dir())):
             raise BackupError("Backup layout does not match the encrypted space.")
-        mapped[dst] = dst if name == "data" else _space_folder(mount, name, dst)
+        mapped[logical] = dst if name == "data" else _space_folder(mount, name, dst)
     if (mount / "data").is_symlink() or not (mount / "data").is_dir():
         raise BackupError("Missing data folder in the encrypted space.")
     # settle() will rewrite this file and clean the managed Hermes home it names.
@@ -1288,14 +1297,33 @@ def _restore_space_roots(base: Path, mount: Path, info: Dict, target, fetched: P
             or (config.parent / "existing-hermes.json").exists()
             or inv.hermes_home != Path(roots["hermes"]) or not _bridge_root_matches(inv, Path(roots["data"]))):
         raise BackupError("Backup settings do not match the encrypted space.")
-    # With a sealed source, the vault needs its own service. Substituting it
-    # would strand the target space on reboot. No key transfer here.
-    if vault_keys.sealed(_inside(fetched, roots["data"])):
-        raise BackupError("Cannot restore a sealed vault over an encrypted space.")
-    if "space-keyservice" in roots:
-        if moving.rehome(roots["space-keyservice"], info, target) != mount.parent / "keyservice.json":
-            raise BackupError("Unexpected key service path for the encrypted space.")
-        del roots["space-keyservice"]  # neither copy nor rewrite the target's service in settle()
+    # A vault follows its person. The disk keeps the target's own grant.
+    # Accept only canonical file roots, before replacing any target file.
+    sealed = vault_keys.sealed(_inside(fetched, roots["data"]))
+    services = {"space-keyservice": "keyservice.json", "space-vault-service": "vault-service.json"}
+    if legacy:
+        previous = _inside(fetched, roots["data"]) / "space"
+        if (previous.is_symlink() or any((previous / f).exists() for f in ("cipher", "share", "rollback"))):
+            raise BackupError("Unexpected control folder in the encrypted space backup.")
+        if sealed:
+            roots["space-vault"] = str(Path(roots["data"]) / "space/vault.share")
+            roots["space-keyservice"] = str(Path(roots["data"]) / "space/keyservice.json")
+    reported = set(services).intersection(roots)
+    if sealed and (len(reported) != 1 or "space-vault" not in roots):
+        raise BackupError("Missing sealed vault material for the encrypted space.")
+    for label, name in {**services, "space-vault": "vault.share"}.items():
+        if label not in roots:
+            continue
+        old = roots.pop(label)
+        source = _inside(fetched, old)
+        if (moving.rehome(old, info, target) != mount.parent / name
+                or source.is_symlink() or not source.is_file()
+                or source.resolve() != fetched.resolve() / source.relative_to(fetched)):
+            raise BackupError("Unexpected vault path for the encrypted space.")
+        if sealed:
+            # Keep these out of the generic copy, SQLite and settings rewrite.
+            key = "vault.share" if label == "space-vault" else "vault-service.json"
+            info.setdefault("_vault_files", {})[key] = old
     return mapped
 
 
@@ -1508,6 +1536,8 @@ def put_back(fetched: Path, base: Path, repo: Path, address: Optional[str]) -> D
         if mount is not None and dst == mount / "config" / space.KEYS.name:
             return True
         parts = moving._relative(dst, data_dir)
+        if mount is not None and parts and parts[0] in ("space", "lan", "voices", "migrations.json"):
+            return True
         return moving._relative(dst, binaries) is not None or bool(parts and parts[0] in moving.DATA_SKIP)
 
     for old in info["roots"].values():
@@ -1515,11 +1545,32 @@ def put_back(fetched: Path, base: Path, repo: Path, address: Optional[str]) -> D
         if source.exists() or source.is_symlink():
             dst = moving.rehome(old, info, target)
             _copy(source, destinations.get(dst, dst), own)
+    if mount is not None:
+        for name, old in info.pop("_vault_files", {}).items():
+            dst = mount.parent / name
+            source = _inside(fetched, old)
+            if name == "vault-service.json":
+                import filecmp
+                # A restore to the original enrolment still supports older bridges.
+                if filecmp.cmp(source, mount.parent / "keyservice.json", shallow=False):
+                    dst.unlink(missing_ok=True)
+                    continue
+            _copy(source, dst)
+            dst.chmod(0o600)
+        if not vault_keys.sealed(backup_data):
+            (mount.parent / "vault-service.json").unlink(missing_ok=True)
     if backup_data is not None:
-        info["reseal"] = vault_layout(backup_data, moving.rehome(came, info, target), fresh_sealed, base)
+        restored_data = data_dir if mount is not None else moving.rehome(came, info, target)
+        info["reseal"] = vault_layout(backup_data, restored_data, fresh_sealed, base)
     for copy, source in copies:
         dest = moving.rehome(source, info, target)
         if mount is not None:
+            old_data = moving.rehome(came, info, target)
+            if old_data != data_dir and dest.is_relative_to(old_data):
+                relative = dest.relative_to(old_data)
+                if not relative.parts or relative.parts[0] in ("space", "lan", "bridge", "voices", "migrations.json"):
+                    raise BackupError("Unexpected control database in the encrypted space.")
+                dest = data_dir / relative
             # The SQLite copies are stored separately from the root trees.
             # A nested link must not send a database or its journals outside.
             parent = dest.parent.resolve()
@@ -1564,13 +1615,23 @@ def settle(info: Dict, base: Path, repo: Path, address: Optional[str], fresh: Di
     mapping = {int(info["ports"][k]): int(new_ports[k]) for k in ("hub", "bridge", "desk")
                if k in info["ports"] and int(info["ports"][k]) != int(new_ports[k])}
     roots = [moving.rehome(path, info, target) for path in info["roots"].values()]
+    translations = []
+    if mount is not None and mount.parent.parent in roots:
+        roots[roots.index(mount.parent.parent)] = mount / "data"
+        translations.append((re.compile(re.escape(info["roots"]["data"]) + r"""(?=[/"'\s]|$)"""), str(mount / "data")))
+    elif mount is not None:
+        # A newly installed destination may have no old browsers/ alias.
+        old = Path(info["roots"]["data"]).parents[2] / "browsers"
+        translations.append((re.compile(re.escape(str(old)) + r"(?=/)"), str(mount / "data/browsers")))
     marks = {old: f"BIPAGENTSPORT{i}X" for i, old in enumerate(mapping)}   # first to marks, then to the new ports
     settings_paths = moving.settings_files(roots)
     if mount is not None:
         settings_paths = (path for path in settings_paths if path != base / space.KEYS)
-    moving.rewrite(settings_paths, moving.replacements(info, dataclasses.replace(target, ports=marks)),
+    moving.rewrite(settings_paths, translations, moving.replacements(info, dataclasses.replace(target, ports=marks)),
         [(re.compile(re.escape(mark)), str(mapping[old])) for old, mark in marks.items()])
     moving.adjust_bridge(config, info, target, old_toml)
+    if mount is not None and moving.rehome(info["roots"]["data"], info, target) == mount.parent.parent:
+        bridgeconf.update(config, lambda text: _set_toml(text, "lan", "cert_dir", json.dumps(str(mount.parent.parent / "lan"))))
     # Nothing that would run outside the sandbox comes back (an import made before 27/11 kept a profile's code:
     # profile_guard.py); said in the journal.
     from . import profile_guard

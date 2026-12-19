@@ -2167,7 +2167,8 @@ fn place_home(data: &Value, source_path: Option<&str>, data_dir: &str) -> Option
     let laid_out = source.file_name()? == "bridge.toml"
         && folder.file_name()? == "bipagents"
         && dot_config.file_name()? == ".config"
-        && Path::new(data_dir) == home.join(".local").join("share").join("bipagents");
+        && (Path::new(data_dir) == home.join(".local/share/bipagents")
+            || Path::new(data_dir) == home.join(".local/share/bipagents/space/open/data"));
     (laid_out && home.is_absolute()).then(|| home.to_string_lossy().into_owned())
 }
 

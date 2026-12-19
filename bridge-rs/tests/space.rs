@@ -1003,3 +1003,44 @@ async fn legacy_text_marker_requires_a_real_reopen_before_cleanup() {
     space::finish(&mut s).unwrap();
     assert!(!s.rollback_dir().exists());
 }
+
+#[tokio::test]
+async fn a_switch_to_rust_does_not_restart_the_old_gateways_on_unlock() {
+    let _guard = SERIAL.lock().await;
+    let h = home();
+    let service = Service::new();
+    let (exec, calls) = recorder();
+    space::enable(&options(&h, false), &h.space, &*service, &space::FakeMounter, &exec).await.unwrap();
+    let s = Space::load(&h.space).unwrap().unwrap();
+    let original = read(&h.config);
+    let rust = original.replace("[hermes]", "[hermes]\nrust_agent = true");
+    std::fs::write(&h.config, rust).unwrap();
+    calls.lock().unwrap().clear();
+    space::start_units(&s, &exec).await.unwrap();
+    assert!(calls.lock().unwrap().is_empty());
+    std::fs::write(&h.config, original).unwrap();
+    space::start_units(&s, &exec).await.unwrap();
+    assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn hosted_named_volumes_are_protected_including_the_first_one_created_later() {
+    let _guard = SERIAL.lock().await;
+    for existing in [false, true] {
+        let h = home();
+        std::fs::write(&h.config, format!("cloud = true\n{}", read(&h.config))).unwrap();
+        let volumes = h.home.join(".local/share/containers/storage/volumes");
+        if existing {
+            std::fs::create_dir_all(volumes.join("share/_data")).unwrap();
+            std::fs::write(volumes.join("share/_data/file"), "shared").unwrap();
+        }
+        let (exec, _) = recorder();
+        space::enable(&options(&h, false), &h.space, &*Service::new(), &space::FakeMounter, &exec).await.unwrap();
+        assert_eq!(std::fs::read_link(&volumes).unwrap(), h.space.join("open/volumes"));
+        if existing {
+            assert_eq!(read(&volumes.join("share/_data/file")), "shared");
+        }
+        let cfg = bipbridge::config::load_config(Some(&h.config.to_string_lossy())).unwrap();
+        assert_eq!(cfg.place_home.as_deref().map(Path::new), Some(h.home.as_path()));
+    }
+}

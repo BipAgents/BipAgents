@@ -134,7 +134,12 @@ def accepted(order, server, done, now):
             pair = body["pair"]
             ok = ok and isinstance(pair, str) and 40 <= len(pair) <= 64 and all(c in PAIR_CHARS for c in pair)
         elif body.get("action") == "vault_keys":
-            ok = ok and (key_service_valid(body["vault_keys"]) or body["vault_keys"] == {"reseal": True})
+            grant = body["vault_keys"]
+            ok = ok and (key_service_valid(grant) or grant == {"reseal": True}
+                         or (isinstance(grant, dict) and set(grant) == {"encrypt_space"}
+                             and isinstance(grant["encrypt_space"], str)
+                             and len(grant["encrypt_space"]) == 64
+                             and all(c in "0123456789abcdef" for c in grant["encrypt_space"])))
         elif body.get("action") in MOVE_ACTIONS:
             ok = ok and move_valid(body)
         elif body.get("action") == "remove":
@@ -1112,6 +1117,7 @@ def health():
         if cited is not None:
             seats[str(number)]["vault_done"] = cited
         seats[str(number)].update(vault_state(entry.pw_dir))
+        seats[str(number)]["space_encryption"] = space_encryption(entry.pw_dir)
         failed = vault_failed(entry.pw_dir)
         if failed:
             seats[str(number)]["vault_failed"] = failed
@@ -1299,11 +1305,40 @@ NO_LINK_DIR = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | geta
 HOME_READ_MAX = 1 << 20   # what root reads of one file of a place at most
 
 
+SPACE_ROOT = ".local/share/bipagents/space"
+
+
+def space_encryption(home):
+    settings = home_json(home, SPACE_ROOT + "/space.json")
+    if home_stat(home, SPACE_ROOT + "/rollback") is not None:
+        return "incomplete"
+    if settings.get("enabled") is True:
+        return "encrypted"
+    if home_stat(home, SPACE_ROOT + "/cipher") is not None:
+        return "incomplete"
+    return "failed" if home_stat(home, SPACE_ROOT + "/encryption-failed") is not None else "plain"
+
+
+def managed_folder(home, rel):
+    # The migration replaces three roots with links. Never follow those
+    # links as root. Walk only fixed paths from the home descriptor.
+    for prefix, folder in ((".config/bipagents", "config"), (".local/state/bipagents", "state"),
+                           (".hermes", "hermes"), (BRIDGE_DATA, "data")):
+        if rel == prefix or rel.startswith(prefix + "/"):
+            if home_json(home, SPACE_ROOT + "/space.json").get("enabled") is True:
+                if home_stat(home, SPACE_ROOT + "/open/.bipagents-space") is None:
+                    raise OSError("encrypted space closed")
+                return SPACE_ROOT + "/open/" + folder + rel[len(prefix):]
+            break
+    return rel
+
+
 def home_folder(home, rel, make=None):
     """The folder `rel` (relative) under the place's home, opened by descriptor without following any link on its way:
     OSError when a link, or anything but a folder, is there. `make`: (uid, gid, mode) to make the missing ones, each
     made in its parent held open and given to the place by its descriptor (fchown), never root's; else a missing one
     raises FileNotFoundError. The caller closes the descriptor."""
+    rel = managed_folder(home, rel)
     parts = [part for part in rel.split("/") if part]
     if any(part in (".", "..") for part in parts) or rel.startswith("/"):
         raise OSError("not a folder of the place's home: %s" % rel)
@@ -1619,6 +1654,17 @@ def vault_keys_order(number, settings, order_id, harden=None, run_as=None, moves
         log("place %d (%s): server hardened for the vault keys, sealed at the next round" % (number, user))
         return False
     note_tried(order_id)   # before the try: whatever happens next, never tried again by this agent
+    if "encrypt_space" in settings:
+        held = vault_key_service(entry.pw_dir)
+        if held == settings["encrypt_space"] and vault_state(entry.pw_dir).get("vault") == "open":
+            try:
+                # The migration owns its undo. Never time out and kill it halfway through a switch.
+                run_as(entry, ["encrypt", "--enrolled", held], timeout=None)
+            except (SeatError, OSError):
+                log("place %d: space migration failed, see its encryption state" % number)
+        note_vault_outcome(order_id, number, vault_state(entry.pw_dir).get("vault") is not None,
+                           key_service=held)
+        return True
     folder_fd, name, path = None, None, None
     try:
         if settings == {"reseal": True}:
@@ -1700,7 +1746,8 @@ def vault_key_service(home):
     """The SHA-256 (hex) of the key-service token the place holds (its keyservice.json), what the guichet keeps of
     each grant: it tells a reseal with a token still known from one whose token was forgotten. Never the token."""
     import hashlib
-    token = home_json(home, SPACE_KEY_SERVICE).get("token")
+    override = SPACE_ROOT + "/vault-service.json"
+    token = home_json(home, override if home_stat(home, override) else SPACE_KEY_SERVICE).get("token")
     return hashlib.sha256(token.encode()).hexdigest() if isinstance(token, str) and token else None
 
 
@@ -1722,7 +1769,7 @@ def sealed_key_services():
         except KeyError:
             continue
         try:
-            if not sealed_here(home, home_toml(home, BRIDGE_TOML)):
+            if space_encryption(home) != "encrypted" and not sealed_here(home, home_toml(home, BRIDGE_TOML)):
                 continue
             url = home_json(home, SPACE_KEY_SERVICE).get("url")
         except (OSError, ValueError, TypeError, AttributeError):

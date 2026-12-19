@@ -214,13 +214,24 @@ class Inventory:
                 found[extra.name] = extra
         loose = sorted({Path(v).expanduser() for v in _file_settings(self.toml)
                         if Path(v).expanduser().is_file() and not _inside(Path(v).expanduser(), list(found.values()))})
+        # A migration leaves aliases for the old browser profiles. Their
+        # VNC files are already in the encrypted data tree. Archiving them
+        # twice adds overlapping restore roots on real hosted places.
+        space = vault_keys.space_dir(self.home)
+        if self.data_dir == space / "open/data":
+            alias = space.parent / "browsers"
+            actual = self.data_dir / "browsers"
+            if alias.is_symlink() and alias.resolve() == actual:
+                loose = [p for p in loose if not (p.is_relative_to(alias)
+                         and p.resolve() == actual / p.relative_to(alias))]
         for i, path in enumerate(loose):
             found[f"file-{i}"] = path
         # The vault's sealed keys (vault_keys.py): this server's half and the key service's settings, in the space's
         # folder; inside the data folder on a place of the offer, else here (never the place key, kept in memory).
-        space = vault_keys.space_dir(self.home)
         for name in vault_keys.SPACE_FILES:
             path = space / name
+            if name == "keyservice.json" and (space / "vault-service.json").is_file():
+                path = space / "vault-service.json"
             if path.is_file() and not path.is_symlink() and not _inside(path, list(found.values())):
                 found[f"space-{path.stem.replace('.', '-')}"] = path
         return found
@@ -699,7 +710,7 @@ def _sealed_left_out(inv: Inventory) -> Callable[[Path], bool]:
     sealed_file = inv.data_dir / vault_keys.SEALED
 
     def left_out(path: Path) -> bool:
-        if path == sealed_file:
+        if path == sealed_file or path == inv.config.parent / "keys.json":
             return True
         parts = _relative(path, space)
         return parts is not None and not (parts and parts[0] == "open")

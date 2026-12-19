@@ -527,7 +527,7 @@ def test_cloud_search_outage_defers_only_the_switch(tmp_path, monkeypatch, bridg
     checks = []
 
     def offline(*args, **kwargs):
-        assert bridge_ok and encryption_ok and not json.loads(progress.read_text())["done"]
+        assert bridge_ok and not json.loads(progress.read_text())["done"]
         checks.append("search")
         return {"status": "shared_system_unhealthy", "message": "offline"}
 
@@ -545,7 +545,8 @@ def test_cloud_search_outage_defers_only_the_switch(tmp_path, monkeypatch, bridg
     args = SimpleNamespace(cloud="cloud.json", languages="fr", ports=None, push_service=None, dry_run=False)
     machine = SimpleNamespace(cloud="test", memory_gib=4)
     status = cli.cloud_install(args, hermes.Runner(), machine)
-    ready = bridge_ok and encryption_ok
+    ready = bridge_ok
+    assert (tmp_path / space.SPACE / "encryption-failed").is_file() == (bridge_ok and not encryption_ok)
     assert (status == 0) == ready
     assert checks == (["search", "status"] if ready else [])
     if ready:
