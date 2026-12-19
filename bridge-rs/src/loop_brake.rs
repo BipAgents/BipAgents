@@ -669,17 +669,17 @@ pub(crate) fn call_target(tool: &str, args: &Dict) -> Option<String> {
     let name = bare(tool);
     let name = ["mcp__bipagents_files__", "mcp__bipagents_connectors__", "files_", "connectors_"]
         .iter().find_map(|prefix| name.strip_prefix(prefix)).unwrap_or(name);
+    // Deletions never get the margin: removing many things in one turn stays at the plain per-tool limit, card or
+    // not (review 19/12 R1).
     let field = match name {
-        "routine_schedule" if matches!(action, "pause" | "resume" | "update" | "run" | "delete") => "name",
-        "routine_trigger" if action == "delete" => "name",
-        "connector_update" | "connector_remove" | "skill_view" => "name",
+        "routine_schedule" if matches!(action, "pause" | "resume" | "update" | "run") => "name",
+        "connector_update" | "skill_view" => "name",
         "tell_task" | "stop_task" | "mail_read" | "mail_attachment" | "contacts_update"
-        | "calendar_update" | "calendar_delete" | "reminders_complete" => "id",
+        | "calendar_update" | "reminders_complete" => "id",
         "notebook_task" if action == "done" => "id",
-        "notebook_record" if matches!(action, "get" | "update" | "remove") => "id",
-        "knowledge_read" | "read_sent_file" | "give_file" | "shared_files_get" | "shared_files_write"
-        | "shared_files_delete" => "path",
-        "notebook_read" | "read_page" | "delete_page" | "page_data" => "page",
+        "notebook_record" if matches!(action, "get" | "update") => "id",
+        "knowledge_read" | "read_sent_file" | "give_file" | "shared_files_get" | "shared_files_write" => "path",
+        "notebook_read" | "read_page" | "page_data" => "page",
         _ => return None,
     };
     let value = args.get(field)?.as_str()?.trim();
@@ -2169,6 +2169,11 @@ mod tests {
         assert_eq!(stop("routine_schedule", 12, |_| json!({"action":"run","name":"A"})),
             Some((3, Over::SameCall("routine_schedule".into()))));
         assert_eq!(stop("mail_read", 12, |_| json!({"id":"A"})), Some((5, Over::SameCall("mail_read".into()))));
+        // deletions never get the distinct-object margin, card or not (review 19/12 R1)
+        assert_eq!(stop("routine_schedule", 12, |i| json!({"action":"delete","name":format!("routine {i}")})),
+            Some((11, Over::SameTool("routine_schedule".into()))));
+        assert_eq!(stop("shared_files_delete", 12, |i| json!({"path":format!("doc-{i}.txt")})),
+            Some((11, Over::SameTool("shared_files_delete".into()))));
     }
 
     #[test]
