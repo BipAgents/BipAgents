@@ -672,7 +672,10 @@ async fn end_inner(state: &AppState, ending: &Ending, earlier: Option<Value>) ->
     forget_said(&agent.name, &ending.live_session);
     // Hermes' own halt as the agent's last words (« I stopped retrying… »): the plain line the call said (hermes_halts.rs)
     let lines = halts_in_plain_words(lines, &lang);
-    if !lines.iter().any(|(role, _)| role == "user") && media.is_empty() {
+    // Older native calls can be missing their user row after a concurrent
+    // profile write. An acknowledged note is independent evidence of work.
+    let noted = opened.as_ref().is_some_and(|call| !call.after.is_empty());
+    if !noted && !lines.iter().any(|(role, _)| role == "user") && media.is_empty() {
         calls.finish_end(opened.as_ref())?;
         return Ok(None); // the person said nothing (as the apps did: no recap then)
     }
@@ -731,7 +734,7 @@ fn dispatch(state: &AppState, agent: &AgentConfig, call: ClosingCall, record: &V
     let lines: Vec<_> = record["lines"].as_array().into_iter().flatten()
         .filter_map(|line| Some((line["role"].as_str()?.to_owned(), line["text"].as_str()?.to_owned())))
         .collect();
-    if lines.is_empty() {
+    if lines.is_empty() && call.after.is_empty() {
         calls.finish_end(Some(&call))?;
         return Ok(());
     }
