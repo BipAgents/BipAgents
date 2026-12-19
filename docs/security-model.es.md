@@ -2,8 +2,8 @@
 
 # Cifrado en la oferta Todo incluido
 
-A partir de la versión 1.3.1, la instalación de un servidor nuevo solicita por defecto el cifrado de la carpeta
-de datos y la protección de la caja fuerte cuando el servicio de claves está configurado. Los servidores
+A partir de la versión 1.3.1, Kerfy Studio debe activar expresamente el cifrado de la carpeta de datos y la
+protección de la caja fuerte para los servidores nuevos. Los servidores
 existentes se actualizan por grupos. Cada protección empieza a funcionar cuando termina su activación
 correctamente. Si instalaste BipAgents por tu cuenta, se conserva tu configuración.
 
@@ -11,7 +11,7 @@ correctamente. Si instalaste BipAgents por tu cuenta, se conserva tu configuraci
 
 La carpeta cifrada contiene tus conversaciones, archivos, perfiles de navegador y los volúmenes de datos de
 los agentes que gestiona BipAgents. Tras la migración, una copia del disco o una imagen guardada por el
-proveedor de alojamiento ya no basta para leer esos datos. Las copias de seguridad se cifran por separado
+proveedor de alojamiento no basta para abrir la carpeta cifrada. Las copias de seguridad se cifran por separado
 antes de salir de tu servidor. Una copia robada sigue siendo ilegible sin su propia clave.
 
 La caja fuerte, las contraseñas de tus buzones y las conexiones a otros servicios tienen una protección
@@ -28,8 +28,9 @@ puedes seguir usando las demás funciones.
 ## Límites
 
 Quien controle el servidor en funcionamiento puede leer los datos abiertos. Kerfy Studio gestiona ambos
-servicios y técnicamente podría reunir las dos partes de la clave. Esta protección no se aplica a imágenes
-anteriores del disco ni a los restos de archivos eliminados antes de la migración. Las copias de seguridad
+servicios y técnicamente podría reunir las dos partes de la clave. Intentamos sobrescribir los originales
+antes de borrarlos. Pueden quedar rastros legibles, sobre todo en discos SSD. Las imágenes anteriores del
+disco quedan fuera de esta protección. Las copias de seguridad
 anteriores pueden contener las claves que abrían la caja fuerte en aquel momento.
 
 Consulta la [política de privacidad](legal/privacy.es.md).

@@ -51,13 +51,14 @@ EXPLAIN = """Your space will be encrypted on this server's disk.
 
   What changes: everything personal (your agents' memories, conversations, files, the bridge's data and keys)
   goes into an encrypted folder. Its key is in two halves: one on this server, the other at Kerfy Studio's key
-  service, at another provider. A copy of this disk (a snapshot, a disk taken out) can't be read.
+  service, at another provider. A disk image alone cannot open the folder.
+  We try to overwrite originals before deletion. Readable traces can remain, especially on SSDs.
   After a reboot, the bridge fetches the other half and opens your space by itself: nothing for you to do.
 
   What it does not protect against: Kerfy Studio (which runs the key service), someone reading the running
   server's memory, or a server's host that boots it with its own code (each opening is logged at the key service).
 
-  Your agents stop for a minute or so while it is done. Free disk needed: about as much as your data."""
+  Your agents stop during copying, verification and cleanup. Larger spaces take longer. Free disk needed: about as much as your data."""
 
 
 def home() -> Path:
@@ -163,7 +164,7 @@ def _manager(runner, *args: str) -> str:
     return result.stdout
 
 
-def _inventory(runner) -> List[str]:
+def _inventory(runner, *, mounted=False) -> List[str]:
     # Also look at loaded units: generated services and even a deleted unit file
     # can still be running. Never pass a pattern to stop/start.
     found = {BRIDGE, *gated_units()}
@@ -180,6 +181,8 @@ def _inventory(runner) -> List[str]:
         if len(fields) < 4 or "." not in fields[0]:
             raise MigrationError("cannot read the user service inventory")
         name = fields[0]
+        if name == MOUNTER and mounted:
+            continue
         if name == MOUNTER:
             raise MigrationError(f"unexpected mount service: {name}")
         if name in TIMERS or any(fnmatchcase(name, pattern) for pattern in GATED):
@@ -346,11 +349,9 @@ def _check_volumes(config: Path, runner) -> None:
 
         if podman("info", "--format", "{{.Store.VolumePath}}") != str(store):
             raise MigrationError("unexpected Podman volume store")
-        active = podman("ps", "-q").split()
-        if active:
-            mounts = podman("inspect", "--format", "{{range .Mounts}}{{.Type}} {{.Source}}{{println}}{{end}}", *active)
-            if any(line.startswith("volume ") or str(store) in line for line in mounts.splitlines()):
-                raise MigrationError("a container still uses a volume")
+        # A bind mount can write to data even without a named volume.
+        if podman("ps", "-q"):
+            raise MigrationError("a container is still running")
     if not store.exists():
         return
 
@@ -441,6 +442,8 @@ def _migrate(action: str, runner, say, keys=None, keep_rollback=False, allow_oth
                 or not (root / "open" / MARKER).is_file()):
             raise MigrationError(f"bridge did not confirm {action}")
         completed = True
+        if reply.get("cleanup_pending"):
+            say(ui.note("Space encrypted. Unencrypted originals still need cleanup."))
     except (MigrationError, OSError, ValueError, subprocess.SubprocessError) as exc:
         errors.append(str(exc))
     finally:
@@ -457,6 +460,9 @@ def _migrate(action: str, runner, say, keys=None, keep_rollback=False, allow_oth
                 errors.append(f"check space and services before removing {HOLD}, writers left blocked")
             else:
                 errors.extend(_release(holds + ([] if completed else gates), runner, resume, units))
+    if completed and errors:
+        # Keep a durable diagnostic even if the manager cannot start a unit.
+        (root / "encryption-services-failed").touch(mode=0o600, exist_ok=True)
     if errors:
         message = f"Space {action} completed, service recovery failed" if completed else f"Space {action} failed"
         say(ui.sad(message + ": " + "; ".join(errors)))
@@ -507,6 +513,8 @@ def offered(say=print, expected=None) -> str:
     except (OSError, ValueError, migrations.NotYet, subprocess.SubprocessError):
         say("Space encryption could not complete.")
     try:
+        if _settings(root)["enabled"] and (root / "encryption-services-failed").is_file():
+            return "service_failed"
         if (_settings(root)["enabled"] or _migration_leftovers(root)
                 or any(units_dir().glob("*.d/" + HOLD))):
             return "incomplete"

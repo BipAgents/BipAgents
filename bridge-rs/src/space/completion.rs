@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -64,6 +65,45 @@ struct Tree {
     children: Vec<(OsString, Tree)>,
 }
 
+// One pass through the last private link only. An outside hard link must
+// never have its contents or permissions changed. SSDs, snapshots and
+// copy-on-write storage may retain previous physical blocks.
+fn overwrite(parent: &Dir, name: &OsStr, st: Stat) -> Result<()> {
+    let path = Path::new(name);
+    let same = |file: &std::fs::File| -> Result<()> {
+        let m = file.metadata()?;
+        ensure!((m.dev(), m.ino(), m.len(), m.nlink()) == (st.dev, st.ino, st.size, 1), "original replaced");
+        Ok(())
+    };
+    if st.mode & 0o200 == 0 {
+        let file = parent.open_file(path)?;
+        same(&file)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    let file = parent.open_for_update(path)?;
+    same(&file)?;
+    const ZERO: &[u8] = &[0; 128 * 1024];
+    // Avoid allocating the holes of sparse files during cleanup.
+    let mut block = (st.allocated < st.size).then(|| vec![0; 4096]);
+    let chunk = block.as_ref().map_or(ZERO.len(), Vec::len);
+    let mut offset = 0;
+    while offset < st.size {
+        let len = (st.size - offset).min(chunk as u64) as usize;
+        if let Some(buf) = block.as_mut() {
+            file.read_exact_at(&mut buf[..len], offset)?;
+            if buf[..len] == ZERO[..len] {
+                offset += len as u64;
+                continue;
+            }
+        }
+        file.write_all_at(&ZERO[..len], offset)?;
+        offset += len as u64;
+    }
+    file.sync_data()?;
+    ensure!(parent.stat(name)?.ino == st.ino, "original moved");
+    Ok(())
+}
+
 impl Tree {
     fn remove(&self, parent: &Dir, name: &OsStr) -> Result<()> {
         let st = parent.stat(name)?;
@@ -83,12 +123,18 @@ impl Tree {
         if st.kind == Kind::Dir {
             let folder = parent.sub_one(name)?;
             ensure!(folder.stat_self()? == st, "retained folder replaced");
+            if st.mode & 0o200 == 0 {
+                folder.chmod(st.mode | 0o200)?;
+            }
             for (child, tree) in &self.children {
                 tree.remove(&folder, child)?;
             }
             ensure!(parent.stat(name)? == folder.stat_self()?, "retained folder moved");
             parent.rmdir(name)?;
         } else {
+            if st.kind == Kind::File && st.nlink == 1 && st.size > 0 {
+                overwrite(parent, name, st)?;
+            }
             parent.unlink(name)?;
         }
         Ok(())
@@ -380,10 +426,21 @@ pub async fn verify(
     Ok(archive)
 }
 
-/// Discard only the verified plaintext originals. This does not wipe disk blocks.
+/// Discard only the verified plaintext originals. Overwriting is best effort on physical media.
 pub fn finish(space: &mut Space) -> Result<()> {
     let root = exclusive(&space.dir)?;
     finish_locked(space, &root)
+}
+
+// Only disposal errors may be deferred. In particular, a changed live view
+// or an invalid reopening receipt must still leave writers stopped.
+#[derive(Debug)]
+pub(super) struct CleanupPending;
+
+impl std::fmt::Display for CleanupPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cleanup of retained originals failed")
+    }
 }
 
 pub(super) fn finish_locked(space: &mut Space, root: &Dir) -> Result<()> {
@@ -424,21 +481,21 @@ pub(super) fn finish_locked(space: &mut Space, root: &Dir) -> Result<()> {
         root.write_file("space.tmp".as_ref(), 0o600, None, |file| {
             file.write_all(&body)?;
             file.sync_all()
-        })?;
+        }).context(CleanupPending)?;
         // The inventory may have taken a long time. Recheck the live view
         // and its local key material immediately before consuming the receipt.
         current(root, &space.settings)?;
         let (live, marker) = view(space, root)?;
         ensure!(live.stat_self()? == open.stat_self()? && marker == bytes, "open view changed");
         ensure!(binding(space, root, &marker, &proof.originals)? == proof.binding, "space changed");
-        tree.remove(root, "rollback".as_ref())?;
+        tree.remove(root, "rollback".as_ref()).context(CleanupPending)?;
     }
     // A missing tree alone could mean it was moved. Only the exact staged
     // record makes an interrupted final rename eligible for completion.
     require_record(root, "space.tmp", &body)?;
     ensure!(absent(root, "rollback")?, "unexpected retained originals");
     current(root, &space.settings)?;
-    root.rename("space.tmp".as_ref(), root, "space.json".as_ref())?;
+    root.rename("space.tmp".as_ref(), root, "space.json".as_ref()).context(CleanupPending)?;
     space.settings = done;
     Ok(())
 }

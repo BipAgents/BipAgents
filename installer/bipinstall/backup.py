@@ -821,7 +821,7 @@ def run(base: Optional[Path] = None, config: Optional[Path] = None, now: Optiona
         return _backup(base, config, now)
 
 
-def _backup(base: Path, config: Optional[Path], now: Optional[float]) -> Dict:
+def _backup(base: Path, config: Optional[Path], now: Optional[float], *, complete=False) -> Dict:
     from . import moving
     _check_staging(base, STAGE)
     data = settings(base)
@@ -860,6 +860,7 @@ def _backup(base: Path, config: Optional[Path], now: Optional[float]) -> Dict:
                                   tailnet_name=None)
         manifest = moving.manifest(inv, machine)
         manifest["stage"] = str(stage)
+        manifest["encrypted_space"] = _check_staging(base, STAGE) is not None
         from . import volumes
         manifest["volumes"] = volumes.kept(inv.data_dir)
         manifest["sqlite_paths"] = {}
@@ -881,6 +882,8 @@ def _backup(base: Path, config: Optional[Path], now: Optional[float]) -> Dict:
         if done.returncode not in (0, 3):   # 3: some files couldn't be read (written by a sandbox): the rest is kept
             raise BackupError("the backup failed: " + _short(done.stderr))
         summary = _summary(done.stdout)
+        if complete and (done.returncode or locks.warning or not summary.get("snapshot_id")):
+            raise BackupError("Final backup incomplete.")
         # Keep rollback copies through failed, partial or still-locked backups.
         # The old installer can regenerate its cache from the live databases.
         if done.returncode == 0 and summary.get("snapshot_id") and not locks.warning:
@@ -1080,6 +1083,32 @@ def progress(base: Path, step: int, done: bool = False, error: Optional[str] = N
                    "error": error})
 
 
+def _plain_snapshot(env: Dict[str, str]) -> str:
+    """Check the manifest in memory before writing any file to a plain target.
+    Pin that same snapshot for restore, even if a newer one arrives."""
+    import re
+    result = restic(["snapshots", "--host", HOST, "--latest", "1", "--group-by", "host", "--json"], env)
+    try:
+        if result.returncode:
+            raise ValueError
+        group, = json.loads(result.stdout)
+        snapshot, = group["snapshots"]
+        identity = snapshot["id"]
+        path, = [p for p in snapshot["paths"] if p.endswith("/" + str(STAGE / "manifest.json"))]
+        if not re.fullmatch("[0-9a-f]{64}", identity):
+            raise ValueError
+        manifest = restic(["dump", identity, path], env)
+        if manifest.returncode:
+            raise ValueError
+        info = json.loads(manifest.stdout)
+        if not isinstance(info["roots"]["data"], str):
+            raise ValueError
+    except (ValueError, KeyError, TypeError) as exc:
+        raise BackupError("Cannot verify the backup before restoring it.") from exc
+    _require_protected_target(info, None)
+    return identity
+
+
 def fetch(base: Path, key: str) -> Path:
     """The last backup, into a folder of this account, with the key the phone gave back. The key becomes this
     place's (its backups go on into the same repository)."""
@@ -1094,12 +1123,13 @@ def fetch(base: Path, key: str) -> Path:
         raise BackupError("this key doesn't open these backups" if wrong
                           else "the backups can't be reached: " + _short(opened.stderr))
     restic(["unlock"], env, timeout=120)   # locks the dead server left behind
+    snapshot = "latest" if mount is not None else _plain_snapshot(env)
     target = base / RESTORE_TMP
     import shutil
     if target.exists():
         shutil.rmtree(target)
     target.mkdir(parents=True)
-    got = restic(["restore", "latest", "--host", HOST, "--target", str(target)], env)
+    got = restic(["restore", snapshot, "--host", HOST, "--target", str(target)], env)
     if got.returncode != 0:
         raise BackupError("the last backup couldn't be fetched: " + _short(got.stderr))
     if mount is not None:
@@ -1110,6 +1140,12 @@ def fetch(base: Path, key: str) -> Path:
             info, _ = _manifest(target)
             destination = _place_target(base, moving.REPO, None)
             _restore_space_roots(base, mount, info, destination, target)
+        except Exception:
+            shutil.rmtree(target, ignore_errors=True)
+            raise
+    else:
+        try:
+            _require_protected_target(_manifest(target)[0], mount)
         except Exception:
             shutil.rmtree(target, ignore_errors=True)
             raise
@@ -1507,6 +1543,13 @@ def _place_target(base: Path, repo: Path, address: Optional[str]):
                          sandbox=hermes.sandbox_runtime())
 
 
+def _require_protected_target(info: Dict, mount: Optional[Path]) -> None:
+    # Older snapshots have no flag, but use the encrypted data root.
+    data = Path(info.get("roots", {}).get("data") or "")
+    if mount is None and (info.get("encrypted_space") or data.parts[-3:] == ("space", "open", "data")):
+        raise BackupError("This backup needs an encrypted space. Restore stopped.")
+
+
 def put_back(fetched: Path, base: Path, repo: Path, address: Optional[str]) -> Dict:
     """The backup's files in this account, over the fresh install, then its settings moved to this place: home and
     local ports (each port once: two blocks may overlap); this place's own door, address, browser ports, setup files
@@ -1514,6 +1557,7 @@ def put_back(fetched: Path, base: Path, repo: Path, address: Optional[str]) -> D
     from . import moving, space
     mount = _check_staging(base, RESTORE_TMP)
     info, stage = _manifest(fetched)
+    _require_protected_target(info, mount)
     fresh = fresh_state(base)
     target = _place_target(base, repo, address)
     binaries = moving.own_binaries(base)

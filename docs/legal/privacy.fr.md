@@ -620,11 +620,11 @@ réduit sont effacées 30 jours après s'être arrêtées.
 
 ### 5.5 Les sauvegardes
 
-**Chiffrement de ta place.** Une fois le chiffrement activé sur ta place, une copie de son disque ou une image conservée par l’hébergeur ne suffit plus à lire tes données. Une sauvegarde volée reste illisible sans sa propre clé. Quelqu’un qui contrôle le serveur en marche pourrait toutefois lire les données ouvertes.
+**Chiffrement de ta place.** Une copie du disque ne suffit pas à ouvrir le dossier chiffré. Si tes fichiers étaient déjà là, nous essayons d’écraser les originaux avant de les supprimer. Des traces lisibles peuvent rester, surtout sur un SSD. Une sauvegarde volée reste illisible sans sa propre clé. Quelqu’un qui contrôle le serveur en marche pourrait toutefois lire les données ouvertes.
 
 Le coffre, les comptes de messagerie et les connexions aux autres services ont une protection supplémentaire. Une partie de la clé reste sur ta place. Le service de clés de Kerfy Studio conserve l’autre chez Scaleway, à Amsterdam. Après un redémarrage, ta place la redemande automatiquement, sans ton téléphone. Si le service ne répond pas, l’ouverture attend.
 
-Kerfy Studio gère le service de clés et pourrait techniquement réunir les deux parties. Kerfy Studio sauvegarde le service de clés chez IONOS. Les anciennes copies du disque et les traces de fichiers effacés avant la migration ne sont pas couvertes. Les sauvegardes antérieures au scellement peuvent encore contenir les anciennes clés du coffre.
+Kerfy Studio gère le service de clés et pourrait techniquement réunir les deux parties. Kerfy Studio sauvegarde le service de clés chez IONOS. Le chiffrement ne protège pas les anciennes images du disque ni les traces des fichiers supprimés avant ou pendant la migration. Les sauvegardes antérieures au scellement peuvent encore contenir les anciennes clés du coffre.
 
 Ta place se sauvegarde quelques minutes après chaque activité, et au moins une fois par jour. La sauvegarde est **chiffrée sur la place**, avant de partir, avec une clé
 qui reste sur la place et sur tes appareils, plus une copie de cette clé chiffrée par ton code de récupération

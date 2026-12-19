@@ -658,11 +658,11 @@ Server eines verkleinerten Tarifs werden 30 Tage nach ihrem Anhalten gelöscht.
 
 ### 5.5 Die Sicherungen
 
-**Verschlüsselung auf deinem Server.** Sobald die Verschlüsselung auf deinem Server aktiv ist, reicht eine Kopie der Festplatte oder ein vom Anbieter gespeichertes Abbild nicht mehr aus, um deine Daten zu lesen. Eine gestohlene Sicherung bleibt ohne ihren eigenen Schlüssel unlesbar. Wer den laufenden Server kontrolliert, könnte die geöffneten Daten weiterhin lesen.
+**Verschlüsselung auf deinem Server.** Eine Festplattenkopie allein öffnet den verschlüsselten Ordner nicht. Waren schon Dateien vorhanden, versuchen wir, die Originale vor dem Löschen zu überschreiben. Lesbare Spuren können bleiben, besonders auf SSDs. Eine gestohlene Sicherung bleibt ohne ihren eigenen Schlüssel unlesbar. Wer den laufenden Server kontrolliert, könnte die geöffneten Daten weiterhin lesen.
 
 Dein Tresor, deine E-Mail-Konten und die Verbindungen zu anderen Diensten sind zusätzlich geschützt. Ein Teil des Schlüssels bleibt auf deinem Server. Den anderen verwahrt der Schlüsseldienst von Kerfy Studio bei Scaleway in Amsterdam. Nach einem Neustart fordert dein Server ihn automatisch an, auch ohne dein Handy. Ist der Dienst nicht erreichbar, muss das Öffnen warten.
 
-Kerfy Studio betreibt den Schlüsseldienst und könnte technisch beide Teile zusammenführen. Kerfy Studio sichert den Schlüsseldienst bei IONOS. Ältere Festplattenabbilder und Spuren von Dateien, die vor der Umstellung gelöscht wurden, sind davon ausgenommen. Sicherungen aus der Zeit vor der Versiegelung können noch die alten Tresorschlüssel enthalten.
+Kerfy Studio betreibt den Schlüsseldienst und könnte technisch beide Teile zusammenführen. Kerfy Studio sichert den Schlüsseldienst bei IONOS. Frühere Festplattenabbilder und Spuren von Dateien, die vor oder während der Umstellung gelöscht wurden, sind davon ausgenommen. Sicherungen aus der Zeit vor der Versiegelung können noch die alten Tresorschlüssel enthalten.
 
 Dein Server sichert sich wenige Minuten nach jeder Aktivität und mindestens einmal am Tag. Die Sicherung wird **auf dem Server verschlüsselt**, bevor sie ihn verlässt, mit
 einem Schlüssel, der auf dem Server und auf deinen Geräten bleibt, plus einer Kopie dieses Schlüssels, die mit deinem

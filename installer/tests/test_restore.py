@@ -235,7 +235,14 @@ class FakeRestic:
                     shutil.copy2(path, copy)
             return done(out=json.dumps({"message_type": "summary", "snapshot_id": "s1", "total_files_processed":
                                         len(listing), "total_bytes_processed": 1, "data_added": 1}))
+        if args[0] == "snapshots":
+            paths = ["/" + str(p.relative_to(self.store)) for p in self.store.rglob("manifest.json")]
+            return done(out=json.dumps([{"snapshots": [{"id": "a" * 64, "paths": paths}]}]))
+        if args[0] == "dump":
+            assert args[1] == "a" * 64
+            return done(out=(self.store / args[2].lstrip("/")).read_text())
         if args[0] == "restore":
+            assert args[1] == "a" * 64
             shutil.copytree(self.store, Path(args[args.index("--target") + 1]), symlinks=True, dirs_exist_ok=True)
         return done()
 

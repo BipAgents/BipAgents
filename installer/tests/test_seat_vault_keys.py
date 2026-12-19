@@ -456,3 +456,15 @@ def test_seat_reads_fixed_encrypted_roots_and_never_follows_the_home_link(place)
     assert agent.own_spaces(str(home)) == 1
     (root / "open/.bipagents-space").unlink()
     assert agent.own_spaces(str(home)) == 0
+
+
+def test_seat_distinguishes_cleanup_and_service_recovery_from_a_partial_switch(place):
+    agent, home, _ = place
+    root = home / agent.SPACE_ROOT
+    (root / "rollback").mkdir(parents=True)
+    (root / "space.json").write_text('{"enabled":true}')
+    assert agent.space_encryption(str(home)) == "incomplete"
+    (root / "space.json").write_text('{"enabled":true,"reopen_proof":{"originals":"test","binding":"test"}}')
+    assert agent.space_encryption(str(home)) == "cleanup_pending"
+    (root / "encryption-services-failed").touch()
+    assert agent.space_encryption(str(home)) == "service_failed"

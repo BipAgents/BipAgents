@@ -585,11 +585,11 @@ are erased 30 days after they stopped.
 
 ### 5.5 Backups
 
-**Encryption on your server.** Once encryption is active on your server, a copy of its disk or a disk image kept by the host is no longer enough to read your data. A stolen backup remains unreadable without its separate key. Someone who controls the running server could still read the data while it is open.
+**Encryption on your server.** A disk copy alone cannot open the encrypted folder. If you already had files there, we try to overwrite the originals before deleting them. Readable traces may remain, especially on SSDs. A stolen backup remains unreadable without its separate key. Someone who controls the running server could still read the data while it is open.
 
 Your vault, email accounts and connections to other services have an extra layer of protection. One part of the key stays on your server. Kerfy Studio’s key service keeps the other at Scaleway in Amsterdam. After a restart, your server requests it automatically, without your phone. If the service is unavailable, opening has to wait.
 
-Kerfy Studio operates the key service and could technically combine the two parts. Kerfy Studio backs up the key service at IONOS. Older disk images and traces of files deleted before migration are outside this protection. Backups made before the vault was sealed may still contain the old vault keys.
+Kerfy Studio operates the key service and could technically combine the two parts. Kerfy Studio backs up the key service at IONOS. Encryption does not cover earlier disk images or traces of files deleted before or during migration. Backups made before the vault was sealed may still contain the old vault keys.
 
 Your server backs itself up a few minutes after each activity, and at least once a day. The backup is **encrypted on the server**, before it leaves, with a key that stays
 on the server and on your devices, plus a copy of this key encrypted with your recovery code (section 5.2), which Kerfy

@@ -469,7 +469,7 @@ Fonctionnement, une fois une place scellée :
   Scaleway aux Pays-Bas, un autre prestataire que les serveurs des places (OVHcloud, Hetzner). Aucune moitié n'ouvre le
   coffre seule, et aucune clé n'est écrite en clair sur le disque du serveur.
 - Après un redémarrage, le bridge demande sa moitié au service de clés avec le jeton propre à la place. Le service ne
-  la donne qu'à l'adresse depuis laquelle la place s'est inscrite, au plus 24 fois par jour, note chaque demande et,
+  la donne qu'à l'adresse depuis laquelle la place s'est inscrite, au plus 24 fois par jour, note chaque demande authentifiée et,
   pour toute remise sauf l'inscription, interroge d'abord le guichet, qui vérifie auprès de l'API de l'hébergeur que le
   serveur a démarré sur son propre disque et pas sur un système de secours. Tant que la moitié n'est pas arrivée, le
   coffre est fermé (les magasins refusent, les agents le disent, le reste fonctionne si le disque est déjà ouvert). La clé de la place
@@ -494,11 +494,12 @@ sauvegarde qui aurait fuité, même avec sa clé ; un démarrage en mode secours
 >   contrôle du mode secours.
 
 Le dossier chiffré de la place contient les conversations, les fichiers, les profils des navigateurs et les
-volumes gérés des agents. Une copie de ce disque ou une image de l’hébergeur ne suffit plus à les lire. Une
+volumes gérés des agents. Une copie du disque ne suffit pas à ouvrir ce dossier. Une
 sauvegarde volée reste illisible sans sa propre clé. Après un redémarrage, la place attend sa part de clé avant
 d’ouvrir ce dossier. Le téléphone peut rester éteint. Si seul le coffre attend encore, les autres fonctions restent
-disponibles. Un accès au serveur en marche permet toujours de lire les données ouvertes. Les anciennes images
-du disque et les traces laissées avant la migration ne sont pas protégées rétroactivement.
+disponibles. Un accès au serveur en marche permet toujours de lire les données ouvertes. La migration tente de réécrire
+les originaux avant de les supprimer. Des traces en clair peuvent subsister, notamment sur SSD.
+Les anciennes images du disque restent hors de cette protection.
 
 ---
 

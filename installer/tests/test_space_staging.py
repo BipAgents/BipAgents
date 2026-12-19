@@ -199,3 +199,33 @@ def test_snapshot_refuses_a_redirect_below_the_stage(layout):
     with pytest.raises(backup.BackupError, match="staging folder"):
         backup.sqlite_copy(Path("profiles/synthetic/state.db"), stage, {})
     assert not (base / "synthetic").exists()
+
+
+@pytest.mark.parametrize("info", [{"encrypted_space": True}, {"roots": {"data": "/old/space/open/data"}}])
+def test_plain_destination_refuses_new_and_legacy_encrypted_backups(tmp_path, info):
+    with pytest.raises(backup.BackupError, match="needs an encrypted space"):
+        backup._require_protected_target(info, None)
+    backup._require_protected_target(info, tmp_path / "open")
+
+
+def test_locked_backup_is_rejected_before_plain_staging(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    snapshot = "a" * 64
+    calls = []
+
+    def restic(args, env, **kwargs):
+        calls.append(args[0])
+        assert args[0] != "restore"
+        value = [{"snapshots": [{"id": snapshot, "paths": [f"/old/{backup.STAGE}/manifest.json"]}]}]
+        if args[0] == "dump":
+            assert args[1] == snapshot
+            value = {"roots": {"data": "/old/space/open/data"}}
+        return SimpleNamespace(returncode=0, stdout=json.dumps(value))
+
+    monkeypatch.setattr(backup, "settings", lambda _: {"url": "synthetic"})
+    monkeypatch.setattr(backup, "environment", lambda *_: {})
+    monkeypatch.setattr(backup, "restic", restic)
+    with pytest.raises(backup.BackupError, match="encrypted space"):
+        backup.fetch(tmp_path, "synthetic")
+    assert calls == ["cat", "unlock", "snapshots", "dump"]
+    assert not (tmp_path / backup.RESTORE_TMP).exists()

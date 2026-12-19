@@ -2,8 +2,8 @@
 
 # Verschlüsselung im gehosteten Angebot
 
-Mit Version 1.3.1 ist für neue Server im Angebot „Alles inklusive“ standardmäßig die Verschlüsselung des
-Datenordners und des Tresors vorgesehen, wenn der Schlüsseldienst eingerichtet ist. Bestehende Server werden
+Ab Version 1.3.1 muss Kerfy Studio die Verschlüsselung des Datenordners und des Tresors für neue
+Server ausdrücklich einschalten. Bestehende Server werden
 schrittweise umgestellt. Jeder Schutz greift erst nach erfolgreicher Einrichtung. Bei einer eigenen Installation
 bleiben deine Einstellungen erhalten.
 
@@ -11,7 +11,7 @@ bleiben deine Einstellungen erhalten.
 
 Der verschlüsselte Ordner enthält deine Unterhaltungen, Dateien, Browserprofile und die verwalteten
 Datenträger deiner Agenten. Eine Kopie der Festplatte oder ein beim Hoster gespeichertes Abbild allein
-reicht nach der Umstellung nicht mehr aus, um diese Daten zu lesen. Die Sicherungen werden vor der
+reicht nicht aus, um diesen Ordner zu öffnen. Die Sicherungen werden vor der
 Übertragung separat verschlüsselt. Eine gestohlene Sicherung bleibt ohne ihren eigenen Schlüssel unlesbar.
 
 Dein Tresor, die Kennwörter deiner Postfächer und die Zugänge zu anderen Diensten sind zusätzlich geschützt.
@@ -28,8 +28,9 @@ Funktionen nutzen.
 ## Wo liegen die Grenzen?
 
 Wer den laufenden Server kontrolliert, kann auf die geöffneten Daten zugreifen. Kerfy Studio verwaltet
-beide Dienste und könnte die Schlüsselteile technisch zusammenführen. Frühere Festplattenabbilder und
-vor der Umstellung gelöschte Dateien sind nicht rückwirkend geschützt. Ältere Sicherungen können noch
+beide Dienste und könnte die Schlüsselteile technisch zusammenführen. Wir versuchen, die Originale vor dem
+Löschen zu überschreiben. Lesbare Spuren können bleiben, besonders auf SSDs. Frühere Festplattenabbilder
+sind nicht rückwirkend geschützt. Ältere Sicherungen können noch
 die damaligen Tresorschlüssel enthalten.
 
 Mehr dazu in der [Datenschutzerklärung](legal/privacy.de.md).

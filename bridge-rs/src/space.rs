@@ -1461,12 +1461,19 @@ pub async fn enable(
         space.settings.reopen_proof = None;
         return Err(enable_error(error, undo_switch(&mut space, &moved, mounter, exec).await));
     }
-    if !opts.keep_rollback {
-        completion::finish_locked(&mut space, &control)?;
-    }
+    // The verified switch is durable. Cleanup can no longer undo it.
+    let cleanup_pending = if opts.keep_rollback {
+        false
+    } else {
+        match completion::finish_locked(&mut space, &control) {
+            Ok(()) => false,
+            Err(e) if e.is::<completion::CleanupPending>() => true,
+            Err(e) => return Err(e),
+        }
+    };
     space.clear_locked();
     Ok(json!({
-        "state": "on", "files": total.files, "bytes": total.bytes,
+        "state": "on", "cleanup_pending": cleanup_pending, "files": total.files, "bytes": total.bytes,
         "items": items.iter().map(|i| i.path.clone()).collect::<Vec<_>>(),
         "data": data.map(|d| d.entries), "rollback": space.settings.rollback,
     }))

@@ -1310,10 +1310,17 @@ SPACE_ROOT = ".local/share/bipagents/space"
 
 def space_encryption(home):
     settings = home_json(home, SPACE_ROOT + "/space.json")
-    if home_stat(home, SPACE_ROOT + "/rollback") is not None:
-        return "incomplete"
+    retained = home_stat(home, SPACE_ROOT + "/rollback") is not None
     if settings.get("enabled") is True:
+        if retained and not settings.get("reopen_proof"):
+            return "incomplete"
+        if home_stat(home, SPACE_ROOT + "/encryption-services-failed") is not None:
+            return "service_failed"
+        if retained or settings.get("rollback"):
+            return "cleanup_pending"
         return "encrypted"
+    if retained:
+        return "incomplete"
     if home_stat(home, SPACE_ROOT + "/cipher") is not None:
         return "incomplete"
     return "failed" if home_stat(home, SPACE_ROOT + "/encryption-failed") is not None else "plain"
@@ -1769,7 +1776,7 @@ def sealed_key_services():
         except KeyError:
             continue
         try:
-            if space_encryption(home) != "encrypted" and not sealed_here(home, home_toml(home, BRIDGE_TOML)):
+            if space_encryption(home) not in ("encrypted", "service_failed", "cleanup_pending") and not sealed_here(home, home_toml(home, BRIDGE_TOML)):
                 continue
             url = home_json(home, SPACE_KEY_SERVICE).get("url")
         except (OSError, ValueError, TypeError, AttributeError):
@@ -3733,6 +3740,10 @@ def move_valid(body):
         return False
     if body["action"] == "move_cancel":
         return True
+    if body["action"] == "move_out" and "backup" in move:
+        return (set(move) == {"id", "backup", "start_by"} and move_id.startswith("backup-")
+                and isinstance(move["start_by"], int) and isinstance(move["backup"], str)
+                and len(move["backup"]) == 64 and all(c in "0123456789abcdef" for c in move["backup"]))
     key = move.get("key")
     if not (isinstance(key, str) and 43 <= len(key) <= 88 and all(c in PAIR_CHARS for c in key.rstrip("="))):
         return False
@@ -3814,7 +3825,7 @@ def move(body, moves=MOVES, lib=LIB, run=subprocess.run, tools=move_tools):
         run(["/usr/bin/python3", script, "in", path])
     else:
         run(["systemd-run", "--unit", "bipagents-move-%s" % move_id, "--collect", "--property=Nice=5",
-             "/usr/bin/python3", script, "out", path])
+             "/usr/bin/python3", script, "backup" if "backup" in body["move"] else "out", path])
 
 
 def marked_removed(body):

@@ -142,6 +142,49 @@ fn read(p: &Path) -> String {
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
+async fn cleanup_overwrites_private_originals_in_read_only_directories_but_spares_external_links() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = SERIAL.lock().await;
+    let h = home();
+    let folder = h.home.join(".hermes/media");
+    let photo = folder.join("photo.jpg");
+    let old = std::fs::File::open(&photo).unwrap();
+    let outside = h.home.join("outside");
+    std::fs::write(&outside, "independent").unwrap();
+    std::fs::hard_link(&outside, folder.join("alias")).unwrap();
+    std::fs::set_permissions(&photo, std::fs::Permissions::from_mode(0o444)).unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let (exec, _) = recorder();
+    let report = space::enable(&options(&h, false), &h.space, &*Service::new(), &space::FakeMounter, &exec).await.unwrap();
+    assert_eq!(report["cleanup_pending"], false);
+    assert!(!h.space.join("rollback").exists());
+    assert_eq!(std::io::read_to_string(old).unwrap().as_bytes(), &[0; 4]);
+    assert_eq!(read(&photo), "jpeg");
+    assert_eq!(read(&outside), "independent");
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_cleanup_error_after_the_receipt_does_not_disable_the_space() {
+    let _guard = SERIAL.lock().await;
+    let h = home();
+    // Linux refuses to open a running executable for writing (ETXTBSY).
+    let executable = h.home.join(".hermes/running");
+    std::fs::copy("/bin/sleep", &executable).unwrap();
+    let mut child = std::process::Command::new(executable).arg("60").spawn().unwrap();
+    let (exec, _) = recorder();
+    let report = space::enable(&options(&h, false), &h.space, &*Service::new(), &space::FakeMounter, &exec).await.unwrap();
+    assert_eq!(report["state"], "on");
+    assert_eq!(report["cleanup_pending"], true);
+    let s = Space::load(&h.space).unwrap().unwrap();
+    assert!(s.settings.enabled && s.is_open() && s.settings.reopen_proof.is_some());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(s.rollback_dir().is_dir());
+}
+
+#[tokio::test]
 async fn enable_moves_everything_personal_inside_and_keeps_the_door_outside() {
     let _guard = SERIAL.lock().await;
     let h = home();

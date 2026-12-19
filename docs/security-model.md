@@ -456,7 +456,7 @@ How it works once a place is sealed:
   places' servers (OVHcloud, Hetzner). Neither half alone opens the vault, and no key is written on the server's disk
   in clear.
 - After a reboot the bridge asks the key service for its half with the place's own token. The key service gives it only
-  to the address the place enrolled from, at most 24 times a day, logs every request, and, for every release but the
+  to the address the place enrolled from, at most 24 times a day, logs authenticated requests, and, for every release but the
   enrolment, first asks the guichet, which checks with the server provider's API that the server booted its own disk
   and not a rescue system. Until the half arrives, the vault is closed (the stores refuse, the agents say so, the rest
   of the place works if its disk has already opened). The place key is then kept in memory (a tmpfs), never on disk.
@@ -481,7 +481,8 @@ The encrypted folder holds conversations, files, browser profiles and managed ag
 hosting provider’s image alone cannot open it. A stolen backup remains unreadable without its separate key.
 After a restart the place waits for its key share before opening the folder. No phone is needed. If only the
 vault is waiting, other functions remain available. Someone who controls the running server can still read open
-data. Earlier disk images and traces left before migration are outside this protection.
+data. Migration tries to overwrite the originals before deleting them. Plaintext traces can remain, especially
+on SSDs. Earlier disk images remain outside this protection.
 
 ---
 

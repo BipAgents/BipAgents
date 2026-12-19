@@ -610,11 +610,11 @@ se borran 30 días después de detenerse.
 
 ### 5.5 Las copias de seguridad
 
-**Cifrado de tu servidor.** Una vez activado el cifrado en tu servidor, una copia del disco o una imagen guardada por el proveedor ya no basta para leer tus datos. Una copia de seguridad robada sigue siendo ilegible sin su propia clave. Quien controle el servidor en funcionamiento podría leer los datos mientras estén abiertos.
+**Cifrado de tu servidor.** Una copia del disco no basta para abrir la carpeta cifrada. Si ya tenías archivos, intentamos sobrescribir los originales antes de borrarlos. Pueden quedar rastros legibles, sobre todo en discos SSD. Una copia de seguridad robada sigue siendo ilegible sin su propia clave. Quien controle el servidor en funcionamiento podría leer los datos mientras estén abiertos.
 
 Tu caja fuerte, tus cuentas de correo y tus conexiones a otros servicios tienen una protección adicional. Una parte de la clave permanece en tu servidor. El servicio de claves de Kerfy Studio guarda la otra en Scaleway, en Ámsterdam. Al reiniciarse, tu servidor la pide automáticamente, sin necesidad de tu teléfono. Si el servicio no responde, la apertura tendrá que esperar.
 
-Kerfy Studio gestiona el servicio de claves y técnicamente podría reunir las dos partes. Kerfy Studio guarda una copia de seguridad del servicio de claves en IONOS. Esta protección no cubre las imágenes de disco anteriores ni los restos de archivos eliminados antes de la migración. Las copias de seguridad previas al sellado pueden contener las antiguas claves de la caja fuerte.
+Kerfy Studio gestiona el servicio de claves y técnicamente podría reunir las dos partes. Kerfy Studio guarda una copia de seguridad del servicio de claves en IONOS. El cifrado no cubre las imágenes de disco anteriores ni los rastros de archivos borrados antes o durante la migración. Las copias de seguridad previas al sellado pueden contener las antiguas claves de la caja fuerte.
 
 Tu servidor hace una copia de seguridad unos minutos después de cada actividad, y al menos una vez al día. La copia se **cifra en el servidor**, antes de salir, con una clave que
 se queda en el servidor y en tus dispositivos, más una copia de esa clave cifrada con tu código de recuperación (sección
