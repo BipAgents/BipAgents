@@ -1,4 +1,4 @@
-🇬🇧 English · [🇫🇷 Français](security-model.fr.md)
+🇬🇧 English · [🇫🇷 Français](security-model.fr.md) · [Deutsch – Verschlüsselung](security-model.de.md) · [Español – Cifrado](security-model.es.md)
 
 # 🔒 Security model
 
@@ -10,7 +10,7 @@ BipAgents does not protect against.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="security/who-sees-what.en.dark.svg">
-  <img src="security/who-sees-what.en.light.svg" width="520" alt="Who sees what: your phone talks to your space (agents, the bridge with the vault and cards, the sandbox and browser). The AI model sees the messages it answers, never your passwords or cards. Websites see your agent's visits. The push relay sees a neutral line only. Kerfy Studio, on the offer, sees your account and backups it can't read, and runs the servers. The key service holds half a key, and is off until a place is sealed.">
+  <img src="security/who-sees-what.en.light.svg" width="520" alt="Who sees what: your phone talks to your space (agents, the bridge with the vault and cards, the sandbox and browser). The AI model sees the messages it answers, never your passwords or cards. Websites see your agent's visits. The push relay sees a neutral line only. Kerfy Studio, on the offer, sees your account and backups it can't read, and runs the servers. The key service holds one share of the key for each protected place.">
 </picture>
 
 - 🏠 **Your agents, their memory and your files stay in your space**: your own computer, or a place of your own on
@@ -28,7 +28,7 @@ BipAgents does not protect against.
 - 🤝 **An agent only writes to the agents you linked**, and you are asked after 4 messages between them.
 - 👨‍👩‍👧 **People you share an agent with can't use its tools on your data.**
 - 💾 **On the offer, backups are encrypted before they leave your place.**
-- 🧩 **The split-key vault** (half of its key kept elsewhere) is built but not switched on yet.
+- 🧩 **On a protected place, the disk and the vault need the key service to reopen.**
 
 > [!WARNING]
 > **What we don't protect against:** an agent fooled into doing something that needs no card; a card you approve by
@@ -41,7 +41,7 @@ The rest of this page is the precise version, for technical readers.
 
 ## 📄 About this page
 
-It describes the code of this repository as of 20 November 2026. Where a sentence names a file, that file is the
+It describes the code of this repository as of 20 November 2026, with the encryption changes for 1.3.1. Where a sentence names a file, that file is the
 reference; if the page and the code disagree, the code wins and the page is wrong: please tell us
 ([SECURITY.md](../SECURITY.md)). The apps' and the guichet's source is private: what this page says about them can't
 be checked from public code ([what the apps send](app-data.md) lists what can).
@@ -77,7 +77,7 @@ flowchart TD
   S -- "visits" --> W["Websites"]:::out
   S -- "sealed" --> R["Push relay"]:::out
   S -. "encrypted<br/>backups" .-> K["Kerfy Studio<br/>(offer)"]:::out
-  S -. "half key" .-> KS["Key service<br/>off until sealed"]:::off
+  S -. "half key" .-> KS["Key service<br/>protected places"]:::off
   classDef you fill:#A9D9B8,stroke:#5E8F6E,color:#16181D
   classDef core fill:#B3C4F5,stroke:#6A7DB8,color:#16181D
   classDef out fill:#F2D48E,stroke:#B39445,color:#16181D
@@ -97,7 +97,7 @@ flowchart TD
 | **Family members, guests, readers of a share** | What the person shared with them: an agent, a conversation, a page. | Use the agent's tools on the person's data during their turn (closed by Hermes patch 0018, not by instructions); answer the person's approvals. |
 | **Websites, e-mails, documents, other people's messages** | Nothing: their content is data. | Be obeyed by code. They can still try to steer the model (see [what is still possible](#what-is-still-possible)). |
 | **The guichet** (Kerfy Studio's backend for the offer; private code) | Accounts, plans, the places' setup, backups storage (encrypted), certificates' DNS, release waves, the key service's checks. | Read backups (encrypted on the place before they leave) or a conversation shared read-only (encrypted end to end). |
-| **The key service** (`keys-rs/`, keys.bipagents.com) | One half of the vault key of each sealed place. | Open a vault with that half alone; give it to anyone but the place's server, after the guichet's check. |
+| **The key service** (`keys-rs/`, keys.bipagents.com) | One key share per enrolment for the vault and the disk. | Open a vault with that half alone; give it to anyone but the place's server, after the guichet's check. |
 | **The push relay** (`relay/`, push.bipagents.com) | Forwarding notifications to Apple and Google. | Read them: the text is sealed for the phone ([relay](relais-push.md)). |
 | **Kerfy Studio** (the company) | Runs the offer's servers, the guichet, the relay, the key service, and publishes the code. | See [stated limits](#%EF%B8%8F-stated-limits): on the offer, Kerfy Studio can technically access a place. |
 
@@ -430,7 +430,7 @@ asked for a connector is kept in memory for that run only.
 ### The split-key vault (offer)
 
 > [!IMPORTANT]
-> **Shipped, and off until a place is sealed.** A place is sealed only when Kerfy Studio enables it at the guichet and
+> **Shipped, and for protected places.** A place is sealed only when Kerfy Studio enables it at the guichet and
 > enrols that place; **as of 20 November 2026 no place is sealed**, and a place that is not enrolled keeps the layout
 > described above, byte for byte. Self-hosted installs are not concerned. The code is in `bridge-rs/src/sealed_keys.rs`,
 > `keys-rs/` and the installer.
@@ -459,7 +459,7 @@ How it works once a place is sealed:
   to the address the place enrolled from, at most 24 times a day, logs every request, and, for every release but the
   enrolment, first asks the guichet, which checks with the server provider's API that the server booted its own disk
   and not a rescue system. Until the half arrives, the vault is closed (the stores refuse, the agents say so, the rest
-  of the place works). The place key is then kept in memory (a tmpfs), never on disk.
+  of the place works if its disk has already opened). The place key is then kept in memory (a tmpfs), never on disk.
 - Enrolment makes new data keys (an old key left in an image or a backup opens only what was there then), checks
   everything by reading it back from scratch, and only then deletes the clear keys; a failure puts everything back.
 
@@ -477,8 +477,11 @@ a backup that leaked, even with the backup key; a rescue boot that the provider'
 >   [privacy policy](legal/privacy.en.md)).
 > - A provider that lies in its own API, or reads the disk without booting the server, is outside the rescue check.
 
-The same split-key design also exists for encrypting a place's whole space at rest (an encrypted folder whose key is
-split the same way; built, and off by default too). Its properties and limits are the same.
+The encrypted folder holds conversations, files, browser profiles and managed agent volumes. A disk copy or a
+hosting provider’s image alone cannot open it. A stolen backup remains unreadable without its separate key.
+After a restart the place waits for its key share before opening the folder. No phone is needed. If only the
+vault is waiting, other functions remain available. Someone who controls the running server can still read open
+data. Earlier disk images and traces left before migration are outside this protection.
 
 ---
 
@@ -650,7 +653,7 @@ After you unlink locally, the QR phone keeps its key and you can only revoke it 
 | What | How it is kept | Who could read it |
 |---|---|---|
 | Vault, mailbox passwords, connections' secrets | encrypted (Fernet), files 0600 | not the agents; whoever has the whole disk could, unless the place is sealed ([above](#the-split-key-vault-offer)) |
-| Conversations, memory, Notebook, files | in clear, in folders only the account reads | on the offer, the provider and Kerfy Studio, technically: encrypting the whole space (gocryptfs, same split-key design) is built but **off by default** |
+| Conversations, memory, Notebook, files | Encrypted folder after migration, plaintext beforehand | Anyone who controls the running server while the folder is open |
 | Backups on the offer | restic, encrypted on the place before they leave | not the guichet that stores them; the key is on the place and on the person's phones, plus a copy sealed with their recovery code |
 | The key service's database | backed up encrypted | neither that server nor the storage provider holds the key (operational practice, not code in this repository) |
 

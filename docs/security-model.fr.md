@@ -1,4 +1,4 @@
-[🇬🇧 English](security-model.md) · 🇫🇷 Français
+[🇬🇧 English](security-model.md) · 🇫🇷 Français · [Deutsch – Verschlüsselung](security-model.de.md) · [Español – Cifrado](security-model.es.md)
 
 # 🔒 Modèle de sécurité
 
@@ -10,7 +10,7 @@ d'IA qui suit ses consignes, et contre quoi BipAgents ne te protège pas.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="security/who-sees-what.fr.dark.svg">
-  <img src="security/who-sees-what.fr.light.svg" width="520" alt="Qui voit quoi : ton téléphone parle à ton espace (les agents, le bridge avec le coffre et les cartes, le bac à sable et le navigateur). Le modèle d'IA voit les messages auxquels il répond, jamais tes mots de passe ni tes cartes. Les sites web voient les visites de ton agent. Le relais de notifications ne voit qu'une ligne neutre. Kerfy Studio, sur l'offre, voit ton compte et des sauvegardes qu'il ne lit pas, et gère les serveurs. Le service de clés garde une moitié de clé, et reste éteint tant qu'aucune place n'est scellée.">
+  <img src="security/who-sees-what.fr.light.svg" width="520" alt="Qui voit quoi : ton téléphone parle à ton espace (les agents, le bridge avec le coffre et les cartes, le bac à sable et le navigateur). Le modèle d'IA voit les messages auxquels il répond, jamais tes mots de passe ni tes cartes. Les sites web voient les visites de ton agent. Le relais de notifications ne voit qu'une ligne neutre. Kerfy Studio, sur l'offre, voit ton compte et des sauvegardes qu'il ne lit pas, et gère les serveurs. Le service de clés garde une part de clé pour chaque place protégée.">
 </picture>
 
 - 🏠 **Tes agents, leur mémoire et tes fichiers restent dans ton espace** : ton propre ordinateur, ou une place à toi
@@ -32,7 +32,7 @@ d'IA qui suit ses consignes, et contre quoi BipAgents ne te protège pas.
 - 🤝 **Un agent n'écrit qu'aux agents que tu as reliés**, et on te demande au bout de 4 messages entre eux.
 - 👨‍👩‍👧 **Les personnes avec qui tu partages un agent ne peuvent pas utiliser ses outils sur tes données.**
 - 💾 **Sur l'offre, tes sauvegardes sont chiffrées avant de quitter ta place.**
-- 🧩 **Le coffre à clé en deux moitiés** (une moitié gardée ailleurs) est construit, mais pas encore activé.
+- 🧩 **Sur une place protégée, le disque et le coffre ont besoin du service de clés pour se rouvrir.**
 
 > [!WARNING]
 > **Ce contre quoi on ne te protège pas :** un agent trompé qui fait quelque chose qui ne demande pas de carte ; une
@@ -46,7 +46,7 @@ La suite de la page est la version précise, pour les lecteurs techniques.
 
 ## 📄 À propos de cette page
 
-Elle décrit le code de ce dépôt au 20 novembre 2026. Quand une phrase nomme un fichier, c'est ce fichier qui fait foi ;
+Elle décrit le code de ce dépôt au 20 novembre 2026, avec les changements de chiffrement de la 1.3.1. Quand une phrase nomme un fichier, c'est ce fichier qui fait foi ;
 si la page et le code ne disent pas la même chose, c'est le code qui a raison et la page qui se trompe : dis-le-nous
 ([SECURITY.md](../SECURITY.md)). Le code des apps et du guichet est privé : ce que cette page en dit ne peut pas être
 vérifié dans du code public ([ce que les apps envoient](app-data.fr.md) liste ce qui peut l'être).
@@ -82,7 +82,7 @@ flowchart TD
   S -- "visites" --> W["Sites web"]:::out
   S -- "scellé" --> R["Relais de notifs"]:::out
   S -. "sauvegardes<br/>chiffrées" .-> K["Kerfy Studio<br/>(offre)"]:::out
-  S -. "moitié de clé" .-> KS["Service de clés<br/>éteint, pas scellé"]:::off
+  S -. "moitié de clé" .-> KS["Service de clés<br/>places protégées"]:::off
   classDef you fill:#A9D9B8,stroke:#5E8F6E,color:#16181D
   classDef core fill:#B3C4F5,stroke:#6A7DB8,color:#16181D
   classDef out fill:#F2D48E,stroke:#B39445,color:#16181D
@@ -102,7 +102,7 @@ flowchart TD
 | **Membres de la famille, invités, lecteurs d'un partage** | Ce que tu leur as partagé : un agent, une conversation, une page. | Utiliser pendant leur tour les outils de l'agent sur tes données (fermés par le patch 0018 de Hermes, pas par des consignes) ; répondre à tes validations. |
 | **Sites web, e-mails, documents, messages d'autres personnes** | Rien : leur contenu est une donnée. | Être obéis par le code. Ils peuvent toujours essayer d'orienter le modèle (voir [ce qui reste possible](#ce-qui-reste-possible)). |
 | **Le guichet** (le serveur de Kerfy Studio pour l'offre ; code privé) | Comptes, formules, mise en place des places, stockage des sauvegardes (chiffrées), DNS des certificats, vagues de mise à jour, contrôles du service de clés. | Lire tes sauvegardes (chiffrées sur ta place avant de partir) ou une conversation partagée en lecture (chiffrée de bout en bout). |
-| **Le service de clés** (`keys-rs/`, keys.bipagents.com) | Une moitié de la clé du coffre de chaque place scellée. | Ouvrir un coffre avec cette seule moitié ; la donner à quelqu'un d'autre que le serveur de la place, après le contrôle du guichet. |
+| **Le service de clés** (`keys-rs/`, keys.bipagents.com) | Une part de clé par inscription pour le coffre et le disque. | Ouvrir un coffre avec cette seule moitié ; la donner à quelqu'un d'autre que le serveur de la place, après le contrôle du guichet. |
 | **Le relais de notifications** (`relay/`, push.bipagents.com) | Transmettre les notifications à Apple et Google. | Les lire : le texte est scellé pour ton téléphone ([relais](relais-push.fr.md)). |
 | **Kerfy Studio** (la société) | Fait tourner les serveurs de l'offre, le guichet, le relais, le service de clés, et publie le code. | Voir les [limites déclarées](#%EF%B8%8F-limites-déclarées) : sur l'offre, Kerfy Studio peut techniquement accéder à ta place. |
 
@@ -443,7 +443,7 @@ dans le même coffre, ce que tu choisis en ajoutant la clé. Sinon, tu tapes le 
 ### Le coffre à clé en deux moitiés (offre)
 
 > [!IMPORTANT]
-> **Livré, et éteint tant qu'aucune place n'est scellée.** Une place n'est scellée que quand Kerfy Studio l'active au
+> **Livré, et pour les places déjà protégées.** Une place n'est scellée que quand Kerfy Studio l'active au
 > guichet et inscrit cette place ; **au 20 novembre 2026, aucune place n'est scellée**, et une place non inscrite garde
 > la disposition décrite plus haut, à l'octet près. Les installations chez soi ne sont pas concernées. Le code est dans
 > `bridge-rs/src/sealed_keys.rs`, `keys-rs/` et l'installateur.
@@ -472,7 +472,7 @@ Fonctionnement, une fois une place scellée :
   la donne qu'à l'adresse depuis laquelle la place s'est inscrite, au plus 24 fois par jour, note chaque demande et,
   pour toute remise sauf l'inscription, interroge d'abord le guichet, qui vérifie auprès de l'API de l'hébergeur que le
   serveur a démarré sur son propre disque et pas sur un système de secours. Tant que la moitié n'est pas arrivée, le
-  coffre est fermé (les magasins refusent, les agents le disent, le reste de la place fonctionne). La clé de la place
+  coffre est fermé (les magasins refusent, les agents le disent, le reste fonctionne si le disque est déjà ouvert). La clé de la place
   reste ensuite en mémoire (un tmpfs), jamais sur le disque.
 - L'inscription crée de nouvelles clés de données (une ancienne clé restée dans une image ou une sauvegarde n'ouvre
   que ce qui s'y trouvait alors), vérifie tout en relisant de zéro, et seulement ensuite supprime les clés en clair ;
@@ -493,9 +493,12 @@ sauvegarde qui aurait fuité, même avec sa clé ; un démarrage en mode secours
 > - Un hébergeur qui mentirait dans sa propre API, ou qui lirait le disque sans démarrer le serveur, échappe au
 >   contrôle du mode secours.
 
-La même conception en deux moitiés existe aussi pour chiffrer tout l'espace d'une place sur le disque (un dossier
-chiffré dont la clé est coupée de la même façon ; construit, et éteint par défaut lui aussi). Ses propriétés et ses
-limites sont les mêmes.
+Le dossier chiffré de la place contient les conversations, les fichiers, les profils des navigateurs et les
+volumes gérés des agents. Une copie de ce disque ou une image de l’hébergeur ne suffit plus à les lire. Une
+sauvegarde volée reste illisible sans sa propre clé. Après un redémarrage, la place attend sa part de clé avant
+d’ouvrir ce dossier. Le téléphone peut rester éteint. Si seul le coffre attend encore, les autres fonctions restent
+disponibles. Un accès au serveur en marche permet toujours de lire les données ouvertes. Les anciennes images
+du disque et les traces laissées avant la migration ne sont pas protégées rétroactivement.
 
 ---
 
@@ -683,7 +686,7 @@ Après une coupure sur place, le téléphone QR garde sa clé et tu ne peux plus
 | Quoi | Comment c'est gardé | Qui pourrait le lire |
 |---|---|---|
 | Coffre, mots de passe des boîtes mail, secrets des connexions | chiffrés (Fernet), fichiers en 0600 | pas les agents ; qui a le disque entier le pourrait, sauf si la place est scellée ([plus haut](#le-coffre-à-clé-en-deux-moitiés-offre)) |
-| Conversations, mémoire, Carnet, fichiers | en clair, dans des dossiers que seul le compte lit | sur l'offre, l'hébergeur et Kerfy Studio, techniquement : le chiffrement de tout l'espace (gocryptfs, même conception en deux moitiés) est construit mais **éteint par défaut** |
+| Conversations, mémoire, Carnet, fichiers | Dans le dossier chiffré après migration, en clair auparavant | Toute personne qui contrôle le serveur ouvert |
 | Sauvegardes de l'offre | restic, chiffrées sur ta place avant de partir | pas le guichet qui les stocke ; la clé est sur ta place et sur tes téléphones, plus une copie scellée par ton code de récupération |
 | Base du service de clés | sauvegardée chiffrée | ni ce serveur ni le stockage ne détiennent la clé (pratique d'exploitation, pas du code de ce dépôt) |
 
