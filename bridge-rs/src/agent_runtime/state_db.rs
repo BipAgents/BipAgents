@@ -9,11 +9,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::agents_admin::lab_profile::{ProfileAccess, StateFile};
 use regex::Regex;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+
+// Reserve the writer before reading a snapshot that will be used to write.
+// A deferred upgrade can fail immediately, even with a busy timeout.
+fn write_transaction(conn: &Connection) -> rusqlite::Result<Transaction<'_>> {
+    Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+}
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -496,8 +502,13 @@ impl StateDb {
         if durable {
             crate::store::check_writer(conn)?;
         }
+        // Profile enrollment already holds an immediate transaction.
+        let tx = conn.is_autocommit().then(|| write_transaction(conn)).transpose()?;
         conn.execute_batch(SCHEMA_SQL)?;
         Self::ensure_legacy_columns(conn)?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
         if durable {
             crate::threads::lab_clock::profile(conn)?;
         }
@@ -558,8 +569,7 @@ impl StateDb {
             let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
             let existing: std::collections::HashSet<String> = stmt
                 .query_map([], |r| r.get::<_, String>(1))?
-                .filter_map(Result::ok)
-                .collect();
+                .collect::<rusqlite::Result<_>>()?;
             for (col, ddl) in needed {
                 if !existing.contains(*col) {
                     conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {ddl}"), [])?;
@@ -689,9 +699,13 @@ impl StateDb {
     /// C5: walks `parent_session_id` up to the lineage root (matching upstream Hermes `_session_turn_lease_key_on_conn`)
     /// so `session_turn_leases` is always keyed by the conversation's lineage root across compressions.
     pub fn lease_root_id(&self, session_id: &str) -> String {
-        let Ok(conn) = self.read_conn() else {
-            return session_id.to_string();
-        };
+        self.read_conn().and_then(|conn| Self::lease_root_on(&conn, session_id)).unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read the conversation root");
+            session_id.to_string()
+        })
+    }
+
+    fn lease_root_on(conn: &Connection, session_id: &str) -> rusqlite::Result<String> {
         let mut cur = session_id.to_string();
         let mut seen = std::collections::HashSet::new();
         seen.insert(cur.clone());
@@ -702,9 +716,7 @@ impl StateDb {
                     params![&cur],
                     |r| r.get(0),
                 )
-                .optional()
-                .ok()
-                .flatten();
+                .optional()?;
             let Some(Some(p)) = parent else { break };
             let p_trim = p.trim();
             if p_trim.is_empty() || !seen.insert(p_trim.to_string()) {
@@ -712,18 +724,18 @@ impl StateDb {
             }
             cur = p_trim.to_string();
         }
-        cur
+        Ok(cur)
     }
 
     /// 1.3 cohabitation guardrail #4 + C5: acquires Hermes's own `session_turn_leases` row keyed by the lineage root
     /// of `session_id` if no other live holder (e.g. the person's Hermes gateway/CLI) currently owns the conversation.
     /// Returns `Ok(true)` if acquired, `Ok(false)` if another live holder holds the conversation right now.
     pub fn acquire_turn_lease(&self, session_id: &str, holder: &str, ttl_secs: f64) -> rusqlite::Result<bool> {
-        let lease_key = self.lease_root_id(session_id);
         let conn = self.conn()?;
+        let tx = write_transaction(&conn)?;
+        let lease_key = Self::lease_root_on(&tx, session_id)?;
         let now = now_unix();
         let expires = now + ttl_secs.max(15.0);
-        let tx = conn.unchecked_transaction()?;
         let active_other: Option<String> = tx
             .query_row(
                 "SELECT holder FROM session_turn_leases WHERE conversation_id = ?1 AND expires_at > ?2 AND holder != ?3",
@@ -735,12 +747,15 @@ impl StateDb {
             tx.commit()?;
             return Ok(false);
         }
-        tx.execute(
+        let inserted = tx.execute(
             "INSERT INTO session_turn_leases (conversation_id, holder, acquired_at, expires_at)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(conversation_id) DO UPDATE SET holder = excluded.holder, acquired_at = excluded.acquired_at, expires_at = excluded.expires_at",
             params![lease_key, holder, now, expires],
         )?;
+        if inserted != 1 {
+            return Err(rusqlite::Error::StatementChangedRows(inserted));
+        }
         tx.commit()?;
         Ok(true)
     }
@@ -750,14 +765,16 @@ impl StateDb {
         if self.read_only {
             return Ok(false);
         }
-        let lease_key = self.lease_root_id(session_id);
         let conn = self.conn()?;
+        let tx = write_transaction(&conn)?;
+        let lease_key = Self::lease_root_on(&tx, session_id)?;
         let now = now_unix();
         let expires = now + ttl_secs.max(15.0);
-        let updated = conn.execute(
+        let updated = tx.execute(
             "UPDATE session_turn_leases SET expires_at = ?1 WHERE conversation_id = ?2 AND holder = ?3",
             params![expires, lease_key, holder],
         )?;
+        tx.commit()?;
         Ok(updated > 0)
     }
 
@@ -766,12 +783,18 @@ impl StateDb {
         if self.read_only {
             return;
         }
-        let lease_key = self.lease_root_id(session_id);
-        if let Ok(conn) = self.conn() {
-            let _ = conn.execute(
+        let release = || {
+            let conn = self.conn()?;
+            let tx = write_transaction(&conn)?;
+            let lease_key = Self::lease_root_on(&tx, session_id)?;
+            tx.execute(
                 "DELETE FROM session_turn_leases WHERE conversation_id = ?1 AND holder = ?2",
                 params![lease_key, holder],
-            );
+            )?;
+            tx.commit()
+        };
+        if let Err(error) = release() {
+            tracing::warn!(%error, "could not release the turn lease");
         }
     }
 
@@ -851,9 +874,10 @@ impl StateDb {
         coexist_hermes: bool,
         title_source: crate::hermes::TitleSource,
     ) -> Result<String, String> {
+        let tx = write_transaction(conn).map_err(|e| e.to_string())?;
         let trimmed = title.trim();
         if !trimmed.is_empty() && trimmed != crate::threads::LEGACY_MAIN_TITLE {
-            let exists: Option<String> = conn
+            let exists: Option<String> = tx
                 .query_row(
                     "SELECT id FROM sessions WHERE title = ?1 AND archived = 0 LIMIT 1",
                     params![trimmed],
@@ -872,7 +896,7 @@ impl StateDb {
             crate::hermes::TitleSource::Api => "api",
             crate::hermes::TitleSource::Work => "work",
         };
-        conn.execute(
+        tx.execute(
             "INSERT INTO sessions (id, source, created_source, title, title_source, model, profile_name, started_at, last_activity_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
             params![
@@ -887,6 +911,7 @@ impl StateDb {
             ],
         )
         .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(id)
     }
 
@@ -1036,7 +1061,11 @@ impl StateDb {
     /// or `Ok(false)` if it was already absent (so callers can return HTTP 404 matching Hermes Gateway — D3).
     pub fn delete_session(&self, session_id: &str) -> rusqlite::Result<bool> {
         let conn = self.conn()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = write_transaction(&conn)?;
+
+        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)", [session_id], |r| r.get::<_, bool>(0))? {
+            return Ok(false);
+        }
 
         // Gather target session plus any descendant sub-agent sessions (`parent_session_id`).
         let mut to_delete = vec![session_id.to_string()];
@@ -1047,8 +1076,7 @@ impl StateDb {
             let mut stmt = tx.prepare("SELECT id FROM sessions WHERE parent_session_id = ?1")?;
             let kids: Vec<String> = stmt
                 .query_map(params![parent], |r| r.get(0))?
-                .filter_map(Result::ok)
-                .collect();
+                .collect::<rusqlite::Result<_>>()?;
             for k in kids {
                 if !to_delete.contains(&k) {
                     to_delete.push(k);
@@ -1095,7 +1123,6 @@ impl StateDb {
             }
         }
 
-        let mut deleted_target = false;
         for sid in &to_delete {
             if has_receipts && has_executions {
                 tx.execute(
@@ -1116,23 +1143,27 @@ impl StateDb {
                 tx.execute("DELETE FROM compression_locks WHERE session_id = ?1", params![sid])?;
             }
             if has_delegations {
-                let _ = tx.execute(
+                if let Err(error) = tx.execute(
                     "DELETE FROM async_delegations WHERE parent_session_id = ?1 OR origin_session_id = ?1 OR origin_session = ?1",
                     params![sid],
-                );
+                ) {
+                    tracing::warn!(%error, "could not clear legacy delegations");
+                }
             }
             for tbl in &existing_legacy {
                 let sql = format!("DELETE FROM {tbl} WHERE session_id = ?1");
-                let _ = tx.execute(&sql, params![sid]);
+                if let Err(error) = tx.execute(&sql, params![sid]) {
+                    tracing::warn!(%error, table = %tbl, "could not clear legacy session rows");
+                }
             }
             tx.execute("DELETE FROM messages WHERE session_id = ?1", params![sid])?;
             let removed = tx.execute("DELETE FROM sessions WHERE id = ?1", params![sid])?;
-            if sid == session_id && removed > 0 {
-                deleted_target = true;
+            if removed != 1 {
+                return Err(rusqlite::Error::StatementChangedRows(removed));
             }
         }
         tx.commit()?;
-        Ok(deleted_target)
+        Ok(true)
     }
 
     /// One final answer per attempt. Its random run nonce is scoped to the profile and
@@ -1344,9 +1375,9 @@ impl StateDb {
         // A concurrent profile write (e.g. Live warm-up) can invalidate a deferred
         // read before the INSERT. Reserve the writer before reading display_order
         // so SQLite can wait for it instead of failing the read-to-write upgrade.
-        let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
+        let tx = write_transaction(&conn)?;
         let now = now_unix();
-        let tc_json = tool_calls.map(|v| serde_json::to_string(v).unwrap_or_default());
+        let tc_json = tool_calls.map(Value::to_string);
         let next_order: i64 = tx.query_row(
             "SELECT COALESCE(MAX(display_order), 0) + 1 FROM messages WHERE session_id = ?1",
             params![session_id],
@@ -1377,7 +1408,7 @@ impl StateDb {
         }
         let row_id = tx.last_insert_rowid();
         let tc_inc: i64 = if role == "tool" { 1 } else { 0 };
-        tx.execute(
+        let updated = tx.execute(
             "UPDATE sessions
              SET message_count = COALESCE(message_count, 0) + 1,
                  tool_call_count = COALESCE(tool_call_count, 0) + ?2,
@@ -1387,6 +1418,9 @@ impl StateDb {
              WHERE id = ?1",
             params![session_id, tc_inc, now],
         )?;
+        if updated != 1 {
+            return Err(rusqlite::Error::StatementChangedRows(updated));
+        }
         tx.commit()?;
         Ok(row_id)
     }
@@ -1400,14 +1434,14 @@ impl StateDb {
         summary_text: &str,
     ) -> rusqlite::Result<usize> {
         let conn = self.conn()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = write_transaction(&conn)?;
         let keep_order: i64 = tx
             .query_row(
-                "SELECT COALESCE(display_order, id) FROM messages WHERE session_id = ?1 AND id = ?2",
+                "SELECT COALESCE(display_order, id) FROM messages
+                 WHERE session_id = ?1 AND id = ?2 AND active = 1 AND compacted = 0",
                 params![session_id, keep_from_id],
                 |r| r.get(0),
-            )
-            .unwrap_or(keep_from_id);
+            )?;
         let marked = tx.execute(
             "UPDATE messages SET active = 0, compacted = 1
              WHERE session_id = ?1 AND active = 1 AND compacted = 0
@@ -1419,11 +1453,14 @@ impl StateDb {
             let uid = format!("msg_{}", uuid::Uuid::new_v4().simple());
             // Insert summary right before the kept window (`keep_order - 1`).
             let min_order = keep_order - 1;
-            tx.execute(
+            let inserted = tx.execute(
                 "INSERT INTO messages (session_id, role, content, api_content, timestamp, _compressed_summary, active, compacted, display_order, message_uid)
                  VALUES (?1, 'user', ?2, ?2, ?3, 1, 1, 0, ?4, ?5)",
                 params![session_id, summary_text, now, min_order, uid],
             )?;
+            if inserted != 1 {
+                return Err(rusqlite::Error::StatementChangedRows(inserted));
+            }
             // Update `sessions.message_count` to match the compacted active count (so `api/sessions` & probes detect compaction).
             tx.execute(
                 "UPDATE sessions
@@ -1721,21 +1758,100 @@ mod durability_tests {
         conn.query_row("PRAGMA synchronous", [], |row| row.get(0)).unwrap()
     }
 
+    fn block_writer(db: &mut StateDb) -> rusqlite::Result<()> {
+        db.ensure_session("warm", "vie", None)?;
+        // Release the other writer only when SQLite actually waits. A deferred
+        // transaction reads the old snapshot, then fails without calling the handler.
+        let writer = db.profile_conn()?;
+        let mut live = db.profile_conn()?;
+        writer.execute_batch("BEGIN IMMEDIATE; UPDATE sessions SET hidden=1, title='Taken' WHERE id='warm'")?;
+        live.busy_handler(Some(move |retry| retry == 0 && writer.execute_batch("COMMIT").is_ok()))?;
+        // Use the shared handle path to keep this connection's busy handler.
+        db.live_notes = Some(Arc::new(Mutex::new(live)));
+        Ok(())
+    }
+
+    #[test]
+    fn title_check_waits_for_the_profile_writer() -> rusqlite::Result<()> {
+        let home = tempfile::tempdir().unwrap();
+        let mut db = StateDb::open(home.path())?;
+        block_writer(&mut db)?;
+        assert_eq!(db.create_session("Taken", "vie", None).unwrap_err(), "title already in use");
+        Ok(())
+    }
+
+    #[test]
+    fn refused_deletion_keeps_the_session_messages() -> rusqlite::Result<()> {
+        let home = tempfile::tempdir().unwrap();
+        let db = StateDb::open(home.path())?;
+        db.ensure_session("live", "vie", None)?;
+        db.append_message("live", "user", Some("Keep"), None, None, None, None, None, None, None)?;
+        db.conn()?.execute_batch("CREATE TRIGGER skip_delete BEFORE DELETE ON sessions
+            BEGIN SELECT RAISE(IGNORE); END")?;
+        assert!(db.delete_session("live").is_err());
+        assert_eq!(db.load_active_messages("live")?[0].content.as_deref(), Some("Keep"));
+        Ok(())
+    }
+
+    #[test]
+    fn lease_waits_for_the_profile_writer() -> rusqlite::Result<()> {
+        let home = tempfile::tempdir().unwrap();
+        let mut db = StateDb::open(home.path())?;
+        db.ensure_session("live", "vie", None)?;
+        block_writer(&mut db)?;
+        assert!(db.acquire_turn_lease("live", "one", 60.0)?);
+        assert!(!db.acquire_turn_lease("live", "two", 60.0)?);
+        Ok(())
+    }
+
+    #[test]
+    fn deletion_waits_for_the_profile_writer() -> rusqlite::Result<()> {
+        let home = tempfile::tempdir().unwrap();
+        let mut db = StateDb::open(home.path())?;
+        db.ensure_session("live", "vie", None)?;
+        db.ensure_session("child", "vie", None)?;
+        db.conn()?.execute("UPDATE sessions SET parent_session_id='live' WHERE id='child'", [])?;
+        block_writer(&mut db)?;
+        assert!(db.delete_session("live")?);
+        assert!(db.get_session("child")?.is_none());
+        assert_eq!(db.get_session("warm")?.unwrap()["hidden"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn compaction_waits_for_the_profile_writer() -> rusqlite::Result<()> {
+        let home = tempfile::tempdir().unwrap();
+        let mut db = StateDb::open(home.path())?;
+        db.ensure_session("live", "vie", None)?;
+        db.append_message("live", "user", Some("Old"), None, None, None, None, None, None, None)?;
+        let keep = db.append_message("live", "user", Some("New"), None, None, None, None, None, None, None)?;
+        block_writer(&mut db)?;
+        assert_eq!(db.compact_old_messages("live", keep, "Summary")?, 1);
+        assert_eq!(db.load_active_messages("live")?[0].content.as_deref(), Some("Summary"));
+        Ok(())
+    }
+
+    #[test]
+    fn compaction_keeps_history_if_the_boundary_or_summary_is_missing() -> rusqlite::Result<()> {
+        let home = tempfile::tempdir().unwrap();
+        let db = StateDb::open(home.path())?;
+        db.ensure_session("live", "vie", None)?;
+        db.append_message("live", "user", Some("Old"), None, None, None, None, None, None, None)?;
+        let keep = db.append_message("live", "user", Some("New"), None, None, None, None, None, None, None)?;
+        assert!(db.compact_old_messages("live", keep + 100, "Summary").is_err());
+        db.conn()?.execute_batch("CREATE TRIGGER skip_summary BEFORE INSERT ON messages
+            WHEN NEW._compressed_summary=1 BEGIN SELECT RAISE(IGNORE); END")?;
+        assert!(db.compact_old_messages("live", keep, "Summary").is_err());
+        assert_eq!(db.load_active_messages("live")?[0].content.as_deref(), Some("Old"));
+        Ok(())
+    }
+
     #[test]
     fn live_input_waits_for_another_session_writing_the_profile() -> rusqlite::Result<()> {
         let home = tempfile::tempdir().unwrap();
         let mut db = StateDb::open(home.path())?;
         db.ensure_session("live", "vie", None)?;
-        db.ensure_session("warm", "vie", None)?;
-
-        // Release the other writer only when SQLite actually waits. A deferred
-        // transaction reads the old snapshot, then fails without calling the handler.
-        let writer = db.profile_conn()?;
-        let mut live = db.profile_conn()?;
-        writer.execute_batch("BEGIN IMMEDIATE; UPDATE sessions SET hidden=1 WHERE id='warm'")?;
-        live.busy_handler(Some(move |retry| retry == 0 && writer.execute_batch("COMMIT").is_ok()))?;
-        // Use the shared handle path to keep this connection's busy handler.
-        db.live_notes = Some(Arc::new(Mutex::new(live)));
+        block_writer(&mut db)?;
         db.append_message("live", "user", Some("Send a list"), None, None, None, None, None, None, None)?;
         assert_eq!(db.get_session("warm")?.unwrap()["hidden"], true);
         assert_eq!(db.load_active_messages("live")?[0].content.as_deref(), Some("Send a list"));

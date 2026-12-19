@@ -179,22 +179,68 @@ def test_android_hangup(bridges, when):
         model.stop()
 
 
-def test_live_input_must_be_saved_before_the_model_can_promise(bridges):
-    model = MockOpenAI(lambda _: {"content": PROMISE}).start()
+@pytest.mark.parametrize("failure", ["input", "reply", "call", "result", "locked", "provider"])
+def test_live_failure_is_safe_to_read_aloud(bridges, failure):
+    """Old phones read the error string verbatim. Keep the event and the run id."""
+    requests = []
+
+    def respond(body):
+        requests.append(body["messages"])
+        if len(requests) == 1:
+            if failure == "provider":
+                return {"http_status": 401}
+            if failure in ("call", "result"):
+                return {"tool_calls": [{"index": 0, "id": "fruit", "type": "function",
+                                        "function": {"name": TOOL, "arguments": json.dumps({"what": NOTE})}}]}
+        return {"content": PROMISE}
+
+    model = MockOpenAI(respond).start()
     try:
         bridge = _setup_rust_bridge(bridges, model.url)
         agent = {"agent": "wellness"}
-        start = bridge.post("/v1/live/calls/start", headers=AUTH, json=agent).json()
-        live = start["live_session"]
+        live = bridge.post("/v1/live/calls/start", headers=AUTH, json=agent).json()["live_session"]
         path = Path(bridge.config["hermes"]["home"]) / "profiles/wellness/state.db"
+        conditions = {
+            "input": "NEW.role='user'",
+            "reply": "NEW.role='assistant' AND NEW.tool_calls IS NULL",
+            "call": "NEW.role='assistant' AND NEW.tool_calls IS NOT NULL",
+            "result": "NEW.role='tool'",
+        }
+
+        def turn(text):
+            with bridge.stream("POST", "/v1/live/turns", headers=AUTH,
+                               json={**agent, "live_session": live, "text": text}) as response:
+                assert response.status_code == 200
+                return read_sse(response)
+
         with sqlite3.connect(path) as db:
-            db.execute("CREATE TRIGGER reject_input BEFORE INSERT ON messages WHEN NEW.role='user' "
-                       "BEGIN SELECT RAISE(FAIL, 'input unavailable'); END")
-        with bridge.stream("POST", "/v1/live/turns", headers=AUTH,
-                           json={**agent, "live_session": live, "text": ASK}) as response:
-            assert response.status_code == 200
-            events = read_sse(response)
-        assert any(e == "run.failed" and d.get("error") == "request_storage_failed" for e, d in events), events
-        assert not model.calls
+            if failure == "locked":
+                db.execute("BEGIN IMMEDIATE")
+            elif failure in conditions:
+                db.execute(f"CREATE TRIGGER reject_write BEFORE INSERT ON messages WHEN {conditions[failure]} "
+                           "BEGIN SELECT RAISE(FAIL, 'test write refused'); END")
+            # The hidden instructions must not decide the language of the spoken error.
+            events = turn("<!--bip:live\nPlease write that down for me and check the time today.-->\n"
+                          "Envoie-moi une liste de fruits après notre appel.")
+        assert len(requests) == (0 if failure in ("input", "locked") else 1)
+        assert noted(bridge, live) == ([NOTE] if failure == "result" else [])
+        assert events[-1][0] == "run.failed", events
+        end = events[-1][1]
+        assert end["run_id"] and end["status"] == "failed"
+        # After the tool may have acted, never « couldn't save that »: the person would repeat it.
+        assert end["error"] == ("Je n’ai pas pu répondre." if failure in ("provider", "call", "result")
+                                else "Je n’ai pas pu enregistrer ça.")
+        assert not any(e == "assistant.completed" for e, _ in events)
+        if failure in ("call", "result"):
+            assert any(e == "tool.started" for e, _ in events) == (failure == "result")
+            with sqlite3.connect(path) as db:
+                db.execute("DROP TRIGGER reject_write")
+            assert turn("Merci.")[-1][0] == "assistant.completed"
+            # Replay must never leave the provider with a call missing its result.
+            history = requests[-1]
+            ids = [t["id"] for m in history for t in m.get("tool_calls", [])]
+            assert ids == [m["tool_call_id"] for m in history if m["role"] == "tool"]
+            assert ids == (["fruit"] if failure == "result" else [])
+            assert noted(bridge, live) == ([NOTE] if failure == "result" else [])
     finally:
         model.stop()

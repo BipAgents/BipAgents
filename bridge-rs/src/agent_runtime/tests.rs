@@ -4551,6 +4551,56 @@ async fn n1_and_n2_rust_without_hermes_cli_tools_settings_create_delete_and_heal
     assert!(shared.get().agent(Some("max")).is_none());
 }
 
+#[tokio::test]
+async fn refused_clarification_stops_before_another_model_call() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let gate = (entered.clone(), release.clone(), calls.clone());
+    let mock = Router::new().route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| {
+        let (entered, release, calls) = gate.clone();
+        async move {
+            if body["stream"] == true && calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                entered.notify_one();
+                release.notified().await;
+            }
+            Response::builder().header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from("data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+                .unwrap()
+        }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let home = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&home, &format!("http://{addr}/v1"), "test-model");
+    let path = profile::resolve_profile_dir(&cfg, &agent).0.join("state.db");
+    let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
+    let sid = rt.create_session(&agent, "Clarification").unwrap();
+    let run = rt.start_run(&agent, json!("Write a list"), &sid, None, None, None).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), entered.notified()).await.unwrap();
+    rusqlite::Connection::open(path).unwrap().execute_batch(
+        "CREATE TRIGGER reject_steer BEFORE INSERT ON messages WHEN NEW.role='user'
+         BEGIN SELECT RAISE(FAIL,'no room'); END"
+    ).unwrap();
+    rt.steer_run(&run, "Only fruit").unwrap();
+    release.notify_one();
+    let mut events = rt.run_events(&run).unwrap();
+    let end = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(Ok(event)) = events.next().await {
+            if crate::hermes::is_terminal(&event.r#type) {
+                return event;
+            }
+        }
+        panic!("no terminal event");
+    }).await.unwrap();
+    server.abort();
+    assert_eq!(end.r#type, "run.failed");
+    assert_eq!(end.data["error"], "clarification_storage_failed");
+    assert_eq!(end.data["pending_steer"], "Only fruit");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
 // ---- Contre-vérification 059fde48d (Claude) : un ajout pendant un tour qui échoue ne doit pas être perdu (B-n1).
 #[tokio::test]
 async fn verif0599_steer_survives_a_failed_turn() {

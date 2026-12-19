@@ -361,6 +361,15 @@ impl RunHandle {
         }
     }
 
+    fn tool_stored(&self, write: rusqlite::Result<i64>, code: &'static str) -> bool {
+        if let Err(error) = write {
+            tracing::error!(%error, code, "could not save tool history");
+            self.set_terminal("failed", String::new(), Some(code.into()));
+            return false;
+        }
+        true
+    }
+
     fn set_terminal(&self, status: &str, output: String, error: Option<String>) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.terminal_locked(&mut st, status, output, error);
@@ -618,7 +627,7 @@ struct RunUsageTracker {
 impl RunUsageTracker {
 
     fn record(&self, model: &str, call_u: &CallUsage) {
-        let _ = self.db.add_usage_for_model(
+        if let Err(error) = self.db.add_usage_for_model(
             &self.session_id,
             model,
             call_u.uncached_input(),
@@ -626,7 +635,9 @@ impl RunUsageTracker {
             call_u.cache_read_tokens,
             call_u.cache_write_tokens,
             call_u.reasoning_tokens,
-        );
+        ) {
+            tracing::warn!(%error, "could not save model usage");
+        }
         // Publish the count and cumulative usage in the same order as the events, including concurrent
         // tools and a title that can finish after the answer. Never hold the run lock across SQLite.
         let mut st = self.handle.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1694,7 +1705,11 @@ impl RustAgentRuntime {
                         tick.tick().await; // first tick fires immediately
                         loop {
                             tick.tick().await;
-                            let _ = renew_db.renew_turn_lease(&renew_sid, &renew_holder, 180.0);
+                            match renew_db.renew_turn_lease(&renew_sid, &renew_holder, 180.0) {
+                                Ok(true) => {}
+                                Ok(false) => tracing::warn!("turn lease no longer held"),
+                                Err(error) => tracing::warn!(%error, "could not renew the turn lease"),
+                            }
                         }
                     }));
                 }
@@ -1711,15 +1726,23 @@ impl RustAgentRuntime {
                     handle.set_terminal("completed", msg.into(), None);
                     return;
                 }
-                Err(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "could not acquire the turn lease");
+                    handle.set_terminal("failed", String::new(), Some("request_storage_failed".into()));
+                    return;
+                }
             }
         }
-        let _ = db.ensure_session_for(
+        if let Err(error) = db.ensure_session_for(
             &session_id,
             &profile.hermes_profile_name,
             Some(&profile.model.model),
             profile.coexist_hermes,
-        );
+        ) {
+            tracing::warn!(%error, "could not prepare the session");
+            handle.set_terminal("failed", String::new(), Some("request_storage_failed".into()));
+            return;
+        }
 
         // Load active conversation history and extract previously-seen turn notes + directly-called tools (patch 0035).
         // Medium #16: compact old history BEFORE appending the new user message so the current turn is NEVER duplicated!
@@ -1810,8 +1833,8 @@ impl RustAgentRuntime {
             other => Some(other.to_string()),
         };
 
-        // Live also needs a durable input before the model can make a promise.
-        // Without it, hang-up would see an empty call even after an after_call receipt.
+        // Every turn, including outside the lab, needs a saved input before any model or tool.
+        // In Live, hang-up could otherwise see an empty call even after an after_call receipt.
         let uid = input_uid.unwrap_or_else(|| format!("msg_{}", uuid::Uuid::new_v4().simple()));
         let user_row_id = match db.insert_message(
             &session_id,
@@ -1880,10 +1903,19 @@ impl RustAgentRuntime {
         let project_context = |built: &prompt::BuiltPrompt, user: Value, removed: &mut memory_context::Removed| {
             let mut messages = Vec::with_capacity(history.len() + 2);
             messages.push(json!({"role": "system", "content": built.system_prompt}));
+            let mut pending = Vec::new();
             for m in &history {
                 // N10: never send Hermes metadata rows to the router.
                 if !matches!(m.role.as_str(), "user" | "assistant" | "tool") {
                     continue;
+                }
+                if m.role == "tool" {
+                    pending.retain(|id| Some(*id) != m.tool_call_id.as_deref());
+                } else {
+                    finish_missing_tools(&mut messages, &mut pending);
+                    if let Some(Value::Array(calls)) = &m.tool_calls {
+                        pending.extend(calls.iter().filter_map(|call| call["id"].as_str()));
+                    }
                 }
                 let mut row = stored_to_api_message(m, replay_reasoning);
                 if m.role == "user" && m.api_content.is_some() {
@@ -1893,6 +1925,7 @@ impl RustAgentRuntime {
                 }
                 messages.push(row);
             }
+            finish_missing_tools(&mut messages, &mut pending);
             let mut user = user;
             if routine {
                 // A turn-only instruction, never stored in the user's history.
@@ -1939,7 +1972,9 @@ impl RustAgentRuntime {
                 tokio::spawn(async move {
                     let (title, usage) = ACTIVE_RUN.scope(tracker.handle.clone(), generate_title(&http_t, &ep_t, &msg_t)).await;
                     if let Some(title) = title {
-                        let _ = tracker.db.set_llm_title(&tracker.session_id, &title);
+                        if let Err(error) = tracker.db.set_llm_title(&tracker.session_id, &title) {
+                            tracing::warn!(%error, "could not save the session title");
+                        }
                     }
                     if let Some(usage) = usage {
                         tracker.record(&ep_t.model, &usage);
@@ -1992,19 +2027,26 @@ impl RustAgentRuntime {
                             }
                         }
                     }
-                } else {
-                    let _ = db.append_message(
-                        session,
-                        "user",
-                        Some(&self.wrapped),
-                        Some(&self.wrapped),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                    );
+                } else if let Err(error) = db.append_message(
+                    session,
+                    "user",
+                    Some(&self.wrapped),
+                    Some(&self.wrapped),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ) {
+                    tracing::warn!(%error, "could not save the clarification");
+                    // Return unsaved words through pending_steer, before any newer arrivals.
+                    let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut pending = self.accepted;
+                    pending.append(&mut st.steer_queue);
+                    st.steer_queue = pending;
+                    handle.terminal_locked(&mut st, "failed", String::new(), Some("clarification_storage_failed".into()));
+                    return Err(());
                 }
                 Ok(self.wrapped)
             }
@@ -2173,7 +2215,9 @@ impl RustAgentRuntime {
             // Patch 0027: unlock refused conversation turns on provider `content_filter`.
             if resp.content_filtered {
                 if user_row_id > 0 {
-                    let _ = db.deactivate_from(&session_id, user_row_id);
+                    if let Err(error) = db.deactivate_from(&session_id, user_row_id) {
+                        tracing::warn!(%error, "could not deactivate the refused input");
+                    }
                 }
                 let refusal = "Ce message a été refusé par le filtre de sécurité du modèle.";
                 let stored = db.append_reply(
@@ -2207,7 +2251,7 @@ impl RustAgentRuntime {
                 if handle.cancelled.load(Ordering::SeqCst) {
                     let partial = resp.content.trim().to_string();
                     if !partial.is_empty() {
-                        let _ = db.append_message(
+                        if let Err(error) = db.append_message(
                             &session_id,
                             "assistant",
                             Some(&partial),
@@ -2218,7 +2262,9 @@ impl RustAgentRuntime {
                             Some("cancelled"),
                             (!resp.reasoning.is_empty()).then_some(resp.reasoning.as_str()),
                             None,
-                        );
+                        ) {
+                            tracing::warn!(%error, "could not save the cancelled reply");
+                        }
                         final_output = partial;
                     }
                     handle.set_terminal("cancelled", final_output, None);
@@ -2228,10 +2274,12 @@ impl RustAgentRuntime {
                 let reasoning = (!resp.reasoning.is_empty()).then_some(resp.reasoning.as_str());
                 let fragment = |finish: &str| {
                     if !final_output.is_empty() {
-                        let _ = db.append_message(
+                        if let Err(error) = db.append_message(
                             &session_id, "assistant", Some(&final_output), None, None, None, None,
                             Some(finish), reasoning, None,
-                        );
+                        ) {
+                            tracing::warn!(%error, "could not save the interrupted reply");
+                        }
                     }
                 };
                 // 1.3 (11-12g + D-n4): if the user sent a clarification while this reply was streaming,
@@ -2292,6 +2340,9 @@ impl RustAgentRuntime {
                     .transpose();
                 self.record_real_turn_ok(&agent.name);
                 if handle.cancelled.load(Ordering::SeqCst) {
+                    if let Err(error) = &stored {
+                        tracing::warn!(%error, "could not save the stopped reply");
+                    }
                     if let Ok(Some(uid)) = &stored {
                         if let Err(err) = db.cancel_reply(&session_id, uid) {
                             tracing::warn!(error = %err, "could not mark the saved reply stopped");
@@ -2323,7 +2374,7 @@ impl RustAgentRuntime {
                 })
                 .collect();
             let tc_arr = Value::Array(tc_json);
-            let _ = db.append_message(
+            let stored = db.append_message(
                 &session_id,
                 "assistant",
                 (!preference && !resp.content.is_empty()).then_some(resp.content.as_str()),
@@ -2335,6 +2386,9 @@ impl RustAgentRuntime {
                 (flash || !resp.reasoning.is_empty()).then_some(resp.reasoning.as_str()),
                 None,
             );
+            if !handle.tool_stored(stored, "tool_call_storage_failed") {
+                return;
+            }
             messages.push(assistant_message(&resp.content, flash.then_some(resp.reasoning.as_str()), Some(tc_arr)));
 
             let mut frame = None;
@@ -2438,7 +2492,7 @@ impl RustAgentRuntime {
                             limits.and_then(|l| completed_native_call(&mut turn, tc, &event, &l, long))
                         };
                     }
-                    let _ = db.append_message(
+                    let stored = db.append_message(
                         &session_id,
                         "tool",
                         Some(&clean_output),
@@ -2450,6 +2504,9 @@ impl RustAgentRuntime {
                         None,
                         None,
                     );
+                    if !handle.tool_stored(stored, "tool_result_storage_failed") {
+                        return;
+                    }
                     messages.push(json!({
                         "role": "tool",
                         "tool_call_id": tc.id,
@@ -2461,8 +2518,11 @@ impl RustAgentRuntime {
                     // The assistant row already names the whole batch. Pair every skipped
                     // call with a result without dispatching any later writes.
                     for tc in batches.flat_map(|(calls, _)| calls) {
-                        let _ = db.append_message(&session_id, "tool", Some("Tool cancelled."), None,
+                        let stored = db.append_message(&session_id, "tool", Some("Tool cancelled."), None,
                             Some(&tc.id), None, Some(&tc.name), None, None, None);
+                        if !handle.tool_stored(stored, "tool_result_storage_failed") {
+                            return;
+                        }
                     }
                     self.record_real_turn_ok(&agent.name);
                     let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3144,6 +3204,19 @@ fn assistant_message(content: &str, reasoning: Option<&str>, calls: Option<Value
     msg
 }
 
+// A crash or rejected write can leave a saved call without its result.
+// Complete the provider's input only, without inventing a receipt in the database
+// or repeating an action whose effects are unknown.
+fn finish_missing_tools(messages: &mut Vec<Value>, pending: &mut Vec<&str>) {
+    for id in pending.drain(..) {
+        messages.push(json!({
+            "role": "tool",
+            "tool_call_id": id,
+            "content": "Result unavailable. The action may already have happened. Do not retry automatically.",
+        }));
+    }
+}
+
 fn stored_to_api_message(m: &state_db::StoredMessage, replay_reasoning: bool) -> Value {
     let mut obj = Map::new();
     obj.insert("role".into(), json!(m.role));
@@ -3399,10 +3472,15 @@ fn compact_history_if_needed(
         }
     }
     let summary_text = summary_lines.join("\n").chars().take(4_000).collect::<String>();
-    if db.compact_old_messages(session_id, keep_from_id, &summary_text).is_ok() {
-        return db.load_active_messages(session_id).unwrap_or(history);
+    match db.compact_old_messages(session_id, keep_from_id, &summary_text)
+        .and_then(|_| db.load_active_messages(session_id))
+    {
+        Ok(compacted) => compacted,
+        Err(error) => {
+            tracing::warn!(%error, "could not load compacted history");
+            history
+        }
     }
-    history
 }
 
 // Keep at most eight deferred or child reads in flight. Refill each slot as
