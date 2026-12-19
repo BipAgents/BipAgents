@@ -151,8 +151,8 @@ sie bewusst Hermes überlässt.
 - `model_route.rs` legt bei EUrouter einen Anbieter fest, damit dessen Prompt-Cache greift (Eingabe aus dem Cache zu
   etwa 17,5 % des Preises); `model_choice.rs` lässt Selbsthoster ein Modell pro Agent wählen.
 - Patch 0020 meldet den Verbrauch jedes Modellaufrufs, mit dem `jobs.rs` und `runs.rs` eine Aufgabe stoppen, bevor sie
-  ihr Budget überschreitet. Ist das Wochenguthaben aufgebraucht, pausiert `credit.rs` automatische Aufgaben.
-  Gespräche bleiben möglich.
+  ihr Budget überschreitet. Sind das Wochenguthaben und das zugekaufte Guthaben aufgebraucht,
+  pausiert `credit.rs` automatische Aufgaben. Die Bridge lässt Gespräche weiter zu.
 - `sleep.rs` stoppt Hermes auf einem Platz, den seit Tagen niemand nutzt, und weckt es bei der nächsten Anfrage.
 
 ## Installation, Backups und Umzüge
