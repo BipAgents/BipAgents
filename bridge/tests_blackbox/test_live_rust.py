@@ -1,7 +1,9 @@
 """A Live call from the Android screen. Only the OpenAI endpoint is fake."""
 import json
+import sqlite3
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -20,7 +22,7 @@ TOOL = "mcp__bipagents__after_call"
 
 @pytest.mark.parametrize("when", [
     "first", "no_brief", "noted", "unnoted", "unnoted_silent", "streaming", "heard",
-    "before_tool", "before_tool_with_id", "brief_write_error",
+    "before_tool", "before_tool_with_id", "brief_write_error", "warm_in_flight",
 ])
 def test_android_hangup(bridges, when):
     unnoted = when.startswith("unnoted")
@@ -38,6 +40,8 @@ def test_android_hangup(bridges, when):
         last = body["messages"][-1]
         text = last.get("content") or ""
         if "<!--bip:warm" in text:
+            if when == "warm_in_flight":
+                pause()
             return {"content": "OK"}
         if "<!--bip:after-call" in text:
             closing.append(text)
@@ -87,6 +91,9 @@ def test_android_hangup(bridges, when):
         live = start["live_session"]
         session = brief["session"] or start.get("session")
         assert session and session != live
+        if when == "warm_in_flight":
+            # Keep the scratch session in flight through the real turn and hang-up.
+            assert entered.wait(10)
         with bridge.stream("POST", "/v1/live/turns", headers=AUTH,
                            json={**agent, "live_session": live, "text": prelude + "\n\n" + ASK,
                                  "attachments": []}) as response:
@@ -125,6 +132,9 @@ def test_android_hangup(bridges, when):
         assert not timed_out.is_set()
         assert TOOL in tools
         assert wait_until(lambda: closing, timeout=12)
+        if when == "warm_in_flight":
+            assert not timed_out.is_set()
+            release.set()
         assert len(closing) == 1 and ASK in closing[0] and PROMISE in closing[0], closing
         if not unnoted:
             assert len(receipt) == 1 and "Noted for after the call" in receipt[0], receipt
@@ -166,4 +176,25 @@ def test_android_hangup(bridges, when):
             assert len(closing) == 2
     finally:
         release.set()
+        model.stop()
+
+
+def test_live_input_must_be_saved_before_the_model_can_promise(bridges):
+    model = MockOpenAI(lambda _: {"content": PROMISE}).start()
+    try:
+        bridge = _setup_rust_bridge(bridges, model.url)
+        agent = {"agent": "wellness"}
+        start = bridge.post("/v1/live/calls/start", headers=AUTH, json=agent).json()
+        live = start["live_session"]
+        path = Path(bridge.config["hermes"]["home"]) / "profiles/wellness/state.db"
+        with sqlite3.connect(path) as db:
+            db.execute("CREATE TRIGGER reject_input BEFORE INSERT ON messages WHEN NEW.role='user' "
+                       "BEGIN SELECT RAISE(FAIL, 'input unavailable'); END")
+        with bridge.stream("POST", "/v1/live/turns", headers=AUTH,
+                           json={**agent, "live_session": live, "text": ASK}) as response:
+            assert response.status_code == 200
+            events = read_sse(response)
+        assert any(e == "run.failed" and d.get("error") == "request_storage_failed" for e, d in events), events
+        assert not model.calls
+    finally:
         model.stop()

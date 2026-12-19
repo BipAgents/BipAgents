@@ -5,6 +5,7 @@ picture inline for everywhere else; the pages' policy opens only the maps' door.
 import gzip
 import json
 import re
+import time
 
 from bbkit.common import AUTH
 from bbkit.fakes import VECTOR_TILE
@@ -79,11 +80,23 @@ def test_glyphs_and_sprite_only_what_the_style_uses(bridge, fakes):
 
 def test_misses_have_a_budget(bridge, fakes):
     """A page cannot make the bridge ask the provider for tiles without end: past the budget, 429 and nothing asked."""
-    statuses = [bridge.get(f"/v1/maps/tiles/openmaptiles/14/{x}/7000.pbf", headers=AUTH).status_code
-                for x in range(420)]
-    assert statuses.count(200) >= 380 and statuses[-1] == 429, statuses.count(200)
-    tiles = [p for p in vector_seen(fakes) if p.startswith("/vector/planet/20261018/")]
-    assert len(tiles) == statuses.count(200)
+    # The style and TileJSON spend the first two tokens. A refill can land even on the last request.
+    burst, refill = 400, 8
+    expected = ["/vector/styles/positron", "/vector/planet"]
+    denied = 0
+    start = time.monotonic()
+    for x in range(1000):  # allow more misses when a slow runner earns more tokens
+        status = bridge.get(f"/v1/maps/tiles/openmaptiles/14/{x}/7000.pbf", headers=AUTH).status_code
+        if status == 200:
+            expected.append(f"/vector/planet/20261018/14/{x}/7000.pbf")
+            assert len(expected) <= burst + int((time.monotonic() - start) * refill)
+        else:
+            assert status == 429 and len(expected) >= burst
+            denied += 1
+            if denied == 20:
+                break
+    assert denied == 20
+    assert vector_seen(fakes) == expected
 
 
 def test_the_switch_turns_the_door_off(bridges, fakes):
