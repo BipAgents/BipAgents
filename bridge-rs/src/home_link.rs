@@ -44,10 +44,10 @@ fn endpoint() -> String {
     format!("{}/v1/home/beat", crate::templates::DEFAULT_GUICHET)
 }
 
-fn prune(state: &AppState, active: &[Value], replace: Option<&str>) -> anyhow::Result<()> {
+fn prune(state: &AppState, active: &[Value]) -> anyhow::Result<()> {
     let keys = device_keys::of(&state.config());
     for (device, id) in keys.account_keys() {
-        if Some(device.as_str()) == replace || !active.iter().any(|d| d == &device) {
+        if !active.iter().any(|d| d == &device) {
             for gone in keys.remove_with(&id, Some(state))? {
                 crate::data_export::device_removed(&state.config(), &gone);
                 crate::phone_exit::close_tunnels(Some(&gone));
@@ -74,7 +74,7 @@ fn read_link(state: &AppState) -> ApiResult<Value> {
 fn cut(state: &AppState) -> ApiResult<()> {
     *LIVE.lock().unwrap() = None;
     device_keys::of(&state.config()).detach_qr().map_err(anyhow::Error::from)?;
-    prune(state, &[], None)?;
+    prune(state, &[])?;
     std::fs::remove_file(credential(state)).map_err(anyhow::Error::from)?;
     Ok(())
 }
@@ -108,7 +108,7 @@ async fn beat(state: &AppState, body: Value) -> ApiResult<Value> {
         other => other?,
     };
     let active = out["active"].as_array().ok_or_else(unavailable)?;
-    prune(state, active, None)?;
+    prune(state, active)?;
     *LIVE.lock().unwrap() = Some((device_keys::of(&state.config()).path, Instant::now()));
     Ok(out)
 }
@@ -149,9 +149,12 @@ pub async fn poll(state: AppState) {
 fn issue(state: &AppState, grant: &Value) -> ApiResult<Response> {
     let device = grant["device"].as_str().ok_or_else(unavailable)?;
     let name = grant["name"].as_str().ok_or_else(unavailable)?;
-    prune(state, grant["active"].as_array().ok_or_else(unavailable)?, Some(device))?;
+    // beat already pruned devices that left the account. This one is only rotating its key.
     let config = state.config();
-    let (_, key) = device_keys::of(&config).mint_for(name, None, Some(device), false)?;
+    let (id, key) = device_keys::of(&config).mint_for(name, None, Some(device), false)?;
+    state.desktop_tickets.revoke(Some(std::slice::from_ref(&id)));
+    crate::data_export::device_removed(&config, &id);
+    crate::phone_exit::close_tunnels(Some(&id));
     Ok(web::ok(
         json!({"bridgeURL":config.public_url,"bridgeKey":key,"fingerprint":lan::fingerprint(&config).unwrap_or_default(),"agents":[],"reopened":true}),
     ))
@@ -322,6 +325,30 @@ pub async fn claim(state: &AppState, challenges: &Challenges, body: Claim) -> Ap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn relinking_keeps_notifications_until_the_account_device_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::notebook::tests_config(dir.path());
+        let keys = device_keys::of(&config);
+        let app = crate::app::create_app(config, crate::app::AppOptions { start_background: false }).unwrap();
+        let state = &app.state;
+        let (id, old) = keys.mint_for("Phone", None, Some("phone"), false).unwrap();
+        state.store.register_device("token", "sandbox", &[], None, Some(&id)).unwrap();
+        let grant = json!({"active":["phone"], "device":"phone", "name":"Phone"});
+        prune(state, grant["active"].as_array().unwrap()).unwrap();
+        issue(state, &grant).unwrap();
+        assert!(keys.was_retired(Some(&old)));
+        assert_eq!(keys.account_keys(), vec![("phone".into(), id.clone())]);
+        assert!(state.store.get_device("token").await.unwrap().is_some());
+        let caller = Caller { device: Some(id) };
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {old}").parse().unwrap());
+        assert!(device_keys::registration_guard(state, &caller, &headers).is_err());
+        prune(state, &[]).unwrap();
+        assert!(state.store.get_device("token").await.unwrap().is_none());
+        app.shutdown().await;
+    }
 
     #[test]
     fn only_a_committed_qr_rotation_activates_the_link() {

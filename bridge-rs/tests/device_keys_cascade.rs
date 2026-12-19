@@ -104,6 +104,30 @@ async fn a_device_taken_off_loses_the_keys_it_made_itself() {
     app.shutdown().await;
 }
 
+#[tokio::test]
+async fn removing_an_unregistered_mac_preserves_legacy_and_active_phones() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = TestApp::new(config(dir.path(), &Urls::default()));
+    let (k, v) = auth();
+    let headers = [(k, v.as_str())];
+    let store = &app.app.state.store;
+    let legacy = "aa".repeat(32);
+    let active = "bb".repeat(32);
+    store.upsert_device(&legacy, "production", &["wellness".into()]).await.unwrap();
+    let body = json!({"token": active, "environment": "sandbox"});
+    assert_eq!(app.send_json("POST", "/v1/devices", &headers, &body).await.status, 200);
+    let (id, _) = mint(&app, &v, "Old Mac").await;
+    for expected in [200, 404] {
+        let removed = app.request("DELETE", &format!("/v1/device-keys/{id}"), &headers, None).await;
+        assert_eq!(removed.status.as_u16(), expected);
+        let devices = store.devices_for_agent("wellness").await.unwrap();
+        for token in [&legacy, &active] {
+            assert!(devices.iter().any(|row| row["token"] == *token));
+        }
+    }
+    app.shutdown().await;
+}
+
 /// The file can't be written (a full disk, a read-only one; here a folder where its temporary file goes): removing
 /// the Mac is a 500, never `{"ok": true}`, and its key, and the one it made, still work (the app tries again). A new
 /// key is a 500 too. Once the disk is back, the same DELETE takes them.

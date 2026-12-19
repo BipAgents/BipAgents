@@ -64,7 +64,16 @@ pub(crate) fn registration_guard(
     let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let config = state.config();
     let current = match &caller.device {
-        Some(id) => of(&config).read().iter().any(|row| row["id"] == *id),
+        // An account reconnect rotates the key but keeps the device and its registrations.
+        Some(id) => crate::auth::bearer_of(headers).is_some_and(|key| {
+            let wanted = hash(&key);
+            of(&config).read().iter().any(|row| {
+                row["id"] == *id
+                    && row["hash"]
+                        .as_str()
+                        .is_some_and(|stored| crate::auth::constant_time_eq(stored.as_bytes(), wanted.as_bytes()))
+            })
+        }),
         None => crate::auth::key_matches(&config.bridge_key, crate::auth::bearer_of(headers).as_deref()),
     };
     if !current {
@@ -283,10 +292,19 @@ impl DeviceKeys {
                 return Err(MakerGone.into());
             }
         }
+        // Refresh an account device in place. Keeping its id also lets a later removal
+        // revoke tokens registered before the refresh. Never transfer local QR privileges.
+        let previous = account.filter(|_| !local_qr).and_then(|account| {
+            let index =
+                rows.iter().position(|row| row.get("account_device").and_then(Value::as_str) == Some(account))?;
+            Some(rows.remove(index))
+        });
         if rows.len() >= MAX_DEVICES {
             anyhow::bail!("too many devices: remove one first");
         }
-        let (device, key) = (crate::py::token_hex(6), crate::py::token_urlsafe(32));
+        let device =
+            previous.as_ref().map(|row| crate::py::py_str(&row["id"])).unwrap_or_else(|| crate::py::token_hex(6));
+        let key = crate::py::token_urlsafe(32);
         let words: String = name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
         let mut row = Dict::new();
         row.insert("id".into(), json!(device));
@@ -305,6 +323,9 @@ impl DeviceKeys {
         }
         rows.push(row);
         self.write(&rows)?;
+        if let Some(old) = previous {
+            self.retire(vec![crate::py::py_str(&old["hash"])]);
+        }
         Ok((device, key))
     }
 

@@ -660,9 +660,12 @@ impl Store {
 
     pub(crate) fn revoke_devices(&self, gone: Option<&[String]>) -> anyhow::Result<()> {
         if let Some(ids) = gone {
-            // Until an older phone registers again, its token cannot be attributed safely.
+            if ids.is_empty() {
+                return Ok(());
+            }
+            // A legacy token has no known owner until its phone registers again.
             self.count_sync(
-                "DELETE FROM devices WHERE device_id IS NULL OR device_id IN (SELECT value FROM json_each(?))",
+                "DELETE FROM devices WHERE device_id IN (SELECT value FROM json_each(?))",
                 &[text(&json!(ids).to_string())],
             )?;
         } else {
