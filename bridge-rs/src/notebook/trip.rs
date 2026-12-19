@@ -248,7 +248,7 @@ pub fn detect(config: &Config) -> anyhow::Result<usize> {
         page.touch();
         let summary = format!("{} : {}", super::words(&lang).tidy, trip_word(&lang));
         super::commit(config, Part::Main, &path, Some(&before), Some(&page.render()), &who, "trip", &summary)?;
-        super::archive::place_one_locked(config, &path, &page, chrono::Local::now().date_naive(), &who)?;
+        super::archive::place_one_locked(config, &path, &page, crate::dates::today(config), &who)?;
         done.push(page.id());
     }
     if !done.is_empty() {
@@ -276,7 +276,7 @@ pub fn convert_locked(config: &Config, query: &str, who: &Who) -> anyhow::Result
     page.touch();
     let summary = format!("{} : {}", super::words(&lang).tidy, trip_word(&lang));
     super::commit(config, Part::Main, &found.path, Some(&before), Some(&page.render()), who, "trip", &summary)?;
-    super::archive::place_one_locked(config, &found.path, &page, chrono::Local::now().date_naive(), who)?;
+    super::archive::place_one_locked(config, &found.path, &page, crate::dates::today(config), who)?;
     let id = page.id();
     super::update_state(config, |s| {
         let mut all = super::strings(s.get("trips_seen"));
@@ -564,7 +564,10 @@ pub fn cluster(found: &[(NaiveDate, u32)]) -> Option<(NaiveDate, NaiveDate)> {
 /// The trip's first and last days: its frontmatter's `start` and `end`, else the main cluster (`cluster`) of the
 /// dates its « Dates » holds (« du 12 au 19 novembre » too), else of those of its itinerary and bookings.
 pub fn dates_of(page: &Page) -> (Option<NaiveDate>, Option<NaiveDate>) {
-    let today = chrono::Local::now().date_naive();
+    dates_at(page, chrono::Local::now().date_naive())
+}
+
+pub(super) fn dates_at(page: &Page, today: NaiveDate) -> (Option<NaiveDate>, Option<NaiveDate>) {
     let (mut start, mut end) = (front_date(page, "start"), front_date(page, "end"));
     if start.is_some() && end.is_some() {
         return (start, end);
@@ -605,8 +608,8 @@ pub fn dates_of(page: &Page) -> (Option<NaiveDate>, Option<NaiveDate>) {
 
 /// The dates shown for a trip: none when they span more than `PLAIN_SPAN` days (no countdown, no « under way », not
 /// in the home: a plain list).
-pub fn shown_dates(page: &Page) -> (Option<NaiveDate>, Option<NaiveDate>) {
-    match dates_of(page) {
+pub fn shown_dates(page: &Page, today: NaiveDate) -> (Option<NaiveDate>, Option<NaiveDate>) {
+    match dates_at(page, today) {
         (Some(s), Some(e)) if (e - s).num_days() > PLAIN_SPAN => (None, None),
         dates => dates,
     }
@@ -641,10 +644,9 @@ fn place_name(text: &str) -> String {
 
 /// The trip for the apps' layout: its dates and destination, the days, the bookings (its own lines and the
 /// booking records that name it), the packing list, its places and the agents' page with a map linked to it.
-pub fn view(config: &Config, part: Part, path: &str, page: &Page) -> Value {
+pub fn view(config: &Config, part: Part, path: &str, page: &Page, today: NaiveDate) -> Value {
     let lang = super::language(config);
-    let (start, end) = shown_dates(page);
-    let today = chrono::Local::now().date_naive();
+    let (start, end) = shown_dates(page, today);
     let around = start.unwrap_or(today);
     let length = match (start, end) {
         (Some(s), Some(e)) if e >= s => Some((e - s).num_days() + 1),
@@ -778,7 +780,7 @@ pub fn upcoming(config: &Config, today: NaiveDate) -> Vec<Value> {
         if page.kind() != "trip" {
             continue;
         }
-        let (Some(start), end) = shown_dates(&page) else { continue };
+        let (Some(start), end) = shown_dates(&page, today) else { continue };
         let end = end.unwrap_or(start);
         let until = (start - today).num_days();
         if until > HOME_DAYS || end < today {
@@ -963,6 +965,6 @@ mod tests {
             "---\ntype: trip\nstart: 2021-12-31\nend: 2026-12-20\n---\n# Europe\n\n## Notes\n- Vol le 12/05/2024\n";
         let page = Page::parse(text, "x");
         assert_eq!(dates_of(&page).0, NaiveDate::from_ymd_opt(2021, 12, 31));
-        assert_eq!(shown_dates(&page), (None, None));
+        assert_eq!(shown_dates(&page, NaiveDate::from_ymd_opt(2026, 12, 19).unwrap()), (None, None));
     }
 }

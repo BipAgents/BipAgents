@@ -164,7 +164,7 @@ pub fn place_one_locked(
     let w = super::words(&lang);
     let kept = super::strings(super::read_state(config).get("archive_kept"));
     let folder = path.rsplit_once('/').map(|(f, _)| f.to_string()).unwrap_or_default();
-    let end = super::trip::dates_of(page).1;
+    let end = super::trip::dates_at(page, today).1;
     // over, or called off (Alex, 2026-11-03: a week-end moved then cancelled stayed among the trips to come)
     let past = (end.is_some_and(|e| e < today) || super::trip::cancelled(page)) && !kept.contains(&page.id());
     let wanted = if past { w.past_trips() } else { w.trips.to_string() };

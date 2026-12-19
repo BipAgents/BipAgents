@@ -7,8 +7,10 @@ import os
 import signal
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -17,6 +19,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from bbkit.bridge import Bridge, Bridges, patched_hermes  # noqa: E402
+from bbkit.common import AUTH  # noqa: E402
 from bbkit.fakebin import install  # noqa: E402
 from bbkit.fakes import Fakes  # noqa: E402
 
@@ -108,6 +111,29 @@ def bridges(request, tmp_path, fakes, fakebin, p8_path):
 def bridge(bridges) -> Bridge:
     """The default bridge (tests/conftest.py's `client`), started."""
     return bridges.new().start()
+
+
+@pytest.fixture(params=["UTC", "Europe/Paris"])
+def phone_zone(request):
+    return request.param
+
+
+@pytest.fixture(params=[-1, 0, 1], ids=["22h30Z", "23h30Z", "00h30Z"])
+def midnight(request, phone_zone):
+    """Start a UTC bridge on either side of both midnights. Date inputs follow the phone, never pytest's host."""
+    now = datetime(2026, 12, 19, 23, 30, tzinfo=timezone.utc) + timedelta(hours=request.param)
+    today = now.astimezone(ZoneInfo(phone_zone)).date()
+
+    def start(bridge):
+        clock = bridge.root / "clock"
+        clock.write_text(str(now.timestamp()))
+        bridge.env_extra["BB_CLOCK"] = str(clock)
+        bridge.start()
+        response = bridge.put("/v1/time/device", headers=AUTH, json={"time_zone": phone_zone})
+        assert response.status_code == 200 and response.json()["time_zone"] == phone_zone, response.text
+        return lambda days: (today + timedelta(days=days)).isoformat()
+
+    return start
 
 
 def managed_install(bridge: Bridge, fakes, agents=("coach",), **hermes: Any) -> Path:
