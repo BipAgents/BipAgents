@@ -18,12 +18,13 @@ import json
 import os
 import shutil
 import tarfile
+import tempfile
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 import httpx
 
-from . import hermes, public_repo, release_key
+from . import hermes, public_repo, release_key, safe_archive
 
 VOICES_URL = os.environ.get("BIPAGENTS_VOICES_URL", "")
 RELEASE = os.environ.get("BIPAGENTS_VOICES_RELEASE", "")   # a given release instead of the latest
@@ -63,31 +64,43 @@ def source(home: Path) -> Tuple[Optional[str], Optional[str]]:
     return None, None
 
 
-def _package(client: httpx.Client, base: str, name: str, target: Path) -> None:
-    """A package's folder: its manifest, then each file it lists, checked, into a temporary folder moved in place."""
+def _destination(target: Path, name: str) -> Path:
+    if len(safe_archive.parts(name)) != 1 or name.startswith(".") or name == "index.json":
+        raise safe_archive.Refused(safe_archive.REFUSED)
     done = target / name
+    if done.is_symlink() or (done / "manifest.json").is_symlink():
+        raise safe_archive.Refused(safe_archive.REFUSED)
+    return done
+
+
+def _package(client: httpx.Client, base: str, name: str, target: Path) -> None:
+    """The same checks apply when the server sends a manifest and individual files instead of a tar."""
+    done = _destination(target, name)
     if (done / "manifest.json").is_file():
         return
-    manifest_bytes = client.get(f"{base}{name}/manifest.json").raise_for_status().content
-    files = json.loads(manifest_bytes)["files"]
-    partial = target / f"{name}.part"
-    shutil.rmtree(partial, ignore_errors=True)
-    for path, spec in sorted(files.items()):
-        if ".." in path:
-            raise ValueError(f"bad path in {name}: {path}")
-        out = partial / path
-        out.parent.mkdir(parents=True, exist_ok=True)
-        digest = hashlib.sha256()
-        with client.stream("GET", f"{base}{name}/{path}") as response, open(out, "wb") as fh:
-            response.raise_for_status()
-            for block in response.iter_bytes(1 << 20):
-                digest.update(block)
-                fh.write(block)
-        if digest.hexdigest() != spec["sha256"]:
-            raise ValueError(f"{name}/{path}: checksum")
-    (partial / "manifest.json").write_bytes(manifest_bytes)
-    shutil.rmtree(done, ignore_errors=True)
-    partial.rename(done)
+    budget = safe_archive.Budget(total=4 << 30, single=2 << 30, count=10_000)
+    with tempfile.TemporaryDirectory(dir=target) as tmp:
+        partial = Path(tmp)
+        with safe_archive.directory(partial) as top:
+            with client.stream("GET", f"{base}{name}/manifest.json") as response:
+                response.raise_for_status()
+                manifest = bytearray()
+                for block in response.iter_bytes(1 << 20):
+                    manifest.extend(block)
+                    if len(manifest) > safe_archive.MAX_JSON:
+                        raise safe_archive.Refused(safe_archive.TOO_LARGE)
+            budget.check(len(manifest))
+            budget.write(top, ("manifest.json",), [manifest], len(manifest))
+            for path, spec in json.loads(manifest)["files"].items():
+                parts = safe_archive.parts(path)
+                budget.check(0)
+                with client.stream("GET", f"{base}{name}/{path}") as response:
+                    response.raise_for_status()
+                    budget.write(top, parts, response.iter_bytes(1 << 20), None)
+                if _sha256(partial / path) != spec["sha256"]:
+                    raise ValueError(f"{name}/{path}: checksum")
+        shutil.rmtree(done, ignore_errors=True)
+        partial.rename(done)
 
 
 def _sha256(path: Path) -> str:
@@ -134,56 +147,51 @@ def _archive(client: httpx.Client, base: str, sums: dict, entry: dict, target: P
     under `<folder>/` taken out into a temporary folder, its manifest checked against the index and each file against
     its manifest, then moved in place."""
     name = str(entry["folder"])
-    done = target / name
+    done = _destination(target, name)
     if (done / "manifest.json").is_file():
         return
-    if "/" in name or ".." in name or not name:
-        raise ValueError(f"bad package name: {name}")
     asset = f"{name}.tar.gz"
     expected = sums.get(asset)
     if expected is None:
         raise ValueError(f"{asset} isn't in the release's SHA256SUMS")
-    download = target / f".{asset}.part"
-    partial = target / f"{name}.part"
-    shutil.rmtree(partial, ignore_errors=True)
-    try:
+    budget = safe_archive.Budget(total=4 << 30, single=2 << 30, count=10_000)
+    with tempfile.TemporaryFile(dir=target) as download, tempfile.TemporaryDirectory(dir=target) as tmp:
+        partial = Path(tmp)
         digest = hashlib.sha256()
-        with client.stream("GET", f"{base}{asset}") as response, open(download, "wb") as fh:
+        with client.stream("GET", f"{base}{asset}") as response:
             response.raise_for_status()
             for block in response.iter_bytes(1 << 20):
+                if download.tell() + len(block) > budget.remaining:
+                    raise safe_archive.Refused(safe_archive.TOO_LARGE)
                 digest.update(block)
-                fh.write(block)
+                download.write(block)
         if digest.hexdigest() != expected:
             raise ValueError(f"{asset}: checksum")
-        with tarfile.open(download, "r:gz") as tar:
-            for member in tar:
-                parts = member.name.split("/")
-                if parts[0] != name or ".." in parts or "" in parts[1:]:
-                    raise ValueError(f"{asset}: {member.name} outside its folder")
-                if member.isdir():
-                    continue
-                if not member.isfile() or len(parts) < 2:
-                    raise ValueError(f"{asset}: {member.name} isn't a file of the package")
-                out = partial.joinpath(*parts[1:])
-                out.parent.mkdir(parents=True, exist_ok=True)
-                source = tar.extractfile(member)
-                with open(out, "wb") as fh:
-                    shutil.copyfileobj(source, fh, 1 << 20)
+        download.seek(0)
+        with safe_archive.open_tar(download) as tar, safe_archive.directory(partial) as top:
+            for member in safe_archive.members(tar, budget):
+                try:
+                    parts = safe_archive.parts(member.name)
+                except safe_archive.Refused:
+                    raise ValueError(f"{asset}: a file is outside its folder") from None
+                if parts[0] != name:
+                    raise ValueError(f"{asset}: a file is outside its folder")
+                if not member.isdir() and (not member.isfile() or len(parts) < 2):
+                    raise ValueError(f"{asset}: an entry isn't a file of the package")
+                if parts[1:] == ("manifest.json",) and member.size > safe_archive.MAX_JSON:
+                    raise safe_archive.Refused(safe_archive.TOO_LARGE)
+                safe_archive.put(tar, member, budget, top, parts[1:])
         manifest = partial / "manifest.json"
         if not manifest.is_file():
             raise ValueError(f"{asset}: no manifest.json")
         if entry.get("manifest_sha256") and _sha256(manifest) != entry["manifest_sha256"]:
             raise ValueError(f"{name}/manifest.json: checksum")
         for path, spec in json.loads(manifest.read_text(encoding="utf-8"))["files"].items():
-            if ".." in path or not (partial / path).is_file() or _sha256(partial / path) != spec["sha256"]:
+            file = partial.joinpath(*safe_archive.parts(path))
+            if not file.is_file() or _sha256(file) != spec["sha256"]:
                 raise ValueError(f"{name}/{path}: checksum")
         shutil.rmtree(done, ignore_errors=True)
         partial.rename(done)
-    except BaseException:
-        shutil.rmtree(partial, ignore_errors=True)
-        raise
-    finally:
-        download.unlink(missing_ok=True)
 
 
 def install(languages: List[str], home: Path, runner: hermes.Runner, say: Callable[[str], None],
@@ -204,7 +212,9 @@ def install(languages: List[str], home: Path, runner: hermes.Runner, say: Callab
     try:
         with httpx.Client(timeout=httpx.Timeout(30, read=120), follow_redirects=True, transport=transport,
                           headers=headers) as client:
-            target.mkdir(parents=True, exist_ok=True)
+            home.mkdir(parents=True, exist_ok=True)
+            with safe_archive.directory(home, target.relative_to(home).parts):
+                pass
             if base is not None:
                 index = client.get(f"{base}index.json").raise_for_status().json()
 
@@ -238,13 +248,16 @@ def install(languages: List[str], home: Path, runner: hermes.Runner, say: Callab
                 entry = index["languages"][name]
                 fetch(entry)
                 kept[name] = entry
-        (target / "index.json").write_text(json.dumps({"languages": kept, "mimi": index["mimi"]}), encoding="utf-8")
+        with tempfile.TemporaryDirectory(dir=target) as tmp:
+            new_index = Path(tmp) / "index.json"
+            new_index.write_text(json.dumps({"languages": kept, "mimi": index["mimi"]}), encoding="utf-8")
+            new_index.replace(target / "index.json")
         used = {entry["folder"] for entry in kept.values()} | {index["mimi"]["folder"], "index.json"}
         for item in target.iterdir():
             if item.name not in used:
                 shutil.rmtree(item, ignore_errors=True) if item.is_dir() else item.unlink(missing_ok=True)
         return target
-    except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
+    except (httpx.HTTPError, OSError, EOFError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
         say(f"  the light voices can't be had ({type(exc).__name__}: {str(exc)[:120]}): Pocket's own models instead")
         return None
 

@@ -666,3 +666,68 @@ def test_a_computer_s_agents_keep_only_how_they_look_and_their_key(computer, pla
     assert not (browsers / "mcp.json").exists() and (browsers / "profile" / "Default" / "Preferences").exists()
 
 
+
+
+def test_refused_export_leaves_agents_running_and_no_partial_files(place, tmp_path):
+    alone = tmp_path / "computer"
+    hub = alone / ".hermes"
+    write(hub / "config.yaml", "{}")
+    write(hub / "profiles/test/.profile", "marker")
+    _, out = export(to_place.LoneHermes(hub, alone), tmp_path, lone=True)
+    new, config = place
+    before = config.read_bytes()
+    runner = hermes.Runner(dry=True)
+    with pytest.raises(moving.SealedError, match="can't import safely"):
+        to_place.bring_in(out, CODE, runner, base=new, repo=tmp_path / "repo")
+    assert runner.log == [] and config.read_bytes() == before
+    assert (new / ".hermes/profiles/assistant/memories/MEMORY.md").read_text() == "Bonjour."
+    assert not (new / to_place.FOLDER / "in").exists()
+
+
+def test_send_omits_links_without_losing_the_profile(place, tmp_path):
+    alone = tmp_path / "computer"
+    hub = alone / ".hermes"
+    write(hub / "config.yaml", "{}")
+    write(hub / "SOUL.md", "Hello")
+    (hub / "alias").symlink_to("SOUL.md")
+    _, out = export(to_place.LoneHermes(hub, alone), tmp_path, lone=True)
+    new, _ = place
+    to_place.bring_in(out, CODE, hermes.Runner(dry=True), base=new, repo=tmp_path / "repo")
+    profile = new / ".hermes/profiles/perso"
+    assert (profile / "SOUL.md").read_text() == "Hello"
+    assert not (profile / "alias").is_symlink()
+
+
+def test_send_uses_the_places_verified_encrypted_folders(place, tmp_path, monkeypatch):
+    from bipinstall import space
+    monkeypatch.delenv("BIPAGENTS_SPACE_DIR", raising=False)
+    new, config = place
+    mount = new / space.SPACE / "open"
+    (mount / "state").mkdir(parents=True)
+    (mount / "data").mkdir()
+    (mount / space.MARKER).touch()
+    (mount.parent / "space.json").write_text('{"enabled":true}')
+    state = new / to_place.FOLDER.parent
+    state.parent.mkdir(parents=True)
+    state.symlink_to(mount / "state")
+    config.write_text(config.read_text().replace(str(new / ".local/share/bipagents"), str(mount / "data")))
+    for name, folder in (("config", config.parent), ("hermes", new / ".hermes")):
+        folder.rename(mount / name)
+        folder.symlink_to(mount / name)
+    alone = tmp_path / "computer"
+    write(alone / ".hermes/config.yaml", "{}")
+    write(alone / ".hermes/SOUL.md", "Hello")
+    _, out = export(to_place.LoneHermes(alone / ".hermes", alone), tmp_path, lone=True)
+    to_place.bring_in(out, CODE, hermes.Runner(dry=True), base=new, repo=tmp_path / "repo")
+    assert (mount / "hermes/profiles/perso/SOUL.md").read_text() == "Hello"
+    assert not (mount / "state/import/in").exists()
+
+
+@pytest.mark.parametrize("rel", [".hermes", ".local/share/bipagents"])
+def test_send_refuses_a_redirected_destination(place, tmp_path, rel):
+    new, _ = place
+    root = new / rel
+    root.rename(tmp_path / "other")
+    root.symlink_to(tmp_path / "other")
+    with pytest.raises(to_place.PlaceError, match="can't import safely"):
+        to_place.bring_in(tmp_path / "unused", CODE, hermes.Runner(dry=True), base=new, repo=tmp_path / "repo")

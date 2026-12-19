@@ -212,3 +212,23 @@ def bridge_config(tmp_path, pocket):
     return config
 
 
+
+
+@pytest.mark.parametrize("name", ["../elsewhere", "/elsewhere", "a/b", ".", "alias"])
+def test_voice_package_directory_is_a_local_name(tmp_path, name):
+    outside = tmp_path / "other"
+    outside.mkdir()
+    target = tmp_path / "voices"
+    target.mkdir()
+    (target / "alias").symlink_to(outside)
+    with pytest.raises(ValueError):
+        voices._package(None, "https://voices.test/", name, target)
+    assert not list(outside.iterdir())
+
+
+def test_no_manifest_file_can_choose_an_absolute_path(tmp_path):
+    path = tmp_path / "outside"
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"files": {str(path): {}}}))
+    with httpx.Client(transport=transport) as client, pytest.raises(ValueError):
+        voices._package(client, "https://voices.test/", "voice", tmp_path)
+    assert not path.exists()

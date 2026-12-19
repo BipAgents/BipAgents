@@ -33,7 +33,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable, List, Optional
 
-from . import public_repo, release_key
+from . import public_repo, release_key, safe_archive
 
 REPO = Path(__file__).resolve().parents[2]
 SLUG = public_repo.SLUG
@@ -130,19 +130,24 @@ def fetch(home: Path, release: str, name: str, opener: Opener = _download) -> Pa
     if expected is None or hashlib.sha256(archive).hexdigest() != expected:
         raise RustBridgeError(f"{name} doesn't match the release's {SUMS}: not installed")
     folder = target.parent
-    folder.parent.mkdir(parents=True, exist_ok=True)
+    home.mkdir(parents=True, exist_ok=True)
+    with safe_archive.directory(home, BINARIES.parts):
+        pass
     staging = Path(tempfile.mkdtemp(prefix=f".{release}-", dir=folder.parent))
     try:
-        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
-            for member in tar.getmembers():
-                if member.name not in PROGRAMS or not member.isfile():
-                    continue   # only the two programs, nothing else written anywhere
-                data = tar.extractfile(member)
-                (staging / member.name).write_bytes(data.read() if data else b"")
-                (staging / member.name).chmod(0o755)
+        budget = safe_archive.Budget(total=512 << 20, single=384 << 20, count=32)
+        with safe_archive.open_tar(io.BytesIO(archive)) as tar, safe_archive.directory(staging) as top:
+            for member in safe_archive.members(tar, budget):
+                if member.name not in PROGRAMS:
+                    continue   # only these signed programs can be installed or marked executable
+                if not member.isfile():
+                    raise RustBridgeError(safe_archive.REFUSED)
+                safe_archive.put(tar, member, budget, top, (member.name,), mode=0o755)
         if not (staging / "bipbridge").exists():
             raise RustBridgeError(f"{name} holds no bipbridge program")
         os.replace(staging, folder)
+    except (safe_archive.Refused, OSError, EOFError, tarfile.TarError, OverflowError) as exc:
+        raise RustBridgeError(safe_archive.REFUSED) from exc
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     _prune(folder)
