@@ -89,7 +89,7 @@ chiffrées après chaque activité, assistance).
 - Chaque semaine, **Solo** inclut 1,20 € de **crédit IA**, **Duo** 2,40 € et **Famille** 7,20 € (jusqu'à 6 personnes).
   En Duo et en Famille, le crédit est partagé. L'app estime le nombre de messages que ça représente.
   Une tâche dans le navigateur consomme plus qu'un simple message.
-- Le crédit se renouvelle le lundi à 4 h, à l'heure de la place de la personne qui paie.
+- Le crédit se renouvelle le lundi à 4 h, à l'heure de l'espace de la personne qui paie.
   Le reste du crédit de la semaine expire à ce moment-là. Tu gardes tes recharges achetées.
 - **Moins cher sur le site** que sur l'App Store et Google Play ; une semaine offerte peut ouvrir la formule.
 
