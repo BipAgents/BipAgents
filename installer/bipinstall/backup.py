@@ -1109,7 +1109,7 @@ def _plain_snapshot(env: Dict[str, str]) -> str:
     return identity
 
 
-def fetch(base: Path, key: str) -> Path:
+def fetch(base: Path, key: str, *, pinned: Optional[str] = None) -> Path:
     """The last backup, into a folder of this account, with the key the phone gave back. The key becomes this
     place's (its backups go on into the same repository)."""
     mount = _check_staging(base, RESTORE_TMP)
@@ -1123,7 +1123,11 @@ def fetch(base: Path, key: str) -> Path:
         raise BackupError("this key doesn't open these backups" if wrong
                           else "the backups can't be reached: " + _short(opened.stderr))
     restic(["unlock"], env, timeout=120)   # locks the dead server left behind
-    snapshot = "latest" if mount is not None else _plain_snapshot(env)
+    if pinned is not None:
+        import re
+        if mount is None or not re.fullmatch("[0-9a-f]{64}", pinned):
+            raise BackupError("A protected move needs its exact snapshot and an open encrypted space.")
+    snapshot = (pinned or "latest") if mount is not None else _plain_snapshot(env)
     target = base / RESTORE_TMP
     import shutil
     if target.exists():
@@ -1788,7 +1792,7 @@ def back_to_fresh(base: Path) -> bool:
 
 
 def restore(key: str, runner, base: Optional[Path] = None, repo: Optional[Path] = None,
-            address: Optional[str] = None) -> Dict:
+            address: Optional[str] = None, *, pinned: Optional[str] = None) -> Dict:
     """The whole restore, as the bridge starts it (a unit of its own, so restarting the bridge doesn't stop it).
     Failed, it can be tried again: the fresh install's settings come back (`back_to_fresh`)."""
     from .__main__ import REPO
@@ -1798,7 +1802,7 @@ def restore(key: str, runner, base: Optional[Path] = None, repo: Optional[Path] 
     try:
         progress(base, 1)
         back_to_fresh(base)   # a try killed halfway: its fresh settings first (this seat's token fetches)
-        fetched = fetch(base, key)
+        fetched = fetch(base, key) if pinned is None else fetch(base, key, pinned=pinned)
         progress(base, 2)
         for how, name in gateway_units():
             if how == "systemd":

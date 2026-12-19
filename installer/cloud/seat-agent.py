@@ -939,6 +939,7 @@ def vitals(meminfo="/proc/meminfo", root="/", uptime_path="/proc/uptime", harden
             "disk_gb": round(disk.total / 1e9, 1), "disk_free_gb": round(disk.free / 1e9, 1),
             "load": [round(load[0], 2), round(load[1], 2)], "uptime": uptime(uptime_path),
             "space_hardened": os.path.exists(hardened), "vault_agent": VAULT_AGENT,
+            "protected_moves": True,
             "reboot_held": reboot_held_nights()}
 
 
@@ -3724,7 +3725,7 @@ def zram(swaps="/proc/swaps", tried=ZRAM_TRIED, conf="/etc/systemd/zram-generato
 
 # -- planned moves (place-move.py, 2026-10-26): kept apart from the rest -----------------------------------------------
 
-MOVE_ACTIONS = ("move_out", "move_in", "move_cancel")
+MOVE_ACTIONS = ("move_out", "move_in", "move_cancel", "move_restore")
 MOVES = "/var/lib/bipagents/moves"
 MOVE_ID_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789-"
 
@@ -3740,10 +3741,18 @@ def move_valid(body):
         return False
     if body["action"] == "move_cancel":
         return True
-    if body["action"] == "move_out" and "backup" in move:
-        return (set(move) == {"id", "backup", "start_by"} and move_id.startswith("backup-")
-                and isinstance(move["start_by"], int) and isinstance(move["backup"], str)
-                and len(move["backup"]) == 64 and all(c in "0123456789abcdef" for c in move["backup"]))
+    if move_id.startswith("backup-") or "backup" in move or body["action"] == "move_restore":
+        def digest(value):
+            return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+        if not move_id.startswith("backup-") or not digest(move.get("backup")):
+            return False
+        if body["action"] == "move_restore":
+            return set(move) == {"id", "backup", "snapshot"} and digest(move["snapshot"])
+        if body["action"] == "move_out":
+            if set(move) != {"id", "key", "target", "backup", "start_by"} or not isinstance(move["start_by"], int):
+                return False
+        elif set(move) != {"id", "key", "source", "port", "expires", "backup"} or not isinstance(move["expires"], int):
+            return False
     key = move.get("key")
     if not (isinstance(key, str) and 43 <= len(key) <= 88 and all(c in PAIR_CHARS for c in key.rstrip("="))):
         return False
@@ -3807,6 +3816,10 @@ def move(body, moves=MOVES, lib=LIB, run=subprocess.run, tools=move_tools):
     own look fails it at once, saying what is missing)."""
     move_id = body["move"]["id"]
     script = os.path.join(lib, "place-move.py")
+    if body["action"] == "move_restore":
+        # A failed restore remains pending. Retry on the next beat, even after reboot.
+        return run(["/usr/bin/python3", script, "restore", move_id, str(body["seat"]),
+                    body["move"]["backup"], body["move"]["snapshot"]]).returncode == 0
     if body["action"] == "move_cancel":
         run(["/usr/bin/python3", script, "cancel", move_id])
         return
@@ -4549,9 +4562,12 @@ def _other_order(body, order):
     """Non-update orders also include reinstalling or moving the account."""
     if body["action"] in MOVE_ACTIONS:
         try:
-            move(body)
+            if move(body) is False:
+                return False
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             log("move order %s stopped: %s" % (order.get("id"), exc))
+            if body["action"] == "move_restore":
+                return False
     elif body["action"] == "remove":
         try:
             remove(int(body["seat"]), body)
@@ -4566,6 +4582,9 @@ def _other_order(body, order):
         except OSError as exc:
             log("reopening place %s stopped: %s" % (body["seat"], exc))
     else:
+        if body["setup"].get("keys") and not os.path.exists(HARDENED):
+            harden_server()
+            return False  # first report the hardening, then let the new place ask for its grant
         reset(int(body["seat"]), body["setup"])
     return True
 
@@ -4659,6 +4678,7 @@ def main(argv=()):
     except Exception as exc:   # never the round's loss
         log("place check not started: %s" % exc)
     done = read_done()
+    restored = False
     with Beating(conf, disk):   # a long order (an update waiting for its turns...): the server still beats
         for order in orders:
             if int(order.get("id", 0)) in done:
@@ -4680,6 +4700,7 @@ def main(argv=()):
                     with ordinary_seat(int(body["seat"])) as allowed:
                         if not allowed or not _other_order(body, order):
                             continue
+                restored |= body["action"] == "move_restore"
                 os.makedirs(os.path.dirname(DONE), exist_ok=True)
                 with open(DONE, "a") as fh:
                     fh.write("%d\n" % int(order["id"]))
@@ -4713,6 +4734,12 @@ def main(argv=()):
         move_tools()   # servers made before 11/12 had no rsync: what a move runs added (once; a move's order too)
     except Exception as exc:   # never the round's loss
         log("moves: tools not looked at: %s" % exc)
+    if restored:
+        # Report the restored vault promptly. Orders in this response remain pending as usual.
+        try:
+            send_beat(conf, beat_of(vitals(), disk))
+        except (OSError, ValueError):
+            pass
     if round_again(argv, started):
         log("the guichet rang during the round: once more")
         return main(tuple(argv) + ("--again",))

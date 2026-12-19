@@ -706,7 +706,7 @@ def test_buffer_backup_holds_writers_and_resumes_on_error(manager, monkeypatch, 
         assert complete and not any(manager.units.values())
         if failure:
             raise backup.BackupError("partial")
-        return {"snapshot": "copy"}
+        return {"snapshot": "c" * 64}
 
     monkeypatch.setattr(backup, "_backup", save)
     expected = hashlib.sha256(b"test").hexdigest()
@@ -716,6 +716,6 @@ def test_buffer_backup_holds_writers_and_resumes_on_error(manager, monkeypatch, 
         assert manager.units[BRIDGE] and manager.units[GATEWAY]
         assert not list(space.units_dir().glob("*.d/" + HOLD))
     else:
-        assert placemove.final_backup(expected) == {"backed_up": True}
+        assert placemove.final_backup(expected) == {"backed_up": True, "snapshot": "c" * 64}
         assert not any(manager.units.values())
         assert list(space.units_dir().glob("*.d/" + HOLD))

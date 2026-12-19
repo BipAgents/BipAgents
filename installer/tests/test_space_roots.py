@@ -257,3 +257,35 @@ def test_older_bridge_refused_only_when_the_restored_vault_has_its_own_grant(tmp
     assert update(new) == 0
     service.unlink()
     assert update(old) == 0 and git(installed, "rev-parse", "HEAD") == old
+
+
+def test_relay_requires_open_storage_and_pins_the_snapshot(tmp_path, monkeypatch):
+    import hashlib
+    import io
+    import sys
+    from bipinstall import placemove, cloud
+    base = tmp_path / "destination"
+    monkeypatch.setenv("HOME", str(base))
+    mid = "backup-m-0123456"
+    digest = hashlib.sha256(b"test").hexdigest()
+    monkeypatch.setattr(backup, "settings", lambda _: {"token": "test"})
+    with pytest.raises(ValueError, match="protected destination"):
+        placemove.relay("receive", digest, mid)
+    shutil.rmtree(base)
+    layout(base, None)
+    (base / backup.CONFIG_DIR / "setup.json").write_text("{}")
+    monkeypatch.setattr(sys, "stdin", io.StringIO("k" * 43))
+    assert placemove.relay("receive", digest, mid) == {"received": True}
+    staged = base / space.SPACE / "open/state" / (".relay-" + mid)
+    assert staged.stat().st_mode & 0o777 == 0o600
+    monkeypatch.setattr(sys, "stdin", io.StringIO("x" * 43))
+    with pytest.raises(ValueError, match="different relay"):
+        placemove.relay("receive", digest, mid)
+    with pytest.raises(ValueError, match="installation changed"):
+        placemove.relay("restore", "e" * 64, mid, "a" * 64)
+    calls = []
+    monkeypatch.setattr(cloud, "public_address", lambda: None)
+    monkeypatch.setattr(backup, "restore", lambda key, runner, **kwargs: calls.append((key, kwargs["pinned"])))
+    assert placemove.relay("restore", digest, mid, "a" * 64) == {"restored": True}
+    assert calls == [("k" * 43, "a" * 64)]
+    assert not staged.exists()

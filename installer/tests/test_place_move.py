@@ -197,30 +197,70 @@ def test_the_seat_agent_checks_move_orders_and_hands_them_to_place_move(tmp_path
     assert calls[-1] == ["/usr/bin/python3", "/lib/place-move.py", "in", str(tmp_path / "m-0123456" / "order.json")]
 
 
-@pytest.mark.parametrize("expired", [False, True])
-def test_buffer_backup_never_starts_a_listener_or_runs_twice(tmp_path, monkeypatch, expired):
+@pytest.mark.parametrize("failure", ["expired", "unreachable", None])
+def test_buffer_stops_only_after_the_protected_relay(tmp_path, monkeypatch, failure):
+    from types import SimpleNamespace
     agent = _load("seat_agent_backup", "seat-agent.py")
-    move_id = "backup-m-0123456"
-    move = {"id": move_id, "backup": "a" * 64, "start_by": 0 if expired else 9_999_999_999}
+    mid = "backup-m-0123456"
+    move = {"id": mid, "backup": "a" * 64, "start_by": 0 if failure == "expired" else 9_999_999_999,
+            "key": KEY, "target": {"address": "203.0.113.9", "port": 2222}}
     order = {"order": 4, "server": "vps-1", "seat": 2, "action": "move_out", "move": move, "expires": 9_999_999_999}
     assert agent.accepted({"id": 4, "body": json.dumps(order)}, "vps-1", set(), 1000) == order
-    assert not agent.move_valid({**order, "move": {**move, "key": KEY}})
+    assert not agent.move_valid({**order, "move": {k: v for k, v in move.items() if k not in ("key", "target")}})
     calls = []
     agent.move(order, moves=str(tmp_path), lib="/lib", run=calls.append, tools=lambda: None)
-    assert len(calls) == 1 and calls[0][-2] == "backup"
-    path = calls[0][-1]
+    path = calls.pop()[-1]
     monkeypatch.setattr(pm, "place", lambda seat: seat)
+    monkeypatch.setattr(pm, "nudge", lambda: None)
+    monkeypatch.setattr(pm.time, "sleep", lambda _: None)
+
+    def send(*args):
+        if failure:
+            raise pm.MoveError("unreachable")
+        calls.append("key staged")
+        return SimpleNamespace(key_file=tmp_path / "key", ask=lambda *a, **k: None)
 
     def save(seat, args, timeout):
+        assert calls == ["key staged"]
         assert seat == 2 and args == ["move-out", "backup", move["backup"]]
-        calls.append(args)
-        return {"backed_up": True}
+        calls.append("stopped")
+        return {"backed_up": True, "snapshot": "b" * 64}
 
     monkeypatch.setattr(pm, "as_user", save)
-    assert pm.final_backup(path, str(tmp_path)) == int(expired)
-    assert pm.final_backup(path, str(tmp_path)) == 0
-    assert len(calls) == (1 if expired else 2)
-    assert pm.states(str(tmp_path))[0]["phase"] == ("failed" if expired else "backed_up")
+    monkeypatch.setattr(pm, "deliver", send)
+    assert pm.final_backup(path, str(tmp_path)) == int(bool(failure))
+    assert calls == ([] if failure else ["key staged", "stopped"])
+    state = pm.states(str(tmp_path))[0]
+    assert state["phase"] == ("failed" if failure else "backed_up")
+    assert KEY not in json.dumps(state)
+    assert not Path(path).exists()
+
+
+def test_protected_listener_is_never_an_rsync_destination(tmp_path, monkeypatch):
+    agent = _load("seat_agent_relay", "seat-agent.py")
+    mid = "backup-m-0123456"
+    root = str(tmp_path)
+    pm.save(mid, root, role="in", seat=2, phase="listening", expires=9_999_999_999, backup="b" * 64)
+    monkeypatch.setattr(pm, "place", lambda seat: seat)
+    for command in ["rsync --server . stage/", "info", "prepare", "finish", "receive extra"]:
+        assert pm.serve(mid, command, root) == 1
+    order = {"action": "move_restore", "move": {"id": mid, "backup": "b" * 64, "snapshot": "a" * 64}}
+    assert agent.move_valid(order)
+    assert pm.restore_backup(mid, 2, "b" * 64, "a" * 64, root) == 1
+    pm.save(mid, root, phase="received")
+    assert pm.restore_backup(mid, 1, "b" * 64, "a" * 64, root) == 1
+    assert pm.restore_backup(mid, 2, "c" * 64, "a" * 64, root) == 1
+    calls = []
+
+    def restore(seat, args, timeout):
+        calls.append(args)
+        return {"restored": len(calls) == 2}
+
+    monkeypatch.setattr(pm, "as_user", restore)
+    for result in (1, 0, 0):
+        assert pm.restore_backup(mid, 2, "b" * 64, "a" * 64, root) == result
+    assert len(calls) == 2
+    assert pm.states(root)[0]["phase"] == "done"
 
 
 # -- the place's own steps ------------------------------------------------------------------------------------------------
