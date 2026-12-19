@@ -107,6 +107,21 @@ def test_a_thing_noted_is_made_once_whoever_says_the_end_again(call_ready):
     assert recaps(bridge).count(PROMISED) <= 1               # one recap at most, until a written message takes it
 
 
+@pytest.mark.parametrize("reply", [PROMISED, None])
+def test_a_confirmed_note_survives_a_missing_user_row(call_ready, reply):
+    bridge, hermes = call_ready
+    live = start(bridge)
+    assert not call(bridge, "after_call", {"what": WHAT})["isError"]
+    # A previous bridge could lose the input but still call the tool and speak.
+    hermes.messages["", live] = [{"role": "assistant", "content": reply}] if reply else []
+    hang_up(bridge, live)
+    assert wait_until(lambda: after_turns(hermes), timeout=12)
+    turn, = after_turns(hermes)
+    assert turn["session_id"] == "s1" and WHAT in turn["input"]
+    if reply:
+        assert reply in turn["input"]
+
+
 def test_a_thing_noted_is_still_made_after_a_restart_before_the_end(call_ready):
     """Noted, the bridge restarted while the call is under way, then the hang-up: made, once."""
     bridge, hermes = call_ready

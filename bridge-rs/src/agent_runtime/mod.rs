@@ -1810,41 +1810,28 @@ impl RustAgentRuntime {
             other => Some(other.to_string()),
         };
 
-        let user_row_id = if let Some(uid) = input_uid {
-            match db.insert_message(
-                &session_id,
-                "user",
-                Some(&display_user_text),
-                api_content_str.as_deref(),
-                None,
-                None,
-                None,
-                None,
-                None,
-                routine.then_some(state_db::ROUTINE_INPUT),
-                &uid,
-            ) {
-                Ok(id) => id,
-                Err(e) => {
-                    tracing::warn!(error=%e,"failed to store a reserved request");
-                    handle.set_terminal("failed", String::new(), Some("request_storage_failed".into()));
-                    return;
-                }
+        // Live also needs a durable input before the model can make a promise.
+        // Without it, hang-up would see an empty call even after an after_call receipt.
+        let uid = input_uid.unwrap_or_else(|| format!("msg_{}", uuid::Uuid::new_v4().simple()));
+        let user_row_id = match db.insert_message(
+            &session_id,
+            "user",
+            Some(&display_user_text),
+            api_content_str.as_deref(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            routine.then_some(state_db::ROUTINE_INPUT),
+            &uid,
+        ) {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::warn!(error=%e, "failed to store the request");
+                handle.set_terminal("failed", String::new(), Some("request_storage_failed".into()));
+                return;
             }
-        } else {
-            db.append_message(
-                &session_id,
-                "user",
-                Some(&display_user_text),
-                api_content_str.as_deref(),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            .unwrap_or(0)
         };
 
         // The exact native input is durable. No model or tool before the

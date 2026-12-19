@@ -1341,16 +1341,17 @@ impl StateDb {
         uid: &str,
     ) -> rusqlite::Result<i64> {
         let conn = self.conn()?;
-        let tx = conn.unchecked_transaction()?;
+        // A concurrent profile write (e.g. Live warm-up) can invalidate a deferred
+        // read before the INSERT. Reserve the writer before reading display_order
+        // so SQLite can wait for it instead of failing the read-to-write upgrade.
+        let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
         let now = now_unix();
         let tc_json = tool_calls.map(|v| serde_json::to_string(v).unwrap_or_default());
-        let next_order: i64 = tx
-            .query_row(
-                "SELECT COALESCE(MAX(display_order), 0) + 1 FROM messages WHERE session_id = ?1",
-                params![session_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(1);
+        let next_order: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(display_order), 0) + 1 FROM messages WHERE session_id = ?1",
+            params![session_id],
+            |r| r.get(0),
+        )?;
         let inserted = tx.execute(
             "INSERT INTO messages (session_id, role, content, api_content, tool_call_id, tool_calls, tool_name,
                                    timestamp, finish_reason, reasoning, active, compacted, display_kind, display_order, message_uid)
@@ -1718,6 +1719,27 @@ mod durability_tests {
 
     fn level(conn: &Connection) -> i64 {
         conn.query_row("PRAGMA synchronous", [], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn live_input_waits_for_another_session_writing_the_profile() -> rusqlite::Result<()> {
+        let home = tempfile::tempdir().unwrap();
+        let mut db = StateDb::open(home.path())?;
+        db.ensure_session("live", "vie", None)?;
+        db.ensure_session("warm", "vie", None)?;
+
+        // Release the other writer only when SQLite actually waits. A deferred
+        // transaction reads the old snapshot, then fails without calling the handler.
+        let writer = db.profile_conn()?;
+        let mut live = db.profile_conn()?;
+        writer.execute_batch("BEGIN IMMEDIATE; UPDATE sessions SET hidden=1 WHERE id='warm'")?;
+        live.busy_handler(Some(move |retry| retry == 0 && writer.execute_batch("COMMIT").is_ok()))?;
+        // Use the shared handle path to keep this connection's busy handler.
+        db.live_notes = Some(Arc::new(Mutex::new(live)));
+        db.append_message("live", "user", Some("Send a list"), None, None, None, None, None, None, None)?;
+        assert_eq!(db.get_session("warm")?.unwrap()["hidden"], true);
+        assert_eq!(db.load_active_messages("live")?[0].content.as_deref(), Some("Send a list"));
+        Ok(())
     }
 
     #[test]
