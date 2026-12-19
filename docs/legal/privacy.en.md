@@ -423,8 +423,8 @@ subscriptions and servers is called the guichet.
   addresses if you turn them on, technical monitoring and handling abuse.
 - **The content of your server** (your agents, your conversations, your files, their memory, their routines, the
   password vault): you decide what you put there. Kerfy Studio hosts it and has it processed by the AI model only to
-  provide you with the service (GDPR article 6(1)(b)), **without accessing it**: its software does not read it
-  (the only orders a machine carries out are to reinstall a server, update it to a published version of BipAgents' open source code, or reopen it, and none of them reads its content). Access to Kerfy Studio's accounts at the hosting providers is restricted to the company. The content of a
+  provide you with the service (GDPR article 6(1)(b)), **without accessing it**: its software does not read it.
+  Signed maintenance orders can also start encryption on your server. The control service receives the result without the contents of your files. Access to Kerfy Studio's accounts at the hosting providers is restricted to the company. The content of a
   server would only be accessed to meet a legal obligation (a court order, for instance), and you would be told when
   the law allows it. Like any hosting provider, OVHcloud and Hetzner have physical access to their machines. If your
   server holds health data, Health's or what you tell your agents about your health, Kerfy Studio hosts it and has it
@@ -585,6 +585,12 @@ are erased 30 days after they stopped.
 
 ### 5.5 Backups
 
+**Encryption on your server.** Once encryption is active on your server, a copy of its disk or a disk image kept by the host is no longer enough to read your data. A stolen backup remains unreadable without its separate key. Someone who controls the running server could still read the data while it is open.
+
+Your vault, email accounts and connections to other services have an extra layer of protection. One part of the key stays on your server. Kerfy Studio’s key service keeps the other at Scaleway in Amsterdam. After a restart, your server requests it automatically, without your phone. If the service is unavailable, opening has to wait.
+
+Kerfy Studio operates the key service and could technically combine the two parts. Kerfy Studio backs up the key service at IONOS. Older disk images and traces of files deleted before migration are outside this protection. Backups made before the vault was sealed may still contain the old vault keys.
+
 Your server backs itself up a few minutes after each activity, and at least once a day. The backup is **encrypted on the server**, before it leaves, with a key that stays
 on the server and on your devices, plus a copy of this key encrypted with your recovery code (section 5.2), which Kerfy
 Studio cannot open. On the all-included offer the server is on a machine Kerfy Studio rents, so the key is there too, and
@@ -683,7 +689,7 @@ Kerfy Studio keeps nothing of it.
 | EUrouter B.V. (Amsterdam, Netherlands) | AI router | Messages sent to the model, metadata | European Union |
 | Model hosting providers, EUrouter's partners | Run the model (today GLM-5.3 Flash) | Messages sent to the model, with the files and photos it is shown | European Union, according to EUrouter |
 | Scaleway SAS (Paris, France) | Object storage for the backups (region fr-par, Paris) | The servers' encrypted backups, unreadable for it and for Kerfy Studio; encrypted copies of the guichet's database; a replaced or deleted version is kept 1 day | European Union (France) |
-| Scaleway SAS (Paris, France) | The vault's key service (keys.bipagents.com): keeps one half of the vault key of each server whose vault is sealed; the other half stays on the server, and neither half opens the vault on its own | For each sealed server: its half of the key, a fingerprint of its token, its machine's IP address and the log of its requests (time, address, outcome), kept 90 days; a deleted server's name and its token's fingerprint stay, to refuse any new request | European Union (Netherlands) |
+| Scaleway SAS (Paris, France) | Key service for your server and vault (keys.bipagents.com). It keeps the part needed to open them separately from the server disk. | For each sealed server: its half of the key, a fingerprint of its token, its machine's IP address and the log of its requests (time, address, outcome), kept 90 days; a deleted server's name and its token's fingerprint stay, to refuse any new request | European Union (Netherlands) |
 | OVHcloud (OVH SAS, Roubaix, France) | Hosts the guichet and the relay, on a VPS in France | Account, subscription, technical data; sealed tokens and the relay's logs (sections 4.1 and 5.6) | France |
 | Scaleway SAS (TEM, France) | Guichet emails including codes, invitations, confirmations, notices, support and alerts | Content is erased on delivery or permanent rejection, after 36 hours of failed attempts, after 72 hours for spam or 15 days for a blocked domain. Encrypted backups last 7 days. Addresses, subject, sending IP, times, results and logs remain while the sending domain is active. | France |
 | Proton AG (Geneva, Switzerland) | Contact and support mailboxes | Addresses, incoming messages and replies | Switzerland (section 11) |
