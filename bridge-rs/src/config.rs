@@ -203,10 +203,12 @@ pub struct Limits {
     pub purge_interval_seconds: u64,
 }
 
+pub(crate) const DEFAULT_UPLOAD_MB: u64 = 50;
+
 impl Default for Limits {
     fn default() -> Self {
         Limits {
-            upload_max_bytes: 50 * 1024 * 1024,
+            upload_max_bytes: DEFAULT_UPLOAD_MB * 1024 * 1024,
             upload_retention_days: 30,
             upload_file_mode: 0o640,
             upload_dir_mode: 0o750,
@@ -1692,7 +1694,7 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
 
     let limits = Limits {
         upload_max_bytes: narrow(
-            (f(limits_t, "upload_max_mb", 50.0)? * 1024.0 * 1024.0) as i64,
+            (f(limits_t, "upload_max_mb", DEFAULT_UPLOAD_MB as f64)? * 1024.0 * 1024.0) as i64,
             "limits.upload_max_mb",
         )?,
         upload_retention_days: i(limits_t, "upload_retention_days", 30)?,

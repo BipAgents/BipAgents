@@ -5,6 +5,7 @@
 //!
 //! No Python counterpart.
 
+use std::borrow::Cow;
 use std::io::{Cursor, Read as _, Write as _};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -23,7 +24,7 @@ pub enum Read {
 
 /// A text file read at most.
 const TEXT_FILE_MAX: u64 = 2 * 1024 * 1024;
-const INPUT_MAX: u64 = 32 * 1024 * 1024;
+const INPUT_MAX: u64 = crate::config::DEFAULT_UPLOAD_MB * 1024 * 1024;
 const EXPANDED_MAX: u64 = 32 * 1024 * 1024;
 const OUTPUT_MAX: usize = 8 * 1024 * 1024;
 const ROWS_MAX: usize = 2000;
@@ -162,15 +163,13 @@ pub fn worker(format: &str) -> i32 {
 }
 
 fn parse(bytes: &[u8], format: &str) -> Result<String, Read> {
-    if !matches!(format, "pdf" | "xls") {
-        check_archive(bytes, EXPANDED_MAX)?;
-    }
     let text = match format {
         "pdf" => pdf_extract::extract_text_from_mem(bytes).ok(),
-        "docx" => docx(bytes),
-        "pptx" => pptx(bytes),
-        "odf" => odf(bytes),
-        _ => Some(sheets(bytes, format)?),
+        "docx" => docx(&check_archive(bytes, EXPANDED_MAX)?),
+        "pptx" => pptx(&check_archive(bytes, EXPANDED_MAX)?),
+        "odf" => odf(&check_archive(bytes, EXPANDED_MAX)?),
+        "xls" | "xlsx" | "xlsm" | "xlsb" | "ods" => Some(sheets(bytes)?),
+        _ => None,
     }
     .ok_or(Read::Unreadable)?;
     if text.len() > OUTPUT_MAX {
@@ -179,22 +178,38 @@ fn parse(bytes: &[u8], format: &str) -> Result<String, Read> {
     Ok(text)
 }
 
-/// Count actual bytes across the archive, including styles and shared strings loaded by
-/// spreadsheet readers before they expose any cells. Do not trust the directory's sizes.
-fn check_archive(bytes: &[u8], mut remaining: u64) -> Result<(), Read> {
+/// Count actual bytes including styles and shared strings. Keep ignored media out of
+/// the parser's archive too: a workbook relationship can point to an arbitrary part.
+fn check_archive(bytes: &[u8], mut remaining: u64) -> Result<Cow<'_, [u8]>, Read> {
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| Read::Unreadable)?;
     if zip.len() > 4096 {
         return Err(Read::Limit);
     }
+    let mut kept = Vec::new();
     for i in 0..zip.len() {
+        let name = zip.name_for_index(i).and_then(Result::ok).ok_or(Read::Unreadable)?;
+        if name.split('/').any(|dir| matches!(dir, "media" | "Pictures" | "embeddings")) {
+            continue;
+        }
         let part = zip.by_index(i).map_err(|_| Read::Unreadable)?;
         if part.size() > remaining {
             return Err(Read::Limit);
         }
         let count = std::io::copy(&mut part.take(remaining + 1), &mut std::io::sink()).map_err(|_| Read::Unreadable)?;
         remaining = remaining.checked_sub(count).ok_or(Read::Limit)?;
+        kept.push(i);
     }
-    Ok(())
+    if kept.len() == zip.len() {
+        return Ok(Cow::Borrowed(bytes));
+    }
+    let mut filtered = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let mut compressed = INPUT_MAX;
+    for i in kept {
+        let part = zip.by_index_raw(i).map_err(|_| Read::Unreadable)?;
+        compressed = compressed.checked_sub(part.compressed_size()).ok_or(Read::Limit)?;
+        filtered.raw_copy_file(part).map_err(|_| Read::Unreadable)?;
+    }
+    Ok(Cow::Owned(filtered.finish().map_err(|_| Read::Unreadable)?.into_inner()))
 }
 
 /// One part of a zip (an office file), as text.
@@ -237,85 +252,113 @@ fn odf(bytes: &[u8]) -> Option<String> {
     Some(xml_words(&part(&mut zip, "content.xml")?, None))
 }
 
-/// Bound the real cell coordinates before constructing any rectangular range. A workbook
-/// may omit or understate its dimensions. Count repeated references to shared text too.
-fn streamed_range<'a, E>(
+/// Write only the visible prefix. Never allocate a rectangle from the declared dimensions
+/// or from the distance between two cells. Tabs for gaps cost cells too.
+fn streamed_sheet<'a, E>(
     mut next: impl FnMut() -> Result<Option<calamine::Cell<calamine::DataRef<'a>>>, E>,
     remaining: &mut usize,
-) -> Result<calamine::Range<calamine::Data>, Read> {
-    use calamine::{Cell, Data, DataType, Range};
-    let mut cells = Vec::new();
-    let (mut rows, mut columns, mut text, mut count) = (0, 0, 0, 0);
-    while let Some(cell) = next().map_err(|_| Read::Unreadable)? {
-        count += 1;
+    out: &mut String,
+) -> Result<(), Read> {
+    use calamine::{Data, DataType};
+    let mut first = None;
+    let mut previous = None;
+    while *remaining > 0 {
+        let Some(cell) = next().map_err(|_| Read::Unreadable)? else { break };
         let (row, column) = cell.get_position();
-        rows = rows.max(row as usize + 1);
-        columns = columns.max(column as usize + 1);
-        if count > *remaining || rows > ROWS_MAX || rows.saturating_mul(columns) > *remaining {
-            return Err(Read::Limit);
+        if cell.get_value().is_empty() {
+            continue;
         }
-        if !cell.get_value().is_empty() {
-            text += cell.get_value().get_string().map_or(0, str::len);
-            if text > OUTPUT_MAX {
+        if row.saturating_sub(*first.get_or_insert(row)) >= ROWS_MAX as u32 {
+            break;
+        }
+        let tabs = match previous {
+            Some((r, c)) if row == r => column.saturating_sub(c).max(1) as usize,
+            _ => column as usize,
+        };
+        let new_row = previous.is_none_or(|(r, _)| r != row);
+        let cost = tabs + usize::from(new_row);
+        if cost > *remaining {
+            *remaining = 0;
+            break;
+        }
+        *remaining -= cost;
+        if new_row && previous.is_some() {
+            out.push('\n');
+        }
+        out.extend(std::iter::repeat_n('\t', tabs));
+        let value = cell.get_value();
+        if let Some(text) = value.get_string() {
+            if text.len() > OUTPUT_MAX.saturating_sub(out.len()) {
                 return Err(Read::Limit);
             }
-            cells.push(Cell::new((row, column), Data::from(cell.get_value().clone())));
+            out.push_str(text);
+        } else {
+            out.push_str(&Data::from(value.clone()).to_string());
         }
+        if out.len() > OUTPUT_MAX {
+            return Err(Read::Limit);
+        }
+        previous = Some((row, column));
     }
-    *remaining -= count.max(rows * columns);
-    Range::from_sparse(cells).map_err(|_| Read::Limit)
+    out.push('\n');
+    Ok(())
 }
 
 /// Excel and Calc: each sheet under its name, a row a line, its cells apart by tabs.
-fn sheets(bytes: &[u8], format: &str) -> Result<String, Read> {
-    use calamine::{Ods, Reader, Sheets, Xls, Xlsb, Xlsx};
-    let input = Cursor::new(bytes);
-    let mut book = match format {
-        "xlsx" | "xlsm" => Sheets::Xlsx(Xlsx::new(input).map_err(|_| Read::Unreadable)?),
-        "xlsb" => Sheets::Xlsb(Xlsb::new(input).map_err(|_| Read::Unreadable)?),
-        "xls" => Sheets::Xls(Xls::new(input).map_err(|_| Read::Unreadable)?),
-        "ods" => Sheets::Ods(Ods::new(input).map_err(|_| Read::Unreadable)?),
-        _ => return Err(Read::Unreadable),
+fn sheets(bytes: &[u8]) -> Result<String, Read> {
+    use calamine::{open_workbook_auto_from_rs, Reader, Sheets, Xls};
+    // Only the legacy compound file reader can skip ZIP checks, regardless of the filename.
+    let checked;
+    let mut book = if bytes.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") {
+        Sheets::Xls(Xls::new(Cursor::new(bytes)).map_err(|_| Read::Unreadable)?)
+    } else {
+        checked = check_archive(bytes, EXPANDED_MAX)?;
+        open_workbook_auto_from_rs(Cursor::new(checked.as_ref())).map_err(|_| Read::Unreadable)?
     };
     let mut out = String::new();
     let mut remaining = CELLS_MAX;
     for name in book.sheet_names() {
-        let range = match &mut book {
-            Sheets::Xlsx(book) => {
-                let mut reader = book.worksheet_cells_reader(&name).map_err(|_| Read::Unreadable)?;
-                streamed_range(|| reader.next_cell(), &mut remaining)?
-            }
-            Sheets::Xlsb(book) => {
-                let mut reader = book.worksheet_cells_reader(&name).map_err(|_| Read::Unreadable)?;
-                streamed_range(|| reader.next_cell(), &mut remaining)?
-            }
-            // These readers load their ranges at open time, inside the limited worker.
-            _ => {
-                let range = book.worksheet_range(&name).map_err(|_| Read::Unreadable)?;
-                if range.height() > ROWS_MAX {
-                    return Err(Read::Limit);
-                }
-                remaining = remaining.checked_sub(range.height().saturating_mul(range.width())).ok_or(Read::Limit)?;
-                range
-            }
-        };
-        out.push_str(&format!("--- {name} ---\n"));
-        for row in range.rows() {
-            let start = out.len();
-            for cell in row {
-                out.push_str(&cell.to_string());
-                out.push('\t');
-                if out.len() > OUTPUT_MAX {
-                    return Err(Read::Limit);
-                }
-            }
-            let len = out[start..].trim_end().len();
-            out.truncate(start + len);
-            if len > 0 {
-                out.push('\n');
-            }
+        if remaining == 0 {
+            break;
         }
-        out.push('\n');
+        let start = out.len();
+        out.push_str(&format!("--- {name} ---\n"));
+        let result = match &mut book {
+            Sheets::Xlsx(book) => book
+                .worksheet_cells_reader(&name)
+                .map_err(|_| Read::Unreadable)
+                .and_then(|mut reader| streamed_sheet(|| reader.next_cell(), &mut remaining, &mut out)),
+            Sheets::Xlsb(book) => book
+                .worksheet_cells_reader(&name)
+                .map_err(|_| Read::Unreadable)
+                .and_then(|mut reader| streamed_sheet(|| reader.next_cell(), &mut remaining, &mut out)),
+            // These readers load their ranges at open time, inside the limited worker.
+            _ => book.worksheet_range(&name).map_err(|_| Read::Unreadable).and_then(|range| {
+                for row in range.rows().take(ROWS_MAX) {
+                    if remaining == 0 {
+                        break;
+                    }
+                    for cell in row.iter().take(remaining) {
+                        remaining -= 1;
+                        out.push_str(&cell.to_string());
+                        out.push('\t');
+                        if out.len() > OUTPUT_MAX {
+                            return Err(Read::Limit);
+                        }
+                    }
+                    out.push('\n');
+                }
+                Ok(())
+            }),
+        };
+        match result {
+            Err(Read::Unreadable) => out.truncate(start), // chart, missing or malformed sheet
+            Err(error) => return Err(error),
+            Ok(()) => out.push('\n'),
+        }
+        if out.len() > OUTPUT_MAX {
+            return Err(Read::Limit);
+        }
     }
     Ok(out)
 }
@@ -447,17 +490,23 @@ pub mod tests {
     }
 
     #[test]
-    fn sparse_sheet_without_dimension_is_refused() {
-        // Keep the regression small even on a reader that builds a dense range.
-        assert_eq!(document_bytes(workbook("B2001"), "sheet.xlsx", ""), Read::Limit);
-        assert_eq!(document_bytes(workbook("DV2000"), "sheet.xlsx", ""), Read::Limit);
-        assert!(matches!(document_bytes(workbook("B2000"), "sheet.xlsx", ""), Read::Text(_)));
+    fn sparse_sheet_stops_at_the_row_limit_without_building_a_rectangle() {
+        for last in ["B2001", "XFD1048576"] {
+            assert_eq!(
+                document_bytes(workbook(last), "sheet.xlsx", ""),
+                Read::Text("--- Budget ---\nCotisation".into())
+            );
+        }
+        for last in ["B2000", "DV2000"] {
+            let Read::Text(text) = document_bytes(workbook(last), "sheet.xlsx", "") else { panic!() };
+            assert!(text.ends_with("120"));
+        }
     }
 
     #[test]
     fn slide_bytes_share_one_expansion_budget() {
         let slides = zipped(&[("ppt/slides/slide1.xml", "first"), ("ppt/slides/slide2.xml", "second")]);
-        assert_eq!(check_archive(&slides, 11), Ok(()));
+        assert!(check_archive(&slides, 11).is_ok());
         assert_eq!(check_archive(&slides, 10), Err(Read::Limit));
     }
 

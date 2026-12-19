@@ -285,7 +285,8 @@ def test_limits_office_files_and_a_scans_text(bridges, fakes):
     read = lambda name: text_of(call(a, "read_sent_file", {"path": paths[name]}))  # noqa: E731
     assert "Inscription au foot : samedi 10 h" in read("inscription.docx")
     assert "Cotisation\t120" in read("budget.xlsx")
-    assert "Document exceeds the reading limits." in read("long.xlsx")
+    prefix = read("long.xlsx")
+    assert "Cotisation" in prefix and "120" not in prefix
     certificate = read("certificat.pdf")
     assert "apte a la pratique du football" in certificate and "recognised on the phone" in certificate
     assert "say so plainly" in read("vieux.pdf")
