@@ -472,6 +472,11 @@ pub fn persistent_container_name(profile: &LoadedProfile) -> String {
     format!("hermes-{hex}")
 }
 
+/// An agent's name as a container label value and inside a Go template string (agent names are plain already).
+fn profile_label(agent: &str) -> String {
+    agent.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).collect()
+}
+
 fn is_docker(binary: &str) -> bool {
     Path::new(binary).file_name().is_some_and(|n| n.eq_ignore_ascii_case("docker"))
 }
@@ -761,6 +766,11 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
         None if selinux => r#" (not (index .Config.Labels "bipagents.workspace"))"#.to_owned(),
         None => String::new(),
     };
+    // The egress proxy knows a sandbox's address by its agent, read from this label (sandbox_sites.rs
+    // INSPECT_FORMAT, as Hermes labelled its own). Without it every site was refused as « unknown-sandbox » (Alex
+    // 19/12, Oura from Wellness). A running container made without it is stale: made again with it.
+    let agent_label = profile_label(&profile.agent_name);
+    let check = format!(r#"{check} (eq (index .Config.Labels "hermes-profile") "{agent_label}")"#);
     let home = if cfg!(target_os = "linux") {
         super::sandbox_home::prepare(config, profile).map_err(|e| format!("terminal: invalid sandbox home: {e}"))?
     } else {
@@ -802,6 +812,7 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
         remove_locked(bin, id).await?;
     }
 
+    let profile_arg = format!("hermes-profile={agent_label}");
     let mut start = Command::new(bin);
     start.kill_on_drop(true);
     start.args([
@@ -813,6 +824,8 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
         cname,
         "--label",
         "hermes-agent=1",
+        "--label",
+        profile_arg.as_str(),
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
         "--pids-limit=256",
@@ -1233,4 +1246,39 @@ fn selinux_does_not_cross_mounts_or_label_external_hard_links() {
     check_workspace_tree(&dir).unwrap();
     fs::hard_link(dir.join("first"), tmp.path().join("outside")).unwrap();
     assert!(check_workspace_tree(&dir).is_err());
+}
+
+/// The egress proxy finds a sandbox's agent from its `hermes-profile` label (sandbox_sites.rs INSPECT_FORMAT): a
+/// container is made with it, and a running one without it is made again (Alex 19/12: Oura refused as « unknown-sandbox »).
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn a_sandbox_carries_its_agent_for_the_egress_proxy() {
+    use super::profile::load_profile;
+    use crate::config::AgentConfig;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let mut cfg = Config::with_key("test");
+    cfg.hermes.home = home.join(".hermes").to_string_lossy().into_owned();
+    cfg.outbox.db_path = home.join("bridge/data.db").to_string_lossy().into_owned();
+    let mut p = load_profile(&cfg, &AgentConfig { name: "wellness".into(), ..Default::default() });
+    std::fs::create_dir_all(&p.terminal.cwd).unwrap();
+    let log = home.join("engine.log");
+    let engine = home.join("podman");
+    // `container inspect` answers with the format it was given (to read the reuse check), then says « gone ».
+    std::fs::write(&engine, format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log}\ncase \"$1 $2\" in\n  'container inspect') exit 1 ;;\n  run*) echo fakeid ;;\nesac\nexit 0\n",
+        log = log.display()
+    )).unwrap();
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700)).unwrap();
+    p.terminal.docker_binary = engine.to_string_lossy().into_owned();
+    let _ = ensure_persistent_podman_container(&cfg, &p, "hermes-test").await;
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let inspect = calls.lines().find(|l| l.starts_with("container inspect")).expect("an inspection first");
+    assert!(inspect.contains(r#"(eq (index .Config.Labels "hermes-profile") "wellness")"#), "{inspect}");
+    let run = calls.lines().find(|l| l.starts_with("run ")).expect("a container made");
+    assert!(run.contains("--label hermes-profile=wellness"), "{run}");
+    assert!(run.contains("--label hermes-agent=1"), "{run}");
+    assert_eq!(profile_label("we\"ll ness}}"), "wellness");
 }

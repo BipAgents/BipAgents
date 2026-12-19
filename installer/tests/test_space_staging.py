@@ -89,7 +89,7 @@ def test_plain_and_rolled_back_places_do_not_require_a_mount(layout):
     assert not state.exists()
 
 
-@pytest.mark.parametrize("case", ["ok", "old-data", "sealed", "redirect", "personal", "external", "extra-root"])
+@pytest.mark.parametrize("case", ["ok", "old-data", "sealed", "sealed-complete", "redirect", "personal", "external", "extra-root"])
 def test_encrypted_restore_keeps_managed_roots_or_refuses_before_copy(layout, case):
     base, mount, _ = layout
     for folder, name in [(base / ".hermes", "hermes"), (base / backup.CONFIG_DIR, "config")]:
@@ -113,6 +113,8 @@ def test_encrypted_restore_keeps_managed_roots_or_refuses_before_copy(layout, ca
     roots = {"config": str(old / backup.CONFIG_DIR), "hermes": str(old / ".hermes"),
              "data": str(old / space.SPACE / "open/data"),
              "space-keyservice": str(old / space.SPACE / "keyservice.json")}
+    if case == "sealed-complete":
+        roots["space-vault"] = str(old / space.SPACE / "vault.share")
     if case == "old-data":
         roots["data"] = str(old / ".local/share/bipagents")
     if case == "extra-root":
@@ -131,15 +133,24 @@ def test_encrypted_restore_keeps_managed_roots_or_refuses_before_copy(layout, ca
     write(stage / "manifest.json", json.dumps(info))
     write(roots["space-keyservice"], "source")
     write(old / ".hermes/memories/MEMORY.md", "synthetic")
-    if case == "sealed":
+    if case == "sealed-complete":
+        write(roots["space-vault"], "synthetic-share")
+    if case.startswith("sealed"):
         write(old / space.SPACE / "open/data/keys.sealed.json", "{}")
     if case == "personal":
         write(old / backup.CONFIG_DIR / "existing-hermes.json", '{"preexisting":true}')
     hub = old / ("other-home" if case == "external" else ".hermes")
     write(old / backup.CONFIG_DIR / "bridge.toml",
           f'cloud=true\ndata_dir="{roots["data"]}"\n[hermes]\nhome="{hub}"\nrust_agent=true\n')
-    if case == "ok":
+    if case in ("ok", "sealed-complete"):
         backup.put_back(fetched, base, base / "repo", None)
+        if case == "sealed-complete":
+            assert (mount.parent / "vault.share").read_text() == "synthetic-share"
+            assert (mount.parent / "vault-service.json").read_text() == "source"
+            from bipinstall import moving
+            again = moving.read_inventory(config, base).roots()
+            assert again["space-vault-service"] == mount.parent / "vault-service.json"
+            assert "space-keyservice" not in again
         assert (mount / "hermes/memories/MEMORY.md").read_text() == "synthetic"
         assert (base / ".hermes").is_symlink() and config.parent.is_symlink()
         assert str(data) in config.read_text() and str(old) not in config.read_text()
@@ -188,3 +199,33 @@ def test_snapshot_refuses_a_redirect_below_the_stage(layout):
     with pytest.raises(backup.BackupError, match="staging folder"):
         backup.sqlite_copy(Path("profiles/synthetic/state.db"), stage, {})
     assert not (base / "synthetic").exists()
+
+
+@pytest.mark.parametrize("info", [{"encrypted_space": True}, {"roots": {"data": "/old/space/open/data"}}])
+def test_plain_destination_refuses_new_and_legacy_encrypted_backups(tmp_path, info):
+    with pytest.raises(backup.BackupError, match="needs an encrypted space"):
+        backup._require_protected_target(info, None)
+    backup._require_protected_target(info, tmp_path / "open")
+
+
+def test_locked_backup_is_rejected_before_plain_staging(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    snapshot = "a" * 64
+    calls = []
+
+    def restic(args, env, **kwargs):
+        calls.append(args[0])
+        assert args[0] != "restore"
+        value = [{"snapshots": [{"id": snapshot, "paths": [f"/old/{backup.STAGE}/manifest.json"]}]}]
+        if args[0] == "dump":
+            assert args[1] == snapshot
+            value = {"roots": {"data": "/old/space/open/data"}}
+        return SimpleNamespace(returncode=0, stdout=json.dumps(value))
+
+    monkeypatch.setattr(backup, "settings", lambda _: {"url": "synthetic"})
+    monkeypatch.setattr(backup, "environment", lambda *_: {})
+    monkeypatch.setattr(backup, "restic", restic)
+    with pytest.raises(backup.BackupError, match="encrypted space"):
+        backup.fetch(tmp_path, "synthetic")
+    assert calls == ["cat", "unlock", "snapshots", "dump"]
+    assert not (tmp_path / backup.RESTORE_TMP).exists()

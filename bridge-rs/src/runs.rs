@@ -2778,9 +2778,7 @@ impl RunHub {
         let browser = browser_tool(&tool);
         let rescuing = st.rescue_of.is_some();
         let limits = Self::turn_limits(st, &settings, browser);
-        let signature = crate::loop_brake::event_signature(&event.data);
-        let query = event.data.get("query_hash").and_then(Value::as_str);
-        let noted = st.turn.note_call(&tool, signature.as_deref(), query, browser, &limits);
+        let noted = st.turn.note_event(&tool, &event.data, browser, &limits);
         // a limit getting close (about two thirds): the agent is told once, in a steer (after its current tool calls,
         // whichever tools they are: Hermes' own as the bridge's), before any stop. Not in a rescue turn (tight).
         if let (Some(warning), true) = (st.turn.take_warning(), settings.warn && !rescuing && noted.is_none()) {
@@ -3150,7 +3148,9 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         let pending = as_str(terminal.data.get("pending_steer")).filter(|p| !p.trim().is_empty());
         let queues = self.queues.get().and_then(std::sync::Weak::upgrade);
         let mut added = queues.as_ref().map(|q| q.steered_words(&sub.agent.name, &sub.run_id)).unwrap_or_default();
-        if let Some(words) = pending.as_deref().and_then(crate::threads::timeline::own_text) {
+        if let Some(words) = pending.as_deref().filter(|s| !crate::loop_brake::background_prompt(s))
+            .and_then(crate::threads::timeline::own_text)
+        {
             if !added.iter().any(|a| words.contains(a.as_str())) {
                 added.push(words);
             }
@@ -3218,9 +3218,11 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
             if let Some(config) = &self.config {
                 input = crate::dates::now::stamped(&config.get(), &agent, &input);
             }
+            // Set the native restriction before the first model request, independently of the prompt or event stream.
+            let options = self.hermes.is_rust_agent(&agent).then(|| json!({"bip_loop_rescue": true}));
             // Hermes may still be closing the stopped turn (the conversation busy for a moment)
             for attempt in 0..4u64 {
-                match self.hermes.start_run(&agent, &input, session, None).await {
+                match self.hermes.start_run_with(&agent, &input, session, None, options.clone()).await {
                     Ok(id) if crate::app::RUN_ID.is_match(&id) => {
                         started = Some(id);
                         break;

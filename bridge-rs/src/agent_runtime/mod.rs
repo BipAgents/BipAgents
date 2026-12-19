@@ -20,6 +20,7 @@ pub mod sandbox_exec;
 mod sandbox_home;
 mod skill_files;
 mod sources;
+mod sse;
 pub mod state_db;
 pub mod tools;
 pub(crate) mod work_files;
@@ -1755,7 +1756,8 @@ impl RustAgentRuntime {
             }
         };
         let task = model_options.as_ref().is_some_and(|o| o["bip_task"] == true);
-        let allow_small = !guest_turn && !routine && (task || navigation::short_history(&history));
+        let rescue = model_options.as_ref().is_some_and(|o| o["bip_loop_rescue"] == true);
+        let allow_small = !rescue && !guest_turn && !routine && (task || navigation::short_history(&history));
         // Prior messages have no model tag. In a mixed thread preserve tool calls
         // and results, but only replay private reasoning within the current turn.
         let replay_reasoning = navigation_endpoint.is_none() && llm::is_deepseek_flash(&profile.model.model);
@@ -1764,13 +1766,25 @@ impl RustAgentRuntime {
         } else {
             0
         };
-        let history = compact_history_if_needed(
+        let mut history = compact_history_if_needed(
             &db,
             &session_id,
             history,
             profile.compression_threshold_chars.saturating_sub(reasoning_chars),
             profile.compression_protect_last_n,
         );
+        if rescue {
+            // A scheduled run has its own session. If its prompt reached this history anyway,
+            // omit that entire exchange from the rescue request only, preserving tool/result pairs.
+            let mut background = false;
+            history.retain(|row| {
+                if row.role == "user" {
+                    background = row.display_kind.as_deref() == Some(state_db::ROUTINE_INPUT)
+                        || row.content.as_deref().is_some_and(crate::loop_brake::background_prompt);
+                }
+                !background
+            });
+        }
         let mut seen_notes = HashSet::new();
         let mut history_called_tools = HashSet::new();
         let mut user_api_texts: Vec<&str> = Vec::new();
@@ -1869,9 +1883,12 @@ impl RustAgentRuntime {
         }
 
         // Assemble tool definitions: built-ins + in-process bridge MCP + cached stealth browser + external MCP.
-        let mut all_tools = builtin_tools::builtin_tool_defs(&profile);
-        all_tools.extend(self.mcp.list_tools(&self.http, &profile).await);
-        if !guest_turn && !routine {
+        let mut all_tools = Vec::new();
+        if !rescue {
+            all_tools = builtin_tools::builtin_tool_defs(&profile);
+            all_tools.extend(self.mcp.list_tools(&self.http, &profile).await);
+        }
+        if !rescue && !guest_turn && !routine {
             let search = sources::Search::new(&crate::site_memory::directory(&cfg), &display_user_text, task);
             handle.state.lock().unwrap_or_else(|e| e.into_inner()).search = search;
         }
@@ -1952,6 +1969,7 @@ impl RustAgentRuntime {
         // A title has its own lifetime. Its request never holds the session lease or delays Stop.
         if !guest_turn
             && automation.is_none()
+            && !rescue
             && !display_user_text.is_empty()
             && !external_hermes_session
             && db.needs_llm_title(&session_id)
@@ -2120,7 +2138,8 @@ impl RustAgentRuntime {
             let model_step = endpoint.model.clone();
 
             let dump_dir = profile.profile_dir.join("sessions");
-            let can_fold_steer = _step + 1 < profile.model.max_turns;
+            // Leave additions for the next turn via pending_steer. A rescue only explains the stop.
+            let can_fold_steer = !rescue && _step + 1 < profile.model.max_turns;
             let h_check = handle.clone();
             let stream_interrupt = StreamInterruptHandle {
                 wake: handle.stream_wake.clone(),
@@ -2233,6 +2252,13 @@ impl RustAgentRuntime {
                 return;
             }
 
+            // Some models emit tool calls even with no schemas. Fall back to the hub's plain line
+            // before storing or dispatching any part of the batch.
+            if rescue && !resp.tool_calls.is_empty() {
+                handle.set_terminal("failed", String::new(), Some("rescue_tool_call".into()));
+                return;
+            }
+
             if routine && resp.tool_calls.iter().any(|tc| tc.name == llm::FINISH) {
                 if handle.cancelled.load(Ordering::SeqCst) || resp.interrupted_by_cancel {
                     handle.set_terminal("cancelled", String::new(), None);
@@ -2293,7 +2319,7 @@ impl RustAgentRuntime {
                         return;
                     }
                 }
-                if _step + 1 < profile.model.max_turns {
+                if can_fold_steer {
                     if let Some(clarification) = drain_steer(&handle, true) {
                         if !resp.interrupted_by_steer {
                             fragment("interrupted_by_steer");
@@ -3283,9 +3309,8 @@ fn note_native_call(turn: &mut TurnCount, data: &Map<String, Value>, mut limits:
     if !long && (browser || turn.browser > 0) {
         limits.tool_calls += limits.browser_calls;
     }
-    let signature = loop_brake::event_signature(data);
-    let query = data.get("query_hash").and_then(Value::as_str);
-    turn.note_call(&tool, signature.as_deref(), query, browser, &limits).is_some()
+    // the same counting as the hub's (int-131: distinct objects in a batch counted by their target)
+    turn.note_event(&tool, data, browser, &limits).is_some()
 }
 
 fn completed_native_call(
@@ -3309,6 +3334,9 @@ fn tool_start_data(tc: &llm::ToolCall, key: &std::collections::hash_map::RandomS
     data.insert("tool_name".into(), json!(tc.name));
     data.insert("tool_call_id".into(), json!(tc.id));
     data.insert("call_hash".into(), json!(digest(&canonical)));
+    if let Some(target) = args.as_object().and_then(|a| crate::loop_brake::call_target(&tc.name, a)) {
+        data.insert("target_hash".into(), json!(digest(&target)));
+    }
     data.insert("preview".into(), json!(scrub_vault_secrets(&tool_start_preview(&tc.name, &args), secrets)));
     if crate::loop_brake::discovery_tool(&tc.name) {
         data.insert("query_hash".into(), json!(digest(&crate::loop_brake::discovery_query(&canonical))));

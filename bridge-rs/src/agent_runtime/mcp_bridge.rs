@@ -573,16 +573,12 @@ impl McpBridge {
 
         // SSE stream: handle `elicitation/create` requests inline and wait for the JSON-RPC response for id=10!
         let mut body = resp.into_body();
-        let mut buf = String::new();
+        let mut buf = super::sse::Lines::default();
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|e| e.to_string())?;
             let Ok(chunk) = frame.into_data() else { continue };
-            buf.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(nl) = buf.find('\n') {
-                let line = buf[..nl].trim_end_matches('\r').to_string();
-                buf.drain(..=nl);
-                let Some(data) = line.strip_prefix("data:") else { continue };
-                let data = data.trim();
+            buf.push(&chunk);
+            while let Some(data) = buf.next_data()? {
                 if data.is_empty() {
                     continue;
                 }

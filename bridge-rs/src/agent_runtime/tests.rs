@@ -5973,6 +5973,7 @@ fn model_usage_keeps_the_session_and_logs_a_broken_breakdown() {
 }
 
 mod local_time;
+mod sse_utf8;
 
 #[tokio::test]
 async fn deepseek_requires_complete_reasoning_after_tools_and_restart() {
@@ -7850,4 +7851,108 @@ async fn native_brake_scheduled_routine_delivers_once_and_next_run_works() {
 async fn native_brake_tagged_clock_delivers_once_and_next_run_works() {
     assert!(crate::threads::lab::enabled());
     run_looping_clock().await;
+}
+
+#[tokio::test]
+async fn batch_brake_wellness_resumes_eight_routines_in_one_reply_then_runs_two() {
+    let calls = |action: &str, count: usize| {
+        let batch: Vec<_> = (0..count).map(|i| {
+            let mut args = json!({"action":action});
+            if action != "list" {
+                args["name"] = json!(format!("private routine {i}"));
+            }
+            json!({"index":i,"id":format!("{action}_{i}"),"type":"function",
+                "function":{"name":"mcp__bipagents__routine_schedule","arguments":args.to_string()}})
+        }).collect();
+        json!({"choices":[{"delta":{"tool_calls":batch},"finish_reason":"tool_calls"}]})
+    };
+    let replies = vec![calls("list", 1), calls("resume", 8), calls("run", 2),
+        json!({"choices":[{"delta":{"content":"Done."},"finish_reason":"stop"}]})];
+    let script = RoutineScript { requests: Default::default(), replies: Arc::new(replies), file_runtime: Default::default() };
+    let place = ReplyPlace::scripted(None, None, Some(script.clone())).await;
+    place.db.update_session("api_uid", json!({"title":"Wellness"}).as_object().unwrap()).unwrap();
+    let hermes = crate::hermes::HermesClient::of_place(reqwest::Client::new(), place.config.clone());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = seen.clone();
+    hermes.attach_mcp_router(Router::new().route("/v1/agent-tools/mcp", post(move |axum::Json(msg): axum::Json<Value>| {
+        let recorded = recorded.clone();
+        async move {
+            let result = match msg["method"].as_str() {
+                Some("tools/list") => json!({"tools":[{"name":"routine_schedule"}]}),
+                Some("tools/call") => {
+                    recorded.lock().unwrap().push(msg["params"]["arguments"].clone());
+                    json!({"content":[{"type":"text","text":"OK"}]})
+                }
+                _ => json!({"capabilities":{}}),
+            };
+            axum::Json(json!({"jsonrpc":"2.0","id":msg["id"],"result":result}))
+        }
+    })));
+    let hub = Arc::new(crate::runs::RunHub::new(hermes.clone(), None, 60, None));
+    let run = hermes.start_run(&place.agent, "Resume my routines", "api_uid", None).await.unwrap();
+    let mut listener = hub.subscribe(&place.agent, &run, "app", false);
+    let mut targets = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = listener.next().await {
+            if event.r#type == "tool.started" {
+                assert!(!event.raw.contains("private routine"));
+                targets.push(event.data.get("target_hash").cloned());
+            }
+            if crate::hermes::is_terminal(&event.r#type) {
+                assert_eq!(event.data["output"], "Done.");
+                return;
+            }
+        }
+        panic!("missing terminal event");
+    }).await.unwrap();
+    let state = listener.sub.state.lock().unwrap();
+    assert_eq!(state.turn.total, 11);
+    assert!(!state.braked && state.loop_over.is_none());
+    assert_eq!(script.requests.lock().unwrap().len(), 4);
+    assert_eq!(seen.lock().unwrap().len(), 11);
+    assert_eq!(targets[0], None);
+    assert_eq!(targets[1..9].iter().flatten().collect::<HashSet<_>>().len(), 8);
+    assert_eq!(targets[1..3], targets[9..11]);
+}
+
+#[tokio::test]
+async fn batch_brake_rescue_ignores_background_prompts_and_never_dispatches_calls() {
+    let calls = json!({"choices":[{"delta":{"tool_calls":[
+        {"index":0,"type":"function","id":"r","function":{"name":"mcp__bipagents__routine_schedule",
+         "arguments":r#"{"action":"run","name":"A"}"#}},
+        {"index":1,"type":"function","id":"t","function":{"name":"mcp__bipagents__start_task","arguments":"{}"}}
+    ]},"finish_reason":"tool_calls"}]});
+    let text = json!({"choices":[{"delta":{"content":"I stopped repeating the same step."},"finish_reason":"stop"}]});
+    for (reply, attempted) in [(calls, true), (text, false)] {
+        let script = RoutineScript { requests: Default::default(), replies: Arc::new(vec![reply]), file_runtime: Default::default() };
+        let place = ReplyPlace::scripted(None, None, Some(script.clone())).await;
+        for words in ["Original request", "Private job A\n\n<!--bip:routine\nRun it.\n-->", "Private job B\n\n<!--bip:task-rules\nRun it.\n-->"] {
+            place.db.append_message("api_uid", "user", Some(words), None, None, None, None, None, None, None).unwrap();
+        }
+        let input = crate::loop_brake::rescue_input(&crate::loop_brake::Over::TooMany, "en");
+        let run = place.runtime.start_run(&place.agent, json!(input), "api_uid", None, Some(json!({"bip_loop_rescue":true})), None).unwrap();
+        place.runtime.steer_run(&run, "Next message").unwrap();
+        let mut events = place.runtime.run_events(&run).unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(Ok(event)) = events.next().await {
+                assert_ne!(event.r#type, "tool.started");
+                if crate::hermes::is_terminal(&event.r#type) {
+                    return event.data;
+                }
+            }
+            panic!("missing terminal event");
+        }).await.unwrap();
+        assert_eq!(end["pending_steer"], "Next message");
+        if attempted {
+            assert_eq!(end["error"], "rescue_tool_call");
+        } else {
+            assert_eq!(end["output"], "I stopped repeating the same step.");
+        }
+        let requests = script.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0]["tools"].is_null());
+        let messages = requests[0]["messages"].to_string();
+        assert!(messages.contains("Original request"));
+        assert!(!messages.contains("Private job") && !messages.contains("Next message"));
+    }
 }

@@ -65,7 +65,7 @@ Details, module by module, and the Hermes patches we carry: [what the bridge add
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/security/who-sees-what.en.dark.svg">
-    <img src="docs/security/who-sees-what.en.light.svg" width="440" alt="Who sees what: the AI model sees the messages it answers, never your passwords or cards; websites see your agent's visits; the push relay sees a neutral line only; Kerfy Studio, on the offer, sees your account and backups it can't read; the key service holds half a key and is off until a place is sealed.">
+    <img src="docs/security/who-sees-what.en.light.svg" width="440" alt="Who sees what: the AI model sees the messages it answers, never your passwords or cards; websites see your agent's visits; the push relay sees a neutral line only; Kerfy Studio, on the offer, sees your account and backups it can't read; the key service holds one share of the key for each protected place.">
   </picture>
 </p>
 

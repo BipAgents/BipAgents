@@ -180,7 +180,14 @@ impl Place {
     }
 
     pub fn key_service_file(&self) -> PathBuf {
-        self.space.join(KEY_SERVICE_FILE)
+        // A restored vault can follow a different grant. The mount must
+        // continue to use this machine's original keyservice.json.
+        let restored = self.space.join("vault-service.json");
+        if restored.try_exists().unwrap_or(true) {
+            restored
+        } else {
+            self.space.join(KEY_SERVICE_FILE)
+        }
     }
 
     fn journal_dir(&self) -> PathBuf {

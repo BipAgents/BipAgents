@@ -977,6 +977,16 @@ impl Threads {
         segments: &[Segment],
         projection: Projection,
     ) -> anyhow::Result<(Vec<Item>, Option<Arc<Vec<source::Row>>>, Option<String>)> {
+        // A native turn may finish while we read its rows. Capture the attempt before that read.
+        let active = if matches!(projection, Projection::OwnerPage | Projection::SyncWindow)
+            && thread.kind == "main" && !thread.hidden && lab::enabled()
+        {
+            self.queued.get().and_then(Weak::upgrade)
+                .and_then(|q| q.running_run(&agent.name, &segments.last()?.session_id))
+                .filter(|_| lab::private_native(&self.config.get(), &self.hermes, agent))
+        } else {
+            None
+        };
         let source = self.source(agent);
         let mut items = Vec::new();
         let mut turn = String::new();
@@ -1032,7 +1042,7 @@ impl Threads {
             q.get(&agent.name).items.into_iter().filter_map(|i| i.client_id).collect()
         });
         reusable = reusable && queued.is_empty();
-        self.with_sends(agent, thread, &mut items, &queued).await?;
+        self.with_sends(agent, thread, &mut items, &queued, active.as_deref()).await?;
         self.with_instant(agent, thread, &mut items, &queued).await?;
         self.with_files(agent, thread, &mut items).await?;
         self.with_took(agent, &mut items).await?;

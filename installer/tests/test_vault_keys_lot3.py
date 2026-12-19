@@ -55,7 +55,7 @@ def test_the_setup_carries_vault_keys_like_keys_and_never_the_backups_token(tmp_
 def test_the_cloud_install_seals_the_vault_once_after_the_space_and_keeps_its_status():
     text = (ROOT / "installer" / "bipinstall" / "__main__.py").read_text(encoding="utf-8")
     assert "setup.vault_keys" in text and "vault_keys.enable(" in text
-    assert text.index("space.encrypt(None") < text.index("vault_keys.enable(")
+    assert text.index("space.offered(") < text.index("vault_keys.enable(")
     line = next(line for line in text.splitlines() if "vault_keys.enable(" in line)
     assert "status =" not in line, "a failed sealing leaves today's layout: the install itself worked"
 

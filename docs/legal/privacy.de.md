@@ -477,8 +477,8 @@ Support). Der Dienst von Kerfy Studio, der Konten, Abos und Server verwaltet, he
 - **Der Inhalt deines Servers** (deine Agenten, deine Unterhaltungen, deine Dateien, ihr Gedächtnis, ihre Routinen, der
   Passworttresor): Du entscheidest, was du dort ablegst. Kerfy Studio hostet ihn und lässt ihn vom KI-Modell nur
   verarbeiten, um dir den Dienst bereitzustellen (Art. 6 Abs. 1 lit. b DSGVO), **ohne darauf zuzugreifen**: Seine
-  Software liest ihn nicht (die einzigen Befehle, die eine Maschine ausführt, sind einen Server neu zu
-  installieren, ihn auf eine veröffentlichte Version des quelloffenen Codes von BipAgents zu aktualisieren oder ihn wieder zu öffnen, und keiner davon liest seinen Inhalt). Der Zugang zu den
+  Software liest ihn nicht.
+  Signierte Wartungsaufträge können auch die Verschlüsselung auf deinem Server starten. Die Verwaltung erhält das Ergebnis ohne den Inhalt deiner Dateien. Der Zugang zu den
   Konten von Kerfy Studio bei den Hostern ist dem Unternehmen vorbehalten. Auf den Inhalt eines Servers würde nur
   zugegriffen, um eine gesetzliche Pflicht zu erfüllen (zum Beispiel eine gerichtliche Anordnung), und du würdest
   informiert, wenn das Gesetz es erlaubt. Wie jeder Hoster haben OVHcloud und Hetzner physischen Zugang zu ihren
@@ -658,6 +658,12 @@ Server eines verkleinerten Tarifs werden 30 Tage nach ihrem Anhalten gelöscht.
 
 ### 5.5 Die Sicherungen
 
+**Verschlüsselung auf deinem Server.** Eine Festplattenkopie allein öffnet den verschlüsselten Ordner nicht. Waren schon Dateien vorhanden, versuchen wir, die Originale vor dem Löschen zu überschreiben. Lesbare Spuren können bleiben, besonders auf SSDs. Eine gestohlene Sicherung bleibt ohne ihren eigenen Schlüssel unlesbar. Wer den laufenden Server kontrolliert, könnte die geöffneten Daten weiterhin lesen.
+
+Dein Tresor, deine E-Mail-Konten und die Verbindungen zu anderen Diensten sind zusätzlich geschützt. Ein Teil des Schlüssels bleibt auf deinem Server. Den anderen verwahrt der Schlüsseldienst von Kerfy Studio bei Scaleway in Amsterdam. Nach einem Neustart fordert dein Server ihn automatisch an, auch ohne dein Handy. Ist der Dienst nicht erreichbar, muss das Öffnen warten.
+
+Kerfy Studio betreibt den Schlüsseldienst und könnte technisch beide Teile zusammenführen. Kerfy Studio sichert den Schlüsseldienst bei IONOS. Frühere Festplattenabbilder und Spuren von Dateien, die vor oder während der Umstellung gelöscht wurden, sind davon ausgenommen. Sicherungen aus der Zeit vor der Versiegelung können noch die alten Tresorschlüssel enthalten.
+
 Dein Server sichert sich wenige Minuten nach jeder Aktivität und mindestens einmal am Tag. Die Sicherung wird **auf dem Server verschlüsselt**, bevor sie ihn verlässt, mit
 einem Schlüssel, der auf dem Server und auf deinen Geräten bleibt, plus einer Kopie dieses Schlüssels, die mit deinem
 Wiederherstellungscode verschlüsselt ist (Abschnitt 5.2) und die Kerfy Studio nicht öffnen kann. Beim Komplettangebot
@@ -763,7 +769,7 @@ dieses Anbieters, BipAgents löscht darin nichts, und Kerfy Studio bewahrt nicht
 | EUrouter B.V. (Amsterdam, Niederlande) | KI-Router | An das Modell geschickte Nachrichten, Metadaten | Europäische Union |
 | Hoster der Modelle, Partner von EUrouter | Betreiben das Modell (heute GLM-5.3 Flash) | An das Modell geschickte Nachrichten, mit den Dateien und Fotos, die es sieht | Europäische Union, laut EUrouter |
 | Scaleway SAS (Paris, Frankreich) | Objektspeicher für die Sicherungen (Region fr-par, Paris) | Verschlüsselte Sicherungen der Server, für ihn und für Kerfy Studio unlesbar; verschlüsselte Kopien der Datenbank des Guichets; eine ersetzte oder gelöschte Version wird 1 Tag aufbewahrt | Europäische Union (Frankreich) |
-| Scaleway SAS (Paris, Frankreich) | Schlüsseldienst des Tresors (keys.bipagents.com): bewahrt eine Hälfte des Tresorschlüssels jedes Servers auf, dessen Tresor versiegelt ist; die andere Hälfte bleibt auf dem Server, und keine der beiden öffnet den Tresor allein | Für jeden versiegelten Server: seine Schlüsselhälfte, ein Fingerabdruck seines Tokens, die IP-Adresse seiner Maschine und das Protokoll seiner Anfragen (Uhrzeit, Adresse, Ergebnis), 90 Tage aufbewahrt; der Name eines gelöschten Servers und der Fingerabdruck seines Tokens bleiben, um jede neue Anfrage abzulehnen | Europäische Union (Niederlande) |
+| Scaleway SAS (Paris, Frankreich) | Schlüsseldienst für Server und Tresor (keys.bipagents.com). Er verwahrt den zum Öffnen benötigten Teil getrennt von der Festplatte des Servers. | Für jeden versiegelten Server: seine Schlüsselhälfte, ein Fingerabdruck seines Tokens, die IP-Adresse seiner Maschine und das Protokoll seiner Anfragen (Uhrzeit, Adresse, Ergebnis), 90 Tage aufbewahrt; der Name eines gelöschten Servers und der Fingerabdruck seines Tokens bleiben, um jede neue Anfrage abzulehnen | Europäische Union (Niederlande) |
 | OVHcloud (OVH SAS, Roubaix, Frankreich) | Hostet den Guichet und das Relay, auf einem VPS in Frankreich | Konto, Abo, technische Daten; versiegelte Tokens und die Protokolle des Relays (Abschnitte 4.1 und 5.6) | Frankreich |
 | Scaleway SAS (TEM, Frankreich) | E-Mails des Guichets mit Codes, Einladungen, Bestätigungen, Hinweisen, Supportanfragen und Benachrichtigungen | Löschung des Inhalts bei Zustellung oder endgültiger Ablehnung, nach 36 Stunden erfolgloser Versuche, bei Spam nach 72 Stunden und bei gesperrter Domain nach 15 Tagen. Verschlüsselte Sicherungen bleiben 7 Tage. Adressen, Betreff, Absender-IP, Zeiten, Ergebnisse und Protokolle bleiben, solange die Versanddomain aktiv ist. | Frankreich |
 | Proton AG (Genf, Schweiz) | Kontakt- und Supportpostfächer | Adressen, empfangene Nachrichten und Antworten | Schweiz (Abschnitt 11) |

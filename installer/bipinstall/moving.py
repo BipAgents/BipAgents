@@ -22,7 +22,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
-import errno
 import getpass
 import io
 import json
@@ -37,17 +36,22 @@ import subprocess
 import tarfile
 import tempfile
 import time
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
-from . import bridgeconf, hermes, public_repo, ui, vault_keys, volumes
+from . import bridgeconf, hermes, public_repo, safe_archive, ui, vault_keys, volumes
 from .sealed import SealedError, SealedReader, SealedWriter, new_passphrase
 
 REPO = Path(__file__).resolve().parents[2]
 FORMAT = 1
 MANIFEST = "manifest.json"
 SUMMARY = "summary.json"
+PLACE_IMPORT = Path(".local/state/bipagents/import")
+PLACE_ROOTS = frozenset({"hermes", "config", "data"})
+# Several agents' node_modules trees can exceed 100,000 entries before reaching the byte limits.
+PLACE_MAX_FILES = 500_000
 SQLITE = b"SQLite format 3\x00"
 SMALL = 64 * 1024 * 1024        # read whole before archiving: a file growing meanwhile cannot break the archive
 SKIPPED = "skipped_links"      # in restore()'s answer only: the archive's members not put in because of a link
@@ -214,13 +218,24 @@ class Inventory:
                 found[extra.name] = extra
         loose = sorted({Path(v).expanduser() for v in _file_settings(self.toml)
                         if Path(v).expanduser().is_file() and not _inside(Path(v).expanduser(), list(found.values()))})
+        # A migration leaves aliases for the old browser profiles. Their
+        # VNC files are already in the encrypted data tree. Archiving them
+        # twice adds overlapping restore roots on real hosted places.
+        space = vault_keys.space_dir(self.home)
+        if self.data_dir == space / "open/data":
+            alias = space.parent / "browsers"
+            actual = self.data_dir / "browsers"
+            if alias.is_symlink() and alias.resolve() == actual:
+                loose = [p for p in loose if not (p.is_relative_to(alias)
+                         and p.resolve() == actual / p.relative_to(alias))]
         for i, path in enumerate(loose):
             found[f"file-{i}"] = path
         # The vault's sealed keys (vault_keys.py): this server's half and the key service's settings, in the space's
         # folder; inside the data folder on a place of the offer, else here (never the place key, kept in memory).
-        space = vault_keys.space_dir(self.home)
         for name in vault_keys.SPACE_FILES:
             path = space / name
+            if name == "keyservice.json" and (space / "vault-service.json").is_file():
+                path = space / "vault-service.json"
             if path.is_file() and not path.is_symlink() and not _inside(path, list(found.values())):
                 found[f"space-{path.stem.replace('.', '-')}"] = path
         return found
@@ -699,7 +714,7 @@ def _sealed_left_out(inv: Inventory) -> Callable[[Path], bool]:
     sealed_file = inv.data_dir / vault_keys.SEALED
 
     def left_out(path: Path) -> bool:
-        if path == sealed_file:
+        if path == sealed_file or path == inv.config.parent / "keys.json":
             return True
         parts = _relative(path, space)
         return parts is not None and not (parts and parts[0] == "open")
@@ -721,7 +736,11 @@ def export(inv: Inventory, out: Path, passphrase: str, machine: Any,
            extra: Optional[Dict[str, Any]] = None) -> Tuple[Dict[str, Any], Tally]:
     """`extra`: more in the manifest (an export for a place says so: to_place.py)."""
     info = {**manifest(inv, machine), **(extra or {})}
-    info["volumes"] = volumes.kept(inv.data_dir)
+    for_place = bool(info.get("for_place"))
+    if for_place:
+        # Only these three trees are consumed by a place. Loose files and volumes are for machine moves.
+        info["roots"] = {name: path for name, path in info["roots"].items() if name in PLACE_ROOTS}
+    info["volumes"] = [] if for_place else volumes.kept(inv.data_dir)
     keys = None
     if vault_keys.sealed(inv.data_dir):   # sealed: the keys asked of the bridge first (nothing written if it can't)
         try:
@@ -729,7 +748,11 @@ def export(inv: Inventory, out: Path, passphrase: str, machine: Any,
         except vault_keys.VaultKeysError as exc:
             raise SealedError(f"the vault's keys can't be exported now ({exc}): the vault is closed or being sealed; "
                               "try again in a few minutes") from exc
-    left_out = _sealed_left_out(inv)
+    sealed_out = _sealed_left_out(inv)
+
+    def left_out(path: Path) -> bool:
+        return sealed_out(path) or (for_place and path.is_symlink())
+
     out.parent.mkdir(parents=True, exist_ok=True)
     with archive_locks(inv.home, "export") as locks, _pending_export(out) as raw, \
             tempfile.TemporaryDirectory() as scratch, SealedWriter(raw, passphrase) as writer:
@@ -841,17 +864,42 @@ class Target:
     sandbox: Optional[str] = None
 
 
+def _metadata(tar: tarfile.TarFile, member: tarfile.TarInfo) -> Dict[str, Any]:
+    if member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE) or member.sparse is not None:
+        raise SealedError(safe_archive.REFUSED)
+    if not 0 <= member.size <= safe_archive.MAX_JSON:
+        raise SealedError(safe_archive.TOO_LARGE)
+    with tar.extractfile(member) as stream:
+        data = json.load(stream)
+    if not isinstance(data, dict):
+        raise SealedError(safe_archive.REFUSED)
+    return data
+
+
+@contextlib.contextmanager
+def _archive_errors():
+    try:
+        yield
+    except safe_archive.Refused as exc:
+        raise SealedError(str(exc)) from None
+    except (tarfile.TarError, EOFError, zlib.error, OSError, ValueError, OverflowError, RecursionError):
+        raise SealedError(safe_archive.REFUSED) from None
+
+
 def open_archive(path: Path, passphrase: str) -> Tuple[tarfile.TarFile, Dict[str, Any], Any]:
-    handle = open(path, "rb")
-    reader = io.BufferedReader(SealedReader(handle, passphrase), buffer_size=1 << 20)
-    tar = tarfile.open(fileobj=reader, mode="r|gz")
-    first = tar.next()
-    if first is None or first.name != MANIFEST:
-        raise SealedError("this export has no manifest")
-    info = json.loads(tar.extractfile(first).read())   # type: ignore[union-attr]
-    if info.get("format") != FORMAT:
-        raise SealedError("this export was made by a newer BipAgents: update this one first")
-    return tar, info, handle
+    with _archive_errors(), contextlib.ExitStack() as stack:
+        handle = stack.enter_context(open(path, "rb"))
+        reader = io.BufferedReader(SealedReader(handle, passphrase), buffer_size=1 << 20)
+        tar = stack.enter_context(safe_archive.open_tar(reader))
+        first = tar.next()
+        if first is None or first.name != MANIFEST:
+            raise SealedError("this export has no manifest")
+        with safe_archive.checking(first.name):
+            info = _metadata(tar, first)
+        if info.get("format") != FORMAT:
+            raise SealedError("this export was made by a newer BipAgents: update this one first")
+        stack.pop_all()   # the caller owns the stream and handle on success
+        return tar, info, handle
 
 
 def rehome(path: str, info: Dict[str, Any], target: Target) -> Path:
@@ -864,69 +912,92 @@ def rehome(path: str, info: Dict[str, Any], target: Target) -> Path:
     return Path(path)
 
 
-DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
-
-
-class NotBeneath(OSError):
-    """A path whose folder is a link (or not a folder): nothing is written there."""
-
-
-def _open_dir(parts: Tuple[str, ...], top: int, make: bool, mode: int = 0o700) -> int:
-    """The folder `parts` under the folder open as `top`, each one opened without following a link (made when
-    `make`): a link already there, or one an archive put, is never gone through. Returns a new descriptor."""
-    fd = os.dup(top)
+def place_work(home: Path) -> Path:
+    """Use the verified encrypted state directory directly where the bridge installed a state link."""
+    from . import backup
     try:
-        for part in parts:
-            if part in ("", ".", "..") or "/" in part:
-                raise OSError(f"not a plain name: {part!r}")
-            if make:
-                try:
-                    os.mkdir(part, mode, dir_fd=fd)
-                except FileExistsError:
-                    pass
-            try:
-                nxt = os.open(part, DIR_FLAGS, dir_fd=fd)
-            except OSError as exc:
-                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                    raise NotBeneath(exc.errno, f"{part!r} is a link or not a folder") from None
-                raise
-            os.close(fd)
-            fd = nxt
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
+        mount = backup._check_staging(home, PLACE_IMPORT)
+        work = mount / "state" / PLACE_IMPORT.name if mount else home / PLACE_IMPORT
+        with safe_archive.checking(str(work)), safe_archive.directory(home, work.relative_to(home).parts):
+            return work
+    except (backup.BackupError, OSError, ValueError):
+        raise SealedError(safe_archive.REFUSED) from None
 
 
-def _base_fd(base: Path, target: Target, untrusted: bool) -> int:
-    """A root of the archive, open. From someone else (`untrusted`: a place's import) it must be under this home and
-    is reached from it without following a link; else it is this account's own path, made as it is."""
-    if untrusted:
-        parts = _relative(base, target.home)
-        if parts is None:
-            raise OSError(f"{base} is not under {target.home}")
-        top = os.open(target.home, DIR_FLAGS)
-        try:
-            return _open_dir(parts, top, make=True)
-        finally:
-            os.close(top)
-    base.mkdir(parents=True, exist_ok=True)
-    return os.open(base, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+def _restore_place(tar: tarfile.TarFile, info: Dict[str, Any], home: Path) -> Dict[str, Any]:
+    """The receiver alone chooses the destinations. Source paths are for rewriting settings later."""
+    roots = info.get("roots")
+    if not isinstance(roots, dict) or "hermes" not in roots:
+        raise SealedError(safe_archive.REFUSED)
+    # Older sends listed Podman volumes separately from their other roots.
+    if info.get("volumes") and VOLUMES not in roots:
+        roots = {**roots, VOLUMES: ""}
+    left_out = set()
+    links = 0
+    for name, value in roots.items():
+        with safe_archive.checking(name):
+            if not isinstance(value, str) or len(safe_archive.parts(name)) != 1:
+                raise SealedError(safe_archive.REFUSED)
+            if name not in PLACE_ROOTS:
+                say(f"Ignored export root {name!r}")
+                left_out.add(name)
+    budget = safe_archive.Budget(count=PLACE_MAX_FILES)
+    summary = {}
+    seen = set()
+    scratch = place_work(home) / "in"
+    with safe_archive.directory(home, scratch.relative_to(home).parts) as top:
+        for member in safe_archive.members(tar, budget):
+            with safe_archive.checking(member.name):
+                if member.name in (SUMMARY, vault_keys.EXPORT_MEMBER):
+                    if member.name in seen:
+                        raise SealedError(safe_archive.REFUSED)
+                    seen.add(member.name)
+                    data = _metadata(tar, member)
+                    if member.name == vault_keys.EXPORT_MEMBER:
+                        summary[VAULT_KEYS] = data.get("keys")
+                    else:
+                        # Internal restore results never come from the sender's summary.
+                        summary.update({k: data[k] for k in ("files", "size", "skipped") if k in data})
+                    continue
+                # A place is always Linux: « \\ » and « a:b » are ordinary name characters there (review 19/12 B1).
+                path = safe_archive.parts(member.name, posix=True)
+                root = path[0]
+                if root not in roots or (root in PLACE_ROOTS and len(path) == 1 and not member.isdir()):
+                    raise SealedError(safe_archive.REFUSED)
+                if member.issym():
+                    # Never created nor followed, wherever it points: a venv's python -> /usr/bin/python3 or a linked
+                    # .git must not refuse a whole export made before the sender ignored links (review 19/12 B4).
+                    links += 1
+                    if links <= 20:   # names in the journal, but not thousands of node_modules lines
+                        say(f"Ignored export link {member.name!r}")
+                    left_out.add("links")
+                    continue
+                if root not in PLACE_ROOTS:
+                    if not member.isdir() and member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE):
+                        raise SealedError(safe_archive.REFUSED)
+                    if len(path) > 1:
+                        say(f"Ignored export path {member.name!r}")
+                    continue
+                safe_archive.put(tar, member, budget, top, path, mode=0o600 | (member.mode & stat.S_IXUSR))
+    if links > 20:
+        say(f"Ignored {links} export links in all")
+    if left_out:
+        summary["left_out_code"] = sorted(left_out)
+    return summary
 
 
 def restore(tar: tarfile.TarFile, info: Dict[str, Any], target: Target, untrusted: bool = False) -> Dict[str, Any]:
-    """The archive's files in their places here. Returns the archive's summary.
+    """A place accepts only data under its private staging directory. A machine move restores the owner's paths
+    and links, walking each directory below the root by descriptor."""
+    if untrusted:
+        with _archive_errors():
+            return _restore_place(tar, info, target.home)
 
-    Every file and folder is written under its root by descriptors, never through a link (the archive's own or one
-    already there): a link member followed by `link/file` lands nowhere but under the root. `untrusted` (an export
-    someone else made, `bipagents send` into a place: to_place.py): its links are not made at all, nor moved to this
-    home (a link left there would let a later write, the agent's memory, the bridge's files, go anywhere in the
-    account); its roots are reached from the home without following a link either."""
     roots = {name: rehome(path, info, target) for name, path in info["roots"].items()}
     roots[VOLUMES] = target.home / VOLUMES_STAGE
     summary: Dict[str, Any] = {}
     opened: Dict[str, int] = {}
-    skipped: List[str] = []   # what was not put in: a link (untrusted), or anything under a link here
+    skipped: List[str] = []   # anything under a link here
     binaries = own_binaries(target.home)
     try:
         while (member := tar.next()) is not None:
@@ -950,17 +1021,15 @@ def restore(tar: tarfile.TarFile, info: Dict[str, Any], target: Target, untruste
             dest = base.joinpath(*parts)
             if _relative(dest, binaries) is not None:
                 continue   # an export from before 19/11 carries the source machine's: this one has its own
-            if member.issym() and untrusted:
-                skipped.append(member.name)
-                continue
             if not (member.isdir() or member.issym() or member.isfile()):
                 continue
             if name not in opened:
-                opened[name] = _base_fd(base, target, untrusted)
+                base.mkdir(parents=True, exist_ok=True)
+                opened[name] = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
             top = opened[name]
             try:
                 if member.isdir():
-                    fd = _open_dir(parts, top, make=True)
+                    fd = safe_archive.open_dir(parts, top, make=True)
                     try:
                         os.fchmod(fd, member.mode & 0o777 | 0o700)
                     finally:
@@ -968,8 +1037,8 @@ def restore(tar: tarfile.TarFile, info: Dict[str, Any], target: Target, untruste
                     continue
                 if not parts:
                     continue   # a root is a folder
-                parent = _open_dir(parts[:-1], top, make=True)
-            except NotBeneath:
+                parent = safe_archive.open_dir(parts[:-1], top, make=True)
+            except safe_archive.NotBeneath:
                 skipped.append(member.name)
                 continue   # under a link: never written (our exports never put a file under one)
             try:

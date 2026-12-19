@@ -2,10 +2,12 @@
 agents; the place keeps its door, keys, model and sandbox; a failure leaves the place as it was."""
 import datetime
 import hashlib
+import io
 import json
 import os
 import sqlite3
 import ssl
+import tarfile
 import threading
 import tomllib
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -666,3 +668,125 @@ def test_a_computer_s_agents_keep_only_how_they_look_and_their_key(computer, pla
     assert not (browsers / "mcp.json").exists() and (browsers / "profile" / "Default" / "Preferences").exists()
 
 
+
+
+def test_refused_export_leaves_agents_running_and_no_partial_files(place, tmp_path):
+    alone = tmp_path / "computer"
+    hub = alone / ".hermes"
+    write(hub / "config.yaml", "{}")
+    write(hub / "profiles/test/invalid\nname", "marker")   # a newline in a name is never imported
+    _, out = export(to_place.LoneHermes(hub, alone), tmp_path, lone=True)
+    new, config = place
+    before = config.read_bytes()
+    runner = hermes.Runner(dry=True)
+    with pytest.raises(moving.SealedError, match="can't import safely"):
+        to_place.bring_in(out, CODE, runner, base=new, repo=tmp_path / "repo")
+    assert runner.log == [] and config.read_bytes() == before
+    assert (new / ".hermes/profiles/assistant/memories/MEMORY.md").read_text() == "Bonjour."
+    assert not (new / to_place.FOLDER / "in").exists()
+
+
+def test_send_keeps_ordinary_home_files_and_owner_execute(place, tmp_path):
+    alone = tmp_path / "computer"
+    hub = alone / ".hermes"
+    write(hub / "config.yaml", "{}")
+    names = (".bashrc", ".bash_profile", ".profile", ".ssh/config", "crontab", ".local/bin/tool",
+             ".config/systemd/user/a", ".config/autostart/entry")
+    for name in names:
+        write(hub / name, "ordinary file")
+    script = "skills/example/run.sh"
+    write(hub / script, "echo hello", 0o755)
+    _, out = export(to_place.LoneHermes(hub, alone), tmp_path, lone=True)
+    new, _ = place
+    to_place.bring_in(out, CODE, hermes.Runner(dry=True), base=new, repo=tmp_path / "repo")
+    profile = new / ".hermes/profiles/perso"
+    for name in names:
+        assert (profile / name).read_text() == "ordinary file"
+        assert (profile / name).stat().st_mode & 0o7777 == 0o600
+        assert not (new / name).exists()
+    assert (profile / script).stat().st_mode & 0o7777 == 0o700
+
+
+def test_old_export_reports_links_and_loose_files_and_imports_the_rest(place, tmp_path, capsys):
+    alone = tmp_path / "computer"
+    hub = alone / ".hermes"
+    write(hub / "config.yaml", "{}")
+    write(hub / "SOUL.md", "Hello")
+    (hub / "alias").symlink_to("SOUL.md")
+    (hub / "node_modules/.bin").mkdir(parents=True)
+    (hub / "node_modules/.bin/tool").symlink_to("../example/tool")
+    loose = alone / "extra"
+    write(loose, "not part of Hermes")
+    out = tmp_path / "legacy.bipagents"
+    machine = SimpleNamespace(system="linux", tailnet_name=PC, tailscale=None)
+    info = moving.manifest(to_place.LoneHermes(hub, alone), machine)
+    info.update(for_place=True, lone=True, volumes=["example"])
+    info["roots"]["file-0"] = str(loose)
+    with out.open("wb") as raw, moving.SealedWriter(raw, CODE) as writer, \
+            tarfile.open(fileobj=writer, mode="w|gz") as tar:
+        manifest = tarfile.TarInfo(moving.MANIFEST)
+        data = json.dumps(info).encode()
+        manifest.size = len(data)
+        tar.addfile(manifest, io.BytesIO(data))
+        tar.add(loose, arcname="file-0")
+        tar.addfile(tarfile.TarInfo(f"{moving.VOLUMES}/example.tar"))
+        tar.add(hub, arcname="hermes")
+    new, _ = place
+    result = to_place.bring_in(out, CODE, hermes.Runner(dry=True), base=new, repo=tmp_path / "repo")
+    profile = new / ".hermes/profiles/perso"
+    assert (profile / "SOUL.md").read_text() == "Hello"
+    assert not (profile / "alias").is_symlink()
+    assert not (profile / "node_modules/.bin/tool").is_symlink()
+    assert not (new / "extra").exists() and not (profile / "file-0").exists()
+    assert {"links", "file-0", moving.VOLUMES} <= set(result["left_out_code"])
+    journal = capsys.readouterr().out
+    assert "hermes/alias" in journal and "hermes/node_modules/.bin/tool" in journal and "file-0" in journal
+
+
+def test_send_omits_links_without_losing_the_profile(place, tmp_path):
+    alone = tmp_path / "computer"
+    hub = alone / ".hermes"
+    write(hub / "config.yaml", "{}")
+    write(hub / "SOUL.md", "Hello")
+    (hub / "alias").symlink_to("SOUL.md")
+    _, out = export(to_place.LoneHermes(hub, alone), tmp_path, lone=True)
+    new, _ = place
+    to_place.bring_in(out, CODE, hermes.Runner(dry=True), base=new, repo=tmp_path / "repo")
+    profile = new / ".hermes/profiles/perso"
+    assert (profile / "SOUL.md").read_text() == "Hello"
+    assert not (profile / "alias").is_symlink()
+
+
+def test_send_uses_the_places_verified_encrypted_folders(place, tmp_path, monkeypatch):
+    from bipinstall import space
+    monkeypatch.delenv("BIPAGENTS_SPACE_DIR", raising=False)
+    new, config = place
+    mount = new / space.SPACE / "open"
+    (mount / "state").mkdir(parents=True)
+    (mount / "data").mkdir()
+    (mount / space.MARKER).touch()
+    (mount.parent / "space.json").write_text('{"enabled":true}')
+    state = new / to_place.FOLDER.parent
+    state.parent.mkdir(parents=True)
+    state.symlink_to(mount / "state")
+    config.write_text(config.read_text().replace(str(new / ".local/share/bipagents"), str(mount / "data")))
+    for name, folder in (("config", config.parent), ("hermes", new / ".hermes")):
+        folder.rename(mount / name)
+        folder.symlink_to(mount / name)
+    alone = tmp_path / "computer"
+    write(alone / ".hermes/config.yaml", "{}")
+    write(alone / ".hermes/SOUL.md", "Hello")
+    _, out = export(to_place.LoneHermes(alone / ".hermes", alone), tmp_path, lone=True)
+    to_place.bring_in(out, CODE, hermes.Runner(dry=True), base=new, repo=tmp_path / "repo")
+    assert (mount / "hermes/profiles/perso/SOUL.md").read_text() == "Hello"
+    assert not (mount / "state/import/in").exists()
+
+
+@pytest.mark.parametrize("rel", [".hermes", ".local/share/bipagents"])
+def test_send_refuses_a_redirected_destination(place, tmp_path, rel):
+    new, _ = place
+    root = new / rel
+    root.rename(tmp_path / "other")
+    root.symlink_to(tmp_path / "other")
+    with pytest.raises(to_place.PlaceError, match="can't import safely"):
+        to_place.bring_in(tmp_path / "unused", CODE, hermes.Runner(dry=True), base=new, repo=tmp_path / "repo")
