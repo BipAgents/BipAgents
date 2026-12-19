@@ -1403,9 +1403,11 @@ async fn a_team_is_made_as_one_batch() {
     // 2026-10-30: a 6-agent team made one agent after the other took minutes, past the app's wait. Scaled down: the
     // gateway serves a profile 1.2 s after its first poll (up to 30 s for real), each `hermes` command takes 40 ms.
     use std::time::{Duration, Instant};
+    // MAKING tracks profile IDs across the whole process. Keep this slow batch separate from the claim tests:
+    // creating "jardin" here would hide their waiting profile even though each test has its own Hermes home.
     let team: Vec<NewAgent> = ["Courses", "Jardin", "Budget", "Sport", "Voyages", "Devoirs"]
         .iter()
-        .map(|n| new_agent(json!({"name": n, "kind": "daily", "lang": "en"})))
+        .map(|n| new_agent(json!({"name": format!("Batch {n}"), "kind": "daily", "lang": "en"})))
         .collect();
     let http = reqwest::Client::new();
     let (pickup, command) = (Duration::from_millis(1200), Duration::from_millis(40));
@@ -1444,14 +1446,17 @@ async fn a_team_is_made_as_one_batch() {
         SLOW_RUNS.load(std::sync::atomic::Ordering::Relaxed)
     );
     let names: Vec<String> = made6.into_iter().map(|r| r.unwrap().name).collect();
-    assert_eq!(names, ["courses", "jardin", "budget", "sport", "voyages", "devoirs"]);
+    assert_eq!(
+        names,
+        ["batch-courses", "batch-jardin", "batch-budget", "batch-sport", "batch-voyages", "batch-devoirs"]
+    );
     let kept = reread(&path6);
     assert!(names.iter().all(|n| kept.agent(Some(n)).is_some()), "all six in the bridge's config");
-    assert!(reread(&path).agent(Some("devoirs")).is_some());
+    assert!(reread(&path).agent(Some("batch-devoirs")).is_some());
     assert!(one_by_one >= pickup * 6);
     assert!(batch * 3 < one_by_one * 2, "the gateway's pick-ups waited for side by side: {batch:?}");
     // the same name twice in one batch: two distinct profiles
-    let twice = [new_agent(json!({"name": "Léo", "kind": "daily"})), new_agent(json!({"name": "Léo", "kind": "home"}))];
+    let twice = ["daily", "home"].map(|kind| new_agent(json!({"name": "Batch Léo", "kind": kind})));
     let made = agents_admin::create_agents(&config6, &twice, &http, &slow_run(Duration::ZERO)).await;
     let ids: Vec<String> = made.iter().map(|r| r.as_ref().map(|a| a.name.clone()).unwrap_or_default()).collect();
     assert!(!ids[0].is_empty() && ids[0] != ids[1], "{ids:?}");
