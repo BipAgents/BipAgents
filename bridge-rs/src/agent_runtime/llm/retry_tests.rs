@@ -170,12 +170,9 @@ async fn never_replay_a_broken_text_or_tool_stream() {
     ] {
         let peer = Peer::new(vec![first]).await;
         let mut text = String::new();
-        let result = peer.run(None, &mut text, &mut vec![]).await;
-        if expected.is_empty() {
-            assert!(result.unwrap_err().starts_with("model stream read failed"));
-        } else {
-            assert_eq!(result.unwrap().content, expected);
-        }
+        // the connection breaks before its end: the turn fails (never saved as complete), and is never replayed
+        let error = peer.run(None, &mut text, &mut vec![]).await.unwrap_err();
+        assert!(error.starts_with("model stream read failed"), "{error}");
         assert_eq!(text, expected);
         assert_eq!(peer.count(), 1);
     }
@@ -375,7 +372,8 @@ async fn sse_utf8_text_is_final_with_either_marker_or_no_last_newline() {
         "bytewise:data: {\"choices\":[{\"delta\":{\"content\":\"frérot\"},\"finish_reason\":\"stop\"}]}\n\n",
         "bytewise:data: {\"choices\":[{\"delta\":{\"content\":\"frérot\"}}]}\n\ndata: [DONE]\n\n",
         "bytewise:data: {\"choices\":[{\"delta\":{\"content\":\"frérot\"}}]}",
-        "HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"frérot\"}}]}\n\n",
+        // the connection broken after the finish reason (no HTTP trailer): the reply is complete
+        "HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"frérot\"},\"finish_reason\":\"stop\"}]}\n\n",
     ] {
         let peer = Peer::new(vec![body]).await;
         let mut text = String::new();

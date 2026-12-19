@@ -105,6 +105,8 @@ struct ModelStream {
     lines: super::sse::Lines,
     eof: bool,
     done: bool,
+    /// The provider said the reply ended (`finish_reason`, `response.completed`, `message_stop`).
+    finished: bool,
     malformed: bool,
     cancelled: bool,
     steered: bool,
@@ -123,9 +125,13 @@ impl ModelStream {
         }
         match next_chunk_or_interrupt(stream, opts.stream_interrupt.as_ref(), keep_text).await {
             Ok(Some(Ok(bytes))) => self.lines.push(&bytes),
-            Ok(Some(Err(e))) if !keep_text => return Err(format!("{error}: {e}")),
-            // Some servers close without the final newline or HTTP trailer. Keep
-            // complete text events, never replay a response already being shown.
+            // A broken connection (reset, the 180 s request timeout…) is a failed turn, even after some text:
+            // a cut reply must not be saved as complete nor a routine's report delivered half-written (review
+            // 19/12 flux-utf8-131 B1). Once the provider said the reply ended (`[DONE]`, a finish reason), a
+            // missing HTTP trailer changes nothing.
+            Ok(Some(Err(e))) if !(keep_text && (self.done || self.finished)) => return Err(format!("{error}: {e}")),
+            // Some servers close without the final newline. Keep complete text events, never replay a response
+            // already being shown.
             Ok(None | Some(Err(_))) => {
                 self.eof = true;
                 if self.lines.is_blank() {
@@ -152,8 +158,13 @@ impl ModelStream {
                 self.done = true;
                 continue;
             }
-            match serde_json::from_str(data) {
-                Ok(value) => return Ok(Some(value)),
+            match serde_json::from_str::<Value>(data) {
+                Ok(value) => {
+                    let ended = value["choices"].as_array().is_some_and(|c| c.iter().any(|c| !c["finish_reason"].is_null()))
+                        || matches!(value["type"].as_str(), Some("response.completed" | "message_stop"));
+                    self.finished |= ended;
+                    return Ok(Some(value));
+                }
                 // A cut inside the first tool event is not an empty reply.
                 Err(_) if self.eof && !keep_text => return Err("incomplete model stream event".into()),
                 Err(_) => self.malformed = true,
