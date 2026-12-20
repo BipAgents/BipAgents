@@ -433,21 +433,28 @@ pub(super) fn private_output(profile: &LoadedProfile, root: &Dir, rel: &Path) ->
 /// A short script passed by name uses the same workspace as inline code.
 /// Inspect only plain agent scripts. Never print their body or follow a link.
 pub(crate) fn file_operands(cwd: &Path, source: &str) -> Vec<Operand> {
+    collect_operands(cwd, source, false)
+}
+
+// Outside a sandbox even an append can modify an upload through a hard
+// link. Apply the same private-output check as for other writes. Keep
+// appends out of the replacement summary and sandbox command checks.
+pub(super) fn collect_operands(cwd: &Path, source: &str, check_appends: bool) -> Vec<Operand> {
     use std::io::Read;
-    let mut found = operands(source);
+    let mut found = operands(source, check_appends);
     let Some(words) = shlex::split(source) else { return found };
     let Some((runner, args)) = words.split_first() else { return found };
     let interpreter = runner.rsplit('/').next().unwrap_or("");
     if !matches!(interpreter, "python" | "python3" | "node" | "sh" | "bash") { return found; }
     match args {
-        [flag, code, ..] if matches!(flag.as_str(), "-c" | "-e" | "--eval") => found.extend(operands(code)),
+        [flag, code, ..] if matches!(flag.as_str(), "-c" | "-e" | "--eval") => found.extend(operands(code, check_appends)),
         [script, ..] if !script.starts_with('-') => {
             let Some(rel) = relative(cwd, script) else { return found };
             if crate::sent_files::secret_looking(&rel)
                 || !matches!(rel.extension().and_then(|e| e.to_str()), Some("py" | "js" | "mjs" | "sh")) { return found; }
             let Ok(file) = crate::beneath::open_file_exact(cwd, &rel) else { return found };
             let mut body = String::new();
-            if file.take(1024 * 1024).read_to_string(&mut body).is_ok() { found.extend(operands(&body)); }
+            if file.take(1024 * 1024).read_to_string(&mut body).is_ok() { found.extend(operands(&body, check_appends)); }
         }
         _ => {}
     }
@@ -458,7 +465,7 @@ pub(crate) fn file_operands(cwd: &Path, source: &str) -> Vec<Operand> {
 /// Resolve file operands for the terminal and for the description of its request.
 /// A method without a path (e.g. DOM remove or a list operation) is not a file.
 /// This is for known operations, not a way to confine an arbitrary program.
-fn operands(source: &str) -> Vec<Operand> {
+fn operands(source: &str, check_appends: bool) -> Vec<Operand> {
     let mut result = Vec::new();
     let mut bindings = std::collections::HashMap::<&str, &str>::new();
     let literal = |s: &str| -> Option<String> {
@@ -493,10 +500,11 @@ fn operands(source: &str) -> Vec<Operand> {
             let two = matches!(call, "rename" | "renameSync" | "move" | "replace");
             let opening = matches!(call, "open" | "openSync") && (rest.contains("O_TRUNC")
                 || literal(rest.trim().trim_start_matches("mode").trim_start_matches([' ', '=']).trim())
-                    .is_some_and(|mode| mode.contains(['w', '+'])));
+                    .is_some_and(|mode| mode.contains(['w', '+']) || (check_appends && mode.contains('a'))));
             let method = matches!(call, "Path" | "PurePath").then(|| part[i+1..].split_once(')'))
                 .flatten().and_then(|(_, tail)| tail.strip_prefix('.')?.split_once('('));
-            let writes = opening || matches!(call, "writeFile" | "writeFileSync" | "truncate" | "truncateSync" | "createWriteStream")
+            let writes = opening || (check_appends && matches!(call, "appendFile" | "appendFileSync"))
+                || matches!(call, "writeFile" | "writeFileSync" | "truncate" | "truncateSync" | "createWriteStream")
                 || matches!(method, Some(("write_text" | "write_bytes", _)));
             if writes {
                 result.extend(resolve(first).map(Operand::write));
@@ -557,7 +565,7 @@ fn operands(source: &str) -> Vec<Operand> {
                     else if !arg.starts_with('-') { result.push(Operand::write(arg.into())); }
                 }
             }
-            "tee" if !args.iter().any(|a| matches!(*a, "-a" | "--append")) =>
+            "tee" if check_appends || !args.iter().any(|a| matches!(*a, "-a" | "--append")) =>
                 result.extend(paths().map(|p| Operand::write(p.into()))),
             "find" if args.contains(&"-delete") || args.iter().any(|x| matches!(*x, "rm" | "unlink" | "rmdir")) => {
                 for folder in args.iter().take_while(|x| !x.starts_with('-')) {
@@ -585,7 +593,7 @@ fn operands(source: &str) -> Vec<Operand> {
         }
         for (i, _) in part.match_indices('>') {
             let redirect = &part[i + 1..];
-            if part[..i].ends_with('>') || redirect.starts_with('>') { continue; }
+            if (!check_appends && part[..i].ends_with('>')) || redirect.starts_with('>') { continue; }
             if let Some(mut words) = shlex::split(redirect) {
                 if !words.is_empty() && words[0] != "/dev/null" { result.push(Operand::write(words.remove(0))); }
             }
