@@ -335,7 +335,8 @@ def test_the_seat_agent_s_heartbeat_says_only_states_a_version_a_time_and_number
     (tmp_path / "uptime").write_text("754.31 2900.02\n")
     numbers = agent.vitals(str(meminfo), str(tmp_path), str(tmp_path / "uptime"))
     assert set(numbers) == {"memory_mb", "available_mb", "swap_mb", "swap_used_mb", "disk_gb", "disk_free_gb", "load",
-                            "uptime", "space_hardened", "vault_agent", "reboot_held"}
+                            "uptime", "space_hardened", "vault_agent", "protected_moves", "reboot_held"}
+    assert numbers["protected_moves"] is True
     assert numbers["uptime"] == 754 and agent.uptime(str(tmp_path / "missing")) is None
     assert numbers["memory_mb"] == 7812 and numbers["available_mb"] == 2929 and numbers["swap_used_mb"] == 1023
 
@@ -1148,6 +1149,35 @@ def test_the_hardening_script_empties_the_old_swap_and_hides_no_failure():
     journal = text[text.index("# The journal"):]
     assert journal.index("Storage=volatile") < journal.index("rm -rf /var/log/journal\n")
     assert '> "$DONE"' in text
+
+
+def test_reset_hardens_once_and_only_installs_after_hardening(tmp_path, monkeypatch):
+    agent = _seat_agent()
+    calls = []
+    done = tmp_path / "hardened"
+    monkeypatch.setattr(agent, "HARDENED", str(done))
+    monkeypatch.setattr(agent, "VAULT_TRIED", str(tmp_path / "tried"))
+    monkeypatch.setattr(agent, "harden_server", lambda: calls.append("harden") or False)
+    monkeypatch.setattr(agent, "reset", lambda *args: calls.append("reset"))
+    body = {"action": "reset", "seat": 3, "setup": {"keys": {"enabled": True}}}
+    for _ in range(2):
+        assert not agent._other_order(body, {"id": 27})
+    assert calls == ["harden"]
+    done.touch()
+    assert agent._other_order(body, {"id": 27})
+    assert calls == ["harden", "reset"]
+
+
+def test_swap_guard_requires_more_than_used_swap_and_512_mib(tmp_path):
+    import subprocess
+    script = (ROOT / "installer/cloud/space-hardening.sh").read_text()
+    guard = script[script.index("check_swap_room()"):script.index("if grep -q '^/swapfile ")]
+    meminfo = tmp_path / "meminfo"
+    for available, ok in [(0, False), (2097152, False), (2097153, True)]:
+        meminfo.write_text(f"MemAvailable: {available} kB\nSwapTotal: 2097152 kB\nSwapFree: 524288 kB\n")
+        command = guard.replace("/proc/meminfo", '"$1"') + 'check_swap_room "$1"'
+        result = subprocess.run(["bash", "-c", command, "test", str(meminfo)])
+        assert (result.returncode == 0) == ok
 
 
 def test_the_beat_says_whether_the_server_is_hardened(tmp_path):

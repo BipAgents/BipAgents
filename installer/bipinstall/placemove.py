@@ -22,8 +22,10 @@ phone: the files come from the living place, the backup key with them.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -237,9 +239,72 @@ def finish(runner, base: Optional[Path] = None, repo: Optional[Path] = None, add
     return {"finished": True, "volumes": filled, "started": started}
 
 
+def relay(step, expected, move_id, snapshot=None):
+    """Run only as the place. The only wire payload is the Restic key.
+    No configuration or other path can be requested by the sender."""
+    from . import backup, cloud, hermes, migrations
+    base = home()
+    if not re.fullmatch(r"backup-[a-z0-9-]{1,56}", move_id):
+        raise ValueError("invalid move")
+    with migrations.update_lock(base):
+        settings = backup.settings(base)
+        token = settings.get("token")
+        if not token or hashlib.sha256(token.encode()).hexdigest() != expected:
+            raise ValueError("the installation changed")
+        if step == "send":
+            if not backup.claimed(base):
+                raise ValueError("unclaimed source")
+            backup._check_staging(base, backup.STAGE)
+            key = settings.get("password", "")
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{43}", key):
+                raise ValueError("invalid backup settings")
+            return {"password": key}
+        mount = backup._check_staging(base, backup.RESTORE_TMP)
+        if mount is None:
+            raise ValueError("protected destination required")
+        path = mount / "state" / (".relay-" + move_id)
+        if step == "receive":
+            key = sys.stdin.read(45)
+            if backup.claimed(base) or not re.fullmatch(r"[a-zA-Z0-9_-]{43}", key):
+                raise ValueError("invalid relay or destination")
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                if path.is_symlink() or path.read_text() != key:
+                    raise ValueError("different relay already staged") from None
+            else:
+                with os.fdopen(fd, "w") as stream:
+                    stream.write(key)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            return {"received": True}
+        if step != "restore" or not re.fullmatch(r"[0-9a-f]{64}", snapshot or "") or path.is_symlink():
+            raise ValueError("invalid protected restore")
+        receipt = path.with_suffix(".done")
+        identity = {"move": move_id, "backup": expected, "snapshot": snapshot}
+        if receipt.is_symlink():
+            raise ValueError("invalid restore receipt")
+        if receipt.exists():
+            if backup.read_json(receipt) != identity:
+                raise ValueError("different restore already completed")
+            if path.exists():  # interrupted after commit, before final cleanup
+                backup.finish_restore(base, hermes.Runner())
+                path.unlink()
+            return {"restored": True}
+        if backup.claimed(base):
+            raise ValueError("destination already in use")
+        key = path.read_text()
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{43}", key):
+            raise ValueError("invalid relay")
+        backup.write_private(base / backup.MARKER, {"move": move_id})
+        backup.restore(key, hermes.Runner(), address=cloud.public_address(), pinned=snapshot,
+                       on_restored=lambda: backup.write_private(receipt, identity))
+        path.unlink(missing_ok=True)
+        return {"restored": True}
+
+
 def final_backup(expected: str) -> Dict:
     """Hold all writers across reboots. Only a complete snapshot permits takeover."""
-    import hashlib
     from . import backup, migrations, space
     base = home()
     with migrations.update_lock(base):
@@ -273,7 +338,8 @@ def final_backup(expected: str) -> Dict:
                 if busy == "this place":
                     raise ValueError("a backup is still running")
                 saved = backup._backup(base, None, None, complete=True)
-                if not saved.get("snapshot") or saved.get("skipped") or saved.get("last_error"):
+                if (not re.fullmatch("[0-9a-f]{64}", saved.get("snapshot") or "")
+                        or saved.get("skipped") or saved.get("last_error")):
                     raise ValueError("incomplete backup")
             stopped()
         except Exception:
@@ -281,7 +347,7 @@ def final_backup(expected: str) -> Dict:
             if errors:
                 raise ValueError("backup failed and services need attention") from None
             raise
-    return {"backed_up": True}
+    return {"backed_up": True, "snapshot": saved["snapshot"], "bytes": saved.get("backed_bytes")}
 
 
 def main(argv: List[str]) -> int:
@@ -290,12 +356,20 @@ def main(argv: List[str]) -> int:
     parser = argparse.ArgumentParser(prog="bipinstall move-out|move-in", description="A planned move of this place "
                                      "to another server (run by the servers' seat agents)")
     parser.add_argument("side", choices=["move-out", "move-in"])
-    parser.add_argument("step", choices=["plan", "stop", "prepare", "finish", "backup"])
+    parser.add_argument("step", choices=["plan", "stop", "prepare", "finish", "backup", "send", "receive", "restore"])
     parser.add_argument("expected", nargs="?")
+    parser.add_argument("move_id", nargs="?")
+    parser.add_argument("snapshot", nargs="?")
     args = parser.parse_args(argv)
     runner = hermes.Runner()
     try:
-        if args.side == "move-out" and args.step == "backup":
+        if (args.side, args.step) in {("move-out", "send"), ("move-in", "receive"), ("move-in", "restore")}:
+            try:
+                out = relay(args.step, args.expected, args.move_id, args.snapshot)
+            except Exception:
+                print(json.dumps({"error": "protected relay failed"}), flush=True)
+                return 1
+        elif args.side == "move-out" and args.step == "backup":
             out = final_backup(args.expected)
         elif args.side == "move-out" and args.step == "plan":
             out = plan()

@@ -1109,7 +1109,7 @@ def _plain_snapshot(env: Dict[str, str]) -> str:
     return identity
 
 
-def fetch(base: Path, key: str) -> Path:
+def fetch(base: Path, key: str, *, pinned: Optional[str] = None) -> Path:
     """The last backup, into a folder of this account, with the key the phone gave back. The key becomes this
     place's (its backups go on into the same repository)."""
     mount = _check_staging(base, RESTORE_TMP)
@@ -1123,13 +1123,27 @@ def fetch(base: Path, key: str) -> Path:
         raise BackupError("this key doesn't open these backups" if wrong
                           else "the backups can't be reached: " + _short(opened.stderr))
     restic(["unlock"], env, timeout=120)   # locks the dead server left behind
-    snapshot = "latest" if mount is not None else _plain_snapshot(env)
+    if pinned is not None:
+        import re
+        if mount is None or not re.fullmatch("[0-9a-f]{64}", pinned):
+            raise BackupError("A protected move needs its exact snapshot and an open encrypted space.")
+    snapshot = (pinned or "latest") if mount is not None else _plain_snapshot(env)
     target = base / RESTORE_TMP
     import shutil
-    if target.exists():
+    # Restic verifies existing chunks and only fetches missing data. Reuse
+    # scratch space solely for the same immutable snapshot on protected storage.
+    resume = target.with_name("restore-snapshot.json")
+    same = pinned is not None and read_json(resume).get("snapshot") == pinned
+    if target.exists() and not same:
         shutil.rmtree(target)
-    target.mkdir(parents=True)
-    got = restic(["restore", snapshot, "--host", HOST, "--target", str(target)], env)
+    target.mkdir(parents=True, exist_ok=True)
+    args = ["restore", snapshot, "--host", HOST, "--target", str(target)]
+    if pinned is not None:
+        write_private(resume, {"snapshot": pinned})
+        args.append("--delete")  # discard files outside this snapshot on retry
+    else:
+        resume.unlink(missing_ok=True)
+    got = restic(args, env)
     if got.returncode != 0:
         raise BackupError("the last backup couldn't be fetched: " + _short(got.stderr))
     if mount is not None:
@@ -1141,7 +1155,8 @@ def fetch(base: Path, key: str) -> Path:
             destination = _place_target(base, moving.REPO, None)
             _restore_space_roots(base, mount, info, destination, target)
         except Exception:
-            shutil.rmtree(target, ignore_errors=True)
+            if pinned is None:
+                shutil.rmtree(target, ignore_errors=True)
             raise
     else:
         try:
@@ -1788,7 +1803,7 @@ def back_to_fresh(base: Path) -> bool:
 
 
 def restore(key: str, runner, base: Optional[Path] = None, repo: Optional[Path] = None,
-            address: Optional[str] = None) -> Dict:
+            address: Optional[str] = None, *, pinned: Optional[str] = None, on_restored=None) -> Dict:
     """The whole restore, as the bridge starts it (a unit of its own, so restarting the bridge doesn't stop it).
     Failed, it can be tried again: the fresh install's settings come back (`back_to_fresh`)."""
     from .__main__ import REPO
@@ -1798,7 +1813,7 @@ def restore(key: str, runner, base: Optional[Path] = None, repo: Optional[Path] 
     try:
         progress(base, 1)
         back_to_fresh(base)   # a try killed halfway: its fresh settings first (this seat's token fetches)
-        fetched = fetch(base, key)
+        fetched = fetch(base, key) if pinned is None else fetch(base, key, pinned=pinned)
         progress(base, 2)
         for how, name in gateway_units():
             if how == "systemd":
@@ -1811,7 +1826,8 @@ def restore(key: str, runner, base: Optional[Path] = None, repo: Optional[Path] 
             info = put_back(fetched, base, repo, address)
         finally:
             import shutil
-            shutil.rmtree(base / RESTORE_TMP, ignore_errors=True)   # the backup's files (clear keys too) never stay
+            if pinned is None:  # a protected move keeps its encrypted staging until it commits
+                shutil.rmtree(base / RESTORE_TMP, ignore_errors=True)
         progress(base, 3)
         from . import migrations
         for line in migrations.run(runner):
@@ -1836,15 +1852,24 @@ def restore(key: str, runner, base: Optional[Path] = None, repo: Optional[Path] 
         progress(base, 0, error=str(exc) if isinstance(exc, BackupError) else f"{type(exc).__name__}: {exc}")
         (base / MARKER).unlink(missing_ok=True)
         raise
+    # Record success before claiming the seat. A worker interrupted from
+    # here on can finish the handoff without applying the snapshot twice.
+    if on_restored is not None:
+        on_restored()
+    finish_restore(base, runner)
+    return info
+
+
+def finish_restore(base: Path, runner) -> None:
     import shutil
     shutil.rmtree(base / FRESH_COPY, ignore_errors=True)   # restored: nothing to go back to
     shutil.rmtree(base / RESTORE_TMP, ignore_errors=True)
+    (base / RESTORE_TMP).with_name("restore-snapshot.json").unlink(missing_ok=True)
     (base / ".config" / "bipagents" / "setup.json").unlink(missing_ok=True)   # claimed: the pairing secret goes
     (base / MARKER).unlink(missing_ok=True)
     progress(base, len(STEPS), done=True)
     from .family import bridge_restart
     runner.run(bridge_restart(base), check=False)   # last: it comes back with the restored keys and certificate
-    return info
 
 
 def restore_main(argv: List[str]) -> int:
