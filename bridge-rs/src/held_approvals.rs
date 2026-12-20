@@ -659,6 +659,33 @@ mod tests {
     }
 
     #[test]
+    fn routine_service_cards_join_retries_but_separate_destinations_when_arguments_are_present() {
+        // Model the two wire formats independently of the runtime. Critical
+        // service sends are never folded together after the book joins them.
+        for with_args in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = config_in(&dir, "vie");
+            let mut gate = crate::approval_level::hermes_gate("send_message", "messages");
+            let head = text(&gate, "command");
+            let until = py::time_time() + 3600.0;
+            for recipient in ["A", "A", "B"] {
+                if with_args {
+                    let args = json!({"to": recipient, "message": "Meeting at 10"});
+                    gate.insert("command".into(), json!(format!("{head}\n\nArguments:\n{args}")));
+                }
+                let shown = crate::approval_text::describe(
+                    "Vie", "fr", &gate, None, crate::approval_text::Place::Own,
+                ).unwrap();
+                gate.insert("bip_detail".into(), json!(shown.detail));
+                let (card, _) = hold(&config, "vie", "run_1", Some("s_rout"), &gate, Some("r1"), until);
+                assert_eq!(card.kind, "service_send");
+            }
+            let visible = crate::card_place::fold(&config, pending_items(&config, Some("vie")));
+            assert_eq!(visible.len(), if with_args { 2 } else { 1 });
+        }
+    }
+
+    #[test]
     fn a_held_approval_waits_joins_the_same_and_is_granted_once() {
         let dir = tempfile::tempdir().unwrap();
         let config = config_in(&dir, "vie");
