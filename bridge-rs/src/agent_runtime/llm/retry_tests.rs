@@ -29,7 +29,7 @@ impl Peer {
     async fn scripted(replies: Vec<(u64, &'static str, u64, &'static str)>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = ModelEndpoint {
-            managed: false,
+            wait: ModelWait::Local,
             provider: "custom".into(),
             model: "test".into(),
             base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
@@ -247,7 +247,7 @@ const EMPTY: &str = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\
 #[tokio::test]
 async fn outage_slow_healthy_stream_needs_one_request() {
     let mut peer = Peer::scripted(vec![(26_200, "", 0, OK)]).await;
-    peer.endpoint.managed = true;
+    peer.endpoint.wait = ModelWait::Offer;
     assert_eq!(peer.run(None, &mut String::new(), &mut vec![]).await.unwrap().content, "ok");
     assert_eq!(peer.count(), 1);
 }
@@ -326,6 +326,35 @@ async fn outage_empty_recovery_never_starts_a_fourth_request() {
     assert_eq!(peer.count(), 3);
 }
 
+#[tokio::test]
+async fn offer_retries_a_first_byte_timeout_only_once() {
+    for second in [OK, BUSY, "stall"] {
+        let mut peer = Peer::new(vec!["stall", second]).await;
+        peer.endpoint.wait = ModelWait::Offer;
+        let mut text = String::new();
+        let mut usage = vec![];
+        let request = peer.run(None, &mut text, &mut usage);
+        let jump = async {
+            for n in 1..=if second == "stall" { 2 } else { 1 } {
+                while peer.count() < n {
+                    tokio::task::yield_now().await;
+                }
+                jump_clock(31).await;
+            }
+        };
+        let start = Instant::now();
+        let (result, ()) = tokio::join!(request, jump);
+        assert_eq!(peer.count(), 2);
+        if second == OK {
+            assert_eq!(result.unwrap().content, "ok");
+            assert_eq!(usage.len(), 1);
+            assert!(start.elapsed() < Duration::from_secs(35));
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
+
 // Keep the loopback socket real. Only jump the clock once the peer has
 // received the request, or the client has consumed the preceding delta.
 #[tokio::test]
@@ -337,7 +366,7 @@ async fn managed_first_byte_and_decode_have_separate_deadlines() {
         (START, 181, "idle timeout"),
     ] {
         let mut peer = Peer::scripted(vec![(0, first, 0, "stall")]).await;
-        peer.endpoint.managed = true;
+        peer.endpoint.wait = if first == START { ModelWait::Offer } else { ModelWait::Cloud };
         let seen = tokio::sync::Notify::new();
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let opts = CallOptions { stream: true, ..Default::default() };
@@ -361,7 +390,7 @@ async fn managed_first_byte_and_decode_have_separate_deadlines() {
     // 20 seconds to start, then 170 seconds of decode: 190 seconds in
     // total, with neither phase exceeding its own deadline.
     let mut peer = Peer::scripted(vec![(20_000, START, 170_000, tail)]).await;
-    peer.endpoint.managed = true;
+    peer.endpoint.wait = ModelWait::Offer;
     let seen = tokio::sync::Notify::new();
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let opts = CallOptions { stream: true, ..Default::default() };

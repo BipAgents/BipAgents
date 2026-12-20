@@ -9,7 +9,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use super::profile::ModelEndpoint;
+use super::profile::{ModelEndpoint, ModelWait};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CallUsage {
@@ -69,6 +69,7 @@ impl std::fmt::Debug for StreamInterruptHandle {
 mod retry;
 use retry::Reply;
 pub(crate) use retry::model_unavailable;
+pub(super) use retry::credit_refused;
 
 async fn next_chunk_or_interrupt<S>(
     stream: &mut S,
@@ -543,7 +544,7 @@ pub async fn chat_once<F>(
 where
     F: FnMut(&str),
 {
-    chat(&mut retry::Call::new(http), endpoint, messages, tools, opts, allowed_recovery_tools, on_delta).await
+    chat(&mut retry::Call::new(http, endpoint.wait), endpoint, messages, tools, opts, allowed_recovery_tools, on_delta).await
 }
 
 async fn chat<F>(
@@ -686,7 +687,7 @@ where
     let mut usage = CallUsage::default();
     let mut finish_reason = None;
 
-    let mut byte_stream = match call.send(req, opts, endpoint.managed, "openai responses").await? {
+    let mut byte_stream = match call.send(req, opts, "openai responses").await? {
         Reply::Finished(reply) => return Ok(reply),
         Reply::Stream(stream) => stream,
         Reply::Json(val) => {
@@ -945,7 +946,7 @@ where
     let mut finish_reason = None;
     let mut tool_calls: Vec<ToolCall> = Vec::new();
 
-    let mut byte_stream = match call.send(req, opts, endpoint.managed, "anthropic").await? {
+    let mut byte_stream = match call.send(req, opts, "anthropic").await? {
         Reply::Finished(reply) => return Ok(reply),
         Reply::Stream(stream) => stream,
         Reply::Json(val) => {
@@ -1200,7 +1201,7 @@ where
 
     let offered = !opts.drop_tools && tools.last().is_some_and(|t| t["function"]["name"] == FINISH)
         && !allowed_recovery_tools.contains(FINISH);
-    let mut byte_stream = match call.send(req, opts, endpoint.managed, "model").await? {
+    let mut byte_stream = match call.send(req, opts, "model").await? {
         Reply::Finished(reply) => return Ok(reply),
         Reply::Stream(stream) => stream,
         Reply::Json(val) => {
@@ -1544,7 +1545,7 @@ where
         resp.interrupted_by_cancel || resp.interrupted_by_steer || resp.content_filtered
             || !resp.content.trim().is_empty() || !resp.tool_calls.is_empty()
     };
-    let mut call = retry::Call::new(http);
+    let mut call = retry::Call::new(http, endpoint.wait);
     let mut resp = chat(&mut call, endpoint, messages, direct_tools, &opts, allowed_recovery_tools, &mut on_delta).await?;
     if finished(&resp) || call.exhausted() {
         return Ok(resp);

@@ -258,7 +258,7 @@ fn leaked_tool_call_recovery_and_glm_floor() {
     assert!(!is_glm_model("deepseek-v4.1-flash"));
 
     let ep = ModelEndpoint {
-        managed: false,
+        wait: profile::ModelWait::Local,
         provider: "custom".into(),
         model: "deepseek-v4.1-flash".into(),
         base_url: "http://127.0.0.1:1/v1".into(),
@@ -592,7 +592,7 @@ async fn empty_reply_triggers_changed_retries_and_never_finishes_empty() {
     tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
 
     let ep = ModelEndpoint {
-        managed: false,
+        wait: profile::ModelWait::Local,
         provider: "custom".into(),
         model: "local-thinking-model".into(),
         base_url: format!("http://{addr}/v1"),
@@ -710,7 +710,7 @@ async fn anthropic_native_messages_supports_api_key_and_oauth_bearer_streaming()
     tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
 
     let ep = ModelEndpoint {
-        managed: false,
+        wait: profile::ModelWait::Local,
         provider: "anthropic".into(),
         model: "claude-sonnet-4-5".into(),
         base_url: format!("http://{addr}/v1"),
@@ -963,7 +963,7 @@ async fn openai_codex_responses_api_streams_text_and_usage() {
     tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
 
     let ep = ModelEndpoint {
-        managed: false,
+        wait: profile::ModelWait::Local,
         provider: "openai-codex".into(),
         model: "gpt-5.3-codex".into(),
         base_url: format!("http://{addr}/codex"),
@@ -6855,6 +6855,21 @@ fn browser_stop_reports_the_task_and_next_step_on_one_line() {
             assert!(line.lines().count() == 1 && line.chars().count() < 125);
         }
     }
+}
+
+#[test]
+fn model_notice_only_suggests_retrying_temporary_failures() {
+    let line = |error| super::model_notice(error, "fr");
+    for error in ["model HTTP 503: busy", "model stream read failed: reset", "anthropic HTTP 429: busy"] {
+        assert_eq!(line(error), "Ton modèle n’a pas pu répondre. Réessaie.");
+    }
+    assert_eq!(line("model request failed: first byte timed out"), "Ton modèle a mis trop de temps à répondre.");
+    assert_eq!(line("openai responses HTTP 401: refused"), "La clé d’IA de ton agent est refusée.");
+    for error in ["model HTTP 402: refused", "model HTTP 429: insufficient_quota", "model stream error: spend limit"] {
+        assert_eq!(line(error), "Plus de crédit d’IA pour l’instant.");
+    }
+    assert_eq!(line("anthropic HTTP 400: context_length_exceeded"), "Conversation trop longue. Commence-en une nouvelle.");
+    assert_eq!(line("model HTTP 400: invalid request"), "Ton modèle n’a pas pu répondre.");
 }
 
 #[tokio::test]

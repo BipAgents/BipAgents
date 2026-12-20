@@ -52,3 +52,21 @@ def test_failed_model_turn_has_a_safe_warning_and_a_persistent_notice(bridges):
         assert "ZX4815" not in json.dumps(entry) and "test-key" not in json.dumps(entry)
     finally:
         model.stop()
+
+
+@pytest.mark.parametrize("status,expected", [
+    (401, "La clé d’IA de ton agent est refusée."),
+    (402, "Plus de crédit d’IA pour l’instant."),
+    (413, "Conversation trop longue. Commence-en une nouvelle."),
+])
+def test_permanent_failure_notice_after_reload(bridges, status, expected):
+    model = MockOpenAI(lambda _: {"http_status": status}).start()
+    try:
+        bridge = _setup_rust_bridge(bridges, model.url)
+        thread = bridge.get("/v1/threads/main", headers=AUTH, params={"agent": "wellness"}).json()["id"]
+        _, events = turn(bridge, thread, "Bonjour, peux-tu préparer mon rapport pour demain ?")
+        assert any(k == "run.failed" for k, _ in events)
+        notices = [i["notice"] for i in page(bridge, thread)["items"] if i["kind"] == "notice"]
+        assert [n["text"] for n in notices if n["code"] == "failed_turn"] == [expected]
+    finally:
+        model.stop()

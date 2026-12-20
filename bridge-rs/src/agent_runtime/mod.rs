@@ -264,18 +264,62 @@ fn failure_reason(error: &str) -> (&str, Option<u16>) {
 }
 
 fn model_notice(error: &str, lang: &str) -> &'static str {
-    let slow = matches!(failure_reason(error).0, "first_byte_timeout" | "stream_idle_timeout");
-    match (lang, slow) {
-        ("fr", true) => "Ton modèle a mis trop de temps à répondre.",
-        ("de", true) => "Dein Modell hat zu lange für die Antwort gebraucht.",
-        ("es", true) => "Tu modelo ha tardado demasiado en responder.",
-        ("nl", true) => "Je model deed er te lang over om te antwoorden.",
-        (_, true) => "Your model took too long to respond.",
-        ("fr", false) => "Ton modèle n’a pas pu répondre. Réessaie.",
-        ("de", false) => "Dein Modell konnte nicht antworten. Versuch es noch einmal.",
-        ("es", false) => "Tu modelo no ha podido responder. Vuelve a intentarlo.",
-        ("nl", false) => "Je model kon niet antwoorden. Probeer het opnieuw.",
-        (_, false) => "Your model couldn't respond. Try again.",
+    let (reason, status) = failure_reason(error);
+    if matches!(reason, "first_byte_timeout" | "stream_idle_timeout") {
+        return match lang {
+            "fr" => "Ton modèle a mis trop de temps à répondre.",
+            "de" => "Dein Modell hat zu lange für die Antwort gebraucht.",
+            "es" => "Tu modelo ha tardado demasiado en responder.",
+            "nl" => "Je model deed er te lang over om te antwoorden.",
+            _ => "Your model took too long to respond.",
+        };
+    }
+
+    // Keep the apps' plain sentences after reconnecting, never the provider's details.
+    let detail = error.to_ascii_lowercase().replace(['_', '-'], " ");
+    if status == Some(402) || llm::credit_refused(error) {
+        return match lang {
+            "fr" => "Plus de crédit d’IA pour l’instant.",
+            "de" => "Im Moment kein KI-Guthaben mehr.",
+            "es" => "No queda crédito de IA por ahora.",
+            "nl" => "Voorlopig geen AI-tegoed meer.",
+            _ => "No AI credit left for now.",
+        };
+    }
+    if matches!(status, Some(401 | 403)) || detail.contains("api key") || detail.contains("authentication") {
+        return match lang {
+            "fr" => "La clé d’IA de ton agent est refusée.",
+            "de" => "Der KI-Schlüssel deines Agenten wurde abgelehnt.",
+            "es" => "La clave de IA de tu agente fue rechazada.",
+            "nl" => "De AI-sleutel van je agent is geweigerd.",
+            _ => "Your agent’s AI key was refused.",
+        };
+    }
+    if status == Some(413)
+        || ["context length", "context window", "maximum context", "too many tokens", "too long"]
+            .iter()
+            .any(|marker| detail.contains(marker))
+    {
+        return match lang {
+            "fr" => "Conversation trop longue. Commence-en une nouvelle.",
+            "de" => "Diese Unterhaltung ist zu lang. Beginne eine neue.",
+            "es" => "Conversación demasiado larga. Empieza una nueva.",
+            "nl" => "Dit gesprek is te lang. Begin een nieuw gesprek.",
+            _ => "This conversation is too long. Start a new one.",
+        };
+    }
+    let retry = llm::model_unavailable(error) || error.starts_with("model stream read failed:");
+    match (lang, retry) {
+        ("fr", true) => "Ton modèle n’a pas pu répondre. Réessaie.",
+        ("de", true) => "Dein Modell konnte nicht antworten. Versuch es noch einmal.",
+        ("es", true) => "Tu modelo no ha podido responder. Vuelve a intentarlo.",
+        ("nl", true) => "Je model kon niet antwoorden. Probeer het opnieuw.",
+        (_, true) => "Your model couldn't respond. Try again.",
+        ("fr", false) => "Ton modèle n’a pas pu répondre.",
+        ("de", false) => "Dein Modell konnte nicht antworten.",
+        ("es", false) => "Tu modelo no ha podido responder.",
+        ("nl", false) => "Je model kon niet antwoorden.",
+        (_, false) => "Your model couldn't respond.",
     }
 }
 

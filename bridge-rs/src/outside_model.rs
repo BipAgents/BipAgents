@@ -121,6 +121,14 @@ pub fn european_address(base_url: &str) -> bool {
     host_of(base_url).is_some_and(|h| EU_HOSTS.iter().any(|d| within(&h, d)))
 }
 
+/// A known cloud host, including when configured as a custom endpoint.
+pub(crate) fn known_cloud_address(base_url: &str) -> bool {
+    host_of(base_url).is_some_and(|host| {
+        let host = host.trim_end_matches('.');
+        EU_HOSTS.iter().any(|d| within(host, d)) || known_by_host(host).is_some()
+    })
+}
+
 /// The known provider of an address, by its host.
 fn known_by_host(host: &str) -> Option<(&'static str, &'static str)> {
     KNOWN.iter().find(|(_, hosts, _)| hosts.iter().any(|d| within(host, d))).map(|(id, _, label)| (*id, *label))
