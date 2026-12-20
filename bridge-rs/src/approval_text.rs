@@ -344,17 +344,23 @@ pub(crate) fn file_removal(
                 // Unknown expansions get the ordinary command card. Never
                 // present shell syntax as a name or a creation as replacement.
                 if ops.iter().any(|op| op.unresolved || op.path.contains(['*', '?', '[', '$', '`'])) { return None; }
+                let mut unknown = false;
                 ops.retain(|op| {
                     let path = Path::new(&op.path);
                     if !op.replace { return true; }
                     if let Some(kind) = space.kind(path) { return kind != crate::beneath::Kind::Dir; }
-                    agent.upload_dir_host.as_deref().is_some_and(|root| {
+                    let upload = agent.upload_dir_host.as_deref().is_some_and(|root| {
                         path.strip_prefix(root).ok().is_some_and(|rel| {
                             crate::beneath::Dir::open(Path::new(root)).and_then(|d| d.parent_of(rel))
                                 .and_then(|(d, name)| d.stat(&name)).is_ok()
                         })
-                    })
+                    });
+                    // A missing entry is a creation. An unreadable parent
+                    // (including a link) can hide an existing destination.
+                    unknown |= !upload && !space.creation(path);
+                    upload
                 });
+                if unknown { return None; }
                 (ops, false)
             },
         }
