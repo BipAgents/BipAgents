@@ -180,8 +180,13 @@ async fn local_review_commands_and_file_tools() {
         ("echo x >> lien.txt", false, true),
         ("echo x > liendir/abcdef012345-contrat.txt", false, true),
         ("cp draft.txt liendir/abcdef012345-contrat.txt", false, true),
+        ("mv draft.txt liendir/abcdef012345-contrat.txt", false, true),
         ("cp draft.txt lien.txt", false, true),
         ("echo x > hl.txt", false, true),
+        ("echo x >> hl.txt", false, true),
+        ("echo x | tee -a hl.txt", false, true),
+        ("open('hl.txt','a').write('x')", true, true),
+        ("echo x | tee --append draft.txt", false, false),
         ("f=lien.txt; echo x > $f", false, true),
         ("truncate -s 0 lien.txt", false, true),
         ("python3 -c \"open('lien.txt','w').write('x')\"", false, true),
@@ -212,6 +217,7 @@ async fn local_review_commands_and_file_tools() {
         if ask {
             assert!(out.unwrap_err().contains("refusé"), "{source}");
             let text = summary(&cfg, &agent, source);
+            if source.starts_with("mv draft.txt liendir/") { assert!(text.is_empty(), "{text}"); }
             assert!(!text.contains(['*', '$']) && !text.contains("« 0 »"), "{source} {text}");
         } else {
             assert!(out.is_ok(), "{source} {out:?}");

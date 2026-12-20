@@ -672,6 +672,31 @@ def metadata_block(rules=METADATA_BLOCK, runner=None):
         log("metadata block %s" % ("loaded again" if runner("nft", "-f", rules) == 0 else "not loaded"))
 
 
+JOURNAL_CONF = "/etc/systemd/journald.conf.d/60-bipagents.conf"
+JOURNAL_POLICY = """# All places share the server journal. Keep at most 200 MB for up to 30 days.
+[Journal]
+SystemMaxUse=200M
+MaxRetentionSec=30day
+"""
+
+
+def journal_retention(path=JOURNAL_CONF, runner=None):
+    """Bring older hosts in line with cloud-init. Restart only journald, keeping the places' log streams open."""
+    pending = path + ".pending"   # ignored by journald, survives a stop between writing and restarting
+    try:
+        with open(path, "rb") as fh:
+            current = fh.read() == JOURNAL_POLICY.encode("ascii")
+    except FileNotFoundError:
+        current = False
+    if not current:
+        write_if_changed(pending, "1\n")
+        write_if_changed(path, JOURNAL_POLICY)
+    elif not os.path.exists(pending):
+        return
+    (runner or subprocess.run)(["systemctl", "restart", "systemd-journald"], check=True, timeout=30)
+    os.unlink(pending)
+
+
 # No place's account logs in by SSH (Alex, 2026-11-26; security review C1, E1, E3, E7: a place's shell was where the
 # attacks on its neighbours started): the server's SSH refuses them, their tunnels (`ssh -N`) too. The server's own
 # administrator account keeps its SSH; a move has its own sshd, which reads none of this (place-move.py). The accounts
@@ -4669,6 +4694,10 @@ def main(argv=()):
         hold_reboot()   # first: even while the guichet doesn't answer
     except (OSError, subprocess.SubprocessError) as exc:
         log("planned reboot not looked at: %s" % exc)
+    try:
+        journal_retention()
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        log("journal retention not applied, retrying next round: %s" % exc)
     try:
         backup_lock()
     except OSError as exc:

@@ -446,6 +446,49 @@ def test_the_beat_says_each_place_s_memory_now_and_its_peak_since_the_last_beat(
     assert "OnUnitActiveSec=15s" in (units / "bipagents-memory.timer").read_text()
 
 
+def test_journal_retention_matches_first_boot_and_restarts_only_journald_once(tmp_path):
+    agent = _seat_agent()
+    files = {f["path"]: f["content"] for f in yaml.safe_load(render("x" * 43))["write_files"]}
+    expected = files[agent.JOURNAL_CONF]
+    calls = []
+
+    def restart(command, *, check, timeout):
+        assert check and timeout > 0
+        calls.append(command)
+
+    for name, old in (("absent", None), ("old", "[Journal]\nSystemMaxUse=200M\n"), ("new", expected)):
+        path = tmp_path / name / "60-bipagents.conf"
+        if old is not None:
+            path.parent.mkdir()
+            path.write_text(old)
+        calls.clear()
+        agent.journal_retention(str(path), restart)
+        assert path.read_text() == expected
+        before = path.stat()
+        agent.journal_retention(str(path), restart)
+        assert path.stat().st_ino == before.st_ino and path.stat().st_mtime_ns == before.st_mtime_ns
+        assert calls == ([] if old == expected else [["systemctl", "restart", "systemd-journald"]])
+
+
+def test_journal_retention_retries_a_failed_restart(tmp_path):
+    import subprocess
+    import pytest
+    agent = _seat_agent()
+    path = str(tmp_path / "60-bipagents.conf")
+    calls = []
+
+    def restart(command, **kwargs):
+        calls.append(command)
+        if len(calls) == 1:
+            raise subprocess.CalledProcessError(1, command)
+
+    with pytest.raises(subprocess.CalledProcessError):
+        agent.journal_retention(path, restart)
+    agent.journal_retention(path, restart)
+    agent.journal_retention(path, restart)
+    assert len(calls) == 2
+
+
 def test_the_beat_s_body_and_its_order(tmp_path, monkeypatch):
     agent = _seat_agent()
     conf = tmp_path / "guichet.json"
@@ -466,6 +509,11 @@ def test_the_beat_s_body_and_its_order(tmp_path, monkeypatch):
         raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
     monkeypatch.setattr(agent, "deny_places_ssh", deny)
 
+    def journal():
+        steps.append("journal")
+        raise OSError("read-only")
+    monkeypatch.setattr(agent, "journal_retention", journal)
+
     def call(conf, method, path, body=None):
         sent.append((path, body))
         return {"orders": [], "settings": {"memory_high_share": 0.3}}
@@ -475,7 +523,7 @@ def test_the_beat_s_body_and_its_order(tmp_path, monkeypatch):
     assert sent == [("/v1/server/beat", {"seats": {"1": {"up": True}}, "server": {"memory_mb": 7812},
                                          "places": {"1": {"mem_mb": 812, "mem_peak_mb": 1630, "disk_mb": 900,
                                                           "disk": "ok"}}})]
-    assert steps == ["deny_places_ssh", ("settled", 7812), ("settled", 7812), "zram"]
+    assert steps == ["deny_places_ssh", "journal", ("settled", 7812), ("settled", 7812), "zram"]
     assert json.loads((tmp_path / "settings.json").read_text()) == {"memory_high_share": 0.3}
 
 
@@ -497,6 +545,7 @@ def test_a_long_order_keeps_the_server_beating(tmp_path, monkeypatch):
     monkeypatch.setattr(agent, "disk_settled", lambda: {"1": {"disk_mb": 900}})
     monkeypatch.setattr(agent, "zram", lambda: None)
     monkeypatch.setattr(agent, "deny_places_ssh", lambda: True)
+    monkeypatch.setattr(agent, "journal_retention", lambda: None)
     monkeypatch.setattr(agent, "add_moves", lambda beat: beat.__setitem__("moves", {"m1": {"phase": "copy"}}))
     monkeypatch.setattr(agent, "verified", lambda body, signature: True)
     monkeypatch.setattr(agent, "accepted", lambda order, server, done, now: json.loads(order["body"]))
