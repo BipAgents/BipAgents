@@ -8073,14 +8073,10 @@ async fn file_policy_imports_only_existing_agent_volumes_once_and_keeps_delivery
     assert_eq!(fs::read(copy).unwrap(), b"sent");
 }
 
-#[tokio::test]
-async fn file_policy_reimports_copied_volumes_once_without_cards_for_drafts() {
-    use super::file_change;
-    use crate::authored_files::{at_start, Outputs};
+fn file_policy_volumes(tmp: &tempfile::TempDir) -> (Config, profile::LoadedProfile, [std::path::PathBuf; 3]) {
     use std::fs;
 
-    let tmp = tempfile::tempdir().unwrap();
-    let (mut cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
+    let (mut cfg, agent) = make_test_place(tmp, "http://127.0.0.1:1/v1", "test-model");
     cfg.agents.insert(agent.name.clone(), agent.clone());
     let mut profile = load_profile(&cfg, &agent);
     let base = tmp.path().canonicalize().unwrap();
@@ -8096,6 +8092,17 @@ async fn file_policy_reimports_copied_volumes_once_without_cards_for_drafts() {
         format!("{}:/envoi", outbox.display()), format!("{}:/partage", share.display()),
         format!("{}:/fichiers:ro", files.display()),
     ];
+    (cfg, profile, [outbox, share, files])
+}
+
+#[tokio::test]
+async fn file_policy_reimports_copied_volumes_once_without_cards_for_drafts() {
+    use super::file_change;
+    use crate::authored_files::{at_start, Outputs};
+    use std::fs;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, profile, [outbox, share, files]) = file_policy_volumes(&tmp);
     at_start(&cfg);
     let drafts = ["/envoi/draft.md", "/partage/draft.md"];
     for path in drafts {
@@ -8127,6 +8134,50 @@ async fn file_policy_reimports_copied_volumes_once_without_cards_for_drafts() {
         let st = crate::beneath::Stat::file(&fs::File::open(path).unwrap()).unwrap();
         assert!(!outputs.owns(st));
     }
+}
+
+#[tokio::test]
+async fn file_policy_reimports_a_share_seen_empty_at_start_once_after_refill() {
+    use crate::authored_files::{at_start, Outputs};
+    use std::fs;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, profile, [_, share, files]) = file_policy_volumes(&tmp);
+    let host = crate::shares::shares_root(&cfg).join("bip");
+    fs::create_dir_all(&host).unwrap();
+    fs::write(host.join("draft.md"), "before move").unwrap();
+    fs::write(files.join("draft.md"), "received").unwrap();
+
+    // The restarted bridge sees the new, empty volume before it restores the kept folder.
+    at_start(&cfg);
+    let settle = || crate::shares::settle(&cfg, "bip", &share, None).unwrap();
+    assert!(settle().contains("made again"));
+    assert_eq!(fs::read(share.join("draft.md")).unwrap(), b"before move");
+    fs::write(share.join("later"), "person").unwrap();
+    for day in 1..=7 {
+        if day > 1 {
+            at_start(&cfg);
+            settle();
+        }
+        let args = json!({"action":"replace","path":"/partage/draft.md","content":format!("day {day}")});
+        let no_card: super::sandbox_exec::ApprovalCallback =
+            Box::new(|_, _| panic!("unexpected approval for a restored draft"));
+        super::file_change::execute(&profile, args.as_object().unwrap(), Some(no_card)).await.unwrap();
+        assert_eq!(fs::read_to_string(share.join("draft.md")).unwrap(), format!("day {day}"));
+    }
+    let outputs = Outputs::new(&profile.data_dir, &profile.agent_name);
+    for path in [files.join("draft.md"), share.join("later")] {
+        let st = crate::beneath::Stat::file(&fs::File::open(path).unwrap()).unwrap();
+        assert!(!outputs.owns(st));
+    }
+
+    // Even another restore into the same root must not adopt a later deposit.
+    for name in ["draft.md", "later"] {
+        fs::rename(share.join(name), tmp.path().join(name)).unwrap();
+    }
+    assert!(settle().contains("made again"));
+    let later = fs::File::open(share.join("later")).unwrap();
+    assert!(!outputs.owns(crate::beneath::Stat::file(&later).unwrap()));
 }
 
 #[tokio::test]

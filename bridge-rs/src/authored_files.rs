@@ -57,22 +57,31 @@ impl Outputs {
     /// Only the two named, agent-written volumes are eligible. Never enumerate
     /// incoming files, read-only shares or a person's host bind by mount label.
     pub fn adopt(&self, folder: &Path, volume: &str) -> io::Result<()> {
+        self.import(folder, volume, false)
+    }
+
+    fn import(&self, folder: &Path, volume: &str, after_refill: bool) -> io::Result<()> {
         // A restore can keep the volume name and all bridge data while recreating
         // the files. Bind both the cutoff and completion to the root we will walk.
         let root = Dir::open_exact(folder)?;
         let Stat { dev, ino, .. } = root.stat_self()?;
         let done = self.revisions.join(format!("imported-{}-{dev}-{ino}", hex::encode(volume)));
-        if done.try_exists()? {
+        // Startup or a first command may have seen this root empty. A completed
+        // refill also closes the ordinary import, even if startup missed the root.
+        let refilled = done.with_extension("refilled");
+        let finished = || -> io::Result<bool> { Ok((!after_refill && done.try_exists()?) || refilled.try_exists()?) };
+        if finished()? {
             return Ok(());
         }
         let store = Dir::open_or_make(&self.revisions)?;
         store.lock_exclusive()?;
-        if done.try_exists()? {
+        if finished()? {
             return Ok(());
         }
         // A retry after an interrupted import must not adopt later deposits.
+        let started = done.with_extension(if after_refill { "refilling" } else { "started" });
         let cutoff = std::fs::OpenOptions::new().create(true).append(true)
-            .open(done.with_extension("started"))?.metadata()?.modified()?
+            .open(&started)?.metadata()?.modified()?
             .duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?;
         visit(&root, dev, 0, &mut |_, _, st| {
             // A stale trace means the file changed after the guard saw it.
@@ -82,12 +91,29 @@ impl Outputs {
             }
             Ok(())
         })?;
-        std::fs::rename(done.with_extension("started"), done)
+        std::fs::rename(started, if after_refill { refilled } else { done })
     }
 
     #[cfg(target_os = "linux")]
     pub fn forget(&self, st: Stat) {
         let _ = std::fs::remove_file(self.marker(st));
+    }
+}
+
+fn overlaps_received(folder: &Path, received: &Path) -> bool {
+    folder.starts_with(received) || received.starts_with(folder)
+}
+
+/// Only settle's successful restore of a managed share gets a second cutoff.
+pub(crate) fn after_share_refill(config: &crate::config::Config, agent: &str, folder: &Path) {
+    let Some((received, _)) = crate::sandbox::volumes_of(config, agent) else { return };
+    if overlaps_received(folder, &received) {
+        return;
+    }
+    let outputs = Outputs::new(Path::new(&config.data_dir()), agent);
+    let volume = crate::shares::volume_name(agent);
+    if let Err(error) = outputs.import(folder, &volume, true) {
+        tracing::warn!(%volume, %error, "could not import restored drafts");
     }
 }
 
@@ -105,7 +131,7 @@ pub(crate) fn at_start(config: &crate::config::Config) {
             (shares.get(name), crate::shares::volume_name(name)),
         ] {
             let Some(folder) = folder else { continue };
-            if folder.starts_with(&received) || received.starts_with(folder) {
+            if overlaps_received(folder, &received) {
                 continue;
             }
             if let Err(error) = outputs.adopt(folder, &volume) {
