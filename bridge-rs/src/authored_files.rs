@@ -57,11 +57,14 @@ impl Outputs {
     /// Only the two named, agent-written volumes are eligible. Never enumerate
     /// incoming files, read-only shares or a person's host bind by mount label.
     pub fn adopt(&self, folder: &Path, volume: &str) -> io::Result<()> {
-        let done = self.revisions.join(format!("imported-{}", hex::encode(volume)));
+        // A restore can keep the volume name and all bridge data while recreating
+        // the files. Bind both the cutoff and completion to the root we will walk.
+        let root = Dir::open_exact(folder)?;
+        let Stat { dev, ino, .. } = root.stat_self()?;
+        let done = self.revisions.join(format!("imported-{}-{dev}-{ino}", hex::encode(volume)));
         if done.try_exists()? {
             return Ok(());
         }
-        let root = Dir::open_exact(folder)?;
         let store = Dir::open_or_make(&self.revisions)?;
         store.lock_exclusive()?;
         if done.try_exists()? {
@@ -71,7 +74,6 @@ impl Outputs {
         let cutoff = std::fs::OpenOptions::new().create(true).append(true)
             .open(done.with_extension("started"))?.metadata()?.modified()?
             .duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?;
-        let dev = root.stat_self()?.dev;
         visit(&root, dev, 0, &mut |_, _, st| {
             // A stale trace means the file changed after the guard saw it.
             let changed = (st.ctime, st.ctime_nsec);

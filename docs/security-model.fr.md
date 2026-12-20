@@ -168,6 +168,10 @@ offre, une réparation) et les questions des agents. Aucun site ne demande ton a
   à la main. Après remise, l’agent peut réécrire son rapport dans `/envoi`. Pour le supprimer, il doit
   demander ton accord avec `file_change`.
 
+  Une exception concerne uniquement les installations Linux à la maison avec des bacs isolés.
+  Si un programme de la machine a déposé un fichier dans `/partage` avant la mise à jour, le bridge
+  le traite comme un fichier de l’agent jusqu’à ce que ce programme le réécrive.
+
   Docker conserve les montages directs et les cartes de commande de la 1.3.1. Le bridge vérifie les
   commandes qu’il reconnaît. Un programme qui calcule sa cible peut modifier les fichiers montés sans carte.
 
@@ -177,6 +181,10 @@ offre, une réparation) et les questions des agents. Aucun site ne demande ton a
   son espace privé. Un programme refusé reçoit une erreur. Pour supprimer ou remplacer un fichier protégé,
   l’agent utilise `file_change`. Le bridge affiche le nom, l’origine et la date. Après accord, il revérifie
   le fichier et effectue lui-même cette seule opération.
+
+  Sur Mac, une autre application peut créer un fichier dans un dossier monté pendant une commande
+  de l’agent. L’agent peut alors remplacer ce nouveau fichier sans carte. Cela ne concerne jamais
+  un fichier déjà présent.
 
   Sans bac, le bridge vérifie les outils et les commandes qu’il reconnaît. Un programme qui calcule sa cible
   peut toujours modifier ou effacer un fichier accessible au compte sans carte.

@@ -158,6 +158,10 @@ repair) and the agents' questions. No site needs the person's OK otherwise (sinc
   (`/envoi` and `/partage`). It skips received files and manually mounted folders. The agent can rewrite a
   report in `/envoi` after delivery. To delete it, the agent must ask for approval through `file_change`.
 
+  One exception applies only to home Linux installations with isolated sandboxes. If a local program
+  put a file in `/partage` before the update, the bridge treats it as the agent’s file until that
+  program rewrites it.
+
   Docker keeps the direct mounts and command approvals from 1.3.1. The bridge checks commands it recognizes.
   A program that computes its target can change mounted files without approval.
 
@@ -167,6 +171,10 @@ repair) and the agents' questions. No site needs the person's OK otherwise (sinc
   program receives an error. To delete or replace a protected file, the agent uses `file_change`. The bridge
   shows the file name, origin and date. After approval, it checks the revision again and performs that
   operation itself.
+
+  On a Mac, another app may create a file in a mounted folder while the agent runs a command.
+  The agent can then replace that new file without an approval card. This never applies to a file
+  that was already there.
 
   Without a sandbox the bridge checks tools and recognized commands. A program that computes its target
   can still change or delete files writable by the account without approval.

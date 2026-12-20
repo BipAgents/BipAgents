@@ -8021,6 +8021,62 @@ async fn file_policy_imports_only_existing_agent_volumes_once_and_keeps_delivery
 }
 
 #[tokio::test]
+async fn file_policy_reimports_copied_volumes_once_without_cards_for_drafts() {
+    use super::file_change;
+    use crate::authored_files::{at_start, Outputs};
+    use std::fs;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
+    cfg.agents.insert(agent.name.clone(), agent.clone());
+    let mut profile = load_profile(&cfg, &agent);
+    let base = tmp.path().canonicalize().unwrap();
+    let (outbox, share, files) = (base.join("out"), base.join("share"), base.join("in"));
+    for dir in [&outbox, &share, &files] {
+        fs::create_dir(dir).unwrap();
+    }
+    crate::sandbox::save_state(&cfg, |state| {
+        state.insert("agents".into(), json!({"bip":{"files":files,"outbox":outbox}}));
+        state.insert("shares".into(), json!({"bip":{"folder":share}}));
+    }).unwrap();
+    profile.terminal.docker_volumes = vec![
+        format!("{}:/envoi", outbox.display()), format!("{}:/partage", share.display()),
+        format!("{}:/fichiers:ro", files.display()),
+    ];
+    at_start(&cfg);
+    let drafts = ["/envoi/draft.md", "/partage/draft.md"];
+    for path in drafts {
+        let args = json!({"action":"create","path":path,"content":"before move"});
+        file_change::execute(&profile, args.as_object().unwrap(), None).await.unwrap();
+    }
+    fs::write(files.join("draft.md"), "received").unwrap();
+
+    // Keep the data directory and mount paths, but recreate all three volumes.
+    for dir in [&outbox, &share, &files] {
+        let old = dir.with_extension("old");
+        fs::rename(dir, &old).unwrap();
+        fs::create_dir(dir).unwrap();
+        fs::copy(old.join("draft.md"), dir.join("draft.md")).unwrap();
+    }
+    at_start(&cfg);
+    fs::write(share.join("later"), "person").unwrap();
+    for day in 1..=7 {
+        at_start(&cfg);
+        for path in drafts {
+            let args = json!({"action":"replace","path":path,"content":format!("day {day}")});
+            let no_card: super::sandbox_exec::ApprovalCallback =
+                Box::new(|_, _| panic!("unexpected approval for a copied draft"));
+            file_change::execute(&profile, args.as_object().unwrap(), Some(no_card)).await.unwrap();
+        }
+    }
+    let outputs = Outputs::new(&profile.data_dir, &profile.agent_name);
+    for path in [files.join("draft.md"), share.join("later")] {
+        let st = crate::beneath::Stat::file(&fs::File::open(path).unwrap()).unwrap();
+        assert!(!outputs.owns(st));
+    }
+}
+
+#[tokio::test]
 async fn file_policy_docker_keeps_approval_before_direct_mount_access() {
     let tmp = tempfile::tempdir().unwrap();
     let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
