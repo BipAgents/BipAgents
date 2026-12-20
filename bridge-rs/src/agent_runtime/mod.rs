@@ -24,6 +24,9 @@ mod sse;
 pub mod state_db;
 pub mod tools;
 pub(crate) mod work_files;
+#[cfg(target_os = "linux")]
+mod guarded_mount;
+mod file_change;
 
 #[cfg(test)]
 mod tests;
@@ -2805,6 +2808,16 @@ impl RustAgentRuntime {
                         Err(e) => builtin_error(e),
                     }
                 }
+                "file_change" => {
+                    let h = handle.clone();
+                    let approve: sandbox_exec::ApprovalCallback = Box::new(move |cmd, desc| {
+                        Box::pin(async move { h.ask_approval(cmd, desc, "file_removal".into(), Duration::from_secs(300)).await })
+                    });
+                    match file_change::execute(profile, &args_map, Some(approve)).await {
+                        Ok(s) => (s, false, None),
+                        Err(e) => (e, true, None),
+                    }
+                }
                 "write_file" => match builtin_tools::exec_write_file(profile, &args_map).await {
                     Ok(s) => (s, false, None),
                     Err(e) => builtin_error(e),
@@ -2938,6 +2951,15 @@ impl RustAgentRuntime {
                 other => refused(format!("Built-in tool `{other}` is not implemented yet.")),
             },
             ToolSource::InternalMcp { server, path, tool_name } => {
+                if server == crate::sandbox::SERVER_NAME && tool_name == crate::sandbox::DELETE {
+                    let cfg = self.config.get();
+                    if let Some(result) = crate::sandbox::discard_shared_output(&cfg, &profile.agent_name, &args_map) {
+                        return match result {
+                            Ok(()) => ("Deleted your shared file.".into(), false, None),
+                            Err(e) => builtin_error(e),
+                        };
+                    }
+                }
                 // Claude Finding #3 + Alex 10/12 rule: enforce MCP trust gate on ALL `trust: untrusted` servers,
                 // INCLUDING the bridge's own `bipagents_files` (shared/family folder writes & deletes)!
                 // Read-only tools (`readOnlyHint == true`) pass without a card; writes/deletes ask with Hermes's EXACT strings.

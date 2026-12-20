@@ -7963,3 +7963,141 @@ async fn batch_brake_rescue_ignores_background_prompts_and_never_dispatches_call
         assert!(!messages.contains("Private job") && !messages.contains("Next message"));
     }
 }
+
+#[tokio::test]
+async fn file_policy_bridge_one_card_and_revision_check() {
+    use super::{file_change, sandbox_exec::ApprovalCallback};
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
+    let mut profile = load_profile(&cfg, &agent);
+    let folder = tmp.path().canonicalize().unwrap().join("share");
+    std::fs::create_dir(&folder).unwrap();
+    profile.terminal.docker_volumes =
+        vec![format!("{}:/partage:rw", folder.display()), format!("{}:/lecture:ro", profile.terminal.cwd.display())];
+    let path = folder.join("note.txt");
+    let change = |action: &str| json!({"action":action,"path":"/partage/note.txt","content":"new"});
+    let run = |args: Value, cb: Option<ApprovalCallback>| {
+        let p = profile.clone();
+        async move { file_change::execute(&p, args.as_object().unwrap(), cb).await }
+    };
+    let answer = |yes| -> ApprovalCallback {
+        let cfg = cfg.clone();
+        let agent = agent.clone();
+        Box::new(move |cmd, _| {
+            Box::pin(async move {
+                let gate = json!({"pattern_key":"file_removal","command":cmd});
+                let card =
+                    crate::approval_text::file_removal(&cfg, &agent, "Bip", "fr", gate.as_object().unwrap()).unwrap();
+                let verb = if cmd.contains("\"replace\":true") { "remplacer" } else { "supprimer" };
+                assert!(card.starts_with(&format!("Bip veut {verb} « note.txt » (dossier partagé, modifié le ")), "{card}");
+                yes
+            })
+        })
+    };
+    run(change("create"), None).await.unwrap();
+    run(change("append"), None).await.unwrap();
+    assert!(run(change("create"), None).await.is_err());
+    run(change("replace"), None).await.unwrap();
+    run(change("delete"), None).await.unwrap();
+    std::fs::write(&path, "newnew").unwrap();
+    for action in ["delete", "replace"] {
+        assert!(run(change(action), Some(answer(false))).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"newnew");
+    }
+    let changed = path.clone();
+    assert!(run(
+        change("delete"),
+        Some(Box::new(move |_, _| Box::pin(async move {
+            std::fs::write(changed, "different").unwrap();
+            true
+        })))
+    )
+    .await
+    .is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"different");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+    run(change("replace"), Some(answer(true))).await.unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o664);
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    run(change("delete"), Some(answer(true))).await.unwrap();
+    assert!(!path.exists());
+    run(change("create"), None).await.unwrap();
+    std::fs::write(&path, "his").unwrap();
+    assert!(run(change("delete"), Some(answer(false))).await.is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"his");
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&profile.terminal.cwd, &path).unwrap();
+    for target in ["/lecture/a", "/partage/../a", "/partage/note.txt/a", "/partage/note.txt", "/unknown/a"] {
+        assert!(run(json!({"action":"append","path":target,"content":"x"}), None).await.is_err());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires rootless Podman and tests/guard/image.sh in an isolated temporary HOME"]
+async fn file_policy_live_podman() {
+    use super::sandbox_exec;
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
+    let mut p = load_profile(&cfg, &agent);
+    p.terminal.backend = "podman".into();
+    p.terminal.docker_binary = "podman".into();
+    p.terminal.docker_image = "localhost/bip-guard:test".into();
+    if std::env::var_os("BIP_GUARD_BENCH").is_some() {
+        p.terminal.docker_memory = Some("1536m".into());
+    }
+    p.terminal.docker_network = Some("none".into());
+    p.terminal.docker_volumes.clear();
+    let name = format!("guard-{}", uuid::Uuid::new_v4());
+    let out = std::process::Command::new("podman").args(["volume", "create", &name]).output().unwrap();
+    assert!(out.status.success());
+    for target in ["partage", "envoi", "photos"] {
+        let dir = if target == "envoi" {
+            p.terminal.docker_volumes.push(format!("{name}:/envoi"));
+            crate::sent_files::volume_mountpoint(&name).unwrap()
+        } else {
+            let dir = tmp.path().join(target);
+            std::fs::create_dir(&dir).unwrap();
+            p.terminal.docker_volumes.push(format!("{}:/{target}:rw", dir.display()));
+            dir
+        };
+        std::fs::write(dir.join("old"), "first").unwrap();
+        std::fs::create_dir(dir.join("original-dir")).unwrap();
+    }
+    let run = |code: &'static str| {
+        let (cfg, p) = (cfg.clone(), p.clone());
+        async move {
+            let args = json!({"code":code,"timeout":120});
+            super::builtin_tools::exec_code(&cfg, &p, args.as_object().unwrap(), None).await
+        }
+    };
+    let check = run(include_str!("../../tests/guard/operations.py")).await;
+    eprintln!("{check:?}");
+    let command = json!({"command": "echo x > /photos/new; echo y >> /photos/new; cat /photos/new"});
+    let created = sandbox_exec::exec_sandboxed_terminal(&cfg, &p, command.as_object().unwrap(), None).await;
+    let denied = run("import os; os.unlink('/envoi/' + bytes([111,108,100]).decode())").await;
+    let change = json!({"action":"delete","path":"/envoi/old"});
+    let no =
+        super::file_change::execute(&p, change.as_object().unwrap(), Some(Box::new(|_, _| Box::pin(async { false }))))
+            .await;
+    let intact = run("assert open('/envoi/old','rb').read()==b'first+'").await;
+    let yes =
+        super::file_change::execute(&p, change.as_object().unwrap(), Some(Box::new(|_, _| Box::pin(async { true }))))
+            .await;
+    let gone = run("import os,time; time.sleep(0.3); assert not os.path.exists('/envoi/old')").await;
+    let bench = if std::env::var_os("BIP_GUARD_BENCH").is_some() {
+        run(include_str!("../../tests/guard/bench.py")).await
+    } else {
+        Ok("exit_code: 0".into())
+    };
+    eprintln!("{bench:?}");
+    let _ = sandbox_exec::remove_container(&p, None).await;
+    let _ = std::process::Command::new("podman").args(["volume", "rm", &name]).status();
+    assert!(check.unwrap().starts_with("exit_code: 0"));
+    assert!(created.as_ref().is_ok_and(|s| s.contains("x\ny")), "{created:?}");
+    assert!(denied.as_ref().is_ok_and(|s| s.contains("file_change") && s.contains("person's OK")), "{denied:?}");
+    assert!(no.is_err() && intact.unwrap().starts_with("exit_code: 0"));
+    assert!(yes.is_ok() && gone.unwrap().starts_with("exit_code: 0"));
+    assert!(bench.unwrap().starts_with("exit_code: 0"));
+}

@@ -353,7 +353,7 @@ pub fn shared_folder_mounts(profile: &LoadedProfile) -> Vec<(PathBuf, bool)> {
         let host = PathBuf::from(parts[0]);
         let container = parts[1];
         let ro = parts.get(2).is_some_and(|opts| opts.split(',').any(|o| o == "ro"))
-            || container.starts_with("/lecture");
+            || Path::new(container).starts_with("/lecture") || Path::new(container).starts_with("/fichiers");
         if host.is_absolute() && !host.as_os_str().is_empty() {
             mounts.push((host, ro));
         }
@@ -364,7 +364,7 @@ pub fn shared_folder_mounts(profile: &LoadedProfile) -> Vec<(PathBuf, bool)> {
 /// Builds a strict Apple Seatbelt (SBPL v1) profile for macOS without Docker/VM:
 /// - Default deny;
 /// - Read-only access to minimal system toolchains (`/usr`, `/bin`, `/sbin`, `/System`, `/Library`, `/opt/homebrew`);
-/// - Read/write strictly confined to `workspace`, `agent_tmp`, and rw shared folders (`shares`);
+/// - Full writes in workspace and agent_tmp, creation only on writable shares;
 /// - Read-only access to ro shared folders (`/lecture/...`);
 /// - Explicit deny on sensitive personal/BipAgents paths (`~/.hermes`, `~/.config/bipagents`, `~/.ssh`, Keychain, `vault`).
 pub fn build_macos_seatbelt_profile(
@@ -412,20 +412,13 @@ pub fn build_macos_seatbelt_profile(
     ));
 
     // Shared folders authorized by the person (`shares.rs`).
-    for (path, read_only) in shares {
+    // Apply read-only rules last when a read-only child overlaps a share.
+    for (path, read_only) in shares.iter().filter(|s| !s.1).chain(shares.iter().filter(|s| s.1)) {
         let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-        if *read_only {
-            sb.push_str(&format!(
-                "(allow file-read* (subpath \"{}\") (subpath \"{}\"))\n",
-                sbpl_escape(path),
-                sbpl_escape(&canon)
-            ));
-        } else {
-            sb.push_str(&format!(
-                "(allow file-read* file-write* (subpath \"{}\") (subpath \"{}\"))\n",
-                sbpl_escape(path),
-                sbpl_escape(&canon)
-            ));
+        let paths = format!("(subpath \"{}\") (subpath \"{}\")", sbpl_escape(path), sbpl_escape(&canon));
+        sb.push_str(&format!("(allow file-read* {paths})\n(deny file-write* {paths})\n"));
+        if !read_only {
+            sb.push_str(&format!("(allow file-write-create {paths})\n"));
         }
     }
 
@@ -758,6 +751,19 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
     let _guard = lifecycle_lock(cname).await;
     let bin = &profile.terminal.docker_binary;
     let (skills, version) = refresh_skills(profile).await?;
+    // Reject old writable binds, changed profiles and FUSE sessions from
+    // an earlier bridge process. Never exec into those containers.
+    static GENERATION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| crate::py::token_urlsafe(16));
+    let holder = crate::shares::holder_arg(config, &profile.agent_name);
+    let args = &profile.terminal.docker_extra_args;
+    if args.iter().any(|a| a != &holder && (a.starts_with("--mount") || a.starts_with("--volume")
+        || a.starts_with("-v") || a.starts_with("--privileged"))) {
+        return Err("terminal: use docker_volumes for guarded mounts".into());
+    }
+    use sha2::{Digest, Sha256};
+    let epoch = if profile.terminal.docker_volumes.is_empty() { "" } else { GENERATION.as_str() };
+    let version = hex::encode(Sha256::digest(serde_json::to_vec(&("guard-v1", epoch, version,
+        &profile.terminal.docker_volumes, args)).map_err(|e| e.to_string())?));
     // The SELinux control file exists in both enforcing and permissive modes.
     let selinux = cfg!(target_os = "linux") && Path::new("/sys/fs/selinux/enforce").is_file();
     let (workspace_access, workspace) = workspace_mount(config, profile, selinux)?;
@@ -860,10 +866,20 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
     // Blocker #5: always mount the agent's workspace at `/workspace` (unless already mounted by `docker_volumes`)
     // and set `-w /workspace` so terminal, file tools, and `execute_code` share the exact same workspace!
     // Only at container creation, never on a regular exec.
-    if selinux && workspace_access == "rw,Z" {
+    let separate_workspace = !has_workspace_mount(profile) || profile.outbox_alias();
+    if separate_workspace && !profile.terminal.docker_volumes.is_empty() {
+        let cwd = profile.terminal.cwd.canonicalize().map_err(|e| e.to_string())?;
+        if shared_folder_mounts(profile).iter().any(|(path, _)| {
+            let at = path.canonicalize().unwrap_or_else(|_| path.clone());
+            at.starts_with(&cwd) || cwd.starts_with(at)
+        }) {
+            return Err("terminal: keep personal folders separate from the writable workspace".into());
+        }
+    }
+    if (selinux && workspace_access == "rw,Z") || (separate_workspace && !profile.terminal.docker_volumes.is_empty()) {
         let cwd = profile.terminal.cwd.clone();
         tokio::task::spawn_blocking(move || check_workspace_tree(&cwd)).await
-            .map_err(|e| e.to_string())?.map_err(|e| format!("terminal: cannot label workspace: {e}"))?;
+            .map_err(|e| e.to_string())?.map_err(|e| format!("terminal: unsafe workspace: {e}"))?;
     }
     if let Some(identity) = workspace {
         start.args(["--label", &format!("bipagents.workspace={identity}")]);
@@ -884,10 +900,32 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
     let target = super::skill_files::MOUNT;
     let access = if cfg!(target_os = "linux") { "ro,Z" } else { "ro" };
     start.args(["--label", &format!("bipagents.skills={version}"), "-v", &format!("{}:{target}:{access}", skills.display())]);
-    for vol in &profile.terminal.docker_volumes {
-        if !vol.split(':').nth(1).is_some_and(|dest| Path::new(dest).starts_with(target)) {
-            start.args(["-v", vol]);
+    #[cfg(target_os = "linux")]
+    let mut views = Vec::new();
+    for spec in &profile.terminal.docker_volumes {
+        let volume = super::file_change::Volume::parse(spec)?;
+        if volume.target.starts_with(target) { continue; }
+        if volume.readonly {
+            if !spec.split(':').nth(2).is_some_and(|o| o.split(',').any(|s| s == "ro")) {
+                return Err("terminal: read-only volume requires ro".into());
+            }
+            start.args(["-v", spec]);
+            continue;
         }
+        #[cfg(target_os = "linux")]
+        {
+            let spec = spec.clone();
+            let binary = bin.clone();
+            let outputs = crate::authored_files::Outputs::new(&profile.data_dir, &profile.agent_name);
+            let view = tokio::task::spawn_blocking(move || {
+                let folder = super::file_change::Volume::parse(&spec)?.folder()?;
+                super::guarded_mount::Mount::new(&folder, &binary, outputs).map_err(|e| format!("terminal: guarded mount failed: {e}"))
+            }).await.map_err(|e| e.to_string())??;
+            start.args(["-v", &format!("{}:{}:rw", view.path.display(), volume.target.display())]);
+            views.push(view);
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err("terminal: use native Seatbelt for writable shares".into());
     }
     for (k, v) in &profile.terminal.docker_env {
         start.args(["-e", &format!("{k}={v}")]);
@@ -995,6 +1033,9 @@ pub(super) async fn exec_local_or_sandboxed(
     let source = code.unwrap_or(command);
     let removal = if code.is_none() { super::work_files::Removal::parse(command) } else { None };
     let local = mode == SandboxMode::ExpertUnsandboxed;
+    if local {
+        tracing::warn!(target: "bipbridge::sandbox", "Unsandboxed terminal: no write-time file protection. Use Podman on Linux or Seatbelt on macOS.");
+    }
     if local && (profile.coexist_hermes || config.cloud || crate::handover::on_offer() || profile.isolated || profile.sandboxed) {
         return Err("terminal: unsandboxed mode is forbidden on hosted, isolated or coexisting places".into());
     }
@@ -1003,8 +1044,22 @@ pub(super) async fn exec_local_or_sandboxed(
     // Only the native local backend lacks the /workspace mount. Never
     // approve a shell string as a side effect of recognizing a draft.
     let cleanup = removal.as_ref().zip(paths.as_ref()).filter(|_| local);
-    let ask = needs_file_approval(config, profile, &root, mode, source, removal.as_ref())
+    let mut ask = needs_file_approval(config, profile, &root, mode, source, removal.as_ref())
         || (local && if cleanup.is_some() { risks_other_actions(source, cwd) } else { is_risky_command(code.unwrap_or(shell), cwd) });
+    if ask && !local && !profile.terminal.docker_volumes.is_empty()
+        && (mode != SandboxMode::Podman || !profile.terminal.docker_image.is_empty()) {
+        // Do not approve a shell string that still cannot write a protected file.
+        // Explicit file_change sends one revision-bound card instead.
+        let space = super::work_files::FileSpace { config, agent: &profile.agent_name, cwd,
+            volumes: &profile.terminal.docker_volumes };
+        let targets = space.resolve(super::work_files::file_operands(cwd, source));
+        let shares = shared_folder_mounts(profile);
+        let mounted = |op: &super::work_files::Operand| overlaps_mount(profile, Path::new(&op.path))
+            || shares.iter().any(|(host,_)| Path::new(&op.path).starts_with(host));
+        if targets.iter().any(mounted) {
+            ask = targets.iter().any(|op| !mounted(op) && protected_operand(&space, profile, &root, mode, op));
+        }
+    }
     if ask {
         let approved = match approve_risky {
             Some(cb) => {
@@ -1138,6 +1193,13 @@ pub(super) async fn exec_local_or_sandboxed(
         combined.push_str(&stderr);
     }
     let mut clipped: String = combined.chars().take(16_000).collect();
+
+    if !local && profile.terminal.docker_volumes.iter().any(|s| super::file_change::Volume::parse(s).is_ok_and(|v| !v.readonly))
+        && ["Operation not permitted", "Permission denied", "EPERM", "EACCES", "Read-only file system"]
+            .iter().any(|s| combined.contains(s)) {
+        clipped.push_str("\nIf a protected write failed: ");
+        clipped.push_str(super::file_change::GUIDE);
+    }
 
     // Patch 0031: detect OOM kills via exit 137 or `/run/bipagents/stopped/<uid>.json`.
     if code == 137 || seat_stopped_since(started_at) {
@@ -1281,4 +1343,65 @@ async fn a_sandbox_carries_its_agent_for_the_egress_proxy() {
     assert!(run.contains("--label hermes-profile=wellness"), "{run}");
     assert!(run.contains("--label hermes-agent=1"), "{run}");
     assert_eq!(profile_label("we\"ll ness}}"), "wellness");
+}
+
+#[test]
+fn guarded_seatbelt_profile() {
+    let path = PathBuf::from("/test/share");
+    let profile = build_macos_seatbelt_profile(
+        Path::new("/test/work"),
+        Path::new("/test/tmp"),
+        &[(path, false), ("/test/read".into(), true)],
+        false,
+    );
+    assert!(profile.contains("(deny file-write* (subpath \"/test/share\")"));
+    assert!(profile.contains("(allow file-write-create (subpath \"/test/share\")"));
+    assert!(!profile.contains("(allow file-write-create (subpath \"/test/read\")"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn guarded_seatbelt_live() {
+    let base = std::env::temp_dir().canonicalize().unwrap().join(format!("bip-seat-{}", std::process::id()));
+    std::fs::create_dir(&base).unwrap();
+    let work = base.join("work");
+    let share = base.join("share");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::create_dir(&share).unwrap();
+    std::fs::create_dir(share.join("empty")).unwrap();
+    std::fs::write(share.join("old"), "original").unwrap();
+    let profile = build_macos_seatbelt_profile(&work, &work, &[(share.clone(), false)], false);
+    let status = std::process::Command::new("/usr/bin/sandbox-exec")
+        .current_dir(&work)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("SHARE", &share)
+        .args([
+            "-p",
+            &profile,
+            "/bin/sh",
+            "-ec",
+            r#"
+          p="$SHARE/o"; p="${p}ld"
+          echo ok > "$SHARE/new"
+          cat "$p"
+          echo draft > draft
+          echo updated > draft
+          mv draft draft2
+          rm draft2
+          echo other > other
+          if echo fail > "$p"; then exit 10; fi
+          if rm "$p"; then exit 11; fi
+          if mv -f other "$p"; then exit 12; fi
+          if rmdir "$SHARE/empty"; then exit 13; fi
+        "#,
+        ])
+        .status()
+        .unwrap();
+    let old = std::fs::read(share.join("old"));
+    let new = std::fs::read(share.join("new"));
+    std::fs::remove_dir_all(base).unwrap();
+    assert!(status.success(), "{status}");
+    assert_eq!(old.unwrap(), b"original");
+    assert_eq!(new.unwrap(), b"ok\n");
 }

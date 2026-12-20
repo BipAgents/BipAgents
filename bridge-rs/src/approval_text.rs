@@ -323,6 +323,19 @@ pub(crate) fn file_removal(
         let request: Value = serde_json::from_str(command).ok()?;
         let path = request.get("path")?.as_str()?;
         let replace = request.get("replace").and_then(Value::as_bool).unwrap_or(false);
+        if request.get("tool")?.as_str()? == "file_change" {
+            let path = Path::new(path);
+            let describe = if replace { service_replacement } else { service_removal };
+            let origin = if path.starts_with("/partage") {
+                pick(lang, "dossier partagé", "shared folder", "geteilter Ordner", "carpeta compartida")
+            } else {
+                path.parent()?.to_str()?
+            };
+            let modified = request.get("modified")?.as_u64().and_then(|secs| {
+                std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs))
+            });
+            return Some(describe(config, name, lang, path.file_name()?.to_str()?, origin, modified));
+        }
         if request.get("tool")?.as_str()? == "skill_manage" {
             let describe = if replace { service_replacement } else { service_removal };
             return Some(describe(config, name, lang, path, pick(lang, "compétence", "skill", "Fähigkeit", "habilidad"),
