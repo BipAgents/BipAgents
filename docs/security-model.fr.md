@@ -169,8 +169,9 @@ offre, une réparation) et les questions des agents. Aucun site ne demande ton a
   demander ton accord avec `file_change`.
 
   Une exception concerne uniquement les installations Linux à la maison avec des bacs isolés.
-  Si un programme de la machine a déposé un fichier dans `/partage` avant la mise à jour, le bridge
-  le traite comme un fichier de l’agent jusqu’à ce que ce programme le réécrive.
+  Si un programme de la machine a déposé un fichier dans `/partage` avant la mise à jour, ou avant que
+  ce dossier soit refait (déménagement ou restauration), le bridge le traite comme un fichier de l’agent
+  jusqu’à ce que ce programme le réécrive.
 
   Docker conserve les montages directs et les cartes de commande de la 1.3.1. Le bridge vérifie les
   commandes qu’il reconnaît. Un programme qui calcule sa cible peut modifier les fichiers montés sans carte.
