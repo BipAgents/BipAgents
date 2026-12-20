@@ -81,25 +81,6 @@ pub fn in_note_line(s: &str) -> String {
     in_note(&squeeze(&flat))
 }
 
-/// Only the server can start a bracketed speaker line. Quote complex fields
-/// as a single JSON string, escaping the delimiters even inside that string.
-pub(crate) fn speaker_field(s: &str) -> String {
-    let special = |c: char| matches!(c, '[' | ']' | '<' | '>' | '\u{85}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-    if !s.chars().any(|c| c.is_control() || special(c)) {
-        return s.to_owned();
-    }
-    let mut out = String::new();
-    for c in serde_json::Value::String(s.to_owned()).to_string().chars() {
-        if special(c) {
-            use std::fmt::Write;
-            write!(out, "\\u{:04x}", c as u32).unwrap();
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 /// `s[:n]` (in characters).
 pub fn head(s: &str, n: usize) -> &str {
     match s.char_indices().nth(n) {
