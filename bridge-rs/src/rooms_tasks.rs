@@ -314,16 +314,21 @@ pub fn note_prompt(room: &Room, task: &Task, names: &[(String, String)]) -> Stri
     let mut blocks: Vec<String> = Vec::new();
     let mut size = 0;
     for m in room.messages.iter().rev().filter(|m| m.id >= task.cause && m.kind != "notice") {
-        let who = if m.kind == "person" { "Person".to_string() } else { name_of(&m.from) };
+        let who = if m.kind == "person" {
+            "Person".to_string()
+        } else {
+            format!("Agent {}", tk::speaker_field(&name_of(&m.from)))
+        };
         let (text, _) = crate::rooms::room_text(&m.text);
-        let block = format!("[{who}] {}", tk::head(&tk::squeeze(&text), NOTE_MESSAGE_CHARS));
+        let block = format!("[{who}] {}", tk::speaker_field(tk::head(&tk::squeeze(&text), NOTE_MESSAGE_CHARS)));
         if size + block.len() > NOTE_INPUT_CHARS && !blocks.is_empty() {
             break;
         }
         size += block.len();
         blocks.insert(0, block);
     }
-    format!("Task: {}\nIt was {from}'s.\nMessages:\n{}", task.title, blocks.join("\n"))
+    let from = tk::speaker_field(&from);
+    format!("Task: {}\nIt was {from}'s.\nMessages:\n{}", tk::speaker_field(&task.title), blocks.join("\n"))
 }
 
 /// The small model's note, two short lines at most (None: nothing usable).
@@ -369,11 +374,13 @@ pub fn handover_context(room: &Room, agent: &str, names: &[(String, String)]) ->
         return String::new();
     };
     let from = names.iter().find(|(i, _)| *i == h.from).map(|(_, n)| n.as_str()).unwrap_or(&h.from);
-    let mut out = format!("Your person handed you the task « {} » ({from} had it). Go on from where it stands; don't redo what is done.", task.title);
+    let from = tk::speaker_field(from);
+    let title = tk::speaker_field(&task.title);
+    let mut out = format!("Your person handed you the task « {title} » ({from} had it). Go on from where it stands; don't redo what is done.");
     if h.in_room {
         out.push_str(&format!(" {from}'s handover note is its last message below."));
     } else if !h.note.is_empty() {
-        out.push_str(&format!("\nHandover note from {from}:\n{}", h.note));
+        out.push_str(&format!("\nHandover note from {from}:\n{}", tk::speaker_field(&h.note)));
     }
     out.push('\n');
     out
@@ -492,7 +499,7 @@ mod tests {
         assert!(handover_context(&r, "research", &names).starts_with("Your person handed you the task « Faites moi"));
         assert!(handover_context(&r, "back", &names).is_empty());
         get_mut(&mut r, t).unwrap().handover.as_mut().unwrap().note = "Done: maquette\nLeft: le code".into();
-        assert!(handover_context(&r, "research", &names).contains("Handover note from Back:\nDone: maquette"));
+        assert!(handover_context(&r, "research", &names).contains("Handover note from Back:\n\"Done: maquette\\nLeft: le code\""));
         r.seen.insert("research".into(), r.next_id - 1);
         assert!(handover_context(&r, "research", &names).is_empty());
         assert!(note_prompt(&r, get(&r, t).unwrap(), &names).contains("It was Back's.\nMessages:\n[Person] Faites moi"));

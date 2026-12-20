@@ -285,17 +285,17 @@ pub fn conductor_prompt(
     refused: Option<&str>,
     turns_left: usize,
 ) -> String {
-    let mut out = format!("Goal: {}\n", if goal.is_empty() { "(none)" } else { goal });
+    let mut out = format!("Goal: {}\n", tk::speaker_field(if goal.is_empty() { "(none)" } else { goal }));
     if !progress.is_empty() {
         out.push_str("Where it stands:");
         if !progress.done.is_empty() {
-            out.push_str(&format!(" done: {};", progress.done.join("; ")));
+            out.push_str(&format!(" done: {};", tk::speaker_field(&progress.done.join("; "))));
         }
         if !progress.next.is_empty() {
-            out.push_str(&format!(" next: {};", progress.next));
+            out.push_str(&format!(" next: {};", tk::speaker_field(&progress.next)));
         }
         if !progress.blocked.is_empty() {
-            out.push_str(&format!(" waiting for the person: {};", progress.blocked));
+            out.push_str(&format!(" waiting for the person: {};", tk::speaker_field(&progress.blocked)));
         }
         out.push('\n');
     }
@@ -303,17 +303,18 @@ pub fn conductor_prompt(
     for (id, line) in lines {
         let n = spoke.iter().filter(|s| *s == id).count();
         let said = if n == 0 { String::new() } else { format!(" [spoke {n}× since the person's message]") };
-        out.push_str(&format!("- {id}: {}{said}\n", tk::head(line, crate::rooms::ROLE_CHARS)));
+        out.push_str(&format!("- {id}: {}{said}\n", tk::speaker_field(tk::head(line, crate::rooms::ROLE_CHARS))));
     }
-    out.push_str(&format!("\nThe person's last message:\n{}\n", tk::head(tk::strip(person), CONDUCTOR_MESSAGE_CHARS)));
+    out.push_str(&format!("\nThe person's last message:\n{}\n", tk::speaker_field(tk::head(tk::strip(person), CONDUCTOR_MESSAGE_CHARS))));
     if let Some((id, name, text)) = last {
+        let name = tk::speaker_field(name);
         out.push_str(&format!(
             "\nLast reply, by {name} (@{id}):\n{}\n",
-            tk::head(tk::strip(text), CONDUCTOR_REPLY_CHARS)
+            tk::speaker_field(tk::head(tk::strip(text), CONDUCTOR_REPLY_CHARS))
         ));
     }
     if let Some(refused) = refused {
-        out.push_str(&format!("\n({refused})\n"));
+        out.push_str(&format!("\n({})\n", tk::speaker_field(refused)));
     }
     out.push_str(&format!("\nTurns left before the person gets the hand back: {turns_left}."));
     out
