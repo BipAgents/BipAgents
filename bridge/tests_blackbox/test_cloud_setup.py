@@ -362,6 +362,10 @@ def test_a_device_key_opens_the_bridge_and_a_reopen_leaves_only_the_recovering_d
     assert bridge.get("/v1/device-keys", headers={"Authorization": f"Bearer {other['key']}"}).status_code == 401
     assert bridge.post("/v1/device-keys", json={"name": ""}, headers=owner).status_code == 422
 
+    registration = {"token": "ab" * 32, "environment": "sandbox"}
+    assert bridge.post("/v1/devices", json=registration, headers=ipad).status_code == 200
+    assert bridge.db().execute("SELECT count(*) FROM devices").fetchone()[0] == 1
+
     # The seat agent wrote a new secret (installer/cloud/seat-agent.py): the place is claimed again.
     new_secret = bytes(range(32, 64))
     cloud.setup_file.write_text(json.dumps({"pair": b64(new_secret), "reopen": True}))
@@ -374,6 +378,9 @@ def test_a_device_key_opens_the_bridge_and_a_reopen_leaves_only_the_recovering_d
     assert bridge.get("/v1/device-keys", headers=ipad).status_code == 401            # the other devices: gone
     mine = {"Authorization": f"Bearer {again['bridgeKey']}"}
     assert [d["name"] for d in bridge.get("/v1/device-keys", headers=mine).json()["devices"]] == ["Nouvel iPhone"]
+    assert bridge.db().execute("SELECT count(*) FROM devices").fetchone()[0] == 0
+    assert bridge.post("/v1/devices", json=registration, headers=mine).status_code == 200
+    assert bridge.db().execute("SELECT count(*) FROM devices").fetchone()[0] == 1
     text = bridge.toml_text()
     assert "bridge_key = " in text and BRIDGE_KEY not in text
     assert tomllib.loads(text)["bridge_key"] != again["bridgeKey"]                    # the device's key is its own

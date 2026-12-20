@@ -34,6 +34,11 @@ async fn the_door_serves_the_app_over_tls_with_the_pinned_certificate() {
     );
     let resp = client.get(format!("https://127.0.0.1:{port}/v1/pairing")).send().await.unwrap();
     assert_eq!(resp.status(), 401);
+    for path in ["mcp", "files", "pay", "vault", "connectors", "connector/demo", "checkout", "link", "mcp/"] {
+        let url = format!("https://127.0.0.1:{port}/v1/agent-tools/{path}");
+        let resp = client.post(url).json(&json!({})).send().await.unwrap();
+        assert_eq!(resp.status(), 404, "{path}");
+    }
     stop.cancel();
     let _ = door.await;
     app.shutdown().await;

@@ -981,6 +981,13 @@ pub fn serve_door_on(
     acceptor: tokio_rustls::TlsAcceptor,
     stop: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
+    // Agent MCP servers belong to the main listener and the in-process runtime only.
+    // Block the whole namespace before dispatch, including slash redirects and session requests.
+    let hidden = axum::routing::any(|| async { axum::http::StatusCode::NOT_FOUND });
+    let router = Router::new()
+        .route("/v1/agent-tools", hidden.clone())
+        .route("/v1/agent-tools/{*path}", hidden)
+        .fallback_service(router);
     tokio::spawn(async move {
         loop {
             let (stream, peer) = tokio::select! {

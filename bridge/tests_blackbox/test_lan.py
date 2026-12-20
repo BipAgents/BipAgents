@@ -42,6 +42,9 @@ def test_the_door_serves_https_with_the_pinned_certificate(bridges, fakes):
         assert door.get("/v1/agents", headers=AUTH).json()["bridge"]["lan"]["fingerprint"] == fingerprint
         hermes = door.get("/hermes/wellness/v1/capabilities", headers={"Authorization": f"Bearer {HERMES_KEY}"})
         assert hermes.status_code == 404
+        for method in ("GET", "POST", "DELETE"):
+            assert door.request(method, "/v1/agent-tools/mcp", headers=AUTH).status_code == 404
+        assert bridge.get("/v1/agent-tools/mcp").status_code == 401
     # Kept, not remade: the same certificate after a restart.
     bridge.restart()
     assert served_fingerprint(port) == fingerprint and cert_path.read_text() == pem

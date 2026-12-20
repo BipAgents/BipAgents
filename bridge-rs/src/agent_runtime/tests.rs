@@ -1261,6 +1261,13 @@ async fn delegate_task_emits_subagent_events_and_returns_summary() {
 }
 
 #[tokio::test]
+async fn web_extract_rejects_non_public_address_ranges() {
+    for host in ["[64:ff9b::7f00:1]", "[2002:7f00:1::]", "[2001:db8::1]", "192.0.2.1", "198.51.100.1", "203.0.113.1"] {
+        assert!(super::builtin_tools::validate_public_url(&format!("https://{host}/")).await.is_err(), "{host}");
+    }
+}
+
+#[tokio::test]
 async fn security_invariants_ssrf_symlink_sandbox_master_vault_and_guest_gates() {
     use super::builtin_tools::{exec_read_file, validate_public_url};
     use super::sandbox_exec::{exec_sandboxed_terminal, is_risky_command, resolve_sandbox_mode, SandboxMode};

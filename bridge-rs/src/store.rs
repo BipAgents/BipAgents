@@ -393,6 +393,10 @@ impl Store {
         if !has("devices", "push_key")? {
             conn.execute_batch("ALTER TABLE devices ADD COLUMN push_key TEXT")?;
         }
+        // NULL means an old registration whose owner is unknown. The bridge key uses an empty ID.
+        if !has("devices", "device_id")? {
+            conn.execute_batch("ALTER TABLE devices ADD COLUMN device_id TEXT")?;
+        }
         // a Boîte message's files, as items (JSON list), never `MEDIA:` lines in its text (outbox.rs `ingest`)
         if !has("outbox", "attachments")? {
             conn.execute_batch("ALTER TABLE outbox ADD COLUMN attachments TEXT")?;
@@ -625,23 +629,49 @@ impl Store {
         agent_ids: &[String],
         push_key: Option<&str>,
     ) -> anyhow::Result<Row> {
+        let store = self.clone();
+        let args = (token.to_owned(), environment.to_owned(), agent_ids.to_vec(), push_key.map(str::to_owned));
+        tokio::task::spawn_blocking(move || store.register_device(&args.0, &args.1, &args.2, args.3.as_deref(), None))
+            .await?
+    }
+
+    pub(crate) fn register_device(
+        &self,
+        token: &str,
+        environment: &str,
+        agent_ids: &[String],
+        push_key: Option<&str>,
+        owner: Option<&str>,
+    ) -> anyhow::Result<Row> {
         let now = iso(utcnow());
-        let mut ids: Vec<String> = agent_ids.to_vec();
+        let mut ids = agent_ids.to_vec();
         ids.sort();
         ids.dedup();
         let ids_json = py::dumps(&json!(ids));
-        let key = match push_key {
-            Some(k) => text(k),
-            None => Param::Null,
-        };
-        self.run(
-            "INSERT INTO devices (token, environment, agent_ids, created_at, updated_at, push_key) VALUES (?,?,?,?,?,?) \
-             ON CONFLICT(token) DO UPDATE SET environment=excluded.environment, \
-             agent_ids=excluded.agent_ids, updated_at=excluded.updated_at, push_key=excluded.push_key",
-            vec![text(token), text(environment), text(&ids_json), text(&now), text(&now), key],
-        )
-        .await?;
-        self.get_device(token).await?.ok_or_else(|| anyhow!("device not stored"))
+        let rows = self.exec_sync(
+            "INSERT INTO devices (token, environment, agent_ids, created_at, updated_at, push_key, device_id) \
+             VALUES (?,?,?,?,?,?,?) ON CONFLICT(token) DO UPDATE SET environment=excluded.environment, \
+             agent_ids=excluded.agent_ids, updated_at=excluded.updated_at, push_key=excluded.push_key, \
+             device_id=excluded.device_id RETURNING *",
+            &[text(token), text(environment), text(&ids_json), text(&now), text(&now), opt(push_key), opt(owner)],
+        )?;
+        rows.first().map(Self::device).ok_or_else(|| anyhow!("device not stored"))
+    }
+
+    pub(crate) fn revoke_devices(&self, gone: Option<&[String]>) -> anyhow::Result<()> {
+        if let Some(ids) = gone {
+            if ids.is_empty() {
+                return Ok(());
+            }
+            // A legacy token has no known owner until its phone registers again.
+            self.count_sync(
+                "DELETE FROM devices WHERE device_id IN (SELECT value FROM json_each(?))",
+                &[text(&json!(ids).to_string())],
+            )?;
+        } else {
+            self.count_sync("DELETE FROM devices", &[])?;
+        }
+        Ok(())
     }
 
     pub async fn get_device(&self, token: &str) -> anyhow::Result<Option<Row>> {

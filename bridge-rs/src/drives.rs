@@ -2374,6 +2374,7 @@ fn text_of_download(bytes: Vec<u8>, name: &str, mime: &str) -> Result<String, St
     match crate::doc_text::document_bytes(bytes, name, mime) {
         crate::doc_text::Read::Text(text) => Ok(text),
         crate::doc_text::Read::NoText => Err("no text in it (a scan?): copy it with drive_save to look at it".into()),
+        crate::doc_text::Read::Limit => Err(crate::doc_text::LIMIT_MESSAGE.into()),
         crate::doc_text::Read::Unreadable => {
             Err("a kind of file that can't be read as text: copy it with drive_save".into())
         }

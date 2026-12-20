@@ -604,6 +604,12 @@ def _personal_action(bridges, tool, args, prompt, choice, *, prepare=None, check
         model.stop()
 
 
+def test_web_extract_refuses_local_addresses_in_a_rust_turn(bridges, fakes):
+    _, result = _personal_action(bridges, "web_extract", {"urls": [fakes.hermes.url, "http://[::1]/"]},
+                                 "Read both pages.", None)
+    assert result.count("local/private IP addresses are blocked") == 2, result
+
+
 @pytest.mark.parametrize("tool", ["terminal", "execute_code"])
 @pytest.mark.parametrize("choice", ["deny", "once", None], ids=["deny", "once", "read"])
 def test_personal_gateway_restart_waits_for_one_card_but_a_read_needs_none(bridges, tool, choice):
