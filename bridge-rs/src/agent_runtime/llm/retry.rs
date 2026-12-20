@@ -387,9 +387,16 @@ fn home_cloud_and_private_addresses_have_different_waits() {
         let home = ModelWait::for_endpoint(false, "openai", url);
         assert!(timeouts(home, true, 1024).0 >= Duration::from_secs(900), "{url}");
     }
-    let private = "https://api.openai.com.example.org/v1";
-    assert_eq!(ModelWait::for_endpoint(false, "custom", private), ModelWait::Local);
-    assert_eq!(ModelWait::for_endpoint(false, "openai", private), ModelWait::Cloud);
+    // Not a known cloud service: the long wait, whatever the provider is called (a lookalike name included).
+    for (provider, url) in [
+        ("custom", "https://api.openai.com.example.org/v1"),
+        ("openai", "https://api.openai.com.example.org/v1"),
+        ("lmstudio", "http://studio.lan:1234/v1"),
+        ("ollama", "http://mac.home.arpa:11434/v1"),
+        ("openai", "http://nas.fritz.box:8000/v1"),
+    ] {
+        assert_eq!(ModelWait::for_endpoint(false, provider, url), ModelWait::Local, "{provider} {url}");
+    }
 }
 
 #[test]

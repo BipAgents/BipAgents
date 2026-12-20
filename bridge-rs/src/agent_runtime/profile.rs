@@ -20,13 +20,14 @@ pub enum ModelWait {
 }
 
 impl ModelWait {
-    pub(super) fn for_endpoint(hosted: bool, provider: &str, url: &str) -> Self {
+    pub(super) fn for_endpoint(hosted: bool, _provider: &str, url: &str) -> Self {
         // Both the offer and a home account can use EUrouter as "custom".
         if hosted && crate::outside_model::european_address(url) {
             Self::Offer
-        } else if crate::outside_model::own_address(url)
-            || (provider.trim().eq_ignore_ascii_case("custom") && !crate::outside_model::known_cloud_address(url))
-        {
+        } else if crate::outside_model::own_address(url) || !crate::outside_model::known_cloud_address(url) {
+            // Any server that is not a known cloud service gets the long wait, whatever the provider's name:
+            // LM Studio, Ollama or an OpenAI-compatible server on a LAN name (studio.lan, nas.fritz.box) reads the
+            // prompt at home speed (review 20/12, small round).
             Self::Local
         } else {
             Self::Cloud
