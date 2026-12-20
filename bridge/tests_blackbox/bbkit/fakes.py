@@ -317,6 +317,7 @@ class FakeHermes(Fake):
         self.toolsets = [{"name": "web", "label": "Web", "description": "Search", "enabled": True,
                           "configured": True, "tools": ["web_search"]}]
         self.started: Dict[str, Dict[str, Any]] = {}    # runs made by POST /v1/runs
+        self.admissions: Dict[Tuple[str, str], Tuple[dict, str]] = {}  # (profile, idempotency key) -> body, run id
         self.start_failures = 0   # POST /v1/runs answered 502 this many times first (a gateway restarting)
         self.create_failures = 0  # POST /api/sessions answered 502 this many times first (a gateway still starting)
         # POST /v1/runs answered 429 « Too many concurrent runs » with Retry-After: 1 this many times first (a hub at
@@ -391,20 +392,29 @@ class FakeHermes(Fake):
 
     async def _runs(self, seen: Seen, agent: str, parts: List[str], method: str) -> Response:
         if len(parts) == 2 and method == "POST":
-            with self.lock:
-                failing, self.start_failures = self.start_failures > 0, max(0, self.start_failures - 1)
-            if failing:
-                return JSONResponse({"error": "gateway restarting"}, status_code=502)
-            with self.lock:
-                busy, self.start_busy = self.start_busy > 0, max(0, self.start_busy - 1)
-            if busy:
-                return JSONResponse({"error": {"message": "Too many concurrent runs (max 16)", "type": "rate_limit_error",
-                                               "code": "rate_limit_exceeded"}}, status_code=429,
-                                    headers={"Retry-After": "1"})
+            key = seen.header("Idempotency-Key")
             body = seen.json() or {}
             now, text = split_now(body.get("input"))
+            # Reserve the key and start the run together. A lost acknowledgement can be retried before the
+            # first handler returns. Rejections reserve nothing, and a request without a key is always new.
             with self.lock:
+                if key and (agent, key) in self.admissions:
+                    original, run_id = self.admissions[agent, key]
+                    if original != body:
+                        return JSONResponse({"error": {"code": "admission_conflict"}}, status_code=409)
+                    return JSONResponse({"run_id": run_id, "status": "started"}, status_code=202,
+                                        headers={"Idempotency-Replayed": "true"})
+                if self.start_failures > 0:
+                    self.start_failures -= 1
+                    return JSONResponse({"error": "gateway restarting"}, status_code=502)
+                if self.start_busy > 0:
+                    self.start_busy -= 1
+                    return JSONResponse({"error": {"message": "Too many concurrent runs (max 16)",
+                                                   "type": "rate_limit_error", "code": "rate_limit_exceeded"}},
+                                        status_code=429, headers={"Retry-After": "1"})
                 run_id = f"r{len(self.started) + 1}"
+                if key:
+                    self.admissions[agent, key] = body, run_id
                 self.started[run_id] = {"status": "running", "polls": 0, "input": text, "now": now,
                                         "session_id": body.get("session_id"), "instructions": body.get("instructions"),
                                         "agent": agent, "guest_turn": body.get("guest_turn"),

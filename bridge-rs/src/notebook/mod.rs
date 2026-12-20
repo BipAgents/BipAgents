@@ -2150,7 +2150,7 @@ fn note_locked_with(
     // a subject made a trip leaves the subjects for « Voyages » (or the archives, when it is over)
     let mut path = path;
     if part == Part::Main && page.kind() == "trip" {
-        let today = chrono::Local::now().date_naive();
+        let today = crate::dates::today(config);
         if let Some((to, _)) = archive::place_one_locked(config, &path, &page, today, who)? {
             path = to;
         }

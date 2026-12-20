@@ -198,10 +198,11 @@ async fn home(State(state): State<AppState>, q: QueryMap) -> ApiResult<Response>
         upcoming.sort_by(|a, b| a.due.cmp(&b.due));
         let upcoming: Vec<Value> = upcoming.iter().take(10).map(|t| t.view()).collect();
         // « Dates à venir »: close people's dated facts in the next 30 days (facts, not tasks)
-        let today = chrono::Local::now().date_naive();
+        let person = crate::dates::load(&config);
+        let today = person.day_at(crate::py::time_time());
         let mut dates = super::upcoming_dates(&config, 30, false, today);
         // and the standard dates (holidays, school holidays, clock changes): computed for the person, not saved
-        dates.extend(crate::dates::notebook_entries(&config, 30, Some(&shown)));
+        dates.extend(crate::dates::notebook_entries(&person, today, 30, &shown));
         dates.sort_by_key(|d| d.get("in_days").and_then(Value::as_i64).unwrap_or(0));
         // « Mode voyage »: the trips within 30 days or under way; the records by type; the proposals to answer
         let trips = super::trip::upcoming(&config, today);
@@ -251,20 +252,20 @@ async fn list_pages(State(state): State<AppState>, q: QueryMap) -> ApiResult<Res
         let ctx = super::categories::Ctx::new(&config);
         // what a section's card shows: a person's next date and whether they are close, a subject's « Où on en
         // est », an area's number of facts
+        let today = crate::dates::today(&config);
         let dates = match part {
-            Part::Main => super::upcoming_dates(&config, 366, true, chrono::Local::now().date_naive()),
+            Part::Main => super::upcoming_dates(&config, 366, true, today),
             Part::Health => Vec::new(),
         };
         let mut listed = super::all_pages(&config, part);
         listed.retain(|(path, p)| kind.is_empty() || section_of(w, p, path) == kind);
         // the trips: under way and upcoming first (the soonest first), then those without dates, then the past ones
         // (the latest first)
-        let today = chrono::Local::now().date_naive();
         let order = |path: &String, p: &super::Page| {
             if p.kind() != "trip" {
                 return (0, 0);
             }
-            let (start, end) = super::trip::shown_dates(p);
+            let (start, end) = super::trip::shown_dates(p, today);
             let past = w.archived(path) || end.is_some_and(|e| e < today);
             match (past, start) {
                 (false, Some(s)) => (1, (s - today).num_days()),
@@ -301,7 +302,7 @@ async fn list_pages(State(state): State<AppState>, q: QueryMap) -> ApiResult<Res
                     .map(|(_, facts)| facts.len())
                     .sum::<usize>());
                 if p.kind() == "trip" {
-                    let (start, end) = super::trip::shown_dates(p);
+                    let (start, end) = super::trip::shown_dates(p, today);
                     view["start"] = json!(start.map(|d| d.format("%Y-%m-%d").to_string()));
                     view["end"] = json!(end.map(|d| d.format("%Y-%m-%d").to_string()));
                     view["destination"] = p.front.get("destination").cloned().unwrap_or(Value::Null);
@@ -336,7 +337,7 @@ async fn search(State(state): State<AppState>, q: QueryMap) -> ApiResult<Respons
     let with_groups = sommaire_only || matches!(q.get("groups"), Some("1" | "true" | "yes"));
     let (online_words, online_lang) = (words.clone(), titles_lang.clone());
     let view = blocking(move || {
-        let today = chrono::Local::now().date_naive();
+        let today = crate::dates::today(&config);
         if sommaire_only {
             let (groups, counts) =
                 sommaire_search(&config, part, &words, &langs, &titles_lang, category.as_deref(), space.as_deref(), today);
@@ -756,7 +757,7 @@ async fn paper(State(state): State<AppState>, q: QueryMap, Json(body): Json<Pape
     };
     let lang = shown.clone();
     let out = blocking(move || {
-        super::papers::file(&config, &body.text, image.as_deref(), &lang, chrono::Local::now().date_naive())
+        super::papers::file(&config, &body.text, image.as_deref(), &lang, crate::dates::today(&config))
     })
     .await?;
     match out {
@@ -814,7 +815,7 @@ pub fn page_view_in(config: &Config, part: Part, path: &str, shown: &str) -> any
     let ctx = super::categories::Ctx::new(config);
     let filed = super::categories::of_page_in(&ctx, part, path, &page);
     let marks = super::categories::marks(config);
-    let today = chrono::Local::now().date_naive();
+    let today = crate::dates::today(config);
     let line_of = super::categories::page_key(&page, path);
     let sections: Vec<Value> = page
         .sections()
@@ -828,7 +829,7 @@ pub fn page_view_in(config: &Config, part: Part, path: &str, shown: &str) -> any
                     let (label, answer) = super::lexicon::split_label(&f.text).unwrap_or_default();
                     let cats = super::categories::of_line(&filed.categories, &line_of, &f.text, &f.date, &marks, today);
                     json!({"text": f.text, "label": label, "answer": answer, "when": super::offline::when(&f.date, shown),
-                           "fresh": fresh(&f.date), "noted": noted(&f.who, &f.date, shown),
+                           "fresh": fresh(&f.date, today), "noted": noted(&f.who, &f.date, shown),
                            "by": if f.who.is_empty() { Value::Null } else { json!(f.who) },
                            "date": if f.date.is_empty() { Value::Null } else { json!(f.date) }, "item": f.item, "links": links,
                            "categories": cats})
@@ -877,8 +878,8 @@ pub fn page_view_in(config: &Config, part: Part, path: &str, shown: &str) -> any
         .collect();
     let documents = super::categories::with_documents(config, documents, part);
     // a trip's layout, a records page's table (null for the other pages)
-    let trip = if kind == "trip" { super::trip::view(config, part, path, &page) } else { Value::Null };
-    let records = super::records::page_view(config, &page, chrono::Local::now().date_naive()).unwrap_or(Value::Null);
+    let trip = if kind == "trip" { super::trip::view(config, part, path, &page, today) } else { Value::Null };
+    let records = super::records::page_view(config, &page, today).unwrap_or(Value::Null);
     // a page holding several journeys: its split proposal, answered on the page too
     let split = if part == Part::Main { super::trip_split::open_for(config, path, &page) } else { None };
     let title = if kind == "self" { super::words(shown).me.to_string() } else { page.title.clone() };
@@ -1134,7 +1135,7 @@ async fn list_tasks(State(state): State<AppState>, q: QueryMap) -> ApiResult<Res
         let all = super::tasks(&config, part);
         // each with its categories (its page's: plan « Le sommaire »)
         let (pages, marks, today) =
-            (super::all_pages(&config, part), super::categories::marks(&config), chrono::Local::now().date_naive());
+            (super::all_pages(&config, part), super::categories::marks(&config), crate::dates::today(&config));
         let ctx = super::categories::Ctx::new(&config);
         let view = |t: &super::Task| super::categories::task_view(&ctx, t, &pages, &marks, today);
         let open: Vec<Value> = super::open_tasks(&config, part).iter().map(view).collect();
@@ -1341,7 +1342,7 @@ async fn answer_proposal(
 
 async fn records(State(state): State<AppState>) -> ApiResult<Response> {
     let config = state.config();
-    let view = blocking(move || Ok(super::records::view(&config, chrono::Local::now().date_naive()))).await?;
+    let view = blocking(move || Ok(super::records::view(&config, crate::dates::today(&config)))).await?;
     Ok(web::ok(view))
 }
 
@@ -1613,9 +1614,9 @@ async fn stored_nowhere(response: Response) -> Response {
 pub const FRESH_DAYS: i64 = 7;
 
 /// Whether a fact noted on `date` (YYYY-MM-DD) is less than `FRESH_DAYS` old.
-fn fresh(date: &str) -> bool {
+fn fresh(date: &str, today: chrono::NaiveDate) -> bool {
     chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
-        .map(|d| (chrono::Local::now().date_naive() - d).num_days() < FRESH_DAYS)
+        .map(|d| (today - d).num_days() < FRESH_DAYS)
         .unwrap_or(false)
 }
 
@@ -2107,7 +2108,7 @@ async fn summary(State(state): State<AppState>, q: QueryMap) -> ApiResult<Respon
     let space = space_of(&q, &shown)?;
     let langs = super::index::langs(&super::language(&config), q.get("lang"));
     let view = blocking(move || {
-        Ok(super::summary::summary_at(&config, space, &langs, chrono::Local::now().date_naive(), crate::py::time_time()))
+        Ok(super::summary::summary_at(&config, space, &langs, crate::dates::today(&config), crate::py::time_time()))
     })
     .await?;
     Ok(web::ok(view))
@@ -2122,7 +2123,7 @@ async fn category_page(State(state): State<AppState>, UrlPath(id): UrlPath<Strin
     let filter = web::query_str(&q, "filter", false, Some(40))?;
     let private = part_of(&q) == Part::Health;
     let langs = super::index::langs(&super::language(&config), q.get("lang"));
-    let today = chrono::Local::now().date_naive();
+    let today = crate::dates::today(&config);
     let page = blocking(move || Ok(super::summary::category_at(&config, &id, space, filter.as_deref(), &langs, private, today))).await?;
     match page {
         Ok(view) => Ok(web::ok(view)),
@@ -2137,7 +2138,7 @@ async fn kept_list(State(state): State<AppState>, q: QueryMap) -> ApiResult<Resp
     let shown = shown_language(&config, &q);
     let space = space_of(&q, &shown)?;
     let langs = super::index::langs(&super::language(&config), q.get("lang"));
-    let view = blocking(move || Ok(super::summary::kept_at(&config, space, &langs, chrono::Local::now().date_naive()))).await?;
+    let view = blocking(move || Ok(super::summary::kept_at(&config, space, &langs, crate::dates::today(&config)))).await?;
     Ok(web::ok(view))
 }
 
@@ -2179,7 +2180,7 @@ async fn kept_change(State(state): State<AppState>, q: QueryMap, Json(body): Jso
             (None, Some(words)) => super::summary::keep(&config, words, body.title.as_deref(), space, body.category.as_deref()),
             (None, None) => Err(super::summary::Refused::KeptEmpty),
         };
-        Ok(changed.map(|_| super::summary::kept_at(&config, space, &langs, chrono::Local::now().date_naive())))
+        Ok(changed.map(|_| super::summary::kept_at(&config, space, &langs, crate::dates::today(&config))))
     })
     .await?;
     done.map(web::ok).map_err(|r| sommaire_refused(r, &shown))
@@ -2194,7 +2195,7 @@ async fn kept_drop(State(state): State<AppState>, q: QueryMap) -> ApiResult<Resp
     let space = space_of(&q, &shown)?;
     let langs = super::index::langs(&super::language(&config), q.get("lang"));
     let done = blocking(move || {
-        Ok(super::summary::drop_kept(&config, &id).map(|_| super::summary::kept_at(&config, space, &langs, chrono::Local::now().date_naive())))
+        Ok(super::summary::drop_kept(&config, &id).map(|_| super::summary::kept_at(&config, space, &langs, crate::dates::today(&config))))
     })
     .await?;
     done.map(web::ok).map_err(|r| sommaire_refused(r, &shown))
@@ -2227,7 +2228,7 @@ async fn searched(State(state): State<AppState>, q: QueryMap, Json(body): Json<S
     let shown = shown_language(&config, &q);
     let space = super::summary::space_asked(body.space.as_deref()).map_err(|r| sommaire_refused(r, &shown))?;
     let langs = super::index::langs(&super::language(&config), q.get("lang"));
-    let today = chrono::Local::now().date_naive();
+    let today = crate::dates::today(&config);
     if !body.private {
         let done = blocking(move || Ok(super::summary::searched_at(&config, &body.q, body.category.as_deref(), space, &langs, today))).await?;
         done.map_err(|r| sommaire_refused(r, &shown))?;

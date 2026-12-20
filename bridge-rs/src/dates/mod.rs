@@ -186,7 +186,18 @@ pub fn server_zone() -> String {
     ZONE.clone()
 }
 
+/// The person's calendar day, falling back to the server's zone until a device reports one.
+pub fn today(config: &Config) -> NaiveDate {
+    load(config).day_at(py::time_time())
+}
+
 impl Person {
+    pub fn day_at(&self, now: f64) -> NaiveDate {
+        chrono::DateTime::from_timestamp(now as i64, 0)
+            .map(|at| at.with_timezone(&self.zone()).date_naive())
+            .unwrap_or_default()
+    }
+
     /// The agents' zone (the server's until the person's is known).
     pub fn zone_name(&self) -> String {
         if parse_zone(&self.time_zone).is_some() {
@@ -676,17 +687,15 @@ pub fn view(config: &Config, person: &Person, lang: &str) -> Value {
 
 /// The standard dates of the person from today, for `days` days.
 pub fn upcoming(person: &Person, days: i64, lang: &str) -> (NaiveDate, Vec<Item>) {
-    let today = Utc::now().with_timezone(&person.zone()).date_naive();
+    let today = person.day_at(py::time_time());
     (today, standard::upcoming(&person.dates_for(), today, days.clamp(1, MAX_DAYS), lang))
 }
 
 /// The same as the Carnet's « Dates à venir » shows them: computed entries (`computed: true`), never saved; their
-/// names in `lang`, the app's (none: the Carnet's).
-pub fn notebook_entries(config: &Config, days: i64, lang: Option<&str>) -> Vec<Value> {
-    let person = load(config);
-    let lang = words::lang(&lang.map(str::to_string).unwrap_or_else(|| crate::notebook::language(config)));
-    let (today, items) = upcoming(&person, days, lang);
-    items
+/// names in the app's language, relative to the same day as the Carnet's own entries.
+pub fn notebook_entries(person: &Person, today: NaiveDate, days: i64, lang: &str) -> Vec<Value> {
+    let lang = words::lang(lang);
+    standard::upcoming(&person.dates_for(), today, days.clamp(1, MAX_DAYS), lang)
         .iter()
         .map(|item| {
             let mut entry = item.view(today, lang);

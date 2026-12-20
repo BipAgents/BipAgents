@@ -13,11 +13,13 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 import test_watchers as tw
 from test_watchers import persons_turn
 from bbkit.common import AUTH, boite_items, sse
 from bbkit.mcp import call, give_token, text_of
-from bbkit.servers import wait_until
+from bbkit.servers import wait_flag, wait_until
 from test_approval_level import auto_lines, level, with_device
 from test_connectors import TOKEN as VIE
 
@@ -409,13 +411,29 @@ def test_a_broken_watcher_asks_repair_or_stop_without_a_model_call(bridges, fake
     assert list(fakes.hermes.started) == []
 
 
-def test_repairing_a_watcher_is_one_turn_in_its_conversation(bridges, fakes):
+@pytest.mark.parametrize("lost_reply", [False, pytest.param(True, marks=pytest.mark.slow)], ids=["normal", "lost-reply"])
+def test_repairing_a_watcher_is_one_turn_in_its_conversation(bridges, fakes, lost_reply):
     bridge, value, conn, _ = tw.setup(bridges, fakes)
     assert tw.check(bridge, conn)["step"] == "baseline"
     value.write_text("fail")
     assert [tw.check(bridge, conn)["step"] for _ in range(3)] == ["failed", "failed", "broken"]
     assert wait_until(lambda: cards(bridge, "bip-fix-", "vie"), timeout=20)
     [card] = cards(bridge, "bip-fix-", "vie")
+    if lost_reply:
+        # Admit the run immediately, but hold its first reply past the bridge's 15 s timeout, until the retry.
+        retried = threading.Event()
+
+        async def hold_first(seen):
+            if seen.method != "POST" or not seen.path.endswith("/v1/runs"):
+                return None
+            response = await fakes.hermes.handle(seen)
+            if response.headers.get("Idempotency-Replayed"):
+                retried.set()
+            else:
+                await wait_flag(retried)
+            return response
+
+        fakes.hermes.override = hold_first
     fakes.hermes.run_output = "Le site du Dr Martin a changé : je te propose une nouvelle version du veilleur."
     assert approve(bridge, card, "once", agent="vie").status_code == 200
     assert wait_until(lambda: tw.turns(fakes), timeout=30)
@@ -423,7 +441,12 @@ def test_repairing_a_watcher_is_one_turn_in_its_conversation(bridges, fakes):
     assert "asked you to repair" in turn["input"] and "connector_update" in turn["input"], turn["input"]
     created = [body for agent, body in fakes.hermes.created if agent == "vie"]
     assert created and created[-1]["title"] == "Watcher: Créneau médecin"
+    if lost_reply:
+        assert retried.wait(timeout=30), "the bridge did not replay the admitted start"
     assert wait_until(lambda: tw.boite(bridge), timeout=20)
+    attempts = [r for r in fakes.hermes.seen(method="POST") if r.path.endswith("/v1/runs")]
+    keys = [r.header("Idempotency-Key") for r in attempts]
+    assert len(keys) >= 1 + int(lost_reply) and keys[0] and len(set(keys)) == 1, keys
     [said] = tw.boite(bridge)
     assert said["text"].startswith("Le site du Dr Martin a changé") and said["session_id"]
     assert cards(bridge, "bip-fix-", "vie") == [] and len(fakes.hermes.started) == 1

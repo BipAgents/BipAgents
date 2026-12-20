@@ -683,7 +683,7 @@ pub fn trips(config: &Config, today: NaiveDate) -> Vec<TripFound> {
         if page.kind() != "trip" || crate::notebook::trip::cancelled(&page) {
             continue;
         }
-        let (Some(start), end) = crate::notebook::trip::shown_dates(&page) else { continue };
+        let (Some(start), end) = crate::notebook::trip::shown_dates(&page, today) else { continue };
         let ahead = (start - today).num_days();
         if !(1..=LOOK_DAYS).contains(&ahead) {
             continue;
