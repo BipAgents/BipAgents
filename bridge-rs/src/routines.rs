@@ -69,6 +69,7 @@ pub const TOOL_NAME: &str = "routine_schedule";
 pub use crate::background_turn::SILENT;
 /// How often the clock looks, and how long one run may take.
 const TICK_SECONDS: u64 = 20;
+const MODEL_UNAVAILABLE: &str = "model unavailable";
 const TURN_MAX_SECONDS: f64 = 1800.0;
 /// Outside the pilot, a run missed by more than this is skipped.
 const LATE_MAX_SECONDS: f64 = 2.0 * 3600.0;
@@ -210,6 +211,9 @@ pub struct Book {
     // Not in routines: neither the clock nor manual run/resume can start a staged job.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     transfers: Vec<HermesTransfer>,
+    // One notice per model across concurrent routines and restarts. The value identifies the notifying run.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    model_outages: std::collections::BTreeMap<String, String>,
     // Private launch receipts stay out of routine cards, exports and prompts.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub(crate) attempts: std::collections::BTreeMap<String, lab_delivery::RoutineAttempt>,
@@ -1984,7 +1988,7 @@ pub async fn scheduler(state: AppState) {
                     x.frame.retry_at = None;
                     Ok(())
                 });
-                if matches!(saved, Ok(Some(_))) && missed_retry && !r.muted {
+                if matches!(saved, Ok(Some(_))) && missed_retry && !r.muted && r.last_status != MODEL_UNAVAILABLE {
                     let (state, r) = (state.clone(), r.clone());
                     tokio::spawn(async move { tell_missed_retry(&state, &r).await });
                 }
@@ -2045,7 +2049,8 @@ pub async fn fire(state: &AppState, id: &str) {
 
 /// One run of routine `id`: its turn in a new hidden conversation, its report in the Boîte of the conversation it was
 /// made in (else the main one). A run that fails is counted (task_frame.rs): a scheduled one's first failure tried
-/// again in silence 15 minutes later, then today's notice, and after 3 in a row the card « Réparer / Arrêter ».
+/// again in silence 15 minutes later, then today's notice, and after 3 in a row a pause.
+/// An unavailable model can defer a run without changing this count.
 pub async fn fire_via(state: &AppState, id: &str, via: Via) {
     start_run(state, id, via, None).await;
 }
@@ -2177,9 +2182,12 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
     let mut native_run = None;
     // a run that ended without its report (task_frame.rs counts it): why, its run, its conversation
     let mut failure: Option<(Ended, String, String)> = None;
-    // its agent's AI didn't answer (task_frame.rs `ai_silent`)
-    let mut ai = false;
-    // a run paused for lack of AI credit is neither a failure nor a success
+    let mut recovered_model = None;
+    let mut retry_outage = false;
+    // A move outside the pilot or a compatibility dispatch in the pilot
+    // cannot prove that replaying an occurrence is safe.
+    let scheduled_retry = via == Via::Schedule && (pilot || moved.is_none()) && (clock.is_none() || protocol.is_some());
+    // Credit, model outages and controlled stops are neither failures nor successes.
     let mut counted = true;
     let not_started = || format!("{}", now as i64);
     // Two routines can be the first users of the same freshly created
@@ -2268,6 +2276,14 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
                     return;
                 }
                 native_run = Some((ran.run_id.clone(), generation));
+            }
+            // Compatibility workers do not expose their upstream destination.
+            let model = |run: &str| pipeline.hermes.rust_runtime().and_then(|rt| rt.routine_model(run))
+                .unwrap_or_else(|| format!("agent:{}", agent.name));
+            if let Ok(ran) = &result {
+                if ran.status == "completed" || ran.answered() {
+                    recovered_model = Some(model(&ran.run_id));
+                }
             }
             let loop_notice = result.as_ref().ok().and_then(|ran| pipeline.loop_notice(&agent, ran, &r.name));
             match (protocol, result, loop_notice) {
@@ -2363,10 +2379,19 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
                     } else {
                         Ended::Failed
                     };
-                    // its agent's AI didn't answer (Alex 24/11): its agent's one card, not one per routine
-                    ai = why == Ended::Failed && crate::task_frame::ai_silent(&ran.error);
-                    failure = Some((why, ran.run_id.clone(), ran.session.clone()));
-                    format!("ended {}", ran.status)
+                    if why == Ended::Failed && ran.status == "failed" && crate::task_frame::ai_silent(&ran.error) {
+                        counted = false;
+                        retry_outage = scheduled_retry && (!pipeline.hermes.is_rust_agent(&agent)
+                            || pipeline.hermes.rust_runtime().is_some_and(|rt| rt.routine_failed_before_tools(&ran.run_id)));
+                        if !r.muted {
+                            let key = model(&ran.run_id);
+                            tell_model_outage(state, &pipeline, &agent, &r, &ran, protocol, &key).await;
+                        }
+                        MODEL_UNAVAILABLE.into()
+                    } else {
+                        failure = Some((why, ran.run_id, ran.session));
+                        format!("ended {}", ran.status)
+                    }
                 }
                 (None, Ok(ran), _) if is_silent(&ran.text) => "silent".into(),
                 // muted: the report stays in the run's own conversation, nothing in the person's, no push
@@ -2379,28 +2404,13 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
         !run.starts_with(crate::agent_runtime::ROUTINE_RUN)
             || pipeline.hermes.rust_runtime().is_some_and(|rt| rt.routine_failed_before_tools(run))
     });
-    // Outside the pilot, move failures have always been reported immediately.
-    // Rechecking their deadline must not introduce a new silent retry.
-    // A compatibility dispatch cannot prove absence of tool effects.
-    let can_retry = via == Via::Schedule && (pilot || moved.is_none()) && retry_safe
-        && (clock.is_none() || protocol.is_some());
+    let can_retry = scheduled_retry && retry_safe;
     match failure {
-        // (counted from its end, not its start: a run cut after 30 min is tried again 15 min later, review C3 a)
-        Some((why, run, session)) => match failed_as(&config, id, why, ai, py::time_time(), can_retry) {
+        // Count from the end of the run so even a long run waits 15 minutes.
+        Some((why, run, session)) => match failed(&config, id, why, py::time_time(), can_retry) {
             None => return,
             // tried again in silence in 15 minutes (task_frame.rs)
             Some(crate::task_frame::After::Retry(_)) => status.push_str(", retry"),
-            Some(crate::task_frame::After::AiAlert(id)) => {
-                status.push_str(", paused");
-                let lang = crate::task_frame::lang_of_agent(&config, &agent.name);
-                let line = crate::task_frame::ai_title(lang, &flat(&shown_agent(&config, &agent.name), NAME_MAX));
-                let run_id = format!("{}{}", crate::task_frame::RUN_PREFIX, id);
-                crate::task_frame::raise(state, &agent, &run_id, &line, true).await;
-            }
-            Some(crate::task_frame::After::JoinedAi) => {
-                status.push_str(", paused");
-                crate::threads::threads_of(state).touch(&agent.name, None, "card").await;
-            }
             Some(crate::task_frame::After::Pause) => {
                 status.push_str(", paused");
                 tell_paused(state, &agent, &r).await;
@@ -2440,6 +2450,16 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
             }
             book.attempts.remove(id);
         }
+        if retry_outage && x.enabled && x.last_session == ran_in && x.prompt == r.prompt {
+            // At most one extra try for this occurrence. The next regular deadline always wins.
+            let retry = py::time_time() + crate::task_frame::RETRY_SECONDS;
+            if x.next_run.is_none_or(|t| retry < t) {
+                x.frame.retry_at = Some(retry);
+            }
+        }
+        if let Some(key) = recovered_model {
+            book.model_outages.remove(&key);
+        }
         x.last_status = status.clone();
         if !ran_in.is_empty() {
             x.last_session = ran_in;
@@ -2458,59 +2478,62 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
 /// follows: a silent retry, today's notice, or (3 in a row) paused with a quiet line. None: no such
 /// routine.
 pub fn failed(config: &Config, id: &str, why: Ended, now: f64, scheduled: bool) -> Option<crate::task_frame::After> {
-    failed_as(config, id, why, false, now, scheduled)
-}
-
-/// Record the cause for the routine page, including a silent AI.
-pub fn failed_as(
-    config: &Config,
-    id: &str,
-    why: Ended,
-    ai: bool,
-    now: f64,
-    scheduled: bool,
-) -> Option<crate::task_frame::After> {
-    use crate::task_frame::{After, Fix, AI};
     let (step, replaced) = change(config, |book| {
-        let index = book.routines.iter().position(|r| r.id == id)?;
-        let r = &mut book.routines[index];
+        let r = book.routines.iter_mut().find(|r| r.id == id)?;
         let step = crate::task_frame::after_failure(&mut r.frame, now, scheduled, r.next_run);
-        let ai = ai && r.by.is_none();
-        r.frame.reason = if ai { AI } else { reason_of(why) }.into();
-        if step != After::Pause {
-            return Some((step, None));
-        }
-        let replaced = pause_failed(r);
-        if !ai {
-            return Some((step, replaced));
-        }
-        // Look up and attach the card in the same registry edit, even if two runs finish together.
-        let agent = r.agent.clone();
-        let shared = book.routines.iter()
-            .filter(|other| other.agent == agent && other.by.is_none())
-            .find_map(|other| other.frame.fix.as_ref().filter(|fix| fix.variant == AI))
-            .cloned();
-        let frame = &mut book.routines[index].frame;
-        if let Some(fix) = shared {
-            frame.fix = Some(fix);
-            return Some((After::JoinedAi, replaced));
-        }
-        let id = py::token_hex(6);
-        frame.fix = Some(Fix {
-            id: id.clone(),
-            at: now,
-            variant: AI.into(),
-            since: frame.failing_since,
-            failures: frame.failures,
-            reason: AI.into(),
-            ..Fix::default()
-        });
-        Some((After::AiAlert(id), replaced))
+        r.frame.reason = reason_of(why).into();
+        let replaced = if step == crate::task_frame::After::Pause { pause_failed(r) } else { None };
+        Some((step, replaced))
     }).ok()??;
     if let Some(old) = replaced {
         crate::task_frame::withdraw(config, &old);
     }
     Some(step)
+}
+
+async fn tell_model_outage(
+    state: &AppState, pipeline: &Pipeline, agent: &AgentConfig, r: &Routine,
+    ran: &crate::background_turn::Ran, generation: Option<i64>, key: &str,
+) {
+    if let Some(generation) = generation {
+        if lab_delivery::check_routine(pipeline, agent, r, &ran.session, generation).await.is_err() {
+            return;
+        }
+    }
+    let config = state.config();
+    // Claim the line before delivery so simultaneous failures and restarts share it.
+    let claimed = try_change(&config, |book| {
+        if book.model_outages.contains_key(key) || !book.routines.iter().any(|x| {
+            x.id == r.id && x.agent == r.agent && x.last_session == ran.session && x.origin == r.origin
+                && x.prompt == r.prompt && x.enabled && !x.muted && !x.awaits_start
+        }) {
+            return false;
+        }
+        book.model_outages.insert(key.to_owned(), ran.run_id.clone());
+        true
+    });
+    if !matches!(claimed, Ok(true)) {
+        return;
+    }
+    let lang = crate::handback::language_of(&config, agent);
+    if !tell_ended(state, pipeline, agent, r, &ran.run_id, &ran.session, model_line(&lang)).await {
+        // A refused delivery must not suppress the next routine's notice.
+        let _ = try_change(&config, |book| {
+            if book.model_outages.get(key) == Some(&ran.run_id) {
+                book.model_outages.remove(key);
+            }
+        });
+    }
+}
+
+fn model_line(lang: &str) -> &'static str {
+    match lang {
+        "fr" => "Ton modèle ne répond pas. Je réessaierai.",
+        "de" => "Dein Modell antwortet nicht. Ich versuche es später noch einmal.",
+        "es" => "Tu modelo no responde. Volveré a intentarlo.",
+        "nl" => "Je model reageert niet. Ik probeer het later opnieuw.",
+        _ => "Your model isn’t responding. I’ll try again later.",
+    }
 }
 
 fn pause_failed(r: &mut Routine) -> Option<String> {

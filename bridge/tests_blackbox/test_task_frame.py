@@ -273,7 +273,7 @@ def test_the_persons_run_now_is_told_at_once_never_retried_in_silence(bridges, f
     bridge = started(with_device(bridges))
     hermes = fakes.hermes
     hermes.add_session("api_main", [{"role": "user", "content": "Bonjour"}], title="Bot Chat")
-    hermes.run_info["r1"] = {"status": "failed", "error": "model unreachable"}
+    hermes.run_info["r1"] = {"status": "failed", "error": "invalid tool: connection refused"}
     job = bridge.post("/v1/agents/wellness/routines", headers=AUTH,
                       json={"name": "Archive", "schedule": "every 2h", "prompt": "Range."}).json()["job"]
     assert bridge.post(f"/v1/routines/{job['id']}/run", headers=AUTH).status_code == 200

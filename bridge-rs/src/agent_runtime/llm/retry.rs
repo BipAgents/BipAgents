@@ -76,6 +76,41 @@ pub(crate) fn model_unavailable(error: &str) -> bool {
     })
 }
 
+// A routine must distinguish an unreachable model from a rejected request.
+// Inspect transport diagnostics, never a tool's output or numbers quoted in a refusal.
+pub(crate) fn routine_model_unavailable(error: &str) -> bool {
+    let error = error.trim_start();
+    let unavailable = |status| matches!(status, 408 | 502 | 503 | 504 | 529);
+    for prefix in ["model HTTP ", "anthropic HTTP ", "openai responses HTTP ", "Error code: "] {
+        if let Some(response) = error.strip_prefix(prefix) {
+            let code = response.split([':', ' ']).next().and_then(|s| s.parse::<u16>().ok());
+            return code.is_some_and(unavailable) && permanent_reason(response).is_none();
+        }
+    }
+    if let Some(body) = error.strip_prefix("model stream unavailable: ") {
+        // The adapter also retries rate limits. Keep those distinct from a down server.
+        let code = serde_json::from_str::<Value>(body).ok().and_then(|e| stream_status(&e));
+        return code.is_none_or(unavailable) && permanent_reason(body).is_none();
+    }
+    // reqwest hides the underlying connection error. Hermes also reports
+    // some transport failures as a bare exception or a short diagnostic.
+    static TRANSPORT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)^(?:(?:model|anthropic|openai responses) request failed: ",
+            r"(?:error sending request|dns error|tls handshake failed|connection (?:refused|reset|aborted)|",
+            r"(?:operation |request |connection )?timed out|timeout)|",
+            r"(?:model stream read failed|anthropic stream read error|responses stream read error|",
+            r"(?:model|anthropic|openai responses) response read failed): ",
+            r"(?:error decoding response body|operation timed out)|",
+            r"(?:openai\.)?api(?:connection|timeout)error|(?:httpx\.)?(?:connecterror|connecttimeout|readtimeout)|",
+            r"model (?:unreachable|timed out|server (?:is )?(?:stopped|down))|request timed out|",
+            r"connection (?:refused|reset|aborted|timed out)|server disconnected)\b",
+        ))
+        .expect("valid transport pattern")
+    });
+    TRANSPORT.is_match(error)
+}
+
 fn filtered(body: &str) -> bool {
     // Don't infer a content filter from generic mentions of safety or a refused request.
     let lower = body.to_ascii_lowercase();
@@ -229,6 +264,13 @@ async fn interrupted(handle: Option<&StreamInterruptHandle>, phase: Phase) -> Ll
     }
 }
 
+fn stream_status(error: &Value) -> Option<u16> {
+    ["code", "status", "status_code"].iter().find_map(|k| {
+        let v = &error[k];
+        v.as_u64().and_then(|n| u16::try_from(n).ok()).or_else(|| v.as_str()?.parse().ok())
+    })
+}
+
 // A provider error inside a successful SSE response is not an empty reply.
 // A preceding role, heartbeat or split HTTP chunk does not commit any output.
 pub(super) fn check_stream_error(frame: &Value, before_output: bool) -> Result<(), Failure> {
@@ -238,10 +280,7 @@ pub(super) fn check_stream_error(frame: &Value, before_output: bool) -> Result<(
         return Ok(());
     };
     let body = error.to_string();
-    let code = ["code", "status", "status_code"].iter().find_map(|k| {
-        let v = &error[k];
-        v.as_u64().and_then(|n| u16::try_from(n).ok()).or_else(|| v.as_str()?.parse().ok())
-    });
+    let code = stream_status(error);
     let temporary = code.map_or_else(
         || {
             let lower = body.to_ascii_lowercase();
