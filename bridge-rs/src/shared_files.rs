@@ -1076,7 +1076,7 @@ fn prepare_relayed_files(id: &str, payload: &mut Value) {
             if name.len() > 255
                 || name.trim().is_empty()
                 || name == "."
-                || name.contains("..")
+                || name == ".."
                 || name.contains(['/', '\\'])
                 || name.chars().any(crate::files::is_control_like)
             {
@@ -1262,7 +1262,7 @@ mod tests {
             json!({"id": "0123456789ag", "name": "ok"}),
         ];
         let too_long = "é".repeat(128);
-        for bad in ["", " ", ".", "..", "../x", "/x", "a/b", "a\\b", "a..b", "a\0b", "a\nb", "a\u{85}b", &too_long] {
+        for bad in ["", " ", ".", "..", "../x", "/x", "a/b", "a\\b", "a\0b", "a\nb", "a\u{85}b", &too_long] {
             files.push(json!({"id": key, "name": bad}));
             files.push(json!({"id": bad, "name": "ok"}));
         }
@@ -1277,6 +1277,15 @@ mod tests {
                 {"id": "abcdef012345", "name": limit, "url": "/v1/shared-agents/home/files/abcdef012345"}
             ])
         );
+    }
+
+    #[test]
+    fn relayed_files_keep_consecutive_dots_in_names() {
+        for name in ["a..b", "a..b.pdf", "Liste_de_courses....pdf", "...txt"] {
+            let mut payload = json!({"files": [{"id": "0123456789ab", "name": name}]});
+            prepare_relayed_files("home", &mut payload);
+            assert_eq!(payload["files"][0]["name"], name);
+        }
     }
 
     #[test]
