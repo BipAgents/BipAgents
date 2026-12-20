@@ -114,9 +114,9 @@ pub struct LoadedProfile {
     /// 1.3 cohabitation mode (`[hermes] coexist_hermes = true`): external MCP/plugins stay strictly Hermes-side,
     /// shared memory/skills/Hermes history count as untrusted (« lu dehors »), and `config.yaml` is never modified.
     pub coexist_hermes: bool,
-    /// Compaction threshold in characters (honors `compression.threshold_tokens` in `config.yaml`, default 135_000).
-    pub compression_threshold_chars: usize,
-    /// Recent user turns preserved verbatim on compaction (honors `compression.protect_last_n`, default 4).
+    /// Compaction threshold in UTF-8 bytes (honors `compression.threshold_tokens` in `config.yaml`, default 153_000).
+    pub compression_threshold_bytes: usize,
+    /// Recent turns whose dialogue is preserved on compaction (honors `compression.protect_last_n`, default 4).
     pub compression_protect_last_n: usize,
 }
 
@@ -716,7 +716,10 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
                 .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
         })
         .unwrap_or(45_000);
-    let compression_threshold_chars = (threshold_tokens as usize).saturating_mul(3).max(1_000);
+    // GLM on mixed French and tool histories averages about 3.4 UTF-8 bytes per token.
+    let compression_threshold_bytes = usize::try_from(u128::from(threshold_tokens) * 34 / 10)
+        .unwrap_or(usize::MAX)
+        .max(1_000);
     let compression_protect_last_n = cfg
         .get("compression")
         .and_then(|c| c.get("protect_last_n"))
@@ -934,7 +937,7 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
         isolated: agent.isolated || config.hermes.isolated,
         is_family_or_project,
         coexist_hermes,
-        compression_threshold_chars,
+        compression_threshold_bytes,
         compression_protect_last_n,
     }
 }

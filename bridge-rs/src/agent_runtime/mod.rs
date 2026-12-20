@@ -1794,7 +1794,7 @@ impl RustAgentRuntime {
             &db,
             &session_id,
             history,
-            profile.compression_threshold_chars.saturating_sub(reasoning_chars),
+            profile.compression_threshold_bytes.saturating_sub(reasoning_chars),
             profile.compression_protect_last_n,
         );
         if rescue {

@@ -3540,7 +3540,7 @@ async fn rust_compaction_triggers_via_config_preserves_tool_pairs_and_continues(
     let s1 = run_turn(rt.clone(), agent.clone(), "Vérifie ma liste de tâches.".into()).await;
     assert_eq!(s1.get("status"), Some(&json!("completed")));
 
-    // Turns 2..8: filler messages pushing total history past 1,200 chars (`400 * 3`).
+    // Turns 2..8: filler messages pushing total history past 1,360 bytes (`400 * 3.4`).
     let filler = "jardin maison montagne rivière soleil nuage chemin forêt ".repeat(12);
     let mut peak_count = 0i64;
     let mut saw_compaction = false;
@@ -6047,13 +6047,13 @@ fn compression_defaults_and_explicit_large_profile_threshold() {
     let tmp = tempfile::tempdir().unwrap();
     let (cfg, agent) = make_test_place(&tmp, "http://localhost/v1", "test-model");
     let profile = load_profile(&cfg, &agent);
-    assert_eq!(profile.compression_threshold_chars, 135_000);
+    assert_eq!(profile.compression_threshold_bytes, 153_000);
     assert_eq!(profile.compression_protect_last_n, 4);
     let path = profile.profile_dir.join("config.yaml");
     let yaml = std::fs::read_to_string(&path).unwrap();
     std::fs::write(path, format!("{yaml}\ncompression:\n  threshold_tokens: '90000'\n  protect_last_n: 7\n")).unwrap();
     let profile = load_profile(&cfg, &agent);
-    assert_eq!(profile.compression_threshold_chars, 270_000);
+    assert_eq!(profile.compression_threshold_bytes, 306_000);
     assert_eq!(profile.compression_protect_last_n, 7);
 }
 
