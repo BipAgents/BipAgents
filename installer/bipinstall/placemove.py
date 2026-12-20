@@ -280,13 +280,25 @@ def relay(step, expected, move_id, snapshot=None):
             return {"received": True}
         if step != "restore" or not re.fullmatch(r"[0-9a-f]{64}", snapshot or "") or path.is_symlink():
             raise ValueError("invalid protected restore")
+        receipt = path.with_suffix(".done")
+        identity = {"move": move_id, "backup": expected, "snapshot": snapshot}
+        if receipt.is_symlink():
+            raise ValueError("invalid restore receipt")
+        if receipt.exists():
+            if backup.read_json(receipt) != identity:
+                raise ValueError("different restore already completed")
+            if path.exists():  # interrupted after commit, before final cleanup
+                backup.finish_restore(base, hermes.Runner())
+                path.unlink()
+            return {"restored": True}
         if backup.claimed(base):
             raise ValueError("destination already in use")
         key = path.read_text()
         if not re.fullmatch(r"[a-zA-Z0-9_-]{43}", key):
             raise ValueError("invalid relay")
         backup.write_private(base / backup.MARKER, {"move": move_id})
-        backup.restore(key, hermes.Runner(), address=cloud.public_address(), pinned=snapshot)
+        backup.restore(key, hermes.Runner(), address=cloud.public_address(), pinned=snapshot,
+                       on_restored=lambda: backup.write_private(receipt, identity))
         path.unlink(missing_ok=True)
         return {"restored": True}
 
@@ -335,7 +347,7 @@ def final_backup(expected: str) -> Dict:
             if errors:
                 raise ValueError("backup failed and services need attention") from None
             raise
-    return {"backed_up": True, "snapshot": saved["snapshot"]}
+    return {"backed_up": True, "snapshot": saved["snapshot"], "bytes": saved.get("backed_bytes")}
 
 
 def main(argv: List[str]) -> int:

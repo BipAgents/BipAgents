@@ -3817,9 +3817,22 @@ def move(body, moves=MOVES, lib=LIB, run=subprocess.run, tools=move_tools):
     move_id = body["move"]["id"]
     script = os.path.join(lib, "place-move.py")
     if body["action"] == "move_restore":
-        # A failed restore remains pending. Retry on the next beat, even after reboot.
-        return run(["/usr/bin/python3", script, "restore", move_id, str(body["seat"]),
-                    body["move"]["backup"], body["move"]["snapshot"]]).returncode == 0
+        # Only acknowledge the exact handoff. The unit name serializes starts
+        # even across a seat-agent restart. A reboot leaves the retry state intact.
+        state = read_json(os.path.join(moves, move_id, "state.json"))
+        expected, snapshot = body["move"]["backup"], body["move"]["snapshot"]
+        if (state.get("role") != "in" or state.get("seat") != int(body["seat"])
+                or state.get("backup") != expected or state.get("snapshot", snapshot) != snapshot):
+            return False
+        if state.get("phase") == "done":
+            return state.get("snapshot") == snapshot
+        if state.get("phase") not in ("received", "restoring", "failed") or time.time() < state.get("retry_at", 0):
+            return False
+        unit = "bipagents-restore-%s" % move_id
+        if state["phase"] != "restoring" or run(["systemctl", "is-active", "--quiet", unit]).returncode:
+            run(["systemd-run", "--unit", unit, "--collect", "--property=Nice=5",
+                 "/usr/bin/python3", script, "restore", move_id, str(body["seat"]), expected, snapshot])
+        return False
     if body["action"] == "move_cancel":
         run(["/usr/bin/python3", script, "cancel", move_id])
         return
@@ -4583,7 +4596,15 @@ def _other_order(body, order):
             log("reopening place %s stopped: %s" % (body["seat"], exc))
     else:
         if body["setup"].get("keys") and not os.path.exists(HARDENED):
-            harden_server()
+            # A failed or interrupted hardening needs operator attention. Keep
+            # the reset pending so it can proceed once the host is hardened.
+            try:
+                if str(order["id"]) not in tried_orders():
+                    note_tried(order["id"])
+                    if not harden_server():
+                        log("reset %s waiting for server hardening" % order["id"])
+            except (OSError, subprocess.SubprocessError) as exc:
+                log("reset %s waiting for server hardening: %s" % (order["id"], exc))
             return False  # first report the hardening, then let the new place ask for its grant
         reset(int(body["seat"]), body["setup"])
     return True

@@ -1151,6 +1151,35 @@ def test_the_hardening_script_empties_the_old_swap_and_hides_no_failure():
     assert '> "$DONE"' in text
 
 
+def test_reset_hardens_once_and_only_installs_after_hardening(tmp_path, monkeypatch):
+    agent = _seat_agent()
+    calls = []
+    done = tmp_path / "hardened"
+    monkeypatch.setattr(agent, "HARDENED", str(done))
+    monkeypatch.setattr(agent, "VAULT_TRIED", str(tmp_path / "tried"))
+    monkeypatch.setattr(agent, "harden_server", lambda: calls.append("harden") or False)
+    monkeypatch.setattr(agent, "reset", lambda *args: calls.append("reset"))
+    body = {"action": "reset", "seat": 3, "setup": {"keys": {"enabled": True}}}
+    for _ in range(2):
+        assert not agent._other_order(body, {"id": 27})
+    assert calls == ["harden"]
+    done.touch()
+    assert agent._other_order(body, {"id": 27})
+    assert calls == ["harden", "reset"]
+
+
+def test_swap_guard_requires_more_than_used_swap_and_512_mib(tmp_path):
+    import subprocess
+    script = (ROOT / "installer/cloud/space-hardening.sh").read_text()
+    guard = script[script.index("check_swap_room()"):script.index("if grep -q '^/swapfile ")]
+    meminfo = tmp_path / "meminfo"
+    for available, ok in [(0, False), (2097152, False), (2097153, True)]:
+        meminfo.write_text(f"MemAvailable: {available} kB\nSwapTotal: 2097152 kB\nSwapFree: 524288 kB\n")
+        command = guard.replace("/proc/meminfo", '"$1"') + 'check_swap_room "$1"'
+        result = subprocess.run(["bash", "-c", command, "test", str(meminfo)])
+        assert (result.returncode == 0) == ok
+
+
 def test_the_beat_says_whether_the_server_is_hardened(tmp_path):
     agent = _seat_agent()
     meminfo = tmp_path / "meminfo"

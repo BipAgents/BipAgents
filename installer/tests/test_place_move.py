@@ -257,10 +257,39 @@ def test_protected_listener_is_never_an_rsync_destination(tmp_path, monkeypatch)
         return {"restored": len(calls) == 2}
 
     monkeypatch.setattr(pm, "as_user", restore)
-    for result in (1, 0, 0):
+    now = 1000
+    monkeypatch.setattr(pm.time, "time", lambda: now)
+    for result in (1, 1, 0, 0):
         assert pm.restore_backup(mid, 2, "b" * 64, "a" * 64, root) == result
+        now += 150
     assert len(calls) == 2
     assert pm.states(root)[0]["phase"] == "done"
+
+
+def test_restore_runs_in_a_separate_unit_and_backs_off_across_beats(tmp_path, monkeypatch):
+    agent = _load("seat_agent_retry", "seat-agent.py")
+    mid, digest, snapshot = "backup-m-0123456", "b" * 64, "a" * 64
+    order = {"action": "move_restore", "seat": 2, "move": {"id": mid, "backup": digest, "snapshot": snapshot}}
+    root = str(tmp_path)
+    pm.save(mid, root, role="in", seat=2, phase="received", backup=digest)
+    monkeypatch.setattr(pm, "place", lambda seat: seat)
+    monkeypatch.setattr(pm, "as_user", lambda *args, **kw: {"restored": False})
+    now = 1000
+    monkeypatch.setattr(pm.time, "time", lambda: now)
+    starts = []
+    for delay in (300, 600, 1200, 2400, 3600, 3600):
+        assert not agent.move(order, moves=root, run=starts.append)
+        assert starts.pop()[:4] == ["systemd-run", "--unit", "bipagents-restore-" + mid, "--collect"]
+        assert pm.restore_backup(mid, 2, digest, snapshot, root) == 1
+        now += delay - 1
+        assert not agent.move(order, moves=root, run=starts.append)
+        assert not starts
+        now += 1
+    pm.save(mid, root, phase="done")
+    assert agent.move(order, moves=root, run=starts.append)
+    order["move"]["snapshot"] = "c" * 64
+    assert not agent.move(order, moves=root, run=starts.append)
+    assert not starts
 
 
 # -- the place's own steps ------------------------------------------------------------------------------------------------

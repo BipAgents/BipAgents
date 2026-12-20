@@ -285,7 +285,42 @@ def test_relay_requires_open_storage_and_pins_the_snapshot(tmp_path, monkeypatch
         placemove.relay("restore", "e" * 64, mid, "a" * 64)
     calls = []
     monkeypatch.setattr(cloud, "public_address", lambda: None)
-    monkeypatch.setattr(backup, "restore", lambda key, runner, **kwargs: calls.append((key, kwargs["pinned"])))
+    from bipinstall import family, migrations, update
+    monkeypatch.setattr(backup, "fetch", lambda home, key, *, pinned: calls.append((key, pinned)))
+    monkeypatch.setattr(backup, "put_back", lambda *args: {})
+    monkeypatch.setattr(migrations, "run", lambda runner: [])
+    monkeypatch.setattr(update, "gateway_units", lambda: [])
+    monkeypatch.setattr(family, "bridge_restart", lambda home: ["true"])
     assert placemove.relay("restore", digest, mid, "a" * 64) == {"restored": True}
+    assert backup.claimed(base)
+    # Lost the worker after the bridge restarted but before it reported done.
+    assert placemove.relay("restore", digest, mid, "a" * 64) == {"restored": True}
+    with pytest.raises(ValueError, match="different restore"):
+        placemove.relay("restore", digest, mid, "b" * 64)
+    with pytest.raises(ValueError, match="already in use"):
+        placemove.relay("restore", digest, mid + "1", "a" * 64)
     assert calls == [("k" * 43, "a" * 64)]
     assert not staged.exists()
+
+
+def test_pinned_restore_reuses_partial_files_only_for_the_same_snapshot(tmp_path, monkeypatch):
+    import subprocess
+    base = tmp_path / "target"
+    monkeypatch.setenv("HOME", str(base))
+    layout(base, None)
+    backup.configure("local-repository", "test", base)
+    part = base / backup.RESTORE_TMP / "part"
+    reused = []
+
+    def interrupted(args, env, **kwargs):
+        if args[0] != "restore":
+            return subprocess.CompletedProcess(args, 0)
+        reused.append(part.exists())
+        part.write_text("already downloaded")
+        return subprocess.CompletedProcess(args, 1, stderr="interrupted")
+
+    monkeypatch.setattr(backup, "restic", interrupted)
+    for snapshot in ("a", "a", "b"):
+        with pytest.raises(backup.BackupError, match="interrupted"):
+            backup.fetch(base, "test", pinned=snapshot * 64)
+    assert reused == [False, True, False]

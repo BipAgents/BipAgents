@@ -1239,13 +1239,18 @@ def restore_backup(move_id, seat, expected, snapshot, root=MOVES):
         return 0
     if state.get("phase") not in ("received", "restoring", "failed"):
         return 1
-    save(move_id, root, phase="restoring", snapshot=snapshot)
+    if time.time() < state.get("retry_at", 0):
+        return 1
+    # Reserve the delay before starting, including when the worker is killed.
+    delay = min(3600, max(300, state.get("retry_delay", 0) * 2))
+    save(move_id, root, phase="restoring", snapshot=snapshot, retry_delay=delay,
+         retry_at=int(time.time()) + delay, error=None)
     try:
         result = as_user(place(int(seat)), ["move-in", "restore", expected, move_id, snapshot], timeout=None)
         if result.get("restored") is not True:
             raise MoveError("not restored")
     except Exception:
-        save(move_id, root, phase="failed", error="protected restore failed")
+        save(move_id, root, phase="failed", error="protected restore failed", retry_at=int(time.time()) + delay)
         return 1
     save(move_id, root, phase="done", error=None)
     return 0
@@ -1286,7 +1291,7 @@ def relay_then_backup(move_id, seat, move, root):
     except Exception:
         save(move_id, root, phase="failed", error="final backup failed")
         return 1
-    save(move_id, root, phase="backed_up", snapshot=result["snapshot"])
+    save(move_id, root, phase="backed_up", snapshot=result["snapshot"], copied_bytes=result.get("bytes"))
     nudge()
     try:
         time.sleep(5)
@@ -1598,7 +1603,9 @@ def main(argv):
         if what == "in" and rest:
             return listen(rest[0])
         if what == "restore" and len(rest) == 4:
-            return restore_backup(*rest)
+            result = restore_backup(*rest)
+            nudge()
+            return result
         if what == "backup" and rest:
             return final_backup(rest[0])
         if what == "out" and rest:

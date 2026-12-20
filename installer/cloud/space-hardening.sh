@@ -21,6 +21,17 @@ if [ -f "$DONE" ]; then
     exit 0
 fi
 
+check_swap_room() {
+    awk '/^MemAvailable:/ {a=$2} /^SwapTotal:/ {t=$2} /^SwapFree:/ {f=$2}
+        END {exit !(a!="" && t!="" && f!="" && a > t-f+524288)}' /proc/meminfo || {
+        echo "Not enough memory to disable swap safely" >&2
+        exit 1
+    }
+}
+if grep -q '^/swapfile ' /etc/fstab && grep -q '^/swapfile ' /proc/swaps; then
+    check_swap_room
+fi
+
 # Debian 13's systemd (257) ships the crypttab generator (systemd-cryptsetup@.service, for the swap below) in a package
 # of its own; Ubuntu 24.04's has it built in and no such package (lab 2026-11-19: "Unit ... not found" without it).
 # A server hardened long after its first boot (a vault order) may have a stale package index: fetched again, once,
@@ -44,6 +55,7 @@ grep -q '^user_allow_other' /etc/fuse.conf 2>/dev/null || echo 'user_allow_other
 # the backing of an encrypted device, keyed from /dev/urandom at each boot.
 if grep -q '^/swapfile ' /etc/fstab; then
     if grep -q '^/swapfile ' /proc/swaps; then
+        check_swap_room
         swapoff /swapfile
     fi
     size_mb=$(( $(stat -c %s /swapfile) / 1048576 ))
