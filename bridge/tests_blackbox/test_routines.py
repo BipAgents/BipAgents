@@ -689,8 +689,8 @@ def test_a_routine_that_fails_says_so_and_a_muted_one_stays_quiet(bridges, fakes
     hermes = fakes.hermes
     hermes.add_session("api_main", [{"role": "user", "content": "Bonjour"}], title="Bot Chat")
     # Hermes says each run failed (the runs are r1, r2: the order they are started)
-    hermes.run_info["r1"] = {"status": "failed", "error": "model unreachable"}
-    hermes.run_info["r2"] = {"status": "failed", "error": "model unreachable"}
+    hermes.run_info["r1"] = {"status": "failed", "error": "invalid tool: connection refused"}
+    hermes.run_info["r2"] = {"status": "failed", "error": "invalid tool: connection refused"}
     for n, (name, muted) in enumerate([("Courriels", False), ("Archive", True)], start=1):
         job = bridge.post("/v1/agents/wellness/routines", headers=AUTH,
                           json={"name": name, "schedule": "every 2h", "prompt": "Regarde.", "muted": muted}).json()["job"]

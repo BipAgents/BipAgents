@@ -144,6 +144,7 @@ struct RunState {
     last_page: Option<u64>,
     search: Option<sources::Search>,
     model_calls: u64,
+    routine_model: Option<String>,
     estimated: (usize, usize),
     usage: CallUsage,
     navigation_usage: Option<crate::task_cost::NavigationUsage>,
@@ -850,6 +851,7 @@ impl RustAgentRuntime {
                 last_page: None,
                 search: None,
                 model_calls: 0,
+                routine_model: None,
                 estimated: (0, 0),
                 usage: CallUsage::default(),
                 navigation_usage: None,
@@ -1198,6 +1200,12 @@ impl RustAgentRuntime {
         })
     }
 
+    pub(crate) fn routine_model(&self, run: &str) -> Option<String> {
+        let handle = self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(run).cloned()?;
+        let state = handle.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.routine_model.clone()
+    }
+
     // Keep the scheduled retry only if we can rule out a previous tool effect.
     pub(crate) fn routine_failed_before_tools(&self, run: &str) -> bool {
         let handle = self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(run).cloned();
@@ -1399,6 +1407,7 @@ impl RustAgentRuntime {
                 last_page: None,
                 search: None,
                 model_calls: 0,
+                routine_model: None,
                 estimated: (0, 0),
                 usage: CallUsage::default(),
                 navigation_usage: None,
@@ -2166,6 +2175,12 @@ impl RustAgentRuntime {
             let h_delta = handle.clone();
             let tracker_step = usage_tracker.clone();
             let endpoint = navigation_endpoint.as_ref().filter(|_| browsing).unwrap_or(&profile.model);
+            if automation == Some(Kind::Routine) {
+                // Use the actual destination of this call. Never copy a URL or credentials to the routine registry.
+                use sha2::{Digest, Sha256};
+                let key = format!("{}\0{}", endpoint.base_url.trim_end_matches('/'), endpoint.model);
+                handle.state.lock().unwrap_or_else(|e| e.into_inner()).routine_model = Some(hex::encode(Sha256::digest(key)));
+            }
             let flash = llm::is_deepseek_flash(&endpoint.model);
             let model_step = endpoint.model.clone();
 

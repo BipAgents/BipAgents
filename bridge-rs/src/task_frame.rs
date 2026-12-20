@@ -18,7 +18,7 @@
 //!
 //! A scheduled routine may retry a safe first failure after `RETRY_SECONDS`.
 //! Further failures are reported. At `FAILURES_MAX`, pause with a quiet line.
-//! When the agent's AI is unreachable, its paused routines share one agent card.
+//! An unreachable model leaves the counter alone. Its routines share one notice until it answers again.
 //! Existing routine repair cards from older bridges remain answerable.
 //! Watchers still ask before a repair and warn before stopping on timeout.
 //!
@@ -190,32 +190,9 @@ pub struct Fix {
     pub warned_at: f64,
 }
 
-/// A run that failed because its agent's AI doesn't answer (its model's server off, out of reach, overloaded: the
-/// Spark switched off at home), as reported by the native runtime or Hermes.
+/// Native provider failures and the corresponding Hermes transport diagnostics.
 pub fn ai_silent(error: &str) -> bool {
-    let error = error.trim_start();
-    // A provider can quote a timeout or a token count of 503 in a rejected request.
-    // Read the status before looking at any free text.
-    for prefix in ["model HTTP ", "anthropic HTTP ", "openai responses HTTP ", "Error code: "] {
-        if let Some(response) = error.strip_prefix(prefix) {
-            let status = response.split([':', ' ']).next();
-            // 529: Anthropic's « overloaded » (a person's own key), the same outage as a 503.
-            return matches!(status, Some("502" | "503" | "504" | "529"));
-        }
-    }
-    // reqwest usually hides the DNS, TLS, connect or timeout cause. Match its generic
-    // wording only in the native model transport, never in tool or JSON parser errors.
-    static SILENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(concat!(
-            r"(?i)^(model|anthropic|openai responses) request failed: (error sending request|dns error|tls handshake failed)\b|",
-            r"^(model stream read failed|anthropic stream read error|responses stream read error): error decoding response body\b|",
-            r"connection (error|refused|reset|aborted)|connecterror|apiconnectionerror|apitimeouterror|timed out|",
-            r"\btimeout\b|unreachable|name or service not known|no route to host|failed to connect|could ?n[o']t connect|",
-            r"server disconnected|service unavailable|bad gateway|gateway time-?out|\b50[234]\b|overloaded",
-        ))
-        .expect("valid regex")
-    });
-    SILENT.is_match(error)
+    crate::agent_runtime::llm::routine_model_unavailable(error)
 }
 
 /// « vers »: whole minutes, −10 to +10, stable for one id (the same digest as a plan's habits, plans.rs).
@@ -232,10 +209,6 @@ pub enum After {
     Tell,
     /// Paused after repeated failures.
     Pause,
-    /// First routine paused by this agent's AI outage. Pushed once.
-    AiAlert(String),
-    /// Another routine on the same pending card.
-    JoinedAi,
 }
 
 /// A run failed at `now` (`scheduled`: by its clock, not « Lancer maintenant » nor its retry; `next`: its next run):

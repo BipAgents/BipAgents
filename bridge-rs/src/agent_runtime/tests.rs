@@ -7655,7 +7655,7 @@ fn brake_call(name: &str, arguments: &str) -> Value {
 
 async fn brake_place(mut replies: Vec<Value>) -> (ReplyPlace, RoutineScript) {
     for (i, event) in replies.iter_mut().enumerate() {
-        if let Some(call) = event["choices"][0]["delta"]["tool_calls"].get_mut(0) {
+        if let Some(call) = event.pointer_mut("/choices/0/delta/tool_calls/0") {
             call["id"] = json!(format!("step_{i}"));
         }
     }
@@ -7757,6 +7757,59 @@ async fn native_brake_watch_delivers_the_change_once() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["session_id"], "api_uid");
     assert_eq!(rows[0]["text"], alert);
+    state.stop().await;
+}
+
+#[tokio::test]
+async fn routine_model_outage_defers_without_counting_then_recovers() {
+    use crate::{app::{AppState, Services}, routines::{self, Maker, Via}};
+    let down = json!({"error":{"code":503}});
+    let mut replies = vec![down.clone(); 6];
+    replies.push(json!({"choices":[{"delta":{"content":"Train confirmé."},"finish_reason":"stop"}]}));
+    replies.push(brake_call("web_extract", "{}"));
+    replies.extend(vec![down; 3]);
+    replies.push(json!({"error":{"code":400, "message":"invalid tool: timeout"}}));
+    let (place, script) = brake_place(replies).await;
+    let (_, store, _threads) = place.delivery().await;
+    let cfg = place.config.get();
+    let state = AppState(Arc::new(Services::new((*cfg).clone()).unwrap()));
+    let make = |name| {
+        let r = routines::create(&cfg, "bip", name, "every 2h", "Vérifie", Some("api_uid"), Maker::Person { muted: false }).unwrap();
+        routines::update(&cfg, &r.id, |x| {
+            x.next_run = Some(crate::py::time_time() - 3.0);
+            x.repeat = Some(3);
+            Ok(())
+        }).unwrap();
+        r.id
+    };
+    let a = make("Train");
+    let b = make("Métro");
+    routines::update(&cfg, &b, |x| { x.frame.failures = 2; Ok(()) }).unwrap();
+    tokio::join!(routines::fire_via(&state, &a, Via::Schedule), routines::fire_via(&state, &b, Via::Schedule));
+    for (id, count) in [(&a, 0), (&b, 2)] {
+        let r = routines::get(&cfg, id).unwrap();
+        assert_eq!(r.frame.failures, count, "{r:?}");
+        assert!(r.enabled && r.frame.fix.is_none() && r.frame.retry_at.unwrap() > r.last_run.unwrap() + 899.0);
+    }
+    let rows = store.run("SELECT text FROM outbox", vec![]).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["text"], "Ton modèle ne répond pas. Je réessaierai.");
+    let next = routines::get(&cfg, &a).unwrap().next_run;
+    routines::update(&cfg, &a, |x| { x.frame.retry_at = Some(crate::py::time_time() - 3.0); Ok(()) }).unwrap();
+    routines::fire_via(&state, &a, Via::Retry).await;
+    let r = routines::get(&cfg, &a).unwrap();
+    assert_eq!((r.last_status.as_str(), r.next_run, r.repeat, r.frame.retry_at), ("sent", next, Some(2), None));
+    // A second outage after a tool call is announced again, without replaying the tool.
+    routines::update(&cfg, &a, |x| { x.next_run = Some(crate::py::time_time() - 3.0); Ok(()) }).unwrap();
+    routines::fire_via(&state, &a, Via::Schedule).await;
+    let r = routines::get(&cfg, &a).unwrap();
+    assert_eq!((r.frame.failures, r.frame.retry_at), (0, None));
+    let rows = store.run("SELECT text FROM outbox", vec![]).await.unwrap();
+    assert_eq!(rows.iter().filter(|row| row["text"] == "Ton modèle ne répond pas. Je réessaierai.").count(), 2);
+    // A genuine refusal still counts.
+    routines::fire(&state, &a).await;
+    assert_eq!(routines::get(&cfg, &a).unwrap().frame.failures, 1);
+    assert_eq!(script.requests.lock().unwrap().len(), 12);
     state.stop().await;
 }
 

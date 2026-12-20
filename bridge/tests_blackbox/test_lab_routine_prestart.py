@@ -177,3 +177,46 @@ def test_cut_after_start(bridges, case):
     finally:
         release.set()
         fake.stop()
+
+
+def test_unavailable_model_retries_one_occurrence_after_restart(bridges):
+    """Several missed intervals, then a 503. Restore the model before the silent retry."""
+    available = threading.Event()
+    calls = []
+
+    def answer(body):
+        if body.get("stream") and "Bilan 749" in json.dumps(body["messages"]):
+            calls.append(available.is_set())
+            return quiet() if calls[-1] else {"http_status": 503}
+        return {"content": "Bonjour."}
+
+    fake = MockOpenAI(answer).start()
+    try:
+        b, before, current = prepare(bridges, fake, "interval")
+        b.start(write=False)
+        assert wait_until(lambda: current()[0]["last_status"] == "model unavailable" and not current()[1],
+                          timeout=55), b.log_tail()
+        deferred, _ = current()
+        assert deferred["enabled"] and not deferred["frame"].get("failures") and not deferred["frame"].get("fix")
+        assert deferred["repeat"] == 1 and deferred["next_run"] == before["next_run"] + 4 * 7200
+        assert abs(deferred["frame"]["retry_at"] - time.time() - 900) < 30
+        assert calls == [False] * 3
+
+        b.stop()
+        available.set()
+        path = b.state_dir / "routines.json"
+        book = json.loads(path.read_text())
+        row = next(r for r in book["routines"] if r["id"] == before["id"])
+        row["frame"]["retry_at"] = time.time() - 1
+        path.write_text(json.dumps(book))
+        b.start(write=False)
+        assert wait_until(lambda: current()[0]["last_status"] == "silent" and not current()[1],
+                          timeout=50), b.log_tail()
+        done, _ = current()
+        assert done["repeat"] == 1 and done["next_run"] == deferred["next_run"]
+        assert not done.get("frame", {}).get("retry_at")
+        assert calls == [False, False, False, True]
+        with closing(b.db()) as db:
+            assert db.execute("SELECT count(*) FROM outbox").fetchone() == (1,)
+    finally:
+        fake.stop()

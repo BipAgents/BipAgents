@@ -1013,6 +1013,10 @@ fn silent_ai_recognizes_native_provider_transport_failures() {
         "model HTTP 502: Bad Gateway",
         "model HTTP 503: Service Unavailable",
         "model HTTP 504: Gateway Timeout",
+        "model stream unavailable: {\"code\":503}",
+        "openai responses HTTP 503: Service Unavailable",
+        "anthropic request failed: operation timed out",
+        "model server stopped",
     ] {
         assert!(ai_silent(error), "{error}");
     }
@@ -1027,6 +1031,13 @@ fn silent_ai_excludes_rejections_even_when_the_body_mentions_an_outage() {
         "model HTTP 422: invalid timeout parameter",
         "model HTTP 401: invalid key",
         "model HTTP 429: rate limit",
+        "model HTTP 503: insufficient_quota",
+        "model stream unavailable: {\"status\":429}",
+        "anthropic HTTP 502: content_policy_violation",
+        "tool request failed: connection refused",
+        "tool timed out after 503 seconds",
+        "impossible instruction: model unreachable",
+        "model stream error: invalid tool with code 502",
         "anthropic HTTP 400: gateway timeout in tool output",
         "openai responses HTTP 422: expected 502 values",
         "model request failed: builder error",
@@ -1037,9 +1048,8 @@ fn silent_ai_excludes_rejections_even_when_the_body_mentions_an_outage() {
     }
 }
 
-/// Only an agent-wide AI outage gets a shared card.
 #[test]
-fn silent_ai_groups_failed_routines_by_agent() {
+fn silent_ai_recognizes_compatibility_errors() {
     assert!(ai_silent("APIConnectionError: Connection error."));
     assert!(ai_silent("anthropic HTTP 529: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}"));
     assert!(!ai_silent("anthropic HTTP 429: rate limited"));
@@ -1050,6 +1060,10 @@ fn silent_ai_groups_failed_routines_by_agent() {
     assert!(!ai_silent("a tool crashed"));
     assert!(!ai_silent("Error code: 400 - context length 5030 tokens"));
     assert!(!ai_silent(""));
+}
+
+#[test]
+fn legacy_model_cards_are_still_answerable() {
     let dir = tempfile::tempdir().unwrap();
     let config = config_in(dir.path());
     let now = py::time_time();
@@ -1058,16 +1072,10 @@ fn silent_ai_groups_failed_routines_by_agent() {
     let two = routines::create(&config, "vie", "Météo", "every 2h", "x", None, Maker::Person { muted: false }).unwrap();
     let other =
         routines::create(&config, "coach", "Sport", "every 2h", "x", None, Maker::Person { muted: false }).unwrap();
-    let fail = |id: &str, n: f64| routines::failed_as(&config, id, routines::Ended::Failed, true, now + n, false);
-    fail(&one.id, 0.0);
-    fail(&one.id, 1.0);
-    let Some(After::AiAlert(card)) = fail(&one.id, 2.0) else { panic!("missing agent card") };
-    fail(&two.id, 3.0);
-    fail(&two.id, 4.0);
-    assert_eq!(fail(&two.id, 5.0), Some(After::JoinedAi));
-    for _ in 0..3 {
-        fail(&other.id, 6.0);
-    }
+    let card = "abcd12345678";
+    legacy_fix(&config, &one.id, now, AI, card);
+    legacy_fix(&config, &two.id, now, AI, card);
+    legacy_fix(&config, &other.id, now, AI, "abcd12345679");
     assert_eq!(pending_items(&config, None).len(), 2);
     let items = pending_items(&config, Some("vie"));
     let [item] = items.as_slice() else { panic!("one card per routine: {items:?}") };
@@ -1103,27 +1111,9 @@ fn silent_ai_groups_failed_routines_by_agent() {
         assert!(r.enabled && r.frame.fix.is_none() && r.frame.failures == 0 && r.next_run.is_some(), "{r:?}");
     }
     assert!(pending_items(&config, Some("vie")).is_empty());
-    // again, then « Arrêter »: paused, on their page
-    for n in 0..2 {
-        fail(&one.id, 100.0 + f64::from(n));
-        fail(&two.id, 100.0 + f64::from(n));
-    }
-    let barrier = std::sync::Barrier::new(2);
-    let finish = |id: &str| {
-        barrier.wait();
-        fail(id, 102.0).unwrap()
-    };
-    let results = std::thread::scope(|scope| {
-        let first = scope.spawn(|| finish(&one.id));
-        let second = finish(&two.id);
-        (first.join().unwrap(), second)
-    });
-    let id = match results {
-        (After::AiAlert(id), After::JoinedAi) | (After::JoinedAi, After::AiAlert(id)) => id,
-        other => panic!("expected exactly one alert: {other:?}"),
-    };
-    assert_eq!(pending_items(&config, Some("vie")).len(), 1);
-    assert_ne!(id, card);
+    // A legacy Stop still applies to every routine on that card.
+    legacy_fix(&config, &one.id, now, AI, &id);
+    legacy_fix(&config, &two.id, now, AI, &id);
     assert!(settle(&config, "vie", &id, false).is_some());
     for r in [&one, &two] {
         let r = routines::get(&config, &r.id).unwrap();
@@ -1135,9 +1125,10 @@ fn silent_ai_groups_failed_routines_by_agent() {
         r.enabled = true;
         Ok(())
     }).unwrap().unwrap();
-    fail(&one.id, 200.0);
-    fail(&one.id, 201.0);
-    assert_eq!(fail(&one.id, 202.0), Some(After::Pause));
+    let fail = |n: f64| routines::failed(&config, &one.id, routines::Ended::Failed, now + n, false);
+    fail(200.0);
+    fail(201.0);
+    assert_eq!(fail(202.0), Some(After::Pause));
     assert!(routines::get(&config, &one.id).unwrap().frame.fix.is_none());
     // Ordinary routine errors still pause quietly.
     let own =
