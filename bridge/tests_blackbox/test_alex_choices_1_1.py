@@ -2,7 +2,7 @@
 
 1. a watcher never stops without its person: its card « Réparer / Arrêter » unanswered is asked again, pushed, saying
    the day it stops (tf-ligne-panne-veilleur-remplacee, « prévenir avant de l'arrêter »);
-2. an unreachable model causes one notice across routines and no repair card;
+2. an unreachable model causes one notice across scheduled routines, one per manual run and no repair card;
 3. what its agent set up on its own never stops at its 90 days without its person: « Garder ? » again, pushed, then it
    goes on (tf-fin-par-defaut-de-lui-meme B2);
 4. a basket is offered without a payment card of the agent's: it waits for its person's payment (of-panier-exige-carte B);
@@ -91,37 +91,56 @@ def test_1_its_agent_alone_never_removes_a_watcher(bridges, fakes):
     assert connector(bridge, conn["id"])["enabled"] is True
 
 
-# -- 2. One notice across routines sharing an unavailable model.
+# -- 2. Explicit runs answer even during an outage already announced by the clock.
 
 def test_2_model_outage_survives_restart_and_a_new_outage_is_announced(bridges, fakes):
     bridge = started(with_device(bridges))
     hermes = fakes.hermes
     hermes.add_session("api_main", [{"role": "user", "content": "Bonjour"}], title="Bot Chat")
-    for n in (1, 2, 3, 5):
+    for n in (1, 2, 3, 4, 6):
         hermes.run_info[f"r{n}"] = {"status": "failed", "error": "APIConnectionError: Connection error."}
-    hermes.run_info["r4"] = {"status": "completed", "output": "[SILENT]"}
+    hermes.run_info["r5"] = {"status": "completed", "output": "[SILENT]"}
     ids = {}
     for name in ("Courriels", "Météo"):
         ids[name] = bridge.post("/v1/agents/wellness/routines", headers=AUTH,
                                 json={"name": name, "schedule": "every 2h", "prompt": "Regarde."}).json()["job"]["id"]
-    for n, name in enumerate(("Courriels", "Météo", "Courriels", "Météo", "Courriels"), 1):
+    manual = "Your model isn’t responding."
+    scheduled = manual + " I’ll try again later."
+    notices = []
+    runs = [
+        ("Courriels", "manual", manual),     # does not claim the clock's notice
+        ("Météo", "clock", scheduled),
+        ("Courriels", "manual", manual),     # answers after restart without clearing the notice
+        ("Courriels", "clock", None),        # same outage
+        ("Météo", "manual", None),           # model recovered
+        ("Courriels", "clock", scheduled),   # new outage
+    ]
+    for n, (name, via, notice) in enumerate(runs, 1):
         if n == 3:
             bridge.restart()
         rid = ids[name]
         # A manual start changes the session immediately but keeps the previous
         # status until completion. Two successive failures can have the same status.
         previous = len(bridge.logged("routine ran"))
-        assert bridge.post(f"/v1/routines/{rid}/run", headers=AUTH).status_code == 200
-        expected = "silent" if n == 4 else "model unavailable"
-        assert wait_until(lambda: len(bridge.logged("routine ran")) > previous, timeout=30), bridge.log_tail()
-        assert len(hermes.started) == n and routine(bridge, rid)["last_status"] == expected
+        if via == "manual":
+            assert bridge.post(f"/v1/routines/{rid}/run", headers=AUTH).status_code == 200
+        else:
+            edit_routine(bridge, rid, next_run=time.time() - 5)
+        expected = "silent" if n == 5 else "model unavailable"
+        assert wait_until(lambda: len(bridge.logged("routine ran")) > previous, timeout=60), bridge.log_tail()
+        saved = routine(bridge, rid)
+        assert len(hermes.started) == n and saved["last_status"] == expected
+        if via == "manual":
+            assert not saved.get("frame", {}).get("retry_at")
         job = jobs(bridge)[name]
         assert (job["enabled"], job["failures"], job["fix"]) == (True, 0, None)
-        assert [i["text"] for i in boite_items(bridge)] == ["Your model isn’t responding. I’ll try again later."] * (2 if n == 5 else 1)
+        if notice:
+            notices.append(notice)
+        assert [i["text"] for i in boite_items(bridge)] == notices
     assert cards(bridge, "bip-fix-") == [] and repair_runs(fakes) == []
 
 
-def test_2_native_agent_shares_one_line_when_the_provider_refuses_connections(bridges):
+def test_2_native_agent_answers_each_manual_run_when_the_provider_refuses_connections(bridges):
     from contextlib import closing
     from test_lab_automations import pilot
     from test_rust_agent_122_parity import _setup_rust_bridge
@@ -131,9 +150,9 @@ def test_2_native_agent_shares_one_line_when_the_provider_refuses_connections(br
         provider.bind(("127.0.0.1", 0))
         bridge = _setup_rust_bridge(bridges, f"http://127.0.0.1:{provider.getsockname()[1]}/v1")
         pilot(bridge)
-        for name in ("Courriels", "Météo"):
+        for name, muted in (("Courriels", False), ("Météo", False), ("Archive", True)):
             made = bridge.post("/v1/agents/wellness/routines", headers=AUTH,
-                               json={"name": name, "schedule": "every 2h", "prompt": f"Regarde {name}."})
+                               json={"name": name, "muted": muted, "schedule": "every 2h", "prompt": f"Regarde {name}."})
             assert made.status_code == 200, made.text
             rid = made.json()["job"]["id"]
             run = bridge.post(f"/v1/routines/{rid}/run", headers=AUTH)
@@ -144,7 +163,7 @@ def test_2_native_agent_shares_one_line_when_the_provider_refuses_connections(br
             assert (job["enabled"], job["failures"], job["fix"]) == (True, 0, None), job
         assert cards(bridge, "bip-fix-") == []
         with closing(bridge.db()) as db:
-            assert db.execute("SELECT count(*) FROM outbox").fetchone() == (1,)
+            assert db.execute("SELECT count(*) FROM outbox").fetchone() == (3,)
 
 
 # -- 3. 90 days: « Garder ? », never stopped without its person ---------------------------------------------------------

@@ -88,9 +88,13 @@ pub(crate) fn routine_model_unavailable(error: &str) -> bool {
         }
     }
     if let Some(body) = error.strip_prefix("model stream unavailable: ") {
-        // The adapter also retries rate limits. Keep those distinct from a down server.
-        let code = serde_json::from_str::<Value>(body).ok().and_then(|e| stream_status(&e));
-        return code.is_none_or(unavailable) && permanent_reason(body).is_none();
+        // Older workers sent only the JSON excerpt. A cut-off excerpt alone
+        // is no evidence of an outage: the adapter retries 429 and 500 too.
+        let code = body
+            .split_once(' ')
+            .and_then(|(status, _)| status.parse::<u16>().ok())
+            .or_else(|| serde_json::from_str::<Value>(body).ok().and_then(|e| stream_status(&e)));
+        return code.map_or_else(|| overloaded(body), unavailable) && permanent_reason(body).is_none();
     }
     // reqwest hides the underlying connection error. Hermes also reports
     // some transport failures as a bare exception or a short diagnostic.
@@ -271,6 +275,11 @@ fn stream_status(error: &Value) -> Option<u16> {
     })
 }
 
+fn overloaded(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("overload") || lower.contains("over capacity")
+}
+
 // A provider error inside a successful SSE response is not an empty reply.
 // A preceding role, heartbeat or split HTTP chunk does not commit any output.
 pub(super) fn check_stream_error(frame: &Value, before_output: bool) -> Result<(), Failure> {
@@ -282,16 +291,20 @@ pub(super) fn check_stream_error(frame: &Value, before_output: bool) -> Result<(
     let body = error.to_string();
     let code = stream_status(error);
     let temporary = code.map_or_else(
-        || {
-            let lower = body.to_ascii_lowercase();
-            lower.contains("overload") || lower.contains("over capacity")
-        },
+        || overloaded(&body),
         |status| transient(status) || (500..600).contains(&status),
     );
     let retry = before_output && temporary && permanent_reason(&body).is_none();
-    let kind = if retry { "unavailable" } else { "error" };
+    // Keep the status outside the bounded excerpt, even when it comes last in the JSON.
+    let snippet = body.chars().take(500).collect::<String>();
+    let message = if retry {
+        let status = code.map_or_else(|| "overload".to_owned(), |n| n.to_string());
+        format!("model stream unavailable: {status} {snippet}")
+    } else {
+        format!("model stream error: {snippet}")
+    };
     Err(Failure {
-        message: format!("model stream {kind}: {}", body.chars().take(500).collect::<String>()),
+        message,
         delay: retry.then_some(Duration::ZERO),
         abandoned: false,
         mandatory_reasoning: false,
@@ -347,6 +360,44 @@ impl<'a> Call<'a> {
             _ = sleep(delay) => if Instant::now() < deadline { Ok(None) } else { Err(failure.message) }
         }
     }
+}
+
+#[test]
+fn probe_short_stream_429_and_500_are_counted() {
+    for code in [429, 500] {
+        let frame = serde_json::json!({"error": {"code": code, "message": "failed"}});
+        let failure = check_stream_error(&frame, true).unwrap_err();
+        assert!(model_unavailable(&failure.message));
+        assert!(!routine_model_unavailable(&failure.message));
+    }
+}
+
+#[test]
+fn probe_long_stream_429_is_not_an_outage() {
+    let frame = serde_json::json!({"error": {"code": 429, "message": "limit", "metadata": {"raw": "x".repeat(600)}}});
+    let failure = check_stream_error(&frame, true).unwrap_err();
+    assert!(model_unavailable(&failure.message));
+    assert!(!routine_model_unavailable(&failure.message));
+}
+
+#[test]
+fn probe_long_stream_500_is_not_an_outage() {
+    let frame = serde_json::json!({"error": {"code": 500, "message": "failed", "metadata": {"raw": "x".repeat(600)}}});
+    let failure = check_stream_error(&frame, true).unwrap_err();
+    assert!(model_unavailable(&failure.message));
+    assert!(!routine_model_unavailable(&failure.message));
+}
+
+#[test]
+fn stream_outage_status_or_overload_can_follow_the_excerpt() {
+    for error in [
+        serde_json::json!({"message": "x".repeat(600), "status_code": "503"}),
+        serde_json::json!({"message": "x".repeat(600), "type": "overloaded_error"}),
+    ] {
+        let failure = check_stream_error(&serde_json::json!({"error": error}), true).unwrap_err();
+        assert!(routine_model_unavailable(&failure.message));
+    }
+    assert!(!routine_model_unavailable("model stream unavailable: {\"message\":\"cut off"));
 }
 
 #[test]

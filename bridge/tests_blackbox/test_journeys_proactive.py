@@ -9,7 +9,7 @@ it (the generic card: `bip_summary`, « Oui » / « Non » = `once` / `deny`):
 - J68 a plan and its offers: ONE card with its moments, « Prévoir » with a moment unticked, a pill (its own offer
   card) « Oui »: its work starts in the conversation; the plan's moments in « Ce que tes agents font tout seuls »;
 - J69 « Réparer / Arrêter »: a watcher « en panne » (no model before « Réparer »), each answer; unanswered 4 days, the
-  card again « Sans réponse, il s'arrête le {date}. », never stopped before; one notice for routines sharing an unavailable model;
+  card again « Sans réponse, il s'arrête le {date}. », never stopped before; one answer per manual run during a model outage;
 - J70 replies due: the mailbox's consent card, « Oui », the evening card built from headers only (sender, subject,
   since), « Oui »: one turn for the drafts, never sent; the mailbox's own switch (what the apps 1.1 send);
 - J71 a smart offer: Vie « Intelligente », a pass over a synthetic day places ONE offer « Avec : … » with the amber line,
@@ -323,7 +323,7 @@ def test_j69_repair_or_stop_a_broken_watcher_told_before_it_stops_and_one_line_w
     rows = [i for i in autonomous(journey) if i["id"] == f"watcher:{AGENT}:{watched['creneau']['id']}"]
     assert rows and rows[0]["state"] == "paused", rows
     assert len(journey.model.inputs) == asked and not fix_cards(journey)
-    # The model is down. Its routines remain scheduled and share a single line.
+    # The model is down. Its routines remain scheduled and each manual start gets an answer.
     ids = {}
     for name in ("Courriels", "Météo"):
         made = journey.bridge.post(f"/v1/agents/{AGENT}/routines", headers=AUTH,
@@ -338,8 +338,8 @@ def test_j69_repair_or_stop_a_broken_watcher_told_before_it_stops_and_one_line_w
         assert wait_until(lambda: jobs()[name]["state"] == "scheduled"
                           and jobs()[name]["last_status"] == "model unavailable", timeout=60), jobs()[name]
         assert (jobs()[name]["failures"], jobs()[name]["fix"]) == (0, None)
-    notices = [i for i in boite_items(journey.bridge) if i["text"] == "Ton modèle ne répond pas. Je réessaierai."]
-    assert len(notices) == 1
+    notices = [i for i in boite_items(journey.bridge) if i["text"] == "Ton modèle ne répond pas."]
+    assert len(notices) == 2
     assert not fix_cards(journey)
     # every « Réparer / Arrêter » answered says what was asked, wherever it shows (fix-j68: card_place.rs `asked_words`)
     answered = [i["approval"] for i in journey.page()["items"]

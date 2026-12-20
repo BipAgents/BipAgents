@@ -2383,9 +2383,9 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
                         counted = false;
                         retry_outage = scheduled_retry && (!pipeline.hermes.is_rust_agent(&agent)
                             || pipeline.hermes.rust_runtime().is_some_and(|rt| rt.routine_failed_before_tools(&ran.run_id)));
-                        if !r.muted {
-                            let key = model(&ran.run_id);
-                            tell_model_outage(state, &pipeline, &agent, &r, &ran, protocol, &key).await;
+                        if via == Via::Asked || !r.muted {
+                            let key = (via != Via::Asked).then(|| model(&ran.run_id));
+                            tell_model_outage(state, &pipeline, &agent, &r, &ran, protocol, key.as_deref()).await;
                         }
                         MODEL_UNAVAILABLE.into()
                     } else {
@@ -2493,7 +2493,7 @@ pub fn failed(config: &Config, id: &str, why: Ended, now: f64, scheduled: bool) 
 
 async fn tell_model_outage(
     state: &AppState, pipeline: &Pipeline, agent: &AgentConfig, r: &Routine,
-    ran: &crate::background_turn::Ran, generation: Option<i64>, key: &str,
+    ran: &crate::background_turn::Ran, generation: Option<i64>, scheduled_key: Option<&str>,
 ) {
     if let Some(generation) = generation {
         if lab_delivery::check_routine(pipeline, agent, r, &ran.session, generation).await.is_err() {
@@ -2501,12 +2501,23 @@ async fn tell_model_outage(
         }
     }
     let config = state.config();
+    let current = |x: &Routine| {
+        x.id == r.id && x.agent == r.agent && x.last_session == ran.session && x.origin == r.origin
+            && x.prompt == r.prompt && x.enabled == r.enabled && x.muted == r.muted && !x.awaits_start
+    };
+    let lang = crate::handback::language_of(&config, agent);
+    let (line, retry) = model_line(&lang);
+    // Each explicit request gets its own answer. It neither claims the clock's
+    // notice nor promises a retry. tell_ended keeps muted runs free of pushes.
+    let Some(key) = scheduled_key else {
+        if get(&config, &r.id).as_ref().is_some_and(current) {
+            tell_ended(state, pipeline, agent, r, &ran.run_id, &ran.session, line).await;
+        }
+        return;
+    };
     // Claim the line before delivery so simultaneous failures and restarts share it.
     let claimed = try_change(&config, |book| {
-        if book.model_outages.contains_key(key) || !book.routines.iter().any(|x| {
-            x.id == r.id && x.agent == r.agent && x.last_session == ran.session && x.origin == r.origin
-                && x.prompt == r.prompt && x.enabled && !x.muted && !x.awaits_start
-        }) {
+        if book.model_outages.contains_key(key) || !book.routines.iter().any(current) {
             return false;
         }
         book.model_outages.insert(key.to_owned(), ran.run_id.clone());
@@ -2515,8 +2526,8 @@ async fn tell_model_outage(
     if !matches!(claimed, Ok(true)) {
         return;
     }
-    let lang = crate::handback::language_of(&config, agent);
-    if !tell_ended(state, pipeline, agent, r, &ran.run_id, &ran.session, model_line(&lang)).await {
+    let notice = format!("{line} {retry}");
+    if !tell_ended(state, pipeline, agent, r, &ran.run_id, &ran.session, &notice).await {
         // A refused delivery must not suppress the next routine's notice.
         let _ = try_change(&config, |book| {
             if book.model_outages.get(key) == Some(&ran.run_id) {
@@ -2526,13 +2537,13 @@ async fn tell_model_outage(
     }
 }
 
-fn model_line(lang: &str) -> &'static str {
+fn model_line(lang: &str) -> (&'static str, &'static str) {
     match lang {
-        "fr" => "Ton modèle ne répond pas. Je réessaierai.",
-        "de" => "Dein Modell antwortet nicht. Ich versuche es später noch einmal.",
-        "es" => "Tu modelo no responde. Volveré a intentarlo.",
-        "nl" => "Je model reageert niet. Ik probeer het later opnieuw.",
-        _ => "Your model isn’t responding. I’ll try again later.",
+        "fr" => ("Ton modèle ne répond pas.", "Je réessaierai."),
+        "de" => ("Dein Modell antwortet nicht.", "Ich versuche es später noch einmal."),
+        "es" => ("Tu modelo no responde.", "Volveré a intentarlo."),
+        "nl" => ("Je model reageert niet.", "Ik probeer het later opnieuw."),
+        _ => ("Your model isn’t responding.", "I’ll try again later."),
     }
 }
 
