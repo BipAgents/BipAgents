@@ -268,6 +268,8 @@ def bridge_service(inst: Install, system: str) -> tuple[str, Path, str]:
         return "io.github.bipagents.bridge", path, launchd_plist(
             "io.github.bipagents.bridge", program, inst.repo / "bridge", env, inst.home / "Library" / "Logs" / "bipagents-bridge.log",
             stop_seconds=BRIDGE_STOP_SECONDS)
+    # FUSE worker threads are short-lived. Bound the glibc arenas that retain their buffers.
+    env["MALLOC_ARENA_MAX"] = "2"
     path = inst.home / ".config" / "systemd" / "user" / "bipagents-bridge.service"
     # TODO(security audit 2026-10-27, H1 defense in depth): ProtectHome=read-only + ReadWritePaths= is NOT set, on
     # purpose. In a user unit (`systemctl --user`) systemd implies PrivateUsers=yes for every mount-namespace option

@@ -912,14 +912,22 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
             start.args(["-v", spec]);
             continue;
         }
+        // Docker's daemon cannot bind a rootless Podman FUSE view. Keep its
+        // direct mounts and the pre-execution approval policy together.
+        if is_docker(bin) {
+            start.args(["-v", spec]);
+            continue;
+        }
         #[cfg(target_os = "linux")]
         {
             let spec = spec.clone();
             let binary = bin.clone();
-            let outputs = crate::authored_files::Outputs::new(&profile.data_dir, &profile.agent_name);
+            let agent = profile.agent_name.clone();
+            let outputs = crate::authored_files::Outputs::new(&profile.data_dir, &agent);
             let view = tokio::task::spawn_blocking(move || {
-                let folder = super::file_change::Volume::parse(&spec)?.folder()?;
-                super::guarded_mount::Mount::new(&folder, &binary, outputs).map_err(|e| format!("terminal: guarded mount failed: {e}"))
+                let volume = super::file_change::Volume::parse(&spec)?;
+                let folder = volume.folder(&agent, &outputs)?;
+                super::guarded_mount::Mount::new(&folder, volume.target, &binary, outputs).map_err(|e| format!("terminal: guarded mount failed: {e}"))
             }).await.map_err(|e| e.to_string())??;
             start.args(["-v", &format!("{}:{}:rw", view.path.display(), volume.target.display())]);
             views.push(view);
@@ -1046,7 +1054,8 @@ pub(super) async fn exec_local_or_sandboxed(
     let cleanup = removal.as_ref().zip(paths.as_ref()).filter(|_| local);
     let mut ask = needs_file_approval(config, profile, &root, mode, source, removal.as_ref())
         || (local && if cleanup.is_some() { risks_other_actions(source, cwd) } else { is_risky_command(code.unwrap_or(shell), cwd) });
-    if ask && !local && !profile.terminal.docker_volumes.is_empty()
+    let guarded = !local && (mode != SandboxMode::Podman || !is_docker(&profile.terminal.docker_binary));
+    if ask && guarded && !profile.terminal.docker_volumes.is_empty()
         && (mode != SandboxMode::Podman || !profile.terminal.docker_image.is_empty()) {
         // Do not approve a shell string that still cannot write a protected file.
         // Explicit file_change sends one revision-bound card instead.
@@ -1135,6 +1144,13 @@ pub(super) async fn exec_local_or_sandboxed(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
+    #[cfg(target_os = "macos")]
+    let creations = if mode == SandboxMode::MacSeatbelt {
+        let shares = shared_folder_mounts(profile);
+        tokio::task::spawn_blocking(move || crate::authored_files::Creations::snapshot(shares)).await.ok()
+    } else {
+        None
+    };
     let mut child = cmd.spawn().map_err(|e| format!("failed to run command: {e}"))?;
     let stdin_pipe = child.stdin.take();
     let stdout_pipe = child.stdout.take();
@@ -1179,6 +1195,12 @@ pub(super) async fn exec_local_or_sandboxed(
         }
     };
 
+    #[cfg(target_os = "macos")]
+    if let Some(creations) = creations {
+        let end = SystemTime::now();
+        let outputs = crate::authored_files::Outputs::new(&profile.data_dir, &profile.agent_name);
+        let _ = tokio::task::spawn_blocking(move || creations.finish(end, outputs)).await;
+    }
     let code = status.code().unwrap_or(-1);
     let mut combined = String::new();
     let stdout = String::from_utf8_lossy(&out_bytes);
@@ -1194,7 +1216,7 @@ pub(super) async fn exec_local_or_sandboxed(
     }
     let mut clipped: String = combined.chars().take(16_000).collect();
 
-    if !local && profile.terminal.docker_volumes.iter().any(|s| super::file_change::Volume::parse(s).is_ok_and(|v| !v.readonly))
+    if guarded && profile.terminal.docker_volumes.iter().any(|s| super::file_change::Volume::parse(s).is_ok_and(|v| !v.readonly))
         && ["Operation not permitted", "Permission denied", "EPERM", "EACCES", "Read-only file system"]
             .iter().any(|s| combined.contains(s)) {
         clipped.push_str("\nIf a protected write failed: ");

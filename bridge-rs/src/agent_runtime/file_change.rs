@@ -2,6 +2,7 @@
 //! write authority after consent. Keep the parent fd and check the revision
 //! again after the answer, including for a deferred approval.
 use super::{profile::LoadedProfile, sandbox_exec::ApprovalCallback};
+use crate::authored_files::Outputs;
 use crate::beneath::{Dir, Kind, Stat};
 use crate::Dict;
 use serde_json::{json, Value};
@@ -40,7 +41,7 @@ impl<'a> Volume<'a> {
         Ok(Self { source, target, readonly })
     }
 
-    pub fn folder(&self) -> Result<PathBuf, String> {
+    pub fn folder(&self, agent: &str, outputs: &Outputs) -> Result<PathBuf, String> {
         if self.source.starts_with('/') {
             return Ok(self.source.into());
         }
@@ -48,11 +49,45 @@ impl<'a> Volume<'a> {
             && self.source.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
         {
             if let Some(path) = crate::sent_files::volume_mountpoint(self.source) {
+                // Also cover a first mount before the server has saved its
+                // volume state, and standalone tool runs without AppState.
+                if (self.target == Path::new("/envoi") && self.source == crate::sandbox::outbox_volume(agent))
+                    || (self.target == Path::new("/partage") && self.source == crate::shares::volume_name(agent))
+                {
+                    if let Err(error) = outputs.adopt(&path, self.source) {
+                        tracing::warn!(volume = self.source, %error, "could not import earlier drafts");
+                    }
+                }
                 return Ok(path);
             }
         }
         Err("local Podman volume unavailable".into())
     }
+}
+
+// Seatbelt programs see the host name. Translate it before applying the
+// normal nested-mount, read-only and descriptor checks. Never resolve a
+// user-supplied suffix through a symlink.
+#[cfg(target_os = "macos")]
+fn host_to_mount(mounts: &[Volume<'_>], path: &Path) -> Result<Option<PathBuf>, String> {
+    use crate::authored_files::mac_path;
+    let host = mac_path(path);
+    let mut found = None;
+    for vol in mounts.iter().filter(|v| v.source.starts_with('/')) {
+        let source = mac_path(Path::new(vol.source));
+        let Ok(rel) = host.strip_prefix(&source) else { continue };
+        if vol.readonly || rel.as_os_str().is_empty() {
+            return Err("read-only or mount root".into());
+        }
+        let mapped = vol.target.join(rel);
+        if mounts.iter().any(|v| v.source != vol.source && v.target.starts_with(vol.target) && mapped.starts_with(v.target)) {
+            return Err("ambiguous mounted path".into());
+        }
+        if found.as_ref().is_none_or(|(n, _)| *n < source.as_os_str().len()) {
+            found = Some((source.as_os_str().len(), mapped));
+        }
+    }
+    Ok(found.map(|(_, path)| path))
 }
 
 struct Target {
@@ -68,6 +103,10 @@ fn locate(profile: &LoadedProfile, raw: &str) -> Result<Target, String> {
         return Err("use an absolute mounted path".into());
     }
     let mounts = profile.terminal.docker_volumes.iter().map(|s| Volume::parse(s)).collect::<Result<Vec<_>, _>>()?;
+    #[cfg(target_os = "macos")]
+    let mapped = host_to_mount(&mounts, path)?;
+    #[cfg(target_os = "macos")]
+    let path = mapped.as_deref().unwrap_or(path);
     let vol = mounts
         .iter()
         .filter(|v| path.starts_with(v.target))
@@ -80,10 +119,18 @@ fn locate(profile: &LoadedProfile, raw: &str) -> Result<Target, String> {
         return Err("read-only or mount root".into());
     }
     let rel = path.strip_prefix(vol.target).unwrap();
-    let folder = vol.folder()?;
+    let outputs = Outputs::new(&profile.data_dir, &profile.agent_name);
+    let folder = vol.folder(&profile.agent_name, &outputs)?;
+    #[cfg(target_os = "macos")]
+    let folder = crate::authored_files::mac_path(&folder);
     let host = folder.join(rel);
-    if profile.read_only_paths.iter().any(|p| host.starts_with(p))
-        || mounts.iter().any(|v| v.readonly && Path::new(v.source).is_absolute() && host.starts_with(v.source))
+    let under = |parent: &Path| {
+        #[cfg(target_os = "macos")]
+        let parent = crate::authored_files::mac_path(parent);
+        host.starts_with(parent)
+    };
+    if profile.read_only_paths.iter().any(|p| under(p))
+        || mounts.iter().any(|v| v.readonly && Path::new(v.source).is_absolute() && under(Path::new(v.source)))
     {
         return Err("read-only target".into());
     }
@@ -97,7 +144,9 @@ fn locate(profile: &LoadedProfile, raw: &str) -> Result<Target, String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         _ => return Err("invalid mounted target".into()),
     };
-    Ok(Target { parent, name, revision, label: path.display().to_string() })
+    // Delivery keys use the normalized path even after an atomic rewrite.
+    let label: PathBuf = path.components().collect();
+    Ok(Target { parent, name, revision, label: label.display().to_string() })
 }
 
 pub(super) async fn execute(
@@ -125,14 +174,20 @@ pub(super) async fn execute(
     if action == "delete" && target.revision.is_none() {
         return Err("missing target".into());
     }
-    let outputs = crate::authored_files::Outputs::new(&profile.data_dir, &profile.agent_name);
+    let outputs = Outputs::new(&profile.data_dir, &profile.agent_name);
     let own = target.revision.is_none_or(|st| outputs.owns(st));
     if target.revision.is_some_and(|st| st.kind == Kind::Dir)
         && (action != "delete" || !target.parent.sub_one(&target.name).and_then(|d| d.entries_at_most(1))
             .is_ok_and(|(items, more)| !more && items.is_empty())) {
         return Err("only an empty directory can be deleted".into());
     }
-    if let Some(st) = target.revision.filter(|_| !own && matches!(action, "delete" | "replace")) {
+    let delivered = || outputs.delivered(Path::new(&target.label), &target.parent, &target.name).unwrap_or(true);
+    let ask = match action {
+        "delete" => !own || (target.revision.is_some_and(|st| st.kind == Kind::File) && delivered()),
+        "replace" => !own,
+        _ => false,
+    };
+    if let Some(st) = target.revision.filter(|_| ask) {
         let digest = hex::encode(Sha256::digest(serde_json::to_vec(args).map_err(|e| e.to_string())?));
         let request = json!({"tool":"file_change","action":action,"path":target.label,"digest":digest,
             "replace":action == "replace","modified":st.mtime,"revision":[st.dev,st.ino,st.mtime_nsec,st.size,st.ctime,st.ctime_nsec]})
@@ -151,7 +206,7 @@ pub(super) async fn execute(
         .transpose()?;
     let content = content.unwrap_or("").to_owned();
     tokio::task::spawn_blocking(move || -> io::Result<()> {
-        let Target { parent, name, revision, .. } = target;
+        let Target { parent, name, revision, label } = target;
         let check = || {
             if let Some(st) = revision {
                 if parent.stat(&name)? != st {
@@ -162,7 +217,11 @@ pub(super) async fn execute(
         };
         check()?;
         if action == "delete" {
-            return if revision.unwrap().kind == Kind::Dir { parent.rmdir(&name) } else { parent.unlink(&name) };
+            let st = revision.unwrap();
+            if !ask && st.kind == Kind::File && outputs.delivered(Path::new(&label), &parent, &name)? {
+                return Err(io::Error::other("target has been delivered"));
+            }
+            return if st.kind == Kind::Dir { parent.rmdir(&name) } else { parent.unlink(&name) };
         }
         let mut fill = |out: &mut std::fs::File| -> io::Result<()> {
             if let Some(input) = &mut source {

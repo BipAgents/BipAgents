@@ -163,8 +163,17 @@ offre, une réparation) et les questions des agents. Aucun site ne demande ton a
   effacer. Si tu modifies un fichier, sa version n’est plus celle de l’agent. Même si le programme calcule le nom,
   il peut seulement lire ce fichier ou y ajouter des données à la fin. Les dossiers en lecture seule le restent.
 
-  Sur Mac, Seatbelt permet de lire et de créer dans les dossiers hôtes autorisés en écriture. Pour reprendre
-  un fichier existant, même pour un ajout, l’agent passe par `file_change`. Il peut travailler librement dans
+  À la première utilisation du contrôle, le bridge reconnaît les brouillons déjà présents dans les volumes
+  Podman de l’agent (`/envoi` et `/partage`). Il laisse de côté les fichiers reçus et les dossiers montés
+  à la main. Après remise, l’agent peut réécrire son rapport dans `/envoi`. Pour le supprimer, il doit
+  demander ton accord avec `file_change`.
+
+  Docker conserve les montages directs et les cartes de commande de la 1.3.1. Le bridge vérifie les
+  commandes qu’il reconnaît. Un programme qui calcule sa cible peut modifier les fichiers montés sans carte.
+
+  Sur Mac, Seatbelt permet de lire et de créer dans les dossiers hôtes autorisés en écriture. Le bridge
+  repère les nouveaux fichiers pendant la commande. L’agent peut les reprendre sans carte avec `file_change`,
+  par le chemin du Mac ou celui du montage. Pour tout ajout, il utilise aussi cet outil. Il reste libre dans
   son espace privé. Un programme refusé reçoit une erreur. Pour supprimer ou remplacer un fichier protégé,
   l’agent utilise `file_change`. Le bridge affiche le nom, l’origine et la date. Après accord, il revérifie
   le fichier et effectue lui-même cette seule opération.

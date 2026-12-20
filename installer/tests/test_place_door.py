@@ -65,6 +65,26 @@ def test_an_installed_bridge_moves_to_the_door_at_the_update(tmp_path):
     assert "no bridge" in migrations.bridge_door(runner, tmp_path / "elsewhere")
 
 
+def test_only_the_bridge_limits_glibc_arenas_on_install_and_update(tmp_path):
+    from bipinstall import migrations
+    from bipinstall.stack import bridge_service
+    inst = _install(tmp_path)
+    _, unit, linux = bridge_service(inst, "linux")
+    setting = "Environment=MALLOC_ARENA_MAX=2\n"
+    assert setting in linux and "MALLOC_ARENA_MAX" not in bridge_service(inst, "macos")[2]
+    unit.parent.mkdir(parents=True)
+    unit.write_text(linux.replace(setting, ""))
+    runner = hermes.Runner()
+    ran = []
+    runner.run = lambda args, **kw: ran.append(args) or ""
+    assert migrations.BRIDGE_ARENAS in migrations.BRIDGE_ONLY
+    for _ in range(2):
+        dict(migrations.MIGRATIONS)[migrations.BRIDGE_ARENAS](runner, tmp_path)
+    assert unit.read_text().count(setting) == 1
+    assert unit.read_text().replace(setting, "") == linux.replace(setting, "")
+    assert ran == [["systemctl", "--user", "daemon-reload"]]
+
+
 def _places(agent, monkeypatch, uids):
     def getpwnam(name):
         if name not in uids:

@@ -477,6 +477,24 @@ def backup_cleanup(runner: hermes.Runner, home: Path) -> str:
     return "backups: separate cleanup timer"
 
 
+def bridge_arenas(runner: hermes.Runner, home: Path) -> str:
+    """Apply the bridge's glibc arena limit on upgrades too, keeping local settings."""
+    path = home / ".config/systemd/user/bipagents-bridge.service"
+    if not path.is_file():
+        return "no bridge service here"
+    text = path.read_text(encoding="utf-8")
+    if re.search(r"^Environment=.*MALLOC_ARENA_MAX=", text, flags=re.M):
+        return "bridge allocator already configured"
+    new = re.sub(r"^(?=ExecStart=)", "Environment=MALLOC_ARENA_MAX=2\n", text, count=1, flags=re.M)
+    if new == text:
+        return "no bridge command here"
+    runner.log.append(f"write {path}")
+    if not runner.dry:
+        path.write_text(new, encoding="utf-8")
+    runner.run(["systemctl", "--user", "daemon-reload"], check=False)
+    return "bridge allocator limited at next start"
+
+
 def bridge_door(runner: hermes.Runner, home: Path) -> str:
     """The bridge runs in its own slice, out of the MemoryHigh its agents get (09/12: a place full of agents slowed its
     bridge with it and the apps said « offline »; stack.DOOR_SLICE, seat-agent.py `door_settings`). From the bridge's
@@ -1644,6 +1662,7 @@ def pocket_on_demand(runner: hermes.Runner, home: Path) -> str:
 
 OFFER_CARDS_ON = "2026-11-18-offer-cards-on"
 HERMES_AUTO_UPDATE = "2026-12-08-hermes-auto-update"
+BRIDGE_ARENAS = "2026-12-20-bridge-arenas"
 BRIDGE_DOOR = "2026-12-09-bridge-door"
 BACKUP_CLEANUP = "2026-12-17-backup-cleanup"
 BACKUP_SLICE = "2026-12-09-backup-slice"
@@ -1669,13 +1688,14 @@ MIGRATIONS: List[Tuple[str, Callable[[hermes.Runner, Path], str]]] = [
     (POCKET_ON_DEMAND, pocket_on_demand),
     (RUST_AGENT, switch_to_rust_agent),
     (BACKUP_CLEANUP, backup_cleanup),
+    (BRIDGE_ARENAS, bridge_arenas),
 ]
 
 # BipAgents' own settings (bridge.toml, its backup units, its service), never the person's Hermes: applied on an
 # install over their own Hermes too.
 BRIDGE_ONLY = {"2026-11-04-push-relay-service", "2026-11-12-push-service-everywhere", "2026-11-18-offer-cards-on",
                BACKUP_START_TIMEOUT, "2026-12-01-podman-units", HERMES_AUTO_UPDATE, BRIDGE_DOOR, BACKUP_SLICE,
-               POCKET_ON_DEMAND, BACKUP_CLEANUP}
+               POCKET_ON_DEMAND, BACKUP_CLEANUP, BRIDGE_ARENAS}
 
 
 def _read_state_doc() -> Dict[str, object]:

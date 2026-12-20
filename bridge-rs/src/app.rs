@@ -290,6 +290,7 @@ impl AppState {
     /// Python's `start_background()`.
     pub fn start_background(&self) {
         let config = self.config();
+        crate::authored_files::at_start(&config);
         crate::beta_measures::start(&config);
         if config.cron_watch {
             // the agents' turns no run of ours carries: Bot Chat replies, sub-agents' reports (cronwatch.rs)

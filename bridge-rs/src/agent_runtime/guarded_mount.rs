@@ -19,13 +19,14 @@ pub(super) struct Mount {
 }
 
 impl Mount {
-    pub fn new(source: &Path, binary: &str, outputs: Outputs) -> io::Result<Self> {
+    pub fn new(source: &Path, target: &Path, binary: &str, outputs: Outputs) -> io::Result<Self> {
         // The managed service has NoNewPrivileges. Its Podman namespace
         // already exists (ExecStartPre). Mount there without setuid or any
         // relaxation of the service or the container.
         let namespaced = unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) } == 1;
         let fs = View {
             namespaced,
+            target: target.to_owned(),
             outputs,
             root: Dir::open_exact(source)?,
             next: 1,
@@ -121,6 +122,7 @@ impl Handle {
 }
 
 struct View {
+    target: PathBuf,
     outputs: Outputs,
     namespaced: bool,
     root: Dir,
@@ -202,6 +204,14 @@ impl View {
         self.outputs.owns(st).then_some(()).ok_or_else(denied)
     }
 
+    fn require_removable(&self, parent: &Dir, path: &Path, st: Stat) -> io::Result<()> {
+        self.require_output(st)?;
+        if st.kind == Kind::File && self.outputs.delivered(&self.target.join(path), parent, path.file_name().ok_or_else(denied)?)? {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
     // Creating or removing a child changes a directory's revision too.
     fn edit<T>(&self, dir: &Dir, change: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         let own = self.outputs.owns(dir.stat_self()?);
@@ -215,7 +225,7 @@ impl View {
     fn remove(&self, parent: u64, name: &OsStr, directory: bool) -> io::Result<()> {
         let dir = self.root.sub(self.path(parent)?)?;
         let st = dir.stat(name)?;
-        self.require_output(st)?;
+        self.require_removable(&dir, &self.path(parent)?.join(name), st)?;
         self.edit(&dir, || if directory { dir.rmdir(name) } else { dir.unlink(name) })?;
         self.outputs.forget(st);
         Ok(())
@@ -228,10 +238,10 @@ impl View {
         let a = self.root.sub(self.path(parent)?)?;
         let b = self.root.sub(self.path(dest)?)?;
         let st = a.stat(name)?;
-        self.require_output(st)?;
+        self.require_removable(&a, &from, st)?;
         // Do not move a tree containing somebody else's files.
         if st.kind == Kind::Dir {
-            self.check_tree(&a.sub_one(name)?, &mut 4096)?;
+            self.check_tree(&a.sub_one(name)?, &from, &mut 4096)?;
         }
         let replaced = match b.stat(new) {
             Ok(_) if flags != 0 => return Err(io::Error::from_raw_os_error(libc::EEXIST)),
@@ -259,13 +269,14 @@ impl View {
         Ok(())
     }
 
-    fn check_tree(&self, dir: &Dir, left: &mut usize) -> io::Result<()> {
+    fn check_tree(&self, dir: &Dir, path: &Path, left: &mut usize) -> io::Result<()> {
         let (entries, more) = dir.entries_at_most(*left)?;
         if more { return Err(denied()); }
         *left -= entries.len();
         for (name, st) in entries {
-            self.require_output(st)?;
-            if st.kind == Kind::Dir { self.check_tree(&dir.sub_one(&name)?, left)?; }
+            let child = path.join(&name);
+            self.require_removable(dir, &child, st)?;
+            if st.kind == Kind::Dir { self.check_tree(&dir.sub_one(&name)?, &child, left)?; }
         }
         Ok(())
     }
