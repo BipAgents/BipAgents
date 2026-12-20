@@ -4,6 +4,8 @@ use super::*;
 use chrono::NaiveDate;
 
 pub(crate) mod discoveries;
+mod subjects;
+pub use subjects::Subject;
 
 pub const REVIEW_HOUR: u32 = 17;
 const DAY_LIMIT: usize = 1;
@@ -193,6 +195,9 @@ pub(super) fn admit(s: &mut Store, o: &Offer, zone: Tz, now: f64) -> Result<(), 
         return Err("Not done: the person disabled these suggestions.".into());
     }
     if o.idea {
+        if Subject::card(&s.key, o).recent(s, now) {
+            return Err("Already suggested in the last 14 days.".into());
+        }
         let receipt = Receipt { id: o.id.clone(), at: now, until: o.expires.min(now + RESPONSE_SECONDS) };
         if !s.daily.record(receipt, zone) {
             return Err("No room for another idea.".into());
@@ -476,7 +481,12 @@ pub(crate) async fn fact(
             return None;
         }
         let id = format!("daily:{}", print(&s.key, &[identity]));
-        if s.same.iter().any(|p| p.print == id) {
+        // The subject and the daily slot must be claimed together. Urgent
+        // changes and tomorrow's deadlines still reach the person.
+        let daily_subject = (!alert).then(|| Subject::new(&s.key, topic));
+        if s.same.iter().any(|p| p.print == id && now - p.at < SAME_DAYS * DAY)
+            || daily_subject.as_ref().is_some_and(|subject| subject.recent(s, now))
+        {
             return None;
         }
         if !alert {
@@ -491,7 +501,7 @@ pub(crate) async fn fact(
             Fact::Idea => {}
         }
         let notify = s.daily.take_notice(now);
-        s.same.push(Print { agent: agent.name.clone(), at: now, print: id.clone(), ..Print::default() });
+        s.same.push(Print { agent: agent.name.clone(), at: now, print: id.clone(), daily_subject, ..Print::default() });
         s.daily.opportunities += 1;
         if alert {
             s.daily.alerts += 1;
@@ -644,6 +654,63 @@ mod tests {
             idea: true,
             ..Offer::default()
         }
+    }
+
+    #[test]
+    fn distinct_appointment_titles_are_admitted_but_repeated_titles_and_ids_are_not() {
+        let now = py::time_time();
+        for (first, second) in [
+            ("Réunion parents d’élèves", "Réunion syndic"),
+            ("Rendez-vous dentiste", "Rendez-vous banque"),
+            ("Réunion de travail lundi", "Réunion de travail jeudi"),
+        ] {
+            let (_dir, c) = fixture();
+            let appointment = |id: &str, title: &str, at: f64| {
+                let hint = crate::plans::sources::Hint {
+                    agent: "vie".into(),
+                    source: "calendar".into(),
+                    key: format!("calendar:phone:{id}"),
+                    title: title.into(),
+                    start: at + DAY,
+                    ..Default::default()
+                };
+                let mut offer = crate::plans::sources::appointment_offer(&c, &hint, at);
+                offer.idea = true;
+                offer
+            };
+            let mut offer = appointment("first", first, now);
+            keep_made(&c, &mut offer, None, now).unwrap();
+            answer(&c, "vie", &offer.id, true, now + 1.).unwrap();
+            let later = now + 3. * DAY;
+            let mut saved = load(&c);
+            let renamed = appointment("first", second, later);
+            assert!(admit(&mut saved, &renamed, person_zone(&c), later).is_err());
+            let repeated = appointment("second", &first.to_lowercase(), later);
+            assert!(admit(&mut saved, &repeated, person_zone(&c), later).is_err());
+            let mut next = appointment("second", second, later);
+            keep_made(&c, &mut next, None, later).unwrap();
+        }
+    }
+
+    #[test]
+    fn one_place_across_agents_and_restarts_expires_at_fourteen_days() {
+        let now = py::time_time();
+        let (_dir, c) = fixture();
+        let first = "Samedi 19 décembre, filez au marché de Noël place Carnot, ouvert jusqu’à 22h.";
+        let mut offer = card("vie", first, now);
+        keep_made(&c, &mut offer, None, now).unwrap();
+        answer(&c, "vie", &offer.id, true, now + 1.).unwrap();
+        let mut saved = load(&c);
+        let another = card("bip", "Concert place Carnot", now + DAY);
+        assert!(admit(&mut saved, &another, person_zone(&c), now + DAY).is_err());
+        let again = Subject::new(&saved.key, "Le 20 décembre, flâne au marche de noel, place CARNOT.");
+        assert!(again.recent(&saved, now + 14. * DAY - 1.));
+        assert!(!again.recent(&saved, now + 14. * DAY));
+        assert!(!Subject::new(&saved.key, "Visite guidée à la Fondation Bullukian").recent(&saved, now + DAY));
+        let (_other_dir, other) = fixture();
+        assert!(!again.recent(&load(&other), now + DAY));
+        let file = std::fs::read_to_string(path(&c)).unwrap();
+        assert!(!file.contains("Carnot") && !file.contains("marché"));
     }
 
     #[test]

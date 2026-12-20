@@ -22,9 +22,11 @@ TEXTS = CASES["texts"]
 LANGS = ("fr", "en", "de", "es")
 
 
-def smart_place(bridges, fakes, clock_hour=None, **proactive):
+def smart_place(bridges, fakes, clock_hour=None, *, reading=False, **proactive):
     """Coach, set to « Intelligente », its passes' model the fake one (as `[notebook]` names it)."""
     def change(c):
+        if reading:
+            (Path(c["hermes"]["home"]) / "config.yaml").write_text("model:\n  provider: lmstudio\n  default: mistral-5-nano\n")
         c.update(notebook={"base_url": fakes.model.url + "/v1", "key": "sk-nb", "model": "small-eu"},
                  proactive={"tick_seconds": 3600, **proactive})
     bridge = place(bridges, fakes, change=change, clock_hour=clock_hour)

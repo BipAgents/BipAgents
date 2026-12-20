@@ -1407,6 +1407,65 @@ fn review_the_contract_says_five_kinds_and_no_route_text() {
 
 // -- the fixes of the review (29/11) -----------------------------------------------------------------------------------
 
+/// Hermes' rule (patch 0024 `is_closed`): an exact name, or a start ending in « * ».
+fn hermes_closes(closed: &[String], name: &str) -> bool {
+    closed.iter().any(|c| c.strip_suffix('*').map_or(c == name, |start| name.starts_with(start)))
+}
+
+/// R-B (rien d'actif sans accord): the turn a pass starts for what only informs runs its reading tools only. Hermes
+/// gets every other tool it may have, as few starts as say it (under its 128), and the bridge refuses its own in that
+/// run.
+#[test]
+fn fix_the_turn_of_what_only_informs_closes_every_tool_but_its_reading_ones() {
+    let bridge: Vec<String> = ["start_task", "ask_agent", "message_agent", "create_page", "offer_act", "plan_propose",
+                               "calendar_add", "calendar_list", "mail_draft", "mail_search", "routine_schedule", "weather",
+                               "route", "map_image", "upcoming_dates", "reminders_add", "read_page", "contacts_add"]
+        .iter()
+        .map(|n| format!("{}{n}", crate::tool_diet::BRIDGE_PREFIX))
+        .chain(["mcp__notion__*".to_string(), "mcp__my_server__*".to_string()])
+        .collect();
+    let closed = closed_list(&bridge).unwrap();
+    assert!(closed.len() <= CLOSED_MAX && CLOSED_MAX < 128, "{}", closed.len());
+    for open in DIRECT_OPEN {
+        assert!(!hermes_closes(&closed, open), "{open} closed: {closed:?}");
+    }
+    for name in ["mcp__bipagents__start_task", "mcp__bipagents__ask_agent", "mcp__bipagents__message_agent",
+                 "mcp__bipagents__create_page", "mcp__bipagents__offer_act", "mcp__bipagents__plan_propose",
+                 "mcp__bipagents__calendar_add", "mcp__bipagents__calendar_update", "mcp__bipagents__calendar_delete",
+                 "mcp__bipagents__mail_draft", "mcp__bipagents__routine_schedule", "mcp__bipagents__reminders_add",
+                 "mcp__bipagents__heavy_work", "mcp__bipagents__notebook_write", "mcp__bipagents__route_later",
+                 "delegate_task", "browser_navigate", "browser_click", "computer_use", "terminal", "execute_code",
+                 "process", "write_file", "patch", "memory", "skill_manage", "send_message", "cronjob", "todo", "clarify",
+                 "session_search", "text_to_speech", "image_generate", "web_crawl", "mcp__stealth__browser_navigate",
+                 "mcp__bipconn_garmin__activities", "mcp__bipagents_pay__pay_with_card", "mcp__bipagents_vault__vault_login",
+                 "mcp__bipagents_files__shared_files_write", "mcp__bipagents_connectors__connector_register",
+                 "mcp__notion__create_page", "mcp__my_server__send", "mcp__acme__anything", "a_tool_hermes_adds_later"] {
+        assert!(hermes_closes(&closed, name), "{name} open: {closed:?}");
+    }
+    // every tool the apps know by its kind, but the open ones
+    for kind in crate::tool_kinds::KINDS {
+        for name in kind.names {
+            let bridge = format!("{}{name}", crate::tool_diet::BRIDGE_PREFIX);
+            for full in [name.to_string(), bridge] {
+                assert!(DIRECT_OPEN.contains(&full.as_str()) || hermes_closes(&closed, &full), "{full} open");
+            }
+        }
+    }
+    // the bridge's own gate, in that run only
+    direct_run("vie", "run_d", true);
+    for tool in ["start_task", "ask_agent", "create_page", "offer_act", "mail_draft", "calendar_add", "notebook_write"] {
+        let why = direct_gate("vie", Some("run_d"), tool).unwrap_or_default();
+        assert!(why.starts_with("Not done: this turn only informs"), "{tool}: {why}");
+    }
+    for tool in DIRECT_BRIDGE {
+        assert!(direct_gate("vie", Some("run_d"), tool).is_none(), "{tool}");
+    }
+    assert!(direct_gate("vie", Some("run_other"), "start_task").is_none());
+    assert!(direct_gate("budget", Some("run_d"), "start_task").is_none());
+    direct_run("vie", "run_d", false);
+    assert!(direct_gate("vie", Some("run_d"), "start_task").is_none());
+}
+
 /// R-B: a Hermes without patch 0024 (its file, its wiring) ignores `closed_tools`: no turn of what only informs there.
 #[test]
 fn fix_no_turn_of_what_only_informs_where_hermes_can_t_close_tools() {
@@ -1424,6 +1483,8 @@ fn fix_no_turn_of_what_only_informs_where_hermes_can_t_close_tools() {
     std::fs::create_dir_all(code.join("gateway/platforms")).unwrap();
     std::fs::write(code.join(CLOSED_TOOLS_WIRING.0), "from agent.closed_tools import apply\n").unwrap();
     assert!(closes_tools(&config, &vie));
+    let closed = direct_turn_ready(&config, &vie).expect("its list");
+    assert!(hermes_closes(&closed, "mcp__bipagents__start_task") && !hermes_closes(&closed, "web_search"));
 }
 
 /// R-C (rien d'actif sans accord): a 1.1 search or route card still waiting at the update is closed cleanly: no more
@@ -1596,6 +1657,40 @@ fn review2_an_offers_file_it_cannot_save_never_lifts_the_day_s_limits() {
     assert!(!(first && again), "the same told twice, offers.json not writable");
 }
 
+/// R-B2 (rien d'actif sans accord): dans Hermes patch 0024 (`agent/closed_tools.py`), `parse()` exige qu'aucun nom
+/// de `closed_tools` ne contienne d'espace (`not any(c.isspace() for c in n)`, `0 < len <= 200`, `<= 128` noms),
+/// sinon il renvoie `None` et ne ferme AUCUN outil du tour. Or `direct_closed_tools` passe les noms bruts
+/// `mcp__<n>__*` des serveurs MCP du profil à `closed_list`, qui ne filtre ni ne valide les espaces: un serveur nommé
+/// « bip tools » (ou « b notes », « bipagents 2 », «  extra ») produit « mcp__bip * », qui fait rejeter toute la
+/// liste par Hermes. Rouge: entrée avec espace dans `closed_tools`.
+#[test]
+fn review2_an_mcp_server_with_a_space_in_its_name_never_disables_closed_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config_in(dir.path());
+    let home = dir.path().join("hermes");
+    config.hermes.home = home.to_string_lossy().into_owned();
+    let profile = home.join("profiles/vie");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("config.yaml"),
+        "mcp_servers:\n  \"bip tools\":\n    url: https://example.com/mcp\n",
+    )
+    .unwrap();
+    let vie = config.agents["vie"].clone();
+    if let Some(closed) = direct_closed_tools(&config, &vie) {
+        // La règle exacte de Hermes patch 0024 (`agent/closed_tools.py:88-90`)
+        let bad: Vec<&String> = closed
+            .iter()
+            .filter(|n| n.is_empty() || n.len() > 200 || n.chars().any(char::is_whitespace))
+            .collect();
+        assert!(
+            bad.is_empty() && closed.len() <= 128,
+            "Hermes patch 0024 rejects the whole closed_tools list (0 tools closed) because of: {bad:?}"
+        );
+        assert!(hermes_closes(&closed, "mcp__bip_tools__run"), "sanitized server tool left open: {closed:?}");
+    }
+}
+
 // -- the fixes of the confirmation review (29/11) ----------------------------------------------------------------------
 
 /// R-A2 (l'argent, écriture impossible): when `offers.json` cannot be saved (read-only data dir), `keep_made` (both
@@ -1647,6 +1742,59 @@ fn fix2_write_failure_fails_closed_across_mutations_and_remembers_lost() {
     assert_eq!(load(&config).lost, n);
 }
 
+/// R-B2 (rien d'actif sans accord): MCP server names with spaces, mixed case, hyphens, or leading spaces produce a
+/// valid Hermes patch 0024 `closed_tools` list covering all sanitized tools without closing any open tool; invalid
+/// entries passed directly to `closed_list` (whitespace, control chars including Python's U+001C..=U+001F, empty) or
+/// an unreadable profile `config.yaml` fail closed (`None`).
+#[test]
+fn fix2_closed_list_enforces_hermes_0024_invariants_and_weird_mcp_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config_in(dir.path());
+    let home = dir.path().join("hermes");
+    config.hermes.home = home.to_string_lossy().into_owned();
+    let profile = home.join("profiles/vie");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("config.yaml"),
+        "mcp_servers:\n  \"bip tools\":\n    url: https://example.com/1\n  \"b notes\":\n    url: https://example.com/2\n  \"bipagents 2\":\n    url: https://example.com/3\n  \" extra\":\n    url: https://example.com/4\n  BipTools:\n    url: https://example.com/5\n  bip-tools:\n    url: https://example.com/6\n",
+    )
+    .unwrap();
+    let vie = config.agents["vie"].clone();
+    let closed = direct_closed_tools(&config, &vie).expect("valid closed list");
+    assert!(!closed.is_empty() && closed.len() <= CLOSED_MAX && CLOSED_MAX < 128, "{}", closed.len());
+    assert!(closed.iter().all(|n| closed_name_ok(n)), "invalid entry for patch 0024: {closed:?}");
+    for open in DIRECT_OPEN {
+        assert!(!hermes_closes(&closed, open), "{open} closed: {closed:?}");
+    }
+    for tool in [
+        "mcp__bip_tools__run",
+        "mcp__b_notes__run",
+        "mcp__bipagents_2__run",
+        "mcp___extra__run",
+        "mcp__BipTools__run",
+        "mcp__biptools__run",
+        "mcp__bip-tools__run",
+        "mcp__bipagents__start_task",
+        "terminal",
+    ] {
+        assert!(hermes_closes(&closed, tool), "{tool} left open: {closed:?}");
+    }
+    // direct invariant enforcement on `closed_list` (fail closed on any patch 0024 violation)
+    for bad in [
+        "mcp__bip tools__*",
+        "web_search\tfoo",
+        "web_search\nfoo",
+        "web_search\u{00a0}foo",
+        "web_search\u{001f}foo",
+        "",
+    ] {
+        assert!(closed_list(&[bad.to_string()]).is_none(), "expected None for invalid entry {bad:?}");
+    }
+    // unreadable/broken profile config.yaml fails closed
+    std::fs::write(profile.join("config.yaml"), "mcp_servers: [unterminated").unwrap();
+    assert!(direct_closed_tools(&config, &vie).is_none(), "broken config.yaml must fail closed");
+}
+
 // -- relecture indépendante perso (30/11): les tests rouges -----------------------------------------------------------
 
 /// A by-hand agent (`host_home`: the HERMES_HOME of the gateway serving it, « its tools stay with its administrator »)
@@ -1668,6 +1816,26 @@ fn review_perso_a_by_hand_agent_s_own_hermes_is_never_taken_for_the_hub_s() {
     vie.host_home = Some(dir.path().join("admin-home").to_string_lossy().into_owned());
     assert!(!closes_tools(&config, &vie), "a by-hand agent's own Hermes taken for the hub's patched one");
 }
+
+/// A by-hand agent's MCP servers live in `<host_home>/profiles/<name>/config.yaml` (config.rs `host_home`), never in
+/// the hub's home: `direct_closed_tools` reads the hub's (services.rs `profile_home` ignores `host_home`), so its
+/// servers are not named, and the sweep never closes a server starting like an open tool (`mcp__b…`, as
+/// `mcp__bipagents__weather`). Red: `mcp__bluesky__post_status` stays open in the turn nobody asked for.
+#[test]
+fn review_perso_a_by_hand_agent_s_own_mcp_servers_are_closed_in_the_turn_of_what_only_informs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config_in(dir.path());
+    config.hermes.home = dir.path().join("hub-home").to_string_lossy().into_owned();
+    let admin = dir.path().join("admin-home");
+    let profile = admin.join("profiles/vie");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join("config.yaml"), "mcp_servers:\n  bluesky:\n    url: https://example.com/mcp\n").unwrap();
+    let mut vie = config.agents["vie"].clone();
+    vie.host_home = Some(admin.to_string_lossy().into_owned());
+    let closed = direct_closed_tools(&config, &vie).expect("its list");
+    assert!(hermes_closes(&closed, "mcp__bluesky__post_status"), "a by-hand agent's own server left open: {closed:?}");
+}
+
 
 /// 09/12: « ✓ Oui · Je te mets un rappel… » said nothing of what « Oui » did. A reminder's and an event's answered
 /// card says it once, with its moment as the card says it (« mer. 17 · 9 h »), or why not, in plain words.

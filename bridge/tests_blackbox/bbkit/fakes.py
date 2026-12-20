@@ -377,7 +377,7 @@ class FakeHermes(Fake):
             if delay > 0:
                 await asyncio.sleep(delay)
             status = self.capabilities.get(agent, 200)
-            return JSONResponse({"runs": True} if status == 200 else {"error": "down"}, status_code=status)
+            return JSONResponse({"runs": True, "daily_reading": True, "reading_queries": True} if status == 200 else {"error": "down"}, status_code=status)
         if path == "/v1/toolsets":
             return JSONResponse({"data": self.toolsets})
         if path == "/health/detailed":   # Hermes v0.22.5: what its gateway does now, by its own count

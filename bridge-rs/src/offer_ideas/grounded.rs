@@ -537,7 +537,7 @@ mod tests {
         let conversations = vec![("s1".to_string(), turns.iter().map(|t| t.to_string()).collect::<Vec<_>>())];
         let events: Vec<String> = events.iter().map(|e| e.to_string()).collect();
         let dates: Vec<String> = dates.iter().map(|d| d.to_string()).collect();
-        super::super::input("Sunday 2026-12-06 03:10 (Europe/Paris)", lang, &can_use, None, &conversations, &events, &dates, 3500)
+        super::super::input(false, "Sunday 2026-12-06 03:10 (Europe/Paris)", lang, &can_use, None, &conversations, &events, &dates, 3500)
     }
 
     fn idea(label: &str, prompt: &str, topic: &str) -> Value {
@@ -645,7 +645,7 @@ mod tests {
         let brunch = |turns: &[&str], events: &[&str]| {
             let conversations = vec![("s1".to_string(), turns.iter().map(|t| t.to_string()).collect::<Vec<_>>())];
             let events: Vec<String> = events.iter().map(|e| e.to_string()).collect();
-            super::super::input("Wednesday 2026-12-30 09:00 (Europe/Paris)", "fr", &[], None, &conversations, &events, &[], 3500)
+            super::super::input(false, "Wednesday 2026-12-30 09:00 (Europe/Paris)", "fr", &[], None, &conversations, &events, &[], 3500)
         };
         let saturday = idea("La météo du samedi 2 janvier pour le brunch ?", "Regarde la météo.", "brunch");
         assert_eq!(check(&saturday, &brunch(&[], &["Sat 2027-01-02 12:00 · Brunch"]), "vie", "fr", end), Ok(()));

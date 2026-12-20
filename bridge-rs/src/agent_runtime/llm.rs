@@ -212,6 +212,7 @@ pub struct LlmResponse {
 
 #[derive(Debug, Clone, Default)]
 pub struct CallOptions {
+    pub no_retry: bool,
     pub reasoning: Option<Value>,
     pub stream: bool,
     pub disable_thinking_for_recovery: bool,
@@ -1563,6 +1564,7 @@ where
     U: FnMut(&CallUsage),
 {
     let opts = CallOptions {
+        no_retry: false,
         reasoning: base_reasoning.clone(),
         stream,
         disable_thinking_for_recovery: false,
@@ -1614,6 +1616,7 @@ where
             "Please provide a direct plain-text answer to the user now."
         };
         let retry_opts = CallOptions {
+            no_retry: false,
             reasoning: None,
             stream: false,
             disable_thinking_for_recovery: true,
@@ -1776,6 +1779,7 @@ pub async fn generate_title(
         }),
     ];
     let opts = CallOptions {
+        no_retry: false,
         reasoning: None,
         stream: false,
         disable_thinking_for_recovery: true, // automatically floors GLM to `low` (patch 0011)!

@@ -295,6 +295,9 @@ impl<'a> Call<'a> {
         start: Instant,
         opts: &CallOptions,
     ) -> Result<Option<LlmResponse>, String> {
+        if opts.no_retry {
+            return Err(failure.message);
+        }
         let Some(minimum) = failure.delay.filter(|_| !self.exhausted()) else { return Err(failure.message) };
         let backoff = Duration::from_millis((500 << (self.attempts - 1)) + rand::thread_rng().gen_range(0..250));
         let delay = backoff.max(minimum);

@@ -667,11 +667,15 @@ pub fn task_budget(config: &crate::config::Config, job: &Dict) -> f64 {
         None => euros_for(config, int_of(job.get("max_tokens"))),
     };
     if job.get("used_browser") == Some(&Value::Bool(true)) {
-        if let Some(limit) = browser_budget(crate::handover::on_offer(), config.jobs.browser_limit_eur, 0.0) {
-            return budget.min(limit);
-        }
+        return web_task_budget(config, budget);
     }
     budget
+}
+
+/// The same web ceiling applies to a background read and a browsing task.
+pub(crate) fn web_task_budget(config: &crate::config::Config, budget: f64) -> f64 {
+    browser_budget(crate::handover::on_offer(), config.jobs.browser_limit_eur, 0.0)
+        .map_or(budget, |limit| budget.min(limit))
 }
 
 /// What the task took so far, in euros (task_cost.rs).

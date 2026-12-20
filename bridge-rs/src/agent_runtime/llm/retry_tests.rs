@@ -458,7 +458,7 @@ async fn mandatory_reasoning_short_calls_preserve_the_body_and_stop_after_one_re
     ] {
         let peer = Peer::new(vec![first, last]).await;
         let base = "https://api.eurouter.ai/api/v1";
-        let mut body = crate::offer_ideas::pass_body("unknown-model", base, "test", &["first".into()]);
+        let mut body = crate::offer_ideas::pass_body(false, "unknown-model", base, "test", &["first".into()]);
         let request = http.post(&peer.endpoint.base_url);
         let (status, _) = crate::model_route::send_short(request, &body).await.unwrap();
         assert_eq!((status, peer.count()), (expected, count));

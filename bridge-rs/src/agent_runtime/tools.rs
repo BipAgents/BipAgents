@@ -478,6 +478,18 @@ pub fn wrap_untrusted_tool_result(source: &str, content: &str) -> String {
     )
 }
 
+/// Only for parsing a saved result. Require the exact engine envelope, including
+/// the matching tool name. Model-facing text always retains the warning.
+pub(crate) fn protected_result<'a>(name: &str, body: &'a str) -> Option<&'a str> {
+    let (header, content) = body.trim().split_once("\n\n")?;
+    let empty = wrap_untrusted_tool_result(name, "");
+    if header != empty.split_once("\n\n")?.0 {
+        return None;
+    }
+    let raw = content.strip_suffix("\n</untrusted_tool_result>")?;
+    (!raw.contains("untrusted_tool_result")).then_some(raw)
+}
+
 pub fn run_tool_describe(toolset: &ResolvedToolset, name: &str) -> String {
     match toolset.by_name.get(name) {
         Some(def) => serde_json::to_string_pretty(&json!({

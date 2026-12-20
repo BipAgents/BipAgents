@@ -1637,6 +1637,7 @@ pub async fn exec_vision_analyze_with_config(
     })];
     // Use `llm::chat_once` with GLM `low` reasoning floor + full `provider` routing + exact `CallUsage` accounting!
     let opts = super::llm::CallOptions {
+        no_retry: false,
         reasoning: None,
         stream: false,
         disable_thinking_for_recovery: true,

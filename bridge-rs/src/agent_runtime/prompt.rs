@@ -148,7 +148,7 @@ pub fn newest_note_in_history(texts: &[&str], prefix: &str, end: &str) -> Option
     None
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct DailyPromptSnapshot {
     day: String,
     memory: Vec<String>,
