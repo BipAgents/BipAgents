@@ -1568,7 +1568,9 @@ async fn ask_secret_tool(state: &AppState, agent: &AgentConfig, arguments: &Dict
     let (origin, kind) = match kept {
         Some(item) => {
             let kept_origin = item.origin.clone().unwrap_or_default();
-            if !origin.is_empty() && origin != kept_origin {
+            if !origin.is_empty() && origin != kept_origin
+                && crate::vault::normalize_origin(&kept_origin).as_ref().ok() != Some(&origin)
+            {
                 tracing::info!(agent = %agent.name, secret = %name, "secret card not made: a kept name asked for another site");
                 return Ok(refusal(&format!(
                     "« {name} » is kept for another site{}: to have it typed anew, ask again without `site` (or with \

@@ -94,6 +94,17 @@ def no_login_kept(bridge):
     assert [i for i in items if i["kind"] == "login"] == [], items
 
 
+def test_login_card_warns_about_a_differently_spelled_site(bridges, fakes):
+    bridge = setup(bridges, fakes)
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(tool, bridge, "ask_secret", {**LOGIN, "site": "www.bücher.example:8443/login"})
+        card = wait_card(bridge, "bip-secret-")
+        assert answer(bridge, card, {"allow": False}).status_code == 200
+        assert not_done(pending.result(timeout=60))
+        assert card["bip_secret_site"] == "www.xn--bcher-kva.example:8443"
+        assert card["description"] == "Ce nom s’écrit autrement · www.xn--bcher-kva.example:8443"
+
+
 def test_the_card_says_what_it_is_for_and_an_older_app_answers_it_as_before(bridges, fakes):
     bridge = setup(bridges, fakes)
     with ThreadPoolExecutor(2) as pool:

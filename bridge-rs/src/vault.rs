@@ -328,7 +328,11 @@ pub fn normalize_origin(url: &str) -> Result<String, VaultError> {
         Some(p) if p != 0 && p != default => format!(":{p}"),
         _ => String::new(),
     };
-    Ok(format!("{}://{}{port}", parts.scheme, hostname.unwrap_or_default().to_lowercase()))
+    // Keep urlsplit's authority boundary, but spell the host as the browser and vault matcher do.
+    let host = hostname.unwrap_or_default();
+    let host = if host.contains(':') { format!("[{host}]") } else { host };
+    let host = url::Host::parse(&host).map_err(|_| invalid("site must be a web address"))?;
+    Ok(format!("{}://{host}{port}", parts.scheme))
 }
 
 /// The longest login page address kept (`login_url`).
@@ -3063,6 +3067,8 @@ mod tests {
     #[test]
     fn origins_as_typed() {
         assert_eq!(normalize_origin("HTTPS://Example.com:443/a?b").unwrap(), "https://example.com");
+        assert_eq!(normalize_origin("bücher.example:8443/p").unwrap(), "https://xn--bcher-kva.example:8443");
+        assert_eq!(normalize_origin("[::1]:8443").unwrap(), "https://[::1]:8443");
         assert_eq!(normalize_origin("example.com:8443").unwrap(), "https://example.com:8443");
         assert_eq!(normalize_origin("sncf-connect.com/login").unwrap(), "https://sncf-connect.com");
         assert!(

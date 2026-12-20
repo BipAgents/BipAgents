@@ -393,19 +393,38 @@ async fn the_agent_reads_and_searches_its_knowledge_pages() {
         .unwrap();
     let args = |v: Value| -> Dict { serde_json::from_value(v).unwrap() };
     let text = |d: Dict| Value::Object(d)["content"][0]["text"].as_str().unwrap().to_string();
-    let listed = text(agent_tools::knowledge_tool(&config, &agent, "knowledge_read", &args(json!({}))).unwrap());
-    assert_eq!(listed.lines().collect::<Vec<_>>(), vec!["mail/index.md", "mail/people/sam.md"]);
-    let read =
-        agent_tools::knowledge_tool(&config, &agent, "knowledge_read", &args(json!({"path": "mail/people/sam.md"})))
-            .unwrap();
-    assert!(text(read).contains("Repas"));
-    let found =
-        agent_tools::knowledge_tool(&config, &agent, "knowledge_search", &args(json!({"words": "repas dimanche"})))
-            .unwrap();
+    use bipbridge::memory_edit::KnowledgeAccess::{Owner, Shared};
+    let read = |access, path: &str| {
+        agent_tools::knowledge_tool(&config, &agent, "knowledge_read", &args(json!({"path": path})), access).unwrap()
+    };
+    let search = |access| {
+        text(agent_tools::knowledge_tool(&config, &agent, "knowledge_search", &args(json!({"words": "sam"})), access).unwrap())
+    };
+    std::fs::create_dir_all(profile.join("knowledge/notes")).unwrap();
+    std::fs::write(profile.join("knowledge/notes/import.txt"), "Sam import").unwrap();
+    std::fs::create_dir_all(profile.join("knowledge/mailing")).unwrap();
+    std::fs::write(profile.join("knowledge/mailing/plan.md"), "Sam commun").unwrap();
+    assert_eq!(text(read(Owner, "")), "mail/index.md\nmail/people/sam.md\nmailing/plan.md\nnotes/import.txt");
+    assert!(text(read(Owner, "mail/people/sam.md")).contains("Repas"));
+    assert_eq!(text(read(Owner, "notes/import.txt")), "Sam import");
+    let words = args(json!({"words": "repas dimanche"}));
+    let found = agent_tools::knowledge_tool(&config, &agent, "knowledge_search", &words, Owner).unwrap();
     assert_eq!(text(found), "mail/people/sam.md: - 2026-10-18 — Repas chez Sam dimanche");
-    let outside =
-        agent_tools::knowledge_tool(&config, &agent, "knowledge_read", &args(json!({"path": "../../.env"}))).unwrap();
-    assert_eq!(outside["isError"], true);
+    assert!(search(Owner).contains("Sam import"));
+    assert_eq!(read(Owner, "../../outside.md")["isError"], true);
+
+    assert_eq!(text(read(Shared, "")), "mailing/plan.md");
+    assert_eq!(text(read(Shared, "mailing/plan.md")), "Sam commun");
+    assert_eq!(search(Shared), "mailing/plan.md: Sam commun");
+    for path in ["/mail/index.md", "mailing/../mail/people/sam.md", "notes/import.txt"] {
+        assert_eq!(read(Shared, path)["isError"], true, "{path}");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("mail", profile.join("knowledge/alias")).unwrap();
+        assert_eq!(read(Shared, "alias/index.md")["isError"], true);
+        assert!(text(read(Owner, "alias/index.md")).starts_with("# Index"));
+    }
     let _ = AudioMaker::new; // the type is public for the app
 }
 

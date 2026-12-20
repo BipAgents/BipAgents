@@ -12,7 +12,7 @@ from bbkit.common import AUTH, sse
 from bbkit.mcp import TOKEN, call, give_token, media_of, text_of
 from test_family_agent import make_family_agent
 from test_households_and_peers import household
-from test_shared_agents import link, wait
+from test_shared_agents import check_common_memory, link, wait
 
 TOKENS = {"alex": "a" * 64, "marie": "b" * 64, "paul": "c" * 64}
 
@@ -91,6 +91,8 @@ def test_the_family_writes_in_one_conversation(bridges, fakes):
     assert "[Marie, a member of the family (household « marie »), writes to you:]\nUne idée pour dimanche ?" in run["input"]
     alex_threads = a.get("/v1/threads", headers=AUTH, params={"agent": "famille"}).json()["threads"]
     assert [t["kind"] for t in alex_threads] == ["family"]
+
+    check_common_memory(a, "famille")
 
     # Paul writes while Marie's turn goes on: his message waits behind it, it never steers her turn
     paul = c.post("/v1/threads/main/messages", headers=AUTH,

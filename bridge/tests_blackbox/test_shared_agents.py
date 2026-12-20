@@ -10,6 +10,7 @@ import time
 import httpx
 
 from bbkit.common import AUTH, sse
+from bbkit.mcp import call, give_token, not_done, text_of
 from test_households_and_peers import household
 
 # A relative's run as Hermes gets it (patch 0018's mark), for the family's agent's members and other households'
@@ -18,6 +19,35 @@ RELATIVE_RUN_TOOLS = ["mcp__bipagents__knowledge_read", "mcp__bipagents__knowled
                       "mcp__bipagents__route", "mcp__bipagents__map_image", "web_search"]
 SESSION = "api_main"
 SHARED = {"agent": "cuisine__alex"}
+
+
+def check_common_memory(bridge, agent, owner=False):
+    give_token(bridge, agent)
+    folder = bridge.home / ".hermes" / "profiles" / agent / "knowledge"
+    pages = {"mail/index.md": "Sam mail", "notes/source/import.txt": "Sam import", "plan.md": "Sam commun"}
+    for path, words in pages.items():
+        (folder / path).parent.mkdir(parents=True, exist_ok=True)
+        (folder / path).write_text(words)
+    visible = pages if owner else {"plan.md": "Sam commun"}
+    assert text_of(call(bridge, "knowledge_read", {})).splitlines() == list(visible)
+    for path, words in pages.items():
+        result = call(bridge, "knowledge_read", {"path": path})
+        if path in visible:
+            assert text_of(result) == words
+        else:
+            assert not_done(result) and f"no page {path}" in text_of(result), result
+    expected = [f"{path}: {words}" for path, words in visible.items()]
+    assert text_of(call(bridge, "knowledge_search", {"words": "Sam"})).splitlines() == expected
+
+
+def test_a_relatives_room_turn_reads_only_common_memory(bridges, fakes):
+    bridge = household(bridges, fakes, "alex", ["cuisine"])
+    check_common_memory(bridge, "cuisine", owner=True)
+    guest = bridge.state_dir / "rooms-guest.json"
+    guest.write_text(json.dumps({"runs": {"r1": {"agent": "cuisine", "at": time.time()}}}))
+    check_common_memory(bridge, "cuisine")
+    guest.unlink()
+    check_common_memory(bridge, "cuisine", owner=True)
 
 
 def wait(predicate, timeout=10.0):

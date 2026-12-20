@@ -277,7 +277,10 @@ pub struct Request {
 
 impl Request {
     pub fn host(&self) -> String {
-        self.origin.split("://").nth(1).unwrap_or(&self.origin).to_string()
+        // An existing connector may still have its pre-IDNA origin.
+        crate::vault::normalize_origin(&self.origin).ok()
+            .and_then(|origin| origin.split_once("://").map(|(_, host)| host.to_owned()))
+            .unwrap_or_default()
     }
 
     /// For a password the identifier is asked too (always); for the others when the agent gave one.
@@ -609,8 +612,17 @@ pub fn service_of(request: &Request) -> String {
 /// accès » reached an English person).
 pub fn sentence(lang: &str, shown: &str, request: &Request) -> String {
     let lang = crate::names::names(lang).lang;
-    let service = service_of(request);
     let host = request.host();
+    if host.split('.').any(|label| label.starts_with("xn--")) {
+        let warning = match lang {
+            "fr" => "Ce nom s’écrit autrement",
+            "de" => "Dieser Name wird anders geschrieben",
+            "es" => "Este nombre se escribe de otra forma",
+            _ => "This name is spelled differently",
+        };
+        return format!("{warning} · {host}");
+    }
+    let service = service_of(request);
     let site = if host.is_empty() { String::new() } else { format!(" ({host})") };
     match (lang, request.kind.as_str()) {
         ("fr", "code") => format!("{shown} a besoin du code reçu pour {service}{site}"),
@@ -1087,6 +1099,23 @@ mod tests {
             reason: "Pour tes commandes".into(),
             browser_login: true,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cards_warn_once_for_encoded_labels_even_on_saved_origins() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(&dir);
+        for site in ["www.bücher.example:8443", "www.xn--bcher-kva.example:8443"] {
+            let request = Request { origin: format!("https://{site}"), ..site_login("shop") };
+            let host = "www.xn--bcher-kva.example:8443";
+            assert_eq!(sentence("fr", "Vie", &request), format!("Ce nom s’écrit autrement · {host}"));
+            let id = open("unit-idna", request).unwrap();
+            let shown = item(&config, &id).unwrap();
+            assert_eq!(shown["bip_secret_site"], host);
+            assert_eq!(shown["command"], format!("shop · {host}"));
+            assert!(!shown["description"].as_str().unwrap().contains("bücher"));
+            cards().shift_remove(&id);
         }
     }
 

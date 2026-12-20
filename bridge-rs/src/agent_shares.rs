@@ -95,7 +95,7 @@ pub const TEXT_MAX: usize = 8000;
 pub const TITLE_MAX: usize = 80;
 /// A relative's turn is no longer « going on » after this (a restart lost its follower): the tools open again.
 pub const TURN_MAX_SECONDS: f64 = 3600.0;
-/// The bridge's MCP tools a relative's turn may use: the agent's own memory pages (common, decision 3A) and tools
+/// The bridge's MCP tools a relative's turn may use: common memory pages (except mail and imported notes) and tools
 /// reading nothing of the owner's.
 /// Not `dates`: it reads the birthdays of the owner's Carnet (2026-10-27).
 pub const RELATIVE_TOOLS: [&str; 5] = [
@@ -2207,7 +2207,9 @@ mod tests {
     #[test]
     fn only_harmless_tools_answer_during_a_relatives_turn() {
         for friend in [true, false] {
-            assert!(closed_tool("knowledge_read", friend).is_none());
+            for name in crate::agent_tools::KNOWLEDGE_TOOLS {
+                assert!(closed_tool(name, friend).is_none());
+            }
             assert!(closed_tool("weather", friend).is_none());
             for name in ["mail_search", "health_data", "calendar_events", "contacts_search", "read_page",
                          "list_pages", "delete_page", "notebook_search"]
