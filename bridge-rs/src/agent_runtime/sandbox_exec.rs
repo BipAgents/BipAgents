@@ -590,7 +590,7 @@ fn mount_field(path: &Path) -> String {
 pub(super) fn needs_file_approval(config: &Config, profile: &LoadedProfile, root: &crate::beneath::Dir,
                                  mode: SandboxMode, source: &str, removal: Option<&super::work_files::Removal>) -> bool {
     let targets = removal.map(|op| op.targets.iter().cloned().map(super::work_files::Operand::remove).collect())
-        .unwrap_or_else(|| super::work_files::file_operands(&profile.terminal.cwd, source));
+        .unwrap_or_else(|| super::work_files::collect_operands(&profile.terminal.cwd, source, mode == SandboxMode::ExpertUnsandboxed));
     let space = super::work_files::FileSpace { config, agent: &profile.agent_name, cwd: &profile.terminal.cwd,
         volumes: &profile.terminal.docker_volumes };
     space.resolve(targets).iter().any(|op| {
