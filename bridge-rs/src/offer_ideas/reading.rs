@@ -11,7 +11,8 @@ pub(super) fn enabled(c: &Config, agent: &AgentConfig) -> bool {
 
 pub(super) fn model_supported(model: &str) -> bool {
     let model = model.trim().to_ascii_lowercase();
-    matches!(model.strip_prefix("mistralai/").unwrap_or(&model), "mistral-5-nano" | "mistral-5-flash")
+    let name = model.strip_prefix("mistralai/").or_else(|| model.strip_prefix("mistral/")).unwrap_or(&model);
+    matches!(name, "mistral-5-nano" | "mistral-5-flash")
 }
 
 pub(super) fn items(c: &Config, agent: &str, now: f64, zone: Tz) -> Vec<String> {
@@ -392,7 +393,7 @@ For an option with a query only, call web_search once with EXACTLY that query. N
             selected.about.clone_from(&item.query);
             selected.subject = item.kind.to_owned();
             selected.uses.clear();
-            return deliver(state, agent, &selected, origin, zone, line, "local").await;
+            return deliver(state, agent, &selected, origin, zone, line, None).await;
         }
         let Some(item) = items.iter().filter(|item| item.local().is_none()).find(|item| {
             rows.iter().filter_map(|r| r.get("tool_calls")?.as_array()).flatten().any(|call| {
@@ -419,7 +420,7 @@ For an option with a query only, call web_search once with EXACTLY that query. N
             return false;
         }
     }
-    deliver(state, agent, &selected, origin, zone, &text, &source).await
+    deliver(state, agent, &selected, origin, zone, &text, Some(&source)).await
 }
 
 fn discovery_subject(item: &discovery::Choice, message: &str, quote: &str) -> String {
@@ -441,16 +442,18 @@ async fn deliver(
     origin: &Origin,
     zone: Tz,
     text: &str,
-    source: &str,
+    source: Option<&str>,
 ) -> bool {
     if !origin.still_visible(state, agent).await {
         return false;
     }
     let topic = offers::subject_of(offer);
-    let key = format!("reading:{topic}:{source}");
-    if daily::fact(state, agent, &key, text, topic, daily::Fact::Idea, |cfg| allowed(cfg, offer, origin, zone))
-        .await
-    {
+    let (key, kind) = match source {
+        Some(source) => (format!("reading:{topic}:{source}"), daily::Fact::Reading),
+        // A local choice keeps the same identity as in practical::deliver, even across a model change.
+        None => (format!("{topic}:{text}"), daily::Fact::Idea),
+    };
+    if daily::fact(state, agent, &key, text, topic, kind, |cfg| allowed(cfg, offer, origin, zone)).await {
         // A broad search can return a different outing tomorrow. The fact
         // already recorded its specific subject in the local receipt.
         if !matches!(origin, Origin::Discovery(..)) {
@@ -723,10 +726,16 @@ mod tests {
 
     #[test]
     fn only_nano_and_flash_can_read() {
-        for name in ["mistral-5-nano", "mistralai/mistral-5-flash", "Mistral-5-Flash", "mistralai/mistral-5-nano"] {
+        for name in [
+            "mistral-5-nano", "mistralai/mistral-5-flash", "Mistral-5-Flash", "mistralai/mistral-5-nano",
+            "mistral/mistral-5-nano", "mistral/mistral-5-flash",
+        ] {
             assert!(model_supported(name));
         }
-        for name in ["", "glm-5.3-flash", "mistral-5", "other/mistral-5-flash", "mistral-5-nano-test"] {
+        for name in [
+            "", "glm-5.3-flash", "mistral-5", "other/mistral-5-flash", "mistral-5-nano-test",
+            "mistral/mistral-5-nano-preview", "mistral/glm-5.3-flash",
+        ] {
             assert!(!model_supported(name));
         }
     }

@@ -24,6 +24,7 @@ def tool(name, **args):
 
 @pytest.mark.parametrize("agent_model,silent", [
     ("mistralai/mistral-5-nano", True), ("mistral-5-flash", False), ("z-ai/glm-5.3-flash", False),
+    ("mistral/mistral-5-nano", False), ("mistral/mistral-5-flash", False),
 ])
 def test_one_web_read_or_silence_without_retry(bridges, agent_model, silent):
     source = "https://museum.example/lyon"

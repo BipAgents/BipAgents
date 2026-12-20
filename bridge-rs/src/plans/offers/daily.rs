@@ -412,6 +412,7 @@ pub fn on_message(config: &Config, text: &str) -> Option<String> {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Fact {
     Idea,
+    Reading,
     Deadline { tomorrow: bool },
     Change,
 }
@@ -466,7 +467,7 @@ pub(crate) async fn fact(
             && match kind {
                 Fact::Change => s.daily.change_day.as_deref() != Some(&date),
                 Fact::Deadline { .. } => s.daily.deadline_day.as_deref() != Some(&date),
-                Fact::Idea => true,
+                Fact::Idea | Fact::Reading => true,
             }
     };
     let before = load(&c);
@@ -481,9 +482,9 @@ pub(crate) async fn fact(
             return None;
         }
         let id = format!("daily:{}", print(&s.key, &[identity]));
-        // The subject and the daily slot must be claimed together. Urgent
-        // changes and tomorrow's deadlines still reach the person.
-        let daily_subject = (!alert).then(|| Subject::new(&s.key, topic));
+        // Only web readings can repeat a subject under different wording.
+        // Local ideas use the sentence and reminders use the event ID.
+        let daily_subject = (kind == Fact::Reading).then(|| Subject::new(&s.key, topic));
         if s.same.iter().any(|p| p.print == id && now - p.at < SAME_DAYS * DAY)
             || daily_subject.as_ref().is_some_and(|subject| subject.recent(s, now))
         {
@@ -498,7 +499,7 @@ pub(crate) async fn fact(
         match kind {
             Fact::Change => s.daily.change_day = Some(date.clone()),
             Fact::Deadline { .. } => s.daily.deadline_day = Some(date.clone()),
-            Fact::Idea => {}
+            Fact::Idea | Fact::Reading => {}
         }
         let notify = s.daily.take_notice(now);
         s.same.push(Print { agent: agent.name.clone(), at: now, print: id.clone(), daily_subject, ..Print::default() });
@@ -654,6 +655,57 @@ mod tests {
             idea: true,
             ..Offer::default()
         }
+    }
+
+    #[tokio::test]
+    async fn local_ideas_repeat_only_the_same_sentence_and_reminders_only_the_same_event() {
+        let day = ZONE.with_ymd_and_hms(2026, 12, 14, 17, 5, 0).unwrap().timestamp() as f64;
+        let local = |kind: &str, text: &str| (format!("{kind}:{text}"), text.to_owned(), kind.to_owned());
+        let reminder = |id: &str, title: &str| {
+            (format!("calendar:phone:{id}"), format!("« {title} » est prévu demain à 10:00 · Cabinet."), title.to_owned())
+        };
+        for (first, second, gap) in [
+            (
+                local("conflict", "Demain, ta réunion se termine à 11 h 30 et ton cours commence à 11 h."),
+                local("conflict", "Demain, ton entretien se termine à 15 h 30 et ton atelier commence à 15 h."),
+                3.,
+            ),
+            (
+                local("reference", "Pour ta retouche, tu avais noté la peinture « Blanc cassé 12 »."),
+                local("reference", "Pour ta retouche, tu avais noté la peinture « Vert sauge 40 »."),
+                3.,
+            ),
+            (reminder("a", "Rendez-vous médecin Léa"), reminder("b", "Rendez-vous médecin Tom"), 3.),
+            (reminder("a", "Réunion de travail lundi"), reminder("b", "Réunion de travail jeudi"), 3.),
+            (reminder("a", "Cours de yoga"), reminder("b", "Cours de yoga"), 7.),
+        ] {
+            let (_dir, c) = fixture();
+            let state = AppState(std::sync::Arc::new(crate::app::Services::new(c.clone()).unwrap()));
+            let agent = &c.agents["vie"];
+            let send = async |at, (id, text, topic): &(String, String, String)| {
+                py::TEST_TIME.scope(at, fact(&state, agent, id, text, topic, Fact::Idea, |_| true)).await
+            };
+            assert!(send(day, &first).await, "{first:?}");
+            let later = day + gap * DAY;
+            assert!(!send(later, &first).await, "{first:?}");
+            assert!(send(later, &second).await, "{second:?}");
+            state.outbox.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn web_readings_still_reject_a_reworded_subject_from_another_source() {
+        let (_dir, c) = fixture();
+        let state = AppState(std::sync::Arc::new(crate::app::Services::new(c.clone()).unwrap()));
+        let agent = &c.agents["vie"];
+        let day = ZONE.with_ymd_and_hms(2026, 12, 14, 17, 5, 0).unwrap().timestamp() as f64;
+        let read = async |at, id: &str, topic: &str| {
+            py::TEST_TIME.scope(at, fact(&state, agent, id, topic, topic, Fact::Reading, |_| true)).await
+        };
+        assert!(read(day, "reading:a", "Le LOU reçoit Toulon à Gerland").await);
+        assert!(!read(day + 3. * DAY, "reading:b", "Toulon affronte le LOU").await);
+        assert!(read(day + 3. * DAY, "reading:c", "Concert au Transbordeur").await);
+        state.outbox.close().await;
     }
 
     #[test]
