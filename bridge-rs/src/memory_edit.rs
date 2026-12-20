@@ -266,42 +266,69 @@ pub fn resolve(path: &Path) -> PathBuf {
 
 /// `_page_path`: a knowledge page's file, never outside the folder (Err: Python's HTTPException 404, an `HttpError`).
 pub fn page_path(folder: &Path, relative: &str) -> anyhow::Result<PathBuf> {
+    page_path_for(folder, relative, KnowledgeAccess::Owner)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum KnowledgeAccess {
+    Owner,
+    Shared,
+}
+
+impl KnowledgeAccess {
+    fn allows(self, relative: &Path) -> bool {
+        self == Self::Owner || !(relative.starts_with("mail") || relative.starts_with("notes"))
+    }
+}
+
+pub fn page_path_for(folder: &Path, relative: &str, access: KnowledgeAccess) -> anyhow::Result<PathBuf> {
     let root = resolve(&folder.join("knowledge"));
     let path = resolve(&root.join(relative));
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    if !(path.starts_with(&root) && path != root) || !PAGE_SUFFIXES.iter().any(|s| name.ends_with(s)) {
+    // Check the resolved components, including when a common page links to an imported one.
+    if !path.strip_prefix(&root).is_ok_and(|p| !p.as_os_str().is_empty() && access.allows(p))
+        || !PAGE_SUFFIXES.iter().any(|s| name.ends_with(s))
+    {
         return Err(HttpError::new(404, "not a knowledge page").into());
     }
     Ok(path)
 }
 
 /// Every file under `root`, sorted as Python sorts `Path`s (by their parts).
-fn walk(root: &Path, out: &mut Vec<(Vec<String>, PathBuf)>, parts: &[String], depth: usize) {
-    if depth > 40 {
+fn walk(root: &Path, out: &mut Vec<(Vec<String>, PathBuf)>, parts: &[String], access: KnowledgeAccess) {
+    if parts.len() > 40 {
         return;
     }
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
+        // Don't spend the common pages' limit on private imports. The walk never follows links.
+        if parts.is_empty() && !access.allows(Path::new(&name)) {
+            continue;
+        }
         let mut these = parts.to_vec();
         these.push(name);
         let path = entry.path();
         // rglob does not descend into symlinked folders (Python 3.12)
         let is_link = entry.file_type().map(|t| t.is_symlink()).unwrap_or(false);
         if path.is_dir() && !is_link {
-            walk(&path, out, &these, depth + 1);
+            walk(&path, out, &these, access);
         }
         out.push((these, path));
     }
 }
 
 pub fn pages(folder: &Path) -> Vec<Dict> {
+    pages_for(folder, KnowledgeAccess::Owner)
+}
+
+pub fn pages_for(folder: &Path, access: KnowledgeAccess) -> Vec<Dict> {
     let root = folder.join("knowledge");
     let mut found = Vec::new();
     if !root.is_dir() {
         return found;
     }
     let mut all = Vec::new();
-    walk(&root, &mut all, &[], 0);
+    walk(&root, &mut all, &[], access);
     all.sort_by(|a, b| a.0.cmp(&b.0));
     for (parts, path) in all {
         let name = parts.last().cloned().unwrap_or_default();

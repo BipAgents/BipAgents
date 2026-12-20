@@ -35,6 +35,7 @@ use crate::agents_admin::Run;
 use crate::app::AppState;
 use crate::config::{AgentConfig, Config, SharedConfig};
 use crate::jobs::Jobs;
+use crate::memory_edit::KnowledgeAccess;
 use crate::push::PushService;
 use crate::tools_knowledge::{self as tk, tool_text};
 use crate::tts::{mono, voice_language, Resampler, SynthOptions, TtsError, TtsService, BACKGROUND, OUTPUT_RATE};
@@ -286,12 +287,18 @@ pub fn install_tools(config: &Config) -> &'static [Value] {
 
 /// An agent's own knowledge pages (memory_edit.py: knowledge/ in its profile, its person sees and edits them).
 /// Err: a page that is not UTF-8 (Python's UnicodeDecodeError, which it lets through).
-pub fn knowledge_tool(config: &Config, agent: &AgentConfig, name: &str, arguments: &Dict) -> anyhow::Result<Dict> {
-    use crate::memory_edit::{page_path, pages as listed};
+pub fn knowledge_tool(
+    config: &Config,
+    agent: &AgentConfig,
+    name: &str,
+    arguments: &Dict,
+    access: KnowledgeAccess,
+) -> anyhow::Result<Dict> {
+    use crate::memory_edit::{page_path_for, pages_for};
     let folder = crate::agents_admin::profile_folder(config, agent);
     // read_text: a missing page or one outside the folder is caught (HTTPException, OSError), bad UTF-8 is not
     let read = |relative: &str| -> anyhow::Result<Option<String>> {
-        let Ok(path) = page_path(&folder, relative) else { return Ok(None) };
+        let Ok(path) = page_path_for(&folder, relative, access) else { return Ok(None) };
         match tk::read_text(&path) {
             Ok(text) => Ok(Some(text)),
             Err(err) if err.kind() == std::io::ErrorKind::InvalidData => Err(err.into()),
@@ -301,7 +308,7 @@ pub fn knowledge_tool(config: &Config, agent: &AgentConfig, name: &str, argument
     if name == KNOWLEDGE_READ {
         let path = tk::strip(&tk::str_or_empty(arguments.get("path"))).trim_start_matches('/').to_string();
         if path.is_empty() {
-            let found = listed(&folder);
+            let found = pages_for(&folder, access);
             if found.is_empty() {
                 return Ok(tool_text("No knowledge page yet.", false));
             }
@@ -323,7 +330,7 @@ pub fn knowledge_tool(config: &Config, agent: &AgentConfig, name: &str, argument
         return Ok(tool_text("give some words to search", true));
     }
     let mut hits: Vec<String> = Vec::new();
-    'pages: for page in listed(&folder) {
+    'pages: for page in pages_for(&folder, access) {
         let page_name = tk::str_or_empty(page.get("path"));
         let Some(text) = read(&page_name)? else { continue };
         for line in crate::hermes::splitlines(&text) {
@@ -1698,6 +1705,7 @@ pub async fn call_tool(
     jobs: Option<Arc<Jobs>>,
     asking: Option<String>,
     carnet: crate::notebook::reads::Turn,
+    knowledge: KnowledgeAccess,
 ) -> anyhow::Result<Dict> {
     if name == crate::jobs::START_TASK {
         return crate::jobs::start_tool(jobs.as_ref(), agent, arguments).await;
@@ -1921,7 +1929,7 @@ BipAgents app (Applis et outils › « Santé »).",
         return Ok(result);
     }
     if KNOWLEDGE_TOOLS.contains(&name) {
-        return blocking(move || knowledge_tool(&config, &agent_c, &name_c, &arguments_c)).await;
+        return blocking(move || knowledge_tool(&config, &agent_c, &name_c, &arguments_c, knowledge)).await;
     }
     if reminders::REMINDER_TOOL_NAMES.contains(&name) {
         let result =
@@ -2406,11 +2414,17 @@ async fn mcp_call(
     // relative's discussion closes the agent while it goes on.
     let mut page_mark: Option<pages::Mark> = None;
     let mut asker: Option<crate::shared_pages::Asker> = None;
-    // Family tools stay open to members, but profile knowledge can contain private mail.
+    // a family agent's tools are closed above (family_agent.rs `TOOLS`), the same in every turn, a member's too
     let family = crate::family_agent::is_family(&state.config(), &agent.name);
     // the family member whose turn it is (a family agent's routine she asks for is hers: routines.rs `by`)
     let mut member: Option<crate::shared_pages::Asker> = None;
-    let arguments = match crate::shared_pages::who(&state, &agent.name, &name) {
+    let who = crate::shared_pages::who(&state, &agent.name, &name);
+    let knowledge = if matches!(who, crate::shared_pages::Who::Owner) {
+        KnowledgeAccess::Owner
+    } else {
+        KnowledgeAccess::Shared
+    };
+    let arguments = match who {
         crate::shared_pages::Who::Guest => {
             if let Some(closed) = crate::agent_shares::closed_tool(&name, false) {
                 tracing::info!(agent = %agent.name, tool = %name, "tool closed during another household's turn");
@@ -2419,9 +2433,7 @@ async fn mcp_call(
             arguments
         }
         crate::shared_pages::Who::Friend(friend) => {
-            if let Some(closed) = crate::agent_shares::closed_tool(&name, true)
-                .filter(|_| !family || KNOWLEDGE_TOOLS.contains(&name.as_str()))
-            {
+            if let Some(closed) = crate::agent_shares::closed_tool(&name, true).filter(|_| !family) {
                 tracing::info!(agent = %agent.name, tool = %name, "tool closed during a relative's turn");
                 return Ok(answer(closed));
             }
@@ -2917,7 +2929,7 @@ async fn mcp_call(
             _ if name == crate::tool_asks::TOOL_NAME => {
                 Ok(crate::tool_asks::call(&card_state, &agent, &arguments, turn_run.as_deref()).await)
             }
-            _ => call_tool(&maker, &agent, &name, &arguments, Some(push), Some(jobs), asking, carnet).await,
+            _ => call_tool(&maker, &agent, &name, &arguments, Some(push), Some(jobs), asking, carnet, knowledge).await,
         };
         crate::card_place::place_new(&card_state, &agent, &cards_before, turn_run.as_deref()).await;
         // the cards the person's level approves at once (approval_level.rs): answered, told in the result
