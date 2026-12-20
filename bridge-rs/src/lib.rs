@@ -30,6 +30,7 @@ pub mod app;
 pub mod app_floor;
 pub mod app_help;
 pub mod auth;
+mod authored_files;
 pub mod config;
 pub mod guard;
 pub mod hermes;

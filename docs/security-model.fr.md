@@ -142,14 +142,14 @@ adresse tapés sur un site qui ne les a jamais eus, une fois par site (plus bas)
 offre, une réparation) et les questions des agents. Aucun site ne demande ton accord sinon (depuis le 09/12/2026 : voir
 [injection de consignes](#%EF%B8%8F-injection-de-consignes)).
 
-- **Fichiers en 1.3.1.** L’agent peut effacer ses brouillons privés sans demander. Pour effacer un fichier
+- **Fichiers en 1.3.2.** L’agent peut effacer ses brouillons privés sans demander. Pour effacer un fichier
   que tu lui as donné, qu’il t’a remis, que tu partages ou que tu gardes dans un service, il demande ton accord.
   Pour remplacer ou vider un fichier reçu, il demande aussi. Il peut réécrire son propre rapport, même après te
   l’avoir envoyé. La carte distingue « remplacer » et « supprimer ».
 
   Le bridge considère l’espace de travail privé comme celui de l’agent. Il ne sait pas reconnaître un fichier que
   tu y déposes à la main. Dans le dossier partagé, il reconnaît la version écrite par l’agent avec
-  `shared_files_write`. S’il ne la reconnaît pas, le remplacement demande ton accord. Une compétence reçue de la
+  `shared_files_write`, `file_change` ou la vue FUSE. S’il ne la reconnaît pas, le remplacement demande ton accord. Une compétence reçue de la
   bibliothèque demande aussi ton accord pour être remplacée. Une ancienne compétence locale sans trace de création
   peut être retouchée, mais sa suppression demande.
 
@@ -158,11 +158,36 @@ offre, une réparation) et les questions des agents. Aucun site ne demande ton a
   Après expiration, la trace de remise reste. Si tu rouvres le message, le bridge peut recréer la copie à partir
   du fichier de travail actuel, qui a pu changer.
 
-  Le moteur Rust vérifie les outils et les opérations qu’il reconnaît dans les commandes et les scripts avant leur
-  exécution. Même en bac à sable, ce contrôle ne garantit pas une carte. Il reconnaît les commandes simples
-  qui donnent le chemin complet. Comme en 1.3, `cd /partage && rm x`, une boucle, `xargs` ou un programme qui
-  calcule sa cible peuvent modifier ou effacer un fichier accessible en écriture sans carte.
-  Le contrôle au moment de l’écriture sur les dossiers montés est prévu pour la **1.3.2**.
+  Sous Linux avec Podman local, le moteur Rust présente chaque dossier monté en écriture à travers FUSE.
+  Si le montage échoue, le bac ne démarre pas. Un programme peut créer ses fichiers, les reprendre et les
+  effacer. Si tu modifies un fichier, sa version n’est plus celle de l’agent. Même si le programme calcule le nom,
+  il peut seulement lire ce fichier ou y ajouter des données à la fin. Les dossiers en lecture seule le restent.
+
+  À la première utilisation du contrôle, le bridge reconnaît les brouillons déjà présents dans les volumes
+  Podman de l’agent (`/envoi` et `/partage`). Il laisse de côté les fichiers reçus et les dossiers montés
+  à la main. Après remise, l’agent peut réécrire son rapport dans `/envoi`. Pour le supprimer, il doit
+  demander ton accord avec `file_change`.
+
+  Une exception concerne uniquement les installations Linux à la maison avec des bacs isolés.
+  Si un programme de la machine a déposé un fichier dans `/partage` avant la mise à jour, le bridge
+  le traite comme un fichier de l’agent jusqu’à ce que ce programme le réécrive.
+
+  Docker conserve les montages directs et les cartes de commande de la 1.3.1. Le bridge vérifie les
+  commandes qu’il reconnaît. Un programme qui calcule sa cible peut modifier les fichiers montés sans carte.
+
+  Sur Mac, Seatbelt permet de lire et de créer dans les dossiers hôtes autorisés en écriture. Le bridge
+  repère les nouveaux fichiers pendant la commande. L’agent peut les reprendre sans carte avec `file_change`,
+  par le chemin du Mac ou celui du montage. Pour tout ajout, il utilise aussi cet outil. Il reste libre dans
+  son espace privé. Un programme refusé reçoit une erreur. Pour supprimer ou remplacer un fichier protégé,
+  l’agent utilise `file_change`. Le bridge affiche le nom, l’origine et la date. Après accord, il revérifie
+  le fichier et effectue lui-même cette seule opération.
+
+  Sur Mac, une autre application peut créer un fichier dans un dossier monté pendant une commande
+  de l’agent. L’agent peut alors remplacer ce nouveau fichier sans carte. Cela ne concerne jamais
+  un fichier déjà présent.
+
+  Sans bac, le bridge vérifie les outils et les commandes qu’il reconnaît. Un programme qui calcule sa cible
+  peut toujours modifier ou effacer un fichier accessible au compte sans carte.
   L’ancienne passerelle Hermes choisit les commandes qu’elle soumet au bridge. À la maison, l’exécution sans bac
   à sable reste possible. L’app le signale dans les réglages avancés de l’agent.
 

@@ -96,6 +96,24 @@ pub fn builtin_tool_defs(profile: &LoadedProfile) -> Vec<ToolDef> {
         });
     }
 
+    if (allowed("terminal") || allowed("code_execution")) && profile.terminal.docker_volumes.iter()
+        .any(|s| super::file_change::Volume::parse(s).is_ok_and(|v| !v.readonly)) {
+        tools.push(ToolDef {
+            name: "file_change".into(),
+            description: "Change one file in a writable mounted folder. Use the mount path, e.g. /partage/report.txt. Create and append are free. Delete (file or empty folder) and replace need the person's OK only for protected files. For binary files supply a workspace source instead of content.".into(),
+            input_schema: json!({
+                "type":"object", "required":["action","path"], "additionalProperties":false,
+                "properties":{
+                    "action":{"type":"string","enum":["create","append","delete","replace"]},
+                    "path":{"type":"string"}, "content":{"type":"string"}, "source":{"type":"string"}
+                }
+            }),
+            source: ToolSource::Builtin,
+            untrusted: false,
+            read_only_hint: false,
+        });
+    }
+
     if allowed("terminal") {
         tools.push(ToolDef {
             name: "terminal".into(),

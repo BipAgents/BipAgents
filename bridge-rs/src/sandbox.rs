@@ -1712,13 +1712,32 @@ fn output_revision(st: &beneath::Stat) -> String {
 
 fn authored(config: &Config, agent: &str, relative: &Path, st: &beneath::Stat) -> bool {
     st.kind == beneath::Kind::File && st.nlink == 1
-        && std::fs::read_to_string(output_marker(config, agent, relative)).is_ok_and(|v| v == output_revision(st))
+        && (crate::authored_files::Outputs::new(Path::new(&config.data_dir()), agent).owns(*st)
+            || std::fs::read_to_string(output_marker(config, agent, relative)).is_ok_and(|v| v == output_revision(st)))
 }
 
 pub(crate) fn own_shared_output(config: &Config, agent: &str, relative: &Path) -> bool {
     let Ok(root) = beneath::Dir::open(&shares::share_dir(config, agent)) else { return false };
     let Ok((dir, name)) = root.parent_of(relative) else { return false };
     dir.stat(&name).is_ok_and(|st| authored(config, agent, relative, &st))
+}
+
+/// Native agents can discard their own unchanged output directly. Never
+/// authorize a later, separate MCP request based on an earlier path check.
+pub(crate) fn discard_shared_output(config: &Config, agent: &str, args: &Dict) -> Option<Result<(), String>> {
+    let relative = plain_relative(args.get("path")?.as_str()?)?;
+    let owner = config.agent(Some(agent))?;
+    if shares::why_not(config, owner).is_some() { return None; }
+    let root = beneath::Dir::open(&shares::share_dir(config, agent)).ok()?;
+    let (parent, name) = root.parent_of(&relative).ok()?;
+    let st = parent.stat(&name).ok()?;
+    if !authored(config, agent, &relative, &st) { return None; }
+    Some((|| {
+        if parent.stat(&name).ok() != Some(st) { return Err("The shared file changed.".into()); }
+        parent.unlink(&name).map_err(|e| e.to_string())?;
+        shares::mirror_one(config, agent);
+        Ok(())
+    })())
 }
 
 fn shared_replacement(config: &Config, agent: &AgentConfig, arguments: &Dict, st: beneath::Stat) -> Option<crate::person_ok::Card> {
@@ -1942,10 +1961,8 @@ shared_files_list shows them)",
                     // Appending to, or approving a change to, a received file
                     // never turns it into this agent's output.
                     if own_output {
-                        let marker = output_marker(config, &agent.name, &relative);
-                        let _ = std::fs::create_dir_all(marker.parent().unwrap()).and_then(|_| {
-                            crate::profile_files::write_atomic(&marker, written.as_bytes())
-                        });
+                        let outputs = crate::authored_files::Outputs::new(Path::new(&config.data_dir()), &agent.name);
+                        let _ = outputs.record(written);
                     }
                     shares::mirror_one(config, &agent.name);
                     tracing::info!(target: "bipbridge::sandbox", agent = %agent.name, path = %relative.to_string_lossy(), "shared file written");
@@ -1968,29 +1985,27 @@ fn write_into(
     relative: &Path,
     revision: Option<beneath::Stat>,
     fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
-) -> std::io::Result<String> {
+) -> std::io::Result<beneath::Stat> {
     let (dir_mode, file_mode) = shares::open_modes();
     let (folder, name) = split_last(relative);
     let parent = own.make_dirs(&folder, Some(dir_mode))?;
-    let mut written = String::new();
+    let mut written = None;
     parent.publish_file(&name, file_mode, None, revision.is_some(), |out| {
         fill(out)?;
         if let Some(expected) = revision {
             if parent.stat(&name)? != expected { return Err(std::io::Error::other("shared file changed")); }
         }
         // Use the descriptor we wrote, never a later occupant of this path.
-        use std::os::unix::fs::MetadataExt;
-        let m = out.metadata()?;
-        written = format!("{}:{}:{}:{}:{}", m.dev(), m.ino(), m.mtime(), m.mtime_nsec(), m.len());
+        written = Some(out.try_clone()?);
         Ok(())
     })?;
-    Ok(written)
+    beneath::Stat::file(&written.unwrap())
 }
 
 const INSTRUCTIONS: &str = "BipAgents files: the files your person sends you are in /fichiers (read-only). Shared \
 folders between agents, where the person set them up: yours at /partage (save with shared_files_write), the \
 ones shared with you at /lecture/<agent> (read-only). shared_files_list, shared_files_get and shared_files_write reach \
-them too; the person approves replacing other files and each shared_files_delete. To give files to one of your \
+them too; the person approves replacing or deleting other files. To give files to one of your \
 other agents, put them in /envoi then use send_files_to_agent (bipagents tools). To give a file to your person, \
 save it in /envoi and give it with give_file; a page goes through create_page. To give a file (a PDF your browser \
 downloaded: /telechargements) to one of your services, use send_file_to_service, never its content in a tool. Your \
@@ -2467,6 +2482,21 @@ mod tests {
         std::fs::set_permissions(home.join("secret.txt"), std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
         (dir, config, agent, share, home)
+    }
+
+    #[test]
+    fn only_unchanged_shared_outputs_can_be_discarded_without_a_card() {
+        let (_tmp, config, agent, share, _) = tools_setup();
+        let args = json!({"path":"draft.txt"});
+        let discard = || discard_shared_output(&config, &agent.name, args.as_object().unwrap());
+        let write = || assert!(!tool(&config, &agent, WRITE, json!({"path":"draft.txt", "content":"draft"})).0);
+        write();
+        discard().unwrap().unwrap();
+        assert!(!share.join("draft.txt").exists());
+        write();
+        std::fs::write(share.join("draft.txt"), "edited by the person").unwrap();
+        assert!(discard().is_none());
+        assert_eq!(std::fs::read(share.join("draft.txt")).unwrap(), b"edited by the person");
     }
 
     /// Review of health-isolated-default, point 2 (the reviewer's probe): which of the person's agents are isolated is

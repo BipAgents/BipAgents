@@ -136,12 +136,12 @@ typed into a site that never had them, once per site (below); the person's choic
 repair) and the agents' questions. No site needs the person's OK otherwise (since 09/12/2026: see
 [prompt injection](#%EF%B8%8F-prompt-injection)).
 
-- **Files in 1.3.1.** The agent can delete private drafts without asking. It asks before deleting files you
+- **Files in 1.3.2.** The agent can delete private drafts without asking. It asks before deleting files you
   gave it, received from it, shared or keep in a service. It also asks before replacing or emptying a received
   file. It can rewrite its own report, even after sending it to you. The card distinguishes “replace” from “delete”.
 
   The bridge treats the private workspace as the agent’s own. It cannot identify a file you put there by hand.
-  In a shared folder it recognizes the version the agent wrote with `shared_files_write`. If it cannot identify
+  In a shared folder it recognizes the version the agent wrote with `shared_files_write`, `file_change` or FUSE. If it cannot identify
   that version, replacement asks for approval. Replacing a skill received from the library also asks. An old local
   skill with no creation record can be edited, but deleting it asks.
 
@@ -149,11 +149,36 @@ repair) and the agents' questions. No site needs the person's OK otherwise (sinc
   A new delivery by the same agent at the same path updates that copy. A delivery record survives expiry of the copy.
   Reopening the message after expiry can rebuild the copy from the current working file, which may have changed.
 
-  The Rust runtime checks tools and the file operations it recognizes in commands and scripts before execution.
-  Even in a sandbox this check does not guarantee a card. It recognizes simple commands with a full path.
-  As in 1.3, `cd /partage && rm x`, loops, `xargs` and programs that compute their target can change or delete
-  a writable file without a card.
-  Write-time checks on mounted folders are planned for **1.3.2**. The legacy Hermes gateway decides which
+  On Linux with local Podman, the Rust runtime exposes writable mounts through FUSE. If the mount fails,
+  the sandbox does not start. Programs can create, edit and delete their own files. If you edit a file,
+  the agent’s version no longer matches. Even programs that compute its path can only read it or append
+  to it. Read-only folders stay read-only.
+
+  When the guard first runs, the bridge recognizes existing drafts in the agent’s own Podman volumes
+  (`/envoi` and `/partage`). It skips received files and manually mounted folders. The agent can rewrite a
+  report in `/envoi` after delivery. To delete it, the agent must ask for approval through `file_change`.
+
+  One exception applies only to home Linux installations with isolated sandboxes. If a local program
+  put a file in `/partage` before the update, the bridge treats it as the agent’s file until that
+  program rewrites it.
+
+  Docker keeps the direct mounts and command approvals from 1.3.1. The bridge checks commands it recognizes.
+  A program that computes its target can change mounted files without approval.
+
+  On macOS, Seatbelt allows reads and creation in writable host folders. The bridge tracks new files during
+  the command. The agent can update them without approval through `file_change`, using either the Mac path
+  or the mount path. Appends also use this tool. Its private workspace stays writable. A blocked
+  program receives an error. To delete or replace a protected file, the agent uses `file_change`. The bridge
+  shows the file name, origin and date. After approval, it checks the revision again and performs that
+  operation itself.
+
+  On a Mac, another app may create a file in a mounted folder while the agent runs a command.
+  The agent can then replace that new file without an approval card. This never applies to a file
+  that was already there.
+
+  Without a sandbox the bridge checks tools and recognized commands. A program that computes its target
+  can still change or delete files writable by the account without approval.
+  The legacy Hermes gateway decides which
   commands to submit to the bridge. Home installs still allow local execution without a sandbox. The app
   flags it in the agent’s advanced settings.
 

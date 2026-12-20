@@ -68,19 +68,27 @@ pub(crate) fn copy_path(config: &Config, agent: &str, path: &str) -> Option<Path
 }
 
 pub(crate) fn raw_copy_path(config: &Config, agent: &str, path: &str) -> Option<PathBuf> {
+    plain_relative(agent).filter(|r| r.components().count() == 1)?;
+    copy_in(&root(config).join(agent), path)
+}
+
+pub(crate) fn copy_in(folder: &Path, path: &str) -> Option<PathBuf> {
     let name = path.rsplit('/').next().filter(|n| plain_relative(n).is_some_and(|r| r.components().count() == 1))?;
     let key = hex::encode(Sha256::digest(path.as_bytes()))[..16].to_string();
-    plain_relative(agent).filter(|r| r.components().count() == 1)?;
-    Some(root(config).join(agent).join(key).join(name))
+    Some(folder.join(key).join(name))
 }
 
 /// A second key follows renames and aliases. Use the open file's identity
 /// (including birth time where available, to avoid inode reuse), never its contents.
 pub(crate) fn identity_marker(config: &Config, agent: &str, meta: &std::fs::Metadata) -> PathBuf {
+    identity_in(&root(config).join(agent), meta)
+}
+
+pub(crate) fn identity_in(folder: &Path, meta: &std::fs::Metadata) -> PathBuf {
     let birth = meta.created().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos());
     let id = format!("{}:{}:{birth}", meta.dev(), meta.ino());
-    root(config).join(agent).join(format!(".{:x}.delivered", Sha256::digest(id)))
+    folder.join(format!(".{:x}.delivered", Sha256::digest(id)))
 }
 
 fn mark(marker: &Path, when: SystemTime) -> std::io::Result<()> {
@@ -620,7 +628,7 @@ fn label_value(name: &str) -> String {
 }
 
 /// The command started, its output piped; a watchdog kills it after PODMAN_TIMEOUT.
-fn spawn(command: &[String]) -> Result<std::process::Child, String> {
+fn spawn(command: &[String]) -> Result<(std::process::Child, std::sync::mpsc::Sender<()>), String> {
     let child = std::process::Command::new(&command[0])
         .args(&command[1..])
         .stdin(std::process::Stdio::null())
@@ -629,18 +637,21 @@ fn spawn(command: &[String]) -> Result<std::process::Child, String> {
         .spawn()
         .map_err(|e| e.to_string())?;
     let pid = child.id() as libc::pid_t;
+    // A volume inspection usually takes milliseconds. Release its thread
+    // when the command ends instead of keeping one per mount for a minute.
+    let (guard, done) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        std::thread::sleep(PODMAN_TIMEOUT);
-        // SAFETY: a signal to the child's pid only; reaped long before in the usual case (then ESRCH, or at worst a
-        // recycled pid of this user's, which a minute makes unlikely).
-        unsafe { libc::kill(pid, libc::SIGKILL) };
+        if done.recv_timeout(PODMAN_TIMEOUT) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            // SAFETY: signal only the child started by this call.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
     });
-    Ok(child)
+    Ok((child, guard))
 }
 
 /// `command`'s output (Err when it fails).
 fn run(command: &[String]) -> Result<Vec<u8>, String> {
-    let mut child = spawn(command)?;
+    let (mut child, _guard) = spawn(command)?;
     let mut out = Vec::new();
     let read = child.stdout.take().map(|mut s| s.read_to_end(&mut out));
     let status = child.wait().map_err(|e| e.to_string())?;
@@ -755,7 +766,7 @@ fn from_sandbox(config: &Config, agent: &AgentConfig, path: &str, target: &Path,
     let limit = config.limits.upload_max_bytes;
     let mut why = String::new();
     for id in containers {
-        let mut child = spawn(&[podman.clone(), "cp".into(), format!("{id}:{seen}"), "-".into()])?;
+        let (mut child, _guard) = spawn(&[podman.clone(), "cp".into(), format!("{id}:{seen}"), "-".into()])?;
         let Some(stdout) = child.stdout.take() else { continue };
         let result = store(target, fresh, |out| untar_one(stdout, out, limit));
         let _ = child.kill();

@@ -215,3 +215,44 @@ def test_agent_settings_report_local_execution(bridges, local):
         assert settings.json().get("unsandboxed", False) is local
     finally:
         model.stop()
+
+
+@pytest.mark.parametrize("choice", ["once", "deny"])
+def test_mounted_replacement_uses_one_standard_card(bridges, choice):
+    calls = []
+
+    def reply(body):
+        if not body.get("stream") or not calls:
+            return {"content": "Contrôle terminé."}
+        return {"tool_calls": [{"index": 0, "id": "tc_change", "type": "function",
+                                "function": {"name": "file_change", "arguments": json.dumps(calls.pop())}}]}
+
+    model = MockOpenAI(reply).start()
+    try:
+        bridge = _setup_rust_bridge(bridges, model.url, local=True)
+        assert bridge.patch("/v1/notebook/settings", json={"language": "fr"}, headers=AUTH).is_success
+        share = bridge.root / "guard-share"
+        share.mkdir()
+        target = share / "contrat.txt"
+        target.write_text("original")
+        prof = Path(bridge.config["hermes"]["home"]) / "profiles/wellness"
+        with (prof / "config.yaml").open("a") as out:
+            out.write(f"terminal:\n  docker_volumes: ['{share}:/partage:rw']\n")
+        bridge.restart()
+        calls.append({"action": "replace", "path": "/partage/contrat.txt", "content": "replacement"})
+        agent = {"agent": "wellness"}
+        thread = bridge.get("/v1/threads/main", params=agent, headers=AUTH).json()["id"]
+        assert bridge.post(f"/v1/threads/{thread}/messages", headers=AUTH,
+                           json={**agent, "client_id": "replace-mounted", "text": "Mets à jour le contrat."}).is_success
+        assert wait_until(lambda: approvals(bridge), timeout=20)
+        [card] = approvals(bridge)
+        assert "veut remplacer « contrat.txt » (dossier partagé, modifié le" in card["bip_summary"]
+        assert target.read_text() == "original"
+        assert bridge.post("/v1/approve", headers=AUTH, json={
+            **agent, "run_id": card["run_id"], "request_id": card["request_id"], "choice": choice}).is_success
+        assert wait_until(lambda: "Contrôle terminé." in bridge.get(
+            "/v1/threads/main/timeline", params=agent, headers=AUTH).text, timeout=20)
+        assert target.read_text() == ("replacement" if choice == "once" else "original")
+        assert not approvals(bridge)
+    finally:
+        model.stop()
