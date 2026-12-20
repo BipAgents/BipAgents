@@ -213,7 +213,7 @@ pub async fn call(config: &Config, agent: &str, name: &str, arguments: &Dict) ->
     }
     let contacts: Vec<Value> = contacts.into_iter().map(|c| crate::contacts::without_details(c, &given)).collect();
     let since = format!("read now from {LABEL}");
-    Some(marked(crate::contacts::read_answer(name, arguments, &groups, &contacts, &since, py::time_time())))
+    Some(marked(crate::contacts::read_answer(config, name, arguments, &groups, &contacts, &since, py::time_time())))
 }
 
 fn said(result: &Dict) -> String {

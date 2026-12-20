@@ -763,6 +763,7 @@ pub fn is_private_or_local_ip(ip: std::net::IpAddr) -> bool {
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_unspecified()
+                || v4.is_documentation()
                 || v4.is_broadcast()
                 || v4.is_multicast()
                 || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT / Tailscale
@@ -775,25 +776,25 @@ pub fn is_private_or_local_ip(ip: std::net::IpAddr) -> bool {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_private_or_local_ip(std::net::IpAddr::V4(mapped));
             }
-            let seg0 = v6.segments()[0];
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (seg0 & 0xfe00) == 0xfc00 // Unique local fc00::/7
-                || (seg0 & 0xffc0) == 0xfe80 // Link-local fe80::/10
-                || (seg0 & 0xffc0) == 0xfec0 // Deprecated site-local fec0::/10
+            // Only native global unicast. This also excludes IPv4-compatible addresses, NAT64,
+            // link/site-local, ULA and multicast. Do not follow 6to4 or Teredo tunnels.
+            let [first, second, ..] = v6.segments();
+            first & 0xe000 != 0x2000
+                || first == 0x2002
+                || (first == 0x2001 && matches!(second, 0 | 0x0db8))
+                || (first == 0x3fff && second < 0x1000) // documentation, 3fff::/20
         }
     }
 }
 
-/// Validates that `raw_url` is a public HTTP(S) URL whose host and ALL resolved DNS records are public (SSRF guard).
-pub async fn validate_public_url(raw_url: &str) -> Result<url::Url, String> {
+/// Literal addresses bypass the HTTP resolver, so check them here on every hop.
+fn public_url(raw_url: &str) -> Result<url::Url, String> {
     let parsed = url::Url::parse(raw_url).map_err(|e| format!("invalid url `{raw_url}`: {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("only http(s) URLs are allowed".into());
     }
     let host = parsed.host_str().ok_or("URL missing host")?.trim_matches(['[', ']']);
-    let low = host.to_ascii_lowercase();
+    let low = host.trim_end_matches('.').to_ascii_lowercase();
     if low == "localhost"
         || low.ends_with(".localhost")
         || low.ends_with(".local")
@@ -807,21 +808,49 @@ pub async fn validate_public_url(raw_url: &str) -> Result<url::Url, String> {
         if is_private_or_local_ip(ip) {
             return Err("local/private IP addresses are blocked".into());
         }
-        return Ok(parsed);
     }
-    let port = parsed.port_or_known_default().unwrap_or(80);
-    let addrs = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|e| format!("DNS resolution failed for `{host}`: {e}"))?;
-    let mut saw_any = false;
-    for addr in addrs {
-        saw_any = true;
-        if is_private_or_local_ip(addr.ip()) {
-            return Err("URL resolved to a local/private network address and was blocked".into());
-        }
+    Ok(parsed)
+}
+
+#[derive(Debug, thiserror::Error)]
+enum PublicDnsError {
+    #[error("DNS resolution failed: {0}")]
+    Lookup(#[from] std::io::Error),
+    #[error("DNS resolution returned no addresses")]
+    Empty,
+    #[error("URL resolved to a local/private network address and was blocked")]
+    Blocked,
+}
+
+fn checked_addresses(addrs: Vec<std::net::SocketAddr>) -> Result<reqwest::dns::Addrs, PublicDnsError> {
+    if addrs.is_empty() {
+        return Err(PublicDnsError::Empty);
     }
-    if !saw_any {
-        return Err(format!("DNS resolution returned no addresses for `{host}`"));
+    if addrs.iter().any(|addr| is_private_or_local_ip(addr.ip())) {
+        return Err(PublicDnsError::Blocked);
+    }
+    Ok(Box::new(addrs.into_iter()))
+}
+
+async fn public_addresses(host: &str) -> Result<reqwest::dns::Addrs, PublicDnsError> {
+    let addrs = tokio::net::lookup_host((host, 0)).await?;
+    checked_addresses(addrs.collect())
+}
+
+/// The connector consumes exactly the addresses checked here. Reqwest supplies the URL's port.
+struct PublicDns;
+
+impl reqwest::dns::Resolve for PublicDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move { public_addresses(name.as_str()).await.map_err(Into::into) })
+    }
+}
+
+/// For URLs passed on without fetching them here (vision).
+pub async fn validate_public_url(raw_url: &str) -> Result<url::Url, String> {
+    let parsed = public_url(raw_url)?;
+    if let Some(url::Host::Domain(host)) = parsed.host() {
+        drop(public_addresses(host).await.map_err(|e| e.to_string())?);
     }
     Ok(parsed)
 }
@@ -849,23 +878,39 @@ async fn read_capped_text(resp: reqwest::Response, max_bytes: usize) -> Result<S
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// Fetches a public URL using a no-redirect HTTP client, validating `validate_public_url()` BEFORE EVERY REDIRECT HOP
-/// and capping total downloaded bytes at 2 MiB (Claude Finding #5).
+/// Check every redirect, including literal IPs. A proxy could resolve the host independently.
 pub async fn fetch_public_url_safe(raw_url: &str) -> Result<(u16, String, String), String> {
+    fetch_with_dns(raw_url, std::sync::Arc::new(PublicDns)).await
+}
+
+async fn fetch_with_dns(
+    raw_url: &str,
+    resolver: std::sync::Arc<impl reqwest::dns::Resolve + 'static>,
+) -> Result<(u16, String, String), String> {
     let client = reqwest::Client::builder()
+        .no_proxy()
+        .dns_resolver(resolver)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(20))
         .build()
         .map_err(|e| format!("http client init failed: {e}"))?;
 
-    let mut current = validate_public_url(raw_url).await?;
+    let mut current = public_url(raw_url)?;
     for _hop in 0..=MAX_REDIRECTS {
         let resp = client
             .get(current.as_str())
             .header("User-Agent", "Mozilla/5.0 (compatible; BipAgents/1.2)")
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                // Reqwest wraps resolver failures. Only surface our own policy decision.
+                let error = anyhow::Error::new(e);
+                if error.chain().any(|cause| matches!(cause.downcast_ref(), Some(PublicDnsError::Blocked))) {
+                    PublicDnsError::Blocked.to_string()
+                } else {
+                    error.to_string()
+                }
+            })?;
 
         let status = resp.status();
         if status.is_redirection() {
@@ -875,7 +920,7 @@ pub async fn fetch_public_url_safe(raw_url: &str) -> Result<(u16, String, String
                 .and_then(|v| v.to_str().ok())
                 .ok_or("redirect without Location header")?;
             let next_url = current.join(loc).map_err(|e| format!("invalid redirect `{loc}`: {e}"))?;
-            current = validate_public_url(next_url.as_str()).await?;
+            current = public_url(next_url.as_str())?;
             continue;
         }
 
@@ -1636,4 +1681,54 @@ pub async fn exec_image_generate(
         .map_err(|e| format!("image_generate failed: {e}"))?;
     let val: Value = resp.json().await.map_err(|e| e.to_string())?;
     Ok(serde_json::to_string_pretty(&val).unwrap_or_default())
+}
+
+#[cfg(test)]
+mod web_dns_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct FakeDns(std::net::SocketAddr, AtomicUsize);
+
+    impl reqwest::dns::Resolve for FakeDns {
+        fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            let addr = self.0;
+            let first = self.1.fetch_add(1, Ordering::SeqCst) == 0;
+            Box::pin(async move {
+                // Only the first answer stands in for a public server. A new lookup must fail.
+                if first && name.as_str() == "page.test" {
+                    Ok(Box::new(std::iter::once(addr)) as reqwest::dns::Addrs)
+                } else {
+                    checked_addresses(vec!["1.1.1.1:0".parse().unwrap(), addr]).map_err(Into::into)
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn one_lookup_for_the_page_and_a_checked_destination_on_redirect() {
+        use axum::{response::Redirect, routing::get, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/", get(|| async { "Public page" }))
+            .route("/name", get(|| async { Redirect::temporary("http://other.test/") }))
+            .route("/ip", get(|| async { Redirect::temporary("http://[::1]/") }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for (path, calls) in [("", 1), ("name", 2), ("ip", 1)] {
+            let dns = Arc::new(FakeDns(addr, AtomicUsize::new(0)));
+            let url = format!("http://page.test/{path}");
+            let result = fetch_with_dns(&url, dns.clone()).await;
+            if path.is_empty() {
+                assert_eq!(result.unwrap(), (200, url, "Public page".into()));
+            } else if path == "name" {
+                assert_eq!(result.unwrap_err(), PublicDnsError::Blocked.to_string());
+            } else {
+                assert!(result.unwrap_err().contains("local/private IP addresses are blocked"));
+            }
+            assert_eq!(dns.1.load(Ordering::SeqCst), calls);
+        }
+        server.abort();
+    }
 }

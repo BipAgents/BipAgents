@@ -1,7 +1,6 @@
 """The person's address book shared with the agents they pick (`/v1/contacts…`): the copy the phone sends, the
 person's choice (all or some groups, the notes or not), and the contact tools over MCP, listed only for those agents.
 Rust only: skipped when `/health` does not list the feature (the Python bridge)."""
-import datetime
 import os
 
 import pytest
@@ -13,38 +12,38 @@ from conftest import managed_install, profile, wait_registered
 TOKEN = "coach-token-" + "c" * 30
 
 
-def soon(days, year):
-    """A birthday `days` from today (YYYY-MM-DD, in `year`)."""
-    return f"{year:04d}-" + (datetime.date.today() + datetime.timedelta(days=days)).strftime("%m-%d")
-
-
-def copy():
+def copy(birthday):
     return {"groups": [{"id": "g1", "title": "Famille"}, {"id": "g2", "title": "Travail"}],
             "contacts": [
                 {"id": "c1", "name": "Hélène Martin", "nickname": "Lili",
                  "phones": [{"label": "mobile", "value": "+33 6 12 34 56 78"}],
-                 "emails": [{"value": "helene@example.org"}], "birthday": soon(2, 1990), "groups": ["g1"],
+                 "emails": [{"value": "helene@example.org"}], "birthday": birthday, "groups": ["g1"],
                  "notes": "aime les tulipes"},
                 {"id": "c2", "name": "Paul Durand", "organization": "Acme", "groups": ["g2"]}]}
 
 
-def coach(bridges, fakes):
+def coach_install(bridges, fakes):
     bridge = bridges.new()
     profile(managed_install(bridge, fakes, agents=("coach",)), "coach")
-    bridge.start()
+    return bridge
+
+
+def register(bridge):
     if "contacts" not in bridge.get("/health").json().get("features", []):
         pytest.skip("this bridge has no contacts")
     wait_registered(bridge, ["coach"])
     give_token(bridge, "coach", TOKEN)
-    return bridge
 
 
 def names(bridge):
     return [t["name"] for t in rpc(bridge, "tools/list", token=TOKEN).json()["result"]["tools"]]
 
 
-def test_the_phone_shares_its_address_book_and_does_what_the_agents_ask(bridges, fakes):
-    bridge = coach(bridges, fakes)
+def test_the_phone_shares_its_address_book_and_does_what_the_agents_ask(bridges, fakes, midnight):
+    bridge = coach_install(bridges, fakes)
+    iso = midnight(bridge)
+    register(bridge)
+    birthday = "1990" + iso(2)[4:]
     assert bridge.get("/v1/contacts").status_code == 401
     assert not any(n.startswith("contacts_") for n in names(bridge))
     not_yet = call(bridge, "contacts_search", {"query": "x"}, token=TOKEN)
@@ -57,7 +56,7 @@ def test_the_phone_shares_its_address_book_and_does_what_the_agents_ask(bridges,
     assert [n for n in names(bridge) if n.startswith("contacts_")] == [
         "contacts_search", "contacts_birthdays", "contacts_list_group", "contacts_add", "contacts_update"]
 
-    assert bridge.put("/v1/contacts", json=copy(), headers=AUTH).json() == {"contacts": 2}
+    assert bridge.put("/v1/contacts", json=copy(birthday), headers=AUTH).json() == {"contacts": 2}
     found = text_of(call(bridge, "contacts_search", {"query": "helene"}, token=TOKEN))
     assert "- id c1 · Hélène Martin (« Lili »)" in found and "phones: mobile: +33 6 12 34 56 78" in found
     assert "groups: Famille" in found and "tulipes" not in found   # the notes only when ticked
@@ -91,7 +90,7 @@ def test_the_phone_shares_its_address_book_and_does_what_the_agents_ask(bridges,
     scope = {"all": False, "groups": ["g1"], "notes": True}
     assert bridge.put("/v1/contacts/scope", json=scope, headers=AUTH).json() == {"scope": scope}
     assert bridge.get("/v1/contacts", headers=AUTH).json()["contacts"] == 1
-    assert bridge.put("/v1/contacts", json=copy(), headers=AUTH).json() == {"contacts": 1}
+    assert bridge.put("/v1/contacts", json=copy(birthday), headers=AUTH).json() == {"contacts": 1}
     assert "notes: aime les tulipes" in text_of(call(bridge, "contacts_search", {"query": "lili"}, token=TOKEN))
     assert text_of(call(bridge, "contacts_search", {"query": "paul"}, token=TOKEN)).startswith("No contact")
 
@@ -103,7 +102,8 @@ def test_the_phone_shares_its_address_book_and_does_what_the_agents_ask(bridges,
 
 
 def test_the_copy_is_checked(bridges, fakes):
-    bridge = coach(bridges, fakes)
+    bridge = coach_install(bridges, fakes).start()
+    register(bridge)
     assert bridge.put("/v1/contacts", json={"contacts": [{"id": "x" * 301}]}, headers=AUTH).status_code == 422
     assert bridge.put("/v1/contacts", json={"contacts": [{"name": "no id"}]}, headers=AUTH).status_code == 422
     assert bridge.put("/v1/contacts", json={"contacts": [{"id": "x", "emails": [{"value": "a"}] * 31}]},

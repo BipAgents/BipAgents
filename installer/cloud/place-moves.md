@@ -198,15 +198,18 @@ The seat agent does not put these in the beat yet, because asking would wake sle
   each rsync writes from a descriptor of the folder checked (never a path through the home), and `finish` gives the
   copies to the target's ids while they are still there (by descriptors: once in the home they are the place's), then
   moves them back into the home, by name, in folders opened without following a link.
-- **Condition before turning on the encrypted places** (`[space_keys] encrypt = true`, bridge-rs/src/space.rs): an
-  encrypted place replaces `~/.hermes`, `~/.config/bipagents` and `~/.local/state/bipagents` with links to
-  `~/.local/share/bipagents/space/open/<name>`, and a move refuses a root with a link on its way, so such a place
-  cannot move. Before encryption is on (it is off in production, no place sealed, 26/11), the move must translate
-  these three known links to their folders under `space/open/` (checked to be exactly those, inside the home), then
-  walk them by descriptors as for any root.
-  restic would add a repository's encryption and an extraction during the downtime. The SSH channel already
-  encrypts and authenticates both ends with keys derived from the guichet's one-time key, with no fingerprint to
-  relay.
+- **Protected buffer moves use a separate protocol.** Both agents must report `protected_moves`.
+  The guichet reserves a hardened, encrypted destination even during a pause in enrolment.
+  For a `backup-` move, `move_in` opens a short-lived listener restricted to the source.
+  It accepts only the Restic password on stdin and a request to check for orders. The destination
+  verifies its installation and saves the password inside its open encrypted volume. Neither
+  rsync nor a path supplied by the source is accepted. The source keeps serving until receipt.
+  It then holds writers across reboots and reports the full snapshot ID from the final backup.
+  A failed backup resumes the source and the guichet resets the unused destination.
+  After takeover the guichet issues a signed `move_restore` for that installation and snapshot.
+  The destination retries failures on subsequent beats. Release the old seat only after the
+  destination confirms that snapshot and its bridge reports the expected vault open.
+  A total loss still needs the existing phone to supply the Restic password.
 - **The last copy runs with the place stopped, with checksums.** SQLite write-ahead logs (`-wal`, `-journal`) are
   copied with their databases. A mid-second write cannot hide behind an identical size and modification time.
 - **Owners are moved after the copy.** rsync keeps the source's numeric ids. The target then maps the place's own uid

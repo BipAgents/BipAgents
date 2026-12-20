@@ -170,6 +170,7 @@ pub fn reopen(state: &AppState, name: &str) -> anyhow::Result<String> {
     // those files can keep a removed device's key valid. Only in the place's home from the config, never $HOME
     // (ssh_keys::folder); a failure is logged, and the next start removes them all again (ssh_keys::at_start).
     crate::ssh_keys::forget_at_reopen(&config);
+    crate::device_keys::forget_registrations(state)?;
     Ok(key)
 }
 

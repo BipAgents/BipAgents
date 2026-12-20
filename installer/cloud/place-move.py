@@ -81,7 +81,7 @@ NO_LINK_DIR = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | geta
 ID = re.compile(r"^[a-z0-9][a-z0-9-]{5,62}$")
 PKCS8_ED25519 = bytes.fromhex("302e020100300506032b657004220420")
 STATE_FIELDS = ("id", "role", "seat", "phase", "round", "copied_bytes", "delta_bytes", "files", "started", "updated",
-                "drain_seconds", "downtime_seconds", "error", "kept_until", "result", "verified")
+                "drain_seconds", "downtime_seconds", "error", "kept_until", "result", "verified", "snapshot")
 
 
 def log(text):
@@ -384,7 +384,8 @@ def states(root=MOVES):
         state = read_json(os.path.join(root, name, "state.json"))
         if state:
             found.append({k: state[k] for k in STATE_FIELDS if k in state})
-    return found
+    # The guichet reads at most 40 entries. Historical moves must not hide a new handoff.
+    return sorted(found, key=lambda item: item.get("updated", 0), reverse=True)
 
 
 def order_of(path):
@@ -402,7 +403,7 @@ def place(number):
     return entry
 
 
-def as_user(entry, args, timeout=900):
+def as_user(entry, args, timeout=900, payload=None):
     """`bipinstall <args>` as the place's account (its installer, its systemd user manager); the last JSON line."""
     home = entry.pw_dir
     command = ["sudo", "-u", entry.pw_name, "env", "HOME=" + home, "USER=" + entry.pw_name,
@@ -412,7 +413,7 @@ def as_user(entry, args, timeout=900):
                "PYTHONPATH=%s/BipAgents/installer" % home,
                "%s/BipAgents/installer/.venv/bin/python" % home, "-m", "bipinstall"] + list(args)
     try:
-        done = subprocess.run(command, capture_output=True, text=True, timeout=timeout, cwd=home)
+        done = subprocess.run(command, capture_output=True, text=True, timeout=timeout, cwd=home, input=payload)
     except subprocess.TimeoutExpired:
         # subprocess killed sudo only: what it started as the place may run on (a stop half done, an export)
         kill_leftovers(entry.pw_uid)
@@ -868,7 +869,14 @@ def listen(order_path, root=MOVES, script=None, run=subprocess.run):
     port = int(move.get("port") or 2222)
     if not 1024 <= port <= 65535 or port in range(443, 443 + MAX_SEATS):
         raise MoveError("the move's port is not one this server may open")
-    require_plain(place(seat).pw_dir)
+    protected = move_id.startswith("backup-")
+    if protected:
+        if read_json(os.path.join(base, "state.json")).get("phase") in ("received", "restoring", "done"):
+            return 0  # a lost order acknowledgement must not reopen a committed relay
+        if not re.fullmatch("[0-9a-f]{64}", move.get("backup", "")):
+            raise MoveError("missing destination identity")
+    else:
+        require_plain(place(seat).pw_dir)
     for other in states(root):   # an older listener on the same port (a move that ended badly) gives way
         if other.get("id") != move_id and read_json(os.path.join(root, other["id"], "state.json")).get("port") == port \
                 and other.get("role") == "in" and other.get("phase") not in ("closed",):
@@ -889,7 +897,8 @@ def listen(order_path, root=MOVES, script=None, run=subprocess.run):
     # What it lacks is said to the source's first question (`serve` info), which then fails at once, untouched
     lacking = missing(NEEDED_IN)
     save(move_id, root, role="in", seat=seat, phase="failed" if lacking else "listening", started=int(time.time()),
-         source=source, port=port, expires=int(move.get("expires") or time.time() + 6 * 3600), missing=lacking,
+         source=source, port=port, backup=move.get("backup") if protected else None,
+         expires=int(move.get("expires") or time.time() + 6 * 3600), missing=lacking,
          error="missing on the target: %s" % ", ".join(lacking) if lacking else None)
     if "ufw" not in lacking:
         run(["ufw", "allow", "from", source, "to", "any", "port", str(port), "proto", "tcp"],
@@ -915,8 +924,10 @@ def close(move_id, root=MOVES, run=subprocess.run):
             os.unlink(path)
         except OSError:
             pass
-    if state.get("phase") not in ("done", "failed", "cancelled"):
+    if state.get("phase") not in ("done", "failed", "cancelled", "received", "restoring"):
         save(move_id, root, phase="closed")
+    if move_id.startswith("backup-"):
+        save(move_id, root, expires=None, listener_closed=True)
     return 0
 
 
@@ -949,6 +960,26 @@ def serve(move_id, command=None, root=MOVES):
         print(json.dumps({"error": "missing on the target: %s" % ", ".join(state["missing"])}))
         return 1
     entry = place(int(state["seat"]))
+    if move_id.startswith("backup-"):
+        # Never dispatch rsync or any direct-copy operation for a protected listener.
+        if state.get("listener_closed") or time.time() >= (state.get("expires") or 0):
+            return 1
+        if command == "poll" and state.get("phase") == "received":
+            nudge()
+            print('{"ok":true}', flush=True)
+            return 0
+        if command != "receive" or state.get("phase") not in ("listening", "received"):
+            return 1
+        try:
+            result = as_user(entry, ["move-in", "receive", state["backup"], move_id],
+                             payload=sys.stdin.read(45), timeout=30)
+            if result.get("received") is not True:
+                return 1
+            save(move_id, root, phase="received")
+        except (MoveError, OSError, ValueError, KeyError):
+            return 1
+        print('{"received":true}', flush=True)
+        return 0
     require_plain(entry.pw_dir)
     words = shlex.split(command)
     if not words:
@@ -1167,8 +1198,66 @@ def drained(home, timeout=DRAIN_WAIT, now=time.time, sleep=time.sleep):
     return status
 
 
+def nudge():
+    """Request a fresh beat without waiting for the two-minute timer."""
+    try:
+        subprocess.run(["systemctl", "--no-block", "start", "bipagents-seats.service"],
+                       timeout=5, capture_output=True)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def deliver(move, entry, root):
+    """Only stdin carries the password over the pinned, single-move SSH channel.
+    A late or unreachable listener must never cost the source any downtime."""
+    mid = move["id"]
+    peer = move["target"]
+    channel = Channel(folder(mid, root), peer["address"], peer["port"], move["key"])
+    payload = as_user(entry, ["move-out", "send", move["backup"], mid], timeout=30)["password"]
+    if not re.fullmatch("[a-zA-Z0-9_-]{43}", payload):
+        raise MoveError("invalid relay")
+    while time.time() < move["start_by"]:
+        try:
+            sent = subprocess.run(channel.ssh_args() + [USER + "@" + channel.address, "receive"],
+                                  input=payload, text=True, capture_output=True, timeout=45)
+            if sent.returncode == 0 and json.loads(sent.stdout).get("received") is True:
+                return channel
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        time.sleep(5)
+    raise MoveError("destination unavailable")
+
+
+def restore_backup(move_id, seat, expected, snapshot, root=MOVES):
+    """Run only on the signed order issued after repository takeover."""
+    state = read_json(os.path.join(folder(move_id, root), "state.json"))
+    if (not move_id.startswith("backup-") or state.get("role") != "in" or state.get("seat") != int(seat)
+            or state.get("backup") != expected or not re.fullmatch("[0-9a-f]{64}", snapshot)
+            or state.get("snapshot", snapshot) != snapshot):
+        return 1
+    if state.get("phase") == "done":
+        return 0
+    if state.get("phase") not in ("received", "restoring", "failed"):
+        return 1
+    if time.time() < state.get("retry_at", 0):
+        return 1
+    # Reserve the delay before starting, including when the worker is killed.
+    delay = min(3600, max(300, state.get("retry_delay", 0) * 2))
+    save(move_id, root, phase="restoring", snapshot=snapshot, retry_delay=delay,
+         retry_at=int(time.time()) + delay, error=None)
+    try:
+        result = as_user(place(int(seat)), ["move-in", "restore", expected, move_id, snapshot], timeout=None)
+        if result.get("restored") is not True:
+            raise MoveError("not restored")
+    except Exception:
+        save(move_id, root, phase="failed", error="protected restore failed", retry_at=int(time.time()) + delay)
+        return 1
+    save(move_id, root, phase="done", error=None)
+    return 0
+
+
 def final_backup(order_path, root=MOVES):
-    """No direct copy, listener or key exchange. Only the place reads its files."""
+    """Stage the key first. Only a verified final snapshot authorizes takeover."""
     order = read_json(order_path)
     move = order["move"]
     move_id, seat = move["id"], int(order["seat"])
@@ -1176,17 +1265,39 @@ def final_backup(order_path, root=MOVES):
         raise MoveError("invalid backup move")
     if read_json(os.path.join(folder(move_id, root), "state.json")).get("phase"):
         return 0
-    save(move_id, root, role="out", seat=seat, phase="switching", started=int(time.time()))
+    save(move_id, root, role="out", seat=seat, phase="connecting", started=int(time.time()))
+    try:
+        return relay_then_backup(move_id, seat, move, root)
+    finally:
+        for name in ("order.json", "client_key"):
+            try:
+                os.unlink(os.path.join(folder(move_id, root), name))
+            except OSError:
+                pass
+
+
+def relay_then_backup(move_id, seat, move, root):
     try:
         if time.time() > move["start_by"]:
             raise MoveError("backup window closed")
-        result = as_user(place(seat), ["move-out", "backup", move["backup"]], timeout=None)
+        entry = place(seat)
+        channel = deliver(move, entry, root)
+        if time.time() > move["start_by"]:
+            raise MoveError("backup window closed")
+        save(move_id, root, phase="switching")
+        result = as_user(entry, ["move-out", "backup", move["backup"]], timeout=None)
         if result.get("backed_up") is not True:
             raise MoveError("final backup not confirmed")
     except Exception:
         save(move_id, root, phase="failed", error="final backup failed")
         return 1
-    save(move_id, root, phase="backed_up")
+    save(move_id, root, phase="backed_up", snapshot=result["snapshot"], copied_bytes=result.get("bytes"))
+    nudge()
+    try:
+        time.sleep(5)
+        channel.ask("poll", timeout=10)
+    except (MoveError, OSError, ValueError, subprocess.SubprocessError):
+        pass  # the next regular beat also picks up the signed order
     return 0
 
 
@@ -1440,7 +1551,7 @@ def cancel(move_id, root=MOVES):
                    stderr=subprocess.DEVNULL)
     if state.get("role") == "in":
         return close(move_id, root)
-    if state.get("role") == "out" and state.get("phase") not in ("done", "failed"):
+    if state.get("role") == "out" and state.get("phase") not in ("done", "failed", "backed_up"):
         entry = place(int(state["seat"]))
         stopped_here = state.get("drain") is False and state.get("phase") in ("stopping", "copying")
         if state.get("manager_off") is True:
@@ -1467,7 +1578,7 @@ def cleanup(root=MOVES, now=None, wipe=None):
     for state in states(root):
         move_id = state.get("id")
         full = read_json(os.path.join(root, str(move_id), "state.json"))
-        if full.get("role") == "in" and full.get("phase") not in ("closed", "cancelled") \
+        if full.get("role") == "in" and not full.get("listener_closed") and full.get("phase") not in ("closed", "cancelled") \
                 and now > float(full.get("expires") or 0):
             close(move_id, root)
         if full.get("role") == "out" and full.get("phase") == "done" and now > float(full.get("kept_until") or now + 1):
@@ -1491,6 +1602,10 @@ def main(argv):
     try:
         if what == "in" and rest:
             return listen(rest[0])
+        if what == "restore" and len(rest) == 4:
+            result = restore_backup(*rest)
+            nudge()
+            return result
         if what == "backup" and rest:
             return final_backup(rest[0])
         if what == "out" and rest:

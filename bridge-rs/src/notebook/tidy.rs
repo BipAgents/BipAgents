@@ -445,7 +445,7 @@ async fn run_inner(
     // model); before the reminders, so an archived record is not proposed
     let archives = tokio::task::spawn_blocking({
         let c = config.clone();
-        move || super::archive::run(&c, Local::now().date_naive())
+        move || super::archive::run(&c, crate::dates::today(&c))
     })
     .await??;
     record.extend(archives.view());
@@ -460,7 +460,7 @@ async fn run_inner(
     }
     let proposed = tokio::task::spawn_blocking({
         let c = config.clone();
-        move || super::records::propose_due(&c, Local::now().date_naive())
+        move || super::records::propose_due(&c, crate::dates::today(&c))
     })
     .await??;
     if proposed > 0 {
@@ -877,7 +877,7 @@ pub async fn scheduler(state: AppState) {
     // the trips out of the subjects, the purchases' classes, the archives (2026-10-23): at once, not at the first night
     let config = state.config();
     if super::root(&config).join("carnet").is_dir() {
-        match tokio::task::spawn_blocking(move || super::archive::run(&config, Local::now().date_naive())).await {
+        match tokio::task::spawn_blocking(move || super::archive::run(&config, crate::dates::today(&config))).await {
             Ok(Err(err)) => tracing::warn!(error = %format!("{err:#}"), "notebook archives not tidied"),
             Err(err) => tracing::warn!(error = %err, "notebook archives not tidied"),
             Ok(Ok(done)) => {

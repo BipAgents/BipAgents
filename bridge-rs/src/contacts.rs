@@ -50,7 +50,7 @@ use axum::extract::{Path, State};
 use axum::response::Response;
 use axum::routing::{get, post, put};
 use axum::Router;
-use chrono::{DateTime, Datelike, Duration, NaiveDate};
+use chrono::{Datelike, Duration, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -342,10 +342,6 @@ fn now_or(now: Option<f64>) -> f64 {
     now.filter(|n| *n != 0.0).unwrap_or_else(py::time_time)
 }
 
-fn today(now: f64) -> NaiveDate {
-    DateTime::from_timestamp(now as i64, 0).map(|d| d.with_timezone(&chrono::Local).date_naive()).unwrap_or_default()
-}
-
 /// « mobile: +33 6 12 34 56 78 » (the label when there is one).
 fn labelled(entry: &Value, key: &str) -> String {
     match (text(entry, "label"), text(entry, key)) {
@@ -456,7 +452,7 @@ BipAgents app (Applis et outils › « Contacts »).",
             Ok(crate::tool_answers::lifted_in_the_app(tool_text(&rights::refused("add or change their contacts"), true)))
         }
         "contacts_search" | "contacts_birthdays" | "contacts_list_group" => {
-            Ok(read_answer(name, arguments, &groups, &contacts, &since, now))
+            Ok(read_answer(config, name, arguments, &groups, &contacts, &since, now))
         }
         "contacts_add" | "contacts_update" => {
             let mut args = Dict::new();
@@ -551,7 +547,15 @@ phone has done it and shared the address book again.",
 
 /// The read tools' answers (`contacts_search`, `contacts_birthdays`, `contacts_list_group`) on `groups` and
 /// `contacts` in the phone copy's shape: the phone's, or Outlook's (outlook_contacts.rs). `since`: how fresh they are.
-pub fn read_answer(name: &str, arguments: &Dict, groups: &[Value], contacts: &[Value], since: &str, now: f64) -> Dict {
+pub fn read_answer(
+    config: &Config,
+    name: &str,
+    arguments: &Dict,
+    groups: &[Value],
+    contacts: &[Value],
+    since: &str,
+    now: f64,
+) -> Dict {
     let group_title = |id: &str| groups.iter().rev().find(|g| text(g, "id") == id).map(|g| text(g, "title"));
     // A group's id from its name (or its id).
     let group_id = |wanted: &str| -> Option<String> {
@@ -620,7 +624,7 @@ pub fn read_answer(name: &str, arguments: &Dict, groups: &[Value], contacts: &[V
                 Ok(rows) => rows,
                 Err(why) => return Ok(tool_text(&why, true)),
             };
-            let today = today(now);
+            let today = crate::dates::load(config).day_at(now);
             let last = today + Duration::days(days);
             let mut coming: Vec<(NaiveDate, String)> = rows
                 .iter()

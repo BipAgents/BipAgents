@@ -902,7 +902,12 @@ async fn upload_file(State(state): State<AppState>, request: Request) -> ApiResu
     Ok(web::ok(crate::files::handle_upload(state, request).await?))
 }
 
-async fn register_device(State(state): State<AppState>, Json(body): Json<DeviceRequest>) -> ApiResult<Response> {
+async fn register_device(
+    State(state): State<AppState>,
+    caller: crate::auth::Caller,
+    headers: HeaderMap,
+    Json(body): Json<DeviceRequest>,
+) -> ApiResult<Response> {
     let config = state.config();
     let mut token = body.token.trim().replace([' ', '<', '>'], "");
     let environment =
@@ -943,7 +948,17 @@ async fn register_device(State(state): State<AppState>, Json(body): Json<DeviceR
         }
         None => None,
     };
-    let mut device = state.store.upsert_device_keyed(&token, &environment, &agent_ids, push_key.as_deref()).await?;
+    let mut device = {
+        let (state, token, environment) = (state.clone(), token.clone(), environment.clone());
+        let (push_key, agent_ids) = (push_key.clone(), agent_ids.clone());
+        tokio::task::spawn_blocking(move || -> ApiResult<Row> {
+            let _guard = crate::device_keys::registration_guard(&state, &caller, &headers)?;
+            let owner = caller.device.as_deref().unwrap_or_default();
+            Ok(state.store.register_device(&token, &environment, &agent_ids, push_key.as_deref(), Some(owner))?)
+        })
+        .await
+        .map_err(anyhow::Error::from)??
+    };
     if let Some(key) = push_key.as_deref() {
         // the same phone under another token (its APNs or Firebase one before the relay's): one row, one notification
         for other in state.store.delete_same_phone(&token, key).await? {

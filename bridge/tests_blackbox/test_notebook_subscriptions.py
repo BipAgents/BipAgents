@@ -1,15 +1,11 @@
 """Subscriptions kept once and read right (Alex, 2026-11-03): the same service from an invoice, a bank line and the
 person is one record; periods in the Carnet's language and one price format; a past renewal moved on by its period
 once at most, else shown as the last known one, never as « next ». The tables written before are put right at night."""
-from datetime import date, timedelta
+from datetime import date
 
 from bbkit.common import AUTH
 from bbkit.mcp import call, give_token, text_of
 from test_notebook import in_french, notebook, tidy
-
-
-def iso(days):
-    return (date.today() + timedelta(days=days)).isoformat()
 
 
 def subscriptions(bridge):
@@ -23,7 +19,9 @@ def add(bridge, **fields):
     return text_of(added)
 
 
-def test_one_service_under_three_names_is_one_record(bridge):
+def test_one_service_under_three_names_is_one_record(bridges, midnight):
+    bridge = bridges.new()
+    iso = midnight(bridge)
     give_token(bridge)
     in_french(bridge)
     add(bridge, service="Max plan - 20x", price="€196.57", period="monthly", renewal=iso(20), source="archive:a/b/1")
@@ -41,17 +39,21 @@ def test_one_service_under_three_names_is_one_record(bridge):
     assert (five["last_date"], five["last_title"]) == (iso(-38), "Dernier renouvellement connu")
 
 
-def test_a_yearly_renewal_of_last_september_is_next_september(bridge):
+def test_a_yearly_renewal_of_last_september_is_next_september(bridges, midnight):
+    bridge = bridges.new()
+    iso = midnight(bridge)
     give_token(bridge)
     in_french(bridge)
-    past = date.today() - timedelta(days=49)
+    past = date.fromisoformat(iso(-49))
     add(bridge, service="Le Monde", price="99 € par an", renewal=past.isoformat())
     item = subscriptions(bridge)[0]
     assert item["period"] == "annuel" and item["price"] == "99 €", item
     assert item["next_date"] == past.replace(year=past.year + 1).isoformat() and item["in_days"] > 300
 
 
-def test_the_tables_written_before_are_put_right_at_night(bridge):
+def test_the_tables_written_before_are_put_right_at_night(bridges, midnight):
+    bridge = bridges.new()
+    iso = midnight(bridge)
     give_token(bridge)
     in_french(bridge)
     folder = notebook(bridge) / "carnet" / "Fiches"
@@ -67,6 +69,7 @@ def test_the_tables_written_before_are_put_right_at_night(bridge):
     run = tidy(bridge)
     assert run, run
     items = subscriptions(bridge)
+    assert items[0]["in_days"] == 20
     assert [(i["id"], i["service"], i["price"], i["period"]) for i in items] == [
         ("r000001", "Claude Max 20x (Anthropic, PBC)", "196,57 €", "mensuel"),
         ("r000004", "Spotify", "10,99 €", "annuel")], items

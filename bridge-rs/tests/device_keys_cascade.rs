@@ -42,7 +42,9 @@ async fn a_device_taken_off_loses_the_keys_it_made_itself() {
         .to_string(),
     )
     .unwrap();
-    let app = TestApp::new(config(dir.path(), &Urls::default()));
+    let mut setup = config(dir.path(), &Urls::default());
+    setup.agents.get_mut("wellness").unwrap().desktop_vnc = Some("tcp://127.0.0.1:1".into());
+    let app = TestApp::new(setup);
     let (k, v) = auth();
     let phone = v.as_str();
     let old = format!("Bearer {old_key}");
@@ -58,12 +60,38 @@ async fn a_device_taken_off_loses_the_keys_it_made_itself() {
         assert_eq!(status(&app, bearer).await, 200);
     }
 
+    let state = &app.app.state;
+    let active = "ab".repeat(32);
+    let retired = "cd".repeat(32);
+    let child = "ef".repeat(32);
+    let mut tickets = Vec::new();
+    for (key, token) in [(&ipad, &active), (&mac, &retired), (&spare2, &child)] {
+        let headers = [(k, key.as_str())];
+        let body = json!({"token": token, "environment": "sandbox"});
+        assert_eq!(app.send_json("POST", "/v1/devices", &headers, &body).await.status, 200);
+        let live = json!({"token": token, "environment": "sandbox", "agent": "wellness", "run_id": "r1"});
+        assert_eq!(app.send_json("POST", "/v1/live-activities", &headers, &live).await.status, 200);
+        let view = app.send_json("POST", "/v1/agents/wellness/desktop", &headers, &json!({})).await.json();
+        let ticket = view["path"].as_str().unwrap().split('/').nth(1).unwrap().to_owned();
+        assert!(state.desktop_tickets.holder(&ticket).is_some());
+        tickets.push(ticket);
+    }
+    assert_eq!(state.push.live.len(), 3);
+    assert_eq!(state.store.devices_for_agent("wellness").await.unwrap().len(), 3);
+
     // the Mac taken off the account: the phone removes its key
     let removed = app.request("DELETE", &format!("/v1/device-keys/{mac_id}"), &[(k, phone)], None).await;
     assert_eq!((removed.status.as_u16(), removed.json()), (200, json!({"ok": true})));
     assert_eq!(status(&app, &mac).await, 401, "the Mac's own key stays");
     assert_eq!(status(&app, &spare).await, 401, "the key the Mac made itself stays");
     assert_eq!(status(&app, &spare2).await, 401, "the key made with the Mac's spare stays");
+    let devices = state.store.devices_for_agent("wellness").await.unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0]["token"], active);
+    assert_eq!(state.push.live.len(), 1);
+    assert_eq!(state.push.live.snapshot()[0].token, active);
+    assert!(state.desktop_tickets.holder(&tickets[0]).is_some());
+    assert!(tickets[1..].iter().all(|ticket| state.desktop_tickets.holder(ticket).is_none()));
     // the others keep working
     for bearer in [phone, ipad.as_str(), old.as_str(), by_old.as_str()] {
         assert_eq!(status(&app, bearer).await, 200);
@@ -73,6 +101,30 @@ async fn a_device_taken_off_loses_the_keys_it_made_itself() {
     // removed already: the 404 of no such device
     let again = app.request("DELETE", &format!("/v1/device-keys/{mac_id}"), &[(k, phone)], None).await;
     assert_eq!(again.status, 404);
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn removing_an_unregistered_mac_preserves_legacy_and_active_phones() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = TestApp::new(config(dir.path(), &Urls::default()));
+    let (k, v) = auth();
+    let headers = [(k, v.as_str())];
+    let store = &app.app.state.store;
+    let legacy = "aa".repeat(32);
+    let active = "bb".repeat(32);
+    store.upsert_device(&legacy, "production", &["wellness".into()]).await.unwrap();
+    let body = json!({"token": active, "environment": "sandbox"});
+    assert_eq!(app.send_json("POST", "/v1/devices", &headers, &body).await.status, 200);
+    let (id, _) = mint(&app, &v, "Old Mac").await;
+    for expected in [200, 404] {
+        let removed = app.request("DELETE", &format!("/v1/device-keys/{id}"), &headers, None).await;
+        assert_eq!(removed.status.as_u16(), expected);
+        let devices = store.devices_for_agent("wellness").await.unwrap();
+        for token in [&legacy, &active] {
+            assert!(devices.iter().any(|row| row["token"] == *token));
+        }
+    }
     app.shutdown().await;
 }
 

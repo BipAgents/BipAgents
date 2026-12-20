@@ -14,7 +14,9 @@ def iso(days):
     return (date.today() + timedelta(days=days)).isoformat()
 
 
-def test_an_agent_makes_a_trip_page_the_apps_lay_out(bridge):
+def test_an_agent_makes_a_trip_page_the_apps_lay_out(bridges, midnight):
+    bridge = bridges.new()
+    iso = midnight(bridge)
     give_token(bridge)
     in_french(bridge)
     start, end = iso(12), iso(15)
@@ -101,7 +103,9 @@ def test_a_subject_becomes_a_trip_with_everything_kept(bridges, fakes):
     assert "type: trip" in (folder / "Japon.md").read_text()
 
 
-def test_records_are_tables_merged_on_their_key(bridge):
+def test_records_are_tables_merged_on_their_key(bridges, midnight):
+    bridge = bridges.new()
+    iso = midnight(bridge)
     give_token(bridge)
     in_french(bridge)
     added = call(bridge, "notebook_record", {"action": "add", "type": "purchase",
@@ -140,8 +144,10 @@ def test_records_are_tables_merged_on_their_key(bridge):
     assert purchase["legal"] is False and purchase["next_date"] == "2028-03-12"
     home = bridge.get("/v1/notebook", headers=AUTH).json()["records"]
     assert [(r["type"], r["count"]) for r in home] == [("purchase", 1), ("subscription", 1), ("paper", 2)]
+    assert home[1]["next"]["in_days"] == 5 and home[2]["next"]["in_days"] == 40
     shown = bridge.get("/v1/notebook/page", params={"path": "Fiches/Papiers.md"}, headers=AUTH).json()
     assert shown["records"]["type"] == "paper"
+    assert shown["records"]["items"][0]["in_days"] == 40
     removed = call(bridge, "notebook_record", {"action": "remove", "type": "paper", "id": papers["items"][1]["id"]})
     assert text_of(removed).startswith("Removed: paper · Permis")
 

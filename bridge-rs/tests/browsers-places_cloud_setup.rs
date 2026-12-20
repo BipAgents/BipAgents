@@ -397,6 +397,13 @@ async fn a_device_key_opens_the_bridge_and_a_reopen_leaves_only_the_recovering_d
     let other_key = format!("Bearer {}", other["key"].as_str().unwrap());
     assert_eq!(app.get("/v1/device-keys", &[("authorization", other_key.as_str())]).await.status, 401);
 
+    let state = &app.app.state;
+    let token = "ab".repeat(32);
+    let registration = json!({"token": token, "environment": "sandbox", "agent_ids": []});
+    assert_eq!(app.send_json("POST", "/v1/devices", &ipad, &registration).await.status, 200);
+    assert!(state.store.get_device(&token).await.unwrap().is_some());
+    let ticket = state.desktop_tickets.issue_for("vie", true);
+
     // The seat agent wrote a new secret (installer/cloud/seat-agent.py): the place is claimed again.
     let new_secret: Vec<u8> = (32u8..64).collect();
     std::fs::write(
@@ -427,6 +434,13 @@ async fn a_device_key_opens_the_bridge_and_a_reopen_leaves_only_the_recovering_d
     let mine = app.get("/v1/device-keys", &[("authorization", mine_key.as_str())]).await.json();
     let names: Vec<&Value> = mine["devices"].as_array().unwrap().iter().map(|d| &d["name"]).collect();
     assert_eq!(names, vec![&json!("Nouvel iPhone")]);
+    assert!(state.store.get_device(&token).await.unwrap().is_none());
+    state.desktop_tickets.keep(&ticket, "vie");
+    assert_eq!(state.desktop_tickets.holder(&ticket), None);
+    assert!(!state.desktop_tickets.is_bureau(&ticket));
+    let active = [("authorization", mine_key.as_str())];
+    assert_eq!(app.send_json("POST", "/v1/devices", &active, &registration).await.status, 200);
+    assert!(state.store.get_device(&token).await.unwrap().is_some());
     let toml = std::fs::read_to_string(config.source_path.clone().unwrap()).unwrap();
     assert!(toml.contains("bridge_key = ") && !toml.contains(BRIDGE_KEY));
     assert_eq!(app.get(&format!("/v1/setup?nonce={NONCE}"), &[]).await.json(), json!({"state": "claimed"}));
