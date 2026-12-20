@@ -1059,13 +1059,33 @@ async fn relayed_list(State(state): State<AppState>, UrlPath(id): UrlPath<String
         .map_err(|_| HttpError::new(502, "their side does not answer right now: try again later"))?;
     let status = resp.status().as_u16();
     let mut payload = resp.json::<Value>().await.unwrap_or(Value::Null);
-    if let Some(Value::Array(files)) = payload.get_mut("files") {
-        for f in files {
-            let key = str_of(f, "id");
-            f["url"] = json!(format!("/v1/shared-agents/{id}/files/{key}"));
-        }
-    }
+    prepare_relayed_files(&id, &mut payload);
     Ok(web::json_response(status, &payload))
+}
+
+/// Only relay files the download route can serve and the apps can cache as a single component.
+fn prepare_relayed_files(id: &str, payload: &mut Value) {
+    if let Some(Value::Array(files)) = payload.get_mut("files") {
+        files.retain_mut(|file| {
+            let Some(key) = file.get("id").and_then(Value::as_str).filter(|key| KEY.is_match(key)) else {
+                return false;
+            };
+            let Some(name) = file.get("name").and_then(Value::as_str) else {
+                return false;
+            };
+            if name.len() > 255
+                || name.trim().is_empty()
+                || name == "."
+                || name == ".."
+                || name.contains(['/', '\\'])
+                || name.chars().any(crate::files::is_control_like)
+            {
+                return false;
+            }
+            file["url"] = json!(format!("/v1/shared-agents/{id}/files/{key}"));
+            true
+        });
+    }
 }
 
 /// `GET /v1/shared-agents/{id}/files/{key}`: one file of the agent's pool, from its owner's bridge.
@@ -1228,6 +1248,44 @@ mod tests {
         let mut config = Config::with_key("k");
         config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
         (dir, config)
+    }
+
+    #[test]
+    fn relayed_files_keep_only_downloadable_keys_and_single_component_names() {
+        let key = "0123456789ab";
+        let mut files = vec![
+            json!({"id": key, "name": "Résumé de Noël.pdf", "url": "old", "mine": true}),
+            json!(null),
+            json!({"id": key}),
+            json!({"id": key, "name": 42}),
+            json!({"id": 123456789012_u64, "name": "ok"}),
+            json!({"id": "0123456789ag", "name": "ok"}),
+        ];
+        let too_long = "é".repeat(128);
+        for bad in ["", " ", ".", "..", "../x", "/x", "a/b", "a\\b", "a\0b", "a\nb", "a\u{85}b", &too_long] {
+            files.push(json!({"id": key, "name": bad}));
+            files.push(json!({"id": bad, "name": "ok"}));
+        }
+        let limit = format!("{}a", "é".repeat(127));
+        files.push(json!({"id": "abcdef012345", "name": limit}));
+        let mut payload = json!({"files": files});
+        prepare_relayed_files("home", &mut payload);
+        assert_eq!(
+            payload["files"],
+            json!([
+                {"id": key, "name": "Résumé de Noël.pdf", "mine": true, "url": "/v1/shared-agents/home/files/0123456789ab"},
+                {"id": "abcdef012345", "name": limit, "url": "/v1/shared-agents/home/files/abcdef012345"}
+            ])
+        );
+    }
+
+    #[test]
+    fn relayed_files_keep_consecutive_dots_in_names() {
+        for name in ["a..b", "a..b.pdf", "Liste_de_courses....pdf", "...txt"] {
+            let mut payload = json!({"files": [{"id": "0123456789ab", "name": name}]});
+            prepare_relayed_files("home", &mut payload);
+            assert_eq!(payload["files"][0]["name"], name);
+        }
     }
 
     #[test]
