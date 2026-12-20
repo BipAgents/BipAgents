@@ -361,6 +361,8 @@ pub struct StoredMessage {
     pub reasoning: Option<String>,
     pub active: bool,
     pub compacted: bool,
+    #[serde(skip)]
+    pub(crate) is_summary: bool,
     pub display_kind: Option<String>,
     pub message_uid: Option<String>,
 }
@@ -1579,7 +1581,7 @@ impl StateDb {
         let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, session_id, role, content, api_content, tool_call_id, tool_calls, tool_name,
-                    timestamp, finish_reason, COALESCE(reasoning_content, reasoning), active, compacted, display_kind, message_uid
+                    timestamp, finish_reason, COALESCE(reasoning_content, reasoning), active, compacted, display_kind, message_uid, _compressed_summary
              FROM messages
              WHERE session_id = ?1
                AND active = 1
@@ -1604,7 +1606,7 @@ impl StateDb {
         let filter = if include_compacted { "" } else { "AND compacted = 0" };
         let sql = format!(
             "SELECT id, session_id, role, content, api_content, tool_call_id, tool_calls, tool_name,
-                    timestamp, finish_reason, reasoning, active, compacted, display_kind, message_uid
+                    timestamp, finish_reason, reasoning, active, compacted, display_kind, message_uid, _compressed_summary
              FROM messages
              WHERE session_id = ?1 {filter}
              ORDER BY COALESCE(display_order, id) ASC, id ASC
@@ -1670,6 +1672,7 @@ impl StateDb {
             compacted: row.get::<_, i64>(12).unwrap_or(0) != 0,
             display_kind: row.get(13)?,
             message_uid: row.get(14)?,
+            is_summary: row.get::<_, i64>(15)? != 0,
         })
     }
 

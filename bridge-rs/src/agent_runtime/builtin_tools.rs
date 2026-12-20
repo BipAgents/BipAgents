@@ -117,7 +117,7 @@ pub fn builtin_tool_defs(profile: &LoadedProfile) -> Vec<ToolDef> {
     if allowed("terminal") {
         tools.push(ToolDef {
             name: "terminal".into(),
-            description: "Run a shell command in the agent's sandboxed workspace.".into(),
+            description: "Run a shell command in the agent's sandboxed workspace. Batch independent read-only checks in one command or send multiple calls in one response. Read files together via parallel read_file calls. Reuse recent results. Keep writes and approvals separate.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {

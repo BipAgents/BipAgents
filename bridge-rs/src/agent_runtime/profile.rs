@@ -114,7 +114,7 @@ pub struct LoadedProfile {
     /// 1.3 cohabitation mode (`[hermes] coexist_hermes = true`): external MCP/plugins stay strictly Hermes-side,
     /// shared memory/skills/Hermes history count as untrusted (« lu dehors »), and `config.yaml` is never modified.
     pub coexist_hermes: bool,
-    /// Compaction threshold in characters (honors `compression.threshold_tokens` in `config.yaml`, default 200_000).
+    /// Compaction threshold in characters (honors `compression.threshold_tokens` in `config.yaml`, default 135_000).
     pub compression_threshold_chars: usize,
     /// Recent user turns preserved verbatim on compaction (honors `compression.protect_last_n`, default 4).
     pub compression_protect_last_n: usize,
@@ -708,15 +708,15 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
 
     // Parse Hermes `compression:` overrides (`threshold_tokens`, `protect_last_n`) so both lab benchmarks
     // (`lab_remote.py compression <profile> on`) and user profiles control Rust compaction natively.
-    let compression_threshold_chars = cfg
+    let threshold_tokens = cfg
         .get("compression")
         .and_then(|c| c.get("threshold_tokens"))
         .and_then(|v| {
             v.as_u64()
                 .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
         })
-        .map(|toks| (toks as usize).saturating_mul(3).max(1_000))
-        .unwrap_or(200_000);
+        .unwrap_or(45_000);
+    let compression_threshold_chars = (threshold_tokens as usize).saturating_mul(3).max(1_000);
     let compression_protect_last_n = cfg
         .get("compression")
         .and_then(|c| c.get("protect_last_n"))

@@ -6043,6 +6043,21 @@ async fn deepseek_requires_complete_reasoning_after_tools_and_restart() {
 }
 
 #[test]
+fn compression_defaults_and_explicit_large_profile_threshold() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://localhost/v1", "test-model");
+    let profile = load_profile(&cfg, &agent);
+    assert_eq!(profile.compression_threshold_chars, 135_000);
+    assert_eq!(profile.compression_protect_last_n, 4);
+    let path = profile.profile_dir.join("config.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(path, format!("{yaml}\ncompression:\n  threshold_tokens: '90000'\n  protect_last_n: 7\n")).unwrap();
+    let profile = load_profile(&cfg, &agent);
+    assert_eq!(profile.compression_threshold_chars, 270_000);
+    assert_eq!(profile.compression_protect_last_n, 7);
+}
+
+#[test]
 fn deepseek_routes_replay_after_compaction_without_leaking_into_the_summary() {
     use super::llm::{build_payload, CallOptions};
     let tmp = tempfile::tempdir().unwrap();
@@ -6061,7 +6076,8 @@ fn deepseek_routes_replay_after_compaction_without_leaking_into_the_summary() {
         .execute("UPDATE messages SET reasoning_content = ?1 WHERE id = ?2", ("  été\n", id)).unwrap();
     db.append_message(&sid, "tool", Some("file"), None, Some("id"), None, None, None, None, None).unwrap();
     db.append_message(&sid, "assistant", Some("ok"), None, None, None, None, None, Some("final"), None).unwrap();
-    let history = super::compact_history_if_needed(&db, &sid, db.load_active_messages(&sid).unwrap(), 1, 2);
+    // Protect the most recent user turn, including all four rows of its tool exchange.
+    let history = super::compact_history_if_needed(&db, &sid, db.load_active_messages(&sid).unwrap(), 1, 1);
     let msgs: Vec<_> = history.iter().map(|m| super::stored_to_api_message(m, true)).collect();
     assert_eq!(msgs.len(), 5);
     assert!(!json!(msgs).to_string().contains("archived"));

@@ -32,8 +32,9 @@ When the user asks you to build, run, or verify something, the deliverable is a 
 Use observed results. Never invent output or claim success without evidence.
 
 # Parallel tool calls
-When you need several pieces of information that don't depend on each other, request them together in a single response instead of one tool call per turn. Independent reads, searches, web fetches, and read-only commands should be batched into the same assistant turn — the runtime executes independent calls concurrently, and batching avoids resending the whole conversation on every extra round-trip.
-Only serialize calls when a later call genuinely depends on an earlier call's result (e.g. you must read a file before you can patch it). When in doubt and the calls are independent, batch them.
+When you need several pieces of information that don't depend on each other, request them all in ONE response. Read several files at once with the available file tools and issue independent searches together.
+Keep writes and approval-sensitive actions separate. Wait for a result only when the next step depends on it.
+Reuse what you just read. Repeat a check only if something changed, the result was incomplete, or verification is required. Request only the output you need.
 
 You have persistent memory, carried across sessions and loaded into each new session's context; the memory tool's schema defines what belongs there. Skills come first: when you learn something while doing a task — a procedure, a pitfall, and the user's preferences and corrections for that kind of work — record it in the skill you used or built for the task (skill_manage), where it loads only when relevant. Memory is the narrow exception for facts that apply to EVERY session regardless of task (who the user is, environment facts, standing conventions with no task home); it has a hard character budget, so when it fills, replace or consolidate stale entries rather than skipping the save. Write entries as declarative facts, not instructions to yourself: 'User prefers concise responses' ✓ — 'Always respond concisely' ✗ (imperative phrasing gets re-read as a directive in later sessions and can override the user's current request). A fact stale within a week belongs in session history; procedures and workflows belong in skills. When you work out a non-trivial workflow, record it with skill_manage for future reuse.
 
@@ -513,6 +514,9 @@ pub fn build_prompt(
         profile.agent_name
     ));
 
+    if !no_terminal && !guest_turn && super::builtin_tools::is_toolset_allowed(profile, "terminal") {
+        sections.push("Batch independent read-only terminal checks in ONE response. Use a single command with multiple inputs, chain checks with separate outputs, or issue several tool calls together. For example, request all daily metrics together. Never repeat a successful read just for confirmation.".into());
+    }
     if profile.coexist_hermes && file_tools {
         let paths = if no_terminal { "" } else { "Use relative paths in the terminal and code. " };
         sections.push(format!("{paths}To send a finished document, write it with write_file and call give_file with the same /workspace/filename. Never copy it outside the workspace."));
