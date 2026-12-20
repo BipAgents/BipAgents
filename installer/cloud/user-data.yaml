@@ -79,8 +79,7 @@ write_files:
       PasswordAuthentication no
   - path: /etc/systemd/journald.conf.d/60-bipagents.conf
     content: |
-      # The logs of all the server's places stay under 200 MB together, and none is kept past 30 days (the retention
-      # the CASA file states: docs/security/casa/logging-and-retention.md).
+      # All places share the server journal. Keep at most 200 MB for up to 30 days.
       [Journal]
       SystemMaxUse=200M
       MaxRetentionSec=30day
