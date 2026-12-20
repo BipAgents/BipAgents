@@ -14,6 +14,8 @@ use crate::config::{AgentConfig, Config};
 
 #[derive(Debug, Clone)]
 pub struct ModelEndpoint {
+    /// Only the offer's managed routes use the short cloud launch window.
+    pub managed: bool,
     pub provider: String,
     pub model: String,
     pub base_url: String,
@@ -566,7 +568,12 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
     let extra_body = resolve_extra_body(&cfg, &hub_cfg, &base_url, &model_name, &provider_order);
     let max_turns = u64_at(&cfg, &["agent", "max_turns"], 150).clamp(1, 300) as usize;
 
+    // The offer also writes "custom" for its router. A home install can use
+    // that same router with its own account, so the address alone isn't enough.
+    let hosted = crate::handover::on_offer();
+    let managed = |url: &str| hosted && crate::outside_model::european_address(url);
     let model = ModelEndpoint {
+        managed: managed(&base_url),
         provider: provider.clone(),
         model: model_name,
         base_url,
@@ -589,6 +596,7 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
             .unwrap_or_else(|| resolve_api_key(&p, str_at(v, &["key_env"]), &env, &profile_dir, &hub_dir));
         let eb = resolve_extra_body(&cfg, &hub_cfg, &u, &m, &model.provider_order);
         Some(ModelEndpoint {
+            managed: managed(&u),
             provider: p,
             model: m,
             base_url: u,
@@ -616,6 +624,7 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
                 return None;
             }
             Some(ModelEndpoint {
+                managed: managed(&u),
                 provider: "openai".into(),
                 model: m,
                 base_url: u,

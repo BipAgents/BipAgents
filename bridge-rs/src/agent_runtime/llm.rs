@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
-use std::time::Duration;
 
 use futures::StreamExt;
 use regex::Regex;
@@ -75,9 +74,9 @@ async fn next_chunk_or_interrupt<S>(
     stream: &mut S,
     interrupt: Option<&StreamInterruptHandle>,
     allow_steer_cut: bool,
-) -> Result<Option<Result<bytes::Bytes, reqwest::Error>>, StreamInterrupt>
+) -> Result<Option<Result<bytes::Bytes, retry::Failure>>, StreamInterrupt>
 where
-    S: futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin,
+    S: futures::Stream<Item = Result<bytes::Bytes, retry::Failure>> + Unpin,
 {
     let Some(h) = interrupt else {
         return Ok(stream.next().await);
@@ -678,7 +677,6 @@ where
     let mut req = call.http
         .post(&url)
         .header("Content-Type", "application/json")
-        .timeout(Duration::from_secs(180))
         .json(&Value::Object(body));
     if !endpoint.api_key.is_empty() {
         req = req.header("Authorization", format!("Bearer {}", endpoint.api_key));
@@ -688,7 +686,7 @@ where
     let mut usage = CallUsage::default();
     let mut finish_reason = None;
 
-    let mut byte_stream = match call.send(req, opts, "openai responses").await? {
+    let mut byte_stream = match call.send(req, opts, endpoint.managed, "openai responses").await? {
         Reply::Finished(reply) => return Ok(reply),
         Reply::Stream(stream) => stream,
         Reply::Json(val) => {
@@ -758,7 +756,7 @@ where
             }
             Err(StreamInterrupt::None) => continue,
         };
-        let bytes = chunk.map_err(|e| format!("responses stream read error: {e}"))?;
+        let bytes = chunk?;
         buf.push_str(&String::from_utf8_lossy(&bytes));
         while let Some(nl) = buf.find('\n') {
             let line = buf[..nl].trim_end_matches('\r').to_string();
@@ -926,7 +924,6 @@ where
         .post(&url)
         .header("Content-Type", "application/json")
         .header("anthropic-version", "2023-06-01")
-        .timeout(Duration::from_secs(180))
         .json(&payload);
 
     // Support both standard API key (`x-api-key`) and Claude OAuth token (`sk-ant-oat…` -> Bearer + oauth beta).
@@ -948,7 +945,7 @@ where
     let mut finish_reason = None;
     let mut tool_calls: Vec<ToolCall> = Vec::new();
 
-    let mut byte_stream = match call.send(req, opts, "anthropic").await? {
+    let mut byte_stream = match call.send(req, opts, endpoint.managed, "anthropic").await? {
         Reply::Finished(reply) => return Ok(reply),
         Reply::Stream(stream) => stream,
         Reply::Json(val) => {
@@ -1020,7 +1017,7 @@ where
             }
             Err(StreamInterrupt::None) => continue,
         };
-        let bytes = chunk.map_err(|e| format!("anthropic stream read error: {e}"))?;
+        let bytes = chunk?;
         buf.push_str(&String::from_utf8_lossy(&bytes));
         while let Some(nl) = buf.find('\n') {
             let line = buf[..nl].trim_end_matches('\r').to_string();
@@ -1196,7 +1193,6 @@ where
     let mut req = call.http
         .post(&url)
         .header("Content-Type", "application/json")
-        .timeout(Duration::from_secs(180))
         .json(&payload);
     if !endpoint.api_key.is_empty() {
         req = req.header("Authorization", format!("Bearer {}", endpoint.api_key));
@@ -1204,7 +1200,7 @@ where
 
     let offered = !opts.drop_tools && tools.last().is_some_and(|t| t["function"]["name"] == FINISH)
         && !allowed_recovery_tools.contains(FINISH);
-    let mut byte_stream = match call.send(req, opts, "model").await? {
+    let mut byte_stream = match call.send(req, opts, endpoint.managed, "model").await? {
         Reply::Finished(reply) => return Ok(reply),
         Reply::Stream(stream) => stream,
         Reply::Json(val) => {
@@ -1319,7 +1315,7 @@ where
             }
             Err(StreamInterrupt::None) => continue,
         };
-        let bytes = chunk.map_err(|e| format!("model stream read failed: {e}"))?;
+        let bytes = chunk?;
         // An HTTP chunk may end in the middle of a UTF-8 code point.
         buf.extend_from_slice(&bytes);
         while let Some(nl) = buf.iter().position(|&b| b == b'\n') {

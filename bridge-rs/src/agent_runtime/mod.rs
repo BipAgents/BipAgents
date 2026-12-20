@@ -118,6 +118,7 @@ struct RunState {
     // Private evidence from the synchronous writer, never from model text or SSE.
     reserved_write_failed: bool,
     error: Option<String>,
+    model_notice: Option<&'static str>,
     events: Vec<SSEEvent>,
     terminal: bool,
     pending_prompt: Option<PromptWaiter>,
@@ -202,6 +203,7 @@ impl RunState {
 }
 
 struct RunHandle {
+    started: std::time::Instant,
     state: Mutex<RunState>,
     notify: Notify,
     /// Wakes an active LLM SSE stream immediately on user Stop (D-n5) or mid-turn user addition (D-n4).
@@ -233,6 +235,49 @@ fn browser_frame(url: String) -> Value {
 // All model requests made by a run (including nested tool futures) report
 // abandoned prompts to the same cap. Detached title generation binds it too.
 tokio::task_local! { static ACTIVE_RUN: Arc<RunHandle>; }
+
+// Never log the error itself. URLs, HTTP response bodies and stream frames
+// may contain credentials or echo the conversation.
+fn failure_reason(error: &str) -> (&str, Option<u16>) {
+    for prefix in ["model ", "openai responses ", "anthropic "] {
+        let Some(detail) = error.strip_prefix(prefix) else { continue };
+        if let Some((code, _)) = detail.strip_prefix("HTTP ").and_then(|s| s.split_once(':')) {
+            return ("model_http", code.parse().ok());
+        }
+        let reason = match detail {
+            "request failed: first byte timed out" => "first_byte_timeout",
+            "stream read failed: idle timeout" => "stream_idle_timeout",
+            s if s.starts_with("stream ") => "model_stream",
+            s if s.starts_with("JSON decode failed:") => "model_json",
+            _ => "model_request",
+        };
+        return (reason, None);
+    }
+    let reason = match error {
+        "request_storage_failed" | "reply_storage_failed" | "clarification_storage_failed"
+        | "routine_protocol_unavailable" | "routine_reservation_failed" | "routine_tool_collision"
+        | "empty_routine_reply" | "invalid_routine_finish" | "incomplete_routine" => error,
+        s if s.starts_with("state.db ") => "state_db",
+        _ => "engine_error",
+    };
+    (reason, None)
+}
+
+fn model_notice(error: &str, lang: &str) -> &'static str {
+    let slow = matches!(failure_reason(error).0, "first_byte_timeout" | "stream_idle_timeout");
+    match (lang, slow) {
+        ("fr", true) => "Ton modèle a mis trop de temps à répondre.",
+        ("de", true) => "Dein Modell hat zu lange für die Antwort gebraucht.",
+        ("es", true) => "Tu modelo ha tardado demasiado en responder.",
+        ("nl", true) => "Je model deed er te lang over om te antwoorden.",
+        (_, true) => "Your model took too long to respond.",
+        ("fr", false) => "Ton modèle n’a pas pu répondre. Réessaie.",
+        ("de", false) => "Dein Modell konnte nicht antworten. Versuch es noch einmal.",
+        ("es", false) => "Tu modelo no ha podido responder. Vuelve a intentarlo.",
+        ("nl", false) => "Je model kon niet antwoorden. Probeer het opnieuw.",
+        (_, false) => "Your model couldn't respond. Try again.",
+    }
+}
 
 impl RunHandle {
     // Separate cumulative snapshots so reconnects cannot inflate the cap or
@@ -306,6 +351,13 @@ impl RunHandle {
     }
 
     fn terminal_locked(&self, st: &mut RunState, status: &str, output: String, error: Option<String>) {
+        if status == "failed" {
+            let (reason, http_status) = failure_reason(error.as_deref().unwrap_or_default());
+            tracing::warn!(
+                agent = %st.agent_name, run_id = %st.run_id, reason, http_status,
+                duration_ms = self.started.elapsed().as_millis() as u64, "agent turn failed"
+            );
+        }
         let pending_steer = {
             st.status = status.to_string();
             st.output = output.clone();
@@ -334,7 +386,11 @@ impl RunHandle {
                 d.insert("disposition".into(), json!(disposition));
             }
             d.insert("status".into(), json!(status));
-            if let Some(err) = error {
+            if let Some(line) = st.model_notice {
+                // Keep the machine-readable error in the run snapshot for jobs.
+                d.insert("error".into(), json!(line));
+                d.insert("bip_model_failure".into(), json!(true));
+            } else if let Some(err) = error {
                 d.insert("error".into(), json!(err));
             }
             if let Some(ps) = &steer {
@@ -747,6 +803,7 @@ impl RustAgentRuntime {
         // 1. Live short turn through `self.runs` + `self.run_events` SSE stream
         let run_id = format!("probe_{}", uuid::Uuid::new_v4().simple());
         let handle = Arc::new(RunHandle {
+            started: std::time::Instant::now(),
             state: Mutex::new(RunState {
                 run_id: run_id.clone(),
                 agent_name: "_probe".into(),
@@ -759,6 +816,7 @@ impl RustAgentRuntime {
                 disposition: None,
                 reserved_write_failed: false,
                 error: None,
+                model_notice: None,
                 events: Vec::new(),
                 terminal: false,
                 pending_prompt: None,
@@ -1273,6 +1331,7 @@ impl RustAgentRuntime {
         };
         let admission_id = format!("adm_{}", uuid::Uuid::new_v4().simple());
         let handle = Arc::new(RunHandle {
+            started: std::time::Instant::now(),
             state: Mutex::new(RunState {
                 run_id: run_id.clone(),
                 agent_name: agent.name.clone(),
@@ -1285,6 +1344,7 @@ impl RustAgentRuntime {
                 disposition: None,
                 reserved_write_failed: false,
                 error: None,
+                model_notice: None,
                 events: Vec::new(),
                 terminal: false,
                 pending_prompt: None,
@@ -2011,6 +2071,21 @@ impl RustAgentRuntime {
                         self.record_engine_failure(&agent.name);
                     } else {
                         self.record_model_error();
+                    }
+                    if !task && !routine && !live_notes {
+                        let lang = crate::handback::language_for_text(&cfg, &agent, &display_user_text);
+                        let line = model_notice(&e, &lang);
+                        // A timeline notice survives a reconnect. Never treat it as
+                        // a delivered reply or include it in the next prompt.
+                        if db.append_message(
+                            &session_id, "assistant", Some(line), None, None, None, None, None, None, Some("failed_turn"),
+                        ).is_err() {
+                            tracing::warn!(agent = %agent.name, "could not store model failure notice");
+                        }
+                        // Preserve the apps' specific account, credit and context errors.
+                        if llm::model_unavailable(&e) || e.starts_with("model stream ") {
+                            handle.state.lock().unwrap_or_else(|e| e.into_inner()).model_notice = Some(line);
+                        }
                     }
                     handle.set_terminal("failed", final_output, Some(e));
                     return;
