@@ -95,12 +95,9 @@ pub const TEXT_MAX: usize = 8000;
 pub const TITLE_MAX: usize = 80;
 /// A relative's turn is no longer « going on » after this (a restart lost its follower): the tools open again.
 pub const TURN_MAX_SECONDS: f64 = 3600.0;
-/// The bridge's MCP tools a relative's turn may use: the agent's own memory pages (common, decision 3A) and tools
-/// reading nothing of the owner's.
-/// Not `dates`: it reads the birthdays of the owner's Carnet (2026-10-27).
-pub const RELATIVE_TOOLS: [&str; 5] = [
-    crate::agent_tools::KNOWLEDGE_READ,
-    crate::agent_tools::KNOWLEDGE_SEARCH,
+/// A relative's turn must not list, read or search the owner's knowledge pages.
+/// Mail summaries and imported notes share that directory.
+pub const RELATIVE_TOOLS: [&str; 3] = [
     crate::weather::TOOL_NAME,
     crate::routes::TOOL_NAME,
     crate::maps::TOOL_NAME,
@@ -2207,7 +2204,9 @@ mod tests {
     #[test]
     fn only_harmless_tools_answer_during_a_relatives_turn() {
         for friend in [true, false] {
-            assert!(closed_tool("knowledge_read", friend).is_none());
+            for name in crate::agent_tools::KNOWLEDGE_TOOLS {
+                assert_eq!(closed_tool(name, friend).unwrap()["isError"], true, "{name}");
+            }
             assert!(closed_tool("weather", friend).is_none());
             for name in ["mail_search", "health_data", "calendar_events", "contacts_search", "read_page",
                          "list_pages", "delete_page", "notebook_search"]
@@ -2283,8 +2282,6 @@ mod tests {
         assert_eq!(
             tools,
             [
-                "mcp__bipagents__knowledge_read",
-                "mcp__bipagents__knowledge_search",
                 "mcp__bipagents__weather",
                 "mcp__bipagents__route",
                 "mcp__bipagents__map_image",
@@ -2296,7 +2293,7 @@ mod tests {
         }
         let family = guest_tools(&crate::family_agent::TOOLS);
         assert!(family.contains(&"mcp__bipagents__family_notebook_write".to_string()));
-        assert_eq!(crate::hermes::guest_turn(&tools)["tools"][5], "web_search");
+        assert_eq!(crate::hermes::guest_turn(&tools)["tools"][3], "web_search");
     }
 
     #[test]

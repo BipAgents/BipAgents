@@ -2406,7 +2406,7 @@ async fn mcp_call(
     // relative's discussion closes the agent while it goes on.
     let mut page_mark: Option<pages::Mark> = None;
     let mut asker: Option<crate::shared_pages::Asker> = None;
-    // a family agent's tools are closed above (family_agent.rs `TOOLS`), the same in every turn, a member's too
+    // Family tools stay open to members, but profile knowledge can contain private mail.
     let family = crate::family_agent::is_family(&state.config(), &agent.name);
     // the family member whose turn it is (a family agent's routine she asks for is hers: routines.rs `by`)
     let mut member: Option<crate::shared_pages::Asker> = None;
@@ -2419,7 +2419,9 @@ async fn mcp_call(
             arguments
         }
         crate::shared_pages::Who::Friend(friend) => {
-            if let Some(closed) = crate::agent_shares::closed_tool(&name, true).filter(|_| !family) {
+            if let Some(closed) = crate::agent_shares::closed_tool(&name, true)
+                .filter(|_| !family || KNOWLEDGE_TOOLS.contains(&name.as_str()))
+            {
                 tracing::info!(agent = %agent.name, tool = %name, "tool closed during a relative's turn");
                 return Ok(answer(closed));
             }
