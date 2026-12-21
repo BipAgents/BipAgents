@@ -307,16 +307,25 @@ def test_the_seat_agent_s_heartbeat_says_only_states_a_version_a_time_and_number
     (home / agent.BACKUP_STATE).write_text('{"sqlite_raw":true,"last_error":"private directory"}')
     assert agent.health()["1"]["backup_warning"] == "sqlite_locked"
     assert "private directory" not in str(agent.health())
+    (home / agent.BACKUP_STATE).write_text('{"thin_failing_since":8,"thin_failed_at":8}')
+    assert agent.health()["1"]["thin_failing_since"] == 8
     thin = home / agent.BACKUP_THIN
     thin.write_text('{"thin_preemptions":2}')
     assert "backup_cleanup_failed" not in agent.health()["1"]
+    assert "thin_failing_since" not in agent.health()["1"]
     thin.write_text('{"thin_failing_since":10,"thin_failed_at":10,"pruned":1}')
+    assert agent.health()["1"]["thin_failing_since"] == 10
     assert "backup_cleanup_failed" not in agent.health()["1"]
     thin.write_text('{"thin_failing_since":10,"thin_failed_at":20,"thin_error":"private details"}')
     assert agent.health()["1"]["backup_cleanup_failed"] is True
+    assert agent.health()["1"]["thin_failing_since"] == 10
     assert "private details" not in str(agent.health())
+    for invalid in ("true", "0", "-1", "1e999", '"bad"'):
+        thin.write_text('{"thin_failing_since":' + invalid + '}')
+        assert "thin_failing_since" not in agent.health()["1"]
     thin.write_text('{"pruned":30}')
     assert agent.health()["1"]["backup_cleanup_failed"] is False
+    assert "thin_failing_since" not in agent.health()["1"]
     monkeypatch.undo()
     assert agent.door_open(port) is True
     listening.close()

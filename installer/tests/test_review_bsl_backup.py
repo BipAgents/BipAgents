@@ -16,7 +16,7 @@ def test_review_m2_a_prune_past_its_timeout_keeps_the_backup_that_worked_and_say
     (home / ".config" / "bipagents" / "setup.json").unlink()
     monkeypatch.setattr(backup, "room_mb", lambda: None)
 
-    def restic(args, env, timeout=3600):
+    def restic(args, env, timeout=3600, **kwargs):
         if args[0] == "prune":
             raise subprocess.TimeoutExpired(["restic", *args], timeout)
         if args[0] == "backup":
