@@ -11,7 +11,8 @@ WHEN NOT (
   AND OLD.body_key IS NEW.body_key AND OLD.preview IS NEW.preview AND OLD.args IS NEW.args
   AND OLD.state IS NEW.state AND OLD.created_at IS NEW.created_at AND OLD.hidden IS NEW.hidden
   AND OLD.push IS NEW.push AND OLD.dedupe_key IS NEW.dedupe_key
-  AND (SELECT count(*) FROM pragma_table_xinfo('notifications'))=17
+  AND OLD.push_attempts IS NEW.push_attempts
+  AND (SELECT count(*) FROM pragma_table_xinfo('notifications'))=18
 )
 BEGIN
   INSERT INTO lab_agent_clock(agent,tick)

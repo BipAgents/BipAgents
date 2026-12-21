@@ -63,10 +63,14 @@ impl RelayClient {
         payload: &Value,
         options: &SendOptions,
     ) -> anyhow::Result<ApnsResult> {
-        let body = json!({
+        let mut body = json!({
             "token": device_token, "environment": options.environment, "payload": payload, "push_type": options.push_type,
             "priority": options.priority, "collapse_id": options.collapse_id,
         });
+        // The relay token hides the platform. Older relays ignore this Apple-only field.
+        if payload["t"] == "boite" {
+            body["apns_collapse_id"] = body["collapse_id"].take();
+        }
         let mut request =
             self.client.post(format!("{}/v1/relay/push", self.url)).json(&body).timeout(Duration::from_secs(15));
         if !self.key.is_empty() {

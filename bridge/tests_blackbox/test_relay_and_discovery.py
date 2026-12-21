@@ -93,6 +93,9 @@ def test_devices_registered_with_the_publishers_relay_go_through_it(bridges, fak
     assert {r.json()["token"] for r in sent} == {live, dead}
     assert all(r.header("authorization") is None for r in sent)
     assert all(r.json()["environment"] == "relay" for r in sent)
+    for request in sent:
+        body = request.json()
+        assert body["collapse_id"] is None and body["apns_collapse_id"] == "boite:" + body["payload"]["r"]
     # The relay said the second device is gone: forgotten here.
     with bridge.db() as db:
         assert wait_until(lambda: [row[0] for row in bridge.db().execute("SELECT token FROM devices")] == [live])
