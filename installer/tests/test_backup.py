@@ -137,7 +137,7 @@ class LockedRepository:
     def __init__(self):
         self.locked, self.calls = True, []
 
-    def __call__(self, args, env, timeout=3600):
+    def __call__(self, args, env, timeout=3600, **kwargs):
         self.calls.append(args[0])
         if args[0] == "unlock":
             self.locked = False
@@ -180,7 +180,7 @@ def test_a_thinning_that_fails_never_stops_the_backups_says_why_and_comes_back(t
     restic.locked, calls = False, []
     monkeypatch.setattr(backup, "room_mb", lambda: None)
 
-    def prune_killed(args, env, timeout=3600):
+    def prune_killed(args, env, timeout=3600, **kwargs):
         calls.append(args[0])
         if args[0] == "prune":   # killed after taking its exclusive lock: the lock stays
             restic.locked = True
@@ -280,7 +280,7 @@ def test_a_backup_that_worked_is_recorded_before_the_thinning_and_a_killed_thinn
     monkeypatch.setattr(backup, "room_mb", lambda: None)
     calls = []
 
-    def restic(args, env, timeout=3600):
+    def restic(args, env, timeout=3600, **kwargs):
         calls.append(args[0])
         if args[0] == "forget" and os.environ.get("KILL_THE_THINNING") == "1":
             os.kill(os.getpid(), signal.SIGKILL)   # the look's process gone, as with the unit stopped

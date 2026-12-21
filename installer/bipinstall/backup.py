@@ -25,7 +25,7 @@ back up at once. One backup at a time per server, all places together (`one_at_a
 Nothing is backed up before the app has claimed the place (nothing of anyone is here yet). SQLite databases are
 copied consistently first (a gateway may be writing), into the stage folder, and the copies go instead of the live
 files. Only a locked database defers the backup, for at most half an hour. A locked browser file goes as it is
-after 2 s, its others at once (never waited for: the server's lock). A separate timer thins the history daily: everything
+after 2 s, its others at once (never waited for: the server's lock). A separate service thins the history daily: everything
 of the last two hours, then every hour for two days, every day for twenty days. A place moved
 after an outage gets the same repository and its phone gives it the key back (restore)."""
 from __future__ import annotations
@@ -37,12 +37,13 @@ import hashlib
 import json
 import os
 import secrets
+import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 from . import vault_keys
 
@@ -65,6 +66,8 @@ THIN_RETRY = 6 * 3600
 THIN_PREEMPTIONS = 2
 THIN_MINUTES = 45
 THIN_STOP_SECONDS = 10
+THIN_TIMEOUTS = {"unlock": 120, "forget": 10 * 60, "prune": 40 * 60}
+THIN_BUDGET = THIN_MINUTES * 60 - 60  # leave time for diagnostics and shutdown before systemd stops the unit
 THIN_SPREAD = 15 * 60
 THIN_UNIT = "bipagents-backup-thin"
 THIN_STATE = STATE.with_name("backup-thin.json")
@@ -190,7 +193,7 @@ def _place_slice(cgroup_file: Path, root: Path) -> Optional[Path]:
 
 
 def _backup_slice(cgroup_file: Path, root: Path) -> Optional[Path]:
-    """The cgroup folder of the backups' own slice (BACKUP_SLICE) when this process runs in it, else None."""
+    """The current backup or cleanup slice, if this process runs in one."""
     try:
         line = cgroup_file.read_text(encoding="utf-8").strip().splitlines()[-1]
     except (OSError, IndexError):
@@ -714,14 +717,72 @@ def check(base: Optional[Path] = None, config: Optional[Path] = None, now: Optio
                 read_json(base / STATE).get("last_ok") != last_ok:
             return {"backup": False, "why": "backed up meanwhile"}
         done = _backup(base, config, now=time.time() if clock else now)
+    request_cleanup(base, done)
     return {"backup": True, "why": why, **done}
 
 
-def restic(args: List[str], env: Dict[str, str], timeout: float = 3600) -> subprocess.CompletedProcess:
-    # A verbose forget prints the paths of every snapshot. communicate() can hold that list three times
-    # (chunks, joined bytes, decoded text) after restic has already released its lock. Never collect it.
+def request_cleanup(base: Path, backed: Dict) -> None:
+    """After releasing both locks. The independent timer also covers a missed start and idle places."""
+    try:
+        if backed.get("skipped") or not (base / ".config/systemd/user" / f"{THIN_UNIT}.service").is_file():
+            return
+        if thin_due(read_json(base / THIN_STATE) or backed, backed["last_ok"]):
+            subprocess.run(["systemctl", "--user", "start", "--no-block", f"{THIN_UNIT}.service"],
+                           timeout=5, check=True)
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        print("Could not request backup cleanup. Its timer will retry.", file=sys.stderr, flush=True)
+
+
+def thin_diagnostics(pid: int, proc: Path = Path("/proc"), root: Path = Path("/sys/fs/cgroup")) -> Dict:
+    """Read only kernel counters and the child's state. Never copy a command line or environment."""
+    def value(path: Path) -> str:
+        try:
+            return " ".join(path.read_text(encoding="ascii").split())[:512]
+        except (OSError, UnicodeError):
+            return "unavailable"
+
+    child = proc / str(pid)
+    # The command in parentheses can itself contain spaces and parentheses.
+    stat = value(child / "stat").rpartition(") ")[2].split()
+    report = {"state": stat[0] if stat else "unavailable", "wchan": value(child / "wchan")}
+    group = _backup_slice(proc / "self/cgroup", root)
+    if group:
+        for name in (THIN_SLICE, BACKUP_SLICE):
+            folder = group.parent / name
+            report[name] = {key: value(folder / key) for key in
+                            ("memory.current", "memory.high", "memory.events", "memory.pressure", "io.pressure",
+                             "cpu.pressure")}
+    return report
+
+
+def restic(args: List[str], env: Dict[str, str], timeout: float = 3600,
+           *, on_timeout: Optional[Callable[[int], None]] = None,
+           pass_fds: Tuple[int, ...] = ()) -> subprocess.CompletedProcess:
+    # A verbose forget prints the paths of every snapshot. Never collect it.
     stdout = subprocess.DEVNULL if args[0] in ("forget", "prune") else subprocess.PIPE
-    return subprocess.run(["restic", *args], env=env, stdout=stdout, stderr=subprocess.PIPE, text=True, timeout=timeout)
+    cmd = ["restic", *args]
+    if on_timeout is None:
+        return subprocess.run(cmd, env=env, stdout=stdout, stderr=subprocess.PIPE, text=True, timeout=timeout)
+    # subprocess.run kills the child before raising TimeoutExpired. Observe it first, then give
+    # restic a chance to release its own lock. Keep our repository lock until the child exits.
+    with subprocess.Popen(cmd, env=env, stdout=stdout, stderr=subprocess.PIPE, text=True,
+                          start_new_session=True, pass_fds=pass_fds) as process:
+        try:
+            out, err = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                on_timeout(process.pid)
+            finally:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    process.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+            raise
+        return subprocess.CompletedProcess(cmd, process.returncode, out, err)
 
 
 def _initialized(env: Dict[str, str]) -> bool:
@@ -818,7 +879,9 @@ def run(base: Optional[Path] = None, config: Optional[Path] = None, now: Optiona
     with one_at_a_time(base, 1800) as busy:
         if busy == "this place":
             raise BackupError("this place is already backing up")
-        return _backup(base, config, now)
+        done = _backup(base, config, now)
+    request_cleanup(base, done)
+    return done
 
 
 def _backup(base: Path, config: Optional[Path], now: Optional[float], *, complete=False) -> Dict:
@@ -920,6 +983,7 @@ def cleanup(base: Optional[Path] = None, now: Optional[float] = None) -> Dict:
     """Update THIN_STATE under the repository lock. An unexpected stop survives even a reboot."""
     base = base or home()
     now = time.time() if now is None else now
+    deadline = time.monotonic() + THIN_BUDGET
     with repository_access(base, cleaning=True) as acquired:
         if acquired is None or not claimed(base) or (base / MARKER).exists():
             return {}
@@ -939,7 +1003,7 @@ def cleanup(base: Optional[Path] = None, now: Optional[float] = None) -> Dict:
             return state
         state["thin_started_at"] = now
         write_private(path, state)
-        thin(state, environment(data, base), now)
+        thin(state, environment(data, base), now, path, deadline, acquired)
         state.pop("thin_started_at", None)
         state.pop("thin_preemptions", None)
         write_private(path, state)
@@ -965,18 +1029,40 @@ def thin_due(state: Dict, now: float) -> bool:
     return now - float(state.get("pruned") or 0) >= PRUNE_EVERY or state.get("retention") != RETENTION
 
 
-def thin(state: Dict, env: Dict[str, str], now: float) -> None:
+def thin(state: Dict, env: Dict[str, str], now: float, path: Path, deadline: float, lock_fd: int) -> None:
     """The history thinned, in two steps: the snapshots outside the retention window forgotten,
     then what no snapshot needs any more pruned (heavy: the repository's index in memory, bounded by `memory_env`;
     only when the place has THIN_ROOM_MB of room left).
     A step that fails never stops the backups: why is kept (`thin_error`, `thin_failing_since`), it is tried again
     THIN_RETRY later, and a lock it left is lifted by the next backup's `restic unlock` (02/12: a prune killed at the
     place's memory ceiling had silently stopped them)."""
+    def failed(action: str, code: int, reason: str) -> None:
+        state["thin_error"] = f"{action}: exit {code}: {reason}"
+        state["thin_failed_at"] = now
+        state.setdefault("thin_failing_since", now)
+
     def step(args: List[str]) -> subprocess.CompletedProcess:
+        timeout = min(THIN_TIMEOUTS[args[0]], max(0, deadline - time.monotonic()))
+        message = f"timed out after {int(timeout)} s"
+
+        def expired(pid: int) -> None:
+            # Persist before waiting for a task that may be stuck in uninterruptible I/O.
+            state["thin_diagnostics"] = {"step": args[0], "at": time.time(), **thin_diagnostics(pid)}
+            failed(args[0], 124, message)
+            state.pop("thin_started_at", None)
+            state.pop("thin_preemptions", None)
+            print(state["thin_error"], json.dumps(state["thin_diagnostics"]), file=sys.stderr, flush=True)
+            write_private(path, state)
+
+        if timeout <= 0:
+            return subprocess.CompletedProcess(args, 124, "", "cleanup time budget exhausted")
         try:
-            return restic(args, env)
-        except subprocess.TimeoutExpired as exc:   # never the backup's loss: said, tried again THIN_RETRY later
-            return subprocess.CompletedProcess(args, 124, "", f"timed out after {int(exc.timeout or 0)} s")
+            # A task in uninterruptible I/O may outlive Python when systemd stops the unit.
+            # Let it hold only this repository's flock until it exits.
+            return restic(args, env, timeout=timeout, on_timeout=expired, pass_fds=(lock_fd,))
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(args, 124, "", message)
+
     # A previous cleanup may have been killed while the place was idle, without a backup since.
     unlocked = step(["unlock"])
     forgot = unlocked
@@ -992,13 +1078,11 @@ def thin(state: Dict, env: Dict[str, str], now: float) -> None:
         done = step(["prune", "--quiet", *PRUNE]) if forgot.returncode == 0 else forgot
     if done.returncode == 0:
         state.update(pruned=now, retention=RETENTION)
-        for key in ("thin_error", "thin_failed_at", "thin_failing_since"):
+        for key in ("thin_error", "thin_failed_at", "thin_failing_since", "thin_diagnostics"):
             state.pop(key, None)
         return
     action = "unlock" if unlocked.returncode else "forget" if forgot.returncode else "prune"
-    state["thin_error"] = f"{action}: exit {done.returncode}: " + _short(done.stderr)
-    state["thin_failed_at"] = now
-    state.setdefault("thin_failing_since", now)
+    failed(action, done.returncode, _short(done.stderr))
 
 
 def _summary(output: str) -> Dict:

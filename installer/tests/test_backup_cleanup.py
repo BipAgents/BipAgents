@@ -1,20 +1,29 @@
 """Backups and cleanup take turns, even when restic holds an exclusive lock."""
 import fcntl
+import json
+import os
 import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+
+import pytest
 
 from bipinstall import backup
 from test_backup import LockedRepository, T
 from test_backup_activity import a_place
 
 
-def test_backup_never_starts_cleanup_and_cleanup_uses_one_quiet_history(tmp_path, monkeypatch):
+def test_backup_never_runs_cleanup_inline_and_cleanup_uses_one_quiet_history(tmp_path, monkeypatch):
     home, db = a_place(tmp_path)
     commands = []
+    limits = {}
     repo = LockedRepository()
 
-    def restic(args, env, timeout=3600):
+    def restic(args, env, timeout=3600, **kwargs):
         commands.append(args)
+        limits[args[0]] = timeout
         return repo(args, env, timeout)
 
     monkeypatch.setattr(backup, "restic", restic)
@@ -26,6 +35,8 @@ def test_backup_never_starts_cleanup_and_cleanup_uses_one_quiet_history(tmp_path
     assert commands[-2] == ["forget", "--quiet", "--host", "place", "--group-by", "host", *backup.KEEP]
     assert commands[-1] == ["prune", "--quiet", "--max-unused", "0"]
     assert (home / backup.STATE).read_bytes() == original
+    assert limits["forget"] == 600 and limits["prune"] == 2400 and limits["unlock"] == 120
+    assert 2400 < backup.THIN_BUDGET < 45 * 60
 
 
 def test_two_preemptions_yield_the_repository_without_a_failure_or_six_hour_delay(tmp_path, monkeypatch):
@@ -147,9 +158,7 @@ def test_cleanup_never_buffers_the_path_listing(monkeypatch):
 
 
 def test_a_changed_file_list_cannot_keep_forgotten_data_forever(tmp_path, monkeypatch):
-    import json
     import shutil
-    import pytest
     if not shutil.which("restic"):
         pytest.skip("requires restic")
     home, db = a_place(tmp_path)
@@ -183,3 +192,146 @@ def test_upgrade_preserves_an_interrupted_cleanup_until_its_own_timer_takes_over
     current = backup.run(home, now=T + 180)
     assert "thin_started_at" not in current and "pruned" not in current
     assert backup.read_json(home / backup.THIN_STATE) == state
+
+
+def test_a_successful_backup_requests_due_cleanup_after_releasing_the_locks(tmp_path, monkeypatch):
+    home, db = a_place(tmp_path)
+    unit = home / ".config/systemd/user/bipagents-backup-thin.service"
+    unit.parent.mkdir(parents=True)
+    unit.touch()
+    server = tmp_path / "server.lock"
+    server.touch()
+    monkeypatch.setattr(backup, "SERVER_LOCK", server)
+    monkeypatch.setattr(backup, "restic", LockedRepository())
+    requested = []
+    run = subprocess.run
+
+    def start(args, **kw):
+        if args[0] != "systemctl":
+            return run(args, **kw)
+        assert args == ["systemctl", "--user", "start", "--no-block", unit.name]
+        assert kw["timeout"] <= 5
+        for path in (home / backup.OWN_LOCK, home / backup.THIN_LOCK, server):
+            with path.open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        requested.append(backup.read_json(home / backup.STATE)["last_ok"])
+        raise subprocess.TimeoutExpired(args, 5)  # a failed start cannot undo the backup
+
+    monkeypatch.setattr(subprocess, "run", start)
+    assert backup.check(home, now=T)["backup"]
+    assert backup.run(home, now=T + 1)["last_ok"] == T + 1
+    backup.write_private(home / backup.THIN_STATE, {"thin_failed_at": T})
+    assert backup.run(home, now=T + 2)["last_ok"] == T + 2
+    assert requested == [T, T + 1]
+
+
+@pytest.mark.parametrize("action", ["forget", "prune"])
+def test_hung_cleanup_times_out_while_another_place_backs_up(tmp_path, monkeypatch, capsys, action):
+    home, db = a_place(tmp_path)
+    other, other_db = a_place(tmp_path / "other")
+    server = tmp_path / "server.lock"
+    server.touch()
+    monkeypatch.setattr(backup, "SERVER_LOCK", server)
+    monkeypatch.setattr(backup, "room_mb", lambda: None)
+    monkeypatch.setitem(backup.THIN_TIMEOUTS, action, 2)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    marker = tmp_path / "running"
+    fake = tmp_path / "restic"
+    fake.write_text(f"""#!/usr/bin/env python3
+import os, signal, sys, time
+if sys.argv[1] == "{action}":
+    if sys.argv[1] == "prune":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    print(os.environ["RESTIC_PASSWORD"], file=sys.stderr, flush=True)
+    with open({str(marker)!r} + ".tmp", "w") as f:
+        f.write(str(os.getpid()))
+    os.replace({str(marker)!r} + ".tmp", {str(marker)!r})
+    time.sleep(60)
+elif sys.argv[1] == "backup":
+    print('{{"message_type":"summary","snapshot_id":"saved"}}')
+""")
+    fake.chmod(0o700)
+    assert backup.check(home, now=T)["snapshot"] == "saved"
+    start = time.monotonic()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(backup.cleanup, home, T)
+        while not marker.exists() and not future.done() and time.monotonic() - start < 5:
+            time.sleep(0.01)
+        assert marker.exists()
+        if sys.platform == "linux":
+            # The child keeps only the repository lock if the service manager kills Python first.
+            from pathlib import Path
+            fds = Path("/proc") / marker.read_text() / "fd"
+            targets = {fd.resolve() for fd in fds.iterdir()}
+            assert (home / backup.THIN_LOCK).resolve() in targets and server.resolve() not in targets
+        with backup.repository_access(home, cleaning=True) as acquired:
+            assert acquired is None
+        with server.open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert backup.check(other, now=T, wait=0)["snapshot"] == "saved"
+        assert not future.done()
+        state = future.result(timeout=10)
+    assert time.monotonic() - start < 12
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(marker.read_text()), 0)
+    assert state == backup.read_json(home / backup.THIN_STATE)
+    assert state["thin_failing_since"] == T and "thin_started_at" not in state
+    assert state["thin_error"] == f"{action}: exit 124: timed out after 2 s"
+    diagnostic = state["thin_diagnostics"]
+    assert diagnostic["step"] == action and diagnostic["at"] > 0
+    if sys.platform == "linux":
+        assert diagnostic["state"] in ("S", "D", "R")
+    journal = capsys.readouterr().err
+    assert state["thin_error"] in journal and json.dumps(diagnostic) in journal
+    assert "the-key-of-this-place" not in journal + str(state)
+    with backup.one_at_a_time(home, wait=0) as busy:
+        assert busy is None
+    assert backup.run(home, now=T + 60)["last_ok"] == T + 60
+    monkeypatch.setattr(backup, "restic", LockedRepository())
+    recovered = backup.cleanup(home, T + backup.THIN_RETRY)
+    assert "thin_failing_since" not in recovered and "thin_diagnostics" not in recovered
+
+
+def test_timeout_diagnostics_use_only_process_state_and_slice_counters(tmp_path):
+    proc, root = tmp_path / "proc", tmp_path / "cgroup"
+    (proc / "self").mkdir(parents=True)
+    (proc / "self/cgroup").write_text("0::/user.slice/bipagents_thin.slice/bipagents-backup-thin.service\n")
+    child = proc / "123"
+    child.mkdir()
+    (child / "stat").write_text("123 (private ) name) D 1 2 3\n")
+    (child / "wchan").write_text("io_schedule\n")
+    (child / "environ").write_text("private password")
+    (child / "cmdline").write_text("private args")
+    for name in (backup.BACKUP_SLICE, backup.THIN_SLICE):
+        folder = root / "user.slice" / name
+        folder.mkdir(parents=True)
+        for key in ("memory.current", "memory.high", "memory.events", "memory.pressure", "io.pressure", "cpu.pressure"):
+            (folder / key).write_text(f"{name} {key}\n")
+    report = backup.thin_diagnostics(123, proc, root)
+    assert report["state"] == "D" and report["wchan"] == "io_schedule"
+    for name in (backup.BACKUP_SLICE, backup.THIN_SLICE):
+        assert len(report[name]) == 6
+        assert all(value == f"{name} {key}" for key, value in report[name].items())
+    assert "private" not in str(report)
+    assert backup.thin_diagnostics(999, proc, root)["state"] == "unavailable"
+
+
+def test_slow_forget_leaves_only_the_remaining_service_budget_for_prune(tmp_path, monkeypatch):
+    home, db = a_place(tmp_path)
+    backup.write_private(home / backup.STATE, {"last_ok": T})
+    monkeypatch.setattr(backup, "room_mb", lambda: None)
+    elapsed = 0
+    monkeypatch.setattr(backup, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    limits = {}
+
+    def restic(args, env, timeout, **kwargs):
+        nonlocal elapsed
+        limits[args[0]] = timeout
+        if args[0] == "forget":
+            elapsed += 590
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(backup, "restic", restic)
+    assert backup.cleanup(home, T)["pruned"] == T
+    assert limits["prune"] == backup.THIN_BUDGET - 590
