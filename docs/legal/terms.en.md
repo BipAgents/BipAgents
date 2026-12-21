@@ -2,7 +2,7 @@ English · [Français](terms.fr.md) · [Deutsch](terms.de.md) · [Español](term
 
 # BipAgents terms of use
 
-> Last updated: 26 November 2026.
+> Last updated: 22 December 2026.
 
 ## 1. Purpose
 
@@ -25,11 +25,11 @@ See also the [mentions légales](mentions-legales.fr.md) (in French).
 
 - BipAgents is an app to talk to **your own AI agents**: write to them, send them voice notes, talk with them in Live,
   get their replies and approval requests as notifications, exchange files.
-- **BipAgents is built on Hermes Agent, open-source software by Nous Research**
-  (https://github.com/NousResearch/hermes-agent). Nous Research does not publish the app and is not responsible for
-  it; Kerfy Studio is not answerable for Hermes Agent itself, only for the changes BipAgents' installer makes to it.
-  BipAgents is an independent app: it is not published, endorsed or sponsored by Nous Research, and it has no link
-  with the owners of trademarks with the same name.
+- **BipAgents runs your agents with its own engine**, compatible with Hermes Agent, open-source software by Nous
+  Research (https://github.com/NousResearch/hermes-agent). Nous Research does not publish the app and is not
+  responsible for it. If you use your own Hermes Agent, Kerfy Studio is not answerable for it, only for the changes
+  BipAgents' installer makes to it. BipAgents is an independent app: it is not published, endorsed or sponsored by
+  Nous Research, and it has no link with the owners of trademarks with the same name.
 - Your agents run in one of two ways:
   - **on your own computer or server**, which you install and manage yourself, with the **AI model you chose** (a cloud
     API or a local model); the app connects to them through Tailscale or your local network;
@@ -213,12 +213,12 @@ for maintenance or in case of abuse. Do not rely on a notification for a life-cr
 
 ## 14. Changes and availability
 
-The app changes with the versions of Hermes Agent, iOS and Android. Kerfy Studio may change it for technical,
-security or compatibility reasons, at no cost to you. If a change removes an important feature, or if Kerfy Studio
-stops distributing the app or running the relay, you are told in the app at least 30 days in advance, except for a
-security emergency, a decision by Apple or Google, or a legal obligation. Compatibility is checked with the Hermes
-Agent version tested by BipAgents' installer. The source code remains available under the MIT licence. For the
-all-included offer, see also its terms (sections 11 and 13).
+The app changes with the versions of iOS and Android. Kerfy Studio may change it for technical, security or
+compatibility reasons, at no cost to you. If a change removes an important feature, or if Kerfy Studio stops
+distributing the app or running the relay, you are told in the app at least 30 days in advance, except for a security
+emergency, a decision by Apple or Google, or a legal obligation. Compatibility with Hermes Agent is checked with the
+version tested by BipAgents' installer. The source code remains available under the MIT licence. For the all-included
+offer, see also its terms (sections 11 and 13).
 
 ## 15. Your content
 
@@ -241,8 +241,8 @@ Kerfy Studio is liable for damage caused by a failure to meet its obligations, u
 not liable for what does not depend on it, in particular:
 
 - content produced by the AI model you chose;
-- actions of your agents that you approved or that your Hermes Agent configuration allows, unless they result from a
-  defect of the app;
+- actions of your agents that you approved or that your configuration allows, unless they result from a defect of the
+  app;
 - if you use your own server, that server, its hosting provider, your model provider and Tailscale;
 - Apple, Google or the services connected to your agents;
 - loss of data on your own server or your phone that does not result from a defect of the app.
