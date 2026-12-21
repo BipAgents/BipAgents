@@ -338,8 +338,9 @@ def test_j69_repair_or_stop_a_broken_watcher_told_before_it_stops_and_one_line_w
         assert wait_until(lambda: jobs()[name]["state"] == "scheduled"
                           and jobs()[name]["last_status"] == "model unavailable", timeout=60), jobs()[name]
         assert (jobs()[name]["failures"], jobs()[name]["fix"]) == (0, None)
-    notices = [i for i in boite_items(journey.bridge) if i["text"] == "Ton modèle ne répond pas."]
-    assert len(notices) == 2
+    # (each notice's row in the list is written just after the run's end, by a task of its own: outbox.rs `ingest`)
+    assert wait_until(lambda: [i["text"] for i in boite_items(journey.bridge)].count("Ton modèle ne répond pas.") == 2,
+                      timeout=20), boite_items(journey.bridge)
     assert not fix_cards(journey)
     # every « Réparer / Arrêter » answered says what was asked, wherever it shows (fix-j68: card_place.rs `asked_words`)
     answered = [i["approval"] for i in journey.page()["items"]
