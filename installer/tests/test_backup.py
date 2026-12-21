@@ -617,8 +617,8 @@ def test_legacy_mirrors_survive_until_the_first_complete_snapshot(paired_place, 
 
     real = backup.restic
     for status in (1, 3):
-        def incomplete(args, env, timeout=3600):
-            done = real(args, env, timeout)
+        def incomplete(args, env, timeout=3600, **kwargs):
+            done = real(args, env, timeout, **kwargs)
             if args[0] == "backup":
                 done.returncode = status
             return done

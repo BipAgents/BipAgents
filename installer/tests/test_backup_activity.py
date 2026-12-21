@@ -212,7 +212,7 @@ def looks(tmp_path, monkeypatch):
     home, db = a_place(tmp_path)
     runs = []
 
-    def fake_run(base=None, config=None, now=None):
+    def fake_run(base, config, lock_fd, now=None):
         found = fp(base)
         state = backup.read_json(base / backup.STATE)
         state.update({"last_ok": now, "snapshot": f"s{len(runs)}"})
@@ -331,17 +331,17 @@ def test_one_place_of_a_server_at_a_time(tmp_path):
     lock = tmp_path / "backup.lock"
     a, b = tmp_path / "a", tmp_path / "b"
     # No server lock (not a server of the offer): only the place's own.
-    with backup.one_at_a_time(a, 0, server=lock) as busy:
+    with backup.one_at_a_time(a, 0, server=lock) as (busy, _):
         assert busy is None
     lock.write_text("")
     lock.chmod(0o444)   # root's, readable by the places: flock needs no more
-    with backup.one_at_a_time(a, 0, server=lock) as busy:
+    with backup.one_at_a_time(a, 0, server=lock) as (busy, _):
         assert busy is None
-        with backup.one_at_a_time(b, 0.2, server=lock) as other:
+        with backup.one_at_a_time(b, 0.2, server=lock) as (other, _):
             assert other == "server"
-        with backup.one_at_a_time(a, 0.2, server=lock) as same:
+        with backup.one_at_a_time(a, 0.2, server=lock) as (same, _):
             assert same == "this place"
-    with backup.one_at_a_time(b, 0, server=lock) as busy:
+    with backup.one_at_a_time(b, 0, server=lock) as (busy, _):
         assert busy is None
     # Another process holding it: waited for, then taken.
     held = subprocess.Popen(["python3", "-c", "import fcntl,os,sys,time; fd=os.open(sys.argv[1], os.O_RDONLY); "
@@ -349,7 +349,7 @@ def test_one_place_of_a_server_at_a_time(tmp_path):
                             stdout=subprocess.PIPE, text=True)
     assert held.stdout.readline().strip() == "held"
     started = time.monotonic()
-    with backup.one_at_a_time(a, 30, server=lock) as busy:
+    with backup.one_at_a_time(a, 30, server=lock) as (busy, _):
         assert busy is None and time.monotonic() - started >= 0.5
     held.wait()
     fd = os.open(lock, os.O_RDONLY)
@@ -673,7 +673,11 @@ def test_the_seat_agent_tells_until_when_the_place_is_safe_and_makes_the_server_
     lock = tmp_path / "lib" / "backup.lock"
     agent.backup_lock(str(lock))
     assert lock.stat().st_mode & 0o777 == 0o644 and lock.parent.stat().st_mode & 0o777 == 0o711
+    thin = lock.with_name("backup-thin.lock")
+    assert thin.stat().st_mode & 0o777 == 0o644 and not thin.samefile(lock)
+    before = _lock_metadata(thin)
     agent.backup_lock(str(lock))   # once
+    assert _lock_metadata(thin) == before
 
 
 @pytest.mark.parametrize("mask", [0o077, 0o027, 0o022])
@@ -695,10 +699,10 @@ with ThreadPoolExecutor(max_workers=8) as pool:
                    umask=mask, check=True, timeout=20)
     assert lock.parent.stat().st_mode & 0o7777 == 0o711
     assert lock.stat().st_mode & 0o7777 == 0o644
-    with backup.one_at_a_time(tmp_path / "a", 0, server=lock) as first:
+    with backup.one_at_a_time(tmp_path / "a", 0, server=lock) as (first, _):
         assert first is None
         _seat_agent().backup_lock(str(lock))
-        with backup.one_at_a_time(tmp_path / "b", 0, server=lock) as second:
+        with backup.one_at_a_time(tmp_path / "b", 0, server=lock) as (second, _):
             assert second == "server"
 
 

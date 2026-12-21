@@ -72,6 +72,7 @@ THIN_SPREAD = 15 * 60
 THIN_UNIT = "bipagents-backup-thin"
 THIN_STATE = STATE.with_name("backup-thin.json")
 THIN_LOCK = STATE.with_name("backup-thin.lock")
+SERVICE_LOCK = STATE.with_name("backup-service.lock")
 THIN_ROOM_MB = 192                 # the prune only when the place has this much room left (`room_mb`): see memory_env
 SQLITE = b"SQLite format 3\x00"
 UNIT = "bipagents-backup"          # .service: a backup now (the app's button, `bipagents backup`)
@@ -644,10 +645,11 @@ def _take(fd: int, until: float) -> bool:
 
 
 @contextlib.contextmanager
-def one_at_a_time(base: Path, wait: float, server: Optional[Path] = None) -> Iterator[Optional[str]]:
+def one_at_a_time(base: Path, wait: float,
+                  server: Optional[Path] = None) -> Iterator[Tuple[Optional[str], Optional[int]]]:
     """Take this place's backup and repository locks before the server's: waiting for a protected cleanup
-    must never hold up another place's backup. Yield "this place" if its other backup is still running,
-    "server" if another place took too long (the caller decides whether to proceed), otherwise None."""
+    must never hold up another place's backup. Yield the busy reason and the repository fd. The reason is
+    "this place" for another local backup, "server" if another place took too long, otherwise None."""
     server = SERVER_LOCK if server is None else server
     until = time.monotonic() + wait
     _check_staging(base, OWN_LOCK)
@@ -657,16 +659,16 @@ def one_at_a_time(base: Path, wait: float, server: Optional[Path] = None) -> Ite
         local = os.open(own, os.O_RDWR | os.O_CREAT, 0o600)
         locks.callback(os.close, local)
         if not _take(local, until):
-            yield "this place"
+            yield "this place", None
             return
-        locks.enter_context(repository_access(base, cleaning=False))
+        lock_fd = locks.enter_context(repository_access(base, cleaning=False))
         try:
             shared = os.open(server, os.O_RDONLY)
         except OSError:
-            yield None   # no server lock here (not a server of the offer, or its seat agent not updated yet)
+            yield None, lock_fd   # no server lock here (not a server of the offer, or its seat agent not updated yet)
             return
         locks.callback(os.close, shared)
-        yield None if _take(shared, until) else "server"
+        yield (None if _take(shared, until) else "server"), lock_fd
 
 
 def check(base: Optional[Path] = None, config: Optional[Path] = None, now: Optional[float] = None,
@@ -707,7 +709,7 @@ def check(base: Optional[Path] = None, config: Optional[Path] = None, now: Optio
     if not go:
         return {"backup": False, "why": why}
     overdue = last_ok is None or now - last_ok >= 2 * 3600
-    with one_at_a_time(base, wait, server) as busy:
+    with one_at_a_time(base, wait, server) as (busy, lock_fd):
         if busy == "this place":
             return {"backup": False, "why": "this place's other backup is running"}
         if busy == "server" and not overdue:
@@ -716,7 +718,7 @@ def check(base: Optional[Path] = None, config: Optional[Path] = None, now: Optio
         if (read_json(base / CHECK).get("backed") or {}).get("sum") == found["sum"] and \
                 read_json(base / STATE).get("last_ok") != last_ok:
             return {"backup": False, "why": "backed up meanwhile"}
-        done = _backup(base, config, now=time.time() if clock else now)
+        done = _backup(base, config, lock_fd, now=time.time() if clock else now)
     request_cleanup(base, done)
     return {"backup": True, "why": why, **done}
 
@@ -752,6 +754,10 @@ def thin_diagnostics(pid: int, proc: Path = Path("/proc"), root: Path = Path("/s
             report[name] = {key: value(folder / key) for key in
                             ("memory.current", "memory.high", "memory.events", "memory.pressure", "io.pressure",
                              "cpu.pressure")}
+    place = _place_slice(proc / "self/cgroup", root)
+    if place:
+        report[place.name] = {key: value(place / key) for key in
+                              ("memory.current", "memory.high", "memory.max", "memory.swap.current", "memory.events")}
     return report
 
 
@@ -762,7 +768,8 @@ def restic(args: List[str], env: Dict[str, str], timeout: float = 3600,
     stdout = subprocess.DEVNULL if args[0] in ("forget", "prune") else subprocess.PIPE
     cmd = ["restic", *args]
     if on_timeout is None:
-        return subprocess.run(cmd, env=env, stdout=stdout, stderr=subprocess.PIPE, text=True, timeout=timeout)
+        return subprocess.run(cmd, env=env, stdout=stdout, stderr=subprocess.PIPE, text=True, timeout=timeout,
+                              pass_fds=pass_fds)
     # subprocess.run kills the child before raising TimeoutExpired. Observe it first, then give
     # restic a chance to release its own lock. Keep our repository lock until the child exits.
     with subprocess.Popen(cmd, env=env, stdout=stdout, stderr=subprocess.PIPE, text=True,
@@ -785,8 +792,8 @@ def restic(args: List[str], env: Dict[str, str], timeout: float = 3600,
         return subprocess.CompletedProcess(cmd, process.returncode, out, err)
 
 
-def _initialized(env: Dict[str, str]) -> bool:
-    found = restic(["cat", "config"], env, timeout=120)
+def _initialized(env: Dict[str, str], lock_fd: int) -> bool:
+    found = restic(["cat", "config"], env, timeout=120, pass_fds=(lock_fd,))
     if found.returncode == 0:
         return True
     if found.returncode == 10 or "does not exist" in found.stderr or "Is there a repository" in found.stderr:
@@ -841,55 +848,91 @@ def _check_staging(base: Path, folder: Path) -> Optional[Path]:
         raise BackupError("Cannot verify the encrypted space for backup or restore staging.") from exc
 
 
+def _blocked(base: Path, operation: str, *, orphan: bool) -> BackupError:
+    """The backup controller owns OWN_LOCK or the service lock. Only the latter may update cleanup state."""
+    message = f"restic from the previous {operation} still holds the repository lock after the stop"
+    print(message, file=sys.stderr, flush=True)
+    now = time.time()
+    state = read_json(base / STATE)
+    if not state.get("restic_blocked"):
+        state.update(last_error=message, failed_at=now, restic_blocked=True)
+        write_private(base / STATE, state)
+    if orphan and operation == "cleanup":
+        path = base / THIN_STATE
+        cleanup = read_json(path)
+        if cleanup.get("thin_error") != message:
+            interrupted(cleanup)
+            cleanup["thin_error"] = message
+            cleanup.setdefault("thin_failed_at", now)
+            cleanup.setdefault("thin_failing_since", now)
+            write_private(path, cleanup)
+    return BackupError(message)
+
+
 @contextlib.contextmanager
 def repository_access(base: Path, *, cleaning: bool) -> Iterator[Optional[int]]:
-    """A due backup can stop the cleanup cgroup twice. Then let one bounded attempt finish."""
-    _check_staging(base, THIN_LOCK)
-    path = base / THIN_LOCK
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), "r+") as lock:
-        fd = lock.fileno()
-        if not _take(fd, time.monotonic()):
+    """Only Python holds the service lock. A busy repository after acquiring it means a surviving child."""
+    for name in (SERVICE_LOCK, THIN_LOCK):
+        _check_staging(base, name)
+    (base / THIN_LOCK).parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+    with os.fdopen(os.open(base / SERVICE_LOCK, flags, 0o600), "r+") as service, \
+            os.fdopen(os.open(base / THIN_LOCK, flags, 0o600), "r+") as lock:
+        controller = service.fileno()
+        status = base / THIN_STATE
+        stopped = False
+        if not _take(controller, time.monotonic()):
             if cleaning:
                 yield None
                 return
-            status = base / THIN_STATE
             if read_json(status).get("thin_preemptions", 0) >= THIN_PREEMPTIONS:
-                if not _take(fd, time.monotonic() + THIN_MINUTES * 60 + THIN_STOP_SECONDS):
-                    raise BackupError("the repository is still busy")
+                wait = THIN_MINUTES * 60 + THIN_STOP_SECONDS
             else:
+                stopped = True
                 try:
                     subprocess.run(["systemctl", "--user", "stop", f"{THIN_UNIT}.service"], timeout=30, check=False)
                 except subprocess.TimeoutExpired:
                     pass  # the lock below is authoritative
-                if not _take(fd, time.monotonic() + 5):
-                    raise BackupError("the repository is still busy")
-                # Only after the service has let go. It may have finished normally during stop.
-                # Preserve any real incident, but leave the next timer tick free to retry.
-                state = read_json(status)
-                if state.pop("thin_started_at", None) is not None:
-                    state["thin_preemptions"] = state.get("thin_preemptions", 0) + 1
-                    write_private(status, state)
+                wait = 5
+            if not _take(controller, time.monotonic() + wait):
+                raise _blocked(base, "cleanup", orphan=False)
+        fd = lock.fileno()
+        if not _take(fd, time.monotonic()):
+            operation = "cleanup" if os.pread(controller, 1, 0) == b"C" else "backup"
+            error = _blocked(base, operation, orphan=True)
+            if cleaning:
+                yield None
+                return
+            raise error
+        # The marker is meaningful only while the repository is locked. No PID reuse or process inspection.
+        os.pwrite(controller, b"C" if cleaning else b"B", 0)
+        if stopped:
+            # Only after the service and its child have let go. Preserve any real incident.
+            state = read_json(status)
+            if state.pop("thin_started_at", None) is not None:
+                state["thin_preemptions"] = state.get("thin_preemptions", 0) + 1
+                write_private(status, state)
         yield fd
 
 
 def run(base: Optional[Path] = None, config: Optional[Path] = None, now: Optional[float] = None) -> Dict:
     """One backup. Maintenance runs only in its own service."""
     base = base or home()
-    with one_at_a_time(base, 1800) as busy:
+    with one_at_a_time(base, 1800) as (busy, lock_fd):
         if busy == "this place":
             raise BackupError("this place is already backing up")
-        done = _backup(base, config, now)
+        done = _backup(base, config, lock_fd, now)
     request_cleanup(base, done)
     return done
 
 
-def _backup(base: Path, config: Optional[Path], now: Optional[float], *, complete=False) -> Dict:
+def _backup(base: Path, config: Optional[Path], lock_fd: int, now: Optional[float], *, complete=False) -> Dict:
     from . import moving
     _check_staging(base, STAGE)
     data = settings(base)
     state_path = base / STATE
     state = read_json(state_path)
+    state.pop("restic_blocked", None)
     if (base / THIN_STATE).exists():
         # The cleanup timer has imported the old fields. Only the backup writes this file.
         state = {k: v for k, v in state.items() if not k.startswith("thin_") and k not in ("pruned", "retention")}
@@ -901,17 +944,14 @@ def _backup(base: Path, config: Optional[Path], now: Optional[float], *, complet
     now = time.time() if now is None else now
     env = environment(data, base)
     try:
-        # A restic killed mid-way (the place's memory ceiling, a reboot) leaves its lock in the repository, and an
-        # exclusive one (the daily thinning's) refuses every later backup for good: 02/12, places 1 and 2 of server 1.
-        # `restic unlock` removes stale locks only (their process gone from this server, or not refreshed for 30
-        # minutes): a live restic of this account keeps its lock (the button's backup, which goes on after waiting
-        # for the timer's look; review 02/12), and the repository is this place's own.
+        # Every restic child holds the repository lock until exit, even if Python dies and
+        # restic stops refreshing its own lock. Never pass the server's backup lock to a child.
         try:
-            restic(["unlock"], env, timeout=120)
+            restic(["unlock"], env, timeout=120, pass_fds=(lock_fd,))
         except subprocess.TimeoutExpired:
             pass   # the next command says what is wrong
-        if not _initialized(env):
-            made = restic(["init"], env, timeout=300)
+        if not _initialized(env, lock_fd):
+            made = restic(["init"], env, timeout=300, pass_fds=(lock_fd,))
             if made.returncode != 0:
                 raise BackupError("the repository couldn't be made: " + _short(made.stderr))
         inv = moving.read_inventory(config or base / ".config" / "bipagents" / "bridge.toml", base)
@@ -941,7 +981,7 @@ def _backup(base: Path, config: Optional[Path], now: Optional[float], *, complet
             for path in listed:
                 fh.write(os.fsencode(str(path)) + b"\0")
         done = restic(["backup", "--files-from-raw", str(listing), "--host", HOST, "--tag", "bipagents", "--json",
-                       "--quiet"], env)
+                       "--quiet"], env, pass_fds=(lock_fd,))
         if done.returncode not in (0, 3):   # 3: some files couldn't be read (written by a sandbox): the rest is kept
             raise BackupError("the backup failed: " + _short(done.stderr))
         summary = _summary(done.stdout)
@@ -979,8 +1019,24 @@ def _backup(base: Path, config: Optional[Path], now: Optional[float], *, complet
     return state
 
 
+@contextlib.contextmanager
+def _cleanup_slot() -> Iterator[Optional[Tuple[int, ...]]]:
+    """Never queue behind another place. The next timer tick will try again."""
+    try:
+        fd = os.open(SERVER_LOCK.with_name("backup-thin.lock"), os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        # A standalone install has neither file. During a server upgrade wait for the seat agent.
+        yield None if SERVER_LOCK.exists() else ()
+        return
+    except OSError:
+        yield None  # never bypass a server lock that cannot be opened
+        return
+    with os.fdopen(fd, "rb"):
+        yield (fd,) if _take(fd, time.monotonic()) else None
+
+
 def cleanup(base: Optional[Path] = None, now: Optional[float] = None) -> Dict:
-    """Update THIN_STATE under the repository lock. An unexpected stop survives even a reboot."""
+    """Update THIN_STATE under the service lock. An unexpected stop survives even a reboot."""
     base = base or home()
     now = time.time() if now is None else now
     deadline = time.monotonic() + THIN_BUDGET
@@ -1001,9 +1057,18 @@ def cleanup(base: Optional[Path] = None, now: Optional[float] = None) -> Dict:
             write_private(path, state)
         if not thin_due(state, now):
             return state
-        state["thin_started_at"] = now
-        write_private(path, state)
-        thin(state, environment(data, base), now, path, deadline, acquired)
+        with _cleanup_slot() as slot:
+            if slot is None:
+                # A surviving child on another place can keep the slot indefinitely. Report persistent
+                # delays on the same clock as failures, but do not impose the six-hour failure backoff.
+                if "thin_failing_since" not in state:
+                    state["thin_failing_since"] = now
+                    state["thin_error"] = "postponed: the server cleanup lock is unavailable"
+                    write_private(path, state)
+                return state
+            state["thin_started_at"] = now
+            write_private(path, state)
+            thin(state, environment(data, base), now, path, deadline, (acquired, *slot))
         state.pop("thin_started_at", None)
         state.pop("thin_preemptions", None)
         write_private(path, state)
@@ -1029,7 +1094,7 @@ def thin_due(state: Dict, now: float) -> bool:
     return now - float(state.get("pruned") or 0) >= PRUNE_EVERY or state.get("retention") != RETENTION
 
 
-def thin(state: Dict, env: Dict[str, str], now: float, path: Path, deadline: float, lock_fd: int) -> None:
+def thin(state: Dict, env: Dict[str, str], now: float, path: Path, deadline: float, locks: Tuple[int, ...]) -> None:
     """The history thinned, in two steps: the snapshots outside the retention window forgotten,
     then what no snapshot needs any more pruned (heavy: the repository's index in memory, bounded by `memory_env`;
     only when the place has THIN_ROOM_MB of room left).
@@ -1058,8 +1123,8 @@ def thin(state: Dict, env: Dict[str, str], now: float, path: Path, deadline: flo
             return subprocess.CompletedProcess(args, 124, "", "cleanup time budget exhausted")
         try:
             # A task in uninterruptible I/O may outlive Python when systemd stops the unit.
-            # Let it hold only this repository's flock until it exits.
-            return restic(args, env, timeout=timeout, on_timeout=expired, pass_fds=(lock_fd,))
+            # Keep both the repository and server cleanup locks, never the server backup lock.
+            return restic(args, env, timeout=timeout, on_timeout=expired, pass_fds=locks)
         except subprocess.TimeoutExpired:
             return subprocess.CompletedProcess(args, 124, "", message)
 

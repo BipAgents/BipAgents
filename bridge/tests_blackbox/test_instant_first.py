@@ -44,6 +44,7 @@ def test_a_slow_turn_starts_at_once_shows_the_line_then_its_real_reply(bridges, 
     assert words.startswith("Trouve-moi un train Lyon Paris samedi matin pas trop cher\n\n" + STANDING)
     assert "call your first tool directly" in words and LINE not in words
     # the model was asked with the agent's key and name, the time, the conversation's last lines and the words
+    assert wait_until(lambda: first_chats(fakes), timeout=3)
     chat = first_chats(fakes)[-1]
     assert chat["authorization"] == "Bearer sk-test-key" and "tools" not in chat["body"]
     system, prompt = chat["body"]["messages"][0]["content"], chat["body"]["messages"][1]["content"]

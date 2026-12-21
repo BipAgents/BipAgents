@@ -220,7 +220,7 @@ class FakeRestic:
     def __init__(self, store):
         self.store = store
 
-    def __call__(self, args, env, timeout=3600):
+    def __call__(self, args, env, timeout=3600, **kwargs):
         done = lambda code=0, out="": subprocess.CompletedProcess(args, code, out, "")   # noqa: E731
         if args[0] == "backup":
             listing = Path(args[args.index("--files-from-raw") + 1]).read_bytes().split(b"\0")
