@@ -644,10 +644,11 @@ def _take(fd: int, until: float) -> bool:
 
 
 @contextlib.contextmanager
-def one_at_a_time(base: Path, wait: float, server: Optional[Path] = None) -> Iterator[Optional[str]]:
+def one_at_a_time(base: Path, wait: float,
+                  server: Optional[Path] = None) -> Iterator[Tuple[Optional[str], Optional[int]]]:
     """Take this place's backup and repository locks before the server's: waiting for a protected cleanup
-    must never hold up another place's backup. Yield "this place" if its other backup is still running,
-    "server" if another place took too long (the caller decides whether to proceed), otherwise None."""
+    must never hold up another place's backup. Yield the busy reason and the repository fd. The reason is
+    "this place" for another local backup, "server" if another place took too long, otherwise None."""
     server = SERVER_LOCK if server is None else server
     until = time.monotonic() + wait
     _check_staging(base, OWN_LOCK)
@@ -657,16 +658,16 @@ def one_at_a_time(base: Path, wait: float, server: Optional[Path] = None) -> Ite
         local = os.open(own, os.O_RDWR | os.O_CREAT, 0o600)
         locks.callback(os.close, local)
         if not _take(local, until):
-            yield "this place"
+            yield "this place", None
             return
-        locks.enter_context(repository_access(base, cleaning=False))
+        lock_fd = locks.enter_context(repository_access(base, cleaning=False))
         try:
             shared = os.open(server, os.O_RDONLY)
         except OSError:
-            yield None   # no server lock here (not a server of the offer, or its seat agent not updated yet)
+            yield None, lock_fd   # no server lock here (not a server of the offer, or its seat agent not updated yet)
             return
         locks.callback(os.close, shared)
-        yield None if _take(shared, until) else "server"
+        yield (None if _take(shared, until) else "server"), lock_fd
 
 
 def check(base: Optional[Path] = None, config: Optional[Path] = None, now: Optional[float] = None,
@@ -707,7 +708,7 @@ def check(base: Optional[Path] = None, config: Optional[Path] = None, now: Optio
     if not go:
         return {"backup": False, "why": why}
     overdue = last_ok is None or now - last_ok >= 2 * 3600
-    with one_at_a_time(base, wait, server) as busy:
+    with one_at_a_time(base, wait, server) as (busy, lock_fd):
         if busy == "this place":
             return {"backup": False, "why": "this place's other backup is running"}
         if busy == "server" and not overdue:
@@ -716,7 +717,7 @@ def check(base: Optional[Path] = None, config: Optional[Path] = None, now: Optio
         if (read_json(base / CHECK).get("backed") or {}).get("sum") == found["sum"] and \
                 read_json(base / STATE).get("last_ok") != last_ok:
             return {"backup": False, "why": "backed up meanwhile"}
-        done = _backup(base, config, now=time.time() if clock else now)
+        done = _backup(base, config, lock_fd, now=time.time() if clock else now)
     request_cleanup(base, done)
     return {"backup": True, "why": why, **done}
 
@@ -762,7 +763,8 @@ def restic(args: List[str], env: Dict[str, str], timeout: float = 3600,
     stdout = subprocess.DEVNULL if args[0] in ("forget", "prune") else subprocess.PIPE
     cmd = ["restic", *args]
     if on_timeout is None:
-        return subprocess.run(cmd, env=env, stdout=stdout, stderr=subprocess.PIPE, text=True, timeout=timeout)
+        return subprocess.run(cmd, env=env, stdout=stdout, stderr=subprocess.PIPE, text=True, timeout=timeout,
+                              pass_fds=pass_fds)
     # subprocess.run kills the child before raising TimeoutExpired. Observe it first, then give
     # restic a chance to release its own lock. Keep our repository lock until the child exits.
     with subprocess.Popen(cmd, env=env, stdout=stdout, stderr=subprocess.PIPE, text=True,
@@ -785,8 +787,8 @@ def restic(args: List[str], env: Dict[str, str], timeout: float = 3600,
         return subprocess.CompletedProcess(cmd, process.returncode, out, err)
 
 
-def _initialized(env: Dict[str, str]) -> bool:
-    found = restic(["cat", "config"], env, timeout=120)
+def _initialized(env: Dict[str, str], lock_fd: int) -> bool:
+    found = restic(["cat", "config"], env, timeout=120, pass_fds=(lock_fd,))
     if found.returncode == 0:
         return True
     if found.returncode == 10 or "does not exist" in found.stderr or "Is there a repository" in found.stderr:
@@ -876,15 +878,15 @@ def repository_access(base: Path, *, cleaning: bool) -> Iterator[Optional[int]]:
 def run(base: Optional[Path] = None, config: Optional[Path] = None, now: Optional[float] = None) -> Dict:
     """One backup. Maintenance runs only in its own service."""
     base = base or home()
-    with one_at_a_time(base, 1800) as busy:
+    with one_at_a_time(base, 1800) as (busy, lock_fd):
         if busy == "this place":
             raise BackupError("this place is already backing up")
-        done = _backup(base, config, now)
+        done = _backup(base, config, lock_fd, now)
     request_cleanup(base, done)
     return done
 
 
-def _backup(base: Path, config: Optional[Path], now: Optional[float], *, complete=False) -> Dict:
+def _backup(base: Path, config: Optional[Path], lock_fd: int, now: Optional[float], *, complete=False) -> Dict:
     from . import moving
     _check_staging(base, STAGE)
     data = settings(base)
@@ -901,17 +903,14 @@ def _backup(base: Path, config: Optional[Path], now: Optional[float], *, complet
     now = time.time() if now is None else now
     env = environment(data, base)
     try:
-        # A restic killed mid-way (the place's memory ceiling, a reboot) leaves its lock in the repository, and an
-        # exclusive one (the daily thinning's) refuses every later backup for good: 02/12, places 1 and 2 of server 1.
-        # `restic unlock` removes stale locks only (their process gone from this server, or not refreshed for 30
-        # minutes): a live restic of this account keeps its lock (the button's backup, which goes on after waiting
-        # for the timer's look; review 02/12), and the repository is this place's own.
+        # Every restic child holds the repository lock until exit, even if Python dies and
+        # restic stops refreshing its own lock. Never pass the server's backup lock to a child.
         try:
-            restic(["unlock"], env, timeout=120)
+            restic(["unlock"], env, timeout=120, pass_fds=(lock_fd,))
         except subprocess.TimeoutExpired:
             pass   # the next command says what is wrong
-        if not _initialized(env):
-            made = restic(["init"], env, timeout=300)
+        if not _initialized(env, lock_fd):
+            made = restic(["init"], env, timeout=300, pass_fds=(lock_fd,))
             if made.returncode != 0:
                 raise BackupError("the repository couldn't be made: " + _short(made.stderr))
         inv = moving.read_inventory(config or base / ".config" / "bipagents" / "bridge.toml", base)
@@ -941,7 +940,7 @@ def _backup(base: Path, config: Optional[Path], now: Optional[float], *, complet
             for path in listed:
                 fh.write(os.fsencode(str(path)) + b"\0")
         done = restic(["backup", "--files-from-raw", str(listing), "--host", HOST, "--tag", "bipagents", "--json",
-                       "--quiet"], env)
+                       "--quiet"], env, pass_fds=(lock_fd,))
         if done.returncode not in (0, 3):   # 3: some files couldn't be read (written by a sandbox): the rest is kept
             raise BackupError("the backup failed: " + _short(done.stderr))
         summary = _summary(done.stdout)

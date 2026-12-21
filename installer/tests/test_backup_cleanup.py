@@ -285,7 +285,7 @@ elif sys.argv[1] == "backup":
     journal = capsys.readouterr().err
     assert state["thin_error"] in journal and json.dumps(diagnostic) in journal
     assert "the-key-of-this-place" not in journal + str(state)
-    with backup.one_at_a_time(home, wait=0) as busy:
+    with backup.one_at_a_time(home, wait=0) as (busy, _):
         assert busy is None
     assert backup.run(home, now=T + 60)["last_ok"] == T + 60
     monkeypatch.setattr(backup, "restic", LockedRepository())

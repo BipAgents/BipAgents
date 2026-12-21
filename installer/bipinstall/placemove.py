@@ -334,10 +334,10 @@ def final_backup(expected: str) -> Dict:
                         raise ValueError("cannot confirm containers stopped")
 
             stopped()
-            with backup.one_at_a_time(base, 1800) as busy:
+            with backup.one_at_a_time(base, 1800) as (busy, lock_fd):
                 if busy == "this place":
                     raise ValueError("a backup is still running")
-                saved = backup._backup(base, None, None, complete=True)
+                saved = backup._backup(base, None, lock_fd, None, complete=True)
                 if (not re.fullmatch("[0-9a-f]{64}", saved.get("snapshot") or "")
                         or saved.get("skipped") or saved.get("last_error")):
                     raise ValueError("incomplete backup")
