@@ -1114,11 +1114,15 @@ def health():
                               "asleep": home_stat(entry.pw_dir, ASLEEP) is not None,
                               "version": version(entry.pw_dir), "backup": last_backup(user),
                               "locked": locked(entry.pw_dir)}
-        if home_json(entry.pw_dir, BACKUP_STATE).get("sqlite_raw") is True:
+        backup_state = home_json(entry.pw_dir, BACKUP_STATE)
+        if backup_state.get("sqlite_raw") is True:
             seats[str(number)]["backup_warning"] = "sqlite_locked"
-        cleanup = home_json(entry.pw_dir, BACKUP_THIN)
+        # Before the first separate cleanup, older places still keep the incident in the backup state.
+        cleanup = home_json(entry.pw_dir, BACKUP_THIN) or backup_state
         since, failed = cleanup.get("thin_failing_since"), cleanup.get("thin_failed_at")
-        # Only two distinct failures open an incident. No inference from a missing file or an attempt in progress.
+        if type(since) in (int, float) and 0 < since <= time.time():
+            seats[str(number)]["thin_failing_since"] = since
+        # Older guichets only understand the repeated-failure flag. Only success clears it.
         if type(since) in (int, float) and type(failed) in (int, float) and 0 < since < failed:
             seats[str(number)]["backup_cleanup_failed"] = True
         elif cleanup.get("pruned") and not since:
