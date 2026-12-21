@@ -70,15 +70,22 @@ def read_sse(resp, timeout: float = 120.0) -> list:
     return events
 
 
-def run_has(bridge, run_id: str, kind: str, agent: str = "wellness", timeout: float = 10.0) -> bool:
+def run_has(bridge, run_id: str, kind: str, agent: str = "wellness", timeout: float = 10.0,
+            tool: str | None = None) -> bool:
     """The bridge's hub has the run's event `kind` (read from its stream, which replays the run from its start, on a
-    connection of its own)."""
+    connection of its own); `tool`: the one about this tool. What to wait for before a call that depends on where the
+    run is: the stream only asked for (`seen(…/events)`) says nothing of what the bridge read of it."""
+    event = None
     deadline = time.monotonic() + timeout
     try:
         with httpx.Client(base_url=bridge.url, headers=AUTH, timeout=timeout) as client:
             with client.stream("GET", f"/v1/runs/{run_id}/events", params={"agent": agent}) as resp:
                 for line in resp.iter_lines():
-                    if line.startswith("event: ") and line[len("event: "):] == kind:
+                    if line.startswith("event: "):
+                        event = line[len("event: "):]
+                        if event == kind and tool is None:
+                            return True
+                    elif event == kind and line.startswith("data: ") and json.loads(line[len("data: "):]).get("tool") == tool:
                         return True
                     if time.monotonic() > deadline:
                         return False

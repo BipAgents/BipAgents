@@ -175,14 +175,17 @@ def test_an_archive_needs_its_size_and_wrong_proofs_count(bridges):
     bridge = cloud(bridges, lan=True)
     bridge.post("/v1/import", headers=AUTH)
     remote = {"X-Forwarded-For": REMOTE}
+    # A connection each: the bridge refuses an upload without reading its body, then closes the connection when that
+    # body had not come yet; the next request on it is « Server disconnected » (once in a full run, 21/12).
+    refused = {"X-Import-Challenge": "c", "X-Import-Proof": "p", "Connection": "close"}
 
     def chunks():
         yield b"x" * 10
 
-    unsized = bridge.put("/v1/import/archive", content=chunks(), headers={"X-Import-Challenge": "c", "X-Import-Proof": "p"})
+    unsized = bridge.put("/v1/import/archive", content=chunks(), headers=refused)
     assert unsized.status_code == 411 and unsized.json() == {"detail": "the export's size is needed"}
     for _ in range(20):
-        bridge.put("/v1/import/archive", content=b"x", headers={**remote, "X-Import-Challenge": "c", "X-Import-Proof": "p"})
+        bridge.put("/v1/import/archive", content=b"x", headers={**remote, **refused})
     blocked = bridge.get("/v1/import/hello", params={"nonce": "ab" * 16}, headers=remote)
     assert blocked.status_code == 429 and blocked.json() == {"detail": "too many wrong proofs, try again later"}
     assert bridge.logged("wrong key")[0]["what"] == "import proof"

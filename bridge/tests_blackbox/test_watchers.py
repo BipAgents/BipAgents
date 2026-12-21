@@ -15,7 +15,7 @@ from contextlib import contextmanager
 
 import pytest
 
-from bbkit.common import AUTH, boite_items, sse
+from bbkit.common import AUTH, boite_items, run_has, sse
 from bbkit.fakes import taken_notes, waiting_notes
 from bbkit.servers import wait_until
 from conftest import profile, wait_registered
@@ -61,8 +61,7 @@ def persons_turn(bridge, fakes, agent="wellness", tool="mcp_bipagents_routine_sc
                                sse("run.completed", run_id=run, output="C'est noté.")]
     watched = bridge.post("/v1/watch", headers=AUTH, json={"agent": agent, "run_id": run, "session_id": f"api_{run}"})
     assert watched.status_code == 200, watched.text
-    assert wait_until(lambda: any(f"/v1/runs/{run}/events" in s.path for s in hermes.seen("")), timeout=20)
-    time.sleep(0.3)
+    assert run_has(bridge, run, "tool.started", agent=agent, timeout=20, tool=tool), bridge.log_tail()
     try:
         yield
     finally:
