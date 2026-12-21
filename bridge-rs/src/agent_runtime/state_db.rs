@@ -698,6 +698,11 @@ impl StateDb {
         Ok(conn)
     }
 
+    /// A write by another part of the bridge (old_results.rs), on a connection opened as this store's own.
+    pub(crate) fn write<T>(&self, write: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+        write(&self.profile_conn()?)
+    }
+
     fn read_conn(&self) -> rusqlite::Result<DbConnection<'_>> {
         if self.read_only {
             if let Some(file) = &self.file {

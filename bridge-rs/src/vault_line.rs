@@ -231,7 +231,7 @@ pub(crate) fn wrapped_call(name: &str, arguments: &str) -> (String, String) {
 
 /// A result without what the bridge or Hermes join to it (timeline.rs `result_words`) and without Hermes'
 /// « untrusted_tool_result » wrapper (its opening tag and notice, its closing tag).
-fn unwrapped(raw: &str) -> String {
+pub(crate) fn unwrapped(raw: &str) -> String {
     let text = crate::threads::timeline::result_words(raw);
     let text = text.trim();
     if !text.starts_with("<untrusted_tool_result") {

@@ -195,6 +195,11 @@ pub fn reserve_of(home: &Path) -> u64 {
     }
 }
 
+/// The free space of the disk `path` is on.
+pub(crate) fn free_bytes(path: &Path) -> Option<u64> {
+    statvfs(path).map(|(_, free)| free)
+}
+
 fn statvfs(path: &Path) -> Option<(u64, u64)> {
     let c = std::ffi::CString::new(path.to_string_lossy().as_bytes()).ok()?;
     // SAFETY: statvfs fills the struct it is given; the path is a valid C string.
