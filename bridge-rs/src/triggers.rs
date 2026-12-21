@@ -2117,7 +2117,7 @@ Shortcut, an Android automation, a form, a web hook). Use it whenever your perso
 to something else happening: never a routine every few minutes that checks. Asked in a conversation with your \
 person, `create` makes it on at once (tell them in a few plain words); made anywhere else (a task, a routine's run) \
 or after reading a web page, it waits for their OK on a card in the app (tell them so). The link itself is only shown to them in the app. `list` \
-shows yours, `delete` removes one by name.",
+shows yours, `list` with name reads its full prompt, `delete` removes one by name.",
         "inputSchema": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["create", "list", "delete"]},
             "kind": {"type": "string", "enum": ["mail", "link"], "description": "mail: a new e-mail; link: another service"},
@@ -2173,15 +2173,28 @@ pub fn call(config: &Config, agent: &str, arguments: &Dict, asked: bool) -> (Dic
     };
     match action.as_str() {
         "list" => {
-            let rows: Vec<Value> = mine
-                .iter()
-                .map(|t| json!({"name": t.name, "kind": t.kind, "state": state_of(t), "when": when_text(crate::names::person_lang(config, Some(agent)), t),
-                                "prompt": tk::head(&t.prompt, 300), "runs": t.runs.len()}))
-                .collect();
+            let name = arg(arguments, "name");
+            let lang = crate::names::person_lang(config, Some(agent));
+            let summary = |t: &Trigger| json!({"name": t.name, "kind": t.kind, "state": state_of(t),
+                "when": when_text(lang, t), "runs": t.runs.len()});
+            if !name.is_empty() {
+                let Some(t) = mine.iter().find(|t| t.name.eq_ignore_ascii_case(&name) || t.id == name) else {
+                    return (tool_text("You have no such routine (list shows them).", true), None);
+                };
+                // The app's full view also carries the private link. Return only the agent's fields.
+                let mut detail = summary(t);
+                detail["prompt"] = json!(t.prompt);
+                detail["ends"] = frame_view(config, t)["ends"].clone();
+                detail["last_run"] = json!(t.runs.last().map(|r| json!({
+                    "at": r.at, "ok": r.ok, "message": crate::routines::flat(&r.message, 240)
+                })));
+                return (tool_text(&py::dumps(&detail), false), None);
+            }
+            let rows: Vec<Value> = mine.iter().map(summary).collect();
             if rows.is_empty() {
                 return (tool_text("You have no routine started by an event yet.", false), None);
             }
-            (tool_text(&py::dumps(&json!({"routines": rows})), false), None)
+            (tool_text(&py::dumps(&json!({"routines": rows, "hint": "Use `list` with name to read the full prompt."})), false), None)
         }
         "delete" => {
             let name = arg(arguments, "name").to_lowercase();
@@ -2321,6 +2334,22 @@ mod tests {
         assert!(!matches(&f, "promo@shop.example", "Votre facture", ""));
         assert!(!matches(&f, "info@banque.fr", "Bonjour", "rien"));
         assert!(matches(&MailFilter::default(), "anyone", "anything", ""));
+    }
+
+    #[test]
+    fn named_list_reads_the_whole_trigger_without_its_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(dir.path());
+        let prompt = format!("{}End.", "Long instructions. ".repeat(20));
+        let f = Fields { name: Some("Notes".into()), prompt: Some(prompt.clone()), kind: Some(LINK.into()), ..Fields::default() };
+        let t = create(&config, "vie", &f, "person").unwrap();
+        let args = json!({"action":"list","name":"Notes"});
+        let read = |agent| call(&config, agent, args.as_object().unwrap(), false).0;
+        let result = read("vie");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(&prompt) && text.contains("ends") && text.contains("last_run"));
+        assert!(!text.contains(&t.token));
+        assert_eq!(read("other")["isError"], true);
     }
 
     #[test]
