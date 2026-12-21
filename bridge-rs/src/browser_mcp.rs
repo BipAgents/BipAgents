@@ -5628,6 +5628,62 @@ impl Proxy {
         }
     }
 
+    /// A frame can run arbitrary release handlers after the last preflight.
+    /// Recheck the parent while the frame is stopped in trusted click capture.
+    /// In-process frames already share the paused renderer. For a separate
+    /// renderer, keep the parent in its current task for at most one frame,
+    /// and require the child to consume the decision before that task ends.
+    #[allow(clippy::too_many_arguments)]
+    async fn release_frame_edit(
+        cdp: &mut crate::card_fill::Cdp,
+        session: &str,
+        ctx: i64,
+        control: &PointerControl,
+        check: &str,
+        state: &Value,
+        token: &str,
+        release: Value,
+    ) -> Result<(), String> {
+        let frame = control.session.as_str();
+        let remote = frame != session;
+        let result = async {
+            if !cdp.release_to_guard(session, frame, release).await.unwrap_or(false) {
+                return Err(CLICK_CHANGED.into());
+            }
+            let until = if remote {
+                let binding = json!({"name":"__bipParentReady", "executionContextId":ctx});
+                cdp.call("Runtime.addBinding", binding, Some(session)).await.map_err(|_| CLICK_CHANGED.to_string())?;
+                let script = format!(r#"(() => {{
+                    const now = {check}, expected = {state};
+                    if (!now || now.cart !== false || !Object.keys(expected).every(k =>
+                        JSON.stringify(now[k]) === JSON.stringify(expected[k]))) return;
+                    const end = performance.now() + 16;
+                    __bipParentReady('{token}' + (performance.timeOrigin + end - 2));
+                    while (performance.now() < end) {{}}
+                }})()"#);
+                cdp.parent_click_deadline(session, ctx, script, token).await.ok().flatten()
+                    .ok_or_else(|| CLICK_CHANGED.to_string())?
+            } else {
+                if cdp.evaluate(session, ctx, check).await.ok().as_ref() != Some(state) {
+                    return Err(CLICK_CHANGED.into());
+                }
+                f64::MAX
+            };
+            let approve = format!("globalThis.__bipClick?.approve('{token}', {until})");
+            if cdp.evaluate(frame, control.ctx, &approve).await.ok() != Some(Value::Bool(true)) {
+                return Err(CLICK_CHANGED.into());
+            }
+            Ok(())
+        }.await;
+        // Disabling resumes the original dispatch even on a failed check.
+        let resumed = cdp.call("Debugger.disable", json!({}), Some(frame)).await;
+        if remote {
+            let _ = cdp.call("Runtime.removeBinding", json!({"name":"__bipParentReady"}), Some(session)).await;
+        }
+        resumed.map_err(|_| CLICK_CHANGED.to_string())?;
+        result
+    }
+
     /// Never retry an interrupted dispatch: a press handler may already have run.
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_verified_click(
@@ -5696,15 +5752,22 @@ impl Proxy {
             // was rejected, release outside the viewport with no click count.
             let mut ready = pressed && !self.host_held() && !self.in_flight_cancelled() &&
                 cdp.evaluate(frame, control.ctx, "globalThis.__bipClick?.ready()").await.ok() == Some(Value::Bool(true));
-            if let Some(check) = parent_check {
-                ready = ready && cdp.evaluate(session, ctx, &check).await.ok().as_ref() == Some(state);
+            if let Some(check) = &parent_check {
+                ready = ready && cdp.evaluate(session, ctx, check).await.ok().as_ref() == Some(state);
+            }
+            let edit = parent_check.filter(|_| armed["frameEdit"] == true);
+            if ready && edit.is_some() {
+                ready = cdp.call("Debugger.enable", json!({}), Some(frame)).await.is_ok();
             }
             let (rx, ry, count) = if ready { (x, y, 1) } else { (-1.0, -1.0, 0) };
-            cdp.call("Input.dispatchMouseEvent",
-                json!({"type":"mouseReleased","x":rx,"y":ry,"button":"left","clickCount":count}), Some(session))
-                .await.map_err(|_| CLICK_CHANGED.to_string())?;
-            if !ready {
-                return Err(CLICK_CHANGED.into());
+            let release = json!({"type":"mouseReleased","x":rx,"y":ry,"button":"left","clickCount":count});
+            if let Some(check) = edit.filter(|_| ready) {
+                Box::pin(Self::release_frame_edit(cdp, session, ctx, control, &check, state, &token, release)).await?;
+            } else {
+                cdp.call("Input.dispatchMouseEvent", release, Some(session)).await.map_err(|_| CLICK_CHANGED.to_string())?;
+                if !ready {
+                    return Err(CLICK_CHANGED.into());
+                }
             }
             // Chrome can acknowledge the mouse command ahead of bindingCalled.
             // One read in the original context also drains a late receipt when

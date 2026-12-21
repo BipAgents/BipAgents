@@ -221,17 +221,58 @@ def test_document_rewritten_in_click_capture_is_not_a_receipt(shop):
 def test_parent_checkout_cannot_race_an_embedded_quantity_change(shop, cross):
     (shop.dir / "site" / "quantity.html").write_text("""<body style="margin:0">
         <button style="width:100%;height:100%" onmouseover="top.postMessage('over','*')"
-                onclick="top.postMessage('changed','*')">+</button>""")
+                onclick="top.postMessage(performance.timeOrigin+performance.now(),'*')">+</button>""")
     origin = shop.base.replace("127.0.0.1", "localhost") if cross else shop.base
-    frame = f'<iframe id=host src="{origin}/quantity.html" width=300 height=80></iframe>'
+    frame = f'<iframe id=host data-src="{origin}/quantity.html" width=300 height=80></iframe>'
+    outcomes = Counter()
     for delay in list(range(0, 300, 10)) * 2:
+        # postMessage can arrive after checkout even when the button was
+        # activated before it. Compare the two events on Chrome's timeline.
         open_cart(shop, f"""window.onmessage=e=>{{
-            if(e.data==='over') setTimeout(()=>document.body.insertAdjacentHTML('beforeend',`{CHECKOUT}{PAY}`),{delay});
-            if(e.data==='changed') document.title=document.querySelector('h2')?'late':'early';
+            if(e.data==='over') setTimeout(()=>{{
+                window.checkoutAt ??= performance.timeOrigin+performance.now();
+                document.body.insertAdjacentHTML('beforeend',`{CHECKOUT}{PAY}`);
+            }},{delay});
+            if(typeof e.data==='number') window.clickedAt=e.data;
         }}""", frame)
+        # Start the frame after navigation so the cross-process load does
+        # not keep the top-level network tracker waiting for its timeout.
+        shop.page("host.onload=()=>window.loaded=true;host.src=host.dataset.src")
+        deadline = time.monotonic() + 5
+        while not shop.page("window.loaded") and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert shop.page("window.loaded"), delay
         answer = shop.tool("click_element", selector="#host")
         deadline = time.monotonic() + 2
         while not shop.page("!!document.querySelector('h2')") and time.monotonic() < deadline:
             time.sleep(.025)
         assert shop.page("!!document.querySelector('h2')"), (delay, answer)
-        assert shop.page("document.title") in ("", "early"), (delay, answer)
+        clicked, checkout = shop.page("[window.clickedAt, window.checkoutAt]")
+        if clicked is not None:
+            assert clicked < checkout, (delay, clicked, checkout, answer)
+        assert (clicked is not None) == ("Clicked element." in answer), (delay, answer)
+        outcomes["early" if clicked is not None else "refused"] += 1
+    assert outcomes["early"] and outcomes["refused"], outcomes
+
+
+@pytest.mark.parametrize("cross", [False, True])
+@pytest.mark.parametrize("checkout", [False, True])
+def test_embedded_quantity_rechecks_parent_after_release(shop, cross, checkout):
+    # In a shared renderer the handler can update the parent directly.
+    # Otherwise let the independent parent timer run during a slow release.
+    release = "const end=performance.now()+250; while (performance.now()<end) {}" if cross else "top.change()"
+    (shop.dir / "site" / "release.html").write_text(f"""<body style="margin:0">
+        <button style="width:100%;height:100%" onpointerdown="top.postMessage('down','*')"
+                onpointerup="{release}" onclick="top.postMessage('clicked','*')">+</button>""")
+    origin = shop.base.replace("127.0.0.1", "localhost") if cross else shop.base
+    frame = f'<iframe id=host src="{origin}/release.html" width=300 height=80></iframe>'
+    change = CHECKOUT + PAY if checkout else "<p>Choose your tickets</p>"
+    open_cart(shop, f"""function change() {{ document.body.insertAdjacentHTML('beforeend',`{change}`); }}
+    onmessage=e=>{{
+        if(e.data==='down' && {str(cross).lower()}) setTimeout(change,140);
+        if(e.data==='clicked') document.title='clicked';
+    }}""", frame)
+    answer = shop.tool("click_element", selector="#host")
+    assert shop.page("!!document.querySelector('p')"), answer
+    assert shop.page("document.title") == ("" if checkout else "clicked"), answer
+    assert ("Read the page again" if checkout else "Clicked element.") in answer, answer

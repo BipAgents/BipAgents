@@ -77,6 +77,10 @@
   };
   // Fallback cleanup if the CDP connection goes away during the gesture.
   const timer = setTimeout(dispose, 3000);
+  // Only an embedded order edit needs a last decision from the parent.
+  // Stop in this listener, after pointerup and mouseup handlers have run.
+  // No debugger, lost connection or expired decision means no activation.
+  let pending = false, approvedUntil = 0;
   const guard = event => {
     if (!event.isTrusted || event.button !== 0) return;
     let allow = false;
@@ -87,6 +91,12 @@
       if (event.type === 'pointerup') up = true;
       if (event.type === 'click') {
         if (!up) return;
+        if (initial.frameEdit) {
+          pending = true;
+          debugger;
+          pending = false;
+          if (performance.timeOrigin + performance.now() >= approvedUntil) return;
+        }
         // A successful click can navigate away before the CDP reply.
         globalThis.__bipClickReceipt(receipt);
         globalThis.__bipLastClick = receipt;
@@ -108,6 +118,11 @@
   // before our guard, never if the guard itself rejected the event.
   let seen = false;
   globalThis.__bipClick = {
+    approve(token, until) {
+      if (!pending || token !== receipt) return false;
+      approvedUntil = until;
+      return true;
+    },
     dispose, ready:() => down && !blocked && valid(),
     observe(event) {
       seen = event.isTrusted && event.button === 0 && down && up && !blocked &&

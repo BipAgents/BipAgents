@@ -567,6 +567,60 @@ impl Cdp {
         self.click_receipt.take().is_some_and(|(s, c, t)| s == session && c == ctx && t == token)
     }
 
+    /// Wait for the isolated click listener, or the end of dispatch if no
+    /// click reached it. Never replay a release, even after a lost reply.
+    pub(crate) async fn release_to_guard(
+        &mut self,
+        session: &str,
+        frame: &str,
+        release: Value,
+    ) -> Result<bool, FillError> {
+        let id = self.send_command("Input.dispatchMouseEvent", release, Some(session)).await?;
+        let deadline = tokio::time::Instant::now() + CALL_TIMEOUT;
+        while let Some(answer) = self.read_one(deadline).await? {
+            if answer["id"] == id {
+                return Ok(false);
+            }
+            if answer["sessionId"] == frame && answer["method"] == "Debugger.paused" {
+                return Ok(true);
+            }
+            if answer.get("method").is_some() {
+                self.note(answer).await?;
+            }
+        }
+        Ok(false)
+    }
+
+    /// The parent renderer reports its deadline *during* the final check.
+    /// Waiting for the evaluation reply would reopen the race with page JS.
+    pub(crate) async fn parent_click_deadline(
+        &mut self,
+        session: &str,
+        ctx: i64,
+        expression: String,
+        token: &str,
+    ) -> Result<Option<f64>, FillError> {
+        let params = json!({"expression":expression, "contextId":ctx});
+        let id = self.send_command("Runtime.evaluate", params, Some(session)).await?;
+        let deadline = tokio::time::Instant::now() + CALL_TIMEOUT;
+        while let Some(answer) = self.read_one(deadline).await? {
+            if answer["id"] == id {
+                break;
+            }
+            let p = &answer["params"];
+            if answer["sessionId"] == session && answer["method"] == "Runtime.bindingCalled"
+                && p["executionContextId"] == ctx && p["name"] == "__bipParentReady"
+            {
+                return Ok(p["payload"].as_str().and_then(|s| s.strip_prefix(token))
+                    .and_then(|s| s.parse::<f64>().ok()).filter(|t| t.is_finite()));
+            }
+            if answer.get("method").is_some() {
+                self.note(answer).await?;
+            }
+        }
+        Ok(None)
+    }
+
     /// Background Chrome queues pointer movement until the next paint, often five seconds away.
     /// Request a frame outside the viewport. No page pixels are read or returned to the caller.
     /// Still wait for the real mouse acknowledgement before the guard rechecks the hit target.
