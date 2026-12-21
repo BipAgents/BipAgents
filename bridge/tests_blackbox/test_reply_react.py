@@ -6,9 +6,11 @@ import pytest
 
 from bbkit.common import AUTH
 from bbkit.servers import wait_until
+import test_lab_pilot as lab
+from test_notebook_forget import carnet
 import test_rooms as rooms
 from test_rust_agent_122_parity import MockOpenAI, _setup_rust_bridge
-from test_threads_send import page, send, setup
+from test_threads_send import SESSION, agent, page, send, setup, user
 
 
 def react(b, thread, target, emoji, **extra):
@@ -62,6 +64,27 @@ def test_pending_reply_legacy_and_model(bridges, fakes):
     assert old[-1]["text"].startswith("↩ ") and "Salut\nEncore" in old[-1]["text"]
 
 
+def test_forget_erases_the_preview_and_signs_even_after_rereading_the_source(bridges, fakes):
+    fakes.hermes.v0225 = True
+    fakes.hermes.rounds = 1000
+    fakes.hermes.add_session(SESSION, [user("Léa Martin, pointure : 36"), agent("D’accord")],
+                             title="Bot Chat", last_active=10, started_at=1)
+    b = carnet(bridges)
+    thread = b.get("/v1/threads/main", headers=AUTH, params={"agent": "wellness"}).json()["id"]
+    target = page(b, thread, reply_react=1)["items"][0]["id"]
+    assert react(b, thread, target, "❤️").is_success
+    assert send(b, thread, "forgetme1", "Merci", reply_to=target).is_success
+    assert page(b, thread, reply_react=1)["items"][-1]["reply_to"]["state"] == "ok"
+    view = b.post("/v1/notebook/forget/preview", headers=AUTH,
+                  json={"texts": ["Pointure : 36"], "page": "Léa"}).json()
+    assert b.post("/v1/notebook/forget/confirm", headers=AUTH, json={"token": view["token"]}).is_success
+    for _ in range(2):
+        items = page(b, thread, reply_react=1)["items"]
+        assert items[0]["id"] == target and "reactions" not in items[0]
+        assert items[-1]["reply_to"] == {"state": "deleted", "id": target}
+    assert react(b, thread, target, "👍").status_code == 404
+
+
 def test_room_reply_and_reaction(bridges, fakes):
     b = rooms.start(bridges, fakes)
     fakes.hermes.rounds = 1
@@ -77,6 +100,30 @@ def test_room_reply_and_reaction(bridges, fakes):
     assert result["items"][1]["reactions"][0]["emoji"] == "👍"
     assert result["items"][2]["reply_to"]["author"] == "agent:coach"
     assert result["items"][2]["reply_to"]["text"] == "Quatre places"
+
+
+def test_changes_echo_a_reaction_and_its_removal_without_a_new_message(bridges):
+    model = MockOpenAI(lambda body: {"content": "Bonjour"}).start()
+    try:
+        b = lab.pilot(bridges, model)
+        thread = lab.get(b, "/v1/threads/main")["id"]
+        path = f"/v1/threads/{thread}"
+        assert send(b, thread, "new_phone", "Salut", agent=lab.AGENT).is_success
+        assert wait_until(lambda: lab.get(b, path + "/timeline")["pending"]["run"] is None, timeout=25)
+        first = lab.get(b, path + "/changes")
+        assert first["reply_react"] == 1
+        target = first["items"][-1]["id"]
+        assert react(b, thread, target, "❤️", agent=lab.AGENT).is_success
+        delta = lab.get(b, path + "/changes", since=first["sync_cursor"])
+        assert delta["order"] == first["order"]
+        assert [i["id"] for i in delta["items"]] == [target]
+        assert delta["items"][0]["reactions"][0]["emoji"] == "❤️"
+        assert react(b, thread, target, None, agent=lab.AGENT).is_success
+        removed = lab.get(b, path + "/changes", since=delta["sync_cursor"])
+        assert [i["id"] for i in removed["items"]] == [target]
+        assert "reactions" not in removed["items"][0]
+    finally:
+        model.stop()
 
 
 def test_native_reaction_ends_turn_and_quote_is_separate(bridges, fakes):
