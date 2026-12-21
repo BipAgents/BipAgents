@@ -18,25 +18,25 @@ through BipAgents only. References to gateway keys, prompts and patches describe
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="security/who-sees-what.en.dark.svg">
-  <img src="security/who-sees-what.en.light.svg" width="520" alt="Who sees what: your phone talks to your space (agents, the bridge with the vault and cards, the sandbox and browser). The AI model sees the messages it answers, never your passwords or cards. Websites see your agent's visits. The push relay sees a neutral line only. Kerfy Studio, on the offer, sees your account and backups it can't read, and runs the servers. The key service holds half a key, and is off until a place is sealed.">
+  <img src="security/who-sees-what.en.light.svg" width="520" alt="Your phone talks to the BipAgents Rust engine. The model gets messages and context, never vault passwords or card numbers. Sites see visits and submissions. The relay gets routing information and a neutral alert. Attached text is encrypted. Kerfy Studio stores encrypted backups and operates servers with potential access to their data. The key service holds one share for enrolled spaces.">
 </picture>
 
 - 🏠 **Your agents, their memory and your files stay in your space**: your own computer, or a place of your own on
   Kerfy Studio's servers in the EU.
-- 🤖 **Each message goes to the AI model, to be answered.** It never receives your passwords or card numbers.
+- 🤖 **Each message goes to the AI model, to be answered.** The vault never sends passwords or card numbers to the model.
 - 🌐 **Websites see your agent's visits**, as they see anyone's browser.
-- 🔔 **Notifications pass through our relay sealed**: neither we, nor Apple or Google, read their text.
-- ✅ **Before an agent pays, sends something in your name, deletes for good or uses a password, you get a card on
-  your phone.** Nothing happens until you say yes. An agent can't say yes for you.
+- 🔔 **The relay receives a neutral alert.** Any attached message text is encrypted for the phone.
+- ✅ **A payment or a request to delete an email needs your approval.** Some actions, such as creating a login
+  with a vault password, can proceed without a prompt. Your personal Hermes has its own approval rules.
 - 🔑 **The vault types your passwords and cards itself**, only on the site you saved them for. The agent never sees them.
-- 📦 **Each agent works in its own box.** It uses the web freely. Your vault passwords and saved cards never reach
+- 📦 **Each sandboxed agent runs commands in its own box.** Your vault passwords and saved cards never reach
   the model at all; a quick automatic check also stops a known-bad site, and the naive leaks of what the model does
   know (a key, a card number or a block of encoded data it types or puts in an address). It is not a wall: what an
   agent's programs send is opaque to it, apart from the phishing lists and names carrying data.
 - 🤝 **An agent only writes to the agents you linked**, and you are asked after 4 messages between them.
 - 👨‍👩‍👧 **People you share an agent with can't use its tools on your data.**
 - 💾 **On the offer, backups are encrypted before they leave your place.**
-- 🧩 **The split-key vault** (half of its key kept elsewhere) is built but not switched on yet.
+- 🧩 **Split-key protection** applies only to places enrolled in the key service.
 
 > [!WARNING]
 > **What we don't protect against:** an agent fooled into doing something that needs no card; a card you approve by
@@ -49,7 +49,7 @@ The rest of this page is the precise version, for technical readers.
 
 ## 📄 About this page
 
-It describes the code of this repository as of 20 November 2026. Where a sentence names a file, that file is the
+The 1.3 diagrams describe the Rust engine. Older gateway details are marked separately. Where a sentence names a file, that file is the
 reference; if the page and the code disagree, the code wins and the page is wrong: please tell us
 ([SECURITY.md](../SECURITY.md)). The apps' and the guichet's source is private: what this page says about them can't
 be checked from public code ([what the apps send](app-data.md) lists what can).
@@ -80,16 +80,16 @@ be checked from public code ([what the apps send](app-data.md) lists what can).
 
 ```mermaid
 flowchart TD
-  P["📱 Your phone"]:::you <--> S["🏠 Your space<br/>agents · bridge · vault"]:::core
-  S -- "messages" --> M["AI model"]:::out
-  S -- "visits" --> W["Websites"]:::out
-  S -- "sealed" --> R["Push relay"]:::out
+  P["Your phone"]:::you <--> S["Your space<br/>Rust engine · optional vault"]:::core
+  S -- "messages and context" --> M["AI model"]:::out
+  S -- "visits and form data" --> W["Websites"]:::out
+  S -- "neutral alert" --> R["Push relay"]:::out
   S -. "encrypted<br/>backups" .-> K["Kerfy Studio<br/>(offer)"]:::out
-  S -. "half key" .-> KS["Key service<br/>off until sealed"]:::off
-  classDef you fill:#A9D9B8,stroke:#5E8F6E,color:#16181D
-  classDef core fill:#B3C4F5,stroke:#6A7DB8,color:#16181D
-  classDef out fill:#F2D48E,stroke:#B39445,color:#16181D
-  classDef off fill:#C3C8D3,stroke:#7D8494,color:#16181D,stroke-dasharray:5 5
+  S -. "half key" .-> KS["Key service<br/>enrolled spaces only"]:::off
+  classDef you fill:#FFE4D9,stroke:#BC5439,color:#16181D
+  classDef core fill:#FFF9EF,stroke:#B97857,color:#16181D
+  classDef out fill:#FFF0CC,stroke:#B68B37,color:#16181D
+  classDef off fill:#E5E9EE,stroke:#778291,color:#16181D,stroke-dasharray:5 5
 ```
 
 | Who | Trusted with | Can't (enforced by code) |
@@ -115,14 +115,14 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-  A["Agent wants to pay, send,<br/>delete, use a password…"]:::core --> B["⏸️ Stopped<br/>by the bridge"]:::ask
-  B --> C["📱 Card on your phone:<br/>the exact action"]:::you
-  C -- "Yes" --> D["That action only,<br/>run by the bridge"]:::core
+  A["Bip wants to pay or<br/>delete an email"]:::core --> B["BipAgents pauses<br/>the action"]:::ask
+  B --> C["Card on your phone:<br/>the exact action"]:::you
+  C -- "Yes" --> D["Only that action<br/>is authorized"]:::core
   C -- "No, or no answer" --> E["Nothing done"]:::no
-  classDef you fill:#A9D9B8,stroke:#5E8F6E,color:#16181D
-  classDef core fill:#B3C4F5,stroke:#6A7DB8,color:#16181D
-  classDef ask fill:#F4B5A3,stroke:#B87563,color:#16181D
-  classDef no fill:#C3C8D3,stroke:#7D8494,color:#16181D
+  classDef you fill:#FFE4D9,stroke:#BC5439,color:#16181D
+  classDef core fill:#FFF9EF,stroke:#B97857,color:#16181D
+  classDef ask fill:#FFC4AE,stroke:#B95236,color:#16181D
+  classDef no fill:#E5E9EE,stroke:#778291,color:#16181D
 ```
 
 > [!NOTE]
@@ -362,9 +362,9 @@ flowchart TD
   B -- "the saved site" --> C["Bridge types identifier<br/>+ password in the page"]:::you
   B -- "another site" --> D["Refused,<br/>nothing typed"]:::no
   C --> E["The agent gets « filled »,<br/>never the password"]:::core
-  classDef you fill:#A9D9B8,stroke:#5E8F6E,color:#16181D
-  classDef core fill:#B3C4F5,stroke:#6A7DB8,color:#16181D
-  classDef no fill:#C3C8D3,stroke:#7D8494,color:#16181D
+  classDef you fill:#FFE4D9,stroke:#BC5439,color:#16181D
+  classDef core fill:#FFF9EF,stroke:#B97857,color:#16181D
+  classDef no fill:#E5E9EE,stroke:#778291,color:#16181D
 ```
 
 **What it holds** (`vault.rs`): logins (identifier, password, the site, and optionally the setup key of an
@@ -416,8 +416,8 @@ asked for a connector is kept in memory for that run only.
 ### The split-key vault (offer)
 
 > [!IMPORTANT]
-> **Shipped, and off until a place is sealed.** A place is sealed only when Kerfy Studio enables it at the guichet and
-> enrols that place; **as of 20 November 2026 no place is sealed**, and a place that is not enrolled keeps the layout
+> **Off unless the place is enrolled.** A place is sealed only when Kerfy Studio enables it at the guichet and
+> enrols that place. A place that is not enrolled keeps the layout
 > described above, byte for byte. Self-hosted installs are not concerned. The code is in `bridge-rs/src/sealed_keys.rs`,
 > `keys-rs/` and the installer.
 
@@ -427,11 +427,11 @@ flowchart LR
   K -- "2. normal boot?" --> G["Guichet asks the<br/>provider's API"]:::out
   G -- "3. yes" --> K
   K -- "4. half B" --> S
-  S --> V["A + B = the key,<br/>in memory only:<br/>the vault opens"]:::core
-  classDef you fill:#A9D9B8,stroke:#5E8F6E,color:#16181D
-  classDef core fill:#B3C4F5,stroke:#6A7DB8,color:#16181D
-  classDef out fill:#F2D48E,stroke:#B39445,color:#16181D
-  classDef off fill:#C3C8D3,stroke:#7D8494,color:#16181D,stroke-dasharray:5 5
+  S --> V["Both shares unlock<br/>the place key in memory"]:::core
+  classDef you fill:#FFE4D9,stroke:#BC5439,color:#16181D
+  classDef core fill:#FFF9EF,stroke:#B97857,color:#16181D
+  classDef out fill:#FFF0CC,stroke:#B68B37,color:#16181D
+  classDef off fill:#E5E9EE,stroke:#778291,color:#16181D,stroke-dasharray:5 5
 ```
 
 How it works once a place is sealed:
@@ -481,13 +481,14 @@ offer_cards`, off by default, labelled « expérimental » during the beta), and
 ```mermaid
 flowchart TD
   A["Agent: pay 12.50 €<br/>on shop.fr, card X"]:::core --> B["Bridge checks site,<br/>card, cap (if set)"]:::core
-  B --> C["📱 Card: 12.50 € · shop.fr<br/>· card X + security code"]:::you
-  C -- "Yes + code" --> D["Bridge reloads the page,<br/>types the card, presses Pay"]:::core
+  B --> C["Card: 12.50 € · shop.fr<br/>· card X + security code"]:::you
+  C -- "Yes + code" --> D["BipAgents reloads and checks<br/>the page before filling"]:::core
   C -- "No, or no answer" --> E["Nothing paid"]:::no
-  D --> F["The agent gets « done »,<br/>never the numbers"]:::core
-  classDef you fill:#A9D9B8,stroke:#5E8F6E,color:#16181D
-  classDef core fill:#B3C4F5,stroke:#6A7DB8,color:#16181D
-  classDef no fill:#C3C8D3,stroke:#7D8494,color:#16181D
+  D -- "Checks pass" --> F["Confirm payment<br/>Bank may ask for approval"]:::core
+  D -- "Checks fail" --> G["No details entered<br/>Hand back to you"]:::no
+  classDef you fill:#FFE4D9,stroke:#BC5439,color:#16181D
+  classDef core fill:#FFF9EF,stroke:#B97857,color:#16181D
+  classDef no fill:#E5E9EE,stroke:#778291,color:#16181D
 ```
 
 **The bridge types the card, never the model** (`card_pay.rs`, `card_fill.rs`):

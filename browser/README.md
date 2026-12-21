@@ -9,11 +9,10 @@ not a way around websites' rules: an agent that meets a captcha asks you, it nev
 
 ## How it fits together
 
-```
- app ──(Face ID)── bridge ──VNC, 127.0.0.1──┐
-                                            │   container bipagents-browser-<agent>
- BipAgents (Rust)   ──MCP over podman exec──┼── stealth-browser-mcp ── Chrome on its own screen
-          └── vault fill, DevTools 127.0.0.1┘        (Xvfb, openbox, x11vnc)
+```text
+App ── screen and takeover ── BipAgents server ── VNC ──┐
+Rust engine ── browser tools over MCP ──────────────────┼── Agent’s browser container
+Vault ── approved site only ─────────────── DevTools ───┘
 ```
 
 - **One container per agent**: its Chrome profile (cookies, logins) is a folder of its own on the host, mounted in

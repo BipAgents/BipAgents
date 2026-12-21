@@ -270,18 +270,20 @@ What is the same on every server is built once by GitHub Actions, not on each se
 
 | What | Built by | Where a server gets it | If it can't |
 |---|---|---|---|
-| Hermes, shared by the server's places (`shared_hermes.py`) | « Shared Hermes (ready-made) » | release `hermes-<version>` (`shared-hermes version`), unpacked into `/opt/bipagents/hermes/<version>` | built on the server, as before |
+| Shared Hermes for places still using it (`shared_hermes.py`) | « Shared Hermes (ready-made) » | release `hermes-<version>` (`shared-hermes version`), unpacked into `/opt/bipagents/hermes/<version>` | built on the server, as before |
 | The agents' browser (`browser/`) | « Server images », again each night when Chrome or Fedora have news | `ghcr.io/bipagents/bipagents-browser:<key>` (`shared-images key`) | pulled by the account, else built by it |
+| BipAgents sandbox for the Rust engine | « Server images » | `ghcr.io/bipagents/bipagents-sandbox:<key>` | checked in the account by `rust_sandbox.py` |
 | Hermes' sandbox | « Server images » (a mirror) | `ghcr.io/bipagents/hermes-sandbox:desktop` | Docker Hub |
 | The bridge | « Bridge binaries (Rust) » | release `bridge-<key>` | — |
 
-At first boot root fetches Hermes and pulls both images at once (`user-data.yaml`), into `/opt/bipagents/hermes` and
-`/var/lib/bipagents/images`; each place then points at Hermes and reads the images through its
+On ordinary hosts, root can prepare shared Hermes for older places and pull the container images at first boot
+(`user-data.yaml`). A new 1.3 place runs the BipAgents Rust engine. Only places still using Hermes point at
+`/opt/bipagents/hermes`. Each account reads the shared images from `/var/lib/bipagents/images` through its
 `~/.config/containers/storage.conf` (`additionalimagestores`, with fuse-overlayfs), after checking they run right as
 that account. The store stays root's: each account reads it through its own view, `/var/lib/bipagents/views/<account>`,
 a read-only idmapped bind mount that shows the store's ids as that account's rootless podman maps them (mounted by
 `shared-images pull`/`views`, again at each boot by `bipagents-image-views.service`). One copy on disk for all the
-places. A new place on the same server fetches nothing (`add-seat.sh` → `seat-agent.py --prepare`). The voices were already shared
+places. A new place can reuse these downloads (`add-seat.sh` → `seat-agent.py --prepare`). The voices were already shared
 (the server's one Pocket). root pulls the images again each night at 00:50 (`bipagents-images.timer`).
 
 ### Places kept from each other on a shared server
@@ -299,7 +301,7 @@ Several people share one server; one place filling its disk or its memory must n
   (clean up, or room can be asked for); 95 % → the guichet alerts Kerfy once; a place not yet on its own disk is
   measured with `du` against the same 5 GB and, past 95 %, its agents' workspaces are paused by its bridge (nothing
   deleted) until it is back under 90 %.
-- **Memory and CPU: a soft share, a hard ceiling.** Each place's `user-<uid>.slice` (its bridge, Hermes, containers,
+- **Memory and CPU: a soft share, a hard ceiling.** Each place's `user-<uid>.slice` (its bridge, Hermes if used, containers,
   terminals): `MemoryHigh` = 80 % of the memory ÷ the places, counted up to the server's `max_places` (at least
   768 MB; above it the place slows down; an empty reserve place gets only 384 MB and 1 GB of swap, 02/12),
   `MemoryMax` 128 MB higher and `MemorySwapMax` the rest of its part. The part: (memory + swap − 1 GB, zram counted
@@ -316,7 +318,7 @@ Before and after, on the same provider and size, a fresh server each time:
 
 1. Note when the order is placed and when the server answers SSH (the provider's delivery time, apart).
 2. `cloud-init analyze show` (or the provider's post-install log): packages and upgrade, then `runcmd`.
-3. `/var/log/bipagents-timeline.log`: `runcmd start`, `shared start` → `shared done` (Hermes + images, together),
+3. `/var/log/bipagents-timeline.log`: `runcmd start`, `shared start` → `shared done` (shared preparation, when enabled),
    `install start` → `install done`; for each extra place, `place <n> shared start` → `place <n> install done`.
 4. `/var/log/bipagents-install.log` (and `-install<n>.log`): each step `[n/total]` says its time and the time since
    the start; the last line says « installed in … ».

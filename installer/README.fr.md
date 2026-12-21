@@ -301,18 +301,21 @@ Ce qui est identique sur chaque serveur est construit une fois par GitHub Action
 
 | Quoi | Construit par | Où le serveur le prend | Sinon |
 |---|---|---|---|
-| Hermes, partagé par les places du serveur (`shared_hermes.py`) | « Shared Hermes (ready-made) » | release `hermes-<version>`, dépaquetée dans `/opt/bipagents/hermes/<version>` | construit sur le serveur, comme avant |
+| Hermes partagé pour les places qui l’utilisent encore (`shared_hermes.py`) | « Shared Hermes (ready-made) » | release `hermes-<version>`, dépaquetée dans `/opt/bipagents/hermes/<version>` | construit sur le serveur, comme avant |
 | Le navigateur des agents (`browser/`) | « Server images », refait chaque nuit quand Chrome ou Fedora ont du neuf | `ghcr.io/bipagents/bipagents-browser:<clé>` | tiré par le compte, sinon construit par lui |
+| Le bac à sable de BipAgents pour le moteur Rust | « Server images » | `ghcr.io/bipagents/bipagents-sandbox:<clé>` | vérifié dans le compte par `rust_sandbox.py` |
 | Le bac à sable de Hermes | « Server images » (un miroir) | `ghcr.io/bipagents/hermes-sandbox:desktop` | Docker Hub |
 | Le bridge | « Bridge binaries (Rust) » | release `bridge-<clé>` | — |
 
-Au premier démarrage, root récupère Hermes et tire les deux images en même temps (`user-data.yaml`) ; chaque place
-pointe ensuite vers Hermes et lit les images via son `~/.config/containers/storage.conf` (`additionalimagestores`,
+Au premier démarrage d’un serveur ordinaire, root peut préparer Hermes pour les anciennes places et récupérer
+les images des conteneurs (`user-data.yaml`). Une nouvelle place en 1.3 utilise le moteur Rust de BipAgents.
+Seules les places qui utilisent encore Hermes pointent vers `/opt/bipagents/hermes`. Chaque compte lit les images
+partagées via son `~/.config/containers/storage.conf` (`additionalimagestores`,
 avec fuse-overlayfs), après avoir vérifié qu'elles tournent bien sous ce compte. Le magasin reste à root : chaque compte
 le lit par sa propre vue, `/var/lib/bipagents/views/<compte>`, un montage lié en lecture seule et « idmappé » qui montre
 les identifiants du magasin tels que le podman sans root de ce compte les voit (monté par `shared-images pull`/`views`,
 puis à chaque démarrage par `bipagents-image-views.service`). Une seule copie sur le disque pour toutes les places.
-Une nouvelle place sur le même serveur ne télécharge rien
+Une nouvelle place peut réutiliser ces téléchargements
 (`add-seat.sh` → `seat-agent.py --prepare`). Les voix étaient déjà partagées (un seul Pocket par serveur).
 
 ### Des places protégées les unes des autres sur un serveur partagé
@@ -350,7 +353,7 @@ Avant et après, même hébergeur et même taille, un serveur neuf à chaque foi
 
 1. L'heure de la commande et celle où le serveur répond en SSH (le délai de livraison, à part).
 2. `cloud-init analyze show` (ou le journal de post-installation de l'hébergeur) : paquets et mise à jour, puis `runcmd`.
-3. `/var/log/bipagents-timeline.log` : `runcmd start`, `shared start` → `shared done` (Hermes + images, ensemble),
+3. `/var/log/bipagents-timeline.log` : `runcmd start`, `shared start` → `shared done` (préparation partagée, si activée),
    `install start` → `install done` ; pour chaque place en plus, `place <n> shared start` → `place <n> install done`.
 4. `/var/log/bipagents-install.log` (et `-install<n>.log`) : chaque étape `[n/total]` donne son heure et le temps
    depuis le début ; la dernière ligne dit « installed in … ».

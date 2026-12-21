@@ -18,21 +18,20 @@ effectuées dans BipAgents. Les clés, demandes et correctifs de la passerelle H
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="security/who-sees-what.fr.dark.svg">
-  <img src="security/who-sees-what.fr.light.svg" width="520" alt="Qui voit quoi : ton téléphone parle à ton espace (les agents, le bridge avec le coffre et les cartes, le bac à sable et le navigateur). Le modèle d'IA voit les messages auxquels il répond, jamais tes mots de passe ni tes cartes. Les sites web voient les visites de ton agent. Le relais de notifications ne voit qu'une ligne neutre. Kerfy Studio, sur l'offre, voit ton compte et des sauvegardes qu'il ne lit pas, et gère les serveurs. Le service de clés garde une moitié de clé, et reste éteint tant qu'aucune place n'est scellée.">
+  <img src="security/who-sees-what.fr.light.svg" width="520" alt="Ton téléphone communique avec le moteur Rust de BipAgents. Le modèle reçoit les messages et leur contexte, jamais les mots de passe ni les numéros de carte du coffre. Les sites voient tes visites et envois. Le relais reçoit les informations d’envoi et une alerte neutre. Le texte joint est chiffré. Kerfy Studio conserve des sauvegardes chiffrées et gère les serveurs, avec un accès possible aux données. Le service de clés garde une moitié de clé pour les espaces inscrits.">
 </picture>
 
 - 🏠 **Tes agents, leur mémoire et tes fichiers restent dans ton espace** : ton propre ordinateur, ou une place à toi
   sur les serveurs de Kerfy Studio dans l'UE.
-- 🤖 **Chaque message part au modèle d'IA, pour qu'il y réponde.** Il ne reçoit jamais tes mots de passe ni tes
-  numéros de carte.
+- 🤖 **Chaque message part au modèle d'IA, pour qu'il y réponde.** Le coffre ne lui transmet jamais les mots de passe
+  ni les numéros de carte.
 - 🌐 **Les sites web voient les visites de ton agent**, comme pour n'importe quel navigateur.
-- 🔔 **Les notifications passent par notre relais, scellées** : ni nous, ni Apple, ni Google n'en lisent le texte.
-- ✅ **Avant qu'un agent paie, envoie quelque chose en ton nom, supprime définitivement ou utilise un mot de passe, tu
-  reçois une carte sur ton téléphone.** Rien ne se passe tant que tu n'as pas dit oui. Un agent ne peut pas dire oui à
-  ta place.
+- 🔔 **Le relais reçoit une alerte neutre.** Si le texte du message est joint, il est chiffré pour ton téléphone.
+- ✅ **Payer ou supprimer un mail nécessite ton accord.** Certaines actions, comme créer un compte avec un mot
+  de passe du coffre, ne demandent pas de validation. Ton Hermes personnel garde ses propres règles.
 - 🔑 **Le coffre tape lui-même tes mots de passe et tes cartes**, seulement sur le site pour lequel tu les as gardés.
   L'agent ne les voit jamais.
-- 📦 **Chaque agent travaille dans sa propre boîte.** Il se sert du web librement. Les mots de passe du coffre et
+- 📦 **Chaque agent isolé exécute ses commandes dans son propre bac à sable.** Les mots de passe du coffre et
   tes cartes enregistrées n'arrivent jamais au modèle ; une vérification automatique rapide arrête en plus un site
   connu comme dangereux, et les fuites naïves de ce que le modèle connaît (une clé, un numéro de carte ou un bloc de
   données codées qu'il tape ou met dans une adresse). Ce n'est pas un mur : ce qu'envoient les programmes d'un agent
@@ -40,7 +39,7 @@ effectuées dans BipAgents. Les clés, demandes et correctifs de la passerelle H
 - 🤝 **Un agent n'écrit qu'aux agents que tu as reliés**, et on te demande au bout de 4 messages entre eux.
 - 👨‍👩‍👧 **Les personnes avec qui tu partages un agent ne peuvent pas utiliser ses outils sur tes données.**
 - 💾 **Sur l'offre, tes sauvegardes sont chiffrées avant de quitter ta place.**
-- 🧩 **Le coffre à clé en deux moitiés** (une moitié gardée ailleurs) est construit, mais pas encore activé.
+- 🧩 **La clé du coffre est partagée en deux** uniquement pour les espaces inscrits au service de clés.
 
 > [!WARNING]
 > **Ce contre quoi on ne te protège pas :** un agent trompé qui fait quelque chose qui ne demande pas de carte ; une
@@ -54,7 +53,7 @@ La suite de la page est la version précise, pour les lecteurs techniques.
 
 ## 📄 À propos de cette page
 
-Elle décrit le code de ce dépôt au 20 novembre 2026. Quand une phrase nomme un fichier, c'est ce fichier qui fait foi ;
+Les schémas décrivent le moteur Rust de la 1.3. Les références aux anciennes passerelles sont signalées. Quand une phrase nomme un fichier, c'est ce fichier qui fait foi ;
 si la page et le code ne disent pas la même chose, c'est le code qui a raison et la page qui se trompe : dis-le-nous
 ([SECURITY.md](../SECURITY.md)). Le code des apps et du guichet est privé : ce que cette page en dit ne peut pas être
 vérifié dans du code public ([ce que les apps envoient](app-data.fr.md) liste ce qui peut l'être).
@@ -85,16 +84,16 @@ vérifié dans du code public ([ce que les apps envoient](app-data.fr.md) liste 
 
 ```mermaid
 flowchart TD
-  P["📱 Ton téléphone"]:::you <--> S["🏠 Ton espace<br/>agents · bridge · coffre"]:::core
-  S -- "messages" --> M["Modèle d'IA"]:::out
-  S -- "visites" --> W["Sites web"]:::out
-  S -- "scellé" --> R["Relais de notifs"]:::out
+  P["Ton téléphone"]:::you <--> S["Ton espace<br/>moteur Rust · coffre en option"]:::core
+  S -- "messages et contexte" --> M["Modèle d'IA"]:::out
+  S -- "visites et formulaires" --> W["Sites web"]:::out
+  S -- "alerte neutre" --> R["Relais de notifs"]:::out
   S -. "sauvegardes<br/>chiffrées" .-> K["Kerfy Studio<br/>(offre)"]:::out
-  S -. "moitié de clé" .-> KS["Service de clés<br/>éteint, pas scellé"]:::off
-  classDef you fill:#A9D9B8,stroke:#5E8F6E,color:#16181D
-  classDef core fill:#B3C4F5,stroke:#6A7DB8,color:#16181D
-  classDef out fill:#F2D48E,stroke:#B39445,color:#16181D
-  classDef off fill:#C3C8D3,stroke:#7D8494,color:#16181D,stroke-dasharray:5 5
+  S -. "moitié de clé" .-> KS["Service de clés<br/>espaces inscrits seulement"]:::off
+  classDef you fill:#FFE4D9,stroke:#BC5439,color:#16181D
+  classDef core fill:#FFF9EF,stroke:#B97857,color:#16181D
+  classDef out fill:#FFF0CC,stroke:#B68B37,color:#16181D
+  classDef off fill:#E5E9EE,stroke:#778291,color:#16181D,stroke-dasharray:5 5
 ```
 
 | Qui | À qui on confie | Ne peut pas (imposé par le code) |
@@ -120,14 +119,14 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-  A["L'agent veut payer, envoyer,<br/>supprimer, un mot de passe…"]:::core --> B["⏸️ Arrêté<br/>par le bridge"]:::ask
-  B --> C["📱 Carte sur ton téléphone :<br/>l'action exacte"]:::you
-  C -- "Oui" --> D["Cette action seulement,<br/>faite par le bridge"]:::core
+  A["Le Bip veut payer ou<br/>supprimer un mail"]:::core --> B["BipAgents suspend<br/>l’action"]:::ask
+  B --> C["Carte sur ton téléphone :<br/>l'action exacte"]:::you
+  C -- "Oui" --> D["Seule cette action<br/>est autorisée"]:::core
   C -- "Non, ou pas de réponse" --> E["Rien n'est fait"]:::no
-  classDef you fill:#A9D9B8,stroke:#5E8F6E,color:#16181D
-  classDef core fill:#B3C4F5,stroke:#6A7DB8,color:#16181D
-  classDef ask fill:#F4B5A3,stroke:#B87563,color:#16181D
-  classDef no fill:#C3C8D3,stroke:#7D8494,color:#16181D
+  classDef you fill:#FFE4D9,stroke:#BC5439,color:#16181D
+  classDef core fill:#FFF9EF,stroke:#B97857,color:#16181D
+  classDef ask fill:#FFC4AE,stroke:#B95236,color:#16181D
+  classDef no fill:#E5E9EE,stroke:#778291,color:#16181D
 ```
 
 > [!NOTE]
@@ -362,13 +361,13 @@ comptent sont donc celles du code.
 
 ```mermaid
 flowchart TD
-  A["L'agent : connecte-moi<br/>sur boutique.fr"]:::core --> B["Le bridge lit la vraie<br/>adresse dans Chrome"]:::core
-  B -- "le site gardé" --> C["Le bridge tape identifiant<br/>+ mot de passe dans la page"]:::you
+  A["L'agent : connecte-moi<br/>sur boutique.fr"]:::core --> B["Le serveur lit la vraie<br/>adresse dans Chrome"]:::core
+  B -- "le site gardé" --> C["Le serveur tape identifiant<br/>+ mot de passe dans la page"]:::you
   B -- "un autre site" --> D["Refusé,<br/>rien n'est tapé"]:::no
   C --> E["L'agent reçoit « rempli »,<br/>jamais le mot de passe"]:::core
-  classDef you fill:#A9D9B8,stroke:#5E8F6E,color:#16181D
-  classDef core fill:#B3C4F5,stroke:#6A7DB8,color:#16181D
-  classDef no fill:#C3C8D3,stroke:#7D8494,color:#16181D
+  classDef you fill:#FFE4D9,stroke:#BC5439,color:#16181D
+  classDef core fill:#FFF9EF,stroke:#B97857,color:#16181D
+  classDef no fill:#E5E9EE,stroke:#778291,color:#16181D
 ```
 
 **Ce qu'il garde** (`vault.rs`) : des identifiants (identifiant, mot de passe, le site, et éventuellement la clé de
@@ -426,8 +425,8 @@ dans le même coffre, ce que tu choisis en ajoutant la clé. Sinon, tu tapes le 
 ### Le coffre à clé en deux moitiés (offre)
 
 > [!IMPORTANT]
-> **Livré, et éteint tant qu'aucune place n'est scellée.** Une place n'est scellée que quand Kerfy Studio l'active au
-> guichet et inscrit cette place ; **au 20 novembre 2026, aucune place n'est scellée**, et une place non inscrite garde
+> **Désactivé sans inscription de la place.** Une place n'est scellée que quand Kerfy Studio l'active au
+> guichet et inscrit cette place. Une place non inscrite garde
 > la disposition décrite plus haut, à l'octet près. Les installations chez soi ne sont pas concernées. Le code est dans
 > `bridge-rs/src/sealed_keys.rs`, `keys-rs/` et l'installateur.
 
@@ -437,11 +436,11 @@ flowchart LR
   K -- "2. démarrage normal ?" --> G["Le guichet demande<br/>à l'API de l'hébergeur"]:::out
   G -- "3. oui" --> K
   K -- "4. moitié B" --> S
-  S --> V["A + B = la clé,<br/>en mémoire seulement :<br/>le coffre s'ouvre"]:::core
-  classDef you fill:#A9D9B8,stroke:#5E8F6E,color:#16181D
-  classDef core fill:#B3C4F5,stroke:#6A7DB8,color:#16181D
-  classDef out fill:#F2D48E,stroke:#B39445,color:#16181D
-  classDef off fill:#C3C8D3,stroke:#7D8494,color:#16181D,stroke-dasharray:5 5
+  S --> V["Les deux moitiés débloquent<br/>la clé de l’espace en mémoire"]:::core
+  classDef you fill:#FFE4D9,stroke:#BC5439,color:#16181D
+  classDef core fill:#FFF9EF,stroke:#B97857,color:#16181D
+  classDef out fill:#FFF0CC,stroke:#B68B37,color:#16181D
+  classDef off fill:#E5E9EE,stroke:#778291,color:#16181D,stroke-dasharray:5 5
 ```
 
 Fonctionnement, une fois une place scellée :
@@ -496,14 +495,15 @@ peut les couper à distance.
 
 ```mermaid
 flowchart TD
-  A["L'agent : payer 12,50 €<br/>sur boutique.fr, carte X"]:::core --> B["Le bridge vérifie site,<br/>carte, plafond (s'il y en a un)"]:::core
-  B --> C["📱 Carte : 12,50 € · boutique.fr<br/>· carte X + code de sécurité"]:::you
-  C -- "Oui + code" --> D["Le bridge recharge la page,<br/>tape la carte, appuie sur Payer"]:::core
+  A["L'agent : payer 12,50 €<br/>sur boutique.fr, carte X"]:::core --> B["Le serveur vérifie site,<br/>carte, plafond (s'il y en a un)"]:::core
+  B --> C["Carte : 12,50 € · boutique.fr<br/>· carte X + code de sécurité"]:::you
+  C -- "Oui + code" --> D["BipAgents recharge et vérifie<br/>la page avant la saisie"]:::core
   C -- "Non, ou pas de réponse" --> E["Rien n'est payé"]:::no
-  D --> F["L'agent reçoit « fait »,<br/>jamais les numéros"]:::core
-  classDef you fill:#A9D9B8,stroke:#5E8F6E,color:#16181D
-  classDef core fill:#B3C4F5,stroke:#6A7DB8,color:#16181D
-  classDef no fill:#C3C8D3,stroke:#7D8494,color:#16181D
+  D -- "Contrôles réussis" --> F["Confirmation du paiement<br/>La banque peut demander ton accord"]:::core
+  D -- "Échec" --> G["Aucune saisie<br/>Tu reprends la main"]:::no
+  classDef you fill:#FFE4D9,stroke:#BC5439,color:#16181D
+  classDef core fill:#FFF9EF,stroke:#B97857,color:#16181D
+  classDef no fill:#E5E9EE,stroke:#778291,color:#16181D
 ```
 
 **C'est le bridge qui tape la carte, jamais le modèle** (`card_pay.rs`, `card_fill.rs`) :

@@ -11,11 +11,10 @@ te le demande, il ne le résout jamais.
 
 ## Comment ça s'assemble
 
-```
- app ──(Face ID)── bridge ──VNC, 127.0.0.1──┐
-                                            │   conteneur bipagents-browser-<agent>
- BipAgents (Rust) ──MCP par podman exec─────┼── stealth-browser-mcp ── Chrome sur son propre écran
-          └── coffre, DevTools 127.0.0.1────┘        (Xvfb, openbox, x11vnc)
+```text
+App ── écran et prise en main ── Serveur BipAgents ── VNC ──┐
+Moteur Rust ── outils du navigateur via MCP ────────────────┼── Conteneur du navigateur du Bip
+Coffre ── site autorisé uniquement ──────────── DevTools ───┘
 ```
 
 - **Un conteneur par agent** : son profil Chrome (cookies, connexions) est un dossier à lui sur l'hôte, monté dans ce
