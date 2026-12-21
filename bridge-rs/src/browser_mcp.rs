@@ -1398,6 +1398,18 @@ async fn isolated_world(cdp: &mut crate::card_fill::Cdp, session: &str, frame: &
     created.get("executionContextId").and_then(Value::as_i64)
 }
 
+fn frame_activation_script(token: &str) -> String {
+    include_str!("../assets/browser_frame_activation.js").replace("_TOKEN", &format!("_{token}"))
+}
+
+struct FrameActivation<'a> {
+    frame: &'a str,
+    world: i64,
+    token: &'a str,
+    parent_safe: String,
+    keyboard: bool,
+}
+
 struct PointerControl {
     info: Value,
     session: String,
@@ -5253,9 +5265,10 @@ impl Proxy {
                 let send = send_js(&vt);
                 let target = target_script_from("", &vt, "this");
                 let guard = include_str!("../assets/browser_key.js");
+                let activation = frame_activation_script(&token);
                 let arm = format!(
                     "function() {{ {LABEL_JS}{send}{CLICK_GUARD_JS} const readScreen = {SCREEN_JS}; \
-                     const readTarget = () => JSON.parse({target}); \
+                     const frameActivation = {activation}; const readTarget = () => JSON.parse({target}); \
                      return ({guard})(this, {key}, {typed}, '{token}'); }}"
                 );
                 let params = json!({"objectId":obj, "functionDeclaration":arm, "returnByValue":true});
@@ -5300,7 +5313,18 @@ impl Proxy {
                 if cdp.evaluate(&frame, world, "globalThis.__bipKey?.ready()").await.ok() != Some(Value::Bool(true)) {
                     return Err(KEY_CHANGED.into());
                 }
-                cdp.call("Input.dispatchKeyEvent", down, Some(session)).await.map_err(|_| KEY_CHANGED.to_string())?;
+                let guarded = embedded && info["parentGuard"] == true;
+                let key_guard = || {
+                    let edit = info["frameEdit"] == true;
+                    let parent_safe = format!("(() => {{ const now = {parent}; return now.checkout === false && \
+                        now.contactStep === false && (!{edit} || now.cart === false); }})()");
+                    FrameActivation { frame: &frame, world, token: &token, parent_safe, keyboard: true }
+                };
+                if guarded && enter {
+                    Box::pin(Self::dispatch_frame_activation(cdp, session, ctx, key_guard(), down)).await?;
+                } else {
+                    cdp.call("Input.dispatchKeyEvent", down, Some(session)).await.map_err(|_| KEY_CHANGED.to_string())?;
+                }
                 if !typed {
                     human_pause(25, 55).await;
                 }
@@ -5316,7 +5340,11 @@ impl Proxy {
                             return Err(KEY_CHANGED.into());
                         }
                     }
-                    cdp.call("Input.dispatchKeyEvent", up, Some(session)).await.map_err(|_| KEY_CHANGED.to_string())?;
+                    if guarded && !enter {
+                        Box::pin(Self::dispatch_frame_activation(cdp, session, ctx, key_guard(), up)).await?;
+                    } else {
+                        cdp.call("Input.dispatchKeyEvent", up, Some(session)).await.map_err(|_| KEY_CHANGED.to_string())?;
+                    }
                 }
                 // A successfully activated Enter can already have navigated.
                 // Never send its release into a new document or replay the key.
@@ -5628,6 +5656,96 @@ impl Proxy {
         }
     }
 
+    /// Recheck the parent inside trusted click or submit capture. In A>B>A,
+    /// two different CDP sessions can share the same paused V8 isolate.
+    /// Holding that isolate would also prevent the child from resuming.
+    async fn dispatch_frame_activation(
+        cdp: &mut crate::card_fill::Cdp,
+        session: &str,
+        ctx: i64,
+        guard: FrameActivation<'_>,
+        input: Value,
+    ) -> Result<(), String> {
+        let FrameActivation { frame, world, token, parent_safe, keyboard } = guard;
+        let (method, listener, changed) = if keyboard {
+            ("Input.dispatchKeyEvent", "__bipKey", KEY_CHANGED)
+        } else {
+            ("Input.dispatchMouseEvent", "__bipClick", CLICK_CHANGED)
+        };
+        let remote = if frame == session {
+            false
+        } else {
+            let outer = cdp.call("Runtime.getIsolateId", json!({}), Some(session)).await.ok();
+            let inner = cdp.call("Runtime.getIsolateId", json!({}), Some(frame)).await.ok();
+            let isolate = |v: Value| v["id"].as_str().map(str::to_owned);
+            let outer = outer.and_then(isolate);
+            outer.is_none() || outer != inner.and_then(isolate)
+        };
+        // A navigation can destroy the target without an input response.
+        // Key dispatch already enables these events on the outer session.
+        if !keyboard {
+            let _ = cdp.call("Page.enable", json!({}), Some(session)).await;
+        }
+        if cdp.call("Debugger.enable", json!({}), Some(frame)).await.is_err() {
+            if !keyboard {
+                let cancel = json!({"type":"mouseReleased","x":-1,"y":-1,"button":"left","clickCount":0});
+                let _ = cdp.call(method, cancel, Some(session)).await;
+            }
+            return Err(changed.into());
+        }
+        // A timer can pause the page *before* Chrome accepts input. Chrome
+        // drops input sent to a paused page. Ignore statements in page URLs
+        // and clear any pause that raced setup. Our isolated script has no URL.
+        let patterns = json!({"patterns":["^[a-zA-Z]+:"]});
+        let _ = cdp.call("Debugger.setBlackboxPatterns", patterns, Some(frame)).await;
+        let _ = cdp.call("Debugger.resume", json!({}), Some(frame)).await;
+        let result = async {
+            if !cdp.dispatch_to_guard(session, frame, method, input, token).await.map_err(|_| changed.to_string())? {
+                // A key handler can prevent native activation. Its own
+                // guard still checks key delivery. A mouse needs a click.
+                return if keyboard { Ok(()) } else { Err(changed.to_string()) };
+            }
+            let until = if remote {
+                let binding = json!({"name":"__bipParentReady", "executionContextId":ctx});
+                cdp.call("Runtime.addBinding", binding, Some(session)).await.map_err(|_| changed.to_string())?;
+                let script = format!(r#"(() => {{
+                    if (!({parent_safe})) return;
+                    // The child consumes its decision within 350 ms, even
+                    // under CPU contention. The parent stays in this task
+                    // for another 150 ms if the bridge stalls or disconnects.
+                    const start = performance.now();
+                    __bipParentReady('{token}' + (performance.timeOrigin + start + 350));
+                    while (performance.now() - start < 500) {{}}
+                }})()"#);
+                cdp.parent_click_deadline(session, ctx, script, token).await.ok().flatten()
+                    .ok_or_else(|| changed.to_string())?
+            } else {
+                if cdp.evaluate(session, ctx, &parent_safe).await.ok() != Some(Value::Bool(true)) {
+                    return Err(changed.into());
+                }
+                f64::MAX
+            };
+            let approve = format!("globalThis.{listener}?.approve('{token}', {until})");
+            if cdp.evaluate(frame, world, &approve).await.ok() != Some(Value::Bool(true)) {
+                return Err(changed.into());
+            }
+            Ok(())
+        }.await;
+        // Disabling resumes the original dispatch even on a failed check.
+        let resumed = cdp.call("Debugger.disable", json!({}), Some(frame)).await;
+        if remote {
+            // Debugger.disable can return before the site's listener runs.
+            // A round trip in the child waits for the entire input task.
+            if resumed.is_ok() && result.is_ok() {
+                let _ = cdp.evaluate(frame, world, "true").await;
+            }
+            cdp.finish_parent_click(session).await;
+            let _ = cdp.call("Runtime.removeBinding", json!({"name":"__bipParentReady"}), Some(session)).await;
+        }
+        resumed.map_err(|_| changed.to_string())?;
+        result
+    }
+
     /// Never retry an interrupted dispatch: a press handler may already have run.
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_verified_click(
@@ -5655,8 +5773,9 @@ impl Proxy {
         let result = async {
             let binding = json!({"name":"__bipClickReceipt", "executionContextName":"bipagents-guard"});
             cdp.call("Runtime.addBinding", binding, Some(frame)).await.map_err(|_| CLICK_CHANGED.to_string())?;
+            let activation = frame_activation_script(&token);
             let arm = format!(
-                "(() => {{ {LABEL_JS}{send}{CLICK_GUARD_JS} const readScreen = {SCREEN_JS}; \
+                "(() => {{ {LABEL_JS}{send}{CLICK_GUARD_JS} const frameActivation = {activation}; const readScreen = {SCREEN_JS}; \
                  return ({ARM})({{point:{point}, indexed:{indexed}, main:{main}, parentCheckout:{parent_checkout}, receipt:'{token}'}}); }})()"
             );
             let armed = cdp.evaluate(frame, control.ctx, &arm).await.map_err(|_| CLICK_CHANGED.to_string())?;
@@ -5696,15 +5815,21 @@ impl Proxy {
             // was rejected, release outside the viewport with no click count.
             let mut ready = pressed && !self.host_held() && !self.in_flight_cancelled() &&
                 cdp.evaluate(frame, control.ctx, "globalThis.__bipClick?.ready()").await.ok() == Some(Value::Bool(true));
-            if let Some(check) = parent_check {
-                ready = ready && cdp.evaluate(session, ctx, &check).await.ok().as_ref() == Some(state);
+            if let Some(check) = &parent_check {
+                ready = ready && cdp.evaluate(session, ctx, check).await.ok().as_ref() == Some(state);
             }
             let (rx, ry, count) = if ready { (x, y, 1) } else { (-1.0, -1.0, 0) };
-            cdp.call("Input.dispatchMouseEvent",
-                json!({"type":"mouseReleased","x":rx,"y":ry,"button":"left","clickCount":count}), Some(session))
-                .await.map_err(|_| CLICK_CHANGED.to_string())?;
-            if !ready {
-                return Err(CLICK_CHANGED.into());
+            let release = json!({"type":"mouseReleased","x":rx,"y":ry,"button":"left","clickCount":count});
+            if let Some(check) = parent_check.filter(|_| ready && armed["parentGuard"] == true) {
+                let parent_safe = format!("(() => {{ const now = {check}, expected = {state}; \
+                    return !!now && Object.keys(expected).every(k => JSON.stringify(now[k]) === JSON.stringify(expected[k])); }})()");
+                let guard = FrameActivation { frame, world: control.ctx, token: &token, parent_safe, keyboard: false };
+                Box::pin(Self::dispatch_frame_activation(cdp, session, ctx, guard, release)).await?;
+            } else {
+                cdp.call("Input.dispatchMouseEvent", release, Some(session)).await.map_err(|_| CLICK_CHANGED.to_string())?;
+                if !ready {
+                    return Err(CLICK_CHANGED.into());
+                }
             }
             // Chrome can acknowledge the mouse command ahead of bindingCalled.
             // One read in the original context also drains a late receipt when

@@ -20,6 +20,12 @@
   if (typed && el !== globalThis.__bipTyped?.deref()) target.moved = true;
   if (target.moved || target.orderChange || target.payment || (enter && target.enterPayment)) return target;
 
+  // Enter can activate an implicit submitter. Space in an editor is
+  // text, and a key handler may suppress native activation altogether.
+  if (window !== top && !textSpace && (initial.frameEdit || finalPayment(button, true) || (enter && form && !button))) {
+    target.parentGuard = true;
+  }
+  const activation = frameActivation(receipt);
   const stamp = () => JSON.stringify([clickStamp(el), submitter && clickStamp(submitter),
     form?.action, form?.method, button?.formAction, button?.formMethod]);
   const checkbox = el.matches('input[type=checkbox]');
@@ -85,6 +91,9 @@
         }
       }
       if (type === 'click' || type === 'submit') {
+        // A single activation can be observed at the window, shadow
+        // root and form. Only the first delivery starts the handoff.
+        if (!activated && target.parentGuard && !activation.check()) return;
         activated = true;
         globalThis.__bipClickReceipt(receipt);
       }
@@ -103,7 +112,7 @@
     if (root !== doc) root.addEventListener(type, guard, options);
   }
   globalThis.__bipKey = {
-    button, dispose,
+    button, dispose, approve:activation.approve,
     ready:() => !blocked && valid(),
     release:() => down && !blocked && valid(),
     result:() => !blocked && down && (up || activated),
