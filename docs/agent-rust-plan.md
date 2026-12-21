@@ -1,12 +1,14 @@
 # Plan — Un seul programme Rust (pont + moteur d'agents) à la place de `bipbridge` + Hermes
 
+> Plan historique de décembre. Le moteur Rust est livré en 1.3. Pour une installation actuelle, consulte le [guide](self-hosting.fr.md).
+
 *10 décembre 2026 — base `origin/int-1.2.2b` (`bfaeea307`), Hermes épinglé `v0.23.6` (`a6d60eda2a`) + 27 patchs actifs dans `hermes/patches/`. Licence Hermes Agent : **MIT** (`Copyright (c) 2025 Nous Research`).*
 
 ---
 
 ## Résumé court pour Alex
 
-Aujourd'hui, une place BipAgents fait tourner **deux programmes** : le pont Rust (`bipbridge`, seulement **~20 Mo de RAM anonyme**) et le gateway Python d'Hermes (**372 à 522 Mo** au repos, +25 Mo par agent après son premier tour jamais rendus, +43 Mo pour 17 sous-processus `bip-browser-mcp`, +14 à 27 % de CPU au repos pour 87 connexions MCP en boucle locale). C'est Hermes qui remplit la place, déclenche le swap et bloque la porte.
+En 1.2, une place BipAgents faisait tourner **deux programmes** : le pont Rust (`bipbridge`, seulement **~20 Mo de RAM anonyme**) et le gateway Python d'Hermes (**372 à 522 Mo** au repos, +25 Mo par agent après son premier tour jamais rendus, +43 Mo pour 17 sous-processus `bip-browser-mcp`, +14 à 27 % de CPU au repos pour 87 connexions MCP en boucle locale). C'est Hermes qui remplit la place, déclenche le swap et bloque la porte.
 
 **Bonne nouvelle tirée du code :**
 1. **Zéro changement côté apps (iPhone, Android, Mac)** : `bridge-rs/src/app.rs` n'expose aucune route brute vers Hermes. Toutes les apps parlent déjà exclusivement à `/v1/...` du pont.
@@ -139,7 +141,7 @@ Règle (`no-compat-window.md`) : pas de double moteur maintenu sur la durée apr
 | **5. Exécution `terminal` / `execute_code` (Podman rootless, OOM, timeouts)** | Moyenne | Conserver exactement les images `ghcr.io/bipagents/bipagents-sandbox` et les arguments Podman actuels (`sandbox.rs`), implémenter la lecture `memory.events` + `/run/bipagents/stopped/<uid>.json` [0031] et la sonde kernel 5 s. |
 | **6. Qualité `web_search` / `web_extract` sans Python** | Moyenne | Mesurer la qualité des résultats en Rust sur des requêtes FR/EN réelles (avec support clé API optionnelle + fallback gratuit) avant de couper Hermes. |
 | **7. Faux positif / dérive de la batterie de tests** (`tests_blackbox`, `release-battery.sh`, `seat-agent.py`) | Moyenne | Garder l'interface trait `AgentEngine` derrière un interrupteur caché (`-rustAgent` / `[agent] engine = "rust"`) pendant l'étape 2 pour comparer A/B à iso-environnement ; ne supprimer Hermes et les fakes qu'à l'étape 3 une fois la batterie 100 % verte (zéro test `instable` non expliqué). |
-| **8. Licence & attribution Hermes** | Faible | Hermes Agent v0.23.6 est **MIT** (`Copyright (c) 2025 Nous Research`). Conserver la notice MIT dans `LICENSE` / Crédits tant que des formats/prompts dérivés existent ; Alex adapte la mention marketing « built on Hermes Agent » quand il le souhaite. |
+| **8. Licence & attribution Hermes** | Faible | Hermes Agent v0.23.6 est **MIT** (`Copyright (c) 2025 Nous Research`). Conserver la notice MIT dans `LICENSE` / Crédits tant que des formats/prompts dérivés existent ; la 1.3 précise la compatibilité des profils et remercie Nous Research. |
 
 ---
 

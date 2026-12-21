@@ -1,7 +1,8 @@
-# Hermes patches used by BipAgents
+# Hermes patches for older BipAgents installations
 
-Patches for [Hermes Agent](https://github.com/NousResearch/hermes-agent) that the BipAgents app relies on,
-until equivalent changes land upstream.
+Patches for [Hermes Agent](https://github.com/NousResearch/hermes-agent) by Nous Research, for installations where Hermes still runs the agents.
+BipAgents 1.3 runs its own [Rust engine](../../bridge-rs/src/agent_runtime/). A fresh install neither installs
+Hermes nor applies this series to an existing personal Hermes. Archive imports and older installations can still apply patches. The notes below describe the Hermes runtime.
 
 - **Hermes base:** the stable release **v0.23.6** (`a6d60eda2a`, 2026-12-02), in `BASE`; the installer pins it
   (`HERMES_COMMIT`, installer/bipinstall/hermes.py). Every patch applies cleanly there, in order.

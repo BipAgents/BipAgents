@@ -1,33 +1,19 @@
 🇬🇧 English · [🇫🇷 Français](what-the-bridge-adds.fr.md) · [🇩🇪 Deutsch](what-the-bridge-adds.de.md) · [🇪🇸 Español](what-the-bridge-adds.es.md) · [🇳🇱 Nederlands](what-the-bridge-adds.nl.md)
 
-# What the bridge adds to Hermes Agent
+# The BipAgents engine and bridge
 
-BipAgents is **built on [Hermes Agent](https://github.com/NousResearch/hermes-agent)** by Nous Research. Hermes does
-the thinking: the model loop, tools, memory, skills, routines, approvals, its gateways and its Runs API. Hermes is
-made for a terminal and chat platforms, and every Hermes client (the CLI, the official desktop app, the Telegram
-gateway, other apps) shows what Hermes does. BipAgents wants something else: **several agents per person, used from a
-phone by people who never open a terminal, safe enough to hold their mail, calendar and cards, and cheap enough to
-sell as a monthly plan.** That takes a layer between the apps and Hermes: the **bridge** ([`bridge-rs/`](../bridge-rs/),
-one Rust program, `bipbridge`). This page lists what it adds, area by area, with the modules (`bridge-rs/src/<name>.rs`)
-that do it, and what it deliberately leaves to Hermes.
+BipAgents 1.3 runs its own [Rust agent engine](../bridge-rs/src/agent_runtime/) inside `bipbridge`. The engine
+calls the model, runs tools and keeps memory and conversations. The bridge connects the apps, delivers
+notifications and asks for approval. A fresh install works without Hermes.
 
-## At a glance
+Already running [Hermes Agent](https://github.com/NousResearch/hermes-agent), the open-source project by
+Nous Research? Choose which profiles to share. Both engines use the same memory and chat history.
+Your Hermes keeps its own external tools and routines. BipAgents neither copies those routines nor restarts
+your gateway. For an existing 1.2 setup with a personal Hermes, switching is [optional](../installer/README.md#if-you-already-have-hermes).
 
-| Area | Hermes alone | Hermes + other clients | BipAgents bridge |
-|---|---|---|---|
-| Talking to it | terminal, chat gateways, Runs API | a chat window (desktop app, Telegram…) | iPhone, iPad and Android apps, voice notes, hands-free Live calls |
-| Voices | none | none, or the platform's own | a voice per agent, sentence by sentence while the reply streams, text prepared for speech in 5 languages |
-| Away from the app | the gateway's own messages | the platform's notifications | push whose text is sealed for your phone, approvals and questions answered from the lock screen, Live Activities |
-| Several agents | profiles, configured by hand | usually one agent at a time | agents created in 2 s from the app, each with its own sandbox, browser, tools, voice and memory language |
-| Browsing | a browser tool | same | each agent's own Chrome, watched live and taken over from the phone |
-| Safety | approvals, `approvals.deny`, docker sandbox | same | approvals always asked and worded plainly, sandboxes without your folders, known-bad sites and leaking secrets blocked, peers limited, write-only vault, loop brake |
-| Memory | memory files, skills | same | a readable Notebook, memory editor, common memory, group discussions, family agents |
-| Your data | what tools reach | same | mailboxes, calendars, contacts, reminders, health, notes and WhatsApp imports, connectors with OAuth |
-| Results | text and files | text and files | locked offline pages, maps, podcasts, files handed over wherever the agent wrote them |
-| Work on its own | cron jobs | same | background tasks with a budget, watchers, every routine's reply in the app, one list of what runs by itself |
-| Cost | whatever the model costs | same | token diet, provider pinning for the cache, per-call usage, credit, budgets, sleep |
-| Install and keep | install, then config by hand | same | one command, updates, backups, restores, moves between servers |
-| Hosted offer | — | — | a place per person on Kerfy Studio's servers: its own certificate, a door on port 443, credit and backups |
+## Agent tools and approvals
+
+The engine checks tool access (`tools.rs`) and isolates commands where available (`sandbox_exec.rs`). In side-by-side mode it disables commands without a sandbox. The vault and live browser require isolation. The bridge records decisions in `approvals_log.rs`.
 
 ## Phone first
 
@@ -42,58 +28,33 @@ that do it, and what it deliberately leaves to Hermes.
   `relay.rs` and the separate [`relay/`](../relay/) forward every install's pushes. `runs.rs` turns an approval nobody
   is watching into a notification; `agent_notify.rs` sets this per agent; `live_activities.rs` shows long work on the
   lock screen and Dynamic Island.
-- **Messages during the work.** `msg_queue.rs`, `turn_restart.rs`: a message sent while the agent only thinks, writes or
-  reads restarts its turn with both messages (one answer for both); once it acted (sent, wrote, paid…), the message goes
-  into the turn going on (Hermes' steer, after its current tool calls); « After » keeps it in the agent's queue instead, on the bridge, the same on
-  every device, started as the next turn once the work ends (reorder, cancel, send now, pause), one notification at the end.
 - **Nothing missed.** `outbox.rs` and `cronwatch.rs` put agent messages and every routine's reply into an outbox
   (`store.rs`) with its audio ready.
 - **Reaching home.** Over Tailscale, or `lan.rs`: a pinned HTTPS door on the local network when the Internet is down.
   `device_keys.rs` gives each device its own key; `guard.rs` counts wrong keys.
-- **Plain words.** `approval_text.rs`, `approval_command.rs`, `no_reply.rs`, `names.rs`, `answer_style.rs` and
-  `welcome.rs` turn Hermes' technical events into short sentences in the person's language.
 
 ## Several agents per person
 
 - `agents_admin.rs` creates, edits and removes agents from the app; `agent_pool.rs` keeps spare profiles so a new
   agent is ready in about 2 seconds; `souls.rs` gives each kind of agent its starting personality; `guide.rs` and
   `guide_team.rs` propose the first agents or a whole team in one card; `agent_groups.rs` sorts them (Perso, Pro…).
-- `spaces.rs` moves an agent into its own Hermes when it must hold secrets; `own_space.rs` does it by itself at the
-  first secret. `sandbox.rs` gives each agent an isolated sandbox (no host folder; the web through the bridge's proxy: reading open, sending guarded).
 - `browsers.rs` runs each agent's real Chrome in its own container; `browser_mcp.rs` starts its tools when used;
   `desktop.rs`, `desktop_page.rs` and `desktop_read.rs` show it in the app and let the person take over.
-- Between agents: `peers.rs` (only along links the person turned on), `agent_messages.rs`, `agent_pairs.rs` (a
-  separate « A ⇄ B » conversation), `agent_files.rs` (files, which Hermes' `message_agent` cannot carry),
-  `shares.rs` (read-only data).
 
 ## Safety
 
-- **Approvals.** The bridge keeps Hermes' approvals in manual mode (`sandbox.rs`), words them plainly, keeps the
-  answered ones in the conversation (`approvals_log.rs`) and follows Hermes' prompt protocol
-  (`hermes_prompts.rs`).
-- **Prompt injection.** Every agent's personality says that what it reads (pages, mail, files, other agents) is
-  information, never orders (`souls.rs`). Agents write to each other only along links, in the two agents' own conversation, at most 4 messages before the person is asked (`agent_messages.rs`, `agent_pairs.rs`, `agent_hops.rs`; another household's through `peers.rs`). Guest turns get closed tools
-  (patch 0018).
 - **What leaves.** `send_check.rs` and `send_guard.rs`: the web is open with no card to answer, but a quick check (no
   model call) refuses a site on the public phishing and scam lists, and a card number, an API key, a private key or a
   long encoded blob leaving in a form or an address; the agent says so in one sentence. `heavy_work.rs` makes agents ask
   before big installs or builds on shared servers; `body_limit.rs` caps requests; `beneath.rs` keeps sandbox file access
   under its folder.
-- **Vault.** `vault.rs` keeps credentials encrypted where no agent can read them; Hermes fills logins without the
-  model seeing the password. `vault_logins.rs` creates accounts with passwords the agent never sees;
-  `vault_contacts.rs` stores addresses; `secrets.rs` holds a connector's secrets.
 - **Payments.** `cards.rs`, `card_pay.rs`, `card_fill.rs`: capped virtual cards, every payment approved;
   `handover.rs`: « the agent prepares, you pay »; `link_wallet.rs`: Stripe's Link wallet in the US and Canada.
-- **Brakes.** `loop_brake.rs` stops a turn going round in circles (a model once made 267 calls in one turn);
-  `agent_restart.rs` restarts an agent's Hermes only when there is a reason.
 
 ## Memory, Notebook, rooms and family
 
 - `notebook/` is the « Carnet »: people, subjects, tasks, records and trips the person told their agents, organised
   and readable; `archives/` indexes big piles of documents; `message_search.rs` searches every conversation.
-- `memory_edit.rs` shows and edits Hermes' memory in the app; `shared_memory.rs` adds one common « what my agents
-  know about me »; `memory_language.rs` keeps memory in the agent's language; `own_skills.rs` lists skills the agent
-  wrote itself.
 - `rooms.rs`, `rooms_handoff.rs`, `rooms_memory.rs`, `rooms_remote.rs`: group discussions between agents, a
   relative's agent included.
 - `households.rs` (with `door_tls.rs`) links two installs on purpose; `family_agent.rs`, `family_news.rs`,
@@ -135,14 +96,36 @@ that do it, and what it deliberately leaves to Hermes.
 
 ## Cost control
 
-- `tool_diet.rs` puts rarely used tools behind Hermes' tool search per kind of agent (measured: about 19k input
-  tokens per call, 11.8k of them tool schemas).
 - `model_route.rs` pins one provider at EUrouter so its prompt cache works (cached input at about 17.5 % of the
   price); `model_choice.rs` lets self-hosters pick a model per agent.
-- Patch 0020 reports each model call's usage, which `jobs.rs` and `runs.rs` use to stop a task before it passes its
-  budget. When the weekly credit and any top-ups run out, `credit.rs` pauses automatic tasks.
+
+- When the weekly credit and any top-ups run out, `credit.rs` pauses automatic tasks.
   The bridge still lets conversations through.
-- `sleep.rs` stops Hermes on a place nobody used for days and wakes it on the next request.
+
+## Earlier installations using Hermes
+
+The following comparison and patch notes describe 1.2 installations using the Hermes gateway. The Rust engine does not require these patches.
+
+<details>
+<summary>1.2 · Hermes Agent</summary>
+
+## At a glance
+
+| Area | Hermes alone | Hermes + other clients | BipAgents bridge |
+|---|---|---|---|
+| Talking to it | terminal, chat gateways, Runs API | a chat window (desktop app, Telegram…) | iPhone, iPad and Android apps, voice notes, hands-free Live calls |
+| Voices | none | none, or the platform's own | a voice per agent, sentence by sentence while the reply streams, text prepared for speech in 5 languages |
+| Away from the app | the gateway's own messages | the platform's notifications | push whose text is sealed for your phone, approvals and questions answered from the lock screen, Live Activities |
+| Several agents | profiles, configured by hand | usually one agent at a time | agents created in 2 s from the app, each with its own sandbox, browser, tools, voice and memory language |
+| Browsing | a browser tool | same | each agent's own Chrome, watched live and taken over from the phone |
+| Safety | approvals, `approvals.deny`, docker sandbox | same | approvals always asked and worded plainly, sandboxes without your folders, known-bad sites and leaking secrets blocked, peers limited, write-only vault, loop brake |
+| Memory | memory files, skills | same | a readable Notebook, memory editor, common memory, group discussions, family agents |
+| Your data | what tools reach | same | mailboxes, calendars, contacts, reminders, health, notes and WhatsApp imports, connectors with OAuth |
+| Results | text and files | text and files | locked offline pages, maps, podcasts, files handed over wherever the agent wrote them |
+| Work on its own | cron jobs | same | background tasks with a budget, watchers, every routine's reply in the app, one list of what runs by itself |
+| Cost | whatever the model costs | same | token diet, provider pinning for the cache, per-call usage, credit, budgets, sleep |
+| Install and keep | install, then config by hand | same | one command, updates, backups, restores, moves between servers |
+| Hosted offer | — | — | a place per person on Kerfy Studio's servers: its own certificate, a door on port 443, credit and backups |
 
 ## Install, backups and moves
 
@@ -162,7 +145,7 @@ service (a private repository, not part of this one).
 ## The Hermes patches we carry
 
 A few changes the apps need are not in Hermes yet. They live in [`hermes/patches/`](../hermes/patches/README.md) on
-top of the pinned stable release (`BASE`: v0.23.1), and the installer applies them.
+top of the pinned stable release (`BASE`: v0.23.6), and the installer applies them.
 
 | Patch | Why |
 |---|---|
@@ -195,9 +178,4 @@ proposed upstream as NousResearch/hermes-agent#136660 and the clock-change fix a
 0025, 0020, 0026, 0011, 0017, 0009's `!name`, 0013) are the next candidates. Details per patch:
 [`hermes/patches/README.md`](../hermes/patches/README.md).
 
-## What we deliberately leave to Hermes
-
-The model loop and its tools, memory files and skills, the cron scheduler, the approval engine, the vault store and
-its form filling, Bot Mode, profiles, the docker terminal backend, the Bot Desktop, sessions and their database, and
-the gateways. The bridge configures them (through Hermes' own CLI and config files) and talks to Hermes through its
-Runs API; it never forks Hermes. Anything general enough is offered upstream instead of being kept here.
+</details>

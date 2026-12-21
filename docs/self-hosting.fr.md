@@ -2,19 +2,44 @@
 
 # Héberger BipAgents chez soi : Mac mini, VPS ou serveur Linux
 
-BipAgents n'a besoin d'**aucun GPU** : les voix des Bips tournent sur CPU (Kyutai Pocket TTS). Une machine qui fait
-déjà tourner [Hermes Agent](https://github.com/NousResearch/hermes-agent) suffit, qu'il s'agisse d'un Mac mini, d'un VPS
-ou d'un serveur Linux à la maison. L'installateur fait tout cela en une commande ([README](../README.fr.md)) ; ce
-guide sert à le faire à la main, ou à comprendre ce qu'il a mis en place.
+## Installer la 1.3
 
-```
-téléphone (BipAgents) ──Tailscale──▶ ta machine
-                                      ├─ Hermes Agent, api_server   :8642 (un port par agent : 8644, …)
-                                      ├─ bridge (bridge-rs/)        :8643  voix, fichiers, push, Boîte
-                                      └─ Pocket TTS (pocket/)       :8098  voix des Bips (local, appelé par le bridge)
+Choisis un Mac, une machine Linux ou un PC Windows 11 avec WSL2. Laisse la machine allumée et connectée.
+Installe [Tailscale](https://tailscale.com/download) dessus et sur ton téléphone. Sur Mac ou Linux, lance cette commande.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/BipAgents/BipAgents/stable/install.sh | bash
 ```
 
-Rien n'est exposé sur Internet : tout passe par ton tailnet, en HTTPS avec un vrai certificat (`tailscale serve`).
+Sur Windows, utilise [l’installateur PowerShell](../installer/README.fr.md). Choisis un modèle sur ton réseau ou
+donne la clé de ton fournisseur, puis scanne le QR code dans l’app. L’installateur prépare
+`~/.config/bipagents/bridge.toml`. Le programme Rust `bipbridge` fait tourner les agents et les relie à l’app.
+Pocket fournit les voix. Aucune passerelle Hermes ni port d’API par agent à configurer.
+
+## Partager des profils avec Hermes
+
+Lance la même commande dans le compte où tourne Hermes. Choisis les profils à afficher, dont le principal si tu veux.
+Les deux moteurs partagent leur mémoire et leurs conversations. Les outils externes et les routines d’Hermes restent
+dans Hermes. Les profils créés plus tard dans Hermes ne s’ajoutent pas tout seuls. Tu gardes tes réglages et tes clés.
+
+Si tu avais relié la 1.2 à ton Hermes, fais la mise à jour. Pour voir ce que changerait la bascule facultative, lance
+`bipagents switch-rust --keep-hermes --dry-run`. Retire `--dry-run` pour basculer. BipAgents rétablit les anciens
+réglages sur disque. Ta passerelle les relira à son prochain démarrage.
+
+## Outils et mises à jour
+
+Sous Linux, Podman peut récupérer l’image par défaut du bac à sable. Avec Docker ou une image personnalisée,
+tu fournis l’image. Sur Mac, les profils locaux utilisent le bac à sable du système. À côté d’Hermes, un agent sans
+bac à sable peut travailler sur ses fichiers mais ne peut pas exécuter de commande ni de code. Le coffre et le navigateur
+en direct exigent l’isolation. Consulte [l’installateur](../installer/README.fr.md) pour les prérequis, la commande
+`bipagents update`, les sauvegardes et les déménagements.
+
+## Anciennes installations avec passerelle Hermes
+
+Les étapes et chemins ci-dessous concernent uniquement ces installations. Ignore-les en 1.3, même à côté de ton Hermes.
+
+<details>
+<summary>BipAgents 1.2 · installation manuelle</summary>
 
 ## Quelle machine ?
 
@@ -340,3 +365,5 @@ reading = true
 
 Ses voix apparaissent dans l'app sous « Voix 1, Voix 2… » (agent › Voix). S'il ne répond pas, les Bips prennent le
 relais. Rien d'autre n'en dépend : les Bips, les quatre langues, la Boîte et les notifications marchent sans.
+
+</details>

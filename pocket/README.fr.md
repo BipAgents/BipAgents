@@ -13,7 +13,7 @@ voix `pocket:…` ; l'app ne lui parle jamais directement.
 | VPS x86, 2 à 4 vCPU dédiés (estimé) | quelques centaines de ms | > temps réel | moins avec `--quantize` |
 
 Une génération à la fois (Pocket n'est pas prévu pour le parallèle et occupe le CPU) : le bridge met de toute
-façon ses demandes en file. Prévoir 2 cœurs libres pour lui à côté de Hermes.
+façon ses demandes en file. Prévoir 2 cœurs libres pour lui en plus du moteur Rust.
 
 ## Installation
 
@@ -37,7 +37,7 @@ cinq langues coûtent à peu près une quand une seule est parlée.
 
 Options : `--languages fr,en` (les langues servies), `--port 8098`, `--host 127.0.0.1` (laisser en
 local : seul le bridge l'appelle), `--quantize` (poids int8 : moins de mémoire, ≈ 25 % plus rapide sur x86),
-`--threads 2` (cœurs utilisés : laisse de la place à Hermes ; même vitesse mesurée sur Apple M4).
+`--threads 2` (cœurs utilisés : laisse de la place au moteur Rust ; même vitesse mesurée sur Apple M4).
 
 Mesurer : `python3 bench.py` (premier son et vitesse, sans dépendance). Sur un VPS Linux x86, installer PyTorch
 **CPU** avant le reste (`pip install torch --index-url https://download.pytorch.org/whl/cpu`), sinon pip tire les

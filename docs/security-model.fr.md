@@ -6,25 +6,32 @@ BipAgents donne à tes agents d'IA un terminal, un vrai navigateur, une boîte m
 cartes de paiement. Cette page dit qui peut faire quoi, ce que le code impose, ce qui repose seulement sur le modèle
 d'IA qui suit ses consignes, et contre quoi BipAgents ne te protège pas.
 
+## Qui applique les règles ?
+
+En 1.3, [le moteur Rust de BipAgents](../bridge-rs/src/agent_runtime/) tourne dans le bridge.
+Une installation neuve n’installe pas Hermes. Ton Hermes personnel garde ses outils, ses autorisations et ses routines.
+Les deux moteurs peuvent lire et modifier la mémoire et les conversations des profils choisis. BipAgents traite les
+souvenirs ajoutés ou modifiés par Hermes comme des informations externes. Ses validations s’appliquent aux actions
+effectuées dans BipAgents. Les clés, demandes et correctifs de la passerelle Hermes concernent les anciennes installations.
+
 ## 🧭 En bref
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="security/who-sees-what.fr.dark.svg">
-  <img src="security/who-sees-what.fr.light.svg" width="520" alt="Qui voit quoi : ton téléphone parle à ton espace (les agents, le bridge avec le coffre et les cartes, le bac à sable et le navigateur). Le modèle d'IA voit les messages auxquels il répond, jamais tes mots de passe ni tes cartes. Les sites web voient les visites de ton agent. Le relais de notifications ne voit qu'une ligne neutre. Kerfy Studio, sur l'offre, voit ton compte et des sauvegardes qu'il ne lit pas, et gère les serveurs. Le service de clés garde une part de clé pour chaque place protégée.">
+  <img src="security/who-sees-what.fr.light.svg" width="520" alt="Ton téléphone communique avec le moteur Rust de BipAgents. Le modèle reçoit les messages et leur contexte, jamais les mots de passe ni les numéros de carte du coffre. Les sites voient tes visites et envois. Le relais reçoit les informations d’envoi et une alerte neutre. Le texte joint est chiffré. Kerfy Studio conserve des sauvegardes chiffrées et gère les serveurs, avec un accès possible aux données. Le service de clés garde une part de clé par inscription pour le coffre et le disque.">
 </picture>
 
 - 🏠 **Tes agents, leur mémoire et tes fichiers restent dans ton espace** : ton propre ordinateur, ou une place à toi
   sur les serveurs de Kerfy Studio dans l'UE.
-- 🤖 **Chaque message part au modèle d'IA, pour qu'il y réponde.** Il ne reçoit jamais tes mots de passe ni tes
-  numéros de carte.
+- 🤖 **Chaque message part au modèle d'IA, pour qu'il y réponde.** Le coffre ne lui transmet jamais les mots de passe
+  ni les numéros de carte.
 - 🌐 **Les sites web voient les visites de ton agent**, comme pour n'importe quel navigateur.
-- 🔔 **Les notifications passent par notre relais, scellées** : ni nous, ni Apple, ni Google n'en lisent le texte.
-- ✅ **Avant qu'un agent paie, envoie quelque chose en ton nom, supprime définitivement ou utilise un mot de passe, tu
-  reçois une carte sur ton téléphone.** Rien ne se passe tant que tu n'as pas dit oui. Un agent ne peut pas dire oui à
-  ta place.
+- 🔔 **Le relais reçoit une alerte neutre.** Si le texte du message est joint, il est chiffré pour ton téléphone.
+- ✅ **Payer ou supprimer un mail nécessite ton accord.** Certaines actions, comme créer un compte avec un mot
+  de passe du coffre, ne demandent pas de validation. Ton Hermes personnel garde ses propres règles.
 - 🔑 **Le coffre tape lui-même tes mots de passe et tes cartes**, seulement sur le site pour lequel tu les as gardés.
   L'agent ne les voit jamais.
-- 📦 **Chaque agent travaille dans sa propre boîte.** Il se sert du web librement. Les mots de passe du coffre et
+- 📦 **Chaque agent isolé exécute ses commandes dans son propre bac à sable.** Les mots de passe du coffre et
   tes cartes enregistrées n'arrivent jamais au modèle ; une vérification automatique rapide arrête en plus un site
   connu comme dangereux, et les fuites naïves de ce que le modèle connaît (une clé, un numéro de carte ou un bloc de
   données codées qu'il tape ou met dans une adresse). Ce n'est pas un mur : ce qu'envoient les programmes d'un agent
@@ -46,7 +53,8 @@ La suite de la page est la version précise, pour les lecteurs techniques.
 
 ## 📄 À propos de cette page
 
-Elle décrit le code de ce dépôt au 20 novembre 2026, avec les changements de chiffrement de la 1.3.1. Quand une phrase nomme un fichier, c'est ce fichier qui fait foi ;
+Les schémas décrivent le moteur Rust de la 1.3. Cette page inclut les changements de chiffrement de la 1.3.1.
+Les références aux anciennes passerelles sont signalées. Quand une phrase nomme un fichier, c'est ce fichier qui fait foi ;
 si la page et le code ne disent pas la même chose, c'est le code qui a raison et la page qui se trompe : dis-le-nous
 ([SECURITY.md](../SECURITY.md)). Le code des apps et du guichet est privé : ce que cette page en dit ne peut pas être
 vérifié dans du code public ([ce que les apps envoient](app-data.fr.md) liste ce qui peut l'être).
@@ -77,16 +85,16 @@ vérifié dans du code public ([ce que les apps envoient](app-data.fr.md) liste 
 
 ```mermaid
 flowchart TD
-  P["📱 Ton téléphone"]:::you <--> S["🏠 Ton espace<br/>agents · bridge · coffre"]:::core
-  S -- "messages" --> M["Modèle d'IA"]:::out
-  S -- "visites" --> W["Sites web"]:::out
-  S -- "scellé" --> R["Relais de notifs"]:::out
+  P["Ton téléphone"]:::you <--> S["Ton espace<br/>moteur Rust · coffre en option"]:::core
+  S -- "messages et contexte" --> M["Modèle d'IA"]:::out
+  S -- "visites et formulaires" --> W["Sites web"]:::out
+  S -- "alerte neutre" --> R["Relais de notifs"]:::out
   S -. "sauvegardes<br/>chiffrées" .-> K["Kerfy Studio<br/>(offre)"]:::out
-  S -. "moitié de clé" .-> KS["Service de clés<br/>places protégées"]:::off
-  classDef you fill:#A9D9B8,stroke:#5E8F6E,color:#16181D
-  classDef core fill:#B3C4F5,stroke:#6A7DB8,color:#16181D
-  classDef out fill:#F2D48E,stroke:#B39445,color:#16181D
-  classDef off fill:#C3C8D3,stroke:#7D8494,color:#16181D,stroke-dasharray:5 5
+  S -. "moitié de clé" .-> KS["Service de clés<br/>espaces inscrits seulement"]:::off
+  classDef you fill:#FFE4D9,stroke:#BC5439,color:#16181D
+  classDef core fill:#FFF9EF,stroke:#B97857,color:#16181D
+  classDef out fill:#FFF0CC,stroke:#B68B37,color:#16181D
+  classDef off fill:#E5E9EE,stroke:#778291,color:#16181D,stroke-dasharray:5 5
 ```
 
 | Qui | À qui on confie | Ne peut pas (imposé par le code) |
@@ -94,12 +102,12 @@ flowchart TD
 | **Toi** (titulaire du compte) | Tout ce qui est dans ton espace : tu réponds aux validations, ajoutes les secrets, prends la main sur le navigateur. | — |
 | **Les apps** (iPhone, iPad, Android) | La clé du bridge ou une clé par appareil, gardée dans le trousseau iOS / l'Android Keystore. Elles montrent les validations et renvoient tes réponses, le code de sécurité d'une carte, les secrets du coffre (en écriture seule). | Relire un mot de passe du coffre (une exception : un mot de passe que le coffre a lui-même créé pour un compte ouvert par un agent). |
 | **Le bridge** (`bridge-rs/`, un programme Rust dans ton espace) | La copie principale du coffre, les mots de passe des boîtes mail, les secrets des connecteurs, les jetons des agents. C'est le garde : il décide, demande et tape. | — C'est le cœur de confiance : une faille ici entre dans le périmètre. |
-| **Hermes Agent** (une passerelle par agent, ou une partagée par tes agents) | Faire tourner l'agent : appels au modèle, outils, mémoire, validation de ses propres commandes. Sa propre copie des identifiants donnés à cet agent (pour les remplir). | Atteindre le dossier de données du bridge. Utiliser une carte : les cartes ne sont jamais écrites dans Hermes. |
+| **Moteur Rust de BipAgents** (intégré au bridge) | Appeler le modèle, choisir les outils autorisés et gérer la mémoire. | Les outils des agents ne doivent pas lire le coffre du bridge. |
 | **Le modèle d'IA** (chez le fournisseur choisi ; sur l'offre, via EUrouter) | Lit chaque message auquel il répond et chaque résultat d'outil. | Recevoir un mot de passe du coffre ou un numéro de carte (les valeurs ne lui reviennent jamais ; voir [le coffre](#-le-coffre)). Valider quoi que ce soit. |
 | **Le bac à sable de l'agent** (podman sans root, Linux) | Exécuter les commandes et le code de l'agent. | Atteindre les dossiers de la machine, ses ports locaux, les adresses privées ou Tailscale ; atteindre un site des listes d'hameçonnage et d'arnaques (voir [isolement](#-isolement)). |
 | **Le navigateur de l'agent** (un Chrome par agent, dans son propre conteneur) | Naviguer, les sessions des sites (cookies) de cet agent. | Être piloté par l'agent pendant que tu as la main ou qu'un paiement est tapé ; lire un champ de mot de passe rempli par le coffre (masqué). |
 | **Tes autres agents** | Se poser des questions, le long des liens que tu as activés. | Écrire à un agent sans lien de l'un vers l'autre ; dépasser 4 messages entre agents sans ton « Continuer ». |
-| **Membres de la famille, invités, lecteurs d'un partage** | Ce que tu leur as partagé : un agent, une conversation, une page. | Utiliser pendant leur tour les outils de l'agent sur tes données (fermés par le patch 0018 de Hermes, pas par des consignes) ; répondre à tes validations. |
+| **Membres de la famille, invités, lecteurs d'un partage** | Ce que tu leur as partagé : un agent, une conversation, une page. | Utiliser pendant leur tour les outils de l'agent sur tes données (bloqués par le moteur) ; répondre à tes validations. |
 | **Sites web, e-mails, documents, messages d'autres personnes** | Rien : leur contenu est une donnée. | Être obéis par le code. Ils peuvent toujours essayer d'orienter le modèle (voir [ce qui reste possible](#ce-qui-reste-possible)). |
 | **Le guichet** (le serveur de Kerfy Studio pour l'offre ; code privé) | Comptes, formules, mise en place des places, stockage des sauvegardes (chiffrées), DNS des certificats, vagues de mise à jour, contrôles du service de clés. | Lire tes sauvegardes (chiffrées sur ta place avant de partir) ou une conversation partagée en lecture (chiffrée de bout en bout). |
 | **Le service de clés** (`keys-rs/`, keys.bipagents.com) | Une part de clé par inscription pour le coffre et le disque. | Ouvrir un coffre avec cette seule moitié ; la donner à quelqu'un d'autre que le serveur de la place, après le contrôle du guichet. |
@@ -112,14 +120,14 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-  A["L'agent veut payer, envoyer,<br/>supprimer, un mot de passe…"]:::core --> B["⏸️ Arrêté<br/>par le bridge"]:::ask
-  B --> C["📱 Carte sur ton téléphone :<br/>l'action exacte"]:::you
-  C -- "Oui" --> D["Cette action seulement,<br/>faite par le bridge"]:::core
+  A["Le Bip veut payer ou<br/>supprimer un mail"]:::core --> B["BipAgents suspend<br/>l’action"]:::ask
+  B --> C["Carte sur ton téléphone :<br/>l'action exacte"]:::you
+  C -- "Oui" --> D["Seule cette action<br/>est autorisée"]:::core
   C -- "Non, ou pas de réponse" --> E["Rien n'est fait"]:::no
-  classDef you fill:#A9D9B8,stroke:#5E8F6E,color:#16181D
-  classDef core fill:#B3C4F5,stroke:#6A7DB8,color:#16181D
-  classDef ask fill:#F4B5A3,stroke:#B87563,color:#16181D
-  classDef no fill:#C3C8D3,stroke:#7D8494,color:#16181D
+  classDef you fill:#FFE4D9,stroke:#BC5439,color:#16181D
+  classDef core fill:#FFF9EF,stroke:#B97857,color:#16181D
+  classDef ask fill:#FFC4AE,stroke:#B95236,color:#16181D
+  classDef no fill:#E5E9EE,stroke:#778291,color:#16181D
 ```
 
 > [!NOTE]
@@ -130,13 +138,13 @@ flowchart TD
 « Seulement le critique » n'existent plus, le niveau qu'envoie une ancienne app est ignoré). Toute action critique passe
 par une carte à laquelle tu réponds dans l'app ; l'agent attend (ou, quand personne ne suit le tour, la demande est
 gardée en carte et le tour se termine). Une seule table, dans `bridge-rs/src/approval_level.rs` (`TABLE`), classe
-chaque sorte de validation, celles du bridge comme celles de Hermes. Sont critiques : payer ou utiliser une carte ;
+chaque sorte de validation, celles du bridge comme celles du moteur. Sont critiques : payer ou utiliser une carte ;
 écrire à quelqu'un en ton nom (un mail à une nouvelle adresse, un message à la famille, tes disponibilités à un autre
 foyer, l'outil d'un service qui envoie, publie ou n'est pas reconnu) ; supprimer (des mails à la corbeille, une règle
 qui supprime, un rendez-vous, un fichier d'un dossier partagé, une suppression dans un service) ; un mot de passe ou
 un secret tapé pour l'agent ; un connecteur ou un veilleur qui utilise un de tes secrets (ou vient d'un modèle) ; la
 sortie par le téléphone (à chaque fois) ; les ajouts et changements dans tes agendas (comme avant) ; sur une machine
-sans bac à sable, la carte de Hermes avant une commande ou du code à risque ; une routine, un déclencheur ou un
+sans bac à sable sur une ancienne installation, la carte de la passerelle avant une commande ou du code à risque ; une routine, un déclencheur ou un
 veilleur que l'agent crée ou change en dehors de ta propre conversation (plus bas) ; ton e-mail, ton téléphone ou ton
 adresse tapés sur un site qui ne les a jamais eus, une fois par site (plus bas) ; tes choix (un agent, un plan, une
 offre, une réparation) et les questions des agents. Aucun site ne demande ton accord sinon (depuis le 09/12/2026 : voir
@@ -171,10 +179,10 @@ offre, une réparation) et les questions des agents. Aucun site ne demande ton a
   la conversation ; une ligne dans « Ce que tes agents font tout seuls ». Par exemple : ranger, étiqueter ou déplacer
   des mails dans un dossier (jamais vers la corbeille : c'est une suppression), une règle de tri qui ne supprime rien ;
   une écriture simple dans Notion par la connexion du bridge pour cet agent (une LISTE fermée, `PLAIN_WRITES` : créer
-  une page, ou en changer une quand la porte de Hermes montre le changement en entier et qu'il ne l'archive, ne la met à
+  une page, ou en changer une quand la demande de validation montre tout le changement et que celui-ci ne l’archive, ne la met à
   la corbeille, ne la vide ni ne remplace son contenu ; déplacer ou dupliquer, peut-être sous une page publiée ou
   partagée, demande ; la porte
-  de confiance de Hermes reconnue à ses mots exacts avec ou sans sa `pattern_key`, comme le paiement ; jusqu'au 10/12
+  de confiance de l’ancienne passerelle Hermes reconnue à ses mots exacts avec ou sans sa `pattern_key`, comme le paiement ; jusqu'au 10/12
   une telle écriture était demandée à chaque fois ; l'écriture de tout autre service, GitHub compris, et d'un serveur
   que tu as ajouté toi-même dans ton Hermes garde sa carte) ; une note Obsidian, nouvelle, complétée ou modifiée (une
   copie est gardée avant ; vider l'essentiel d'une note est une suppression et demande) ; un document ou une image dans un
@@ -187,7 +195,7 @@ offre, une réparation) et les questions des agents. Aucun site ne demande ton a
   commande. Un « Oui » ne répond qu'à cette demande. Une demande gardée pendant que personne n'était là
   (`held_approvals.rs`) garde une empreinte des arguments de l'appel tels qu'affichés, et un « Oui » plus tard vaut
   pour ce même appel, une seule fois ; un autre appel redemande.
-- **Pas de « toujours » pour ce qui compte.** Hermes tourne en `approvals.mode: manual` (hors d'un bac à sable isolé,
+- **Pas de « toujours » pour ce qui compte.** Les anciennes passerelles Hermes tournent en `approvals.mode: manual` (hors d'un bac à sable isolé,
   ses commandes à risque demandent ; dedans, voir [isolement](#-isolement)). « Toujours autoriser » n'est plus proposé
   sur aucune carte (1.2) ; celui donné avant ne compte plus que pour la sorte critique que sa règle nomme
   (`own_always` : ajouter ou modifier un rendez-vous de ton agenda Google ou Outlook, son agenda principal seulement ;
@@ -224,7 +232,7 @@ comptent sont donc celles du code.
 | Ce qu'envoient les programmes du bac à sable (dans TLS) | ❌ invisible, à part les listes d'hameçonnage et les noms qui transportent des données | |
 | Le reste de ce qui part vers un site, en clair | | ⚠️ règle de personnalité |
 | Messages entre agents | ✅ seulement le long des liens, 4 au plus | |
-| Outils pendant le tour d'une autre personne | ✅ fermés dans le répartiteur de Hermes | |
+| Outils pendant le tour d'une autre personne | ✅ fermés dans le moteur | |
 | Traiter ce qu'il lit comme une donnée, pas un ordre | | ⚠️ règle de personnalité, contenu étiqueté |
 
 **Imposé par le code**
@@ -269,13 +277,13 @@ comptent sont donc celles du code.
 - **Les agents ne se parlent que le long des liens.** Un agent n'écrit à un autre de tes agents qu'avec le
   `message_agent` du bridge, seulement le long d'un lien de lui vers cet agent activé dans « Qui peut écrire à qui »
   (`agent_messages.rs`), et seulement dans la conversation propre aux deux agents, « A ⇄ B », jamais dans tes
-  conversations avec l'agent visé (`agent_pairs.rs`). Le mode agent-à-agent de Hermes est coupé entre les agents d'un
+  conversations avec l'agent visé (`agent_pairs.rs`). L’ancien mode agent-à-agent de Hermes est coupé entre les agents d'un
   même foyer. Après **4 messages** entre agents depuis ta dernière parole, l'appel est refusé et tu reçois une carte
   « Continuer l'échange ? » (`agent_hops.rs`). Entre deux foyers, seulement le long d'un lien créé par les deux
   personnes, à travers les bridges (`peers.rs`).
 - **Outils fermés pendant le tour d'une autre personne.** Quand un proche, un invité ou l'agent d'un autre foyer parle
-  à un agent, le patch 0018 de Hermes réduit les outils du tour à une courte liste fixée par le bridge (par exemple
-  météo, cartes, recherche web) et refuse tout autre outil dans le répartiteur de Hermes, quoi que demande le modèle ;
+  à un agent, le moteur limite les outils du tour à une courte liste fixée par le bridge (par exemple
+  météo, cartes, recherche web) et refuse tout autre outil dans le moteur, quoi que demande le modèle ;
   ton profil (USER.md) est retiré de l'invite et rien n'est écrit dans la mémoire de l'agent. Un appel Live ferme de la
   même façon les outils de médias et de travail long (patch 0024).
 - **Routines, déclencheurs et veilleurs créés par un agent : tout de suite dans ta conversation, une carte ailleurs**
@@ -378,13 +386,13 @@ comptent sont donc celles du code.
 
 ```mermaid
 flowchart TD
-  A["L'agent : connecte-moi<br/>sur boutique.fr"]:::core --> B["Le bridge lit la vraie<br/>adresse dans Chrome"]:::core
-  B -- "le site gardé" --> C["Le bridge tape identifiant<br/>+ mot de passe dans la page"]:::you
+  A["L'agent : connecte-moi<br/>sur boutique.fr"]:::core --> B["Le serveur lit la vraie<br/>adresse dans Chrome"]:::core
+  B -- "le site gardé" --> C["Le serveur tape identifiant<br/>+ mot de passe dans la page"]:::you
   B -- "un autre site" --> D["Refusé,<br/>rien n'est tapé"]:::no
   C --> E["L'agent reçoit « rempli »,<br/>jamais le mot de passe"]:::core
-  classDef you fill:#A9D9B8,stroke:#5E8F6E,color:#16181D
-  classDef core fill:#B3C4F5,stroke:#6A7DB8,color:#16181D
-  classDef no fill:#C3C8D3,stroke:#7D8494,color:#16181D
+  classDef you fill:#FFE4D9,stroke:#BC5439,color:#16181D
+  classDef core fill:#FFF9EF,stroke:#B97857,color:#16181D
+  classDef no fill:#E5E9EE,stroke:#778291,color:#16181D
 ```
 
 **Ce qu'il garde** (`vault.rs`) : des identifiants (identifiant, mot de passe, le site, et éventuellement la clé de
@@ -395,8 +403,7 @@ besoin, puis sont effacés (`secrets.rs`) ; ils ne sont jamais écrits.
 
 **Chiffré sur le disque.** La copie principale est dans le dossier de données du bridge, chiffrée (Fernet), hors de
 portée de tous les agents : ils travaillent dans leur propre bac à sable ou conteneur, qui ne monte pas ce dossier.
-Chaque identifiant n'est ensuite écrit que dans le coffre Hermes des agents que tu as choisis. Les cartes ne sont
-jamais écrites dans Hermes. Sur une installation chez toi et sur une place de l'offre qui n'est pas scellée, la clé de
+Le moteur vérifie l’accès de l’agent à chaque identifiant. Les anciennes installations avec passerelle Hermes conservent une copie des identifiants autorisés par profil, sans les cartes. Sur une installation chez toi et sur une place de l'offre qui n'est pas scellée, la clé de
 chiffrement est à côté du fichier : elle tient les agents à l'écart, pas quelqu'un qui aurait le disque entier (voir
 [le coffre à clé en deux moitiés](#le-coffre-à-clé-en-deux-moitiés-offre) plus bas).
 
@@ -415,7 +422,7 @@ lettre, remplir un formulaire).
   `amaz0n.fr` ou un sosie dans un autre alphabet), seulement en https quand il a été gardé pour https, et seulement
   dans les cadres de ce site : un champ de mot de passe dans le cadre d'un autre site n'est jamais rempli
   (`login_fill.rs`).
-- Le remplissage propre à Hermes (`browser_vault_fill`, pour un mot de passe seul) fonctionne sur l'origine exacte de
+- Le remplissage des anciennes passerelles Hermes (`browser_vault_fill`, pour un mot de passe seul) fonctionne sur l'origine exacte de
   l'identifiant.
 - **Création de compte** (`vault_create_login`) : plus de carte depuis le 09/12/2026 (une ligne « Vie a créé un compte
   sur example.com … avec un mot de passe du coffre » dans « Ce que tes agents font tout seuls ») ; le bridge vérifie que la page est bien sur ce site, crée un mot de passe aléatoire
@@ -427,7 +434,7 @@ lettre, remplir un formulaire).
 > valeur. Dans le navigateur, les champs de mot de passe sont vidés de ce que voient les scripts de l'agent, masqués
 > sur les captures d'écran et dans l'arbre d'accessibilité, et une réponse qui en contiendrait encore un n'est pas
 > transmise (`browser_mcp.rs`, README du navigateur, « Limites »). Chaque résultat d'outil MCP est nettoyé des mots de
-> passe du coffre de l'agent avant d'atteindre le modèle (patch 0013 de Hermes), et chaque secret de connecteur est
+> passe du coffre de l'agent avant d'atteindre le modèle (`agent_runtime` en 1.3, patch 0013 avec Hermes), et chaque secret de connecteur est
 > effacé de la sortie du connecteur, tel quel et dans ses encodages usuels (`secrets.rs`).
 
 Ce sont des filets sous les règles, pas un mur contre un script déterminé : une valeur transformée dans la page
@@ -435,7 +442,7 @@ Ce sont des filets sous les règles, pas un mur contre un script déterminé : u
 lui-même (le mot d'un indicateur de force) n'est pas couvert. Le site reçoit le mot de passe, comme avec n'importe
 quel gestionnaire de mots de passe.
 
-**Codes de vérification.** Quand un identifiant porte la clé d'une app d'authentification, l'`enter_code` de Hermes
+**Codes de vérification.** Quand un identifiant porte la clé d'une app d'authentification, l’outil `enter_code` du moteur
 calcule le code à 6 chiffres et le remplit, sans que le modèle voie la clé ; les deux facteurs de ce compte sont alors
 dans le même coffre, ce que tu choisis en ajoutant la clé. Sinon, tu tapes le code dans le navigateur de l'agent
 (prise de main). Un code demandé pour un connecteur reste en mémoire pour cette exécution seulement.
@@ -443,8 +450,8 @@ dans le même coffre, ce que tu choisis en ajoutant la clé. Sinon, tu tapes le 
 ### Le coffre à clé en deux moitiés (offre)
 
 > [!IMPORTANT]
-> **Livré, et pour les places déjà protégées.** Une place n'est scellée que quand Kerfy Studio l'active au
-> guichet et inscrit cette place ; **au 20 novembre 2026, aucune place n'est scellée**, et une place non inscrite garde
+> **Désactivé sans inscription de la place.** Une place n'est scellée que quand Kerfy Studio l'active au
+> guichet et inscrit cette place. Une place non inscrite garde
 > la disposition décrite plus haut, à l'octet près. Les installations chez soi ne sont pas concernées. Le code est dans
 > `bridge-rs/src/sealed_keys.rs`, `keys-rs/` et l'installateur.
 
@@ -454,11 +461,11 @@ flowchart LR
   K -- "2. démarrage normal ?" --> G["Le guichet demande<br/>à l'API de l'hébergeur"]:::out
   G -- "3. oui" --> K
   K -- "4. moitié B" --> S
-  S --> V["A + B = la clé,<br/>en mémoire seulement :<br/>le coffre s'ouvre"]:::core
-  classDef you fill:#A9D9B8,stroke:#5E8F6E,color:#16181D
-  classDef core fill:#B3C4F5,stroke:#6A7DB8,color:#16181D
-  classDef out fill:#F2D48E,stroke:#B39445,color:#16181D
-  classDef off fill:#C3C8D3,stroke:#7D8494,color:#16181D,stroke-dasharray:5 5
+  S --> V["Les deux moitiés débloquent<br/>la clé de l’espace en mémoire"]:::core
+  classDef you fill:#FFE4D9,stroke:#BC5439,color:#16181D
+  classDef core fill:#FFF9EF,stroke:#B97857,color:#16181D
+  classDef out fill:#FFF0CC,stroke:#B68B37,color:#16181D
+  classDef off fill:#E5E9EE,stroke:#778291,color:#16181D,stroke-dasharray:5 5
 ```
 
 Fonctionnement, une fois une place scellée :
@@ -511,20 +518,21 @@ Les anciennes images du disque restent hors de cette protection.
 > paiement.
 
 Ils demandent une installation où les agents ne peuvent pas lire les fichiers du bridge (`[hermes] isolated` : leurs
-outils dans un bac à sable, ou Hermes dans un conteneur). Sur une place de l'offre, ils n'existent que là où Kerfy
+outils dans un bac à sable, ou une ancienne passerelle Hermes dans un conteneur). Sur une place de l'offre, ils n'existent que là où Kerfy
 Studio les a activés (`[payments] offer_cards`, éteint par défaut, « expérimental » pendant la bêta), et Kerfy Studio
 peut les couper à distance.
 
 ```mermaid
 flowchart TD
-  A["L'agent : payer 12,50 €<br/>sur boutique.fr, carte X"]:::core --> B["Le bridge vérifie site,<br/>carte, plafond (s'il y en a un)"]:::core
-  B --> C["📱 Carte : 12,50 € · boutique.fr<br/>· carte X + code de sécurité"]:::you
-  C -- "Oui + code" --> D["Le bridge recharge la page,<br/>tape la carte, appuie sur Payer"]:::core
+  A["L'agent : payer 12,50 €<br/>sur boutique.fr, carte X"]:::core --> B["Le serveur vérifie site,<br/>carte, plafond (s'il y en a un)"]:::core
+  B --> C["Carte : 12,50 € · boutique.fr<br/>· carte X + code de sécurité"]:::you
+  C -- "Oui + code" --> D["BipAgents recharge et vérifie<br/>la page avant la saisie"]:::core
   C -- "Non, ou pas de réponse" --> E["Rien n'est payé"]:::no
-  D --> F["L'agent reçoit « fait »,<br/>jamais les numéros"]:::core
-  classDef you fill:#A9D9B8,stroke:#5E8F6E,color:#16181D
-  classDef core fill:#B3C4F5,stroke:#6A7DB8,color:#16181D
-  classDef no fill:#C3C8D3,stroke:#7D8494,color:#16181D
+  D -- "Contrôles réussis" --> F["Confirmation du paiement<br/>La banque peut demander ton accord"]:::core
+  D -- "Échec" --> G["Aucune saisie<br/>Tu reprends la main"]:::no
+  classDef you fill:#FFE4D9,stroke:#BC5439,color:#16181D
+  classDef core fill:#FFF9EF,stroke:#B97857,color:#16181D
+  classDef no fill:#E5E9EE,stroke:#778291,color:#16181D
 ```
 
 **C'est le bridge qui tape la carte, jamais le modèle** (`card_pay.rs`, `card_fill.rs`) :
@@ -535,7 +543,7 @@ flowchart TD
    présents sur la page (ou dans le cadre d'un prestataire de paiement connu) et le plafond de la carte quand elle en
    a un.
 3. **Tu valides chaque paiement**, avec l'agent, le montant, le site et la carte sur la carte de validation, et tu y
-   tapes le code de sécurité de la carte. Deux réponses sont nécessaires : celle de Hermes (qui échoue fermé : pas de
+   tapes le code de sécurité de la carte. Deux réponses sont nécessaires : celle du moteur (qui échoue fermé : pas de
    réponse, une erreur ou un délai dépassé valent non ; une élicitation n'a pas de « toujours ») et celle de l'app,
    avec le code. Le code de sécurité n'est jamais stocké (gardé en mémoire pour ce remplissage, puis effacé). Les
    paiements ne se regroupent jamais avec d'autres cartes.
@@ -585,21 +593,22 @@ carte virtuelle bornent une erreur.
   transportent des données aussi (voir
   [injection de consignes](#%EF%B8%8F-injection-de-consignes)). Si le proxy ne peut pas être mis en place, le bac à
   sable n'a aucun réseau, jamais Internet ouvert.
-- **Aucune clé dans le bac à sable.** La clé Hermes de l'agent, la clé du bridge, les mots de passe des boîtes mail et
+- **Aucune clé dans le bac à sable.** Les clés des agents et du bridge, les mots de passe des boîtes mail et
   le coffre restent dehors. Les boîtes mail sont atteintes par les outils du bridge, pas depuis le bac à sable
   (`mailbox.rs`).
-- **Commandes dans le bac à sable.** Le moteur Rust applique aussi les vérifications de fichiers décrites plus
-  haut. L’ancienne passerelle Hermes laisse passer les commandes dans un bac sans dossier de la machine.
-  Tes règles `approvals.deny` s'appliquent toujours. Ce
-  que le code lit peut partir vers un site (voir [injection de consignes](#%EF%B8%8F-injection-de-consignes)) ;
-  tout ce qui sort de l'espace par un autre chemin
-  (mail, paiements, messages à d'autres agents, un connecteur, une suppression par `shared_files_delete`)
-  demande toujours.
-- Sur macOS, avec docker, ou avec `isolate = "off"`, cet isolement du réseau et des dossiers n'existe pas, ni le
-  proxy de sortie (rien ne vérifie ce que les programmes envoient) : Hermes demande avant les commandes risquées comme
-  d'origine, une carte chacune, partout où des dossiers de la machine sont montés, et le bridge ne répond jamais à ces
-  cartes à la place de la personne (`approval_level.rs` `auto_hermes`). Partout où les agents
-  pourraient lire les fichiers du bridge, celui-ci ne garde aucun identifiant (ni coffre, ni cartes).
+- **Commandes et code.** Le moteur Rust peut exécuter des commandes sans te demander à chaque fois.
+  Les contrôles de fichiers décrits plus haut s’appliquent aussi dans le bac à sable. Tes règles
+  `approvals.deny` restent en vigueur. Ce qu’un programme lit peut partir vers un site (voir
+  [injection de consignes](#%EF%B8%8F-injection-de-consignes)). Les actions protégées comme envoyer un mail,
+  payer, écrire à un autre agent, utiliser un connecteur protégé ou supprimer via `shared_files_delete`
+  demandent toujours ton accord.
+- Les restrictions réseau de Podman ne s’appliquent pas avec Docker ou `isolate = "off"`. Sur Mac, les
+  profils locaux utilisent normalement Seatbelt. À côté de ton Hermes, sans bac à sable, BipAgents désactive
+  les commandes et le code. L’agent peut encore travailler sur ses fichiers. Les profils sans isolation
+  empêchent l’utilisation du coffre et du navigateur en direct.
+- L’ancienne passerelle Hermes laisse passer les commandes dans un conteneur sans dossier de la machine.
+  Si un dossier de la machine est monté, elle demande ton accord pour chaque commande à risque.
+  Le bridge ne répond pas à ta place (`approval_level.rs`, `auto_hermes`).
 
 **Les connecteurs** (des programmes qu'un agent écrit pour joindre un service) tournent dans un conteneur éphémère à
 chaque appel : toutes les capacités retirées, racine en lecture seule, aucune sortie sauf leurs sites validés via un
@@ -612,9 +621,7 @@ n'écoutent que sur 127.0.0.1, chacun derrière un secret à lui, et refusent le
 podman, il sort par le même proxy.
 
 > [!NOTE]
-> **Tes agents et les agents à qui d'autres parlent.** Pour économiser la mémoire, tes agents peuvent partager une
-> même passerelle Hermes (l'« espace partagé »). Là, un agent avec un terminal pourrait lire le coffre d'un autre de
-> tes agents : c'est accepté entre les agents d'une même personne, et dit clairement. **Un agent à qui d'autres
+> **Tes agents et les agents à qui d'autres parlent.** Sur les anciennes installations, les agents qui partagent une passerelle Hermes et disposent d’un terminal peuvent lire les secrets des autres agents du même compte. **Un agent à qui d'autres
 > personnes parlent** (l'agent de la famille, un agent de projet, un agent partagé avec un proche ou relié à un autre
 > foyer) ne partage jamais un espace avec tes secrets : tant que l'espace partagé en accueille un, un agent part dans
 > son propre espace à son premier secret (`own_space.rs`, `vault.rs` `others_facing`). Un tel agent ne lit une fiche
@@ -664,11 +671,11 @@ Après une coupure sur place, le téléphone QR garde sa clé et tu ne peux plus
 
 | | À la maison | Sur l'offre |
 |---|---|---|
-| Où écoutent le bridge et Hermes | sur `127.0.0.1`, joignables par `tailscale serve` depuis tes appareils, avec un vrai certificat ; rien n'est publié sur Internet | à la porte de chaque place, en HTTPS sur le port 443 (un routeur SNI devant les portes des places) |
+| Où écoute le bridge | sur `127.0.0.1`, joignables par `tailscale serve` depuis tes appareils, avec un vrai certificat ; rien n'est publié sur Internet | à la porte de chaque place, en HTTPS sur le port 443 (un routeur SNI devant les portes des places) |
 | Certificat | celui de Tailscale ; la porte facultative sur le réseau local a un certificat auto-signé dont les apps épinglent le SHA-256 à l'appairage (`lan.rs`) | un certificat Let's Encrypt pour le nom d'hôte de la place sous bipagents.com, dont la clé privée est créée sur la place et ne la quitte jamais (le guichet répond seulement au défi DNS, `place_cert.rs`) ; toute autre connexion reçoit le certificat auto-signé que les apps épinglent |
 
-- **Clés.** Chaque passerelle Hermes a sa clé, le bridge une autre, chaque appareil la sienne (`auth.rs`, comparaisons à
-  temps constant) ; le bridge ajoute lui-même la clé de l'agent.
+- **Clés.** Le bridge et chaque appareil ont leurs clés (`auth.rs`, comparaisons à temps constant). Sur les anciennes installations, le bridge ajoute la clé de la passerelle Hermes.
+
 - **Entre les bridges de deux foyers**, un lien vers une porte n'accepte que le certificat épinglé de l'autre côté
   (`door_tls.rs`) ; les liens qui passent par le relais de Kerfy Studio sont scellés entre les deux bridges, le relais
   voit qui appelle qui et quand, pas quoi (`family_rendezvous.rs`, `family_seal.rs`).

@@ -397,4 +397,4 @@ reste suspendue). Les apps de test ne sont pas signées : sous `-journeyBridge`,
 (`OfferVault`, `App/Features/Cloud/Guichet.swift`). L'ami joint le guichet des parcours par `-guichetURL` (un tunnel de
 plus).
 
-Avant de supprimer un chemin de code : [la liste](../internal/notes/removal-checklist.md).
+Avant de supprimer un chemin de code, vérifie les [règles de contribution](../CONTRIBUTING.md).
