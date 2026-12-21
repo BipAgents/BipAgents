@@ -2608,6 +2608,8 @@ impl RunHub {
                             }
                         });
                     }
+                    // The single silent reaction signal already names the changed bubble.
+                    None if event.data.get("disposition").and_then(Value::as_str) == Some("reaction") => {}
                     None => {
                         let mut extra = Map::new();
                         extra.insert("run_id".into(), json!(run_id));

@@ -1,5 +1,8 @@
 """Public reactions, durable replies and the exact user-visible wire contract."""
 import json
+import os
+
+import pytest
 
 from bbkit.common import AUTH
 from bbkit.servers import wait_until
@@ -76,7 +79,7 @@ def test_room_reply_and_reaction(bridges, fakes):
     assert result["items"][2]["reply_to"]["text"] == "Quatre places"
 
 
-def test_native_reaction_ends_turn_and_quote_is_separate(bridges):
+def test_native_reaction_ends_turn_and_quote_is_separate(bridges, fakes):
     calls = []
 
     def reply(body):
@@ -91,6 +94,8 @@ def test_native_reaction_ends_turn_and_quote_is_separate(bridges):
     try:
         b = _setup_rust_bridge(bridges, model.url)
         thread = b.get("/v1/threads/main", headers=AUTH, params={"agent": "wellness"}).json()["id"]
+        assert b.post("/v1/devices", headers=AUTH, json={"token": rooms.TOKEN, "environment": "sandbox",
+                                                         "agent_ids": ["wellness"]}).is_success
 
         def read():
             return page(b, thread, reply_react=1)
@@ -102,6 +107,9 @@ def test_native_reaction_ends_turn_and_quote_is_separate(bridges):
         assert len(first) == 1 and first[0]["reactions"][0]["emoji"] == "❤️"
         assert len(calls) == 1 and any(t["function"]["name"] == "respond" for t in calls[0]["tools"])
         target = first[0]["id"]
+        assert wait_until(lambda: fakes.apns.pushes(), timeout=10)
+        assert fakes.apns.payloads() == [{"aps": {"content-available": 1}, "agent": "wellness",
+                                          "reason": "reaction", "thread": thread, "message": target}]
         assert react(b, thread, target, "😂").is_success
         assert send(b, thread, "reply_002", "Encore", reply_to=target).is_success
         assert wait_until(lambda: read()["items"][-1].get("text") == "D’accord", timeout=25)
@@ -111,5 +119,70 @@ def test_native_reaction_ends_turn_and_quote_is_separate(bridges):
         assert len(calls) == 2
         prompt = json.dumps(calls[-1]["messages"], ensure_ascii=False)
         assert "bip:reply" in prompt and prompt.count("😂") == 1
+        assert wait_until(lambda: any(p.get("t") == "reply" for p in fakes.apns.payloads()), timeout=10)
+        assert len(fakes.apns.payloads()) == 2
     finally:
         model.stop()
+
+
+def test_a_thumb_can_request_an_example_but_never_confirm_a_payment(bridges):
+    calls = []
+
+    def reply(body):
+        if not body.get("stream"):
+            return {"content": "Title"}
+        calls.append(body)
+        return {"content": ["Tu veux un exemple ? (oui/non)", "Un exemple.", "Payer ? (oui/non)",
+                            "Bien reçu.", "La suite."][len(calls) - 1]}
+
+    model = MockOpenAI(reply).start()
+    try:
+        b = _setup_rust_bridge(bridges, model.url)
+        thread = b.get("/v1/threads/main", headers=AUTH, params={"agent": "wellness"}).json()["id"]
+
+        def finished(text):
+            view = page(b, thread, reply_react=1)
+            return not view["pending"]["run"] and view["items"] and view["items"][-1].get("text") == text
+
+        assert send(b, thread, "exemple_1", "Explique").is_success
+        assert wait_until(lambda: finished("Tu veux un exemple ? (oui/non)"), timeout=25)
+        source = page(b, thread, reply_react=1)["items"][-1]["id"]
+        assert react(b, thread, source, "👍").json()["run_id"]
+        assert wait_until(lambda: finished("Un exemple."), timeout=25)
+        assert len(calls) == 2 and not calls[1].get("tools")
+        assert "run_id" not in react(b, thread, source, "👍").json()
+        assert send(b, thread, "exemple_2", "Autre chose").is_success
+        assert wait_until(lambda: finished("Payer ? (oui/non)"), timeout=25)
+        target = page(b, thread, reply_react=1)["items"][-1]["id"]
+        assert "run_id" not in react(b, thread, target, "👍").json()
+        assert send(b, thread, "exemple_3", "Plus tard").is_success
+        assert wait_until(lambda: finished("Bien reçu."), timeout=25)
+        assert "bip:reactions" in json.dumps(calls[3]["messages"])
+        assert send(b, thread, "exemple_4", "Et après").is_success
+        assert wait_until(lambda: finished("La suite."), timeout=25)
+        assert "bip:reactions" not in json.dumps(calls[4]["messages"])
+    finally:
+        model.stop()
+
+
+@pytest.mark.skipif(not os.getenv("BB_PREVIOUS_BRIDGE"), reason="requires the previous bridge binary")
+def test_downgrade_and_restore_on_the_same_database(bridges, fakes):
+    b, thread = setup(bridges, fakes)
+    target = page(b, thread, reply_react=1)["items"][0]["id"]
+    assert react(b, thread, target, "❤️").is_success
+    b.stop()
+    current = b.command
+    b.command = [os.environ["BB_PREVIOUS_BRIDGE"], "serve"]
+    b.start()
+    old = page(b, thread, reply_react=1)
+    assert "reply_react" not in old
+    assert "reactions" not in old["items"][0]
+    fallback = "↩ Moi · Bonjour\nEncore"
+    assert send(b, thread, "downgrade1", fallback).is_success
+    assert fakes.hermes.started["r1"]["input"].endswith(fallback)
+    b.stop()
+    b.command = current
+    b.start()
+    restored = page(b, thread, reply_react=1)
+    assert restored["reply_react"] == 1
+    assert restored["items"][0]["reactions"][0]["emoji"] == "❤️"

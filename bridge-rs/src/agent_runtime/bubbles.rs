@@ -14,6 +14,8 @@ pub(super) struct Context {
     state: AppState,
     thread: Option<Thread>,
     ids: Vec<String>,
+    session: String,
+    locations: Vec<store::Location>,
     note: String,
 }
 
@@ -72,17 +74,21 @@ impl Context {
                 state,
                 thread: None,
                 ids: vec![crate::rooms::item_id(turn.cause)],
+                session: session.to_owned(),
+                locations: Vec::new(),
                 note: String::new(),
             });
         }
         let t = store::current(&state, agent, session).await?;
         let mut ids = Vec::new();
+        let mut locations = Vec::new();
         for m in history
             .iter()
             .rev()
             .take(32)
             .filter(|m| {
-                !m.is_summary
+                m.session_id == session
+                    && !m.is_summary
                     && m.message_uid.is_some()
                     && (m.role == "user"
                         && m.content.as_deref().and_then(crate::threads::timeline::person_text).is_some()
@@ -93,8 +99,15 @@ impl Context {
             .take(6)
         {
             ids.push(format!("m_{}", m.message_uid.as_ref()?));
+            locations.push(store::Location {
+                row: m.id,
+                person: m.role == "user",
+                voice: m.content.as_ref().is_some_and(|s| s.contains("<!--bip:voice-->")),
+                at: m.timestamp,
+            });
         }
         ids.reverse();
+        locations.reverse();
         ids.push(format!("m_{uid}"));
         let mut notes = Vec::new();
         if let Some(client) = words.split("<!--bip:quote ").nth(1).and_then(|v| v.split("-->").next()) {
@@ -105,8 +118,14 @@ impl Context {
         if let Ok(Some(note)) = store::pending(&state, &t, &ids).await {
             notes.push(note)
         }
-        store::remember_user(&state, &t, session, row, uid, words.contains("<!--bip:voice-->")).await.ok()?;
-        Some(Self { state, thread: Some(t), ids, note: notes.join("\n") })
+        let current = store::Location {
+            row,
+            person: true,
+            voice: words.contains("<!--bip:voice-->"),
+            at: crate::py::time_time(),
+        };
+        store::remember(&state, &t, session, ids.last()?, &current).await.ok()?;
+        Some(Self { state, thread: Some(t), ids, session: session.to_owned(), locations, note: notes.join("\n") })
     }
 
     pub fn install(&self, tools: &mut ResolvedToolset) {
@@ -149,6 +168,9 @@ impl Context {
         let target = self.ids.last()?;
         if let Some(t) = &self.thread {
             if let (Some(q), Some(uid)) = (quote, reply) {
+                if let Some(location) = self.ids.iter().position(|id| id == q).and_then(|i| self.locations.get(i)) {
+                    let _ = store::remember(&self.state, t, &self.session, q, location).await;
+                }
                 let _ = store::link(&self.state, t, &format!("m_{uid}"), q).await;
             }
             if let Some(s) = emoji {

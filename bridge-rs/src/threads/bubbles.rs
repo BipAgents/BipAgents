@@ -589,26 +589,34 @@ pub(crate) async fn note_for(state: &AppState, t: &Thread, client: &str, refs: &
     Some(model_note(&source, refs.iter().position(|id| source["id"] == *id).map(|p| p + 1)))
 }
 
-pub(crate) async fn remember_user(
+/// A recent input may predate the first modern app reading its page.
+/// Only keep an indexed location, never the body supplied to the model.
+pub(crate) struct Location {
+    pub row: i64,
+    pub person: bool,
+    pub voice: bool,
+    pub at: f64,
+}
+
+pub(crate) async fn remember(
     state: &AppState,
     t: &Thread,
     session: &str,
-    row: i64,
-    uid: &str,
-    voice: bool,
+    id: &str,
+    location: &Location,
 ) -> anyhow::Result<()> {
-    let id = format!("m_{uid}");
-    let meta = json!({"id":id,"author":"person","name":"Moi","state":"ok","text":null,
-        "kind":if voice{"voice"}else{"text"},"at":crate::py::time_time()});
+    let author = if location.person { "person".into() } else { format!("agent:{}", t.agent) };
+    let meta = json!({"id":id,"author":author,"name":name(&state.config(), &author),"state":"ok","text":null,
+        "kind":if location.voice{"voice"}else{"text"},"at":location.at});
     state
         .store
         .run(
             "INSERT OR IGNORE INTO bubble_sources(thread,id,segment,row_id,meta) VALUES(?,?,?,?,?)",
             vec![
                 super::text(&t.id),
-                super::text(&id),
+                super::text(id),
                 super::text(session),
-                rusqlite::types::Value::Integer(row),
+                rusqlite::types::Value::Integer(location.row),
                 super::text(&meta.to_string()),
             ],
         )
