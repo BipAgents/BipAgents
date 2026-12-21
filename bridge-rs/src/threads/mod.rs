@@ -1785,9 +1785,11 @@ async fn changes_route(
 
 async fn read_page(state: AppState, id: String, q: QueryMap, sync: bool) -> ApiResult<Response> {
     let mut target = lab_legacy::Target::default();
-    for _ in 0..3 {
+    // a turn going on wrote between two of the page's reads: again, a little after its burst of writes. Refused, the
+    // iPhone says « Ton ordinateur a eu un souci » over a conversation that is fine
+    for tried in 0..6u32 {
         match local_page(&state, &id, &q, sync, &mut target).await {
-            Err(e) if e.code == Some("lab_snapshot_changed") => tokio::task::yield_now().await,
+            Err(e) if e.code == Some("lab_snapshot_changed") => tokio::time::sleep(Duration::from_millis(10 << tried)).await,
             result => return result,
         }
     }
