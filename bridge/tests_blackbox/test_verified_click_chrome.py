@@ -1,7 +1,12 @@
 """The last check must hold through trusted input (local pages, no payment data)."""
+import http.server
+import os
 import statistics
+import subprocess
+import sys
 import time
 from collections import Counter
+from pathlib import Path
 
 import pytest
 import test_signup_guard_chrome as browser
@@ -276,3 +281,189 @@ def test_embedded_quantity_rechecks_parent_after_release(shop, cross, checkout):
     assert shop.page("!!document.querySelector('p')"), answer
     assert shop.page("document.title") == ("" if checkout else "clicked"), answer
     assert ("Read the page again" if checkout else "Clicked element.") in answer, answer
+
+
+def open_widget(shop, sites, label="+", handlers="", script="", change=""):
+    """Build the frame chain inside out, waiting for the innermost load."""
+    base = {"A": shop.base, "B": shop.base.replace("127.0.0.1", "localhost")}
+    size = "position:absolute;inset:0;width:100%;height:100%;margin:0;border:0"
+    html = f"""<meta charset=utf-8><button id=c style="{size}" {handlers}
+        onclick="top.postMessage('clicked','*')">{label}</button>
+        <script>onmessage=()=>{{window.focus();c.focus();top.postMessage('focused','*')}};
+        {script}</script>"""
+    for site in reversed(sites):
+        name = f"widget-{time.time_ns()}.html"
+        (shop.dir / "site" / name).write_text(html)
+        src = f"{base[site]}/{name}"
+        html = f'<iframe src="{src}" style="{size}"></iframe>'
+    open_cart(shop, f"""window.hits=0;
+        function change() {{document.body.insertAdjacentHTML('beforeend',`{change}`);window.changed=true}}
+        onmessage=e=>{{
+            if(e.data==='clicked') hits++;
+            if(e.data==='focused') window.focused=true;
+            if(e.data==='change') change();
+        }}""", '<h1>Choose tickets</h1><iframe id=host width=300 height=80></iframe>')
+    shop.page(f"host.onload=()=>window.loaded=true;host.src='{src}'")
+    wait_for_widget(shop, "window.loaded")
+
+
+def wait_for_widget(shop, expression):
+    deadline = time.monotonic() + 5
+    while not shop.page(expression) and time.monotonic() < deadline:
+        time.sleep(.02)
+    assert shop.page(expression), expression
+
+
+@pytest.fixture
+def change_parent(shop, monkeypatch):
+    # postMessage may be delivered after the click, even with a busy
+    # loop in the frame. For a separate renderer, let the local server
+    # acknowledge the request only after the parent has actually changed.
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/change-parent":
+                return super().do_GET()
+            changed = shop.page("change(); window.changed")
+            self.send_response(204 if changed else 500)
+            self.end_headers()
+
+    def handler(*args):
+        Handler(*args, directory=shop.dir / "site")
+
+    monkeypatch.setattr(shop.site, "RequestHandlerClass", handler)
+    return """const req=new XMLHttpRequest();req.open('GET','/change-parent',false);req.send();"""
+
+
+@pytest.mark.parametrize("sites", ["BA", "BAB", "BABA", "ABBA"])
+@pytest.mark.parametrize("checkout", [False, True])
+def test_nested_frame_activation(shop, sites, checkout, change_parent):
+    update = "top.change()" if sites.endswith("A") else change_parent
+    handlers = f'onpointerup="{update}"' if checkout else ""
+    open_widget(shop, sites, handlers=handlers, change=CHECKOUT + PAY)
+    answer = shop.tool("click_element", selector="#host")
+    if checkout:
+        assert shop.page("window.changed && hits===0") and "Read the page again" in answer, answer
+    else:
+        assert "Clicked element." in answer, answer
+        wait_for_widget(shop, "hits===1")
+
+
+@pytest.mark.parametrize("sites", ["A", "B"])
+@pytest.mark.parametrize("event", ["pointerup", "keydown", "keyup"])
+@pytest.mark.parametrize("checkout", [False, True])
+def test_frame_activation_after_page_handler(shop, sites, event, checkout, change_parent):
+    # Force the change during the activating event, after the last preflight.
+    # A page's own debugger statement must neither authorise nor block input.
+    update = "top.change()" if sites == "A" else change_parent
+    labels = ["Confirmer", "Valider", "Réserver", "→", "+"] if event == "pointerup" else ["+", "Confirmer"]
+    for label in labels:
+        open_widget(shop, sites, label, f'on{event}="debugger;{update}"',
+                    "addEventListener('click',()=>{debugger},true)", CHECKOUT + PAY if checkout else "<p>Choose</p>")
+        if event == "pointerup":
+            answer = shop.tool("click_element", selector="#host")
+        else:
+            shop.page("host.contentWindow.postMessage('focus','*')")
+            wait_for_widget(shop, "window.focused")
+            answer = shop.tool("press_key", key="Enter" if event == "keydown" else " ")
+        wait_for_widget(shop, "window.changed")
+        if checkout:
+            assert shop.page("hits") == 0 and "Read the page again" in answer, (label, answer)
+        else:
+            assert ("Clicked element." if event == "pointerup" else "Pressed") in answer, (label, answer)
+            wait_for_widget(shop, "hits===1")
+
+
+def pin_test_processes(session, cpu):
+    # A container runtime can reset inherited affinity. Find the browser
+    # by its unique temporary profile and include only its process tree
+    # and our own bridge. New threads inherit their parent's affinity.
+    profile = os.fsencode(f"--user-data-dir={session.dir / 'profile'}")
+    processes = {session.proxy.pid}
+    parents = {}
+    for entry in Path("/proc").glob("[0-9]*"):
+        try:
+            if (entry / "comm").read_text().strip() != "chromium":
+                continue
+            pid = int(entry.name)
+            parents[pid] = int((entry / "stat").read_text().rsplit(")", 1)[1].split()[1])
+            if profile in (entry / "cmdline").read_bytes().split(b"\0"):
+                processes.add(pid)
+        except OSError:
+            continue
+    assert len(processes) > 1, "test Chromium not found"
+    while children := {pid for pid, parent in parents.items() if parent in processes} - processes:
+        processes.update(children)
+    for pid in processes:
+        for thread in Path(f"/proc/{pid}/task").glob("[0-9]*"):
+            try:
+                os.sched_setaffinity(int(thread.name), cpu)
+            except ProcessLookupError:
+                pass
+
+
+@pytest.mark.serial
+@pytest.mark.skipif(not hasattr(os, "sched_setaffinity"), reason="requires Linux CPU affinity")
+def test_frame_activation_under_load():
+    cpu = {max(os.sched_getaffinity(0))}
+    workers = []
+    session = browser.Session(settings=DEVTOOLS)
+    try:
+        open_widget(session, "B")
+        pin_test_processes(session, cpu)
+        for _ in range(8):
+            workers.append(subprocess.Popen([sys.executable, "-c",
+                                            f"import os; os.sched_setaffinity(0,{cpu})\nwhile True: pass"]))
+        time.sleep(1)
+        for i in range(20):
+            answer = session.tool("click_element", selector="#host")
+            assert "Clicked element." in answer, (i, answer)
+            wait_for_widget(session, f"hits==={i+1}")
+    finally:
+        for worker in workers:
+            worker.terminate()
+            worker.wait()
+        session.close()
+
+
+def test_parent_waits_through_slow_frame_click(shop):
+    # The parent must not process the queued checkout while the frame
+    # consumes its approval. Compare clocks, not message delivery order.
+    open_widget(shop, "B", change=CHECKOUT + PAY, script="""
+        c.onpointerdown=()=>top.postMessage('arm','*');
+        c.onclick=()=>{
+            const end=performance.now()+220;
+            while(performance.now()<end) {}
+            top.postMessage(performance.timeOrigin+performance.now(),'*');
+        };
+    """)
+    shop.page("""addEventListener('message',e=>{
+        if(e.data==='arm') setTimeout(()=>{
+            change();window.checkoutAt=performance.timeOrigin+performance.now();
+        },160);
+        if(typeof e.data==='number') window.clickedAt=e.data;
+    })""")
+    answer = shop.tool("click_element", selector="#host")
+    assert "Clicked element." in answer, answer
+    wait_for_widget(shop, "window.changed && window.clickedAt")
+    clicked, checkout = shop.page("[clickedAt,checkoutAt]")
+    assert clicked < checkout, (clicked, checkout, answer)
+
+
+def test_parent_navigation_interrupts_frame_release(shop):
+    (shop.dir / "site" / "new-checkout.html").write_text(CHECKOUT + PAY)
+    open_widget(shop, "B", handlers="""onpointerdown="top.postMessage('change','*')"
+        onpointerup="const end=performance.now()+350;while(performance.now()<end){}" """)
+    shop.page("change=()=>setTimeout(()=>location.replace('/new-checkout.html'),140)")
+    started = time.monotonic()
+    answer = shop.tool("click_element", selector="#host")
+    assert time.monotonic() - started < 5, answer
+    assert "Read the page again" in answer and shop.page("location.pathname") == "/new-checkout.html", answer
+
+
+@pytest.mark.parametrize("sites", ["A", "B"])
+def test_frame_timer_cannot_interrupt_activation(shop, sites):
+    open_widget(shop, sites, script="setInterval(()=>{debugger},5)")
+    for i in range(5):
+        answer = shop.tool("click_element", selector="#host")
+        assert "Clicked element." in answer, answer
+        wait_for_widget(shop, f"hits==={i+1}")
