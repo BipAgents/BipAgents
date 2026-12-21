@@ -125,6 +125,10 @@ def default_config(root: Path, fakes: Any, p8_path: str) -> Dict[str, Any]:
         "push": {"message_wait_seconds": 1},
         "limits": {"upload_max_mb": 1, "purge_interval_hours": 1000},
         "cron": {"watch": False},
+        # The bridge's morning look (plans/sources.rs) not during a test: after 8:00 it runs 5 s after a start, and asks
+        # its own « Shall I tell you when an e-mail has waited… » card for a mailbox just added. A test slower than those
+        # 5 s found one card too many (21/12: six mail and plan tests). Its own tests say « any » (SOURCES).
+        "plans_sources": {"morning": "23:59"},
         # The weather and route tools' services: never the real ones.
         "weather": {"met_url": fakes.maps.url + "/weatherapi/locationforecast/2.0/complete",
                     "geocoder_url": fakes.maps.url + "/search"},
