@@ -361,6 +361,8 @@ pub struct Cdp {
     events: VecDeque<Value>,
     // A trusted click can destroy its context before mouseReleased returns.
     click_receipt: Option<(String, i64, String)>,
+    // Pending isolated evaluation holding the parent during an iframe click.
+    parent_hold: Option<(u64, std::time::Instant)>,
     // Optional on the short-lived navigation connection only. Never retain headers, URLs or bodies.
     requests: Option<Box<Loading>>,
 
@@ -480,7 +482,7 @@ impl Cdp {
             .await
             .map_err(|_| FillError::Unreachable)?
             .map_err(|_| FillError::Unreachable)?;
-        Ok(Cdp { ws: Box::new(ws), next: 0, events: VecDeque::new(), click_receipt: None, requests: None, leave: false })
+        Ok(Cdp { ws: Box::new(ws), next: 0, events: VecDeque::new(), click_receipt: None, parent_hold: None, requests: None, leave: false })
     }
 
     /// An event read while waiting: a « leave this page? » answered when `leave`, everything else kept for `frames`.
@@ -533,7 +535,15 @@ impl Cdp {
     }
 
     async fn read_one(&mut self, deadline: tokio::time::Instant) -> Result<Option<Value>, FillError> {
-        self.read_one_wiping(deadline, false).await
+        let answer = self.read_one_wiping(deadline, false).await?;
+        if let (Some((id, _)), Some(message)) = (&self.parent_hold, &answer) {
+            if message["id"].as_u64() == Some(*id) || message["method"] == "Page.frameNavigated"
+                || message["method"] == "Runtime.executionContextsCleared"
+            {
+                self.parent_hold = None;
+            }
+        }
+        Ok(answer)
     }
 
     /// `read_one`; `wipe`: the frame's raw text overwritten once parsed, when the bridge holds it alone (a snapshot
@@ -600,7 +610,8 @@ impl Cdp {
         expression: String,
         token: &str,
     ) -> Result<Option<f64>, FillError> {
-        let params = json!({"expression":expression, "contextId":ctx});
+        let started = std::time::Instant::now();
+        let params = json!({"expression":expression, "contextId":ctx, "timeout":1000});
         let id = self.send_command("Runtime.evaluate", params, Some(session)).await?;
         let deadline = tokio::time::Instant::now() + CALL_TIMEOUT;
         while let Some(answer) = self.read_one(deadline).await? {
@@ -611,14 +622,29 @@ impl Cdp {
             if answer["sessionId"] == session && answer["method"] == "Runtime.bindingCalled"
                 && p["executionContextId"] == ctx && p["name"] == "__bipParentReady"
             {
-                return Ok(p["payload"].as_str().and_then(|s| s.strip_prefix(token))
-                    .and_then(|s| s.parse::<f64>().ok()).filter(|t| t.is_finite()));
+                let until = p["payload"].as_str().and_then(|s| s.strip_prefix(token))
+                    .and_then(|s| s.parse::<f64>().ok()).filter(|t| t.is_finite());
+                if until.is_some() {
+                    self.parent_hold = Some((id, started));
+                }
+                return Ok(until);
             }
             if answer.get("method").is_some() {
                 self.note(answer).await?;
             }
         }
         Ok(None)
+    }
+
+    /// Only interrupt our own still-running isolated evaluation. A reply
+    /// or navigation cancels the hold. After a stall leave the watchdog to
+    /// finish it rather than risk interrupting the next page task.
+    pub(crate) async fn finish_parent_click(&mut self, session: &str) {
+        if let Some((_, started)) = self.parent_hold.take() {
+            if started.elapsed() < Duration::from_millis(100) {
+                let _ = self.call("Runtime.terminateExecution", json!({}), Some(session)).await;
+            }
+        }
     }
 
     /// Background Chrome queues pointer movement until the next paint, often five seconds away.
