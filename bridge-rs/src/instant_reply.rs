@@ -11,6 +11,9 @@
 //! A failed, empty, too long or questioning answer, or a model the bridge can't call: a sentence from a small table
 //! (`CANNED`), turning. A turn restarted with the words (turn_restart.rs) answers by itself at once: nothing here.
 //!
+//! **An app that draws reactions gets none of this** (1.3.2, Alex 21/12): the Bip puts 👀 on the message instead, with no
+//! model call and no note (threads/eyes.rs); the check stays. A first message's line (below) is the same for every app.
+//!
 //! **A row of the bridge's, never Hermes'.** The sentence is kept in `thread_instant` (agent, client_id, thread, text)
 //! and served in the timeline as an agent message `i_<client_id>` with `instant: true`, right after the person's
 //! message it answers (its `s_` item, then Hermes' stored row: matched by `client_id`), or at its time while that

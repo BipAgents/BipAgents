@@ -76,3 +76,14 @@ Un emoji seul du Bip change cette liste sans ajouter de bulle. Un emoji avec tex
 - Ancienne app sans le paramètre de lecture, rappel en texte sur les réponses, par exemple `{"id":"m_b","text":"↩ Moi · On sera quatre.\nJe prévois quatre places."}`. Aucun message vide.
 - Partage en lecture seule, par exemple `{"thread":{"read_only":true},"items":[{"id":"m_b","reply_to":{"state":"unavailable"}}]}`. Aucune écriture ni avis, noms et saut seulement dans le périmètre visible.
 - Se fier au statut HTTP. 404 cible absente ou hors fil, 409 conflit ou attente, 403 ou 423 écriture interdite, 422 format invalide. Exemples `{"detail":"message unavailable"}`, `{"detail":"invalid emoji"}`. Conserver le brouillon, relire une page avant de réessayer. Ne jamais renvoyer en silence sans citation.
+
+## Les yeux 👀 pendant que le Bip travaille
+
+Ajouter `"reply_react":1` au corps de chaque POST /v1/threads/{id}/messages (un ancien pont l'ignore). Sans lui, l'app garde la phrase d'aujourd'hui. Un message ajouté au tour en cours, ou en attente derrière lui, porte alors le signe du Bip, sans phrase. L'app ne calcule rien, elle dessine `reactions` comme d'habitude, aussi sur un élément `s_…`. Le signe disparaît de la page à la fin du tour, relire la fenêtre visible comme après toute réponse. `queued` vrai sur un élément `s_…` veut dire qu'il attend son tour. Garder sa bulle à l'écran après la réponse `"state":"queued"`.
+
+```json
+{"agent":"vie","client_id":"phone_005","text":"Avant midi","reply_react":1}
+{"id":"s_phone_005","client_id":"phone_005","text":"Avant midi","sending":true,"added_during_run":true,"queued":true,"reactions":[{"author":"agent:vie","name":"Vie","emoji":"👀"}]}
+```
+
+Ne jamais ajouter `reply_react` à l'adresse de GET /v1/threads/{id}/changes, tous les ponts le refusent (422). Ses éléments portent déjà les réactions.

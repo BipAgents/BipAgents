@@ -124,6 +124,9 @@ pub struct Item {
     /// for the creator; kept across a restart, so its turn is still its writer's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<Value>,
+    /// It waits behind a turn with the Bip's 👀 on it (threads/eyes.rs), until its own turn ends.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub eyes: bool,
 }
 
 /// A message the sending route hands to the queue: its app id and Hermes' input.
@@ -140,6 +143,8 @@ pub struct Sent {
     pub thinking: Option<bool>,
     /// Its writer in a family agent's common conversation (family_thread.rs).
     pub by: Option<Value>,
+    /// [`Item::eyes`].
+    pub eyes: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -149,6 +154,9 @@ pub struct Running {
     pub session_id: String,
     pub text: String,
     pub started_at: String,
+    /// The app's id for its message, when it waited with the Bip's 👀 ([`Item::eyes`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -157,6 +165,13 @@ struct Steer {
     text: String,
     #[serde(default)]
     client_id: Option<String>,
+}
+
+/// A message a turn took with the Bip's 👀 on it (threads/eyes.rs).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct Taken {
+    run_id: String,
+    client_id: String,
 }
 
 /// One agent's queue, as kept on disk.
@@ -176,6 +191,9 @@ pub struct AgentQueue {
     /// Words steered through the bridge into runs going on: those a run did not take come back in the queue.
     #[serde(default)]
     steers: Vec<Steer>,
+    /// The messages steered into runs going on that carry the Bip's 👀: only those of a run still going on count.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    taken: Vec<Taken>,
 }
 
 #[cfg(test)]
@@ -213,6 +231,29 @@ impl AgentQueue {
 
     fn waits_in(&self, session_id: &str) -> bool {
         self.items.iter().any(|i| i.session_id == session_id)
+    }
+
+    /// The app ids of the messages waiting in this conversation with the Bip's 👀, whether it shows now or not.
+    pub fn waiting_with_eyes(&self, session_id: &str) -> Vec<String> {
+        self.items.iter().filter(|i| i.eyes && i.session_id == session_id).filter_map(|i| i.client_id.clone()).collect()
+    }
+
+    /// The app ids of the messages the Bip's 👀 is on now: steered into one of the turns going on here (`live`), the
+    /// queue's own turn's when it waited behind another, and those that start once the turn ends (none held by a pause
+    /// with nothing running). Said of what is known now: a turn over, stopped or lost with the bridge takes them away.
+    pub fn with_eyes(&self, session_id: &str, live: &[String]) -> Vec<String> {
+        let taken = self.taken.iter().filter(|t| live.contains(&t.run_id)).map(|t| t.client_id.clone());
+        let running = self
+            .running
+            .iter()
+            .filter(|r| r.session_id == session_id && live.contains(&r.run_id))
+            .filter_map(|r| r.client_id.clone());
+        let waiting = self
+            .items
+            .iter()
+            .filter(|i| i.eyes && i.session_id == session_id && (!live.is_empty() || !self.paused || i.pushed))
+            .filter_map(|i| i.client_id.clone());
+        taken.chain(running).chain(waiting).collect()
     }
 
     /// Ids listed first, in that order; the rest after, as they were. Unknown ids are left out.
@@ -256,6 +297,8 @@ impl AgentQueue {
         // completed turns, failed turns (401/429/credit/network), loop-brake stops, and token/euro limit stops.
         let steered: Vec<Steer> = self.steers.iter().filter(|s| s.run_id == run_id).cloned().collect();
         self.steers.retain(|s| s.run_id != run_id);
+        let (taken, others): (Vec<Taken>, _) = self.taken.drain(..).partition(|t| t.run_id == run_id);
+        self.taken = others;
         // a first message's line note steered beside the turn and never read is not the person's (instant_reply.rs)
         let pending_steer = if stopped_at.is_some() {
             None
@@ -267,7 +310,8 @@ impl AgentQueue {
                 // shown without the bridge's note to the agent (instant_reply.rs), which still goes with the words
                 let shown = crate::instant_reply::without_note(pending);
                 let input = (shown != pending).then(|| Value::String(pending.to_string()));
-                let sent = Sent { client_id: first.client_id.clone(), input, ..Sent::default() };
+                let eyes = taken.iter().any(|t| Some(&t.client_id) == first.client_id.as_ref());
+                let sent = Sent { client_id: first.client_id.clone(), input, eyes, ..Sent::default() };
                 self.items.insert(0, new_item(s, &shown, true, sent));
                 changed = true;
             }
@@ -333,6 +377,7 @@ pub(crate) fn new_item(session_id: &str, text: &str, late: bool, sent: Sent) -> 
         thinking: sent.thinking,
         pushed: false,
         by: sent.by,
+        eyes: sent.eyes,
     }
 }
 
@@ -699,7 +744,8 @@ impl Queues {
             q.steers.retain(|s| s.run_id != run_id);
             for (at, (said, client_id)) in words.into_iter().enumerate() {
                 let input = Some(Value::String(format!("{CARRIED_NOTE}\n{said}")));
-                let mut item = new_item(session_id, &said, true, Sent { input, client_id, ..Sent::default() });
+                let eyes = q.taken.iter().any(|t| Some(&t.client_id) == client_id.as_ref());
+                let mut item = new_item(session_id, &said, true, Sent { input, client_id, eyes, ..Sent::default() });
                 item.pushed = true;
                 q.items.insert(at, item);
             }
@@ -716,6 +762,16 @@ impl Queues {
     /// Words of the person went into that run while it went on (`steer`; read like `waits_in`).
     pub fn steered_into(&self, agent: &str, run_id: &str) -> bool {
         lock(&self.state).get(agent).is_some_and(|q| q.steers.iter().any(|s| s.run_id == run_id))
+    }
+
+    /// The Bip's 👀 on a message that went into `run_id` (threads/eyes.rs), kept quietly: the send tells the apps.
+    pub fn took_with_eyes(&self, agent: &str, run_id: &str, client_id: &str) {
+        self.update_quiet(agent, |q| {
+            q.taken.push(Taken { run_id: run_id.to_string(), client_id: client_id.to_string() });
+            let extra = q.taken.len().saturating_sub(50);
+            q.taken.drain(..extra);
+            (true, ())
+        });
     }
 
     /// The run going on in a conversation, as the hub follows it.
@@ -977,6 +1033,7 @@ impl Queues {
                 session_id: item.session_id.clone(),
                 text: item.text.clone(),
                 started_at: started,
+                client_id: item.client_id.clone().filter(|_| item.eyes),
             });
             q.runs.insert(item.session_id.clone(), run_id.clone());
             q.changed();
@@ -1032,6 +1089,9 @@ impl Queues {
                 self.steer(agent, &item.session_id, None, &words, item.client_id.as_deref()).await.map_err(hermes_error)?;
             if let Some(run) = steered {
                 self.hub.set_phone(&agent.name, &run, item.phone.as_deref());
+                if let Some(client_id) = item.client_id.as_deref().filter(|_| item.eyes) {
+                    self.took_with_eyes(&agent.name, &run, client_id);
+                }
                 let queue = self.remove(&agent.name, item_id).unwrap_or_else(|| self.get(&agent.name));
                 return Ok(json!({"steered": true, "pushed": false, "run_id": run, "queue": queue.snapshot(&agent.name)}));
             }
@@ -1205,8 +1265,13 @@ async fn delete_item(
         dispatch::end_pending(&state.store, &agent.name, uid, generation, "cancelled").await?;
         Some(guard)
     } else { None };
+    let session = queues.get(&agent.name).items.into_iter().find(|i| i.id == item_id && i.eyes).map(|i| i.session_id);
     let queue = queues.remove(&agent.name, &item_id).ok_or_else(HttpError::not_found)?;
     tracing::info!(agent = %agent.name, "queue: message cancelled");
+    if session.is_some() {
+        // its bubble was in the conversation (threads/eyes.rs): the open screens read it again
+        crate::threads::threads_of(&state).touch(&agent.name, session.as_deref(), "queue").await;
+    }
     Ok(web::ok(queue.snapshot(&agent.name)))
 }
 
@@ -1268,6 +1333,7 @@ mod tests {
             thinking: None,
             pushed: false,
             by: None,
+            eyes: false,
         }
     }
 
@@ -1310,7 +1376,7 @@ mod tests {
     fn a_message_of_files_alone_says_its_files() {
         // 6/11: a photo sent alone waited as an empty row (« En attente (1) », nothing to read)
         let photo = json!({"kind": "image", "name": "photo.jpg", "mime": "image/jpeg", "size": 1234, "path": "/u/2026-11/a-photo.jpg"});
-        let sent = Sent { client_id: Some("c1".into()), input: None, attachments: vec![photo.clone()], voice: false, phone: None, thinking: None, by: None };
+        let sent = Sent { client_id: Some("c1".into()), input: None, attachments: vec![photo.clone()], voice: false, phone: None, thinking: None, by: None, eyes: false };
         let mut q = queue_of(&[]);
         q.items.push(new_item("s1", "", false, sent));
         let shown = q.snapshot("maison");
@@ -1433,6 +1499,48 @@ mod tests {
         assert_eq!(q.items[0].text, "Kerfy studio");
     }
 
+    /// The Bip's 👀 (threads/eyes.rs) is only on what a turn still going on took, or what one going on makes wait.
+    #[test]
+    fn the_eyes_follow_the_turn_that_takes_the_message() {
+        let mut q = queue_of(&[("a", "s1"), ("b", "s1"), ("c", "s2")]);
+        for (n, i) in q.items.iter_mut().enumerate() {
+            i.client_id = Some(format!("c{n}"));
+            i.eyes = n != 1;
+        }
+        q.taken = vec![
+            Taken { run_id: "r1".into(), client_id: "in".into() },
+            Taken { run_id: "lost".into(), client_id: "crashed".into() },
+        ];
+        let live = |r: &str| vec![r.to_string()];
+        assert_eq!(q.with_eyes("s1", &live("r1")), ["in", "c0"], "neither the other's, nor one without, nor a dead run's");
+        // kept on disk, and a queue written before reads back
+        let kept: AgentQueue = serde_json::from_str(&serde_json::to_string(&q).unwrap()).unwrap();
+        assert_eq!(kept.with_eyes("s1", &live("r1")), ["in", "c0"]);
+        // the turn ends: its own go; the next one waits a moment for its start, still in hand
+        assert!(q.run_ended("r1", Some("s1"), "run.completed", None, None).1);
+        assert_eq!(q.with_eyes("s1", &[]), ["c0"]);
+        assert_eq!(q.taken.len(), 1);
+        // its own turn: until that one ends, or is lost
+        q.items.remove(0);
+        let mut running: Running =
+            serde_json::from_value(json!({"item_id": "a", "run_id": "r2", "session_id": "s1", "text": "", "started_at": ""})).unwrap();
+        running.client_id = Some("c0".into());
+        q.running = Some(running);
+        assert_eq!(q.with_eyes("s1", &live("r2")), ["c0"]);
+        assert!(q.with_eyes("s1", &[]).is_empty());
+        // stopped with something waiting: paused, nothing in hand
+        q.items[0].eyes = true;
+        assert!(!q.run_ended("r2", Some("s1"), "run.cancelled", None, None).1);
+        assert!(q.paused && q.with_eyes("s1", &[]).is_empty());
+        assert_eq!(q.waiting_with_eyes("s1"), ["c1"]);
+        // words a turn never took come back first in line with their sign
+        q.paused = false;
+        q.record_steer_for_test("r3", "late words", Some("late"));
+        q.taken.push(Taken { run_id: "r3".into(), client_id: "late".into() });
+        q.run_ended("r3", Some("s1"), "run.completed", Some("late words"), None);
+        assert_eq!(q.with_eyes("s1", &[]), ["late", "c1"]);
+    }
+
     #[test]
     fn the_queues_own_turn_ending_is_forgotten() {
         let mut q = queue_of(&[]);
@@ -1442,6 +1550,7 @@ mod tests {
             session_id: "s1".into(),
             text: "x".into(),
             started_at: "t".into(),
+            client_id: None,
         });
         q.runs.insert("s1".into(), "r3".into());
         let (changed, follows) = q.run_ended("r3", None, "run.completed", None, None);

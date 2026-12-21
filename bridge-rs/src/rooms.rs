@@ -321,6 +321,10 @@ pub struct Turn {
     /// The person handed its task to this agent meanwhile: the run stops, it writes its handover note.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reassigned: Option<String>,
+    /// The person's messages written while the room was at work that this turn answers: its agent's 👀 is on them until
+    /// it ends (threads/eyes.rs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub takes: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1465,6 +1469,10 @@ impl Rooms {
             for agent in &agents {
                 room.enqueue(agent, 0, mid);
                 crate::rooms_tasks::tag_turn(room, agent, task);
+                // (one waiting already for an earlier message reads this one too)
+                if let Some(turn) = room.queue.iter_mut().find(|t| busy && t.agent == *agent) {
+                    turn.takes.push(mid);
+                }
             }
             room.progress.blocked.clear(); // the person spoke
             Some((stored, busy))
@@ -2874,6 +2882,9 @@ pub(crate) fn bubble_page(config: &Config, room: &Room, hub: Option<&RunHub>, wa
                 .unwrap_or_else(|| json!({"state":"deleted","id":id}))
         });
         crate::threads::bubbles::show(row, quote, signs(config, m), modern);
+        for turn in room.current.iter().chain(&room.queue).filter(|t| modern && t.takes.contains(&m.id)) {
+            crate::threads::eyes::show(config, &turn.agent, row);
+        }
     }
     let mut view = room_view(config, room, hub);
     view["handoffs"] = recent_handoffs(room);

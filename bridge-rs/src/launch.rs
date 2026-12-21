@@ -251,6 +251,7 @@ pub async fn launch(state: &AppState, from: &AgentConfig, agent: &AgentConfig, b
         thinking: None,
         by: None,
         instant_first: false,
+        reply_react: Default::default(),
     };
     let sent = match crate::threads::send::send(state, &agent, Some(thread), message).await {
         Ok(sent) => sent,
