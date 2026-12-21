@@ -16,6 +16,7 @@ import re
 import socket
 import threading
 import time
+from contextlib import closing
 
 import test_watchers as tw
 from test_connectors import tool as connector_tool
@@ -136,12 +137,15 @@ def test_2_model_outage_survives_restart_and_a_new_outage_is_announced(bridges, 
         assert (job["enabled"], job["failures"], job["fix"]) == (True, 0, None)
         if notice:
             notices.append(notice)
-        assert [i["text"] for i in boite_items(bridge)] == notices
+        # Stored before « routine ran »: nothing missing, nothing more. Its row in the list the apps read is written
+        # just after, by a task of its own (outbox.rs `ingest`): 94 ms later on a busy machine (21/12).
+        with closing(bridge.db()) as db:
+            assert [t for (t,) in db.execute("SELECT text FROM outbox ORDER BY created_at")] == notices
+        assert wait_until(lambda: [i["text"] for i in boite_items(bridge)] == notices, timeout=20), boite_items(bridge)
     assert cards(bridge, "bip-fix-") == [] and repair_runs(fakes) == []
 
 
 def test_2_native_agent_answers_each_manual_run_when_the_provider_refuses_connections(bridges):
-    from contextlib import closing
     from test_lab_automations import pilot
     from test_rust_agent_122_parity import _setup_rust_bridge
 
