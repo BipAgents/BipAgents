@@ -136,3 +136,20 @@ def test_source_archive_builds_the_project_image_before_exposing_the_default_nam
     assert sandbox_podman[1][-2:] == [str(shared_images.REPO / "sandbox/Containerfile"),
                                      str(shared_images.REPO / "sandbox")]
     assert [ENGINE, "tag", "local-build-id", IMAGE] in sandbox_podman
+
+
+@pytest.mark.parametrize("location", ["", 'data_dir = "~/data"', '[outbox]\ndb_path = "~/data/custom.db"'])
+def test_linked_expert_update_prepares_the_image_without_changing_preferences(tmp_path, sandbox_podman, location):
+    config = tmp_path / ".config/bipagents/bridge.toml"
+    config.parent.mkdir(parents=True)
+    saved = location + '\n[hermes]\nexpert_unsandboxed = true\n[sandbox]\nisolate = "off"\n'
+    config.write_text(saved)
+    data = tmp_path / ("data" if location else ".local/share/hermes-bridge")
+    data.mkdir(parents=True)
+    link = data / "home-link"
+    link.write_text("{")
+    assert rust_sandbox.prepare(hermes.Runner(), tmp_path, ENGINE) is True
+    assert any(cmd[1] == "tag" for cmd in sandbox_podman)
+    link.unlink()
+    assert rust_sandbox.prepare(hermes.Runner(), tmp_path, ENGINE) is None
+    assert config.read_text() == saved

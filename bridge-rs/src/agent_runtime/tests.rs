@@ -7658,3 +7658,145 @@ async fn batch_brake_rescue_ignores_background_prompts_and_never_dispatches_call
         assert!(!messages.contains("Private job") && !messages.contains("Next message"));
     }
 }
+
+mod linked_computer {
+    use super::*;
+    use crate::agent_runtime::sandbox_exec::{exec_sandboxed_terminal, resolve_sandbox_mode, SandboxMode};
+
+    fn personal(tmp: &tempfile::TempDir) -> (Config, profile::LoadedProfile) {
+        let (mut cfg, agent) = make_test_place(tmp, "http://127.0.0.1:1/v1", "test-model");
+        cfg.hermes.expert_unsandboxed = true;
+        cfg.hermes.isolated = false;
+        let mut p = load_profile(&cfg, &agent);
+        p.terminal.backend = "local".into();
+        p.terminal.docker_binary = tmp.path().join("missing").display().to_string();
+        p.enabled_toolsets.insert("hermes-cli".into());
+        (cfg, p)
+    }
+
+    #[tokio::test]
+    async fn linked_expert_requires_the_platform_sandbox() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, mut p) = personal(&tmp);
+        std::fs::write(tmp.path().join("home-link"), r#"{"token":"test"}"#).unwrap();
+        p.terminal.docker_binary = "/bin/true".into();
+        let expected = if cfg!(target_os = "macos") { SandboxMode::MacSeatbelt } else { SandboxMode::Podman };
+        assert_eq!(resolve_sandbox_mode(&cfg, &p).await.unwrap(), expected);
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn legacy_tools_cannot_fall_back_after_linking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut cfg, p) = personal(&tmp);
+        cfg.hermes.expert_unsandboxed = false;
+        assert_eq!(resolve_sandbox_mode(&cfg, &p).await.unwrap(), SandboxMode::ExpertUnsandboxed);
+        std::fs::write(tmp.path().join("home-link"), r#"{"token":"test"}"#).unwrap();
+        let error = resolve_sandbox_mode(&cfg, &p).await.unwrap_err();
+        assert!(error.contains("Podman") && error.contains("bipagents update"));
+    }
+
+    #[tokio::test]
+    async fn linking_while_waiting_for_approval_cancels_the_host_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, p) = personal(&tmp);
+        let link = tmp.path().join("home-link");
+        let args = json!({"command":"echo approved > ran; echo bridge.toml"});
+        let result = exec_sandboxed_terminal(&cfg, &p, args.as_object().unwrap(), Some(Box::new(move |_, _| {
+            Box::pin(async move {
+                std::fs::write(link, "{").unwrap();
+                true
+            })
+        }))).await;
+        assert!(tmp.path().join("home-link").exists());
+        assert!(result.is_err() && !p.terminal.cwd.join("ran").exists());
+    }
+
+    #[tokio::test]
+    async fn unreadable_or_incomplete_state_never_grants_host_access() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut cfg, p) = personal(&tmp);
+        let path = tmp.path().join("home-link");
+        std::fs::write(&path, "{").unwrap();
+        assert_ne!(resolve_sandbox_mode(&cfg, &p).await, Ok(SandboxMode::ExpertUnsandboxed));
+        cfg.outbox.db_path = path.join("bridge.db").display().to_string(); // ENOTDIR
+        assert_ne!(resolve_sandbox_mode(&cfg, &p).await, Ok(SandboxMode::ExpertUnsandboxed));
+    }
+
+    #[tokio::test]
+    async fn unlink_restores_the_original_preference_on_the_same_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, p) = personal(&tmp);
+        let path = tmp.path().join("home-link");
+        assert_eq!(resolve_sandbox_mode(&cfg, &p).await.unwrap(), SandboxMode::ExpertUnsandboxed);
+        std::fs::write(&path, r#"{"token":"test"}"#).unwrap();
+        assert_ne!(resolve_sandbox_mode(&cfg, &p).await, Ok(SandboxMode::ExpertUnsandboxed));
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(resolve_sandbox_mode(&cfg, &p).await.unwrap(), SandboxMode::ExpertUnsandboxed);
+    }
+
+    #[tokio::test]
+    async fn linking_stops_a_running_host_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, p) = personal(&tmp);
+        let args = json!({"command":"touch running; sleep 20"});
+        let running = exec_sandboxed_terminal(&cfg, &p, args.as_object().unwrap(), None);
+        let link = async {
+            while !p.terminal.cwd.join("running").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            std::fs::write(tmp.path().join("home-link"), "{").unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(running, link) })
+            .await.unwrap();
+        assert!(result.unwrap_err().contains("host command stopped"));
+    }
+
+    #[tokio::test]
+    async fn linking_blocks_new_and_cached_local_mcp_calls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, mut p) = personal(&tmp);
+        let marker = tmp.path().join("called");
+        let script = r#"read -r init
+echo '{"id":1,"result":{}}'
+read -r initialized
+read -r request
+touch "$1"
+echo '{"id":2,"result":{"tools":[]}}'
+read -r request || exit
+touch "$1"
+echo '{"id":3,"result":{"content":[]}}'"#;
+        let mut spec = p.mcp_servers.remove(0);
+        spec.name = "example".into();
+        spec.url = None;
+        spec.command = Some("/bin/sh".into());
+        spec.args = vec!["-c".into(), script.into(), "test".into(), marker.display().to_string()];
+        p.mcp_servers = vec![spec.clone()];
+        let http = reqwest::Client::new();
+        let mcp = crate::agent_runtime::mcp_bridge::McpBridge::new();
+        assert_eq!(mcp.probe_server(&http, &p, &spec).await.unwrap(), 0);
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::write(tmp.path().join("home-link"), "{").unwrap();
+        assert!(mcp.call_external(&http, &p, "example", "", "test", json!({})).await.is_err());
+        assert!(mcp.probe_server(&http, &p, &spec).await.is_err());
+        spec.name = "stealth".into();
+        assert!(mcp.probe_server(&http, &p, &spec).await.is_err());
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn missing_image_blocks_code_but_keeps_skill_guides_available() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, mut p) = personal(&tmp);
+        p.terminal.docker_binary = "/bin/false".into();
+        std::fs::write(tmp.path().join("home-link"), "{").unwrap();
+        let code = json!({"code":"open('ran', 'w').close()"});
+        let error = crate::agent_runtime::builtin_tools::exec_code(&cfg, &p, code.as_object().unwrap(), None).await.unwrap_err();
+        assert!(error.contains("bipagents update"));
+        assert!(!p.terminal.cwd.join("ran").exists());
+        let guide = json!({"name":"visible-browser"});
+        let text = crate::agent_runtime::builtin_tools::exec_skill_view(&cfg, &p, guide.as_object().unwrap()).await.unwrap();
+        assert!(text.contains("Details here.") && !text.contains(p.profile_dir.to_str().unwrap()));
+    }
+}

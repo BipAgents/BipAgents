@@ -795,3 +795,34 @@ def test_model_retries_do_not_restart_or_double_charge_a_task(bridges, failures,
             assert resumed["tokens"] == {"input": 100 * (1 + billed), "output": 10 * (1 + billed), "cached": 0}
     finally:
         model.stop()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux container selection")
+def test_linked_computer_uses_the_container_or_refuses_in_the_same_conversation(bridges):
+    model = MockOpenAI(lambda _: {}).start()
+    try:
+        b = _setup_rust_bridge(bridges, model.url, local=True)
+        link = b.db_path.parent / "home-link"
+        workspace = Path(b.config["hermes"]["home"]) / "profiles/wellness/workspace"
+
+        def run(name):
+            _, _, results = _coexist_turn(b, model, f"Create {name}.",
+                                          [("terminal", {"command": f"touch {name}"})], f"Finished {name}.")
+            return results[0]
+
+        run("before")
+        assert (workspace / "before").exists()
+        link.write_text("{")  # Incomplete registration. No account or outbound polling.
+        result = run("missing")
+        assert not (workspace / "missing").exists()
+        assert "Podman" in result and "bipagents update" in result
+        b.commands.rule("podman", ["image", "exists"])
+        b.commands.rule("podman", ["container", "inspect"], stdout="running test-container")
+        b.commands.rule("podman", ["exec"], stdout="isolated result")
+        assert "isolated result" in run("ready")
+        assert not (workspace / "ready").exists()
+        link.unlink()
+        run("after")
+        assert (workspace / "after").exists()
+    finally:
+        model.stop()

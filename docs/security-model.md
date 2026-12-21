@@ -154,8 +154,14 @@ repair) and the agents' questions. No site needs the person's OK otherwise (sinc
   As in 1.3, `cd /partage && rm x`, loops, `xargs` and programs that compute their target can change or delete
   a writable file without a card.
   Write-time checks on mounted folders are planned for **1.3.2**. The legacy Hermes gateway decides which
-  commands to submit to the bridge. Home installs still allow local execution without a sandbox. The app
-  flags it in the agent’s advanced settings.
+  commands to submit to the bridge.
+
+  **Computers linked to an account.** From the next command, the Rust runtime requires a sandbox, even
+  during an ongoing turn. It uses Seatbelt on macOS by default and a container on Linux. If the container
+  or image is missing, commands are refused. Install Podman and run `bipagents update`. Custom local MCP
+  commands are unavailable while linked. Unlinking restores the previous settings. Expert mode
+  (`[hermes] expert_unsandboxed = true`) and the local fallback for older 1.2 profiles apply only on
+  unlinked personal computers.
 
 - **A purchase or a browse asks one card at most: the payment** (owner decision 09/12/2026, after a gift card bought
   on a café's site showed seven « Accordé » lines, three site cards and two asks in words: « 1 carte au maximum et

@@ -128,6 +128,7 @@ pub struct LoadedProfile {
     /// Toolsets explicitly turned ON via bridge-side overrides (`<data_dir>/rust-toolsets/<agent>.json`, Point 6).
     pub override_enabled_toolsets: HashSet<String>,
     pub mcp_servers: Vec<McpServerSpec>,
+    pub(super) browser_dir: PathBuf,
     pub terminal: TerminalSpec,
     /// Read-only directories accessible for reading (e.g. `upload_dir_host`), NEVER writable by file tools!
     pub read_only_paths: Vec<PathBuf>,
@@ -937,6 +938,7 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
         disabled_toolsets,
         override_enabled_toolsets,
         mcp_servers,
+        browser_dir: crate::browsers::folder(config, &agent.name),
         terminal,
         read_only_paths,
         sandboxed: agent.sandboxed,

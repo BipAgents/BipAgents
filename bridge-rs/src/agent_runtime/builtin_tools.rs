@@ -1537,12 +1537,8 @@ pub async fn exec_skill_view(
     profile: &LoadedProfile,
     args: &Map<String, Value>,
 ) -> Result<String, String> {
-    super::sandbox_exec::prepare_coexist_sandbox(profile).await;
-    let mode = if profile.coexist_without_sandbox() {
-        None
-    } else {
-        Some(super::sandbox_exec::resolve_sandbox_mode(config, profile).await?)
-    };
+    // A guide remains readable without a shell. Never expose a host skill path in that case.
+    let mode = super::sandbox_exec::available_sandbox_mode(config, profile).await?;
     super::skill_files::view(profile, args, mode)
 }
 

@@ -793,6 +793,10 @@ pub(crate) enum LabStart {
 }
 
 impl RustAgentRuntime {
+    pub(crate) fn close_stdio_clients(&self) {
+        self.mcp.close_stdio_clients();
+    }
+
     pub fn new(http: reqwest::Client, config: SharedConfig) -> Self {
         Self {
             http,

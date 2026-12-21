@@ -8,8 +8,8 @@
 //!   reads & writes strictly to the agent's workspace, a dedicated per-agent temp directory, and
 //!   explicitly authorized shared folders (`shares`), while explicitly denying access to `~/.hermes`,
 //!   `~/.config/bipagents`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/Library/Keychains`, and `vault/`.
-//! - **Expert unsandboxed mode (`[hermes] expert_unsandboxed = true`)**: ONLY allowed on self-hosted
-//!   home installs (`!config.cloud && !handover::on_offer()`). Every risky command triggers an explicit
+//! - **Expert unsandboxed mode (`[hermes] expert_unsandboxed = true`)**: ONLY allowed on unlinked
+//!   self-hosted computers. Every risky command triggers an explicit
 //!   fail-closed `approval.request` (`pattern_key: "terminal_unsandboxed"`) before running.
 
 use std::future::Future;
@@ -96,52 +96,55 @@ pub(crate) async fn prepare_coexist_sandbox(profile: &LoadedProfile) {
     }).await;
 }
 
-/// Resolves the mandatory sandbox mode for this execution environment.
-/// Fails closed on any unknown `terminal.backend` (Claude Finding #2).
-/// On the all-included offer (`on_offer()`) or `config.cloud`, expert unsandboxed mode is NEVER permitted.
+/// Skill guides can be read without a shell. Commands require an available mode.
 pub async fn resolve_sandbox_mode(config: &Config, profile: &LoadedProfile) -> Result<SandboxMode, String> {
-    let backend = profile.terminal.backend.trim().to_ascii_lowercase();
+    available_sandbox_mode(config, profile).await?.ok_or_else(|| {
+        "terminal: an isolated workspace is required (install Podman and run bipagents update)".into()
+    })
+}
+
+/// Profiles outlive linking and unlinking. Cache only the legacy image probe,
+/// never permission to use the host or the result of a linked computer's probe.
+pub(super) async fn available_sandbox_mode(config: &Config, profile: &LoadedProfile) -> Result<Option<SandboxMode>, String> {
+    let spec = &profile.terminal;
+    let backend = spec.backend.trim().to_ascii_lowercase();
     if !matches!(backend.as_str(), "" | "local" | "docker" | "podman") {
         return Err(format!("terminal: unknown backend `{backend}` (refused fail-closed)"));
     }
-    let is_hosted = config.cloud || crate::handover::on_offer();
     let wants_container = matches!(backend.as_str(), "docker" | "podman");
+    let sandbox = if cfg!(target_os = "macos") && !wants_container {
+        SandboxMode::MacSeatbelt
+    } else {
+        SandboxMode::Podman
+    };
     if profile.coexist_hermes {
         prepare_coexist_sandbox(profile).await;
-        return if profile.coexist_without_sandbox() {
-            Err("terminal: an isolated workspace is required (install Podman and run bipagents update)".into())
-        } else if cfg!(target_os = "macos") && !wants_container {
-            Ok(SandboxMode::MacSeatbelt)
-        } else {
-            Ok(SandboxMode::Podman)
-        };
+        return Ok((!profile.coexist_without_sandbox()).then_some(sandbox));
     }
-    if !is_hosted && config.hermes.expert_unsandboxed && !wants_container && !profile.sandboxed && !profile.isolated {
-        return Ok(SandboxMode::ExpertUnsandboxed);
+    if config.cloud || crate::handover::on_offer() || profile.sandboxed || profile.isolated {
+        return Ok(Some(sandbox));
     }
-    if cfg!(target_os = "macos") && !wants_container {
-        return Ok(SandboxMode::MacSeatbelt);
+    let linked = || crate::home_link::requires_sandbox(Path::new(&config.data_dir()));
+    if linked() {
+        let ready = sandbox == SandboxMode::MacSeatbelt
+            || container_sandbox_available(&spec.docker_binary, &spec.docker_image).await;
+        return Ok(ready.then_some(sandbox));
     }
-    // C-n2: For self-hosted personal agents that had terminal/file tools in 1.2 (`hermes-*`
-    // composite toolset) without an explicit container backend: put them in the container sandbox whenever
-    // Podman or Docker + the sandbox image are present; otherwise keep terminal/file tools locally as in 1.2
-    // (with `is_risky_command` approval confirmation). Never allowed on hosted/offer/isolated/family/project places!
+    if !wants_container && config.hermes.expert_unsandboxed {
+        return Ok(Some(SandboxMode::ExpertUnsandboxed));
+    }
+    // Preserve 1.2 personal disk tools on unlinked Linux computers without a local image.
     let had_12_disk_tools = profile.enabled_toolsets.iter().any(|t| t.starts_with("hermes-"));
-    if !is_hosted
-        && !wants_container
-        && !profile.sandboxed
-        && !profile.isolated
-        && !profile.is_family_or_project
-        && had_12_disk_tools
-    {
-        if *profile.terminal.sandbox_available.get_or_init(|| {
-            container_sandbox_available(&profile.terminal.docker_binary, &profile.terminal.docker_image)
-        }).await {
-            return Ok(SandboxMode::Podman);
+    if !wants_container && sandbox == SandboxMode::Podman && !profile.is_family_or_project && had_12_disk_tools {
+        let ready = spec.sandbox_available.get_or_init(|| {
+            container_sandbox_available(&spec.docker_binary, &spec.docker_image)
+        }).await;
+        if !ready {
+            // Linking may have completed during the image probe.
+            return Ok((!linked()).then_some(SandboxMode::ExpertUnsandboxed));
         }
-        return Ok(SandboxMode::ExpertUnsandboxed);
     }
-    Ok(SandboxMode::Podman)
+    Ok(Some(sandbox))
 }
 
 /// Only resolve literal delete targets. A path through a symlink, an expansion,
@@ -962,7 +965,7 @@ fn private_temp(root: &crate::beneath::Dir) -> Result<PathBuf, String> {
 
 /// Executes a terminal command with mandatory sandboxing (persistent per-agent Podman container on Linux/aibox
 /// so `pip install` and workspace state survive across commands [Claude Re-measurement #7], Seatbelt on macOS,
-/// or explicit approval-gated host execution ONLY when `expert_unsandboxed = true` on a self-hosted home install).
+/// or approval-gated local execution for eligible unlinked personal profiles).
 pub async fn exec_sandboxed_terminal(
     config: &Config,
     profile: &LoadedProfile,
@@ -1018,6 +1021,10 @@ pub(super) async fn exec_local_or_sandboxed(
             return Err(COMMAND_DENIED.into());
         }
     }
+    // An approval is specific to the original execution environment.
+    if local && crate::home_link::requires_sandbox(Path::new(&config.data_dir())) {
+        return Err("terminal: computer linked during approval, retry in the sandbox".into());
+    }
     if let Some((op, paths)) = cleanup {
         op.execute(&root, paths).map_err(|e| format!("terminal: cleanup failed: {e}"))?;
         return Ok("exit_code: 0\n".into());
@@ -1067,7 +1074,7 @@ pub(super) async fn exec_local_or_sandboxed(
             let tmp = private_temp(&root)?;
             let mut c = Command::new("/bin/sh");
             c.kill_on_drop(true);
-            c.arg("-c")
+            c.process_group(0).arg("-c")
                 .arg(&wrapped)
                 .current_dir(&profile.terminal.cwd)
                 .env("TMPDIR", tmp)
@@ -1081,6 +1088,7 @@ pub(super) async fn exec_local_or_sandboxed(
         .stderr(std::process::Stdio::piped());
 
     let mut child = cmd.spawn().map_err(|e| format!("failed to run command: {e}"))?;
+    let group = child.id().filter(|_| local);
     let stdin_pipe = child.stdin.take();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -1112,7 +1120,17 @@ pub(super) async fn exec_local_or_sandboxed(
         status.map(|st| (st, out_bytes, err_bytes))
     };
 
-    let (status, out_bytes, err_bytes) = match tokio::time::timeout(Duration::from_secs(timeout_secs), run_fut).await {
+    let result = tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(timeout_secs), run_fut) => result,
+        () = crate::home_link::wait_for_link(&profile.data_dir), if local => {
+            if let Some(pid) = group {
+                // SAFETY: process_group(0) gave this command its own group.
+                unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+            }
+            return Err("terminal: computer linked, host command stopped".into());
+        }
+    };
+    let (status, out_bytes, err_bytes) = match result {
         Ok(res) => res.map_err(|e| format!("failed to wait on command: {e}"))?,
         Err(_) => {
             let _ = child.start_kill();

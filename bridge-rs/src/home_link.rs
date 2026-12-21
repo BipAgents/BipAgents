@@ -25,6 +25,29 @@ pub fn fresh(path: &Path) -> bool {
     LIVE.lock().unwrap().as_ref().is_some_and(|(file, at)| file == path && at.elapsed() < Duration::from_secs(150))
 }
 
+/// Only a missing entry proves that local execution is allowed. An unfinished
+/// registration, a dangling symlink or a metadata error must all fail closed.
+pub(crate) fn requires_sandbox(data_dir: &Path) -> bool {
+    !matches!(data_dir.join("home-link").symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+static LINKING: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Wake active host commands immediately on registration. Also catch changes
+/// made by another process, including a failed or partial write.
+pub(crate) async fn wait_for_link(data_dir: &Path) {
+    loop {
+        let notified = LINKING.notified();
+        if requires_sandbox(data_dir) {
+            return;
+        }
+        tokio::select! {
+            _ = notified => {},
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {},
+        }
+    }
+}
+
 fn credential(state: &AppState) -> PathBuf {
     PathBuf::from(state.config().data_dir()).join("home-link")
 }
@@ -121,7 +144,9 @@ pub async fn poll(state: AppState) {
         let path = credential(&state);
         if let Ok(bytes) = std::fs::read(&path) {
             let link: Value = serde_json::from_slice(&bytes).unwrap_or_default();
-            if incomplete(&link, &state.config().bridge_key) {
+            // Only roll back a known, uncommitted registration. Keep unreadable
+            // state in place so a restart cannot silently restore expert mode.
+            if link["former"] == hex::encode(Sha256::digest(&state.config().bridge_key)) && link["token"].is_string() {
                 let keys = device_keys::of(&state.config());
                 if let Some(id) = link["local"].as_str().filter(|id| keys.is_local_qr(id)) {
                     let _ = keys.remove(id);
@@ -227,6 +252,10 @@ async fn link(
             .mode(0o600)
             .open(&path)
             .map_err(anyhow::Error::from)?;
+        LINKING.notify_waiters();
+        if let Some(runtime) = state.hermes.rust_runtime() {
+            runtime.close_stdio_clients();
+        }
         file.write_all(record.to_string().as_bytes()).and_then(|_| file.sync_all()).map_err(anyhow::Error::from)?;
         // Last fallible operation. update_source atomically renames the new configuration.
         cloud_setup::rotate_bridge_key(&state)?;

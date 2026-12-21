@@ -336,7 +336,7 @@ pub async fn test(config: &Config, agent: &AgentConfig, name: &str, run: &Run) -
         let mut result = Dict::new();
         let mcp = crate::agent_runtime::mcp_bridge::McpBridge::new();
         let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build().unwrap_or_default();
-        match mcp.probe_server(&http, &agent.name, spec).await {
+        match mcp.probe_server(&http, &prof, spec).await {
             Ok(count) => {
                 result.insert("ok".into(), json!(true));
                 result.insert("message".into(), Value::Null);

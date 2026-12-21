@@ -163,8 +163,14 @@ offre, une réparation) et les questions des agents. Aucun site ne demande ton a
   qui donnent le chemin complet. Comme en 1.3, `cd /partage && rm x`, une boucle, `xargs` ou un programme qui
   calcule sa cible peuvent modifier ou effacer un fichier accessible en écriture sans carte.
   Le contrôle au moment de l’écriture sur les dossiers montés est prévu pour la **1.3.2**.
-  L’ancienne passerelle Hermes choisit les commandes qu’elle soumet au bridge. À la maison, l’exécution sans bac
-  à sable reste possible. L’app le signale dans les réglages avancés de l’agent.
+  L’ancienne passerelle Hermes choisit les commandes qu’elle soumet au contrôle.
+
+  **Ordinateur lié à un compte.** Dès la commande suivante, même en cours de conversation, le moteur Rust
+  impose le bac à sable. Il utilise par défaut Seatbelt sur Mac et un conteneur sous Linux. Si le conteneur
+  ou son image manque, la commande est refusée. Installe Podman et lance `bipagents update`. Les commandes
+  des serveurs MCP locaux personnalisés sont désactivées pendant la liaison. Délier l’ordinateur rétablit les
+  réglages précédents. Le mode expert (`[hermes] expert_unsandboxed = true`) et le retour à l’exécution locale
+  des anciens profils 1.2 restent réservés aux ordinateurs personnels non liés.
 
 - **Tout le reste, l'agent le fait** (décision du 10/12/2026). Ce qui n'est pas critique, le bridge y répond tout de
   suite, par le même code que ton « Oui » : pas de carte, pas de notification, pas d'« Annuler », jamais de ligne dans
