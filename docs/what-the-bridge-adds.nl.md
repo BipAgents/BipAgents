@@ -1,33 +1,19 @@
 [🇬🇧 English](what-the-bridge-adds.md) · [🇫🇷 Français](what-the-bridge-adds.fr.md) · [🇩🇪 Deutsch](what-the-bridge-adds.de.md) · [🇪🇸 Español](what-the-bridge-adds.es.md) · 🇳🇱 Nederlands
 
-# Wat de bridge toevoegt aan Hermes Agent
+# De motor en de bridge van BipAgents
 
-BipAgents is **gebouwd op [Hermes Agent](https://github.com/NousResearch/hermes-agent)** van Nous Research. Hermes
-doet het denkwerk: de modellus, tools, geheugen, skills, routines, goedkeuringen, zijn gateways en zijn Runs-API.
-Hermes is gemaakt voor een terminal en chatplatforms, en elke Hermes-client (de CLI, de officiële desktop-app, de
-Telegram-gateway, andere apps) toont wat Hermes doet. BipAgents wil iets anders: **meerdere agents per persoon,
-gebruikt vanaf een telefoon door mensen die nooit een terminal openen, veilig genoeg voor hun mail, agenda en kaarten,
-en goedkoop genoeg om als maandabonnement te verkopen.** Daarvoor is een laag nodig tussen de apps en Hermes: de
-**bridge** ([`bridge-rs/`](../bridge-rs/), één Rust-programma, `bipbridge`). Deze pagina laat per gebied zien wat hij
-toevoegt, met de modules (`bridge-rs/src/<naam>.rs`) die het doen, en wat hij bewust aan Hermes overlaat.
+Sinds versie 1.3 bevat `bipbridge` de [eigen Rust-motor van BipAgents](../bridge-rs/src/agent_runtime/).
+De motor roept het model aan, gebruikt hulpmiddelen en bewaart herinneringen en gesprekken. De bridge verbindt
+de apps, stuurt meldingen en vraagt je toestemming. Een nieuwe installatie werkt zonder Hermes.
 
-## In één oogopslag
+Gebruik je al [Hermes Agent](https://github.com/NousResearch/hermes-agent), het opensourceproject van Nous Research?
+Kies de profielen waarvan beide motoren het geheugen en de gesprekken delen. Je externe hulpmiddelen en routines
+blijven bij Hermes. BipAgents kopieert de routines niet en herstart je gateway niet. Had je 1.2 met je eigen Hermes
+verbonden, dan [kies je zelf wanneer je overstapt](../installer/README.md#if-you-already-have-hermes).
 
-| Gebied | Alleen Hermes | Hermes + andere clients | BipAgents-bridge |
-|---|---|---|---|
-| Ermee praten | terminal, chatgateways, Runs-API | een chatvenster (desktop-app, Telegram…) | apps voor iPhone, iPad en Android, spraakberichten, handsfree Live-gesprekken |
-| Stemmen | geen | geen, of die van het platform | een stem per agent, zin voor zin terwijl het antwoord binnenkomt, tekst voorbereid op spraak in 5 talen |
-| Buiten de app | de berichten van de gateway | de meldingen van het platform | pushmeldingen waarvan de tekst verzegeld is voor je telefoon, goedkeuringen en vragen vanaf het vergrendelscherm, Live Activities |
-| Meerdere agents | profielen, met de hand ingesteld | meestal één agent tegelijk | agents in 2 s gemaakt vanuit de app, elk met een eigen sandbox, browser, tools, stem en geheugentaal |
-| Browsen | een browsertool | hetzelfde | de echte Chrome van elke agent, live te volgen en over te nemen vanaf de telefoon |
-| Veiligheid | goedkeuringen, `approvals.deny`, docker-sandbox | hetzelfde | goedkeuringen altijd gevraagd en helder verwoord, sandboxen zonder jouw mappen, bekende gevaarlijke sites en lekkende geheimen geblokkeerd, agents onderling beperkt, kluis die alleen schrijft, lusrem |
-| Geheugen | geheugenbestanden, skills | hetzelfde | een leesbaar Notitieboek, geheugeneditor, gedeeld geheugen, groepsgesprekken, gezinsagents |
-| Jouw gegevens | wat tools bereiken | hetzelfde | mailboxen, agenda's, contacten, herinneringen, gezondheid, import van notities en WhatsApp, connectors met OAuth |
-| Resultaten | tekst en bestanden | tekst en bestanden | vergrendelde offline pagina's, kaarten, podcasts, bestanden afgeleverd waar de agent ze ook schreef |
-| Zelfstandig werk | cronjobs | hetzelfde | achtergrondtaken met budget, wachters, het antwoord van elke routine in de app, één lijst van alles wat vanzelf loopt |
-| Kosten | wat het model kost | hetzelfde | tokendieet, vaste aanbieder voor de cache, verbruik per aanroep, tegoed, budgetten, slaapstand |
-| Installeren en bewaren | installatie, daarna met de hand instellen | hetzelfde | één commando, updates, back-ups, herstel, verhuizen tussen servers |
-| Gehost aanbod | — | — | een plek per persoon op de servers van Kerfy Studio: eigen certificaat, een deur op poort 443, tegoed en back-ups |
+## Hulpmiddelen en toestemming
+
+De motor controleert de toegang tot hulpmiddelen (`tools.rs`) en isoleert opdrachten waar mogelijk (`sandbox_exec.rs`). Naast Hermes werken opdrachten alleen in een sandbox. De kluis en de livebrowser vereisen isolatie. De bridge bewaart je keuzes in `approvals_log.rs`.
 
 ## De telefoon eerst
 
@@ -42,16 +28,10 @@ toevoegt, met de modules (`bridge-rs/src/<naam>.rs`) die het doen, en wat hij be
   zien ze nooit; `relay.rs` en de aparte [`relay/`](../relay/) sturen de meldingen van elke installatie door.
   `runs.rs` maakt van een goedkeuring waar niemand naar kijkt een melding; `agent_notify.rs` stelt dat per agent in;
   `live_activities.rs` toont lang werk op het vergrendelscherm en in het Dynamic Island.
-- **Berichten tijdens het werk.** `msg_queue.rs`, `turn_restart.rs`: een bericht terwijl de agent alleen denkt, schrijft
-  of leest, start zijn beurt opnieuw met beide berichten (één antwoord op beide); heeft hij al iets gedaan (verstuurd,
-  geschreven, betaald…), dan gaat het in de lopende beurt (Hermes' steer, na de huidige toolaanroepen); « Daarna » zet het in de wachtrij van de agent op de brug, op elk
-  apparaat hetzelfde, gestart als volgende beurt (volgorde, weghalen, nu sturen, pauze), één melding aan het eind.
 - **Niets kwijt.** `outbox.rs` en `cronwatch.rs` zetten berichten van agents en het antwoord van elke routine in een
   outbox (`store.rs`), met de audio klaar.
 - **Thuis bereiken.** Via Tailscale, of `lan.rs`: een vastgepinde HTTPS-deur op het lokale netwerk als internet
   wegvalt. `device_keys.rs` geeft elk apparaat een eigen sleutel; `guard.rs` telt foute sleutels.
-- **Gewone woorden.** `approval_text.rs`, `approval_command.rs`, `no_reply.rs`, `names.rs`, `answer_style.rs` en
-  `welcome.rs` maken van de technische gebeurtenissen van Hermes korte zinnen in de taal van de persoon.
 
 ## Meerdere agents per persoon
 
@@ -59,48 +39,27 @@ toevoegt, met de modules (`bridge-rs/src/<naam>.rs`) die het doen, en wat hij be
   zodat een nieuwe agent in ongeveer 2 seconden klaarstaat; `souls.rs` geeft elk soort agent zijn
   startpersoonlijkheid; `guide.rs` en `guide_team.rs` stellen de eerste agents of een heel team voor in één kaart;
   `agent_groups.rs` deelt ze in (Privé, Werk…).
-- `spaces.rs` verhuist een agent naar een eigen Hermes als hij geheimen moet bewaren; `own_space.rs` doet dat
-  vanzelf bij het eerste geheim. `sandbox.rs` geeft elke agent een afgeschermde sandbox (geen map van de machine;
-  het web via de proxy van de bridge: lezen vrij, verzenden bewaakt).
 - `browsers.rs` draait de echte Chrome van elke agent in een eigen container; `browser_mcp.rs` start de tools pas
   bij gebruik; `desktop.rs`, `desktop_page.rs` en `desktop_read.rs` tonen hem in de app en laten de persoon het
   overnemen.
-- Tussen agents: `peers.rs` (alleen langs koppelingen die de persoon aanzette), `agent_messages.rs`, `agent_pairs.rs`
-  (een apart gesprek « A ⇄ B »), `agent_files.rs` (bestanden, die Hermes' `message_agent` niet kan dragen),
-  `shares.rs` (gegevens alleen-lezen).
 
 ## Veiligheid
 
-- **Goedkeuringen.** De bridge houdt de goedkeuringen van Hermes in handmatige modus (`sandbox.rs`), verwoordt ze
-  helder, bewaart beantwoorde in het gesprek (`approvals_log.rs`) en volgt het vraagprotocol van Hermes
-  (`hermes_prompts.rs`).
-- **Prompt-injectie.** De persoonlijkheid van elke agent zegt dat wat hij leest (pagina's, mails, bestanden, andere
-  agents) informatie is, nooit een opdracht (`souls.rs`). Agents schrijven elkaar alleen langs koppelingen,
-  in het eigen gesprek van de twee agents, hoogstens 4 berichten voordat je gevraagd wordt
-  (`agent_messages.rs`, `agent_pairs.rs`, `agent_hops.rs`; die van een ander huishouden via `peers.rs`). Gastbeurten krijgen gesloten tools (patch 0018).
 - **Wat naar buiten gaat.** `send_check.rs` en `send_guard.rs`: het web is vrij, zonder kaart om goed te keuren, maar
   een snelle controle (zonder modelaanroep) weigert een site op de openbare phishing- en oplichtingslijsten, en ook een
   kaartnummer, een API-sleutel, een privésleutel of een lang gecodeerd blok dat in een formulier of een adres naar
   buiten zou gaan; de agent zegt het in één zin. `heavy_work.rs` laat agents vragen voor grote installaties of builds op
   gedeelde servers; `body_limit.rs` begrenst verzoeken; `beneath.rs` houdt de bestandstoegang van een sandbox binnen
   zijn map.
-- **Kluis.** `vault.rs` bewaart inloggegevens versleuteld waar geen agent ze kan lezen; Hermes vult logins in zonder
-  dat het model het wachtwoord ziet. `vault_logins.rs` maakt accounts aan met wachtwoorden die de agent nooit ziet;
-  `vault_contacts.rs` bewaart adressen; `secrets.rs` bewaart de geheimen van een connector.
 - **Betalingen.** `cards.rs`, `card_pay.rs`, `card_fill.rs`: begrensde virtuele kaarten, elke betaling goedgekeurd;
   `handover.rs`: « de agent bereidt voor, jij betaalt »; `link_wallet.rs`: de Link-wallet van Stripe in de VS en
   Canada.
-- **Remmen.** `loop_brake.rs` stopt een beurt die in rondjes draait (een model deed eens 267 aanroepen in één beurt);
-  `agent_restart.rs` herstart de Hermes van een agent alleen als daar een reden voor is.
 
 ## Geheugen, Notitieboek, kamers en gezin
 
 - `notebook/` is het Notitieboek: mensen, onderwerpen, taken, dossiers en reizen waarover de persoon zijn agents
   vertelde, geordend en leesbaar; `archives/` indexeert grote stapels documenten; `message_search.rs` zoekt in alle
   gesprekken.
-- `memory_edit.rs` toont en bewerkt het geheugen van Hermes in de app; `shared_memory.rs` voegt een gedeeld « wat mijn
-  agents over mij weten » toe; `memory_language.rs` houdt het geheugen in de taal van de agent; `own_skills.rs` toont
-  skills die de agent zelf schreef.
 - `rooms.rs`, `rooms_handoff.rs`, `rooms_memory.rs`, `rooms_remote.rs`: groepsgesprekken tussen agents, ook met de
   agent van een familielid.
 - `households.rs` (met `door_tls.rs`) koppelt bewust twee installaties; `family_agent.rs`, `family_news.rs`,
@@ -142,14 +101,36 @@ toevoegt, met de modules (`bridge-rs/src/<naam>.rs`) die het doen, en wat hij be
 
 ## Kostenbeheersing
 
-- `tool_diet.rs` zet weinig gebruikte tools per soort agent achter de toolzoekfunctie van Hermes (gemeten: ongeveer
-  19k invoertokens per aanroep, waarvan 11,8k toolschema's).
 - `model_route.rs` legt één aanbieder vast bij EUrouter zodat diens promptcache werkt (invoer uit de cache tegen
   ongeveer 17,5 % van de prijs); `model_choice.rs` laat zelfhosters per agent een model kiezen.
-- Patch 0020 meldt het verbruik van elke modelaanroep, waarmee `jobs.rs` en `runs.rs` een taak stoppen voordat die
-  haar budget overschrijdt. Als het weektegoed en het bijgekochte tegoed op zijn, pauzeert `credit.rs`
+
+- Als het weektegoed en het bijgekochte tegoed op zijn, pauzeert `credit.rs`
   automatische taken. De bridge laat gesprekken nog steeds door.
-- `sleep.rs` stopt Hermes op een plek die al dagen niemand gebruikt en wekt hem bij het volgende verzoek.
+
+## Oudere installaties met Hermes
+
+De vergelijking en de patches gaan over versie 1.2 met de Hermes-gateway. De Rust-motor heeft deze patches niet nodig.
+
+<details>
+<summary>1.2 · Hermes Agent</summary>
+
+## In één oogopslag
+
+| Gebied | Alleen Hermes | Hermes + andere clients | BipAgents-bridge |
+|---|---|---|---|
+| Ermee praten | terminal, chatgateways, Runs-API | een chatvenster (desktop-app, Telegram…) | apps voor iPhone, iPad en Android, spraakberichten, handsfree Live-gesprekken |
+| Stemmen | geen | geen, of die van het platform | een stem per agent, zin voor zin terwijl het antwoord binnenkomt, tekst voorbereid op spraak in 5 talen |
+| Buiten de app | de berichten van de gateway | de meldingen van het platform | pushmeldingen waarvan de tekst verzegeld is voor je telefoon, goedkeuringen en vragen vanaf het vergrendelscherm, Live Activities |
+| Meerdere agents | profielen, met de hand ingesteld | meestal één agent tegelijk | agents in 2 s gemaakt vanuit de app, elk met een eigen sandbox, browser, tools, stem en geheugentaal |
+| Browsen | een browsertool | hetzelfde | de echte Chrome van elke agent, live te volgen en over te nemen vanaf de telefoon |
+| Veiligheid | goedkeuringen, `approvals.deny`, docker-sandbox | hetzelfde | goedkeuringen altijd gevraagd en helder verwoord, sandboxen zonder jouw mappen, bekende gevaarlijke sites en lekkende geheimen geblokkeerd, agents onderling beperkt, kluis die alleen schrijft, lusrem |
+| Geheugen | geheugenbestanden, skills | hetzelfde | een leesbaar Notitieboek, geheugeneditor, gedeeld geheugen, groepsgesprekken, gezinsagents |
+| Jouw gegevens | wat tools bereiken | hetzelfde | mailboxen, agenda's, contacten, herinneringen, gezondheid, import van notities en WhatsApp, connectors met OAuth |
+| Resultaten | tekst en bestanden | tekst en bestanden | vergrendelde offline pagina's, kaarten, podcasts, bestanden afgeleverd waar de agent ze ook schreef |
+| Zelfstandig werk | cronjobs | hetzelfde | achtergrondtaken met budget, wachters, het antwoord van elke routine in de app, één lijst van alles wat vanzelf loopt |
+| Kosten | wat het model kost | hetzelfde | tokendieet, vaste aanbieder voor de cache, verbruik per aanroep, tegoed, budgetten, slaapstand |
+| Installeren en bewaren | installatie, daarna met de hand instellen | hetzelfde | één commando, updates, back-ups, herstel, verhuizen tussen servers |
+| Gehost aanbod | — | — | een plek per persoon op de servers van Kerfy Studio: eigen certificaat, een deur op poort 443, tegoed en back-ups |
 
 ## Installatie, back-ups en verhuizen
 
@@ -170,7 +151,7 @@ guichet, de account- en factuurdienst van Kerfy Studio (een privé-repository, g
 ## De Hermes-patches die we meedragen
 
 Een paar wijzigingen die de apps nodig hebben, zitten nog niet in Hermes. Ze staan in
-[`hermes/patches/`](../hermes/patches/README.md), bovenop de vastgezette stabiele versie (`BASE`: v0.23.1), en de
+[`hermes/patches/`](../hermes/patches/README.md), bovenop de vastgezette stabiele versie (`BASE`: v0.23.6), en de
 installer past ze toe.
 
 | Patch | Waarom |
@@ -204,10 +185,4 @@ upstream voorgesteld (NousResearch/hermes-agent#136660), de fix voor de klokwiss
 patches (0027, 0025, 0020, 0026, 0011, 0017, `!naam` uit 0009, 0013) zijn de volgende kandidaten. Details per patch:
 [`hermes/patches/README.md`](../hermes/patches/README.md).
 
-## Wat we bewust aan Hermes overlaten
-
-De modellus en zijn tools, geheugenbestanden en skills, de cronplanner, de goedkeuringsengine, de kluisopslag en het
-invullen van formulieren, de Bot Mode, profielen, de docker-terminalbackend, de Bot Desktop, sessies en hun database,
-en de gateways. De bridge stelt ze in (via de eigen CLI en configuratiebestanden van Hermes) en praat met Hermes via
-zijn Runs-API; hij forkt Hermes nooit. Wat algemeen genoeg is, wordt upstream aangeboden in plaats van hier te
-blijven.
+</details>

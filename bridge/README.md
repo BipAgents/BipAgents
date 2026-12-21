@@ -2,20 +2,18 @@
 
 # BipAgents bridge (`bipbridge`)
 
-A single program, written in Rust (`bridge-rs/`), that runs on **the server** next to the Hermes gateways and
-serves the BipAgents apps over the tailnet (files: `docs/file-uploads.md`). It replaced the Python bridge
-(`bridge/bipbridge`) on 2026-10-21, with the same routes, files and settings; that one stays in the repository's
-history. This folder holds what goes with it: the config example (`bridge.example.toml`), service files for an
-install by hand (`systemd/`, `launchd/`), and the black-box suite that pins its HTTP contract
-(`tests_blackbox/`).
+In 1.3, `bipbridge` runs the [Rust agent engine](../bridge-rs/src/agent_runtime/) and connects it to the apps.
+It handles model calls, tools, memory, approval requests and the event stream in one process. The apps keep the same
+API paths. A fresh install needs no Hermes gateway. With a personal Hermes, the two engines share selected profiles,
+memory and chats. Each runs its own tools and routines.
 
-Today the bridge does everything the apps need beyond Hermes' own API: the Bips' voices and Live calls, files, push
-notifications (directly or through the [push relay](../relay/README.md)), approvals and questions, the Inbox and
-scheduled tasks, the Notebook (Carnet, `src/notebook/`) with its records, trips and archives, the connectors (mail,
-calendar and CalDAV, notes, reminders, contacts, health, weather, maps), each agent's visible browser and vault
-(logins and cards), the agents' isolated sandboxes, shared folders and allowed sites, background tasks, pages and
-podcasts, family links between installs, groups, the offer's setup and backups, and the space's encryption at rest. Each module of `bridge-rs/src/` starts with a comment on what it does and its routes; the
-sections below document the original core (voice, files, push, approvals), which the apps still use as written.
+Use the [installer](../installer/README.md) for current settings (`~/.config/bipagents/bridge.toml`).
+This directory contains service files, a configuration example and the black-box tests.
+
+## Gateway reference for older installs
+
+The details below describe the Hermes backend used by 1.2. The gateway process, API ports, keys and manual
+installation steps apply only to that backend.
 
 | Feature | Route | What the bridge does |
 |---|---|---|

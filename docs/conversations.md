@@ -1,5 +1,7 @@
 # Conversations and notifications: the bridge owns the thread
 
+> This design records the 1.2 architecture. In 1.3 the [Rust engine](../bridge-rs/src/agent_runtime/state_db.rs) reads and writes the same session format. The Hermes API paths remain part of the app protocol.
+
 Design of the « conversations + notifications » rebuild (approved by Alex on 2026-11-02: « Je veux ça propre »).
 Sources: `BipAgents-reprise/dette-technique.md` (area #1) and `BipAgents-reprise/notifications-refonte.md`
 (phases 1 and 2). This file is the contract between the bridge (`bridge-rs/`) and the apps (iOS, Android). The apps

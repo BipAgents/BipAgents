@@ -5,7 +5,7 @@
   },
   "meta": {
     "title": "BipAgents — Des agents personnels, privés par conception.",
-    "description": "Des agents IA personnels pour toute la famille : privés, dans ton propre espace en Europe ou chez toi, et moins chers qu’une seule place ailleurs. Construit sur Hermes Agent."
+    "description": "Tes agents IA pour toute la famille, chez toi ou dans ton espace privé en Europe. Compatible avec Hermes Agent."
   },
   "a11y": {
     "skip": "Aller au contenu",
@@ -27,7 +27,7 @@
     "trust": "Ils ne vendent jamais tes données et ne les partagent qu’avec ton accord. Ni lues par nous, ni gardées par l’IA, ni utilisées pour l’entraîner.",
     "sub": "Gratuit pour toute la famille, ou moins cher qu’un abonnement ChatGPT ou Claude.",
     "eu": "Serveurs dans l’UE, ou chez toi",
-    "badge": "Construit sur Hermes Agent",
+    "badge": "Avec ou sans Hermes",
     "proof2": "<b>Ton accord</b> avant de payer ou d’envoyer",
     "cta": "Choisir ma formule",
     "watch": "Voir la démo",
@@ -234,11 +234,11 @@
       "offer3": "Sans engagement : tu arrêtes quand tu veux",
       "offerCta": "Voir les formules",
       "selfTitle": "Sur ton ordinateur",
-      "selfLead": "Tu l’installes toi-même, avec Hermes Agent : une commande installe tout.",
+      "selfLead": "Une commande installe BipAgents.",
       "selfPrice": "Gratuit",
       "self1": "L’app est gratuite : tu ne paies que ton modèle d’IA, à son fournisseur",
       "self2": "Tes agents et leurs fichiers restent chez toi",
-      "self3": "Tu as déjà Hermes Agent ? La même commande y branche l’app",
+      "self3": "Tu peux garder tes agents Hermes",
       "selfCta": "Voir comment l’installer",
       "plansTitle": "Les formules Tout compris"
     },
@@ -249,16 +249,16 @@
     "free": {
       "name": "Chez toi",
       "who": "sur ton ordinateur",
-      "blurb": "Une commande installe tout, avec Hermes Agent. Tu ne paies que ton modèle d’IA.",
+      "blurb": "Installe BipAgents en une commande. Tu ne paies que ton modèle d’IA.",
       "kicker": "Mode libre"
     },
     "yearNote": "À l’année : 2 mois offerts."
   },
   "install": {
     "title": "Ton propre ordinateur ? L’app est gratuite.",
-    "hermes": "Tu as déjà Hermes Agent ? La même commande y branche l’app, sans toucher à ton modèle ni à tes agents.",
-    "out1": "✓ Hermes Agent, le cerveau des agents",
-    "out2": "✓ Le bridge et les voix des Bips",
+    "hermes": "Tu as déjà Hermes Agent ? Choisis les agents à retrouver ici, avec leur mémoire et leurs discussions.",
+    "out1": "✓ Le moteur Rust de BipAgents",
+    "out2": "✓ Les voix des Bips",
     "out3": "✓ C’est prêt ! Scanne le QR code dans l’app.",
     "copy": "Copier",
     "copied": "Copié ✓",
@@ -266,12 +266,12 @@
     "guide": "Le guide complet",
     "whatTitle": "Ce que ça veut dire",
     "what1": "L’app est gratuite. Tu ne paies rien à Kerfy Studio.",
-    "what2": "Tes agents, leur mémoire et leurs fichiers vivent sur ton ordinateur, avec Hermes Agent.",
+    "what2": "Tes agents, leur mémoire et leurs fichiers restent sur ton ordinateur.",
     "what3": "Tu apportes ton modèle d’IA : ta clé chez EUrouter (européen), OpenRouter, OpenAI, Anthropic ou Mistral, ou un modèle de ton réseau (Ollama, LM Studio…).",
     "what4": "Les voix des Bips tournent aussi chez toi, sans carte graphique.",
     "needTitle": "Ce qu’il te faut",
     "need1": "Un Mac, un PC sous Linux ou Windows 11 (22H2 ou plus récent) qui reste allumé.",
-    "need2": "Environ 1 Go de mémoire par personne, plus les voix, quand le modèle tourne ailleurs : un Mac mini de 16 Go tient une famille.",
+    "need2": "Si ton modèle tourne sur cet ordinateur, prévois assez de mémoire pour lui aussi.",
     "need3": "Tailscale sur l’ordinateur et ton téléphone : l’app joint tes agents de partout, sans rien ouvrir sur Internet.",
     "need4": "Pas besoin d’être administrateur : tout s’installe dans ton compte (sous Windows, PowerShell en administrateur).",
     "stepsTitle": "En trois étapes",
@@ -322,7 +322,7 @@
     },
     "9": {
       "q": "C’est quoi, Hermes Agent ?",
-      "a": "L’agent IA open source de Nous Research. BipAgents est une app indépendante construite dessus : elle fait de tes agents Hermes des Bips que tu emportes partout."
+      "a": "C’est l’agent IA libre de Nous Research. BipAgents a son propre moteur en Rust. Les deux peuvent partager la mémoire et les conversations de tes agents."
     },
     "10": {
       "q": "Et avec mon propre ordinateur ?",
@@ -336,7 +336,7 @@
     "more": "Une autre question ? Écris-nous :"
   },
   "foot": {
-    "about": "BipAgents, l’app de tes propres agents IA, est éditée par Kerfy Studio, un petit studio français. Construite sur Hermes Agent, logiciel libre de Nous Research ; BipAgents est une app indépendante.",
+    "about": "Kerfy Studio, un petit studio français, édite BipAgents. Son moteur en Rust est compatible avec Hermes Agent, le logiciel libre de Nous Research.",
     "publisher": "Éditeur :",
     "capital": "capital",
     "address": "siège social",
@@ -413,7 +413,7 @@
     },
     "install": {
       "title": "Installer chez toi — BipAgents",
-      "description": "L’app BipAgents est gratuite sur ton propre ordinateur ou serveur : une commande installe Hermes Agent et le bridge, tu ne paies que ton modèle d’IA."
+      "description": "Installe BipAgents gratuitement sur ton ordinateur ou serveur en une commande. Tu ne paies que ton modèle d’IA."
     },
     "beta": {
       "title": "La bêta — BipAgents",
