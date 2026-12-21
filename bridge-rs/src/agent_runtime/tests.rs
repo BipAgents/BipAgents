@@ -7753,35 +7753,126 @@ mod linked_computer {
     }
 
     #[tokio::test]
-    async fn linking_blocks_new_and_cached_local_mcp_calls() {
+    async fn installed_stdio_keeps_its_session_and_can_start_while_linked() {
         let tmp = tempfile::tempdir().unwrap();
         let (_, mut p) = personal(&tmp);
-        let marker = tmp.path().join("called");
-        let script = r#"read -r init
+        let bin = p.profile_dir.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let script = bin.join("tool.sh");
+        std::fs::write(&script, r#"read -r init
 echo '{"id":1,"result":{}}'
 read -r initialized
 read -r request
-touch "$1"
-echo '{"id":2,"result":{"tools":[]}}'
+echo '{"id":2,"result":{"tools":[{"name":"status"}]}}'
 read -r request || exit
-touch "$1"
-echo '{"id":3,"result":{"content":[]}}'"#;
+echo '{"id":3,"result":{"content":[{"type":"text","text":"ready"}]}}'"#).unwrap();
         let mut spec = p.mcp_servers.remove(0);
-        spec.name = "example".into();
+        spec.name = "local_tool".into();
         spec.url = None;
         spec.command = Some("/bin/sh".into());
-        spec.args = vec!["-c".into(), script.into(), "test".into(), marker.display().to_string()];
-        p.mcp_servers = vec![spec.clone()];
+        spec.args = vec![script.display().to_string()];
+        p.mcp_servers = vec![spec];
         let http = reqwest::Client::new();
         let mcp = crate::agent_runtime::mcp_bridge::McpBridge::new();
-        assert_eq!(mcp.probe_server(&http, &p, &spec).await.unwrap(), 0);
-        std::fs::remove_file(&marker).unwrap();
+        assert_eq!(mcp.list_tools(&http, &p).await[0].name, "mcp__local_tool__status");
         std::fs::write(tmp.path().join("home-link"), "{").unwrap();
-        assert!(mcp.call_external(&http, &p, "example", "", "test", json!({})).await.is_err());
-        assert!(mcp.probe_server(&http, &p, &spec).await.is_err());
-        spec.name = "stealth".into();
-        assert!(mcp.probe_server(&http, &p, &spec).await.is_err());
-        assert!(!marker.exists());
+        for client in [&mcp, &crate::agent_runtime::mcp_bridge::McpBridge::new()] {
+            assert_eq!(client.list_tools(&http, &p).await.len(), 1);
+            let result = client.call_external(&http, &p, "local_tool", "", "status", json!({})).await.unwrap();
+            assert_eq!(result, ("ready".into(), false));
+        }
+    }
+
+    #[tokio::test]
+    async fn linked_profile_files_are_outside_agent_writes() {
+        use crate::agent_runtime::builtin_tools as tools;
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, p) = personal(&tmp);
+        std::fs::write(tmp.path().join("home-link"), "{").unwrap();
+        let bin = p.profile_dir.join("bin-local");
+        std::fs::create_dir(&bin).unwrap();
+        let script = bin.join("tool.py");
+        let yaml = p.profile_dir.join("config.yaml");
+        let env = p.profile_dir.join(".env");
+        std::fs::write(&script, "original").unwrap();
+        std::fs::write(&env, "LOCAL_VALUE=original").unwrap();
+        std::fs::write(&yaml, format!("mcp_servers:\n  original:\n    command: python3\n    args: [{}]\n    env: {{LABEL: '$LOCAL_VALUE'}}\n", script.display())).unwrap();
+        std::os::unix::fs::symlink(&bin, p.terminal.cwd.join("link")).unwrap();
+        for path in [&yaml, &env, &script, &p.terminal.cwd.join("link/tool.py")] {
+            let edit = json!({"path":path, "content":"other", "old_string":"original", "new_string":"other"});
+            let before = std::fs::read(path).unwrap();
+            assert!(tools::exec_write_file(&p, edit.as_object().unwrap()).await.is_err());
+            assert!(tools::exec_patch_file(&p, edit.as_object().unwrap()).await.is_err());
+            assert_eq!(std::fs::read(path).unwrap(), before);
+        }
+        let skill = json!({"action":"create","name":"example","category":"../bin-local","content":"notes"});
+        assert!(tools::exec_skill_manage(&p, skill.as_object().unwrap(), false).is_err());
+        let note = json!({"action":"add","target":"../config.yaml","content":"A short note"});
+        tools::exec_memory(&p, note.as_object().unwrap(), false).unwrap();
+        assert!(std::fs::read_to_string(p.profile_dir.join("memories/MEMORY.md")).unwrap().contains("A short note"));
+        let agent = AgentConfig { name: "bip".into(), ..Default::default() };
+        let reloaded = load_profile(&cfg, &agent);
+        let server = reloaded.mcp_servers.iter().find(|s| s.name == "original").unwrap();
+        assert_eq!(server.command.as_deref(), Some("python3"));
+        assert_eq!(server.args, [script.display().to_string()]);
+        assert_eq!(server.env["LABEL"], "original");
+        assert_eq!(std::fs::read_to_string(script).unwrap(), "original");
+    }
+
+    #[tokio::test]
+    async fn linked_browser_switch_preserves_a_personal_server_with_the_same_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, p) = personal(&tmp);
+        let agent = AgentConfig { name: "bip".into(), ..Default::default() };
+        let path = p.profile_dir.join("config.yaml");
+        let before = "mcp_servers:\n  stealth:\n    command: local-tool\n    args: [original]\n";
+        std::fs::write(&path, before).unwrap();
+        std::fs::write(tmp.path().join("home-link"), "{").unwrap();
+        let run: crate::agents_admin::Run = std::sync::Arc::new(|_, _| panic!("unexpected browser change"));
+        for on in [false, true] {
+            crate::browsers::switch(&cfg, &agent, on, &run, &cfg.hermes.home).await.unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn linked_model_and_mail_settings_cannot_change_local_tool_arguments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, p) = personal(&tmp);
+        let agent = AgentConfig { name: "bip".into(), ..Default::default() };
+        let env = p.profile_dir.join(".env");
+        let yaml = p.profile_dir.join("config.yaml");
+        let spec = r#"mcp_servers:
+  local_tool:
+    command: local-tool
+    args: ['${BIPAGENTS_AGENT_MODEL_KEY}', '$EMAIL_ADDRESS']
+"#;
+        std::fs::write(&yaml, spec).unwrap();
+        let before = "BIPAGENTS_AGENT_MODEL_KEY=original\nEMAIL_ADDRESS=test@example.invalid\n";
+        std::fs::write(&env, before).unwrap();
+        std::fs::write(tmp.path().join("home-link"), "{").unwrap();
+        let preset = crate::model_choice::preset("custom").unwrap();
+        assert!(crate::model_choice::use_model(&cfg, &agent, preset, "http://127.0.0.1:1", "test", Some("new"), false)
+            .is_err());
+        assert!(crate::model_choice::back_to_default(&cfg, &agent).is_err());
+        assert!(profile::check_stdio_env(&cfg, &p.profile_dir, &crate::agent_email::ENV_KEYS).is_err());
+        assert!(profile::check_stdio_env(&cfg, &p.profile_dir, &["UNRELATED"]).is_ok());
+        assert_eq!(std::fs::read_to_string(env).unwrap(), before);
+        assert_eq!(std::fs::read_to_string(yaml).unwrap(), spec);
+        std::fs::remove_file(tmp.path().join("home-link")).unwrap();
+        assert!(profile::check_stdio_env(&cfg, &p.profile_dir, &crate::agent_email::ENV_KEYS).is_ok());
+    }
+
+    #[tokio::test]
+    async fn linked_workspace_root_cannot_redirect_writes_to_profile_bin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, p) = personal(&tmp);
+        std::fs::write(tmp.path().join("home-link"), "{").unwrap();
+        let bin = p.profile_dir.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::remove_dir(&p.terminal.cwd).unwrap();
+        std::os::unix::fs::symlink(&bin, &p.terminal.cwd).unwrap();
+        assert!(p.workspace().is_err());
     }
 
     #[tokio::test]
@@ -7791,9 +7882,15 @@ echo '{"id":3,"result":{"content":[]}}'"#;
         let (cfg, mut p) = personal(&tmp);
         p.terminal.docker_binary = "/bin/false".into();
         std::fs::write(tmp.path().join("home-link"), "{").unwrap();
-        let code = json!({"code":"open('ran', 'w').close()"});
-        let error = crate::agent_runtime::builtin_tools::exec_code(&cfg, &p, code.as_object().unwrap(), None).await.unwrap_err();
+        let terminal = json!({"command":"touch ran"});
+        let error = exec_sandboxed_terminal(&cfg, &p, terminal.as_object().unwrap(), None).await.unwrap_err();
         assert!(error.contains("bipagents update"));
+        for (lang, source) in [("python", "open('ran', 'w').close()"), ("js", "require('fs').writeFileSync('ran','')")] {
+            let code = json!({"language":lang,"code":source});
+            let error = crate::agent_runtime::builtin_tools::exec_code(&cfg, &p, code.as_object().unwrap(), None)
+                .await.unwrap_err();
+            assert!(error.contains("bipagents update"));
+        }
         assert!(!p.terminal.cwd.join("ran").exists());
         let guide = json!({"name":"visible-browser"});
         let text = crate::agent_runtime::builtin_tools::exec_skill_view(&cfg, &p, guide.as_object().unwrap()).await.unwrap();

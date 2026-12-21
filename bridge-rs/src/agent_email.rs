@@ -427,6 +427,7 @@ async fn apply(config: &Config, agent: &AgentConfig, record: Option<&Record>, de
         }
         None => ENV_KEYS.iter().map(|k| (*k, None)).collect(),
     };
+    crate::agent_runtime::profile::check_stdio_env(config, path.parent().unwrap(), &ENV_KEYS)?;
     write_env(&path, &values).map_err(anyhow::Error::from)?;
     restart(config, agent, &deps.run).await;
     Ok(())

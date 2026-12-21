@@ -233,8 +233,8 @@ pub fn catalog_of(url: &str) -> Option<String> {
 /// A `KEY=value` line of a .env set (or removed), the others kept; the file 0600.
 pub fn set_env(path: &Path, key: &str, value: Option<&str>) -> std::io::Result<()> {
     let text = if path.exists() { std::fs::read_to_string(path)? } else { String::new() };
-    let mut kept: Vec<String> = crate::ssh_keys::splitlines(&text)
-        .into_iter()
+    let mut kept: Vec<String> = text
+        .lines()
         .filter(|line| line.split('=').next().unwrap_or("").trim() != key)
         .map(str::to_string)
         .collect();
@@ -268,10 +268,8 @@ pub async fn add(config: &Config, agent: &AgentConfig, body: &Dict, _run: &Run) 
     if listing(config, agent).iter().any(|s| text(s, "name") == name) {
         return Err(ServiceError("a service with this name already exists".into()).into());
     }
-    let token = wanted.get("token").and_then(Value::as_str).map(str::to_string);
-    if let Some(token) = &token {
-        set_env(&home.join("profiles").join(&agent.name).join(".env"), &env_name(&name), Some(token))?;
-    }
+    let folder = home.join("profiles").join(&agent.name);
+    let token = wanted.get("token").and_then(Value::as_str);
     let mut entry = vec![("url", Yaml::str(&url))];
     if token.is_some() {
         entry.push(("headers.Authorization", Yaml::str(format!("Bearer ${{{}}}", env_name(&name)))));
@@ -281,8 +279,22 @@ pub async fn add(config: &Config, agent: &AgentConfig, body: &Dict, _run: &Run) 
         // the agent read cannot make it act through the service. Home Assistant (lights, heating) stays direct.
         entry.push(("trust", Yaml::str("untrusted")));
     }
-    let path = home.join("profiles").join(&agent.name).join("config.yaml");
-    crate::profile_files::edit(&path, |data| crate::profile_files::set_server(data, &name, Some(&entry)))?;
+    crate::profile_files::try_edit(&folder.join("config.yaml"), |data| {
+        if data.get("mcp_servers").and_then(|m| m.get(&name)).is_some() {
+            return Err(ServiceError("a service with this name already exists".into()).into());
+        }
+        if let Some(token) = token {
+            let key = env_name(&name);
+            if token.contains(['\r', '\n']) && crate::home_link::requires_sandbox(Path::new(&config.data_dir())) {
+                return Err(ServiceError("invalid token".into()).into());
+            }
+            crate::agent_runtime::profile::check_stdio_env(config, &folder, &[&key])
+                .map_err(|e| ServiceError(e.to_string()))?;
+            set_env(&folder.join(".env"), &key, Some(token))?;
+        }
+        crate::profile_files::set_server(data, &name, Some(&entry));
+        Ok(())
+    })?;
     tracing::info!(agent = %agent.name, service = %name, catalog = %catalog_id, "service connected");
     changed(agent);
     let mut out = Dict::new();
@@ -302,10 +314,18 @@ fn known(config: &Config, agent: &AgentConfig, name: &str) -> Result<(), Unknown
 
 pub async fn remove(config: &Config, agent: &AgentConfig, name: &str, _run: &Run) -> anyhow::Result<()> {
     known(config, agent, name)?;
-    let home = profile_home(config, agent);
-    let path = home.join("profiles").join(&agent.name).join("config.yaml");
-    crate::profile_files::edit(&path, |data| crate::profile_files::set_server(data, name, None))?;
-    set_env(&home.join("profiles").join(&agent.name).join(".env"), &env_name(name), None)?;
+    let folder = profile_home(config, agent).join("profiles").join(&agent.name);
+    crate::profile_files::try_edit(&folder.join("config.yaml"), |data| {
+        let key = env_name(name);
+        if data.get("mcp_servers").and_then(|m| m.get(name)).is_some_and(|s| crate::profile_files::local_command(config, s))
+            || crate::agent_runtime::profile::check_stdio_env(config, &folder, &[&key]).is_err()
+        {
+            return Err(UnknownService(name.to_string()).into());
+        }
+        crate::profile_files::set_server(data, name, None);
+        set_env(&folder.join(".env"), &key, None)?;
+        Ok(())
+    })?;
     tracing::info!(agent = %agent.name, service = %name, "service removed");
     changed(agent);
     Ok(())
@@ -336,7 +356,7 @@ pub async fn test(config: &Config, agent: &AgentConfig, name: &str, run: &Run) -
         let mut result = Dict::new();
         let mcp = crate::agent_runtime::mcp_bridge::McpBridge::new();
         let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build().unwrap_or_default();
-        match mcp.probe_server(&http, &prof, spec).await {
+        match mcp.probe_server(&http, &agent.name, spec).await {
             Ok(count) => {
                 result.insert("ok".into(), json!(true));
                 result.insert("message".into(), Value::Null);

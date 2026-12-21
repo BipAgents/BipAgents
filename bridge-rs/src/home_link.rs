@@ -253,9 +253,6 @@ async fn link(
             .open(&path)
             .map_err(anyhow::Error::from)?;
         LINKING.notify_waiters();
-        if let Some(runtime) = state.hermes.rust_runtime() {
-            runtime.close_stdio_clients();
-        }
         file.write_all(record.to_string().as_bytes()).and_then(|_| file.sync_all()).map_err(anyhow::Error::from)?;
         // Last fallible operation. update_source atomically renames the new configuration.
         cloud_setup::rotate_bridge_key(&state)?;

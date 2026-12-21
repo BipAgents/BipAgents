@@ -227,46 +227,6 @@ impl McpBridge {
         Self::default()
     }
 
-    pub(super) fn close_stdio_clients(&self) {
-        // Dropping a slot kills its child. In-flight calls also watch for linking.
-        self.stealth_clients.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.external_tools_cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|key, _| !key.starts_with("stdio|"));
-    }
-
-    // Only the managed browser proxy may start outside the command sandbox.
-    // A profile can name an arbitrary executable "stealth", so check the entire invocation.
-    fn managed_browser(profile: &LoadedProfile, spec: &McpServerSpec) -> bool {
-        spec.name == "stealth" && spec.env.is_empty()
-            && spec.command.as_deref() == Some(crate::browsers::proxy_binary().as_str())
-            && matches!(spec.args.as_slice(), [path] if ["mcp.json", "proxy.json"].iter()
-                .any(|name| Path::new(path) == profile.browser_dir.join(name)))
-    }
-
-    async fn guard_stdio<T>(
-        &self,
-        profile: &LoadedProfile,
-        spec: &McpServerSpec,
-        action: impl Future<Output = Result<T, String>>,
-    ) -> Result<T, String> {
-        if Self::managed_browser(profile, spec) {
-            return action.await;
-        }
-        tokio::select! {
-            biased;
-            () = crate::home_link::wait_for_link(&profile.data_dir) => {
-                let key = if spec.name == "stealth" {
-                    profile.agent_name.clone()
-                } else {
-                    format!("stdio|{}|{}", profile.agent_name, spec.name)
-                };
-                self.stealth_clients.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-                self.external_tools_cache.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-                Err("local MCP commands are unavailable on a linked computer".into())
-            }
-            result = action => result,
-        }
-    }
-
     pub fn attach_router(&self, router: Router) {
         self.attach_router_factory(Arc::new(move || Some(router.clone())));
     }
@@ -398,7 +358,7 @@ impl McpBridge {
     /// The bridge has explicitly requested a warm browser for this message. The first turn
     /// has no stdio child yet to watch the marker. Start that same client while the model
     /// reads the prompt. A simultaneous tool call takes the same lock and uses the same tab.
-    fn start_requested_browser(&self, profile: &LoadedProfile, spec: &McpServerSpec) {
+    fn start_requested_browser(&self, agent: &str, spec: &McpServerSpec) {
         let Some(config) = spec.args.first() else { return };
         let path = Path::new(config);
         if !path.ends_with("mcp.json")
@@ -410,13 +370,11 @@ impl McpBridge {
         if std::fs::read_to_string(&marker).as_deref().ok() != Some(crate::browser_mcp::PREHEAT_STARTING) {
             return;
         }
-        let slot = self.browser_slot(&profile.agent_name);
-        let managed = Self::managed_browser(profile, spec);
-        let data_dir = profile.data_dir.clone();
+        let slot = self.browser_slot(agent);
         let spec = spec.clone();
         tokio::spawn(async move {
             let mut guard = slot.lock().await;
-            if guard.is_none() && (managed || !crate::home_link::requires_sandbox(&data_dir))
+            if guard.is_none()
                 && std::fs::read_to_string(marker).as_deref().ok() == Some(crate::browser_mcp::PREHEAT_STARTING)
             {
                 *guard = LazyStdioClient::spawn(&spec).await.ok();
@@ -430,16 +388,12 @@ impl McpBridge {
         let mut all = Vec::new();
         for spec in &profile.mcp_servers {
             if spec.name == "stealth" {
-                if crate::home_link::requires_sandbox(&profile.data_dir) && !Self::managed_browser(profile, spec) {
-                    self.drop_stealth(&profile.agent_name).await;
-                    continue;
-                }
-                self.start_requested_browser(profile, spec);
+                self.start_requested_browser(&profile.agent_name, spec);
                 all.extend(Self::cached_stealth_tools(spec));
                 continue;
             }
             if spec.command.is_some() {
-                if let Ok(tools) = self.list_external_stdio(profile, spec).await {
+                if let Ok(tools) = self.list_external_stdio(&profile.agent_name, spec).await {
                     all.extend(tools);
                 }
                 continue;
@@ -462,11 +416,11 @@ impl McpBridge {
     pub async fn probe_server(
         &self,
         http: &reqwest::Client,
-        profile: &LoadedProfile,
+        agent_name: &str,
         spec: &McpServerSpec,
     ) -> Result<usize, String> {
         if spec.command.is_some() {
-            return self.list_external_stdio(profile, spec).await.map(|t| t.len());
+            return self.list_external_stdio(agent_name, spec).await.map(|t| t.len());
         }
         let url = spec.url.as_deref().ok_or_else(|| "missing MCP server URL".to_string())?;
         self.list_external(http, url, spec).await.map(|t| t.len())
@@ -682,8 +636,7 @@ impl McpBridge {
         if spec.call_context {
             params["_meta"] = json!({ crate::agent_tools::CALL_SESSION_META: session_id_meta });
         }
-        let call = browser_rpc(&slot, spec, params, timeout);
-        let v = self.guard_stdio(profile, spec, call).await?;
+        let v = browser_rpc(&slot, spec, params, timeout).await?;
         if std::env::var_os("BIP_BROWSER_TIMING").is_some() {
             let span = &v["result"]["_meta"]["execution_us"];
             if let (Some(a), Some(b)) = (span[0].as_u64(), span[1].as_u64()) {
@@ -791,11 +744,7 @@ impl McpBridge {
         sid
     }
 
-    async fn list_external_stdio(&self, profile: &LoadedProfile, spec: &McpServerSpec) -> Result<Vec<ToolDef>, String> {
-        self.guard_stdio(profile, spec, self.stdio_tools(&profile.agent_name, spec)).await
-    }
-
-    async fn stdio_tools(&self, agent_name: &str, spec: &McpServerSpec) -> Result<Vec<ToolDef>, String> {
+    async fn list_external_stdio(&self, agent_name: &str, spec: &McpServerSpec) -> Result<Vec<ToolDef>, String> {
         let cache_key = format!("stdio|{}|{}", agent_name, spec.name);
         if let Some((at, cached)) = self
             .external_tools_cache
@@ -852,31 +801,29 @@ impl McpBridge {
     ) -> Result<(String, bool), String> {
         let spec = profile.mcp_servers.iter().find(|s| s.name == server_name);
         if let Some(s) = spec.filter(|s| s.command.is_some() && url.is_empty()) {
-            return self.guard_stdio(profile, s, async {
-                let slot_key = format!("stdio|{}|{}", profile.agent_name, s.name);
-                let slot = {
-                    let mut map = self.stealth_clients.lock().unwrap_or_else(|e| e.into_inner());
-                    map.entry(slot_key)
-                        .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
-                        .clone()
-                };
-                let mut guard = slot.lock().await;
-                if guard.is_none() {
-                    *guard = Some(LazyStdioClient::spawn(s).await?);
+            let slot_key = format!("stdio|{}|{}", profile.agent_name, s.name);
+            let slot = {
+                let mut map = self.stealth_clients.lock().unwrap_or_else(|e| e.into_inner());
+                map.entry(slot_key)
+                    .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
+                    .clone()
+            };
+            let mut guard = slot.lock().await;
+            if guard.is_none() {
+                *guard = Some(LazyStdioClient::spawn(s).await?);
+            }
+            let client = guard.as_mut().unwrap();
+            let timeout = Duration::from_secs(s.timeout_secs.max(60));
+            return match client
+                .rpc("tools/call", json!({"name": tool_name, "arguments": arguments}), timeout)
+                .await
+            {
+                Ok(v) => Ok(extract_mcp_tool_result(&v)),
+                Err(e) => {
+                    *guard = None;
+                    Err(e)
                 }
-                let client = guard.as_mut().unwrap();
-                let timeout = Duration::from_secs(s.timeout_secs.max(60));
-                match client
-                    .rpc("tools/call", json!({"name": tool_name, "arguments": arguments}), timeout)
-                    .await
-                {
-                    Ok(v) => Ok(extract_mcp_tool_result(&v)),
-                    Err(e) => {
-                        *guard = None;
-                        Err(e)
-                    }
-                }
-            }).await;
+            };
         }
         let timeout = Duration::from_secs(spec.map_or(60, |s| s.timeout_secs));
         let sid = match spec {

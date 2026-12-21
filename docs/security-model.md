@@ -167,10 +167,17 @@ repair) and the agents' questions. No site needs the person's OK otherwise (sinc
 
   **Computers linked to an account.** From the next command, the Rust runtime requires a sandbox, even
   during an ongoing turn. It uses Seatbelt on macOS by default and a container on Linux. If the container
-  or image is missing, commands are refused. Install Podman and run `bipagents update`. Custom local MCP
-  commands are unavailable while linked. Unlinking restores the previous settings. Expert mode
+  or image is missing, commands are refused. Install Podman and run `bipagents update`.
+  Unlinking restores the previous settings. Expert mode
   (`[hermes] expert_unsandboxed = true`) and the local fallback for older 1.2 profiles apply only on
   unlinked personal computers.
+
+  **Manually installed local tools.** Profile stdio MCP servers remain available for calls and probes
+  on a linked computer. They keep their sessions and run with your local account’s permissions.
+  Configure their commands, arguments and environment on the computer itself. Keep scripts and dependencies
+  outside agent-writable folders, for example in a private `profiles/<agent>/bin` directory. An agent can
+  change a script in its workspace and the next launch will run the changed script with your permissions.
+  Agent-created connectors (`mcp` or `script`) run in a separate container.
 
 - **A purchase or a browse asks one card at most: the payment** (owner decision 09/12/2026, after a gift card bought
   on a café's site showed seven « Accordé » lines, three site cards and two asks in words: « 1 carte au maximum et

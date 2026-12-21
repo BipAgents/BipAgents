@@ -629,7 +629,7 @@ pub async fn register(config: &Config, agent: &AgentConfig, run: &Run) -> anyhow
 async fn unregister(config: &Config, agent: &AgentConfig, _run: &Run) -> anyhow::Result<bool> {
     let Some(folder) = crate::shares::profile_dir(config, agent) else { return Ok(false) };
     crate::profile_files::edit(&folder.join("config.yaml"), |data| {
-        crate::profile_files::set_server(data, SERVER_NAME, None)
+        crate::profile_files::set_web_server(config, data, SERVER_NAME, None)
     })
 }
 

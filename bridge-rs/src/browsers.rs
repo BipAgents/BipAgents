@@ -2238,6 +2238,17 @@ pub async fn prepare_with(host: &Host, config: &Config, agent: &AgentConfig, run
     Ok(Prepared { engine, ports, secret, proxy, password })
 }
 
+/// As in fast_browser, a personal server can already own the browser's reserved name.
+fn personal_browser_entry(config: &Config, home: &str, agent: &str) -> anyhow::Result<bool> {
+    if !crate::home_link::requires_sandbox(Path::new(&config.data_dir())) {
+        return Ok(false);
+    }
+    let data = crate::profile_files::load(&profile_config(home, agent))?;
+    Ok(data.get("mcp_servers").and_then(|m| m.get("stealth")).is_some_and(|entry| {
+        entry.get("command").is_some() && !crate::fast_browser::bridges_entry(entry, agent)
+    }))
+}
+
 pub async fn setup_with(
     host: &Host,
     config: &Config,
@@ -2245,6 +2256,9 @@ pub async fn setup_with(
     run: &Run,
     home: &str,
 ) -> anyhow::Result<AgentConfig> {
+    if personal_browser_entry(config, home, &agent.name)? {
+        return Ok(agent.clone());
+    }
     let Prepared { engine, ports, secret, proxy, password } = prepare_with(host, config, agent, run).await?;
     let name = agent.name.as_str();
     let env = hermes_env(home);
@@ -2525,6 +2539,9 @@ pub async fn switch_with(
     let env = hermes_env(home);
     let hermes = config.hermes.bin.as_str();
     let name = agent.name.as_str();
+    if personal_browser_entry(config, home, name)? {
+        return Ok(agent.clone());
+    }
     if on {
         if state(home, name).is_none() || !folder(config, name).exists() {
             if !available_with(host, config) {

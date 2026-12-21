@@ -818,6 +818,19 @@ pub fn set(path: &Path, keys: &[(&str, Yaml)]) -> anyhow::Result<bool> {
     edit(path, |data| keys.iter().for_each(|(key, value)| set_key(data, key, value.clone())))
 }
 
+/// A managed HTTP entry never takes ownership of a local command on a linked computer.
+pub(crate) fn local_command(config: &Config, server: &Yaml) -> bool {
+    server.get("command").and_then(Yaml::as_str).is_some()
+        && crate::home_link::requires_sandbox(Path::new(&config.data_dir()))
+}
+
+pub(crate) fn set_web_server(config: &Config, data: &mut Yaml, name: &str, entry: Option<&[(&str, Yaml)]>) {
+    if data.get("mcp_servers").and_then(|m| m.get(name)).is_some_and(|s| local_command(config, s)) {
+        return;
+    }
+    set_server(data, name, entry);
+}
+
 /// `mcp_servers.<name>` set to `entry`'s keys (kept: the entry's other keys, e.g. `enabled`), as `hermes config set
 /// mcp_servers.<name>.<key> <value>` writes each; `entry` None removes the server (`config unset`).
 pub fn set_server(data: &mut Yaml, name: &str, entry: Option<&[(&str, Yaml)]>) {

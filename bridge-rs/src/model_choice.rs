@@ -227,7 +227,12 @@ pub fn use_model(
         Some("") => None,
         Some(k) => Some((k.to_string(), hint(k))),
     };
-    for name in [OWN_KEY_ENV, ANTHROPIC_ENV, "ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"] {
+    let keys = [OWN_KEY_ENV, ANTHROPIC_ENV, "ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"];
+    crate::agent_runtime::profile::check_stdio_env(config, &folder, &keys)?;
+    if key.is_some_and(|k| k.contains(['\r', '\n'])) && crate::home_link::requires_sandbox(Path::new(&config.data_dir())) {
+        anyhow::bail!("invalid key");
+    }
+    for name in keys {
         unset_env(&env, name)?; // only this agent's own key stays
     }
     if let Some((key, _)) = &kept {
@@ -268,6 +273,7 @@ pub fn use_model(
 pub fn back_to_default(config: &Config, agent: &AgentConfig) -> anyhow::Result<()> {
     let folder = profile_folder(config, agent);
     let env = folder.join(".env");
+    crate::agent_runtime::profile::check_stdio_env(config, &folder, &[OWN_KEY_ENV, ANTHROPIC_ENV])?;
     unset_env(&env, OWN_KEY_ENV)?;
     if chosen_in(&folder).is_some_and(|c| c.provider == "anthropic") {
         unset_env(&env, ANTHROPIC_ENV)?; // a hub on Anthropic with a key: copied again below

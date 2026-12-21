@@ -175,10 +175,16 @@ offre, une réparation) et les questions des agents. Aucun site ne demande ton a
 
   **Ordinateur lié à un compte.** Dès la commande suivante, même en cours de conversation, le moteur Rust
   impose le bac à sable. Il utilise par défaut Seatbelt sur Mac et un conteneur sous Linux. Si le conteneur
-  ou son image manque, la commande est refusée. Installe Podman et lance `bipagents update`. Les commandes
-  des serveurs MCP locaux personnalisés sont désactivées pendant la liaison. Délier l’ordinateur rétablit les
+  ou son image manque, la commande est refusée. Installe Podman et lance `bipagents update`. Délier l’ordinateur rétablit les
   réglages précédents. Le mode expert (`[hermes] expert_unsandboxed = true`) et le retour à l’exécution locale
   des anciens profils 1.2 restent réservés aux ordinateurs personnels non liés.
+
+  **Outils locaux installés à la main.** Les serveurs MCP stdio du profil restent utilisables et testables
+  sur un ordinateur lié. Ils conservent leurs sessions et s’exécutent avec les droits de ton compte local.
+  Leurs commandes, arguments et variables se règlent sur cet ordinateur. Garde leurs scripts et dépendances
+  hors des dossiers modifiables par l’agent, par exemple dans un dossier privé `profiles/<agent>/bin`.
+  Un script dans le dossier de travail peut être modifié par l’agent puis exécuté avec tes droits au prochain
+  lancement. Les connecteurs créés par l’agent (`mcp` ou `script`) s’exécutent dans un conteneur séparé.
 
 - **Tout le reste, l'agent le fait** (décision du 10/12/2026). Ce qui n'est pas critique, le bridge y répond tout de
   suite, par le même code que ton « Oui » : pas de carte, pas de notification, pas d'« Annuler », jamais de ligne dans
