@@ -539,7 +539,7 @@ impl PushService {
         ).await?;
         let Some(row) = rows.first() else { anyhow::bail!("missing notification") };
         if row["push"] == "pending" {
-            let age = row["created_at"].as_str().and_then(crate::store::fromisoformat)
+            let age = row["created_at"].as_str().and_then(|at| crate::store::parse_since(at).ok())
                 .map(|at| crate::store::utcnow() - at);
             let outcome = if !row["read_at"].is_null() || row["hidden"] != 0 || row["state"] != "open" {
                 "skipped:read".to_owned()
