@@ -335,6 +335,40 @@ impl PushService {
     /// dropped), the rules (« Me prévenir »: notifications.rs), then the push of the pointer. Returns the devices
     /// reached.
     pub async fn emit(&self, mut event: Event) -> usize {
+        let pointer = self.resolve_pointer(&mut event).await;
+        let prepared = self.prepare_notice(&event, &pointer);
+        if crate::threads::lab::enabled() && event.kind == Kind::Reply {
+            if let Some(id) = &prepared.message {
+                match crate::background_turn::lab_delivery::owns(&self.store, &event.agent, id).await {
+                    Ok(false) => {}
+                    Ok(true) => return 0,
+                    Err(err) => {
+                        tracing::warn!(agent=%event.agent,error=%err,"cannot verify native delivery");
+                        return 0;
+                    }
+                }
+            }
+        }
+        let kind = event.kind.as_str();
+        let key = &prepared.key;
+        let row = prepared.row(&event, &pointer);
+        match crate::notifications::insert(&self.store, &row).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::info!(agent = %event.agent, kind = kind, key = %key, "notification already sent");
+                return 0;
+            }
+            Err(exc) => {
+                tracing::error!(exc = %format!("{exc:#}"), "notification not journaled");
+                if event.kind == Kind::Reply && event.message.is_some() {
+                    return 0; // leave the watch unacknowledged, never send a duplicate on resume
+                }
+            }
+        }
+        self.dispatch(event, pointer, prepared.settled).await
+    }
+
+    pub(crate) async fn resolve_pointer(&self, event: &mut Event) -> Pointer {
         let config = self.config.get();
         let threads = crate::threads::upgrade(&self.threads);
         let agent = config.agent(Some(&event.agent)).cloned();
@@ -462,37 +496,7 @@ impl PushService {
                 }
             }
         }
-        let pointer = Pointer { n: crate::threads::new_id("n_"), thread: resolved, message: found, badge: 0 };
-        let prepared = self.prepare_notice(&event, &pointer);
-        if crate::threads::lab::enabled() && event.kind == Kind::Reply {
-            if let Some(id) = &prepared.message {
-                match crate::background_turn::lab_delivery::owns(&self.store, &event.agent, id).await {
-                    Ok(false) => {}
-                    Ok(true) => return 0,
-                    Err(err) => {
-                        tracing::warn!(agent=%event.agent,error=%err,"cannot verify native delivery");
-                        return 0;
-                    }
-                }
-            }
-        }
-        let kind = event.kind.as_str();
-        let key = &prepared.key;
-        let row = prepared.row(&event, &pointer);
-        match crate::notifications::insert(&self.store, &row).await {
-            Ok(true) => {}
-            Ok(false) => {
-                tracing::info!(agent = %event.agent, kind = kind, key = %key, "notification already sent");
-                return 0;
-            }
-            Err(exc) => {
-                tracing::error!(exc = %format!("{exc:#}"), "notification not journaled");
-                if event.kind == Kind::Reply && event.message.is_some() {
-                    return 0; // leave the watch unacknowledged, never send a duplicate on resume
-                }
-            }
-        }
-        self.dispatch(event, pointer, prepared.settled).await
+        Pointer { n: crate::threads::new_id("n_"), thread: resolved, message: found, badge: 0 }
     }
 
     pub(crate) fn prepare_notice(&self, event: &Event, pointer: &Pointer) -> PreparedNotice {
@@ -522,6 +526,45 @@ impl PushService {
             None
         };
         PreparedNotice { thread, message, title, key, settled, on_screen }
+    }
+
+    /// Recheck the journal after audio or a restart. A read or a hide on any phone wins.
+    /// Keep the same pointer until transport completes, even if the previous attempt lost its response.
+    pub(crate) async fn send_pending(
+        &self, event: &Event, pointer: &Pointer, muted: bool, replay: bool,
+    ) -> anyhow::Result<()> {
+        let rows = self.store.run(
+            "SELECT push, read_at, hidden, state, created_at FROM notifications WHERE id=?",
+            vec![pointer.n.clone().into()],
+        ).await?;
+        let Some(row) = rows.first() else { anyhow::bail!("missing notification") };
+        if row["push"] == "pending" {
+            let age = row["created_at"].as_str().and_then(crate::store::fromisoformat)
+                .map(|at| crate::store::utcnow() - at);
+            let outcome = if !row["read_at"].is_null() || row["hidden"] != 0 || row["state"] != "open" {
+                "skipped:read".to_owned()
+            } else if muted {
+                "skipped:muted".to_owned()
+            } else if let Some(reason) = self.prepare_notice(event, pointer).settled {
+                reason.to_owned()
+            } else if replay && age.is_none_or(|a| a > chrono::Duration::minutes(15)) {
+                // A short upgrade can ring, a place restored hours later only fills the list.
+                "skipped:expired".to_owned()
+            } else {
+                match self.transmit(event, pointer, !replay).await {
+                    None => "skipped:no_device".to_owned(),
+                    Some(0) => anyhow::bail!("no push acknowledged"),
+                    Some(sent) => format!("sent:{sent}"),
+                }
+            };
+            let read = (outcome == "skipped:on_screen").then(|| crate::store::iso(crate::store::utcnow()));
+            self.store.run_count(
+                "UPDATE notifications SET push=?, read_at=COALESCE(read_at,?) WHERE id=? AND push='pending'",
+                vec![outcome.into(), read.into(), pointer.n.clone().into()],
+            ).await?;
+        }
+        self.announce(event, pointer);
+        Ok(())
     }
 
     async fn dispatch(&self, event: Event, pointer: Pointer, settled: Option<&str>) -> usize {

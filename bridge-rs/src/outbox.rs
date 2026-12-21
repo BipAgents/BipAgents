@@ -15,7 +15,8 @@ use crate::config::{AgentConfig, SharedConfig};
 use crate::media::extract_media;
 use crate::notifications::BoiteFrom;
 use crate::push::pyx;
-use crate::push::PushService;
+use crate::push::notices::{Notice, Pointer};
+use crate::push::{Event, PushService};
 use crate::store::{NewOutbox, Row, Store};
 use crate::tts::{SynthOptions, TtsService, BACKGROUND};
 
@@ -64,6 +65,7 @@ pub struct OutboxService {
     pub push: Arc<PushService>,
     audio_tasks: Mutex<HashMap<String, (AudioTask, AbortHandle)>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    closing: tokio::sync::watch::Sender<bool>,
     /// The hidden spoken version of a message just stored (spoken.rs), read for its audio instead of its words; never
     /// stored with it (its text is what the person reads). A reading made again later reads the words.
     spoken: Mutex<HashMap<String, String>>,
@@ -78,6 +80,7 @@ impl OutboxService {
             push,
             audio_tasks: Mutex::new(HashMap::new()),
             tasks: Mutex::new(Vec::new()),
+            closing: tokio::sync::watch::Sender::new(false),
             spoken: Mutex::new(HashMap::new()),
         }
     }
@@ -137,63 +140,115 @@ impl OutboxService {
         notify: bool,
     ) -> anyhow::Result<Option<Row>> {
         let Some((text, attachments, said)) = self.prepare(&message) else { return Ok(None) };
+        let id = crate::py::uuid4_hex();
+        let key = message.id.as_deref().unwrap_or("");
+        let mut event = self.event(agent, &id, &text, message.session_id.as_deref(), key, message.urgent);
+        event.quiet = !notify;
+        let pointer = self.push.resolve_pointer(&mut event).await;
+        event.at = Some(crate::store::outbox_stamp());
+        let prepared = self.push.prepare_notice(&event, &pointer);
+        let row = prepared.row(&event, &pointer);
         let extra =
             NewOutbox { title: message.title, ntfy_id: message.id, session_id: message.session_id, attachments };
-        let Some(item) = self.store.add_outbox(&agent.name, &text, extra).await? else {
-            return Ok(None); // duplicate (already ingested)
+        let Some(item) = self.store.store_message(&agent.name, &text, extra, Some((&row, message.urgent))).await? else {
+            return Ok(None);
         };
         self.keep_spoken(&item, said);
-        tracing::info!(agent = %agent.name, id = %crate::py::py_str(&item["id"]), chars = pyx::len(&text), "outbox message stored");
-        let (this, agent, delivered, urgent) = (self.clone(), agent.clone(), item.clone(), message.urgent);
-        let handle = tokio::spawn(async move { this.deliver(&agent, &delivered, notify, urgent).await });
-        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        tasks.retain(|t| !t.is_finished());
-        tasks.push(handle);
+        tracing::info!(agent = %agent.name, %id, chars = pyx::len(&text), "outbox message stored");
+        self.schedule(item.clone(), event, pointer, false);
         Ok(Some(item))
     }
 
-    /// Wait (bounded) for the pre-synthesized audio, then push.
-    async fn deliver(self: &Arc<Self>, agent: &AgentConfig, item: &Row, notify: bool, urgent: bool) {
-        if let Some(task) = self.ensure_audio(item, Some(agent)) {
-            let wait = self.config.get().outbox.audio_wait_seconds.max(0.0);
-            // push now when it takes longer; the audio route serves it once ready
-            let _ = tokio::time::timeout(Duration::from_secs_f64(wait), task).await;
-        }
-        let session_id = item.get("session_id").and_then(Value::as_str);
-        if let Some(threads) = crate::threads::upgrade(&self.push.threads) {
-            threads.touch(&agent.name, session_id, "boite").await;
-        }
-        let id = crate::py::py_str(&item["id"]);
-        let (text, _) = extract_media(item.get("text").and_then(Value::as_str).unwrap_or("")); // its words only
-                                                                                               // whose: a background task's hand-back follows « Me prévenir », a routine's report its own mute
-        let ntfy_id = item.get("ntfy_id").and_then(Value::as_str).unwrap_or("");
-        let from = if ntfy_id.starts_with("handback:") {
+    fn event(&self, agent: &AgentConfig, id: &str, text: &str, session: Option<&str>, key: &str, urgent: bool) -> Event {
+        let body = if key.starts_with("daily:") {
+            crate::plans::offers::daily::notice(&crate::handback::language_of(&self.config.get(), agent)).to_owned()
+        } else {
+            extract_media(text).0
+        };
+        let notice = Notice::Message {
+            outbox_id: id.into(), text: body, session_id: session.map(str::to_owned), urgent,
+        };
+        let mut event = notice.event(&agent.name, &self.push.context(&agent.name)).expect("message event");
+        event.from = Some(if key.starts_with("handback:") {
             BoiteFrom::Task
-        } else if ntfy_id.starts_with("hermes-session:") || ntfy_id.starts_with("routine:") {
+        } else if key.starts_with("hermes-session:") || key.starts_with("routine:") {
             BoiteFrom::Routine
         } else {
             BoiteFrom::Other
-        };
-        let body = if ntfy_id.starts_with("daily:") {
-            crate::plans::offers::daily::notice(&crate::handback::language_of(&self.config.get(), agent))
-        } else {
-            &text
-        };
-        self.push.notify_message(&agent.name, &id, body, session_id, from, notify, urgent).await;
+        });
+        event.collapse = Some(format!("boite:{id}"));
+        event
+    }
+
+    pub(crate) fn resume(self: &Arc<Self>) -> anyhow::Result<()> {
+        let config = self.config.get();
+        for item in self.store.pending_messages()? {
+            let Some(agent) = config.agent(item["agent"].as_str()) else { continue };
+            let event = self.event(
+                agent, &crate::py::py_str(&item["id"]), item["text"].as_str().unwrap_or(""),
+                item["session_id"].as_str(), item["ntfy_id"].as_str().unwrap_or(""), item["alert_urgent"] == 1,
+            );
+            let pointer = Pointer {
+                n: crate::py::py_str(&item["notification"]),
+                thread: item["thread_id"].as_str().map(str::to_owned),
+                ..Default::default()
+            };
+            self.schedule(item, event, pointer, true);
+        }
+        Ok(())
+    }
+
+    fn schedule(self: &Arc<Self>, item: Row, event: Event, pointer: Pointer, replay: bool) {
+        let this = self.clone();
+        let mut closing = self.closing.subscribe();
+        let handle = tokio::spawn(async move {
+            if !replay && !*closing.borrow() {
+                if let Some(task) = this.ensure_audio(&item, None) {
+                    let wait = this.config.get().outbox.audio_wait_seconds.max(0.0);
+                    tokio::select! {
+                        _ = closing.changed() => {}
+                        _ = tokio::time::timeout(Duration::from_secs_f64(wait), task) => {}
+                    }
+                }
+            }
+            // Refresh the conversation independently: a slow session lookup cannot hold up the push.
+            let touch = async {
+                if let Some(threads) = crate::threads::upgrade(&this.push.threads) {
+                    threads.touch(&event.agent, event.session.as_deref(), "boite").await;
+                }
+            };
+            let key = item["ntfy_id"].as_str().unwrap_or("");
+            let muted = key.strip_prefix("routine:").and_then(|s| s.split(':').next()).is_some_and(|id| {
+                // An unreadable registry cannot establish that the routine still allows a push.
+                crate::routines::try_load(&this.config.get()).map_or(true, |book| {
+                    book.is_some_and(|b| b.routines.iter().any(|r| r.id == id && r.muted))
+                })
+            });
+            let (_, result) = tokio::join!(touch, this.push.send_pending(&event, &pointer, muted, replay));
+            if let Err(error) = result {
+                tracing::warn!(%error, id = %pointer.n, "outbox alert pending");
+            }
+            if !replay {
+                crate::notifications::prune_sometimes(&this.store).await;
+            }
+        });
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(handle);
     }
 
     pub async fn close(&self) {
-        let tasks: Vec<JoinHandle<()>> = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|e| e.into_inner()));
-        let audio: Vec<(AudioTask, AbortHandle)> =
-            self.audio_tasks.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
-        for task in &tasks {
-            task.abort();
+        self.closing.send_replace(true);
+        let mut tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|e| e.into_inner()));
+        // One budget for all pushes. Unfinished journal rows survive cancellation.
+        if tokio::time::timeout(Duration::from_secs(2), futures::future::join_all(&mut tasks)).await.is_err() {
+            for task in tasks {
+                task.abort();
+            }
         }
+        let audio: Vec<_> = self.audio_tasks.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
         for (_, abort) in &audio {
             abort.abort();
-        }
-        for task in tasks {
-            let _ = task.await;
         }
         for (task, _) in audio {
             let _ = task.await;

@@ -176,6 +176,9 @@ impl Frame {
 #[serde(default)]
 pub struct Fix {
     pub id: String,
+    /// Shared AI card: the journal id still owed, reserved in the same edit as the pause.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alert_id: Option<String>,
     pub at: f64,
     /// `repair` or `keep`.
     pub variant: String,
