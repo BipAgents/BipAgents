@@ -2,6 +2,8 @@
 
 # `clarify` dans l'api_server Hermes (Runs API) — spécification
 
+> Notes historiques sur l’API Hermes des anciennes installations. En 1.3, le moteur Rust traite les questions directement.
+
 Hermes 0.21 expose l'outil `clarify` aux agents de l'api_server mais ne le branche pas : `_create_agent()`
 ne passe aucun `clarify_callback` à `AIAgent`, et l'outil répond « Clarify tool is not available in this
 execution context ». Ce document décrit le branchement attendu par BipAgents. Il est **symétrique des
@@ -62,7 +64,7 @@ data: {"type": "clarify.cancelled", "run_id": "run_…", "request_id": "clr_…"
 
 ## Depuis Hermes 0.22.5 (clarify d'upstream)
 
-Depuis le 2026-11-01 BipAgents tourne sur Hermes 0.22.5, dont l'« autorité de session » mène chaque tour de l'API et
+Le 2026-11-01, BipAgents utilisait Hermes 0.22.5, dont l'« autorité de session » mène chaque tour de l'API et
 a son propre clarify : le patch 0001 est abandonné, et ce qui précède reste comme sa trace. Le contrat désormais :
 
 - `clarify.request` porte une seule question au premier niveau (`question`, `choices`, `multi_select`) avec son

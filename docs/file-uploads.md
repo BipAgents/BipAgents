@@ -2,6 +2,8 @@
 
 # Sending files (PDF, Excel, text…)
 
+> BipAgents 1.3 sends files to the agent workspace. The Hermes container paths below describe the older gateway setup.
+
 Decision of 2026-10-04: the app must send **all file types**, as Telegram does today.
 
 ## Findings

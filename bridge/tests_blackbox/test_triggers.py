@@ -278,13 +278,16 @@ def test_an_agent_proposes_and_the_person_turns_it_on(bridges, fakes):
     assert ok.status_code == 200, ok.text
     assert bridge.get("/v1/triggers", headers=AUTH).json()["items"][0]["state"] == "active"
     assert wait_until(lambda: fakes.imap.idling >= 1, timeout=20)
-    # a link proposed by the agent: its token never in the tool's answers
+    # A link proposed by the agent: the complete prompt on request, never the private link.
+    prompt = "Note ce que je dicte. " * 16 + "Fin."
     linked = call(bridge, "routine_trigger", {"action": "create", "kind": "link", "name": "Raccourci",
-                                              "prompt": "Note."}, token=TOKEN)
+                                              "prompt": prompt}, token=TOKEN)
     listing = text_of(call(bridge, "routine_trigger", {"action": "list"}, token=TOKEN))
     tokens = [t["link"]["path"].rsplit("/", 1)[1] for t in bridge.get("/v1/triggers", headers=AUTH).json()["items"]
               if t["link"]]
-    assert tokens and all(t not in listing and t not in text_of(linked) for t in tokens)
+    detail = text_of(call(bridge, "routine_trigger", {"action": "list", "name": "Raccourci"}, token=TOKEN))
+    assert "name" in listing and "Fin." not in listing and prompt in detail
+    assert tokens and all(t not in listing and t not in text_of(linked) and t not in detail for t in tokens)
     # refused: forgotten
     card = next(c for c in bridge.get("/v1/approvals", headers=AUTH).json()["items"] if c["run_id"].startswith("bip-trig-"))
     bridge.post("/v1/approve", headers=AUTH, json={"agent": "coach", "run_id": card["run_id"], "choice": "deny"})
