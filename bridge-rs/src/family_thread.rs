@@ -479,6 +479,7 @@ pub async fn member_post(state: &AppState, agent: &AgentConfig, household: &str,
         .filter(|c| crate::threads::send::CLIENT_ID.is_match(c))
         .unwrap_or_else(|| format!("fam-{}", py::token_hex(8)));
     let message = crate::threads::send::NewMessage {
+        reply_to: None,
         agent: None,
         client_id,
         text,

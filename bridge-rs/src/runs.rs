@@ -1106,6 +1106,7 @@ impl HubInner {
         // A local peer FIFO also completes with no text, but never made a model call.
         let model_ran = st.usage.is_some() || end.data.get("usage").is_some_and(Value::is_object);
         let empty = end.r#type == "run.completed"
+            && end.data.get("disposition").and_then(Value::as_str) != Some("reaction")
             && !st.stop_asked
             && go_on_fits(st)
             && end.data.get("attachments").and_then(Value::as_array).is_none_or(Vec::is_empty)
@@ -4663,6 +4664,10 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
     /// ends on our plain line instead (no_reply.rs), marked `bip_no_reply` for the apps.
     fn no_reply_in_plain_words(&self, sub: &RunSubscription, event: SSEEvent) -> SSEEvent {
         let output = as_str(event.data.get("output")).unwrap_or_default();
+        if event.data.get("disposition").and_then(Value::as_str) == Some("reaction") {
+            crate::turn_thinking::run_ended(&sub.agent.name, &sub.run_id, true);
+            return event;
+        }
         let no_reply =
             crate::no_reply::is_hermes_no_reply(&output) || crate::no_reply::words_before(&output).is_some();
         // a thinking turn without an answer: the agent's next turns answer without thinking (turn_thinking.rs)

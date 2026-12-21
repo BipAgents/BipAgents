@@ -6,6 +6,7 @@
 //! tool diet, security invariants, and Runs API event stream expected by `bridge-rs` and all BipAgents apps.
 
 pub mod browser_vault;
+mod bubbles;
 pub mod builtin_tools;
 mod compaction;
 pub mod llm;
@@ -129,6 +130,7 @@ struct PromptWaiter {
 }
 
 struct RunState {
+    bubble: Option<Value>,
     run_id: String,
     agent_name: String,
     session_id: String,
@@ -196,6 +198,9 @@ impl RunState {
         m.insert("output".into(), json!(self.output));
         if let Some(uid) = &self.message_uid {
             m.insert("message_uid".into(), json!(uid));
+        }
+        if let Some(value) = &self.bubble {
+            m.insert("bubble".into(), value.clone());
         }
         if let Some(disposition) = self.disposition {
             m.insert("disposition".into(), json!(disposition));
@@ -782,6 +787,7 @@ impl RunUsageTracker {
 
 /// Core in-process Rust agent runtime attached to `HermesClient` when the hidden switch is active.
 pub struct RustAgentRuntime {
+    pub(crate) bridge: std::sync::OnceLock<std::sync::Weak<crate::app::Services>>,
     #[cfg(test)]
     test_time: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
     http: reqwest::Client,
@@ -838,6 +844,7 @@ impl RustAgentRuntime {
             title_attempted: Mutex::new(HashSet::new()),
             probe_cache: Mutex::new(None),
             last_turn: Mutex::new(None),
+            bridge: Default::default(),
             engine_failures: Mutex::new(HashMap::new()),
         }
     }
@@ -955,6 +962,7 @@ impl RustAgentRuntime {
                 output: String::new(),
                 message_uid: None,
                 disposition: None,
+                bubble: None,
                 reserved_write_failed: false,
                 error: None,
                 model_notice: None,
@@ -1513,6 +1521,7 @@ impl RustAgentRuntime {
                 output: String::new(),
                 message_uid: None,
                 disposition: None,
+                bubble: None,
                 reserved_write_failed: false,
                 error: None,
                 model_notice: None,
@@ -2065,6 +2074,44 @@ impl RustAgentRuntime {
             toolset.direct_schemas.push(finish.clone());
             toolset.expanded_schemas.push(finish);
         }
+        let example_only = model_options.as_ref().is_some_and(|o| o["example_only"] == true);
+        if example_only {
+            toolset.direct_schemas.clear();
+            toolset.expanded_schemas.clear();
+            toolset.all_names.clear();
+            may_switch = false;
+        }
+        let mut bubbles = None;
+        if !example_only
+            && !reading
+            && !task
+            && !routine
+            && !rescue
+            && !guest_turn
+            && !live_notes
+            && automation.is_none()
+            && !toolset.all_names.contains(bubbles::TOOL)
+            && closed_tools.refusal_for(bubbles::TOOL).is_none()
+        {
+            if let Some(bridge) = self.bridge.get().and_then(std::sync::Weak::upgrade) {
+                bubbles = bubbles::Context::new(
+                    crate::app::AppState(bridge),
+                    bubbles::Input {
+                        agent: &agent,
+                        session: &session_id,
+                        history: &history,
+                        words: &display_user_text,
+                        uid: &uid,
+                        row: user_row_id,
+                        instructions: instructions.as_deref(),
+                    },
+                )
+                .await;
+                if let Some(ctx) = &bubbles {
+                    ctx.install(&mut toolset);
+                }
+            }
+        }
         let mut tool_failed = false;
         let mut blocked_last_batch = false;
 
@@ -2092,10 +2139,16 @@ impl RustAgentRuntime {
                         memory_context::project_user(&mut row["content"], original, &built.live, removed);
                     }
                 }
+                if let Some(ctx) = &bubbles {
+                    ctx.mark(m, &mut row["content"]);
+                }
                 messages.push(row);
             }
             finish_missing_tools(&mut messages, &mut pending);
             let mut user = user;
+            if let Some(ctx) = &bubbles {
+                ctx.prompt(&mut user);
+            }
             if routine {
                 // A turn-only instruction, never stored in the user's history.
                 if let Value::String(words) = &mut user {
@@ -2371,7 +2424,7 @@ impl RustAgentRuntime {
                     },
                 ).await
             };
-            let resp = match response {
+            let mut resp = match response {
                 Ok(r) => r,
                 Err(e) => {
                     // N12 + N12-bis: HTTP 400/404/422 ("malformed request rejected by the router") is an engine fault
@@ -2448,7 +2501,7 @@ impl RustAgentRuntime {
 
             // Some models emit tool calls even with no schemas. Fall back to the hub's plain line
             // before storing or dispatching any part of the batch.
-            if rescue && !resp.tool_calls.is_empty() {
+            if (rescue || example_only) && !resp.tool_calls.is_empty() {
                 handle.set_terminal("failed", String::new(), Some("rescue_tool_call".into()));
                 return;
             }
@@ -2465,6 +2518,23 @@ impl RustAgentRuntime {
                 return;
             }
 
+            let mut action = None;
+            if bubbles.is_some()
+                && !resp.interrupted_by_steer
+                && !resp.interrupted_by_cancel
+                && resp.tool_calls.len() == 1
+                && resp.tool_calls[0].name == bubbles::TOOL
+            {
+                let args = serde_json::from_str::<Value>(&resp.tool_calls[0].arguments).unwrap_or_default();
+                if let Some(words) = args["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                    resp.content = words.to_owned();
+                }
+                if !resp.content.trim().is_empty() || args["emoji"].as_str().is_some_and(crate::threads::bubbles::emoji)
+                {
+                    action = Some(args);
+                    resp.tool_calls.clear();
+                }
+            }
             if resp.tool_calls.is_empty() {
                 // D-n5: on user Stop during final streaming, save whatever text was already displayed to `state.db`
                 // instead of losing it on reload!
@@ -2571,7 +2641,19 @@ impl RustAgentRuntime {
                     handle.set_terminal("cancelled", final_output, None);
                     return;
                 }
-                handle.finish_reply(stored, final_output, None);
+                let mut disposition = None;
+                if let (Ok(saved), Some(ctx), Some(args)) = (&stored, &bubbles, &action) {
+                    let result = ctx.publish(args, saved.as_deref()).await;
+                    if final_output.is_empty() {
+                        if !result.as_ref().is_some_and(|b| b["emoji"].is_string()) {
+                            handle.set_terminal("failed", String::new(), Some("reaction_unavailable".into()));
+                            return;
+                        }
+                        disposition = Some("reaction");
+                    }
+                    handle.state.lock().unwrap_or_else(|e| e.into_inner()).bubble = result;
+                }
+                handle.finish_reply(stored, final_output, disposition);
                 return;
             }
 

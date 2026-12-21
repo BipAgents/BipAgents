@@ -603,6 +603,8 @@ async fn forget_confirm(State(state): State<AppState>, q: QueryMap, Json(body): 
             // on a member's place: her own kept searches of the family Carnet, matched here, taken off the holder's
             // place (S6, review 1 B1); `family: not_reached` when it did not answer
             if let Some(target) = target {
+                crate::threads::bubbles::forget(&state, &target).await?;
+                crate::rooms::forget_bubbles(&state, &target)?;
                 if !crate::family_carnet::forget_at_holder(&state, &|q| target.says(q)).await {
                     out["family"] = json!("not_reached");
                 }

@@ -187,6 +187,18 @@ pub fn markdown(
                     Some(t) if item.kind() == "boite" => out.push_str(&format!("**{who} — {}** · {time}\n", t.trim())),
                     _ => out.push_str(&format!("**{who}** · {time}\n")),
                 }
+                if let Some(q) = item.body.get("reply_to") {
+                    if let (Some(name), Some(words)) = (q["name"].as_str(), q["text"].as_str()) {
+                        out.push_str(&format!("> {name} · {words}\n"));
+                    }
+                }
+                if let Some(list) = item.body.get("reactions").and_then(Value::as_array) {
+                    for s in list {
+                        if let (Some(name), Some(sign)) = (s["name"].as_str(), s["emoji"].as_str()) {
+                            out.push_str(&format!("{sign} {name}\n"));
+                        }
+                    }
+                }
                 let text = item.text().trim();
                 if !text.is_empty() {
                     out.push_str(text);
@@ -236,6 +248,11 @@ pub fn json_of(
                         m.insert("title".into(), title.clone());
                     }
                     m.insert("text".into(), json!(item.text()));
+                    for field in ["reply_to", "reactions"] {
+                        if let Some(value) = item.body.get(field) {
+                            m.insert(field.into(), value.clone());
+                        }
+                    }
                     let files: Vec<Value> = attachments(item)
                         .iter()
                         .enumerate()

@@ -1,0 +1,115 @@
+"""Public reactions, durable replies and the exact user-visible wire contract."""
+import json
+
+from bbkit.common import AUTH
+from bbkit.servers import wait_until
+import test_rooms as rooms
+from test_rust_agent_122_parity import MockOpenAI, _setup_rust_bridge
+from test_threads_send import page, send, setup
+
+
+def react(b, thread, target, emoji, **extra):
+    return b.post(f"/v1/threads/{thread}/reactions", headers=AUTH,
+                  json={"id": target, "emoji": emoji, **extra})
+
+
+def test_set_replace_remove_and_restart(bridges, fakes):
+    b, thread = setup(bridges, fakes)
+    first = page(b, thread, reply_react=1)
+    assert first["reply_react"] == 1
+    target = first["items"][0]["id"]
+    for bad in ["yes", "👍👍", "", "7", "❤️\n", "❤️" * 100, 1]:
+        assert react(b, thread, target, bad).status_code == 422
+    assert react(b, thread, target, "👍", author="agent:coach").status_code == 422
+    assert react(b, thread, "s_notyet", "👍").status_code == 404
+    assert react(b, thread, "m_other", "👍").status_code == 404
+    sign = react(b, thread, target, "👍").json()
+    assert sign == react(b, thread, target, "👍").json()
+    assert sign["version"] > first["version"]
+    assert react(b, thread, target, "❤️").json()["reactions"] == [
+        {"author": "person", "name": "Moi", "emoji": "❤️"}]
+    assert not fakes.hermes.started
+    b.stop()
+    b.start()
+    current = page(b, thread, reply_react=1, around=target, before_count=0, after_count=0)
+    assert current["anchor"] == target and current["items"][0]["reactions"][0]["emoji"] == "❤️"
+    assert react(b, thread, target, None).json()["reactions"] == []
+    assert "reactions" not in page(b, thread, reply_react=1)["items"][0]
+    assert send(b, thread, "client123", "OK").is_success
+    assert "bip:reactions" not in fakes.hermes.started["r1"]["input"]
+
+
+def test_pending_reply_legacy_and_model(bridges, fakes):
+    b, thread = setup(bridges, fakes)
+    old = page(b, thread)
+    assert "reply_react" not in old
+    source = page(b, thread, reply_react=1)["items"][1]["id"]
+    assert send(b, thread, "bad_target", "Encore", reply_to="m_other").status_code == 404
+    assert react(b, thread, source, "😂").is_success
+    for _ in range(2):
+        assert send(b, thread, "myclient1", "Encore", reply_to=source).is_success
+    assert len(fakes.hermes.started) == 1
+    words = fakes.hermes.started["r1"]["input"]
+    assert "Salut" in words and words.count("😂") == 1 and words.endswith("Encore")
+    item = page(b, thread, reply_react=1)["items"][-1]
+    assert item["id"] == "s_myclient1" and item["reply_to"]["id"] == source
+    assert item["text"] == "Encore" and item["reply_to"]["text"] == "Salut"
+    old = page(b, thread)["items"]
+    assert "reactions" not in old[1] and "reply_to" not in old[-1]
+    assert old[-1]["text"].startswith("↩ ") and "Salut\nEncore" in old[-1]["text"]
+
+
+def test_room_reply_and_reaction(bridges, fakes):
+    b = rooms.start(bridges, fakes)
+    fakes.hermes.rounds = 1
+    fakes.hermes.run_output = "Quatre places"
+    room = rooms.room_of(b, "coach", "cuisine")["id"]
+    assert rooms.send(b, room, "@coach combien ?").is_success
+    assert wait_until(lambda: rooms.quiet(b, room), timeout=20)
+    thread = f"room:{room}"
+    assert react(b, thread, "rm_2", "👍").is_success
+    assert b.post(f"/v1/threads/{thread}/messages", headers=AUTH,
+                  json={"text": "@cuisine OK", "client_id": "roomtest1", "reply_to": "rm_2"}).is_success
+    result = rooms.messages(b, room, reply_react=1)
+    assert result["items"][1]["reactions"][0]["emoji"] == "👍"
+    assert result["items"][2]["reply_to"]["author"] == "agent:coach"
+    assert result["items"][2]["reply_to"]["text"] == "Quatre places"
+
+
+def test_native_reaction_ends_turn_and_quote_is_separate(bridges):
+    calls = []
+
+    def reply(body):
+        if not body.get("stream"):
+            return {"content": "Title"}
+        calls.append(body)
+        args = {"emoji": "❤️"} if len(calls) == 1 else {"quote": 1, "emoji": "👍", "text": "D’accord"}
+        return {"tool_calls": [{"index": 0, "id": "react1", "type": "function",
+                                "function": {"name": "respond", "arguments": json.dumps(args)}}]}
+
+    model = MockOpenAI(reply).start()
+    try:
+        b = _setup_rust_bridge(bridges, model.url)
+        thread = b.get("/v1/threads/main", headers=AUTH, params={"agent": "wellness"}).json()["id"]
+
+        def read():
+            return page(b, thread, reply_react=1)
+
+        assert send(b, thread, "reply_001", "Merci !").is_success
+        assert wait_until(lambda: any(i.get("reactions") for i in read()["items"]) and
+                          not read()["pending"]["run"], timeout=25)
+        first = read()["items"]
+        assert len(first) == 1 and first[0]["reactions"][0]["emoji"] == "❤️"
+        assert len(calls) == 1 and any(t["function"]["name"] == "respond" for t in calls[0]["tools"])
+        target = first[0]["id"]
+        assert react(b, thread, target, "😂").is_success
+        assert send(b, thread, "reply_002", "Encore", reply_to=target).is_success
+        assert wait_until(lambda: read()["items"][-1].get("text") == "D’accord", timeout=25)
+        items = read()["items"]
+        assert items[-1]["reply_to"]["id"] == target == items[-2]["reply_to"]["id"]
+        assert items[-2]["reactions"][0]["emoji"] == "👍"
+        assert len(calls) == 2
+        prompt = json.dumps(calls[-1]["messages"], ensure_ascii=False)
+        assert "bip:reply" in prompt and prompt.count("😂") == 1
+    finally:
+        model.stop()

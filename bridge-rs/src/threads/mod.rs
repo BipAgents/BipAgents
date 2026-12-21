@@ -28,6 +28,7 @@
 //!
 //! No Python counterpart.
 
+pub(crate) mod bubbles;
 pub mod follow;
 mod instant;
 pub(crate) mod activation;
@@ -1746,7 +1747,9 @@ pub fn want_of(q: &QueryMap) -> ApiResult<Want> {
         around: q.get("around").filter(|v| !v.is_empty()).map(str::to_string),
         before_count: number(q, "before_count", 20)?.min(LIMIT_MAX),
         after_count: match q.get("after_count") {
+            None | Some("") | Some("all") if q.get("reply_react") == Some("1") => Some(20),
             None | Some("") | Some("all") => None,
+            Some(_) if q.get("reply_react") == Some("1") => Some(number(q, "after_count", 0)?.min(LIMIT_MAX)),
             Some(_) => Some(number(q, "after_count", 0)?),
         },
     })
@@ -1759,7 +1762,14 @@ async fn timeline_route(
 ) -> ApiResult<Response> {
     if crate::rooms::of_thread(&id).is_some() {
         let room = room_of(&state, &id)?;
-        return Ok(web::ok(crate::rooms::timeline(&state.config(), &room, Some(&*state.hub), &want_of(&q)?)));
+        let modern = q.get("reply_react") == Some("1");
+        return Ok(web::ok(crate::rooms::bubble_page(
+            &state.config(),
+            &room,
+            Some(&*state.hub),
+            &want_of(&q)?,
+            modern,
+        )));
     }
     if let Some(relayed) = shared(&state, &q, &format!("{id}/timeline")).await {
         return relayed;
@@ -1860,7 +1870,12 @@ async fn local_page(
     }
     let days = timeline::days(&items, zone);
     let Waiting { tip, approvals, questions, run } = waiting_here(state, &agent, &thread, &segments, &items).await;
-    let (page, open) = conversation_page(items, &want, &days, run.as_ref().map(|r| r.1));
+    let (mut page, open) = conversation_page(items, &want, &days, run.as_ref().map(|r| r.1));
+    let modern = sync || q.get("reply_react") == Some("1");
+    let capable = !thread.hidden && !crate::family_thread::is_common(&state.config(), &agent.name);
+    if capable {
+        bubbles::decorate(state, &thread, &mut page.items, modern, None).await?;
+    }
     let queue =
         tip.as_deref().map(|t| crate::msg_queue::queues_of(state).get(&agent.name).snapshot_of(&agent.name, t));
     let mut out_thread = thread.to_json();
@@ -1907,6 +1922,9 @@ async fn local_page(
         crate::family_thread::pending_by(&config, &agent.name, &state.households.name(), crate::family_thread::CREATOR, &mut pending);
     }
     let mut answer = page.answer(out_thread, thread.version, pending, q.get("debug").is_some_and(|d| d == "1"));
+    if capable && modern {
+        answer["reply_react"] = json!(1);
+    }
     answer["layout"] = json!({"open": open});
     if common {
         crate::family_thread::own_urls(&agent.name, &mut answer);
@@ -1955,23 +1973,30 @@ pub async fn read_only_page(
     agent: &AgentConfig,
     thread: &Thread,
     want: &Want,
-    keep: impl Fn(&Item) -> bool,
+    from: f64,
 ) -> ApiResult<Value> {
     let threads = threads_of(state);
     let segments = threads.line(agent, thread).await.map_err(unavailable)?;
     let thread = threads.get(&thread.id).await?.unwrap_or_else(|| thread.clone());
-    let items: Vec<Item> =
-        threads.items(agent, &thread, &segments).await.map_err(unavailable)?.into_iter().filter(|i| keep(i)).collect();
+    let items: Vec<Item> = threads
+        .items(agent, &thread, &segments)
+        .await
+        .map_err(unavailable)?
+        .into_iter()
+        .filter(|i| crate::agent_feed::readable(i, from))
+        .collect();
     let days = timeline::days(&items, crate::dates::load(&state.config()).zone());
     let tip = segments.last().map(|s| s.session_id.clone());
     let run = tip.as_deref().and_then(|t| state.hub.session_run_since(&agent.name, t));
-    let (page, open) = conversation_page(items, want, &days, run.as_ref().map(|r| r.1));
+    let (mut page, open) = conversation_page(items, want, &days, run.as_ref().map(|r| r.1));
+    bubbles::decorate(state, &thread, &mut page.items, true, Some(from)).await?;
     let mut out_thread = thread.to_json();
     out_thread["tip"] = json!(tip);
     out_thread["read_only"] = json!(true);
     let run = run.map(|(r, started)| json!({"run_id": r, "status": "writing", "started": started}));
     let pending = json!({"run": run, "approvals": [], "questions": []});
     let mut answer = page.answer(out_thread, thread.version, pending, false);
+    answer["reply_react"] = json!(1);
     answer["layout"] = json!({"open": open});
     Ok(answer)
 }
@@ -2225,7 +2250,12 @@ async fn item_route(
     q: QueryMap,
 ) -> ApiResult<Response> {
     let (_, thread, items, _) = all_items(&state, &id, &q, None).await?;
-    let found = items.iter().find(|i| i.id == item).ok_or_else(HttpError::not_found)?;
+    let mut found =
+        items.into_iter().find(|i| i.served_id() == item || i.id == item).ok_or_else(HttpError::not_found)?;
+    if let Some(t) = threads_of(&state).get(&thread).await? {
+        bubbles::decorate(&state, &t, std::slice::from_mut(&mut found), q.get("reply_react") == Some("1"), None)
+            .await?;
+    }
     Ok(web::ok(found.to_json(&thread, q.get("debug").is_some_and(|d| d == "1"))))
 }
 
@@ -2677,6 +2707,7 @@ pub fn router() -> Router<AppState> {
         .route("/threads/{thread}/items/{item}", get(item_route))
         .route("/threads/{thread}/attachments/{attachment}", get(attachment_route))
         .route("/threads/{thread}/messages", post(send_route))
+        .route("/threads/{thread}/reactions", post(bubbles::react))
         .route("/threads/{thread}/stop", post(stop_route))
         .route("/threads/{thread}/sends/{client_id}", get(sends_route).delete(forget_route))
 }
@@ -2702,9 +2733,16 @@ async fn send_route(
         if !body.attachments.is_empty() {
             return Err(HttpError::new(422, "a discussion takes words only"));
         }
-        let answer = crate::rooms::rooms_of(&state).post(room, &body.text, &body.client_id).await?;
+        let answer = crate::rooms::rooms_of(&state)
+            .post_reply(room, &body.text, &body.client_id, body.reply_to.as_deref())
+            .await?;
         sent(false);
         return Ok(web::ok(answer));
+    }
+    if body.reply_to.is_some()
+        && (id == "new" || body.agent.as_deref().is_some_and(|a| crate::households::split(a).is_some()))
+    {
+        return Err(HttpError::new(404, "message unavailable"));
     }
     if let Some(relayed) = crate::agent_shares::relay_send(&state, body.agent.as_deref(), &id, &body).await {
         if relayed.as_ref().is_ok_and(|r| r.status().is_success()) {

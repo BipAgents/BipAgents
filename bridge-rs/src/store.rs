@@ -85,6 +85,45 @@ CREATE TABLE IF NOT EXISTS thread_sends (
     created_at TEXT NOT NULL,
     PRIMARY KEY (agent, client_id)
 );
+CREATE INDEX IF NOT EXISTS bubble_sends ON thread_sends(thread_id,message_id);
+CREATE TABLE IF NOT EXISTS bubble_sources (
+    thread TEXT NOT NULL, id TEXT NOT NULL, segment TEXT NOT NULL, row_id INTEGER NOT NULL,
+    meta TEXT NOT NULL, PRIMARY KEY(thread,id)
+);
+CREATE INDEX IF NOT EXISTS bubble_segments ON bubble_sources(thread,segment);
+CREATE TABLE IF NOT EXISTS bubble_quotes (
+    thread TEXT NOT NULL, item TEXT NOT NULL, source TEXT NOT NULL, PRIMARY KEY(thread,item)
+);
+CREATE TABLE IF NOT EXISTS bubble_signs (
+    thread TEXT NOT NULL, id TEXT NOT NULL, author TEXT NOT NULL, emoji TEXT NOT NULL,
+    pending INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(thread,id,author)
+);
+CREATE INDEX IF NOT EXISTS bubble_pending ON bubble_signs(thread,pending,id);
+CREATE TABLE IF NOT EXISTS bubble_links (
+    thread TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(thread,id)
+);
+CREATE TRIGGER IF NOT EXISTS bubble_quoted AFTER INSERT ON bubble_quotes BEGIN
+    INSERT OR IGNORE INTO bubble_links VALUES(NEW.thread,NEW.source);
+END;
+CREATE TRIGGER IF NOT EXISTS bubble_reacted AFTER INSERT ON bubble_signs BEGIN
+    INSERT OR IGNORE INTO bubble_links VALUES(NEW.thread,NEW.id);
+END;
+CREATE TRIGGER IF NOT EXISTS bubble_removed AFTER DELETE ON bubble_sources BEGIN
+    DELETE FROM bubble_links WHERE thread=OLD.thread AND id=OLD.id;
+    DELETE FROM bubble_signs WHERE thread=OLD.thread AND id=OLD.id;
+    DELETE FROM bubble_quotes WHERE thread=OLD.thread AND item=OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS bubble_segment_removed AFTER DELETE ON thread_segments BEGIN
+    DELETE FROM bubble_sources WHERE thread=OLD.thread_id AND segment=OLD.session_id;
+END;
+CREATE TRIGGER IF NOT EXISTS bubble_send_removed AFTER DELETE ON thread_sends BEGIN
+    DELETE FROM bubble_quotes WHERE thread=OLD.thread_id AND item='s_'||OLD.client_id;
+END;
+CREATE TRIGGER IF NOT EXISTS bubble_thread_removed AFTER DELETE ON threads BEGIN
+    DELETE FROM bubble_sources WHERE thread=OLD.id;
+    DELETE FROM bubble_quotes WHERE thread=OLD.id;
+    DELETE FROM bubble_signs WHERE thread=OLD.id;
+END;
 CREATE TABLE IF NOT EXISTS thread_instant (
     agent TEXT NOT NULL,
     client_id TEXT NOT NULL,

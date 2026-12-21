@@ -237,6 +237,7 @@ pub async fn launch(state: &AppState, from: &AgentConfig, agent: &AgentConfig, b
     let _launching = Launching::mark(&state.config(), &agent.name);
     let text = crate::agent_messages::signed(from, &message(lang, &agent.display_name, brief));
     let message = crate::threads::send::NewMessage {
+        reply_to: None,
         agent: None,
         client_id: format!("{CLIENT_ID_PREFIX}{}", crate::py::token_hex(8)),
         text,
