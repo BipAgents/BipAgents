@@ -5631,8 +5631,8 @@ impl Proxy {
     /// A frame can run arbitrary release handlers after the last preflight.
     /// Recheck the parent while the frame is stopped in trusted click capture.
     /// In-process frames already share the paused renderer. For a separate
-    /// renderer, keep the parent in its current task for at most one frame,
-    /// and require the child to consume the decision before that task ends.
+    /// renderer, keep the parent in its current task through the child's
+    /// dispatch. The time limits only apply if the handoff stalls.
     #[allow(clippy::too_many_arguments)]
     async fn release_frame_edit(
         cdp: &mut crate::card_fill::Cdp,
@@ -5657,9 +5657,12 @@ impl Proxy {
                     const now = {check}, expected = {state};
                     if (!now || now.cart !== false || !Object.keys(expected).every(k =>
                         JSON.stringify(now[k]) === JSON.stringify(expected[k]))) return;
-                    const end = performance.now() + 16;
-                    __bipParentReady('{token}' + (performance.timeOrigin + end - 2));
-                    while (performance.now() < end) {{}}
+                    // The click consumes its decision within 50 ms. Normally
+                    // the child finishes in a few ms and releases this task.
+                    // Keep a separate watchdog for a lost CDP connection.
+                    const start = performance.now();
+                    __bipParentReady('{token}' + (performance.timeOrigin + start + 50));
+                    while (performance.now() - start < 500) {{}}
                 }})()"#);
                 cdp.parent_click_deadline(session, ctx, script, token).await.ok().flatten()
                     .ok_or_else(|| CLICK_CHANGED.to_string())?
@@ -5678,6 +5681,12 @@ impl Proxy {
         // Disabling resumes the original dispatch even on a failed check.
         let resumed = cdp.call("Debugger.disable", json!({}), Some(frame)).await;
         if remote {
+            // Debugger.disable can return before the site's listener runs.
+            // A round trip in the child waits for the entire input task.
+            if resumed.is_ok() && result.is_ok() {
+                let _ = cdp.evaluate(frame, control.ctx, "true").await;
+            }
+            cdp.finish_parent_click(session).await;
             let _ = cdp.call("Runtime.removeBinding", json!({"name":"__bipParentReady"}), Some(session)).await;
         }
         resumed.map_err(|_| CLICK_CHANGED.to_string())?;
