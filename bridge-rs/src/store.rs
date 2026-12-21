@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS thread_sends (
     created_at TEXT NOT NULL,
     PRIMARY KEY (agent, client_id)
 );
+-- Begin reply and reaction migration
 CREATE INDEX IF NOT EXISTS bubble_sends ON thread_sends(thread_id,message_id);
 CREATE TABLE IF NOT EXISTS bubble_sources (
     thread TEXT NOT NULL, id TEXT NOT NULL, segment TEXT NOT NULL, row_id INTEGER NOT NULL,
@@ -124,6 +125,7 @@ CREATE TRIGGER IF NOT EXISTS bubble_thread_removed AFTER DELETE ON threads BEGIN
     DELETE FROM bubble_quotes WHERE thread=OLD.id;
     DELETE FROM bubble_signs WHERE thread=OLD.id;
 END;
+-- End reply and reaction migration
 CREATE TABLE IF NOT EXISTS thread_instant (
     agent TEXT NOT NULL,
     client_id TEXT NOT NULL,

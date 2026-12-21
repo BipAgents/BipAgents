@@ -40,8 +40,18 @@ fn remove_marker(content: &mut Value) {
 
 fn prefix(content: &mut Value, note: &str) {
     match content {
-        Value::String(s) => s.insert_str(0, note),
-        Value::Array(a) => a.insert(0, json!({"type":"text","text":note})),
+        Value::String(s) => {
+            // Keep the bridge's clock as the first line, including on replay.
+            let at = s.strip_prefix("<!--bip:now ").and_then(|_| s.find("-->\n")).map_or(0, |i| i + 4);
+            s.insert_str(at, note);
+        }
+        Value::Array(a) => {
+            if let Some(text) = a.first_mut().and_then(|part| part.get_mut("text")) {
+                prefix(text, note);
+            } else {
+                a.insert(0, json!({"type":"text","text":note}));
+            }
+        }
         _ => {}
     }
 }
