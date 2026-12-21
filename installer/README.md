@@ -29,7 +29,6 @@ Add `--dry-run` to see every step and command without changing anything.
    | Local | Mac 24–32 GB, PC with GPU | on this machine | Pocket | on demand |
    | Large | Linux server ≥ 64 GB | elsewhere | Pocket + your voice model (if one already runs) | permanent, one per person |
 
-   On a 16 GB Mac mini with the model elsewhere: about 1 GB per person plus the voices — a family fits.
 4. **Sets up the Rust engine** on a new personal installation of BipAgents 1.3. You do not need Hermes.
    On Linux with Podman, the installer checks the default image (`localhost/bipagents-sandbox:latest`) under
    your ordinary user account. If it is missing, it fetches the project's image and tests that the container
@@ -99,6 +98,7 @@ run without a sandbox, and the bridge does not run on Windows yet. It stays as i
 A fresh 1.3 installation runs alongside your Hermes. Choose which profiles to show in the app, including
 your main profile if you like. Both engines can add conversations and memories to those profiles. BipAgents
 leaves your Hermes configuration and keys in place and does not restart or update your gateway.
+Your routines and external tools stay in Hermes. New Hermes profiles are not added automatically.
 
 On Linux, installing alongside Hermes, switching to Rust and updating an existing Rust installation all check
 the default Podman image in your own account. The check leaves `~/.hermes` alone. In side-by-side mode,
@@ -124,7 +124,7 @@ rebuilt, their profiles kept), and applies the settings a fresh install now make
 for instance risky commands always asking you). It then offers to update the machine's other installs
 too (the family's), each in its own account, after your sudo password, asked once (`--all`: without asking); run
 from an administrator's account with no install of its own, it updates that account's Bips' voices and the others.
-What no account can do this way comes as commands to run (Hermes' own update).
+On 1.2, a separate command may be needed to update Hermes.
 Local changes in `~/BipAgents` that block it are shown with the commands that put them aside.
 
 The first time, it offers to do this each night at 4:30 (a timer of this account, `install.sh update --auto`: no
@@ -139,6 +139,8 @@ without interrupting a browser in use (`browser/README.md`, « Staying up to dat
 
 ## Moving to another machine
 
+Unlike a fresh setup, the archive import path in `bipinstall/moving.py` still installs Hermes and applies patches.
+
 From a rented server to a computer at home, from one host to a cheaper one, or the other way round: everything comes
 along. Your agents' personality, memory, skills, conversations, routines and files, Hermes' settings and your model's
 key, the phones' keys and notifications, the vault, shared data, the family's links and the browsers' logins.
@@ -150,7 +152,7 @@ key, the phones' keys and notifications, the vault, shared data, the family's li
    name. Same name and same ports: the app finds its agents by itself. Otherwise you scan a new QR code at the end.
 3. Copy the file to the new machine (`scp`), then run there, in the account that will hold the agents:
    `curl -fsSL https://raw.githubusercontent.com/BipAgents/BipAgents/stable/install.sh | bash -s -- import <file>`. It
-   asks for the passphrase and installs BipAgents and Hermes in the same versions, for this machine's processor. It
+   asks for the passphrase and installs BipAgents and Hermes for this machine's processor. It
    puts everything back with paths, ports, the tailnet name and the local network adjusted, starts it all and checks
    the agents answer.
 4. Once everything works on the new machine, `bipagents uninstall --all` on the old one removes the old copy.
@@ -219,7 +221,7 @@ the **reading** of messages and reports. The Bips speak for the rest, and stand 
 
 ## Several people on one machine
 
-**One install per person, each in their own account.** Each person gets their own bridge, Hermes, agents, memory,
+**One install per person, each in their own account.** Each person gets their own bridge, agent engine, agents, memory,
 files and browser sessions, separated by the system: one person's agents cannot read the other's. All installs run
 at the same time on the same machine, each on its own block of ten ports (8640 for the first, then 9200, 9210…).
 

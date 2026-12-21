@@ -12,7 +12,7 @@ not a way around websites' rules: an agent that meets a captcha asks you, it nev
 ```
  app ──(Face ID)── bridge ──VNC, 127.0.0.1──┐
                                             │   container bipagents-browser-<agent>
- Hermes (the agent) ──MCP over podman exec──┼── stealth-browser-mcp ── Chrome on its own screen
+ BipAgents (Rust)   ──MCP over podman exec──┼── stealth-browser-mcp ── Chrome on its own screen
           └── vault fill, DevTools 127.0.0.1┘        (Xvfb, openbox, x11vnc)
 ```
 
@@ -20,11 +20,11 @@ not a way around websites' rules: an agent that meets a captcha asks you, it nev
   that container only. A page it opens, `file://` included, sees the container, never the host and its keys.
 - **Driven by [stealth-browser-mcp](https://github.com/vibheksoni/stealth-browser-mcp)** (MIT), an MCP server built on
   nodriver: the agent gets its tools (`spawn_browser`, `navigate`, `click_element`, `type_text`…) under the name
-  `stealth`. The server runs inside the container, next to Chrome; Hermes starts it with `podman exec`. Chrome is
+  `stealth`. The server runs inside the container, next to Chrome; BipAgents starts it with `podman exec`. Chrome is
   never the server's child: `spawn_browser` starts it apart (`open_browser.sh`) and connects to it, so it outlives the
-  server when Hermes restarts it, and the agent's instance keeps one id (its page with it). `close_instance` closes
+  server when BipAgents restarts it, and the agent's instance keeps one id (its page with it). `close_instance` closes
   the pages and leaves Chrome; only `quit_browser` quits it (the bridge's relay never passes it on from an agent).
-- **The vault** fills passwords in this same Chrome: Hermes reaches its DevTools port (`browser.cdp_url`) and fills
+- **The vault** fills passwords in this same Chrome: BipAgents reaches its DevTools port (`browser.cdp_url`) and fills
   the field on the exact site the item was saved for, without the agent ever seeing the password. Chrome's own
   password manager and autofill are turned off (policies in the image): the vault keeps them.
 - **The desktop**: the container's VNC server has a password of its own; the bridge logs in and relays the screen to
@@ -45,7 +45,7 @@ systemctl --user restart bipagents-bridge
 Each agent's container runs as a systemd user unit, `bipagents-browser-<agent>`, only while it is used: it starts at
 the agent's first browser call (a few seconds) or when you open its « Bureau », and stops after 10 minutes unused
 (nobody watching the desktop, no call, nothing connected to its DevTools). Its profile stays: logins and cookies too.
-On a machine with several agents, only the browsers in use take memory. Hermes keeps a small MCP server of ours
+On a machine with several agents, only the browsers in use take memory. BipAgents keeps a small MCP server of ours
 connected (`bip-browser-mcp`, next to the bridge: `bridge-rs/src/browser_mcp.rs`), which answers with the tools the browser's server listed last time and
 starts it when a tool is called. `idle_minutes = 0` in `[browser]` keeps every browser running, as before.
 
@@ -87,7 +87,7 @@ even with nothing new; `--version`: which Chrome the browser has).
 Nothing of stealth-browser-mcp is kept in this repository. The image build fetches it from its own repository at the
 commit BipAgents is tested with (`a7b9eea`, set in the `Containerfile`) and applies our patch:
 
-- `stealth.patch`: Chrome's DevTools on a fixed port (`STEALTH_CDP_PORT`), so Hermes and the vault drive the same
+- `stealth.patch`: Chrome's DevTools on a fixed port (`STEALTH_CDP_PORT`), so BipAgents and the vault drive the same
   browser; the container's defaults (profile, flags, time zone) when the agent leaves them out; flags the server adds
   in containers that this one does without (`STEALTH_DROP_ARGS`); a browser always shown on the container's screen,
   even when the agent asks for headless (`STEALTH_HEADFUL`); Chrome's own UI pages (its address bar's suggestion
@@ -100,12 +100,12 @@ commit BipAgents is tested with (`a7b9eea`, set in the `Containerfile`) and appl
   that outlives Chrome's restarts), `open_browser.sh` (Chrome started on the screen when the person opens the browser
   from the app, or by the agent's `spawn_browser`, detached, with nodriver's flags), `mcp.sh` (the server with only what browsing needs:
   no element cloning, file extraction, network interception, raw CDP or debugging hooks) and the skill telling the
-  agent how to use its browser (`bridge-rs/assets/skills/visible-browser/SKILL.md`, copied into its Hermes profile).
+  agent how to use its browser (`bridge-rs/assets/skills/visible-browser/SKILL.md`, copied into its Hermes-compatible profile).
 
 ## Taking over
 
 « Prendre la main » in the app sets a flag in the container (`/tmp/bipagents-hold`, by the bridge): until « Rendre la
-main », the agent's browser tools answer « the person has the browser, wait » (`hold_gate.py`, between Hermes and the
+main », the agent's browser tools answer « the person has the browser, wait » (`hold_gate.py`, between BipAgents and the
 MCP server) and its DevTools connections are closed (`devtools_relay.py`), so it neither clicks nor reads the page while
 the person logs in. Only the bridge's own connections showing the hold's token (`human <token>` in the flag,
 `X-Bip-Hold`) get through: on a phone they show the person the page, rendered as on a phone, and pass on their taps
@@ -125,6 +125,6 @@ and keys. A flag older than 15 minutes (the app closed without handing it back) 
   seen as one), closed shadow roots (out of the agent's scripts' reach too). The site still gets the password, as with
   any password manager.
 - The DevTools port asks for a secret of its own (`cdp.token` next to `vnc.pass`, mounted read-only in the container;
-  the bridge shows it as `X-Bip-Cdp`, Hermes' `browser.cdp_url` as `/t/<secret>/`), and refuses any request carrying
+  the bridge shows it as `X-Bip-Cdp`, the agent’s `browser.cdp_url` as `/t/<secret>/`), and refuses any request carrying
   an `Origin` (a web page's): another account of a shared machine, or a page in the browser, can't drive it. The VNC
   port has its own password (`vnc.pass`). Both files are the account's alone (0600).

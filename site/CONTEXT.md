@@ -12,8 +12,8 @@ What follows is only what the site has to stay true to, and how to work in this 
   wellness, budget, family, work…). They **act**: read and sort mail, calendar, reminders, browse the web, run
   routines, make short podcasts and pages, keep a shared notebook (the « Carnet ») of what matters about you and your
   people. Voice included (Live calls).
-- **Built on Hermes Agent** (open-source agent by Nous Research). Say « built on Hermes Agent »; people who already
-  run Hermes can plug their own in.
+- **BipAgents runs its own Rust engine.** A new install works without Hermes Agent, the open-source project by
+  Nous Research. The two engines can share selected profiles, memory and conversations. Routines stay separate.
 - Each person's agents live in **their own space**: either the all-included offer (a private server « place » in the
   EU, set up in a minute) or free on one's own computer (one command).
 - Published by **Kerfy Studio** (SAS, Paris). Public beta planned around **18 November 2026** (TestFlight + Google Play

@@ -30,7 +30,6 @@ Ajouter `--dry-run` pour voir chaque étape et chaque commande sans rien modifie
    | Local | Mac 24-32 Go, PC avec GPU | sur cette machine | Pocket | à la demande |
    | Costaud | Serveur Linux ≥ 64 Go | ailleurs | Pocket + ton modèle de voix (s'il tourne déjà) | permanent, un par personne |
 
-   Sur un Mac mini 16 Go avec le modèle ailleurs : environ 1 Go par personne plus les voix, une famille y tient.
 4. **Installe le moteur Rust** sur une nouvelle installation personnelle de BipAgents 1.3. Tu n’as pas besoin
    d’Hermes. Sous Linux avec Podman, l’installateur vérifie l’image par défaut
    (`localhost/bipagents-sandbox:latest`) dans ton compte habituel, sans droits d’administration. Si elle manque,
@@ -109,7 +108,8 @@ côté de BipAgents.
 Une nouvelle installation 1.3 fonctionne à côté de ton Hermes. Tu sélectionnes les profils à afficher dans
 l’app, y compris ton profil principal si tu le souhaites. Les deux moteurs peuvent ajouter des conversations et
 des souvenirs à ces profils. BipAgents conserve les réglages et les clés de ton Hermes. Il ne redémarre pas
-ta passerelle et ne met pas ton Hermes à jour.
+ta passerelle et ne met pas ton Hermes à jour. Les routines et les outils externes restent dans Hermes.
+Les profils créés plus tard dans Hermes ne sont pas ajoutés automatiquement.
 
 Sous Linux, l’installation à côté d’Hermes, la bascule vers Rust et les mises à jour d’une installation Rust
 vérifient l’image Podman par défaut dans ton compte. Ce contrôle ne touche pas à `~/.hermes`. En cohabitation,
@@ -154,6 +154,8 @@ l'offre l'ont aussi.
 
 ## Déménager sur une autre machine
 
+L’import d’une archive (`bipinstall/moving.py`) installe encore Hermes et ses correctifs, même en 1.3.
+
 D'un serveur loué vers un ordinateur à la maison, d'un hébergeur vers un moins cher, ou l'inverse : tout suit. Le
 caractère, la mémoire, les compétences, les conversations, les routines et les fichiers de tes agents. Les réglages de
 Hermes et la clé de ton modèle. Les clés des téléphones et les notifications. Le coffre, les données partagées, les liens
@@ -167,7 +169,7 @@ de la famille et les connexions des navigateurs.
    nouveau QR code à la fin.
 3. Copie le fichier sur la nouvelle machine (`scp`), puis lance dessus, dans le compte qui gardera les agents :
    `curl -fsSL https://raw.githubusercontent.com/BipAgents/BipAgents/stable/install.sh | bash -s -- import <fichier>`. Il
-   demande la phrase secrète et installe BipAgents et Hermes dans les mêmes versions, pour le processeur de cette
+   demande la phrase secrète et installe BipAgents et Hermes pour le processeur de cette
    machine. Il remet tout en place en ajustant les chemins, les ports, le nom sur le tailnet et le réseau local,
    démarre tout et vérifie que les agents répondent.
 4. Une fois que tout marche sur la nouvelle machine, `bipagents uninstall --all` sur l'ancienne efface l'ancienne copie.
@@ -244,7 +246,7 @@ rapports. Les Bips parlent pour le reste, et prennent le relais quand il ne rép
 
 ## Plusieurs personnes sur une machine
 
-**Une installation par personne, chacune dans son propre compte.** Chacun a son bridge, son Hermes, ses agents, sa
+**Une installation par personne, chacune dans son propre compte.** Chacun a son bridge, son moteur, ses agents, sa
 mémoire, ses fichiers et ses sessions de navigateur, séparés par le système : les agents de l'un ne peuvent pas lire
 ceux de l'autre. Toutes les installations tournent en même temps sur la même machine, chacune sur son bloc de dix
 ports (8640 pour la première, puis 9200, 9210…).

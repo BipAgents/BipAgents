@@ -3,7 +3,7 @@
 # What the BipAgents apps send over the network
 
 **In short:** conversations, files, voice-note transcripts, health data, reminders, contacts and the agents' memory go only to the
-person's own server (their bridge and Hermes), and, for a family agent, on to the server of the relative who made it. Kerfy Studio's services get account, purchase and push-routing data,
+person's own server (their BipAgents engine and bridge), and, for a family agent, on to the server of the relative who made it. Kerfy Studio's services get account, purchase and push-routing data,
 plus sealed boxes they cannot open. There are no analytics or crash SDKs of ours; on Android, the Google Maps SDK (map cards) and the ML Kit
 document scanner send Google their own technical data (§4). Apple and Google get what their stores,
 sign-in and push need, and the voice for dictation only where the person agreed to online dictation. With the
@@ -20,6 +20,8 @@ relay ([`relay/`](../relay/)) and the account encryption code
 its test, [`AccountCryptoTest.kt`](../android/app/src/test/java/io/github/bipagents/account/AccountCryptoTest.kt)). It
 is a reading of the code, not a capture of network traffic. The agent e-mail address (§1) was added on 2026-10-22 from
 the bridge's interface contract, before the apps' code for it.
+
+With a personal Hermes alongside BipAgents, both engines can read and write the memory and chats of the selected profiles. Each uses its own tools.
 
 ## 0. Libraries: no trackers of Kerfy Studio's
 
@@ -43,7 +45,7 @@ the bridge's interface contract, before the apps' code for it.
   use self-signed certificates, accepted only when they match the pinned fingerprint (`App/Model/LocalLink.swift`,
   `net/Http.kt`, `CloudPairing`).
 
-## 1. The person's own server: bridge and Hermes
+## 1. The person's own server: BipAgents engine and bridge
 
 This is either the person's own machine or VPS (reached through their tailnet, their local network or its "door"), or
 their server on the all-included offer. Everything personal goes here, with that server's bearer key
@@ -206,7 +208,7 @@ This is the all-included offer's service, with accounts and family links (`App/F
 | Purchase, restore, plan change | `POST /v1/activate` | iOS: the App Store's **signed transaction (JWS)** + a DeviceCheck token; Android: the Play **purchase token**; region, ticket |
 | AI credit bought | `POST /v1/subscription/credit` | the store proof, product id |
 | Following the subscription and the servers | `GET /v1/subscription`, `/v1/places/mine`, `POST …/claimed`, `…/withdraw` | the subscription token or the server's claim token |
-| A Duo's or a family's shared AI credit: the buyer sets one person's monthly limit | `POST /v1/subscription/places/{number}/cap` | the subscription token, `cap_eur` (an amount, or null for none). `GET /v1/subscription` returns each server's AI use this month (`ai.people`: number, amount spent, limit) to the buyer only; `GET /v1/places/mine` returns an invited person only what is left for everyone and their own use and limit. Amounts in euros, never content |
+| Shared AI credit on Duo and Famille. The buyer can set a weekly limit per person. | `POST /v1/subscription/places/{number}/cap` | The subscription token and `cap_eur` (an amount or `null` to remove the limit). Only the buyer gets each person's usage this week via `GET /v1/subscription` (`ai.people` lists the place number, amount spent and limit). For an invited person, `GET /v1/places/mine` returns the group's total credit and spending, plus their own usage and limit. Amounts in euros, never content. |
 | Outage notices | `POST /v1/subscription/phone`, `/v1/places/phone` | the **relay token** (never the APNs or Firebase token) |
 | Account sign-in | `POST /v1/account/email`, `/v1/account/signin` | e-mail address (and the code received), or the **Apple or Google ID token**; device name (iOS: "iPhone"/"iPad"; Android: `Build.MODEL`, e.g. "Pixel 8"), platform, **this device's P-256 public key**, app language |
 | Account | `GET/PUT /v1/account*` | relay token, device name; approve or remove devices; delete or keep the account |
@@ -345,7 +347,7 @@ Used only when the build sets a relay host (`BIPPushRelayHost` / `push.relayHost
 ## 5. AI model providers
 
 **The apps never call a model provider** (no OpenAI, Anthropic, EUrouter, OpenRouter or similar address in the app
-code). Messages reach the model through the person's Hermes. What the provider sees is whatever the agent puts in its
+code). Messages reach the model through the BipAgents engine. What the provider sees is whatever the agent puts in its
 request: the conversation, the files, and the results of its tools, including **health summaries when an agent with
 "Santé" uses its `health` tool**. On the offer, the app allows turning "Santé" on only with a model the guichet marks
 as `eu_hosted` (`ToolStates.swift`, `AppsTools.kt`), and the server's bridge refuses the `health` tool to an agent whose

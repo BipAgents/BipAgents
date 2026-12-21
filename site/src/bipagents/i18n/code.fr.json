@@ -2,13 +2,13 @@
   "page": {
     "code": {
       "title": "Obtenir un code — BipAgents",
-      "description": "Rejoins la bêta de BipAgents avec ton propre Hermes, sans code ni limite, ou avec une place tout compris : ton code s’affiche tout de suite."
+      "description": "Teste BipAgents sur ton ordinateur sans code, ou demande un code pour une place tout compris."
     }
   },
   "code": {
     "kicker": "Bêta",
     "title": "Comment veux-tu utiliser BipAgents ?",
-    "ownTitle": "Je veux utiliser mon Hermes",
+    "ownTitle": "Je l’installe chez moi",
     "ownText": "Sur ton ordinateur ou ton serveur : une commande, puis tu scannes le QR code dans l’app. Sans code, sans limite.",
     "ownCta": "Voir comment",
     "placeTitle": "Je veux une place",

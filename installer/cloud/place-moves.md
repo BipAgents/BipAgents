@@ -1,6 +1,6 @@
 # Planned place moves: the contract between the guichet and the seat agents
 
-Decided 2026-10-26. A planned move takes one place (one account `bip<n>` with Hermes, the bridge, the agents, their
+Decided 2026-10-26. A planned move takes one place (one account `bip<n>` with the Rust engine and bridge, the agents, their
 routines, background tasks, browser profiles and files) from one offer server to another while its agents keep
 working. Unavailability is about one minute, and nothing is lost. The guichet uses moves to rebalance servers,
 starting with calm people, and to empty a server before maintenance.

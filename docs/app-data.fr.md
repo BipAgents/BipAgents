@@ -3,7 +3,7 @@
 # Ce que les apps BipAgents envoient sur le réseau
 
 **En bref :** les conversations, fichiers, transcriptions de notes vocales, données de santé, rappels, contacts et la mémoire des
-agents ne vont qu’au serveur de la personne (son bridge et Hermes), et, pour un agent de la famille, au serveur du proche qui l’a créé. Les services de Kerfy Studio reçoivent des données
+agents ne vont qu’au serveur de la personne (son moteur BipAgents et son bridge), et, pour un agent de la famille, au serveur du proche qui l’a créé. Les services de Kerfy Studio reçoivent des données
 de compte, d’achat et d’acheminement des notifications, ainsi que des paquets scellés qu’ils ne peuvent pas ouvrir. Les
 apps n’intègrent aucun SDK de mesure d’audience ni de rapport de plantage pour nous ; sur Android, le SDK Google Maps
 (cartes) et le scanner de documents ML Kit envoient à Google leurs propres données techniques (§4). Apple et Google reçoivent ce qu’exigent leurs
@@ -21,6 +21,8 @@ chiffrement du compte ([`App/Features/Account/AccountCrypto.swift`](../App/Featu
 son test, [`AccountCryptoTest.kt`](../android/app/src/test/java/io/github/bipagents/account/AccountCryptoTest.kt)).
 C’est une lecture du code, pas une capture du trafic réseau. L’adresse e-mail d’agent (§1) a été ajoutée le 22/10/2026
 d’après le contrat d’interface du bridge, avant le code des apps qui s’en sert.
+
+Si tu gardes ton Hermes à côté de BipAgents, les deux moteurs peuvent lire et modifier la mémoire et les discussions des profils choisis. Chacun utilise ses propres outils.
 
 ## 0. Bibliothèques : aucun traceur de Kerfy Studio
 
@@ -48,7 +50,7 @@ d’après le contrat d’interface du bridge, avant le code des apps qui s’en
   sur Internet, utilisent des certificats auto-signés : un certificat n’est accepté que si son empreinte correspond à
   celle épinglée (`App/Model/LocalLink.swift`, `net/Http.kt`, `CloudPairing`).
 
-## 1. Le serveur de la personne : bridge et Hermes
+## 1. Le serveur de la personne : moteur BipAgents et bridge
 
 C’est soit la machine ou le VPS de la personne (joint par son tailnet, son réseau local ou sa « porte »), soit sa place
 de l’offre tout compris. Tout ce qui est personnel va ici, avec la clé de ce serveur (`App/Model/BridgeClient.swift`,
@@ -221,7 +223,7 @@ C’est le service de l’offre tout compris, avec les comptes et les liens fami
 | Achat, restauration, changement de forfait | `POST /v1/activate` | iOS : la **transaction signée (JWS)** de l’App Store + un jeton DeviceCheck ; Android : le **jeton d’achat** Play ; région, ticket |
 | Crédit d’IA acheté | `POST /v1/subscription/credit` | la preuve de la boutique, l’identifiant du produit |
 | Suivi de l’abonnement et des places | `GET /v1/subscription`, `/v1/places/mine`, `POST …/claimed`, `…/withdraw` | le jeton d’abonnement ou le jeton de la place |
-| Crédit d’IA partagé d’un Duo ou d’une Famille : la personne qui paie fixe la limite mensuelle d’une personne | `POST /v1/subscription/places/{number}/cap` | le jeton d’abonnement, `cap_eur` (un montant, ou null pour aucune). `GET /v1/subscription` renvoie à la personne qui paie seulement l’usage d’IA de chaque place ce mois-ci (`ai.people` : numéro, montant utilisé, limite) ; `GET /v1/places/mine` ne renvoie à une personne invitée que ce qu’il reste pour tout le monde, son propre usage et sa limite. Des montants en euros, jamais de contenu |
+| Crédit d’IA partagé en Duo et en Famille. La personne qui paie peut fixer une limite par personne et par semaine. | `POST /v1/subscription/places/{number}/cap` | Le jeton d’abonnement et `cap_eur` (un montant ou `null` pour retirer la limite). Seule la personne qui paie reçoit le détail de la semaine via `GET /v1/subscription` (`ai.people` donne le numéro de place, le montant utilisé et la limite). Pour une personne invitée, `GET /v1/places/mine` renvoie le crédit et la consommation du groupe, ainsi que sa propre consommation et sa limite. Des montants en euros, jamais de contenu. |
 | Avis de panne | `POST /v1/subscription/phone`, `/v1/places/phone` | le **jeton de relais** (jamais le jeton APNs ou Firebase) |
 | Connexion au compte | `POST /v1/account/email`, `/v1/account/signin` | adresse e-mail (et code reçu), ou **jeton d’identité Apple ou Google** ; nom de l’appareil (iOS : « iPhone »/« iPad » ; Android : `Build.MODEL`, par ex. « Pixel 8 »), plateforme, **clé publique P-256 de l’appareil**, langue |
 | Compte | `GET/PUT /v1/account*` | jeton de relais, nom de l’appareil ; approuver ou retirer des appareils ; supprimer ou garder le compte |
@@ -372,7 +374,7 @@ Il n’est utilisé que si la version de l’app définit un hôte de relais (`B
 ## 5. Les fournisseurs de modèles d’IA
 
 **Les apps n’appellent jamais un fournisseur de modèle** : aucune adresse d’OpenAI, Anthropic, EUrouter, OpenRouter ou
-autre n’apparaît dans le code des apps. Les messages arrivent au modèle par l’Hermes de la personne. Le fournisseur
+autre n’apparaît dans le code des apps. Les messages arrivent au modèle par le moteur de BipAgents. Le fournisseur
 voit ce que l’agent met dans sa requête : la conversation, les fichiers et les résultats de ses outils, y compris **les
 résumés de santé quand un agent qui a « Santé » utilise son outil `health`**. Sur l’offre, l’app ne permet d’activer
 « Santé » qu’avec un modèle que le guichet marque `eu_hosted` (`ToolStates.swift`, `AppsTools.kt`), et le bridge de la

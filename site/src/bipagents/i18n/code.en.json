@@ -2,13 +2,13 @@
   "page": {
     "code": {
       "title": "Get a code — BipAgents",
-      "description": "Join the BipAgents beta with your own Hermes, no code and no limit, or with an all-included server: your code shows up right away."
+      "description": "Try BipAgents on your computer without a code, or request a code for a hosted space."
     }
   },
   "code": {
     "kicker": "Beta",
     "title": "How do you want to use BipAgents?",
-    "ownTitle": "I want to use my Hermes",
+    "ownTitle": "I’ll host my own Bips",
     "ownText": "On your computer or your server: one command, then you scan the QR code in the app. No code, no limit.",
     "ownCta": "See how",
     "placeTitle": "I want a server",

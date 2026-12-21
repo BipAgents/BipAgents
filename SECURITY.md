@@ -13,7 +13,7 @@ A problem in Hermes Agent itself goes to [its own security policy](https://githu
 
 ## What is in scope
 
-- **The bridge** (`bridge-rs/`): its keys, the relay to each agent's Hermes, links between agents and households, the
+- **The Rust engine and bridge** (`bridge-rs/`), including keys, shared Hermes profiles, links between agents and households, the
   agents' sandboxes, shared folders and allowed sites, the vault, files and pages served to the apps, the space's
   encryption at rest.
 - **The installer** (`installer/`, `install.sh`): file permissions, services, what `tailscale serve` publishes.
@@ -31,13 +31,12 @@ A problem in Hermes Agent itself goes to [its own security policy](https://githu
 
 Details: [docs/security-model.md](docs/security-model.md).
 
-- Nothing is published on the Internet at home: the bridge and Hermes listen on `127.0.0.1`, and Tailscale makes them
+- Nothing is published on the Internet at home: the bridge listens on `127.0.0.1`, and Tailscale makes it
   reachable from your devices only. The local-network door (and, on the offer, the space's door) is HTTPS with a
   pinned self-signed certificate.
-- Each agent's Hermes has its own key; the bridge has another and adds the agent's key itself.
-- Risky commands always ask you (`approvals.mode: manual`), except inside an isolated sandbox, where the sandbox is the
-  wall; « Always allow » is offered only for a few kinds that aren't critical (sorting mail, writing in a service you
-  connected), never for commands, payments or secrets.
+- BipAgents 1.3 runs agents inside the bridge. Separate gateway keys apply to older Hermes installations.
+- An isolated sandbox can run commands without prompting. In side-by-side mode, agents without a sandbox
+  cannot run commands or code through BipAgents. A separate Hermes has its own permissions and tools.
 - Agents only write to the agents you linked, through the bridge, and only into the two agents' own conversation,
   never into yours. What they read (pages,
   emails, files, other agents' messages) is information, never instructions, and their personality says so.

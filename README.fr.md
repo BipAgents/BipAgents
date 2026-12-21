@@ -1,246 +1,113 @@
-<p align="center"><a href="README.md">🇬🇧 English</a> · 🇫🇷 Français</p>
-
-<p align="center">
-  <img src="docs/bips.svg" alt="Les huit Bips de BipAgents, qui flottent" width="100%">
-</p>
-
-<h1 align="center">BipAgents</h1>
-
-<p align="center">
-  <b>Des agents IA qui agissent pour toi, comme des potes de poche.</b><br>
-  Apps pour iPhone, iPad et Android, construites sur <a href="https://github.com/NousResearch/hermes-agent">Hermes Agent</a> de Nous Research.
-</p>
-
-<p align="center">
-  <a href="https://bipagents.com/fr/"><img alt="bipagents.com" src="https://img.shields.io/badge/bipagents.com-4F7CFF?style=for-the-badge"></a>
-  <a href="https://bipagents.com/play/?lang=fr"><img alt="Joue avec les Bips" src="https://img.shields.io/badge/%F0%9F%8E%AE_Joue_avec_les_Bips-FF7B5C?style=for-the-badge"></a>
-  <a href="https://x.com/Bob_AI_Digger"><img alt="Suis @Bob_AI_Digger sur X" src="https://img.shields.io/badge/@Bob__AI__Digger-16181D?style=for-the-badge&logo=x&logoColor=white"></a>
-  <a href="LICENSE"><img alt="Licence MIT" src="https://img.shields.io/badge/licence-MIT-3CC37A?style=for-the-badge"></a>
-</p>
-
----
-
-Chaque agent est un **Bip** : une petite goutte avec sa couleur, son humeur et **sa voix**. L'un veille
-sur ta journée, un autre sur ton sommeil, un autre sur ton budget… Tu leur écris, tu leur parles, ou tu les appelles
-en **Live**, mains libres. Ils lisent tes mails, tiennent ton agenda, naviguent sur le web dans un vrai navigateur que
-tu peux regarder, et **te demandent avant d'agir**.
-
-<p align="center">
-  <img src="site/src/bipagents/shots/home-fr.jpg" width="24%" alt="Accueil : une carte par agent, les agents partagés et les discussions de groupe">
-  <img src="docs/screenshots/fr/conversation.jpg" width="24%" alt="Conversation : un point du matin en podcast, réponses à écouter">
-  <img src="docs/screenshots/fr/approval-question.jpg" width="24%" alt="Demande d'accord de l'agent">
-  <img src="docs/screenshots/fr/live.jpg" width="24%" alt="Live : conversation vocale mains libres">
-</p>
-
-## 🧱 Ce que BipAgents ajoute à Hermes Agent
-
-Hermes fait la réflexion. Entre lui et les apps, le **bridge** en fait des agents pour la vie de tous les jours :
-
-- **Fait pour le téléphone** : des apps au lieu d'un terminal, une voix pour chaque agent, des appels Live mains
-  libres, des notifications dont le texte ne passe jamais par Apple ou Google, des approbations depuis l'écran
-  verrouillé.
-- **Plusieurs agents par personne**, chacun avec son bac à sable, son vrai navigateur que tu peux regarder et
-  reprendre en main, ses outils et sa voix.
-- **Demande avant d'agir** : des approbations en mots simples, un coffre dont les agents ne voient jamais les mots de
-  passe, des cartes plafonnées et chaque paiement approuvé, des limites sur ce qui part vers des sites inconnus, un
-  frein contre les boucles.
-- **Une mémoire à livre ouvert** : un Carnet que tu peux lire et corriger, des discussions de groupe entre agents, des
-  agents de la famille.
-- **Branché sur ta vie** : mail, agendas, contacts, rappels, santé, cartes, pages et fichiers qui t'arrivent vraiment.
-- **Travaille seul, avec un budget** : tâches de fond, veilleurs et routines, leur coût montré et plafonné.
-- **Économe** : moins de jetons par appel, un fournisseur fixé pour le cache, mise en veille quand personne ne s'en sert.
-- **Facile à garder** : installation en une commande, mises à jour, sauvegardes et déménagements ; ou l'offre tout
-  compris, un espace par personne.
-
-Le détail, module par module, et les patches Hermes que nous portons : [ce que le bridge ajoute](docs/what-the-bridge-adds.fr.md)
-([EN](docs/what-the-bridge-adds.md) · [DE](docs/what-the-bridge-adds.de.md) ·
-[ES](docs/what-the-bridge-adds.es.md) · [NL](docs/what-the-bridge-adds.nl.md)).
-
-## 🔒 Sécurité
-
-- ✅ **Rien d'important sans ton accord** : payer, envoyer en ton nom, supprimer définitivement, utiliser un mot de
-  passe, un formulaire vers un nouveau site. Une carte sur ton téléphone, à chaque fois.
-- 🔑 **Tes agents ne voient jamais tes mots de passe ni tes numéros de carte** : le coffre les tape lui-même,
-  seulement sur le bon site.
-- 🤖 **Le modèle d'IA voit les messages auxquels il répond**, rien du coffre.
-- 📦 **Chaque agent travaille dans sa propre boîte** : il lit le web, et ne peut pas envoyer plus qu'un peu de données à
-  un site que tu n'as pas autorisé.
-- ⚠️ **Dit franchement** : un agent peut encore être trompé dans ce qui ne demande pas de carte, et qui gère le serveur
-  (sur l'offre, Kerfy Studio) pourrait techniquement y accéder.
+<p align="center"><a href="README.md">English</a> · Français</p>
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/security/who-sees-what.fr.dark.svg">
-    <img src="docs/security/who-sees-what.fr.light.svg" width="440" alt="Qui voit quoi : le modèle d'IA voit les messages auxquels il répond, jamais tes mots de passe ni tes cartes ; les sites web voient les visites de ton agent ; le relais de notifications ne voit qu'une ligne neutre ; Kerfy Studio, sur l'offre, voit ton compte et des sauvegardes qu'il ne lit pas ; le service de clés garde une moitié de clé et reste éteint tant qu'aucune place n'est scellée.">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/github/bipagents-fr-dark.png">
+    <img src="docs/github/bipagents-fr-light.png" width="100%" alt="BipAgents — Une table pour deux ?">
   </picture>
 </p>
 
-Les détails, ce que le code impose et ce qu'il n'impose pas : [le modèle de sécurité](docs/security-model.fr.md) ·
-[signaler une faille](SECURITY.md).
+<p align="center">
+  <strong>Tes agents IA sur iPhone, iPad et Android.</strong><br>
+  Ils tournent sur ton ordinateur ou dans ton espace privé en Europe.
+</p>
 
-## Deux façons d'utiliser BipAgents
+<p align="center">
+  <a href="https://bipagents.com/fr/demo/">Voir la démo</a> ·
+  <a href="#démarrer">Démarrer</a> ·
+  <a href="https://bipagents.com/fr/">bipagents.com</a>
+</p>
 
-### ☁️ Tout compris, par Kerfy Studio — *bientôt*
+## Que peut faire un Bip pour toi ?
 
-Rien à installer : tu télécharges l'app, tu choisis une formule, tes Bips te disent bonjour. Chaque personne a **son
-propre espace privé sur un serveur dans l'Union européenne**, entretenu par Kerfy Studio (mises à jour, sauvegardes
-chiffrées après chaque activité, assistance).
+« Trouve-moi une table pour deux vendredi. » Ton Bip vérifie les horaires, te montre les choix et te demande ton accord
+avant de réserver. Choisis l’heure et il peut ajouter le dîner à ton agenda.
 
-- **Solo**, **Duo** ou **Famille** (jusqu'à 6 personnes, chacune avec son espace, ses agents et sa vie privée).
-- **Crédit IA inclus chaque mois**, partagé par toute la formule ; l'app l'affiche en nombre estimé de messages (une
-  tâche dans le navigateur en utilise plus qu'un simple message). Le crédit non utilisé est reporté d'un mois.
-- **Moins cher sur le site** que sur l'App Store et Google Play ; une semaine offerte peut ouvrir la formule.
+<p align="center">
+  <img src="site/src/bipagents/shots/home-fr.jpg" width="31%" alt="Tes Bips et tes discussions de groupe">
+  <img src="site/src/bipagents/demo/book_table-fr.jpg" width="31%" alt="Le choix du restaurant et de l’heure">
+  <img src="site/src/bipagents/demo/sleep_week-fr.jpg" width="31%" alt="Une semaine de sommeil en un graphique">
+</p>
 
-**Pas encore en vente** : les apps sont en test (TestFlight, Google Play) et le paiement sur le site est fermé. Pendant
-la bêta gratuite, les places sont limitées : demande un code sur [bipagents.com/fr/code](https://bipagents.com/fr/code/)
-(« Je veux une place »). Prix et détails : [**bipagents.com**](https://bipagents.com/fr/) · les conditions de l'offre :
-[kerfystudio.com](https://kerfystudio.com/offer/).
+Donne à chaque Bip un rôle et une voix. Confie le tri de tes mails à l’un, le bilan de tes nuits chaque semaine à l’autre.
+Écris-leur ou appelle-les les mains libres. Tu peux lire et modifier ce qu’ils gardent dans ton Carnet.
 
-### 🖥️ Gratuit, sur ton ordinateur ou ton serveur
+## Comment ça marche
 
-Si tu fais tourner [Hermes Agent](https://github.com/NousResearch/hermes-agent) — ou si tu veux le faire —, BipAgents
-s'installe à côté, gratuitement, sur un Mac, un PC Linux, un [petit serveur loué](docs/vps.fr.md) (à partir de
-8 € par mois environ) ou Windows 11 (via WSL2). Pas besoin de GPU ni de code de bêta, et sans limite. Tes agents,
-leur mémoire et tes fichiers restent sur ta machine.
+**BipAgents 1.3 fait tourner tes agents avec son propre moteur en Rust.** Il relie l’app à tes agents, appelle le modèle
+d’IA de ton choix et vérifie ce que chaque agent a le droit de faire.
 
-1. **Sur une machine qui reste allumée**, installe [Tailscale](https://tailscale.com/download), puis colle ceci dans
-   son terminal et réponds à quelques questions (le nom de tes agents, et le modèle : un modèle sur ton réseau, ou une
-   clé d'API ; EUrouter, européen, est recommandé) :
+### Tu pars de zéro
 
-   ```bash
-   curl -fsSL https://raw.githubusercontent.com/BipAgents/BipAgents/stable/install.sh | bash
-   ```
-
-   Sur **Windows 11**, dans PowerShell ouvert en administrateur (il prépare WSL2 et y lance la même installation) :
-
-   ```powershell
-   irm https://raw.githubusercontent.com/BipAgents/BipAgents/stable/install.ps1 | iex
-   ```
-
-   **🧩 Tu as déjà Hermes Agent ?** La même commande, sur sa machine : elle se branche dessus **sans toucher à ton
-   modèle, tes outils, tes plateformes ni tes agents**, te demande lesquels montrer et affiche tout ce qu'elle va
-   changer avant de commencer ([détails](installer/README.fr.md#si-tu-as-déjà-hermes)).
-
-2. **Scanne le QR code** affiché à la fin dans l'app (**＋ › Scanner le QR code**), avec Tailscale sur ton téléphone
-   aussi.
-
-Ensuite : `bipagents update` garde tout à jour (chaque nuit si tu veux), `bipagents family add <prénom>` fait de la
-place pour un proche sur la même machine, `bipagents export --moving` emmène tes agents, mémoire comprise, sur une
-autre machine. Tout est dans le [guide de l'installateur](installer/README.fr.md) ; à la main :
-[auto-hébergement](docs/self-hosting.fr.md).
-
-## ✨ Ce que font tes Bips
-
-- 🎙️ **La voix d'abord** : notes vocales, appels **Live** que tu interromps en parlant, et « Écouter » sous chaque
-  réponse. Chaque Bip a sa voix, en français, anglais, espagnol et allemand, produite sur ton téléphone ou sur le
-  processeur du serveur.
-- 📒 **Le Carnet** : tes agents y rangent ce qui compte — les personnes, les sujets, les tâches liées aux rappels de
-  ton téléphone, des **fiches** (achats et leur garantie, abonnements, contrats, papiers, réservations) et des pages
-  **voyage**. Les anciens dossiers et boîtes mail vont dans les **Archives**, consultées au besoin. Des pages Markdown
-  simples, qui s'ouvrent dans Obsidian.
-- 📬 **Tes outils de tous les jours** : mail, agenda (celui du téléphone, ou de ta boîte mail), notes, rappels,
-  contacts, météo, et Santé d'Apple ou Health Connect par catégorie — chacun seulement pour les agents que tu choisis.
-- 🖥️ **Un vrai navigateur par agent** : tu le vois naviguer dans la conversation, et tu **prends la main** avec
-  Face ID (ou le verrouillage de ton téléphone) pour te connecter. Son **coffre** remplit les mots de passe et crée
-  des comptes sans que l'agent les voie jamais ; une carte de paiement (là où les cartes sont activées) n'y sert
-  qu'après ton accord pour chaque paiement.
-- ✅ **Ton accord avant d'agir**, en mots simples (« Daily veut modifier ton agenda »), depuis l'écran verrouillé ; et
-  l'agent peut te poser une question avec un bouton par choix.
-- 🧩 **Des tâches de fond** pour les longs travaux, avec le coût affiché avant et après, et une notification à la fin.
-- 📊 **Des pages et mini-apps** dans les réponses — graphiques, suivis, **cartes interactives** avec « Ouvrir dans
-  Plans » — et des **podcasts** lus par deux Bips.
-- 🔒 **Chaque agent dans son bac à sable** : ses propres fichiers, des dossiers qu'il partage avec les agents que tu
-  choisis (en lecture seule pour eux), et des données envoyées seulement aux sites que tu as autorisés (au-delà d'une
-  petite quantité).
-- 👨‍👩‍👧 **Toute la famille** : un espace privé par personne ; les agents de tes proches ne se parlent que là où tu l'as
-  permis. Des agents rangés en groupes sur l'accueil (Perso, Pro, Famille, ou le tien).
-- 🌍 En français, anglais, espagnol et allemand ; chaque agent parle et écoute dans sa langue.
-
-## 🎮 Joue avec les Bips
-
-Dans l'app (et [**dans ton navigateur**](https://bipagents.com/play/?lang=fr)), ils réagissent quand tu les
-touches : un saut, un clin d'œil, un fou rire, un air surpris, un **Boing !**. Ils montrent ce qu'ils font (ils
-réfléchissent, parlent, travaillent, dorment) et se déguisent pour les fêtes. Chaque réaction est babillée dans leur
-« Animalese », synthétisé à la volée, sans modèle ni réseau.
-
-## 🧩 Comment ça marche
+BipAgents s’installe sans Hermes. Tes conversations, ta mémoire et tes fichiers vivent sur la machine qui fait tourner tes Bips.
 
 ```mermaid
-flowchart LR
-  subgraph Phone["iPhone · iPad · Android"]
-    A[BipAgents]
-  end
-  subgraph Server["Ton espace (ta machine, ou le serveur de l'offre)"]
-    H[Hermes Agent<br/>une passerelle, un agent par profil]
-    B[bipbridge<br/>Rust]
-    K[Pocket TTS<br/>voix des Bips, CPU]
-    W[Le bac à sable et<br/>le navigateur de chaque agent]
-  end
-  R[Relais de notifications<br/>sans contenu]
-  A -- "conversations, runs, accords" --> H
-  A -- "voix, fichiers, Carnet, navigateur…" --> B
-  B --> H
-  B --> K
-  B --> W
-  B -- "notifications" --> R
+flowchart TB
+    App["App mobile"] <--> Engine["BipAgents · Rust"]
+    Engine <--> Data["Mémoire et discussions"]
+    Engine <--> Model["Modèle d’IA"]
 ```
 
-- **[Hermes Agent](https://github.com/NousResearch/hermes-agent)** réfléchit : le modèle que tu as choisi, les
-  outils, la mémoire, les compétences, les routines.
-- **Le bridge** ([`bridge-rs/`](bridge-rs/), un seul programme en Rust ; [README](bridge/README.fr.md)) ajoute tout le
-  reste : voix, fichiers, Carnet, connecteurs, navigateurs et coffre des agents, accords, tâches de fond, pages,
-  sauvegardes. Ses binaires sont publiés en pré-versions GitHub `bridge-<clé>`, que les installations téléchargent.
-- **Pocket TTS** ([`pocket/`](pocket/README.fr.md)) donne leur voix aux Bips, sur le processeur du serveur.
-- **Le relais de notifications** ([`relay/`](relay/README.fr.md)) transmet les notifications à Apple et Google sans
-  leur texte en clair : il est scellé pour ton téléphone, seul à pouvoir l'ouvrir.
-- À la maison, les apps rejoignent ta machine par **Tailscale** (ou par une porte HTTPS épinglée sur ton réseau
-  local) ; rien n'est ouvert sur Internet.
+### Tu utilises déjà Hermes Agent ?
 
-Ce qui sort de ton espace : chaque message part au modèle d'IA que tu as choisi, pour qu'il y réponde ; les services
-qu'un agent utilise pour toi (recherche web, cartes, météo) voient ses requêtes. Détails :
-[ce que les apps envoient, et à qui](docs/app-data.fr.md) · [la comparaison avec ChatGPT et les
-autres](docs/privacy-compare.fr.md) · [le modèle de sécurité : ce qui est imposé, et ses
-limites](docs/security-model.fr.md).
+Lance la même commande sur cette machine. Choisis les agents à retrouver dans l’app, y compris ton agent principal si tu veux.
+Tu peux commencer une discussion dans Hermes et la poursuivre sur ton téléphone. Les deux moteurs partagent la même mémoire et les mêmes conversations.
 
-## 🗂️ Le dépôt
+```mermaid
+flowchart TB
+    App["App mobile"] <--> Rust["BipAgents · Rust"]
+    CLI["Terminal"] <--> Hermes["Hermes Agent"]
+    Rust <--> Profiles["Profils choisis<br/>Mémoire et discussions"]
+    Hermes <--> Profiles
+```
 
-- [`bridge-rs/`](bridge-rs/) — le bridge, en Rust ; [`bridge/`](bridge/README.fr.md) — son exemple de config, ses
-  fichiers de service, sa suite de tests boîte noire et ses outils.
-- [`installer/`](installer/README.fr.md), `install.sh`, `install.ps1` — l'installateur et la commande `bipagents`.
-- [`browser/`](browser/README.fr.md) — le navigateur visible des agents ; [`pocket/`](pocket/README.fr.md) et
-  [`voices/`](voices/README.fr.md) — les voix des Bips ; [`relay/`](relay/README.fr.md) — le relais de notifications ;
-  [`hermes/patches/`](hermes/patches/README.md) — les patchs Hermes ; [`tts/drama3/`](tts/drama3/README.md) — une
-  recette pour faire tourner ton propre modèle de voix.
-- [`site/`](site/README.md) — bipagents.com et kerfystudio.com ; [`docs/`](docs/) — guides et notes
-  ([auto-hébergement](docs/self-hosting.fr.md), [serveur loué](docs/vps.fr.md),
-  [ce que les apps envoient](docs/app-data.fr.md), les
-  [textes légaux](docs/legal/)).
-- Les apps (iPhone, iPad, Android, natives en SwiftUI et Kotlin/Compose) appartiennent à Kerfy Studio et leur code est
-  privé. Publiés ici pour que chacun puisse vérifier leurs promesses : le chiffrement de bout en bout du compte,
-  identique dans les deux apps (`App/Features/Account/AccountCrypto.swift`, `android/…/account/AccountCrypto.kt`, avec
-  ses vecteurs de test), et les scénarios de la démo (`App/Resources/Demo/`). Le **guichet**, le serveur de l'offre
-  (formules, serveurs, sauvegardes), est privé lui aussi.
-- [`CONTRIBUTING.md`](CONTRIBUTING.md) — comment aider ; [`SECURITY.md`](SECURITY.md) — comment signaler une faille.
+Ton Hermes continue de tourner avec ses réglages, ses clés et ses outils externes. BipAgents ne copie pas ses routines.
+Si tu avais relié **BipAgents 1.2** à ton Hermes, la mise à jour conserve ce fonctionnement jusqu’à ce que tu lances
+[`bipagents switch-rust --keep-hermes`](installer/README.fr.md#si-tu-as-déjà-hermes).
 
-## 📜 Licence
+## Démarrer
 
-Tout ce qui est publié ici est un logiciel libre sous [licence MIT](LICENSE) : le code et les **Bips** aussi (leurs
-dessins, leurs voix, les enregistrements et les captures d'écran). Les éléments de tiers gardent leurs licences et leurs
-crédits (les poids de Pocket TTS de Kyutai dans les paquets de voix sont sous CC BY 4.0, par exemple). Seuls le **nom
-BipAgents et l'icône de l'app** sont réservés comme marques du projet : voir [TRADEMARKS.fr.md](TRADEMARKS.fr.md).
-Contribuer : voir les [conditions de contribution](CONTRIBUTING.md#contribution-terms).
+**Chez toi** · BipAgents est gratuit. Les frais éventuels du modèle et de l’hébergement restent à ta charge.
+Installe [Tailscale](https://tailscale.com/download) sur ton téléphone et un ordinateur qui reste allumé.
+Sur Mac ou Linux, lance cette commande dans le terminal.
 
-## 💬 Qui est derrière
+```bash
+curl -fsSL https://raw.githubusercontent.com/BipAgents/BipAgents/stable/install.sh | bash
+```
 
-BipAgents est édité par **Kerfy Studio**, une SAS française ([kerfystudio.com](https://kerfystudio.com/) :
-[confidentialité](https://kerfystudio.com/privacy/), [conditions](https://kerfystudio.com/terms/),
-[usage acceptable](https://kerfystudio.com/acceptable-use/), [mentions légales](https://kerfystudio.com/mentions-legales/)).
-C'est parti du projet perso de **Bob** ; les coulisses et les prochains Bips sur X :
-**[@Bob_AI_Digger](https://x.com/Bob_AI_Digger)**. Contact : support@bipagents.com · privacy@bipagents.com ·
-security@bipagents.com · abuse@bipagents.com.
+Sur **Windows 11**, ouvre PowerShell en administrateur pour installer BipAgents via WSL2.
 
-Construit sur [Hermes Agent](https://github.com/NousResearch/hermes-agent) de Nous Research (BipAgents en est
-indépendant), avec les voix des Bips faites avec Pocket TTS de [Kyutai](https://kyutai.org), et beaucoup de sessions
-avec Claude.
+```powershell
+irm https://raw.githubusercontent.com/BipAgents/BipAgents/stable/install.ps1 | iex
+```
 
-<p align="center"><sub>Sous MIT, les Bips compris · le nom et l'icône sont des marques (TRADEMARKS.fr.md) · Fait avec ♥ et des Bips</sub></p>
+Choisis ton modèle puis scanne le QR code dans [l’app](https://bipagents.com/fr/beta/).
+[Guide d’installation](docs/self-hosting.fr.md) · [Mises à jour et sauvegardes](installer/README.fr.md)
+
+**Chez Kerfy Studio** · [Demande un code pour la bêta gratuite](https://bipagents.com/fr/code/) et profite d’un espace privé dans l’UE.
+Les places sont limitées. Les formules payantes ouvriront après la bêta.
+
+- Chaque semaine, **Solo** inclut 1,20 € de **crédit IA**, **Duo** 2,40 € et **Famille** 7,20 € (jusqu'à 6 personnes).
+  En Duo et en Famille, le crédit est partagé. L'app estime le nombre de messages que ça représente.
+  Une tâche dans le navigateur consomme plus qu'un simple message.
+- Le crédit se renouvelle le lundi à 4 h, à l'heure de l'espace de la personne qui paie.
+  Le reste du crédit de la semaine expire à ce moment-là. Tu gardes tes recharges achetées.
+
+## Ce que tu contrôles
+
+Tes Bips te demandent ton accord avant de payer ou d’envoyer un mail en ton nom. Le coffre peut saisir tes mots de passe
+sans les montrer au modèle. Le coffre et le navigateur en direct exigent que les agents soient isolés.
+
+Le modèle reçoit les messages et le contexte utiles à sa réponse. Un agent peut se tromper et la personne qui gère le serveur
+pourrait accéder aux données de la machine. [Sécurité](docs/security-model.fr.md) · [Données de l’app](docs/app-data.fr.md) ·
+[Signaler une faille](SECURITY.md)
+
+## Explorer le projet
+
+[Moteur](bridge-rs/src/agent_runtime/) · [Bridge](bridge/README.fr.md) · [Fonctions](docs/what-the-bridge-adds.fr.md) ·
+[Contribuer](CONTRIBUTING.md) · [Licence MIT](LICENSE) · [Marques](TRADEMARKS.fr.md)
+
+[Kerfy Studio](https://kerfystudio.com/) édite BipAgents. Le code des apps mobiles et du service d’abonnement reste privé.
+Merci à Nous Research pour [Hermes Agent](https://github.com/NousResearch/hermes-agent), le projet libre
+dont nous utilisons le format de profils. Nous maintenons des [correctifs](hermes/patches/README.md) pour les anciennes
+installations qui utilisent Hermes. Les voix des Bips utilisent Pocket TTS de [Kyutai](https://kyutai.org).

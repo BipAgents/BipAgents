@@ -14,7 +14,7 @@ te le demande, il ne le résout jamais.
 ```
  app ──(Face ID)── bridge ──VNC, 127.0.0.1──┐
                                             │   conteneur bipagents-browser-<agent>
- Hermes (l'agent) ──MCP par podman exec─────┼── stealth-browser-mcp ── Chrome sur son propre écran
+ BipAgents (Rust) ──MCP par podman exec─────┼── stealth-browser-mcp ── Chrome sur son propre écran
           └── coffre, DevTools 127.0.0.1────┘        (Xvfb, openbox, x11vnc)
 ```
 
@@ -22,12 +22,12 @@ te le demande, il ne le résout jamais.
   seul conteneur. Une page qu'il ouvre, `file://` compris, voit le conteneur, jamais l'hôte et ses clés.
 - **Piloté par [stealth-browser-mcp](https://github.com/vibheksoni/stealth-browser-mcp)** (MIT), un serveur MCP basé
   sur nodriver : l'agent reçoit ses outils (`spawn_browser`, `navigate`, `click_element`, `type_text`…) sous le nom
-  `stealth`. Le serveur tourne dans le conteneur, à côté de Chrome ; Hermes le lance avec `podman exec`. Chrome n'est
+  `stealth`. Le serveur tourne dans le conteneur, à côté de Chrome ; BipAgents le lance avec `podman exec`. Chrome n'est
   jamais l'enfant du serveur : `spawn_browser` le lance à part (`open_browser.sh`) et s'y connecte, il survit donc au
-  serveur quand Hermes le redémarre, et l'instance de l'agent garde le même identifiant (et sa page). `close_instance`
+  serveur quand BipAgents le redémarre, et l'instance de l'agent garde le même identifiant (et sa page). `close_instance`
   ferme les pages et laisse Chrome ; seul `quit_browser` le quitte (le relais du bridge ne le transmet jamais
   de la part d'un agent).
-- **Le coffre** remplit les mots de passe dans ce même Chrome : Hermes joint son port DevTools (`browser.cdp_url`) et
+- **Le coffre** remplit les mots de passe dans ce même Chrome : BipAgents joint son port DevTools (`browser.cdp_url`) et
   remplit le champ sur le site exact de l'identifiant, sans que l'agent voie jamais le mot de passe. Le gestionnaire
   de mots de passe et la saisie automatique de Chrome sont coupés (règles dans l'image) : c'est le coffre qui les garde.
 - **Le bureau** : le serveur VNC du conteneur a son propre mot de passe ; le bridge s'y connecte et relaie l'écran
@@ -49,7 +49,7 @@ Le conteneur de chaque agent tourne en service utilisateur systemd, `bipagents-b
 sert : il démarre au premier appel de l'agent à son navigateur (quelques secondes) ou quand tu ouvres son « Bureau », et
 s'arrête après 10 minutes sans usage (personne ne regarde le bureau, aucun appel, rien de connecté à ses DevTools). Son
 profil reste, connexions et cookies compris. Sur une machine à plusieurs agents, seuls les navigateurs en service
-prennent de la mémoire. Hermes garde branché un petit serveur MCP à nous (`bip-browser-mcp`, à côté du bridge : `bridge-rs/src/browser_mcp.rs`), qui
+prennent de la mémoire. BipAgents garde branché un petit serveur MCP à nous (`bip-browser-mcp`, à côté du bridge : `bridge-rs/src/browser_mcp.rs`), qui
 répond avec les outils que le serveur du navigateur a listés la dernière fois et le démarre quand un outil est appelé.
 `idle_minutes = 0` dans `[browser]` laisse tous les navigateurs tourner, comme avant.
 
@@ -93,7 +93,7 @@ navigateur).
 Rien de stealth-browser-mcp n'est gardé dans ce dépôt. La construction de l'image le récupère sur son propre dépôt,
 au commit testé avec BipAgents (`a7b9eea`, fixé dans le `Containerfile`), et applique notre correctif :
 
-- `stealth.patch` : DevTools de Chrome sur un port fixe (`STEALTH_CDP_PORT`), pour que Hermes et le coffre pilotent
+- `stealth.patch` : DevTools de Chrome sur un port fixe (`STEALTH_CDP_PORT`), pour que BipAgents et le coffre pilotent
   le même navigateur ; les réglages du conteneur (profil, options, fuseau horaire) quand l'agent ne les donne pas ;
   le retrait d'options que le serveur ajoute dans les conteneurs et dont celui-ci se passe (`STEALTH_DROP_ARGS`) ;
   un navigateur toujours affiché sur l'écran du conteneur, même si l'agent le demande invisible (`STEALTH_HEADFUL`) ;
@@ -107,7 +107,7 @@ au commit testé avec BipAgents (`a7b9eea`, fixé dans le `Containerfile`), et a
   qui survit aux redémarrages de Chrome), `open_browser.sh` (Chrome lancé sur l'écran quand la personne ouvre le
   navigateur depuis l'app, ou par le `spawn_browser` de l'agent, détaché, avec les options de nodriver), `mcp.sh` (le serveur avec seulement ce qu'il faut pour naviguer : ni copie
   d'éléments, ni extraction de fichiers, ni interception réseau, ni CDP brut, ni crochets de débogage) et la consigne
-  qui explique à l'agent son navigateur (`bridge-rs/assets/skills/visible-browser/SKILL.md`, copiée dans son profil Hermes).
+  qui explique à l'agent son navigateur (`bridge-rs/assets/skills/visible-browser/SKILL.md`, copiée dans son profil compatible Hermes).
 
 ## Limites
 
@@ -124,7 +124,7 @@ au commit testé avec BipAgents (`a7b9eea`, fixé dans le `Containerfile`), et a
   même façon avant chaque outil de page (les scripts de l'agent ne les atteignent pas). Le site reçoit toujours le mot
   de passe, comme avec tout gestionnaire de mots de passe.
 - Le port DevTools demande un secret propre au navigateur (`cdp.token` à côté de `vnc.pass`, monté en lecture seule
-  dans le conteneur ; le pont le montre en en-tête `X-Bip-Cdp`, l'adresse `browser.cdp_url` de Hermes le porte en
+  dans le conteneur ; le pont le montre en en-tête `X-Bip-Cdp`, l'adresse `browser.cdp_url` du profil le porte en
   `/t/<secret>/`) et refuse toute requête portant un `Origin` (celle d'une page web) : ni un autre compte d'une
   machine partagée, ni une page ouverte dans le navigateur ne peuvent le piloter. Le port VNC a son propre mot de passe
   (`vnc.pass`). Les deux fichiers ne sont lisibles que par le compte (0600).

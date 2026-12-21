@@ -6,6 +6,14 @@ BipAgents gives AI agents a terminal, a real browser, a mailbox and a vault of p
 says who can do what, what the code enforces, what only relies on the AI model following its instructions, and what
 BipAgents does not protect against.
 
+## Which engine enforces the rules?
+
+In 1.3, [BipAgents’ own Rust engine](../bridge-rs/src/agent_runtime/) runs inside the bridge.
+A fresh installation does not include Hermes. A personal Hermes running alongside it has its own tools,
+permissions and routines. Both engines can read and write the selected profiles’ memory and conversations.
+BipAgents treats new or changed memories from Hermes as external input. Its approvals govern actions
+through BipAgents only. References to gateway keys, prompts and patches describe installations still using Hermes.
+
 ## 🧭 In short
 
 <picture>
@@ -89,12 +97,12 @@ flowchart TD
 | **The person** (the account holder) | Everything in their space: they answer approvals, add secrets, take over the browser. | — |
 | **The apps** (iPhone, iPad, Android) | The bridge key or a key per device, kept in the iOS Keychain / Android Keystore. They show approvals and send the answers, the security code of a card, the vault's secrets (write-only). | Read a password back from the vault (one exception: a password the vault itself made for an account an agent created). |
 | **The bridge** (`bridge-rs/`, one Rust program in the person's space) | The vault's master copy, the mailbox passwords, the connectors' secrets, the agents' tokens. It is the guard: it decides, asks and types. | — It is the trusted core: a flaw here is in scope. |
-| **Hermes Agent** (one gateway per agent, or a shared one for the person's own agents) | Running the agent: model calls, tools, memory, approvals of its own commands. Its own copy of the logins given to that agent (to fill them). | Reach the bridge's data folder. Use a card: cards are never written into Hermes. |
+| **Rust agent engine** (inside the bridge) | Calls the model, checks tool access and manages memory. | Agent tools must not read the bridge vault. |
 | **The AI model** (at the provider chosen: on the offer, through EUrouter) | Reads every message it answers and every tool result. | Receive a vault password or a card number (values are never returned to it; see [the vault](#-the-vault)). Approve anything. |
 | **The agent's sandbox** (rootless podman, Linux) | Running the agent's commands and code. | Reach this machine's folders, local ports, private or Tailscale addresses; reach a site on the phishing and scam lists (see [isolation](#-isolation)). |
 | **The agent's browser** (one Chrome per agent, in its own container) | Browsing, the sites' logins (cookies) of that agent. | Be driven by the agent while the person holds it or while a payment is typed; read a password field filled by the vault (masked). |
 | **Other agents of the same person** | Asking each other questions, along links the person turned on. | Write to an agent without a link from it to that agent; go past 4 messages between agents without the person's « Continuer ». |
-| **Family members, guests, readers of a share** | What the person shared with them: an agent, a conversation, a page. | Use the agent's tools on the person's data during their turn (closed by Hermes patch 0018, not by instructions); answer the person's approvals. |
+| **Family members, guests, readers of a share** | What the person shared with them: an agent, a conversation, a page. | Use the agent's tools on the person's data during their turn (blocked by the tool dispatcher); answer the person's approvals. |
 | **Websites, e-mails, documents, other people's messages** | Nothing: their content is data. | Be obeyed by code. They can still try to steer the model (see [what is still possible](#what-is-still-possible)). |
 | **The guichet** (Kerfy Studio's backend for the offer; private code) | Accounts, plans, the places' setup, backups storage (encrypted), certificates' DNS, release waves, the key service's checks. | Read backups (encrypted on the place before they leave) or a conversation shared read-only (encrypted end to end). |
 | **The key service** (`keys-rs/`, keys.bipagents.com) | One half of the vault key of each sealed place. | Open a vault with that half alone; give it to anyone but the place's server, after the guichet's check. |
@@ -125,12 +133,12 @@ flowchart TD
 « Seulement le critique » are gone, an older app's level is ignored). Every action that is critical goes through a card
 the person answers in the app; the agent waits (or, when nobody follows the turn, the request is kept as a card and the
 turn ends). One table in `bridge-rs/src/approval_level.rs` (`TABLE`) classifies every kind of approval, the bridge's
-own cards and Hermes'. Critical: paying or using a card; writing to someone in the person's name (mail to a new
+own cards and engine requests. Critical: paying or using a card; writing to someone in the person's name (mail to a new
 address, a message to the family, sharing their free time with another household, an outside service's tool that
 sends, posts or isn't recognised); deleting (mail to the trash, a trash rule, an event, a file of a shared folder, a
 delete in an outside service); a password or a secret typed for the agent; a connector or watcher that uses one of the
 person's secrets (or comes from a template); the phone exit (each time); the calendars' adds and changes (as before);
-on a machine with no sandbox, Hermes' own card before a risky command or code; a routine, a trigger or a watcher its
+on older installations without isolation, the gateway's card before a risky command or code; a routine, a trigger or a watcher its
 agent makes or changes outside the person's own conversation (below); the person's own e-mail, phone or postal address
 typed into a site that never had them, once per site (below); the person's choices (an agent, a plan, an offer, a
 repair) and the agents' questions. No site needs the person's OK otherwise (since 09/12/2026: see
@@ -145,8 +153,7 @@ repair) and the agents' questions. No site needs the person's OK otherwise (sinc
   tes agents font tout seuls » (kinds `terms_consent`, `vault_account`), never in the conversation; an approval the
   bridge let through by itself is never a line in the conversation either (`threads/mod.rs` `answered_line_shown`).
   The payment card stays, one per payment, never asked twice (the agents' rule: what a card asks is never asked in
-  words too). Commands and scripts in an agent's isolated sandbox already never ask (Hermes skips its prompts for a
-  container without host folders, `sandbox.rs`). What still asks the person on the way: a password the vault doesn't
+  words too). Commands and scripts in an agent's isolated sandbox already never ask (see isolation below). What still asks the person on the way: a password the vault doesn't
   have (`ask_secret`: the person types it, it is input, not an approval), a captcha (theirs to solve).
   **What we give up:** a steered agent can accept a site's terms or open an account there in the person's name
   (with a strong vault password, their e-mail or details from « Coordonnées ») without the person seeing it before;
@@ -161,8 +168,8 @@ repair) and the agents' questions. No site needs the person's OK otherwise (sinc
   conversation; one line in « Ce que tes agents font tout seuls » (the auto log). Among them: filing, labelling or
   moving mail into a folder (never into the trash: that is a delete) and a mail rule that doesn't delete; a plain
   write in Notion through the bridge's own connection for that agent (an ALLOWLIST, `PLAIN_WRITES`: creating a page,
-  or changing one when Hermes' gate shows the change whole and it neither archives, bins, empties nor replaces the
-  page's content; a move or a duplicate, maybe under a published or shared page, asks; Hermes' trust gate told by its
+  or changing one when the approval request shows the change whole and it neither archives, bins, empties nor replaces the
+  page's content; a move or a duplicate, maybe under a published or shared page, asks; the legacy Hermes trust gate told by its
   exact words with or without its `pattern_key`, as the card payment is: a conversation's run comes without the key
   since Hermes 0.23, and until 10/12 such a write was asked each time; any other service's write, GitHub's included,
   and a server the person set up in their own Hermes keep their card); a note in Obsidian, new, added to or changed
@@ -176,7 +183,7 @@ repair) and the agents' questions. No site needs the person's OK otherwise (sinc
   command. A « Oui » answers that request only. A request kept while nobody was there (`held_approvals.rs`) keeps a
   hash of the call's arguments as shown, and a later « Oui » is a one-use grant for that same call; a different call
   asks again.
-- **No « always » for what matters.** Hermes runs with `approvals.mode: manual` (outside an isolated sandbox, its risky
+- **No « always » for what matters.** Legacy Hermes gateways run with `approvals.mode: manual` (outside an isolated sandbox, its risky
   commands ask; inside one, see [isolation](#-isolation)). « Toujours autoriser » is no longer offered on any card
   (1.2); one given before still counts only for the critical kind its rule names (`own_always`: adding or changing an
   event in the person's Google or Outlook calendar, its primary calendar only; the rule never lets it through, and
@@ -211,7 +218,7 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
 | What the sandbox's programs send (inside TLS) | ❌ opaque, apart from the phishing lists and data-carrying names | |
 | What else is sent to a site, in plain words | | ⚠️ personality rule |
 | Messages between agents | ✅ only along links, capped at 4 | |
-| Tools during other people's turns | ✅ closed in Hermes' dispatcher | |
+| Tools during other people's turns | ✅ closed in the tool dispatcher | |
 | Treating what it reads as data, not orders | | ⚠️ personality rule, labelled content |
 
 **Enforced by code**
@@ -251,12 +258,12 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
 - **Agents talk only along links.** An agent writes to another agent of the same person only with the bridge's
   `message_agent`, only along a link from it to that agent turned on in « Qui peut écrire à qui » (`agent_messages.rs`),
   and only into the two agents' own conversation « A ⇄ B », never into the person's conversations with the target
-  (`agent_pairs.rs`). Hermes' own agent-to-agent mode is off between agents of one household. After **4 messages**
+  (`agent_pairs.rs`). The legacy Hermes agent-to-agent mode is off between agents of one household. After **4 messages**
   between agents since the person last spoke, the call is refused and the person gets a « Continuer l'échange ? » card
   (`agent_hops.rs`). Between households, only along a link both people made, through the bridges (`peers.rs`).
 - **Closed tools for other people's turns.** When a relative, a guest or another household's agent talks to an agent,
-  Hermes patch 0018 narrows the turn's tools to a short list set by the bridge (for example weather, maps, web search)
-  and refuses any other tool in Hermes' dispatcher, whatever the model asks; the person's profile (USER.md) is left out
+  the engine narrows the turn's tools to a short list set by the bridge (for example weather, maps, web search)
+  and refuses any other tool in the tool dispatcher, whatever the model asks; the person's profile (USER.md) is left out
   of the prompt and nothing is written to the agent's memory. A Live call closes media and long-work tools the same way
   (patch 0024).
 - **Agent-made routines, triggers and watchers: in the person's own conversation at once, elsewhere a card** (owner
@@ -366,8 +373,7 @@ authenticator app, for 6-digit codes), secrets for connectors (passwords, access
 for the next run that needs them, then wiped (`secrets.rs`); they are never written.
 
 **Encrypted at rest.** The master copy is in the bridge's data folder, encrypted (Fernet), out of every agent's reach:
-agents run in their own sandbox or container, which doesn't mount that folder. Each login is then written only into
-the Hermes vault of the agents the person chose. Cards are never written into Hermes. On a self-hosted install and on
+agents run in isolated environments without access to that folder. The engine checks each agent’s access to logins. Legacy Hermes gateways keep a profile copy of authorized logins, never cards. On a self-hosted install and on
 an offer place that is not sealed, the encryption key sits next to the file: it keeps agents out, not someone who has
 the whole disk (see [the split-key vault](#the-split-key-vault-offer) below).
 
@@ -384,7 +390,7 @@ agent the person gave an entry to can read it (to write a letter, fill a form).
   its subdomains, from the Public Suffix List; never `amazon.fr.evil.com`, `amaz0n.fr` or a look-alike in another
   script), on https only when it was saved for https, and only in frames of that site: a password field in another
   site's frame is never typed into (`login_fill.rs`).
-- Hermes' own fill (`browser_vault_fill`, used for a password only) works on the login's exact origin.
+- The legacy Hermes fill (`browser_vault_fill`, used for a password only) works on the login's exact origin.
 - **Account creation** (`vault_create_login`): no card since 09/12/2026 (a line « Vie a créé un compte sur
   example.com … avec un mot de passe du coffre » in « Ce que tes agents font tout seuls », see [approvals](#-approvals));
   the bridge checks the page is on that site, makes a random password (20
@@ -395,14 +401,14 @@ agent the person gave an entry to can read it (to write a letter, fill a form).
 > **Values never returned to the model.** The agent gets « filled » or « saved as <name> », never the value. In the
 > browser, password fields are emptied from what the agent's scripts can see, masked in screenshots and the
 > accessibility tree, and an answer still holding one is not passed on (`browser_mcp.rs`, browser README « Limits »).
-> Every MCP tool result is scrubbed of the agent's vault passwords before it reaches the model (Hermes patch 0013),
+> Every MCP tool result is scrubbed of the agent's vault passwords before it reaches the model (`agent_runtime` in 1.3, patch 0013 on Hermes),
 > and every connector secret is blanked from a connector's output, raw and in its usual encodings (`secrets.rs`).
 
 These are nets under the rules, not a wall against a determined script: a value transformed in the page (reversed,
 split, re-encoded beyond the forms covered) can still get out. What a site itself derives and shows (a strength
 meter's word) is outside it. The site still receives the password, as with any password manager.
 
-**Verification codes.** When a login carries an authenticator setup key, Hermes' `enter_code` computes the 6-digit
+**Verification codes.** When a login carries an authenticator setup key, the engine’s `enter_code` computes the 6-digit
 code and fills it, without the model seeing the key; this keeps both factors of that account in the same vault, which
 the person chooses by adding the key. Otherwise the person types the code in the agent's browser (take-over). A code
 asked for a connector is kept in memory for that run only.
@@ -469,7 +475,7 @@ split the same way; built, and off by default too). Its properties and limits ar
 > a warning; « Suspendre tous les paiements » turns it off at once and gives back any browser held for a payment.
 
 They need an install where agents can't read the bridge's files (`[hermes] isolated`: their tools in a sandbox, or
-Hermes in a container). On a place of the offer they exist only where Kerfy Studio switched them on (`[payments]
+a legacy Hermes gateway in a container). On a place of the offer they exist only where Kerfy Studio switched them on (`[payments]
 offer_cards`, off by default, labelled « expérimental » during the beta), and Kerfy Studio can cut them remotely.
 
 ```mermaid
@@ -491,7 +497,7 @@ flowchart TD
    Chrome (never the agent's word) on one of the card's allowed sites, the card's fields present on the page (or in a
    known payment provider's frame), and the card's cap when it has one.
 3. **The person approves every payment**, with the agent, the amount, the site and the card on the card, and types the
-   card's security code there. Two answers are needed: Hermes' (fail-closed: no answer, an error or a timeout is a
+   card's security code there. Two answers are needed: the engine’s (fail-closed: no answer, an error or a timeout is a
    no; an elicitation has no « always ») and the app's, carrying the code. The security code is never stored (held in
    memory for that fill, then wiped). Payments never fold with other cards.
 4. On « Oui », the browser is held for the payment: the agent's browser tools wait and only the bridge's own DevTools
@@ -536,18 +542,13 @@ sees the site and can watch the live browser; the per-payment cap and the virtua
   it resolves to; known-bad sites and names carrying data are refused (see
   [prompt injection](#%EF%B8%8F-prompt-injection)). If the proxy
   can't be set up, the sandbox gets no network at all, never the open internet.
-- **No keys in the sandbox.** The agent's Hermes key, the bridge key, mailbox passwords and the vault stay outside.
+- **No keys in the sandbox.** Agent and bridge keys, mailbox passwords and the vault stay outside.
   Mailboxes are reached through the bridge's tools, not from the sandbox (`mailbox.rs`).
-- **Inside an isolated sandbox, the sandbox is the wall, not a prompt.** Hermes treats a sandbox with no folder of the
-  machine as contained and asks nothing before commands, and the bridge lets the agent run its own code (scripts,
-  `python -c`) without asking. The person's own `approvals.deny` rules still apply. What the code reads can be sent to
-  a site (see [prompt injection](#%EF%B8%8F-prompt-injection)); everything that leaves the space by another way (mail,
-  payments, messages to other agents, a connector, deleting a shared file) still asks.
-- On macOS, with docker, or with `isolate = "off"`, there is no such network and folder isolation and no egress proxy
-  (no check of what programs send): Hermes asks before risky commands as upstream, one card each, wherever folders of
-  the machine are mounted, and the bridge never answers those cards for the person (`approval_level.rs`
-  `auto_hermes`). Wherever agents could read the bridge's files, the
-  bridge keeps no credentials at all (no vault, no cards).
+- **Commands and code.** The Rust engine can run commands in an isolated sandbox without a prompt for
+  each command. Podman network controls do not apply to every configuration. Local Mac profiles use the
+  system sandbox. In side-by-side mode BipAgents disables commands and code without a sandbox. Agents can
+  still work with files in their workspace. Unisolated profiles prevent use of the vault and live browser.
+  Older Hermes gateways use their own risky-command prompts outside isolation (`approval_level.rs`, `auto_hermes`).
 
 **Connectors** (programs an agent writes to reach a service) run in a short-lived container per call: all capabilities
 dropped, read-only root, no route out but their approved sites through a strict proxy, their secrets as environment
@@ -558,9 +559,7 @@ only, each behind a secret of its own, and refuse requests from a web page (`Ori
 and autofill are off. On a podman install it goes out through the same proxy.
 
 > [!NOTE]
-> **The person's own agents vs agents others talk to.** To save memory, the person's own agents can share one Hermes
-> gateway (the « hub »). There, an agent with a terminal could read another of the person's agents' vault: this is
-> accepted between one person's agents and said plainly. **An agent that other people talk to** (the family's agent,
+> **Personal and shared agents.** On older installations, agents sharing one Hermes gateway with terminal access could read other agents’ secrets in the same account. **An agent that other people talk to** (the family's agent,
 > a project agent, an agent shared with a relative or linked to another household) never shares a space with the
 > person's secrets: while the hub hosts one, an agent moves into its own space at its first secret (`own_space.rs`,
 > `vault.rs` `others_facing`). Such an agent reads a « Coordonnées » entry only after the person confirmed that others
@@ -578,11 +577,11 @@ share files, keys or agents. The voices' TTS server is shared (it receives text 
 
 | | At home | On the offer |
 |---|---|---|
-| Where the bridge and Hermes listen | `127.0.0.1`, reached through `tailscale serve` from the person's own devices, with a real certificate; nothing published on the internet | each place's door, HTTPS on port 443 (an SNI router in front of the places' doors) |
+| Where the bridge listens | `127.0.0.1`, reached through `tailscale serve` from the person's own devices, with a real certificate; nothing published on the internet | each place's door, HTTPS on port 443 (an SNI router in front of the places' doors) |
 | Certificate | Tailscale's; the optional local-network door has a self-signed one whose SHA-256 the apps pin at pairing (`lan.rs`) | a Let's Encrypt certificate for the place's hostname under bipagents.com, its private key made on the place and never leaving it (the guichet only answers the DNS challenge, `place_cert.rs`); any other connection gets the self-signed one the apps pin |
 
-- **Keys.** Each Hermes gateway has its own key, the bridge another, each device its own (`auth.rs`, constant-time
-  comparisons); the bridge adds the agent's key itself.
+- **Keys.** The bridge and each device have their own keys (`auth.rs`, constant-time comparisons). On older installations the bridge also supplies the Hermes gateway key.
+
 - **Between two households' bridges**, a link to a door accepts exactly the other side's pinned certificate
   (`door_tls.rs`); links through Kerfy Studio's relay are sealed between the two bridges, the relay sees who calls whom
   and when, not what (`family_rendezvous.rs`, `family_seal.rs`).

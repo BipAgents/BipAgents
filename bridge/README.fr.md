@@ -2,22 +2,18 @@
 
 # Bridge BipAgents (`bipbridge`)
 
-Un seul programme, écrit en Rust (`bridge-rs/`), qui tourne sur le **serveur** à côté des gateways Hermes et sert
-les apps BipAgents sur le tailnet (fichiers : `docs/file-uploads.md`). Il a remplacé le bridge Python
-(`bridge/bipbridge`) le 2026-10-21, avec les mêmes routes, fichiers et réglages ; celui-ci reste dans l'historique du
-dépôt. Ce dossier contient ce qui va avec : l'exemple de config (`bridge.example.toml`), les fichiers de service pour
-une installation à la main (`systemd/`, `launchd/`) et la suite boîte noire qui fixe son contrat HTTP
-(`tests_blackbox/`).
+En 1.3, `bipbridge` fait tourner le [moteur Rust](../bridge-rs/src/agent_runtime/) et relie les agents aux apps.
+Un seul programme gère les appels au modèle, les outils, la mémoire, les demandes d’accord et le flux d’événements.
+Les apps gardent les mêmes chemins d’API. Aucune passerelle Hermes à installer. À côté de ton Hermes, les deux moteurs
+partagent les profils choisis, leur mémoire et leurs discussions. Chacun garde ses outils et ses routines.
 
-Aujourd'hui le bridge fait tout ce dont les apps ont besoin au-delà de l'API d'Hermes : les voix des Bips et les appels
-Live, les fichiers, les notifications (directement ou par le [relais](../relay/README.fr.md)), les accords et les
-questions, la Boîte et les tâches planifiées, le Carnet (`src/notebook/`) avec ses fiches, voyages et archives, les
-connecteurs (mail, agenda et CalDAV, notes, rappels, contacts, santé, météo, cartes), le navigateur visible et le coffre
-de chaque agent (identifiants et cartes), les bacs à sable isolés des agents, les dossiers partagés et les sites
-autorisés, les tâches de fond, les pages et les podcasts, les liens familiaux entre installations, les groupes, la mise
-en place et les sauvegardes de l'offre, et le chiffrement de l'espace sur le disque.
-Chaque module de `bridge-rs/src/` commence par un commentaire sur ce qu'il fait et ses routes ; les sections ci-dessous
-documentent le cœur d'origine (voix, fichiers, push, accords), que les apps utilisent toujours tel quel.
+Consulte [l’installateur](../installer/README.fr.md) pour les réglages actuels (`~/.config/bipagents/bridge.toml`).
+Ce dossier contient les services, un exemple de configuration et les tests en boîte noire.
+
+## Référence pour les anciennes installations
+
+La suite décrit le fonctionnement avec Hermes en 1.2. La passerelle, les ports d’API, les clés et l’installation
+manuelle concernent uniquement cette version du moteur.
 
 | Fonction | Route | Ce que fait le bridge |
 |---|---|---|
