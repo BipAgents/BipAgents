@@ -2464,11 +2464,15 @@ pub fn failed_as(
             .filter(|other| other.agent == agent && other.by.is_none())
             .find_map(|other| other.frame.fix.as_ref().filter(|fix| fix.variant == AI))
             .cloned();
-        let frame = &mut book.routines[index].frame;
         if let Some(fix) = shared {
-            frame.fix = Some(fix);
-            return Some((After::JoinedAi, replaced));
+            // The first audible owner can promote a previously silent card. Keep its journal id.
+            let first_audible = fix.alert_id.is_some() && !book.routines[index].muted
+                && !book.routines.iter().any(|r| !r.muted && r.frame.fix.as_ref().is_some_and(|f| f.id == fix.id));
+            let step = if first_audible { After::AiAlert(fix.id.clone()) } else { After::JoinedAi };
+            book.routines[index].frame.fix = Some(fix);
+            return Some((step, replaced));
         }
+        let frame = &mut book.routines[index].frame;
         let id = py::token_hex(6);
         frame.fix = Some(Fix {
             id: id.clone(),
@@ -2530,8 +2534,24 @@ async fn send_outage(state: &AppState, agent: &AgentConfig, id: &str, replay: bo
     event.at = DateTime::from_timestamp_millis((fix.at * 1000.) as i64).map(crate::store::iso);
     event.quiet = owner.muted && owners.all(|r| r.muted);
     let prepared = state.push.prepare_notice(&event, &pointer);
-    crate::notifications::insert(&state.store, &prepared.row(&event, &pointer)).await?;
-    state.push.send_pending(&event, &pointer, event.quiet, replay).await?;
+    let inserted = crate::notifications::insert(&state.store, &prepared.row(&event, &pointer)).await?;
+    if event.quiet {
+        if inserted {
+            state.push.announce(&event, &pointer);
+        }
+        return Ok(());
+    }
+    if !inserted {
+        let promoted = state.store.run_count(
+            "UPDATE notifications SET push='pending' WHERE id=? AND push='skipped:muted' AND push_attempts=0",
+            vec![pointer.n.clone().into()],
+        ).await?;
+        // A concurrent first owner may already be sending. Only its sender can clear the reservation.
+        if promoted == 0 && !replay {
+            return Ok(());
+        }
+    }
+    state.push.send_pending(&event, &pointer, false, replay).await?;
     change(&config, |book| {
         for r in &mut book.routines {
             if let Some(f) = &mut r.frame.fix {

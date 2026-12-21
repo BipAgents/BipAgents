@@ -146,7 +146,7 @@ impl OutboxService {
         event.quiet = !notify;
         let pointer = self.push.resolve_pointer(&mut event).await;
         event.at = Some(crate::store::outbox_stamp());
-        let prepared = self.push.prepare_notice(&event, &pointer);
+        let prepared = self.push.prepare_for_storage(&event, &pointer, false);
         let row = prepared.row(&event, &pointer);
         let extra =
             NewOutbox { title: message.title, ntfy_id: message.id, session_id: message.session_id, attachments };
@@ -240,8 +240,9 @@ impl OutboxService {
     pub async fn close(&self) {
         self.closing.send_replace(true);
         let mut tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|e| e.into_inner()));
-        // One budget for all pushes. Unfinished journal rows survive cancellation.
-        if tokio::time::timeout(Duration::from_secs(2), futures::future::join_all(&mut tasks)).await.is_err() {
+        // Share the one-second service deadline. Leave 250 ms for the other shutdown work.
+        let budget = crate::main_cli::STOP_SERVICES.saturating_sub(Duration::from_millis(250));
+        if tokio::time::timeout(budget, futures::future::join_all(&mut tasks)).await.is_err() {
             for task in tasks {
                 task.abort();
             }

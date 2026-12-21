@@ -2222,7 +2222,9 @@ pub fn create_app(config: Config, options: AppOptions) -> anyhow::Result<App> {
     crate::jobs::forget_shown_tasks(&config); // 1.2: no proposal, no budget pause left (sub-tasks hidden)
     crate::approval_level::forget_task_lines(&config); // 1.2: nor the auto lines of tasks started at once
     if options.start_background {
-        state.outbox.resume()?;
+        if let Err(error) = state.outbox.resume() {
+            tracing::warn!(%error, "outbox replay skipped");
+        }
         crate::routines::resume_outages(&state);
         // 09/12 (one conversation per agent): the tasks' conversations adopted visible before are hidden, once
         let threads = crate::threads::threads_of(&state);

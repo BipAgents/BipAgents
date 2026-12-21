@@ -136,7 +136,8 @@ CREATE TABLE IF NOT EXISTS notifications (
     read_at TEXT,
     hidden INTEGER NOT NULL DEFAULT 0,
     push TEXT,
-    dedupe_key TEXT UNIQUE
+    dedupe_key TEXT UNIQUE,
+    push_attempts INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS notifications_agent ON notifications (agent, created_at);
 CREATE INDEX IF NOT EXISTS notifications_thread ON notifications (thread_id, read_at);
@@ -372,8 +373,8 @@ impl Store {
             .with_context(|| format!("cannot open {path}"))?;
         durable_writer(&conn)?;
         conn.execute_batch(SCHEMA)?;
-        crate::threads::lab::init(&conn)?;
         Self::migrate(&conn)?;
+        crate::threads::lab::init(&conn)?;
         if path != ":memory:" {
             let _ = py::chmod(path, 0o600);
         }
@@ -404,8 +405,9 @@ impl Store {
         if !has("outbox", "alert_urgent")? {
             conn.execute_batch("ALTER TABLE outbox ADD COLUMN alert_urgent INTEGER")?;
         }
-        conn.execute_batch("CREATE INDEX IF NOT EXISTS pending_boite ON notifications(ref_id)
-                            WHERE type='boite' AND push='pending'")?;
+        if !has("notifications", "push_attempts")? {
+            conn.execute_batch("ALTER TABLE notifications ADD COLUMN push_attempts INTEGER NOT NULL DEFAULT 0")?;
+        }
         // A pre-upgrade watch may have been silent. Only explicitly opted-in
         // foreground answers may be delivered after a restart.
         if !has("watched_runs", "reply_run")? {
@@ -771,6 +773,11 @@ impl Store {
 
     /// Snapshot before starting any producers, so a live delivery never races its own replay.
     pub(crate) fn pending_messages(&self) -> anyhow::Result<Vec<Row>> {
+        // Building the index reads old pages. A damaged journal must only disable replay.
+        self.count_sync(
+            "CREATE INDEX IF NOT EXISTS pending_boite ON notifications(ref_id) WHERE type='boite' AND push='pending'",
+            &[],
+        )?;
         self.exec_sync(
             "SELECT o.*, n.id AS notification, n.thread_id FROM notifications n
              JOIN outbox o ON o.id=n.ref_id AND o.agent=n.agent

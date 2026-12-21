@@ -177,6 +177,24 @@ async fn an_iphone_gets_its_notification_without_the_message_and_its_token_stays
 }
 
 #[tokio::test]
+async fn only_apple_collapses_outbox_messages() {
+    let h = harness(100).await;
+    let mut payload = preview("vie");
+    payload["t"] = json!("boite");
+    let apple = h.register("apns", &"ab".repeat(32)).await;
+    let android = h.register("fcm", "fcm-token_ABCDEFGHIJKLMNOPQRSTUVWXYZ:0123").await;
+    for token in [apple, android] {
+        let (_, body) = h.post("/v1/relay/push", json!({
+            "token": token, "payload": payload, "apns_collapse_id": "boite:out-1"
+        })).await;
+        assert_eq!(body["status"], 200);
+    }
+    let seen = h.seen.lock().unwrap();
+    assert_eq!(seen.apple[0].1["apns-collapse-id"], "boite:out-1");
+    assert!(seen.google[0].1["message"]["android"].get("collapse_key").is_none());
+}
+
+#[tokio::test]
 async fn dead_and_foreign_tokens_are_told_apart() {
     let h = harness(100).await;
     let dead = h.register("apns", &format!("deadbeef{}", "0".repeat(56))).await;

@@ -235,7 +235,7 @@ pub enum After {
     Tell,
     /// Paused after repeated failures.
     Pause,
-    /// First routine paused by this agent's AI outage. Pushed once.
+    /// Create the shared outage card or alert its first audible owner.
     AiAlert(String),
     /// Another routine on the same pending card.
     JoinedAi,

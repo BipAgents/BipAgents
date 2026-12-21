@@ -500,6 +500,12 @@ impl PushService {
     }
 
     pub(crate) fn prepare_notice(&self, event: &Event, pointer: &Pointer) -> PreparedNotice {
+        self.prepare_for_storage(event, pointer, true)
+    }
+
+    pub(crate) fn prepare_for_storage(
+        &self, event: &Event, pointer: &Pointer, check_screen: bool,
+    ) -> PreparedNotice {
         let config = self.config.get();
         let threads = crate::threads::upgrade(&self.threads);
         let (thread, message) = event.target(pointer);
@@ -511,8 +517,8 @@ impl PushService {
         let context = self.context(&event.agent);
         let title = event.shown_title(&context);
         let quiet = event.kind.follows_switch(event.from) && !crate::agent_notify::notifies(&config, &event.agent);
-        // the conversation is on an app's screen (its event stream open): seen there, read, not pushed
-        let on_screen = matches!((&threads, &thread), (Some(t), Some(c)) if t.is_on_screen(c));
+        // The outbox stores before preparing audio. Only delivery can tell whether the app is still there.
+        let on_screen = check_screen && matches!((&threads, &thread), (Some(t), Some(c)) if t.is_on_screen(c));
         // an outcome known before any push is the row's from its first write: read there, nothing to push. Written
         // « pending » then settled, the row showed unread and « pending » to a Boîte read in between (a hand-back
         // landing while its conversation was open, 15/11)
@@ -534,11 +540,12 @@ impl PushService {
         &self, event: &Event, pointer: &Pointer, muted: bool, replay: bool,
     ) -> anyhow::Result<()> {
         let rows = self.store.run(
-            "SELECT push, read_at, hidden, state, created_at FROM notifications WHERE id=?",
+            "SELECT push, push_attempts, read_at, hidden, state, created_at FROM notifications WHERE id=?",
             vec![pointer.n.clone().into()],
         ).await?;
         let Some(row) = rows.first() else { anyhow::bail!("missing notification") };
         if row["push"] == "pending" {
+            let attempts = row["push_attempts"].as_i64().unwrap_or(2);
             let age = row["created_at"].as_str().and_then(|at| crate::store::parse_since(at).ok())
                 .map(|at| crate::store::utcnow() - at);
             let outcome = if !row["read_at"].is_null() || row["hidden"] != 0 || row["state"] != "open" {
@@ -550,9 +557,20 @@ impl PushService {
             } else if replay && age.is_none_or(|a| a > chrono::Duration::minutes(15)) {
                 // A short upgrade can ring, a place restored hours later only fills the list.
                 "skipped:expired".to_owned()
+            } else if attempts >= 2 {
+                "skipped:attempts".to_owned()
             } else {
+                // Claim before I/O. Only recovery can take the second attempt after an ambiguous handoff.
+                if (!replay && attempts != 0) || self.store.run_count(
+                    "UPDATE notifications SET push_attempts=push_attempts+1
+                     WHERE id=? AND push='pending' AND push_attempts=? AND read_at IS NULL AND hidden=0 AND state='open'",
+                    vec![pointer.n.clone().into(), attempts.into()],
+                ).await? == 0 {
+                    return Ok(());
+                }
                 match self.transmit(event, pointer, !replay).await {
                     None => "skipped:no_device".to_owned(),
+                    Some(0) if attempts == 1 => "skipped:attempts".to_owned(),
                     Some(0) => anyhow::bail!("no push acknowledged"),
                     Some(sent) => format!("sent:{sent}"),
                 }

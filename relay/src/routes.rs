@@ -286,6 +286,7 @@ struct Push {
     priority: u8,
     #[serde(default)]
     collapse_id: Option<String>,
+    apns_collapse_id: Option<String>,
 }
 
 async fn push(
@@ -342,6 +343,7 @@ async fn push(
         || (live && !matches!(device.platform, Platform::Apns))
         || !matches!(body.priority, 5 | 10)
         || body.collapse_id.as_ref().is_some_and(|c| c.len() > 64)
+        || body.apns_collapse_id.as_ref().is_some_and(|c| c.len() > 64)
     {
         return refuse(StatusCode::BAD_REQUEST, "invalid push");
     }
@@ -373,12 +375,13 @@ async fn push(
             Some(apns) => {
                 // Apple refuses 10 on a silent push: the guichet's « keys » wake asks 10 for Android's high priority
                 let priority = if body.push_type == "background" { 5 } else { body.priority };
+                let collapse = body.apns_collapse_id.as_deref().or(collapse);
                 apns.send(&device.token, &device.environment, &payload, &body.push_type, priority, collapse).await
             }
             None => return refuse(StatusCode::SERVICE_UNAVAILABLE, "Apple notifications are not set up on this relay"),
         },
         Platform::Fcm => match &relay.fcm {
-            Some(fcm) => fcm.send(&device.token, &payload, body.priority, collapse).await,
+            Some(fcm) => fcm.send(&device.token, &payload, body.priority, collapse.filter(|_| payload["t"] != "boite")).await,
             None => {
                 return refuse(StatusCode::SERVICE_UNAVAILABLE, "Android notifications are not set up on this relay")
             }

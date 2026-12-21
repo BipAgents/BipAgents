@@ -64,7 +64,7 @@ def test_sending_exchanges_the_key_for_a_token_and_drops_dead_tokens(bridges, fa
     collapse = f"boite:{outbox_id}"
     assert fakes.apns.pushes()[0].header("apns-collapse-id") == collapse
     assert fakes.apns.pushes()[0].json()["n"] == n
-    assert live == {"token": LIVE, "android": {"priority": "HIGH", "collapse_key": collapse},
+    assert live == {"token": LIVE, "android": {"priority": "HIGH"},
                     "data": {"body": "notif.boite", "category": "MESSAGE", "v": "2",
                              "t": "boite", "agent": "wellness", "m": f"o_{outbox_id}", "r": outbox_id}}
     assert fakes.apns.token(fakes.apns.pushes()[0]) == APPLE              # the iPhone gets its own
