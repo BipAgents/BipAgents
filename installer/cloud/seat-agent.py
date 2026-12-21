@@ -71,6 +71,7 @@ BACKUP_CHECK = ".local/state/bipagents/backup-check.json"   # its backup timer's
 # Every place of this server locks it around its backups: one at a time (backup.py: one_at_a_time). Root's, readable
 # by all (flock needs no more).
 BACKUP_LOCK = "/var/lib/bipagents/backup.lock"
+THIN_LOCK_NAME = "backup-thin.lock"
 ASLEEP = ".local/state/bipagents/asleep"   # its bridge put its Hermes to sleep (bridge-rs/src/sleep.rs)
 USED = ".local/state/bipagents/used"       # its last person action, epoch seconds (bridge-rs/src/used.rs)
 SETUP = ".config/bipagents/setup.json"     # its bridge's pairing secret while it waits for an app (cloud_setup.py)
@@ -819,7 +820,8 @@ def _check_backup_siblings(directory):
         if item.st_uid == os.geteuid() and not item.st_mode & 0o022:
             if entry in ("views", "offer-cards", "nudge") and stat_mod.S_ISDIR(item.st_mode):
                 continue
-            if entry == "backup.lock" and stat_mod.S_ISREG(item.st_mode) and not item.st_size and item.st_nlink == 1:
+            if (entry in ("backup.lock", THIN_LOCK_NAME) and stat_mod.S_ISREG(item.st_mode)
+                    and not item.st_size and item.st_nlink == 1):
                 continue
             if not item.st_mode & 0o077 and not stat_mod.S_ISLNK(item.st_mode):
                 continue
@@ -827,7 +829,7 @@ def _check_backup_siblings(directory):
 
 
 def backup_lock(path=BACKUP_LOCK):
-    """One stable inode for all places. The directory is crossed, never listed (shared_images.views)."""
+    """Separate stable inodes for backups and cleanups. The directory is crossed, never listed (shared_images.views)."""
     import fcntl
     path = os.fspath(path)
     folder, name = os.path.split(path)
@@ -854,18 +856,19 @@ def backup_lock(path=BACKUP_LOCK):
             return   # never change another directory, including one another caller is still preparing
         if mode & 0o011 != 0o011:
             _check_backup_siblings(directory)
-        try:
-            fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=directory)
-        except FileExistsError:
-            lock = os.stat(name, dir_fd=directory, follow_symlinks=False)
-            if (not stat_mod.S_ISREG(lock.st_mode) or lock.st_uid != os.geteuid() or lock.st_nlink != 1
-                    or stat_mod.S_IMODE(lock.st_mode) not in (0o444, 0o644)):
-                raise OSError("unsafe backup lock")
-        else:
+        for name in ("backup.lock", THIN_LOCK_NAME):
             try:
-                os.fchmod(fd, 0o644)
-            finally:
-                os.close(fd)
+                fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+            except FileExistsError:
+                lock = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                if (not stat_mod.S_ISREG(lock.st_mode) or lock.st_uid != os.geteuid() or lock.st_nlink != 1
+                        or stat_mod.S_IMODE(lock.st_mode) not in (0o444, 0o644)):
+                    raise OSError("unsafe backup lock")
+            else:
+                try:
+                    os.fchmod(fd, 0o644)
+                finally:
+                    os.close(fd)
         if mode != 0o711:
             os.fchmod(directory, 0o711)
     finally:
@@ -1115,7 +1118,9 @@ def health():
                               "version": version(entry.pw_dir), "backup": last_backup(user),
                               "locked": locked(entry.pw_dir)}
         backup_state = home_json(entry.pw_dir, BACKUP_STATE)
-        if backup_state.get("sqlite_raw") is True:
+        if backup_state.get("restic_blocked") is True:
+            seats[str(number)]["backup_warning"] = "restic_blocked"
+        elif backup_state.get("sqlite_raw") is True:
             seats[str(number)]["backup_warning"] = "sqlite_locked"
         # Before the first separate cleanup, older places still keep the incident in the backup state.
         cleanup = home_json(entry.pw_dir, BACKUP_THIN) or backup_state

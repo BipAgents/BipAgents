@@ -673,7 +673,11 @@ def test_the_seat_agent_tells_until_when_the_place_is_safe_and_makes_the_server_
     lock = tmp_path / "lib" / "backup.lock"
     agent.backup_lock(str(lock))
     assert lock.stat().st_mode & 0o777 == 0o644 and lock.parent.stat().st_mode & 0o777 == 0o711
+    thin = lock.with_name("backup-thin.lock")
+    assert thin.stat().st_mode & 0o777 == 0o644 and not thin.samefile(lock)
+    before = _lock_metadata(thin)
     agent.backup_lock(str(lock))   # once
+    assert _lock_metadata(thin) == before
 
 
 @pytest.mark.parametrize("mask", [0o077, 0o027, 0o022])

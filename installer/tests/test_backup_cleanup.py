@@ -1,11 +1,14 @@
 """Backups and cleanup take turns, even when restic holds an exclusive lock."""
+import contextlib
 import fcntl
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -53,15 +56,15 @@ def test_two_preemptions_yield_the_repository_without_a_failure_or_six_hour_dela
         assert args == ["systemctl", "--user", "stop", "bipagents-backup-thin.service"]
         assert kw["timeout"] <= 30
         assert not repo.calls
-        fcntl.flock(acquired, fcntl.LOCK_UN)
+        service.close()
         return subprocess.CompletedProcess(args, 0)
 
     monkeypatch.setattr(subprocess, "run", stop)
     status = home / backup.THIN_STATE
     for attempt in (1, 2):
         due = T + attempt * 900
-        with backup.repository_access(home, cleaning=True) as acquired:
-            assert acquired is not None
+        with contextlib.ExitStack() as service:
+            assert service.enter_context(backup.repository_access(home, cleaning=True)) is not None
             backup.write_private(status, dict(backup.read_json(status), thin_started_at=due - 60))
             repo.locked = True
             repo.calls.clear()
@@ -85,15 +88,15 @@ def test_after_two_stops_the_backup_waits_without_holding_the_server_lock(tmp_pa
     monkeypatch.setattr(backup, "SERVER_LOCK", server)
     status = home / backup.THIN_STATE
     backup.write_private(status, {"thin_preemptions": 2, "thin_started_at": T})
-    with backup.repository_access(home, cleaning=True) as acquired:
-        assert acquired is not None
+    with contextlib.ExitStack() as service:
+        assert service.enter_context(backup.repository_access(home, cleaning=True)) is not None
 
         def finish(seconds):
             assert not repo.calls
             with server.open() as other:
                 fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
             backup.write_private(status, {"pruned": T, "retention": backup.RETENTION})
-            fcntl.flock(acquired, fcntl.LOCK_UN)
+            service.close()
 
         # Only the lock wait ends cleanup. subprocess may also sleep while waiting for Git in manifest().
         monkeypatch.setattr(backup, "time", SimpleNamespace(monotonic=lambda: 0, sleep=finish))
@@ -233,6 +236,8 @@ def test_hung_cleanup_times_out_while_another_place_backs_up(tmp_path, monkeypat
     server.touch()
     monkeypatch.setattr(backup, "SERVER_LOCK", server)
     monkeypatch.setattr(backup, "room_mb", lambda: None)
+    thin_server = server.with_name("backup-thin.lock")
+    thin_server.touch()
     monkeypatch.setitem(backup.THIN_TIMEOUTS, action, 2)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
@@ -260,16 +265,19 @@ elif sys.argv[1] == "backup":
             time.sleep(0.01)
         assert marker.exists()
         if sys.platform == "linux":
-            # The child keeps only the repository lock if the service manager kills Python first.
-            from pathlib import Path
+            # These two locks survive if the service manager kills Python first.
             fds = Path("/proc") / marker.read_text() / "fd"
             targets = {fd.resolve() for fd in fds.iterdir()}
             assert (home / backup.THIN_LOCK).resolve() in targets and server.resolve() not in targets
+            assert thin_server.resolve() in targets and (home / backup.SERVICE_LOCK).resolve() not in targets
         with backup.repository_access(home, cleaning=True) as acquired:
             assert acquired is None
         with server.open() as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         assert backup.check(other, now=T, wait=0)["snapshot"] == "saved"
+        deferred = backup.cleanup(other, T)
+        assert deferred["thin_failing_since"] == T and "thin_failed_at" not in deferred
+        assert "thin_started_at" not in deferred and backup.thin_due(deferred, T + 1)
         assert not future.done()
         state = future.result(timeout=10)
     assert time.monotonic() - start < 12
@@ -289,6 +297,7 @@ elif sys.argv[1] == "backup":
         assert busy is None
     assert backup.run(home, now=T + 60)["last_ok"] == T + 60
     monkeypatch.setattr(backup, "restic", LockedRepository())
+    assert backup.cleanup(other, T + 1) == {"pruned": T + 1, "retention": backup.RETENTION}
     recovered = backup.cleanup(home, T + backup.THIN_RETRY)
     assert "thin_failing_since" not in recovered and "thin_diagnostics" not in recovered
 
@@ -296,15 +305,19 @@ elif sys.argv[1] == "backup":
 def test_timeout_diagnostics_use_only_process_state_and_slice_counters(tmp_path):
     proc, root = tmp_path / "proc", tmp_path / "cgroup"
     (proc / "self").mkdir(parents=True)
-    (proc / "self/cgroup").write_text("0::/user.slice/bipagents_thin.slice/bipagents-backup-thin.service\n")
+    (proc / "self/cgroup").write_text("0::/user.slice/user-123.slice/user@123.service/bipagents_thin.slice/bipagents-backup-thin.service\n")
     child = proc / "123"
     child.mkdir()
     (child / "stat").write_text("123 (private ) name) D 1 2 3\n")
     (child / "wchan").write_text("io_schedule\n")
     (child / "environ").write_text("private password")
     (child / "cmdline").write_text("private args")
+    place = root / "user.slice/user-123.slice"
+    place.mkdir(parents=True)
+    for key in ("memory.current", "memory.high", "memory.max", "memory.swap.current", "memory.events"):
+        (place / key).write_text(f"place {key}\n")
     for name in (backup.BACKUP_SLICE, backup.THIN_SLICE):
-        folder = root / "user.slice" / name
+        folder = place / "user@123.service" / name
         folder.mkdir(parents=True)
         for key in ("memory.current", "memory.high", "memory.events", "memory.pressure", "io.pressure", "cpu.pressure"):
             (folder / key).write_text(f"{name} {key}\n")
@@ -313,6 +326,8 @@ def test_timeout_diagnostics_use_only_process_state_and_slice_counters(tmp_path)
     for name in (backup.BACKUP_SLICE, backup.THIN_SLICE):
         assert len(report[name]) == 6
         assert all(value == f"{name} {key}" for key, value in report[name].items())
+    assert len(report["user-123.slice"]) == 5
+    assert all(value == f"place {key}" for key, value in report["user-123.slice"].items())
     assert "private" not in str(report)
     assert backup.thin_diagnostics(999, proc, root)["state"] == "unavailable"
 
@@ -335,3 +350,103 @@ def test_slow_forget_leaves_only_the_remaining_service_budget_for_prune(tmp_path
     monkeypatch.setattr(backup, "restic", restic)
     assert backup.cleanup(home, T)["pruned"] == T
     assert limits["prune"] == backup.THIN_BUDGET - 590
+
+
+@pytest.mark.parametrize("operation", ["backup", "cleanup"])
+def test_killing_python_leaves_restic_in_charge_until_it_exits(tmp_path, monkeypatch, capsys, operation):
+    home, db = a_place(tmp_path)
+    other, other_db = a_place(tmp_path / "other")
+    server = tmp_path / "backup.lock"
+    server.touch()
+    server.with_name("backup-thin.lock").touch()
+    monkeypatch.setattr(backup, "SERVER_LOCK", server)
+    backup.write_private(home / backup.STATE, {"last_ok": T - 60})
+    marker = tmp_path / "child"
+    fake = tmp_path / "restic"
+    fake.write_text(f"""#!/usr/bin/env python3
+import os, signal, sys, time
+if sys.argv[1] == {"backup" if operation == "backup" else "forget"!r}:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    with open({str(marker)!r} + ".tmp", "w") as f:
+        f.write(str(os.getpid()))
+    os.replace({str(marker)!r} + ".tmp", {str(marker)!r})
+    time.sleep(60)
+""")
+    fake.chmod(0o700)
+    env = dict(os.environ, HOME=str(home), PYTHONPATH=str(Path(backup.__file__).resolve().parents[1]),
+               PATH=str(tmp_path) + os.pathsep + os.environ["PATH"])
+    task = "backup.run" if operation == "backup" else "backup.cleanup"
+    code = (f"from bipinstall import backup; from pathlib import Path; "
+            f"backup.SERVER_LOCK = Path({str(server)!r}); {task}(now={T})")
+    repo = LockedRepository()
+    monkeypatch.setattr(backup, "restic", repo)
+    monkeypatch.setattr(backup, "room_mb", lambda: None)
+    with subprocess.Popen([sys.executable, "-c", code], env=env) as parent:
+        try:
+            until = time.monotonic() + 10
+            while not marker.exists() and parent.poll() is None and time.monotonic() < until:
+                time.sleep(0.02)
+            assert marker.exists()
+            parent.kill()
+            assert parent.wait(timeout=5) == -signal.SIGKILL
+            assert not backup.cleanup(home, T + 1)
+            blocked = backup.read_json(home / backup.STATE)
+            assert blocked["restic_blocked"] and blocked["last_ok"] == T - 60 and blocked["failed_at"] > 0
+            assert f"previous {operation}" in blocked["last_error"]
+            assert blocked["last_error"] in capsys.readouterr().err
+            with pytest.raises(backup.BackupError, match="still holds the repository lock"):
+                backup.run(home)
+            assert backup.read_json(home / backup.STATE) == blocked
+            assert not repo.calls  # even unlock would be unsafe
+            assert backup.check(other, now=T, wait=0)["backup"]
+            if operation == "cleanup":
+                incident = backup.read_json(home / backup.THIN_STATE)
+                assert incident["thin_failing_since"] == T and incident["thin_error"] == blocked["last_error"]
+                assert "pruned" not in backup.cleanup(other, T)
+            else:
+                assert backup.cleanup(other, T)["pruned"] == T
+        finally:
+            if parent.poll() is None:
+                parent.kill()
+            if marker.exists():
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(int(marker.read_text()), signal.SIGKILL)
+    with (home / backup.THIN_LOCK).open() as lock:
+        assert backup._take(lock.fileno(), time.monotonic() + 5)
+    recovered = backup.run(home)
+    assert recovered["snapshot"] == "s2" and "last_error" not in recovered and "restic_blocked" not in recovered
+    assert backup.cleanup(home, T + backup.THIN_RETRY)["pruned"] == T + backup.THIN_RETRY
+
+
+def test_cleanup_waits_for_the_server_lock_during_a_seat_agent_upgrade(tmp_path, monkeypatch):
+    home, db = a_place(tmp_path)
+    server = tmp_path / "backup.lock"
+    server.touch()
+    repo = LockedRepository()
+    monkeypatch.setattr(backup, "SERVER_LOCK", server)
+    monkeypatch.setattr(backup, "room_mb", lambda: None)
+    monkeypatch.setattr(backup, "restic", repo)
+    backup.run(home, now=T)
+    repo.calls.clear()
+    assert backup.cleanup(home, T)["thin_failing_since"] == T
+    assert backup.cleanup(home, T + 60)["thin_failing_since"] == T
+    assert not repo.calls
+    server.with_name("backup-thin.lock").touch()
+    assert backup.cleanup(home, T + 120) == {"pruned": T + 120, "retention": backup.RETENTION}
+
+
+def test_backup_reports_a_stop_that_does_not_release_the_service_lock(tmp_path, monkeypatch, capsys):
+    home, db = a_place(tmp_path)
+    backup.write_private(home / backup.STATE, {"last_ok": T})
+    backup.write_private(home / backup.THIN_STATE, {"thin_started_at": T})
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess([], 0))
+    with backup.repository_access(home, cleaning=True):
+        clock = [0]
+        monkeypatch.setattr(backup, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: T + 60,
+                                                            sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
+        with pytest.raises(backup.BackupError, match="still holds the repository lock"):
+            backup.run(home)
+    blocked = backup.read_json(home / backup.STATE)
+    assert blocked["last_ok"] == T and blocked["failed_at"] == T + 60
+    assert blocked["last_error"] in capsys.readouterr().err
+    assert backup.read_json(home / backup.THIN_STATE) == {"thin_started_at": T}
