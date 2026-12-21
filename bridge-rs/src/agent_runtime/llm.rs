@@ -3,14 +3,13 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
-use std::time::Duration;
 
 use futures::StreamExt;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use super::profile::ModelEndpoint;
+use super::profile::{ModelEndpoint, ModelWait};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CallUsage {
@@ -69,15 +68,16 @@ impl std::fmt::Debug for StreamInterruptHandle {
 
 mod retry;
 use retry::Reply;
+pub(super) use retry::credit_refused;
 pub(crate) use retry::{model_unavailable, routine_model_unavailable};
 
 async fn next_chunk_or_interrupt<S>(
     stream: &mut S,
     interrupt: Option<&StreamInterruptHandle>,
     allow_steer_cut: bool,
-) -> Result<Option<Result<bytes::Bytes, reqwest::Error>>, StreamInterrupt>
+) -> Result<Option<Result<bytes::Bytes, retry::Failure>>, StreamInterrupt>
 where
-    S: futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin,
+    S: futures::Stream<Item = Result<bytes::Bytes, retry::Failure>> + Unpin,
 {
     let Some(h) = interrupt else {
         return Ok(stream.next().await);
@@ -115,21 +115,23 @@ struct ModelStream {
 impl ModelStream {
     async fn read(
         &mut self,
-        stream: &mut futures::stream::BoxStream<'static, Result<bytes::Bytes, reqwest::Error>>,
+        stream: &mut futures::stream::BoxStream<'static, Result<bytes::Bytes, retry::Failure>>,
         opts: &CallOptions,
         keep_text: bool,
         error: &str,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, retry::Failure> {
         if self.eof {
             return Ok(false);
         }
         match next_chunk_or_interrupt(stream, opts.stream_interrupt.as_ref(), keep_text).await {
             Ok(Some(Ok(bytes))) => self.lines.push(&bytes),
-            // A broken connection (reset, the 180 s request timeout…) is a failed turn, even after some text:
+            // A broken connection (reset or idle timeout) is a failed turn, even after some text:
             // a cut reply must not be saved as complete nor a routine's report delivered half-written (review
             // 19/12 flux-utf8-131 B1). Once the provider said the reply ended (`[DONE]`, a finish reason), a
             // missing HTTP trailer changes nothing.
-            Ok(Some(Err(e))) if !(keep_text && (self.done || self.finished)) => return Err(format!("{error}: {e}")),
+            Ok(Some(Err(e))) if !(keep_text && (self.done || self.finished)) => {
+                return Err(e.with_context(error));
+            }
             // Some servers close without the final newline. Keep complete text events, never replay a response
             // already being shown.
             Ok(None | Some(Err(_))) => {
@@ -641,7 +643,7 @@ pub async fn chat_once<F>(
 where
     F: FnMut(&str),
 {
-    chat(&mut retry::Call::new(http), endpoint, messages, tools, opts, allowed_recovery_tools, on_delta).await
+    chat(&mut retry::Call::new(http, endpoint.wait), endpoint, messages, tools, opts, allowed_recovery_tools, on_delta).await
 }
 
 async fn chat<F>(
@@ -775,7 +777,6 @@ where
     let mut req = call.http
         .post(&url)
         .header("Content-Type", "application/json")
-        .timeout(Duration::from_secs(180))
         .json(&Value::Object(body));
     if !endpoint.api_key.is_empty() {
         req = req.header("Authorization", format!("Bearer {}", endpoint.api_key));
@@ -1001,7 +1002,6 @@ where
         .post(&url)
         .header("Content-Type", "application/json")
         .header("anthropic-version", "2023-06-01")
-        .timeout(Duration::from_secs(180))
         .json(&payload);
 
     // Support both standard API key (`x-api-key`) and Claude OAuth token (`sk-ant-oat…` -> Bearer + oauth beta).
@@ -1251,7 +1251,7 @@ where
 
     let http = call.http;
     let request = |body: &Value| {
-        let mut req = http.post(&url).timeout(Duration::from_secs(180)).json(body);
+        let mut req = http.post(&url).json(body);
         if !endpoint.api_key.is_empty() {
             req = req.bearer_auth(&endpoint.api_key);
         }
@@ -1583,7 +1583,7 @@ where
         resp.interrupted_by_cancel || resp.interrupted_by_steer || resp.content_filtered
             || !resp.content.trim().is_empty() || !resp.tool_calls.is_empty()
     };
-    let mut call = retry::Call::new(http);
+    let mut call = retry::Call::new(http, endpoint.wait);
     let mut resp = chat(&mut call, endpoint, messages, direct_tools, &opts, allowed_recovery_tools, &mut on_delta).await?;
     if finished(&resp) || call.exhausted() {
         return Ok(resp);

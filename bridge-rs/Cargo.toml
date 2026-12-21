@@ -125,6 +125,7 @@ fuser = { version = "0.16", features = ["abi-7-31"] }
 tempfile = "3"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 # Synthetic site-memory group trials. No contribution transport in the shipping bridge.
 x25519-dalek = { version = "2", features = ["reusable_secrets"] }
 chacha20 = { version = "0.9", features = ["zeroize"] }
