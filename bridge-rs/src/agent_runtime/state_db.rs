@@ -330,6 +330,9 @@ BEGIN
     );
 END;
 
+-- Hermes' own index, same name (absent from the stores 1.3 made). Without it the timeline's check for a later copy of
+-- a tool result (threads/source.rs) reads the whole session for each result: 30 s for a 30 MB conversation.
+CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, timestamp);
 CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id, id);
 CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at DESC);
 "#;
@@ -409,6 +412,20 @@ pub(crate) enum RoutineResult {
     Reply(String),
     Silent,
     Files,
+}
+
+/// At the bridge's start: the stores already there get the schema's later additions now, not at each agent's next turn
+/// (its conversation is read before that). Never creates a store; a personal Hermes is left alone.
+pub(crate) fn update_stores(config: &crate::config::Config) {
+    for agent in config.agents.values().filter(|a| crate::agent_runtime::is_enabled(Some(config), &a.name)) {
+        let (dir, _) = crate::agent_runtime::profile::resolve_profile_dir(config, agent);
+        if config.hermes.coexist_hermes || crate::profile_files::hands_off(&dir) || !dir.join("state.db").is_file() {
+            continue;
+        }
+        if let Err(error) = StateDb::open_for_agent(&dir, config, agent) {
+            tracing::warn!(agent = %agent.name, %error, "conversation store not updated at start");
+        }
+    }
 }
 
 impl StateDb {
@@ -1769,6 +1786,26 @@ mod durability_tests {
         live.busy_handler(Some(move |retry| retry == 0 && writer.execute_batch("COMMIT").is_ok()))?;
         // Use the shared handle path to keep this connection's busy handler.
         db.live_notes = Some(Arc::new(Mutex::new(live)));
+        Ok(())
+    }
+
+    /// A store 1.3 made has no index on the rows' times: opening it adds it, and a second opening changes nothing.
+    #[test]
+    fn a_store_without_hermes_time_index_gets_it() -> rusqlite::Result<()> {
+        let home = tempfile::tempdir().unwrap();
+        let schema = |db: &StateDb| -> rusqlite::Result<(bool, i64)> {
+            let conn = db.conn()?;
+            let there = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_messages_session')", [], |r| r.get(0),
+            )?;
+            Ok((there, conn.query_row("PRAGMA schema_version", [], |r| r.get(0))?))
+        };
+        let db = StateDb::open(home.path())?;
+        db.conn()?.execute_batch("DROP INDEX idx_messages_session")?;
+        assert!(!schema(&db)?.0);
+        let opened = schema(&StateDb::open(home.path())?)?;
+        assert!(opened.0);
+        assert_eq!(schema(&StateDb::open(home.path())?)?, opened);
         Ok(())
     }
 
