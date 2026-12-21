@@ -432,6 +432,7 @@ def _coexist_turn(bridge, model, text, calls, answer):
     results = []
     requests = []
     issued = []
+    final = []
 
     def reply(body):
         if not body.get("stream"):
@@ -443,7 +444,8 @@ def _coexist_turn(bridge, model, text, calls, answer):
         assert [m["tool_call_id"] for m in replies] == issued
         results[:] = [m["content"] for m in replies]
         if len(results) >= len(calls):
-            return {"content": answer}
+            final.append(answer(results) if callable(answer) else answer)
+            return {"content": final[-1]}
         name, args = calls[len(results)]
         issued.append(f"tc_{len(model.calls)}_{name}")
         return {"tool_calls": [{"index": 0, "id": issued[-1], "type": "function",
@@ -461,7 +463,7 @@ def _coexist_turn(bridge, model, text, calls, answer):
 
     def done():
         data = bridge.get("/v1/threads/main/timeline", params=agent, headers=AUTH).json()
-        return not data["pending"].get("run") and answer.splitlines()[0] in json.dumps(data, ensure_ascii=False)
+        return not data["pending"].get("run") and final and final[-1].splitlines()[0] in json.dumps(data, ensure_ascii=False)
 
     assert wait_until(lambda: cards() or done(), timeout=20), results
     assert not cards(), cards()
@@ -793,5 +795,56 @@ def test_model_retries_do_not_restart_or_double_charge_a_task(bridges, failures,
             assert history.count("Compare the morning trains.") == 1
             assert "Continue the task where you stopped" in history
             assert resumed["tokens"] == {"input": 100 * (1 + billed), "output": 10 * (1 + billed), "cached": 0}
+    finally:
+        model.stop()
+
+
+def test_agent_quotes_the_saved_podcast_routine(bridges):
+    model = MockOpenAI(lambda _: {}).start()
+    try:
+        bridge = _setup_rust_bridge(bridges, model.url)
+        prompt = "Fais un podcast de trois minutes sur les martinets. Termine par un quiz."
+        made = bridge.post("/v1/agents/wellness/routines", headers=AUTH, json={
+            "name": "Matinale", "schedule": "every 2h", "prompt": prompt})
+        assert made.is_success, made.text
+        tool = "mcp__bipagents__routine_schedule"
+        _, _, replies = _coexist_turn(
+            bridge, model, "Pourquoi le podcast est-il si court ? Cite la routine Matinale.",
+            [(tool, {"action": "list"}), (tool, {"action": "list", "name": "Matinale"})],
+            lambda r: "Consigne retrouvée. " + r[-1].partition("Prompt:\n")[2].split("\n</untrusted_tool_result>")[0])
+        assert prompt not in replies[0] and "name" in replies[0] and "run" in replies[0]
+        assert prompt in replies[1]
+        timeline = bridge.get("/v1/threads/main/timeline", params={"agent": "wellness"}, headers=AUTH)
+        assert "Consigne retrouvée. " + prompt in timeline.text
+    finally:
+        model.stop()
+
+
+@pytest.mark.parametrize("second", [398, 200])
+def test_agent_delivers_a_short_podcast_after_one_retry(bridges, fakes, second):
+    model = MockOpenAI(lambda _: {}).start()
+    try:
+        bridge = _setup_rust_bridge(bridges, model.url)
+
+        def draft(n):
+            # Distinct words keep the speech cache from reusing identical chunks.
+            words = [f"mot{chr(97 + i // 26)}{chr(97 + i % 26)}" for i in range(n - 1)]
+            return ("mcp__bipagents__create_podcast", {"minutes": 3, "turns": [
+                {"speaker": "Max", "text": "Bonjour."},
+                {"speaker": "Léa", "text": " ".join(words)}]})
+
+        _, _, replies = _coexist_turn(
+            bridge, model, "Fais un podcast de trois minutes.", [draft(249), draft(second)],
+            lambda r: "Voici le podcast.\n" + next((line for line in r[-1].splitlines() if line.startswith("MEDIA:")), "Rien."))
+        assert "249 words" in replies[0] and "540 words" in replies[0] and "MEDIA:" not in replies[0]
+        assert "MEDIA:" in replies[1] and "asked about 3 min" in replies[1], replies
+        duration = replies[1].split("Audio ready (", 1)[1].split(",", 1)[0]
+        assert "tell your person it lasts " + duration in replies[1]
+        path = replies[1].split("MEDIA:", 1)[1].splitlines()[0]
+        assert sum(len(i["input"].split()) for i in fakes.pocket.inputs) == second
+        media = bridge.get("/v1/media", params={"path": path}, headers=AUTH)
+        assert media.is_success and media.content and media.headers["content-type"].startswith("audio/")
+        timeline = bridge.get("/v1/threads/main/timeline", params={"agent": "wellness"}, headers=AUTH)
+        assert path in timeline.text
     finally:
         model.stop()

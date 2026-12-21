@@ -3413,10 +3413,10 @@ mod transfer_tests;
 pub fn tool() -> Value {
     json!({
         "name": TOOL_NAME,
-        "description": "Your routines on a clock: things you do by yourself at set times (each morning, every \
-    weekday at 9, every 2 hours, once tomorrow at 18:00). `create` (name, schedule, prompt: what to do each time, in your \
-    person's words), `list`, `update` (name: the routine's; schedule and/or prompt), `pause`, `resume`, `run` (now, \
-    once), `delete`. A schedule: a cron expression (`30 7 * * 1-5`), `every 2h`, `every day at 7:30`, `weekdays at 9am`, \
+        "description": "Your timed routines. `list` shows yours, `list` with name reads the full prompt. To redo a \
+    routine's work (e.g. a podcast), `run` it by name now or read its prompt first. `create` (name, schedule, prompt: \
+    what to do in your person's words), `update` (name, schedule and/or prompt), `pause`, `resume`, `delete`. \
+    A schedule: a cron expression (`30 7 * * 1-5`), `every 2h`, `every day at 7:30`, `weekdays at 9am`, \
     `every monday 18h`, or a date and time (`2026-11-04T18:00`). Asked in a conversation with your person, `create` \
     makes it on at once (and `update` changes it at once): tell them in a few plain words what it does and when. Made \
     anywhere else (a task, a routine's run, a trigger) or after reading a web page, it waits for their yes on a card in \
@@ -3618,6 +3618,21 @@ pub(crate) fn call_for_household(
         let v = view(r, zone);
         format!("« {} » ({}), next run {}", r.name, v["schedule_display"].as_str().unwrap_or(""), v["next_run_at"])
     };
+    let how = |r: &Routine| {
+        if waits_for_ok(r) {
+            ", waits for your person's OK on its card"
+        } else if r.change.is_some() && !r.enabled {
+            ", paused, your proposed change waits for your person's OK"
+        } else if r.change.is_some() {
+            ", your proposed change waits for your person's OK (it runs as before until then)"
+        } else if !r.enabled {
+            ", paused"
+        } else if r.muted {
+            ", silent (reports only on its page)"
+        } else {
+            ""
+        }
+    };
     let action = arg(arguments, "action");
     let (mut touched, mut card, mut notice) = (None, None, None);
     let (text, error, run) = match (action.as_str(), named) {
@@ -3693,27 +3708,29 @@ it does and when (they can pause or delete it on its page).", r.name), false, No
                 Err(e) => (e, true, None),
             }
         }
-        ("list", _) => {
-            let lines: Vec<String> = mine
-                .iter()
-                .map(|r| {
-                    let how = if waits_for_ok(r) {
-                        ", waits for your person's OK on its card"
-                    } else if r.change.is_some() && !r.enabled {
-                        ", paused, your proposed change waits for your person's OK"
-                    } else if r.change.is_some() {
-                        ", your proposed change waits for your person's OK (it runs as before until then)"
-                    } else if !r.enabled {
-                        ", paused"
-                    } else if r.muted {
-                        ", silent (reports only on its page)"
-                    } else {
-                        ""
-                    };
-                    format!("- {}{how}", said(r))
-                })
-                .collect();
-            (if lines.is_empty() { "No routine.".into() } else { lines.join("\n") }, false, None)
+        ("list", Some(r)) => {
+            let v = view(&r, zone);
+            let end = crate::task_frame::end_words("en", crate::task_frame::Task::Routine, &end_of(&r), zone);
+            let skills = if r.skills.is_empty() { "none".into() } else { r.skills.join(", ") };
+            let last = match (v["last_run_at"].as_str(), r.last_status.is_empty()) {
+                (None, true) => "none".into(),
+                (Some(at), true) => at.to_string(),
+                (at, false) => format!("{} {}", at.unwrap_or_default(), flat(&r.last_status, 240)),
+            };
+            let text = format!(
+                "{}{}; state: {}; approx: {}; muted: {}; ends: {end}; skills: {skills}\nLast run: {last}\nPrompt:\n{}",
+                said(&r), how(&r), v["state"], r.approx, r.muted, r.prompt
+            );
+            (text, false, None)
+        }
+        ("list", None) if name.is_empty() => {
+            let mut lines: Vec<_> = mine.iter().map(|r| format!("- {}{}", said(r), how(r))).collect();
+            if lines.is_empty() {
+                lines.push("No routine.".into());
+            } else {
+                lines.push("Use `list` with name to read the full prompt, or `run` with name to do it again now.".into());
+            }
+            (lines.join("\n"), false, None)
         }
         (_, None) => (format!("No routine named « {name} » (list shows yours)."), true, None),
         ("delete", Some(r)) => {
@@ -4480,6 +4497,34 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
 
     fn args(v: Value) -> Dict {
         v.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn named_list_reads_only_the_agents_saved_routine() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(&dir);
+        let (_, made) = made_by_agent(&config, "Morning");
+        let prompt = "Make a podcast.\nFinish with a quiz.";
+        let before = update(&config, &made.id, |r| {
+            r.prompt = prompt.into();
+            r.skills = vec!["news".into()];
+            r.repeat = Some(3);
+            r.last_status = "sent".into();
+            r.last_run = Some(10.);
+            Ok(())
+        }).unwrap().unwrap();
+        let read = |agent, name: &str| call(&config, agent, &args(json!({"action":"list","name":name})), None);
+        let summary = text_of(&read("vie", ""));
+        assert!(summary.contains("name") && summary.contains("run") && !summary.contains(prompt));
+        let detail = text_of(&read("vie", "Morning"));
+        for expected in [prompt, "news", "scheduled", "3 times", "sent", "23"] {
+            assert!(detail.contains(expected), "{detail}");
+        }
+        assert_eq!(list(&config, Some("vie")), vec![before]);
+        for missing in [read("other", "Morning"), read("other", &made.id), read("vie", "Missing")] {
+            assert_eq!(missing.result["isError"], true);
+            assert!(!text_of(&missing).contains(prompt));
+        }
     }
 
     /// An agent's `create` (owner 10/12: on at once, no card).
