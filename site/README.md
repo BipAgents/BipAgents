@@ -7,7 +7,7 @@
   `/faq/` (every question), `/status/` (the service status: the guichet's public `GET /v1/public-status`, read every minute; « Impossible de joindre le service » when the guichet itself doesn't answer; a local copy may read a mock with `?api=` on 127.0.0.1/localhost only), `/beta/` (the public beta: what it is, what testers get, what we ask, TestFlight and
   Google Play badges, its terms on kerfystudio.com `/beta/`, a « Get a code » button; « Join the beta » is the main
   button everywhere, the Carnet section after the cards shows what the agents keep), `/code/` (« Get a code »: two
-  choices first, « I want to use my Hermes » → the home's `#install`, no code; « I want a place » → an e-mail address
+  choices first, « I’ll host my own Bips » → the home's `#install`, no code; « I want a place » → an e-mail address
   and ALTCHA's « I'm not a robot » (its widget served from `/assets/altcha/`, src/bipagents/altcha/README.txt), the
   guichet's `POST /v1/beta/request` answers with the code (a guichet of 25/11 or later): shown at once with « Copier »
   and the beta's TestFlight / Play badges, and mailed too; the answer's `ticket` stays a day in this browser

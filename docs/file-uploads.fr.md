@@ -2,6 +2,8 @@
 
 # Envoi de fichiers (PDF, Excel, texte…)
 
+> En 1.3, BipAgents dépose les fichiers dans l’espace de travail de l’agent. Les chemins du conteneur Hermes concernent les anciennes installations.
+
 Décision du 2026-10-04 : l'app doit envoyer **tous types de fichiers**, comme Telegram aujourd'hui.
 
 ## Constat

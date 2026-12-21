@@ -5,7 +5,7 @@
   },
   "meta": {
     "title": "BipAgents — Persönliche Agenten, von Grund auf privat.",
-    "description": "Persönliche KI-Agenten für die ganze Familie: privat, auf deinem eigenen Server in Europa oder bei dir zu Hause, und günstiger als ein einziger Platz anderswo. Gebaut auf Hermes Agent."
+    "description": "KI-Agenten für deine Familie, zu Hause oder in deinem eigenen Bereich in Europa. Kompatibel mit Hermes Agent."
   },
   "a11y": {
     "skip": "Zum Inhalt",
@@ -27,7 +27,7 @@
     "trust": "Sie verkaufen deine Daten nie und teilen sie nur mit deiner Zustimmung. Nie von uns gelesen, nie von der KI gespeichert, nie zum Training genutzt.",
     "sub": "Kostenlos für die ganze Familie, oder günstiger als ein ChatGPT- oder Claude-Abo.",
     "eu": "Server in der EU oder bei dir zu Hause",
-    "badge": "Gebaut auf Hermes Agent",
+    "badge": "Auch mit Hermes",
     "proof2": "<b>Dein OK</b>, bevor er zahlt oder sendet",
     "cta": "Tarif wählen",
     "watch": "Demo ansehen",
@@ -234,11 +234,11 @@
       "offer3": "Ohne Vertragsbindung: Du hörst auf, wann du willst",
       "offerCta": "Tarife ansehen",
       "selfTitle": "Auf deinem Computer",
-      "selfLead": "Du installierst es selbst, mit Hermes Agent: Ein Befehl installiert alles.",
+      "selfLead": "Ein Befehl installiert BipAgents.",
       "selfPrice": "Gratis",
       "self1": "Die App ist gratis: Du bezahlst nur dein KI-Modell, bei seinem Anbieter",
       "self2": "Deine Agenten und ihre Dateien bleiben bei dir",
-      "self3": "Du hast schon Hermes Agent? Derselbe Befehl verbindet die App damit",
+      "self3": "Du kannst deine Hermes-Agenten behalten",
       "selfCta": "So installierst du es",
       "plansTitle": "Die Tarife „Alles inklusive“"
     },
@@ -249,16 +249,16 @@
     "free": {
       "name": "Bei dir",
       "who": "auf deinem Computer",
-      "blurb": "Ein Befehl installiert alles, mit Hermes Agent. Du zahlst nur dein KI-Modell.",
+      "blurb": "Ein Befehl genügt. Du zahlst nur für dein KI-Modell.",
       "kicker": "Freier Modus"
     },
     "yearNote": "Jährlich: 2 Monate geschenkt."
   },
   "install": {
     "title": "Dein eigener Computer? Die App ist gratis.",
-    "hermes": "Du nutzt schon Hermes Agent? Derselbe Befehl verbindet die App, ohne dein Modell oder deine Agenten anzufassen.",
-    "out1": "✓ Hermes Agent, das Gehirn der Agenten",
-    "out2": "✓ Die Bridge und die Stimmen der Bips",
+    "hermes": "Schon Hermes Agent? Wähle deine Agenten für die App aus. Ihre Erinnerungen und Chats bleiben erhalten.",
+    "out1": "✓ Die Rust-Engine von BipAgents",
+    "out2": "✓ Die Stimmen der Bips",
     "out3": "✓ Fertig! Scanne den QR-Code in der App.",
     "copy": "Kopieren",
     "copied": "Kopiert ✓",
@@ -266,12 +266,12 @@
     "guide": "Die ganze Anleitung",
     "whatTitle": "Was das heißt",
     "what1": "Die App ist gratis. Du zahlst nichts an Kerfy Studio.",
-    "what2": "Deine Agenten, ihr Gedächtnis und ihre Dateien liegen auf deinem Computer, mit Hermes Agent.",
+    "what2": "Deine Agenten, ihre Erinnerungen und Dateien bleiben auf deinem Rechner.",
     "what3": "Du bringst dein KI-Modell mit: deinen Schlüssel bei EUrouter (europäisch), OpenRouter, OpenAI, Anthropic oder Mistral, oder ein Modell in deinem Netz (Ollama, LM Studio…).",
     "what4": "Auch die Stimmen der Bips laufen bei dir, ohne Grafikkarte.",
     "needTitle": "Was du brauchst",
     "need1": "Einen Mac, einen Linux-PC oder Windows 11 (22H2 oder neuer), der an bleibt.",
-    "need2": "Etwa 1 GB Arbeitsspeicher pro Person, plus die Stimmen, wenn das Modell woanders läuft: Ein Mac mini mit 16 GB reicht für eine Familie.",
+    "need2": "Läuft das KI-Modell auf diesem Rechner, plane auch dafür Arbeitsspeicher ein.",
     "need3": "Tailscale auf dem Computer und deinem Handy: Die App erreicht deine Agenten von überall, ohne dass etwas im Internet offen ist.",
     "need4": "Keine Administratorrechte nötig: Alles landet in deinem Konto (unter Windows PowerShell als Administrator).",
     "stepsTitle": "In drei Schritten",
@@ -322,7 +322,7 @@
     },
     "9": {
       "q": "Was ist Hermes Agent?",
-      "a": "Der Open-Source-KI-Agent von Nous Research. BipAgents ist eine unabhängige App, die darauf aufbaut: Sie macht aus deinen Hermes-Agenten Bips, die du überall dabeihast."
+      "a": "Der Open-Source-KI-Agent von Nous Research. BipAgents hat eine eigene Rust-Engine. Beide können Erinnerungen und Chats deiner Agenten teilen."
     },
     "10": {
       "q": "Und mit meinem eigenen Computer?",
@@ -336,7 +336,7 @@
     "more": "Noch eine Frage? Schreib uns:"
   },
   "foot": {
-    "about": "BipAgents, die App deiner eigenen KI-Agenten, wird von Kerfy Studio herausgegeben, einem kleinen Studio aus Frankreich. Gebaut auf Hermes Agent, freie Software von Nous Research; BipAgents ist eine unabhängige App.",
+    "about": "BipAgents kommt vom französischen Studio Kerfy. Die eigene Rust-Engine ist mit Hermes Agent kompatibel, der Open-Source-Software von Nous Research.",
     "publisher": "Herausgeber:",
     "capital": "Stammkapital",
     "address": "Sitz",
@@ -413,7 +413,7 @@
     },
     "install": {
       "title": "Bei dir installieren — BipAgents",
-      "description": "Die App BipAgents ist auf deinem eigenen Computer oder Server gratis: Ein Befehl installiert Hermes Agent und die Bridge, du zahlst nur dein KI-Modell."
+      "description": "Installiere BipAgents kostenlos mit einem Befehl auf deinem Rechner oder Server. Du zahlst nur für dein KI-Modell."
     },
     "beta": {
       "title": "Die Beta — BipAgents",

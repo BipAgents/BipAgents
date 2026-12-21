@@ -253,12 +253,12 @@ never as a refusal.
   then: tool_diet.rs): `{"site", "reason"}` makes the card (or says it is waiting,
   already live, or why not); `done` (an older tool list) is answered and ends nothing.
 - **Where the card goes** (04/12): in the conversation whose turn asked (card_place.rs), with its push. The browser's
-  `ASK` says its call's Hermes session (`ASK <agent> <host> @<session> <kind>`); a sub-agent (`delegate_task`: a session
-  of its own) asks for the turn it was delegated from (its parent in Hermes' store); a background task's card shows
+  `ASK` says its call's agent session (`ASK <agent> <host> @<session> <kind>`); a sub-agent (`delegate_task`: a session
+  of its own) asks for the turn it was delegated from (its parent in the session store); a background task's card shows
   where the task was asked too (`report_of`). A task's own browser asks as its agent (it asked as `<agent>--<job>`).
 - **A background task waits** for the person's answer (04/12, Alex's Vinted job gave up « carte pas validée à temps »):
   its browser's call, after a block or ban page or a refusal while a card waits, asks where the phone stands (`STATE`)
-  for what is left of Hermes' time (≤ 10 min): « Oui »: reload and go on; no answer yet: ask again with
+  for what is left of the request timeout (≤ 10 min): « Oui »: reload and go on; no answer yet: ask again with
   `ask_phone_exit`, which waits too (`task_wait_seconds`). A « Oui » given after the task ended brings the agent back in
   the conversation the task was asked from (never the task's own, hidden one), to start it again — never after the
   person stopped it (their conversation's stop): then it resumes nothing.
