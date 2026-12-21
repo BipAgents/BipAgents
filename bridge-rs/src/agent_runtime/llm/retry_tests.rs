@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::time::{sleep, timeout, Instant};
+use tokio::time::{sleep, timeout, Duration, Instant};
 
 const BUSY: &str = "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n";
 const OK: &str = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10}}\n\ndata: [DONE]\n\n";
@@ -29,6 +29,7 @@ impl Peer {
     async fn scripted(replies: Vec<(u64, &'static str, u64, &'static str)>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = ModelEndpoint {
+            wait: ModelWait::Local,
             provider: "custom".into(),
             model: "test".into(),
             base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
@@ -118,7 +119,9 @@ impl Peer {
 async fn busy_then_success_charges_one_reply() {
     let peer = Peer::new(vec![BUSY]).await;
     let (mut text, mut usage) = (String::new(), Vec::new());
+    let start = Instant::now();
     let reply = peer.run(None, &mut text, &mut usage).await.unwrap();
+    assert!(start.elapsed() < Duration::from_secs(5));
     assert_eq!(peer.count(), 2);
     assert_eq!(text, "ok");
     assert_eq!(reply.content, text);
@@ -131,7 +134,7 @@ async fn rate_limit_waits_for_retry_after() {
     let peer = Peer::new(vec!["HTTP/1.1 429 Busy\r\nRetry-After: 1\r\nContent-Length: 0\r\n\r\n"]).await;
     let start = Instant::now();
     peer.run(None, &mut String::new(), &mut vec![]).await.unwrap();
-    assert!(start.elapsed() >= Duration::from_secs(1));
+    assert!((Duration::from_secs(1)..Duration::from_secs(5)).contains(&start.elapsed()));
     assert_eq!(peer.count(), 2);
 }
 
@@ -220,17 +223,17 @@ async fn stop_or_steer_interrupts_backoff_without_charging() {
 }
 
 #[tokio::test]
-async fn read_timeout_before_headers_recovers() {
+async fn read_timeout_before_headers_never_replays_prefill() {
     let peer = Peer::new(vec!["stall"]).await;
     let http = reqwest::Client::builder().no_proxy().read_timeout(Duration::from_millis(250)).build().unwrap();
     let opts = CallOptions { stream: true, ..Default::default() };
-    let reply =
+    let error =
         timeout(Duration::from_secs(4), chat_once(&http, &peer.endpoint, &[], &[], &opts, &HashSet::new(), |_| {}))
             .await
             .unwrap()
-            .unwrap();
-    assert_eq!(reply.content, "ok");
-    assert_eq!(peer.count(), 2);
+            .unwrap_err();
+    assert!(error.ends_with("first byte timed out"));
+    assert_eq!(peer.count(), 1);
 }
 
 #[tokio::test]
@@ -252,7 +255,8 @@ const EMPTY: &str = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\
 
 #[tokio::test]
 async fn outage_slow_healthy_stream_needs_one_request() {
-    let peer = Peer::scripted(vec![(26_200, "", 0, OK)]).await;
+    let mut peer = Peer::scripted(vec![(26_200, "", 0, OK)]).await;
+    peer.endpoint.wait = ModelWait::Offer;
     assert_eq!(peer.run(None, &mut String::new(), &mut vec![]).await.unwrap().content, "ok");
     assert_eq!(peer.count(), 1);
 }
@@ -409,4 +413,135 @@ data: [DONE]
 "#]).await;
     assert!(broken.run(None, &mut String::new(), &mut vec![]).await.is_err());
     assert_eq!(broken.count(), 1);
+}
+
+#[tokio::test]
+async fn offer_retries_a_first_byte_timeout_only_once() {
+    for second in [OK, BUSY, "stall"] {
+        let mut peer = Peer::new(vec!["stall", second]).await;
+        peer.endpoint.wait = ModelWait::Offer;
+        let mut text = String::new();
+        let mut usage = vec![];
+        let request = peer.run(None, &mut text, &mut usage);
+        let jump = async {
+            for n in 1..=if second == "stall" { 2 } else { 1 } {
+                while peer.count() < n {
+                    tokio::task::yield_now().await;
+                }
+                jump_clock(31).await;
+            }
+        };
+        let start = Instant::now();
+        let (result, ()) = tokio::join!(request, jump);
+        assert_eq!(peer.count(), 2);
+        if second == OK {
+            assert_eq!(result.unwrap().content, "ok");
+            assert_eq!(usage.len(), 1);
+            assert!(start.elapsed() < Duration::from_secs(35));
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn offer_abandons_a_stalled_partial_reply_without_replay() {
+    for (provider, first, label) in [
+        (
+            "custom",
+            "HTTP/1.1 200 OK\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+            "model stream read failed",
+        ),
+        (
+            "codex",
+            "HTTP/1.1 200 OK\r\n\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+            "responses stream read error",
+        ),
+        (
+            "anthropic",
+            "HTTP/1.1 200 OK\r\n\r\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+            "anthropic stream read error",
+        ),
+    ] {
+        let mut peer = Peer::scripted(vec![(0, first, 0, "stall")]).await;
+        peer.endpoint.provider = provider.into();
+        peer.endpoint.wait = ModelWait::Offer;
+        let seen = tokio::sync::Notify::new();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let opts = CallOptions { stream: true, ..Default::default() };
+        let allowed = HashSet::new();
+        let request = chat_once(&http, &peer.endpoint, &[], &[], &opts, &allowed, |text| {
+            assert_eq!(text, "hi");
+            seen.notify_one();
+        });
+        let jump = async {
+            timeout(Duration::from_secs(5), seen.notified()).await.unwrap();
+            jump_clock(181).await;
+        };
+        let (result, ()) = tokio::join!(request, jump);
+        let error = result.unwrap_err();
+        assert_eq!(error, format!("{label}: idle timeout"));
+        assert_eq!(super::super::failure_reason(&error).0, "stream_idle_timeout");
+        assert_eq!(peer.count(), 1);
+    }
+}
+
+// Keep the loopback socket real. Only jump the clock once the peer has
+// received the request, or the client has consumed the preceding delta.
+#[tokio::test]
+async fn managed_first_byte_and_decode_have_separate_deadlines() {
+    const START: &str = "HTTP/1.1 200 OK\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"starting\"}}]}\n\n";
+    let tail = OK.split_once("\r\n\r\n").unwrap().1;
+    for (first, delay, expected) in [
+        ("HTTP/1.1 200 OK\r\n\r\n", 31, "first byte timed out"),
+        (START, 181, "idle timeout"),
+    ] {
+        let mut peer = Peer::scripted(vec![(0, first, 0, "stall")]).await;
+        peer.endpoint.wait = if first == START { ModelWait::Offer } else { ModelWait::Cloud };
+        let seen = tokio::sync::Notify::new();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let opts = CallOptions { stream: true, ..Default::default() };
+        let allowed = HashSet::new();
+        let request = chat_once(&http, &peer.endpoint, &[], &[], &opts, &allowed, |_| seen.notify_one());
+        let jump = async {
+            if first == START {
+                seen.notified().await;
+            } else {
+                while peer.count() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            jump_clock(delay).await;
+        };
+        let (result, ()) = tokio::join!(request, jump);
+        assert!(result.unwrap_err().ends_with(expected));
+        assert_eq!(peer.count(), 1);
+    }
+
+    // 20 seconds to start, then 170 seconds of decode: 190 seconds in
+    // total, with neither phase exceeding its own deadline.
+    let mut peer = Peer::scripted(vec![(20_000, START, 170_000, tail)]).await;
+    peer.endpoint.wait = ModelWait::Offer;
+    let seen = tokio::sync::Notify::new();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let opts = CallOptions { stream: true, ..Default::default() };
+    let allowed = HashSet::new();
+    let request = chat_once(&http, &peer.endpoint, &[], &[], &opts, &allowed, |_| seen.notify_one());
+    let jump = async {
+        while peer.count() == 0 {
+            tokio::task::yield_now().await;
+        }
+        jump_clock(21).await;
+        seen.notified().await;
+        jump_clock(171).await;
+    };
+    let (result, ()) = tokio::join!(request, jump);
+    assert_eq!(result.unwrap().content, "startingok");
+    assert_eq!(peer.count(), 1);
+}
+
+async fn jump_clock(seconds: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
 }

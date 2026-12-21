@@ -12,8 +12,32 @@ use serde_json::Value;
 use crate::agents_admin::pyyaml;
 use crate::config::{AgentConfig, Config};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelWait {
+    Offer,
+    Cloud,
+    Local,
+}
+
+impl ModelWait {
+    pub(super) fn for_endpoint(hosted: bool, _provider: &str, url: &str) -> Self {
+        // Both the offer and a home account can use EUrouter as "custom".
+        if hosted && crate::outside_model::european_address(url) {
+            Self::Offer
+        } else if crate::outside_model::own_address(url) || !crate::outside_model::known_cloud_address(url) {
+            // Any server that is not a known cloud service gets the long wait, whatever the provider's name:
+            // LM Studio, Ollama or an OpenAI-compatible server on a LAN name (studio.lan, nas.fritz.box) reads the
+            // prompt at home speed (review 20/12, small round).
+            Self::Local
+        } else {
+            Self::Cloud
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelEndpoint {
+    pub wait: ModelWait,
     pub provider: String,
     pub model: String,
     pub base_url: String,
@@ -566,7 +590,9 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
     let extra_body = resolve_extra_body(&cfg, &hub_cfg, &base_url, &model_name, &provider_order);
     let max_turns = u64_at(&cfg, &["agent", "max_turns"], 150).clamp(1, 300) as usize;
 
+    let hosted = crate::handover::on_offer();
     let model = ModelEndpoint {
+        wait: ModelWait::for_endpoint(hosted, &provider, &base_url),
         provider: provider.clone(),
         model: model_name,
         base_url,
@@ -589,6 +615,7 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
             .unwrap_or_else(|| resolve_api_key(&p, str_at(v, &["key_env"]), &env, &profile_dir, &hub_dir));
         let eb = resolve_extra_body(&cfg, &hub_cfg, &u, &m, &model.provider_order);
         Some(ModelEndpoint {
+            wait: ModelWait::for_endpoint(hosted, &p, &u),
             provider: p,
             model: m,
             base_url: u,
@@ -616,6 +643,7 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
                 return None;
             }
             Some(ModelEndpoint {
+                wait: ModelWait::for_endpoint(hosted, "openai", &u),
                 provider: "openai".into(),
                 model: m,
                 base_url: u,

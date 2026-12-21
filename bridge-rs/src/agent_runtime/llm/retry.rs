@@ -1,7 +1,7 @@
 //! The launch window bounds new transport attempts only. Once the first stream
 //! bytes arrive the adapter owns the stream and decides whether replay is safe.
-use super::{CallOptions, LlmResponse, StreamInterrupt, StreamInterruptHandle};
-use futures::{stream, StreamExt};
+use super::{CallOptions, LlmResponse, ModelWait, StreamInterrupt, StreamInterruptHandle};
+use futures::{stream, StreamExt, TryStreamExt};
 use rand::Rng;
 use reqwest::{header::RETRY_AFTER, RequestBuilder};
 use serde_json::Value;
@@ -9,13 +9,29 @@ use std::time::{Duration, SystemTime};
 use tokio::time::{sleep, timeout_at, Instant};
 
 const BUDGET: Duration = Duration::from_secs(45);
-const ATTEMPT: Duration = Duration::from_secs(30);
+// Only the offer gets one last attempt after a first-byte timeout. Include
+// backoff in the extra five minutes, even for very large prompts.
+const OFFER_RETRY_BUDGET: Duration = Duration::from_secs(300);
+const ERROR_BODY: Duration = Duration::from_secs(30);
 const MAX_ATTEMPTS: u32 = 3;
 const MAX_WAIT: Duration = Duration::from_secs(10);
 
+// Count the serialized request once, including tools and history. As in the
+// run's cost estimate, allow about three bytes per token. On the offer allow
+// 500 tokens/s, with the original 30 s floor. Bound large inline images too.
+// Hermes v0.23.6 gives local streams 900 s of silence and reads up to 1800 s.
+fn timeouts(wait: ModelWait, stream: bool, bytes: usize) -> (Duration, Duration) {
+    let prefill = (bytes as u64).div_ceil(1500).min(900);
+    let launch = if wait == ModelWait::Local { 900 + prefill } else { prefill.max(30) };
+    // A non-streaming server may generate the entire reply before headers.
+    let idle = launch.max(if wait == ModelWait::Local { 1800 } else { 180 });
+    let first = if stream { launch } else { idle };
+    (Duration::from_secs(first), Duration::from_secs(idle))
+}
+
 pub(super) enum Reply {
     Json(Value),
-    Stream(stream::BoxStream<'static, Result<bytes::Bytes, reqwest::Error>>),
+    Stream(stream::BoxStream<'static, Result<bytes::Bytes, Failure>>),
     Finished(LlmResponse),
 }
 
@@ -60,6 +76,12 @@ fn permanent_reason(body: &str) -> Option<&'static str> {
     .find(|marker| text.contains(marker))
 }
 
+pub(crate) fn credit_refused(error: &str) -> bool {
+    matches!(permanent_reason(error), Some(reason) if !matches!(
+        reason, "content filter" | "content policy" | "data inspection failed"
+    ))
+}
+
 // Only errors raised before any output may pause a background task. The run
 // API transports its terminal error as a string, including for remote workers.
 pub(crate) fn model_unavailable(error: &str) -> bool {
@@ -87,24 +109,37 @@ fn filtered(body: &str) -> bool {
         })
 }
 
+#[derive(Default)]
 pub(super) struct Failure {
     message: String,
     delay: Option<Duration>,
     pub(super) abandoned: bool,
+    // Both timeouts count toward the cap. Only a first-byte timeout can be retried.
+    first_byte_timeout: bool,
 }
 
 impl From<String> for Failure {
     fn from(message: String) -> Self {
-        Self { message, delay: None, abandoned: false }
+        Self { message, ..Self::default() }
     }
 }
 
 impl Failure {
+    pub(super) fn with_context(mut self, label: &str) -> Self {
+        self.message = format!("{label}: {}", self.message);
+        self
+    }
+
+    fn idle_timeout() -> Self {
+        Self { message: "idle timeout".into(), abandoned: true, ..Self::default() }
+    }
+
     fn timeout(provider: &str) -> Self {
         Self {
-            message: format!("{provider} request failed: operation timed out"),
-            delay: Some(Duration::ZERO),
+            message: format!("{provider} request failed: first byte timed out"),
+            delay: None,
             abandoned: true,
+            first_byte_timeout: true,
         }
     }
 
@@ -120,7 +155,7 @@ impl Failure {
         Self {
             message: format!("{provider} request failed: {error}"),
             delay: retry.then_some(Duration::ZERO),
-            abandoned: false,
+            ..Self::default()
         }
     }
 }
@@ -136,27 +171,34 @@ fn http_failure(provider: &str, status: u16, body: &str, delay: Option<Duration>
     Failure {
         message: format!("{provider} HTTP {status}: {snippet}"),
         delay: (transient(status) && refusal.is_none()).then_some(delay.unwrap_or_default()),
-        abandoned: false,
+        ..Failure::default()
     }
 }
 
-async fn attempt(request: RequestBuilder, provider: &str, stream: bool) -> Result<Reply, Failure> {
+async fn attempt(
+    request: RequestBuilder,
+    provider: &str,
+    stream: bool,
+    wait: ModelWait,
+    retry_deadline: Option<Instant>,
+) -> Result<Reply, Failure> {
     let network = |error| Failure::network(provider, error);
-    let first_byte = Instant::now() + ATTEMPT;
-    // Without streaming even the headers can take as long as generation. Keep
-    // the request builder’s 180 s timeout across headers and the entire body.
-    let mut response = if stream {
-        timeout_at(first_byte, request.send()).await.map_err(|_| Failure::timeout(provider))?
-    } else {
-        request.send().await
-    }
-    .map_err(network)?;
+    let (client, request) = request.build_split();
+    let request = request.map_err(network)?;
+    let size = request.body().and_then(reqwest::Body::as_bytes).map_or(0, <[u8]>::len);
+    let (launch, idle) = timeouts(wait, stream, size);
+    let first_byte = Instant::now() + launch;
+    let first_byte = retry_deadline.map_or(first_byte, |limit| first_byte.min(limit));
+    let mut response = timeout_at(first_byte, client.execute(request))
+        .await
+        .map_err(|_| Failure::timeout(provider))?
+        .map_err(network)?;
     let status = response.status().as_u16();
     if !response.status().is_success() || (provider == "model" && status != 200) {
         let delay = response.headers().get(RETRY_AFTER).and_then(|h| retry_after(h.to_str().ok()?, SystemTime::now()));
         // A stalled error body must not turn a known 4xx into a retryable timeout.
         let body =
-            timeout_at(Instant::now() + ATTEMPT, response.text()).await.ok().and_then(Result::ok).unwrap_or_default();
+            timeout_at(Instant::now() + ERROR_BODY, response.text()).await.ok().and_then(Result::ok).unwrap_or_default();
         if provider == "model" && (status == 400 || transient(status)) && filtered(&body) {
             return Ok(Reply::Finished(LlmResponse {
                 finish_reason: Some("content_filter".into()),
@@ -172,25 +214,33 @@ async fn attempt(request: RequestBuilder, provider: &str, stream: bool) -> Resul
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|h| h.to_str().ok())
         .is_some_and(|s| s.starts_with("application/json"));
-    let first = if stream {
-        timeout_at(first_byte, response.chunk()).await.map_err(|_| Failure::timeout(provider))?.map_err(network)?
-    } else {
-        None
+    let first = timeout_at(first_byte, response.chunk())
+        .await
+        .map_err(|_| Failure::timeout(provider))?
+        .map_err(network)?;
+    // No total decode deadline. Each chunk renews the idle timer, including
+    // when an SSE provider sends a role or heartbeat before it starts work.
+    let chunks = async_stream::try_stream! {
+        if let Some(head) = first {
+            yield head;
+            while let Some(bytes) = tokio::time::timeout(idle, response.chunk()).await
+                .map_err(|_| Failure::idle_timeout())?
+                .map_err(|e| if e.is_timeout() { Failure::idle_timeout() } else { Failure::from(e.to_string()) })?
+            {
+                yield bytes;
+            }
+        }
     };
     if stream && !json {
-        return Ok(Reply::Stream(stream::iter(first.map(Ok)).chain(response.bytes_stream()).boxed()));
+        return Ok(Reply::Stream(chunks.boxed()));
     }
-    // A broken JSON body after successful headers is already a response.
-    let bytes = response.bytes().await.map_err(|e| Failure {
-        message: format!("{provider} response read failed: {e}"),
-        delay: None,
-        abandoned: e.is_timeout(),
-    })?;
-    let bytes = match first {
-        Some(head) if bytes.is_empty() => head,
-        Some(head) => [head, bytes].concat().into(),
-        None => bytes,
-    };
+    let bytes = chunks
+        .try_fold(Vec::new(), |mut buf, chunk| async move {
+            buf.extend_from_slice(&chunk);
+            Ok(buf)
+        })
+        .await
+        .map_err(|e| e.with_context("model stream read failed"))?;
     let value =
         serde_json::from_slice::<Value>(&bytes).map_err(|error| format!("{provider} JSON decode failed: {error}"))?;
     check_stream_error(&value, true)?;
@@ -249,22 +299,24 @@ pub(super) fn check_stream_error(frame: &Value, before_output: bool) -> Result<(
     Err(Failure {
         message: format!("model stream {kind}: {}", body.chars().take(500).collect::<String>()),
         delay: retry.then_some(Duration::ZERO),
-        abandoned: false,
+        ..Failure::default()
     })
 }
 
 pub(super) struct Call<'a> {
     pub(super) http: &'a reqwest::Client,
     attempts: u32,
+    wait: ModelWait,
+    retry_deadline: Option<Instant>,
 }
 
 impl<'a> Call<'a> {
-    pub(super) fn new(http: &'a reqwest::Client) -> Self {
-        Self { http, attempts: 0 }
+    pub(super) fn new(http: &'a reqwest::Client, wait: ModelWait) -> Self {
+        Self { http, attempts: 0, wait, retry_deadline: None }
     }
 
     pub(super) fn exhausted(&self) -> bool {
-        self.attempts >= MAX_ATTEMPTS
+        self.attempts >= MAX_ATTEMPTS || self.retry_deadline.is_some()
     }
 
     pub(super) async fn send(
@@ -278,20 +330,30 @@ impl<'a> Call<'a> {
         tokio::select! {
             biased;
             stop = interrupted(opts.stream_interrupt.as_ref(), phase) => Ok(Reply::Finished(stop)),
-            result = attempt(request, provider, opts.stream) => result,
+            result = attempt(request, provider, opts.stream, self.wait, self.retry_deadline) => result,
         }
     }
 
     pub(super) async fn wait(
-        &self,
+        &mut self,
         failure: Failure,
         start: Instant,
         opts: &CallOptions,
     ) -> Result<Option<LlmResponse>, String> {
-        let Some(minimum) = failure.delay.filter(|_| !self.exhausted()) else { return Err(failure.message) };
+        if self.exhausted() {
+            return Err(failure.message);
+        }
+        let (minimum, deadline) = if failure.first_byte_timeout && self.wait == ModelWait::Offer {
+            let limit = Instant::now() + OFFER_RETRY_BUDGET;
+            self.retry_deadline = Some(limit);
+            (Duration::ZERO, limit)
+        } else if let Some(minimum) = failure.delay {
+            (minimum, start + BUDGET)
+        } else {
+            return Err(failure.message);
+        };
         let backoff = Duration::from_millis((500 << (self.attempts - 1)) + rand::thread_rng().gen_range(0..250));
         let delay = backoff.max(minimum);
-        let deadline = start + BUDGET;
         if Instant::now() + delay >= deadline {
             return Err(failure.message);
         }
@@ -300,6 +362,70 @@ impl<'a> Call<'a> {
             stop = interrupted(opts.stream_interrupt.as_ref(), Phase::Backoff) => Ok(Some(stop)),
             _ = sleep(delay) => if Instant::now() < deadline { Ok(None) } else { Err(failure.message) }
         }
+    }
+}
+
+#[tokio::test]
+async fn stream_read_preserves_abandonment_and_retry_delay() {
+    let retry_after = Some(Duration::from_secs(3));
+    for (failure, abandoned, delay) in
+        [(Failure::idle_timeout(), true, None), (http_failure("model", 503, "busy", retry_after), false, retry_after)]
+    {
+        let expected = format!("read: {}", failure.message);
+        let mut bytes = stream::iter([Err(failure)]).boxed();
+        let mut reader = super::ModelStream::default();
+        let error = reader.read(&mut bytes, &CallOptions::default(), true, "read").await.unwrap_err();
+        assert_eq!(error.message, expected);
+        assert_eq!(error.abandoned, abandoned);
+        assert_eq!(error.delay, delay);
+    }
+}
+
+#[test]
+fn waits_for_prefill_and_keeps_non_streaming_generation_time() {
+    let seconds = |wait, stream, bytes| timeouts(wait, stream, bytes).0.as_secs();
+    assert_eq!(seconds(ModelWait::Offer, true, 1024), 30);
+    assert_eq!(seconds(ModelWait::Offer, true, 360_000), 240);
+    assert_eq!(seconds(ModelWait::Offer, false, 1024), 180);
+    assert!(seconds(ModelWait::Local, true, 1024) >= 900);
+    assert!(seconds(ModelWait::Local, true, 360_000) > seconds(ModelWait::Local, true, 1024));
+    assert_eq!(seconds(ModelWait::Local, false, 1024), 1800);
+}
+
+#[test]
+fn home_cloud_and_private_addresses_have_different_waits() {
+    let offer = ModelWait::for_endpoint(true, "custom", "https://api.eurouter.ai/api/v1");
+    assert_eq!(offer, ModelWait::Offer);
+    for preset in crate::model_choice::PRESETS.iter().filter(|p| p.id != "custom") {
+        for provider in [preset.id, "custom"] {
+            let home = ModelWait::for_endpoint(false, provider, preset.base_url);
+            assert_eq!(home, ModelWait::Cloud, "{}", preset.base_url);
+            for bytes in [1024, 360_000] {
+                assert_eq!(timeouts(home, true, bytes), timeouts(offer, true, bytes));
+            }
+        }
+    }
+    for url in [
+        "http://192.168.1.5/v1",
+        "http://localhost:8000",
+        "http://server.local",
+        "http://100.64.0.1",
+        "http://100.127.255.255",
+        "http://[fd00::1]",
+        "http://[fe80::1]",
+    ] {
+        let home = ModelWait::for_endpoint(false, "openai", url);
+        assert!(timeouts(home, true, 1024).0 >= Duration::from_secs(900), "{url}");
+    }
+    // Not a known cloud service: the long wait, whatever the provider is called (a lookalike name included).
+    for (provider, url) in [
+        ("custom", "https://api.openai.com.example.org/v1"),
+        ("openai", "https://api.openai.com.example.org/v1"),
+        ("lmstudio", "http://studio.lan:1234/v1"),
+        ("ollama", "http://mac.home.arpa:11434/v1"),
+        ("openai", "http://nas.fritz.box:8000/v1"),
+    ] {
+        assert_eq!(ModelWait::for_endpoint(false, provider, url), ModelWait::Local, "{provider} {url}");
     }
 }
 
@@ -318,10 +444,10 @@ fn retry_statuses_and_server_delay_are_bounded() {
 
 #[tokio::test]
 async fn outage_expired_window_refuses_new_work_and_a_pending_stop_costs_nothing() {
-    assert_eq!(ATTEMPT, Duration::from_secs(30));
+    assert_eq!(timeouts(ModelWait::Offer, true, 100).0, Duration::from_secs(30));
     assert_eq!(BUDGET, Duration::from_secs(45));
     let http = reqwest::Client::new();
-    let mut call = Call::new(&http);
+    let mut call = Call::new(&http, ModelWait::Local);
     call.attempts = 1;
     let opts = CallOptions {
         stream_interrupt: Some(StreamInterruptHandle {
@@ -330,7 +456,7 @@ async fn outage_expired_window_refuses_new_work_and_a_pending_stop_costs_nothing
         }),
         ..Default::default()
     };
-    let expired = call.wait(Failure::timeout("model"), Instant::now() - Duration::from_secs(45), &opts).await;
+    let expired = call.wait(http_failure("model", 503, "", None), Instant::now() - Duration::from_secs(45), &opts).await;
     assert!(expired.is_err());
     let result = call.send(http.post("http://127.0.0.1:1"), &opts, "model").await;
     assert!(

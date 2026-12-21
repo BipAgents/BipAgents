@@ -120,6 +120,7 @@ quick-xml = "0.42"
 calamine = { version = "0.39", default-features = false }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 # Synthetic site-memory group trials. No contribution transport in the shipping bridge.
 x25519-dalek = { version = "2", features = ["reusable_secrets"] }
 chacha20 = { version = "0.9", features = ["zeroize"] }

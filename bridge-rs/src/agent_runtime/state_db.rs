@@ -1585,6 +1585,7 @@ impl StateDb {
                AND active = 1
                AND compacted = 0
                AND role IN ('user', 'assistant', 'tool')
+               AND COALESCE(display_kind, '') != 'failed_turn'
              ORDER BY COALESCE(display_order, id) ASC, id ASC",
         )?;
         let rows = stmt

@@ -4729,7 +4729,7 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
     /// model, or go back to the install's default), never the provider's words nor the plan's credit notice.
     fn account_failure_in_plain_words(&self, sub: &RunSubscription, event: SSEEvent) -> SSEEvent {
         // a reply cut by the model's length limit is no problem of the model chosen
-        if event.data.contains_key("bip_reply_cut") {
+        if event.data.contains_key("bip_reply_cut") || event.data.contains_key("bip_model_failure") {
             return event;
         }
         let Some(shared) = &self.config else { return event };

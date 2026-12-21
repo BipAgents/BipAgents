@@ -258,6 +258,7 @@ fn leaked_tool_call_recovery_and_glm_floor() {
     assert!(!is_glm_model("deepseek-v4.1-flash"));
 
     let ep = ModelEndpoint {
+        wait: profile::ModelWait::Local,
         provider: "custom".into(),
         model: "deepseek-v4.1-flash".into(),
         base_url: "http://127.0.0.1:1/v1".into(),
@@ -591,6 +592,7 @@ async fn empty_reply_triggers_changed_retries_and_never_finishes_empty() {
     tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
 
     let ep = ModelEndpoint {
+        wait: profile::ModelWait::Local,
         provider: "custom".into(),
         model: "local-thinking-model".into(),
         base_url: format!("http://{addr}/v1"),
@@ -712,6 +714,7 @@ async fn anthropic_native_messages_supports_api_key_and_oauth_bearer_streaming()
     tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
 
     let ep = ModelEndpoint {
+        wait: profile::ModelWait::Local,
         provider: "anthropic".into(),
         model: "claude-sonnet-4-5".into(),
         base_url: format!("http://{addr}/v1"),
@@ -964,6 +967,7 @@ async fn openai_codex_responses_api_streams_text_and_usage() {
     tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
 
     let ep = ModelEndpoint {
+        wait: profile::ModelWait::Local,
         provider: "openai-codex".into(),
         model: "gpt-5.3-codex".into(),
         base_url: format!("http://{addr}/codex"),
@@ -6923,8 +6927,23 @@ fn browser_stop_reports_the_task_and_next_step_on_one_line() {
     }
 }
 
+#[test]
+fn model_notice_only_suggests_retrying_temporary_failures() {
+    let line = |error| super::model_notice(error, "fr");
+    for error in ["model HTTP 503: busy", "model stream read failed: reset", "anthropic HTTP 429: busy"] {
+        assert_eq!(line(error), "Ton modèle n’a pas pu répondre. Réessaie.");
+    }
+    assert_eq!(line("model request failed: first byte timed out"), "Ton modèle a mis trop de temps à répondre.");
+    assert_eq!(line("openai responses HTTP 401: refused"), "La clé d’IA de ton agent est refusée.");
+    for error in ["model HTTP 402: refused", "model HTTP 429: insufficient_quota", "model stream error: spend limit"] {
+        assert_eq!(line(error), "Plus de crédit d’IA pour l’instant.");
+    }
+    assert_eq!(line("anthropic HTTP 400: context_length_exceeded"), "Conversation trop longue. Commence-en une nouvelle.");
+    assert_eq!(line("model HTTP 400: invalid request"), "Ton modèle n’a pas pu répondre.");
+}
+
 #[tokio::test]
-async fn outage_abandoned_attempt_counts_only_toward_the_cap() {
+async fn outage_abandoned_attempt_is_reported_once_and_counts_only_toward_the_cap() {
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
     let app = Router::new().route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| {
@@ -6949,22 +6968,28 @@ async fn outage_abandoned_attempt_counts_only_toward_the_cap() {
     let http = reqwest::Client::builder().no_proxy().read_timeout(Duration::from_millis(300)).build().unwrap();
     let rt = Arc::new(RustAgentRuntime::new(http, SharedConfig::new(cfg)));
     let sid = rt.create_session(&agent, "Test").unwrap();
-    let id = rt.start_run(&agent, json!("x".repeat(3000)), &sid, None, None, None).unwrap();
+    let input = format!("Bonjour, peux-tu préparer mon rapport pour demain ? {}", "x".repeat(3000));
+    let id = rt.start_run(&agent, json!(input), &sid, None, None, None).unwrap();
     let mut stream = rt.run_events(&id).unwrap();
     let mut estimates = vec![];
+    let mut failed = false;
     while let Some(Ok(ev)) = stream.next().await {
         match ev.r#type.as_str() {
             "model.interrupted_estimate" => estimates.push(ev.data),
-            "run.completed" => {
-                assert_eq!(ev.data["usage"]["input_tokens"], 50);
-                break;
+            "run.completed" => panic!("a timeout must not replay the prompt"),
+            "run.failed" => {
+                assert_eq!(ev.data["usage"]["input_tokens"], 0);
+                assert_eq!(ev.data["error"], "Ton modèle a mis trop de temps à répondre.");
+                failed = true;
             }
-            "run.failed" => panic!("{:?}", ev.data),
             _ => {}
         }
     }
     server.abort();
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(failed);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let db = StateDb::open(&tmp.path().join("hermes/profiles/bip")).unwrap();
+    assert!(db.load_active_messages(&sid).unwrap().iter().all(|m| m.display_kind.as_deref() != Some("failed_turn")));
     assert_eq!(estimates.len(), 1);
     assert!(estimates[0]["input"].as_u64().unwrap() >= 1000);
     assert_eq!(estimates[0]["last_input"], estimates[0]["input"]);
