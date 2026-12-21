@@ -577,28 +577,45 @@ impl Cdp {
         self.click_receipt.take().is_some_and(|(s, c, t)| s == session && c == ctx && t == token)
     }
 
-    /// Wait for the isolated click listener, or the end of dispatch if no
-    /// click reached it. Never replay a release, even after a lost reply.
-    pub(crate) async fn release_to_guard(
+    /// Wait for our isolated listener or a completed input without activation.
+    /// A page can pause independently, even in a timer before the input arrives.
+    pub(crate) async fn dispatch_to_guard(
         &mut self,
         session: &str,
         frame: &str,
-        release: Value,
+        method: &str,
+        input: Value,
+        token: &str,
     ) -> Result<bool, FillError> {
-        let id = self.send_command("Input.dispatchMouseEvent", release, Some(session)).await?;
+        let id = self.send_command(method, input, Some(session)).await?;
+        let guard = format!("bipFrameGuard_{token}");
         let deadline = tokio::time::Instant::now() + CALL_TIMEOUT;
         while let Some(answer) = self.read_one(deadline).await? {
             if answer["id"] == id {
-                return Ok(false);
+                return if answer.get("error").is_some() { Err(protocol("input failed")) } else { Ok(false) };
             }
+            let params = &answer["params"];
             if answer["sessionId"] == frame && answer["method"] == "Debugger.paused" {
-                return Ok(true);
+                if params["callFrames"][0]["functionName"] == guard {
+                    return Ok(true);
+                }
+                // Do not wait for the resume reply: the input acknowledgement
+                // or our own pause may arrive first.
+                self.send_command("Debugger.resume", json!({}), Some(frame)).await?;
+                continue;
+            }
+            if (answer["method"] == "Target.detachedFromTarget" && params["sessionId"] == frame)
+                || (answer["sessionId"] == session && answer["method"] == "Page.frameNavigated"
+                    && params["frame"].get("parentId").is_none())
+            {
+                self.note(answer).await?;
+                return Err(protocol("frame navigated during input"));
             }
             if answer.get("method").is_some() {
                 self.note(answer).await?;
             }
         }
-        Ok(false)
+        Err(protocol("input timed out"))
     }
 
     /// The parent renderer reports its deadline *during* the final check.
@@ -661,7 +678,7 @@ impl Cdp {
             )
             .await?;
         }
-        self.command_result(method, id).await.map(|_| ())
+        self.command_result(method, id, Some(session)).await.map(|_| ())
     }
 
     async fn send_command(&mut self, method: &str, params: Value, session: Option<&str>) -> Result<u64, FillError> {
@@ -678,10 +695,10 @@ impl Cdp {
     /// One command (in `session` when given); its result, or the browser's error message.
     pub async fn call(&mut self, method: &str, params: Value, session: Option<&str>) -> Result<Value, FillError> {
         let id = self.send_command(method, params, session).await?;
-        self.command_result(method, id).await
+        self.command_result(method, id, session).await
     }
 
-    async fn command_result(&mut self, method: &str, id: u64) -> Result<Value, FillError> {
+    async fn command_result(&mut self, method: &str, id: u64, session: Option<&str>) -> Result<Value, FillError> {
         let deadline = tokio::time::Instant::now() + CALL_TIMEOUT;
         loop {
             let Some(answer) = self.read_one(deadline).await? else {
@@ -693,6 +710,15 @@ impl Cdp {
                     return Err(protocol(format!("{method}: {text}")));
                 }
                 return Ok(answer.get("result").cloned().unwrap_or(json!({})));
+            }
+            // Chrome can acknowledge input just before navigation destroys
+            // the frame. A pending Debugger.disable on that session will
+            // never receive a reply. Preserve the event for frame tracking.
+            if answer["method"] == "Target.detachedFromTarget"
+                && session.is_some_and(|s| answer["params"]["sessionId"] == s)
+            {
+                self.note(answer).await?;
+                return Err(protocol(format!("{method}: session detached")));
             }
             if answer.get("method").is_some() {
                 self.note(answer).await?;
