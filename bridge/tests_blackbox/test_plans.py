@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from bbkit.common import AUTH, boite_items, sse, set_initiative
+from bbkit.common import AUTH, boite_items, run_has, sse, set_initiative
 from bbkit.mcp import call, give_token, not_done, rpc, text_of
 from bbkit.servers import wait_until
 from conftest import managed_install, profile, wait_registered
@@ -520,7 +520,7 @@ def test_another_agent_cannot_propose_a_plan_for_the_person(bridges, fakes):
     with ThreadPoolExecutor(1) as pool:
         asked = pool.submit(ask, bridge, "quotidien", target="bip/coach", message="Prévois son voyage à Lisbonne.")
         assert wait_until(lambda: run_id in fakes.hermes.started and fakes.hermes.seen(f"/p/coach/v1/runs/{run_id}/events"))
-        time.sleep(0.5)
+        assert run_has(bridge, run_id, "tool.started", agent="coach"), bridge.log_tail()
         pair = fakes.hermes.started[run_id]["session_id"]
         try:
             refused = call(bridge, "plan_propose", trip(), token=coach, session=pair)
@@ -536,6 +536,9 @@ def test_another_agent_cannot_propose_a_plan_for_the_person(bridges, fakes):
             gate.set()
             fakes.hermes.rounds = 1
         asked.result(timeout=60)
+    # the answer comes from the run's status: the bridge may not have read the run's end yet, and a call that says no
+    # session is then still the pair's turn's (runs.rs `turn_of`), refused
+    assert run_has(bridge, run_id, "run.completed", agent="coach"), bridge.log_tail()
     propose(bridge, trip(), token=coach)
     kept = json.loads((bridge.state_dir / "plans.json").read_text())
     assert [m["asked"] for m in kept["made"]] == [False]
