@@ -5951,6 +5951,7 @@ impl Proxy {
         let cdp = &mut slot.cdp;
         let mut filled = Vec::new();
         let mut errors = Vec::new();
+        let mut stopped: Option<String> = None;
         let mut last_enter_host: Option<String> = None;
         let mut last_typed_sel: Option<String> = None;
         for (idx, (sel, txt, sel_opt)) in items.iter().enumerate() {
@@ -6083,7 +6084,11 @@ impl Proxy {
                         errors.push(format!("{sel}: typing stopped (the browser stopped answering)"));
                         break;
                     }
-                    Err(reason) => return Some(refused(&reason)),
+                    // what went in before it stopped is checked all the same, below
+                    Err(reason) => {
+                        stopped = Some(reason);
+                        break;
+                    }
                 }
                 let commit_js = format!(
                     "(() => {{ const el = document.querySelector({sel_json}); \
@@ -6156,6 +6161,9 @@ impl Proxy {
                     }
                 }
             }
+        }
+        if let Some(reason) = stopped {
+            return Some(refused(&reason));
         }
         let mut msg = if errors.is_empty() {
             format!("Filled {} field(s): {}", filled.len(), filled.join(", "))
