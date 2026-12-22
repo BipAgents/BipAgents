@@ -2404,8 +2404,12 @@ pub fn chosen_thinking(folder: &Path) -> Option<String> {
 /// and their floor: « none » is sent as « low ». Melious refuses any reasoning field for GLM (400, measured 2026-10-28
 /// and 2026-10-31), so it is out of the router's order (model_route.rs); Hermes also retries a turn once without the
 /// field on that 400.
+///
+/// Mistral 5 as well, at EUrouter, OpenRouter and Mistral: it refuses « none » and « medium », and each change of level
+/// between two turns makes it pay its whole prompt again.
 pub fn keeps_thinking_on(model: &str, base_url: &str) -> bool {
     model.to_lowercase().contains("glm") && crate::model_route::pins(base_url)
+        || crate::agent_runtime::llm::is_mistral5(model) && crate::model_route::routes_effort(base_url)
 }
 
 /// Whether a Hermes config's model is one of [`keeps_thinking_on`] (provider `custom`, its model id and address).

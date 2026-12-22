@@ -200,7 +200,8 @@ pub async fn ask(model: &Model, user: &str) -> Result<(String, i64, i64), String
         if status >= 400 {
             return Err(format!("the model answered {status}"));
         }
-        let data: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+        let mut data: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+        crate::model_route::plain_answer(&mut data);
         let answer = data.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or("").to_string();
         let usage = data.get("usage").cloned().unwrap_or(json!({}));
         spent_in += usage

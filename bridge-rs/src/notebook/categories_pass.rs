@@ -885,7 +885,8 @@ pub async fn night(config: &Config, http: &reqwest::Client, record: &mut Dict) -
         record.insert("model_called".into(), json!(true));
         record.entry("model").or_insert(json!(model));
         let status = resp.status().as_u16();
-        let data: Value = serde_json::from_slice(&resp.bytes().await.unwrap_or_default()).unwrap_or(Value::Null);
+        let mut data: Value = serde_json::from_slice(&resp.bytes().await.unwrap_or_default()).unwrap_or(Value::Null);
+        crate::model_route::plain_answer(&mut data);
         let usage = data.get("usage").cloned().unwrap_or(json!({}));
         let tokens_in = usage.get("prompt_tokens").and_then(Value::as_i64);
         let tokens_out = usage.get("completion_tokens").and_then(Value::as_i64);
