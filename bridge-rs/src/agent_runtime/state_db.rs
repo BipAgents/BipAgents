@@ -413,6 +413,20 @@ pub(crate) enum RoutineResult {
     Files,
 }
 
+/// At the bridge's start: the stores already there get the schema's later additions now, not at each agent's next turn
+/// (its conversation is read before that). Never creates a store; a personal Hermes is left alone.
+pub(crate) fn update_stores(config: &crate::config::Config) {
+    for agent in config.agents.values().filter(|a| crate::agent_runtime::is_enabled(Some(config), &a.name)) {
+        let (dir, _) = crate::agent_runtime::profile::resolve_profile_dir(config, agent);
+        if config.hermes.coexist_hermes || crate::profile_files::hands_off(&dir) || !dir.join("state.db").is_file() {
+            continue;
+        }
+        if let Err(error) = StateDb::open_for_agent(&dir, config, agent) {
+            tracing::warn!(agent = %agent.name, %error, "conversation store not updated at start");
+        }
+    }
+}
+
 impl StateDb {
     pub fn open(profile_dir: &Path) -> rusqlite::Result<Self> {
         let file = if crate::threads::lab::enabled() && !crate::profile_files::hands_off(profile_dir) {
@@ -510,11 +524,30 @@ impl StateDb {
         Self::ensure_legacy_columns(conn)?;
         if let Some(tx) = tx {
             tx.commit()?;
+            // only a faster read: never a reason not to open
+            if let Err(error) = Self::add_time_index(conn) {
+                tracing::warn!(%error, "conversation index not made");
+            }
         }
         if durable {
             crate::threads::lab_clock::profile(conn)?;
         }
         Ok(())
+    }
+
+    /// Hermes' own index, same name, absent from the stores 1.3 made. Without it the timeline's check for a later copy
+    /// of a tool result (threads/source.rs) reads the whole session for each result: 30 s for a 30 MB conversation.
+    /// Not made on a nearly full disk: it would take the room the next messages need.
+    fn add_time_index(conn: &Connection) -> rusqlite::Result<()> {
+        let there = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_messages_session')";
+        let room = conn.path().and_then(|p| crate::heavy_work::statvfs(Path::new(p).parent()?))
+            .is_none_or(|(_, free)| free >= 64 << 20);
+        if conn.query_row(there, [], |r| r.get(0))?
+            || (!room && conn.query_row("SELECT EXISTS(SELECT 1 FROM messages)", [], |r| r.get(0))?)
+        {
+            return Ok(());
+        }
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, timestamp)")
     }
 
     /// Inspects an existing `state.db` in strict SQLite read-only mode BEFORE any DDL/write runs.
@@ -1751,6 +1784,53 @@ mod durability_tests {
         live.busy_handler(Some(move |retry| retry == 0 && writer.execute_batch("COMMIT").is_ok()))?;
         // Use the shared handle path to keep this connection's busy handler.
         db.live_notes = Some(Arc::new(Mutex::new(live)));
+        Ok(())
+    }
+
+    /// A store 1.3 made has no index on the rows' times: opening it adds it, and a second opening changes nothing.
+    #[test]
+    fn a_store_without_hermes_time_index_gets_it() -> rusqlite::Result<()> {
+        let home = tempfile::tempdir().unwrap();
+        let schema = |db: &StateDb| -> rusqlite::Result<(bool, i64)> {
+            let conn = db.conn()?;
+            let there = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_messages_session')", [], |r| r.get(0),
+            )?;
+            Ok((there, conn.query_row("PRAGMA schema_version", [], |r| r.get(0))?))
+        };
+        let db = StateDb::open(home.path())?;
+        db.conn()?.execute_batch("DROP INDEX idx_messages_session")?;
+        assert!(!schema(&db)?.0);
+        let opened = schema(&StateDb::open(home.path())?)?;
+        assert!(opened.0);
+        assert_eq!(schema(&StateDb::open(home.path())?)?, opened);
+        Ok(())
+    }
+
+    /// No room for that index: the store opens without it, takes messages, and gets it once there is room.
+    #[test]
+    fn a_full_disk_only_costs_the_time_index() -> rusqlite::Result<()> {
+        let home = tempfile::tempdir().unwrap();
+        let db = StateDb::open(home.path())?;
+        db.ensure_session("live", "vie", None)?;
+        let conn = db.conn()?;
+        conn.execute_batch(
+            "DROP INDEX idx_messages_session;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+             INSERT INTO messages(session_id, role, content, timestamp) SELECT 'live', 'user', 'hello', i FROM n;
+             VACUUM;",
+        )?;
+        let pages: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        let there = |conn: &Connection| -> rusqlite::Result<bool> {
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='idx_messages_session')", [], |r| r.get(0))
+        };
+        conn.query_row(&format!("PRAGMA max_page_count={}", pages + 8), [], |r| r.get::<_, i64>(0))?;
+        assert!(StateDb::add_time_index(&conn).is_err());
+        StateDb::initialize_schema(&conn, false)?;
+        assert!(!there(&conn)?);
+        conn.execute("INSERT INTO messages(session_id, role, content, timestamp) VALUES('live', 'user', 'still here', 5001)", [])?;
+        let again = StateDb::open(home.path())?;
+        assert!(there(&*again.conn()?)?);
         Ok(())
     }
 

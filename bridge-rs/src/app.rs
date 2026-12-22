@@ -307,7 +307,12 @@ impl AppState {
             watcher.briefs = Some(self.briefs.clone());
             self.spawn(Arc::new(watcher).run());
         }
+        let settings = self.config.clone();
+        self.spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || crate::agent_runtime::state_db::update_stores(&settings.get())).await;
+        });
         self.spawn(purge_loop(self.clone()));
+        self.spawn(crate::freed_memory::run_forever());
         self.spawn(crate::home_link::poll(self.clone()));
         self.spawn(crate::task_cost::sync(self.config.clone()));
         self.spawn(crate::site_memory::catalog::sync(crate::site_memory::directory(&config)));
