@@ -801,7 +801,7 @@ enum Ended {
 /// `answer` ended by its token limit, or in the middle of a line: cut. Without a single line: empty (« nothing to file »
 /// is said, `{"op": "end"}`; a model that never says it costs `TRIES` calls).
 fn ended(answer: &str, finish_reason: Option<&str>) -> Ended {
-    let last = answer.lines().map(|l| l.trim().trim_matches(',')).filter(|l| l.starts_with('{')).next_back();
+    let last = answer.lines().map(|l| l.trim().trim_matches(',')).rfind(|l| l.starts_with('{'));
     match last {
         _ if finish_reason == Some("length") => Ended::Cut,
         None => Ended::Empty,
