@@ -174,6 +174,7 @@ def test_a_message_added_to_the_turn_has_the_eyes_until_its_reply(desk, fakes, l
         assert wait_until(lambda: rows(d.view(), ADDED)[0]["id"].startswith("m_"), timeout=10), d.view()["items"]
         row, = rows(d.view(), ADDED)
         assert row["reactions"] == [EYES] and row["added_during_run"]
+        assert wait_until(lambda: watch.seen[-1] == [("m_", ["👀"])], timeout=5)
         assert b.post(f"/v1/threads/{d.thread}/reactions", headers=AUTH,
                       json={"agent": AGENT, "id": row["id"], "emoji": "👍"}).is_success
         assert signs(d.view(), ADDED) == [EYES, own]
