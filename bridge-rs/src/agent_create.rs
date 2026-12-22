@@ -242,6 +242,7 @@ pub async fn start(
     let thread = threads.main(&agent).await?;
     let notes = handed.as_ref().filter(|(_, w)| !w.trim().is_empty()).map(|(from, words)| handed_note(from, words));
     let message = crate::threads::send::NewMessage {
+        reply_to: None,
         agent: None,
         client_id: client_id.unwrap_or_else(|| format!("create-{}", crate::py::token_hex(8))),
         text: start_words(&lang).to_string(),
@@ -254,6 +255,7 @@ pub async fn start(
         thinking: None,
         by: None,
         instant_first: false,
+        reply_react: Default::default(),
     };
     let sent = crate::threads::send::send(state, &agent, Some(thread.clone()), message).await?;
     let config = state.config();

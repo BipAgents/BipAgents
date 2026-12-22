@@ -1026,6 +1026,9 @@ impl Conversations {
             let config = state.config();
             // the agents' own exchanges (with a relative's agents too) and the discussions' sessions (the person's
             // words there come from the rooms' file, `rooms_of`): not hers to keep
+            if let Err(error) = crate::threads::bubbles::decorate(state, &thread, &mut items, true, None).await {
+                tracing::warn!(%error, "could not export reactions");
+            }
             let title = thread.title.as_deref().unwrap_or("");
             if thread.kind == "pair"
                 || title.starts_with(crate::agent_pairs::SESSION_TITLE)
@@ -1135,7 +1138,9 @@ fn rooms_of(config: &Config, w: &Words, zone: Tz) -> Option<String> {
             .messages
             .iter()
             .filter(|m| m.kind == "person" && m.from == "person" && !m.text.trim().is_empty())
-            .map(|m| format!("**{}** · {}\n{}\n", w.you, render::day(m.at, zone), m.text.trim()))
+            .map(|m| {
+                format!("**{}** · {}\n{}\n", w.you, render::day(m.at, zone), crate::rooms::exported(config, &room, m))
+            })
             .collect();
         if !mine.is_empty() {
             out.push_str(&format!("## {}\n\n{}\n", room.title.trim(), mine.join("\n")));

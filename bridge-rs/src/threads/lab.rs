@@ -214,20 +214,21 @@ pub(super) async fn identify(
         .ok()
         .flatten()
         .ok_or_else(|| HttpError::new(422, "Unknown attachment"))?;
-    let hash = digest(
-        json!([
-            "owner",
-            agent.name,
-            thread.id,
-            body.text,
-            files,
-            body.instructions,
-            body.notes,
-            body.after,
-            body.thinking
-        ])
-        .to_string(),
-    );
+    let mut identity = json!([
+        "owner",
+        agent.name,
+        thread.id,
+        body.text,
+        files,
+        body.instructions,
+        body.notes,
+        body.after,
+        body.thinking
+    ]);
+    if let Some(target) = &body.reply_to {
+        identity.as_array_mut().unwrap().push(json!(target));
+    }
+    let hash = digest(identity.to_string());
     let rows = store
         .run(
             "SELECT thread_id,input_hash FROM lab_requests WHERE agent=?1 AND client_id=?2
@@ -675,6 +676,8 @@ fn sync(
 
 fn mark_deleted(tx: &Transaction<'_>, agent: &str, thread: &str, ids: Vec<String>, version: i64) -> anyhow::Result<()> {
     for id in ids {
+        tx.execute("DELETE FROM bubble_sources WHERE thread=? AND id=?", params![thread, id])?;
+        tx.execute("DELETE FROM bubble_quotes WHERE thread=? AND item=?", params![thread, id])?;
         tx.execute(
             "INSERT OR REPLACE INTO lab_deletions(agent,thread_id,item_id,version) VALUES(?,?,?,?)",
             params![agent, thread, id, version],

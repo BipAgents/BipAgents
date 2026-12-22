@@ -381,6 +381,7 @@ dependencies = [
  "tracing-subscriber",
  "unicode-general-category",
  "unicode-normalization",
+ "unicode-segmentation",
  "url",
  "uuid",
  "webpki-roots 1.0.10",

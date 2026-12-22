@@ -927,7 +927,36 @@ pub async fn sync(state: &AppState, id: &str, notify: bool) -> Result<Option<Val
         let mut new_message = false;
         let mut batches = Vec::new();
         let mut all_items = photo_items;
-        all_items.extend(items_of(&config, &share, &messages));
+        let mut visible = items_of(&config, &share, &messages);
+        // Never send an owner id or an excerpt from outside this share. Match
+        // only rows already selected for publication, by stable message uid.
+        if let Some(agent) = config.agent(Some(&s(&share, "agent"))) {
+            let mut ids = HashMap::new();
+            for (n, m) in messages.iter().enumerate().rev().take(500) {
+                if let Some(uid) = m.get("message_uid").and_then(Value::as_str) {
+                    ids.insert(format!("m-{}", message_key(m, n)), format!("m_{uid}"));
+                }
+            }
+            let thread = if is_thread(&share) {
+                let rows = state
+                    .store
+                    .run(
+                        "SELECT id FROM threads WHERE agent=? AND kind='main' LIMIT 1",
+                        vec![rusqlite::types::Value::Text(agent.name.clone())],
+                    )
+                    .await?;
+                match rows.first().and_then(|r| r["id"].as_str()) {
+                    Some(id) => crate::threads::threads_of(state).get(id).await?,
+                    None => None,
+                }
+            } else {
+                crate::threads::threads_of(state).thread_of(agent, &s(&share, "session")).await
+            };
+            if let Some(thread) = thread {
+                crate::threads::bubbles::shared(state, &thread, &mut visible, &ids).await?;
+            }
+        }
+        all_items.extend(visible);
         let beyond = pages_beyond(&config, &s(&share, "agent"), &sent, &all_items, is_thread(&share));
         all_items.extend(beyond);
         for (item_id, mut item) in all_items {

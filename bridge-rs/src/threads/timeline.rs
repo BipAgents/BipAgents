@@ -724,6 +724,9 @@ pub fn segment_items(
                 }
                 *turn = id.clone();
                 let mut body = json!({"kind": "message", "role": "person", "text": text, "attachments": attachments});
+                if raw.contains("<!--bip:voice-->") {
+                    body["_voice"] = json!(true);
+                }
                 if steered || row.display_kind.as_deref() == Some("steer") {
                     body["added_during_run"] = json!(true);
                     turn_added.push(id.clone());
@@ -1354,12 +1357,15 @@ fn bounds(items: &[Item], want: &Want) -> Bounds {
     let size = |chosen: usize| if want.chosen { chosen } else { want.limit.max(1) };
     let latest = |limit: usize| (n.saturating_sub(limit), n, None, true, None);
     if let Some(around) = &want.around {
-        match items.iter().position(|i| &i.id == around || i.id.starts_with(&format!("{around}."))) {
+        match items
+            .iter()
+            .position(|i| i.served_id() == around || &i.id == around || i.id.starts_with(&format!("{around}.")))
+        {
             Some(i) => {
                 let start = i.saturating_sub(want.before_count);
                 // saturating: a huge `after_count` (no app sends one) must not wrap into an empty page
                 let end = want.after_count.map(|a| (i + 1).saturating_add(a).min(n)).unwrap_or(n);
-                (start, end, Some(items[i].id.clone()), true, None)
+                (start, end, Some(items[i].served_id().to_owned()), true, None)
             }
             None => latest(size(LATEST_PAGE)),
         }
