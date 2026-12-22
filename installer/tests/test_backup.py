@@ -611,6 +611,7 @@ def test_legacy_mirrors_survive_until_the_first_complete_snapshot(paired_place, 
     outside.mkdir()
     (outside / "keep").write_bytes(b"untouched")
     previous.with_name("nested").symlink_to(outside, target_is_directory=True)
+    time.sleep(0.02)  # past one tick of the disk's clock: same size, only the time tells it changed
     with closing(sqlite3.connect(source)) as db:
         db.execute("INSERT INTO messages VALUES ('changed since the upgrade')")
         db.commit()
