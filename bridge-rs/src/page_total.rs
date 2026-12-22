@@ -168,9 +168,10 @@ static MENTION: LazyLock<Regex> = LazyLock::new(|| {
 /// A threshold's words right before an amount (« supérieure à 49 € », « over €50 », « ab einem Bestellwert von »): a
 /// mention only on a line that speaks of free delivery (Relecture 9: « Total à payer, plus de 32,87 € » is no mention).
 /// Never « saldo » alone: « Te betalen saldo », « Offener Saldo », « Restsaldo » are the amount due (Relecture 9, y1).
+/// Its first group: the words that compare, never those of a total; the others (« pour », « encore »…) can end one.
 static THRESHOLD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:sup[ée]rieure? [àa]|\bover|\babove|more than|plus de|bestellwert(?: von)?|m[áa]s de|meer dan|\bpour|\bd[èe]s|\bon orders?(?: of)?|\bspend|\bd[ée]pensez|\bajoutez|\bencore|\bnoch|\bgasta|\bbesteed)\s*[:\-–]?\s*(?:€|\$|£|eur|usd|gbp|chf)?\s*$",
+        r"(?i)(?:(sup[ée]rieure? [àa]|\bover|\babove|more than|plus de|bestellwert(?: von)?|m[áa]s de|meer dan|\bd[èe]s)|\bpour|\bon orders?(?: of)?|\bspend|\bd[ée]pensez|\bajoutez|\bencore|\bnoch|\bgasta|\bbesteed)\s*[:\-–]?\s*(?:€|\$|£|eur|usd|gbp|chf)?\s*$",
     )
     .expect("threshold pattern")
 });
@@ -182,10 +183,69 @@ static FREE_DELIVERY: LazyLock<Regex> = LazyLock::new(|| {
     .expect("free delivery pattern")
 });
 
-/// Whether the words `tail` right before an amount, on its line `line`, make it a mention.
-fn is_mention(tail: &str, line: &str) -> bool {
-    MENTION.is_match(tail) || (THRESHOLD.is_match(tail) && FREE_DELIVERY.is_match(line))
+/// The words of an amount the person owes, in the label a threshold's word ends (« Total pour », « Reste encore »,
+/// « Votre commande pour »).
+static OWED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\brest(?:e|ent|er|ant|ante|a|an)?\b|restbetrag|\bremain|\bbalance\b|\bsolde\b|saldo|\bbleib(?:en|t)\b|\b(?:commande|panier|achats?|your|order|basket|cart|purchase|bestellung|warenkorb|einkauf|pedido|cesta|carrito|compra|bestelling|winkelwagen)\s*$",
+    )
+    .expect("owed pattern")
+});
+/// The same right after the amount (« Encore 32,87 € à payer »).
+static OWED_AFTER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(?:€|\$|£|eur|euros?|usd|gbp|chf)?[\s:(\-–]*(?:[àa] payer|[àa] r[ée]gler|to pay|due|zu (?:be)?zahlen|offen|a pagar|por pagar|te betalen)\b")
+        .expect("owed after pattern")
+});
+/// What an amount is for, right after it: « Il vous reste encore 32,03 € pour la livraison offerte ».
+static FOR_AFTER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(?:€|\$|£|eur|euros?|usd|gbp|chf)?\s*(?:de plus|more|mehr|m[áa]s|meer)?\s*(?:pour|for|to|away from|f[üu]r|um|bis|para|voor|tot|hasta|until|avant)\b")
+        .expect("for after pattern")
+});
+/// « … encore 32,03 € d'achat ».
+static OF_PURCHASES: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^\s*(?:€|eur|euros?)?\s*d['\x{2019}]achats?\b").expect("of purchases pattern"));
+/// Words between « pour » and free delivery that tie it to an order, not to the amount.
+static ORDER_WITH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)[.!?;:|()\d]|\b(?:avec|with|mit|con|met|commande|order|articles?|items?|bestellung|artikel|pedido|bestelling)\b")
+        .expect("order with pattern")
+});
+
+/// Whether the words `tail` right before an amount, on its line (`line` before it, `after` after it), make it a mention.
+fn is_mention(tail: &str, line: &str, after: &str) -> bool {
+    MENTION.is_match(tail) || is_threshold(tail, line, after)
 }
+
+/// Whether they make it a free delivery's threshold. A word that can end a real total's label (« Total pour : 32,87 €
+/// (livraison offerte) ») makes it one only when the label names nothing owed, or when free delivery is what the amount
+/// is for.
+fn is_threshold(tail: &str, line: &str, after: &str) -> bool {
+    let Some(found) = THRESHOLD.captures(tail) else { return false };
+    if !FREE_DELIVERY.is_match(line) && !FREE_DELIVERY.is_match(after) {
+        return false;
+    }
+    let for_free_delivery = |after: &str| {
+        let (Some(link), Some(free)) = (FOR_AFTER.find(after), FREE_DELIVERY.find(after)) else { return false };
+        let between = after.get(link.end()..free.start());
+        between.is_some_and(|words| words.chars().count() <= LABEL_SPAN && !ORDER_WITH.is_match(words))
+    };
+    let owed_after = OWED_AFTER.find(after).is_some_and(|owed| {
+        // (« encore 32,03 € À payer 27,97 € »: the words are the next amount's)
+        let rest = &after[owed.end()..];
+        let next_amount = rest.trim_start_matches(|c: char| !c.is_alphanumeric()).starts_with(|c: char| c.is_ascii_digit());
+        !next_amount && !for_free_delivery(rest)
+    });
+    if owed_after {
+        return false;
+    }
+    let own = after_last_amount(line).trim();
+    let label = &own[..THRESHOLD.find(own).map_or(own.len(), |m| m.start())];
+    let total = TOTAL.is_match(label);
+    found.get(1).is_some()
+        || !(total || PAY_ANY.is_match(label) || OWED.is_match(label))
+        || (!total && OF_PURCHASES.is_match(after))
+        || for_free_delivery(after)
+}
+
 /// A label that says the amount is a part of the total, not the total.
 static PART: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -201,6 +261,38 @@ static PART_ALWAYS: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("part pattern")
 });
+/// The price of the items, in a part's label.
+static ITEMS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)articles|produits|\bitems?\b|artikel|productos|hors tva").expect("items pattern")
+});
+/// What is taken off or added to the items' price: never that price.
+static NOT_ITEMS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)remise|discount|[ée]conomi|saving|rabatt|descuento|korting|r[ée]duction|cadeau|\bgift|gutschein|geschenk|regalo|\bbons?\b|\bavoirs?\b|voucher|coupon|\bpromo|livraison|exp[ée]dition|\bport\b|shipping|delivery|versand|env[ií]o|verzend|frais|\bfees?\b|gebühr|cargo|kosten|acompte|deposit|anzahlung|aanbetaling|assurance|insurance|garantie|warranty|versicherung|seguro|verzekering|\btva\b|\bvat\b|mwst|\biva\b|\bbtw\b|משלוח|מע״מ|מע\x22מ|הנחה|דמי",
+    )
+    .expect("not items pattern")
+});
+
+/// Whether an amount of this class and label can be the price of the items: what a quantity's low reading needs
+/// (« Sous-total 249,00 € », never « Remise 249,00 € »). The label's first word of the two kinds decides (« Sous-total
+/// hors livraison », « Remise sur le sous-total »).
+fn items_price(class: Class, line_before: &str, above: &[&str]) -> bool {
+    if !matches!(class, Class::Part | Class::Total) {
+        return class == Class::ToPay;
+    }
+    let own = BRACKETS.replace_all(line_before, " ");
+    let own = after_last_amount(&own);
+    let label = if mark_only(own) { above.iter().rev().find(|l| !mark_only(l)).copied().unwrap_or("") } else { own };
+    let label = INCLUDED.replace_all(label, " ");
+    let first = |r: &Regex| r.find(&label).map(|m| m.start());
+    let items = [first(&PART_ALWAYS), first(&ITEMS)].into_iter().flatten().min();
+    match (items, first(&NOT_ITEMS)) {
+        (Some(items), Some(other)) => items < other,
+        (Some(_), None) => true,
+        (None, other) => class == Class::Total && other.is_none(),
+    }
+}
+
 /// A total to pay's label.
 static TO_PAY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -307,8 +399,9 @@ fn after_last_digit(line: &str) -> &str {
     }
 }
 
-/// The class of an amount whose line, up to it, is `line_before`, the lines above being `above` (latest last).
-fn class_of(line_before: &str, above: &[&str], below: Option<&str>) -> Class {
+/// The class of an amount whose line is `line_before` up to it and `after` from it, the lines above being `above`
+/// (latest last).
+fn class_of(line_before: &str, after: &str, above: &[&str], below: Option<&str>) -> Class {
     // Exemptions (part, mention, struck, suggestion) come only from the amount's own words, on its own line, right
     // before it (Relecture 7, w1: never from the line above); the line above may only name a total.
     // inside brackets: « (dont 4,66 € de TVA) »
@@ -324,7 +417,7 @@ fn class_of(line_before: &str, above: &[&str], below: Option<&str>) -> Class {
     }
     // before tax, a subtotal: a part, whatever else its own label says (its brackets included: « (excl. VAT) »)
     let own_words = INCLUDED.replace_all(own, " ");
-    if !mark_only(own) && PART_ALWAYS.is_match(last_chars(own_words.trim(), LABEL_SPAN)) && !is_mention(own.trim(), line_before) {
+    if !mark_only(own) && PART_ALWAYS.is_match(last_chars(own_words.trim(), LABEL_SPAN)) && !is_mention(own.trim(), line_before, after) {
         return Class::Part;
     }
     let mut cleaned = line_before.to_string();
@@ -367,7 +460,7 @@ fn class_of(line_before: &str, above: &[&str], below: Option<&str>) -> Class {
     // amount due never exempts
     if TO_PAY.is_match(tail) || PAY_WORD.is_match(tail) {
         Class::ToPay
-    } else if is_mention(tail, line_before) {
+    } else if is_mention(tail, line_before, after) {
         Class::Mention
     } else if PART.is_match(tail) {
         Class::Part
@@ -555,6 +648,7 @@ pub fn amounts(text: &str) -> Vec<Amount> {
     let text = normalised(text);
     let mut out = Vec::new();
     let mut quantities: Vec<(usize, i64)> = Vec::new();
+    let mut items: Vec<i64> = Vec::new(); // the amounts that can be the price of the items (`items_price`)
     for found in NUMBER.find_iter(&text) {
         let (start, end) = (found.start(), found.end());
         let (before, after) = (&text[..start], &text[end..]);
@@ -581,8 +675,11 @@ pub fn amounts(text: &str) -> Vec<Amount> {
                     let line_start = before.rfind('\n').map_or(0, |i| i + 1);
                     let above: Vec<&str> =
                         text[..line_start].lines().rev().take(3).collect::<Vec<_>>().into_iter().rev().collect();
-                    let class = class_of(&text[line_start..start], &above, next_line(&text, end));
+                    let class = class_of(&text[line_start..start], "", &above, next_line(&text, end));
                     if class >= Class::Total {
+                        if items_price(class, &text[line_start..start], &above) {
+                            items.push(cents);
+                        }
                         out.push(Amount { cents, codes: BARE, class, field: false });
                         continue;
                     }
@@ -683,30 +780,25 @@ pub fn amounts(text: &str) -> Vec<Amount> {
         if let Some(high) = high {
             quantities.push((out.len(), high));
         }
-        let mut class = class_of(line_before, &above, next_line(&text, end));
+        let mut class = class_of(line_before, own_line, &above, next_line(&text, end));
         // a threshold whose free delivery is said after it (« Spend €50 for free shipping », « Livraison offerte pour
         // 50 € d'achat »): a mention, its own words right before it (Relecture 10)
-        let line_end = after.find('\n').map_or(text.len(), |i| end + i);
-        if class != Class::ToPay
-            && THRESHOLD.is_match(last_chars(after_last_amount(line_before).trim(), LABEL_SPAN))
-            && FREE_DELIVERY.is_match(&text[line_start..line_end])
-        {
+        if class != Class::ToPay && is_threshold(last_chars(after_last_amount(line_before).trim(), LABEL_SPAN), line_before, own_line) {
             class = Class::Mention;
+        }
+        if high.is_none() && items_price(class, line_before, &above) {
+            items.push(cents);
         }
         out.push(Amount { cents, codes, class, field });
     }
     // a quantity's low reading stands only when a labelled total of the page is that price (« Crème × 1 249,00 € »
     // then « Total 249,00 € »); else the whole number, the higher reading (Relecture 9, y2: a low reading never wins
     // alone)
-    // A labelled total or a part (WooCommerce's « Sous-total ») that is that price, or the sum of the quantity lines'
-    // prices, agrees (Relecture 10, g: an item with paid shipping or a second item).
-    let at_list: Vec<usize> = quantities.iter().map(|(at, _)| *at).collect();
-    let sum: i64 = at_list.iter().map(|&at| out[at].cents).sum();
-    let agrees = |value: i64| {
-        out.iter()
-            .enumerate()
-            .any(|(i, a)| !at_list.contains(&i) && a.class != Class::Mention && a.class != Class::None && a.cents == value)
-    };
+    // A labelled total or the items' own (WooCommerce's « Sous-total ») that is that price, or the sum of the quantity
+    // lines' prices, agrees (Relecture 10, g: an item with paid shipping or a second item); never a discount, a fee or a
+    // gift card that happens to be that price (`items_price`).
+    let sum: i64 = quantities.iter().map(|&(at, _)| out[at].cents).sum();
+    let agrees = |value: i64| items.contains(&value);
     let all_agree = agrees(sum);
     let keep: Vec<bool> = quantities.iter().map(|&(at, _)| all_agree || agrees(out[at].cents)).collect();
     for ((at, high), keep) in quantities.into_iter().zip(keep) {
@@ -1743,9 +1835,8 @@ mod review_11 {
     }
 
     #[test]
-    #[ignore = "à durcir ensuite (Correction 12 scope: only the orphan regression)"]
     fn t_lesser_a_threshold_word_ending_a_real_totals_label_on_a_free_delivery_line_exempts_it() {
-        // à durcir: Correction 11's new THRESHOLD words (« pour », « encore », « spend »…) with free-delivery words
+        // Correction 11's new THRESHOLD words (« pour », « encore », « spend »…) with free-delivery words
         // anywhere on the line make a real higher total a mention (« dès » was already one)
         for page in [
             "Montant de votre panier : 27,97 €\nTotal pour : 32,87 € (livraison offerte)",
@@ -1756,9 +1847,8 @@ mod review_11 {
     }
 
     #[test]
-    #[ignore = "à durcir ensuite (Correction 12 scope: only the orphan regression)"]
     fn a_lesser_any_part_equal_to_a_quantitys_low_reading_makes_it_agree() {
-        // à durcir: « Récapitulatif × 1 249,00 € » (a close button on the total's own line) read 249,00 because a part
+        // « Récapitulatif × 1 249,00 € » (a close button on the total's own line) read 249,00 because a part
         // (« Remise 249,00 € ») happens to be that price
         let page = "Montant de votre panier : 1 199,00 €\nLivraison 50,00 €\nRécapitulatif × 1 249,00 €\nRemise 249,00 €";
         assert_ne!(total(page, 119_900, "EUR"), PageTotal::Approved);
@@ -1790,5 +1880,137 @@ mod correction_12 {
         }
         // PayPal's « 27,97 € EUR »: the code is that amount's mark, no free one
         assert_eq!(total("Total 27,97 € EUR\n28\nTotal à payer 27,97 €", 2797, "EUR"), PageTotal::Approved);
+    }
+}
+
+/// fix-131-total-et-clic (22/12): a free-delivery line's real total, a close button read as a quantity, and the ordinary
+/// lines beside them.
+#[cfg(test)]
+mod correction_13 {
+    use super::*;
+
+    fn total(page: &str, cents: i64) -> PageTotal {
+        page_total(&[page.to_string()], cents, "EUR")
+    }
+
+    #[test]
+    fn a_real_total_on_a_free_delivery_line_is_never_a_threshold() {
+        for line in [
+            "Total pour : 32,87 € (livraison offerte)",
+            "Total pour 32,87 € livraison offerte",
+            "Total (livraison offerte) pour : 32,87 €",
+            "Livraison offerte. Total pour : 32,87 €",
+            "Livraison offerte Total pour : € 32,87",
+            "Montant pour : 32,87 € et livraison offerte",
+            "Total pour : 32,87 € pour votre commande avec livraison offerte",
+            "Livraison offerte ! Reste encore : 32,87 €",
+            "Il reste encore 32,87 € à payer, livraison offerte",
+            "Livraison offerte : encore 32,87 € à payer",
+            "Total pour : 32,87 € d'achats (livraison offerte)",
+            "Votre commande pour 32,87 € (livraison offerte)",
+            "Paiement pour : 32,87 € (livraison offerte)",
+            "Total spend: €32.87 (free delivery)",
+            "Your spend: €32.87 (free delivery)",
+            "Total on order: €32.87 (free shipping)",
+            "Free shipping! Remaining spend: €32.87",
+            "Gesamt noch: 32,87 € (kostenloser Versand)",
+            "Kostenloser Versand! Es bleiben noch 32,87 €",
+            "Noch 32,87 € zu zahlen (versandkostenfrei)",
+            "Noch 32,87 € offen, versandkostenfrei",
+            "Envío gratis. Total pedido, gasta: 32,87 €",
+            "Gratis verzending. Totaal besteed: € 32,87",
+            "Total pour : 32,87 (livraison offerte)",
+        ] {
+            for page in [format!("Montant de votre panier : 27,97 €\n{line}"), format!("{line}\nTotal panier 27,97 €")] {
+                assert_ne!(total(&page, 2797), PageTotal::Approved, "{page}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_free_delivery_threshold_stays_a_mention() {
+        let mut refused = Vec::new();
+        for line in [
+            "Plus que 12,00 € pour la livraison offerte",
+            "Livraison offerte dès 49 €",
+            "Livraison offerte pour 50 € d'achat",
+            "Livraison offerte pour toute commande supérieure à 49 €",
+            "Livraison offerte pour un montant supérieur à 49 €",
+            "Livraison offerte pour un total de plus de 49 €",
+            "Pour 50 € d’achats, livraison offerte",
+            "Il vous reste encore 32,03 € pour profiter de la livraison offerte",
+            "Livraison offerte : il vous reste encore 32,03 € d'achat",
+            "Montant manquant : encore 32,03 € pour la livraison gratuite",
+            "Livraison offerte et paiement en 3 fois pour 50 € d'achat",
+            "Encore 32,03 € et livraison offerte !",
+            "Ajoutez 32,03 € et profitez de la livraison gratuite",
+            "Ajoutez encore 32,03 € à votre panier pour la livraison offerte",
+            "Livraison offerte sur votre commande : ajoutez 32,03 €",
+            "Livraison offerte (pour 50 € d'achat)",
+            "Livraison offerte : encore 32,03 € À payer 27,97 €",
+            "Spend €50 for free shipping",
+            "Spend €32.03 more to get free shipping",
+            "Free shipping on orders over €50",
+            "Free delivery on a total over €50",
+            "Free shipping on orders of €50",
+            "Versandkostenfrei ab 50 €",
+            "Noch 32,03 € bis zum kostenlosen Versand",
+            "Es bleiben noch 32,03 € bis zum kostenlosen Versand",
+            "Noch 32,03 € offen bis zum kostenlosen Versand",
+            "Kostenloser Versand ab einem Bestellwert von 50 €",
+            "Gasta 32,03 € más para el envío gratis",
+            "Envío gratis en pedidos de más de 50 €",
+            "Besteed € 32,03 meer voor gratis verzending",
+        ] {
+            let page = format!("{line}\nSous-total 27,97 €\nTotal à payer 27,97 €");
+            if total(&page, 2797) != PageTotal::Approved {
+                refused.push(line);
+            }
+        }
+        assert!(refused.is_empty(), "{refused:#?}");
+    }
+
+    #[test]
+    fn only_the_items_price_confirms_a_quantity() {
+        const PANEL: &str = "Montant de votre panier : 1 199,00 €\nLivraison 50,00 €\n";
+        for line in [
+            "Remise 249,00 €",
+            "Remise sur le sous-total 249,00 €",
+            "Remise HT 249,00 €",
+            "Livraison 249,00 €",
+            "Frais de dossier 249,00 €",
+            "Acompte 249,00 €",
+            "TVA 249,00 €",
+            "Total (dont 249,00 € de TVA)",
+            "Montant de la carte cadeau 249,00 €",
+            "Montant de la carte cadeau\n249,00 €",
+            "Discount €249.00",
+            "Gift card amount: €249.00",
+            "Rabatt 249,00 €",
+            "Gutschein Betrag 249,00 €",
+            "Descuento 249,00 €",
+            "Korting € 249,00",
+        ] {
+            for heading in ["Récapitulatif ×", "Summary ×", "Zusammenfassung ×", "Resumen x"] {
+                let page = format!("{PANEL}{heading} 1 249,00 €\n{line}");
+                assert_ne!(total(&page, 119_900), PageTotal::Approved, "{page}");
+            }
+        }
+        for line in [
+            "Sous-total 249,00 €",
+            "Sous-total (hors livraison) 249,00 €",
+            "Sous-total hors frais de port 249,00 €",
+            "Total articles 249,00 €",
+            "Montant des produits 249,00 €",
+            "Total HT 249,00 €",
+            "Total hors TVA 249,00 €",
+            "Subtotal €249.00",
+            "Total excl. VAT €249.00",
+            "Zwischensumme inkl. MwSt. 249,00 €",
+            "Subtotaal € 249,00",
+        ] {
+            let page = format!("Téléviseur × 1 249,00 €\n{line}\nLivraison 4,90 €\nTotal à payer 253,90 €");
+            assert_eq!(total(&page, 25_390), PageTotal::Approved, "{page}");
+        }
     }
 }
