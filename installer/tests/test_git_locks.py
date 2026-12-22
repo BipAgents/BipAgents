@@ -21,6 +21,7 @@ class Place(World):
     def __init__(self, tmp):
         super().__init__(tmp)
         git(self.new, "config", "uploadpack.allowAnySHA1InWant", "true")
+        (self.new / "same").write_text("the same in both versions")
         self.files(1500)
         self.stable = commit(self.new, "0.1 with its files")
         self.files(3000)
@@ -124,6 +125,16 @@ def test_what_was_written_by_hand_is_never_put_back(place):
     assert place.head() == place.stable
     assert [(place.dir / name).read_text() for name in ("f1", "f2000", "mine")] == ["by hand"] * 3
     assert "f0" not in git(place.dir, "status", "--porcelain", env=place.env).split()
+
+
+def test_a_file_the_next_version_leaves_alone_keeps_what_was_cut_from_it_by_hand(place):
+    """Its start only, as a checkout killed there would leave, but that checkout had no reason to write it."""
+    place.fetched()
+    cut = (place.dir / "same").read_bytes()[:10]
+    (place.dir / "same").write_bytes(cut)
+    place.lock("index.lock", 3700)
+    place.ordered()
+    assert (place.head(), (place.dir / "same").read_bytes()) == (place.next, cut)
 
 
 @pytest.mark.parametrize("name", LOCKS)

@@ -261,6 +261,7 @@ half_written() {
   done
 }
 of_the_next() {
+  ! git -C "$DIR" diff --quiet HEAD FETCH_HEAD -- "$1" 2>/dev/null || return 1   # it had nothing to write there
   [ -f "$DIR/$1" ] && git -C "$DIR" cat-file -e "FETCH_HEAD:$1" 2>/dev/null || return 1
   { git -C "$DIR" show "FETCH_HEAD:$1" | head -c "$(($(wc -c <"$DIR/$1")))" || true; } 2>/dev/null | cmp -s - "$DIR/$1"
 }
