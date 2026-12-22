@@ -42,7 +42,8 @@ What follows is only what the site has to stay true to, and how to work in this 
 3. **Prices** come from `site/config.json` (per currency, web vs store, monthly/yearly) and must equal what the
    checkout charges. Don't type prices in pages; change them only there, and only when the owner says so.
 4. **Legal texts** are rendered from `docs/legal/*.md`. Don't rewrite them in the site; if wording must change, it
-   changes there (and those texts carry legal weight: ask first).
+   changes there (and those texts carry legal weight: ask first), on the live sites' branch, `site-live-1-3`. Another
+   branch takes them with `python3 site/legal_source.py --from <commit>`; the build stops when the two differ.
 5. **The demo is the app's real demo** (`App/Resources/Demo/demo.json`, shared with the iPhone and Android apps).
    Don't edit it for the site's sake without telling the owner: the apps use the same file.
 6. **The Bips** are the apps' Goutte, drawn by the apps' own renderer (`src/shared/bips.js` over
@@ -59,6 +60,7 @@ cd bipagents-private && git checkout main-next              # the branch with th
 git switch -c site-<your-topic>                             # your own branch
 python3 site/build.py --serve                               # http://127.0.0.1:8770 (bipagents.com), :8771 (kerfystudio.com)
 python3 scripts/test_deploy_sites.py                        # the sites' checks
+python3 scripts/test_legal_source.py                        # one source for the legal texts
 ```
 
 - Python 3.9+ is enough to build; Node and Chrome/Brave only refresh the Bips' still pictures and the link previews.

@@ -568,8 +568,8 @@ def test_j20_a_routines_report_shows_in_the_boite_and_the_conversation(journey):
     for thread in {r.get("c") for r in boite() if r.get("c")}:
         displayable.check(journey.bridge, journey.page(thread), AGENT)
     # its reading is « Écouter » (`audio`), never one of its files: only the PDF it made (Alex 8/11: a file to play)
+    assert wait_until(lambda: boite()[0]["boite"]["has_audio"], timeout=20), boite()
     [row] = boite()
-    assert row["boite"]["has_audio"] is True, row["boite"]
     assert [a["kind"] for a in row["boite"]["attachments"]] == ["file"], row["boite"]
     [item] = [i for i in journey.page(row["c"])["items"] if i["kind"] == "boite"]
     assert item["boite"]["audio"] is True and [a["kind"] for a in item["attachments"]] == ["file"], item

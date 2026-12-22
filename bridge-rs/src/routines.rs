@@ -2369,10 +2369,7 @@ async fn start_run(state: &AppState, id: &str, via: Via, moved: Option<(&str, Ru
             Some(crate::task_frame::After::Retry(_)) => status.push_str(", retry"),
             Some(crate::task_frame::After::AiAlert(id)) => {
                 status.push_str(", paused");
-                let lang = crate::task_frame::lang_of_agent(&config, &agent.name);
-                let line = crate::task_frame::ai_title(lang, &flat(&shown_agent(&config, &agent.name), NAME_MAX));
-                let run_id = format!("{}{}", crate::task_frame::RUN_PREFIX, id);
-                crate::task_frame::raise(state, &agent, &run_id, &line, true).await;
+                announce_outage(state, &agent, &id, false).await;
             }
             Some(crate::task_frame::After::JoinedAi) => {
                 status.push_str(", paused");
@@ -2467,16 +2464,21 @@ pub fn failed_as(
             .filter(|other| other.agent == agent && other.by.is_none())
             .find_map(|other| other.frame.fix.as_ref().filter(|fix| fix.variant == AI))
             .cloned();
-        let frame = &mut book.routines[index].frame;
         if let Some(fix) = shared {
-            frame.fix = Some(fix);
-            return Some((After::JoinedAi, replaced));
+            // The first audible owner can promote a previously silent card. Keep its journal id.
+            let first_audible = fix.alert_id.is_some() && !book.routines[index].muted
+                && !book.routines.iter().any(|r| !r.muted && r.frame.fix.as_ref().is_some_and(|f| f.id == fix.id));
+            let step = if first_audible { After::AiAlert(fix.id.clone()) } else { After::JoinedAi };
+            book.routines[index].frame.fix = Some(fix);
+            return Some((step, replaced));
         }
+        let frame = &mut book.routines[index].frame;
         let id = py::token_hex(6);
         frame.fix = Some(Fix {
             id: id.clone(),
             at: now,
             variant: AI.into(),
+            alert_id: Some(crate::threads::new_id("n_")),
             since: frame.failing_since,
             failures: frame.failures,
             reason: AI.into(),
@@ -2488,6 +2490,78 @@ pub fn failed_as(
         crate::task_frame::withdraw(config, &old);
     }
     Some(step)
+}
+
+/// Only new, outstanding cards participate. Several paused routines can own the same card.
+pub(crate) fn resume_outages(state: &AppState) {
+    let config = state.config();
+    let mut seen = std::collections::HashSet::new();
+    for r in all(&config, None) {
+        let Some(fix) = r.frame.fix else { continue };
+        if fix.variant != crate::task_frame::AI || fix.alert_id.is_none() || !seen.insert(fix.id.clone()) {
+            continue;
+        }
+        let Some(agent) = config.agent(Some(&r.agent)).cloned() else { continue };
+        let app = state.clone();
+        state.spawn(async move { announce_outage(&app, &agent, &fix.id, true).await });
+    }
+}
+
+async fn announce_outage(state: &AppState, agent: &AgentConfig, id: &str, replay: bool) {
+    if let Err(error) = send_outage(state, agent, id, replay).await {
+        tracing::warn!(%error, card = id, "AI outage alert pending");
+    }
+}
+
+async fn send_outage(state: &AppState, agent: &AgentConfig, id: &str, replay: bool) -> anyhow::Result<()> {
+    use crate::push::notices::{Notice, Pointer};
+    let config = state.config();
+    let run_id = format!("{}{}", crate::task_frame::RUN_PREFIX, id);
+    let lang = crate::task_frame::lang_of_agent(&config, &agent.name);
+    let line = crate::task_frame::ai_title(lang, &flat(&shown_agent(&config, &agent.name), NAME_MAX));
+    crate::task_frame::raise(state, agent, &run_id, &line, false).await;
+
+    // The card may have been answered during placement.
+    let book = existing(&config)?;
+    let mut owners = book.routines.iter().filter(|r| r.agent == agent.name && r.by.is_none()
+        && r.frame.fix.as_ref().is_some_and(|f| f.id == id && f.variant == crate::task_frame::AI));
+    let Some(owner) = owners.next() else { return Ok(()) };
+    let Some(fix) = &owner.frame.fix else { return Ok(()) };
+    let Some(n) = fix.alert_id.clone() else { return Ok(()) };
+    let pointer = Pointer { n, ..Default::default() };
+    let notice = Notice::Card { line, key: crate::tool_asks::PUSH_KEY.into(), id: run_id };
+    let mut event = notice.event(&agent.name, &state.push.context(&agent.name)).expect("card event");
+    event.at = DateTime::from_timestamp_millis((fix.at * 1000.) as i64).map(crate::store::iso);
+    event.quiet = owner.muted && owners.all(|r| r.muted);
+    let prepared = state.push.prepare_notice(&event, &pointer);
+    let inserted = crate::notifications::insert(&state.store, &prepared.row(&event, &pointer)).await?;
+    if event.quiet {
+        if inserted {
+            state.push.announce(&event, &pointer);
+        }
+        return Ok(());
+    }
+    if !inserted {
+        let promoted = state.store.run_count(
+            "UPDATE notifications SET push='pending' WHERE id=? AND push='skipped:muted' AND push_attempts=0",
+            vec![pointer.n.clone().into()],
+        ).await?;
+        // A concurrent first owner may already be sending. Only its sender can clear the reservation.
+        if promoted == 0 && !replay {
+            return Ok(());
+        }
+    }
+    state.push.send_pending(&event, &pointer, false, replay).await?;
+    change(&config, |book| {
+        for r in &mut book.routines {
+            if let Some(f) = &mut r.frame.fix {
+                if f.id == id && f.alert_id.as_ref() == Some(&pointer.n) {
+                    f.alert_id = None;
+                }
+            }
+        }
+    })?;
+    Ok(())
 }
 
 fn pause_failed(r: &mut Routine) -> Option<String> {

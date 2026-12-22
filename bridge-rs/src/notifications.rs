@@ -207,11 +207,17 @@ pub(crate) fn values(row: &NewRow<'_>) -> Vec<Param> {
 /// Inserts the row unless its dedupe key is taken: false then (the event was journaled already).
 pub async fn insert(store: &Store, row: &NewRow<'_>) -> anyhow::Result<bool> {
     let n = store.run_count(INSERT, values(row)).await?;
-    if n > 0 && rand::random::<u8>() == 0 {
+    if n > 0 {
+        prune_sometimes(store).await;
+    }
+    Ok(n > 0)
+}
+
+pub(crate) async fn prune_sometimes(store: &Store) {
+    if rand::random::<u8>() == 0 {
         let cutoff = iso(utcnow() - chrono::Duration::days(KEEP_DAYS));
         let _ = store.run_count("DELETE FROM notifications WHERE created_at < ?", vec![text(&cutoff)]).await;
     }
-    Ok(n > 0)
 }
 
 pub async fn set_push(store: &Store, id: &str, push: &str) -> anyhow::Result<()> {

@@ -400,7 +400,7 @@ fn opened_turn(
            AND turn_start=? AND turn_start+turn_writes=tick AND tick=?
            AND turn_writes=7 AND turn_bumps=1 AND turn_user=? AND turn_run=? AND turn_reply IS NULL
            AND (SELECT count(*) FROM pragma_table_info('threads'))=9
-           AND (SELECT count(*) FROM pragma_table_info('notifications'))=17)",
+           AND (SELECT count(*) FROM pragma_table_info('notifications'))=18)",
         params![agent, thread, start, new.bridge_tick(), user["id"].as_str(), pending["run"]["run_id"].as_str()],
         |r| r.get::<_, bool>(0),
     )?;
@@ -446,7 +446,7 @@ fn completed_turn(
            AND turn_start=? AND turn_start+turn_writes=tick AND tick=?
            AND turn_bumps=2 AND turn_writes IN (9,10) AND turn_run IS NOT NULL AND turn_user=? AND turn_reply=?
            AND (SELECT count(*) FROM pragma_table_info('threads'))=9
-           AND (SELECT count(*) FROM pragma_table_info('notifications'))=17)",
+           AND (SELECT count(*) FROM pragma_table_info('notifications'))=18)",
         params![agent, thread, start, new.bridge_tick(), user["id"].as_str(), reply["id"].as_str()],
         |r| r.get(0),
     )

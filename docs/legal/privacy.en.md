@@ -2,18 +2,18 @@ English · [Français](privacy.fr.md) · [Deutsch](privacy.de.md) · [Español](
 
 # BipAgents privacy policy
 
-> Last updated: 18 December 2026.
+> Last updated: 22 December 2026.
 
 ## In short
 
-- BipAgents connects your phone to **your own AI agents**, built on Hermes Agent. They run either **on your own computer or server**, or, with the **all-included offer**, on **your server**, an account on a machine that Kerfy Studio rents
-  from a hosting partner. Your conversations, files, voice and your agents' memory stay on that server and with the AI
-  model provider that answers them. **Kerfy Studio, the app's publisher, does not read them.**
-- No ads, no tracking across apps or websites. We count where our subscribers come from, per campaign and per week
-  (section 5.11). With the all-included offer, we also measure a server's first days and which features are used each
-  week, without any content (sections 5.12 and 5.13). On Android, the Google services built into the app (maps,
-  document scanner) send Google their own technical data (section 7). No account with your own server; an account
-  for the all-included offer.
+- BipAgents connects your phone to **your own AI agents**. They run either **on your own computer or server**, or,
+  with the **all-included offer**, on **your server**, an account on a machine that Kerfy Studio rents from a hosting
+  partner. Your conversations, files, voice and your agents' memory stay on that server and with the AI model provider
+  that answers them. **Kerfy Studio, the app's publisher, does not read them.**
+- No ads, no tracking across apps or websites. We only count where our subscribers come from, per campaign and per
+  week (section 5.11), and, with the all-included offer, a few measures of a server's first days, without any content
+  (section 5.12). On Android, the Google services built into the app (maps, document scanner) send Google their
+  own technical data (section 7). No account with your own server; an account for the all-included offer.
 - With your own server, Kerfy Studio can receive only five things:
   1. what it takes to deliver your **notifications** through its relay: a sealed device token, never the text of your
      messages in clear;
@@ -55,16 +55,16 @@ With your own computer or your own server:
 
 | Where | What is there | Who decides |
 |---|---|---|
-| **Your own server** (your computer, or a server you rent yourself) | Hermes Agent, your agents, your conversations, your files, their memory, their scheduled tasks, the password vault | You |
+| **Your own server** (your computer, or a server you rent yourself) | BipAgents, your agents, your conversations, your files, their memory, their scheduled tasks, the password vault | You |
 | **Your model provider** (a cloud API such as OpenRouter, or a model running at home) | Each message your agents send it to be answered | You, under that provider's terms |
 | **Your phone** | What the app keeps in order to work (section 3) | You |
 | **Kerfy Studio** | Only what section 4 describes | Kerfy Studio |
 
-- **BipAgents is built on Hermes Agent, open-source software by Nous Research**
-  (https://github.com/NousResearch/hermes-agent), which you install on your own machine. The app connects to it
-  directly, through **Tailscale** (a private network between your devices) or your **local network**. Kerfy Studio
-  does not host your agents and has no access to your server. For this data, Kerfy Studio is neither a controller
-  nor a processor.
+- **BipAgents runs your agents with its own engine**, which you install on your own machine. It is compatible with
+  Hermes Agent, open-source software by Nous Research (https://github.com/NousResearch/hermes-agent). The app connects
+  to your server directly, through **Tailscale** (a private network between your devices) or your **local network**.
+  Kerfy Studio does not host your agents and has no access to your server. For this data, Kerfy Studio is neither a
+  controller nor a processor.
 - **If you rent a server**, its hosting provider technically has access to its disk. Pick one you trust (for
   instance in the European Union).
 - **Your model provider** receives the messages it answers and processes them under its own terms and privacy
@@ -108,12 +108,13 @@ that conversation.
 - **When a member is removed.** If the agent's creator removes you, your messages stay in the shared conversation
   with your first name, and your files are removed. To stop being part of the agent, ask its creator to remove you. If
   you delete your account, your first name is replaced with "Former member". You can ask for your messages to be
-  erased: write to privacy@bipagents.com. If the creator deletes the agent, or deletes their account or their server,
-  the agent, its conversation and its files are erased for everyone.
+  erased: write to privacy@bipagents.com. If the creator deletes the agent, the agent, its memory and its files are
+  erased for everyone. Today, however, part of the conversation (the text of messages, for example) stays on that
+  person's server; we are fixing it. If they delete their server, everything is erased.
 - **Who decides.** The agent's creator chooses its members and its tools, and can remove a member. On their own server,
   they are responsible towards the other members.
 - **During the beta**, what the members write to the agent counts as use of the server that hosts it. If that server
-  is freed anyway (section 5.15), the shared conversation, kept with the agent's creator, stops for all members until
+  is freed anyway (section 5.14), the shared conversation, kept with the agent's creator, stops for all members until
   the creator takes their server back; the same goes for the read-only shares of their agents.
 
 **A personal agent shared with your relatives.** You can let them read your conversations with one of your agents
@@ -189,8 +190,9 @@ tools. With your permission (Calendars on the iPhone, Calendar on Android), the 
 including the accounts added to it (Google, Outlook…), and sends a copy of their events, from a week before to two
 months after today (title, times, place, notes), **only to your own server** (or to your server with the all-included offer), when the app opens. The copy stays there, replaced at each sending, and it is deleted once no agent may read
 it any more. Only the agents you chose read it. For each agent, you choose whether it may read your calendar, and
-whether it may add, move and delete events (under Calendar's small arrow); at first it may do both, without asking
-you again. When an agent allowed to do so adds, changes or deletes an event, your phone does it; a right you take back
+whether it may add, move and delete events (under Calendar's small arrow); at first it may do both; before deleting an
+event, it asks you. When an agent allowed to do so adds, changes or deletes an event, your phone does it; a right you
+take back
 cancels its requests still waiting. The agent's AI model receives the events the agent reads to answer you. Kerfy
 Studio does not read them (with the offer, it hosts your server without accessing it, section 5.1). **Legal basis**:
 your consent (GDPR article 6.1.a), which you give by turning Calendar on for an agent (on Android, after a window that
@@ -269,9 +271,12 @@ and your server only pass the data on and read only the site's name. A notificat
 (iPhone) shows it while it lasts, with « Stop ». Never for a shared or family agent. Kerfy Studio receives none of it.
 **Legal basis**: providing the feature you choose (GDPR article 6(1)(b)).
 
-**Your approval choices.** The actions you allowed with "Always let …" for each agent, the sites blocked with "Always
-decline" and the pending requests are kept on your own server (or your server with the offer); a pending request is deleted after 24
-hours without an answer. Kerfy Studio receives none of it.
+**Your approval choices.** The actions you allowed with "Always let …" for each agent and the pending requests are
+kept on your own server (or your server with the offer); a pending request is deleted after 24 hours without an
+answer. Kerfy Studio receives none of it.
+
+**Accounts created by your agents.** When an agent creates an account on a site, the username and the password are kept
+encrypted in the vault of your own server (or your server with the offer).
 
 ## 4. What Kerfy Studio may receive
 
@@ -423,17 +428,20 @@ subscriptions and servers is called the guichet.
   addresses if you turn them on, technical monitoring and handling abuse.
 - **The content of your server** (your agents, your conversations, your files, their memory, their routines, the
   password vault): you decide what you put there. Kerfy Studio hosts it and has it processed by the AI model only to
-  provide you with the service (GDPR article 6(1)(b)), **without accessing it**: its software does not read it.
-  Signed maintenance orders can also start encryption on your server. The control service receives the result without the contents of your files. Access to Kerfy Studio's accounts at the hosting providers is restricted to the company. The content of a
+  provide you with the service (GDPR article 6(1)(b)), **without accessing it**: its software does not read it (the
+  orders a machine carries out are to reinstall a server, update it to a published version of BipAgents' open source
+  code, reopen it, move it to another machine, erase it or protect its vault's keys; none of them sends us its
+  content). Access to Kerfy Studio's accounts at the hosting providers is restricted to the company. The content of a
   server would only be accessed to meet a legal obligation (a court order, for instance), and you would be told when
   the law allows it. Like any hosting provider, OVHcloud and Hetzner have physical access to their machines. If your
   server holds health data, Health's or what you tell your agents about your health, Kerfy Studio hosts it and has it
   processed by the AI model only with your explicit consent (GDPR article 9(2)(a)): for Health, the one you give when
   you turn it on for an agent (section 3), and only with a model that runs in the European Union; for your
-  conversations, the explicit consent you give by choosing to tell your agents about your health, after being
-  informed in this policy: those words are hosted on your server and processed by the AI model only to answer you, only
-  with a model that runs in the European Union, and never for advertising. You do not have to talk about it. You can
-  erase it by deleting the conversations or your server, and you can stop talking about it at any time.
+  conversations, the explicit consent you give by choosing to tell your agents about your health, after being informed
+  in this policy: those words are hosted on your server and processed by the AI model only to answer you, only with a
+  model that runs in the European Union, and never for advertising. You do not have to talk about it. You can erase it
+  by deleting the conversations or your server (today, traces of a deleted conversation, such as the text of a call, may
+  stay on your server; we are fixing it), and you can stop talking about it at any time.
 - **Apple and Google** are responsible for their own processing when you sign in with them and when you pay in their
   store.
 - **Stripe** (Stripe Payments Europe, Ltd., Ireland) processes the payment when you buy on the bipagents.com website
@@ -459,7 +467,7 @@ account deletion date, if you asked for it. Not your photo, never the keys to yo
 **Purposes.** Signing you in, linking your subscription and your servers, approving your devices, recovering your
 account, sending you sign-in codes, security notices (new device, recovery in progress), the confirmation of your
 purchase, the acknowledgement of a withdrawal, the deletion notices, the day-5 notice of a beta server nobody writes
-to (section 5.15) and the end-of-beta notice, handling invitations. No promotional email: a
+to (section 5.14) and the end-of-beta notice, handling invitations. No promotional email: a
 commercial message would only be sent if you ticked a box to agree to it.
 **Legal basis.** Performance of the contract (GDPR article 6(1)(b)).
 **Retention.** As long as your account exists. When you delete it, it is erased **30 days** after your request (your
@@ -552,7 +560,7 @@ then 5 years in archive, as proof of the contract (article 2224 of the French Ci
 24 months from when the phone was first marked (its free week, or the first subscription taken from it), kept apart
 from your account. IP address: never stored in clear; its fingerprint, in memory, 15 minutes at most for the free week, 2 days at most
 for the other limits. The fingerprint kept 2 days, that of an Android phone that used a beta code and each server's
-measures (section 5.12) then stay up to 30 days in the encrypted copies of the database. The DeviceCheck bits are kept by Apple.
+measures (section 5.12) then stay a little over 32 days in the encrypted copies of the database (section 5.5). The DeviceCheck bits are kept by Apple.
 
 ### 5.4 Your server and the AI model
 
@@ -585,20 +593,18 @@ are erased 30 days after they stopped.
 
 ### 5.5 Backups
 
-**Encryption on your server.** A disk copy alone cannot open the encrypted folder. If you already had files there, we try to overwrite the originals before deleting them. Readable traces may remain, especially on SSDs. A stolen backup remains unreadable without its separate key. Someone who controls the running server could still read the data while it is open.
-
-Your vault, email accounts and connections to other services have an extra layer of protection. One part of the key stays on your server. Kerfy Studio’s key service keeps the other at Scaleway in Amsterdam. After a restart, your server requests it automatically, without your phone. If the service is unavailable, opening has to wait.
-
-Kerfy Studio operates the key service and could technically combine the two parts. Kerfy Studio backs up the key service at IONOS. Encryption does not cover earlier disk images or traces of files deleted before or during migration. Backups made before the vault was sealed may still contain the old vault keys.
-
 Your server backs itself up a few minutes after each activity, and at least once a day. The backup is **encrypted on the server**, before it leaves, with a key that stays
 on the server and on your devices, plus a copy of this key encrypted with your recovery code (section 5.2), which Kerfy
 Studio cannot open. On the all-included offer the server is on a machine Kerfy Studio rents, so the key is there too, and
 technically the host as well as Kerfy Studio could access it; our software reads neither your server nor its backups,
 and we would only do so if the law required it. Kerfy Studio keeps these
-backups at **Scaleway** (Scaleway SAS, France; object storage in Paris, region fr-par) without being able to read them:
-those of the last 2 hours, then one per hour for 48 hours, one per day for 21 days, nothing older. They are erased with your server. What a server deletes from its backups is first set aside 5 days by the guichet (against a malicious deletion), then
-erased; at Scaleway, a replaced or deleted version of a file is kept 1 day, then erased. So what you delete or ask an agent to forget has left the backups, every copy of them included, **within 30 days**. The data stays in the European Union.
+backups at **Scaleway** (Scaleway SAS, France; object storage in Paris, region fr-par) without being able to read them.
+We plan to keep those of the last 2 hours, then one per hour for 48 hours and one per day for 21 days. They are erased
+with your server. What a server deletes from its backups is first set aside 5 days by the guichet (against a malicious
+deletion), then
+erased; at Scaleway, a replaced or deleted version of a file is kept 1 day, then erased. Today, a defect keeps some
+backups longer: what you delete or ask an agent to forget may stay in them until your server is erased. We are fixing
+it. The data stays in the European Union.
 
 **The guichet's backups.** The guichet (your account, your subscription, the servers' technical data) is backed up at Scaleway too, in copies Kerfy Studio encrypts before they leave. Routine copies are erased after 30 days. To restore the database to any point in the last 32 days, Kerfy Studio also keeps the last full backup before that period and the subsequent change logs, all encrypted. That backup can therefore be more than 32 days old.
 
@@ -611,15 +617,17 @@ the image that held it is replaced within about a day.
 ### 5.6 Technical monitoring and outages
 
 Every two minutes, each machine sends the guichet: its memory, its disk and its load, and for each server, whether its
-bridge answers, whether its Hermes Agent runs or sleeps, its BipAgents version, the time of its latest successful
-backup, the memory it uses, whether a task is running in it, the number of its agents that have their own space and
-your time zone (the time of its latest request from the app and of its next routine are sent too, but the guichet
-does not keep them). **Never any content.** This data is used to spot an outage, move servers (during your night,
-never in the middle of a task), refill your AI credit on Monday at 4 a.m. your time, roll out updates in waves and
-alert Kerfy Studio.
+bridge answers, whether its engine runs or sleeps, its BipAgents version, the time of its latest successful backup,
+the memory it uses, whether a task is running in it, the number of its agents that have their own space and your time
+zone (the time of its latest request from the app and of its next routine are sent too, but the guichet does not keep
+them). **Never any content.** This data is used to spot an outage, move servers (during your night, never in the
+middle of a task), refill your AI credit on Monday at 4 a.m. your time, roll out updates in waves and alert Kerfy
+Studio.
 
 When the machine of your server goes down, is moved or comes back, your phones are told through the notification relay, with
 a generic text: for this, the guichet keeps your phones' sealed tokens linked to your server.
+
+After a move, the old copy of your server, stopped, stays on the old machine for up to 7 days, then it is erased.
 
 **Legal basis.** Performance of the contract (GDPR article 6(1)(b)).
 **Retention.** The latest values, replaced with each report, except each server's memory: its highest value of each
@@ -638,8 +646,9 @@ Studio's legitimate interest in protecting its service and its customers (articl
 
 ### 5.8 Your agents' e-mail addresses
 
-**What it is.** You can give an agent you choose its own e-mail address, such as `lea.k7m2@a.bipagents.com`. It is off
-by default: you turn it on for that agent in the app, and you can remove it at any time.
+**What it is.** This feature is not open yet. When it is, you will be able to give an agent you choose its own e-mail
+address, such as `lea.k7m2@a.bipagents.com`. It will be off by default: you will turn it on for that agent in the app,
+and you will be able to remove it at any time.
 
 **Where.** The mailbox is kept on Kerfy Studio's own mail server, a dedicated server rented from Hetzner (Germany or
 Finland), apart from the machines of the servers.
@@ -689,7 +698,7 @@ Kerfy Studio keeps nothing of it.
 | EUrouter B.V. (Amsterdam, Netherlands) | AI router | Messages sent to the model, metadata | European Union |
 | Model hosting providers, EUrouter's partners | Run the model (today GLM-5.3 Flash) | Messages sent to the model, with the files and photos it is shown | European Union, according to EUrouter |
 | Scaleway SAS (Paris, France) | Object storage for the backups (region fr-par, Paris) | The servers' encrypted backups, unreadable for it and for Kerfy Studio; encrypted copies of the guichet's database; a replaced or deleted version is kept 1 day | European Union (France) |
-| Scaleway SAS (Paris, France) | Key service for your server and vault (keys.bipagents.com). It keeps the part needed to open them separately from the server disk. | For each sealed server: its half of the key, a fingerprint of its token, its machine's IP address and the log of its requests (time, address, outcome), kept 90 days; a deleted server's name and its token's fingerprint stay, to refuse any new request | European Union (Netherlands) |
+| Scaleway SAS (Paris, France) | The vault's key service (keys.bipagents.com): keeps one half of the vault key of each server whose vault is sealed; the other half stays on the server, and neither half opens the vault on its own | For each sealed server: its half of the key, a fingerprint of its token, its machine's IP address and the log of its requests (time, address, outcome), kept 90 days; a deleted server's name and its token's fingerprint stay, to refuse any new request | European Union (Netherlands) |
 | OVHcloud (OVH SAS, Roubaix, France) | Hosts the guichet and the relay, on a VPS in France | Account, subscription, technical data; sealed tokens and the relay's logs (sections 4.1 and 5.6) | France |
 | Scaleway SAS (TEM, France) | Guichet emails including codes, invitations, confirmations, notices, support and alerts | Content is erased on delivery or permanent rejection, after 36 hours of failed attempts, after 72 hours for spam or 15 days for a blocked domain. Encrypted backups last 7 days. Addresses, subject, sending IP, times, results and logs remain while the sending domain is active. | France |
 | Proton AG (Geneva, Switzerland) | Contact and support mailboxes | Addresses, incoming messages and replies | Switzerland (section 11) |
@@ -764,22 +773,7 @@ subscription). With your own server, none of this leaves.
 to the day's totals, in which no one appears, kept 2 years. Erased at once when the server is reinstalled, removed or
 given to someone else.
 
-### 5.13 Features used each week
-
-Once a week, your server sends the guichet ten **yes or no** answers with the technical monitoring (section 5.6).
-Did you open or write in your Notebook? Use a family or shared agent, or a shared conversation? Did the app show
-you a suggestion? Did you accept one? Did a routine run? Did an agent use its browser? Did you approve a payment
-with the vault? Send a voice note or start a Live call? Send or receive a file? Open a page made by an agent?
-
-The answers are sent **without any content**. No names, text, websites, amounts or message counts. This applies only
-to servers of the offer (beta code, free week, paid subscription). With your own server, none of this leaves.
-
-**Legal basis.** Kerfy Studio's legitimate interest in knowing which features are used (GDPR article 6(1)(f)).
-**Retention.** The guichet keeps the answers **per server** until the weekly count (8 days at most). It erases
-them at once if the server is reinstalled, removed or given to someone else. After the count, it keeps only the
-week's totals, in which no one appears, for 13 weeks.
-
-### 5.14 Asking for a beta code on the website
+### 5.13 Asking for a beta code on the website
 
 On bipagents.com, "Get a code" asks for your email address and has your browser do a small calculation against bots
 (ALTCHA, served and checked by Kerfy Studio, which stores nothing on your device: no cookie, no storage). An address
@@ -791,7 +785,7 @@ keep a fingerprint of your address, computed with a secret key, to check that an
 and the anti-bot calculation: Kerfy Studio's legitimate interest in preventing abuse and sharing the beta's spots fairly (article 6(1)(f)). **Retention.** The address's fingerprint, until the end of the beta, 5 January 2027 at the
 latest. If you then create an account, section 5.2 applies to your account.
 
-### 5.15 Unused beta servers
+### 5.14 Unused beta servers
 
 For the 7-day rule (beta terms), your server sends the guichet only the time someone last wrote to your agents, never
 its content: a message, a voice note, a photo or a file sent to an agent, a Live call, a card answered, or "Keep my
@@ -801,7 +795,7 @@ nobody has written to for 7 days. On day 5, the guichet warns you with a notific
 have an account (section 5.2).
 
 **When a server is freed** (7 days without a message, or the free month ending without a subscription), it is reset and nothing stays on it (OVHcloud's daily image that held it is replaced within about a day, section 5.5). Only
-the encrypted copy of the server's backups, 21 days of history at most, is kept for 30 days at Scaleway, in Paris, so
+the encrypted copy of the server's backups is kept for 30 days at Scaleway, in Paris, so
 you can come back, then erased for good. It may contain data from your Notebook, your health and, if your server hosts
 a family agent, its members' messages: it is personal data. The key to this copy is then only on your phone and in a
 sealed vault that only your recovery code opens (section 5.2): Kerfy Studio cannot read the copy.
@@ -814,8 +808,7 @@ someone writes, erased with the server; the encrypted copy: 30 days after the se
 ## 6. What Kerfy Studio does not do
 
 - No ads, no advertising identifier, no tracking across apps or websites. No analytics tool in the app: only the count
-  of our campaigns (section 5.11) and, with the offer, measures of a server's first days and of which features are used each week
-  (sections 5.12 and 5.13). No account, except for the all-included offer.
+  of our campaigns (section 5.11) and, with the offer, the measures of a server's first days (section 5.12). No account, except for the all-included offer.
 - No selling or renting of data.
 - No training of AI models on your data by Kerfy Studio.
 - No access to your own server, to the content of your server with the offer, to your conversations or to your files.
@@ -838,6 +831,16 @@ then responsible for what it does with it.
   Google Maps (Android) on your phone, under their own rules. If your server has a Google Maps key (not the
   all-included offer for now), the route's places and time also go to Google (Google LLC, possibly in the United
   States, certified under the EU-U.S. Data Privacy Framework) to work out its duration; nothing of it is kept.
+- **Web search.** When an agent searches the web, the question leaves from an open-source search engine (SearXNG)
+  installed on your own server (or on your server's machine with the offer), which asks Google, Yahoo, Bing, DuckDuckGo
+  and Wikipedia. They receive **the words searched** and see that machine's address, not your phone's. This engine keeps
+  no log of the searches. If your own server has your own key for a search service (Tavily, Exa, Brave or Firecrawl), the
+  question goes to that service. They may process these words outside the European Union, under their own rules. A Hermes
+  Agent you already had keeps its own search settings.
+- **Lists of fraudulent sites.** About once a week, your own server (or your server with the offer) downloads public
+  lists of phishing, scam and ransomware sites and, depending on its settings, piracy and torrent sites (The Block List
+  Project) from GitHub (GitHub, Inc., United States), which sees your
+  server's address. Nothing about you or your conversations is sent.
 - **Maps.** The maps in your agents' pages come from your own server (or your server with the offer), which fetches their pieces from
   OpenFreeMap: your phone does not contact OpenFreeMap. For a conversation shared with you read-only, your phone asks
   OpenFreeMap itself, which then sees its IP address and the map's area. The maps in replies (places, routes) are Apple
@@ -874,7 +877,20 @@ then responsible for what it does with it.
 
 ## 7 bis. Google data (Google Calendar, Google Drive)
 
-If you connect your Google account, your server receives from Google only what you allow: your calendars and their events; the files your agents create for you and those you choose for them. This data stays on your server, encrypted, and goes only to the AI model that answers the agent: with the offer, through EUrouter and its hosts in the European Union, with the instruction to keep nothing and train nothing; on your own server, or if you connect an agent to another model, to the model you chose only if its provider commits not to use it to train a model (the APIs of OpenAI, Anthropic and xAI, which keep it for at most 30 days for safety) or if it runs on your own machine or network; any other model, including a personal ChatGPT or Claude account, receives no Google data. Kerfy Studio does not read it, does not sell it and does not use it for advertising or to train an AI model. You can disconnect Google at any time in the app: your server then erases its tokens and revokes the access at Google. BipAgents' use and transfer to any other app of information received from Google APIs will adhere to the [Google API Services User Data Policy](https://developers.google.com/terms/api-services-user-data-policy), including the Limited Use requirements.
+If you connect your Google account, your server receives from Google only what you allow: your calendars and their
+events; the files your agents create for you and those you choose for them. This data stays on your server, where the
+tokens that give access to Google are kept encrypted, and in its encrypted backups; it goes only to the AI model that
+answers the agent: with the
+offer, through EUrouter and its hosts in the European Union, with the instruction to keep nothing and train nothing;
+on your own server, or if you connect an agent to another model, to the model you chose only if its provider commits
+not to use it to train a model (the APIs of OpenAI, Anthropic and xAI, which keep it for at most 30 days for safety)
+or if it runs on your own machine or network; any other model, including a personal ChatGPT or Claude account,
+receives no Google data. Kerfy Studio does not read it, does not sell it and does not use it for advertising or to
+train an AI model. You can disconnect Google at any time in the app: your server then erases its tokens and revokes the
+access at Google (if Google Calendar and Google Drive are both connected, once both are disconnected). BipAgents' use
+and transfer to any other app of information received from Google APIs will
+adhere to the [Google API Services User Data
+Policy](https://developers.google.com/terms/api-services-user-data-policy), including the Limited Use requirements.
 
 On Android with your own server, if you choose « Through Kerfy », Google Drive's code and tokens go through Kerfy Studio, which passes them to Google without keeping them; with your own Google project, they don't go through it.
 
@@ -982,29 +998,28 @@ of the applicable safeguards.
 | Invoices and payment records of a purchase on the website | 10 years (article L123-22 of the French Commercial Code); invoices kept by Stripe |
 | Beta code never used | Until it can no longer be redeemed |
 | Used beta code and its link to your account | Until your beta server ends or moves to a paid subscription |
-| Fingerprint of an Android phone that used a beta code (kept apart from the code and the account) | As long as beta codes can still be redeemed; then up to 30 days in the encrypted copies of the database |
+| Fingerprint of an Android phone that used a beta code (kept apart from the code and the account) | As long as beta codes can still be redeemed; then a little over 32 days in the encrypted copies of the database (section 5.5) |
 | Keyed fingerprint of the Android device (free week) | 24 months after the phone was first marked; kept apart from the account, not erased with it |
 | Family-link invitation | 7 days, or until answered |
 | Read-only share (encrypted copy, people invited) | Until its end date, until it is stopped, or until the account is erased |
-| Conversation and memory of a family agent | As long as the agent exists with its creator |
+| Conversation and memory of a family agent | As long as the agent exists with its creator; for the text of messages, see section 2 bis |
 | Files sent to the family agent | On the server of the person who created it, until the person who sent them deletes them, stops using the agent, is removed from it or leaves the family, or the agent is deleted; at the latest the time chosen there for files (30 days by default) |
 | Campaign name (section 5.11) | 13 months after it was recorded, or with the account or the subscription |
 | IP address when a free week is reserved | Never stored in clear; in memory, as a fingerprint, 15 minutes at most |
 | Email address given for "Get a code" | At the guichet, in clear text: only while the code is sent; its fingerprint: until the end of the beta, 5 January 2027 at the latest |
-| Fingerprint of the IP address (beta codes, "Get a code", the website's cancellation page, reports of shared agents) | 2 days at most; up to 30 days in the encrypted copies of the database |
-| Fingerprint of the e-mail address and of a ticket kept by your browser, next to a code given on the website ("Get a code") | One day at most, erased as soon as the code is used; up to 30 days in the encrypted copies of the database. The ticket itself stays in your browser, one day |
+| Fingerprint of the IP address (beta codes, "Get a code", the website's cancellation page, reports of shared agents) | 2 days at most; a little over 32 days in the encrypted copies of the database (section 5.5) |
+| Fingerprint of the e-mail address and of a ticket kept by your browser, next to a code given on the website ("Get a code") | One day at most, erased as soon as the code is used; a little over 32 days in the encrypted copies of the database (section 5.5). The ticket itself stays in your browser, one day |
 | Cancellation on the website: the declaration (email, number, reason, end date, date and time) | 3 years |
 | Cancellation on the website: the email address typed, to limit tries | 2 days at most |
 | Content of your server | During the subscription, then 30 days (3 days after a free week that was not continued) |
-| Freed beta server (7 days without a message to your agents, or end of the free month on 5 February 2027 without a subscription) | Server reset; only the encrypted copy of its backups (21 days of history at most) is kept, 30 days after it is freed, then erased for good |
+| Freed beta server (7 days without a message to your agents, or end of the free month on 5 February 2027 without a subscription) | Server reset; only the encrypted copy of its backups is kept, 30 days after it is freed, then erased for good |
 | Time someone last wrote to your agents (beta server) | Replaced each time someone writes; erased with the server |
-| Backups | 2 hours (all), then 48 hours (hourly), 21 days (daily), nothing older; erased with the server; what you delete is gone from them within 30 days, every copy included |
+| Backups | Planned: 2 hours (all), 48 hours (hourly), 21 days (daily). Today, some stay until the server is erased (section 5.5) |
 | Backup files a server deletes, set aside by the guichet | 5 days |
 | Replaced or deleted versions at Scaleway (the servers' backups, encrypted copies of the guichet's database) | 1 day |
 | OVHcloud's daily image | One point per day, replaced within about a day after the server is reinstalled |
 | Machines' technical data | Latest values; each server's memory, hour by hour: 7 days |
-| Measures of a server's first days (section 5.12) | Per server, 11 days at most, then up to 30 days in the encrypted copies of the database; totals per day, with no one in them: 2 years |
-| Features used each week (section 5.13) | Per server, until the weekly count (8 days at most), then only the week's totals, with no one in them, for 13 weeks |
+| Measures of a server's first days (section 5.12) | Per server, 11 days at most, then a little over 32 days in the encrypted copies of the database (section 5.5); totals per day, with no one in them: 2 years |
 | The guichet's event log (including "beta code used", with your account) | 12 months |
 | Metadata at EUrouter | Up to 12 months, according to EUrouter |
 | Your agents' e-mail (all-included offer) | 90 days per mail (may be shortened); the whole mailbox at once when you remove the address or the agent, when the server is erased or when the account is erased |
@@ -1037,8 +1052,7 @@ You can ask for access to your data, its correction, its erasure, the restrictio
 portability, and give instructions about your data after your death (French law).
 
 **Right to object.** You can object at any time, on grounds relating to your particular situation, to processing
-based on our legitimate interest (limiting abuse, emails, reports, crash reports, limiting free weeks, measuring our
-campaigns, a server's first days and which features are used each week).
+based on our legitimate interest (limiting abuse, emails, reports, crash reports, limiting free weeks, measuring our campaigns, measures of a server's first days).
 
 **Withdrawing your consent.** For Health, Calendar, Contacts, Reminders, the location of reminders by place and
 Android's document scanner, you withdraw your consent whenever you like, as easily as you gave it: turn the tool off on
