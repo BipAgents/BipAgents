@@ -8,6 +8,8 @@
 //! - `/family/relay/answer/…`: a home's answer to a call its place kept for it, a shared file in it (64 MB);
 //! - `/family/s/{agent}/conversations/{cid}/files`: a relative's file for her conversation (64 MB here, held to
 //!   `upload_max_mb` by its handler, shared_files.rs);
+//! - a message (`POST /v1/threads/{thread}/messages`): its photos are in the JSON, six at most from an app (16 MB; at
+//!   4 MB five detailed ones were refused, and refused again at each try);
 //! - the imports the app sends in one body (notes, WhatsApp, another assistant: 60 MB base64-encoded) and the health
 //!   days, behind the bridge key.
 //!
@@ -26,8 +28,8 @@ pub const DEFAULT_BYTES: u64 = 4 << 20;
 pub const RELAY_ANSWER_BYTES: u64 = 64 << 20;
 /// The imports sent in one body: 60 MB of files, base64-encoded in JSON (notes_import.rs, whatsapp_import, assistant_import).
 pub const IMPORT_BYTES: u64 = 96 << 20;
-/// The health days the phone sends (health.rs).
-pub const HEALTH_BYTES: u64 = 16 << 20;
+/// The health days the phone sends (health.rs), a message with its photos (threads/send.rs), a paper's photo.
+pub const PHOTOS_BYTES: u64 = 16 << 20;
 
 /// The limit for `path`, None when the route keeps its own.
 pub fn limit_for(path: &str) -> Option<u64> {
@@ -45,9 +47,10 @@ pub fn limit_for(path: &str) -> Option<u64> {
     if import {
         return Some(IMPORT_BYTES);
     }
-    // a paper's photo (notebook/papers.rs), in the JSON
-    if path == "/v1/health-data/days" || path == "/v1/notebook/paper" {
-        return Some(HEALTH_BYTES);
+    // a paper's photo (notebook/papers.rs), a message's, in the JSON
+    let message = path.starts_with("/v1/threads/") && path.ends_with("/messages");
+    if message || path == "/v1/health-data/days" || path == "/v1/notebook/paper" {
+        return Some(PHOTOS_BYTES);
     }
     Some(DEFAULT_BYTES)
 }
@@ -109,5 +112,7 @@ mod tests {
         assert_eq!(limit_for("/v1/import/whatsapp/parse"), Some(IMPORT_BYTES));
         assert_eq!(limit_for("/family/relay/answer/x"), Some(RELAY_ANSWER_BYTES));
         assert_eq!(limit_for("/hermes/vie/v1/runs"), Some(DEFAULT_BYTES));
+        assert_eq!(limit_for("/v1/threads/t_1/messages"), Some(PHOTOS_BYTES));
+        assert_eq!(limit_for("/v1/threads/t_1/stop"), Some(DEFAULT_BYTES));
     }
 }
