@@ -2362,6 +2362,9 @@ pub(crate) fn assemble(state: &AppState) -> Router {
 
     // Attach the 7 internal bridge MCP routers lazily via `Weak` (zero reference cycle, zero sockets when ON).
     let weak_state = Arc::downgrade(&state.0);
+    if let Some(rt) = state.hermes.rust_runtime() {
+        let _ = rt.bridge.set(weak_state.clone());
+    }
     state.hermes.attach_mcp_router_factory(Arc::new(move || {
         let st = weak_state.upgrade()?;
         Some(

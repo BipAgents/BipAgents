@@ -65,7 +65,8 @@ pub async fn queue_while_made(state: &AppState, agent: &AgentConfig, thread: &st
         return Ok(Some(answer("known")));
     }
     let words = body.text.trim().to_string();
-    let plain = thread == "main"
+    let plain = body.reply_to.is_none()
+        && thread == "main"
         && body.attachments.is_empty()
         && body.instructions.as_deref().is_none_or(|i| i.trim().is_empty())
         && !words.is_empty()
@@ -180,6 +181,8 @@ pub struct Attachment {
 #[derive(Debug, Deserialize)]
 pub struct NewMessage {
     #[serde(default)]
+    pub reply_to: Option<String>,
+    #[serde(default)]
     pub agent: Option<String>,
     pub client_id: String,
     #[serde(default)]
@@ -218,6 +221,7 @@ pub struct NewMessage {
 
 impl Validate for NewMessage {
     fn validate(&self, errors: &mut Vec<FieldError>) {
+        check_max_len(errors, "reply_to", self.reply_to.as_deref(), 256);
         check_max_len(errors, "text", Some(&self.text), LONG_TEXT_MAX);
         check_max_len(errors, "notes", self.notes.as_deref(), crate::msg_queue::TEXT_MAX);
         check_max_len(errors, "instructions", self.instructions.as_deref(), crate::msg_queue::TEXT_MAX);
@@ -1027,6 +1031,21 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
         Some(t) => t,
         None => threads.create(&agent.name, "side", None, Value::Null, false).await?,
     };
+    if let Some(target) = body.reply_to.as_deref() {
+        if thread.hidden || crate::family_thread::is_common(&state.config(), &agent.name) {
+            return Err(HttpError::new(404, "message unavailable"));
+        }
+        let q = super::bubbles::link(state, &thread, &format!("s_{}", body.client_id), target).await?;
+        let note = if state.hermes.is_rust_agent(agent) {
+            format!("<!--bip:quote {}-->", body.client_id)
+        } else {
+            super::bubbles::model_note(&q, None)
+        };
+        body.notes = Some([body.notes.take(), Some(note)].into_iter().flatten().collect::<Vec<_>>().join("\n"));
+    }
+    if body.kinds.iter().any(|k| k == "voice") && state.hermes.is_rust_agent(agent) {
+        body.notes = Some(format!("<!--bip:voice-->\n{}", body.notes.take().unwrap_or_default()));
+    }
     if let Some(path) = &long_text {
         // its file lives with this conversation (long_texts.rs, Alex 24/11)
         super::long_texts::keep(&state.store, agent, &thread.id, path).await?;
@@ -1096,7 +1115,16 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
     } else {
         keep(&threads, &agent.name, &thread.id, &body.client_id, &said, &body.attachments).await?;
     }
+    if !state.hermes.is_rust_agent(agent) {
+        if let Some(note) = super::bubbles::pending(state, &thread, &[]).await? {
+            body.notes = Some([body.notes.take(), Some(note)].into_iter().flatten().collect::<Vec<_>>().join("\n"));
+            body.after |= state.hub.session_run(&agent.name, tip).is_some();
+        }
+    }
     let running = state.hub.session_run(&agent.name, tip);
+    // A steer can be coalesced with other words into one row. A quoted send
+    // needs a distinct bubble, including when a clarification arrives mid-run.
+    body.after |= body.reply_to.is_some() && running.is_some();
     let waits = queues.get(&agent.name).items.iter().any(|i| i.session_id == tip);
     // in the family conversation, words steer only their writer's own turn: else they wait behind it; the others'
     // messages waiting there don't hold hers back (only her own do: they keep her order)

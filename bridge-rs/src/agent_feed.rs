@@ -130,7 +130,7 @@ async fn served_timeline(
     let thread = shown_thread(&state, &agent, &thread).await?;
     let want = crate::threads::want_of(&q)?;
     let from = window.from();
-    let mut page = crate::threads::read_only_page(&state, &agent, &thread, &want, |i| readable(i, from)).await?;
+    let mut page = crate::threads::read_only_page(&state, &agent, &thread, &want, from).await?;
     if let Some(Value::Array(items)) = page.get_mut("items") {
         for item in items.iter_mut() {
             *item = for_relative(std::mem::take(item));

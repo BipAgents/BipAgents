@@ -21,6 +21,7 @@ name = "bip-browser-mcp"
 path = "src/bin/bip-browser-mcp.rs"
 
 [dependencies]
+unicode-segmentation = "1"
 anyhow = "1"
 arc-swap = "1"
 async-stream = "0.3"
