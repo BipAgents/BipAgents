@@ -8091,11 +8091,13 @@ echo '{"id":3,"result":{"content":[{"type":"text","text":"ready"}]}}'"#).unwrap(
             let tmp = tempfile::tempdir().unwrap();
             let (cfg, p) = personal(&tmp);
             let log = p.terminal.cwd.join("log");
+            // Read by a command of the computer only: on a Mac the next ones run in the sandbox and must not count.
+            std::fs::write(p.profile_dir.join("mark"), "").unwrap();
             let tasks: Vec<_> = (0..4).map(|_| {
                 let (cfg, p) = (cfg.clone(), p.clone());
                 tokio::spawn(async move {
                     for _ in 0..25 {
-                        let args = json!({"command":"echo x >> log; sleep 0.02; echo y >> log"});
+                        let args = json!({"command":"cat ../mark || exit; echo x >> log; sleep 0.02; echo y >> log"});
                         let _ = exec_sandboxed_terminal(&cfg, &p, args.as_object().unwrap(), None).await;
                     }
                 })
@@ -8106,6 +8108,7 @@ echo '{"id":3,"result":{"content":[{"type":"text","text":"ready"}]}}'"#).unwrap(
             let size = || std::fs::metadata(&log).map_or(0, |m| m.len());
             let linked = size();
             for task in tasks { task.await.unwrap(); }
+            assert!(linked > 0 || round == 0, "round {round}: nothing ran before");
             assert_eq!(size(), linked, "round {round}");
         }
     }
