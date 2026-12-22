@@ -745,9 +745,11 @@ def test_cart_checkout_with_submit_over_label_is_clicked(shopping_browser):
 @pytest.mark.parametrize("title", ["Place your order", "Acheter maintenant", "Confirmer la réservation"])
 def test_navigation_review_final_order_submission(shopping_browser, title):
     browser = shopping_browser
+    # a booking with no price on the page: not pressed either, its person is asked first (booking_ok.rs, 22/12)
+    way = "confirm_booking" if title == "Confirmer la réservation" else "pay_with_card"
     shopping_page(browser, f'<form><input id="name"><button id="submit">{title}</button></form>')
-    assert "pay_with_card" in browser.tool("click_element", selector="#submit")
-    assert "pay_with_card" in browser.tool("press_key", selector="#name", key="Enter")
+    assert way in browser.tool("click_element", selector="#submit")
+    assert way in browser.tool("press_key", selector="#name", key="Enter")
     assert browser.page("window.chosen") == []
 
 

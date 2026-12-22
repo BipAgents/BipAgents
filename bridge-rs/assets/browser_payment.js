@@ -34,12 +34,14 @@ const finalPay = new RegExp(String.raw`^(?:(?:commander|confirmer|reserver|valid
 // Words that also end a booking which costs nothing (a table, a visit): `bookingCost` decides.
 const finalBooking = new RegExp(String.raw`^(?:confirm (?:your )?(?:booking|reservation)|book now|complete booking|confirmer la reservation)` + labelPrice, 'i');
 const paymentMethod = /\b(?:(?:mode|moyen)s? de paiement|payment methods?|(?:saved|stored) cards?|cartes? (?:bancaires? )?enregistr[eé]es?|(?:visa|mastercard|amex|card|carte)\s+(?:(?:ending in|se terminant par)\s+|[*•·x]{2,}\s*)\d{4})\b/i;
-const moneySign = String.raw`(?:[€£$¥₹₪]|zł|\b(?:eur|euros?|usd|gbp|chf|cad|aud|nzd|sgd|sek|nok|dkk|pln|czk|huf|jpy|ils|kr|dollars?|pounds?|francs?)\b)`;
+const moneySign = String.raw`(?:\p{Sc}|zł|\b(?:eur|euros?|usd|gbp|chf|cad|aud|nzd|sgd|hkd|sek|nok|dkk|isk|pln|czk|huf|ron|lei|bgn|rsd|jpy|yen|cny|rmb|krw|twd|thb|baht|vnd|idr|myr|php|inr|ils|aed|sar|qar|tl|mad|dhs?|dirhams?|tnd|dzd|egp|zar|xof|xaf|fcfa|brl|reais|mxn|ars|clp|pesos?|rub|uah|kr|dollars?|pounds?|francs?)\b)`;
 const moneyNumber = String.raw`(?:\d{1,3}(?:[ .,'’]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)(?!\d)`;
 const moneyAmount = `(?:${moneySign} ?${moneyNumber}|${moneyNumber} ?${moneySign})`;
 const dueWords = '(?:total|gesamt|totaal|totale|montant|amount|due|a payer|a regler|to pay|zu zahlen|te betalen|a pagar|importe)';
 const dueBefore = new RegExp(String.raw`\b${dueWords}\b.{0,45}$`, 'i');
 const dueAfter = new RegExp(String.raw`^.{0,20}\b${dueWords}\b`, 'i');
+// « Total : 120 » in a money not known here: said to the person, never called free.
+const dueNumber = new RegExp(String.raw`\b${dueWords}\b\D{0,15}\d[\d .,]*`, 'gi');
 const freeBooking = /(?<!\b(?:no|not|non|pas|keine?|sans) )\b(?:reservation(?: est| sera)?(?: (?:entierement|totalement|toujours|100 ?%))? gratuite|reserve[rz] gratuitement|(?:booking|reservation) is (?:completely |always )?free|free (?:booking|reservation)|(?:book|reserve) for free|kostenlose? (?:reservier|buch)\w*|reserva(?:cion)? gratuita|reservar gratis|gratis reserver\w*|prenotazione gratuita)\b(?! (?:cancel|change|annul|modif))/i;
 const feeWords = /\b(?:acompte|arrhes|caution|empreinte|preleve\w*|debite\w*|factur\w*|frais|penalite\w*|no.?show|deposit|pre-?authori[sz]\w*|charged?|fees?|anzahlung|gebuhr\w*|fianza|deposito|cargos?|borg)\b/i;
 // What confirming a booking may cost, from everything the person can read here: `pay` (a price to pay, a card, a
@@ -47,7 +49,7 @@ const feeWords = /\b(?:acompte|arrhes|caution|empreinte|preleve\w*|debite\w*|fac
 // person answers a card first (booking_ok.rs), for this page and these amounts (`bookingOk`, from the bridge).
 const bookingCost = (button, names) => {
   const doc = button.ownerDocument, root = button.getRootNode();
-  const amount = new RegExp(moneyAmount, 'gi');
+  const amount = new RegExp(moneyAmount, 'giu');
   if (doc !== document || window !== top || root.mode === 'closed' || names.some(s => s.match(amount))) return {state:'pay'};
   const shown = e => e.getClientRects().length && e.checkVisibility({visibilityProperty:true});
   let text = document.body?.innerText || '', hidden = false;
@@ -84,6 +86,7 @@ const bookingCost = (button, names) => {
       [...document.querySelectorAll(paymentSelector)].some(b => finalPay.test(paymentText(b.innerText || b.value || '')) && shown(b))) {
     return {state:'pay'};
   }
+  prices.push(...[...text.matchAll(dueNumber)].map(m => m[0].trim()).filter(s => /[1-9]/.test(s)));
   if (!prices.length && !hidden && !feeWords.test(text) && (free || due.length)) return {state:'free'};
   const u = location.href.split('#')[0], p = prices.slice(0, 6);
   return {state:'ask', booking:{ok:!!bookingOk && bookingOk.u === u && JSON.stringify(bookingOk.p) === JSON.stringify(p), u, p}};

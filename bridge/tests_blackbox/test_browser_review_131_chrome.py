@@ -130,6 +130,7 @@ PRICED = {
     "free cancellation": "<p>Annulation gratuite. Chambre double 120 €</p>",
     "free but a total": "<p>Réservation gratuite.</p><p>Total à payer sur place : 120,00 €</p>",
     "split price": "<p>Réservation gratuite</p><p>Total <span>45</span><sup>,00 €</sup></p>",
+    "another money": "<p>Réservation gratuite.</p><p>Total : 1 200 MAD</p>",
     "dollars": "<p>Dinner for two, USD 80</p>",
     "saved card": "<p>Visa •••• 4242</p>",
     "free, saved card": "<p>Réservation gratuite.</p><p>Carte enregistrée : Visa •••• 4242</p>",
@@ -164,6 +165,7 @@ def approve(shop):
 DOUBTS = {
     "nothing said": (BARE, []),
     "free, a menu's price": (FREE + "<p>Menu du soir 35 €</p>", ["35 €"]),
+    "free, a total in a money not known": (FREE + "<p>Total : 120 pièces</p>", ["Total : 120"]),
     "free, a no-show fee": (FREE + "<p>Une empreinte bancaire peut être demandée.</p>", []),
 }
 
@@ -230,10 +232,9 @@ def test_a_long_text_keeps_the_checks_before_and_after(shop):
     shop.page("m.oninput=()=>p.focus()")
     said = shop.tool("type_text", selector="#m", text=LETTER.strip())
     assert shop.page("p.value") == "" and said.startswith(browser.PASSWORD_UNDONE), said
-    # with a line to come, it stops there
-    shop.page("m.focus()")
+    # the field emptied first, the focus gone before anything is written: the line that went there is erased too
     said = shop.tool("type_text", selector="#m", text=LETTER + "\nSam")
-    assert shop.page("p.value") == "" and said.startswith("Key interrupted"), said
+    assert shop.page("p.value") == "" and said.startswith(browser.PASSWORD_UNDONE), said
 
 
 def test_a_long_text_never_presses_a_payment_with_its_line_break(shop):
