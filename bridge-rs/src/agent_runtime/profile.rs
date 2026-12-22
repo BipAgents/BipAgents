@@ -183,6 +183,9 @@ impl LoadedProfile {
             let relative = self.terminal.cwd.strip_prefix(&self.data_dir).map_err(std::io::Error::other)?;
             return data.make_dirs(relative, Some(0o700));
         }
+        if crate::home_link::requires_sandbox(&self.data_dir) {
+            return super::work_folder::open(self);
+        }
         crate::beneath::Dir::open_or_make(&self.terminal.cwd)
     }
 

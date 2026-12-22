@@ -202,6 +202,9 @@ pub fn hermes_only(config: &Config, agent: &AgentConfig) -> bool {
 
 // -- choices -------------------------------------------------------------------------------------------------------
 
+/// What a choice writes, all of it or nothing ([`crate::profile_files::all_or_none`]).
+const CHOICE_WRITES: [&str; 3] = [".env", "config.yaml", CHOICE_FILE];
+
 /// The agent on a provider of the whitelist (or a custom server), from its next message. `key`: None keeps the one
 /// it has, "" means none.
 pub fn use_model(
@@ -501,7 +504,8 @@ async fn put_choice(
         }
         let result = {
             let _guard = crate::agents_admin::LOCK.lock().await;
-            back_to_default(&config, &agent)
+            let folder = profile_folder(&config, &agent);
+            crate::profile_files::all_or_none(&folder, &CHOICE_WRITES, || back_to_default(&config, &agent))
         };
         drop(pending);
         if let Err(err) = result {
@@ -518,6 +522,10 @@ async fn put_choice(
     let model = body.model.as_deref().map(str::trim).filter(|m| !m.is_empty());
     let model = model.ok_or_else(|| HttpError::new(422, "a model is needed"))?.to_string();
     let base_url = address(preset, body.base_url.as_deref())?;
+    if body.key.as_deref().is_some_and(|k| k.trim().contains(['\r', '\n'])) {
+        // a second line would be another variable of its `.env`; the apps say « key refused: check it »
+        return Err(HttpError::json(400, json!({"error": "key_refused"})));
+    }
     let key = key_to_try(&config, &agent, preset, &base_url, body.key.as_deref());
     if preset.key && key.is_none() {
         return Err(HttpError::new(422, "this provider needs a key"));
@@ -542,7 +550,9 @@ async fn put_choice(
     }
     let result = {
         let _guard = crate::agents_admin::LOCK.lock().await;
-        use_model(&config, &agent, preset, &base_url, &model, given.as_deref(), vision)
+        crate::profile_files::all_or_none(&profile_folder(&config, &agent), &CHOICE_WRITES, || {
+            use_model(&config, &agent, preset, &base_url, &model, given.as_deref(), vision)
+        })
     };
     drop(pending);
     if let Err(err) = result {

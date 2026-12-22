@@ -787,13 +787,13 @@ pub async fn register_at(config: &Config, agent: &AgentConfig, _run: &Run, url: 
                 ("headers.Authorization", bearer.clone()),
                 ("trust", Yaml::str("untrusted")),
             ];
-            crate::profile_files::set_server(data, crate::sandbox::SERVER_NAME, Some(&entry));
+            crate::profile_files::set_web_server(config, data, crate::sandbox::SERVER_NAME, Some(&entry));
         }
         if !same {
             let entry =
                 [("url", Yaml::str(url)), ("headers.Authorization", bearer), ("timeout", Yaml::Int(TOOL_TIMEOUT.into())),
                  ("call_context", Yaml::Bool(true))];
-            crate::profile_files::set_server(data, SERVER_NAME, Some(&entry));
+            crate::profile_files::set_web_server(config, data, SERVER_NAME, Some(&entry));
         }
     })?;
     if files {

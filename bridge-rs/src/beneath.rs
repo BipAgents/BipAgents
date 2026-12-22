@@ -184,6 +184,50 @@ impl Dir {
         Ok(dir)
     }
 
+    /// The absolute `path` opened one name at a time from `/`, its links followed: `allow` sees the folder holding each
+    /// link (its real path) before the link is read from that same open folder. So what is opened went through those
+    /// links only, whatever is swapped meanwhile.
+    pub(crate) fn open_following(path: &Path, mut allow: impl FnMut(&Path) -> io::Result<()>) -> io::Result<Dir> {
+        // to go through a folder, not to list it: /home may be closed to reading
+        #[cfg(target_os = "linux")]
+        const PASS: libc::c_int = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        #[cfg(not(target_os = "linux"))]
+        const PASS: libc::c_int = DIR_FLAGS;
+        let step = |at: RawFd, name: &std::ffi::CStr, flags: libc::c_int| -> io::Result<Dir> {
+            // SAFETY: a valid folder descriptor (or none for « / ») and a NUL-terminated name; owned right after.
+            let fd = cvt(unsafe { libc::openat(at, name.as_ptr(), flags) })?;
+            // SAFETY: just opened, owned by nobody else.
+            Ok(Dir { fd: unsafe { OwnedFd::from_raw_fd(fd) } })
+        };
+        let parts = |path: &Path| path.components().rev().map(|c| c.as_os_str().to_owned()).collect::<Vec<_>>();
+        let mut at = vec![step(libc::AT_FDCWD, c"/", PASS)?];
+        let mut left = parts(path);
+        let mut links = 0;
+        while let Some(name) = left.pop() {
+            match name.as_bytes() {
+                b"/" => at.truncate(1),
+                b"." => {}
+                b".." => at.truncate((at.len() - 1).max(1)),
+                _ => {
+                    let here = &at[at.len() - 1];
+                    match step(here.raw(), &name_of(&name)?, PASS) {
+                        Err(err) if refused(&err) => {
+                            let Ok(to) = here.read_link(&name) else { return Err(err) };
+                            links += 1;
+                            if links > 40 {
+                                return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                            }
+                            allow(&here.real_path()?)?;
+                            left.extend(parts(&to));
+                        }
+                        next => at.push(next?),
+                    }
+                }
+            }
+        }
+        step(at[at.len() - 1].raw(), c".", libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+    }
+
     /// Where this folder is now, as the system resolves it (Linux `/proc/self/fd`, macOS `F_GETPATH`).
     pub fn real_path(&self) -> io::Result<PathBuf> {
         #[cfg(target_os = "linux")]

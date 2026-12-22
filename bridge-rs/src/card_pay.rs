@@ -286,11 +286,13 @@ pub async fn register_entry(
         ("timeout", Yaml::Int(timeout.into())),
         ("call_context", Yaml::Bool(true)),
     ];
-    crate::profile_files::edit(&folder.join("config.yaml"), |data| {
-        crate::profile_files::set_server(data, server, Some(&entry))
+    let written = crate::profile_files::edit(&folder.join("config.yaml"), |data| {
+        crate::profile_files::set_web_server(config, data, server, Some(&entry))
     })?;
-    tracing::info!(agent = %agent.name, server = server, "bridge tools registered");
-    Ok(true)
+    if written {
+        tracing::info!(agent = %agent.name, server = server, "bridge tools registered");
+    }
+    Ok(written)
 }
 
 // --- asking the person (MCP elicitation) ---------------------------------------------------------------------------

@@ -28,6 +28,7 @@ pub(crate) mod work_files;
 #[cfg(target_os = "linux")]
 mod guarded_mount;
 mod file_change;
+mod work_folder;
 
 #[cfg(test)]
 mod tests;
