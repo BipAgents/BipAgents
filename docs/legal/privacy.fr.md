@@ -2,20 +2,19 @@
 
 # Politique de confidentialité de BipAgents
 
-> Dernière mise à jour : 18 décembre 2026.
+> Dernière mise à jour : 22 décembre 2026.
 
 ## En bref
 
-- BipAgents relie ton téléphone à **tes propres agents IA**, construits sur Hermes Agent. Ils tournent soit **sur ton
-  ordinateur ou ton serveur**, soit, avec l'**offre tout compris**, sur **ta place**, un compte sur un serveur que Kerfy
-  Studio loue à un hébergeur partenaire. Tes conversations, tes fichiers, ta voix et la mémoire de tes agents restent
-  sur ce serveur et chez le fournisseur de modèle d'IA qui leur répond. **Kerfy Studio, l'éditeur de l'app, ne les lit
-  pas.**
-- Pas de publicité, pas de pistage entre apps ou sites. Nous comptons d'où viennent nos abonnés, par campagne et par
-  semaine (section 5.11). Avec l'offre tout compris, nous mesurons aussi les premiers jours d'une place et les fonctions
-  utilisées chaque semaine, sans aucun contenu (sections 5.12 et 5.13). Sur Android, les services Google intégrés à
-  l'app (cartes, scanner de documents) envoient à Google leurs propres données techniques (section 7). Pas de compte
-  avec ton propre serveur ; un compte pour l'offre tout compris.
+- BipAgents relie ton téléphone à **tes propres agents IA**. Ils tournent soit **sur ton ordinateur ou ton serveur**,
+  soit, avec l'**offre tout compris**, sur **ta place**, un compte sur un serveur que Kerfy Studio loue à un hébergeur
+  partenaire. Tes conversations, tes fichiers, ta voix et la mémoire de tes agents restent sur ce serveur et chez le
+  fournisseur de modèle d'IA qui leur répond. **Kerfy Studio, l'éditeur de l'app, ne les lit pas.**
+- Pas de publicité, pas de pistage entre apps ou sites. Nous comptons seulement d'où viennent nos abonnés, par campagne
+  et par semaine (section 5.11), et, avec l'offre tout compris, quelques mesures des premiers jours d'une place, sans
+  aucun contenu (section 5.12). Sur Android, les services Google intégrés à l'app (cartes, scanner de documents)
+  envoient à Google leurs propres données techniques (section 7). Pas de compte avec ton propre serveur ; un compte pour
+  l'offre tout compris.
 - Avec ton propre serveur, Kerfy Studio ne peut recevoir que cinq choses :
   1. de quoi acheminer tes **notifications** par son relais : un jeton d'appareil scellé, jamais le texte de tes
      messages en clair ;
@@ -56,16 +55,16 @@ Avec ton propre ordinateur ou ton propre serveur :
 
 | Où | Ce qui s'y trouve | Qui en décide |
 |---|---|---|
-| **Ton serveur** (ton ordinateur, ou un serveur que tu loues) | Hermes Agent, tes agents, tes conversations, tes fichiers, leur mémoire, leurs tâches planifiées, le coffre à mots de passe | Toi |
+| **Ton serveur** (ton ordinateur, ou un serveur que tu loues) | BipAgents, tes agents, tes conversations, tes fichiers, leur mémoire, leurs tâches planifiées, le coffre à mots de passe | Toi |
 | **Ton fournisseur de modèle** (une API dans le cloud, par exemple OpenRouter, ou un modèle qui tourne chez toi) | Chaque message que tes agents lui envoient pour y répondre | Toi, selon les conditions de ce fournisseur |
 | **Ton téléphone** | Ce que l'app garde pour fonctionner (section 3) | Toi |
 | **Kerfy Studio** | Uniquement ce qui est décrit à la section 4 | Kerfy Studio |
 
-- **BipAgents est construit sur Hermes Agent, logiciel libre de Nous Research**
-  (https://github.com/NousResearch/hermes-agent), que tu installes sur ta propre machine. L'app s'y connecte
-  directement, par **Tailscale** (un réseau privé entre tes appareils) ou par ton **réseau local**. Kerfy Studio
-  n'héberge pas tes agents et n'a aucun accès à ton serveur. Pour ces données, Kerfy Studio n'est ni responsable de
-  traitement ni sous-traitant.
+- **BipAgents fait tourner tes agents avec son propre moteur**, que tu installes sur ta propre machine. Il est
+  compatible avec Hermes Agent, logiciel libre de Nous Research (https://github.com/NousResearch/hermes-agent). L'app
+  se connecte à ton serveur directement, par **Tailscale** (un réseau privé entre tes appareils) ou par ton **réseau
+  local**. Kerfy Studio n'héberge pas tes agents et n'a aucun accès à ton serveur. Pour ces données, Kerfy Studio
+  n'est ni responsable de traitement ni sous-traitant.
 - **Si tu loues un serveur**, son hébergeur a techniquement accès à son disque. Choisis-en un en qui tu as confiance
   (par exemple dans l'Union européenne).
 - **Ton fournisseur de modèle** reçoit les messages auxquels il répond et les traite selon ses propres conditions et
@@ -112,12 +111,14 @@ routines qu'il fait arrivent dans cette conversation.
 - **Quand un membre est retiré.** Si la personne qui a créé l'agent te retire, tes messages restent dans la
   conversation commune avec ton prénom, et tes fichiers sont retirés. Pour ne plus faire partie de l'agent, demande-lui
   de te retirer. Si tu supprimes ton compte, ton prénom est remplacé par « Ancien membre ». Tu peux demander que tes
-  messages soient effacés : écris à privacy@bipagents.com. Si la personne qui a créé l'agent le supprime, ou supprime
-  son compte ou sa place, l'agent, sa conversation et ses fichiers sont effacés pour tous.
+  messages soient effacés : écris à privacy@bipagents.com. Si la personne qui a créé l'agent le supprime, l'agent, sa
+  mémoire et ses fichiers sont effacés pour tous. Aujourd'hui, une partie de la conversation (le texte de messages, par
+  exemple) reste toutefois sur le serveur de cette personne ; nous le corrigeons. Si elle supprime sa place, tout est
+  effacé.
 - **Qui en décide.** La personne qui crée l'agent choisit ses membres et ses outils, et peut retirer un membre. Sur son
   propre serveur, elle en est responsable vis-à-vis des autres membres.
 - **Pendant la bêta**, ce que les membres écrivent à l'agent compte comme usage de la place qui l'héberge. Si cette
-  place est quand même libérée (section 5.15), la conversation commune, gardée chez la personne qui a créé l'agent,
+  place est quand même libérée (section 5.14), la conversation commune, gardée chez la personne qui a créé l'agent,
   s'arrête pour tous les membres jusqu'à ce qu'elle reprenne sa place ; il en va de même pour les partages en lecture
   de ses agents.
 
@@ -201,7 +202,8 @@ y compris les comptes ajoutés dessus (Google, Outlook…), et envoie une copie 
 tout compris), quand l'app s'ouvre. Cette copie y reste, remplacée à chaque envoi, et elle est effacée quand plus aucun
 agent ne peut la lire. Seuls les agents que tu as choisis la lisent. Pour chaque agent, tu choisis s'il peut lire ton
 agenda, et s'il peut ajouter, déplacer et supprimer des rendez-vous (sous la petite flèche de « Calendrier ») ; au
-départ, il peut faire les deux, sans te redemander. Quand un agent qui en a le droit ajoute, modifie ou supprime un
+départ, il peut faire les deux ; avant de supprimer un rendez-vous, il te demande. Quand un agent qui en a le droit
+ajoute, modifie ou supprime un
 rendez-vous, c'est ton téléphone qui le fait ; un droit que tu lui retires annule ses demandes en attente. Le modèle
 d'IA de l'agent reçoit les rendez-vous que l'agent lit pour te répondre. Kerfy Studio ne les lit pas (avec l'offre, il
 héberge ta place sans y accéder, section 5.1). **Base légale** : ton consentement (article 6.1.a du RGPD), que tu
@@ -291,9 +293,12 @@ et ne lisent que le nom du site. Une notification (Android) ou l'écran « Relai
 avec « Arrêter ». Jamais pour un agent partagé ou familial. Kerfy Studio n'en reçoit rien. **Base légale** : te
 fournir la fonction que tu choisis (article 6.1.b du RGPD).
 
-**Tes choix d'accord.** Les actions que tu as permises avec « Toujours autoriser » pour chaque agent, les sites bloqués avec
-« Refuser toujours » et les demandes en attente sont gardés sur ton serveur (ou ta place) ; une demande en attente est
-effacée après 24 heures sans réponse. Kerfy Studio n'en reçoit rien.
+**Tes choix d'accord.** Les actions que tu as permises avec « Toujours autoriser » pour chaque agent et les demandes
+en attente sont gardées sur ton serveur (ou ta place) ; une demande en attente est effacée après 24 heures sans
+réponse. Kerfy Studio n'en reçoit rien.
+
+**Les comptes créés par tes agents.** Quand un agent crée un compte sur un site, l'identifiant et le mot de passe sont
+gardés chiffrés dans le coffre de ton serveur (ou de ta place).
 
 ## 4. Ce que Kerfy Studio peut recevoir
 
@@ -387,7 +392,7 @@ se parlent directement.
   « Envoyer ». Le relais voit au passage l'adresse IP de ton téléphone et ne s'en sert que pour limiter les abus
   (section 4.1).
 - **Signaler ce message** (appui long sur le message d'une autre personne, dans un agent de la famille ou un agent
-  partagé, section 2 bis) envoie le signalement depuis l’app par le relais de Kerfy Studio. Le guichet le transmet
+  partagé, section 2 bis) envoie le signalement depuis l'app par le relais de Kerfy Studio. Le guichet le transmet
   par e-mail à Kerfy Studio uniquement, via Scaleway TEM (France, section 5.9). Il contient le motif, tes précisions
   éventuelles, **le texte du message, le prénom affiché de son auteur et le nom de l'agent**. Ni ton nom ; ton adresse
   e-mail seulement si tu remplis le même champ facultatif ou si tu l'envoies par e-mail (ci-dessous). L'auteur n'est
@@ -415,7 +420,7 @@ d'une réponse : 1 an après son traitement. Signalement d'un message d'une autr
 l'e-mail reçu chez Proton, est effacé dès qu'il est traité, et au plus tard 6 mois après sa réception ; seule une fiche
 sans le message (date, motif, décision et ses motifs) est ensuite gardée 1 an après le traitement, plus longtemps si un
 litige ou une autorité l'exige.
-**Destinataires.** Kerfy Studio et ses sous-traitants : Scaleway TEM (France) pour l’envoi, Proton AG (Suisse) pour la réception et l'hébergeur du relais et du guichet, par lesquels passent les signalements et les messages envoyés depuis l'app.
+**Destinataires.** Kerfy Studio et ses sous-traitants : Scaleway TEM (France) pour l'envoi, Proton AG (Suisse) pour la réception et l'hébergeur du relais et du guichet, par lesquels passent les signalements et les messages envoyés depuis l'app.
 
 ### 4.3 Les rapports de plantage
 
@@ -453,18 +458,22 @@ Kerfy Studio qui gère les comptes, les abonnements et les places s'appelle le g
   agents si tu les actives, la surveillance technique et le traitement des abus.
 - **Le contenu de ta place** (tes agents, tes conversations, tes fichiers, leur mémoire, leurs routines, le coffre à
   mots de passe) : c'est toi qui décides de ce que tu y mets. Kerfy Studio l'héberge et le fait traiter par le modèle
-  d'IA uniquement pour te fournir le service (article 6.1.b du RGPD), **sans y accéder** : son logiciel ne le lit pas.
-  Les ordres de maintenance signés peuvent aussi lancer le chiffrement sur ta place. Le guichet reçoit le résultat, sans le contenu des fichiers. L'accès aux comptes de Kerfy Studio chez les hébergeurs est réservé à la société. Un
-  accès au contenu d'une place n'aurait lieu que pour répondre à une obligation légale (une réquisition judiciaire, par
-  exemple), et tu en serais informé quand la loi le permet. Comme tout hébergeur, OVHcloud et Hetzner ont un accès
-  physique à leurs serveurs. Si ta place contient des données de santé, celles de « Santé » ou ce que tu dis de ta
-  santé à tes agents, Kerfy Studio ne les héberge et ne les fait traiter par le modèle d'IA qu'avec ton consentement
-  explicite (article 9.2.a du RGPD) : pour « Santé », celui que tu donnes en l'activant pour un agent (section 3), et
-  seulement avec un modèle qui tourne dans l'Union européenne ; pour tes conversations, le consentement explicite que
-  tu donnes en choisissant d'y parler de ta santé, après en avoir été informé dans cette politique : ces propos sont
-  hébergés sur ta place et traités par le modèle d'IA uniquement pour te répondre, seulement avec un modèle qui tourne
-  dans l'Union européenne, et jamais pour de la publicité. Tu n'es pas obligé d'en parler. Tu peux les effacer en
-  supprimant les conversations ou ta place, et cesser d'en parler à tout moment.
+  d'IA uniquement pour te fournir le service (article 6.1.b du RGPD), **sans y accéder** : son logiciel ne le lit pas
+  (les ordres qu'un serveur exécute servent à réinstaller une place, la mettre à jour vers une version publiée du code
+  source ouvert de BipAgents, la rouvrir, la déplacer vers un autre serveur, l'effacer ou protéger les clés de son
+  coffre ; aucun ne nous transmet son contenu). L'accès aux comptes de Kerfy Studio chez les hébergeurs est réservé à
+  la société. Un accès au contenu d'une place n'aurait lieu que pour répondre à une obligation légale (une réquisition
+  judiciaire, par exemple), et tu en serais informé quand la loi le permet. Comme tout hébergeur, OVHcloud et Hetzner
+  ont un accès physique à leurs serveurs. Si ta place contient des données de santé, celles de « Santé » ou ce que tu
+  dis de ta santé à tes agents, Kerfy Studio ne les héberge et ne les fait traiter par le modèle d'IA qu'avec ton
+  consentement explicite (article 9.2.a du RGPD) : pour « Santé », celui que tu donnes en l'activant pour un agent
+  (section 3), et seulement avec un modèle qui tourne dans l'Union européenne ; pour tes conversations, le
+  consentement explicite que tu donnes en choisissant d'y parler de ta santé, après en avoir été informé dans cette
+  politique : ces propos sont hébergés sur ta place et traités par le modèle d'IA uniquement pour te répondre,
+  seulement avec un modèle qui tourne dans l'Union européenne, et jamais pour de la publicité. Tu n'es pas obligé d'en
+  parler. Tu peux les effacer en supprimant les conversations ou ta place (aujourd'hui, des traces d'une conversation
+  supprimée, comme le texte d'un appel, peuvent rester sur ta place ; nous le corrigeons), et cesser d'en parler à tout
+  moment.
 - **Apple et Google** sont responsables de leurs propres traitements quand tu te connectes avec eux et quand tu paies
   dans leur store.
 - **Stripe** (Stripe Payments Europe, Ltd., Irlande) traite le paiement quand tu achètes sur le site bipagents.com
@@ -493,7 +502,7 @@ du compte, si tu l'as demandée. Pas ta photo, jamais les clés de ta place.
 **Finalités.** Te connecter, relier ton abonnement et tes places, approuver tes appareils, récupérer ton compte,
 t'envoyer les codes de connexion, les avis de sécurité (nouvel appareil, récupération en cours), la confirmation de ton
 achat, l'accusé de réception d'une rétractation, les avis de suppression, l'avis du 5e jour d'une place bêta à laquelle
-personne n'écrit (section 5.15) et l'avis de fin de la bêta, gérer les invitations. Aucun e-mail
+personne n'écrit (section 5.14) et l'avis de fin de la bêta, gérer les invitations. Aucun e-mail
 publicitaire : un message commercial ne partirait qu'avec ton accord coché.
 **Base légale.** Exécution du contrat (article 6.1.b du RGPD).
 **Durée.** Tant que ton compte existe. Quand tu le supprimes, il est effacé **30 jours** après ta demande (tes places
@@ -585,8 +594,7 @@ en archive, pour la preuve du contrat (article 2224 du Code civil). Factures et 
 (article L123-22 du Code de commerce) ; Stripe garde les factures. Empreinte de l'appareil Android : 24 mois à compter du premier marquage du téléphone (sa
 semaine gratuite, ou le premier abonnement pris depuis lui), gardée à part de ton compte. Adresse IP : jamais enregistrée en clair ; son empreinte, en
 mémoire, 15 minutes au plus pour la semaine gratuite, 2 jours au plus pour les autres limites. L'empreinte gardée 2 jours, celle d'un téléphone Android qui a
-utilisé un code bêta et les mesures de chaque place (section 5.12) restent ensuite jusqu'à 30 jours dans les copies
-chiffrées de la base. Les bits de DeviceCheck sont gardés par Apple.
+utilisé un code bêta et les mesures de chaque place (section 5.12) restent ensuite un peu plus de 32 jours dans les copies chiffrées de la base (section 5.5). Les bits de DeviceCheck sont gardés par Apple.
 
 ### 5.4 Ta place et le modèle d'IA
 
@@ -620,12 +628,6 @@ réduit sont effacées 30 jours après s'être arrêtées.
 
 ### 5.5 Les sauvegardes
 
-**Chiffrement de ta place.** Une copie du disque ne suffit pas à ouvrir le dossier chiffré. Si tes fichiers étaient déjà là, nous essayons d’écraser les originaux avant de les supprimer. Des traces lisibles peuvent rester, surtout sur un SSD. Une sauvegarde volée reste illisible sans sa propre clé. Quelqu’un qui contrôle le serveur en marche pourrait toutefois lire les données ouvertes.
-
-Le coffre, les comptes de messagerie et les connexions aux autres services ont une protection supplémentaire. Une partie de la clé reste sur ta place. Le service de clés de Kerfy Studio conserve l’autre chez Scaleway, à Amsterdam. Après un redémarrage, ta place la redemande automatiquement, sans ton téléphone. Si le service ne répond pas, l’ouverture attend.
-
-Kerfy Studio gère le service de clés et pourrait techniquement réunir les deux parties. Kerfy Studio sauvegarde le service de clés chez IONOS. Le chiffrement ne protège pas les anciennes images du disque ni les traces des fichiers supprimés avant ou pendant la migration. Les sauvegardes antérieures au scellement peuvent encore contenir les anciennes clés du coffre.
-
 Ta place se sauvegarde quelques minutes après chaque activité, et au moins une fois par jour. La sauvegarde est **chiffrée sur la place**, avant de partir, avec une clé
 qui reste sur la place et sur tes appareils, plus une copie de cette clé chiffrée par ton code de récupération
 (section 5.2), que Kerfy Studio ne peut pas ouvrir. Sur l'offre tout compris, la place est sur un serveur loué par
@@ -633,8 +635,13 @@ Kerfy Studio : la clé y est donc présente, et
 techniquement l'hébergeur comme Kerfy Studio pourraient y accéder ; notre logiciel ne lit ni ta place ni ses
 sauvegardes, et nous ne le ferions que si la loi nous y oblige.
 Kerfy Studio garde ces sauvegardes chez **Scaleway** (Scaleway SAS, France ; stockage objet à Paris, région fr-par)
-sans pouvoir les lire : celles des 2 dernières heures, puis une par heure pendant 48 heures, une par jour pendant 21 jours, rien au-delà. Elles sont effacées avec ta place. Ce qu'une place efface de ses sauvegardes est d'abord mis de côté 5 jours par le guichet (contre un effacement
-malveillant), puis effacé ; chez Scaleway, une version remplacée ou effacée d'un fichier est gardée 1 jour, puis effacée. Ainsi, ce que tu effaces ou demandes à un agent d'oublier a quitté les sauvegardes, toutes leurs copies comprises, **sous 30 jours**. Les données restent dans l'Union européenne.
+sans pouvoir les lire. Nous prévoyons de garder celles des 2 dernières heures, puis une par heure pendant 48 heures et
+une par jour pendant 21 jours. Elles sont effacées avec ta place. Ce qu'une place efface de ses sauvegardes est d'abord
+mis de côté 5 jours par le guichet (contre un effacement
+malveillant), puis effacé ; chez Scaleway, une version remplacée ou effacée d'un fichier est gardée 1 jour, puis
+effacée. Aujourd'hui, un défaut garde certaines sauvegardes plus longtemps : ce que tu effaces ou demandes à un agent
+d'oublier peut y rester jusqu'à l'effacement de ta place. Nous le corrigeons. Les données restent dans l'Union
+européenne.
 
 **Les sauvegardes du guichet.** Le guichet (ton compte, ton abonnement, les données techniques des places) est sauvegardé lui aussi chez Scaleway, en copies chiffrées par Kerfy Studio avant de partir. Les copies courantes sont effacées au bout de 30 jours. Pour restaurer la base à un instant précis sur les 32 derniers jours, Kerfy Studio conserve aussi, sous forme chiffrée, la dernière sauvegarde complète précédant cette période et les journaux de modifications qui suivent. Cette sauvegarde peut donc avoir plus de 32 jours.
 
@@ -647,16 +654,19 @@ réinstallée pour quelqu'un d'autre, l'image qui la contenait est remplacée da
 ### 5.6 La surveillance technique et les pannes
 
 Toutes les deux minutes, chaque serveur envoie au guichet : sa mémoire, son disque et sa charge, et pour chaque place,
-si son bridge répond, si son Hermes Agent tourne ou dort, sa version de BipAgents, l'heure de sa dernière
-sauvegarde réussie, la mémoire qu'elle utilise, si une tâche y est en cours, le nombre de ses agents qui ont leur
-propre espace et ton fuseau horaire (l'heure de sa dernière demande de l'app et de sa prochaine routine partent
-aussi, mais le guichet ne les garde pas). **Jamais de contenu.** Ces données servent
-à repérer une panne, à déplacer les places (pendant ta nuit, jamais en pleine tâche), à recharger ton crédit d'IA le
-lundi à 4 h à ton heure, à faire les mises à jour par vagues et à prévenir Kerfy Studio.
+si son bridge répond, si son moteur tourne ou dort, sa version de BipAgents, l'heure de sa dernière sauvegarde
+réussie, la mémoire qu'elle utilise, si une tâche y est en cours, le nombre de ses agents qui ont leur propre espace
+et ton fuseau horaire (l'heure de sa dernière demande de l'app et de sa prochaine routine partent aussi, mais le
+guichet ne les garde pas). **Jamais de contenu.** Ces données servent à repérer une panne, à déplacer les places
+(pendant ta nuit, jamais en pleine tâche), à recharger ton crédit d'IA le lundi à 4 h à ton heure, à faire les mises à
+jour par vagues et à prévenir Kerfy Studio.
 
 Quand le serveur de ta place tombe en panne, est déplacé ou revient, tes téléphones sont prévenus par le relais de
 notifications, avec un texte générique : pour cela, le guichet garde les jetons scellés de tes téléphones liés à ta
 place.
+
+Après un déplacement, l'ancienne copie de ta place, arrêtée, reste jusqu'à 7 jours sur l'ancien serveur, puis elle
+est effacée.
 
 **Base légale.** Exécution du contrat (article 6.1.b du RGPD).
 **Durée.** Les dernières valeurs, remplacées à chaque envoi, sauf la mémoire de chaque place : sa plus haute valeur de
@@ -677,9 +687,9 @@ légitime de Kerfy Studio à protéger son service et ses clients (article 6.1.f
 
 ### 5.8 Les adresses e-mail de tes agents
 
-**Ce que c'est.** Tu peux donner à un agent de ton choix sa propre adresse e-mail, par exemple
-`lea.k7m2@a.bipagents.com`. Elle est désactivée par défaut : tu l'actives pour cet agent dans l'app, et tu peux la
-supprimer à tout moment.
+**Ce que c'est.** Cette fonction n'est pas encore ouverte. Quand elle le sera, tu pourras donner à un agent de ton
+choix sa propre adresse e-mail, par exemple `lea.k7m2@a.bipagents.com`. Elle sera désactivée par défaut : tu
+l'activeras pour cet agent dans l'app, et tu pourras la supprimer à tout moment.
 
 **Où.** La boîte est gardée sur le serveur de messagerie de Kerfy Studio, un serveur dédié loué à Hetzner (Allemagne
 ou Finlande), à part des serveurs des places.
@@ -731,7 +741,7 @@ BipAgents n'y efface rien et Kerfy Studio n'en garde rien.
 | EUrouter B.V. (Amsterdam, Pays-Bas) | Routeur d'IA | Messages envoyés au modèle, métadonnées | Union européenne |
 | Hébergeurs des modèles, partenaires d'EUrouter | Font tourner le modèle (aujourd'hui GLM-5.3 Flash) | Messages envoyés au modèle, avec les fichiers et les photos qu'il voit | Union européenne, selon EUrouter |
 | Scaleway SAS (Paris, France) | Stockage objet des sauvegardes (région fr-par, Paris) | Sauvegardes chiffrées des places, illisibles pour lui et pour Kerfy Studio ; copies chiffrées de la base du guichet ; une version remplacée ou effacée est gardée 1 jour | Union européenne (France) |
-| Scaleway SAS (Paris, France) | Service de clés de la place et du coffre (keys.bipagents.com). Il conserve la part nécessaire à leur ouverture, séparée du disque de la place. | Pour chaque place scellée : sa moitié de clé, une empreinte de son jeton, l'adresse IP de son serveur et le journal de ses demandes (heure, adresse, résultat), gardé 90 jours ; le nom d'une place supprimée et l'empreinte de son jeton restent, pour refuser toute nouvelle demande | Union européenne (Pays-Bas) |
+| Scaleway SAS (Paris, France) | Service de clés du coffre (keys.bipagents.com) : garde une moitié de la clé du coffre de chaque place dont le coffre est scellé ; l'autre moitié reste sur la place, et aucune des deux n'ouvre le coffre seule | Pour chaque place scellée : sa moitié de clé, une empreinte de son jeton, l'adresse IP de son serveur et le journal de ses demandes (heure, adresse, résultat), gardé 90 jours ; le nom d'une place supprimée et l'empreinte de son jeton restent, pour refuser toute nouvelle demande | Union européenne (Pays-Bas) |
 | OVHcloud (OVH SAS, Roubaix, France) | Héberge le guichet et le relais, sur un VPS en France | Compte, abonnement, données techniques ; jetons scellés et journaux du relais (sections 4.1 et 5.6) | France |
 | Scaleway SAS (TEM, France) | E-mails du guichet, dont codes, invitations, confirmations, avis, support et alertes | Le contenu est effacé à la livraison ou au refus définitif, après 36 h d'essais infructueux, après 72 h pour un indésirable ou 15 jours pour un domaine bloqué. Les sauvegardes chiffrées durent 7 jours. Adresses, objet, IP d'envoi, dates, résultats et journaux restent tant que le domaine d'envoi est actif. | France |
 | Proton AG (Genève, Suisse) | Boîtes de contact et du support | Adresses, messages reçus et réponses | Suisse (section 11) |
@@ -807,24 +817,7 @@ payé). Avec ton propre serveur, rien de cela ne part.
 ajoutées aux totaux du jour, où personne n'apparaît, gardés 2 ans. Effacées aussitôt quand la place est réinstallée, retirée ou donnée à quelqu'un
 d'autre.
 
-### 5.13 Les fonctions utilisées chaque semaine
-
-Une fois par semaine, ta place envoie au guichet dix réponses, **oui ou non**, avec la surveillance technique
-(section 5.6). As-tu ouvert le Carnet ou écrit dedans ? Utilisé un agent familial ou partagé, ou une conversation
-partagée ? L'app t'a-t-elle présenté une proposition ? En as-tu accepté une ? Une routine a-t-elle tourné ? Un agent
-a-t-il utilisé son navigateur ? As-tu validé un paiement avec le coffre ? Envoyé un message vocal ou lancé un appel
-Live ? Envoyé ou reçu un fichier ? Ouvert une page créée par un agent ?
-
-Ces réponses partent **sans aucun contenu**. Ni nom, ni texte, ni site, ni montant, ni nombre de messages. Cela vaut
-seulement pour les places de l'offre (code bêta, semaine gratuite, abonnement payé). Avec ton propre serveur, rien de
-cela ne part.
-
-**Base légale.** Intérêt légitime de Kerfy Studio à savoir quelles fonctions sont utilisées (article 6.1.f du RGPD).
-**Durée.** Le guichet garde les réponses **par place** jusqu'au comptage de la semaine (8 jours au plus). Il les
-efface aussitôt si la place est réinstallée, retirée ou donnée à quelqu'un d'autre. Après le comptage, il ne garde
-que les totaux de la semaine, où personne n'apparaît, pendant 13 semaines.
-
-### 5.14 Demander un code bêta sur le site
+### 5.13 Demander un code bêta sur le site
 
 Sur bipagents.com, « Obtenir un code » te demande ton adresse e-mail et fait faire à ton navigateur un petit calcul
 contre les robots (ALTCHA, servi et vérifié par Kerfy Studio, qui ne dépose rien sur ton appareil : ni cookie, ni
@@ -837,7 +830,7 @@ réseau et le calcul contre les robots : intérêt légitime de Kerfy Studio à 
 équitablement les places de la bêta (article 6.1.f). **Durée.** L'empreinte de l'adresse, jusqu'à la fin de la bêta, au plus tard le 5 janvier 2027.
 Si tu crées ensuite un compte, la section 5.2 s'applique à ton compte.
 
-### 5.15 Les places bêta inutilisées
+### 5.14 Les places bêta inutilisées
 
 Pour la règle des 7 jours (conditions de la bêta), ton serveur envoie au guichet seulement l'heure de la dernière fois
 que quelqu'un a écrit à tes agents, jamais son contenu : un message, une note vocale, une photo ou un fichier envoyé à
@@ -849,7 +842,7 @@ depuis 7 jours. Le 5e jour, le guichet te prévient par une notification, dans l
 
 **À la libération** (7 jours sans message, ou fin du mois offert sans abonnement), le serveur de la place est remis à
 zéro et rien n'y reste (l'image quotidienne d'OVHcloud qui le contenait est remplacée dans la journée environ,
-section 5.5). Seule la copie chiffrée des sauvegardes de la place, 21 jours d'historique au plus, est gardée 30 jours
+section 5.5). Seule la copie chiffrée des sauvegardes de la place est gardée 30 jours
 chez Scaleway, à Paris, pour te permettre de revenir, puis effacée pour de bon. Elle peut contenir des données de ton
 Carnet, de ta santé et, si ta place héberge un agent de la famille, les messages de ses membres : c'est une donnée
 personnelle. La clé de cette copie n'est plus que sur ton téléphone et dans un coffre scellé que seul ton code de
@@ -864,8 +857,7 @@ fois que quelqu'un écrit, effacée avec la place ; la copie chiffrée : 30 jour
 
 - Pas de publicité, pas d'identifiant publicitaire, pas de pistage entre apps ou sites. Pas d'outil de statistiques
   dans l'app : seulement le décompte de nos campagnes (section 5.11) et, avec l'offre, les mesures des premiers jours
-  d'une place et les fonctions utilisées chaque semaine (sections 5.12 et 5.13). Pas de compte, sauf pour l'offre
-  tout compris.
+  d'une place (section 5.12). Pas de compte, sauf pour l'offre tout compris.
 - Pas de vente ni de location de données.
 - Pas d'entraînement de modèles d'IA sur tes données par Kerfy Studio.
 - Pas d'accès à ton serveur, au contenu de ta place, à tes conversations ni à tes fichiers.
@@ -890,6 +882,16 @@ est ensuite responsable de ce qu'il en fait.
   règles. Si ton serveur a une clé Google Maps (pas l'offre tout compris pour l'instant), les lieux et l'heure de
   l'itinéraire partent aussi chez Google (Google LLC, possiblement aux États-Unis, certifiée au « EU-U.S. Data Privacy
   Framework ») pour en calculer la durée ; rien n'en est gardé.
+- **La recherche sur le web.** Quand un agent cherche sur le web, la question part d'un moteur de recherche libre
+  (SearXNG) installé sur ton serveur (ou sur celui de ta place), qui interroge Google, Yahoo, Bing, DuckDuckGo et
+  Wikipédia. Ils reçoivent **les mots cherchés** et voient l'adresse de ce serveur, pas celle de ton téléphone. Ce moteur
+  ne tient pas de journal des recherches. Si ton serveur a ta propre clé d'un service de recherche (Tavily, Exa, Brave ou
+  Firecrawl), la question va à ce service. Ils peuvent traiter ces mots hors de l'Union européenne, selon leurs propres
+  règles. Un Hermes Agent que tu avais déjà garde ses propres réglages de recherche.
+- **Les listes de sites frauduleux.** Environ une fois par semaine, ton serveur (ou ta place) télécharge des listes
+  publiques de sites d'hameçonnage, d'arnaque et de rançongiciel et, selon ses réglages, de piratage et de torrents (The
+  Block List Project) chez GitHub (GitHub, Inc., États-Unis), qui voit
+  l'adresse de ton serveur. Rien sur toi ni sur tes conversations n'est envoyé.
 - **Les cartes.** Les cartes des pages de tes agents viennent de ton serveur (ou de ta place), qui en récupère les
   morceaux chez OpenFreeMap : ton téléphone ne contacte pas OpenFreeMap. Pour une conversation qu'on te partage en
   lecture, ton téléphone les demande lui-même à OpenFreeMap, qui voit alors son adresse IP et la zone de la carte. Les
@@ -932,7 +934,21 @@ est ensuite responsable de ce qu'il en fait.
 
 ## 7 bis. Les données Google (Google Agenda, Google Drive)
 
-Si tu connectes ton compte Google, ta place reçoit de Google seulement ce que tu autorises : tes agendas et leurs événements ; les fichiers que tes agents créent pour toi et ceux que tu leur choisis. Ces données restent sur ta place, chiffrées, et ne vont qu'au modèle d'IA qui répond à l'agent : avec l'offre, par EUrouter et ses hébergeurs dans l'Union européenne, avec la consigne de n'en rien garder et de ne rien entraîner ; sur ton propre serveur, ou si tu relies un agent à un autre modèle, au modèle que tu as choisi seulement si son fournisseur s'engage à ne pas s'en servir pour entraîner un modèle (les API d'OpenAI, d'Anthropic et de xAI, qui les gardent au plus 30 jours pour la sécurité) ou s'il tourne sur ta propre machine ou ton réseau ; tout autre modèle, y compris un compte personnel ChatGPT ou Claude, ne reçoit aucune donnée Google. Kerfy Studio ne les lit pas, ne les vend pas et ne s'en sert ni pour la publicité ni pour entraîner un modèle d'IA. Tu peux déconnecter Google à tout moment dans l'app : ta place efface alors ses jetons et révoque l'accès chez Google. L'utilisation et le transfert à toute autre application des informations reçues des API Google par BipAgents respectent la [Politique sur les données utilisateur des services API Google](https://developers.google.com/terms/api-services-user-data-policy), y compris les exigences d'usage limité (Limited Use).
+Si tu connectes ton compte Google, ta place reçoit de Google seulement ce que tu autorises : tes agendas et leurs
+événements ; les fichiers que tes agents créent pour toi et ceux que tu leur choisis. Ces données restent sur ta place,
+où les jetons d'accès à Google sont gardés chiffrés, et dans ses sauvegardes chiffrées ; elles ne vont qu'au modèle d'IA
+qui répond à l'agent : avec
+l'offre, par EUrouter et ses hébergeurs dans l'Union européenne, avec la consigne de n'en rien garder et de ne rien
+entraîner ; sur ton propre serveur, ou si tu relies un agent à un autre modèle, au modèle que tu as choisi seulement
+si son fournisseur s'engage à ne pas s'en servir pour entraîner un modèle (les API d'OpenAI, d'Anthropic et de xAI,
+qui les gardent au plus 30 jours pour la sécurité) ou s'il tourne sur ta propre machine ou ton réseau ; tout autre
+modèle, y compris un compte personnel ChatGPT ou Claude, ne reçoit aucune donnée Google. Kerfy Studio ne les lit pas,
+ne les vend pas et ne s'en sert ni pour la publicité ni pour entraîner un modèle d'IA. Tu peux déconnecter Google à
+tout moment dans l'app : ta place efface alors ses jetons et révoque l'accès chez Google (si Google Agenda et Google
+Drive sont reliés tous les deux, une fois les deux déconnectés). L'utilisation et le
+transfert à toute autre application des informations reçues des API Google par BipAgents respectent la [Politique sur
+les données utilisateur des services API Google](https://developers.google.com/terms/api-services-user-data-policy), y
+compris les exigences d'usage limité (Limited Use).
 
 Sur Android avec ton propre serveur, si tu choisis « Par Kerfy », le code et les jetons de Google Drive passent par Kerfy Studio, qui les transmet à Google sans les garder ; avec ton propre projet Google, ils n'y passent pas.
 
@@ -1043,29 +1059,28 @@ l'Union. Tu peux nous demander une copie des garanties applicables.
 | Factures et pièces de paiement d'un achat sur le site | 10 ans (article L123-22 du Code de commerce) ; factures gardées par Stripe |
 | Code bêta jamais utilisé | Jusqu'à ce qu'il ne puisse plus servir |
 | Code bêta utilisé et son lien à ton compte | Jusqu'à la fin de ta place bêta ou son passage à un abonnement payant |
-| Empreinte d'un téléphone Android qui a utilisé un code bêta (gardée à part du code et du compte) | Tant que des codes bêta peuvent encore servir ; puis jusqu'à 30 jours dans les copies chiffrées de la base |
+| Empreinte d'un téléphone Android qui a utilisé un code bêta (gardée à part du code et du compte) | Tant que des codes bêta peuvent encore servir ; puis un peu plus de 32 jours dans les copies chiffrées de la base (section 5.5) |
 | Empreinte de l'appareil Android, hachée avec une clé secrète (semaine gratuite) | 24 mois après le premier marquage du téléphone ; gardée à part du compte, pas effacée avec lui |
 | Invitation d'un lien famille | 7 jours, ou jusqu'à la réponse |
 | Partage en lecture (copie chiffrée, personnes invitées) | Jusqu'à sa date de fin, son arrêt ou l'effacement du compte |
-| Conversation et mémoire d'un agent de la famille | Tant que l'agent existe chez la personne qui l'a créé |
+| Conversation et mémoire d'un agent de la famille | Tant que l'agent existe chez la personne qui l'a créé ; pour le texte des messages, voir la section 2 bis |
 | Fichiers envoyés à l'agent de la famille | Sur le serveur de la personne qui l'a créé, jusqu'à ce que celui qui les a envoyés les supprime, arrête d'utiliser l'agent, en est retiré ou quitte la famille, ou que l'agent soit supprimé ; au plus tard la durée choisie là-bas pour les fichiers (30 jours par défaut) |
 | Nom de campagne (section 5.11) | 13 mois après son enregistrement, ou avec le compte ou l'abonnement |
 | Adresse IP à la réservation d'une semaine gratuite | Jamais enregistrée en clair ; en mémoire, sous forme d'empreinte, 15 minutes au plus |
 | Adresse e-mail donnée pour « Obtenir un code » | Au guichet, en clair : seulement le temps d'envoyer le code ; son empreinte : jusqu'à la fin de la bêta, au plus tard le 5 janvier 2027 |
-| Empreinte de l'adresse IP (codes bêta, « Obtenir un code », page de résiliation du site, signalements d'agents partagés) | 2 jours au plus ; jusqu'à 30 jours dans les copies chiffrées de la base |
-| Empreinte de l'adresse e-mail et d'un ticket gardé par ton navigateur, à côté d'un code donné sur le site (« Obtenir un code ») | Un jour au plus, effacée dès que le code est utilisé ; jusqu'à 30 jours dans les copies chiffrées de la base. Le ticket lui-même reste dans ton navigateur, un jour |
+| Empreinte de l'adresse IP (codes bêta, « Obtenir un code », page de résiliation du site, signalements d'agents partagés) | 2 jours au plus ; un peu plus de 32 jours dans les copies chiffrées de la base (section 5.5) |
+| Empreinte de l'adresse e-mail et d'un ticket gardé par ton navigateur, à côté d'un code donné sur le site (« Obtenir un code ») | Un jour au plus, effacée dès que le code est utilisé ; un peu plus de 32 jours dans les copies chiffrées de la base (section 5.5). Le ticket lui-même reste dans ton navigateur, un jour |
 | Résiliation sur le site : la déclaration (e-mail, numéro, motif, date de fin, date et heure) | 3 ans |
 | Résiliation sur le site : l'adresse e-mail tapée, pour limiter les essais | 2 jours au plus |
 | Contenu de ta place | Pendant l'abonnement, puis 30 jours (3 jours après une semaine gratuite non poursuivie) |
-| Place bêta libérée (7 jours sans message à tes agents, ou fin du mois offert le 5 février 2027 sans abonnement) | Serveur remis à zéro ; seule la copie chiffrée de ses sauvegardes (21 jours d'historique au plus) est gardée, 30 jours après la libération, puis effacée pour de bon |
+| Place bêta libérée (7 jours sans message à tes agents, ou fin du mois offert le 5 février 2027 sans abonnement) | Serveur remis à zéro ; seule la copie chiffrée de ses sauvegardes est gardée, 30 jours après la libération, puis effacée pour de bon |
 | Heure de la dernière fois que quelqu'un a écrit à tes agents (place bêta) | Remplacée chaque fois que quelqu'un écrit ; effacée avec la place |
-| Sauvegardes | 2 heures (toutes), puis 48 heures (horaires), 21 jours (quotidiennes), rien au-delà ; effacées avec la place ; ce que tu effaces en est parti sous 30 jours, toutes copies comprises |
+| Sauvegardes | Prévu : 2 heures (toutes), 48 heures (horaires), 21 jours (quotidiennes). Aujourd'hui, certaines restent jusqu'à l'effacement de la place (section 5.5) |
 | Fichiers de sauvegarde qu'une place efface, mis de côté par le guichet | 5 jours |
 | Versions remplacées ou effacées chez Scaleway (sauvegardes des places, copies chiffrées de la base du guichet) | 1 jour |
 | Image quotidienne d'OVHcloud | Un point par jour, remplacé dans la journée environ après la réinstallation de la place |
 | Données techniques des serveurs | Dernières valeurs ; mémoire de chaque place, heure par heure : 7 jours |
-| Mesures des premiers jours d'une place (section 5.12) | Par place, 11 jours au plus, puis jusqu'à 30 jours dans les copies chiffrées de la base ; totaux par jour, sans personne : 2 ans |
-| Fonctions utilisées chaque semaine (section 5.13) | Par place, jusqu'au comptage (8 jours au plus), puis seulement les totaux de la semaine, sans personne, pendant 13 semaines |
+| Mesures des premiers jours d'une place (section 5.12) | Par place, 11 jours au plus, puis un peu plus de 32 jours dans les copies chiffrées de la base (section 5.5) ; totaux par jour, sans personne : 2 ans |
 | Journal des événements du guichet (dont « code bêta utilisé », avec ton compte) | 12 mois |
 | Métadonnées chez EUrouter | Jusqu'à 12 mois, selon EUrouter |
 | E-mails de tes agents (offre tout compris) | 90 jours par e-mail (durée qui peut être raccourcie) ; la boîte entière d'un coup quand tu supprimes l'adresse ou l'agent, quand la place est effacée ou quand le compte est effacé |
@@ -1102,8 +1117,7 @@ portabilité, et donner des directives sur le sort de tes données après ton d�
 
 **Droit d'opposition.** Tu peux t'opposer à tout moment, pour des raisons tenant à ta situation particulière, aux
 traitements fondés sur notre intérêt légitime (limitation des abus, e-mails, signalements, rapports de plantage,
-limite des semaines gratuites, mesure de nos campagnes, mesures des premiers jours d'une place et des fonctions
-utilisées chaque semaine).
+limite des semaines gratuites, mesure de nos campagnes, mesures des premiers jours d'une place).
 
 **Retirer ton consentement.** Pour Santé, Calendrier, Contacts, Rappels, la localisation des rappels par lieu et le
 scanner de documents d'Android, tu retires ton accord quand tu veux, aussi simplement que tu l'as donné : désactive

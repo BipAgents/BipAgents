@@ -89,7 +89,7 @@ def place(tmp_path, monkeypatch):
     return p
 
 
-def test_new_place_after_encryption_sealing_and_engine_verification(place, monkeypatch):
+def test_new_place_after_encryption_sealing_and_engine_verification(place, monkeypatch, capsys):
     p = place
     migrations.unmark([migrations.RUST_AGENT])
     setup = SimpleNamespace(port=443, language="en", profile="mini", backup=None, keys={"test": 1}, vault_keys=True)
@@ -116,10 +116,12 @@ def test_new_place_after_encryption_sealing_and_engine_verification(place, monke
         p.calls.append("verified")
         return []
 
-    monkeypatch.setattr(migrations, "run", switched)
+    monkeypatch.setattr(migrations, "run_steps", switched)
     args = SimpleNamespace(cloud="ignored", ports=None, push_service="", languages="en")
     assert installer.cloud_install(args, p.runner, SimpleNamespace(cloud="test")) == 0
     assert p.calls == ["encrypt", "seal", "verified", "drain", "stop", "activate", "start"]
+    assert "It's ready" in capsys.readouterr().out
+    assert json.loads(p.config.with_name("setup-progress.json").read_text())["label"] == "Ready"
 
 
 @pytest.fixture

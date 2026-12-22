@@ -2,7 +2,7 @@
 
 # Conditions de la bêta
 
-> Dernière mise à jour : 18 décembre 2026.
+> Dernière mise à jour : 22 décembre 2026.
 
 La bêta publique de BipAgents permet d'essayer l'app et l'offre tout compris avant l'ouverture des abonnements. Elle
 est proposée par Kerfy Studio, l'éditeur de BipAgents.
@@ -24,15 +24,14 @@ est proposée par Kerfy Studio, l'éditeur de BipAgents.
   de toucher « Garder ma place ». Si personne n'écrit, la conversation commune de tes agents de la famille et tes
   partages en lecture s'arrêtent avec la libération. Ton compte reste ouvert.
 - **Après la libération.** Ton serveur est remis à zéro et donné à quelqu'un d'autre : rien n'y reste. Nous gardons
-  seulement la copie chiffrée des sauvegardes de ta place (21 jours d'historique au plus : conversations, mémoire des
+  seulement la copie chiffrée des sauvegardes de ta place (conversations, mémoire des
   agents, fichiers, Carnet, réglages), 30 jours chez Scaleway, à Paris, puis elle est effacée pour de bon. La clé de
   cette copie n'est plus que sur ton téléphone et dans un coffre scellé que seul ton code de récupération ouvre :
   Kerfy Studio ne peut pas lire la copie.
   Pendant ces 30 jours, « Reprendre ma place » la remet sur une nouvelle place, s'il en reste une libre. Si tu n'as plus
   ni ton téléphone ni ton code de récupération, elle ne peut pas être ouverte et tu repars de zéro. Exporte tes données
   avant la libération : après, l'export n'est plus possible.
-- **Fin de la bêta.** La bêta se termine le 5 janvier 2027 au soir, heure de Paris. Ta place reste ensuite
-  offerte pendant 31 jours, du 6 janvier au 5 février 2027 inclus.
+- **Fin de la bêta.** La bêta se termine le 5 janvier 2027. Ta place reste ensuite offerte jusqu'au 5 février 2027.
   Elle ne devient jamais payante sans que tu choisisses un abonnement. Sans abonnement à cette date, ta place est libérée
   comme ci-dessus : seule sa copie chiffrée est gardée 30 jours, et t'abonner pendant ces 30 jours ramène tes agents.
   Nous te prévenons par e-mail et dans l'app au moins 7 jours avant.

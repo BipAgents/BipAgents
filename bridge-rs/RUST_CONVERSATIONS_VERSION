@@ -1,0 +1,7 @@
+1
+# The first line: the format of the conversations this BipAgents' Rust engine writes and reads (since 1.3:
+# bridge-rs/src/threads/activation.rs, agent_runtime/). A place that switched to that engine never goes to a version
+# whose first line here is lower, or that has neither this file nor that engine: install.sh refuses it (can_go), and
+# the counter server neither sends places back to it nor starts an update to it. 1.3 was published before this file and
+# counts as 1. Raise it only with a format the versions before can't read (from then on, no way back to them): never
+# for an added column or table they ignore. Never remove it nor lower it.
