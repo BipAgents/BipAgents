@@ -171,6 +171,11 @@ repair) and the agents' questions. No site needs the person's OK otherwise (sinc
   Unlinking restores the previous settings. Expert mode
   (`[hermes] expert_unsandboxed = true`) and the local fallback for older 1.2 profiles apply only on
   unlinked personal computers.
+  A command left running in the background with `&` is stopped by linking too, unless it detached from its group
+  (`setsid`) or the bridge restarted since: stop those yourself, or restart the computer.
+  A link in place of an agent’s workspace, to a folder of yours, is followed and its permissions stay as they are.
+  It is refused when it leads to a private folder (BipAgents, Hermes, keys, your home folder) or goes through a
+  folder an agent can write in.
 
   **Manually installed local tools.** Profile stdio MCP servers remain available for calls and probes
   on a linked computer. They keep their sessions and run with your local account’s permissions.

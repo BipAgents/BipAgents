@@ -1024,7 +1024,10 @@ def home_link_main(argv: List[str]) -> int:
         response = httpx.request("DELETE" if args.action == "off" else "GET", base + "/v1/device-keys/account",
                                  headers={"Authorization": f"Bearer {key}"}, trust_env=False, timeout=15)
         result = response.raise_for_status().json()
-        say(f"Linked to {result['account']}" if result["linked"] else "QR only")
+        if result["linked"] and not result["account"]:
+            say("Linked, but its file is damaged. To remove it: bipagents home-link off")
+        else:
+            say(f"Linked to {result['account']}" if result["linked"] else "QR only")
         return 0
     except (OSError, ValueError, KeyError, httpx.HTTPError):
         say("Cannot check the link. Make sure the local bridge is running and up to date.")

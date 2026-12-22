@@ -413,7 +413,6 @@ pub fn follow_hub_model(config: &Config, folder: &Path) -> anyhow::Result<bool> 
     for name in names {
         let Some(value) = env_value(&home.join(".env"), &name) else { continue };
         if env_value(&folder.join(".env"), &name).as_deref() != Some(value.as_str()) {
-            crate::agent_runtime::profile::check_stdio_env(config, folder, &[&name])?;
             crate::cloud_setup::set_env(&folder.join(".env"), &name, &value)?;
             changed = true;
         }

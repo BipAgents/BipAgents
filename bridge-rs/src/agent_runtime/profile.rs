@@ -183,11 +183,7 @@ impl LoadedProfile {
             return data.make_dirs(relative, Some(0o700));
         }
         if crate::home_link::requires_sandbox(&self.data_dir) {
-            // Anchor the workspace at its parent. A symlink must not turn a private
-            // profile directory (e.g. bin) into the agent's writable workspace.
-            let profile = crate::beneath::Dir::open_or_make(&self.profile_dir)?;
-            let relative = self.terminal.cwd.strip_prefix(&self.profile_dir).map_err(std::io::Error::other)?;
-            return profile.make_dirs(relative, Some(0o700));
+            return super::work_folder::open(self);
         }
         crate::beneath::Dir::open_or_make(&self.terminal.cwd)
     }
@@ -392,37 +388,18 @@ pub fn parse_dotenv(path: &Path) -> HashMap<String, String> {
     out
 }
 
-fn env_reference(raw: &str) -> Option<&str> {
-    if let Some(var) = raw.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
-        return Some(var);
-    }
-    raw.strip_prefix('$').filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-}
-
-/// Expand only from the agent's merged .env, never from the process environment.
+/// Expands `${VAR}` or `$VAR` strictly from the agent's own merged `.env` (NEVER falling back to the bridge
+/// process's environment, preventing host secret leakage via a profile's `config.yaml`).
 fn expand_env(raw: &str, env: &HashMap<String, String>) -> String {
-    match env_reference(raw) {
-        Some(var) => env.get(var).cloned().unwrap_or_default(),
-        None => raw.to_string(),
+    if let Some(var) = raw.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        return env.get(var).cloned().unwrap_or_default();
     }
-}
-
-/// A profile can use an app-managed variable as a local command argument or
-/// environment value. Changing that variable would also edit the local tool.
-pub(crate) fn check_stdio_env(config: &Config, folder: &Path, keys: &[&str]) -> anyhow::Result<()> {
-    if !crate::home_link::requires_sandbox(Path::new(&config.data_dir())) {
-        return Ok(());
-    }
-    let data = pyyaml::to_json(&crate::profile_files::load(&folder.join("config.yaml"))?);
-    let Some(servers) = data.get("mcp_servers").and_then(Value::as_object) else { return Ok(()) };
-    for server in servers.values().filter(|s| s.get("command").is_some_and(Value::is_string)) {
-        let args = server.get("args").and_then(Value::as_array).into_iter().flatten();
-        let vars = server.get("env").and_then(Value::as_object).into_iter().flat_map(|m| m.values());
-        if args.chain(vars).filter_map(Value::as_str).filter_map(env_reference).any(|k| keys.contains(&k)) {
-            anyhow::bail!("variable reserved by a local tool");
+    if let Some(var) = raw.strip_prefix('$') {
+        if !var.is_empty() && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return env.get(var).cloned().unwrap_or_default();
         }
     }
-    Ok(())
+    raw.to_string()
 }
 
 fn load_yaml_json(path: &Path) -> Value {

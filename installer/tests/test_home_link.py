@@ -24,3 +24,14 @@ def test_local_status_and_cut(tmp_path, monkeypatch, capsys):
     assert __main__.main(["home-link", "off"]) == 0
     assert methods == ["GET", "DELETE"]
     assert capsys.readouterr().out == "Linked to a•••@example.com\nQR only\n"
+
+
+def test_a_damaged_link_says_how_to_remove_it(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    path = tmp_path / ".config/bipagents/bridge.toml"
+    path.parent.mkdir(parents=True)
+    path.write_text('port = 8651\nbridge_key = "private"\n')
+    monkeypatch.setattr(httpx, "request", lambda method, url, **_: httpx.Response(
+        200, request=httpx.Request(method, url), json={"linked": True, "account": None}))
+    assert __main__.main(["home-link"]) == 0
+    assert capsys.readouterr().out == "Linked, but its file is damaged. To remove it: bipagents home-link off\n"

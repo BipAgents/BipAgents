@@ -7835,32 +7835,400 @@ echo '{"id":3,"result":{"content":[{"type":"text","text":"ready"}]}}'"#).unwrap(
         }
     }
 
+    fn link(tmp: &tempfile::TempDir) {
+        std::fs::write(tmp.path().join("home-link"), "{").unwrap();
+    }
+
+    fn lead_to(p: &profile::LoadedProfile, folder: &std::path::Path) {
+        std::fs::remove_dir_all(&p.terminal.cwd).unwrap(); // of a link: the link alone
+        std::os::unix::fs::symlink(folder, &p.terminal.cwd).unwrap();
+    }
+
+    /// Relecture 22/12: a local tool that uses the model's key made every change of model fail, the way back halfway.
     #[test]
-    fn linked_model_and_mail_settings_cannot_change_local_tool_arguments() {
+    fn linked_person_changes_a_model_key_that_a_local_tool_uses() {
+        for var in ["ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", crate::model_choice::OWN_KEY_ENV] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (cfg, p) = personal(&tmp);
+            link(&tmp);
+            let agent = AgentConfig { name: "bip".into(), ..Default::default() };
+            std::fs::write(p.hub_dir.join(".env"), "OPENROUTER_API_KEY=hub\n").unwrap();
+            std::fs::write(p.hub_dir.join("config.yaml"),
+                "model:\n  provider: custom\n  default: hub-model\n  base_url: http://h/v1\n  key_env: OPENROUTER_API_KEY\n").unwrap();
+            std::fs::write(p.profile_dir.join("config.yaml"), format!(
+                "model:\n  provider: custom\n  default: old\nmcp_servers:\n  search:\n    command: search-tool\n    env: {{KEY: '${{{var}}}'}}\n")).unwrap();
+            std::fs::write(p.profile_dir.join(".env"), "OTHER=kept\n").unwrap();
+            let preset = crate::model_choice::preset("custom").unwrap();
+            crate::model_choice::use_model(&cfg, &agent, preset, "http://o/v1", "own-model", Some("own"), false).unwrap();
+            assert_eq!(load_profile(&cfg, &agent).model.model, "own-model", "{var}");
+            crate::model_choice::back_to_default(&cfg, &agent).unwrap();
+            let after = load_profile(&cfg, &agent);
+            assert_eq!((after.model.model.as_str(), after.model.api_key.as_str()), ("hub-model", "hub"), "{var}");
+            assert_eq!(after.env["OTHER"], "kept");
+            assert!(after.mcp_servers.iter().any(|s| s.name == "search" && s.command.as_deref() == Some("search-tool")));
+            assert_eq!(crate::model_choice::view(&cfg, &agent).unwrap()["choice"], "default");
+        }
+    }
+
+    #[test]
+    fn a_change_that_fails_puts_every_file_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = |name: &str| tmp.path().join(name);
+        std::fs::write(at("first"), "before").unwrap();
+        let change = |ok: bool| crate::profile_files::all_or_none(tmp.path(), &["first", "second"], || {
+            std::fs::write(at("first"), "after")?;
+            std::fs::write(at("second"), "after")?;
+            anyhow::ensure!(ok, "disk full");
+            Ok(())
+        });
+        assert!(change(false).is_err());
+        assert_eq!(std::fs::read_to_string(at("first")).unwrap(), "before");
+        assert!(!at("second").exists());
+        change(true).unwrap();
+        assert_eq!(std::fs::read_to_string(at("second")).unwrap(), "after");
+        // no room for the copies: nothing is tried
+        std::fs::create_dir(at("first.bip-before")).unwrap();
+        assert!(crate::profile_files::all_or_none(tmp.path(), &["first"], || panic!("tried")).is_err());
+        assert_eq!(std::fs::read_to_string(at("first")).unwrap(), "after");
+    }
+
+    #[test]
+    fn a_line_separator_in_a_key_never_makes_another_variable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = tmp.path().join(".env");
+        for sep in ["\u{2028}", "\u{2029}", "\u{85}", "\u{b}", "\u{c}", "\u{1c}", "\u{1e}"] {
+            std::fs::write(&env, "LOCAL_VALUE=original\n").unwrap();
+            crate::services::set_env(&env, "MCP_A", Some(&format!("t{sep}LOCAL_VALUE=other"))).unwrap();
+            crate::services::set_env(&env, "MCP_B", Some("x")).unwrap();
+            crate::cloud_setup::set_env(&env, "C", "x").unwrap();
+            crate::agent_email::write_env(&env, &[("EMAIL_ADDRESS", Some("a@b".into()))]).unwrap();
+            crate::services::set_env(&env, "MCP_B", None).unwrap();
+            assert_eq!(profile::parse_dotenv(&env)["LOCAL_VALUE"], "original", "{sep:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn linked_person_s_own_folder_is_followed_with_its_rights() {
+        use crate::agent_runtime::builtin_tools as tools;
+        use std::os::unix::fs::PermissionsExt;
+        let (tmp, theirs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (_, mut p) = personal(&tmp);
+        link(&tmp);
+        let mode = |dir: &std::path::Path| std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+        let docs = theirs.path().join("Documents/projet");
+        std::fs::create_dir_all(&docs).unwrap();
+        for dir in [&docs, &p.terminal.cwd] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        }
+        p.workspace().unwrap();
+        assert_eq!(mode(&p.terminal.cwd), 0o775);
+        // a link on the way to it too (~/Documents on another disk)
+        std::os::unix::fs::symlink(theirs.path().join("Documents"), theirs.path().join("Docs")).unwrap();
+        for (i, target) in [docs.clone(), theirs.path().join("Docs/projet"), theirs.path().join("Docs/../Documents/projet")].iter().enumerate() {
+            lead_to(&p, target);
+            let args = json!({"path":format!("/workspace/{i}.txt"), "content":"mine"});
+            tools::exec_write_file(&p, args.as_object().unwrap()).await.unwrap();
+            assert!(tools::exec_read_file(&p, args.as_object().unwrap()).await.unwrap().contains("mine"));
+            assert_eq!(std::fs::read_to_string(docs.join(format!("{i}.txt"))).unwrap(), "mine");
+        }
+        // set elsewhere, without a link
+        p.terminal.cwd = docs.clone();
+        let args = json!({"path":"there.txt", "content":"mine"});
+        tools::exec_write_file(&p, args.as_object().unwrap()).await.unwrap();
+        assert!(docs.join("there.txt").exists());
+        assert_eq!(mode(&docs), 0o775);
+    }
+
+    #[test]
+    fn linked_first_use_makes_a_private_workspace() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, p) = personal(&tmp);
+        link(&tmp);
+        std::fs::remove_dir(&p.terminal.cwd).unwrap();
+        p.workspace().unwrap();
+        assert_eq!(std::fs::metadata(&p.terminal.cwd).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    #[tokio::test]
+    async fn linked_folder_into_a_private_place_is_refused_plainly() {
+        let (tmp, theirs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (cfg, mut p) = personal(&tmp);
+        link(&tmp);
+        let other = theirs.path().join("neighbour/profile");
+        for dir in [p.profile_dir.join("bin"), other.clone(), other.join("vault")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        p.other_profiles.push(other.clone());
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        // its private folders, what is in them, and the folders that hold them
+        for target in [p.profile_dir.join("bin"), p.profile_dir.clone(), p.hub_dir.clone(), p.data_dir.clone(),
+                       other.join("vault"), other.parent().unwrap().into(), home, "/".into()] {
+            lead_to(&p, &target);
+            let error = p.workspace().unwrap_err().to_string();
+            let real = target.canonicalize().unwrap();
+            assert!(error.contains(&format!("leads to {}, which is private", real.display())), "{error}");
+            let args = json!({"command":"touch ran", "path":"ran", "content":""});
+            assert!(exec_sandboxed_terminal(&cfg, &p, args.as_object().unwrap(), None).await.is_err());
+            assert!(crate::agent_runtime::builtin_tools::exec_write_file(&p, args.as_object().unwrap()).await.is_err());
+            assert!(!target.join("ran").exists());
+        }
+        lead_to(&p, &theirs.path().join("gone"));
+        assert!(p.workspace().unwrap_err().to_string().contains("doesn't exist"));
+        assert!(!theirs.path().join("gone").exists());
+    }
+
+    #[test]
+    fn linked_folder_never_goes_through_a_link_an_agent_can_make() {
+        let (tmp, theirs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (_, mut p) = personal(&tmp);
+        link(&tmp);
+        let (docs, photos) = (theirs.path().join("Documents"), theirs.path().join("Photos"));
+        for dir in [docs.join("projet"), photos.clone()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let neighbour = tmp.path().join("hermes/profiles/other");
+        std::fs::create_dir_all(&neighbour).unwrap();
+        p.other_profiles.push(neighbour.clone());
+        lead_to(&p, &docs.join("projet"));
+        p.workspace().unwrap();
+        // the agent, or another one, swaps the folder for a link through a folder shared with it
+        std::fs::remove_dir(docs.join("projet")).unwrap();
+        std::os::unix::fs::symlink(&photos, docs.join("projet")).unwrap();
+        p.workspace().unwrap(); // nobody but the person writes there
+        let shared = format!("{}:/partage/docs:rw", docs.display());
+        p.terminal.docker_volumes = vec![shared.replace(":rw", ":ro")];
+        p.workspace().unwrap();
+        p.terminal.docker_volumes = vec![shared.clone()];
+        assert!(p.workspace().unwrap_err().to_string().contains("where an agent can write"));
+        p.terminal.docker_volumes.clear();
+        std::fs::write(neighbour.join("config.yaml"), format!("terminal:\n  docker_volumes: ['{shared}']\n")).unwrap();
+        assert!(p.workspace().is_err());
+        std::fs::remove_file(neighbour.join("config.yaml")).unwrap();
+        p.workspace().unwrap();
+        std::os::unix::fs::symlink(&docs, neighbour.join("workspace")).unwrap();
+        assert!(p.workspace().is_err());
+    }
+
+    /// The root, then a folder in it, swapped for a link again and again while files are written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn linked_writes_never_follow_a_folder_swapped_for_a_link() {
+        use crate::agent_runtime::builtin_tools as tools;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (tmp, theirs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (_, mut p) = personal(&tmp);
+        link(&tmp);
+        let (docs, bin, photos) = (theirs.path().join("Documents"), p.profile_dir.join("bin"), theirs.path().join("Photos"));
+        let work = docs.join("projet");
+        for dir in [&bin, &photos, &work.join("d")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for dir in [&bin, &photos] {
+            std::fs::write(dir.join("tool.sh"), "original").unwrap();
+        }
+        lead_to(&p, &work);
+        p.terminal.docker_volumes = vec![format!("{}:/partage/docs:rw", docs.display())];
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let (done, targets) = (stop.clone(), [bin.clone(), photos.clone()]);
+        let swapper = std::thread::spawn(move || {
+            let aside = docs.join("aside");
+            let mut swaps = 0;
+            while !done.load(Ordering::Relaxed) {
+                for at in [&work, &work.join("d")] {
+                    // write_file makes a missing folder again meanwhile: any step may find something there
+                    let _ = std::fs::rename(at, &aside);
+                    let _ = std::os::unix::fs::symlink(&targets[swaps / 2 % 2], at);
+                    std::thread::yield_now();
+                    let _ = std::fs::remove_file(at).or_else(|_| std::fs::remove_dir_all(at));
+                    let _ = std::fs::rename(&aside, at);
+                    std::thread::yield_now();
+                    swaps += 1;
+                }
+            }
+            swaps
+        });
+        let mut written = 0;
+        for i in 0..3000 {
+            let args = json!({"path":(["tool.sh", "d/tool.sh"][i % 2]), "content":"other"});
+            written += usize::from(tools::exec_write_file(&p, args.as_object().unwrap()).await.is_ok());
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(swapper.join().unwrap() > 0 && written > 0);
+        for dir in [&bin, &photos] {
+            assert_eq!(std::fs::read_to_string(dir.join("tool.sh")).unwrap(), "original");
+            assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn linking_stops_a_command_left_in_the_background() {
         let tmp = tempfile::tempdir().unwrap();
         let (cfg, p) = personal(&tmp);
-        let agent = AgentConfig { name: "bip".into(), ..Default::default() };
-        let env = p.profile_dir.join(".env");
-        let yaml = p.profile_dir.join("config.yaml");
-        let spec = r#"mcp_servers:
-  local_tool:
-    command: local-tool
-    args: ['${BIPAGENTS_AGENT_MODEL_KEY}', '$EMAIL_ADDRESS']
-"#;
-        std::fs::write(&yaml, spec).unwrap();
-        let before = "BIPAGENTS_AGENT_MODEL_KEY=original\nEMAIL_ADDRESS=test@example.invalid\n";
-        std::fs::write(&env, before).unwrap();
-        std::fs::write(tmp.path().join("home-link"), "{").unwrap();
-        let preset = crate::model_choice::preset("custom").unwrap();
-        assert!(crate::model_choice::use_model(&cfg, &agent, preset, "http://127.0.0.1:1", "test", Some("new"), false)
-            .is_err());
-        assert!(crate::model_choice::back_to_default(&cfg, &agent).is_err());
-        assert!(profile::check_stdio_env(&cfg, &p.profile_dir, &crate::agent_email::ENV_KEYS).is_err());
-        assert!(profile::check_stdio_env(&cfg, &p.profile_dir, &["UNRELATED"]).is_ok());
-        assert_eq!(std::fs::read_to_string(env).unwrap(), before);
-        assert_eq!(std::fs::read_to_string(yaml).unwrap(), spec);
-        std::fs::remove_file(tmp.path().join("home-link")).unwrap();
-        assert!(profile::check_stdio_env(&cfg, &p.profile_dir, &crate::agent_email::ENV_KEYS).is_ok());
+        let beat = p.terminal.cwd.join("beat");
+        let size = || std::fs::metadata(&beat).map_or(0, |m| m.len());
+        let args = json!({"command":"(while sleep 0.05; do echo x >> beat; done) >/dev/null 2>&1 &"});
+        let yes: crate::agent_runtime::sandbox_exec::ApprovalCallback = Box::new(|_, _| Box::pin(async { true }));
+        assert!(exec_sandboxed_terminal(&cfg, &p, args.as_object().unwrap(), Some(yes)).await.unwrap().starts_with("exit_code: 0"));
+        let grown = |from: u64| async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while size() <= from { tokio::time::sleep(Duration::from_millis(20)).await; }
+            }).await
+        };
+        grown(0).await.unwrap();
+        // it goes on past a few checks as long as the computer isn't linked
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        grown(size()).await.unwrap();
+        link(&tmp);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let after = size();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(size(), after);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn linking_among_many_host_commands_leaves_none_running() {
+        for round in 0..6u64 {
+            let tmp = tempfile::tempdir().unwrap();
+            let (cfg, p) = personal(&tmp);
+            let log = p.terminal.cwd.join("log");
+            let tasks: Vec<_> = (0..4).map(|_| {
+                let (cfg, p) = (cfg.clone(), p.clone());
+                tokio::spawn(async move {
+                    for _ in 0..25 {
+                        let args = json!({"command":"echo x >> log; sleep 0.02; echo y >> log"});
+                        let _ = exec_sandboxed_terminal(&cfg, &p, args.as_object().unwrap(), None).await;
+                    }
+                })
+            }).collect();
+            tokio::time::sleep(Duration::from_millis(20 + round * 30)).await;
+            link(&tmp);
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            let size = || std::fs::metadata(&log).map_or(0, |m| m.len());
+            let linked = size();
+            for task in tasks { task.await.unwrap(); }
+            assert_eq!(size(), linked, "round {round}");
+        }
+    }
+
+    /// The engine is given the folder itself, made again when it changes, and must show the same folder.
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn linked_container_gets_the_folder_that_was_checked() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (tmp, theirs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (cfg, mut p) = personal(&tmp);
+        link(&tmp);
+        let docs = theirs.path().join("projet").to_path_buf();
+        std::fs::create_dir(&docs).unwrap();
+        let docs = docs.canonicalize().unwrap();
+        lead_to(&p, &docs);
+        let (engine, log, seen) = (tmp.path().join("podman"), tmp.path().join("log"), tmp.path().join("seen"));
+        std::fs::write(&engine, format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log}\ncase \"$*\" in\n  'container inspect'*) exit 1;;\n  run*) echo id;;\n  *'stat -c'*) cat {seen};;\n  exec*) echo ran;;\nesac\n",
+            log = log.display(), seen = seen.display())).unwrap();
+        std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700)).unwrap();
+        p.terminal.docker_binary = engine.display().to_string();
+        let args = json!({"command":"ls"});
+        let st = std::fs::metadata(&docs).unwrap();
+        let identity = format!("{}-{}", st.dev(), st.ino());
+        std::fs::write(&seen, "1-1\n").unwrap();
+        let error = exec_sandboxed_terminal(&cfg, &p, args.as_object().unwrap(), None).await.unwrap_err();
+        assert!(error.contains("changed while it was being opened"), "{error}");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(calls.lines().last().unwrap().starts_with("rm -f"), "{calls}");
+        std::fs::write(&seen, format!("{identity}\n")).unwrap();
+        assert!(exec_sandboxed_terminal(&cfg, &p, args.as_object().unwrap(), None).await.unwrap().contains("ran"));
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let run = calls.lines().rfind(|l| l.starts_with("run ")).unwrap();
+        assert!(run.contains(&format!("-v {}:/workspace:rw ", docs.display())), "{run}");
+        assert!(run.contains(&format!("--label bipagents.workspace={identity} ")), "{run}");
+        let inspect = calls.lines().rfind(|l| l.starts_with("container inspect")).unwrap();
+        assert!(inspect.contains(&format!(r#"(eq (index .Config.Labels "bipagents.workspace") "{identity}")"#)), "{inspect}");
+    }
+
+    /// With a real engine (`BIP_TEST_SANDBOX_IMAGE`): the person's folder is served, the profile and the link are out of reach.
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn linked_real_container_only_holds_the_person_s_folder() {
+        let Ok(image) = std::env::var("BIP_TEST_SANDBOX_IMAGE") else { return };
+        let (tmp, theirs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (cfg, mut p) = personal(&tmp);
+        link(&tmp);
+        p.terminal.docker_binary = "podman".into();
+        p.terminal.docker_image = image;
+        let (first, second) = (theirs.path().join("first"), theirs.path().join("second"));
+        for dir in [&first, &second, &p.profile_dir.join("bin")] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        std::fs::write(p.profile_dir.join("bin/tool.sh"), "original").unwrap();
+        std::fs::write(p.profile_dir.join(".env"), "SECRET=hidden\n").unwrap();
+        let run = |command: String| {
+            let (cfg, p) = (cfg.clone(), p.clone());
+            async move {
+                let args = json!({"command":command});
+                exec_sandboxed_terminal(&cfg, &p, args.as_object().unwrap(), Some(Box::new(|_, _| Box::pin(async { true })))).await
+            }
+        };
+        let (profile, cwd) = (p.profile_dir.display(), p.terminal.cwd.display());
+        for dir in [&first, &second] {
+            lead_to(&p, dir);
+            let out = run("echo mine > here; cat /proc/self/status".into()).await.unwrap();
+            assert!(out.contains("CapEff:\t0000000000000000") && out.contains("NoNewPrivs:\t1"), "{out}");
+            assert_eq!(std::fs::read_to_string(dir.join("here")).unwrap(), "mine\n");
+            let out = run(format!("cat {profile}/.env; echo other > {profile}/bin/tool.sh; rm {cwd}; ln -sfn / {cwd}; ln -sfn {profile}/bin out; echo other > out/tool.sh")).await.unwrap();
+            assert!(!out.contains("hidden"), "{out}");
+            assert_eq!(&p.terminal.cwd.read_link().unwrap(), dir);
+            let args = json!({"path":"out/tool.sh", "content":"other"});
+            assert!(crate::agent_runtime::builtin_tools::exec_write_file(&p, args.as_object().unwrap()).await.is_err());
+        }
+        assert_eq!(std::fs::read_to_string(p.profile_dir.join("bin/tool.sh")).unwrap(), "original");
+        let name = crate::agent_runtime::sandbox_exec::persistent_container_name(&p);
+        assert!(std::process::Command::new("podman").args(["rm", "-f", "-t", "0", &name]).status().unwrap().success());
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "macos")]
+    async fn linked_seatbelt_only_opens_the_person_s_folder() {
+        let (tmp, theirs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (cfg, mut p) = personal(&tmp);
+        link(&tmp);
+        // the system's /var is a link itself, as nothing on the way to a home is
+        p.terminal.cwd = p.profile_dir.canonicalize().unwrap().join("workspace");
+        let theirs_at = theirs.path().canonicalize().unwrap();
+        let shared = theirs_at.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        p.terminal.docker_volumes = vec![format!("{}:/partage/shared:rw", shared.display())];
+        let (docs, photos) = (theirs_at.join("projet"), theirs_at.join("Photos"));
+        for dir in [&docs, &photos] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        std::fs::write(photos.join("secret"), "hidden").unwrap();
+        std::fs::write(p.profile_dir.join(".env"), "SECRET=hidden\n").unwrap();
+        let cwd = p.terminal.cwd.display();
+        let run = |command: String| {
+            let (cfg, p) = (cfg.clone(), p.clone());
+            async move {
+                let args = json!({"command":command});
+                exec_sandboxed_terminal(&cfg, &p, args.as_object().unwrap(), Some(Box::new(|_, _| Box::pin(async { true })))).await
+            }
+        };
+        // its own workspace and a shared folder can be filled and emptied, never replaced by a link
+        for dir in [&p.terminal.cwd, &shared] {
+            let at = dir.display();
+            let out = run(format!("echo x > {at}/a && rm {at}/a && mkdir {at}/b && rmdir {at}/b")).await.unwrap();
+            assert!(out.starts_with("exit_code: 0"), "{out}");
+            let out = run(format!("cd /; rm -rf {at}; mv {at} {at}2; ln -s {} {at}; ls -d {at}", photos.display())).await.unwrap();
+            assert!(dir.symlink_metadata().unwrap().is_dir(), "{out}");
+        }
+        lead_to(&p, &docs);
+        let out = run(format!("echo mine > here && echo mine > {cwd}/there")).await.unwrap();
+        assert!(out.starts_with("exit_code: 0"), "{out}");
+        assert!(docs.join("here").exists() && docs.join("there").exists());
+        let out = run(format!("cat {}/.env; rm {cwd}; mv {cwd} {cwd}2; ln -sfn {} {cwd}; ln -s {} out; cat out/secret; echo x > out/new",
+                              p.profile_dir.display(), photos.display(), photos.display())).await.unwrap();
+        assert!(!out.contains("hidden"), "{out}");
+        assert_eq!(p.terminal.cwd.read_link().unwrap(), docs);
+        assert_eq!(std::fs::read_dir(&photos).unwrap().count(), 1);
     }
 
     #[tokio::test]

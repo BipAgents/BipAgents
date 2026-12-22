@@ -297,12 +297,17 @@ async fn local(
     {
         return Err(HttpError::new(403, "scan the install QR code"));
     }
-    if let Ok(link) = read_link(&state) {
-        if method != axum::http::Method::DELETE {
-            return Ok(web::ok(json!({"linked":true,"account":link["account"]})));
-        }
+    // An empty or damaged file imposes the sandbox too: shown as linked, without an account, so it can be removed.
+    let linked = requires_sandbox(Path::new(&config.data_dir()));
+    let link = read_link(&state).unwrap_or_default();
+    if method != axum::http::Method::DELETE {
+        return Ok(web::ok(if linked { json!({"linked":true,"account":link["account"]}) } else { json!({"linked":false}) }));
+    }
+    if linked {
         cut(&state)?;
-        forget(link["token"].as_str().ok_or_else(missing)?.into());
+        if let Some(token) = link["token"].as_str() {
+            forget(token.into());
+        }
     }
     Ok(web::ok(json!({"linked":false})))
 }

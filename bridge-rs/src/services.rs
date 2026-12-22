@@ -279,22 +279,21 @@ pub async fn add(config: &Config, agent: &AgentConfig, body: &Dict, _run: &Run) 
         // the agent read cannot make it act through the service. Home Assistant (lights, heating) stays direct.
         entry.push(("trust", Yaml::str("untrusted")));
     }
-    crate::profile_files::try_edit(&folder.join("config.yaml"), |data| {
+    let change = || crate::profile_files::try_edit(&folder.join("config.yaml"), |data| {
         if data.get("mcp_servers").and_then(|m| m.get(&name)).is_some() {
             return Err(ServiceError("a service with this name already exists".into()).into());
         }
         if let Some(token) = token {
             let key = env_name(&name);
             if token.contains(['\r', '\n']) && crate::home_link::requires_sandbox(Path::new(&config.data_dir())) {
-                return Err(ServiceError("invalid token".into()).into());
+                return Err(ServiceError("the key must be a single line".into()).into());
             }
-            crate::agent_runtime::profile::check_stdio_env(config, &folder, &[&key])
-                .map_err(|e| ServiceError(e.to_string()))?;
             set_env(&folder.join(".env"), &key, Some(token))?;
         }
         crate::profile_files::set_server(data, &name, Some(&entry));
         Ok(())
-    })?;
+    });
+    crate::profile_files::all_or_none(&folder, &[".env", "config.yaml"], || change().map(|_| ()))?;
     tracing::info!(agent = %agent.name, service = %name, catalog = %catalog_id, "service connected");
     changed(agent);
     let mut out = Dict::new();
@@ -315,17 +314,15 @@ fn known(config: &Config, agent: &AgentConfig, name: &str) -> Result<(), Unknown
 pub async fn remove(config: &Config, agent: &AgentConfig, name: &str, _run: &Run) -> anyhow::Result<()> {
     known(config, agent, name)?;
     let folder = profile_home(config, agent).join("profiles").join(&agent.name);
-    crate::profile_files::try_edit(&folder.join("config.yaml"), |data| {
-        let key = env_name(name);
-        if data.get("mcp_servers").and_then(|m| m.get(name)).is_some_and(|s| crate::profile_files::local_command(config, s))
-            || crate::agent_runtime::profile::check_stdio_env(config, &folder, &[&key]).is_err()
-        {
-            return Err(UnknownService(name.to_string()).into());
+    let change = || crate::profile_files::try_edit(&folder.join("config.yaml"), |data| {
+        if data.get("mcp_servers").and_then(|m| m.get(name)).is_some_and(|s| crate::profile_files::local_command(config, s)) {
+            return Err(ServiceError("this tool was installed by hand: remove it on the computer".into()).into());
         }
         crate::profile_files::set_server(data, name, None);
-        set_env(&folder.join(".env"), &key, None)?;
+        set_env(&folder.join(".env"), &env_name(name), None)?;
         Ok(())
-    })?;
+    });
+    crate::profile_files::all_or_none(&folder, &[".env", "config.yaml"], || change().map(|_| ()))?;
     tracing::info!(agent = %agent.name, service = %name, "service removed");
     changed(agent);
     Ok(())

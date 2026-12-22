@@ -178,6 +178,11 @@ offre, une réparation) et les questions des agents. Aucun site ne demande ton a
   ou son image manque, la commande est refusée. Installe Podman et lance `bipagents update`. Délier l’ordinateur rétablit les
   réglages précédents. Le mode expert (`[hermes] expert_unsandboxed = true`) et le retour à l’exécution locale
   des anciens profils 1.2 restent réservés aux ordinateurs personnels non liés.
+  Une commande laissée en arrière-plan avec `&` est arrêtée elle aussi par la liaison, sauf si elle s’est détachée de
+  son groupe (`setsid`) ou si le bridge a redémarré depuis : arrête celles-là toi-même, ou redémarre l’ordinateur.
+  Un lien à la place du dossier de travail d’un agent, vers un de tes dossiers, est suivi et les droits du dossier ne
+  changent pas. Il est refusé s’il mène à un dossier privé (BipAgents, Hermes, clés, ton dossier personnel) ou passe
+  par un dossier où un agent peut écrire.
 
   **Outils locaux installés à la main.** Les serveurs MCP stdio du profil restent utilisables et testables
   sur un ordinateur lié. Ils conservent leurs sessions et s’exécutent avec les droits de ton compte local.
