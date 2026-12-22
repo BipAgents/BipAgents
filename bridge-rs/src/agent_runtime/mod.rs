@@ -2017,8 +2017,12 @@ impl RustAgentRuntime {
                 profile.compression_protect_last_n,
             )
         };
+        let mut past_pages = Vec::new();
         if two_caches && !task {
-            navigation::shorten_pages(&mut history, &format_user_input(&input, &[]).0);
+            past_pages = navigation::shorten_pages(&mut history, &format_user_input(&input, &[]).0);
+        }
+        if guest_turn {
+            past_pages.clear();
         }
         if rescue {
             // A scheduled run has its own session. If its prompt reached this history anyway,
@@ -2854,6 +2858,13 @@ impl RustAgentRuntime {
                     let (clean_output, event) = match event {
                         Some(data) => (output, data),
                         None => finish_tool(&handle, &toolset, tc, &output, is_err, todos, fresh.as_deref().unwrap_or_default()),
+                    };
+                    let clean_output = match navigation::lost(&mut past_pages, &tc.name, &tc.arguments, &clean_output, is_err) {
+                        Some(page) => navigation::PastPage::given_back(
+                            &clean_output, &local_time::when(&cfg, &profile, page.at),
+                            &scrub_vault_secrets(&page.text, fresh.as_deref().unwrap_or_default()),
+                        ),
+                        None => clean_output,
                     };
                     if let Some(signature) = signatures.next().filter(|_| stopped.is_none()) {
                         stopped = if loop_brake::third_task_refusal(&mut task_refusals, signature.filter(|_| refused)) {
