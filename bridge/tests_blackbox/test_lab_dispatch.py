@@ -8,7 +8,7 @@ import pytest
 
 from bbkit.common import AUTH
 from bbkit.servers import wait_until
-from test_lab_pilot import AGENT, ANSWER, MockOpenAI, get, pilot
+from test_lab_pilot import AGENT, ANSWER, MockOpenAI, _persistent_messages, get, pilot
 
 
 def devices(b):
@@ -188,7 +188,7 @@ def test_rebuild_queue_after_interruption_preserves_order_and_cancellation(bridg
         assert get(b, root + "/sends/" + clients[1])["state"] == "cancelled"
         assert len(streams(fake)) == 2
         for request, key in zip(streams(fake), clients[::2]):
-            assert key in str(request["messages"][-1])
+            assert key in str(_persistent_messages(request["messages"])[-1])
         assert stored(b, clients[0])[1] != stored(b, clients[-1])[1]
         assert not get(b, queue)["items"]
         print("LAB_DISPATCH queue_missing=1 accepted=3 cancelled=1 starts=2 ordered=1")

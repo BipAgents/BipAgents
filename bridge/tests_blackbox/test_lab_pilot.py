@@ -18,7 +18,7 @@ from bbkit.common import AUTH, BRIDGE_KEY
 from bbkit.mcp import give_token
 from bbkit.servers import wait_until
 from test_notifications_journal import journal
-from test_rust_agent_122_parity import MockOpenAI, _setup_rust_bridge
+from test_rust_agent_122_parity import MockOpenAI, _persistent_messages, _setup_rust_bridge
 from test_threads_send import page, send
 
 ANSWER = "La réunion est prévue le jeudi à 14 h."
@@ -274,7 +274,7 @@ def test_real_native_task_delivers_file_to_origination(bridges):
     def model(body):
         if not body.get("stream"):
             return {"content": "Le train"}
-        calls.append(body["messages"][-1])
+        calls.append(_persistent_messages(body["messages"])[-1])
         if len(calls) == 1:
             return {"content": "Ta ville de départ est Paris."}
         if len(calls) == 2:

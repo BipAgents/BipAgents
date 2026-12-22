@@ -10,7 +10,7 @@ import pytest
 
 from bbkit.common import AUTH
 from bbkit.servers import wait_until
-from test_lab_pilot import AGENT, ANSWER, MockOpenAI, get, journal, pilot, send, uploaded
+from test_lab_pilot import AGENT, ANSWER, MockOpenAI, _persistent_messages, get, journal, pilot, send, uploaded
 
 
 def trace_writes(db, tables):
@@ -179,7 +179,7 @@ def test_private_text_turn_on_paged_thread(bridges, case):
         assert sent.status_code == 200, sent.text
         run = sent.json()["run_id"]
         assert sent.json()["state"] == "started" and sent.json()["tip"] == sid
-        assert entered.wait(15) and question in str(calls[-1]["messages"][-1])
+        assert entered.wait(15) and question in str(_persistent_messages(calls[-1]["messages"])[-1])
         with closing(sqlite3.connect(profile)) as db, db:
             assert db.execute("SELECT count(*) FROM messages WHERE session_id=?", (sid,)).fetchone() == (83,)
         if opened:
