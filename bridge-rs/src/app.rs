@@ -307,6 +307,7 @@ impl AppState {
             self.spawn(Arc::new(watcher).run());
         }
         self.spawn(purge_loop(self.clone()));
+        self.spawn(crate::erase::run_forever(self.clone())); // a deletion a stop cut short; what the ones of before left
         self.spawn(crate::home_link::poll(self.clone()));
         self.spawn(crate::site_memory::catalog::sync(crate::site_memory::directory(&config)));
         // the browsers set up before: their guard given the DevTools secret (browsers.rs, card-guards' second review)

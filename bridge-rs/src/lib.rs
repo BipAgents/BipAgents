@@ -84,6 +84,7 @@ pub mod sleep;
 
 // -- voice-speech ----------------------------------------------------------------------------------
 pub mod durations;
+pub mod erase; // what holds a conversation's words, and how it goes
 pub mod live_brief;
 pub mod live_calls;
 pub mod live_turns;

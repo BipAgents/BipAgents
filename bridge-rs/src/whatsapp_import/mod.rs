@@ -98,6 +98,24 @@ fn chats_path(config: &Config, agent: &str) -> PathBuf {
     state_dir(config).join(format!("{agent}.json"))
 }
 
+/// The chats a deleted agent imported, and an upload waiting for its « Importer » (erase.rs).
+pub(crate) fn erase(config: &Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    let _guard = lock();
+    crate::erase::remove(&chats_path(config, &gone.agent))?;
+    let entries = match std::fs::read_dir(state_dir(config).join("pending")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        read => read?,
+    };
+    for entry in entries {
+        let path = entry?.path();
+        let of = std::fs::read(&path).ok().and_then(|t| serde_json::from_slice::<Value>(&t).ok());
+        if of.is_some_and(|v| v["agent"] == *gone.agent) {
+            crate::erase::remove(&path)?;
+        }
+    }
+    Ok(())
+}
+
 /// The folder of the agent's « WhatsApp » archive (its own profile: backed up with it, an archive like any other).
 pub fn folder(config: &Config, agent: &AgentConfig) -> PathBuf {
     crate::agents_admin::profile_folder(config, agent).join("imports").join("whatsapp")

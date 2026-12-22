@@ -69,6 +69,12 @@ fn photos_path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join("sent-photos.json")
 }
 
+/// The photos noted for a deleted agent (their files went with its folder) (erase.rs).
+pub(crate) fn erase(config: &Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::erase::book(&photos_path(config), gone, &[""], &[])
+}
+
 fn photos(config: &Config) -> Vec<Value> {
     std::fs::read_to_string(photos_path(config))
         .ok()

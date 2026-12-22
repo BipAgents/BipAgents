@@ -289,6 +289,12 @@ fn store_path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join(STORE)
 }
 
+/// The sites a deleted agent gave the person's details to go with it (erase.rs).
+pub(crate) fn erase(config: &Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::erase::book(&store_path(config), gone, &[], &[""])
+}
+
 /// The sites `agent`'s person gave their details to.
 pub fn given_sites(config: &Config, agent: &str) -> Vec<String> {
     std::fs::read_to_string(store_path(config))

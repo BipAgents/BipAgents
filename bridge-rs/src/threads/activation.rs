@@ -467,7 +467,7 @@ fn prepare(cfg: &Config, db: &mut Connection) -> Result<i64> {
     Ok(generation)
 }
 
-fn activate(cfg: &Config, db: &mut Connection) -> Result<()> {
+pub(crate) fn activate(cfg: &Config, db: &mut Connection) -> Result<()> {
     let status = current(db)?;
     if status.state == "active" {
         verify_active(cfg, db, &status)?;

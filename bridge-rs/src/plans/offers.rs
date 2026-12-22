@@ -702,6 +702,12 @@ fn path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join("offers.json")
 }
 
+/// A deleted agent's offers go with it (`made`, what the day's limits count, stays: no words in it) (erase.rs).
+pub(crate) fn erase(config: &Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::erase::book(&path(config), gone, &["offers", "answers", "same", "topics", "quiet", "doing"], &[])
+}
+
 /// The store as it can be read now. Not read (`Read::Failed`), or not the store and not put aside yet (its next
 /// `change` does it): empty, in doubt, so nothing nobody asked for is made (review R-A).
 pub fn load(config: &Config) -> Store {

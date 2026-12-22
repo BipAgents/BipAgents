@@ -372,6 +372,8 @@ impl Store {
         let conn = open_wal(std::path::Path::new(path), std::time::Duration::from_secs(5))
             .with_context(|| format!("cannot open {path}"))?;
         durable_writer(&conn)?;
+        // what is deleted is written over, never left readable in the file's free pages (erase.rs)
+        conn.pragma_update(None, "secure_delete", "ON")?;
         conn.execute_batch(SCHEMA)?;
         Self::migrate(&conn)?;
         crate::threads::lab::init(&conn)?;
@@ -553,14 +555,6 @@ impl Store {
             vec![text(agent), text(run_id), text(session_id), Param::Real(started), Param::Real(ended), text(&took.to_string())],
         )
         .await?;
-        Ok(())
-    }
-
-    /// The long turns' summaries of these conversations' Hermes sessions (their conversation deleted: review R1).
-    pub async fn forget_turn_times(&self, agent: &str, sessions: &[String]) -> anyhow::Result<()> {
-        for session in sessions {
-            self.run("DELETE FROM turn_times WHERE agent=? AND session_id=?", vec![text(agent), text(session)]).await?;
-        }
         Ok(())
     }
 
@@ -891,7 +885,8 @@ mod tests {
 
         assert_eq!(store.purge_turn_times(90).await.unwrap(), 1);
         assert_eq!(all().await, ["r_b", "r_new", "r_side"]);
-        store.forget_turn_times("vie", &["s2".to_string()]).await.unwrap();
+        let of = crate::erase::Conversation { thread: "t2".into(), kind: "side".into(), sessions: vec!["s2".into()] };
+        crate::erase::rows(&store, &crate::erase::Gone::conversation("vie", of), false).await.unwrap();
         assert_eq!(all().await, ["r_b", "r_new"]);
         store.forget_agent_turn_times("vie").await.unwrap();
         assert_eq!(all().await, ["r_b"]);

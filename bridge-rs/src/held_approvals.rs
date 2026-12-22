@@ -135,6 +135,20 @@ fn path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join(FILE)
 }
 
+/// The cards a deleted conversation (or agent) had waiting go with it (erase.rs).
+pub(crate) fn erase(config: &Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let file = path(config);
+    if !file.exists() {
+        return Ok(());
+    }
+    let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600)
+        .open(file.with_extension("lock"))?;
+    lock.lock()?;
+    crate::erase::book(&file, gone, &["held", "grants"], &[])
+}
+
 fn load(config: &Config) -> anyhow::Result<Book> {
     let book: Book = match std::fs::read(path(config)) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,

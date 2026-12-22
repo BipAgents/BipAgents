@@ -30,11 +30,16 @@ pub async fn kept(store: &Store, agent: &str) -> anyhow::Result<HashSet<String>>
     Ok(rows.iter().filter_map(|r| r.get("path").and_then(|p| p.as_str()).map(str::to_string)).collect())
 }
 
-/// The long texts' files of a conversation (`thread`), or of all the agent's (none), deleted: (files removed).
-pub async fn forget(store: &Store, config: &Config, agent: &AgentConfig, thread: Option<&str>) -> anyhow::Result<usize> {
-    let filter = if thread.is_some() { "agent = ? AND thread_id = ?" } else { "agent = ?" };
-    let params = || [Some(text(&agent.name)), thread.map(text)].into_iter().flatten().collect::<Vec<_>>();
-    let rows = store.run(&format!("SELECT path FROM long_text_files WHERE {filter}"), params()).await?;
+/// The long texts' files of a conversation (`of`: its thread, those of before it was deleted, Unix seconds), or of all
+/// the agent's (none), deleted: (files removed).
+pub async fn forget(store: &Store, config: &Config, agent: &AgentConfig, of: Option<(&str, f64)>) -> anyhow::Result<usize> {
+    let mut sql = "SELECT path FROM long_text_files WHERE agent = ?".to_string();
+    let mut params = vec![text(&agent.name)];
+    if let Some((thread, at)) = of {
+        sql.push_str(" AND thread_id = ? AND created_at <= ?");
+        params.extend([text(thread), text(&crate::erase::stamp(at))]);
+    }
+    let rows = store.run(&sql, params).await?;
     let paths: Vec<String> = rows.iter().filter_map(|r| r.get("path").and_then(|p| p.as_str()).map(str::to_string)).collect();
     let root = agent.upload_dir_host.clone().filter(|r| !r.is_empty());
     let removed = match root {
@@ -54,7 +59,7 @@ pub async fn forget(store: &Store, config: &Config, agent: &AgentConfig, thread:
         }
         _ => 0,
     };
-    store.run(&format!("DELETE FROM long_text_files WHERE {filter}"), params()).await?;
+    crate::erase::long_texts(store, &agent.name, of).await?;
     if removed > 0 {
         tracing::info!(agent = %agent.name, removed = removed, "long texts' files deleted with their conversation");
     }
@@ -134,7 +139,7 @@ mod tests {
         assert_eq!(crate::files::purge_uploads(&uploads.to_string_lossy(), 30, Some(crate::py::time_time() + 400.0 * 86400.0), &kept_now), 1);
         assert!(uploads.join("2026-11/0123456789ab-Un.txt").exists());
 
-        assert_eq!(forget(&store, &config, &a, Some("t_one")).await.unwrap(), 1);
+        assert_eq!(forget(&store, &config, &a, Some(("t_one", crate::py::time_time() + 1.0))).await.unwrap(), 1);
         assert!(!uploads.join("2026-11/0123456789ab-Un.txt").exists() && uploads.join("2026-11/0123456789ac-Deux.txt").exists());
         assert_eq!(kept(&store, "vie").await.unwrap().len(), 1);
         assert_eq!(forget(&store, &config, &a, None).await.unwrap(), 1);
