@@ -528,8 +528,12 @@ def test_a_stopped_turn_and_a_peers_message_come_as_decisions(bridges, fakes):
     # thin apps, brick 2: the apps never read Hermes' English failed-turn line nor « Message from … (@x): »; the bridge
     # says which failed turn it is (`stopped`, on the run's end and on the notice) and who wrote a peer's words
     bridge, thread = setup(bridges, fakes)
-    fakes.hermes.runs["r1"] = [sse("run.started", run_id="r1"), sse("run.completed", run_id="r1", output=PARTIAL), CLOSE]
+    gate = threading.Event()
+    fakes.hermes.runs["r1"] = [sse("run.started", run_id="r1"), gate, sse("run.completed", run_id="r1", output=PARTIAL), CLOSE]
     assert send(bridge, thread, "C2D00000-0000-4000-8000-0000000000D6", "Range le carnet").json()["state"] == "started"
+    # (Hermes stores a turn before its end is said: the bridge reads the conversation once then, and trusts it 30 s)
+    stored(fakes, user("Range le carnet"), agent(PARTIAL), user("Message from 🤖 Vie (@vie): Alex dort bien ?"))
+    gate.set()
     ends = []
     with bridge.stream("GET", "/v1/runs/r1/events?agent=wellness", headers=AUTH, timeout=30) as resp:
         for name, data in read_sse(resp):
@@ -537,7 +541,6 @@ def test_a_stopped_turn_and_a_peers_message_come_as_decisions(bridges, fakes):
                 ends.append(data)
                 break
     assert ends and ends[0]["stopped"] == "partial" and ends[0]["output"] == PARTIAL
-    stored(fakes, user("Range le carnet"), agent(PARTIAL), user("Message from 🤖 Vie (@vie): Alex dort bien ?"))
     items = page(bridge, thread)["items"]
     notice = next(i for i in items if i["kind"] == "notice")
     assert notice["notice"] == {"code": "failed_turn", "text": PARTIAL, "stopped": "partial"}
