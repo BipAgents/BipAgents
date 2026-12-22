@@ -24,6 +24,7 @@ mod sse;
 pub mod state_db;
 pub mod tools;
 pub(crate) mod work_files;
+mod work_folder;
 
 #[cfg(test)]
 mod tests;

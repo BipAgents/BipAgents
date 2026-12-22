@@ -808,6 +808,7 @@ async fn change(
     let (record, allowed_changed) = {
         let _lock = LOCK.lock().await;
         let mut record = load(&dir, &agent.name).ok_or_else(|| HttpError::new(404, "no address"))?;
+        let before = record.clone();
         let mut changed = false;
         if let Some(given) = &body.allowed {
             let allowed =
@@ -821,10 +822,14 @@ async fn change(
             record.recipients.retain(|r| kept.contains(r));
         }
         save(&dir, &record)?;
-        (record, changed)
+        (record, changed.then_some(before))
     };
-    if allowed_changed {
-        apply(&config, &agent, Some(&record), &deps).await?;
+    if let Some(before) = allowed_changed {
+        if let Err(e) = apply(&config, &agent, Some(&record), &deps).await {
+            let _lock = LOCK.lock().await;
+            save(&dir, &before)?;
+            return Err(e);
+        }
     }
     Ok(web::ok(view(&dir, &agent.name, place_token(&deps.home).is_some())))
 }
@@ -850,11 +855,12 @@ async fn turn_off(
     if record.kind == "bipagents" {
         delete_at_guichet(&deps, &dir, &agent.name).await?;
     }
+    // its settings first: refused, the address is still shown as on, and can be turned off again
+    apply(&config, &agent, None, &deps).await?;
     {
         let _lock = LOCK.lock().await;
         forget(&dir, &agent.name);
     }
-    apply(&config, &agent, None, &deps).await?;
     tracing::info!(agent = %agent.name, "agent e-mail turned off");
     Ok(web::ok(json!({"ok": true})))
 }

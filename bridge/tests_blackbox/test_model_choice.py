@@ -2,6 +2,7 @@
 `model_choice` in its settings, `PUT /v1/agents/{id}/model-choice` (a connector of the whitelist with its key, a custom
 OpenAI-compatible server, back to the install's default), `POST …/models`. The key goes to the profile's `.env` and
 never comes back; subscription sign-ins set on Hermes are only « set on your Hermes »; nothing of it on the offer."""
+import hashlib
 import json
 
 import yaml
@@ -141,3 +142,89 @@ def test_a_turn_that_fails_on_the_agent_s_own_model_ends_with_a_plain_sentence(b
     with bridge.stream("GET", "/v1/runs/run_g/events?agent=coach", headers=AUTH) as resp:
         text = b"".join(resp.iter_raw()).decode()
     assert '"error": "x"' in text and "own_model" not in text
+
+
+def linked_with_a_local_tool(bridges, fakes):
+    """A linked computer whose person wrote a tool by hand that uses the models' keys (review of 22/12)."""
+    bridge, home, folder = home_install(bridges, fakes)
+    (home / ".env").write_text("CUSTOM_MODEL_API_KEY=renewed-key\n")   # renewed since the agent was made
+    data = yaml.safe_load((folder / "config.yaml").read_text())
+    tool = {"command": "/bin/true", "env": {"KEY": "${CUSTOM_MODEL_API_KEY}", "A": "${ANTHROPIC_API_KEY}",
+                                             "B": "${BIPAGENTS_AGENT_MODEL_KEY}"}}
+    data["mcp_servers"] = {**data.get("mcp_servers", {}), "search": tool}
+    (folder / "config.yaml").write_text(yaml.safe_dump(data))
+    (bridge.state_dir / "home-link").write_text("{")
+    own = {"provider": "custom", "base_url": f"{fakes.model.url}/v1", "model": "qwen3-32b", "key": KEY}
+    return bridge, folder, tool, own
+
+
+def test_a_linked_computer_changes_the_model_a_local_tool_shares_its_key_with(bridges, fakes):
+    bridge, folder, tool, own = linked_with_a_local_tool(bridges, fakes)
+    url = "/v1/agents/coach/model-choice"
+    for _ in range(2):
+        put = bridge.put(url, headers=AUTH, json=own)
+        assert put.status_code == 200 and put.json()["choice"] == "own", put.text
+        assert env(folder)["BIPAGENTS_AGENT_MODEL_KEY"] == KEY
+        back = bridge.put(url, headers=AUTH, json={"provider": "default"})
+        assert back.status_code == 200 and back.json()["choice"] == "default", back.text
+        assert env(folder)["CUSTOM_MODEL_API_KEY"] == "renewed-key" and "BIPAGENTS_AGENT_MODEL_KEY" not in env(folder)
+        data = yaml.safe_load((folder / "config.yaml").read_text())
+        assert data["model"]["default"] == "glm-5.3-flash" and data["mcp_servers"]["search"] == tool
+    assert not list(folder.glob("*.bip-before")) and not list(folder.glob(".*.bip-before"))
+
+
+def test_a_model_change_refused_by_the_disk_in_the_middle_changes_nothing(bridges, fakes):
+    bridge, folder, _, own = linked_with_a_local_tool(bridges, fakes)
+    url = "/v1/agents/coach/model-choice"
+    names = (".env", "config.yaml", ".bipagents-model.json")
+
+    def files():
+        return {n: (folder / n).read_text() if (folder / n).exists() else None for n in names}
+
+    def refused(blocked, body):
+        before, shown = files(), bridge.get(url, headers=AUTH).json()
+        (folder / blocked / "x").mkdir(parents=True)   # a folder where the write's temporary file goes
+        assert bridge.put(url, headers=AUTH, json=body).status_code == 500
+        assert files() == before and bridge.get(url, headers=AUTH).json() == shown
+        (folder / blocked / "x").rmdir()
+        (folder / blocked).rmdir()
+        assert not list(folder.glob(".*.bip-before")) + list(folder.glob("*.bip-before"))
+
+    refused(".bipagents-model.json.tmp", own)          # the last write: the key and the model were written
+    refused(".config.yaml.bipagents-tmp", own)         # the second
+    assert bridge.put(url, headers=AUTH, json=own).status_code == 200
+    refused(".env.bip-tmp", {"provider": "default"})   # after the key was deleted and the model written
+    refused(".config.yaml.bipagents-tmp", {"provider": "default"})
+    assert bridge.put(url, headers=AUTH, json={"provider": "default"}).json()["choice"] == "default"
+
+
+def test_a_key_of_two_lines_is_said_refused_before_any_write(bridges, fakes):
+    bridge, folder, _, own = linked_with_a_local_tool(bridges, fakes)
+    before = (folder / ".env").read_text(), (folder / "config.yaml").read_text()
+    for key in ("first\nSECOND=value", "first\rSECOND=value"):
+        put = bridge.put("/v1/agents/coach/model-choice", headers=AUTH, json={**own, "key": key})
+        assert put.status_code == 400 and put.json() == {"detail": {"error": "key_refused"}}   # the apps' own sentence
+    assert not fakes.model.chats and before == ((folder / ".env").read_text(), (folder / "config.yaml").read_text())
+    pasted = bridge.put("/v1/agents/coach/model-choice", headers=AUTH, json={**own, "key": KEY + "\n"})
+    assert pasted.status_code == 200 and env(folder)["BIPAGENTS_AGENT_MODEL_KEY"] == KEY
+
+
+def test_an_agent_s_own_token_opens_none_of_the_person_s_settings(bridges, fakes):
+    """What an agent holds (its tools' token) never changes a key: only the person's app does."""
+    bridge, folder, _, own = linked_with_a_local_tool(bridges, fakes)
+    path, token = bridge.state_dir / "agent-tools.json", "coach-tools-token-0123456789"
+    tokens = json.loads(path.read_text())["tokens"]
+    path.write_text(json.dumps({"tokens": {**tokens, "coach": hashlib.sha256(token.encode()).hexdigest()}}))
+    agent = {"Authorization": f"Bearer {token}"}
+    listed = bridge.post("/v1/agent-tools/mcp", headers=agent, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    assert listed.status_code == 200 and listed.json()["result"]["tools"], listed.text   # the token is its own
+    before = (folder / ".env").read_text()
+    for headers in (agent, {}):
+        for method, route, body in (("PUT", "model-choice", own), ("PUT", "model-choice", {"provider": "default"}),
+                                    ("POST", "services", {"catalog": "github", "token": "t"}),
+                                    ("DELETE", "services/search", None),
+                                    ("POST", "email", {"kind": "own"}), ("PATCH", "email", {"allowed": []}),
+                                    ("DELETE", "email", None)):
+            resp = bridge.request(method, f"/v1/agents/coach/{route}", headers=headers, json=body)
+            assert resp.status_code == 401, (method, route, resp.text)
+    assert (folder / ".env").read_text() == before

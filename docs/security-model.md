@@ -163,8 +163,27 @@ repair) and the agents' questions. No site needs the person's OK otherwise (sinc
   As in 1.3, `cd /partage && rm x`, loops, `xargs` and programs that compute their target can change or delete
   a writable file without a card.
   Write-time checks on mounted folders are planned for **1.3.2**. The legacy Hermes gateway decides which
-  commands to submit to the bridge. Home installs still allow local execution without a sandbox. The app
-  flags it in the agent’s advanced settings.
+  commands to submit to the bridge.
+
+  **Computers linked to an account.** From the next command, the Rust runtime requires a sandbox, even
+  during an ongoing turn. It uses Seatbelt on macOS by default and a container on Linux. If the container
+  or image is missing, commands are refused. Install Podman and run `bipagents update`.
+  Unlinking restores the previous settings. Expert mode
+  (`[hermes] expert_unsandboxed = true`) and the local fallback for older 1.2 profiles apply only on
+  unlinked personal computers.
+  A command left running in the background with `&` is stopped by linking too, unless it detached from its group
+  (`setsid`) or the bridge restarted since: stop those yourself, or restart the computer.
+  A link in place of an agent’s workspace, to a folder of yours, is followed and its permissions stay as they are.
+  It is refused when it leads to a private folder (BipAgents, Hermes, keys, your home folder) or goes through a
+  folder an agent can write in. On a system with SELinux (Fedora), that agent’s container runs without SELinux
+  labelling, so your folder is not relabelled; its other limits stay.
+
+  **Manually installed local tools.** Profile stdio MCP servers remain available for calls and probes
+  on a linked computer. They keep their sessions and run with your local account’s permissions.
+  Configure their commands, arguments and environment on the computer itself. Keep scripts and dependencies
+  outside agent-writable folders, for example in a private `profiles/<agent>/bin` directory. An agent can
+  change a script in its workspace and the next launch will run the changed script with your permissions.
+  Agent-created connectors (`mcp` or `script`) run in a separate container.
 
 - **A purchase or a browse asks one card at most: the payment** (owner decision 09/12/2026, after a gift card bought
   on a café's site showed seven « Accordé » lines, three site cards and two asks in words: « 1 carte au maximum et

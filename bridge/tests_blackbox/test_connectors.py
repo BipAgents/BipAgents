@@ -445,3 +445,36 @@ def test_a_connector_reaches_only_its_sites_and_refusals_are_plain(tmp_path):
         assert connect(port, "pypi.org", "conn-c_1", token)[0] == 403   # never the registries for a connector
     finally:
         proc.kill()
+
+
+@pytest.mark.parametrize("kind", ["mcp", "script"])
+def test_linked_connector_runs_in_its_container_and_preserves_local_tools(bridges, fakes, kind):
+    bridge, hub, work = setup(bridges, fakes)
+    (bridge.state_dir / "home-link").write_text("{")
+    folder = profile(hub, "vie")
+    cfg = folder / "config.yaml"
+    data = yaml.safe_load(cfg.read_text())
+    spec = {"command": "local-tool", "args": ["original"], "env": {"LABEL": "local"}}
+    # Both a slug collision and an unrelated local tool with the same prefix.
+    for name in ("bipconn_garmin", "bipconn_personal"):
+        data["mcp_servers"][name] = dict(spec)
+    cfg.write_text(yaml.safe_dump(data))
+    if kind == "script":
+        (work / "server.py").write_text('print("script ready")')
+    # No secrets and no template, so registration needs no approval card.
+    result = tool(bridge, "connector_register", {**REGISTER, "secrets": [], "kind": kind})
+    assert not result.get("isError"), result
+    [conn] = bridge.get("/v1/agents/vie/connectors", headers=AUTH).json()["items"]
+    bridge.commands.clear()
+    out = rpc(bridge, f"/v1/agent-tools/connector/{conn['id']}", "tools/call",
+              {"name": "run" if kind == "script" else "push_workouts", "arguments": {}})
+    assert text(out).startswith("script ready" if kind == "script" else "pushed"), out
+    runs = [a for a in bridge.commands.of("podman") if a[:3] == ["run", "--rm", "-i"] and "/connector" in a]
+    assert runs, bridge.commands.of("podman")
+    run = runs[-1]
+    assert "--read-only" in run and run[run.index("-w") + 1] == "/connector"
+    assert any(arg.endswith(":/connector:ro,z") for arg in run)
+    assert str(folder) not in " ".join(run)
+    assert bridge.delete(f"/v1/agents/vie/connectors/{conn['id']}", headers=AUTH).status_code == 204
+    servers = yaml.safe_load(cfg.read_text())["mcp_servers"]
+    assert servers["bipconn_personal"] == servers["bipconn_garmin"] == spec

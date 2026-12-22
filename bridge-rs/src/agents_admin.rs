@@ -3686,7 +3686,10 @@ async fn disconnect_service(
         Err(exc) if exc.downcast_ref::<crate::services::UnknownService>().is_some() => {
             Err(HttpError::new(404, "no such service"))
         }
-        Err(exc) => Err(hermes_failed(exc, 502, "Hermes could not remove the service")),
+        Err(exc) => match exc.downcast_ref::<crate::services::ServiceError>() {
+            Some(e) => Err(HttpError::new(409, e.0.clone())),
+            None => Err(hermes_failed(exc, 502, "Hermes could not remove the service")),
+        },
     }
 }
 

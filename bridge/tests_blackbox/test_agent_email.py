@@ -92,3 +92,35 @@ def test_an_existing_address_whose_password_is_lost_is_refused_plainly(bridges, 
         assert "EMAIL_PASSWORD" not in ((folder / ".env").read_text() if (folder / ".env").exists() else "")
     finally:
         guichet.stop()
+
+
+def test_an_address_change_works_with_a_local_tool_and_a_refused_write_changes_nothing(bridges, fakes):
+    bridge = bridges.new()
+    folder = profile(managed_install(bridge, fakes, agents=("coach",)), "coach")
+    bridge.start()
+    (bridge.state_dir / "home-link").write_text("{")
+    config = folder / "config.yaml"
+    config.write_text(config.read_text() + "\nmcp_servers:\n  mail:\n    command: /bin/true\n"
+                      "    env: {TO: '$EMAIL_ADDRESS', PASS: '${EMAIL_PASSWORD}'}\n")
+    url, env = "/v1/agents/coach/email", folder / ".env"
+    own = {"kind": "own", "address": "coach@example.test", "password": "pw", "imap_host": "imap.example.test",
+           "smtp_host": "smtp.example.test", "allowed": ["alex@example.test"]}
+    blocked = folder / ".env.bip-tmp"
+
+    def refused(method, body=None):
+        before, shown = env.read_text() if env.exists() else None, bridge.get(url, headers=AUTH).json()
+        blocked.mkdir()
+        assert bridge.request(method, url, headers=AUTH, json=body).status_code == 500
+        assert bridge.get(url, headers=AUTH).json() == shown
+        assert (env.read_text() if env.exists() else None) == before
+        blocked.rmdir()
+
+    refused("POST", own)
+    assert bridge.post(url, headers=AUTH, json=own).status_code == 201
+    assert "EMAIL_ADDRESS=coach@example.test" in env.read_text()
+    refused("PATCH", {"allowed": ["chi@example.test"]})
+    assert bridge.patch(url, headers=AUTH, json={"allowed": ["chi@example.test"]}).json()["allowed"] == ["chi@example.test"]
+    assert "EMAIL_ALLOWED_USERS=chi@example.test" in env.read_text()
+    refused("DELETE")
+    assert bridge.delete(url, headers=AUTH).status_code == 200
+    assert "EMAIL_" not in env.read_text() and not bridge.get(url, headers=AUTH).json()["enabled"]

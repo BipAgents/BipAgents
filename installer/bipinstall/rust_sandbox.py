@@ -64,12 +64,27 @@ def _provision(engine: str, home: Path) -> bool:
                 and _run([engine, "image", "exists", IMAGE], 30)[0] == 0)
 
 
+def _linked(home: Path, doc: dict) -> bool:
+    # Config::data_dir is the database's parent, including a custom outbox.
+    db = doc.get("outbox", {}).get("db_path")
+    path = os.path.expandvars(db or doc.get("data_dir", "~/.local/share/hermes-bridge"))
+    root = home / path[2:] if path.startswith("~/") else Path(path).expanduser()
+    try:
+        ((root.parent if db else root) / "home-link").lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass  # Only definite absence permits skipping provisioning.
+    return True
+
+
 def prepare(runner: hermes.Runner, home: Path, engine: Optional[str], *, say=print, fresh=False,
             coexist=False) -> Optional[bool]:
     """True for a verified Podman default, False on failure, None for a preview or other settings."""
     if not engine or Path(engine).name != "podman" or migrations.is_offer_place(home):
         return None
     cfg = home / ".config/bipagents/bridge.toml"
+    linked = False
     if cfg.is_file():
         try:
             doc = bridgeconf.tomllib.loads(cfg.read_text(encoding="utf-8"))
@@ -77,9 +92,11 @@ def prepare(runner: hermes.Runner, home: Path, engine: Optional[str], *, say=pri
             # updates read it here. Expert host execution never applies in this mode.
             settings = doc.get("hermes", {})
             coexist = coexist or settings.get("coexist_hermes", False)
-            if (not coexist and settings.get("expert_unsandboxed")) or doc.get("sandbox", {}).get("isolate") == "off":
+            linked = _linked(home, doc)
+            expert = not coexist and settings.get("expert_unsandboxed")
+            if not linked and (expert or doc.get("sandbox", {}).get("isolate") == "off"):
                 return None
-        except (OSError, ValueError, AttributeError):
+        except (OSError, ValueError, AttributeError, TypeError):
             return None
     runner.log.append(f"prepare and check {IMAGE} with {engine} in this account")
     if runner.dry:
@@ -97,7 +114,7 @@ def prepare(runner: hermes.Runner, home: Path, engine: Optional[str], *, say=pri
     if ok:
         say("L’image par défaut du bac à sable fonctionne dans ce compte." if fr else
             "The default sandbox image works in this account.")
-    elif coexist:
+    elif coexist or linked:
         say("Image indisponible. Sans espace isolé, tes agents gardent leur dossier de travail mais n’ont pas "
             "de terminal. Relance `bipagents update` pour récupérer l’image." if fr else
             "Image unavailable. Without an isolated space, your agents keep their workspace but have no terminal. "
