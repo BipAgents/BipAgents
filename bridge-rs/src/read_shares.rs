@@ -17,6 +17,9 @@
 //!
 //! `<data>/read-shares.json` (0600): each share's guichet, writer token, private epoch seed, content key, invitations' secrets.
 //!
+//! A share ends with its conversation (2026-12-22): deleting it, or its agent, takes the share out of `shares` at once
+//! ([`erase`]) and leaves what its stop order needs in `stopping`, until the guichet has answered it ([`tell_stopped`]).
+//!
 //! No Python counterpart.
 
 use std::collections::{HashMap, HashSet};
@@ -193,17 +196,100 @@ fn share_of(config: &Config, id: &str) -> Option<Value> {
     shares_of(config).get(id).cloned()
 }
 
-/// Changes one share (None: it goes).
+/// Changes one share (None: it goes). One that ended since it was read (`let_go`, during a sync) doesn't come back.
 fn put_share(config: &Config, id: &str, share: Option<Value>) -> anyhow::Result<()> {
+    write_share(config, id, share, false)
+}
+
+fn write_share(config: &Config, id: &str, share: Option<Value>, new: bool) -> anyhow::Result<()> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let file = path(config);
     let mut data = load(&file);
     let shares = data.get_mut("shares").and_then(Value::as_object_mut).expect("an object");
     match share {
+        Some(_) if !new && !shares.contains_key(id) => return Ok(()),
         Some(v) => shares.insert(id.to_string(), v),
         None => shares.remove(id),
     };
     save(&file, &data)
+}
+
+// -- ended with its conversation --------------------------------------------------------------------------------------
+
+/// What the deletion of an agent or of a conversation ends (erase.rs): its shares are no more from here on, and their
+/// stop orders leave (`tell_stopped`). A whole thread's share goes with the main conversation, one made since it
+/// started again stays.
+pub fn erase(config: &Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    let_go(config, |share| {
+        let agent = s(share, "agent");
+        if !is_thread(share) {
+            return gone.takes(&agent, Some(&s(share, "session")));
+        }
+        let main = gone.of.as_ref().is_some_and(|of| of.kind == "main");
+        agent == gone.agent && (gone.whole() || (main && share["created"].as_f64().unwrap_or(0.0) <= gone.at))
+    })
+}
+
+/// These shares out of `shares`: only what the stop order needs stays, in `stopping`.
+fn let_go(config: &Config, ends: impl Fn(&Value) -> bool) -> std::io::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let file = path(config);
+    let mut data: Dict = match std::fs::read(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        text => serde_json::from_slice(&text?)?,
+    };
+    let Some(shares) = data.get_mut("shares").and_then(Value::as_object_mut) else { return Ok(()) };
+    let mut stopping = Map::new();
+    shares.retain(|id, share| {
+        let over = ends(share);
+        if over {
+            let order = json!({"id": id, "guichet": share["guichet"], "writer": share["writer"], "ends": share["ends"]});
+            stopping.insert(id.clone(), order);
+        }
+        !over
+    });
+    if stopping.is_empty() {
+        return Ok(());
+    }
+    match data.get_mut("stopping").and_then(Value::as_object_mut) {
+        Some(waiting) => waiting.extend(stopping),
+        None => {
+            data.insert("stopping".into(), Value::Object(stopping));
+        }
+    }
+    save(&file, &data).map_err(std::io::Error::other)
+}
+
+fn stopping_of(config: &Config) -> Map<String, Value> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load(&path(config)).get("stopping").and_then(Value::as_object).cloned().unwrap_or_default()
+}
+
+/// The stop orders not answered yet, sent: the guichet then deletes the share (its readers' apps, their copy). One that
+/// can't leave now waits here for the next round, after a restart too, at most until the share's end date.
+pub async fn tell_stopped(state: &AppState) {
+    let config = state.config();
+    for (id, share) in stopping_of(&config) {
+        let over = share["ends"].as_f64().is_some_and(|ends| ends <= now());
+        if !over {
+            match guichet(state, &share, reqwest::Method::DELETE, "", None).await {
+                Ok((200 | 404 | 410, _)) => {}
+                answer => {
+                    tracing::warn!(share = %id, answer = ?answer.map(|(status, _)| status), "a share's stop not taken yet");
+                    continue;
+                }
+            }
+        }
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let file = path(&config);
+        let mut data = load(&file);
+        if let Some(waiting) = data.get_mut("stopping").and_then(Value::as_object_mut) {
+            waiting.remove(&id);
+        }
+        if let Err(error) = save(&file, &data) {
+            tracing::warn!(share = %id, error = %error, "a share's stop taken, not noted"); // sent again: harmless
+        }
+    }
 }
 
 fn content_key(share: &Value) -> Option<[u8; 32]> {
@@ -608,7 +694,12 @@ async fn guichet(
     body: Option<Value>,
 ) -> Result<(u16, Value), String> {
     let url = format!("{}/v1/rshares/{}{rest}", s(share, "guichet").trim_end_matches('/'), s(share, "id"));
+    let look = method == reqwest::Method::GET && rest.is_empty();
     let mut request = state.http.request(method, url).timeout(Duration::from_secs(60)).bearer_auth(s(share, "writer"));
+    if let Some((_, token)) = crate::agent_email::place_token(&crate::place_backup::home()).filter(|_| look) {
+        // which place of the offer this is (its backup token's hash, no secret): its shares end with it
+        request = request.header("x-bipagents-place", hex::encode(Sha256::digest(token.as_bytes())));
+    }
     if let Some(body) = body {
         request = request.json(&body);
     }
@@ -701,12 +792,9 @@ pub async fn sync(state: &AppState, id: &str, notify: bool) -> Result<Option<Val
     let config = state.config();
     let Some(mut share) = share_of(&config, id) else { return Ok(None) };
     if config.agent(Some(&s(&share, "agent"))).is_none() {
-        // its agent deleted: the share stops (deleted at the guichet, so in the viewers' apps)
-        let (status, _) =
-            guichet(state, &share, reqwest::Method::DELETE, "", None).await.map_err(|e| HttpError::new(502, e))?;
-        if status == 200 || status == 404 || status == 410 {
-            put_share(&config, id, None).map_err(|e| HttpError::new(500, e.to_string()))?;
-        }
+        // its agent gone some other way than its deletion (`erase`): out of the configuration
+        let_go(&config, |share| s(share, "id") == id).map_err(|e| HttpError::new(500, e.to_string()))?;
+        tell_stopped(state).await;
         return Ok(None);
     }
     let (status, remote) =
@@ -927,8 +1015,13 @@ async fn watch(state: &AppState, id: &str, share: &Value) -> Result<(), HttpErro
 /// screen, its viewers every WATCH_SECONDS.
 pub async fn run_forever(state: AppState) {
     let mut synced = now();
+    let mut told = 0.0;
     loop {
         tokio::time::sleep(Duration::from_secs(WATCH_SECONDS)).await;
+        if now() - told >= SYNC_SECONDS as f64 {
+            tell_stopped(&state).await; // at start first: what a stop or a cut network left
+            told = now();
+        }
         let shares = shares_of(&state.config());
         if shares.is_empty() {
             synced = now();
@@ -1061,7 +1154,7 @@ async fn create(State(state): State<AppState>, body: Bytes) -> ApiResult<Respons
         if share_of(&config, &id).is_some() {
             return Err(HttpError::new(409, "this share already exists"));
         }
-        put_share(&config, &id, Some(share)).map_err(|e| HttpError::new(500, e.to_string()))?;
+        write_share(&config, &id, Some(share), true).map_err(|e| HttpError::new(500, e.to_string()))?;
     }
     match sync(&state, &id, false).await {
         Ok(Some(share)) => Ok(web::ok(view(&share))),
@@ -1327,6 +1420,23 @@ mod tests {
         let listed = items_of(&config, &share, std::slice::from_ref(&message));
         assert_eq!(listed[1].1["media"], json!([items[0].0]));
         assert_eq!(listed[1].1["text"], "Regarde");
+    }
+
+    #[test]
+    fn a_share_ended_during_a_sync_doesn_t_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k");
+        config.outbox.db_path = dir.path().join("outbox.db").to_string_lossy().into_owned();
+        let share = json!({"id": "s", "agent": "bip", "session": "x", "title": "T", "ends": 9e9, "writer": "w",
+                           "guichet": "http://127.0.0.1:1", "created": 1.0});
+        write_share(&config, "s", Some(share.clone()), true).unwrap();
+        assert!(has_live_share(&config, "bip"));
+        // the sync read it, the conversation is deleted, the sync writes it back
+        erase(&config, &crate::erase::Gone::agent("bip")).unwrap();
+        put_share(&config, "s", Some(share)).unwrap();
+        assert!(!has_live_share(&config, "bip") && shares_of(&config).is_empty());
+        let order = json!({"id": "s", "guichet": "http://127.0.0.1:1", "writer": "w", "ends": 9e9});
+        assert_eq!(stopping_of(&config)["s"], order, "nothing but what the stop order needs");
     }
 
     #[test]

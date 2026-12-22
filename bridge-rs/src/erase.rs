@@ -142,6 +142,8 @@ pub const FILES: &[(&str, Goes)] = &[
     ("card-places.json", Both(crate::card_place::erase)),
     ("pay-lines.jsonl", Both(crate::pay_line::erase)),
     ("vault-fills.jsonl", Both(crate::vault_line::erase)),
+    // shown read-only: it ends for its readers too (`run`)
+    ("read-shares.json", Both(crate::read_shares::erase)),
     // one conversation's: msg_queue.rs `forget_sessions`, which holds the queue in memory (`in_memory`)
     ("queue", WithAgent(|c, g| child(c, "queue", &format!("{}.json", g.agent)))),
     // -- the agent's
@@ -212,7 +214,6 @@ pub const FILES: &[(&str, Goes)] = &[
     ("shared-files", Ages("app.rs `purge_loop`: the files of an agent that is gone, at the next round")),
     ("shared-files.json", Ages("as shared-files")),
     ("shared-held", Ages("a relative's file waiting for its message: a day")),
-    ("read-shares.json", Ages("read_shares.rs `sync`: a share whose agent is gone is stopped, there and here; its end date, 30 days at most")),
     ("drive-undo.json", Ages("30 days: ids, no words")),
     ("meet.json", Ages("30 days once over: the person's own appointments with a relative")),
     ("map-routes", Ages("30 days: routes, no agent")),
@@ -637,6 +638,9 @@ pub async fn run(state: &AppState, gone: &Gone) -> anyhow::Result<()> {
     let (config, what) = (state.config(), gone.clone());
     let keep_name = keeps_name(&config);
     let files = tokio::task::spawn_blocking(move || files(&config, &what)).await?;
+    // the shares it ends (read_shares.rs), beside the deletion: a guichet that doesn't answer never holds it
+    let told = state.clone();
+    tokio::spawn(async move { crate::read_shares::tell_stopped(&told).await });
     let rows = rows(&state.store, gone, keep_name).await;
     files?;
     rows

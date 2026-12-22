@@ -289,3 +289,23 @@ def test_a_writer_s_short_lock_is_waited_for(tmp_path):
     thread.join()
     assert 0.3 < time.monotonic() - started < moving.SQLITE_BUSY_WAIT
     assert [r[0] for r in sqlite3.connect(tmp_path / "copy.db").execute("SELECT v FROM t")] == ["before", "written"]
+
+
+def test_the_old_copy_removed_after_a_move_leaves_the_shares_of_the_new_one(source, monkeypatch):
+    """The shares went along with their writer tokens: the documented `uninstall --all` on the old computer stopped
+    them on the new one (review 22/12)."""
+    from bipinstall import uninstall
+    home, _ = source
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("HERMES_HOME", str(home / ".hermes"))
+    monkeypatch.setattr(uninstall, "wait_until_stopped", lambda *a: None)
+    told = []
+    monkeypatch.setattr(uninstall, "stop_shares", lambda data, runner, notes: told.append(data))
+    data = home / ".local" / "share" / "bipagents"
+    uninstall.uninstall(hermes.Runner(dry=True), everything=True, home=home, system="linux")
+    assert told == [data]
+    runner = hermes.Runner()
+    runner.run = lambda args, **kw: ""
+    moving.stop(runner, [("systemd", "bipagents-bridge")], home)   # `export --moving`, `bipagents send`
+    uninstall.uninstall(runner, everything=True, home=home, system="linux")
+    assert told == [data] and not data.exists()

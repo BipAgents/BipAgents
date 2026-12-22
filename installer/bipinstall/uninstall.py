@@ -49,6 +49,42 @@ def wait_until_stopped(seconds: float = 30) -> None:
         time.sleep(1)
 
 
+def stop_shares(data: Path, runner: Runner, notes: List[str]) -> None:
+    """The conversations shown read-only (bridge-rs read_shares.rs) end with the install: only its folder, about to go,
+    can stop them. The bridge no longer runs."""
+    import json
+    import time
+    from http.client import HTTPException
+    from urllib import error, request
+    try:
+        kept = json.loads((data / "read-shares.json").read_text(encoding="utf-8"))
+        shares = {**kept.get("shares", {}), **kept.get("stopping", {})}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return
+    left = 0
+    for name, share in shares.items():
+        runner.log.append(f"stop the read-only share {name}")
+        if runner.dry or not isinstance(share, dict):
+            continue
+        order = request.Request(f"{str(share.get('guichet', '')).rstrip('/')}/v1/rshares/{name}", method="DELETE",
+                                headers={"Authorization": f"Bearer {share.get('writer', '')}"})
+        for attempt in range(3):
+            try:
+                request.urlopen(order, timeout=10).close()
+                break
+            except error.HTTPError as refused:
+                if refused.code in (404, 410):   # over already
+                    break
+            except (OSError, ValueError, HTTPException):
+                pass
+            time.sleep(attempt)
+        else:
+            left += 1
+    if left:
+        notes.append(f"{left} conversation(s) shared read-only could not be stopped (no connection): "
+                     "they end by themselves within 30 days.")
+
+
 def remove(path: Path, runner: Runner) -> None:
     if not path.exists() and not path.is_symlink():
         return
@@ -142,6 +178,9 @@ def uninstall(runner: Runner, *, everything: bool, home: Optional[Path] = None, 
             wait_until_stopped()
 
     # 4. The bridge's config, keys, certificate and outbox; the `bipagents` command (upgrade.install_command).
+    from .moving import MOVED
+    if not (home / ".config" / "bipagents" / MOVED).exists():   # moved: its conversations and their shares go on there
+        stop_shares(home / ".local" / "share" / "bipagents", runner, notes)
     remove(home / ".config" / "bipagents", runner)
     remove(home / ".local" / "share" / "bipagents", runner)
     command = home / ".local" / "bin" / "bipagents"
