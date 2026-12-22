@@ -280,6 +280,11 @@ fn fill_rows(db: &Connection, a: &str, c: &str) {
     run("INSERT INTO thread_segments VALUES(?,?,?,1,'first',?)", &[a, &s, &t, BEFORE]);
     run("INSERT INTO thread_sends VALUES(?,?,?,?,NULL,NULL,?)", &[a, &format!("c-{t}"), &t, &w("thread_sends"), BEFORE]);
     run("INSERT INTO thread_instant VALUES(?,?,?,?,0,?)", &[a, &format!("c-{t}"), &t, &w("thread_instant"), BEFORE]);
+    // an answer to a message of it (its excerpt kept there) and a reaction on that message
+    let (said, meta) = (format!("m_said-{t}"), json!({"text": w("bubble_sources")}).to_string());
+    run("INSERT INTO bubble_sources VALUES(?,?,?,1,?)", &[&t, &said, &s, &meta]);
+    run("INSERT INTO bubble_quotes VALUES(?,?,?)", &[&t, &format!("s_c-{t}"), &said]);
+    run("INSERT INTO bubble_signs VALUES(?,?,'person',?,0)", &[&t, &said, &w("bubble_signs")]);
     run("INSERT INTO long_text_files VALUES(?,?,?,?)",
         &[a, &format!("2026-12/0123456789ab-{}.txt", w("long_text_files")), &t, BEFORE]);
     run("INSERT INTO turn_times VALUES(?,?,?,1,2,?)", &[a, &format!("run-{s}"), &s, &w("turn_times")]);
@@ -484,6 +489,14 @@ fn every_table_says_how_it_goes() {
     assert!(unseen.is_empty(), "no longer in bridge.db: {unseen:?}");
 }
 
+/// The rows of replies and reactions in a thread whose id starts so.
+fn bubbles(config: &Config, thread: &str) -> [i64; 4] {
+    let db = Connection::open(&config.outbox.db_path).unwrap();
+    ["bubble_sources", "bubble_quotes", "bubble_signs", "bubble_links"].map(|table| {
+        db.query_row(&format!("SELECT count(*) FROM {table} WHERE thread LIKE ?||'%'"), [thread], |r| r.get(0)).unwrap()
+    })
+}
+
 /// The whole deletion of `rose` by its route, every store full.
 async fn an_agent_deleted(offer: bool) {
     let root = tempfile::tempdir().unwrap();
@@ -496,6 +509,7 @@ async fn an_agent_deleted(offer: bool) {
     assert_eq!(delete(&state, "/agents/rose").await, 204);
     let after = words(root.path());
     assert_eq!(of(&after, "rose"), BTreeSet::new(), "left on the disk");
+    assert_eq!((bubbles(&config, "t-rose-"), bubbles(&config, "t-lilas-")), ([0; 4], [3; 4]), "replies and reactions");
     let lost: Vec<_> = of(&before, "lilas").difference(&after).cloned().collect();
     assert!(lost.is_empty(), "the other agent lost {lost:?}");
     // nothing of it stands up again by itself, nor from memory
@@ -540,6 +554,7 @@ async fn a_conversation_deleted(offer: bool, which: &str) {
         stays.push(word("rose", which, "posted")); // the reports filed there stay, and the agent is still told of them
     }
     assert_eq!(left, stays);
+    assert_eq!((bubbles(&config, &thread("rose", which)), bubbles(&config, "t-rose-")), ([0; 4], [2; 4]));
     let lost: Vec<_> = before.difference(&after).filter(|w| !w.starts_with(&format!("MOT.{mine}."))).collect();
     assert!(lost.is_empty(), "not of this conversation: {lost:?}");
     assert!(after.contains(&word("rose", "report", "outbox")), "a routine's report");
