@@ -1144,6 +1144,11 @@ pub fn confirm_target(config: &Config, token: &str, person: &str) -> anyhow::Res
 pub const UNSEEN: &str = "Nothing you can read says it. If it is kept where you can't read, the person sees it in the app \
 and confirms there; you are not told. Don't say it is erased.";
 
+/// The answer to « forget the page Toi » when the agent did not say it means everything: GLM asks it to forget one fact
+/// (22/12: 5 runs of 8), and the person would confirm « Oublier la page « Toi » ? » for an allergy.
+const WHOLE_SELF: &str = "Nothing shown yet: this is the whole page about them. To forget one fact, give its own words in \
+`forget`. Only if they asked to forget everything about them: `forget` the page's name and \"all\".";
+
 /// `notebook_write {forget}` by `agent`: the preview put in a card of its turn (never erased by the agent). Returns
 /// the tool's answer.
 pub fn ask_from_agent(config: &Config, agent: &str, page: &str, texts_asked: &[String], health: bool) -> anyhow::Result<String> {
@@ -1153,6 +1158,13 @@ pub fn ask_from_agent(config: &Config, agent: &str, page: &str, texts_asked: &[S
     let page_folded = fold(page);
     // the page's name alone among the texts: all of it
     let whole = texts_asked.iter().any(|t| fold(t) == page_folded);
+    let about_self = || {
+        let found = super::candidates(config, &[Part::Main], page, "");
+        super::self_word(page) || found.first().is_some_and(|f| f.page.kind() == "self")
+    };
+    if whole && !texts_asked.iter().any(|t| fold(t) == "all") && about_self() {
+        return Ok(WHOLE_SELF.into());
+    }
     let texts_kept: Vec<String> = if whole { Vec::new() } else { texts_asked.to_vec() };
     let mut request = Request { texts: texts_kept, page: Some(page.to_string()).filter(|p| !p.trim().is_empty()), private: health };
     let lang = match config.agent(Some(agent)) {
@@ -1493,6 +1505,23 @@ mod tests {
         assert!(left.is_empty(), "{left:?}");
         assert!(holding(dir.path(), &["Léa fait du 36", "Léa chausse du 36"]).is_empty());
         assert_eq!(entries(&config, "cuisine", "user"), ["Alex habite Lyon"]);
+    }
+
+    /// « Oublie mon allergie »: an agent that names the page « Toi » shows no card to erase it whole, unless it says so.
+    #[test]
+    fn the_page_about_them_is_never_asked_whole_by_mistake() {
+        let (_dir, config) = setup();
+        for page in ["Toi", "me"] {
+            let ask = |texts: &[&str]| {
+                let texts: Vec<String> = texts.iter().map(|t| t.to_string()).collect();
+                ask_from_agent(&config, "quotidien", page, &texts, false).unwrap()
+            };
+            let cards = || super::super::read_state(&config).get("cards").and_then(Value::as_array).map_or(0, Vec::len);
+            let before = cards();
+            assert_eq!(ask(&[page]), WHOLE_SELF);
+            assert_eq!(cards(), before);
+            assert_ne!(ask(&[page, "all"]), WHOLE_SELF);
+        }
     }
 
     #[test]
