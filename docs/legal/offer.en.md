@@ -2,7 +2,7 @@ English · [Français](offer.fr.md) · [Deutsch](offer.de.md) · [Español](offe
 
 # Terms of sale of the all-included offer
 
-> Last updated: 18 December 2026.
+> Last updated: 22 December 2026.
 
 ## 1. Purpose
 
@@ -81,9 +81,10 @@ shows the price, the currency and the total you pay.
 
 For each person in the plan:
 
-- **Their server**: their own Linux account on a machine that Kerfy Studio rents from a hosting partner, where their AI
-  agents run. The agents are built on Hermes Agent, open-source software by Nous Research
-  (https://github.com/NousResearch/hermes-agent); BipAgents is not published, endorsed or sponsored by Nous Research.
+- **Their server**: their own Linux account on a machine that Kerfy Studio rents from a hosting partner, where their
+  AI agents run. The agents run on BipAgents' engine, compatible with Hermes Agent, open-source software by Nous
+  Research (https://github.com/NousResearch/hermes-agent); BipAgents is not published, endorsed or sponsored by Nous
+  Research.
 - **The Bips' voices**, on their phone when it can, otherwise from their server.
 - **An encrypted backup a few minutes after each activity, and at least once a day** (section 9).
 
@@ -262,13 +263,18 @@ policy](privacy.en.md), section 5.10).
 
 - **What is on your server belongs to you**: your agents, your conversations, your files, their memory. Kerfy Studio
   claims no right over them.
-- **Kerfy Studio does not access the content of the servers.** Its software does not read it: the only orders a machine carries out are to reinstall a server, update it to a published version of BipAgents' open source code, or reopen it, and none of them reads its content. Access to Kerfy
+- **Kerfy Studio does not access the content of the servers.** Its software does not read it: the orders a machine
+  carries out are to reinstall a server, update it to a published version of BipAgents' open source code, reopen it,
+  move it to another machine, erase it or protect its vault's keys; none of them sends us its content. Access to Kerfy
   Studio's accounts at the hosting providers is restricted to the company. The content of a server would only be
   accessed to meet a legal obligation, and you would be told when the law allows it. Like any hosting provider,
   OVHcloud and Hetzner have physical access to their machines.
 - **Backups**: your server backs itself up a few minutes after each activity, and at least once a day, encrypted on the server before it leaves, with a key
   that stays on your server and on your devices (plus the encrypted copy that your recovery code opens, section 7).
-  Kerfy Studio keeps these backups on its backup server, unreadable without that key: those of the last 2 hours, then one per hour for 48 hours, one per day for 21 days, nothing older. When a beta server is freed ([beta terms](beta.en.md)), it is reset and only the encrypted copy of its backups (21 days of history at most) is kept, then erased after 30 days. Settings ›
+  Kerfy Studio keeps these backups on its backup server, unreadable without that key. We plan to keep those of the last
+  2 hours, then one per hour for 48 hours and one per day for 21 days. Today, a defect keeps some of them longer
+  ([privacy policy](privacy.en.md), section 5.5). When a beta server is freed ([beta terms](beta.en.md)), it is reset
+  and only the encrypted copy of its backups is kept, then erased after 30 days. Settings ›
   All-included plan › Backups shows the latest one and starts one at once.
 - **OVHcloud's daily image**: on its machines, OVHcloud also makes, on its side, a daily image of the whole machine,
   which it keeps on its premises (one restore point per day, not encrypted by Kerfy Studio). When a server is
@@ -279,20 +285,18 @@ policy](privacy.en.md), section 5.10).
   provider is down at once, Kerfy Studio may wait for it to come back rather than move everyone.
 - **Sleep**: a server with no request from the app for 14 days and no scheduled routine goes to sleep; it wakes up when
   you open the app, in a few moments. Nothing is lost.
-- **Updates**: Kerfy Studio updates the servers' software (BipAgents, Hermes Agent) in waves, and can go back to the
-  previous version if a wave goes wrong. An update may replace changes you made to the files BipAgents
-  installs.
+- **Updates**: Kerfy Studio updates the servers' software in waves, and can go back to the previous version if a wave
+  goes wrong. An update may replace changes you made to the files BipAgents installs.
 - **Technical monitoring**: the machines send Kerfy Studio technical data (memory, disk, load, whether each server's
   software runs and whether it is in the middle of a task, its version, the time of its latest backup, your time zone)
   and, in a server's first days, a few usage measures ([privacy policy](privacy.en.md), sections 5.6 and 5.12), never
   any content.
-  Your server also reports which features were used each week (section 5.13 of the same policy).
 - Keep a copy of what matters to you: the "Download my data" button, in the app's Settings, gives you at any time an
   archive of your data (conversations, Notebook, files, your agents' memory), without secrets such as passwords and
   access keys. It is available from version 1.1.1 of the app; before that, the app already lets you export your
-  Notebook. Your server has no SSH access. To leave with everything: Hermes Agent is open-source software, BipAgents
-  also works with your own computer or your own server, where SSH access remains possible, and this archive lets you
-  take your data there.
+  Notebook. Your server has no SSH access. To leave with everything: BipAgents is open-source software and also works
+  with your own computer or your own server, where SSH access remains possible; this archive lets you take your data
+  there.
 
 ## 10. Acceptable use
 
@@ -381,10 +385,10 @@ back, then it is erased with its backups (section 11).
 - The agents' replies are produced by an AI model and can be wrong (terms of use, section 8): this is a characteristic
   of the service, described before the purchase.
 - **Updates**: Kerfy Studio keeps your server up to date (security, compatibility, fixes). It may also change the
-  service beyond that, for valid reasons: security, changes in Hermes Agent, iOS or Android, the AI models available
-  and their prices, server capacity. These changes cost you nothing more. When one of them changes the way you use the
-  service, you are told in the app in advance, with its date; if it affects you more than minimally, you can cancel at
-  no cost within 30 days (article L224-25-26).
+  service beyond that, for valid reasons: security, changes in iOS or Android, the AI models available and their
+  prices, server capacity. These changes cost you nothing more. When one of them changes the way you use the service,
+  you are told in the app in advance, with its date; if it affects you more than minimally, you can cancel at no cost
+  within 30 days (article L224-25-26).
 
 ## 14. Liability
 

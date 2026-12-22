@@ -2,7 +2,7 @@
 
 # Nutzungsbedingungen von BipAgents
 
-> Zuletzt aktualisiert: 26. November 2026.
+> Zuletzt aktualisiert: 22. Dezember 2026.
 
 ## 1. Gegenstand
 
@@ -28,11 +28,12 @@ Diese Texte, die Datenschutzerklärung und das Impressum bleiben unter Einstellu
 - BipAgents ist eine App, um mit **deinen eigenen KI-Agenten** zu sprechen: ihnen schreiben, ihnen Sprachnachrichten
   schicken, mit ihnen in Live reden, ihre Antworten und Freigabeanfragen als Benachrichtigung erhalten, Dateien
   austauschen.
-- **BipAgents baut auf Hermes Agent auf, freier Software von Nous Research**
-  (https://github.com/NousResearch/hermes-agent). Nous Research gibt die App nicht heraus und ist nicht für sie
-  verantwortlich; Kerfy Studio steht nicht für Hermes Agent selbst ein, nur für die Änderungen, die das
-  Installationsprogramm von BipAgents daran vornimmt. BipAgents ist eine unabhängige App: Sie wird von Nous Research
-  weder herausgegeben noch gebilligt noch gesponsert und hat keine Verbindung zu den Inhabern gleichnamiger Marken.
+- **BipAgents betreibt deine Agenten mit seiner eigenen Engine**, die mit Hermes Agent kompatibel ist, freier Software
+  von Nous Research (https://github.com/NousResearch/hermes-agent). Nous Research gibt die App nicht heraus und ist
+  nicht für sie verantwortlich. Wenn du deinen eigenen Hermes Agent nutzt, steht Kerfy Studio nicht für ihn ein, nur
+  für die Änderungen, die das Installationsprogramm von BipAgents daran vornimmt. BipAgents ist eine unabhängige App:
+  Sie wird von Nous Research weder herausgegeben noch gebilligt noch gesponsert und hat keine Verbindung zu den
+  Inhabern gleichnamiger Marken.
 - Deine Agenten laufen auf eine von zwei Arten:
   - **auf deinem eigenen Computer oder Server**, den du selbst installierst und verwaltest, mit dem **KI-Modell, das du
     gewählt hast** (eine API in der Cloud oder ein lokales Modell); die App verbindet sich mit ihnen über Tailscale
@@ -240,13 +241,13 @@ Benachrichtigung.
 
 ## 14. Weiterentwicklung und Verfügbarkeit
 
-Die App entwickelt sich mit den Versionen von Hermes Agent, iOS und Android weiter. Kerfy Studio kann sie aus
-technischen Gründen, aus Sicherheits- oder Kompatibilitätsgründen ändern, ohne Kosten für dich. Wenn eine Änderung
-eine wichtige Funktion entfernt oder wenn Kerfy Studio aufhört, die App zu vertreiben oder das Relay zu betreiben,
-wirst du mindestens 30 Tage vorher in der App informiert, außer bei einem Sicherheitsnotfall, einer Entscheidung von
-Apple oder Google oder einer gesetzlichen Pflicht. Die Kompatibilität wird mit der Version von Hermes Agent geprüft,
-die das Installationsprogramm von BipAgents getestet hat. Der Quellcode bleibt unter der MIT-Lizenz verfügbar. Für
-das Alles-inklusive-Angebot siehe auch seine Bedingungen (Abschnitte 11 und 13).
+Die App entwickelt sich mit den Versionen von iOS und Android weiter. Kerfy Studio kann sie aus technischen Gründen,
+aus Sicherheits- oder Kompatibilitätsgründen ändern, ohne Kosten für dich. Wenn eine Änderung eine wichtige Funktion
+entfernt oder wenn Kerfy Studio aufhört, die App zu vertreiben oder das Relay zu betreiben, wirst du mindestens 30
+Tage vorher in der App informiert, außer bei einem Sicherheitsnotfall, einer Entscheidung von Apple oder Google oder
+einer gesetzlichen Pflicht. Die Kompatibilität mit Hermes Agent wird mit der Version geprüft, die das
+Installationsprogramm von BipAgents getestet hat. Der Quellcode bleibt unter der MIT-Lizenz verfügbar. Für das
+Alles-inklusive-Angebot siehe auch seine Bedingungen (Abschnitte 11 und 13).
 
 ## 15. Deine Inhalte
 
@@ -270,8 +271,8 @@ Kerfy Studio haftet für Schäden, die durch eine Verletzung seiner Pflichten en
 gesetzlichen Regeln. Es haftet nicht für das, was nicht von ihm abhängt, insbesondere:
 
 - für Inhalte, die das KI-Modell erzeugt, das du gewählt hast;
-- für Aktionen deiner Agenten, die du freigegeben hast oder die deine Konfiguration von Hermes Agent erlaubt, es sei
-  denn, sie beruhen auf einem Fehler der App;
+- für Aktionen deiner Agenten, die du freigegeben hast oder die deine Konfiguration erlaubt, es sei denn, sie beruhen
+  auf einem Fehler der App;
 - wenn du deinen eigenen Server nutzt, für diesen Server, seinen Hoster, deinen Modellanbieter und Tailscale;
 - für Apple, Google oder die mit deinen Agenten verbundenen Dienste;
 - für den Verlust von Daten auf deinem eigenen Server oder deinem Telefon, der nicht auf einem Fehler der App beruht.

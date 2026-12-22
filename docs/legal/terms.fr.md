@@ -2,7 +2,7 @@
 
 # Conditions générales d'utilisation de BipAgents
 
-> Dernière mise à jour : 26 novembre 2026.
+> Dernière mise à jour : 22 décembre 2026.
 
 ## 1. Objet
 
@@ -26,11 +26,11 @@ président. Contact : **support@bipagents.com** ; signalement d'abus : **abuse@b
 - BipAgents est une app pour parler à **tes propres agents IA** : leur écrire, leur envoyer des notes vocales,
   discuter avec eux en Live, recevoir leurs réponses et leurs demandes d'accord en notification, échanger des
   fichiers.
-- **BipAgents est construit sur Hermes Agent, logiciel libre de Nous Research**
-  (https://github.com/NousResearch/hermes-agent). Nous Research n'édite pas l'app et n'en est pas responsable ; Kerfy
-  Studio ne répond pas de Hermes Agent lui-même, seulement des modifications que l'installateur de BipAgents y
-  apporte. BipAgents est une application indépendante : elle n'est ni éditée, ni approuvée, ni sponsorisée par Nous
-  Research, et n'a aucun lien avec les titulaires de marques homonymes.
+- **BipAgents fait tourner tes agents avec son propre moteur**, compatible avec Hermes Agent, logiciel libre de Nous
+  Research (https://github.com/NousResearch/hermes-agent). Nous Research n'édite pas l'app et n'en est pas
+  responsable. Si tu utilises ton propre Hermes Agent, Kerfy Studio n'en répond pas, seulement des modifications que
+  l'installateur de BipAgents y apporte. BipAgents est une application indépendante : elle n'est ni éditée, ni
+  approuvée, ni sponsorisée par Nous Research, et n'a aucun lien avec les titulaires de marques homonymes.
 - Tes agents tournent de l'une de ces deux façons :
   - **sur ton ordinateur ou ton serveur**, que tu installes et gères toi-même, avec le **modèle d'IA que tu as choisi**
     (une API dans le cloud ou un modèle local) ; l'app s'y connecte par Tailscale ou par ton réseau local ;
@@ -230,12 +230,12 @@ ou en cas d'abus. Ne compte pas sur une notification pour une alerte vitale.
 
 ## 14. Évolutions et disponibilité
 
-L'app évolue avec les versions de Hermes Agent, d'iOS et d'Android. Kerfy Studio peut la modifier pour des raisons
-techniques, de sécurité ou de compatibilité, sans frais pour toi. Si une évolution retire une fonction importante, ou
-si Kerfy Studio cesse de distribuer l'app ou de faire fonctionner le relais, tu en es informé dans l'app au moins
-30 jours avant, sauf urgence de sécurité, décision d'Apple ou de Google ou obligation légale. La compatibilité est
-vérifiée avec la version de Hermes Agent testée par l'installateur de BipAgents. Le code source reste disponible sous
-licence MIT. Pour l'offre tout compris, voir aussi ses conditions (sections 11 et 13).
+L'app évolue avec les versions d'iOS et d'Android. Kerfy Studio peut la modifier pour des raisons techniques, de
+sécurité ou de compatibilité, sans frais pour toi. Si une évolution retire une fonction importante, ou si Kerfy Studio
+cesse de distribuer l'app ou de faire fonctionner le relais, tu en es informé dans l'app au moins 30 jours avant, sauf
+urgence de sécurité, décision d'Apple ou de Google ou obligation légale. La compatibilité avec Hermes Agent est
+vérifiée avec la version testée par l'installateur de BipAgents. Le code source reste disponible sous licence MIT.
+Pour l'offre tout compris, voir aussi ses conditions (sections 11 et 13).
 
 ## 15. Tes contenus
 
@@ -258,8 +258,8 @@ Kerfy Studio répond des dommages causés par un manquement à ses obligations, 
 ne répond pas de ce qui ne dépend pas de lui, notamment :
 
 - des contenus produits par le modèle d'IA que tu as choisi ;
-- des actions de tes agents que tu as approuvées ou que ta configuration de Hermes Agent autorise, sauf si elles
-  résultent d'un défaut de l'app ;
+- des actions de tes agents que tu as approuvées ou que ta configuration autorise, sauf si elles résultent d'un défaut
+  de l'app ;
 - si tu utilises ton propre serveur, de ce serveur, de son hébergeur, de ton fournisseur de modèle et de Tailscale ;
 - d'Apple, de Google ou des services reliés à tes agents ;
 - de la perte de données sur ton serveur ou ton téléphone qui ne résulte pas d'un défaut de l'app.

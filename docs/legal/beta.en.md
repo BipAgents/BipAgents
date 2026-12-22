@@ -2,7 +2,7 @@ English · [Français](beta.fr.md) · [Deutsch](beta.de.md) · [Español](beta.e
 
 # Beta terms
 
-> Last updated: 18 December 2026.
+> Last updated: 22 December 2026.
 
 The BipAgents public beta lets you try the app and the all-included offer before subscriptions open. It is provided by
 Kerfy Studio, the publisher of BipAgents.
@@ -22,14 +22,13 @@ Kerfy Studio, the publisher of BipAgents.
   you have an account: just write to an agent, or tap "Keep my server". If nobody writes, the shared conversation of
   your family agents and your read-only shares stop when the server is freed. Your account stays open.
 - **After the freeing.** Your server is reset and given to someone else: nothing stays on it. We only keep the
-  encrypted copy of your server's backups (21 days of history at most: conversations, agent memory, files, Notebook,
+  encrypted copy of your server's backups (conversations, agent memory, files, Notebook,
   settings), for 30 days at Scaleway, in Paris, then it is erased for good. The key to this copy is then only on your
   phone and in a sealed vault that only your recovery code opens: Kerfy Studio cannot read the copy.
   During those 30 days, "Resume my server" puts it on a new server, if one is free. If you no longer have your phone nor
   your recovery code, it cannot be opened and you start from scratch. Export your data before your server is freed:
   after that, export is no longer possible.
-- **End of the beta.** The beta ends at the end of 5 January 2027, Paris time. Your server stays free for the next
-  31 days, from 6 January through 5 February 2027. It never
+- **End of the beta.** The beta ends on 5 January 2027. Your server then stays free until 5 February 2027. It never
   becomes paid unless you choose a subscription. Without a subscription by that date, your server is freed as described
   above: only its encrypted copy is kept for 30 days, and subscribing during those 30 days brings your agents back. We
   tell you by email and in the app at least 7 days before.

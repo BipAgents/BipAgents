@@ -2,7 +2,7 @@
 
 # Allgemeine Verkaufsbedingungen des Alles-inklusive-Angebots
 
-> Zuletzt aktualisiert: 18. Dezember 2026.
+> Zuletzt aktualisiert: 22. Dezember 2026.
 
 ## 1. Gegenstand
 
@@ -86,10 +86,10 @@ die Zahlungsseite von Stripe zeigt den Preis, die Währung und den Betrag, den d
 
 Für jede Person des Tarifs:
 
-- **Ihr Server**: ihr eigenes Linux-Konto auf einer Maschine, die Kerfy Studio bei einem Hosting-Partner mietet; darauf
-  laufen ihre KI-Agenten. Sie bauen auf Hermes Agent auf, freier Software von Nous Research
-  (https://github.com/NousResearch/hermes-agent); BipAgents wird von Nous Research weder herausgegeben noch gebilligt
-  noch gesponsert.
+- **Ihr Server**: ihr eigenes Linux-Konto auf einer Maschine, die Kerfy Studio bei einem Hosting-Partner mietet;
+  darauf laufen ihre KI-Agenten. Sie laufen mit der Engine von BipAgents, die mit Hermes Agent kompatibel ist, freier
+  Software von Nous Research (https://github.com/NousResearch/hermes-agent); BipAgents wird von Nous Research weder
+  herausgegeben noch gebilligt noch gesponsert.
 - **Die Stimmen der Bips**, auf ihrem Telefon, wenn es das kann, sonst von ihrem Server.
 - **Eine verschlüsselte Sicherung wenige Minuten nach jeder Aktivität und mindestens einmal am Tag** (Abschnitt 9).
 
@@ -281,15 +281,21 @@ Abschnitt 5.10).
 
 - **Was auf deinem Server liegt, gehört dir**: deine Agenten, deine Unterhaltungen, deine Dateien, ihr Gedächtnis. Kerfy
   Studio beansprucht keine Rechte daran.
-- **Kerfy Studio greift nicht auf den Inhalt der Server zu.** Seine Software liest ihn nicht: Die
-  einzigen Befehle, die eine Maschine ausführt, sind einen Server neu zu installieren, ihn auf eine veröffentlichte Version des quelloffenen Codes von BipAgents zu aktualisieren oder ihn wieder zu öffnen, und keiner davon liest seinen Inhalt. Der Zugang zu den Konten von Kerfy Studio bei den Hostern ist dem
-  Unternehmen vorbehalten. Auf den Inhalt eines Servers würde nur zugegriffen, um eine gesetzliche Pflicht zu erfüllen,
-  und du würdest informiert, wenn das Gesetz es erlaubt. Wie jeder Hoster haben OVHcloud und Hetzner physischen Zugang
-  zu ihren Servern.
+- **Kerfy Studio greift nicht auf den Inhalt der Server zu.** Seine Software liest ihn nicht: Die Befehle, die eine
+  Maschine ausführt, dienen dazu, einen Server neu zu installieren, ihn auf eine veröffentlichte Version des
+  quelloffenen Codes von BipAgents zu aktualisieren, ihn wieder zu öffnen, ihn auf eine andere Maschine zu verlegen,
+  ihn zu löschen oder die Schlüssel seines Tresors zu schützen; keiner davon übermittelt uns seinen Inhalt. Der Zugang
+  zu den Konten von Kerfy Studio bei den Hostern ist dem Unternehmen vorbehalten. Auf den Inhalt eines Servers würde
+  nur zugegriffen, um eine gesetzliche Pflicht zu erfüllen, und du würdest informiert, wenn das Gesetz es erlaubt. Wie
+  jeder Hoster haben OVHcloud und Hetzner physischen Zugang zu ihren Servern.
 - **Sicherungen**: Dein Server sichert sich wenige Minuten nach jeder Aktivität und mindestens einmal am Tag, verschlüsselt auf dem Server, bevor sie ihn verlässt,
   mit einem Schlüssel, der auf deinem Server und auf deinen Geräten bleibt (plus die verschlüsselte Kopie, die dein
   Wiederherstellungscode öffnet, Abschnitt 7). Kerfy Studio bewahrt diese Sicherungen auf seinem Sicherungsserver auf,
-  ohne diesen Schlüssel unlesbar: die der letzten 2 Stunden, dann eine pro Stunde für 48 Stunden, eine pro Tag für 21 Tage, nichts Älteres. Wenn ein Beta-Server freigegeben wird ([Beta-Bedingungen](beta.de.md)), wird er zurückgesetzt, und nur die verschlüsselte Kopie seiner Sicherungen (höchstens 21 Tage Verlauf) wird aufbewahrt und nach 30 Tagen gelöscht. Einstellungen › Alles-inklusive-Angebot › Sicherungen zeigt die letzte und startet
+  ohne diesen Schlüssel unlesbar. Vorgesehen sind die der letzten 2 Stunden, dann eine pro Stunde für 48 Stunden und
+  eine pro Tag für 21 Tage. Derzeit bewahrt ein Fehler manche davon länger auf ([Datenschutzerklärung](privacy.de.md),
+  Abschnitt 5.5). Wenn ein Beta-Server freigegeben wird ([Beta-Bedingungen](beta.de.md)), wird er zurückgesetzt, und nur
+  die verschlüsselte Kopie seiner Sicherungen wird aufbewahrt und nach 30 Tagen gelöscht. Einstellungen ›
+  Alles-inklusive-Angebot › Sicherungen zeigt die letzte und startet
   sofort eine.
 - **Das tägliche Abbild von OVHcloud**: Auf seinen Maschinen erstellt OVHcloud außerdem selbst ein tägliches Abbild der
   ganzen Maschine, das es bei sich aufbewahrt (ein Wiederherstellungspunkt pro Tag, nicht von Kerfy Studio
@@ -302,20 +308,19 @@ Abschnitt 5.10).
   seine Rückkehr warten, statt alle zu verlegen.
 - **Ruhezustand**: Ein Server ohne Anfrage der App seit 14 Tagen und ohne geplante Routine schläft ein; er wacht auf,
   wenn du die App öffnest, in wenigen Augenblicken. Nichts geht verloren.
-- **Updates**: Kerfy Studio aktualisiert die Software der Server (BipAgents, Hermes Agent) in Wellen und kann zur
-  vorherigen Version zurückkehren, wenn eine Welle schiefgeht. Ein Update kann Änderungen ersetzen, die du an
-  den von BipAgents installierten Dateien vorgenommen hast.
+- **Updates**: Kerfy Studio aktualisiert die Software der Server in Wellen und kann zur vorherigen Version
+  zurückkehren, wenn eine Welle schiefgeht. Ein Update kann Änderungen ersetzen, die du an den von BipAgents
+  installierten Dateien vorgenommen hast.
 - **Technische Überwachung**: Die Maschinen schicken Kerfy Studio technische Daten (Arbeitsspeicher, Festplatte, Last, ob
   die Software jedes Servers läuft und ob sie gerade eine Aufgabe erledigt, ihre Version, die Uhrzeit ihrer letzten
   Sicherung, deine Zeitzone) und, in den ersten Tagen eines Servers, einige Nutzungsmesswerte
   ([Datenschutzerklärung](privacy.de.md), Abschnitte 5.6 und 5.12), nie Inhalte.
-  Dein Server meldet auch, welche Funktionen jede Woche genutzt wurden (Abschnitt 5.13 der Datenschutzerklärung).
-- Bewahre eine Kopie dessen auf, was dir wichtig ist: Die Schaltfläche „Meine Daten herunterladen“ in den Einstellungen
-  der App gibt dir jederzeit ein Archiv deiner Daten (Unterhaltungen, Notizbuch, Dateien, Gedächtnis deiner Agenten),
-  ohne Geheimnisse wie Passwörter und Zugangsschlüssel. Sie ist ab Version 1.1.1 der App verfügbar; davor kannst du in
-  der App bereits dein Notizbuch exportieren. Dein Server hat keinen SSH-Zugang. Wenn du gehen willst, nimmst du alles
-  mit: Hermes Agent ist freie Software, BipAgents funktioniert auch mit deinem eigenen Computer oder deinem eigenen
-  Server, wo der SSH-Zugang möglich bleibt, und dieses Archiv bringt deine Daten dorthin.
+- Bewahre eine Kopie dessen auf, was dir wichtig ist: Die Schaltfläche „Meine Daten herunterladen“ in den
+  Einstellungen der App gibt dir jederzeit ein Archiv deiner Daten (Unterhaltungen, Notizbuch, Dateien, Gedächtnis
+  deiner Agenten), ohne Geheimnisse wie Passwörter und Zugangsschlüssel. Sie ist ab Version 1.1.1 der App verfügbar;
+  davor kannst du in der App bereits dein Notizbuch exportieren. Dein Server hat keinen SSH-Zugang. Wenn du gehen
+  willst, nimmst du alles mit: BipAgents ist freie Software und funktioniert auch mit deinem eigenen Computer oder
+  deinem eigenen Server, wo der SSH-Zugang möglich bleibt, und dieses Archiv bringt deine Daten dorthin.
 
 ## 10. Zulässige Nutzung
 
@@ -409,10 +414,10 @@ aufbewahrt, damit du deine Daten herunterladen kannst, und dann mit seinen Siche
 - Die Antworten der Agenten werden von einem KI-Modell erzeugt und können falsch sein (Nutzungsbedingungen,
   Abschnitt 8): Das ist eine Eigenschaft des Dienstes, die vor dem Kauf beschrieben wird.
 - **Updates**: Kerfy Studio hält deinen Server aktuell (Sicherheit, Kompatibilität, Fehlerbehebungen). Es kann den
-  Dienst auch darüber hinaus weiterentwickeln, aus triftigen Gründen: Sicherheit, Entwicklung von Hermes Agent, iOS
-  oder Android, verfügbare KI-Modelle und ihre Preise, Kapazität der Server. Diese Änderungen kosten dich nichts
-  zusätzlich. Ändert eine davon deine Nutzung, wirst du vorher in der App informiert, mit ihrem Datum; beeinträchtigt
-  sie dich mehr als nur geringfügig, kannst du innerhalb von 30 Tagen kostenlos kündigen (Art. L224-25-26).
+  Dienst auch darüber hinaus weiterentwickeln, aus triftigen Gründen: Sicherheit, Entwicklung von iOS oder Android,
+  verfügbare KI-Modelle und ihre Preise, Kapazität der Server. Diese Änderungen kosten dich nichts zusätzlich. Ändert
+  eine davon deine Nutzung, wirst du vorher in der App informiert, mit ihrem Datum; beeinträchtigt sie dich mehr als
+  nur geringfügig, kannst du innerhalb von 30 Tagen kostenlos kündigen (Art. L224-25-26).
 
 ## 14. Haftung
 
