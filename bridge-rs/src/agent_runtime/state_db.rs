@@ -4,6 +4,7 @@
 //! and `bridge-rs/tests/golden/hermes_state_schema.sql` so existing places upgrade with zero data loss and all
 //! `/v1/threads` + `message_search.rs` readers work unchanged.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -334,6 +335,36 @@ CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id, id);
 CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at DESC);
 "#;
 
+/// Each table of `SCHEMA_SQL` and its columns, as SQLite reads them. Left out: the search index (its own columns), and
+/// what no `ADD COLUMN` can add (a key, a value required without a default), there since the table's first day.
+static SCHEMA_COLUMNS: LazyLock<Vec<(String, Vec<(String, String)>)>> = LazyLock::new(|| {
+    let read = || -> rusqlite::Result<_> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'messages_fts%'")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        tables.into_iter().map(|table| {
+            let columns = conn
+                .prepare(&format!("PRAGMA table_info({table})"))?
+                .query_map([], |r| {
+                    let (name, kind, required): (String, String, bool) = (r.get(1)?, r.get(2)?, r.get(3)?);
+                    let (default, key): (Option<String>, bool) = (r.get(4)?, r.get(5)?);
+                    Ok(match default {
+                        _ if key => None,
+                        Some(value) => Some((name, format!("{kind}{} DEFAULT {value}", if required { " NOT NULL" } else { "" }))),
+                        None => (!required).then_some((name, kind)),
+                    })
+                })?
+                .filter_map(Result::transpose)
+                .collect::<rusqlite::Result<_>>()?;
+            Ok((table, columns))
+        }).collect()
+    };
+    read().expect("the schema above is valid SQL")
+});
+
 static BIP_NOW_PREFIX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*<!--\s*bip:now\b[^>]*-->\s*").expect("valid regex"));
 
@@ -545,7 +576,7 @@ impl StateDb {
         // Profile enrollment already holds an immediate transaction.
         let tx = conn.is_autocommit().then(|| write_transaction(conn)).transpose()?;
         conn.execute_batch(SCHEMA_SQL)?;
-        Self::ensure_legacy_columns(conn)?;
+        Self::add_missing_columns(conn)?;
         if let Some(tx) = tx {
             tx.commit()?;
             // only a faster read: never a reason not to open
@@ -619,69 +650,17 @@ impl StateDb {
         self.read_only_notice_in(if french { "fr" } else { "en" })
     }
 
-    /// Upgrades older 1.2-era Hermes `state.db` files in-place by adding any missing Hermes 0.23.6 columns
-    /// (`hidden`, `archived`, `last_activity_at`, `active`, `api_content`, etc.) with safe defaults.
-    /// Caught live on real 1.2 -> 1.3 upgrade where `GET /v1/threads?agent=...` returned HTTP 503 when an
-    /// older `sessions` table lacked `hidden`/`archived`/`last_activity_at`.
-    fn ensure_legacy_columns(conn: &Connection) -> rusqlite::Result<()> {
-        let ensure = |table: &str, needed: &[(&str, &str)]| -> rusqlite::Result<()> {
-            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-            let existing: std::collections::HashSet<String> = stmt
-                .query_map([], |r| r.get::<_, String>(1))?
-                .collect::<rusqlite::Result<_>>()?;
-            for (col, ddl) in needed {
-                if !existing.contains(*col) {
-                    conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {ddl}"), [])?;
-                }
+    /// Adds to an older Hermes' tables every column of `SCHEMA_SQL` they lack, the way Hermes itself does. A column
+    /// left out is an agent that never answers: a Hermes of October 2026 had no `transcript_revision`, and every
+    /// message was refused (22/12).
+    fn add_missing_columns(conn: &Connection) -> rusqlite::Result<()> {
+        for (table, columns) in SCHEMA_COLUMNS.iter() {
+            let there: HashSet<String> =
+                conn.prepare(&format!("PRAGMA table_info({table})"))?.query_map([], |r| r.get(1))?.collect::<Result<_, _>>()?;
+            for (column, ddl) in columns.iter().filter(|(column, _)| !there.contains(column)) {
+                conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {ddl}"), [])?;
             }
-            Ok(())
-        };
-        ensure(
-            "sessions",
-            &[
-                ("created_source", "TEXT DEFAULT 'api_server'"),
-                ("title", "TEXT"),
-                ("title_source", "TEXT"),
-                ("profile_name", "TEXT"),
-                ("parent_session_id", "TEXT"),
-                ("ended_at", "REAL"),
-                ("end_reason", "TEXT"),
-                ("last_activity_at", "REAL"),
-                ("api_call_count", "INTEGER DEFAULT 0"),
-                ("archived", "INTEGER NOT NULL DEFAULT 0"),
-                ("auto_archived", "INTEGER NOT NULL DEFAULT 0"),
-                ("pinned", "INTEGER NOT NULL DEFAULT 0"),
-                ("hidden", "INTEGER NOT NULL DEFAULT 0"),
-                ("message_count", "INTEGER DEFAULT 0"),
-                ("tool_call_count", "INTEGER DEFAULT 0"),
-                ("input_tokens", "INTEGER DEFAULT 0"),
-                ("output_tokens", "INTEGER DEFAULT 0"),
-                ("cache_read_tokens", "INTEGER DEFAULT 0"),
-                ("cache_write_tokens", "INTEGER DEFAULT 0"),
-                ("reasoning_tokens", "INTEGER DEFAULT 0"),
-                ("model", "TEXT"),
-                ("model_config", "TEXT"),
-                ("system_prompt", "TEXT"),
-                ("system_prompt_hash", "TEXT"),
-            ],
-        )?;
-        ensure(
-            "messages",
-            &[
-                ("api_content", "TEXT"),
-                ("reasoning", "TEXT"),
-                ("reasoning_content", "TEXT"),
-                ("reasoning_details", "TEXT"),
-                ("active", "INTEGER NOT NULL DEFAULT 1"),
-                ("compacted", "INTEGER NOT NULL DEFAULT 0"),
-                ("_compressed_summary", "INTEGER NOT NULL DEFAULT 0"),
-                ("token_count", "INTEGER"),
-                ("finish_reason", "TEXT"),
-                ("tool_call_id", "TEXT"),
-                ("tool_calls", "TEXT"),
-                ("tool_name", "TEXT"),
-            ],
-        )?;
+        }
         Ok(())
     }
 
@@ -771,7 +750,7 @@ impl StateDb {
 
     fn lease_root_on(conn: &Connection, session_id: &str) -> rusqlite::Result<String> {
         let mut cur = session_id.to_string();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         seen.insert(cur.clone());
         for _ in 0..64 {
             let parent: Option<Option<String>> = conn
@@ -1893,6 +1872,57 @@ mod durability_tests {
         let opened = schema(&StateDb::open(home.path())?)?;
         assert!(opened.0);
         assert_eq!(schema(&StateDb::open(home.path())?)?, opened);
+        Ok(())
+    }
+
+    /// A person's own Hermes, older than ours (8 October 2026, schema 31): BipAgents beside it answers.
+    #[test]
+    fn an_older_hermes_takes_messages() -> rusqlite::Result<()> {
+        let home = tempfile::tempdir().unwrap();
+        let columns = |conn: &Connection, table: &str| -> rusqlite::Result<HashSet<String>> {
+            conn.prepare(&format!("PRAGMA table_info({table})"))?.query_map([], |r| r.get(1))?.collect()
+        };
+        {
+            let old = Connection::open(home.path().join("state.db"))?;
+            old.execute_batch(SCHEMA_SQL)?;
+            old.execute_batch("UPDATE schema_version SET version = 31;
+                INSERT INTO sessions(id, source, started_at) VALUES('before', 'cli', 1);
+                INSERT INTO messages(session_id, role, content, timestamp) VALUES('before', 'user', 'Old', 1);")?;
+            for (table, column) in [
+                ("sessions", "runtime_revision"), ("sessions", "runtime_generation"), ("sessions", "transcript_revision"),
+                ("sessions", "prompt_cache_clock"), ("sessions", "project_id"), ("system_prompts", "created_at"),
+                ("async_delegations", "owner_execution_id"),
+            ] {
+                old.execute(&format!("ALTER TABLE {table} DROP COLUMN {column}"), [])?;
+            }
+        }
+        let db = StateDb::open(home.path())?;
+        db.append_message("before", "user", Some("New"), None, None, None, None, None, None, None)?;
+        let said: Vec<_> = db.load_active_messages("before")?.into_iter().filter_map(|m| m.content).collect();
+        assert_eq!(said, ["Old", "New"]);
+        let conn = db.conn()?;
+        let fresh = Connection::open_in_memory()?;
+        fresh.execute_batch(SCHEMA_SQL)?;
+        for (table, _) in SCHEMA_COLUMNS.iter() {
+            assert_eq!(columns(&conn, table)?, columns(&fresh, table)?, "{table}");
+        }
+        // (its version stays its own: Hermes still has its changes of data to make)
+        assert_eq!(StateDb::schema_version(&conn, true)?, 31);
+        Ok(())
+    }
+
+    /// The oldest tables we read take messages too.
+    #[test]
+    fn the_oldest_tables_take_messages() -> rusqlite::Result<()> {
+        let home = tempfile::tempdir().unwrap();
+        Connection::open(home.path().join("state.db"))?.execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL, title TEXT, started_at REAL NOT NULL, message_count INTEGER DEFAULT 0);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT, timestamp REAL NOT NULL);
+             INSERT INTO sessions VALUES ('before', 'api', 'Old', 1, 0);",
+        )?;
+        let db = StateDb::open(home.path())?;
+        db.append_message("before", "user", Some("New"), None, None, None, None, None, None, None)?;
+        assert_eq!(db.load_active_messages("before")?.len(), 1);
         Ok(())
     }
 
