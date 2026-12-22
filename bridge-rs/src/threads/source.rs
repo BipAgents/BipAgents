@@ -827,6 +827,19 @@ mod tests {
         assert!(!crate::message_search::message_text(&format!("\u{0}json:{parts}")).contains("base64"));
     }
 
+    /// Reading a conversation stays proportional to its rows: the check for a tool result's later copy looks its rows
+    /// up by time, in a store the Rust engine made too (21/12: a 15 MB conversation took 3.5 s to open, 30 MB 30 s).
+    #[test]
+    fn a_native_store_finds_later_copies_by_time() {
+        let home = tempfile::tempdir().unwrap();
+        crate::agent_runtime::state_db::StateDb::open(home.path()).unwrap();
+        let conn = Connection::open(home.path().join("state.db")).unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN SELECT id, {} FROM messages AS m WHERE session_id = 'a'", later_tool_copy_sql(true));
+        let mut statement = conn.prepare(&sql).unwrap();
+        let plan: Vec<String> = statement.query_map([], |r| r.get(3)).unwrap().collect::<Result<_, _>>().unwrap();
+        assert!(plan.iter().any(|l| l.contains("original") && l.contains("timestamp=?")), "{plan:?}");
+    }
+
     /// Hermes #144938 (v0.23): a compaction's shortened copy of a tool result (same uid and timestamp, a later slot)
     /// is not shown while its archived original is; the call's card reads the original's full output. A store of the
     /// pinned Hermes' schema (tests/golden), rows as v0.23.1 writes them.
