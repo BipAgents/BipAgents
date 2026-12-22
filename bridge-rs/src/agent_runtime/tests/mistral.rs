@@ -357,7 +357,7 @@ for line in sys.stdin:
             assert!(!result(4, 1).contains("5817"), "cut once its turn is over");
             let (now, then) = stored[3].split_once("\n[This address no longer opens the page you read on ").unwrap();
             assert!(now.contains("Erreur 404") && now.ends_with("</untrusted_tool_result>"));
-            let (when, page) = then.split_once(". That page said then:]\n").unwrap();
+            let (when, page) = then.split_once(". What it said then (if you use it, tell your person the page no longer opens):]\n").unwrap();
             assert!(when.contains("(UTC") && !when.contains("bip:now"), "{when}");
             assert_eq!(page, stored[0]);
             // nothing earlier in the request moved

@@ -130,7 +130,7 @@ pub(super) fn lost(pages: &mut Vec<PastPage>, tool: &str, args: &str, output: &s
 impl PastPage {
     /// `output`, then this page as it was read `when`. `text`: this page's, today's secrets hidden.
     pub(super) fn given_back(output: &str, when: &str, text: &str) -> String {
-        format!("{output}\n{NO_LONGER}{when}. That page said then:]\n{text}")
+        format!("{output}\n{NO_LONGER}{when}. What it said then (if you use it, tell your person the page no longer opens):]\n{text}")
     }
 
     /// Whether `output` (often its first 800 characters only) shows this page: half the sentences it opened with, or
