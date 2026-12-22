@@ -22,6 +22,7 @@ from bbkit.bridge import Bridge, Bridges, patched_hermes  # noqa: E402
 from bbkit.common import AUTH  # noqa: E402
 from bbkit.fakebin import install  # noqa: E402
 from bbkit.fakes import Fakes  # noqa: E402
+from bbkit.parts import files_of  # noqa: E402
 
 
 def pytest_configure(config):
@@ -31,6 +32,8 @@ def pytest_configure(config):
     # A run stopped with `kill` ends like Ctrl-C: the test's bridges are stopped. They run in a session of their own
     # (`start_new_session`), so a run killed plainly left its bridge running on, timers and ports (2026-11-01).
     signal.signal(signal.SIGTERM, _interrupted)
+    # xdist would hand out the files with the most tests first: the longest first instead (below)
+    config.option.loadscopereorder = False
 
 
 def _interrupted(signum, frame):
@@ -45,18 +48,21 @@ DURATIONS = Path(__file__).with_name("durations.json")
 
 
 def pytest_collection_modifyitems(config, items):
-    if not os.environ.get("PYTEST_XDIST_WORKER"):
-        return
     try:
         seconds = json.loads(DURATIONS.read_text())
     except (OSError, ValueError):
+        seconds = {}
+    if part := os.environ.get("BB_PART"):   # this machine's share of the files (bbkit/parts.py)
+        mine = files_of(part, (item.path.name for item in items), seconds)
+        config.hook.pytest_deselected(items=[item for item in items if item.path.name not in mine])
+        items[:] = [item for item in items if item.path.name in mine]
+    if not os.environ.get("PYTEST_XDIST_WORKER"):
         return
     unknown = max(seconds.values(), default=0)
     first = {}
     for i, item in enumerate(items):
-        first.setdefault(item.nodeid.split("::")[0], i)
-    items.sort(key=lambda item: (-seconds.get(Path(item.nodeid.split("::")[0]).name, unknown),
-                                 first[item.nodeid.split("::")[0]]))
+        first.setdefault(item.path.name, i)
+    items.sort(key=lambda item: (-seconds.get(item.path.name, unknown), first[item.path.name]))
 
 
 @pytest.fixture(scope="session")

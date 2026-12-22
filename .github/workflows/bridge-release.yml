@@ -99,28 +99,51 @@ jobs:
           name: linux-${{ matrix.arch }}
           path: bipbridge-linux-${{ matrix.arch }}.tar.gz
 
-  macos:
-    name: macOS (universal)
+  # One architecture a job, at once (one after the other they took 90 minutes, 20/12), then joined. The halves are not
+  # named bipbridge-*.tar.gz: the release job signs and publishes only those.
+  macos-build:
+    name: macOS ${{ matrix.arch }}
     needs: [key, test]
     runs-on: macos-latest
+    strategy:
+      matrix:
+        arch: [aarch64, x86_64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add ${{ matrix.arch }}-apple-darwin
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0   # v2
         with:
           workspaces: bridge-rs
-      - name: Build both and join them
+          key: ${{ matrix.arch }}
+      - name: Build
         working-directory: bridge-rs
+        run: cargo build --release --locked --target ${{ matrix.arch }}-apple-darwin
+      - run: tar -C bridge-rs/target/${{ matrix.arch }}-apple-darwin/release -cf part-macos-${{ matrix.arch }}.tar bipbridge bip-browser-mcp
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7
+        with:
+          name: part-macos-${{ matrix.arch }}
+          path: part-macos-${{ matrix.arch }}.tar
+          retention-days: 3
+
+  macos:
+    name: macOS (universal)
+    needs: macos-build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333   # v8
+        with:
+          pattern: part-macos-*
+          merge-multiple: true
+      - name: Join them
         run: |
-          cargo build --release --locked --target aarch64-apple-darwin
-          cargo build --release --locked --target x86_64-apple-darwin
-          mkdir -p universal
+          mkdir -p aarch64 x86_64 universal
+          for arch in aarch64 x86_64; do tar -C $arch -xf part-macos-$arch.tar; done
           for bin in bipbridge bip-browser-mcp; do
-            lipo -create -output universal/$bin target/aarch64-apple-darwin/release/$bin target/x86_64-apple-darwin/release/$bin
+            lipo -create -output universal/$bin aarch64/$bin x86_64/$bin
           done
-          tar -C universal -czf ../bipbridge-macos-universal.tar.gz bipbridge bip-browser-mcp
+          tar -C universal -czf bipbridge-macos-universal.tar.gz bipbridge bip-browser-mcp
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7
         with:
           name: macos

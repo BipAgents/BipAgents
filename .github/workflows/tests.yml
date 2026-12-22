@@ -10,9 +10,69 @@ permissions:
   contents: read
 
 jobs:
+  # The bridge (bridge-rs/) and Kerfy's relay, built once, at the places the tests look for them; their own unit tests
+  # and clippy run in bridge-release.yml and below. The release build: what passes here is what people get.
+  bridge:
+    name: Build the bridge
+    if: github.repository == 'BipAgents/BipAgents'   # free there; the private copy would count minutes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0   # v2
+        with:
+          workspaces: |
+            bridge-rs
+            relay
+      - run: cargo build --release --locked
+        working-directory: relay
+      - run: cargo build --release --locked
+        working-directory: bridge-rs
+      - run: tar -cf bridge.tar bridge-rs/target/release/{bipbridge,bip-browser-mcp} relay/target/release/bipagents-relay
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7
+        with:
+          name: bridge
+          path: bridge.tar
+          retention-days: 3
+
+  # The black-box suite, the HTTP contract, in four parts at once: each takes its share of the files (BB_PART,
+  # bbkit/parts.py, balanced by durations.json), 4 at a time. One part red: the whole run is red.
+  blackbox:
+    name: Bridge black-box suite (${{ matrix.part }}/4)
+    needs: bridge
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false   # every red test in one run
+      matrix:
+        part: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            installer/requirements.txt
+            bridge/tests_blackbox/requirements.txt
+            sandbox/requirements.txt
+      - run: pip install -r installer/requirements.txt -r bridge/tests_blackbox/requirements.txt
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333   # v8
+        with:
+          name: bridge
+      - run: tar -xf bridge.tar
+      - name: Bridge (black-box suite, the HTTP contract)
+        working-directory: bridge
+        # The runner's /usr/bin/chromium is a bare snapshot without a setuid sandbox (« No usable sandbox! », the VM
+        # refuses unprivileged user namespaces); Google Chrome's .deb ships chrome-sandbox setuid.
+        env:
+          BIP_CHROME: /usr/bin/google-chrome
+          BB_PART: ${{ matrix.part }}/4
+        run: python -m pytest tests_blackbox -q -rfE -p no:cacheprovider -n 4 --dist loadfile -m "not serial"
+
   python:
     name: Bridge and installer
-    if: github.repository == 'BipAgents/BipAgents'   # free there; the private copy would count minutes
+    needs: bridge
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7
@@ -25,15 +85,10 @@ jobs:
             bridge/tests_blackbox/requirements.txt
             sandbox/requirements.txt
       - run: pip install -r installer/requirements.txt -r bridge/tests_blackbox/requirements.txt
-      # The bridge (bridge-rs/), built once for the installer's config checks and the black-box suite; its own unit
-      # tests and clippy run in bridge-release.yml.
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0   # v2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333   # v8
         with:
-          workspaces: bridge-rs
-      - name: Build the bridge
-        working-directory: bridge-rs
-        run: cargo build --release --locked
+          name: bridge
+      - run: tar -xf bridge.tar
       - name: Installer
         run: PYTHONPATH=installer python -m pytest -q installer/tests
       - name: Styled documents skills (their scripts against the agents' sandbox image's pinned libraries)
@@ -59,13 +114,11 @@ jobs:
       - name: Working line scenes (the apps' scene data is the gallery v3b's engine, square for square)
         if: hashFiles('scripts/pixel/working-scenes.mjs') != ''
         run: node scripts/pixel/working-scenes.mjs --check
-      - name: Bridge (black-box suite, the HTTP contract)
+      - name: Bridge (the black-box tests that run alone, marked serial)
         working-directory: bridge
-        # The runner's /usr/bin/chromium is a bare snapshot without a setuid sandbox (« No usable sandbox! », the VM
-        # refuses unprivileged user namespaces); Google Chrome's .deb ships chrome-sandbox setuid.
         env:
           BIP_CHROME: /usr/bin/google-chrome
-        run: python -m pytest tests_blackbox -q -p no:cacheprovider
+        run: python -m pytest tests_blackbox -q -rfE -p no:cacheprovider -m serial
 
   relay:
     name: Push relay (Rust)
