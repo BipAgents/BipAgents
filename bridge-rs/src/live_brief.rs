@@ -354,6 +354,24 @@ fn with_suffix(path: &str, suffix: &str) -> String {
     format!("{dir}{stem}{suffix}")
 }
 
+/// A deleted conversation's notes and recaps go with it, a deleted agent's all (erase.rs).
+pub(crate) fn erase(config: &crate::config::Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    let data = config.data_dir();
+    let (_briefs, _recaps) = (lock(&BRIEF_LOCK), lock(&RECAP_LOCK));
+    for (folder, suffix) in [("briefs", "json"), ("call-recaps", "txt")] {
+        let own = py::join(&py::join(&data, folder), &safe_name(&gone.agent));
+        if gone.whole() {
+            crate::erase::remove(std::path::Path::new(&own))?;
+        }
+        for session in gone.sessions() {
+            let name = format!("{}.{suffix}", pystr::head(&safe_name(session), 120));
+            crate::erase::remove(std::path::Path::new(&py::join(&own, &name)))?;
+        }
+    }
+    let _scratch = lock(&SCRATCH_LOCK);
+    crate::erase::book(&std::path::Path::new(&data).join("briefs/scratch.json"), gone, &["sessions"], &[])
+}
+
 /// An int (Python's `isinstance(x, int)`, bool included).
 fn as_int(value: Option<&Value>) -> Option<i64> {
     match value? {
@@ -575,8 +593,16 @@ impl Briefs {
         let state = self.load(&agent.name, session);
         let messages = self.hermes.session_messages(agent, session).await?;
         let done = as_int(state.get("upto")).unwrap_or(0);
-        // Compressed by Hermes since (fewer messages than covered): start again from the last ones.
-        let since: &[Dict] = if 0 < done && done as usize <= messages.len() {
+        let row = |m: &Dict| as_int(m.get("id"));
+        // What came after the last row covered. A count alone (kept before 22/12) says it only while the conversation
+        // fits in one read; compressed since (fewer messages than covered): start again from the last ones.
+        let covered = as_int(state.get("upto_row"));
+        let next = covered.and_then(|c| {
+            messages.iter().any(|m| row(m).is_some_and(|r| r <= c)).then(|| messages.iter().position(|m| row(m) > Some(c)))
+        });
+        let since: &[Dict] = if let Some(next) = next {
+            &messages[next.unwrap_or(messages.len())..]
+        } else if covered.is_none() && 0 < done && done as usize <= messages.len() {
             &messages[done as usize..]
         } else {
             &messages[messages.len().saturating_sub(40)..]
@@ -615,6 +641,9 @@ impl Briefs {
         state.insert("points".into(), json!(pystr::head(&points, 4000)));
         state.insert("points_at".into(), json!(py::time_time()));
         state.insert("upto".into(), json!(messages.len()));
+        if let Some(last) = messages.iter().filter_map(row).max() {
+            state.insert("upto_row".into(), json!(last));
+        }
         state.insert("count".into(), json!(count.unwrap_or(messages.len() as i64)));
         self.save(&agent.name, session, &state)?;
         tracing::info!(agent = %agent.name, chars = pystr::len(&points), "live brief points");

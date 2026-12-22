@@ -4,6 +4,7 @@ site/build.py."""
 from __future__ import annotations
 
 import base64
+import datetime
 import html
 import json
 import re
@@ -268,6 +269,33 @@ TABLEE_ICON = ('<svg viewBox="0 0 1024 1024" aria-hidden="true"><rect width="102
                '<rect x="185" y="370" width="654" height="70" rx="28" fill="#2D2621"/></svg>')
 
 
+MONTHS = {
+    "fr": "janvier février mars avril mai juin juillet août septembre octobre novembre décembre",
+    "en": "January February March April May June July August September October November December",
+    "de": "Januar Februar März April Mai Juni Juli August September Oktober November Dezember",
+    "es": "enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre",
+}
+
+
+def written_day(day: str, lang: str) -> str:
+    """2027-02-12 as the legal texts write it: 12 février 2027, 12 February 2027, 12. Februar 2027, 12 de febrero de 2027."""
+    d = datetime.date.fromisoformat(day)
+    month = MONTHS[lang].split()[d.month - 1]
+    first = "1er" if lang == "fr" and d.day == 1 else str(d.day)
+    return {"de": f"{first}. {month} {d.year}", "es": f"{first} de {month} de {d.year}"}.get(lang, f"{first} {month} {d.year}")
+
+
+def fill_applies(text: str, repo: Path, where: str, lang: str) -> str:
+    """« [date] » in a text: the day the terms' change applies, from the one file the apps read too. Not set yet: no page."""
+    if not (unset := re.search(r"\[(date|Datum|fecha)\]", text)):
+        return text
+    terms = json.loads((repo / "App" / "Resources" / "Legal" / "terms.json").read_text(encoding="utf-8"))
+    if not (terms["announced"] and terms["applies"]):
+        raise SystemExit(f"docs/legal/{where}: {unset.group()} is still to be set, in App/Resources/Legal/terms.json "
+                         "(the in-app notice's day + 30 days at least); nothing is built")
+    return text.replace(unset.group(), written_day(terms["applies"], lang))
+
+
 def legal_article(repo: Path, name: str, lang: str, cfg: Dict, links: Dict[str, str]) -> Tuple[str, str]:
     """A legal text of docs/legal/ as (its title, its HTML): the one source of kerfystudio.com and of bipagents.com
     (site/build.py reuses it for /privacy/), so the two sites can't drift. The language line at the top is dropped:
@@ -276,7 +304,7 @@ def legal_article(repo: Path, name: str, lang: str, cfg: Dict, links: Dict[str, 
     first = text.splitlines()[0] if text else ""
     if ".md)" in first:
         text = "\n".join(text.splitlines()[1:])
-    text = fill_company(text, cfg)
+    text = fill_applies(fill_company(text, cfg), repo, f"{name}.{lang}.md", lang)
     title = re.search(r"^#\s+(.*)$", text, re.M).group(1)
     return title, markdown(text, links).replace(PHONE_TOKEN, phone_html(cfg, lang))
 

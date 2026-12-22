@@ -170,6 +170,19 @@ pub fn forget(config: &Config, agent: &str) {
     let _ = std::fs::remove_file(asked_file(config, agent));
 }
 
+/// A deleted conversation's decisions go with it, a deleted agent's all (erase.rs).
+pub(crate) fn erase(config: &Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    let _guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    for path in [file(config, &gone.agent), asked_file(config, &gone.agent)] {
+        if gone.whole() {
+            crate::erase::remove(&path)?;
+        } else {
+            crate::erase::lines(&path, gone, Some(&gone.agent))?;
+        }
+    }
+    Ok(())
+}
+
 // --- what the agents asked -----------------------------------------------------------------------------------------
 //
 // Each approval Hermes asked (the run hub's, runs.rs), answered or not, one JSON line in

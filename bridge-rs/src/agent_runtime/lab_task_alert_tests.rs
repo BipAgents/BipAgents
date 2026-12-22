@@ -1,7 +1,9 @@
 // interrupted_alert publishes once, aborts the first push update and audits claims.
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn lab_task_alert_waits_for_readable_job() {
+    if crate::test_process::lab() {
+        return;
+    }
     use crate::{background_turn::lab_delivery::resume, jobs};
     use std::fs;
 
@@ -54,8 +56,10 @@ async fn lab_task_alert_waits_for_readable_job() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn lab_task_alert_rechecks_job_after_repair() {
+    if crate::test_process::lab() {
+        return;
+    }
     use crate::{background_turn::lab_delivery::resume, jobs};
     use std::fs;
 
@@ -111,8 +115,10 @@ async fn lab_task_alert_rechecks_job_after_repair() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated lab bridge"]
 async fn lab_task_alert_rejects_malformed_keys_before_io() {
+    if crate::test_process::lab() {
+        return;
+    }
     use crate::{background_turn::lab_delivery::resume, jobs};
 
     for task in ["", "../bad", "t123456789abc:", "t123456789abc:1", "t123456789abc:02",

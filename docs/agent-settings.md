@@ -1,5 +1,7 @@
 # Agent settings and the Hermes profile writer
 
+> BipAgents 1.3 reads Hermes-compatible profiles in its [Rust engine](../bridge-rs/src/agent_runtime/profile.rs). The Hermes CLI calls below describe older installations. Side-by-side setup keeps your own Hermes configuration and keys.
+
 How the bridge (`bridge-rs/`) keeps each agent's settings and writes them into the agent's Hermes profile. This
 replaces the old way, where about twenty modules each edited `config.yaml` with no lock. Each did it one of three ways:
 `hermes config set` subprocesses, a PyYAML load/dump, or a plain `fs::write`. Startup « heal » functions then repaired

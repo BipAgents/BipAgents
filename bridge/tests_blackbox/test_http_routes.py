@@ -248,6 +248,12 @@ def test_bodies_are_limited_except_where_large_ones_are_needed(bridges):
                        files={"file": ("photo.jpg", b"j" * (6 * 1024 * 1024), "image/jpeg")})
     assert sent.status_code == 200, sent.text
     assert sent.json()["size"] == 6 * 1024 * 1024
+    # and a message's photos, in its JSON: read whole (no such conversation here), then refused past 16 MB
+    for size, status in ((6 << 20, 404), (17 << 20, 413)):
+        photo = {"kind": "image", "mime": "image/jpeg", "data": "A" * size}
+        said = bridge.post("/v1/threads/t_none/messages", headers=AUTH,
+                           json={"client_id": "c-photos", "text": "Regarde", "attachments": [photo]})
+        assert said.status_code == status, said.text[:300]
 
 
 def test_upload_errors(bridge):

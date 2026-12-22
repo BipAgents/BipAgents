@@ -13,7 +13,7 @@
 //! Where (`plan`, then `apply` under the Carnet's lock): the vault's pages (`private/` too, « À ranger » and the
 //! records are pages); `history/versions/*.md` (the line becomes « (effacé) », the file keeps its name); the `summary`
 //! of `log.jsonl`'s entries; the common memory (`shared-user.json`) and every agent's `USER.md`, `MEMORY.md` and
-//! `knowledge/` pages; `news.json`; the archives' indexes (the documents taken out and never indexed again:
+//! `knowledge/` pages (the copies kept from before a translation go whole: memory_language.rs); `news.json`; the archives' indexes (the documents taken out and never indexed again:
 //! archives/index.rs); `reads.jsonl` (a page's reads); the family Carnet on this place (the person's own lines only);
 //! and `state.json` `forgotten`: fingerprints (hashes, never the text) of the texts and of their label and value with
 //! the page's names, read by `note`, « À ranger », the nightly pass and the common memory (`is_forgotten`), so an old
@@ -521,13 +521,14 @@ fn lines_without(text: &str, hit: impl Fn(&str) -> Option<Hit>, with: Option<&st
     (Some(joined), unsure)
 }
 
-/// The agents whose memory may hold it: this install's own (the family's or others' agents are not the person's).
+/// The agents whose memory may hold it: the person's own, those shared with a relative too (22/12: skipped before, they
+/// kept the fact). The family's and a project's agents are not the person's.
 fn agents(config: &Config) -> Vec<(String, String, PathBuf)> {
-    let facing = crate::vault::others_facing_agents(config);
+    let family = crate::family_agent::owns(config);
     config
         .agents
         .values()
-        .filter(|a| !facing.contains(&a.name.to_lowercase()))
+        .filter(|a| !family.contains(&a.name) && !crate::project_agent::is_project(config, &a.name))
         .map(|a| {
             let shown = if a.display_name.is_empty() { a.name.clone() } else { a.display_name.clone() };
             (a.name.clone(), shown, crate::agents_admin::profile_folder(config, a))
@@ -646,6 +647,13 @@ pub fn plan(config: &Config, target: &Target, lang: &str, person: &str) -> Plan 
             if found {
                 plan.memories.push(Memory { agent: agent.clone(), folder: folder.clone(), which });
             }
+        }
+        // the copy from before a translation: erased whatever it says (`apply`), shown here when it says it
+        let kept = crate::memory_language::copies(&folder);
+        if kept.iter().filter_map(|p| tk::read_text(p).ok()).any(|text| {
+            text.split(crate::memory_edit::DELIMITER).any(|e| target.hit(e, false, true).is_some())
+        }) {
+            plan.place(t.memory.replace("{x}", &shown));
         }
         for page in crate::memory_edit::pages(&folder) {
             let relative = tk::str_or_empty(page.get("path"));
@@ -850,6 +858,15 @@ pub fn apply(config: &Config, target: &Target, lang: &str, person: &str) -> anyh
         match done {
             Ok(_) => erased += 1,
             Err(err) => tracing::warn!(agent = %m.agent, error = %err, "a forgotten fact not taken out of a memory"),
+        }
+    }
+    // the copies from before a translation (memory_language.rs), in another language: no match can tell what they hold
+    for (agent, _, folder) in agents(config) {
+        for copy in crate::memory_language::copies(&folder) {
+            match std::fs::remove_file(&copy) {
+                Ok(()) => erased += 1,
+                Err(err) => tracing::warn!(agent = %agent, error = %err, "a translated memory's copy not erased"),
+            }
         }
     }
     for (file, text) in &plan.knowledge {
@@ -1292,6 +1309,44 @@ mod tests {
             {"id": "i1", "text": "Chaussures pointure 36 pour Léa", "by": "Alex"},
             {"id": "i2", "text": "Chaussures pointure 36 pour Léa", "by": "Marc"}]}], "pages": []});
         std::fs::write(PathBuf::from(config.data_dir()).join("family-notebook.json"), family.to_string()).unwrap();
+    }
+
+    /// Review of 21/12, zone 9: an agent of the person's shared with a relative was skipped and kept the fact, and the
+    /// copy from before a translation kept it too. The family's agent is not the person's.
+    #[test]
+    fn a_shared_agent_and_the_copy_from_before_a_translation_forget_too() {
+        let (_dir, config) = setup();
+        let data = PathBuf::from(config.data_dir());
+        std::fs::write(data.join("households.json"), r#"{"households": {"lea": {"name": "Léa"}}}"#).unwrap();
+        std::fs::write(data.join("agent-shares.json"), r#"{"shared": {"cuisine": ["lea"]}}"#).unwrap();
+        std::fs::write(data.join("family-agent.json"), r#"{"agent": "budget", "created": 1.0, "lang": "fr"}"#).unwrap();
+        assert!(!crate::agent_shares::shared_with(&config, "cuisine").is_empty());
+        memory(&config, "cuisine", "notes", &["Zoé chausse du 36", "Aime le jazz"]);
+        memory(&config, "budget", "notes", &["Zoé chausse du 36"]);
+        let copy = |agent: &str| {
+            let a = config.agent(Some(agent)).unwrap().clone();
+            crate::agents_admin::profile_folder(&config, &a)
+                .join("memories")
+                .join(format!("MEMORY.md{}", crate::memory_language::BACKUP_SUFFIX))
+        };
+        memory(&config, "quotidien", "notes", &["Aime le vin"]);
+        std::fs::write(copy("quotidien"), "Zoé wears size 36").unwrap();
+        std::fs::write(copy("budget"), "Zoé wears size 36").unwrap();
+        let request = Request { texts: vec!["Zoé chausse du 36".into()], page: None, private: false };
+        let shown = preview(&config, &request, "fr", "Alex", None).unwrap();
+        assert!(shown["places"].to_string().contains("Mémoire de Cuisine"), "{shown}");
+        assert!(!shown["places"].to_string().contains("Budget"), "{shown}");
+        confirm(&config, shown["token"].as_str().unwrap(), "Alex").unwrap();
+        assert_eq!(entries(&config, "cuisine", "notes"), ["Aime le jazz"]);
+        assert!(!copy("quotidien").exists() && copy("budget").exists());
+        assert_eq!(entries(&config, "budget", "notes"), ["Zoé chausse du 36"]);
+        // left in the copy alone: shown, then erased
+        std::fs::write(copy("cuisine"), "Zoé adore le chocolat\n§\nAime le jazz").unwrap();
+        let request = Request { texts: vec!["Zoé adore le chocolat".into()], page: None, private: false };
+        let shown = preview(&config, &request, "fr", "Alex", None).unwrap();
+        assert!(shown["places"].to_string().contains("Mémoire de Cuisine"), "{shown}");
+        confirm(&config, shown["token"].as_str().unwrap(), "Alex").unwrap();
+        assert!(!copy("cuisine").exists());
     }
 
     #[test]

@@ -270,7 +270,7 @@ pub struct HermesInstall {
     /// untrusted external content, and goes read-only on an unknown newer `state.db` schema version.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub coexist_hermes: bool,
-    /// Expert opt-in ONLY on self-hosted home installs (ignored on cloud/offer): run terminal without sandbox,
+    /// Expert opt-in only on unlinked self-hosted computers (ignored while linked and on cloud/offer): run terminal without sandbox,
     /// requiring explicit user approval before every risky command.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub expert_unsandboxed: bool,

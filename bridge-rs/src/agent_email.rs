@@ -41,7 +41,7 @@
 //! the old address at the guichet (`DELETE /v1/mailboxes/{agent}`, with the place's token: the address and all its
 //! mail; it stays reserved until the mail server deleted it) and asks a new one, kept like any new address. Without
 //! that flag nothing is ever deleted. `DELETE …/email` also asks the guichet to delete the address on a place of the
-//! offer when this place has no record of it.
+//! offer when this place has no record of it. An agent deleted takes its Kerfy Studio address with it (erase.rs).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -547,6 +547,44 @@ async fn delete_at_guichet(deps: &Deps, dir: &Path, agent: &str) -> Result<(), H
     Ok(())
 }
 
+// -- a deleted agent's (erase.rs) ----------------------------------------------------------------------------------
+
+/// Whether this place knows the guichet holds an address of this agent.
+pub fn kept_at_guichet(config: &Config, agent: &str) -> bool {
+    let dir = folder(config);
+    load(&dir, agent).is_some_and(|r| r.kind == "bipagents") || given_path(&dir, agent).exists()
+}
+
+/// Whether the guichet may hold an address of this agent: a place of the offer only, and never for a mailbox of the
+/// person's own (without a record, an old restore, it may).
+pub fn may_be_at_guichet(config: &Config, agent: &str) -> bool {
+    let dir = folder(config);
+    let own = load(&dir, agent).is_some_and(|r| r.kind != "bipagents");
+    place_token(&crate::place_backup::home()).is_some() && (!own || given_path(&dir, agent).exists())
+}
+
+/// Its link to a mailbox of the person's own (its password with it): the mailbox itself is theirs.
+pub fn drop_own(config: &Config, agent: &str) -> std::io::Result<()> {
+    let dir = folder(config);
+    match load(&dir, agent) {
+        Some(record) if record.kind != "bipagents" => crate::erase::remove(&record_path(&dir, agent)),
+        _ => Ok(()),
+    }
+}
+
+/// Its Kerfy Studio address deleted at the guichet with all its mail, then what is kept of it here. An error: later.
+pub async fn delete_with_agent(config: &Config, agent: &str) -> Result<(), HttpError> {
+    let dir = folder(config);
+    let known = load(&dir, agent).is_some() || given_path(&dir, agent).exists();
+    match delete_at_guichet(&default_deps(), &dir, agent).await {
+        Err(e) if known || e.status.as_u16() != 503 => return Err(e),
+        _ => {} // (503 and none known here: the guichet gives no address)
+    }
+    let _lock = LOCK.lock().await;
+    forget(&dir, agent);
+    Ok(())
+}
+
 // -- the view and the routes ---------------------------------------------------------------------------------------
 
 /// What a route needs besides the state (tests give their own).
@@ -808,6 +846,7 @@ async fn change(
     let (record, allowed_changed) = {
         let _lock = LOCK.lock().await;
         let mut record = load(&dir, &agent.name).ok_or_else(|| HttpError::new(404, "no address"))?;
+        let before = record.clone();
         let mut changed = false;
         if let Some(given) = &body.allowed {
             let allowed =
@@ -821,10 +860,14 @@ async fn change(
             record.recipients.retain(|r| kept.contains(r));
         }
         save(&dir, &record)?;
-        (record, changed)
+        (record, changed.then_some(before))
     };
-    if allowed_changed {
-        apply(&config, &agent, Some(&record), &deps).await?;
+    if let Some(before) = allowed_changed {
+        if let Err(e) = apply(&config, &agent, Some(&record), &deps).await {
+            let _lock = LOCK.lock().await;
+            save(&dir, &before)?;
+            return Err(e);
+        }
     }
     Ok(web::ok(view(&dir, &agent.name, place_token(&deps.home).is_some())))
 }
@@ -850,11 +893,12 @@ async fn turn_off(
     if record.kind == "bipagents" {
         delete_at_guichet(&deps, &dir, &agent.name).await?;
     }
+    // its settings first: refused, the address is still shown as on, and can be turned off again
+    apply(&config, &agent, None, &deps).await?;
     {
         let _lock = LOCK.lock().await;
         forget(&dir, &agent.name);
     }
-    apply(&config, &agent, None, &deps).await?;
     tracing::info!(agent = %agent.name, "agent e-mail turned off");
     Ok(web::ok(json!({"ok": true})))
 }
@@ -912,12 +956,16 @@ async fn decide_held(
 
 /// Mounted under /v1 with the bridge key.
 pub fn router() -> Router<AppState> {
-    router_with(Deps {
+    router_with(default_deps())
+}
+
+fn default_deps() -> Deps {
+    Deps {
         run: crate::agents_admin::default_run(),
         home: crate::place_backup::home(),
         http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build().unwrap_or_default(),
         guard_port: crate::agent_email_smtp::guard_port(),
-    })
+    }
 }
 
 pub fn router_with(deps: Deps) -> Router<AppState> {

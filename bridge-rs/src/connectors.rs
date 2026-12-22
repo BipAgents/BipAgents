@@ -496,6 +496,7 @@ fn remove_entries(config: &Config, agent: &AgentConfig, keep: &[String]) -> bool
         if let pyyaml::Yaml::Map(pairs) = &*servers {
             names = pairs
                 .iter()
+                .filter(|(_, server)| !crate::profile_files::local_command(config, server))
                 .filter_map(|(k, _)| k.as_str().map(str::to_string))
                 .filter(|k| k.starts_with(ENTRY_PREFIX) && !keep.contains(k))
                 .collect();
@@ -1071,7 +1072,8 @@ pub fn tools() -> Vec<Value> {
             "description": format!("Ask the person for a password, an access token or a one-time code a connector \
         needs. ONE card in the app asks for the identifier (for a password) and the secret together; it goes to the \
         vault, never to you nor the conversation. You get back only « saved as <name> ». A code (MFA) is used once by \
-        the connector's next run and never kept. {SECRET_RULE}"),
+        the connector's next run and never kept; a sign-in code for your browser is not asked here: the person takes it \
+        over (« Prendre la main ») and types it on the page. {SECRET_RULE}"),
             "inputSchema": {"type": "object", "properties": {
                 "name": {"type": "string", "description": "its name: lower-case letters, digits, _ (e.g. garmin); the connector reads GARMIN_USERNAME / GARMIN_PASSWORD"},
                 "site": {"type": "string", "description": "the service's site, e.g. connect.garmin.com"},
@@ -1528,6 +1530,12 @@ async fn ask_secret_tool(state: &AppState, agent: &AgentConfig, arguments: &Dict
     let kind = arg(arguments, "kind").to_lowercase();
     if !secrets::KINDS.contains(&kind.as_str()) {
         return Ok(refusal("kind: password, token or code."));
+    }
+    if kind == "code" && arg(arguments, "use") == "browser" {
+        return Ok(refusal(
+            "A code kept here never reaches your browser. Tell your person, in one sentence, to open your browser in the \
+             BipAgents app, take it over (« Prendre la main ») and type the code on the page; go on once they hand it back.",
+        ));
     }
     let site = arg(arguments, "site");
     let origin = if site.is_empty() {

@@ -13,7 +13,7 @@ A small HTTP server around [Kyutai Pocket TTS](https://github.com/kyutai-labs/po
 | x86 VPS, 2 to 4 dedicated vCPUs (estimated) | a few hundred ms | > real time | less with `--quantize` |
 
 One generation at a time (Pocket is not designed for parallel use and keeps the CPU busy): the bridge queues
-its requests anyway. Plan for 2 free cores for it alongside Hermes.
+its requests anyway. Plan for 2 free cores for it alongside the Rust engine.
 
 ## Installation
 
@@ -37,7 +37,7 @@ cost about one when only one is spoken.
 
 Options: `--languages fr,en` (the languages served), `--port 8098`, `--host 127.0.0.1` (keep it
 local: only the bridge calls it), `--quantize` (int8 weights: less memory, ≈ 25% faster on x86),
-`--threads 2` (cores used: leaves room for Hermes; same speed measured on Apple M4).
+`--threads 2` (cores used: leaves room for the Rust engine; same speed measured on Apple M4).
 
 Measure: `python3 bench.py` (first audio and speed, no dependencies). On an x86 Linux VPS, install **CPU**
 PyTorch before the rest (`pip install torch --index-url https://download.pytorch.org/whl/cpu`), otherwise pip pulls

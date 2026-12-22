@@ -465,6 +465,7 @@ fn the_tools_version_is_the_pythons() {
     // search too, called before the promise and announced only on its « Noted » (1.3, 2026-12-14), then start_task
     // keeping short browser interactions in the current turn (1.3, 2026-12-15), then start_task's `purchase` that
     // prepares one app-approved checkout (the payment card never received, 1.3.1, 2026-12-18).
+    // Named lists read clock and event routines in full (1.3.1, 2026-12-21).
     // daily_ideas_settings (1.3.1, 2026-12-18) belongs to eligible agents only.
     // It changes their own tool lists and leaves this shared version unchanged.
     assert!(!agent_tools::tools().iter().any(|t| t["name"] == bipbridge::plans::offers::daily::TOOL));

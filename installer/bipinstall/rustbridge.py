@@ -90,6 +90,20 @@ def missed(home: Path, repo: Path = REPO) -> bool:
     return bool(release) and not binary(home, release).exists()
 
 
+def running(home: Path, proc: Path = Path("/proc")) -> Optional[str]:
+    """The release key of this account's bridge that runs, its program itself; None when it isn't known (none runs,
+    macOS). The files and the service may name another: an update stopped before the restart."""
+    folder = f"{home / BINARIES}/"
+    for link in proc.glob("[0-9]*/exe"):
+        try:
+            program = os.readlink(link)
+            if program.startswith(folder) and b"serve" in (link.parent / "cmdline").read_bytes().split(b"\0")[1:2]:
+                return program[len(folder):].split("/")[0]
+        except OSError:   # another account's, or gone
+            continue
+    return None
+
+
 def _download(url: str) -> bytes:
     with urllib.request.urlopen(url, timeout=120) as resp:   # GitHub answers with a redirect to its file store
         return resp.read()

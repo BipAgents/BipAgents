@@ -406,11 +406,49 @@ impl std::ops::Deref for DbConnection<'_> {
 pub(crate) const ROUTINE_REPLY: &str = "bip_routine_reply_v1";
 pub(super) const ROUTINE_INPUT: &str = "bip_routine_input_v1";
 
+/// Whether the session `child` goes on with `parent`, which Hermes compressed (threads/source.rs `continues`, in SQL): not
+/// a branch, a sub-agent's run nor a reset.
+fn continues(child: &str, parent: &str) -> String {
+    let config = format!("COALESCE({child}.model_config, '')");
+    format!(
+        "{child}.parent_session_id = {parent}.id AND {parent}.end_reason = 'compression'
+         AND {child}.source <> 'tool' AND instr({config}, '\"_branched_from\"') = 0
+         AND instr({config}, '\"_delegate_from\"') = 0 AND instr({config}, '\"_reset_from\"') = 0"
+    )
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) enum RoutineResult {
     Reply(String),
     Silent,
     Files,
+}
+
+/// At the bridge's start: the stores already there get the schema's later additions now, not at each agent's next turn
+/// (its conversation is read before that). Never creates a store; a personal Hermes is left alone.
+pub(crate) fn update_stores(config: &crate::config::Config) {
+    for agent in config.agents.values().filter(|a| crate::agent_runtime::is_enabled(Some(config), &a.name)) {
+        let (dir, _) = crate::agent_runtime::profile::resolve_profile_dir(config, agent);
+        if config.hermes.coexist_hermes || crate::profile_files::hands_off(&dir) || !dir.join("state.db").is_file() {
+            continue;
+        }
+        if let Err(error) = StateDb::open_for_agent(&dir, config, agent) {
+            tracing::warn!(agent = %agent.name, %error, "conversation store not updated at start");
+        }
+    }
+}
+
+/// A turn the program's stop cut, as its conversation kept it (`StateDb::cut_turn`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct CutTurn {
+    /// Its message is in the conversation: never sent there again.
+    pub(crate) taken: bool,
+    /// It had asked for a tool (kept before the tool starts): what it did is unknown, never done again by itself.
+    pub(crate) acted: bool,
+    /// It ended there, with its answer or with a failed turn's line.
+    pub(crate) answered: bool,
+    /// The last words given to it.
+    pub(crate) words: Option<String>,
 }
 
 impl StateDb {
@@ -510,11 +548,30 @@ impl StateDb {
         Self::ensure_legacy_columns(conn)?;
         if let Some(tx) = tx {
             tx.commit()?;
+            // only a faster read: never a reason not to open
+            if let Err(error) = Self::add_time_index(conn) {
+                tracing::warn!(%error, "conversation index not made");
+            }
         }
         if durable {
             crate::threads::lab_clock::profile(conn)?;
         }
         Ok(())
+    }
+
+    /// Hermes' own index, same name, absent from the stores 1.3 made. Without it the timeline's check for a later copy
+    /// of a tool result (threads/source.rs) reads the whole session for each result: 30 s for a 30 MB conversation.
+    /// Not made on a nearly full disk: it would take the room the next messages need.
+    fn add_time_index(conn: &Connection) -> rusqlite::Result<()> {
+        let there = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_messages_session')";
+        let room = conn.path().and_then(|p| crate::heavy_work::free_bytes(Path::new(p).parent()?))
+            .is_none_or(|free| free >= 64 << 20);
+        if conn.query_row(there, [], |r| r.get(0))?
+            || (!room && conn.query_row("SELECT EXISTS(SELECT 1 FROM messages)", [], |r| r.get(0))?)
+        {
+            return Ok(());
+        }
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, timestamp)")
     }
 
     /// Inspects an existing `state.db` in strict SQLite read-only mode BEFORE any DDL/write runs.
@@ -681,6 +738,11 @@ impl StateDb {
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         let _ = conn.pragma_update(None, "synchronous", "NORMAL");
         Ok(conn)
+    }
+
+    /// A write by another part of the bridge (old_results.rs), on a connection opened as this store's own.
+    pub(crate) fn write<T>(&self, write: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+        write(&self.profile_conn()?)
     }
 
     fn read_conn(&self) -> rusqlite::Result<DbConnection<'_>> {
@@ -945,7 +1007,7 @@ impl StateDb {
             "SELECT id, title, source, parent_session_id, started_at, ended_at, hidden, archived,
                     message_count, tool_call_count, input_tokens, output_tokens, cache_read_tokens,
                     cache_write_tokens, reasoning_tokens, model, end_reason, last_activity_at,
-                    COALESCE(api_call_count, 0)
+                    COALESCE(api_call_count, 0), COALESCE(pinned, 0)
              FROM sessions WHERE id = ?1",
             params![session_id],
             Self::row_to_session_map,
@@ -966,10 +1028,18 @@ impl StateDb {
             "SELECT id, title, source, parent_session_id, started_at, ended_at, hidden, archived,
                     message_count, tool_call_count, input_tokens, output_tokens, cache_read_tokens,
                     cache_write_tokens, reasoning_tokens, model, end_reason, last_activity_at,
-                    COALESCE(api_call_count, 0)
+                    COALESCE(api_call_count, 0), COALESCE(pinned, 0)
              FROM sessions WHERE archived = 0",
         );
-        if !include_children {
+        if !include_children && title.is_none() {
+            // as Hermes' list: a conversation its older compression continued in a child session is that child
+            sql.push_str(&format!(
+                " AND (parent_session_id IS NULL OR EXISTS (SELECT 1 FROM sessions p WHERE {}))
+                  AND NOT EXISTS (SELECT 1 FROM sessions c WHERE {})",
+                continues("sessions", "p"),
+                continues("c", "sessions"),
+            ));
+        } else if !include_children {
             sql.push_str(" AND parent_session_id IS NULL");
         }
         if !include_hidden {
@@ -1017,13 +1087,18 @@ impl StateDb {
         if let Some(v) = row.get::<_, Option<String>>(15)? {
             m.insert("model".into(), json!(v));
         }
-        if let Some(v) = row.get::<_, Option<String>>(16)? {
-            m.insert("end_reason".into(), json!(v));
-        }
-        if let Some(v) = row.get::<_, Option<f64>>(17)? {
+        // null when it has none: a reader tells « not ended » from « a store that does not say » (threads/source.rs)
+        m.insert("end_reason".into(), json!(row.get::<_, Option<String>>(16)?));
+        // Hermes' name for it, which every reader of a session asks (21/12: without it the Carnet's nightly pass took
+        // each conversation for an old one and read none)
+        let started: f64 = row.get(4)?;
+        let last = row.get::<_, Option<f64>>(17)?;
+        m.insert("last_active".into(), json!(last.unwrap_or(started)));
+        if let Some(v) = last {
             m.insert("last_activity_at".into(), json!(v));
         }
         m.insert("api_call_count".into(), json!(row.get::<_, i64>(18).unwrap_or(0)));
+        m.insert("pinned".into(), json!(row.get::<_, i64>(19)? != 0));
         Ok(m)
     }
 
@@ -1303,6 +1378,24 @@ impl StateDb {
         Self::read_reply_on(&conn, session, uid)
     }
 
+    /// What the turn started in `session` at `at` had left there when the program stopped.
+    pub(super) fn cut_turn(profile: &Path, session: &str, at: f64) -> rusqlite::Result<CutTurn> {
+        let conn = Connection::open_with_flags(profile.join("state.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.query_row(
+            "SELECT COALESCE(MAX(role='user'),0),
+                    COALESCE(MAX(role='tool' OR tool_calls IS NOT NULL),0),
+                    COALESCE(MAX(role='assistant' AND tool_calls IS NULL AND COALESCE(content,'')<>''
+                        AND COALESCE(display_kind,'')<>'hidden'
+                        AND COALESCE(finish_reason,'') NOT IN ('cancelled','interrupted_by_steer')),0),
+                    (SELECT content FROM messages WHERE session_id=?1 AND role='user'
+                        AND COALESCE(_compressed_summary,0)=0 ORDER BY id DESC LIMIT 1)
+             FROM messages WHERE session_id=?1 AND timestamp>=?2",
+            params![session, at],
+            |r| Ok(CutTurn { taken: r.get(0)?, acted: r.get(1)?, answered: r.get(2)?, words: r.get(3)? }),
+        )
+    }
+
     pub(crate) fn read_reply_on(conn: &Connection, session: &str, uid: &str) -> rusqlite::Result<Option<String>> {
         conn.query_row(
             "SELECT content FROM messages WHERE session_id=?1 AND message_uid=?2 AND role='assistant'
@@ -1381,7 +1474,8 @@ impl StateDb {
         let now = now_unix();
         let tc_json = tool_calls.map(Value::to_string);
         let next_order: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(display_order), 0) + 1 FROM messages WHERE session_id = ?1",
+            // (a row an older Hermes left without an order is read at its id: what is said now comes after it)
+            "SELECT COALESCE(MAX(COALESCE(display_order, id)), 0) + 1 FROM messages WHERE session_id = ?1",
             params![session_id],
             |r| r.get(0),
         )?;
@@ -1603,20 +1697,47 @@ impl StateDb {
         limit: usize,
         include_compacted: bool,
     ) -> rusqlite::Result<Vec<Map<String, Value>>> {
-        let conn = self.read_conn()?;
         let filter = if include_compacted { "" } else { "AND compacted = 0" };
+        let tail = format!("{filter} ORDER BY COALESCE(display_order, id) ASC, id ASC LIMIT ?2 OFFSET ?3");
+        self.message_rows(&tail, params![session_id, limit.min(500) as i64, offset as i64])
+    }
+
+    /// The conversation's last `limit` rows, oldest first, those a summary replaced left out: what Hermes' API gives
+    /// when no page is asked.
+    pub fn session_messages_latest(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<Map<String, Value>>> {
+        let tail = "AND compacted = 0 ORDER BY COALESCE(display_order, id) DESC, id DESC LIMIT ?2";
+        let mut rows = self.message_rows(tail, params![session_id, limit as i64])?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    /// What was said after `since` (Unix seconds), oldest first: the person's rows and the agent's, those a summary
+    /// replaced since too, never the summary itself nor a tool's result.
+    pub fn session_messages_since(
+        &self,
+        session_id: &str,
+        since: f64,
+    ) -> rusqlite::Result<Vec<Map<String, Value>>> {
+        let tail = "AND timestamp > ?2 AND role IN ('user', 'assistant') AND (active = 1 OR compacted = 1)
+                    AND COALESCE(_compressed_summary, 0) = 0 ORDER BY COALESCE(display_order, id) ASC, id ASC";
+        self.message_rows(tail, params![session_id, since])
+    }
+
+    /// Rows of the session `?1`, as Hermes' API gives them; `tail`: the rest of the query. `api_content` is never given:
+    /// it holds the photos whole.
+    fn message_rows(&self, tail: &str, params: impl rusqlite::Params) -> rusqlite::Result<Vec<Map<String, Value>>> {
+        let conn = self.read_conn()?;
         let sql = format!(
-            "SELECT id, session_id, role, content, api_content, tool_call_id, tool_calls, tool_name,
+            "SELECT id, session_id, role, content, NULL AS api_content, tool_call_id, tool_calls, tool_name,
                     timestamp, finish_reason, reasoning, active, compacted, display_kind, message_uid, _compressed_summary
-             FROM messages
-             WHERE session_id = ?1 {filter}
-             ORDER BY COALESCE(display_order, id) ASC, id ASC
-             LIMIT ?2 OFFSET ?3"
+             FROM messages WHERE session_id = ?1 {tail}"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let msgs = stmt
-            .query_map(params![session_id, limit.min(500) as i64, offset as i64], Self::row_to_message)?
-            .collect::<Result<Vec<_>, _>>()?;
+        let msgs = stmt.query_map(params, Self::row_to_message)?.collect::<Result<Vec<_>, _>>()?;
         Ok(msgs
             .into_iter()
             .map(|m| {
@@ -1624,7 +1745,8 @@ impl StateDb {
                 obj.insert("id".into(), json!(m.id));
                 obj.insert("session_id".into(), json!(m.session_id));
                 obj.insert("role".into(), json!(m.role));
-                obj.insert("content".into(), json!(m.content.unwrap_or_default()));
+                // a row Hermes kept as JSON (a photo's parts) read as its API gives it, never as its raw text
+                obj.insert("content".into(), crate::threads::source::stored_content(m.content.unwrap_or_default()));
                 obj.insert("timestamp".into(), json!(m.timestamp));
                 if let Some(id) = m.tool_call_id {
                     obj.insert("tool_call_id".into(), json!(id));
@@ -1677,46 +1799,25 @@ impl StateDb {
         })
     }
 
-    /// Searches past messages across sessions (built-in `session_search` tool).
-    pub fn search_messages(&self, query: &str, exclude_session: Option<&str>, limit: usize) -> rusqlite::Result<Vec<Value>> {
+    /// The agent's own search (built-in `session_search` tool): the apps' (message_search.rs), newest first, without
+    /// what the model still has in front of it in `reading`. The hits, and whether the time cap cut it short.
+    pub fn search_messages(
+        &self, query: &str, reading: Option<&str>, limit: usize,
+    ) -> anyhow::Result<(Vec<crate::message_search::Hit>, bool)> {
+        use crate::message_search::{search_conn, words, Scope, TIME_CAP};
         // Cross-session search still sees the same pinned profile. It cannot
         // write through this handle or search another notes run.
         let conn = if self.live_notes.is_some() {
             let file = self.file.as_ref().ok_or(rusqlite::Error::InvalidQuery)?;
-            let profile = file.reader().map_err(Self::profile_error)?;
+            let profile = file.reader()?;
             if Self::schema_version(&profile, true)? > MAX_KNOWN_HERMES_SCHEMA_VERSION {
-                return Err(rusqlite::Error::InvalidQuery);
+                return Err(rusqlite::Error::InvalidQuery.into());
             }
             DbConnection::Profile(profile)
         } else {
             self.read_conn()?
         };
-        let pattern = format!("%{}%", query.trim());
-        let mut stmt = conn.prepare(
-            "SELECT m.session_id, COALESCE(s.title, ''), m.role, m.content, m.timestamp
-             FROM messages m
-             LEFT JOIN sessions s ON s.id = m.session_id
-             WHERE m.role IN ('user', 'assistant')
-               AND m.content LIKE ?1
-               AND (?2 IS NULL OR m.session_id != ?2)
-               AND COALESCE(s.archived, 0) = 0
-             ORDER BY m.timestamp DESC
-             LIMIT ?3",
-        )?;
-        let rows = stmt
-            .query_map(params![pattern, exclude_session, limit.clamp(1, 50) as i64], |r| {
-                let content = strip_bip_now_prefix(&r.get::<_, Option<String>>(3)?.unwrap_or_default());
-                let preview: String = content.chars().take(360).collect();
-                Ok(json!({
-                    "session_id": r.get::<_, String>(0)?,
-                    "title": r.get::<_, String>(1)?,
-                    "role": r.get::<_, String>(2)?,
-                    "excerpt": preview,
-                    "timestamp": r.get::<_, f64>(4)?,
-                }))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        search_conn("", &conn, &words(query), limit, std::time::Instant::now() + TIME_CAP, Scope::Agent(reading))
     }
 
     /// Returns whether a session still needs an automatic LLM-generated title (Claude Re-measurement #8 + C10).
@@ -1772,6 +1873,53 @@ mod durability_tests {
         live.busy_handler(Some(move |retry| retry == 0 && writer.execute_batch("COMMIT").is_ok()))?;
         // Use the shared handle path to keep this connection's busy handler.
         db.live_notes = Some(Arc::new(Mutex::new(live)));
+        Ok(())
+    }
+
+    /// A store 1.3 made has no index on the rows' times: opening it adds it, and a second opening changes nothing.
+    #[test]
+    fn a_store_without_hermes_time_index_gets_it() -> rusqlite::Result<()> {
+        let home = tempfile::tempdir().unwrap();
+        let schema = |db: &StateDb| -> rusqlite::Result<(bool, i64)> {
+            let conn = db.conn()?;
+            let there = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_messages_session')", [], |r| r.get(0),
+            )?;
+            Ok((there, conn.query_row("PRAGMA schema_version", [], |r| r.get(0))?))
+        };
+        let db = StateDb::open(home.path())?;
+        db.conn()?.execute_batch("DROP INDEX idx_messages_session")?;
+        assert!(!schema(&db)?.0);
+        let opened = schema(&StateDb::open(home.path())?)?;
+        assert!(opened.0);
+        assert_eq!(schema(&StateDb::open(home.path())?)?, opened);
+        Ok(())
+    }
+
+    /// No room for that index: the store opens without it, takes messages, and gets it once there is room.
+    #[test]
+    fn a_full_disk_only_costs_the_time_index() -> rusqlite::Result<()> {
+        let home = tempfile::tempdir().unwrap();
+        let db = StateDb::open(home.path())?;
+        db.ensure_session("live", "vie", None)?;
+        let conn = db.conn()?;
+        conn.execute_batch(
+            "DROP INDEX idx_messages_session;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+             INSERT INTO messages(session_id, role, content, timestamp) SELECT 'live', 'user', 'hello', i FROM n;
+             VACUUM;",
+        )?;
+        let pages: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        let there = |conn: &Connection| -> rusqlite::Result<bool> {
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='idx_messages_session')", [], |r| r.get(0))
+        };
+        conn.query_row(&format!("PRAGMA max_page_count={}", pages + 8), [], |r| r.get::<_, i64>(0))?;
+        assert!(StateDb::add_time_index(&conn).is_err());
+        StateDb::initialize_schema(&conn, false)?;
+        assert!(!there(&conn)?);
+        conn.execute("INSERT INTO messages(session_id, role, content, timestamp) VALUES('live', 'user', 'still here', 5001)", [])?;
+        let again = StateDb::open(home.path())?;
+        assert!(there(&*again.conn()?)?);
         Ok(())
     }
 
@@ -1889,8 +2037,8 @@ mod durability_tests {
         assert_eq!(first.get_session("same")?.unwrap()["api_call_count"], 1);
         assert!(second.load_active_messages("same")?.is_empty());
         assert!(db.load_active_messages("same")?.is_empty());
-        assert_eq!(first.search_messages("context", Some("same"), 5)?.len(), 1);
-        assert!(db.search_messages("private", None, 5)?.is_empty());
+        assert_eq!(first.search_messages("context", Some("same"), 5).unwrap().0.len(), 1);
+        assert!(db.search_messages("private", None, 5).unwrap().0.is_empty());
         drop(first);
         tracker.cancel_reply("same", "msg_b")?;
         drop(tracker);
@@ -1930,8 +2078,10 @@ mod durability_tests {
 }
 
 #[test]
-#[ignore = "requires BIPAGENTS_LAB_REFONTE=1"]
 fn durability_checkpoint_waits_for_reader_and_rejects_unknown_schema() {
+    if crate::test_process::lab() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     assert!(StateDb::sync_recovered(root).is_err());
@@ -1948,4 +2098,154 @@ fn durability_checkpoint_waits_for_reader_and_rejects_unknown_schema() {
     assert_eq!(StateDb::read_reply(root, "s", &uid).unwrap().as_deref(), Some("Train"));
     reader.execute_batch("PRAGMA user_version=99999").unwrap();
     assert!(StateDb::sync_recovered(root).is_err());
+}
+
+/// What the bridge's readers get from the Rust engine for a session and a message, against what Hermes' API gives
+/// (pinned v0.23.6, `_session_response` and `_message_response` of gateway/platforms/api_server.py). A name Hermes
+/// gives is either given here or listed with why it is not: `last_active` was neither, and the Carnet's nightly pass
+/// read no conversation from 1.3 on (review of 21/12, zone 9).
+#[cfg(test)]
+mod hermes_fields_tests {
+    use super::*;
+
+    const SESSION: [&str; 28] = [
+        "id", "source", "user_id", "model", "title", "started_at", "ended_at", "end_reason", "message_count",
+        "tool_call_count", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
+        "reasoning_tokens", "estimated_cost_usd", "actual_cost_usd", "api_call_count", "parent_session_id",
+        "last_active", "preview", "_lineage_root_id", "pinned", "archived", "hidden", "has_system_prompt",
+        "has_model_config", "is_internal_child",
+    ];
+    const MESSAGE: [&str; 13] = [
+        "id", "session_id", "role", "content", "tool_call_id", "tool_calls", "tool_name", "timestamp", "token_count",
+        "finish_reason", "reasoning", "reasoning_content", "display_kind",
+    ];
+
+    /// No reader in the bridge asks them, but `is_internal_child` (live_brief.rs `is_conversation`): a sub-agent's run
+    /// is never listed here (`continues`).
+    const NOT_GIVEN_SESSION: [&str; 8] = [
+        "user_id", "estimated_cost_usd", "actual_cost_usd", "preview", "_lineage_root_id", "has_system_prompt",
+        "has_model_config", "is_internal_child",
+    ];
+    /// Asked by no reader either.
+    const NOT_GIVEN_MESSAGE: [&str; 2] = ["token_count", "reasoning_content"];
+
+    fn row(db: &StateDb, session: &str, role: &str, content: &str, at: f64) -> i64 {
+        let conn = db.conn().unwrap();
+        conn.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp, message_uid) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![session, role, content, at, format!("u{at}")],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    fn texts(rows: &[Map<String, Value>]) -> Vec<String> {
+        rows.iter().map(|m| m["content"].as_str().map_or_else(|| m["content"].to_string(), str::to_string)).collect()
+    }
+
+    fn missing(given: &Map<String, Value>, wanted: &[&'static str]) -> Vec<&'static str> {
+        wanted.iter().filter(|k| !given.contains_key(**k)).copied().collect()
+    }
+
+    #[test]
+    fn a_session_and_a_message_have_the_fields_hermes_gives() {
+        let home = tempfile::tempdir().unwrap();
+        let db = StateDb::open(home.path()).unwrap();
+        // every value there: one that is null is left out
+        db.ensure_session("before", "vie", None).unwrap();
+        db.ensure_session("s", "vie", Some("model")).unwrap();
+        db.conn()
+            .unwrap()
+            .execute_batch(
+                "UPDATE sessions SET end_reason='compression' WHERE id='before';
+                 UPDATE sessions SET title='T', parent_session_id='before', ended_at=9.5, last_activity_at=9.0, pinned=1
+                 WHERE id='s'",
+            )
+            .unwrap();
+        let n = row(&db, "s", "user", "Bonjour", 5.0);
+        db.conn()
+            .unwrap()
+            .execute(
+                "UPDATE messages SET tool_call_id='c', tool_calls='[]', tool_name='t', finish_reason='stop',
+                 reasoning='r', display_kind='k' WHERE id=?1",
+                [n],
+            )
+            .unwrap();
+        let listed = db.list_sessions(10, 0, None, false, false).unwrap().remove(0);
+        assert_eq!((&listed["last_active"], &listed["pinned"]), (&json!(9.0), &json!(true)));
+        assert_eq!(missing(&listed, &SESSION), NOT_GIVEN_SESSION);
+        let message = db.session_messages_latest("s", 10).unwrap().remove(0);
+        assert_eq!(missing(&message, &MESSAGE), NOT_GIVEN_MESSAGE);
+    }
+
+    #[test]
+    fn a_session_that_never_moved_was_last_active_when_it_started() {
+        let home = tempfile::tempdir().unwrap();
+        let db = StateDb::open(home.path()).unwrap();
+        db.ensure_session("s", "vie", None).unwrap();
+        db.conn().unwrap().execute("UPDATE sessions SET started_at=4.0, last_activity_at=NULL WHERE id='s'", []).unwrap();
+        assert_eq!(db.list_sessions(10, 0, None, false, false).unwrap()[0]["last_active"], 4.0);
+    }
+
+    #[test]
+    fn past_the_limit_the_last_rows_are_given_oldest_first() {
+        let home = tempfile::tempdir().unwrap();
+        let db = StateDb::open(home.path()).unwrap();
+        db.ensure_session("s", "vie", None).unwrap();
+        for n in 1..=7 {
+            row(&db, "s", "user", &format!("m{n}"), n as f64);
+        }
+        assert_eq!(texts(&db.session_messages_latest("s", 3).unwrap()), ["m5", "m6", "m7"]);
+    }
+
+    /// The Carnet's pass: what a summary replaced is still what was said; the summary is not.
+    #[test]
+    fn what_was_said_since_holds_the_rows_a_summary_replaced() {
+        let home = tempfile::tempdir().unwrap();
+        let db = StateDb::open(home.path()).unwrap();
+        db.ensure_session("s", "vie", None).unwrap();
+        for n in 1..=4 {
+            row(&db, "s", if n == 3 { "tool" } else { "user" }, &format!("m{n}"), n as f64);
+        }
+        let keep = row(&db, "s", "assistant", "m5", 5.0);
+        db.compact_old_messages("s", keep, "Summary").unwrap();
+        assert_eq!(texts(&db.session_messages_since("s", 1.0).unwrap()), ["m2", "m4", "m5"]);
+        assert_eq!(texts(&db.session_messages_latest("s", 10).unwrap()), ["Summary", "m5"]);
+    }
+
+    /// A photo's message of before (Hermes keeps its parts as JSON behind a mark): its parts, not the raw text.
+    #[test]
+    fn a_row_hermes_kept_as_json_is_decoded() {
+        let home = tempfile::tempdir().unwrap();
+        let db = StateDb::open(home.path()).unwrap();
+        db.ensure_session("s", "vie", None).unwrap();
+        row(&db, "s", "user", "\u{0}json:[{\"type\": \"text\", \"text\": \"La facture\"}]", 1.0);
+        assert_eq!(db.session_messages_latest("s", 10).unwrap()[0]["content"][0]["text"], "La facture");
+    }
+
+    /// A conversation Hermes' older compression continued in a child session is listed as that child, once; a branch or
+    /// a sub-agent's run is not listed.
+    #[test]
+    fn a_continued_conversation_is_its_last_session() {
+        let home = tempfile::tempdir().unwrap();
+        let db = StateDb::open(home.path()).unwrap();
+        for id in ["root", "next", "agent"] {
+            db.ensure_session(id, "vie", None).unwrap();
+        }
+        db.conn()
+            .unwrap()
+            .execute_batch(
+                "UPDATE sessions SET end_reason='compression' WHERE id='root';
+                 UPDATE sessions SET parent_session_id='root' WHERE id='next';
+                 UPDATE sessions SET parent_session_id='root', model_config='{\"_delegate_from\": \"root\"}' WHERE id='agent'",
+            )
+            .unwrap();
+        let ids: Vec<String> = db
+            .list_sessions(10, 0, None, false, false)
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(ids, ["next"]);
+    }
 }

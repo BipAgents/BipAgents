@@ -77,6 +77,10 @@
   };
   // Fallback cleanup if the CDP connection goes away during the gesture.
   const timer = setTimeout(dispose, 3000);
+  // An edit or an ambiguous confirmation can become unsafe during
+  // pointerup or mouseup. Decide in trusted click capture, after both.
+  const parentGuard = !main && (initial.frameEdit || finalPayment(el, true) || finalPayment(sendControl(el), true));
+  const activation = frameActivation(receipt);
   const guard = event => {
     if (!event.isTrusted || event.button !== 0) return;
     let allow = false;
@@ -87,6 +91,7 @@
       if (event.type === 'pointerup') up = true;
       if (event.type === 'click') {
         if (!up) return;
+        if (parentGuard && !activation.check()) return;
         // A successful click can navigate away before the CDP reply.
         globalThis.__bipClickReceipt(receipt);
         globalThis.__bipLastClick = receipt;
@@ -108,6 +113,7 @@
   // before our guard, never if the guard itself rejected the event.
   let seen = false;
   globalThis.__bipClick = {
+    approve:activation.approve,
     dispose, ready:() => down && !blocked && valid(),
     observe(event) {
       seen = event.isTrusted && event.button === 0 && down && up && !blocked &&
@@ -121,5 +127,5 @@
       return true;
     },
   };
-  return initial;
+  return parentGuard ? {...initial, parentGuard} : initial;
 })

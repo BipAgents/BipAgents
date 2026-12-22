@@ -140,8 +140,12 @@ tempfile = "3"
 # The tests make an RSA key at each run: its maths optimised even in debug builds.
 # Debug builds and tests keep line numbers only: full debug info made each of the 66 test binaries' compile and link
 # take ~4–5 GB at once, ten in parallel (the Mac ran out of memory on 2026-10-28), and the target grew to 51 GB.
+# The tests' too (profile.test inherits it). Each of the 139 test programs holds the whole bridge: without its debug
+# information 285 MB instead of 446 (22/12). A panic still says its file and line; for a backtrace's lines:
+# CARGO_PROFILE_DEV_STRIP=none.
 [profile.dev]
 debug = "line-tables-only"
+strip = "debuginfo"
 
 [profile.dev.package.num-bigint-dig]
 opt-level = 3
@@ -149,7 +153,17 @@ opt-level = 3
 [profile.dev.package.rsa]
 opt-level = 3
 
+# What people get: bridge-release.yml, the release battery, the public « Tests ».
 [profile.release]
 lto = true
 codegen-units = 1
 strip = true
+
+# The release's code (same optimisation level, same checks) without its whole-program link, for the black-box suite
+# (scripts/blackbox-parallel.sh): about a minute after a changed line instead of 15. Never published.
+[profile.trial]
+inherits = "release"
+lto = "off"
+codegen-units = 256
+incremental = true
+strip = "debuginfo"

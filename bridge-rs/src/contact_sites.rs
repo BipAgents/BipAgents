@@ -220,7 +220,7 @@ pub fn in_purchase(path: &Path, site: &str, now: f64) -> bool {
 }
 
 /// The rows of a note file (`[{t, …}]`) within `keep` seconds before `now`.
-fn read_rows(path: &Path, now: f64, keep: f64) -> Vec<Value> {
+pub(crate) fn read_rows(path: &Path, now: f64, keep: f64) -> Vec<Value> {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok())
@@ -268,11 +268,11 @@ pub fn refusal(site: &str, kinds: &[&str]) -> String {
 }
 
 /// The agent's own browser folder (its tasks' browsers read it there too, browser_mcp.rs `contact_file`).
-fn folder(config: &Config, agent: &str) -> PathBuf {
+pub(crate) fn folder(config: &Config, agent: &str) -> PathBuf {
     crate::browsers::folder(config, agent)
 }
 
-fn write_private(path: &Path, value: &Value) {
+pub(crate) fn write_private(path: &Path, value: &Value) {
     let Some(parent) = path.parent() else { return };
     if std::fs::create_dir_all(parent).is_err() {
         return;
@@ -287,6 +287,12 @@ fn write_private(path: &Path, value: &Value) {
 
 fn store_path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join(STORE)
+}
+
+/// The sites a deleted agent gave the person's details to go with it (erase.rs).
+pub(crate) fn erase(config: &Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::erase::book(&store_path(config), gone, &[], &[""])
 }
 
 /// The sites `agent`'s person gave their details to.

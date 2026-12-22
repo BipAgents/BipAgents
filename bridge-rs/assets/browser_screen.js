@@ -21,21 +21,21 @@
   const total = /\b(?:total|gesamt|totaal|totale)\b.{0,45}(?:[€$£]|\b(?:eur|usd|gbp|chf)\b)/.test(text);
   // Check visibility only for plausible matches. Include disabled actions
   // without cloning them (a detached clone loses CSS and labelled-by sources).
+  const scan = {};
   const payment = [...document.querySelectorAll(paymentSelector)]
-    .some(e => finalPayment(e, false, '', true) && visible(e));
+    .some(e => finalPayment(e, false, '', scan) && visible(e));
   const contactStep = contact && headings.some(h => details.test(h));
   // A total and contact details lock order edits, but do not imply that
   // submitting the address form confirms payment.
-  const method = /\b(?:(?:mode|moyen)s? de paiement|payment methods?|(?:saved|stored) cards?|cartes? (?:bancaires? )?enregistr[eé]es?|(?:visa|mastercard|amex|card|carte)\s+(?:(?:ending in|se terminant par)\s+|[*•·x]{2,}\s*)\d{4})\b/i;
   const isPaymentField = e => {
     if (!fieldCache || e.matches('iframe,frame')) return paymentField(e);
     if (!fieldCache.has(e)) fieldCache.set(e, paymentField(e));
     return fieldCache.get(e);
   };
-  const paymentStep = payment || method.test(body) ||
+  const paymentStep = payment || paymentMethod.test(body) ||
     [...document.querySelectorAll('input,select,textarea,iframe,frame')].some(e => isPaymentField(e) && visible(e)) ||
     [...document.querySelectorAll('[role=radio],input[type=radio],select')].some(e =>
-      (method.test(e.getAttribute('aria-label')) || /payment[-_ ]?method/i.test(e.name)) && visible(e));
+      (paymentMethod.test(e.getAttribute('aria-label')) || /payment[-_ ]?method/i.test(e.name)) && visible(e));
   const checkout = paymentStep ||
     (contact && (total || headings.some(h => /checkout|recapitulatif de la commande|order summary|votre panier|your cart/.test(h))) &&
       (headings.some(h => details.test(h)) || !!document.querySelector('[aria-current=step]') ||
@@ -75,7 +75,19 @@
     } catch {}
   }
   if (active && !targets.size && document.activeElement) targets.add(document.activeElement);
+  // Who travels and where they live, by the control's own name: what surrounds it (« Passager 1 · Adulte ») makes it
+  // no change of the order. Not when its choices name a fare or a price.
+  const personal = /^(?:(?:civilite|salutation|anrede|tratamiento|aanhef|gender|genre|sexe|geslacht|geschlecht|title|titre|pays|country|nationality|nationalite|nacionalidad|nationalitat|nationaliteit|pais|land)(?: (?:de |du |de la |of |of the )?(?:passager|passagere|voyageur|passenger|traveller|traveler|residence|naissance|birth))?(?: \d+)?|(?:pays|country) ?\/ ?region|mr|mme|mrs|ms|miss|mlle|mx|monsieur|madame|herr|frau|sra?|senora?|dhr|mevr)\.?$/;
+  const isPersonal = e => {
+    const label = e.labels?.[0] || e.closest('label');
+    const name = clean(e.getAttribute('aria-label') || (label === e ? e.innerText : label?.textContent.replace(e.textContent,'')))
+      .replace(/ ?(?:[*:]|\((?:obligatoire|required)\))$/,'');
+    // « M » alone is also a size.
+    return (personal.test(name) || (/^m\.?$/.test(name) && /civil|title|salut|gender|sexe|honorific/i.test(e.name))) &&
+      !/[€$£]|\b(?:eur|usd|gbp|chf|adulte?s?|enfants?|child(?:ren)?|seniors?|tarifs?|fares?|bag(?:age)?s?|sieges?|seats?)\b/.test(clean(e.textContent));
+  };
   const changesOrder = e => {
+    if (isPersonal(e)) return false;
     const words = clean([e.id,e.name,e.getAttribute('aria-label'),e.title,e.placeholder,e.innerText?.slice(0,160),
       e.labels?.[0]?.innerText,e.closest('label')?.innerText,e.getAttribute('data-testid')].join(' ')).replace(/[_-]/g,' ');
     if (/\bcookies?\b|carte bancaire|pay by card|payment method|mode de paiement/.test(words)) return false;

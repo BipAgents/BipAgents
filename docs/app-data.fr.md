@@ -3,7 +3,7 @@
 # Ce que les apps BipAgents envoient sur le réseau
 
 **En bref :** les conversations, fichiers, transcriptions de notes vocales, données de santé, rappels, contacts et la mémoire des
-agents ne vont qu’au serveur de la personne (son bridge et Hermes), et, pour un agent de la famille, au serveur du proche qui l’a créé. Les services de Kerfy Studio reçoivent des données
+agents ne vont qu’au serveur de la personne (son moteur BipAgents et son bridge), et, pour un agent de la famille, au serveur du proche qui l’a créé. Les services de Kerfy Studio reçoivent des données
 de compte, d’achat et d’acheminement des notifications, ainsi que des paquets scellés qu’ils ne peuvent pas ouvrir. Les
 apps n’intègrent aucun SDK de mesure d’audience ni de rapport de plantage pour nous ; sur Android, le SDK Google Maps
 (cartes) et le scanner de documents ML Kit envoient à Google leurs propres données techniques (§4). Apple et Google reçoivent ce qu’exigent leurs
@@ -21,6 +21,8 @@ chiffrement du compte ([`App/Features/Account/AccountCrypto.swift`](../App/Featu
 son test, [`AccountCryptoTest.kt`](../android/app/src/test/java/io/github/bipagents/account/AccountCryptoTest.kt)).
 C’est une lecture du code, pas une capture du trafic réseau. L’adresse e-mail d’agent (§1) a été ajoutée le 22/10/2026
 d’après le contrat d’interface du bridge, avant le code des apps qui s’en sert.
+
+Si tu gardes ton Hermes à côté de BipAgents, les deux moteurs peuvent lire et modifier la mémoire et les discussions des profils choisis. Chacun utilise ses propres outils.
 
 ## 0. Bibliothèques : aucun traceur de Kerfy Studio
 
@@ -48,7 +50,7 @@ d’après le contrat d’interface du bridge, avant le code des apps qui s’en
   sur Internet, utilisent des certificats auto-signés : un certificat n’est accepté que si son empreinte correspond à
   celle épinglée (`App/Model/LocalLink.swift`, `net/Http.kt`, `CloudPairing`).
 
-## 1. Le serveur de la personne : bridge et Hermes
+## 1. Le serveur de la personne : moteur BipAgents et bridge
 
 C’est soit la machine ou le VPS de la personne (joint par son tailnet, son réseau local ou sa « porte »), soit sa place
 de l’offre tout compris. Tout ce qui est personnel va ici, avec la clé de ce serveur (`App/Model/BridgeClient.swift`,
@@ -372,7 +374,7 @@ Il n’est utilisé que si la version de l’app définit un hôte de relais (`B
 ## 5. Les fournisseurs de modèles d’IA
 
 **Les apps n’appellent jamais un fournisseur de modèle** : aucune adresse d’OpenAI, Anthropic, EUrouter, OpenRouter ou
-autre n’apparaît dans le code des apps. Les messages arrivent au modèle par l’Hermes de la personne. Le fournisseur
+autre n’apparaît dans le code des apps. Les messages arrivent au modèle par le moteur de BipAgents. Le fournisseur
 voit ce que l’agent met dans sa requête : la conversation, les fichiers et les résultats de ses outils, y compris **les
 résumés de santé quand un agent qui a « Santé » utilise son outil `health`**. Sur l’offre, l’app ne permet d’activer
 « Santé » qu’avec un modèle que le guichet marque `eu_hosted` (`ToolStates.swift`, `AppsTools.kt`), et le bridge de la

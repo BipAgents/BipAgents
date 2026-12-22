@@ -50,7 +50,9 @@ def test_an_app_that_asks_reads_what_the_agent_does_and_never_its_arguments(brid
     assert first["text"] in ("On example-shop.fr: filling in a form", "Sur example-shop.fr : je remplis un formulaire")
     assert statuses[-1]["state"] == "model", "the model's turn again once the call ended"
     for status in statuses:
-        raw = json.dumps(status, ensure_ascii=False)
+        # without its clocks: on 21/12 the time itself (1797890449) held the card's « 7890 »
+        assert all(isinstance(status[clock], (int, float)) for clock in ("since", "started", "now")), status
+        raw = json.dumps({k: v for k, v in status.items() if k not in ("since", "started", "now")}, ensure_ascii=False)
         assert "4970" not in raw and "7890" not in raw and "checkout" not in raw, raw
 
 

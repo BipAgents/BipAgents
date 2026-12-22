@@ -195,6 +195,11 @@ pub fn reserve_of(home: &Path) -> u64 {
     }
 }
 
+/// The free space of the disk `path` is on.
+pub(crate) fn free_bytes(path: &Path) -> Option<u64> {
+    statvfs(path).map(|(_, free)| free)
+}
+
 fn statvfs(path: &Path) -> Option<(u64, u64)> {
     let c = std::ffi::CString::new(path.to_string_lossy().as_bytes()).ok()?;
     // SAFETY: statvfs fills the struct it is given; the path is a valid C string.
@@ -276,6 +281,12 @@ static LOCK: Mutex<()> = Mutex::new(());
 
 fn store_path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join("heavy_work.json")
+}
+
+/// A deleted agent holds no heavy work (erase.rs).
+pub(crate) fn erase(config: &Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::erase::book(&store_path(config), gone, &["lease"], &[])
 }
 
 fn load(config: &Config) -> Store {
@@ -575,6 +586,7 @@ pub async fn backstop(state: &crate::app::AppState) {
     // tasks waiting for free memory for their own browser (jobs.rs `MEMORY_REASON`), on any install
     crate::jobs::jobs_of(state).resume_after_memory().await;
     crate::jobs::jobs_of(state).resume_after_model().await;
+    crate::jobs::jobs_of(state).resume_after_restart().await;
     // a task waiting long for room (memory, space) is told to the person once, never left waiting in silence
     crate::jobs::jobs_of(state).tell_long_waits().await;
     if !crate::handover::on_offer() {

@@ -307,7 +307,14 @@ impl AppState {
             watcher.briefs = Some(self.briefs.clone());
             self.spawn(Arc::new(watcher).run());
         }
+        let settings = self.config.clone();
+        self.spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || crate::agent_runtime::state_db::update_stores(&settings.get())).await;
+        });
         self.spawn(purge_loop(self.clone()));
+        self.spawn(crate::freed_memory::run_forever());
+        self.spawn(crate::erase::run_forever(self.clone())); // a deletion a stop cut short; what the ones of before left
+        self.spawn(crate::old_results::run_forever(self.clone())); // what the tools answered, 30 days
         self.spawn(crate::home_link::poll(self.clone()));
         self.spawn(crate::task_cost::sync(self.config.clone()));
         self.spawn(crate::site_memory::catalog::sync(crate::site_memory::directory(&config)));
@@ -2224,6 +2231,9 @@ pub fn create_app(config: Config, options: AppOptions) -> anyhow::Result<App> {
     crate::jobs::forget_shown_tasks(&config); // 1.2: no proposal, no budget pause left (sub-tasks hidden)
     crate::approval_level::forget_task_lines(&config); // 1.2: nor the auto lines of tasks started at once
     if options.start_background {
+        if let Err(error) = state.outbox.resume() {
+            tracing::warn!(%error, "outbox replay skipped");
+        }
         // 09/12 (one conversation per agent): the tasks' conversations adopted visible before are hidden, once
         let threads = crate::threads::threads_of(&state);
         state.spawn(async move {

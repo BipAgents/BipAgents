@@ -4,15 +4,20 @@
 //!
 //!     POST /v1/update/drain  {seconds?, what?}  the updater (installer/bipinstall/drain.py), just before it restarts
 //!                            the bridge (`what: "bridge"`, the default) or the agents' Hermes (`"gateways"`): answers
-//!                            once no turn of the person's works (conversations, rooms, Live calls: the run hub; one
-//!                            waiting for the person's answer loses nothing; for the gateways, whose restart ends
-//!                            every run: every run, background tasks' too, and what each Hermes counts itself), or
-//!                            after `seconds` (`CEILING` by default, at most `MAX_SECONDS`):
-//!                            `{drained, turns, waited}`. Then « closing »: the agents' tool calls are answered
+//!                            once nothing goes on that the restart would cut, or after `seconds` (`CEILING` by
+//!                            default, at most `MAX_SECONDS`): `{drained, turns, waited}`. Then « closing »: the agents' tool calls are answered
 //!                            « Mise à jour en cours : réessaie dans une minute » (in the agent's language) until the
 //!                            bridge stops, `done`, or `CLOSING_SECONDS`.
 //!     POST /v1/update/drain  {done: true}  the update restarted something else than this bridge: back to normal
 //!     GET  /v1/update/drain  {state: idle|draining|closing, since, until, turns}
+//!
+//! What it would cut: our engine lives in this program, so all it runs ends with the bridge: conversations, rooms,
+//! Live calls, routines, background tasks, and a turn waiting for its person's answer too (its card would be a dead
+//! one). A background task may work for hours: it stops at its next step, an action under way ends first, and goes on
+//! after the restart (jobs.rs `pause_for_restart`). What still runs at the ceiling is cut: a task goes on, a message
+//! gets one line (runs.rs `recover_notification`), nothing is done twice. An agent on a Hermes of its own keeps its
+//! runs through the bridge's restart: only its turns at work are waited for, whose tool calls would fail. The
+//! gateways' restart ends every run: every run is waited for, and what each Hermes counts itself.
 //!
 //! The answer while closing is a plain result, not an error (`isError` false): Hermes (v0.22.5,
 //! tools/mcp_tool_handlers.py `_record_call_outcome`) counts a strike for its breaker only for a result whose JSON has
@@ -24,6 +29,7 @@
 //! Nothing is written to disk: a bridge that restarts never starts « closing », and one whose updater went away goes
 //! back to normal by itself (a drain past its `until`, a closing past `CLOSING_SECONDS`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -78,6 +84,9 @@ pub enum Phase {
     Closing { since: f64, until: f64 },
 }
 
+/// The drain or closing going on is the bridge's own (`restarting`).
+static BRIDGE: AtomicBool = AtomicBool::new(false);
+
 static PHASE: Mutex<Phase> = Mutex::new(Phase::Idle);
 
 fn set(phase: Phase) {
@@ -103,8 +112,14 @@ pub fn closing() -> bool {
     matches!(phase(), Phase::Closing { .. })
 }
 
+/// This program is about to stop: our engine starts no background task any more, they go on in the next one.
+pub fn restarting() -> bool {
+    BRIDGE.load(Ordering::SeqCst) && phase() != Phase::Idle
+}
+
 /// The bridge is asked to stop (main_cli.rs): the requests still under way are told the same.
 pub fn stopping() {
+    BRIDGE.store(true, Ordering::SeqCst);
     let now = py::time_time();
     set(Phase::Closing { since: now, until: now + CLOSING_SECONDS });
 }
@@ -139,9 +154,7 @@ pub fn busy_result(lang: &str) -> Value {
     json!({"content": [{"type": "text", "text": busy_text(lang)}], "isError": false})
 }
 
-/// The hub's runs a restart of `what` would cut, now. The bridge's: those that work (not background tasks', whose
-/// tool calls only wait a few seconds, nor those waiting for their person: nothing lost). The gateways': every run
-/// it follows (their restart ends them all).
+/// The hub's runs a restart of `what` would cut, now (see the module's doc; runs.rs `working`).
 fn hub_turns(state: &AppState, what: What) -> usize {
     match what {
         What::Bridge => {
@@ -170,6 +183,7 @@ async fn hermes_turns(state: &AppState) -> usize {
 pub async fn drain(state: &AppState, what: What, seconds: f64) -> Dict {
     let started = py::time_time();
     let until = started + seconds;
+    BRIDGE.store(what == What::Bridge, Ordering::SeqCst);
     set(Phase::Draining { since: started, until });
     let mut looks = 0u32;
     let mut last = usize::MAX;
@@ -180,6 +194,9 @@ pub async fn drain(state: &AppState, what: What, seconds: f64) -> Dict {
             hermes = hermes_turns(state).await;
         }
         looks += 1;
+        if what == What::Bridge {
+            crate::jobs::jobs_of(state).pause_for_restart().await;
+        }
         let turns = hub_turns(state, what).max(hermes);
         if turns != last && turns > 0 {
             tracing::info!(target: "bipbridge::update", what = what.name(), turns, "update waits for the turns going on");
@@ -231,6 +248,8 @@ async fn drain_route(State(state): State<AppState>, body: Bytes) -> ApiResult<Re
             tracing::info!(target: "bipbridge::update", "update done: tool calls served again");
         }
         set(Phase::Idle);
+        let jobs = crate::jobs::jobs_of(&state);
+        tokio::spawn(async move { jobs.resume_after_restart().await });
         return Ok(web::ok(json!({"state": "idle"})));
     }
     let what = What::parse(asked.get("what").and_then(Value::as_str));

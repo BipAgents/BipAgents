@@ -118,6 +118,7 @@ pub const TABLE: &[Rule] = &[
     critical_unless_always("calendar_write", "bip-ok- calendar_write (google_calendar.rs)", "Alex 20/11: adds or changes an event of the person's Google Calendar, never silently; Alex 23/11: only the person's « Toujours autoriser » for that agent lets it through (its primary calendar), never the level"),
     rule("mail_rule_trash", true, false, "bip-mailrule- trash", "deletes every new matching mail"),
     rule("contact_site", true, false, "bip-ok- contact_site (contact_sites.rs)", "owner 10/12: the person's own e-mail, phone or address to a site that never had them: once per site (none inside a purchase: its payment card says it)"),
+    rule("booking", true, false, "bip-ok- booking (booking_ok.rs)", "review of 21/12: confirms a booking, even one the page calls free (one with a price to pay is a payment)"),
     rule("notes_delete", true, false, "bip-ok- notes_delete (obsidian.rs)", "review of fix-cards-rule-1012: a change that removes most of one of the person's notes: a delete (a copy is kept)"),
     rule("held_mail", true, false, "agent_email held", "sends an e-mail in the person's name to a new address"),
     rule("family_send", true, false, "tell_family", "sends a message to the family"),
@@ -894,7 +895,7 @@ fn render_souls(config: &std::sync::Arc<Config>, agents: &[String]) {
 /// One approval made by the bridge at once: kept in the auto log (`KEEP_DAYS`), logged.
 pub fn record(config: &Config, line: Line) -> Line {
     let line = Line { id: if line.id.is_empty() { py::token_hex(6) } else { line.id }, at: py::time_time(), ..line };
-    tracing::info!(target: "bipbridge::approval_level", agent = %line.agent, kind = %line.kind, summary = %line.summary, "approved by the level");
+    tracing::info!(target: "bipbridge::approval_level", agent = %line.agent, kind = %line.kind, "approved by the level"); // never its words: a log outlives its agent
     change(config, |b| b.lines.push(line.clone()));
     line
 }
@@ -1334,7 +1335,7 @@ mod tests {
         for kind in ["payment", "secret", "held_mail", "family_send", "mail_trash", "mail_rule_trash", "files_delete",
                      "calendar_delete", "calendar_write", "service_send", "connector", "meet", "command", "phone_exit",
                      "agent_hops", "guide_proposal", "plan", "offer", "task_fix", "question", "elicitation", "notes_delete",
-                     "trigger", "routine_way", "routine_change", "contact_site"] {
+                     "trigger", "routine_way", "routine_change", "contact_site", "booking"] {
             assert!(rule_of(kind).critical, "{kind}");
         }
         // everything else the agent just does: its own services, mail filed, notes and files in its space

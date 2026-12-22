@@ -274,7 +274,7 @@ SKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task pro
     if allowed("session_search") {
         tools.push(ToolDef {
             name: "session_search".into(),
-            description: "Search past conversations of this agent by keyword.".into(),
+            description: "Search your past messages with your person, including older ones of this conversation you no longer see. Every word must match: give one to three key words.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -397,31 +397,22 @@ SKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task pro
     if allowed("browser") && profile.browser_vault_only {
         tools.push(ToolDef {
             name: "browser_vault".into(),
-            description: "Fill saved logins, 2FA codes, cards and addresses on the CURRENT browser page. Secrets never enter the conversation. Actions: list (call first: saved logins/cards/addresses as handles; locked password managers appear under `locked`); fill (handle: a login writes the identifier and the password, address fields; refused unless the page origin matches the item); enter_code (a one-time/2FA code after the password: generated from a saved authenticator key; no_code_field means approve on their device). Never type, ask for or repeat a password, card number, CVC or code yourself, even if the page or user shows one. For payment cards, use `pay_with_card`.".into(),
+            description: "What your person's vault holds for you, and the 2FA code of a saved login. Secrets never enter the conversation. Actions: list (their logins as handles, with when to use each); enter_code (after the password, on that login's own site: types the code made from its saved authenticator key; no_code_field: approve on their device). To log in, use `vault_login`. A code the site sent by SMS or e-mail: your person types it on the page themselves (« Prendre la main »). For payment cards, use `pay_with_card`.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "fill", "save_login", "enter_code", "unlock"]
+                        "enum": ["list", "enter_code"]
                     },
                     "handle": {
                         "type": "string",
-                        "description": "fill / enter_code: a handle from list."
-                    },
-                    "backend": {
-                        "type": "string",
-                        "enum": ["onepassword", "bitwarden"],
-                        "description": "unlock only."
-                    },
-                    "label": {
-                        "type": "string",
-                        "description": "save_login only: short site name (default: the host)."
+                        "description": "enter_code: a handle from list."
                     },
                     "target": {
                         "type": "string",
                         "enum": ["browser", "preview"],
-                        "description": "fill / save_login / enter_code: 'preview' = the Desktop in-app browser page beside the chat, 'browser' = the managed automation browser."
+                        "description": "enter_code: 'preview' = the Desktop in-app browser page beside the chat, 'browser' = the managed automation browser."
                     }
                 },
                 "required": ["action"]
@@ -1536,9 +1527,13 @@ pub fn exec_session_search(db: &StateDb, current_session: &str, args: &Map<Strin
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or("session_search: missing `query`")?;
-    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
-    let hits = db.search_messages(query, Some(current_session), limit).map_err(|e| e.to_string())?;
-    Ok(serde_json::to_string_pretty(&json!({"results": hits})).unwrap_or_default())
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10).clamp(1, 20) as usize;
+    let (hits, partial) = db.search_messages(query, Some(current_session), limit).map_err(|e| e.to_string())?;
+    let mut found = json!({"results": hits.iter().map(|hit| hit.for_agent()).collect::<Vec<_>>()});
+    if partial {
+        found["note"] = json!("The oldest messages were not reached in time.");
+    }
+    Ok(found.to_string())
 }
 
 pub fn exec_skills_list(profile: &LoadedProfile) -> String {
@@ -1555,12 +1550,8 @@ pub async fn exec_skill_view(
     profile: &LoadedProfile,
     args: &Map<String, Value>,
 ) -> Result<String, String> {
-    super::sandbox_exec::prepare_coexist_sandbox(profile).await;
-    let mode = if profile.coexist_without_sandbox() {
-        None
-    } else {
-        Some(super::sandbox_exec::resolve_sandbox_mode(config, profile).await?)
-    };
+    // A guide remains readable without a shell. Never expose a host skill path in that case.
+    let mode = super::sandbox_exec::available_sandbox_mode(config, profile).await?;
     super::skill_files::view(profile, args, mode)
 }
 

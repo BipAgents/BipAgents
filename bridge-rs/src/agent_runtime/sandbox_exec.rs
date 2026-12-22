@@ -8,8 +8,8 @@
 //!   reads & writes strictly to the agent's workspace, a dedicated per-agent temp directory, and
 //!   explicitly authorized shared folders (`shares`), while explicitly denying access to `~/.hermes`,
 //!   `~/.config/bipagents`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/Library/Keychains`, and `vault/`.
-//! - **Expert unsandboxed mode (`[hermes] expert_unsandboxed = true`)**: ONLY allowed on self-hosted
-//!   home installs (`!config.cloud && !handover::on_offer()`). Every risky command triggers an explicit
+//! - **Expert unsandboxed mode (`[hermes] expert_unsandboxed = true`)**: ONLY allowed on unlinked
+//!   self-hosted computers. Every risky command triggers an explicit
 //!   fail-closed `approval.request` (`pattern_key: "terminal_unsandboxed"`) before running.
 
 use std::future::Future;
@@ -96,52 +96,55 @@ pub(crate) async fn prepare_coexist_sandbox(profile: &LoadedProfile) {
     }).await;
 }
 
-/// Resolves the mandatory sandbox mode for this execution environment.
-/// Fails closed on any unknown `terminal.backend` (Claude Finding #2).
-/// On the all-included offer (`on_offer()`) or `config.cloud`, expert unsandboxed mode is NEVER permitted.
+/// Skill guides can be read without a shell. Commands require an available mode.
 pub async fn resolve_sandbox_mode(config: &Config, profile: &LoadedProfile) -> Result<SandboxMode, String> {
-    let backend = profile.terminal.backend.trim().to_ascii_lowercase();
+    available_sandbox_mode(config, profile).await?.ok_or_else(|| {
+        "terminal: an isolated workspace is required (install Podman and run bipagents update)".into()
+    })
+}
+
+/// Profiles outlive linking and unlinking. Cache only the legacy image probe,
+/// never permission to use the host or the result of a linked computer's probe.
+pub(super) async fn available_sandbox_mode(config: &Config, profile: &LoadedProfile) -> Result<Option<SandboxMode>, String> {
+    let spec = &profile.terminal;
+    let backend = spec.backend.trim().to_ascii_lowercase();
     if !matches!(backend.as_str(), "" | "local" | "docker" | "podman") {
         return Err(format!("terminal: unknown backend `{backend}` (refused fail-closed)"));
     }
-    let is_hosted = config.cloud || crate::handover::on_offer();
     let wants_container = matches!(backend.as_str(), "docker" | "podman");
+    let sandbox = if cfg!(target_os = "macos") && !wants_container {
+        SandboxMode::MacSeatbelt
+    } else {
+        SandboxMode::Podman
+    };
     if profile.coexist_hermes {
         prepare_coexist_sandbox(profile).await;
-        return if profile.coexist_without_sandbox() {
-            Err("terminal: an isolated workspace is required (install Podman and run bipagents update)".into())
-        } else if cfg!(target_os = "macos") && !wants_container {
-            Ok(SandboxMode::MacSeatbelt)
-        } else {
-            Ok(SandboxMode::Podman)
-        };
+        return Ok((!profile.coexist_without_sandbox()).then_some(sandbox));
     }
-    if !is_hosted && config.hermes.expert_unsandboxed && !wants_container && !profile.sandboxed && !profile.isolated {
-        return Ok(SandboxMode::ExpertUnsandboxed);
+    if config.cloud || crate::handover::on_offer() || profile.sandboxed || profile.isolated {
+        return Ok(Some(sandbox));
     }
-    if cfg!(target_os = "macos") && !wants_container {
-        return Ok(SandboxMode::MacSeatbelt);
+    let linked = || crate::home_link::requires_sandbox(Path::new(&config.data_dir()));
+    if linked() {
+        let ready = sandbox == SandboxMode::MacSeatbelt
+            || container_sandbox_available(&spec.docker_binary, &spec.docker_image).await;
+        return Ok(ready.then_some(sandbox));
     }
-    // C-n2: For self-hosted personal agents that had terminal/file tools in 1.2 (`hermes-*`
-    // composite toolset) without an explicit container backend: put them in the container sandbox whenever
-    // Podman or Docker + the sandbox image are present; otherwise keep terminal/file tools locally as in 1.2
-    // (with `is_risky_command` approval confirmation). Never allowed on hosted/offer/isolated/family/project places!
+    if !wants_container && config.hermes.expert_unsandboxed {
+        return Ok(Some(SandboxMode::ExpertUnsandboxed));
+    }
+    // Preserve 1.2 personal disk tools on unlinked Linux computers without a local image.
     let had_12_disk_tools = profile.enabled_toolsets.iter().any(|t| t.starts_with("hermes-"));
-    if !is_hosted
-        && !wants_container
-        && !profile.sandboxed
-        && !profile.isolated
-        && !profile.is_family_or_project
-        && had_12_disk_tools
-    {
-        if *profile.terminal.sandbox_available.get_or_init(|| {
-            container_sandbox_available(&profile.terminal.docker_binary, &profile.terminal.docker_image)
-        }).await {
-            return Ok(SandboxMode::Podman);
+    if !wants_container && sandbox == SandboxMode::Podman && !profile.is_family_or_project && had_12_disk_tools {
+        let ready = spec.sandbox_available.get_or_init(|| {
+            container_sandbox_available(&spec.docker_binary, &spec.docker_image)
+        }).await;
+        if !ready {
+            // Linking may have completed during the image probe.
+            return Ok((!linked()).then_some(SandboxMode::ExpertUnsandboxed));
         }
-        return Ok(SandboxMode::ExpertUnsandboxed);
     }
-    Ok(SandboxMode::Podman)
+    Ok(Some(sandbox))
 }
 
 /// Only resolve literal delete targets. A path through a symlink, an expansion,
@@ -344,8 +347,12 @@ fn sbpl_escape(path: &Path) -> String {
 /// Extracts `(host_path, read_only)` shared folder mounts from `profile.terminal.docker_volumes`
 /// (e.g. `"/Users/alice/Docs:/partage/Docs:rw"` or `"/Users/alice/Ref:/lecture/Ref:ro"`).
 pub fn shared_folder_mounts(profile: &LoadedProfile) -> Vec<(PathBuf, bool)> {
+    mounts_of(&profile.terminal.docker_volumes)
+}
+
+pub(super) fn mounts_of(volumes: &[String]) -> Vec<(PathBuf, bool)> {
     let mut mounts = Vec::new();
-    for spec in &profile.terminal.docker_volumes {
+    for spec in volumes {
         let parts: Vec<&str> = spec.split(':').collect();
         if parts.len() < 2 {
             continue;
@@ -361,20 +368,28 @@ pub fn shared_folder_mounts(profile: &LoadedProfile) -> Vec<(PathBuf, bool)> {
     mounts
 }
 
+/// Never reachable from a sandbox, whatever the working folder.
+pub(super) fn sensitive_dirs(home: &Path) -> Vec<PathBuf> {
+    [".ssh", ".aws", ".gnupg", ".hermes", ".config/bipagents", ".local/share/hermes-bridge", ".local/share/bipagents",
+     "Library/Keychains"].map(|dir| home.join(dir)).into()
+}
+
 /// Builds a strict Apple Seatbelt (SBPL v1) profile for macOS without Docker/VM:
 /// - Default deny;
 /// - Read-only access to minimal system toolchains (`/usr`, `/bin`, `/sbin`, `/System`, `/Library`, `/opt/homebrew`);
 /// - Full writes in workspace and agent_tmp, creation only on writable shares;
 /// - Read-only access to ro shared folders (`/lecture/...`);
 /// - Explicit deny on sensitive personal/BipAgents paths (`~/.hermes`, `~/.config/bipagents`, `~/.ssh`, Keychain, `vault`).
+///
+/// `canon_ws` and `agent_tmp`: where the open folders really are. Never resolved again here: a link swapped in
+/// meanwhile would open its target to the agent.
 pub fn build_macos_seatbelt_profile(
     workspace: &Path,
+    canon_ws: &Path,
     agent_tmp: &Path,
     shares: &[(PathBuf, bool)],
     allow_network: bool,
 ) -> String {
-    let canon_ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    let canon_tmp = std::fs::canonicalize(agent_tmp).unwrap_or_else(|_| agent_tmp.to_path_buf());
     let home = PathBuf::from(crate::py::expanduser("~"));
 
     let mut sb = String::from(
@@ -402,14 +417,17 @@ pub fn build_macos_seatbelt_profile(
            (subpath \"/private/etc/ssl\"))\n",
     );
 
-    // Allow workspace & dedicated temp dir (both canonical and non-canonical /private alias on macOS).
+    // The folder a sandbox may write in stays itself: removed, renamed or made again as a link, it would open the
+    // link's target at the next command (a container's is a mount point, already safe from that).
+    let keep = |dir: &Path| format!("(deny file-write-create file-write-unlink (literal \"{}\"))\n", sbpl_escape(dir));
+    // Allow workspace & dedicated temp dir. `workspace` itself is only read: a link of the person's leads to `canon_ws`.
     sb.push_str(&format!(
-        "(allow file-read* file-write*\n  (subpath \"{}\")\n  (subpath \"{}\")\n  (subpath \"{}\")\n  (subpath \"{}\"))\n",
+        "(allow file-read* (literal \"{}\"))\n(allow file-read* file-write*\n  (subpath \"{}\")\n  (subpath \"{}\"))\n",
         sbpl_escape(workspace),
-        sbpl_escape(&canon_ws),
+        sbpl_escape(canon_ws),
         sbpl_escape(agent_tmp),
-        sbpl_escape(&canon_tmp),
     ));
+    let mut kept = keep(canon_ws);
 
     // Shared folders authorized by the person (`shares.rs`).
     // Apply read-only rules last when a read-only child overlaps a share.
@@ -419,20 +437,14 @@ pub fn build_macos_seatbelt_profile(
         sb.push_str(&format!("(allow file-read* {paths})\n(deny file-write* {paths})\n"));
         if !read_only {
             sb.push_str(&format!("(allow file-write-create {paths})\n"));
+            kept.push_str(&keep(&canon));
         }
     }
 
+    sb.push_str(&kept); // after every folder allowed: the last rule that matches decides
+
     // Explicit defense-in-depth deny on credentials & BipAgents control directories.
-    let sensitive = [
-        home.join(".ssh"),
-        home.join(".aws"),
-        home.join(".gnupg"),
-        home.join(".hermes"),
-        home.join(".config").join("bipagents"),
-        home.join(".local").join("share").join("hermes-bridge"),
-        home.join(".local").join("share").join("bipagents"),
-        home.join("Library").join("Keychains"),
-    ];
+    let sensitive = sensitive_dirs(&home);
     for dir in &sensitive {
         // Never deny if the workspace itself was intentionally placed under `.hermes/profiles/<agent>/workspace`
         if !canon_ws.starts_with(dir) {
@@ -747,7 +759,8 @@ fn workspace_mount(
     })
 }
 
-async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedProfile, cname: &str) -> Result<String, String> {
+async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedProfile, root: &crate::beneath::Dir,
+                                            cname: &str) -> Result<String, String> {
     let _guard = lifecycle_lock(cname).await;
     let bin = &profile.terminal.docker_binary;
     let (skills, version) = refresh_skills(profile).await?;
@@ -766,11 +779,15 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
         &profile.terminal.docker_volumes, args)).map_err(|e| e.to_string())?));
     // The SELinux control file exists in both enforcing and permissive modes.
     let selinux = cfg!(target_os = "linux") && Path::new("/sys/fs/selinux/enforce").is_file();
-    let (workspace_access, workspace) = workspace_mount(config, profile, selinux)?;
+    // A folder of the person's own is never relabelled. Its identity makes the container again when it changes.
+    let elsewhere = super::work_folder::elsewhere(profile, root).map_err(|e| format!("terminal: {e}"))?;
+    let (workspace_access, workspace) = match &elsewhere {
+        Some((_, identity)) => ("rw", Some(identity.clone())),
+        None => workspace_mount(config, profile, selinux)?,
+    };
     let check = match &workspace {
         Some(id) => format!(r#" (eq (index .Config.Labels "bipagents.workspace") "{id}")"#),
-        None if selinux => r#" (not (index .Config.Labels "bipagents.workspace"))"#.to_owned(),
-        None => String::new(),
+        None => r#" (not (index .Config.Labels "bipagents.workspace"))"#.to_owned(),
     };
     // The egress proxy knows a sandbox's address by its agent, read from this label (sandbox_sites.rs
     // INSPECT_FORMAT, as Hermes labelled its own). Without it every site was refused as « unknown-sandbox » (Alex
@@ -885,7 +902,13 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
         start.args(["--label", &format!("bipagents.workspace={identity}")]);
     }
     if !has_workspace_mount(profile) {
-        start.args(["-v", &format!("{}:/workspace:{workspace_access}", profile.terminal.cwd.display())]);
+        let source = elsewhere.as_ref().map_or(&profile.terminal.cwd, |(at, _)| at);
+        start.args(["-v", &format!("{}:/workspace:{workspace_access}", source.display())]);
+        // Fedora: labelling the person's folder would change all its files, for good, and those they are hard linked
+        // to. This container goes without SELinux's own confinement instead, as on Debian; the rest is the same.
+        if selinux && elsewhere.is_some() {
+            start.arg("--security-opt=label=disable");
+        }
     }
     if profile.outbox_alias() {
         start.args(["-v", &format!("{}:/envoi:{workspace_access}", profile.terminal.cwd.display())]);
@@ -954,8 +977,20 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(format!("terminal: failed to start sandbox container: {err}"));
     }
-    String::from_utf8_lossy(&out.stdout).split_whitespace().last().map(str::to_owned)
-        .ok_or_else(|| "terminal: missing sandbox container ID".into())
+    let id = String::from_utf8_lossy(&out.stdout).split_whitespace().last().map(str::to_owned)
+        .ok_or("terminal: missing sandbox container ID")?;
+    // The engine opened the folder by its path: before any command, it must be the one checked. (A Mac's engine runs
+    // in a virtual machine, with other identities.)
+    if let Some((_, identity)) = elsewhere.filter(|_| cfg!(target_os = "linux") && !has_workspace_mount(profile)) {
+        let mut stat = Command::new(bin);
+        stat.kill_on_drop(true).args(["exec", &id, "stat", "-c", "%d-%i", "/workspace"]);
+        let seen = tokio::time::timeout(Duration::from_secs(10), stat.output()).await;
+        if !seen.is_ok_and(|out| out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == identity)) {
+            remove_locked(bin, &id).await?;
+            return Err("terminal: the working folder changed while it was being opened, try again".into());
+        }
+    }
+    Ok(id)
 }
 
 /// Reads at most `max_bytes` from an async pipe and drains/closes so runaway output NEVER OOMs `bipbridge` (#15).
@@ -1008,7 +1043,7 @@ fn private_temp(root: &crate::beneath::Dir) -> Result<PathBuf, String> {
 
 /// Executes a terminal command with mandatory sandboxing (persistent per-agent Podman container on Linux/aibox
 /// so `pip install` and workspace state survive across commands [Claude Re-measurement #7], Seatbelt on macOS,
-/// or explicit approval-gated host execution ONLY when `expert_unsandboxed = true` on a self-hosted home install).
+/// or approval-gated local execution for eligible unlinked personal profiles).
 pub async fn exec_sandboxed_terminal(
     config: &Config,
     profile: &LoadedProfile,
@@ -1082,6 +1117,10 @@ pub(super) async fn exec_local_or_sandboxed(
             return Err(COMMAND_DENIED.into());
         }
     }
+    // An approval is specific to the original execution environment.
+    if local && crate::home_link::requires_sandbox(Path::new(&config.data_dir())) {
+        return Err("terminal: computer linked during approval, retry in the sandbox".into());
+    }
     if let Some((op, paths)) = cleanup {
         op.execute(&root, paths).map_err(|e| format!("terminal: cleanup failed: {e}"))?;
         return Ok("exit_code: 0\n".into());
@@ -1092,7 +1131,7 @@ pub(super) async fn exec_local_or_sandboxed(
                 return Err("terminal: sandbox container image is not configured; host shell execution is forbidden".into());
             }
             let cname = persistent_container_name(profile);
-            let id = ensure_persistent_podman_container(config, profile, &cname).await?;
+            let id = ensure_persistent_podman_container(config, profile, &root, &cname).await?;
             podman_id = Some(id.clone());
             let mut c = Command::new(&profile.terminal.docker_binary);
             c.kill_on_drop(true);
@@ -1113,16 +1152,16 @@ pub(super) async fn exec_local_or_sandboxed(
             c
         }
         SandboxMode::MacSeatbelt => {
-            let _ = std::fs::create_dir_all(&profile.terminal.cwd);
+            let at = root.real_path().map_err(|e| format!("terminal: workspace invalid: {e}"))?;
             let agent_tmp = private_temp(&root)?;
             let shares = shared_folder_mounts(profile);
             let (skills, _) = refresh_skills(profile).await?;
-            let mut sbpl = build_macos_seatbelt_profile(&profile.terminal.cwd, &agent_tmp, &shares, false);
+            let mut sbpl = build_macos_seatbelt_profile(&profile.terminal.cwd, &at, &agent_tmp, &shares, false);
             sbpl.push_str(&format!("(allow file-read* (subpath \"{}\"))\n", sbpl_escape(&skills)));
             let mut c = Command::new("/usr/bin/sandbox-exec");
             c.kill_on_drop(true);
             c.args(["-p", &sbpl, "/bin/sh", "-c", &wrapped])
-                .current_dir(&profile.terminal.cwd)
+                .current_dir(&at)
                 .env("TZ", timezone)
                 .env("TMPDIR", &agent_tmp);
             c
@@ -1131,7 +1170,7 @@ pub(super) async fn exec_local_or_sandboxed(
             let tmp = private_temp(&root)?;
             let mut c = Command::new("/bin/sh");
             c.kill_on_drop(true);
-            c.arg("-c")
+            c.process_group(0).arg("-c")
                 .arg(&wrapped)
                 .current_dir(&profile.terminal.cwd)
                 .env("TMPDIR", tmp)
@@ -1152,6 +1191,8 @@ pub(super) async fn exec_local_or_sandboxed(
         None
     };
     let mut child = cmd.spawn().map_err(|e| format!("failed to run command: {e}"))?;
+    // Followed on its own until its last process ends: a command left behind with « & » stops at the link too.
+    let mut stopped = tokio::spawn(stop_when_linked(profile.data_dir.clone(), child.id().filter(|_| local)));
     let stdin_pipe = child.stdin.take();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -1183,7 +1224,11 @@ pub(super) async fn exec_local_or_sandboxed(
         status.map(|st| (st, out_bytes, err_bytes))
     };
 
-    let (status, out_bytes, err_bytes) = match tokio::time::timeout(Duration::from_secs(timeout_secs), run_fut).await {
+    let result = tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(timeout_secs), run_fut) => result,
+        Ok(true) = &mut stopped => return Err("terminal: computer linked, host command stopped".into()),
+    };
+    let (status, out_bytes, err_bytes) = match result {
         Ok(res) => res.map_err(|e| format!("failed to wait on command: {e}"))?,
         Err(_) => {
             let _ = child.start_kill();
@@ -1232,6 +1277,22 @@ pub(super) async fn exec_local_or_sandboxed(
         clipped.push_str(MEMORY_STOPPED_NOTE);
     }
     Ok(format!("exit_code: {code}\n{clipped}"))
+}
+
+/// Kills the group of a command run on the computer itself once that computer is linked (true). False: the group ended.
+async fn stop_when_linked(data_dir: PathBuf, group: Option<u32>) -> bool {
+    let Some(group) = group.map(|pid| pid as libc::pid_t) else { return false };
+    loop {
+        // SAFETY: process_group(0) gave this command its own group. Its number isn't given again while a process is in it.
+        if unsafe { libc::killpg(group, 0) } != 0 {
+            return false;
+        }
+        if tokio::time::timeout(Duration::from_millis(250), crate::home_link::wait_for_link(&data_dir)).await.is_ok() {
+            // SAFETY: as above.
+            unsafe { libc::killpg(group, libc::SIGKILL) };
+            return true;
+        }
+    }
 }
 
 fn seat_stopped_since(started_at: f64) -> bool {
@@ -1357,7 +1418,7 @@ async fn a_sandbox_carries_its_agent_for_the_egress_proxy() {
     )).unwrap();
     std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700)).unwrap();
     p.terminal.docker_binary = engine.to_string_lossy().into_owned();
-    let _ = ensure_persistent_podman_container(&cfg, &p, "hermes-test").await;
+    let _ = ensure_persistent_podman_container(&cfg, &p, &p.workspace().unwrap(), "hermes-test").await;
     let calls = std::fs::read_to_string(&log).unwrap();
     let inspect = calls.lines().find(|l| l.starts_with("container inspect")).expect("an inspection first");
     assert!(inspect.contains(r#"(eq (index .Config.Labels "hermes-profile") "wellness")"#), "{inspect}");
@@ -1371,6 +1432,7 @@ async fn a_sandbox_carries_its_agent_for_the_egress_proxy() {
 fn guarded_seatbelt_profile() {
     let path = PathBuf::from("/test/share");
     let profile = build_macos_seatbelt_profile(
+        Path::new("/test/work"),
         Path::new("/test/work"),
         Path::new("/test/tmp"),
         &[(path, false), ("/test/read".into(), true)],
@@ -1392,7 +1454,7 @@ fn guarded_seatbelt_live() {
     std::fs::create_dir(&share).unwrap();
     std::fs::create_dir(share.join("empty")).unwrap();
     std::fs::write(share.join("old"), "original").unwrap();
-    let profile = build_macos_seatbelt_profile(&work, &work, &[(share.clone(), false)], false);
+    let profile = build_macos_seatbelt_profile(&work, &work, &work, &[(share.clone(), false)], false);
     let status = std::process::Command::new("/usr/bin/sandbox-exec")
         .current_dir(&work)
         .env_clear()

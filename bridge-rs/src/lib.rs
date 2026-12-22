@@ -49,6 +49,8 @@ pub mod heavy_work;
 pub mod held_approvals;
 pub mod feature_tips;
 pub mod first_name; // the guide asks the person's first name once
+pub mod freed_memory;
+pub mod old_results;
 pub mod beta_measures;
 pub mod store;
 pub mod threads;
@@ -85,6 +87,7 @@ pub mod sleep;
 
 // -- voice-speech ----------------------------------------------------------------------------------
 pub mod durations;
+pub mod erase; // what holds a conversation's words, and how it goes
 pub mod live_brief;
 pub mod live_calls;
 pub mod live_turns;
@@ -161,6 +164,7 @@ pub mod sandbox;
 pub mod sandbox_adopt;
 pub mod sandbox_sites;
 pub mod send_check;
+pub mod booking_ok;
 pub mod contact_sites;
 pub mod send_guard;
 pub mod sent_files;
@@ -192,6 +196,8 @@ pub mod person_ok;
 /// The bridge's own words for a person in their language: the class guard (tracker row `bridge-texts-language`).
 #[cfg(test)]
 mod person_texts_tests;
+#[cfg(test)]
+pub(crate) mod test_process;
 pub mod tool_kinds;
 /// The providers EUrouter tries first, for its prompt cache.
 pub mod model_route;

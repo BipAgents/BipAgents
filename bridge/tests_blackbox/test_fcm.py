@@ -61,6 +61,9 @@ def test_sending_exchanges_the_key_for_a_token_and_drops_dead_tokens(bridges, fa
     # a routine's run is hidden work (09/12): the push opens the agent's main conversation, where its message shows
     main = bridge.get("/v1/threads/main", headers=AUTH, params={"agent": "wellness"}).json()
     assert n.startswith("n_") and c == main["id"], (c, main["id"], item["session_id"])
+    collapse = f"boite:{outbox_id}"
+    assert fakes.apns.pushes()[0].header("apns-collapse-id") == collapse
+    assert fakes.apns.pushes()[0].json()["n"] == n
     assert live == {"token": LIVE, "android": {"priority": "HIGH"},
                     "data": {"body": "notif.boite", "category": "MESSAGE", "v": "2",
                              "t": "boite", "agent": "wellness", "m": f"o_{outbox_id}", "r": outbox_id}}

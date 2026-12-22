@@ -361,6 +361,8 @@ pub struct Cdp {
     events: VecDeque<Value>,
     // A trusted click can destroy its context before mouseReleased returns.
     click_receipt: Option<(String, i64, String)>,
+    // Pending isolated evaluation holding the parent during an iframe click.
+    parent_hold: Option<(u64, std::time::Instant)>,
     // Optional on the short-lived navigation connection only. Never retain headers, URLs or bodies.
     requests: Option<Box<Loading>>,
 
@@ -374,6 +376,33 @@ struct Loading {
     /// Active requests: `(started_at, is_document)`. Document navigations are never aged out early.
     pending: std::collections::HashMap<String, (std::time::Instant, bool)>,
     last: Option<std::time::Instant>,
+    /// The page's own frame and its site, None when Chrome didn't say.
+    main: Option<(String, Option<String>)>,
+}
+
+impl Loading {
+    /// How a request that starts is waited for: Some(true) the page's own document, until it ends; Some(false) its
+    /// data or a frame of its own site, for a moment; None not at all. The end of another site's frame is told in that
+    /// frame's own session, never here: waited for, it held every page with a map or a booking widget for five seconds.
+    fn waits_for(&mut self, params: &Value) -> Option<bool> {
+        let kind = params["type"].as_str()?;
+        if kind != "Document" {
+            return matches!(kind, "XHR" | "Fetch").then_some(false);
+        }
+        let Some((frame, site)) = self.main.as_mut() else { return Some(true) };
+        let asked = frame_site(params["request"]["url"].as_str().unwrap_or(""));
+        if params["frameId"].as_str() == Some(frame.as_str()) {
+            *site = asked;
+            return Some(true);
+        }
+        (asked.is_some() && asked == *site).then_some(false)
+    }
+}
+
+/// A page's site as Chrome separates them: its scheme and its registrable domain.
+fn frame_site(url: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
+    Some(format!("{}://{}", url.scheme(), crate::contact_sites::site_of(url.host_str()?)))
 }
 
 impl Cdp {
@@ -381,7 +410,10 @@ impl Cdp {
         if self.requests.is_none()
             && self.call("Network.enable", json!({"maxPostDataSize": 0}), Some(session)).await.is_ok()
         {
-            self.requests = Some(Box::default());
+            let tree = self.call("Page.getFrameTree", json!({}), Some(session)).await.unwrap_or_default();
+            let page = &tree["frameTree"]["frame"];
+            let main = page["id"].as_str().map(|id| (id.to_string(), frame_site(page["url"].as_str().unwrap_or(""))));
+            self.requests = Some(Box::new(Loading { main, ..Loading::default() }));
         }
     }
 
@@ -480,7 +512,7 @@ impl Cdp {
             .await
             .map_err(|_| FillError::Unreachable)?
             .map_err(|_| FillError::Unreachable)?;
-        Ok(Cdp { ws: Box::new(ws), next: 0, events: VecDeque::new(), click_receipt: None, requests: None, leave: false })
+        Ok(Cdp { ws: Box::new(ws), next: 0, events: VecDeque::new(), click_receipt: None, parent_hold: None, requests: None, leave: false })
     }
 
     /// An event read while waiting: a « leave this page? » answered when `leave`, everything else kept for `frames`.
@@ -502,15 +534,14 @@ impl Cdp {
         if let Some(r) = self.requests.as_mut() {
             if let Some(id) = event.pointer("/params/requestId").and_then(Value::as_str) {
                 match method {
-                    "Network.requestWillBeSent"
-                        if matches!(
-                            event.pointer("/params/type").and_then(Value::as_str),
-                            Some("Document" | "XHR" | "Fetch")
-                        ) && r.pending.len() < 256 =>
-                    {
-                        let is_doc = event.pointer("/params/type").and_then(Value::as_str) == Some("Document");
-                        r.pending.insert(id.to_owned(), (std::time::Instant::now(), is_doc));
-                    }
+                    "Network.requestWillBeSent" => match r.waits_for(&event["params"]) {
+                        Some(is_doc) if r.pending.len() < 256 => {
+                            r.pending.insert(id.to_owned(), (std::time::Instant::now(), is_doc));
+                        }
+                        // redirected to another site: no longer waited for
+                        None => drop(r.pending.remove(id)),
+                        _ => {}
+                    },
                     "Network.loadingFinished" | "Network.loadingFailed" if r.pending.remove(id).is_some() => {
                         r.last = Some(std::time::Instant::now());
                     }
@@ -533,7 +564,15 @@ impl Cdp {
     }
 
     async fn read_one(&mut self, deadline: tokio::time::Instant) -> Result<Option<Value>, FillError> {
-        self.read_one_wiping(deadline, false).await
+        let answer = self.read_one_wiping(deadline, false).await?;
+        if let (Some((id, _)), Some(message)) = (&self.parent_hold, &answer) {
+            if message["id"].as_u64() == Some(*id) || message["method"] == "Page.frameNavigated"
+                || message["method"] == "Runtime.executionContextsCleared"
+            {
+                self.parent_hold = None;
+            }
+        }
+        Ok(answer)
     }
 
     /// `read_one`; `wipe`: the frame's raw text overwritten once parsed, when the bridge holds it alone (a snapshot
@@ -567,6 +606,93 @@ impl Cdp {
         self.click_receipt.take().is_some_and(|(s, c, t)| s == session && c == ctx && t == token)
     }
 
+    /// Wait for our isolated listener or a completed input without activation.
+    /// A page can pause independently, even in a timer before the input arrives.
+    pub(crate) async fn dispatch_to_guard(
+        &mut self,
+        session: &str,
+        frame: &str,
+        method: &str,
+        input: Value,
+        token: &str,
+    ) -> Result<bool, FillError> {
+        let id = self.send_command(method, input, Some(session)).await?;
+        let guard = format!("bipFrameGuard_{token}");
+        let deadline = tokio::time::Instant::now() + CALL_TIMEOUT;
+        while let Some(answer) = self.read_one(deadline).await? {
+            if answer["id"] == id {
+                return if answer.get("error").is_some() { Err(protocol("input failed")) } else { Ok(false) };
+            }
+            let params = &answer["params"];
+            if answer["sessionId"] == frame && answer["method"] == "Debugger.paused" {
+                if params["callFrames"][0]["functionName"] == guard {
+                    return Ok(true);
+                }
+                // Do not wait for the resume reply: the input acknowledgement
+                // or our own pause may arrive first.
+                self.send_command("Debugger.resume", json!({}), Some(frame)).await?;
+                continue;
+            }
+            if (answer["method"] == "Target.detachedFromTarget" && params["sessionId"] == frame)
+                || (answer["sessionId"] == session && answer["method"] == "Page.frameNavigated"
+                    && params["frame"].get("parentId").is_none())
+            {
+                self.note(answer).await?;
+                return Err(protocol("frame navigated during input"));
+            }
+            if answer.get("method").is_some() {
+                self.note(answer).await?;
+            }
+        }
+        Err(protocol("input timed out"))
+    }
+
+    /// The parent renderer reports its deadline *during* the final check.
+    /// Waiting for the evaluation reply would reopen the race with page JS.
+    pub(crate) async fn parent_click_deadline(
+        &mut self,
+        session: &str,
+        ctx: i64,
+        expression: String,
+        token: &str,
+    ) -> Result<Option<f64>, FillError> {
+        let started = std::time::Instant::now();
+        let params = json!({"expression":expression, "contextId":ctx, "timeout":1000});
+        let id = self.send_command("Runtime.evaluate", params, Some(session)).await?;
+        let deadline = tokio::time::Instant::now() + CALL_TIMEOUT;
+        while let Some(answer) = self.read_one(deadline).await? {
+            if answer["id"] == id {
+                break;
+            }
+            let p = &answer["params"];
+            if answer["sessionId"] == session && answer["method"] == "Runtime.bindingCalled"
+                && p["executionContextId"] == ctx && p["name"] == "__bipParentReady"
+            {
+                let until = p["payload"].as_str().and_then(|s| s.strip_prefix(token))
+                    .and_then(|s| s.parse::<f64>().ok()).filter(|t| t.is_finite());
+                if until.is_some() {
+                    self.parent_hold = Some((id, started));
+                }
+                return Ok(until);
+            }
+            if answer.get("method").is_some() {
+                self.note(answer).await?;
+            }
+        }
+        Ok(None)
+    }
+
+    /// Only interrupt our own still-running isolated evaluation. A reply
+    /// or navigation cancels the hold. After a stall leave the watchdog to
+    /// finish it rather than risk interrupting the next page task.
+    pub(crate) async fn finish_parent_click(&mut self, session: &str) {
+        if let Some((_, started)) = self.parent_hold.take() {
+            if started.elapsed() < Duration::from_millis(100) {
+                let _ = self.call("Runtime.terminateExecution", json!({}), Some(session)).await;
+            }
+        }
+    }
+
     /// Background Chrome queues pointer movement until the next paint, often five seconds away.
     /// Request a frame outside the viewport. No page pixels are read or returned to the caller.
     /// Still wait for the real mouse acknowledgement before the guard rechecks the hit target.
@@ -581,7 +707,7 @@ impl Cdp {
             )
             .await?;
         }
-        self.command_result(method, id).await.map(|_| ())
+        self.command_result(method, id, Some(session)).await.map(|_| ())
     }
 
     async fn send_command(&mut self, method: &str, params: Value, session: Option<&str>) -> Result<u64, FillError> {
@@ -598,10 +724,10 @@ impl Cdp {
     /// One command (in `session` when given); its result, or the browser's error message.
     pub async fn call(&mut self, method: &str, params: Value, session: Option<&str>) -> Result<Value, FillError> {
         let id = self.send_command(method, params, session).await?;
-        self.command_result(method, id).await
+        self.command_result(method, id, session).await
     }
 
-    async fn command_result(&mut self, method: &str, id: u64) -> Result<Value, FillError> {
+    async fn command_result(&mut self, method: &str, id: u64, session: Option<&str>) -> Result<Value, FillError> {
         let deadline = tokio::time::Instant::now() + CALL_TIMEOUT;
         loop {
             let Some(answer) = self.read_one(deadline).await? else {
@@ -613,6 +739,15 @@ impl Cdp {
                     return Err(protocol(format!("{method}: {text}")));
                 }
                 return Ok(answer.get("result").cloned().unwrap_or(json!({})));
+            }
+            // Chrome can acknowledge input just before navigation destroys
+            // the frame. A pending Debugger.disable on that session will
+            // never receive a reply. Preserve the event for frame tracking.
+            if answer["method"] == "Target.detachedFromTarget"
+                && session.is_some_and(|s| answer["params"]["sessionId"] == s)
+            {
+                self.note(answer).await?;
+                return Err(protocol(format!("{method}: session detached")));
             }
             if answer.get("method").is_some() {
                 self.note(answer).await?;
@@ -1777,6 +1912,25 @@ pub fn secure(scheme: &str, host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review of 21/12, point 1: another site's frame ends in its own session, never here: not waited for.
+    #[test]
+    fn only_the_pages_own_loading_is_waited_for() {
+        let asks = |kind: &str, frame: &str, url: &str| json!({"type": kind, "frameId": frame, "request": {"url": url}});
+        let mut r = Loading { main: Some(("MAIN".into(), frame_site("https://www.resto-essai.fr/"))), ..Loading::default() };
+        assert_eq!(r.waits_for(&asks("Document", "MAIN", "https://resto-essai.fr/menu")), Some(true));
+        assert_eq!(r.waits_for(&asks("Document", "F1", "https://widget.example/book")), None);
+        assert_eq!(r.waits_for(&asks("Document", "F1", "http://resto-essai.fr/map")), None, "http is another site");
+        assert_eq!(r.waits_for(&asks("Document", "F1", "https://book.resto-essai.fr/")), Some(false), "for a moment only");
+        assert_eq!(r.waits_for(&asks("Document", "F1", "data:text/html,x")), None);
+        assert_eq!(r.waits_for(&asks("XHR", "MAIN", "https://api.example/")), Some(false));
+        assert_eq!(r.waits_for(&asks("Image", "MAIN", "https://resto-essai.fr/a.png")), None);
+        // the page left for another site: its own frames are that site's now
+        assert_eq!(r.waits_for(&asks("Document", "MAIN", "https://widget.example/")), Some(true));
+        assert_eq!(r.waits_for(&asks("Document", "F2", "https://widget.example/book")), Some(false));
+        // Chrome didn't say which frame is the page's: every document is waited for, as before
+        assert_eq!(Loading::default().waits_for(&asks("Document", "F1", "https://widget.example/")), Some(true));
+    }
 
     /// Chrome 157 lists its address bar's suggestion popup as a page; closed, it comes back at once (its image, 13/11):
     /// `fresh` waited for it to close (« another tab would not close ») and every payment was handed over, nothing

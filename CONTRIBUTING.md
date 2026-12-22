@@ -4,7 +4,7 @@ Thanks for wanting to help! BipAgents is a small project: an issue before a big 
 
 ## Where things are
 
-This repository holds BipAgents' server side, built on [Hermes Agent](https://github.com/NousResearch/hermes-agent).
+This repository holds BipAgents' server side, including its Rust agent engine and compatibility with [Hermes Agent](https://github.com/NousResearch/hermes-agent).
 The apps (iPhone, iPad, Android) are Kerfy Studio's and their source is private; bugs and ideas about them are welcome
 as issues all the same.
 
@@ -16,7 +16,7 @@ as issues all the same.
 | Push relay (Rust) | `relay/` | `cargo test`, `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` in `relay/` |
 | Bips' voices (Pocket TTS server) | `pocket/`, `voices/` | `python -m pytest pocket/tests` |
 | Agents' visible browser | `browser/` | see its README |
-| Hermes patches | `hermes/patches/` | see its README |
+| Hermes patches for older installations | `hermes/patches/` | see its README |
 | Websites | `site/` | `python3 site/build.py --serve` |
 
 The Python tests' dependencies: `pip install -r installer/requirements.txt -r bridge/tests_blackbox/requirements.txt`
@@ -37,8 +37,7 @@ bridge there and point the installer at it with `BIPAGENTS_BRIDGE_BUILD=<folder 
   approvals, sandboxes, the vault). See [SECURITY.md](SECURITY.md).
 - **Tests** come with a change to the bridge, the installer or the relay.
 - **Before deleting a code path**, list everything it did for the person (what they saw, what survived a restart,
-  what a notification opened…) and keep one test per item that checks the screen, not only the bridge's input: see
-  [the removal checklist](internal/notes/removal-checklist.md). A release runs the person's journeys against a real
+  what a notification opened…) and keep one test per item that checks the screen, not only the bridge's input. A release runs the person's journeys against a real
   bridge on both apps ([docs/release-journeys.md](docs/release-journeys.md), `scripts/release-journeys.sh`); one that
   fails stops the release.
 - **Commits** in English, saying what changes for the person using it.

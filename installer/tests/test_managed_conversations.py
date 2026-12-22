@@ -89,7 +89,7 @@ def place(tmp_path, monkeypatch):
     return p
 
 
-def test_new_place_after_encryption_sealing_and_engine_verification(place, monkeypatch):
+def test_new_place_after_encryption_sealing_and_engine_verification(place, monkeypatch, capsys):
     p = place
     migrations.unmark([migrations.RUST_AGENT])
     setup = SimpleNamespace(port=443, language="en", profile="mini", backup=None, keys={"test": 1}, vault_keys=True)
@@ -116,10 +116,12 @@ def test_new_place_after_encryption_sealing_and_engine_verification(place, monke
         p.calls.append("verified")
         return []
 
-    monkeypatch.setattr(migrations, "run", switched)
+    monkeypatch.setattr(migrations, "run_steps", switched)
     args = SimpleNamespace(cloud="ignored", ports=None, push_service="", languages="en")
     assert installer.cloud_install(args, p.runner, SimpleNamespace(cloud="test")) == 0
     assert p.calls == ["encrypt", "seal", "verified", "drain", "stop", "activate", "start"]
+    assert "It's ready" in capsys.readouterr().out
+    assert json.loads(p.config.with_name("setup-progress.json").read_text())["label"] == "Ready"
 
 
 @pytest.fixture
@@ -465,7 +467,7 @@ def test_deferred_backup_keeps_local_hermes_updates_and_fixes(updating, monkeypa
     monkeypatch.setattr(hermes_auto, "enabled", lambda: True)
     monkeypatch.setattr(hermes_auto, "follow", lambda *args: p.tail.append("auto"))
     monkeypatch.setattr(upgrade, "head", lambda: "new")
-    monkeypatch.setattr(upgrade, "git", lambda *args: SimpleNamespace(stdout="hermes/patches/fix.patch"))
+    monkeypatch.setattr(upgrade, "git", lambda *args: SimpleNamespace(stdout="hermes/patches/fix.patch", returncode=0))
     monkeypatch.setattr(update, "main", lambda args: p.tail.append(args[0]))
     assert upgrade.main(["--auto"]) == 0
     assert p.tail == ["auto", "search", "configure", "--fixes-only", "command"]
@@ -501,7 +503,7 @@ def test_pinned_offer_reports_failure_before_migration_without_disclosing_comman
     (p.home / migrations.RUST_SWITCH_STATE).unlink()
     monkeypatch.setenv("BIPAGENTS_TO", "a" * 40)
     monkeypatch.setattr(upgrade, "head", lambda: "a" * 40)
-    monkeypatch.setattr(upgrade, "git", lambda *a: SimpleNamespace(stdout="browser/Containerfile\n"))
+    monkeypatch.setattr(upgrade, "git", lambda *a: SimpleNamespace(stdout="browser/Containerfile\n", returncode=0))
     unit = p.home / ".config/systemd/user/bipagents-browser-test.service"
     unit.parent.mkdir(parents=True)
     unit.touch()

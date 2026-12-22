@@ -818,6 +818,54 @@ pub fn set(path: &Path, keys: &[(&str, Yaml)]) -> anyhow::Result<bool> {
     edit(path, |data| keys.iter().for_each(|(key, value)| set_key(data, key, value.clone())))
 }
 
+/// Several files of a profile changed together or not at all: when `change` fails (a full disk, a write refused), each
+/// is put back. The copies are made first, so a full disk stops there, and going back is only renames.
+pub(crate) fn all_or_none(folder: &Path, names: &[&str], change: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
+    let mut kept = Vec::new();
+    let copied = names.iter().try_for_each(|name| {
+        let path = folder.join(name);
+        let path = path.canonicalize().unwrap_or(path);
+        let copy = path.with_file_name(format!("{name}.bip-before"));
+        let there = match std::fs::copy(&path, &copy) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                let _ = std::fs::remove_file(&copy);
+                return Err(e);
+            }
+        };
+        kept.push((path, there.then_some(copy)));
+        Ok(())
+    });
+    let changed = copied.map_err(anyhow::Error::from).and_then(|()| change());
+    let _lock = changed.is_err().then(|| lock(folder));
+    for (path, copy) in kept {
+        let done = match (&changed, copy) {
+            (Ok(()), Some(copy)) => std::fs::remove_file(copy),
+            (Ok(()), None) => Ok(()),
+            (Err(_), Some(copy)) => std::fs::rename(copy, &path),
+            (Err(_), None) => std::fs::remove_file(&path).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }),
+        };
+        if let Err(e) = done {
+            tracing::warn!(file = %path.display(), error = %e, "profile change not tidied");
+        }
+    }
+    changed
+}
+
+/// A managed HTTP entry never takes ownership of a local command on a linked computer.
+pub(crate) fn local_command(config: &Config, server: &Yaml) -> bool {
+    server.get("command").and_then(Yaml::as_str).is_some()
+        && crate::home_link::requires_sandbox(Path::new(&config.data_dir()))
+}
+
+pub(crate) fn set_web_server(config: &Config, data: &mut Yaml, name: &str, entry: Option<&[(&str, Yaml)]>) {
+    if data.get("mcp_servers").and_then(|m| m.get(name)).is_some_and(|s| local_command(config, s)) {
+        return;
+    }
+    set_server(data, name, entry);
+}
+
 /// `mcp_servers.<name>` set to `entry`'s keys (kept: the entry's other keys, e.g. `enabled`), as `hermes config set
 /// mcp_servers.<name>.<key> <value>` writes each; `entry` None removes the server (`config unset`).
 pub fn set_server(data: &mut Yaml, name: &str, entry: Option<&[(&str, Yaml)]>) {

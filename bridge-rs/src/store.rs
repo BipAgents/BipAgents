@@ -177,7 +177,8 @@ CREATE TABLE IF NOT EXISTS notifications (
     read_at TEXT,
     hidden INTEGER NOT NULL DEFAULT 0,
     push TEXT,
-    dedupe_key TEXT UNIQUE
+    dedupe_key TEXT UNIQUE,
+    push_attempts INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS notifications_agent ON notifications (agent, created_at);
 CREATE INDEX IF NOT EXISTS notifications_thread ON notifications (thread_id, read_at);
@@ -401,6 +402,9 @@ pub(crate) fn check_writer(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// How long after its start a message cut by a stop still gets its line (`watched_runs`).
+const CUT_MESSAGE_DAYS: i64 = 30;
+
 impl Store {
     pub fn open(path: &str) -> anyhow::Result<Store> {
         if path != ":memory:" {
@@ -411,12 +415,12 @@ impl Store {
         // Python's sqlite3 waits 5 s for a lock by default.
         let conn = open_wal(std::path::Path::new(path), std::time::Duration::from_secs(5))
             .with_context(|| format!("cannot open {path}"))?;
-        if crate::threads::lab::enabled() {
-            durable_writer(&conn)?;
-        }
+        durable_writer(&conn)?;
+        // what is deleted is written over, never left readable in the file's free pages (erase.rs)
+        conn.pragma_update(None, "secure_delete", "ON")?;
         conn.execute_batch(SCHEMA)?;
-        crate::threads::lab::init(&conn)?;
         Self::migrate(&conn)?;
+        crate::threads::lab::init(&conn)?;
         if path != ":memory:" {
             let _ = py::chmod(path, 0o600);
         }
@@ -441,6 +445,14 @@ impl Store {
         // a Boîte message's files, as items (JSON list), never `MEDIA:` lines in its text (outbox.rs `ingest`)
         if !has("outbox", "attachments")? {
             conn.execute_batch("ALTER TABLE outbox ADD COLUMN attachments TEXT")?;
+        }
+        // Only messages journaled atomically by OutboxService opt into replay.
+        // Old messages and the native delivery protocol keep NULL.
+        if !has("outbox", "alert_urgent")? {
+            conn.execute_batch("ALTER TABLE outbox ADD COLUMN alert_urgent INTEGER")?;
+        }
+        if !has("notifications", "push_attempts")? {
+            conn.execute_batch("ALTER TABLE notifications ADD COLUMN push_attempts INTEGER NOT NULL DEFAULT 0")?;
         }
         // A pre-upgrade watch may have been silent. Only explicitly opted-in
         // foreground answers may be delivered after a restart.
@@ -500,9 +512,7 @@ impl Store {
             let conn = guard.as_mut().ok_or_else(|| anyhow!("closed database"))?;
             // A shared connection may have been reconfigured. Refuse before
             // running any reservation, publication or transport claim closure.
-            if crate::threads::lab::enabled() {
-                check_writer(conn)?;
-            }
+            check_writer(conn)?;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let out = f(&tx)?;
             tx.commit()?;
@@ -592,14 +602,6 @@ impl Store {
         Ok(())
     }
 
-    /// The long turns' summaries of these conversations' Hermes sessions (their conversation deleted: review R1).
-    pub async fn forget_turn_times(&self, agent: &str, sessions: &[String]) -> anyhow::Result<()> {
-        for session in sessions {
-            self.run("DELETE FROM turn_times WHERE agent=? AND session_id=?", vec![text(agent), text(session)]).await?;
-        }
-        Ok(())
-    }
-
     /// Every long turn's summary of the agent (all its conversations let go: threads `forget_agent`).
     pub async fn forget_agent_turn_times(&self, agent: &str) -> anyhow::Result<()> {
         self.run("DELETE FROM turn_times WHERE agent=?", vec![text(agent)]).await?;
@@ -630,9 +632,16 @@ impl Store {
         Ok(())
     }
 
+    /// The runs to look at after a restart. A person's message (`reply_run`) stays longer: it gets its answer's alert
+    /// or a line however long the program was down, within `CUT_MESSAGE_DAYS`.
     pub async fn watched_runs(&self, max_age_seconds: f64) -> anyhow::Result<Vec<Row>> {
         let cutoff = iso(utcnow() - Duration::microseconds((max_age_seconds * 1_000_000.0) as i64));
-        self.run("DELETE FROM watched_runs WHERE created_at < ?", vec![text(&cutoff)]).await?;
+        let messages = iso(utcnow() - Duration::days(CUT_MESSAGE_DAYS));
+        self.run(
+            "DELETE FROM watched_runs WHERE created_at < ? AND (reply_run IS NULL OR created_at < ?)",
+            vec![text(&cutoff), text(&messages)],
+        )
+        .await?;
         self.run("SELECT * FROM watched_runs ORDER BY created_at", vec![]).await
     }
 
@@ -774,27 +783,52 @@ impl Store {
 
     /// Insert a message; returns `None` when a message with this key was already stored.
     pub async fn add_outbox(&self, agent: &str, text_: &str, extra: NewOutbox) -> anyhow::Result<Option<Row>> {
-        let item_id = py::uuid4_hex();
-        let count = self
-            .run_count(
-                "INSERT OR IGNORE INTO outbox (id, agent, ntfy_id, title, text, created_at, session_id, attachments) \
-                 VALUES (?,?,?,?,?,?,?,?)",
-                vec![
-                    text(&item_id),
-                    text(agent),
-                    opt(extra.ntfy_id.as_deref()),
-                    opt(extra.title.as_deref()),
-                    text(text_),
-                    text(&outbox_stamp()),
-                    opt(extra.session_id.as_deref()),
-                    opt(extra.attachments.as_deref()),
-                ],
-            )
-            .await?;
-        if count == 0 {
-            return Ok(None);
-        }
-        self.get_outbox(&item_id).await
+        self.store_message(agent, text_, extra, None).await
+    }
+
+    /// The journal row is also the durable work item. Neither half can commit alone.
+    pub(crate) async fn store_message(
+        &self, agent: &str, body: &str, extra: NewOutbox, alert: Option<(&crate::notifications::NewRow<'_>, bool)>,
+    ) -> anyhow::Result<Option<Row>> {
+        let id = alert.and_then(|(row, _)| row.ref_id).map(str::to_owned).unwrap_or_else(py::uuid4_hex);
+        let at = alert.and_then(|(row, _)| row.created_at).map(str::to_owned).unwrap_or_else(outbox_stamp);
+        let values = vec![
+            text(&id), text(agent), opt(extra.ntfy_id.as_deref()), opt(extra.title.as_deref()), text(body), text(&at),
+            opt(extra.session_id.as_deref()), opt(extra.attachments.as_deref()),
+            alert.map_or(Param::Null, |(_, urgent)| Param::Integer(i64::from(urgent))),
+        ];
+        let notice = alert.map(|(row, _)| crate::notifications::values(row));
+        self.lab_transaction(move |tx| {
+            let count = tx.execute(
+                "INSERT OR IGNORE INTO outbox (id,agent,ntfy_id,title,text,created_at,session_id,attachments,alert_urgent)
+                 VALUES (?,?,?,?,?,?,?,?,?)", params_from_iter(values),
+            )?;
+            if count == 0 {
+                return Ok(None);
+            }
+            if let Some(params) = notice {
+                anyhow::ensure!(tx.execute(crate::notifications::INSERT, params_from_iter(params))? == 1,
+                    "outbox notification conflict");
+            }
+            let mut query = tx.prepare("SELECT * FROM outbox WHERE id=?")?;
+            let names = query.column_names().map(str::to_owned).collect::<Vec<_>>();
+            Ok(Some(query.query_row([id], |row| row_to_map(row, &names))?))
+        }).await
+    }
+
+    /// Snapshot before starting any producers, so a live delivery never races its own replay.
+    pub(crate) fn pending_messages(&self) -> anyhow::Result<Vec<Row>> {
+        // Building the index reads old pages. A damaged journal must only disable replay.
+        self.count_sync(
+            "CREATE INDEX IF NOT EXISTS pending_boite ON notifications(ref_id) WHERE type='boite' AND push='pending'",
+            &[],
+        )?;
+        self.exec_sync(
+            "SELECT o.*, n.id AS notification, n.thread_id FROM notifications n
+             JOIN outbox o ON o.id=n.ref_id AND o.agent=n.agent
+             WHERE n.type='boite' AND n.push='pending' AND o.alert_urgent IS NOT NULL
+             ORDER BY o.created_at", &[],
+        )
     }
 
     pub async fn set_outbox_audio(&self, item_id: &str, path: &str) -> anyhow::Result<()> {
@@ -817,6 +851,19 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_notification_insert_rolls_back_the_message() {
+        let store = Store::open(":memory:").unwrap();
+        let notice = crate::notifications::NewRow {
+            id: "n_1", agent: "test", kind: "boite", ref_id: Some("first"), dedupe: "duplicate",
+            ..Default::default()
+        };
+        crate::notifications::insert(&store, &notice).await.unwrap();
+        let conflict = crate::notifications::NewRow { id: "n_2", ref_id: Some("second"), ..notice };
+        assert!(store.store_message("test", "Hello", NewOutbox::default(), Some((&conflict, false))).await.is_err());
+        assert!(store.get_outbox("second").await.unwrap().is_none());
+    }
 
     /// 21/11: titles kept with Hermes' wrapper (a rescued task's conversation « 🧩 [OUT-OF-BAND USER MESSAGE… », its
     /// report's Boîte title) cleaned when the store opens; the others untouched; nothing left, no title.
@@ -889,7 +936,8 @@ mod tests {
 
         assert_eq!(store.purge_turn_times(90).await.unwrap(), 1);
         assert_eq!(all().await, ["r_b", "r_new", "r_side"]);
-        store.forget_turn_times("vie", &["s2".to_string()]).await.unwrap();
+        let of = crate::erase::Conversation { thread: "t2".into(), kind: "side".into(), sessions: vec!["s2".into()] };
+        crate::erase::rows(&store, &crate::erase::Gone::conversation("vie", of), false).await.unwrap();
         assert_eq!(all().await, ["r_b", "r_new"]);
         store.forget_agent_turn_times("vie").await.unwrap();
         assert_eq!(all().await, ["r_b"]);
@@ -930,7 +978,7 @@ mod tests {
         let keys: Vec<&String> = item.keys().collect();
         assert_eq!(
             keys,
-            ["id", "agent", "ntfy_id", "title", "text", "created_at", "sent_at", "session_id", "audio_path", "attachments"]
+            ["id", "agent", "ntfy_id", "title", "text", "created_at", "sent_at", "session_id", "audio_path", "attachments", "alert_urgent"]
         );
         assert!(store
             .add_outbox("lea", "Bonjour", NewOutbox { ntfy_id: Some("n1".into()), ..Default::default() })

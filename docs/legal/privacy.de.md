@@ -2,20 +2,20 @@
 
 # Datenschutzerklärung von BipAgents
 
-> Zuletzt aktualisiert: 18. Dezember 2026.
+> Zuletzt aktualisiert: 22. Dezember 2026.
 
 ## Kurz gesagt
 
-- BipAgents verbindet dein Telefon mit **deinen eigenen KI-Agenten**, die auf Hermes Agent aufbauen. Sie laufen
-  entweder **auf deinem eigenen Computer oder Server** oder, mit dem **Alles-inklusive-Angebot**, auf **deinem Server**,
-  einem Konto auf einer Maschine, die Kerfy Studio bei einem Hosting-Partner mietet. Deine Unterhaltungen, deine Dateien,
-  deine Stimme und das Gedächtnis deiner Agenten bleiben auf diesem Server und beim KI-Modellanbieter, der ihnen
-  antwortet. **Kerfy Studio, der Herausgeber der App, liest sie nicht.**
-- Keine Werbung, kein Tracking über Apps oder Websites hinweg. Wir zählen, woher unsere Abonnenten kommen, pro
-  Kampagne und pro Woche (Abschnitt 5.11). Beim Alles-inklusive-Angebot erfassen wir auch, wie die ersten Tage eines
-  Servers verlaufen und welche Funktionen jede Woche genutzt werden, ohne jeden Inhalt (Abschnitte 5.12 und 5.13).
-  Unter Android senden die in die App eingebauten Google-Dienste (Karten, Dokumentenscanner) Google ihre eigenen
-  technischen Daten (Abschnitt 7). Kein Konto mit deinem eigenen Server; ein Konto für das Alles-inklusive-Angebot.
+- BipAgents verbindet dein Telefon mit **deinen eigenen KI-Agenten**. Sie laufen entweder **auf deinem eigenen
+  Computer oder Server** oder, mit dem **Alles-inklusive-Angebot**, auf **deinem Server**, einem Konto auf einer
+  Maschine, die Kerfy Studio bei einem Hosting-Partner mietet. Deine Unterhaltungen, deine Dateien, deine Stimme und
+  das Gedächtnis deiner Agenten bleiben auf diesem Server und beim KI-Modellanbieter, der ihnen antwortet. **Kerfy
+  Studio, der Herausgeber der App, liest sie nicht.**
+- Keine Werbung, kein Tracking über Apps oder Websites hinweg. Wir zählen nur, woher unsere Abonnenten kommen, pro
+  Kampagne und pro Woche (Abschnitt 5.11), und, mit dem Alles-inklusive-Angebot, einige Messwerte der ersten Tage
+  eines Servers, ohne jeden Inhalt (Abschnitt 5.12). Unter Android senden die in die App eingebauten Google-Dienste (Karten,
+  Dokumentenscanner) Google ihre eigenen technischen Daten (Abschnitt 7). Kein Konto mit deinem eigenen Server; ein
+  Konto für das Alles-inklusive-Angebot.
 - Mit deinem eigenen Server kann Kerfy Studio nur fünf Dinge erhalten:
   1. was nötig ist, um deine **Benachrichtigungen** über sein Relay zuzustellen: ein versiegeltes Gerätetoken, nie
      den Text deiner Nachrichten im Klartext;
@@ -56,16 +56,16 @@ Mit deinem eigenen Computer oder deinem eigenen Server:
 
 | Wo | Was dort liegt | Wer entscheidet |
 |---|---|---|
-| **Dein eigener Server** (dein Computer oder ein Server, den du selbst mietest) | Hermes Agent, deine Agenten, deine Unterhaltungen, deine Dateien, ihr Gedächtnis, ihre geplanten Aufgaben, der Passworttresor | Du |
+| **Dein eigener Server** (dein Computer oder ein Server, den du selbst mietest) | BipAgents, deine Agenten, deine Unterhaltungen, deine Dateien, ihr Gedächtnis, ihre geplanten Aufgaben, der Passworttresor | Du |
 | **Dein Modellanbieter** (eine API in der Cloud, zum Beispiel OpenRouter, oder ein Modell, das bei dir läuft) | Jede Nachricht, die deine Agenten ihm schicken, damit er antwortet | Du, nach den Bedingungen dieses Anbieters |
 | **Dein Telefon** | Was die App speichert, um zu funktionieren (Abschnitt 3) | Du |
 | **Kerfy Studio** | Nur das, was in Abschnitt 4 beschrieben ist | Kerfy Studio |
 
-- **BipAgents baut auf Hermes Agent auf, freier Software von Nous Research**
-  (https://github.com/NousResearch/hermes-agent), die du auf deinem eigenen Rechner installierst. Die App verbindet
-  sich direkt damit, über **Tailscale** (ein privates Netz zwischen deinen Geräten) oder über dein **lokales Netz**.
-  Kerfy Studio hostet deine Agenten nicht und hat keinen Zugriff auf deinen Server. Für diese Daten ist Kerfy Studio
-  weder Verantwortlicher noch Auftragsverarbeiter.
+- **BipAgents betreibt deine Agenten mit seiner eigenen Engine**, die du auf deinem eigenen Rechner installierst. Sie
+  ist mit Hermes Agent kompatibel, freier Software von Nous Research (https://github.com/NousResearch/hermes-agent).
+  Die App verbindet sich direkt mit deinem Server, über **Tailscale** (ein privates Netz zwischen deinen Geräten) oder
+  über dein **lokales Netz**. Kerfy Studio hostet deine Agenten nicht und hat keinen Zugriff auf deinen Server. Für
+  diese Daten ist Kerfy Studio weder Verantwortlicher noch Auftragsverarbeiter.
 - **Wenn du einen Server mietest**, hat sein Hoster technisch Zugriff auf dessen Festplatte. Wähle einen, dem du
   vertraust (zum Beispiel in der Europäischen Union).
 - **Dein Modellanbieter** erhält die Nachrichten, auf die er antwortet, und verarbeitet sie nach seinen eigenen
@@ -117,12 +117,13 @@ Seiten, Audios und Routinen, die er erstellt, erscheinen in dieser Unterhaltung.
   Nachrichten in der gemeinsamen Unterhaltung mit deinem Vornamen, und deine Dateien werden entfernt. Um nicht mehr zum
   Agenten zu gehören, bitte sie, dich zu entfernen. Wenn du dein Konto löschst, wird dein Vorname durch „Ehemaliges
   Mitglied“ ersetzt. Du kannst verlangen, dass deine Nachrichten gelöscht werden: Schreib an privacy@bipagents.com. Wenn
-  die Person, die den Agenten erstellt hat, ihn löscht oder ihr Konto oder ihren Server löscht, werden der Agent, seine
-  Unterhaltung und seine Dateien für alle gelöscht.
+  die Person, die den Agenten erstellt hat, ihn löscht, werden der Agent, sein Gedächtnis und seine Dateien für alle
+  gelöscht. Derzeit bleibt ein Teil der Unterhaltung (zum Beispiel der Text von Nachrichten) jedoch auf dem Server
+  dieser Person; wir beheben das. Löscht sie ihren Server, wird alles gelöscht.
 - **Wer entscheidet.** Die Person, die den Agenten erstellt, wählt seine Mitglieder und seine Werkzeuge und kann ein
   Mitglied entfernen. Auf ihrem eigenen Server ist sie den anderen Mitgliedern gegenüber dafür verantwortlich.
 - **Während der Beta** zählt, was die Mitglieder dem Agenten schreiben, als Nutzung des Servers, der ihn hostet. Wird
-  dieser Server trotzdem freigegeben (Abschnitt 5.15), endet die gemeinsame Unterhaltung, die bei der Person liegt, die
+  dieser Server trotzdem freigegeben (Abschnitt 5.14), endet die gemeinsame Unterhaltung, die bei der Person liegt, die
   den Agenten erstellt hat, für alle Mitglieder, bis sie ihren Server zurückholt; dasselbe gilt für das Teilen ihrer
   Agenten zum Lesen.
 
@@ -209,7 +210,8 @@ einer Woche vor bis zwei Monate nach heute (Titel, Zeiten, Ort, Notizen), **nur 
 den des Rundum-Angebots), wenn die App geöffnet wird. Die Kopie bleibt dort, wird bei jedem Senden ersetzt und
 gelöscht, sobald kein Agent sie mehr lesen darf. Nur die Agenten, die du gewählt hast, lesen sie. Für jeden Agenten
 wählst du, ob er deinen Kalender lesen darf und ob er Termine eintragen, verschieben und löschen darf (unter dem
-kleinen Pfeil von „Kalender“); anfangs darf er beides, ohne dich noch einmal zu fragen. Wenn ein Agent, der das darf,
+kleinen Pfeil von „Kalender“); anfangs darf er beides; bevor er einen Termin löscht, fragt er dich. Wenn ein Agent, der
+das darf,
 einen Termin einträgt, ändert oder löscht, erledigt das dein Telefon; ein Recht, das du ihm entziehst, storniert
 seine noch wartenden Anfragen. Das KI-Modell des Agenten erhält die Termine, die der Agent liest, um dir zu antworten.
 Kerfy Studio liest sie nicht (beim Angebot hostet es deinen Server, ohne darauf zuzugreifen, Abschnitt 5.1).
@@ -302,9 +304,12 @@ lesen nur den Namen der Website. Eine Benachrichtigung (Android) bzw. ein eigene
 es läuft, mit „Stopp“. Nie für einen geteilten oder Familien-Agenten. Kerfy Studio erhält nichts davon.
 **Rechtsgrundlage**: die Funktion bereitstellen, die du wählst (Art. 6 Abs. 1 lit. b DSGVO).
 
-**Deine Freigaben.** Die Aktionen, die du für jeden Agenten mit „Immer erlauben“ erlaubt hast, die mit „Immer ablehnen“
-gesperrten Websites und die offenen Anfragen werden auf deinem eigenen Server (oder dem des Angebots) gespeichert; eine offene
-Anfrage wird nach 24 Stunden ohne Antwort gelöscht. Kerfy Studio erhält nichts davon.
+**Deine Freigaben.** Die Aktionen, die du für jeden Agenten mit „Immer erlauben“ erlaubt hast, und die offenen
+Anfragen werden auf deinem eigenen Server (oder dem des Angebots) gespeichert; eine offene Anfrage wird nach 24
+Stunden ohne Antwort gelöscht. Kerfy Studio erhält nichts davon.
+
+**Konten, die deine Agenten anlegen.** Wenn ein Agent auf einer Website ein Konto anlegt, werden der Benutzername und das
+Passwort verschlüsselt im Tresor deines eigenen Servers (oder des Servers des Angebots) aufbewahrt.
 
 ## 4. Was Kerfy Studio erhalten kann
 
@@ -474,23 +479,25 @@ Support). Der Dienst von Kerfy Studio, der Konten, Abos und Server verwaltet, he
   deines Abos, das Hosting deines Servers, das Senden deiner Nachrichten an das KI-Modell, die Sicherungen, die
   E-Mail-Adressen deiner Agenten, wenn du sie einschaltest, die technische Überwachung und die Bearbeitung von
   Missbrauch.
-- **Der Inhalt deines Servers** (deine Agenten, deine Unterhaltungen, deine Dateien, ihr Gedächtnis, ihre Routinen, der
-  Passworttresor): Du entscheidest, was du dort ablegst. Kerfy Studio hostet ihn und lässt ihn vom KI-Modell nur
+- **Der Inhalt deines Servers** (deine Agenten, deine Unterhaltungen, deine Dateien, ihr Gedächtnis, ihre Routinen,
+  der Passworttresor): Du entscheidest, was du dort ablegst. Kerfy Studio hostet ihn und lässt ihn vom KI-Modell nur
   verarbeiten, um dir den Dienst bereitzustellen (Art. 6 Abs. 1 lit. b DSGVO), **ohne darauf zuzugreifen**: Seine
-  Software liest ihn nicht.
-  Signierte Wartungsaufträge können auch die Verschlüsselung auf deinem Server starten. Die Verwaltung erhält das Ergebnis ohne den Inhalt deiner Dateien. Der Zugang zu den
-  Konten von Kerfy Studio bei den Hostern ist dem Unternehmen vorbehalten. Auf den Inhalt eines Servers würde nur
-  zugegriffen, um eine gesetzliche Pflicht zu erfüllen (zum Beispiel eine gerichtliche Anordnung), und du würdest
-  informiert, wenn das Gesetz es erlaubt. Wie jeder Hoster haben OVHcloud und Hetzner physischen Zugang zu ihren
-  Servern. Enthält dein Server Gesundheitsdaten, die von Gesundheit oder das, was du deinen Agenten über deine
-  Gesundheit sagst, hostet Kerfy Studio sie und lässt sie vom KI-Modell nur mit deiner ausdrücklichen Einwilligung
-  verarbeiten (Art. 9 Abs. 2 lit. a DSGVO): für Gesundheit die, die du beim Einschalten für einen Agenten gibst
-  (Abschnitt 3), und nur mit einem Modell, das in der Europäischen Union läuft; für deine Gespräche die ausdrückliche
-  Einwilligung, die du gibst, indem du dich entscheidest, deinen Agenten von deiner Gesundheit zu erzählen, nachdem du
-  in dieser Richtlinie darüber informiert wurdest: Diese Äußerungen werden auf deinem Server gespeichert und vom
-  KI-Modell nur verarbeitet, um dir zu antworten, nur mit einem Modell, das in der Europäischen Union läuft, und
-  niemals für Werbung. Du musst nicht darüber sprechen. Du kannst sie löschen, indem du die Gespräche oder deinen Server
-  löschst, und jederzeit aufhören, darüber zu sprechen.
+  Software liest ihn nicht (die Befehle, die eine Maschine ausführt, dienen dazu, einen Server neu zu installieren,
+  ihn auf eine veröffentlichte Version des quelloffenen Codes von BipAgents zu aktualisieren, ihn wieder zu öffnen,
+  ihn auf eine andere Maschine zu verlegen, ihn zu löschen oder die Schlüssel seines Tresors zu schützen; keiner davon
+  übermittelt uns seinen Inhalt). Der Zugang zu den Konten von Kerfy Studio bei den Hostern ist dem Unternehmen
+  vorbehalten. Auf den Inhalt eines Servers würde nur zugegriffen, um eine gesetzliche Pflicht zu erfüllen (zum
+  Beispiel eine gerichtliche Anordnung), und du würdest informiert, wenn das Gesetz es erlaubt. Wie jeder Hoster haben
+  OVHcloud und Hetzner physischen Zugang zu ihren Servern. Enthält dein Server Gesundheitsdaten, die von Gesundheit
+  oder das, was du deinen Agenten über deine Gesundheit sagst, hostet Kerfy Studio sie und lässt sie vom KI-Modell nur
+  mit deiner ausdrücklichen Einwilligung verarbeiten (Art. 9 Abs. 2 lit. a DSGVO): für Gesundheit die, die du beim
+  Einschalten für einen Agenten gibst (Abschnitt 3), und nur mit einem Modell, das in der Europäischen Union läuft;
+  für deine Gespräche die ausdrückliche Einwilligung, die du gibst, indem du dich entscheidest, deinen Agenten von
+  deiner Gesundheit zu erzählen, nachdem du in dieser Richtlinie darüber informiert wurdest: Diese Äußerungen werden
+  auf deinem Server gespeichert und vom KI-Modell nur verarbeitet, um dir zu antworten, nur mit einem Modell, das in
+  der Europäischen Union läuft, und niemals für Werbung. Du musst nicht darüber sprechen. Du kannst sie löschen, indem
+  du die Gespräche oder deinen Server löschst (derzeit können Spuren eines gelöschten Gesprächs, etwa der Text eines
+  Anrufs, auf deinem Server bleiben; wir beheben das), und jederzeit aufhören, darüber zu sprechen.
 - **Apple und Google** sind für ihre eigenen Verarbeitungen verantwortlich, wenn du dich bei ihnen anmeldest und wenn
   du in ihrem Store bezahlst.
 - **Stripe** (Stripe Payments Europe, Ltd., Irland) wickelt die Zahlung ab, wenn du auf der Website bipagents.com kaufst
@@ -521,7 +528,7 @@ Foto, nie die Schlüssel zu deinem Server.
 **Zwecke.** Dich anmelden, dein Abo und deine Server verbinden, deine Geräte freigeben, dein Konto wiederherstellen, dir
 Anmeldecodes, Sicherheitshinweise (neues Gerät, laufende Wiederherstellung), die Bestätigung deines Kaufs, die
 Eingangsbestätigung eines Widerrufs, die Hinweise zur Löschung, den Hinweis am 5. Tag für einen Beta-Server, dem
-niemand schreibt (Abschnitt 5.15), und den Hinweis zum Ende der Beta schicken, die Einladungen verwalten. Keine
+niemand schreibt (Abschnitt 5.14), und den Hinweis zum Ende der Beta schicken, die Einladungen verwalten. Keine
 Werbe-E-Mails: Eine kommerzielle Nachricht würde nur verschickt, wenn du dein Einverständnis angekreuzt hast.
 **Rechtsgrundlage.** Erfüllung des Vertrags (Art. 6 Abs. 1 lit. b DSGVO).
 **Dauer.** Solange dein Konto besteht. Wenn du seine Löschung beantragst, wird es **30 Tage** danach gelöscht (deine
@@ -620,8 +627,7 @@ Nachweis des Vertrags (Art. 2224 des französischen Zivilgesetzbuchs). Rechnunge
 Android-Geräts: 24 Monate ab der ersten Markierung des Telefons (seine kostenlose Woche oder das erste von ihm aus
 abgeschlossene Abo), getrennt von deinem Konto aufbewahrt. IP-Adresse: nie im Klartext gespeichert; ihr Fingerabdruck im
 Arbeitsspeicher höchstens 15 Minuten für die kostenlose Woche, höchstens 2 Tage für die anderen Grenzen. Der 2 Tage aufbewahrte Fingerabdruck, der eines Android-Telefons, das einen
-Beta-Code eingelöst hat, und die Messwerte jedes Servers (Abschnitt 5.12) bleiben danach bis zu 30 Tage in den
-verschlüsselten Kopien der Datenbank. Die DeviceCheck-Bits bewahrt Apple auf.
+Beta-Code eingelöst hat, und die Messwerte jedes Servers (Abschnitt 5.12) bleiben danach etwas mehr als 32 Tage in den verschlüsselten Kopien der Datenbank (Abschnitt 5.5). Die DeviceCheck-Bits bewahrt Apple auf.
 
 ### 5.4 Dein Server und das KI-Modell
 
@@ -658,23 +664,19 @@ Server eines verkleinerten Tarifs werden 30 Tage nach ihrem Anhalten gelöscht.
 
 ### 5.5 Die Sicherungen
 
-**Verschlüsselung auf deinem Server.** Eine Festplattenkopie allein öffnet den verschlüsselten Ordner nicht. Waren schon Dateien vorhanden, versuchen wir, die Originale vor dem Löschen zu überschreiben. Lesbare Spuren können bleiben, besonders auf SSDs. Eine gestohlene Sicherung bleibt ohne ihren eigenen Schlüssel unlesbar. Wer den laufenden Server kontrolliert, könnte die geöffneten Daten weiterhin lesen.
-
-Dein Tresor, deine E-Mail-Konten und die Verbindungen zu anderen Diensten sind zusätzlich geschützt. Ein Teil des Schlüssels bleibt auf deinem Server. Den anderen verwahrt der Schlüsseldienst von Kerfy Studio bei Scaleway in Amsterdam. Nach einem Neustart fordert dein Server ihn automatisch an, auch ohne dein Handy. Ist der Dienst nicht erreichbar, muss das Öffnen warten.
-
-Kerfy Studio betreibt den Schlüsseldienst und könnte technisch beide Teile zusammenführen. Kerfy Studio sichert den Schlüsseldienst bei IONOS. Frühere Festplattenabbilder und Spuren von Dateien, die vor oder während der Umstellung gelöscht wurden, sind davon ausgenommen. Sicherungen aus der Zeit vor der Versiegelung können noch die alten Tresorschlüssel enthalten.
-
 Dein Server sichert sich wenige Minuten nach jeder Aktivität und mindestens einmal am Tag. Die Sicherung wird **auf dem Server verschlüsselt**, bevor sie ihn verlässt, mit
 einem Schlüssel, der auf dem Server und auf deinen Geräten bleibt, plus einer Kopie dieses Schlüssels, die mit deinem
 Wiederherstellungscode verschlüsselt ist (Abschnitt 5.2) und die Kerfy Studio nicht öffnen kann. Beim Komplettangebot
 liegt der Server auf einer von Kerfy Studio gemieteten Maschine: Der Schlüssel ist also auch dort, und
 technisch könnten der Hoster wie Kerfy Studio darauf zugreifen; unsere Software liest weder deinen Server noch seine
 Sicherungen, und wir täten es nur, wenn das Gesetz uns dazu verpflichtet. Kerfy Studio bewahrt diese Sicherungen bei
-**Scaleway** auf (Scaleway SAS, Frankreich; Objektspeicher in Paris, Region fr-par), ohne sie lesen zu können: die der
-letzten 2 Stunden, dann eine pro Stunde für 48 Stunden, eine pro Tag für 21 Tage, nichts Älteres. Sie werden mit deinem Server gelöscht.
+**Scaleway** auf (Scaleway SAS, Frankreich; Objektspeicher in Paris, Region fr-par), ohne sie lesen zu können.
+Vorgesehen sind die der letzten 2 Stunden, dann eine pro Stunde für 48 Stunden und eine pro Tag für 21 Tage. Sie werden
+mit deinem Server gelöscht.
 Was ein Server aus seinen Sicherungen löscht, legt der Guichet zuerst 5 Tage beiseite (gegen ein böswilliges Löschen),
-dann wird es gelöscht; bei Scaleway wird eine ersetzte oder gelöschte Version einer Datei 1 Tag aufbewahrt und dann gelöscht. So ist, was du löschst oder einen Agenten vergessen lässt, **innerhalb von 30 Tagen**
-aus den Sicherungen verschwunden, alle ihre Kopien eingeschlossen. Die Daten bleiben in der Europäischen Union.
+dann wird es gelöscht; bei Scaleway wird eine ersetzte oder gelöschte Version einer Datei 1 Tag aufbewahrt und dann
+gelöscht. Derzeit bewahrt ein Fehler manche Sicherungen länger auf: Was du löschst oder einen Agenten vergessen lässt,
+kann darin bleiben, bis dein Server gelöscht wird. Wir beheben das. Die Daten bleiben in der Europäischen Union.
 
 **Die Sicherungen des Guichets.** Der Guichet (dein Konto, dein Abo, die technischen Daten der Server) wird ebenfalls bei Scaleway gesichert, in Kopien, die Kerfy Studio vor dem Versand verschlüsselt. Die regulären Kopien werden nach 30 Tagen gelöscht. Um die Datenbank zu einem beliebigen Zeitpunkt der letzten 32 Tage wiederherzustellen, bewahrt Kerfy Studio zusätzlich die letzte vollständige Sicherung vor diesem Zeitraum und die nachfolgenden Änderungsprotokolle verschlüsselt auf. Diese Sicherung kann daher älter als 32 Tage sein.
 
@@ -687,9 +689,9 @@ ein Server für jemand anderen neu installiert, wird das Abbild, das ihn enthiel
 ### 5.6 Die technische Überwachung und die Ausfälle
 
 Alle zwei Minuten schickt jede Maschine dem Guichet: ihren Arbeitsspeicher, ihre Festplatte und ihre Last, und für
-jeden Server, ob seine Bridge antwortet, ob sein Hermes Agent läuft oder schläft, seine BipAgents-Version, die
-Uhrzeit seiner letzten erfolgreichen Sicherung, den Arbeitsspeicher, den er nutzt, ob darin gerade eine Aufgabe läuft,
-die Zahl seiner Agenten mit eigenem Bereich und deine Zeitzone (die Uhrzeit seiner letzten Anfrage der App und seiner
+jeden Server, ob seine Bridge antwortet, ob seine Engine läuft oder schläft, seine BipAgents-Version, die Uhrzeit
+seiner letzten erfolgreichen Sicherung, den Arbeitsspeicher, den er nutzt, ob darin gerade eine Aufgabe läuft, die
+Zahl seiner Agenten mit eigenem Bereich und deine Zeitzone (die Uhrzeit seiner letzten Anfrage der App und seiner
 nächsten Routine werden auch geschickt, aber der Guichet bewahrt sie nicht auf). **Nie Inhalte.** Diese Daten dienen
 dazu, einen Ausfall zu erkennen, Server zu verlegen (in deiner Nacht, nie mitten in einer Aufgabe), dein KI-Guthaben
 montags um 4 Uhr deiner Zeit aufzuladen, Updates in Wellen auszurollen und Kerfy Studio zu alarmieren.
@@ -697,6 +699,9 @@ montags um 4 Uhr deiner Zeit aufzuladen, Updates in Wellen auszurollen und Kerfy
 Wenn die Maschine deines Servers ausfällt, verlegt wird oder zurückkommt, werden deine Telefone über das Relay für
 Benachrichtigungen informiert, mit einem allgemeinen Text: Dafür bewahrt der Guichet die versiegelten Tokens deiner
 Telefone auf, mit deinem Server verbunden.
+
+Nach einer Verlegung bleibt die alte, angehaltene Kopie deines Servers bis zu 7 Tage auf der alten Maschine und wird dann
+gelöscht.
 
 **Rechtsgrundlage.** Erfüllung des Vertrags (Art. 6 Abs. 1 lit. b DSGVO).
 **Dauer.** Die letzten Werte, bei jeder Meldung ersetzt, außer dem Arbeitsspeicher jedes Servers: sein höchster Wert
@@ -715,9 +720,9 @@ und berechtigtes Interesse von Kerfy Studio, seinen Dienst und seine Kunden zu s
 
 ### 5.8 Die E-Mail-Adressen deiner Agenten
 
-**Was das ist.** Du kannst einem Agenten deiner Wahl eine eigene E-Mail-Adresse geben, zum Beispiel
-`lea.k7m2@a.bipagents.com`. Sie ist standardmäßig ausgeschaltet: Du schaltest sie für diesen Agenten in der App ein
-und kannst sie jederzeit entfernen.
+**Was das ist.** Diese Funktion ist noch nicht verfügbar. Sobald sie es ist, kannst du einem Agenten deiner Wahl eine
+eigene E-Mail-Adresse geben, zum Beispiel `lea.k7m2@a.bipagents.com`. Sie wird standardmäßig ausgeschaltet sein: Du
+schaltest sie dann für diesen Agenten in der App ein und kannst sie jederzeit entfernen.
 
 **Wo.** Das Postfach liegt auf dem eigenen Mailserver von Kerfy Studio, einer dedizierten Maschine, die bei Hetzner
 (Deutschland oder Finnland) gemietet ist, getrennt von den Maschinen der Server.
@@ -769,7 +774,7 @@ dieses Anbieters, BipAgents löscht darin nichts, und Kerfy Studio bewahrt nicht
 | EUrouter B.V. (Amsterdam, Niederlande) | KI-Router | An das Modell geschickte Nachrichten, Metadaten | Europäische Union |
 | Hoster der Modelle, Partner von EUrouter | Betreiben das Modell (heute GLM-5.3 Flash) | An das Modell geschickte Nachrichten, mit den Dateien und Fotos, die es sieht | Europäische Union, laut EUrouter |
 | Scaleway SAS (Paris, Frankreich) | Objektspeicher für die Sicherungen (Region fr-par, Paris) | Verschlüsselte Sicherungen der Server, für ihn und für Kerfy Studio unlesbar; verschlüsselte Kopien der Datenbank des Guichets; eine ersetzte oder gelöschte Version wird 1 Tag aufbewahrt | Europäische Union (Frankreich) |
-| Scaleway SAS (Paris, Frankreich) | Schlüsseldienst für Server und Tresor (keys.bipagents.com). Er verwahrt den zum Öffnen benötigten Teil getrennt von der Festplatte des Servers. | Für jeden versiegelten Server: seine Schlüsselhälfte, ein Fingerabdruck seines Tokens, die IP-Adresse seiner Maschine und das Protokoll seiner Anfragen (Uhrzeit, Adresse, Ergebnis), 90 Tage aufbewahrt; der Name eines gelöschten Servers und der Fingerabdruck seines Tokens bleiben, um jede neue Anfrage abzulehnen | Europäische Union (Niederlande) |
+| Scaleway SAS (Paris, Frankreich) | Schlüsseldienst des Tresors (keys.bipagents.com): bewahrt eine Hälfte des Tresorschlüssels jedes Servers auf, dessen Tresor versiegelt ist; die andere Hälfte bleibt auf dem Server, und keine der beiden öffnet den Tresor allein | Für jeden versiegelten Server: seine Schlüsselhälfte, ein Fingerabdruck seines Tokens, die IP-Adresse seiner Maschine und das Protokoll seiner Anfragen (Uhrzeit, Adresse, Ergebnis), 90 Tage aufbewahrt; der Name eines gelöschten Servers und der Fingerabdruck seines Tokens bleiben, um jede neue Anfrage abzulehnen | Europäische Union (Niederlande) |
 | OVHcloud (OVH SAS, Roubaix, Frankreich) | Hostet den Guichet und das Relay, auf einem VPS in Frankreich | Konto, Abo, technische Daten; versiegelte Tokens und die Protokolle des Relays (Abschnitte 4.1 und 5.6) | Frankreich |
 | Scaleway SAS (TEM, Frankreich) | E-Mails des Guichets mit Codes, Einladungen, Bestätigungen, Hinweisen, Supportanfragen und Benachrichtigungen | Löschung des Inhalts bei Zustellung oder endgültiger Ablehnung, nach 36 Stunden erfolgloser Versuche, bei Spam nach 72 Stunden und bei gesperrter Domain nach 15 Tagen. Verschlüsselte Sicherungen bleiben 7 Tage. Adressen, Betreff, Absender-IP, Zeiten, Ergebnisse und Protokolle bleiben, solange die Versanddomain aktiv ist. | Frankreich |
 | Proton AG (Genf, Schweiz) | Kontakt- und Supportpostfächer | Adressen, empfangene Nachrichten und Antworten | Schweiz (Abschnitt 11) |
@@ -850,26 +855,7 @@ Abs. 1 lit. f DSGVO).
 in die Summen des Tages eingerechnet, in denen niemand vorkommt, 2 Jahre aufbewahrt. Sofort gelöscht, wenn der Server
 neu installiert, entfernt oder jemand anderem gegeben wird.
 
-### 5.13 Welche Funktionen jede Woche genutzt werden
-
-Einmal pro Woche schickt dein Server dem Guichet zusammen mit den Daten der technischen Überwachung (Abschnitt 5.6)
-zehn Antworten, jeweils **Ja oder Nein**. Hast du das Notizbuch geöffnet oder etwas hineingeschrieben? Hast du einen
-Familienagenten, einen geteilten Agenten oder eine geteilte Unterhaltung genutzt? Hat dir die App einen Vorschlag
-gezeigt? Hast du einen angenommen? Ist eine Routine gelaufen? Hat ein Agent seinen Browser benutzt? Hast du eine
-Zahlung mit dem Tresor freigegeben? Hast du eine Sprachnachricht geschickt oder einen Live-Anruf gestartet? Hast du
-eine Datei geschickt oder erhalten? Hast du eine Seite geöffnet, die ein Agent erstellt hat?
-
-Diese Antworten werden **ohne jeden Inhalt** verschickt. Weder Namen noch Texte, Websites, Beträge oder die Zahl
-der Nachrichten werden mitgeschickt. Das gilt nur für die Server des Angebots (Beta-Code, kostenlose Woche,
-bezahltes Abo). Mit deinem eigenen Server verlässt nichts davon den Server.
-
-**Rechtsgrundlage.** Berechtigtes Interesse von Kerfy Studio daran, zu wissen, welche Funktionen genutzt werden
-(Art. 6 Abs. 1 lit. f DSGVO).
-**Dauer.** Der Guichet bewahrt die Antworten **pro Server** bis zur wöchentlichen Auszählung auf (höchstens 8 Tage).
-Er löscht sie sofort, wenn der Server neu installiert, entfernt oder jemand anderem gegeben wird. Nach der Auszählung
-bewahrt er 13 Wochen lang nur die Wochensummen auf, in denen niemand vorkommt.
-
-### 5.14 Einen Beta-Code auf der Website anfordern
+### 5.13 Einen Beta-Code auf der Website anfordern
 
 Auf bipagents.com fragt dich „Einen Code holen“ nach deiner E-Mail-Adresse und lässt deinen Browser eine kleine
 Rechenaufgabe gegen Roboter lösen (ALTCHA, bereitgestellt und geprüft von Kerfy Studio, das nichts auf deinem Gerät
@@ -883,7 +869,7 @@ Grenze pro Netz und die Rechenaufgabe gegen Roboter: berechtigtes Interesse von 
 Plätze der Beta fair zu verteilen (Art. 6 Abs. 1 lit. f). **Dauer.** Der Fingerabdruck der Adresse bis zum Ende der Beta, spätestens bis
 zum 5. Januar 2027. Wenn du danach ein Konto erstellst, gilt für dein Konto Abschnitt 5.2.
 
-### 5.15 Ungenutzte Beta-Server
+### 5.14 Ungenutzte Beta-Server
 
 Für die 7-Tage-Regel (Beta-Bedingungen) schickt dein Server dem Guichet nur die Uhrzeit, zu der jemand deinen Agenten
 zuletzt geschrieben hat, nie den Inhalt: eine Nachricht, eine Sprachnachricht, ein Foto oder eine Datei, die einem
@@ -894,8 +880,8 @@ freizugeben, dem seit 7 Tagen niemand geschrieben hat. Am 5. Tag sagt dir der Gu
 der App und per E-Mail, wenn du ein Konto hast (Abschnitt 5.2), Bescheid.
 
 **Bei der Freigabe** (7 Tage ohne Nachricht oder Ende des geschenkten Monats ohne Abo) wird der Server zurückgesetzt, und nichts bleibt dort (das tägliche Abbild von OVHcloud, das ihn enthielt, wird innerhalb von etwa
-einem Tag ersetzt, Abschnitt 5.5). Nur die verschlüsselte Kopie der Sicherungen des Servers, höchstens 21 Tage Verlauf,
-wird 30 Tage bei Scaleway in Paris aufbewahrt, damit du zurückkommen kannst, und dann endgültig gelöscht. Sie kann
+einem Tag ersetzt, Abschnitt 5.5). Nur die verschlüsselte Kopie der Sicherungen des Servers wird 30 Tage bei Scaleway in
+Paris aufbewahrt, damit du zurückkommen kannst, und dann endgültig gelöscht. Sie kann
 Daten aus deinem Notizbuch, zu deiner Gesundheit und, wenn dein Server einen Familienagenten hostet, die Nachrichten
 seiner Mitglieder enthalten: Sie ist ein personenbezogenes Datum. Der Schlüssel zu dieser Kopie liegt dann nur noch
 auf deinem Telefon und in einem versiegelten Tresor, den nur dein Wiederherstellungscode öffnet (Abschnitt 5.2): Kerfy
@@ -910,9 +896,8 @@ Servers.
 ## 6. Was Kerfy Studio nicht tut
 
 - Keine Werbung, keine Werbe-ID, kein Tracking über Apps oder Websites hinweg. Kein Statistik-Tool in der App: nur die
-  Zählung unserer Kampagnen (Abschnitt 5.11) und, mit dem Angebot, die Messwerte der ersten Tage eines Servers und
-  Angaben dazu, welche Funktionen jede Woche genutzt werden (Abschnitte 5.12 und 5.13). Kein Konto, außer für das
-  Alles-inklusive-Angebot.
+  Zählung unserer Kampagnen (Abschnitt 5.11) und, mit dem Angebot, die Messwerte der ersten Tage eines Servers
+  (Abschnitt 5.12). Kein Konto, außer für das Alles-inklusive-Angebot.
 - Kein Verkauf und keine Vermietung von Daten.
 - Kein Training von KI-Modellen mit deinen Daten durch Kerfy Studio.
 - Kein Zugriff auf deinen eigenen Server, auf den Inhalt deines Servers beim Angebot, auf deine Unterhaltungen oder deine Dateien.
@@ -937,6 +922,17 @@ Telefon verlässt; jeder Dienst ist dann für das verantwortlich, was er damit m
   Hat dein Server einen Google-Maps-Schlüssel (derzeit nicht im Komplettangebot), gehen die Orte und die Zeit der Route
   auch an Google (Google LLC, möglicherweise in den USA, zertifiziert nach dem EU-U.S. Data Privacy Framework), um ihre
   Dauer zu berechnen; davon wird nichts gespeichert.
+- **Websuche.** Wenn ein Agent im Web sucht, geht die Frage von einer freien Suchmaschine (SearXNG) aus, die auf deinem
+  eigenen Server (oder auf der Maschine deines Servers beim Angebot) installiert ist und Google, Yahoo, Bing, DuckDuckGo
+  und Wikipedia abfragt. Sie erhalten **die Suchwörter** und sehen die Adresse dieser Maschine, nicht die deines
+  Telefons. Diese Suchmaschine führt kein Protokoll der Suchen. Hat dein eigener Server deinen eigenen Schlüssel für
+  einen Suchdienst (Tavily, Exa, Brave oder Firecrawl), geht die Frage an diesen Dienst. Sie können diese Wörter nach
+  ihren eigenen Regeln außerhalb der Europäischen Union verarbeiten. Ein Hermes Agent, den du schon hattest, behält seine
+  eigenen Sucheinstellungen.
+- **Listen betrügerischer Websites.** Etwa einmal pro Woche lädt dein eigener Server (oder der des Angebots) öffentliche
+  Listen von Phishing-, Betrugs- und Ransomware-Seiten und, je nach Einstellung, von Piraterie- und Torrent-Seiten (The
+  Block List Project) von GitHub herunter (GitHub, Inc., USA), das die Adresse
+  deines Servers sieht. Über dich oder deine Unterhaltungen wird nichts gesendet.
 - **Karten.** Die Karten in den Seiten deiner Agenten kommen von deinem eigenen Server (oder dem des Angebots), der ihre Teile bei
   OpenFreeMap holt: Dein Telefon kontaktiert OpenFreeMap nicht. Bei einem Gespräch, das jemand mit dir zum Lesen teilt,
   fragt dein Telefon OpenFreeMap selbst, das dann seine IP-Adresse und den Kartenausschnitt sieht. Die Karten in
@@ -978,7 +974,22 @@ Telefon verlässt; jeder Dienst ist dann für das verantwortlich, was er damit m
 
 ## 7 bis. Google-Daten (Google Kalender, Google Drive)
 
-Wenn du dein Google-Konto verbindest, erhält dein Server von Google nur, was du erlaubst: deine Kalender und ihre Termine; die Dateien, die deine Agenten für dich erstellen, und die, die du ihnen auswählst. Diese Daten bleiben verschlüsselt auf deinem Server und gehen nur an das KI-Modell, das dem Agenten antwortet: mit dem Angebot über EUrouter und seine Hoster in der Europäischen Union, mit der Anweisung, nichts zu speichern und nichts zu trainieren; auf deinem eigenen Server, oder wenn du einen Agenten mit einem anderen Modell verbindest, an das Modell, das du gewählt hast, nur wenn sein Anbieter sich verpflichtet, sie nicht zum Training eines Modells zu verwenden (die APIs von OpenAI, Anthropic und xAI, die sie höchstens 30 Tage aus Sicherheitsgründen aufbewahren), oder wenn es auf deinem eigenen Gerät oder in deinem Netzwerk läuft; jedes andere Modell, auch ein persönliches ChatGPT- oder Claude-Konto, erhält keine Google-Daten. Kerfy Studio liest sie nicht, verkauft sie nicht und verwendet sie weder für Werbung noch zum Training eines KI-Modells. Du kannst Google jederzeit in der App trennen: Dein Server löscht dann seine Tokens und widerruft den Zugriff bei Google. Die Nutzung und die Weitergabe der von Google-APIs erhaltenen Informationen an jede andere App durch BipAgents entsprechen der [Nutzerdatenrichtlinie der Google-API-Dienste](https://developers.google.com/terms/api-services-user-data-policy), einschließlich der Anforderungen zur eingeschränkten Nutzung (Limited Use).
+Wenn du dein Google-Konto verbindest, erhält dein Server von Google nur, was du erlaubst: deine Kalender und ihre
+Termine; die Dateien, die deine Agenten für dich erstellen, und die, die du ihnen auswählst. Diese Daten bleiben auf
+deinem Server, wo die Zugangstokens für Google verschlüsselt aufbewahrt werden, und in seinen verschlüsselten
+Sicherungen; sie gehen nur an das KI-Modell, das
+dem Agenten antwortet: mit dem Angebot über EUrouter und seine Hoster in der Europäischen Union, mit der Anweisung,
+nichts zu speichern und nichts zu trainieren; auf deinem eigenen Server, oder wenn du einen Agenten mit einem anderen
+Modell verbindest, an das Modell, das du gewählt hast, nur wenn sein Anbieter sich verpflichtet, sie nicht zum
+Training eines Modells zu verwenden (die APIs von OpenAI, Anthropic und xAI, die sie höchstens 30 Tage aus
+Sicherheitsgründen aufbewahren), oder wenn es auf deinem eigenen Gerät oder in deinem Netzwerk läuft; jedes andere
+Modell, auch ein persönliches ChatGPT- oder Claude-Konto, erhält keine Google-Daten. Kerfy Studio liest sie nicht,
+verkauft sie nicht und verwendet sie weder für Werbung noch zum Training eines KI-Modells. Du kannst Google jederzeit
+in der App trennen: Dein Server löscht dann seine Tokens und widerruft den Zugriff bei Google (sind Google Kalender und
+Google Drive beide verbunden, erst wenn beide getrennt sind). Die Nutzung und die
+Weitergabe der von Google-APIs erhaltenen Informationen an jede andere App durch BipAgents entsprechen der
+[Nutzerdatenrichtlinie der Google-API-Dienste](https://developers.google.com/terms/api-services-user-data-policy),
+einschließlich der Anforderungen zur eingeschränkten Nutzung (Limited Use).
 
 Unter Android mit deinem eigenen Server gehen, wenn du „Über Kerfy“ wählst, der Code und die Token von Google Drive über Kerfy Studio, das sie an Google weitergibt, ohne sie zu speichern; mit deinem eigenen Google-Projekt gehen sie nicht darüber.
 
@@ -1081,29 +1092,28 @@ des Guichets und des Relays: OVHcloud, in Frankreich. Hoster der Sicherungen: Sc
 | Rechnungen und Zahlungsbelege eines Kaufs auf der Website | 10 Jahre (Art. L123-22 des französischen Handelsgesetzbuchs); Rechnungen bei Stripe aufbewahrt |
 | Nie eingelöster Beta-Code | Bis er nicht mehr eingelöst werden kann |
 | Eingelöster Beta-Code und seine Verknüpfung zu deinem Konto | Bis dein Beta-Server endet oder in ein bezahltes Abo übergeht |
-| Fingerabdruck eines Android-Telefons, das einen Beta-Code eingelöst hat (getrennt von Code und Konto aufbewahrt) | Solange noch Beta-Codes eingelöst werden können; danach bis zu 30 Tage in den verschlüsselten Kopien der Datenbank |
+| Fingerabdruck eines Android-Telefons, das einen Beta-Code eingelöst hat (getrennt von Code und Konto aufbewahrt) | Solange noch Beta-Codes eingelöst werden können; danach etwas mehr als 32 Tage in den verschlüsselten Kopien der Datenbank (Abschnitt 5.5) |
 | Fingerabdruck des Android-Geräts, mit einem geheimen Schlüssel gehasht (kostenlose Woche) | 24 Monate nach der ersten Markierung des Telefons; getrennt vom Konto aufbewahrt, nicht mit ihm gelöscht |
 | Einladung einer Familienverbindung | 7 Tage oder bis zur Antwort |
 | Teilen zum Lesen (verschlüsselte Kopie, eingeladene Personen) | Bis zum Enddatum, bis zum Beenden oder bis zur Löschung des Kontos |
-| Unterhaltung und Gedächtnis eines Familienagenten | Solange der Agent bei der Person besteht, die ihn erstellt hat |
+| Unterhaltung und Gedächtnis eines Familienagenten | Solange der Agent bei der Person besteht, die ihn erstellt hat; zum Text der Nachrichten siehe Abschnitt 2 bis |
 | Dateien, die an den Familienagenten gesendet werden | Auf dem Server der Person, die ihn erstellt hat, bis der Absender sie löscht, den Agenten nicht mehr nutzt, aus ihm entfernt wird oder die Familie verlässt, oder der Agent gelöscht wird; spätestens die dort für Dateien gewählte Frist (standardmäßig 30 Tage) |
 | Kampagnenname (Abschnitt 5.11) | 13 Monate nach der Aufzeichnung, oder mit dem Konto oder dem Abo |
 | IP-Adresse bei der Reservierung einer kostenlosen Woche | Nie im Klartext gespeichert; im Arbeitsspeicher, als Fingerabdruck, höchstens 15 Minuten |
 | Für „Einen Code holen“ angegebene E-Mail-Adresse | Im Guichet im Klartext: nur so lange, bis der Code verschickt ist; ihr Fingerabdruck: bis zum Ende der Beta, spätestens bis zum 5. Januar 2027 |
-| Fingerabdruck der IP-Adresse (Beta-Codes, „Einen Code holen“, Kündigungsseite der Website, Meldungen geteilter Agenten) | Höchstens 2 Tage; bis zu 30 Tage in den verschlüsselten Kopien der Datenbank |
-| Fingerabdruck der E-Mail-Adresse und eines von deinem Browser gespeicherten Tickets, neben einem auf der Website ausgegebenen Code („Einen Code holen“) | Höchstens einen Tag, gelöscht, sobald der Code benutzt wird; bis zu 30 Tage in den verschlüsselten Kopien der Datenbank. Das Ticket selbst bleibt einen Tag in deinem Browser |
+| Fingerabdruck der IP-Adresse (Beta-Codes, „Einen Code holen“, Kündigungsseite der Website, Meldungen geteilter Agenten) | Höchstens 2 Tage; etwas mehr als 32 Tage in den verschlüsselten Kopien der Datenbank (Abschnitt 5.5) |
+| Fingerabdruck der E-Mail-Adresse und eines von deinem Browser gespeicherten Tickets, neben einem auf der Website ausgegebenen Code („Einen Code holen“) | Höchstens einen Tag, gelöscht, sobald der Code benutzt wird; etwas mehr als 32 Tage in den verschlüsselten Kopien der Datenbank (Abschnitt 5.5). Das Ticket selbst bleibt einen Tag in deinem Browser |
 | Kündigung auf der Website: die Erklärung (E-Mail, Nummer, Grund, gewünschtes Ende, Datum und Uhrzeit) | 3 Jahre |
 | Kündigung auf der Website: die eingegebene E-Mail-Adresse, um die Versuche zu begrenzen | Höchstens 2 Tage |
 | Inhalt deines Servers | Während des Abos, dann 30 Tage (3 Tage nach einer nicht fortgesetzten kostenlosen Woche) |
-| Freigegebener Beta-Server (7 Tage ohne Nachricht an deine Agenten oder Ende des geschenkten Monats am 5. Februar 2027 ohne Abo) | Server zurückgesetzt; nur die verschlüsselte Kopie seiner Sicherungen (höchstens 21 Tage Verlauf) wird aufbewahrt, 30 Tage nach der Freigabe, dann endgültig gelöscht |
+| Freigegebener Beta-Server (7 Tage ohne Nachricht an deine Agenten oder Ende des geschenkten Monats am 5. Februar 2027 ohne Abo) | Server zurückgesetzt; nur die verschlüsselte Kopie seiner Sicherungen wird aufbewahrt, 30 Tage nach der Freigabe, dann endgültig gelöscht |
 | Uhrzeit, zu der jemand deinen Agenten zuletzt geschrieben hat (Beta-Server) | Jedes Mal ersetzt, wenn jemand schreibt; mit dem Server gelöscht |
-| Sicherungen | 2 Stunden (alle), dann 48 Stunden (stündlich), 21 Tage (täglich), nichts Älteres; mit dem Server gelöscht; was du löschst, ist innerhalb von 30 Tagen daraus verschwunden, alle Kopien eingeschlossen |
+| Sicherungen | Vorgesehen: 2 Stunden (alle), 48 Stunden (stündlich), 21 Tage (täglich). Derzeit bleiben manche, bis der Server gelöscht wird (Abschnitt 5.5) |
 | Sicherungsdateien, die ein Server löscht, vom Guichet beiseitegelegt | 5 Tage |
 | Ersetzte oder gelöschte Versionen bei Scaleway (Sicherungen der Server, verschlüsselte Kopien der Datenbank des Guichets) | 1 Tag |
 | Tägliches Abbild von OVHcloud | Ein Punkt pro Tag, innerhalb von etwa einem Tag nach der Neuinstallation des Servers ersetzt |
 | Technische Daten der Maschinen | Die letzten Werte; Arbeitsspeicher jedes Servers, Stunde für Stunde: 7 Tage |
-| Messwerte der ersten Tage eines Servers (Abschnitt 5.12) | Pro Server höchstens 11 Tage, danach bis zu 30 Tage in den verschlüsselten Kopien der Datenbank; Summen pro Tag, ohne Personen: 2 Jahre |
-| Wöchentlich genutzte Funktionen (Abschnitt 5.13) | Pro Server bis zur Auszählung (höchstens 8 Tage), danach 13 Wochen lang nur die Wochensummen ohne Angaben zu Personen |
+| Messwerte der ersten Tage eines Servers (Abschnitt 5.12) | Pro Server höchstens 11 Tage, danach etwas mehr als 32 Tage in den verschlüsselten Kopien der Datenbank (Abschnitt 5.5); Summen pro Tag, ohne Personen: 2 Jahre |
 | Ereignisprotokoll des Guichet (darunter „Beta-Code eingelöst“, mit deinem Konto) | 12 Monate |
 | Metadaten bei EUrouter | Bis zu 12 Monate, laut EUrouter |
 | E-Mails deiner Agenten (Alles-inklusive-Angebot) | 90 Tage pro E-Mail (kann verkürzt werden); das ganze Postfach auf einmal, wenn du die Adresse oder den Agenten entfernst, wenn der Server gelöscht wird oder wenn das Konto gelöscht wird |
@@ -1139,7 +1149,7 @@ Recht).
 **Widerspruchsrecht.** Du kannst jederzeit aus Gründen, die sich aus deiner besonderen Situation ergeben, den
 Verarbeitungen widersprechen, die auf unserem berechtigten Interesse beruhen (Begrenzung von Missbrauch, E-Mails,
 Meldungen, Absturzberichte, Begrenzung der kostenlosen Wochen, Messung unserer Kampagnen, Messwerte der ersten Tage
-eines Servers und Angaben dazu, welche Funktionen jede Woche genutzt werden).
+eines Servers).
 
 **Deine Einwilligung widerrufen.** Für Gesundheit, Kalender, Kontakte, Erinnerungen, den Standort der Erinnerungen an
 Orten und den Dokumentenscanner unter Android widerrufst du deine Einwilligung jederzeit, so einfach, wie du sie

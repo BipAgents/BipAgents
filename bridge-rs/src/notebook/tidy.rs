@@ -1,14 +1,16 @@
 //! The Carnet's nightly pass (« rangement »), cheap by design: the agents file facts as they talk (the rule in their
 //! personality); once a night (or a week, or never: the person's setting) the bridge looks for what they missed.
 //!
-//! 1. A free pre-filter, no model call: only the conversations with new messages since the last pass (a cursor per
-//!    conversation), only the turns where the agent did not write to the Carnet itself, only those that look like they
-//!    hold durable facts (a date, a name, a project, a family word, an appointment…). Nothing left and nothing « À
-//!    ranger »: no model call at all.
+//! 1. A free pre-filter, no model call: only what was said since the last pass (each agent's conversations are read up
+//!    to a time, `tidy.read` of state.json; a summary made meanwhile hides nothing), only the turns where the agent did
+//!    not write to the Carnet itself, only those that look like they hold durable facts (a date, a name, a project, a
+//!    family word, an appointment…). Nothing left and nothing « À ranger »: no model call at all.
 //! 2. Otherwise one call to a small, cheap model (`[notebook] model`, through the agents' own model provider unless
 //!    `[notebook] base_url` says otherwise), with the pages' names and those turns, which answers with what to file
 //!    (`note`, `task`, `merge` lines); the bridge applies them like an agent's writes, attributed to the agent whose
-//!    conversation it was. What it sends is capped (`max_input_chars`).
+//!    conversation it was. What it sends is capped (`max_input_chars`), the oldest first: what does not fit waits for the
+//!    next night. Nothing is dropped unseen: an answer cut short is asked again on half as much, an empty one again
+//!    `TRIES` times at most, and a line leaves « À ranger » only once the answer filed it or set it aside.
 //! 3. A hard monthly cap per install (`[notebook] monthly_cap`, 0.10 € by default): a run that could pass it is cut down
 //!    or skipped; once reached, the pass waits for the next month (the agents keep filing as they talk). Every run logs
 //!    its tokens and its estimated cost (`notebook pass` in the log, and `GET /v1/notebook/runs`).
@@ -36,7 +38,14 @@ pub const RUNS_KEPT: usize = 60;
 /// One turn's text sent at most.
 pub const TURN_CHARS: usize = 700;
 /// What the model may answer.
-pub const MAX_OUTPUT_TOKENS: i64 = 900;
+pub const MAX_OUTPUT_TOKENS: i64 = 2500;
+/// Nights the same passages are sent again to a model that answers nothing, and a line of « À ranger » it says nothing
+/// about, at most.
+const TRIES: i64 = 3;
+/// A turn begun this recently and not answered yet is left for the next pass, with its answer.
+const UNDER_WAY: f64 = 3600.0;
+/// Before a message's own time, by less than two messages ever are apart.
+const JUST_BEFORE: f64 = 0.001;
 /// How often the scheduler looks at the clock.
 pub const TICK: Duration = Duration::from_secs(600);
 
@@ -47,7 +56,9 @@ again: about a person (birthday, family, preferences, what was agreed), a subjec
 steps), an area of life. A fact is not a task: a birthday or someone else's deadline is a dated fact on its page. \
 Add a task only when the person asked for it (« remind me… », « I have to… »: origin asked) or stated their own \
 commitment with a deadline (origin own); never invent one. Skip small talk, one-off questions, passwords and codes, and \
-anything the person asked not to keep. Use an existing page's exact name when the fact is about it. Write each fact \
+anything the person asked not to keep. Each turn says the day it was said: \
+« demain », « samedi » count from that day, never from today; write the date itself, and add no task whose day is \
+past. Use an existing page's exact name when the fact is about it. Write each fact \
 short (one fact an item), in the person's language. Never file health facts. Each turn and line is tagged with its \
 agent and the agent's group (« Pro », « Perso », « Famille »… or work): a Pro or work agent's facts go on the project's \
 subject page or the « Travail » area, never on a family page (« Famille », « Famille élargie », « Toi »'s family). \
@@ -66,7 +77,9 @@ with JSON lines only, one per line, nothing else:
 {\"op\": \"task\", \"agent\": \"<agent id>\", \"origin\": \"asked|own\", \"title\": \"...\", \"due\": \"YYYY-MM-DD\", \"page\": \"<name, optional>\"}
 {\"op\": \"merge\", \"from\": \"<page name>\", \"into\": \"<page name>\"}   (two pages about the same person or subject)
 {\"op\": \"trip\", \"page\": \"<subject name>\"}   (a subject that is clearly a trip)
-Nothing worth filing: answer nothing.";
+{\"op\": \"skip\", \"lines\": [<numbers>]}   (lines « to sort » not worth filing)
+{\"op\": \"end\"}   (always your last line, alone when nothing is worth filing)
+The lines « to sort » are numbered: a note or a task made from some of them also gives \"lines\": [<their numbers>].";
 
 static DURABLE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
@@ -105,7 +118,9 @@ fn wrote_notebook(message: &Dict) -> bool {
                 .or_else(|| c.get("name"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            name.contains("notebook_write") || name.contains("notebook_task")
+            // (a tool the engine found by its search is called through `tool_call`, named in its arguments)
+            let inner = if name == "tool_call" { c.to_string() } else { String::new() };
+            [name, &inner].iter().any(|n| n.contains("notebook_write") || n.contains("notebook_task"))
         }),
         _ => false,
     }
@@ -117,11 +132,14 @@ pub struct Turn {
     pub person: String,
     pub reply: String,
     pub covered: bool,
+    /// When the person said it (Unix seconds; 0: the row does not say).
+    pub at: f64,
 }
 
 /// The turns of `messages` (oldest first). A row Hermes wrote itself (its nudge after an empty reply, a compaction's
 /// rows: hermes_rows.rs) is no turn of the person's: the agent's words after it stay in the turn it went on with, and
-/// its « (empty) » placeholder is no reply.
+/// its « (empty) » placeholder is no reply. The person's words are theirs alone (threads/timeline.rs `person_text`): the
+/// time note each message opens on holds a date, and made every « merci » look like a durable fact.
 pub fn turns(messages: &[Dict]) -> Vec<Turn> {
     let mut out: Vec<Turn> = Vec::new();
     for message in messages {
@@ -131,18 +149,26 @@ pub fn turns(messages: &[Dict]) -> Vec<Turn> {
             continue;
         }
         match role {
-            "user" if crate::hermes_rows::wrote_row(&content(message)) => {}
-            // a sub-agent's report (hermes_rows.rs): no words of the person's, and what the agent says of it next is
-            // not the reply of their turn before
-            "user" if crate::hermes_rows::report_row(&content(message), kind).is_some() => {
-                out.push(Turn { person: String::new(), reply: String::new(), covered: false })
+            "user" => {
+                let raw = content(message);
+                // a sub-agent's report, a routine's prompt, a turn the bridge started: no words of the person's, and
+                // what the agent says of it next is not the reply of their turn before
+                let person = if crate::hermes_rows::wrote_row(&raw) {
+                    continue;
+                } else if crate::hermes_rows::report_row(&raw, kind).is_some() || crate::offer_ideas::scheduled(&raw, kind) {
+                    String::new()
+                } else {
+                    // without the app's note that it answered at once (instant_reply.rs)
+                    match crate::threads::timeline::person_text(&crate::instant_reply::without_note(&raw)) {
+                        Some(words) => tk::squeeze(&words),
+                        // the bridge's own words added during the answer: the turn goes on
+                        None if raw.contains(crate::threads::timeline::STEER_OPEN) => continue,
+                        None => String::new(),
+                    }
+                };
+                let at = message.get("timestamp").and_then(Value::as_f64).unwrap_or(0.0);
+                out.push(Turn { person, reply: String::new(), covered: false, at });
             }
-            // without the app's note that it answered at once (instant_reply.rs): not the person's words
-            "user" => out.push(Turn {
-                person: tk::squeeze(&crate::instant_reply::without_note(&content(message))),
-                reply: String::new(),
-                covered: false,
-            }),
             "assistant" => {
                 if let Some(turn) = out.last_mut() {
                     if wrote_notebook(message) {
@@ -262,46 +288,72 @@ pub(crate) fn tokens_of(chars: usize) -> i64 {
 
 // -- one pass ------------------------------------------------------------------------------------------------------
 
-/// What one agent's conversations gave since the last pass: its turns kept, and the cursors to save.
+/// What one agent's conversations gave since the last pass: its turns kept, and the time they are read up to.
 struct Gathered {
     agent: AgentConfig,
     health: bool,
     seen: usize,
     kept: Vec<Turn>,
-    cursors: Dict,
+    read_to: f64,
 }
 
-async fn gather(hermes: &HermesClient, config: &Config, agent: &AgentConfig, since: f64) -> anyhow::Result<Gathered> {
-    let state = super::read_state(config);
-    let old =
-        state.get("cursors").and_then(|c| c.get(&agent.name)).and_then(Value::as_object).cloned().unwrap_or_default();
-    let mut cursors = Dict::new();
-    let mut seen = 0;
-    let mut kept = Vec::new();
-    for session in hermes.list_sessions(agent, 30).await? {
+/// `agent`'s turns said after `since` and up to `now`.
+async fn gather(
+    hermes: &HermesClient,
+    config: &Config,
+    agent: &AgentConfig,
+    since: f64,
+    now: f64,
+) -> anyhow::Result<Gathered> {
+    let (mut all, mut read_to) = (Vec::new(), now);
+    for session in hermes.list_sessions(agent, 200).await? {
         if !crate::live_brief::is_conversation(&session) {
             continue;
         }
-        let Some(id) = session.get("id").and_then(Value::as_str).map(str::to_string) else { continue };
-        let active = crate::live_brief::seconds(session.get("last_active")).unwrap_or(0.0);
-        let before = old.get(&id).and_then(Value::as_u64).unwrap_or(0) as usize;
-        if active < since && old.contains_key(&id) {
-            cursors.insert(id, json!(before));
+        let Some(id) = session.get("id").and_then(Value::as_str) else { continue };
+        // (a session that does not say when it was last active is read: a doubt never skips a conversation)
+        let active = crate::live_brief::last_activity(&session);
+        if active.is_some_and(|at| at <= since) {
             continue;
         }
-        if active < since && !old.contains_key(&id) && since > 0.0 {
-            continue;
+        let mut turns = turns(&hermes.session_messages_since(agent, id, since).await?);
+        for turn in turns.iter_mut().filter(|t| t.at <= 0.0) {
+            turn.at = active.unwrap_or(now).min(now);
         }
-        let messages = hermes.session_messages(agent, &id).await?;
-        cursors.insert(id, json!(messages.len()));
-        if messages.len() <= before {
-            continue;
+        // a turn still under way is read whole at the next pass
+        if let Some(open) = turns.last().filter(|t| t.reply.is_empty() && t.at > now - UNDER_WAY) {
+            read_to = read_to.min(open.at - JUST_BEFORE);
         }
-        let all = turns(&messages[before..]);
-        seen += all.len();
-        kept.extend(keep(all));
+        all.append(&mut turns);
     }
-    Ok(Gathered { agent: agent.clone(), health: super::health_agent(config, &agent.name), seen, kept, cursors })
+    all.retain(|t| t.at <= read_to);
+    let seen = all.len();
+    Ok(Gathered { agent: agent.clone(), health: super::health_agent(config, &agent.name), seen, kept: keep(all), read_to })
+}
+
+/// Since when `agent`'s conversations are read: up to where the last pass read them; for an agent it did not read then
+/// (new, its Carnet just turned on), since that pass.
+fn read_from(tidy: &Dict, agent: &str, now: f64) -> f64 {
+    let read = tidy.get("read").and_then(Value::as_object);
+    let last = || tidy.get("since").filter(|_| read.is_some());
+    read.and_then(|r| r.get(agent)).or_else(last).and_then(Value::as_f64).unwrap_or_else(|| first_read(tidy, now))
+}
+
+/// The first pass that reads up to a time (22/12): from the last pass that really read something. With the Rust engine
+/// (1.3) none did (« no conversation » every night): what was said since is read now. None ever: a day and a half before
+/// the first pass kept.
+fn first_read(tidy: &Dict, now: f64) -> f64 {
+    let runs = tidy.get("runs").and_then(Value::as_array).cloned().unwrap_or_default();
+    let read = |run: &&Value| {
+        run["turns_seen"].as_i64().unwrap_or(0) > 0
+            && matches!(run["reason"].as_str(), Some("filed" | "nothing to file"))
+    };
+    let at = |run: &Value| crate::live_brief::seconds(run.get("at"));
+    match runs.iter().find(read) {
+        Some(run) => at(run),
+        None => runs.last().and_then(at).map(|at| at - 36.0 * 3600.0),
+    }
+    .unwrap_or(now - 36.0 * 3600.0)
 }
 
 /// `text` cut at `n` characters, « … » after: offer_ideas.rs too.
@@ -518,8 +570,9 @@ async fn run_inner(
     let unsorted = super::unsorted(config, super::REFILE_PER_NIGHT);
     record.insert("unsorted".into(), json!(unsorted.len()));
     let tidy = tidy_state(&super::read_state(config));
-    let since = tidy.get("since").and_then(Value::as_f64).unwrap_or(py::time_time() - 36.0 * 3600.0);
     let now = py::time_time();
+    // each agent's conversations, read up to this time once the pass is done
+    let mut read_to = Dict::new();
     let mut gathered: Vec<Gathered> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     for agent in config.agents.values() {
@@ -528,8 +581,13 @@ async fn run_inner(
         if !super::enabled(config, &agent.name) || super::health_agent(config, &agent.name) {
             continue;
         }
-        match gather(hermes, config, agent, since).await {
-            Ok(g) => gathered.push(g),
+        let since = read_from(&tidy, &agent.name, now);
+        read_to.insert(agent.name.clone(), json!(since));
+        match gather(hermes, config, agent, since, now).await {
+            Ok(g) => {
+                read_to.insert(agent.name.clone(), json!(g.read_to));
+                gathered.push(g);
+            }
             Err(err) => {
                 tracing::warn!(agent = %agent.name, error = %clip(&err.to_string(), 200), "notebook pass: conversations not read");
                 failed.push(agent.name.clone());
@@ -540,34 +598,21 @@ async fn run_inner(
     let kept: usize = gathered.iter().map(|g| g.kept.len()).sum();
     record.insert("turns_seen".into(), json!(seen));
     record.insert("turns_kept".into(), json!(kept));
-    let inbox_lines = to_sort(super::inbox(config).1);
+    // (a line the model said nothing about `TRIES` times stays in « À ranger », no longer sent)
+    let tries = tidy.get("sort_tries").and_then(Value::as_object).cloned().unwrap_or_default();
+    let tried = |line: &String| tries.get(&line_key(line)).and_then(Value::as_i64).unwrap_or(0);
+    let mut inbox_lines = to_sort(super::inbox(config).1);
+    inbox_lines.retain(|line| tried(line) < TRIES);
+    inbox_lines.sort_by_key(tried);
     record.insert("inbox".into(), json!(inbox_lines.len()));
-    let save_cursors = |gathered: &[Gathered]| -> anyhow::Result<()> {
-        let _guard = super::lock();
-        super::update_state(config, |s| {
-            let mut cursors = match s.get("cursors") {
-                Some(Value::Object(m)) => m.clone(),
-                _ => Dict::new(),
-            };
-            for g in gathered {
-                cursors.insert(g.agent.name.clone(), Value::Object(g.cursors.clone()));
-            }
-            s.insert("cursors".into(), Value::Object(cursors));
-            let mut tidy = tidy_state(s);
-            tidy.insert("since".into(), json!(now));
-            s.insert("tidy".into(), Value::Object(tidy));
-        })?;
-        Ok(())
-    };
     if kept == 0 && inbox_lines.is_empty() && unsorted.is_empty() {
         record.insert("reason".into(), json!(if seen == 0 { "no conversation" } else { "nothing to file" }));
-        save_cursors(&gathered)?;
-        return Ok(());
+        return save_read(config, read_to, now, None, &[]);
     }
     let cap = config.notebook.monthly_cap;
     let spent = spending(config).get("eur").and_then(Value::as_f64).unwrap_or(0.0);
     let left = cap - spent;
-    // the input: the pages' names, the turns (the newest kept when cut), the lines to sort
+    // the input: the pages' names, the turns (the oldest first, of all the agents), the lines to sort
     let pages: Vec<String> = super::all_pages(config, Part::Main)
         .into_iter()
         .filter(|(_, p)| super::KINDS.contains(&p.kind().as_str()))
@@ -586,17 +631,9 @@ async fn run_inner(
         if pages.is_empty() { "(none yet)".into() } else { pages.join("\n") }
     );
     index = clip(&index, 3000);
-    let mut blocks: Vec<String> = Vec::new();
-    for g in &gathered {
-        for turn in &g.kept {
-            blocks.push(format!(
-                "[{}]\nPerson: {}\nAgent: {}",
-                agent_tag(config, &g.agent.name),
-                clip(&turn.person, TURN_CHARS),
-                clip(&turn.reply, TURN_CHARS / 2)
-            ));
-        }
-    }
+    let mut queue: Vec<(&AgentConfig, &Turn)> =
+        gathered.iter().flat_map(|g| g.kept.iter().map(|turn| (&g.agent, turn))).collect();
+    queue.sort_by(|a, b| a.1.at.total_cmp(&b.1.at));
     let budget_chars = config.notebook.max_input_chars;
     // the most chars this run may send without passing the cap (its answer counted at its maximum)
     let affordable = if config.notebook.price_in > 0.0 {
@@ -609,20 +646,41 @@ async fn run_inner(
     let room = budget_chars.min(affordable);
     if left <= 0.0 || room < 400 {
         record.insert("reason".into(), json!("monthly cap reached"));
-        // the cursors stay: those turns are looked at again next month
+        // nothing counts as read: those turns are looked at again next month
         return Ok(());
     }
+    // after an answer cut short: at most half of what that call held (`retry`, below)
+    let retry = tidy.get("retry").cloned().unwrap_or(Value::Null);
+    let limit = retry["limit"].as_u64().map_or(usize::MAX, |n| n.max(1) as usize);
     let mut kept_blocks: Vec<String> = Vec::new();
     let mut size = 0;
-    for block in blocks.iter().rev() {
+    for (agent, turn) in queue.iter().take(limit) {
+        let block = format!(
+            "[{} · said {}]\nPerson: {}\nAgent: {}",
+            agent_tag(config, &agent.name),
+            chrono::DateTime::from_timestamp(turn.at as i64, 0).unwrap_or_default().with_timezone(&Local).format("%A %Y-%m-%d"),
+            clip(&turn.person, TURN_CHARS),
+            clip(&turn.reply, TURN_CHARS / 2)
+        );
         if size + block.len() > room {
             break;
         }
         size += block.len();
-        kept_blocks.insert(0, block.clone());
+        kept_blocks.push(block);
+    }
+    let (now_sent, waiting) = queue.split_at(kept_blocks.len());
+    // what waits for the next night is not read yet
+    for (agent, turn) in waiting {
+        let before = turn.at - JUST_BEFORE;
+        if read_to.get(&agent.name).and_then(Value::as_f64).is_some_and(|at| at > before) {
+            read_to.insert(agent.name.clone(), json!(before));
+        }
+    }
+    if !waiting.is_empty() {
+        record.insert("waiting".into(), json!(waiting.len()));
     }
     let mut sent_inbox: Vec<String> = Vec::new();
-    for line in &inbox_lines {
+    for line in inbox_lines.iter().take(limit.saturating_sub(kept_blocks.len())) {
         if size + line.len() > room {
             break;
         }
@@ -630,7 +688,7 @@ async fn run_inner(
         sent_inbox.push(line.clone());
     }
     let mut sent_unsorted: Vec<super::Unsorted> = Vec::new();
-    for line in &unsorted {
+    for line in unsorted.iter().take(limit.saturating_sub(kept_blocks.len() + sent_inbox.len())) {
         let size_of = line.page.len() + line.fact.len() + 20;
         if size + size_of > room {
             break;
@@ -638,7 +696,8 @@ async fn run_inner(
         size += size_of;
         sent_unsorted.push(line.clone());
     }
-    if kept_blocks.is_empty() && sent_inbox.is_empty() && sent_unsorted.is_empty() {
+    let sent = kept_blocks.len() + sent_inbox.len() + sent_unsorted.len();
+    if sent == 0 {
         record.insert("reason".into(), json!("monthly cap reached"));
         return Ok(());
     }
@@ -646,14 +705,15 @@ async fn run_inner(
     // line of the answer names is only the model's word, so no health of the answer is filed (`apply`)
     let facing = crate::vault::others_facing_agents(config);
     let faces = |agent: &str| agent.contains(crate::households::SEPARATOR) || facing.contains(&agent.trim().to_lowercase());
-    let mixed = gathered.iter().any(|g| !g.kept.is_empty() && faces(&g.agent.name))
+    let mixed = now_sent.iter().any(|(agent, _)| faces(&agent.name))
         || sent_inbox.iter().any(|line| inbox_agent(config, line).is_some_and(|a| faces(&a)));
     let mut user = format!(
         "{index}\n\nConversations:\n{}",
         if kept_blocks.is_empty() { "(none)".into() } else { kept_blocks.join("\n\n") }
     );
     if !sent_inbox.is_empty() {
-        let tagged: Vec<String> = sent_inbox.iter().map(|line| inbox_line(config, line)).collect();
+        let tagged: Vec<String> =
+            sent_inbox.iter().enumerate().map(|(n, line)| format!("{}. {}", n + 1, inbox_line(config, line))).collect();
         user.push_str(&format!("\n\nTo sort (from the agents' memories):\n{}", tagged.join("\n")));
     }
     if !sent_unsorted.is_empty() {
@@ -686,32 +746,107 @@ async fn run_inner(
     record.insert("eur".into(), json!((cost(config, tokens_in, tokens_out) * 1_000_000.0).round() / 1_000_000.0));
     if status >= 400 {
         record.insert("reason".into(), json!(format!("the model answered {status}")));
-        return Ok(()); // the cursors stay: tried again next night
+        return Ok(()); // nothing counts as read: tried again next night
     }
-    if crate::model_route::cut_before_answer(&data) {
-        record.insert("reason".into(), json!("token limit reached before the answer"));
-        return Ok(()); // keep the cursors for the next pass
+    let choice = data.pointer("/choices/0").cloned().unwrap_or(Value::Null);
+    let answer = choice.pointer("/message/content").and_then(Value::as_str).unwrap_or("").to_string();
+    let ended = ended(&answer, choice["finish_reason"].as_str());
+    // an answer cut short or empty says nothing of what it leaves out: nothing of it is filed nor counted as read.
+    // Cut: asked again on half as much; empty, or cut on one passage: again as it is, `TRIES` times at most, then left
+    let mut next: Option<Value> = None;
+    if ended != Ended::Whole {
+        record.insert("reason".into(), json!(if ended == Ended::Cut { "the answer was cut short" } else { "no answer" }));
+        let tried = retry["tried"].as_i64().unwrap_or(0);
+        let again = if ended == Ended::Cut && sent > 1 {
+            Some(json!({"tried": tried, "limit": sent / 2}))
+        } else if tried + 1 < TRIES {
+            Some(json!({"tried": tried + 1, "limit": retry["limit"]}))
+        } else {
+            None
+        };
+        if let Some(again) = again {
+            return keep_retry(config, Some(again));
+        }
+        next = retry["limit"].as_u64().map(|n| json!({"limit": n}));
+    } else if limit != usize::MAX && limit < sent + waiting.len() {
+        next = Some(json!({"limit": limit.saturating_mul(2)}));
     }
-    let answer = data
-        .get("choices")
-        .and_then(|c| c.get(0))
-        .and_then(|c| c.get("message"))
-        .and_then(|m| m.get("content"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
     let c = config.clone();
     let agents: Vec<(String, bool)> = gathered.iter().map(|g| (g.agent.name.clone(), g.health)).collect();
-    let applied = tokio::task::spawn_blocking(move || {
-        let applied = apply(&c, &answer, &agents, &sent_inbox, mixed)?;
+    let whole = ended == Ended::Whole;
+    let (applied, sent_inbox) = tokio::task::spawn_blocking(move || {
+        let applied = if whole { apply(&c, &answer, &agents, &sent_inbox, mixed)? } else { 0 };
         let _guard = super::lock();
         super::mark_tried(&c, &sent_unsorted)?;
-        anyhow::Ok(applied)
+        anyhow::Ok((applied, sent_inbox))
     })
     .await??;
     record.insert("applied".into(), json!(applied));
-    record.insert("reason".into(), json!("filed"));
-    save_cursors(&gathered)?;
+    if whole {
+        record.insert("reason".into(), json!("filed"));
+    }
+    save_read(config, read_to, now, next, &sent_inbox)
+}
+
+/// How the model's answer ended.
+#[derive(Debug, PartialEq)]
+enum Ended {
+    Whole,
+    Cut,
+    Empty,
+}
+
+/// `answer` ended by its token limit, or in the middle of a line: cut. Without a single line: empty (« nothing to file »
+/// is said, `{"op": "end"}`; a model that never says it costs `TRIES` calls).
+fn ended(answer: &str, finish_reason: Option<&str>) -> Ended {
+    let last = answer.lines().map(|l| l.trim().trim_matches(',')).rfind(|l| l.starts_with('{'));
+    match last {
+        _ if finish_reason == Some("length") => Ended::Cut,
+        None => Ended::Empty,
+        Some(line) if serde_json::from_str::<Value>(line).is_err() => Ended::Cut,
+        Some(_) => Ended::Whole,
+    }
+}
+
+/// How `sort_tries` keeps a line of « À ranger »: its fingerprint, never its text.
+fn line_key(line: &str) -> String {
+    super::forget::hash(&super::fold(line))
+}
+
+/// What the next pass sends again after an answer that was not whole.
+fn keep_retry(config: &Config, retry: Option<Value>) -> anyhow::Result<()> {
+    let _guard = super::lock();
+    super::update_state(config, |s| {
+        let mut tidy = tidy_state(s);
+        tidy.shift_remove("retry");
+        tidy.extend(retry.map(|r| ("retry".to_string(), r)));
+        s.insert("tidy".into(), Value::Object(tidy));
+    })?;
+    Ok(())
+}
+
+/// The pass done: each agent's conversations read up to `read_to`, this pass's time, what the next one is limited to,
+/// and one more try for the lines of « À ranger » it sent (`sent`) that are still there.
+fn save_read(config: &Config, read_to: Dict, now: f64, retry: Option<Value>, sent: &[String]) -> anyhow::Result<()> {
+    keep_retry(config, retry)?;
+    let _guard = super::lock();
+    let left = super::inbox(config).1;
+    super::update_state(config, |s| {
+        let mut tidy = tidy_state(s);
+        tidy.insert("read".into(), Value::Object(read_to));
+        tidy.insert("since".into(), json!(now));
+        let before = tidy.get("sort_tries").and_then(Value::as_object).cloned().unwrap_or_default();
+        let mut tries = Dict::new();
+        for line in &left {
+            let key = line_key(line);
+            let n = before.get(&key).and_then(Value::as_i64).unwrap_or(0) + i64::from(sent.contains(line));
+            if n > 0 {
+                tries.insert(key, json!(n));
+            }
+        }
+        tidy.insert("sort_tries".into(), Value::Object(tries));
+        s.insert("tidy".into(), Value::Object(tidy));
+    })?;
     Ok(())
 }
 
@@ -753,6 +888,8 @@ fn inbox_agent(config: &Config, line: &str) -> Option<String> {
 /// The model's lines applied (each checked as an agent's write would be). Returns how many changed something.
 /// `mixed`: the call held a passage of an agent other people talk to — no health of the answer is filed apart then
 /// (review of carnet-health-file-apart, 05/12: the agent a line names is the model's word, not a proof).
+/// `inbox`: the lines of « À ranger » sent, numbered from 1: those a line of the answer filed or set aside (`lines`)
+/// leave it, no other.
 pub fn apply(
     config: &Config,
     answer: &str,
@@ -762,6 +899,7 @@ pub fn apply(
 ) -> anyhow::Result<usize> {
     let _guard = super::lock();
     let mut applied = 0;
+    let mut sorted: Vec<String> = Vec::new();
     for line in answer.lines() {
         let line = line.trim().trim_matches(',');
         if !line.starts_with('{') {
@@ -795,6 +933,8 @@ pub fn apply(
         let part = Part::Main;
         // only what the person asked or committed to (never a proposal: that is the agents', with the person)
         let origin = if s("origin") == "own" { "own" } else { "asked" };
+        // something of it was left out here (someone else's health, a note without a fact): its lines stay to sort
+        let mut left_out = false;
         let result: anyhow::Result<bool> = match s("op").as_str() {
             "note" => {
                 let kind = if super::KINDS.contains(&s("kind").as_str()) { s("kind") } else { "subject".into() };
@@ -812,6 +952,8 @@ pub fn apply(
                 } else {
                     summary.as_str()
                 };
+                left_out = !own && !apart.is_empty()
+                    || apart.is_empty() && facts.iter().all(|f| f.trim().is_empty()) && summary.trim().is_empty();
                 let filed = if own && !apart.is_empty() {
                     super::file_apart(config, &kind, &page, &s("section"), &apart, &[], &who).map(|n| n > 0)
                 } else {
@@ -830,11 +972,18 @@ pub fn apply(
                 if own {
                     super::task_apart_locked(config, &s("title"), &s("due"), &page, origin, &who)
                 } else {
+                    left_out = true;
                     Ok(false)
                 }
             }
+            // said days ago (the first nights catch up): never a reminder for a day already past
+            "task" if !s("due").is_empty() && s("due") < Local::now().format("%Y-%m-%d").to_string() => {
+                left_out = true;
+                Ok(false)
+            }
             "task" => super::add_task_locked(config, part, &s("title"), &s("due"), &page, origin, "", &who)
                 .map(|added| !added.existing),
+            "skip" => Ok(false),
             // nothing else on a page made for it
             _ if health_page => Ok(false),
             "refile" => super::refile_locked(config, &page, &s("fact"), &s("section"), &Who::tidy(config)),
@@ -842,15 +991,17 @@ pub fn apply(
             "trip" => super::trip::convert_locked(config, &page, &Who::tidy(config)),
             _ => Ok(false),
         };
+        if result.is_ok() && !left_out && ["note", "task", "skip"].contains(&s("op").as_str()) {
+            let cited = op.get("lines").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64);
+            sorted.extend(cited.filter_map(|n| inbox.get((n as usize).checked_sub(1)?).cloned()));
+        }
         match result {
             Ok(true) => applied += 1,
             Ok(false) => {}
             Err(err) => tracing::debug!(error = %err, "notebook pass: a line not applied"),
         }
     }
-    if !inbox.is_empty() {
-        super::inbox_remove_locked(config, inbox, &Who::tidy(config))?;
-    }
+    super::inbox_remove_locked(config, &sorted, &Who::tidy(config))?;
     Ok(applied)
 }
 
@@ -930,6 +1081,65 @@ mod tests {
         let kept = keep(all);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].person, "Mon frère Paul arrive samedi");
+    }
+
+    /// 22/12: the time each message opens on holds a date and made every « merci » look durable; a routine's prompt and
+    /// the engine's own summary are not the person's words; a Carnet write called through `tool_call` counts.
+    #[test]
+    fn only_the_persons_own_words_are_read() {
+        let mut filed = message("assistant", "Noté.");
+        filed.insert(
+            "tool_calls".into(),
+            json!([{"function": {"name": "tool_call", "arguments": "{\"name\": \"notebook_write\", \"arguments\": {}}"}}]),
+        );
+        let summary = format!("{}12 messages précédents de cette conversation]\nPaul arrive le 3 novembre", crate::agent_runtime::SUMMARY_OPENING);
+        let all = turns(&[
+            message("user", "<!--bip:now jeudi 29 octobre 2026, 9 h 12-->\nmerci !"),
+            message("assistant", "Avec plaisir."),
+            message("user", &summary),
+            message("user", "<!--bip:routine météo-->\nDonne la météo du 3 novembre"),
+            message("assistant", "Soleil le 3 novembre."),
+            message("user", "<!--bip:now jeudi 29 octobre 2026, 9 h 15-->\nMon frère Paul arrive le 3 novembre"),
+            filed,
+        ]);
+        assert_eq!(all[0].person, "merci !");
+        assert!(all.iter().all(|t| !t.person.contains("météo") && !t.person.contains("Résumé")), "{all:?}");
+        assert!(all.last().unwrap().covered);
+        assert!(keep(all).is_empty());
+    }
+
+    #[test]
+    fn an_answer_cut_short_or_empty_is_told_from_a_whole_one() {
+        assert_eq!(ended("{\"op\": \"end\"}", Some("stop")), Ended::Whole);
+        assert_eq!(ended("```json\n{\"op\": \"skip\", \"lines\": [1]},\n```", None), Ended::Whole);
+        assert_eq!(ended("{\"op\": \"end\"}", Some("length")), Ended::Cut);
+        assert_eq!(ended("{\"op\": \"end\"}\n{\"op\": \"note\", \"ki", None), Ended::Cut);
+        assert_eq!(ended("", Some("length")), Ended::Cut);
+        assert_eq!(ended("", Some("stop")), Ended::Empty);
+        assert_eq!(ended("Nothing worth filing.", None), Ended::Empty);
+    }
+
+    /// Where the first pass that keeps a time starts: from the last one that read something, never a guess that skips.
+    #[test]
+    fn the_first_read_starts_at_the_last_pass_that_read() {
+        let now = 1_000_000_000.0;
+        let iso = |at: f64| chrono::DateTime::from_timestamp(at as i64, 0).unwrap().to_rfc3339();
+        let run = |at: f64, reason: &str, seen: i64| json!({"at": iso(at), "reason": reason, "turns_seen": seen});
+        let tidy = |runs: Vec<Value>| json!({"since": now - 60.0, "runs": runs}).as_object().unwrap().clone();
+        let runs = vec![
+            run(now - 100.0, "no conversation", 0),
+            run(now - 150.0, "monthly cap reached", 5),
+            run(now - 200.0, "filed", 3),
+            run(now - 300.0, "filed", 3),
+        ];
+        assert_eq!(read_from(&tidy(runs), "vie", now), now - 200.0);
+        let never = vec![run(now - 100.0, "no conversation", 0), run(now - 90_000.0, "no conversation", 0)];
+        assert_eq!(read_from(&tidy(never), "vie", now), now - 90_000.0 - 129_600.0);
+        assert_eq!(read_from(&Dict::new(), "vie", now), now - 129_600.0);
+        // then its own time; an agent the last pass did not read: that pass's
+        let mut kept = tidy(vec![]);
+        kept.insert("read".into(), json!({"vie": now - 10.0}));
+        assert_eq!((read_from(&kept, "vie", now), read_from(&kept, "new", now)), (now - 10.0, now - 60.0));
     }
 
     /// 05/12: a sub-agent's report (one, or a batch behind Hermes' header) is no turn of the person's, and the agent's

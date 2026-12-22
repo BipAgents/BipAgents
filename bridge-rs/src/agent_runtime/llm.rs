@@ -1,6 +1,7 @@
 //! OpenAI-compatible streaming LLM client with full GLM-5.3 Flash, DeepSeek V4.1 Flash, and local
 //! thinking-model resilience (patches 0010, 0011, 0020, 0025, 0027).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
@@ -108,6 +109,8 @@ struct ModelStream {
     /// The provider said the reply ended (`finish_reason`, `response.completed`, `message_stop`).
     finished: bool,
     malformed: bool,
+    /// The stream ended in the middle of an event, before any text.
+    cut: bool,
     cancelled: bool,
     steered: bool,
 }
@@ -168,30 +171,19 @@ impl ModelStream {
                     return Ok(Some(value));
                 }
                 // A cut inside the first tool event is not an empty reply.
-                Err(_) if self.eof && !keep_text => return Err("incomplete model stream event".into()),
+                Err(_) if self.eof && !keep_text => self.cut = true,
                 Err(_) => self.malformed = true,
             }
         }
         Ok(None)
     }
 
-    // An unfinished call must never become a no-argument call (or let
-    // earlier actions in the same interrupted batch run on their own).
-    fn check_tools<K>(
-        &self,
-        calls: &mut BTreeMap<K, (String, String, String)>,
-        complete: bool,
-    ) -> Result<(), String> {
+    /// Whether the batch arrived cut: none of its calls may run (`LlmResponse::incomplete`).
+    fn cut_tools<K>(&self, calls: &mut BTreeMap<K, (String, String, String)>, complete: bool) -> bool {
         if self.cancelled || self.steered {
             calls.clear();
         }
-        if calls.values().any(|(_, name, args)| {
-            !complete || self.malformed || name.trim().is_empty()
-                || (!args.trim().is_empty() && !serde_json::from_str::<Value>(args).is_ok_and(|v| v.is_object()))
-        }) {
-            return Err("incomplete tool call in model stream".into());
-        }
-        Ok(())
+        self.cut || (!calls.is_empty() && (!complete || self.malformed))
     }
 }
 
@@ -206,10 +198,31 @@ pub struct LlmResponse {
     pub usage: CallUsage,
     pub content_filtered: bool,
     pub call_markup_only: bool,
+    /// The stream ended before its tool calls did.
+    cut_calls: bool,
     pub interrupted_by_steer: bool,
     pub interrupted_by_cancel: bool,
     // A cancelled in-flight call keeps its usage event. A pause between attempts has no call to record.
     pub(super) interrupted_during_backoff: bool,
+}
+
+impl LlmResponse {
+    /// A call cut or malformed, in any provider's shape: it must never become a no-argument call, nor let the
+    /// others of the same interrupted batch run on their own.
+    fn incomplete(&self) -> bool {
+        self.cut_calls || !self.tool_calls.is_empty()
+            && (matches!(self.finish_reason.as_deref(), Some("length" | "max_tokens" | "incomplete"))
+                || self.tool_calls.iter().any(|call| {
+                    call.name.trim().is_empty() || !(call.arguments.trim().is_empty()
+                        || serde_json::from_str::<Value>(&call.arguments).is_ok_and(|v| v.is_object()))
+                }))
+    }
+
+    /// Something to show or to do, or a reason to stop here.
+    fn answers(&self) -> bool {
+        self.interrupted_by_cancel || self.interrupted_by_steer || self.content_filtered
+            || !self.content.trim().is_empty() || !self.tool_calls.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -809,9 +822,7 @@ where
                             let id = item.get("call_id").or_else(|| item.get("id")).and_then(Value::as_str).unwrap_or("tc").to_string();
                             let name = item.get("name").and_then(Value::as_str).unwrap_or("").to_string();
                             let args = item.get("arguments").and_then(Value::as_str).unwrap_or("{}").to_string();
-                            if !name.is_empty() {
-                                tool_calls.push(ToolCall { id, name, arguments: args });
-                            }
+                            tool_calls.push(ToolCall { id, name, arguments: args });
                         }
                         _ => {}
                     }
@@ -829,6 +840,7 @@ where
                 usage,
                 content_filtered: false,
                 call_markup_only: false,
+                cut_calls: false,
                 interrupted_by_steer: false,
                 interrupted_by_cancel: false,
                 interrupted_during_backoff: false,
@@ -880,11 +892,9 @@ where
             }
         }
     }
-    stream.check_tools(&mut fc_by_item, finish_reason.is_some())?;
+    let cut_calls = stream.cut_tools(&mut fc_by_item, finish_reason.is_some());
     for (_, (id, name, args)) in fc_by_item {
-        if !name.is_empty() {
-            tool_calls.push(ToolCall { id, name, arguments: if args.is_empty() { "{}".into() } else { args } });
-        }
+        tool_calls.push(ToolCall { id, name, arguments: if args.is_empty() { "{}".into() } else { args } });
     }
     Ok(LlmResponse {
         native_silence: false,
@@ -895,6 +905,7 @@ where
         usage,
         content_filtered: false,
         call_markup_only: false,
+        cut_calls,
         interrupted_by_steer: stream.steered,
         interrupted_by_cancel: stream.cancelled,
         interrupted_during_backoff: false,
@@ -1048,9 +1059,7 @@ where
                             let id = b.get("id").and_then(Value::as_str).unwrap_or("tc").to_string();
                             let name = b.get("name").and_then(Value::as_str).unwrap_or("").to_string();
                             let args = b.get("input").map(|v| v.to_string()).unwrap_or_else(|| "{}".into());
-                            if !name.is_empty() {
-                                tool_calls.push(ToolCall { id, name, arguments: args });
-                            }
+                            tool_calls.push(ToolCall { id, name, arguments: args });
                         }
                         _ => {}
                     }
@@ -1068,6 +1077,7 @@ where
                 usage,
                 content_filtered: false,
                 call_markup_only: false,
+                cut_calls: false,
                 interrupted_by_steer: false,
                 interrupted_by_cancel: false,
                 interrupted_during_backoff: false,
@@ -1140,11 +1150,9 @@ where
             }
         }
     }
-    stream.check_tools(&mut tc_acc, finish_reason.as_deref() == Some("tool_use"))?;
+    let cut_calls = stream.cut_tools(&mut tc_acc, finish_reason.as_deref() == Some("tool_use"));
     for (_, (id, name, args)) in tc_acc {
-        if !name.is_empty() {
-            tool_calls.push(ToolCall { id, name, arguments: if args.is_empty() { "{}".into() } else { args } });
-        }
+        tool_calls.push(ToolCall { id, name, arguments: if args.is_empty() { "{}".into() } else { args } });
     }
     Ok(LlmResponse {
         native_silence: false,
@@ -1155,6 +1163,7 @@ where
         usage,
         content_filtered: false,
         call_markup_only: false,
+        cut_calls,
         interrupted_by_steer: stream.steered,
         interrupted_by_cancel: stream.cancelled,
         interrupted_during_backoff: false,
@@ -1296,11 +1305,10 @@ where
                     let name = f.and_then(|x| x.get("name")).and_then(Value::as_str).unwrap_or("").to_string();
                     let args = f
                         .and_then(|x| x.get("arguments"))
+                        .filter(|a| !a.is_null())
                         .map(|a| if let Some(s) = a.as_str() { s.to_string() } else { a.to_string() })
                         .unwrap_or_else(|| "{}".into());
-                    if !name.is_empty() {
-                        tool_calls.push(ToolCall { id, name, arguments: args });
-                    }
+                    tool_calls.push(ToolCall { id, name, arguments: args });
                 }
             }
             let (content, inline_think) = strip_inline_think(&raw_content);
@@ -1345,6 +1353,7 @@ where
                 usage,
                 content_filtered,
                 call_markup_only,
+                cut_calls: false,
                 interrupted_by_steer: false,
                 interrupted_by_cancel: false,
                 interrupted_during_backoff: false,
@@ -1414,8 +1423,10 @@ where
                         if let Some(n) = f.get("name").and_then(Value::as_str) {
                             entry.1.push_str(n);
                         }
-                        if let Some(a) = f.get("arguments").and_then(Value::as_str) {
-                            entry.2.push_str(a);
+                        match f.get("arguments") {
+                            None | Some(Value::Null) => {}
+                            Some(Value::String(a)) => entry.2.push_str(a),
+                            Some(other) => entry.2.push_str(&other.to_string()),
                         }
                     }
                 }
@@ -1486,7 +1497,7 @@ where
 
     let complete = matches!(finish_reason.as_deref(), Some("tool_calls" | "stop"))
         || (stream.done && finish_reason.is_none());
-    stream.check_tools(&mut tc_acc, complete)?;
+    let cut_calls = stream.cut_tools(&mut tc_acc, complete);
     let native_silence = clean && stream.done && !stream.malformed && function && stream.lines.is_blank()
         && !stream.steered && !stream.cancelled
         && finish_reason.as_deref() == Some("tool_calls")
@@ -1495,7 +1506,6 @@ where
         });
     let mut tool_calls: Vec<ToolCall> = tc_acc
         .into_values()
-        .filter(|(_, name, _)| !name.is_empty())
         .map(|(id, name, args)| ToolCall {
             id: if id.is_empty() { format!("call_{}", uuid::Uuid::new_v4().simple()) } else { id },
             name,
@@ -1535,10 +1545,95 @@ where
         usage,
         content_filtered,
         call_markup_only,
+        cut_calls,
         interrupted_by_steer: stream.steered,
         interrupted_by_cancel: stream.cancelled,
         interrupted_during_backoff: false,
     })
+}
+
+const INCOMPLETE_CALL: &str = "incomplete tool call in model stream";
+// Last in the request: the cached start of the prompt stays the same.
+const SEND_AGAIN: &str = "Your last tool call arrived incomplete, so nothing ran. Send it again with complete JSON arguments, \
+    in smaller parts if it was cut for length. Do not repeat the text you already wrote.";
+
+/// What one step asks the model, and what its replies with a cut call already showed.
+struct Asked<'a> {
+    messages: Cow<'a, [Value]>,
+    shown: String,
+}
+
+/// `chat`, asked again while the reply's tool calls are cut or malformed: nothing of them ran. The tries share the
+/// call's limit, and each one is counted.
+#[allow(clippy::too_many_arguments)]
+async fn chat_whole<F, U>(
+    call: &mut retry::Call<'_>,
+    endpoint: &ModelEndpoint,
+    asked: &mut Asked<'_>,
+    tools: &[Value],
+    opts: &CallOptions,
+    allowed_recovery_tools: &HashSet<String>,
+    on_delta: &mut F,
+    on_usage: &mut U,
+) -> Result<LlmResponse, String>
+where
+    F: FnMut(&str),
+    U: FnMut(&CallUsage),
+{
+    let again = CallOptions {
+        extra_user_hint: Some(match &opts.extra_user_hint {
+            Some(hint) => format!("{hint}\n{SEND_AGAIN}"),
+            None => SEND_AGAIN.into(),
+        }),
+        ..opts.clone()
+    };
+    let mut opts = opts;
+    loop {
+        let before = asked.shown.len();
+        let shown = &mut asked.shown;
+        let mut resp = chat(call, endpoint, &asked.messages, tools, opts, allowed_recovery_tools, |text: &str| {
+            if before > 0 && shown.len() == before {
+                shown.push_str("\n\n");
+                on_delta("\n\n");
+            }
+            shown.push_str(text);
+            on_delta(text);
+        }).await?;
+        if !resp.interrupted_during_backoff {
+            on_usage(&resp.usage);
+        }
+        if resp.content_filtered || !resp.incomplete() {
+            asked.shown.truncate(before);
+            if before > 0 && resp.answers() {
+                resp.content = format!("{}\n\n{}", asked.shown, resp.content).trim_end().to_owned();
+            } else if before > 0 && call.exhausted() {
+                return Err(INCOMPLETE_CALL.into());
+            }
+            return Ok(resp);
+        }
+        tracing::warn!(model = %endpoint.model, "incomplete tool call, asking again");
+        // A cut stream has no count: estimate it for the money limit, as for an interrupted one.
+        if resp.usage.total_tokens() == 0 {
+            let output = resp.content.len() + resp.reasoning.len()
+                + resp.tool_calls.iter().map(|c| c.arguments.len()).sum::<usize>();
+            let _ = super::ACTIVE_RUN.try_with(|run| run.estimate(&asked.messages, tools, output));
+        }
+        // Without tools (the line that explains a stop), there is no call to send again.
+        if call.exhausted() || tools.is_empty() {
+            return Err(INCOMPLETE_CALL.into());
+        }
+        if asked.shown.trim().is_empty() {
+            asked.shown.clear();
+        } else if asked.shown.len() > before {
+            let reasoning = Some(resp.reasoning.as_str()).filter(|r| !r.is_empty());
+            let messages = asked.messages.to_mut();
+            if before > 0 {
+                messages.pop();
+            }
+            messages.push(super::assistant_message(&asked.shown, reasoning, None));
+        }
+        opts = &again;
+    }
 }
 
 /// Calls the model with automatic empty-reply & swallowed-stream resilience (patch 0010),
@@ -1576,16 +1671,10 @@ where
         dump_session_id: dump_ctx.map(|(_, s)| s.to_string()),
         stream_interrupt,
     };
-    let mut finished = |resp: &LlmResponse| {
-        if !resp.interrupted_during_backoff {
-            on_usage(&resp.usage);
-        }
-        resp.interrupted_by_cancel || resp.interrupted_by_steer || resp.content_filtered
-            || !resp.content.trim().is_empty() || !resp.tool_calls.is_empty()
-    };
     let mut call = retry::Call::new(http, endpoint.wait);
-    let mut resp = chat(&mut call, endpoint, messages, direct_tools, &opts, allowed_recovery_tools, &mut on_delta).await?;
-    if finished(&resp) || call.exhausted() {
+    let mut asked = Asked { messages: Cow::Borrowed(messages), shown: String::new() };
+    let mut resp = chat_whole(&mut call, endpoint, &mut asked, direct_tools, &opts, allowed_recovery_tools, &mut on_delta, &mut on_usage).await?;
+    if resp.answers() || call.exhausted() {
         return Ok(resp);
     }
 
@@ -1597,8 +1686,8 @@ where
             extra_user_hint: clock_update(),
             ..opts.clone()
         };
-        resp = chat(&mut call, endpoint, messages, direct_tools, &ns_opts, allowed_recovery_tools, &mut on_delta).await?;
-        if finished(&resp) || call.exhausted() {
+        resp = chat_whole(&mut call, endpoint, &mut asked, direct_tools, &ns_opts, allowed_recovery_tools, &mut on_delta, &mut on_usage).await?;
+        if resp.answers() || call.exhausted() {
             return Ok(resp);
         }
     }
@@ -1629,8 +1718,8 @@ where
             dump_session_id: opts.dump_session_id.clone(),
             stream_interrupt: opts.stream_interrupt.clone(),
         };
-        resp = chat(&mut call, endpoint, messages, tools_for_try, &retry_opts, allowed_recovery_tools, &mut on_delta).await?;
-        if finished(&resp) || call.exhausted() {
+        resp = chat_whole(&mut call, endpoint, &mut asked, tools_for_try, &retry_opts, allowed_recovery_tools, &mut on_delta, &mut on_usage).await?;
+        if resp.answers() || call.exhausted() {
             return Ok(resp);
         }
         if resp.call_markup_only && all_tools_expanded.len() > direct_tools.len() {

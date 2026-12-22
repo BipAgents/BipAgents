@@ -787,13 +787,13 @@ pub async fn register_at(config: &Config, agent: &AgentConfig, _run: &Run, url: 
                 ("headers.Authorization", bearer.clone()),
                 ("trust", Yaml::str("untrusted")),
             ];
-            crate::profile_files::set_server(data, crate::sandbox::SERVER_NAME, Some(&entry));
+            crate::profile_files::set_web_server(config, data, crate::sandbox::SERVER_NAME, Some(&entry));
         }
         if !same {
             let entry =
                 [("url", Yaml::str(url)), ("headers.Authorization", bearer), ("timeout", Yaml::Int(TOOL_TIMEOUT.into())),
                  ("call_context", Yaml::Bool(true))];
-            crate::profile_files::set_server(data, SERVER_NAME, Some(&entry));
+            crate::profile_files::set_web_server(config, data, SERVER_NAME, Some(&entry));
         }
     })?;
     if files {
@@ -2043,9 +2043,6 @@ BipAgents app (Applis et outils › « Santé »).",
             Some(Value::Object(map)) => map.clone(),
             _ => Dict::new(),
         };
-        if let Some(short) = too_short(&turns, asked_minutes(arguments)) {
-            return Ok(tool_text(&short, true));
-        }
         maker.podcast(agent, &turns, &title, Some(&voices)).await
     } else {
         maker.create(agent, &tk::str_or_empty(arguments.get("text")), &title).await
@@ -2086,7 +2083,7 @@ BipAgents app (Applis et outils › « Santé »).",
         // and its real length said, not the one asked (« deux minutes » for 1 min 22, 2026-10-30 bench)
         Some(minutes) => format!(
             "{real}, asked about {}; spoken length varies, this is the podcast: don't make it again for its length, \
-and if you tell its length, say {real}",
+tell your person it lasts {real}",
             duration(minutes * 60.0),
             real = duration(seconds),
         ),
@@ -2127,9 +2124,18 @@ fn asked_minutes(arguments: &Dict) -> Option<f64> {
     (minutes > 0.0 && minutes <= 60.0).then_some(minutes)
 }
 
-/// The refusal, before any audio is made, of a podcast written far shorter than the length asked (under
-/// `SHORT_SHARE` of its words): the model writes more and calls again, the person gets one file of the right length instead of a
-/// short one and its remakes.
+/// The first short draft gets one chance to grow. Even a very short second draft is useful:
+/// minutes is an estimate, and the audio maker still checks that the script can be read.
+fn podcast_retry(
+    turns: &crate::loop_brake::Turns,
+    agent: &str,
+    turn: Option<&crate::loop_brake::Turn>,
+    arguments: &Dict,
+) -> Option<String> {
+    let short = too_short(arguments.get("turns")?.as_array()?, asked_minutes(arguments))?;
+    turns.first_short_podcast(agent, turn).then_some(short)
+}
+
 fn too_short(turns: &[Value], minutes: Option<f64>) -> Option<String> {
     let minutes = minutes?;
     let words: usize = turns
@@ -2141,7 +2147,7 @@ fn too_short(turns: &[Value], minutes: Option<f64>) -> Option<String> {
     (words > 0 && (words as f64) < SHORT_SHARE * wanted as f64).then(|| {
         format!(
             "too short for {}: {words} words make about {}; write about {wanted} words in all turns (≈ {} a minute), \
-then call again. Nothing was made.",
+then call again with the full script. Nothing was made. The next valid draft will be recorded even if short.",
             duration(minutes * 60.0),
             duration(words as f64 / WORDS_PER_MINUTE * 60.0),
             WORDS_PER_MINUTE as usize
@@ -2592,6 +2598,11 @@ async fn mcp_call(
         };
         if work {
             return Ok(answer(tool_text("Not done: only propose in your person's own conversation turn. Finish the work without an offer.", false)));
+        }
+    }
+    if name == CREATE_PODCAST {
+        if let Some(short) = podcast_retry(&crate::loop_brake::TURNS, &agent.name, turn.as_ref(), &arguments) {
+            return Ok(answer(tool_text(&short, true)));
         }
     }
     let wrote = move |agent: &str, name: &str, arguments: &Dict, result: &mut Dict| {
@@ -3379,6 +3390,23 @@ mod tests {
         assert_eq!(too_short(&turns(324), Some(2.0)), None);
         // no length asked: never
         assert_eq!(too_short(&turns(10), None), None);
+    }
+
+    #[test]
+    fn only_one_short_podcast_is_sent_back_per_turn() {
+        use crate::loop_brake::{Turn, Turns};
+        let turns = Turns::default();
+        let draft = |agent, run: &str, words: usize| {
+            let turn = Turn { run_id: run.into(), background: false, banned: None };
+            let args = json!({"minutes": 3, "turns": [{"speaker":"Max", "text": "word ".repeat(words)}]});
+            podcast_retry(&turns, agent, Some(&turn), args.as_object().unwrap())
+        };
+        assert_eq!(draft("vie", "1", 486), None);
+        assert!(draft("vie", "1", 249).unwrap().contains("540 words"));
+        assert_eq!(draft("vie", "1", 398), None);
+        assert_eq!(draft("vie", "1", 100), None);
+        assert!(draft("vie", "2", 249).is_some());
+        assert!(draft("other", "1", 249).is_some());
     }
 
     #[test]

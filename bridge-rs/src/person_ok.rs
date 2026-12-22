@@ -37,6 +37,8 @@
 //! - **the person's own contact details given to a new site** (contact_sites.rs, owner 10/12: « Une carte »):
 //!   « Donner tes coordonnées à <site> ? », once per site (`contact_site`).
 //!
+//! - **a booking with nothing to pay now** (booking_ok.rs): one press of its button per « Oui » (`booking`).
+//!
 //! The other kinds are critical (approval_level.rs: always asked, whatever the level). Not a Python module.
 
 use std::collections::HashMap;
@@ -51,7 +53,7 @@ use crate::config::{AgentConfig, Config};
 use crate::{py, Dict};
 
 /// The kinds whose `bip_detail` is a sentence, not code: the apps show it as plain text (`bip_detail_plain`).
-pub const PLAIN_DETAIL: &[&str] = &[crate::contact_sites::KIND];
+pub const PLAIN_DETAIL: &[&str] = &[crate::contact_sites::KIND, crate::booking_ok::KIND];
 
 /// The run id of a card (the apps show it as any card of the bridge's).
 pub const RUN_PREFIX: &str = "bip-ok-";
@@ -71,6 +73,7 @@ pub const HOLDS_THE_CALL: &[&str] = &[
     "mail_bulk",
     // the person's details to a new site waits on its card (contact_sites.rs, Google review #30)
     crate::contact_sites::TOOL,
+    crate::booking_ok::TOOL,
 ];
 /// An event deleted from the person's calendar.
 pub const CALENDAR_DELETE: &str = "calendar_delete";
@@ -141,6 +144,7 @@ pub fn kind_of(item: &Dict) -> &'static str {
         Some(NOTES_CHANGE) => NOTES_CHANGE,
         Some(NOTES_DELETE) => NOTES_DELETE,
         Some(crate::contact_sites::KIND) => crate::contact_sites::KIND,
+        Some(crate::booking_ok::KIND) => crate::booking_ok::KIND,
         Some(CALENDAR_WRITE) => CALENDAR_WRITE,
         Some(CALENDAR_WRITE_OUTLOOK) => CALENDAR_WRITE,
         // Outlook's mails tidied (outlook_mail.rs `mail_bulk`): the same kinds as the IMAP boxes' cards

@@ -155,6 +155,12 @@ fn path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join("agent_proactive.json")
 }
 
+/// A deleted agent's level goes with it (erase.rs).
+pub(crate) fn erase(config: &Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::erase::book(&path(config), gone, &[], &["levels"])
+}
+
 /// The levels the person changed, by agent (« basic » is never kept: it is the default).
 fn read(config: &Config) -> BTreeMap<String, Level> {
     let text = std::fs::read_to_string(path(config)).unwrap_or_default();

@@ -504,7 +504,7 @@ def cloud_install(args, runner: hermes.Runner, machine: Machine) -> int:
     Tailscale: the bridge's door is on the Internet, and the app pairs itself, without a QR code."""
     global PROGRESS
     from . import cloud, migrations
-    from .upgrade import install_command
+    from .upgrade import format_migration_step, install_command
     try:
         setup = cloud.read(Path(args.cloud))
     except cloud.CloudError as exc:
@@ -576,16 +576,26 @@ def cloud_install(args, runner: hermes.Runner, machine: Machine) -> int:
         from . import conversations
         try:
             with migrations.update_lock(inst.home):
-                for line in migrations.run(runner, inst.home, own_hermes=True):
-                    say(ui.done(line))
+                for state, line in migrations.run_steps(runner, inst.home, own_hermes=True):
+                    say(format_migration_step(state, line))
                 conversations.activate_if_managed(runner, inst.home, config_dir / "bridge.toml")
         except migrations.NotYet as exc:
             say(ui.fail(str(exc)))
             return 1
-        PROGRESS(total, total, "Ready", done=True)
+        # A switch to the new engine that only waits for the server's search leaves a place that serves on the one
+        # before (activate_if_managed refused any other failure above): the app may pair with it, but it isn't ready,
+        # and it says so. Its seat agent tells the counter server why, which gives it last and has it tried again.
+        switch = migrations._read_rust_switch_state(inst.home)
+        waits = switch.get("state") == "failed" and str(switch.get("error") or switch.get("phase") or "unknown")
+        PROGRESS(total, total, "Not on the new engine yet" if waits else "Ready", done=True)
         elapsed = int(time.monotonic() - STARTED)
         say(f"  ({time.strftime('%H:%M:%S')}, installed in {elapsed // 60} min {elapsed % 60:02d} s)")
-        say(ui.finale("It's ready: the app pairs itself with this server."))
+        if waits:
+            say(ui.fail(f"This place is not ready: its switch to the new engine failed ({waits})."))
+            say(ui.note("It serves on the engine before. The counter server gives it only when no other place is "
+                        "ready, and has the switch tried again."))
+        else:
+            say(ui.finale("It's ready: the app pairs itself with this server."))
     return status
 
 
@@ -1024,7 +1034,10 @@ def home_link_main(argv: List[str]) -> int:
         response = httpx.request("DELETE" if args.action == "off" else "GET", base + "/v1/device-keys/account",
                                  headers={"Authorization": f"Bearer {key}"}, trust_env=False, timeout=15)
         result = response.raise_for_status().json()
-        say(f"Linked to {result['account']}" if result["linked"] else "QR only")
+        if result["linked"] and not result["account"]:
+            say("Linked, but its file is damaged. To remove it: bipagents home-link off")
+        else:
+            say(f"Linked to {result['account']}" if result["linked"] else "QR only")
         return 0
     except (OSError, ValueError, KeyError, httpx.HTTPError):
         say("Cannot check the link. Make sure the local bridge is running and up to date.")

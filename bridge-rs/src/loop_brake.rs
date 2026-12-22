@@ -1567,6 +1567,8 @@ pub struct Turn {
 
 #[derive(Debug, Default)]
 struct BridgeTurn {
+    /// One request for a longer podcast per turn, even if the script, title or duration changes.
+    asked_for_longer_podcast: bool,
     writes: u32,
     seen: HashSet<String>,
     /// What each write done in this turn answered (its first text, by signature): the same write asked again gets
@@ -1642,6 +1644,12 @@ fn signature_of(tool: &str, arguments: &Dict) -> String {
 }
 
 impl Turns {
+    pub fn first_short_podcast(&self, agent: &str, turn: Option<&Turn>) -> bool {
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = turns.entry(turn_key(agent, turn)).or_default();
+        !std::mem::replace(&mut entry.asked_for_longer_podcast, true)
+    }
+
     /// Whether this very write (tool and arguments) went through in `turn` (its repeats are answered « already done »,
     /// not refused: the hub stops them later, `RunHub::same_write_again`).
     pub fn already_done(&self, agent: &str, turn: Option<&Turn>, tool: &str, arguments: &Dict) -> bool {

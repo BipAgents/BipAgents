@@ -350,6 +350,11 @@ pub async fn handle_upload(state: AppState, request: Request) -> ApiResult<Value
     };
     // `form.get(key)`: the last item of that name.
     let last = |key: &str| form.iter().rev().find(|(k, _)| k == key).map(|(_, item)| item);
+    if let Some(FormItem::File { spooled, .. }) = last("file") {
+        if std::fs::metadata(&spooled.path).map_err(anyhow::Error::from)?.len() == 0 {
+            return Err(HttpError::new(400, "empty file")); // a phone that lost the document's content: never read as one
+        }
+    }
     let agent_name = match last("agent") {
         Some(FormItem::Field(text)) => Some(text.as_str()),
         _ => None,

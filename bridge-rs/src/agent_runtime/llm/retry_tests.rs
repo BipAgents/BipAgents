@@ -97,12 +97,13 @@ impl Peer {
         text: &mut String,
         usage: &mut Vec<CallUsage>,
     ) -> Result<LlmResponse, String> {
+        let tools = [json!({"type":"function","function":{"name":"write","parameters":{"type":"object"}}})];
         chat_with_resilience_interruptible(
             &reqwest::Client::builder().no_proxy().build().unwrap(),
             &self.endpoint,
             &[json!({"role":"user","content":"Hello"})],
-            &[],
-            &[],
+            &tools,
+            &tools,
             None,
             true,
             &HashSet::new(),
@@ -358,7 +359,7 @@ async fn sse_utf8_bytewise_text_survives_without_finish_or_done() {
 }
 
 #[tokio::test]
-async fn sse_utf8_never_dispatch_or_replay_a_cut_tool_batch() {
+async fn sse_utf8_never_dispatch_a_cut_tool_batch_and_ask_three_times_at_most() {
     for (provider, body) in [
         ("custom", r#"bytewise:data: {"choices":[{"delta":{"tool_calls":[{"id":"a","index":0,"function":{"name":"first","arguments":"{}"}},{"id":"b","index":1,"function":{"name":"write","arguments":"{\"key\":"}}]}}]}
 
@@ -367,11 +368,12 @@ async fn sse_utf8_never_dispatch_or_replay_a_cut_tool_batch() {
         ("codex", "bytewise:data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"name\":\"write\"}}\n\n"),
         ("anthropic", "bytewise:data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"name\":\"write\"}}\n\n"),
     ] {
-        let mut peer = Peer::new(vec![body]).await;
+        let mut peer = Peer::new(vec![body; 5]).await;
         peer.endpoint.provider = provider.into();
-        let error = peer.run(None, &mut String::new(), &mut vec![]).await.unwrap_err();
+        let mut usage = vec![];
+        let error = peer.run(None, &mut String::new(), &mut usage).await.unwrap_err();
         assert!(error.contains("incomplete tool call"), "{provider}: {error}");
-        assert_eq!(peer.count(), 1);
+        assert_eq!((peer.count(), usage.len()), (3, 3));
     }
 }
 
@@ -397,8 +399,8 @@ async fn sse_utf8_text_is_final_with_either_marker_or_no_last_newline() {
 #[tokio::test]
 async fn sse_utf8_cut_inside_first_event_is_not_an_empty_reply() {
     let peer = Peer::new(vec![r#"bytewise:data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"write"#]).await;
-    assert!(peer.run(None, &mut String::new(), &mut vec![]).await.is_err());
-    assert_eq!(peer.count(), 1);
+    let reply = peer.run(None, &mut String::new(), &mut vec![]).await.unwrap();
+    assert_eq!((reply.content.as_str(), reply.tool_calls.len(), peer.count()), ("ok", 0, 2));
 }
 
 #[tokio::test]
@@ -416,8 +418,8 @@ data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ç
 data: [DONE]
 
 "#]).await;
-    assert!(broken.run(None, &mut String::new(), &mut vec![]).await.is_err());
-    assert_eq!(broken.count(), 1);
+    let reply = broken.run(None, &mut String::new(), &mut vec![]).await.unwrap();
+    assert_eq!((reply.content.as_str(), reply.tool_calls.len(), broken.count()), ("ok", 0, 2));
 }
 
 #[tokio::test]

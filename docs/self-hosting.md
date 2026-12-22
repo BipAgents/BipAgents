@@ -2,19 +2,43 @@
 
 # Self-hosting BipAgents: Mac mini, VPS or Linux server
 
-BipAgents needs **no GPU**: the Bips' voices run on CPU (Kyutai Pocket TTS). Any machine that already runs
-[Hermes Agent](https://github.com/NousResearch/hermes-agent) is enough, whether it is a Mac mini, a VPS
-or a Linux server at home. The installer does all of this in one command ([README](../README.md)); this guide is
-for doing it by hand, or understanding what it set up.
+## Install 1.3
 
-```
-phone (BipAgents)  ──Tailscale──▶ your machine
-                                   ├─ Hermes Agent, api_server   :8642 (one port per agent: 8644, …)
-                                   ├─ bridge (bridge-rs/)        :8643  voice, files, push, Inbox
-                                   └─ Pocket TTS (pocket/)       :8098  Bips' voices (local, called by the bridge)
+Use a Mac, a Linux machine or a Windows 11 PC with WSL2. It needs to stay awake and online.
+Install [Tailscale](https://tailscale.com/download) on that machine and your phone. On Mac or Linux run
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/BipAgents/BipAgents/stable/install.sh | bash
 ```
 
-Nothing is exposed to the Internet: everything goes through your tailnet, over HTTPS with a real certificate (`tailscale serve`).
+On Windows use [the PowerShell installer](../installer/README.md). Choose a model on your network or supply a
+provider key, then scan the QR code in the app. The installer configures `~/.config/bipagents/bridge.toml`.
+The Rust program `bipbridge` runs the agents and handles the app connection. Pocket supplies voices.
+A fresh install needs no Hermes gateway or per-agent API ports.
+
+## Sharing profiles with Hermes
+
+Use the same command in the account that runs Hermes. Choose the profiles you want, including the main one if you like.
+The two engines share memory and conversation history. External Hermes tools and routines stay in Hermes.
+Profiles created later in Hermes do not appear automatically. Installation preserves your settings and keys.
+
+If you connected 1.2 to your own Hermes, update first. To review the optional switch, run
+`bipagents switch-rust --keep-hermes --dry-run`. Omit `--dry-run` to switch. BipAgents restores the previous
+settings on disk. Your gateway reads them the next time you restart it.
+
+## Tools and updates
+
+On Linux, Podman can fetch the default sandbox image. With Docker or a custom image you supply it.
+Local Mac profiles use the system sandbox. In side-by-side mode, agents without a sandbox can still work
+with workspace files, but cannot run commands or code. The vault and live browser require isolation.
+See the [installer](../installer/README.md) for platform requirements, `bipagents update`, backups and moves.
+
+## Manual reference for older installations running Hermes
+
+The following steps and paths apply only to the older gateway setup. Skip them on 1.3, including side-by-side installs.
+
+<details>
+<summary>BipAgents 1.2 · manual setup</summary>
 
 ## Which machine?
 
@@ -324,3 +348,5 @@ reading = true
 
 Its voices show up in the app as "Voice 1, Voice 2…" (agent › Voice). When it doesn't answer, the Bips take over.
 Nothing else depends on it: the Bips, the four languages, the Inbox and notifications work without it.
+
+</details>

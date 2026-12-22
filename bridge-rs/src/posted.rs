@@ -90,6 +90,22 @@ fn path(data_dir: &str, agent: &str, conversation: &str) -> String {
     py::join(&py::join(&py::join(data_dir, "posted"), &safe(agent)), &format!("{}.json", safe(conversation)))
 }
 
+/// What the bridge had posted in a deleted conversation (or for a deleted agent) goes with it (erase.rs). The main one's
+/// stays: the reports posted there do, and its agent is still told of them.
+pub(crate) fn erase(config: &crate::config::Config, gone: &crate::erase::Gone) -> std::io::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let data = config.data_dir();
+    let Some(of) = &gone.of else {
+        return crate::erase::remove(std::path::Path::new(&py::join(&py::join(&data, "posted"), &safe(&gone.agent))));
+    };
+    if of.kind != "main" {
+        for conversation in of.sessions.iter().chain([&of.thread]) {
+            crate::erase::remove(std::path::Path::new(&path(&data, &gone.agent, conversation)))?;
+        }
+    }
+    Ok(())
+}
+
 fn load(path: &str) -> Vec<Posted> {
     std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
