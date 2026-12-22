@@ -320,6 +320,11 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
   exactly the words the card showed. Given up: details typed key by key or set by a page script are not seen; a
   purchase started with no such button asks the card beside the payment's; details given outside the browser (a
   terminal, a web fetch, an outside service's tool) are not seen.
+- **A booking that may cost nothing** (a table, a visit; `booking_ok.rs`, `browser_payment.js`): the agent presses its
+  button itself only when the page says the booking is free, or shows a total of zero, and nothing against it. A price
+  to pay, a card field, a saved card or a payment step: a payment, refused as any other (`pay_with_card`). In between:
+  a card « Confirmer la réservation sur <site> ? » with the prices seen on the page; « Oui » lets that button through
+  once, on that page while it shows the same prices, within ten minutes. Buttons that pay or order are always refused.
 - **A brake on loops** (`loop_brake.rs`): a turn that repeats the same tool or call too often, or makes too many calls,
   is stopped by the bridge, whatever the model says.
 - **Unsafe browser addresses refused**: `file:`, `chrome:`, `devtools:`, `view-source:` and similar pages are refused

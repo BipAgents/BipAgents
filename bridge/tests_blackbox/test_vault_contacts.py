@@ -458,6 +458,43 @@ def test_the_persons_details_to_a_new_site_ask_one_card_and_only_once(bridges, f
     assert not cards(), "never a second card for that site"
 
 
+def test_a_booking_in_doubt_asks_one_card_and_its_yes_is_left_for_the_browser(bridges, fakes):
+    """Review of 21/12, point 3: the browser refused a booking the page doesn't clearly call free and noted it
+    (booking_ok.rs): confirm_booking asks the person, with the prices seen; « Oui » is written for that page and those
+    prices only; « Non », another site or no booking noted: nothing."""
+    bridge = contacts_bridge(bridges, fakes)
+    folder = bridge.data / "browsers" / "vie"
+    folder.mkdir(parents=True, exist_ok=True)
+    page = "https://www.resto.example/table?n=2"
+
+    def cards():
+        items = bridge.get("/v1/approvals", headers=AUTH, params={"agent": "vie"}).json()["items"]
+        return [c for c in items if c["run_id"].startswith("bip-ok-")]
+
+    def answered(choice):
+        with ThreadPoolExecutor(1) as pool:
+            asked = pool.submit(tool, bridge, VIE, "confirm_booking", {"site": "resto.example"})
+            assert wait_until(cards, timeout=20), bridge.log_tail()
+            [card] = cards()
+            sent = bridge.post("/v1/approve", headers=AUTH, json={"agent": "vie", "run_id": card["run_id"], "choice": choice})
+            assert sent.status_code == 200, sent.text
+            return card, *asked.result(timeout=30)
+
+    text, failed = tool(bridge, VIE, "confirm_booking", {"site": "resto.example"})
+    assert failed and "press its button" in text, text
+    (folder / "booking-asked.json").write_text(json.dumps([{"s": "resto.example", "u": page, "p": ["35 €"], "t": time.time()}]))
+    text, failed = tool(bridge, VIE, "confirm_booking", {"site": "autre.example"})
+    assert failed and not cards(), text
+    card, text, failed = answered("deny")
+    assert failed and "said no" in text and not (folder / "booking-ok.json").exists(), text
+    assert card["bip_ok"]["kind"] == "booking" and card["bip_detail_plain"] is True, card
+    assert "resto.example" in card["bip_summary"] and "35 €" in card["bip_detail"], card
+    card, text, failed = answered("once")
+    assert not failed and "said yes" in text, text
+    [yes] = json.loads((folder / "booking-ok.json").read_text())
+    assert (yes["u"], yes["p"]) == (page, ["35 €"]), yes
+
+
 def test_the_persons_details_reach_the_browser_at_each_change_and_at_start_without_any_read(bridges, fakes):
     """Second review of fix-cards-rule-1012: the browser knows the person's own details (as digests) as soon as the
     vault holds them for the agent, with no read of them by the agent (it may know an e-mail from memory or a

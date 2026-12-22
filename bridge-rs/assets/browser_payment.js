@@ -29,10 +29,76 @@ const paymentLabels = (button, generated = true) => {
   return labels.filter(Boolean);
 };
 const paymentText = s => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g,' ').trim();
+const labelPrice = String.raw`(?:\s*[:–-]?\s*[(]?(?:€|£|[$]|eur|usd|gbp)?\s*\d[\d .,]*\s*(?:€|£|[$]|eur|usd|gbp)?[)]?)?$`;
+const finalPay = new RegExp(String.raw`^(?:(?:commander|confirmer|reserver|valider) et payer|payer(?: maintenant| ma commande)?|pay(?: now)?|(?:confirm|book) and pay|place (?:your )?order|order now|confirm purchase|complete (?:order|purchase)|confirmer (?:la commande|ma commande)|jetzt (?:bezahlen|zahlungspflichtig bestellen)|zahlungspflichtig bestellen|pagar(?: ahora)?|paga ora|nu betalen)` + labelPrice, 'i');
+// Words that also end a booking which costs nothing (a table, a visit): `bookingCost` decides.
+const finalBooking = new RegExp(String.raw`^(?:confirm (?:your )?(?:booking|reservation)|book now|complete booking|confirmer la reservation)` + labelPrice, 'i');
+const paymentMethod = /\b(?:(?:mode|moyen)s? de paiement|payment methods?|(?:saved|stored) cards?|cartes? (?:bancaires? )?enregistr[eé]es?|(?:visa|mastercard|amex|card|carte)\s+(?:(?:ending in|se terminant par)\s+|[*•·x]{2,}\s*)\d{4})\b/i;
+const moneySign = String.raw`(?:[€£$¥₹₪]|zł|\b(?:eur|euros?|usd|gbp|chf|cad|aud|nzd|sgd|sek|nok|dkk|pln|czk|huf|jpy|ils|kr|dollars?|pounds?|francs?)\b)`;
+const moneyNumber = String.raw`(?:\d{1,3}(?:[ .,'’]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)(?!\d)`;
+const moneyAmount = `(?:${moneySign} ?${moneyNumber}|${moneyNumber} ?${moneySign})`;
+const dueWords = '(?:total|gesamt|totaal|totale|montant|amount|due|a payer|a regler|to pay|zu zahlen|te betalen|a pagar|importe)';
+const dueBefore = new RegExp(String.raw`\b${dueWords}\b.{0,45}$`, 'i');
+const dueAfter = new RegExp(String.raw`^.{0,20}\b${dueWords}\b`, 'i');
+const freeBooking = /(?<!\b(?:no|not|non|pas|keine?|sans) )\b(?:reservation(?: est| sera)?(?: (?:entierement|totalement|toujours|100 ?%))? gratuite|reserve[rz] gratuitement|(?:booking|reservation) is (?:completely |always )?free|free (?:booking|reservation)|(?:book|reserve) for free|kostenlose? (?:reservier|buch)\w*|reserva(?:cion)? gratuita|reservar gratis|gratis reserver\w*|prenotazione gratuita)\b(?! (?:cancel|change|annul|modif))/i;
+const feeWords = /\b(?:acompte|arrhes|caution|empreinte|preleve\w*|debite\w*|factur\w*|frais|penalite\w*|no.?show|deposit|pre-?authori[sz]\w*|charged?|fees?|anzahlung|gebuhr\w*|fianza|deposito|cargos?|borg)\b/i;
+// What confirming a booking may cost, from everything the person can read here: `pay` (a price to pay, a card, a
+// payment step: a payment like any other), `free` (the page says so and shows nothing against it), else `ask`: the
+// person answers a card first (booking_ok.rs), for this page and these amounts (`bookingOk`, from the bridge).
+const bookingCost = (button, names) => {
+  const doc = button.ownerDocument, root = button.getRootNode();
+  const amount = new RegExp(moneyAmount, 'gi');
+  if (doc !== document || window !== top || root.mode === 'closed' || names.some(s => s.match(amount))) return {state:'pay'};
+  const shown = e => e.getClientRects().length && e.checkVisibility({visibilityProperty:true});
+  let text = document.body?.innerText || '', hidden = false;
+  const fields = [];
+  // Open components and this site's own frames are read too. A frame that can't be read leaves a doubt.
+  const read = from => {
+    for (const e of from.querySelectorAll('*')) {
+      if (e.matches('input,select,textarea,iframe,frame')) fields.push(e);
+      if (e.shadowRoot) {
+        text += '\n' + [...e.shadowRoot.children].map(c => c.innerText || '').join('\n');
+        read(e.shadowRoot);
+      } else if (e.matches('iframe,frame') && shown(e)) {
+        const {width, height} = e.getBoundingClientRect();
+        let inner = null;
+        try { inner = e.contentDocument; } catch {}
+        if (inner?.body) { text += '\n' + inner.body.innerText; read(inner); }
+        else if (width >= 120 && height >= 40) hidden = true;
+      }
+    }
+  };
+  read(document);
+  text = paymentText(text);
+  // « 45 ,00 € » drawn in pieces is no zero.
+  const costs = m => /[1-9]/.test(m[0]) || /[\d.,] ?$/.test(text.slice(Math.max(0, m.index - 2), m.index));
+  const found = [...text.matchAll(amount)], due = found.filter(m => dueBefore.test(text.slice(Math.max(0, m.index - 60), m.index)) ||
+    dueAfter.test(text.slice(m.index + m[0].length, m.index + m[0].length + 40)));
+  const step = [...document.querySelectorAll('h1,h2,h3,legend,[role=heading],[aria-current=step]')]
+    .some(h => /^(?:\W*\d+\W*)?(?:paiement|payment|zahlung|pago|betaling|pagamento)\b/i.test(paymentText(h.innerText || '')) && shown(h));
+  const free = freeBooking.test(text);
+  const prices = [...new Set(found.filter(costs).map(m => m[0]))];
+  if (step || paymentMethod.test(text) || due.some(costs) || (prices.length && !free) ||
+      fields.some(e => paymentField(e) && shown(e)) ||
+      fields.some(e => /payment[-_ ]?method/i.test(e.name || '') && shown(e)) ||
+      [...document.querySelectorAll(paymentSelector)].some(b => finalPay.test(paymentText(b.innerText || b.value || '')) && shown(b))) {
+    return {state:'pay'};
+  }
+  if (!prices.length && !hidden && !feeWords.test(text) && (free || due.length)) return {state:'free'};
+  const u = location.href.split('#')[0], p = prices.slice(0, 6);
+  return {state:'ask', booking:{ok:!!bookingOk && bookingOk.u === u && JSON.stringify(bookingOk.p) === JSON.stringify(p), u, p}};
+};
+// The booking a click on `e` confirms when only the person can say whether it may go; null for anything else.
+const bookingAsk = e => {
+  const button = paymentButton(e);
+  if (!button) return null;
+  const names = paymentLabels(button).map(paymentText);
+  if (!names.some(s => finalBooking.test(s)) || names.some(s => finalPay.test(s))) return null;
+  return bookingCost(button, names).booking || null;
+};
 const finalPayment = (e, paymentStep = false, axName = '', scanning = false) => {
   const button = scanning ? e : paymentButton(e);
   if (!button) return false;
-  const final = /^(?:(?:commander|confirmer|reserver|valider) et payer|payer(?: maintenant| ma commande)?|pay(?: now)?|(?:confirm|book) and pay|confirm (?:your )?(?:booking|reservation)|place (?:your )?order|(?:order|book) now|confirm purchase|complete (?:order|purchase|booking)|confirmer (?:la reservation|la commande|ma commande)|jetzt (?:bezahlen|zahlungspflichtig bestellen)|zahlungspflichtig bestellen|pagar(?: ahora)?|paga ora|nu betalen)(?:\s*[:–-]?\s*[(]?(?:€|£|[$]|eur|usd|gbp)?\s*\d[\d .,]*\s*(?:€|£|[$]|eur|usd|gbp)?[)]?)?$/i;
   // For a plain text-only candidate the page scan needs no attribute
   // arrays, style lookups or URL resolution. The actual hit always takes
   // the complete path, including AX and generated content.
@@ -40,7 +106,7 @@ const finalPayment = (e, paymentStep = false, axName = '', scanning = false) => 
       !button.hasAttribute('aria-label') && !button.hasAttribute('aria-labelledby') &&
       !button.hasAttribute('title') && !button.hasAttribute('alt')) {
     const text = paymentText(button.innerText || '');
-    if (text && !final.test(text) && !/^(?:acheter maintenant|buy now)$/i.test(text)) return false;
+    if (text && !finalPay.test(text) && !finalBooking.test(text) && !/^(?:acheter maintenant|buy now)$/i.test(text)) return false;
   }
   // A hosted checkout often starts with a link labelled "Pay". Keep guarding
   // scripted buttons and placeholder links which do not open another page.
@@ -52,7 +118,12 @@ const finalPayment = (e, paymentStep = false, axName = '', scanning = false) => 
   // On large pages avoid pseudo-style resolution for every named row button.
   // Always read it on the actual target, even when it has visible text.
   const names = paymentLabels(button, !scanning || !button.innerText).concat(axName).map(paymentText);
-  if (names.some(s => final.test(s) || (submit && /^(?:acheter maintenant|buy now)$/i.test(s)))) return true;
+  if (names.some(s => finalPay.test(s) || (submit && /^(?:acheter maintenant|buy now)$/i.test(s)))) return true;
+  if (names.some(s => finalBooking.test(s))) {
+    const {state, booking} = bookingCost(button, names);
+    // A doubt is asked where the button is pressed. It doesn't make the whole page a payment step.
+    if (state === 'pay' || (state === 'ask' && !scanning && !booking.ok)) return true;
+  }
   if (!paymentStep) return false;
   // Ambiguous submitters and icon-only actions at the payment step need confirmation.
   // Keep explicit navigation to the next step and order edits under their own guards.
@@ -68,3 +139,5 @@ const defaultSubmitter = e => {
     .find(b => b.form === e.form && (b.type === 'submit' || b.type === 'image')) || null;
 };
 const enterPayment = e => finalPayment(e) || finalPayment(defaultSubmitter(e));
+// As `enterPayment`, for Enter in a field.
+const enterBooking = e => bookingAsk(e) || bookingAsk(defaultSubmitter(e));

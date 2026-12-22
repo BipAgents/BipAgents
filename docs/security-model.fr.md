@@ -322,6 +322,12 @@ comptent sont donc celles du code.
   par touche ou posées par un script de la page ne sont pas vues ; un achat commencé sans un tel bouton demande la
   carte en plus de celle du paiement ; des coordonnées données hors du navigateur (un terminal, une lecture web, l'outil
   d'un service extérieur) ne sont pas vues.
+- **Une réservation qui peut ne rien coûter** (une table, une visite ; `booking_ok.rs`, `browser_payment.js`) : l'agent
+  appuie lui-même sur son bouton seulement quand la page dit que la réservation est gratuite, ou montre un total de zéro,
+  et rien qui le contredise. Un prix à payer, un champ de carte, une carte enregistrée ou une étape de paiement : c'est
+  un paiement, refusé comme les autres (`pay_with_card`). Entre les deux : une carte « Confirmer la réservation sur
+  <site> ? » avec les prix vus sur la page ; « Oui » laisse passer ce bouton une fois, sur cette page tant qu'elle
+  montre les mêmes prix, pendant dix minutes. Les boutons qui paient ou commandent sont toujours refusés.
 - **Un frein aux boucles** (`loop_brake.rs`) : un tour qui répète trop souvent le même outil ou le même appel, ou qui
   fait trop d'appels, est arrêté par le bridge, quoi que dise le modèle.
 - **Adresses dangereuses refusées dans le navigateur** : `file:`, `chrome:`, `devtools:`, `view-source:` et pages

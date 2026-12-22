@@ -607,7 +607,16 @@ fill this form, stop and hand the payment over with hand_over_payment (« Panier
 on their phone or by taking over your browser in the app. Nothing was typed.";
 
 const MISSED_CONTROL: &str = "Not clicked: no visible control matched. Use the current controls below.";
-const PAYMENT_JS: &str = include_str!("../assets/browser_payment.js");
+/// A booking the person said yes to on its card (booking_ok.rs `OK`), for the call under way: `{u, p}`, its page and
+/// the amounts it showed. Taken with the click it allows (`Proxy::spend_booking`).
+static BOOKING_OK: Mutex<Option<Value>> = Mutex::new(None);
+
+/// What tells a payment's button, and a booking's that may cost nothing (browser_payment.js).
+fn payment_js() -> String {
+    let ok = BOOKING_OK.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or(Value::Null);
+    format!("const bookingOk = {ok};\n{}", include_str!("../assets/browser_payment.js"))
+}
+
 const SCREEN_JS: &str = include_str!("../assets/browser_screen.js");
 const CHECKOUT_LOCKED: &str = "Not done: the order is read-only at checkout. Do not change the offer, quantity or extras. Read the page again and ask the person before changing the order.";
 const FRAME_EDIT_REFUSED: &str = "Not done: the embedded offer, quantity and extras are read-only on this page. Read the page again and ask the person before changing the order.";
@@ -617,8 +626,8 @@ const STALE_SCREEN: &str = "Not done: the page or its controls changed. Read the
 const CHECKOUT_TTL: Duration = Duration::from_secs(10 * 60);
 
 fn screen_script(probe: Value) -> String {
-    let fields = field_checks_js();
-    format!("(() => {{ {fields}{PAYMENT_JS} return ({SCREEN_JS})({probe}); }})()")
+    let (fields, payment) = (field_checks_js(), payment_js());
+    format!("(() => {{ {fields}{payment} return ({SCREEN_JS})({probe}); }})()")
 }
 
 fn positional(selector: &str) -> bool {
@@ -1383,6 +1392,8 @@ fn own_refusal_text(text: &str) -> bool {
         || text.starts_with(crate::send_check::TYPING_REFUSED_START)
         // the person's own contact details to a new site, their card first (contact_sites.rs)
         || text.starts_with(crate::contact_sites::REFUSED_START)
+        // a booking with no clear price, its card first (booking_ok.rs)
+        || text.starts_with(crate::booking_ok::REFUSED_START)
         // a site whose bot check was handed over (antibot-guard), a form whose captcha is the person's
         || text.starts_with(CHECK_REFUSED_START)
         || text.starts_with(CHECK_FORM_START)
@@ -1508,7 +1519,8 @@ async fn ax_payment(
         let tree = cdp.call("Accessibility.getPartialAXTree", params, Some(session)).await
             .map_err(|_| STALE_SCREEN.to_string())?;
         let name = tree["nodes"][0]["name"]["value"].as_str().unwrap_or("");
-        let check = format!("function(name) {{ {PAYMENT_JS} return finalPayment(this, false, name); }}");
+        let (fields, payment) = (field_checks_js(), payment_js());
+        let check = format!("function(name) {{ {fields}{payment} return finalPayment(this, false, name); }}");
         let params = json!({"objectId":obj, "functionDeclaration":check, "arguments":[{"value":name}], "returnByValue":true});
         let reply = cdp.call("Runtime.callFunctionOn", params, Some(session)).await.map_err(|_| STALE_SCREEN.to_string())?;
         reply["result"]["value"].as_bool().ok_or_else(|| STALE_SCREEN.to_string())
@@ -2117,7 +2129,7 @@ if (!card && !takesKeys(el)) {{ const f = deepFocus(document); if (f && f !== el
 card = (f.tagName === 'IFRAME' || f.tagName === 'FRAME') ? (payFrame(f) ? 'frame' : '') : (f.attributes ? cardOf(f) : ''); }} }} \
 const btnWords = ((link || el).innerText || el.value || '').trim().slice(0, 120); \
 return JSON.stringify({{found: true, readOnly: !!el.readOnly, password: password, terms: terms.slice(0, 300), card: card, other: other, send: send, enter: enter, \
-payment: finalPayment(el), enterPayment: enterPayment(el), text: btnWords, url: location.href, ref: document.referrer, dest: (el.form ? sendTo(el.form, null) : '')}}); }})()"
+payment: finalPayment(el), enterPayment: enterPayment(el), booking: bookingAsk(el), enterBooking: enterBooking(el), text: btnWords, url: location.href, ref: document.referrer, dest: (el.form ? sendTo(el.form, null) : '')}}); }})()"
     )
 }
 
@@ -2222,13 +2234,13 @@ fn field_checks_js() -> String {
 /// exemption at submit, review 09/12), `SEP` between them, for the quick check).
 fn send_js(vt: &Value) -> String {
     let vt = serde_json::to_string(vt).unwrap_or_else(|_| "[]".into());
-    let fields = field_checks_js();
+    let (fields, payment) = (field_checks_js(), payment_js());
     format!(
         "const sendVT = {vt}; {fields} \
 const sendHash = (v) => {{ let x = 0x811c9dc5; for (let i = 0; i < v.length; i++) {{ x ^= v.charCodeAt(i); \
 x = Math.imul(x, 0x01000193) >>> 0; }} return x.toString(16); }}; \
 const sendFree = (i, v) => (i.tagName === 'INPUT' && sendVT.some((x) => x.o === i.ownerDocument.location.origin && x.h === sendHash(v))) \
-|| (!!i.attributes && sendOther(i)); {SEND_JS}{PAYMENT_JS}"
+|| (!!i.attributes && sendOther(i)); {SEND_JS}{payment}"
     )
 }
 
@@ -2266,7 +2278,7 @@ const clickInfo = el => {
     const ctl = sendControl(el);
     const terms = ctl?.type === 'checkbox' && !ctl.checked ? label(ctl) : '';
     const send = ctl?.form && (ctl.type === 'submit' || ctl.type === 'image') ? sendHost(ctl.form, ctl) : '';
-    return {terms, send, payment: finalPayment(el) || (ctl && finalPayment(ctl))};
+    return {terms, send, payment: finalPayment(el) || (ctl && finalPayment(ctl)), booking: bookingAsk(el) || bookingAsk(ctl)};
 };
 ";
 
@@ -5303,7 +5315,7 @@ impl Proxy {
                 }
                 if enter {
                     if info["enterPayment"] == true || info["card"].as_str().is_some_and(|s| !s.is_empty()) {
-                        return Err(PAYMENT_REFUSED.into());
+                        return Err(self.payment_refusal(&info["enterBooking"]));
                     }
                     if info["send"] == "" {
                         info["send"] = info["enter"].take();
@@ -5336,6 +5348,7 @@ impl Proxy {
                 if cdp.evaluate(&frame, world, "globalThis.__bipKey?.ready()").await.ok() != Some(Value::Bool(true)) {
                     return Err(KEY_CHANGED.into());
                 }
+                self.spend_booking(&info[if enter { "enterBooking" } else { "booking" }], KEY_CHANGED)?;
                 let guarded = embedded && info["parentGuard"] == true;
                 let key_guard = || {
                     let edit = info["frameEdit"] == true;
@@ -5392,9 +5405,37 @@ impl Proxy {
         result
     }
 
+    /// Why a button that may pay is not pressed: a payment, or a booking the page doesn't clearly call free (`booking`,
+    /// browser_payment.js `bookingAsk`): the person answers its card first (booking_ok.rs), noted here for that card.
+    fn payment_refusal(&self, booking: &Value) -> String {
+        let (Some(url), Some(folder)) = (booking["u"].as_str(), self.agent_folder()) else { return PAYMENT_REFUSED.into() };
+        match crate::booking_ok::note_asked(&folder, url, &booking["p"], crate::py::time_time()) {
+            Some(site) => {
+                log(&format!("a booking on {site} with no clear price: its card first"));
+                crate::booking_ok::refusal(&site)
+            }
+            None => PAYMENT_REFUSED.into(),
+        }
+    }
+
+    /// Just before the press of a booking its person said yes to: that yes is spent, whatever comes of the press (a
+    /// booking is never sent twice on one yes).
+    fn spend_booking(&self, booking: &Value, changed: &str) -> Result<(), String> {
+        if booking["ok"] != true {
+            return Ok(());
+        }
+        let mut ok = BOOKING_OK.lock().unwrap_or_else(|e| e.into_inner());
+        let spent = self.agent_folder().is_some_and(|folder| crate::booking_ok::spend(&folder, crate::py::time_time()));
+        // another call took it meanwhile, or it can't be taken: no press on it
+        if ok.take().is_none() || !spent {
+            return Err(changed.into());
+        }
+        Ok(())
+    }
+
     fn check_click(&self, info: &Value) -> Result<(), String> {
         if info["payment"] == true {
-            return Err(PAYMENT_REFUSED.into());
+            return Err(self.payment_refusal(&info["booking"]));
         }
         let (Some(terms), Some(send)) = (info["terms"].as_str(), info["send"].as_str()) else {
             return Err(MOVED_OR_COVERED.into());
@@ -5494,13 +5535,13 @@ impl Proxy {
                 }} \
               }} \
               if (!el) return JSON.stringify({{found: false, absent:true}}); \
-              const {{terms, send, payment}} = clickInfo(el); \
+              const {{terms, send, payment, booking}} = clickInfo(el); \
               el.scrollIntoView({{block: 'center', inline: 'center', behavior: 'instant'}}); \
               rememberTarget(el, ({SCREEN_JS})({{element:el}})); const r = el.getBoundingClientRect(); \
               if (r.width <= 0 || r.height <= 0) return JSON.stringify({{found: false, absent: true}}); \
               const words = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().slice(0, 120); \
               return JSON.stringify({{found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, tag: el.tagName, terms, send, \
-                payment, indexed: {indexed}, hidden: document.hidden, words, url: location.href}}); \
+                payment, booking, indexed: {indexed}, hidden: document.hidden, words, url: location.href}}); \
             }})()"
         );
         // in a world of the guard's own, never the page's, whose scripts may change what its checks call (Google
@@ -5828,6 +5869,7 @@ impl Proxy {
             if self.host_held() || self.in_flight_cancelled() {
                 return Err(STOPPED_MID_CALL.into());
             }
+            self.spend_booking(&control.info["booking"], CLICK_CHANGED)?;
             cdp.reset_loading();
             let pressed = cdp.call("Input.dispatchMouseEvent",
                 json!({"type":"mousePressed","x":x,"y":y,"button":"left","clickCount":1}), Some(session)).await.is_ok();
@@ -5953,7 +5995,7 @@ impl Proxy {
                 let card_field = target.get("card").and_then(Value::as_str).is_some_and(|c| !c.is_empty());
                 let other = target.get("other").and_then(Value::as_bool) == Some(true);
                 if t.contains(['\r', '\n']) && target["enterPayment"] == true {
-                    return Some(refused(PAYMENT_REFUSED));
+                    return Some(refused(&self.payment_refusal(&target["enterBooking"])));
                 }
                 if card_field || (card_num && !other) {
                     return Some(refused(CARD_REFUSED));
@@ -6212,7 +6254,7 @@ impl Proxy {
                     None => Value::Null,
                 };
                 if now["enterPayment"] == true {
-                    return Some(refused(PAYMENT_REFUSED));
+                    return Some(refused(&self.payment_refusal(&now["enterBooking"])));
                 }
                 if let Some(enter) = now.get("enter").and_then(Value::as_str).filter(|e| !e.trim().is_empty()) {
                     enter_hosts = vec![enter.to_string()];
@@ -7896,6 +7938,10 @@ impl Proxy {
     /// into that isn't there yet waited for a moment, as the real server waits for it); what slips past is undone
     /// after it (`undone`). The refusal, or None to go on.
     async fn guard(&self, tool: &str, args: &Dict, instance: &str, before: Option<&Value>) -> Option<Dict> {
+        {
+            let mut ok = BOOKING_OK.lock().unwrap_or_else(|e| e.into_inner());
+            *ok = self.agent_folder().and_then(|f| crate::booking_ok::given(&f, crate::py::time_time()));
+        }
         let selector = args.get("selector").and_then(Value::as_str).unwrap_or("");
         if let Some(reason) = self.guard_target(tool, args, instance, before, selector).await {
             return Some(reason);
@@ -8023,7 +8069,7 @@ impl Proxy {
         if ((ticking && text_match.is_empty() || spacing) && target["payment"] == true)
             || (entering && (target["enterPayment"] == true || card_field))
         {
-            return Some(refused(PAYMENT_REFUSED));
+            return Some(refused(&self.payment_refusal(&target[if entering { "enterBooking" } else { "booking" }])));
         }
         if (typing || choosing) && (card_field || card_number && !other) {
             return Some(refused(CARD_REFUSED));
@@ -8333,12 +8379,12 @@ impl Proxy {
                 if (sc > bestScore) {{ bestScore = sc; best = e; bestLabel = first || full; }} \
               }} \
               if (!best) return JSON.stringify({{found: false, count: cand.length}}); \
-              const {{terms, send, payment}} = clickInfo(best); \
+              const {{terms, send, payment, booking}} = clickInfo(best); \
               best.scrollIntoView({{block: 'nearest', inline: 'nearest', behavior: 'instant'}}); \
               rememberTarget(best, ({SCREEN_JS})({{element:best}})); const r = best.getBoundingClientRect(); \
               if (r.width <= 0 || r.height <= 0) return JSON.stringify({{found: false, count: cand.length}}); \
               return JSON.stringify({{found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, label: bestLabel.slice(0, 120), \
-                terms, send, payment, hidden: document.hidden, words: bestLabel.slice(0, 120), url: location.href}}); \
+                terms, send, payment, booking, hidden: document.hidden, words: bestLabel.slice(0, 120), url: location.href}}); \
             }})()"
         );
         let t_act = std::time::Instant::now();
@@ -8621,13 +8667,13 @@ impl Proxy {
                 if (sc > bestScore) {{ bestScore = sc; best = clickEl; }} \
               }} \
               if (!best) return JSON.stringify({{found: false}}); \
-              const {{terms, send, payment}} = clickInfo(best); \
+              const {{terms, send, payment, booking}} = clickInfo(best); \
               best.scrollIntoView({{block: 'nearest', inline: 'nearest', behavior: 'instant'}}); \
               rememberTarget(best, ({SCREEN_JS})({{element:best}})); const r = best.getBoundingClientRect(); \
               if (r.width <= 0 || r.height <= 0) return JSON.stringify({{found: false}}); \
               const words = norm(best.getAttribute('aria-label') || best.innerText || '').slice(0, 120); \
               return JSON.stringify({{found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, terms, send, \
-                payment, hidden: document.hidden, words, url: location.href}}); \
+                payment, booking, hidden: document.hidden, words, url: location.href}}); \
             }})()"
         );
         // Restrict next-month navigation strictly to calendar containers (never whole dialogs) and never submit buttons.
@@ -8650,9 +8696,9 @@ impl Proxy {
                   if (btp === 'submit' || btp === 'image') continue; \
                   const l = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.title || '')).toLowerCase(); \
                   if (/(next|suivant|weiter|siguiente|volgende|month-next)/i.test(l) && !/prev|pr[eé]c|zur[uü]ck|anterior|vorige/i.test(l)) {{ \
-                    const {{terms, send, payment}} = clickInfo(b); \
+                    const {{terms, send, payment, booking}} = clickInfo(b); \
                     rememberTarget(b, ({SCREEN_JS})({{element:b}})); const rc = b.getBoundingClientRect(); \
-                    if (rc.width > 0 && rc.height > 0) return JSON.stringify({{found: true, x: rc.left + rc.width / 2, y: rc.top + rc.height / 2, terms, send, payment, hidden: document.hidden, words: l.slice(0, 80), url: location.href}}); \
+                    if (rc.width > 0 && rc.height > 0) return JSON.stringify({{found: true, x: rc.left + rc.width / 2, y: rc.top + rc.height / 2, terms, send, payment, booking, hidden: document.hidden, words: l.slice(0, 80), url: location.href}}); \
                   }} \
                 }} \
               }} \
@@ -9600,6 +9646,13 @@ impl Proxy {
                     // no instance of the real server's (lab 08/12: a navigate whose DevTools try met a DNS failure
                     // came back without its page's text, « Instance not found: bip-cdp »)
                     instance = real_id;
+                }
+            }
+            // the real server presses it with no later check here: a yes to a booking, if there is one, is spent
+            if matches!(tool, "click_element" | "press_key" | "type_text") {
+                let live = BOOKING_OK.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+                if self.spend_booking(&json!({"ok": live}), CLICK_CHANGED).is_err() {
+                    return Ok(refused(CLICK_CHANGED));
                 }
             }
             self.request("tools/call", sent.as_ref()).await?

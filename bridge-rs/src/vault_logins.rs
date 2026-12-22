@@ -124,6 +124,7 @@ pub fn tools() -> Vec<Value> {
     .into_iter()
     .chain(crate::vault_contacts::tools()) // « Coordonnées » (vault_contacts.rs)
     .chain(std::iter::once(crate::contact_sites::tool())) // the person's details to a new site: a card (contact_sites.rs)
+    .chain(std::iter::once(crate::booking_ok::tool())) // a booking the page doesn't clearly call free (booking_ok.rs)
     .chain(std::iter::once(crate::terms_consent::tool())) // a site's terms, ticked by the bridge (terms_consent.rs)
     // logging in with a saved login: identifier and password (16/11)
     .chain(std::iter::once(json!({
@@ -929,6 +930,7 @@ pub async fn call(
         }
         crate::terms_consent::TOOL => Ok(crate::terms_consent::call(state, agent, arguments).await),
         crate::contact_sites::TOOL => Ok(crate::contact_sites::call(state, agent, arguments).await),
+        crate::booking_ok::TOOL => Ok(crate::booking_ok::call(state, agent, arguments).await),
         other => Ok(refusal(&format!("unknown tool: {other}"))),
     }
 }
@@ -941,7 +943,7 @@ person's vault makes and types into your browser (you never see it, you never ty
 vault_confirm_login once the site has accepted it. Only for accounts the person asked for. accept_terms ticks a site's \
 terms or consent box for you. vault_contact_details reads the contact details (coordonnées) the person keeps for you: never make one up, ask for a \
 missing one; vault_save_contact_details keeps ones they give you; vault_give_contact_details asks them before their \
-details go to a new site, when your browser says so.";
+details go to a new site, and confirm_booking before a booking that may not be free, when your browser says so.";
 
 fn call_boxed<'a>(
     state: &'a AppState,

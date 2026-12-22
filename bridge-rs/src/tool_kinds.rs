@@ -68,7 +68,7 @@ pub const KINDS: &[Kind] = &[
     Kind { id: "askTool", names: &["ask_for_tool"], prefixes: &[], step: Some("askTool") },
     Kind { id: "connector", names: &["connector_register", "connector_update", "connector_remove", "connector_list"], prefixes: &[], step: Some("connector") },
     Kind { id: "sendMessage", names: &["send_message"], prefixes: &[], step: Some("sendMessage") },
-    Kind { id: "clarify", names: &["clarify"], prefixes: &[], step: None },
+    Kind { id: "clarify", names: &["clarify", "confirm_booking"], prefixes: &[], step: None },
     Kind { id: "findTool", names: &["tool_search", "tool_describe"], prefixes: &[], step: None },
     Kind { id: "giveFile", names: &["give_file"], prefixes: &[], step: Some("giveFile") },
     Kind { id: "routine", names: &["routine_schedule", "routine_trigger"], prefixes: &[], step: Some("routine") },

@@ -26,16 +26,15 @@
   const contactStep = contact && headings.some(h => details.test(h));
   // A total and contact details lock order edits, but do not imply that
   // submitting the address form confirms payment.
-  const method = /\b(?:(?:mode|moyen)s? de paiement|payment methods?|(?:saved|stored) cards?|cartes? (?:bancaires? )?enregistr[eé]es?|(?:visa|mastercard|amex|card|carte)\s+(?:(?:ending in|se terminant par)\s+|[*•·x]{2,}\s*)\d{4})\b/i;
   const isPaymentField = e => {
     if (!fieldCache || e.matches('iframe,frame')) return paymentField(e);
     if (!fieldCache.has(e)) fieldCache.set(e, paymentField(e));
     return fieldCache.get(e);
   };
-  const paymentStep = payment || method.test(body) ||
+  const paymentStep = payment || paymentMethod.test(body) ||
     [...document.querySelectorAll('input,select,textarea,iframe,frame')].some(e => isPaymentField(e) && visible(e)) ||
     [...document.querySelectorAll('[role=radio],input[type=radio],select')].some(e =>
-      (method.test(e.getAttribute('aria-label')) || /payment[-_ ]?method/i.test(e.name)) && visible(e));
+      (paymentMethod.test(e.getAttribute('aria-label')) || /payment[-_ ]?method/i.test(e.name)) && visible(e));
   const checkout = paymentStep ||
     (contact && (total || headings.some(h => /checkout|recapitulatif de la commande|order summary|votre panier|your cart/.test(h))) &&
       (headings.some(h => details.test(h)) || !!document.querySelector('[aria-current=step]') ||
