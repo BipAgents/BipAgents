@@ -271,7 +271,7 @@ def test_tasks_stay_few_and_follow_the_phone_reminders(bridge):
     bridge.post(f"/v1/reminders/queue/{op['id']}", json={"done": True}, headers=AUTH)
     bridge.put("/v1/reminders", json={"lists": [], "items": [{"id": "r10", "title": "Payer la cantine",
                                                               "notes": op["args"]["notes"]}]}, headers=AUTH)
-    assert text_of(call(bridge, "notebook_task", {"action": "done", "id": third_id})) == "Done: Payer la cantine."
+    assert text_of(call(bridge, "notebook_task", {"action": "done", "id": third_id})) == "Done: Payer la cantine. (Ticked off, not erased.)"
     asked = bridge.get("/v1/reminders/queue", headers=AUTH).json()["queue"]
     assert [(o["op"], o["args"]) for o in asked] == [("complete", {"id": "r10"})]
     # Proposals: only with the Carnet's go, a few a week, never a kind the person declined.
@@ -317,7 +317,7 @@ def test_a_task_is_added_once_and_takes_its_reminder_when_it_leaves(bridge):
     bridge.put("/v1/reminders", json={"lists": [], "items": [{"id": "r1", "title": "Appeler le plombier", "notes": mark}]},
                headers=AUTH)
     fixed = call(bridge, "notebook_write", {"page": "Tâches", "fix": [{"old": "Appeler le plombier", "new": ""}]})
-    assert text_of(fixed) == "Fixed: Tâches (1).", text_of(fixed)
+    assert text_of(fixed).startswith("Fixed: Tâches (1). "), text_of(fixed)
     asked = queue()
     assert [(o["op"], o["args"]) for o in asked] == [("remove", {"id": "r1", "mark": mark})]
     # An app from before « remove » answers « unknown request »: the request waits for its update.

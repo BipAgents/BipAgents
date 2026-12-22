@@ -1429,6 +1429,8 @@ pub fn exec_memory(profile: &LoadedProfile, args: &Map<String, Value>, guest_tur
         return Err("memory: missing `operations` (or `action`)".into());
     };
 
+    let only_removes = ops.iter().all(|op| op.get("action").and_then(Value::as_str) == Some("remove"));
+
     // Hold exclusive `flock` across the ENTIRE read-modify-write cycle (Claude Step 3 #16)!
     let written_by_us = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let written_clone = written_by_us.clone();
@@ -1502,7 +1504,10 @@ pub fn exec_memory(profile: &LoadedProfile, args: &Map<String, Value>, guest_tur
                     let before = entries.len();
                     entries.retain(|e| !e.contains(old));
                     if entries.len() == before {
-                        return Err("memory remove: entry not found".into());
+                        return Err(format!(
+                            "memory remove: entry not found in {file}, nothing removed. Don't say it is gone: the other \
+target or the Carnet may hold it."
+                        ));
                     }
                     applied += 1;
                 }
@@ -1514,8 +1519,10 @@ pub fn exec_memory(profile: &LoadedProfile, args: &Map<String, Value>, guest_tur
     let authored_now = written_by_us.lock().unwrap_or_else(|e| e.into_inner()).clone();
     super::profile::record_bipagents_authored_memory(&profile.data_dir, &profile.agent_name, &authored_now);
     let used_chars: usize = entries.join("\n§\n").chars().count();
+    // a removal alone is often « oublie ça »: what it did not touch is said (not when room is made for something new)
+    let left = if only_removes { " Removed here only: the Carnet may still hold it." } else { "" };
     Ok(format!(
-        "Updated {file} ({applied} op(s) applied, {} entries, {used_chars}/{limit} chars).",
+        "Updated {file} ({applied} op(s) applied, {} entries, {used_chars}/{limit} chars).{left}",
         entries.len()
     ))
 }
