@@ -11,7 +11,7 @@ import pytest
 
 from bbkit.common import AUTH
 from bbkit.servers import wait_until
-from test_lab_pilot import AGENT, ANSWER, MockOpenAI, get, journal, pilot, send, uploaded
+from test_lab_pilot import AGENT, ANSWER, MockOpenAI, _persistent_messages, get, journal, pilot, send, uploaded
 
 ZONE = "Europe/Paris"
 POINTS = "Notes de test pour jeudi."
@@ -29,7 +29,7 @@ def ready(bridges, notes):
     entered, release, calls = notes
 
     def model(body):
-        if body.get("stream") and "<!--bip:notes-->" in str(body["messages"][-1]):
+        if body.get("stream") and "<!--bip:notes-->" in str(_persistent_messages(body["messages"])[-1]):
             calls.append(body)
             entered.set()
             assert release.wait(25)
@@ -203,7 +203,7 @@ def check_points(b, sid, notes):
     state = json.loads(path.read_text())
     assert state["upto"] == state["count"] == 82
     call, = notes[2]
-    assert "Line 82" in str(call["messages"][-1])
+    assert "Line 82" in str(_persistent_messages(call["messages"])[-1])
     brief = get(b, "/v1/live/brief", session=sid)
     assert brief["points_at"] == state["points_at"] and POINTS in brief["text"]
 

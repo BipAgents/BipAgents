@@ -6,28 +6,8 @@ import pytest
 
 from bbkit.common import AUTH
 from bbkit.servers import wait_until
-from test_rust_agent_122_parity import MockOpenAI, _setup_rust_bridge
+from test_rust_agent_122_parity import BLOCKER_HINT, MockOpenAI, _persistent_messages, _setup_rust_bridge
 from test_threads_send import page, send
-
-
-BLOCKER_HINT = ("[System: If you cannot complete the request, reply ONLY with what blocks you and what you "
-                "need in one plain sentence under 20 words. No recap or extra details.]")
-
-
-def _persistent_messages(messages):
-    """Only for position and prefix checks. Keep every request intact for leak checks."""
-    # The optional clock and the exact blocker reminder share one transient user message.
-    tail = messages[-1]
-    content = tail.get("content")
-    if set(tail) != {"role", "content"} or tail["role"] != "user" or not isinstance(content, str):
-        return messages
-    if content == BLOCKER_HINT:
-        return messages[:-1]
-    content = content.removesuffix("\n" + BLOCKER_HINT)
-    if (content.startswith("<!--bip:now ") and " (UTC" in content
-            and content.endswith("-->") and content.count("-->") == 1 and "\n" not in content):
-        return messages[:-1]
-    return messages
 
 
 def test_clock_tail_does_not_hide_memory_notes():

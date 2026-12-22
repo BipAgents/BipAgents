@@ -10,7 +10,7 @@ import pytest
 from bbkit.common import AUTH, read_sse
 from bbkit.servers import wait_until
 from test_live_after_recovery import hang_up, noted, records, recaps
-from test_rust_agent_122_parity import MockOpenAI, _setup_rust_bridge
+from test_rust_agent_122_parity import MockOpenAI, _persistent_messages, _setup_rust_bridge
 from test_threads_send import page, send
 
 ASK = "Send me a list of fruit after the call."
@@ -37,7 +37,7 @@ def test_android_hangup(bridges, when):
             timed_out.set()
 
     def respond(body):
-        last = body["messages"][-1]
+        last = _persistent_messages(body["messages"])[-1]
         text = last.get("content") or ""
         if "<!--bip:warm" in text:
             if when == "warm_in_flight":
