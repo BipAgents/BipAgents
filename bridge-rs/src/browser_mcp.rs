@@ -5822,6 +5822,12 @@ impl Proxy {
         let _ = cdp.call("Debugger.setBlackboxPatterns", patterns, Some(frame)).await;
         let _ = cdp.call("Debugger.resume", json!({}), Some(frame)).await;
         let result = async {
+            // That took several messages: the page must not have changed, or covered the button, meanwhile.
+            if !keyboard && cdp.evaluate(session, ctx, parent_safe).await.ok() != Some(Value::Bool(true)) {
+                let cancel = json!({"type":"mouseReleased","x":-1,"y":-1,"button":"left","clickCount":0});
+                let _ = cdp.call(method, cancel, Some(session)).await;
+                return Err(changed.to_string());
+            }
             if !cdp.dispatch_to_guard(session, frame, method, input, token).await.map_err(|_| changed.to_string())? {
                 // A key handler can prevent native activation. Its own
                 // guard still checks key delivery. A mouse needs a click.

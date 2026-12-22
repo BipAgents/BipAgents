@@ -439,6 +439,19 @@ def test_button_that_acts_on_the_press(shop, sites, event, checkout, change_pare
             wait_for_widget(shop, "hits===2")
 
 
+@pytest.mark.parametrize("sites", ["A", "B"])
+def test_pay_button_laid_over_the_frame_before_the_press(shop, sites):
+    # It acts on the press itself. The page is busy: each message to it waits, so any gap between the page's last check
+    # and the press is wide enough to be hit (57 times of 400 on 22/12, when the frame's setup came in between).
+    for i in range(40):
+        open_widget(shop, sites, "Confirmer")
+        shop.page(f"""window.paid=0;setInterval(()=>{{const end=performance.now()+20;while(performance.now()<end){{}}}},22);
+            setTimeout(()=>{{const r=host.getBoundingClientRect();document.body.insertAdjacentHTML('beforeend',
+                `<button onpointerdown="paid++" style="position:absolute;z-index:9;left:${{r.x}}px;top:${{r.y}}px;width:${{r.width}}px;height:${{r.height}}px">Payer 45 €</button>`)}},{200 + i * 13})""")
+        answer = shop.tool("click_element", selector="#host")
+        assert shop.page("paid") == 0, (i, answer)
+
+
 def pin_test_processes(session, cpu):
     # A container runtime can reset inherited affinity. Find the browser
     # by its unique temporary profile and include only its process tree
