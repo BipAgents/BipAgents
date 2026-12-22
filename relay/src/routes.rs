@@ -381,7 +381,9 @@ async fn push(
             None => return refuse(StatusCode::SERVICE_UNAVAILABLE, "Apple notifications are not set up on this relay"),
         },
         Platform::Fcm => match &relay.fcm {
-            Some(fcm) => fcm.send(&device.token, &payload, body.priority, collapse.filter(|_| payload["t"] != "boite")).await,
+            Some(fcm) => {
+                fcm.send(&device.token, &payload, body.priority, collapse.filter(|_| payload["t"] != "boite")).await
+            }
             None => {
                 return refuse(StatusCode::SERVICE_UNAVAILABLE, "Android notifications are not set up on this relay")
             }
