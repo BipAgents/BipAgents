@@ -322,12 +322,10 @@ echo '{"id":2,"result":{"tools":[{"name":"status"}]}}'
     assert "MCP_GITHUB_API_KEY" not in (folder / ".env").read_text() and servers(folder)["local_tool"] == spec
 
 
-def test_an_empty_or_damaged_link_is_shown_and_removed(bridges, fakes):
+def test_an_empty_or_damaged_link_is_shown_and_removed(bridges):
     """A power cut while linking: the sandbox is imposed, so the app shows the computer as linked and can unlink it."""
     b = bridges.new()
-    managed_install(b, fakes, agents=("local",))
     b.start()
-    wait_registered(b, ["local"])
     link = b.state_dir / "home-link"
     url = "/v1/device-keys/account"
     assert b.get(url, headers=AUTH).json() == {"linked": False}
