@@ -1172,6 +1172,8 @@ pub struct RunHub {
     next_call: std::sync::atomic::AtomicU64,
     /// Requests whose call id came before the call's `tool.started` (`claim_call_with`), by that id: paired there.
     waiting: Mutex<HashMap<String, Waiting>>,
+    /// `resume` is over (`resumed`).
+    resumed: tokio::sync::watch::Sender<bool>,
     pub hermes: HermesClient,
     pub push: Option<Arc<PushService>>,
     /// Watched runs survive a restart (`resume`).
@@ -1238,6 +1240,7 @@ impl RunHub {
             unattended: std::sync::OnceLock::new(),
             inner: Mutex::new(HubInner::default()),
             pages_read: Mutex::new(HashMap::new()),
+            resumed: tokio::sync::watch::Sender::new(false),
             tasks: Mutex::new(Vec::new()),
             next_id: AtomicU64::new(1),
         }
@@ -1389,7 +1392,9 @@ impl RunHub {
     }
 
     /// Native registries are volatile. Replay only the notification for an
-    /// explicitly watched foreground answer, never the turn or its tools.
+    /// explicitly watched foreground answer, never the turn or its tools. A
+    /// message whose turn left no answer gets one line in its conversation
+    /// (`cut_line`), told the same way.
     async fn recover_notification(
         &self,
         store: &Store,
@@ -1403,14 +1408,30 @@ impl RunHub {
         let (Some(rt), Some(push), Some(session), Some(attempt)) = (runtime, &self.push, session, attempt) else {
             return store.forget_run(&agent.name, run_id).await;
         };
-        let Some((uid, words)) = rt.stored_reply(agent, session, attempt).await? else {
-            return store.forget_run(&agent.name, run_id).await;
-        };
+        let reply = rt.stored_reply(agent, session, attempt).await?;
         let Some(threads) = crate::threads::upgrade(&self.threads) else { return Ok(()) };
         let Some(thread) = threads.thread_of(agent, session).await else { return Ok(()) };
         if thread.agent != agent.name || (thread.hidden && thread.kind != "main") {
             return store.forget_run(&agent.name, run_id).await;
         }
+        let at = row.get("created_at").and_then(Value::as_str)
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .map_or(0.0, |at| at.timestamp_micros() as f64 / 1e6);
+        let (uid, words) = match reply {
+            Some(reply) => reply,
+            None => {
+                // nothing is written to an account being moved or repaired
+                while crate::threads::lab::enabled() && crate::threads::lab::writable(store).await.is_err() {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                let Some(line) = rt.cut_line(agent, session, run_id, at).await? else {
+                    return store.forget_run(&agent.name, run_id).await;
+                };
+                tracing::info!(agent = %agent.name, run_id = %run_id, "a message cut by the restart: its line told");
+                threads.touch(&agent.name, Some(session), "run").await;
+                line
+            }
+        };
         let message = format!("m_{uid}");
         push.notify_reply_at(&agent.name, run_id, &words, Some(session), Some(message.clone())).await;
         store.acknowledge_reply(&agent.name, run_id, &message).await
@@ -1420,6 +1441,19 @@ impl RunHub {
     /// approval or a question asked before the restart is not replayed by its event stream, but kept in the run's
     /// status: hermes_prompts.rs `pending_requests`).
     pub async fn resume(self: Arc<Self>, agents: IndexMap<String, AgentConfig>) -> usize {
+        let resumed = self.resume_watched(agents).await;
+        self.resumed.send_replace(true);
+        resumed
+    }
+
+    /// Until `resume` looked at every run the stop cut (a few seconds at most: a Hermes that doesn't answer holds
+    /// nothing): the queue starts nothing before, so the line of a cut message stands under it, not under the next.
+    pub(crate) async fn resumed(&self) {
+        let mut done = self.resumed.subscribe();
+        let _ = tokio::time::timeout(Duration::from_secs(10), done.wait_for(|done| *done)).await;
+    }
+
+    async fn resume_watched(self: &Arc<Self>, agents: IndexMap<String, AgentConfig>) -> usize {
         let Some(store) = self.store.clone() else { return 0 };
         let mut resumed = 0;
         let outcome: anyhow::Result<()> = async {
@@ -1558,20 +1592,27 @@ impl RunHub {
         inner.subs.iter().filter(|(key, sub)| !skip.contains(&key.1) && !lock(&sub.state).finished).count()
     }
 
-    /// Runs the hub follows that work now: not ended, not waiting for their person's answer (a card, a question), but
-    /// those in `skip` (background tasks' runs). What an update waits for before the bridge restarts
-    /// (update_drain.rs): a run waiting for its person loses nothing then (Hermes keeps it, the hub resumes it).
-    pub fn working(&self, skip: &[String]) -> usize {
+    /// What an update waits for before the bridge restarts (update_drain.rs): the runs not ended. Our engine's all
+    /// count, tasks' and those waiting for their person's answer too: they live in this program and end with it. A
+    /// Hermes keeps its own, and the hub follows them again: only those that work count there, whose tool calls would
+    /// fail meanwhile, never the background tasks' (`tasks`) nor those waiting for their person.
+    pub fn working(&self, tasks: &[String]) -> usize {
         let inner = lock(&self.inner);
         inner
             .subs
             .iter()
+            .filter(|(_, sub)| !lock(&sub.state).finished)
             .filter(|(key, sub)| {
-                !skip.contains(&key.1)
-                    && !lock(&sub.state).finished
-                    && !inner.pending.keys().any(|(agent, run, _)| *agent == key.0 && *run == key.1)
+                self.hermes.is_rust_agent(&sub.agent)
+                    || !tasks.contains(&key.1)
+                        && !inner.pending.keys().any(|(agent, run, _)| *agent == key.0 && *run == key.1)
             })
             .count()
+    }
+
+    /// The run waits for its person's answer (a card, a question).
+    pub fn waits_for_person(&self, agent: &str, run_id: &str) -> bool {
+        lock(&self.inner).pending.keys().any(|(a, run, _)| a == agent && run == run_id)
     }
 
     /// A run of the agent goes on now (a turn, a room's, a Live call's, a background task's): agent_restart.rs waits.

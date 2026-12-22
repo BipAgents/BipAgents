@@ -361,6 +361,9 @@ pub(crate) fn check_writer(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// How long after its start a message cut by a stop still gets its line (`watched_runs`).
+const CUT_MESSAGE_DAYS: i64 = 30;
+
 impl Store {
     pub fn open(path: &str) -> anyhow::Result<Store> {
         if path != ":memory:" {
@@ -594,9 +597,16 @@ impl Store {
         Ok(())
     }
 
+    /// The runs to look at after a restart. A person's message (`reply_run`) stays longer: it gets its answer's alert
+    /// or a line however long the program was down, within `CUT_MESSAGE_DAYS`.
     pub async fn watched_runs(&self, max_age_seconds: f64) -> anyhow::Result<Vec<Row>> {
         let cutoff = iso(utcnow() - Duration::microseconds((max_age_seconds * 1_000_000.0) as i64));
-        self.run("DELETE FROM watched_runs WHERE created_at < ?", vec![text(&cutoff)]).await?;
+        let messages = iso(utcnow() - Duration::days(CUT_MESSAGE_DAYS));
+        self.run(
+            "DELETE FROM watched_runs WHERE created_at < ? AND (reply_run IS NULL OR created_at < ?)",
+            vec![text(&cutoff), text(&messages)],
+        )
+        .await?;
         self.run("SELECT * FROM watched_runs ORDER BY created_at", vec![]).await
     }
 
