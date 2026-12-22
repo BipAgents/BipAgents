@@ -488,7 +488,7 @@ def test_search_migration_preserves_custom_endpoints_and_an_adopted_profile(tmp_
 
 
 @pytest.mark.parametrize("bridge_ok, encryption_ok", [(False, True), (True, False), (True, True)])
-def test_cloud_search_outage_defers_only_the_switch(tmp_path, monkeypatch, bridge_ok, encryption_ok):
+def test_cloud_search_outage_defers_only_the_switch(tmp_path, monkeypatch, capsys, bridge_ok, encryption_ok):
     from bipinstall import __main__ as cli, bridgeconf, cloud, conversations, hermes, migrations
     from bipinstall import search, shared_images, space, stack, upgrade
 
@@ -553,5 +553,10 @@ def test_cloud_search_outage_defers_only_the_switch(tmp_path, monkeypatch, bridg
         assert migrations.pending() == [migrations.RUST_AGENT]
         assert migrations._read_rust_switch_state(tmp_path)["phase"] == "search"
         assert not bridgeconf.rust_agent_enabled(config / "bridge.toml")
+        # it serves on the engine before, and never says it is ready
+        said = capsys.readouterr().out
+        assert "not ready" in said and "offline" in said and "It's ready" not in said
+        assert not [line for line in said.splitlines() if "offline" in line and "✓" in line]
+        assert json.loads(progress.read_text())["label"] == "Not on the new engine yet"
     assert json.loads(progress.read_text())["done"] == ready
     assert json.loads((config / "setup.json").read_text())["pair"] == "a" * 43
