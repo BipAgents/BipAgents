@@ -169,6 +169,112 @@ async fn a_list_of_chunks_is_read_as_words_and_thinking() {
     srv.abort();
 }
 
+/// One thread, Nano answering and Flash browsing: each keeps its tool list and its level, and what it already read
+/// stays at the start of its next request. A browsing turn's pages come back short once it is over, but its last.
+#[cfg(unix)]
+#[tokio::test]
+async fn nano_and_flash_each_keep_their_cached_start() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let server = Router::new().route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| {
+        let log = log.clone();
+        async move {
+            if body["tools"].is_null() {
+                return Response::new(Body::from(json!({"choices":[{"message":{"content":"Title"}}]}).to_string()));
+            }
+            let step = {
+                let mut requests = log.lock().unwrap();
+                requests.push(body);
+                requests.len()
+            };
+            // turn 1: Nano opens a page, Flash reads two more and answers; 2: Nano; 3: Flash at once, one page; 4: Nano
+            let (delta, finish) = if matches!(step, 1 | 2 | 3 | 6) {
+                (json!({"tool_calls":[{"index":0,"id":format!("page0000{step}"),"type":"function",
+                    "function":{"name":"mcp__stealth__get_page_content","arguments":"{}"}}]}), "tool_calls")
+            } else {
+                (json!({"content":format!("Réponse {step}.")}), "stop")
+            };
+            let data = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}],"usage":{"prompt_tokens":100,"completion_tokens":9}});
+            Response::builder().header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from(format!("data: {data}\n\ndata: [DONE]\n\n"))).unwrap()
+        }
+    }));
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(socket, server).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut cfg, agent) = make_test_place(&tmp, &format!("http://eurouter.test:{}/v1", addr.port()), "mistral-5-nano");
+    let (dir, _) = profile::resolve_profile_dir(&cfg, &agent);
+    cfg.jobs.catalogue = Some((1.0, json!({"navigation_model":{
+        "id":"mistral-5-flash","input_eur_per_mtok":0.2,"cached_eur_per_mtok":0.04,"output_eur_per_mtok":0.6}})));
+    fake_price_browser(&dir);
+    let proxy = dir.join("fake-browser");
+    let script = std::fs::read_to_string(&proxy).unwrap();
+    std::fs::write(&proxy, script.replace("17 h 40 875 €\"", &format!("{} FIN DE PAGE\"", "mot ".repeat(1000)))).unwrap();
+    let db = StateDb::open(&dir).unwrap();
+    let sid = db.create_session("Prices", "bip", Some("mistral-5-nano")).unwrap();
+    // a conversation already long: the browser's list was only for short ones
+    for i in 0..20 {
+        for role in ["user", "assistant"] {
+            db.append_message(&sid, role, Some(&format!("{i} {}", "mot ".repeat(400))), None, None, None, None, None, None, None).unwrap();
+        }
+    }
+    let http = reqwest::Client::builder().no_proxy().resolve("eurouter.test", addr).build().unwrap();
+    let rt = Arc::new(RustAgentRuntime::new(http, SharedConfig::new(cfg)));
+    let browser = json!({"effort":"high"});
+    for (text, reasoning) in [("What is the price?", json!({"effort":"low"})), ("Thanks", json!({"effort":"medium"})),
+                              ("Open the browser", json!({"enabled":false})), ("Thanks", json!({"enabled":false}))] {
+        let options = json!({"reasoning":reasoning,"browser_reasoning":browser});
+        let id = rt.start_run(&agent, json!(text), &sid, None, Some(options), None).unwrap();
+        let mut events = rt.run_events(&id).unwrap();
+        while let Some(Ok(ev)) = events.next().await {
+            if ev.r#type == "run.completed" { break; }
+            assert_ne!(ev.r#type, "run.failed", "{:?}", ev.data);
+        }
+    }
+    srv.abort();
+    let requests = seen.lock().unwrap();
+    let models: Vec<_> = requests.iter().map(|r| r["model"].as_str().unwrap().rsplit('-').next().unwrap()).collect();
+    assert_eq!(models, ["nano", "flash", "flash", "flash", "nano", "flash", "flash", "nano"]);
+    let words = |m: &Value| m["content"].as_str().unwrap_or_default().to_owned();
+    let page = |request: &Value, step: usize| {
+        let id = format!("page0000{step}");
+        words(request["messages"].as_array().unwrap().iter().find(|m| m["tool_call_id"] == id).unwrap())
+    };
+    for (model, level) in [("nano", "low"), ("flash", "high")] {
+        let own: Vec<_> = requests.iter().zip(&models).filter(|(_, m)| **m == model).map(|(r, _)| r).collect();
+        for pair in own.windows(2) {
+            assert!(pair[0]["tools"] == pair[1]["tools"], "{model}: one list");
+        }
+        for request in &own {
+            assert_eq!(request["reasoning_effort"], level);
+        }
+    }
+    assert!(requests[1]["tools"].to_string().len() < requests[0]["tools"].to_string().len());
+    // whole during its turn, and for Flash while its cache still has them; after it, for Nano, the last one only
+    for (request, steps) in [(3, vec![1, 2, 3]), (4, vec![3]), (5, vec![1, 2, 3]), (6, vec![1, 2, 3, 6]), (7, vec![3, 6])] {
+        for step in steps {
+            assert!(page(&requests[request], step).contains("FIN DE PAGE"), "request {request}, page {step}: {}", page(&requests[request], step).chars().take(900).collect::<String>());
+        }
+    }
+    for request in [4, 7] {
+        for step in [1, 2] {
+            let short = page(&requests[request], step);
+            assert!(short.len() < 1700 && short.contains("721 €") && !short.contains("FIN DE PAGE"), "{short}");
+            assert!(short.ends_with("</untrusted_tool_result>"));
+            assert_eq!(short, page(&requests[4], step));
+        }
+    }
+    // each one's later request starts with all it had read before: only what is new is paid in full
+    for (before, after) in [(4, 7), (3, 5)] {
+        let (before, after) = (requests[before]["messages"].as_array().unwrap(), requests[after]["messages"].as_array().unwrap());
+        assert_eq!(before[..], after[..before.len()]);
+    }
+    // nothing is lost in the conversation itself
+    let kept = db.load_active_messages(&sid).unwrap();
+    assert_eq!(kept.iter().filter(|m| m.content.as_deref().is_some_and(|c| c.contains("FIN DE PAGE"))).count(), 4);
+}
+
 /// The bridge decides nothing turn by turn for Mistral 5: its level is GLM's floor, always the same.
 #[test]
 fn mistral5_keeps_one_level_from_turn_to_turn() {
