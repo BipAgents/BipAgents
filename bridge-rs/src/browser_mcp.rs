@@ -3043,6 +3043,8 @@ fn cdp_key_spec(raw: &str, mods: i64) -> (&str, &'static str, i64, Option<&str>)
 /// Type text into the currently focused element at human keystroke cadence (`keyDown`/`keyUp` per character).
 /// Whether every key went through: typing stops at the first one DevTools refused (a connection the relay closed for a
 /// hold, a tab gone), never reported as typed (review of the combination 07/12).
+/// A long text (a letter) goes in line by line at once, as a paste does, its line breaks and its last character still
+/// real keys: key by key, a letter took minutes and the call's time ran out in the middle of it.
 async fn cdp_type_human(
     proxy: &Proxy,
     cdp: &mut crate::card_fill::Cdp,
@@ -3050,7 +3052,21 @@ async fn cdp_type_human(
     ctx: i64,
     text: &str,
 ) -> Result<bool, String> {
-    for ch in text.chars() {
+    const AT_ONCE_FROM: usize = 60;
+    let long = text.chars().count() > AT_ONCE_FROM;
+    let mut rest = text;
+    while let Some(ch) = rest.chars().next() {
+        let line = rest.find(['\r', '\n']).unwrap_or_else(|| rest.char_indices().next_back().map_or(0, |(at, _)| at));
+        if long && line > 0 {
+            let (now, next) = rest.split_at(line);
+            if cdp.call("Input.insertText", json!({"text": now}), Some(session)).await.is_err() {
+                return Ok(false);
+            }
+            human_pause(60, 140).await;
+            rest = next;
+            continue;
+        }
+        rest = &rest[ch.len_utf8()..];
         let s = ch.to_string();
         let (key, payload_text) = if matches!(ch, '\n' | '\r') { ("Enter", "\r") } else { (s.as_str(), s.as_str()) };
         let down = json!({"type": "keyDown", "key": key, "text": payload_text, "unmodifiedText": payload_text});
