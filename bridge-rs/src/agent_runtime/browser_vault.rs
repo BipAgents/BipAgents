@@ -1,11 +1,14 @@
 //! Native Rust `browser_vault` tool & vault-secret loader (eliminates Python `agent/vault_store.py`).
 //!
+//! The tool says what the vault holds for the agent (`list`) and types the 2FA code of a saved key on that login's own
+//! site (`enter_code`). It fills nothing else: `vault_login` types a login (vault_logins.rs), and the person's contact
+//! details are typed by the agent in its browser, which asks their card before a new site (contact_sites.rs); a fill
+//! here went round that card (review of 21/12).
+//!
 //! Hardened to full Hermes parity (Claude Step 2 Review Finding #6):
-//! - Patch 0005: resolves `browser.cdp_url` (or `browser_mcp.json` `cdp_port`) fresh on every fill.
+//! - Patch 0005: resolves `browser.cdp_url` (or `browser_mcp.json` `cdp_port`) fresh on every code typed.
 //! - Patch 0007: decoupled from Hermes' built-in browser tools (`browser.vault_only: true`).
 //! - Patch 0013: collects ALL profile + master vault secrets (including `otp_secret`!) fresh on every tool output.
-//! - Patch 0017: supports French/English contact fields + postal address autofill without touching card fields.
-//! - Reads login identifier from top-level `item["identifier"]` (fallback `secret.username` / `secret.email`).
 //! - Computes RFC 6238 TOTP 6-digit code in Rust (`ring::hmac`) — `otp_secret` NEVER touches page JS!
 //! - Focuses fields via non-secret selector JS and types secrets ONLY through trusted CDP `Input.insertText`
 //!   (no secret literal is ever injected into page JavaScript!).
@@ -269,7 +272,7 @@ where
     Err(format!("CDP `{method}` timed out"))
 }
 
-/// Executes `browser_vault` (`list` or `fill`). Never leaks secret values back to the model or into page JS!
+/// Executes `browser_vault` (`list` or `enter_code`). Never leaks secret values back to the model or into page JS!
 pub async fn exec_browser_vault(
     http: &reqwest::Client,
     config: &Config,
@@ -319,19 +322,19 @@ pub async fn exec_browser_vault(
         return Ok(serde_json::to_string_pretty(&json!({"items": listing, "locked": []})).unwrap_or_default());
     }
 
-    if !matches!(action, "fill" | "enter_code") {
-        if action == "save_login" {
-            return Err("save_login requires the user to save credentials via the BipAgents app vault first.".into());
+    match action {
+        "enter_code" => {}
+        "fill" | "save_login" | "unlock" => {
+            return Err("browser_vault types no login and no contact details. To log in: `vault_login`. The person's \
+                        details: read them with `vault_contact_details`, then type them with your browser."
+                .into());
         }
-        if action == "unlock" {
-            return Err("No external password manager backend is locked.".into());
-        }
-        return Err(format!("browser_vault: unsupported action `{action}`"));
+        _ => return Err(format!("browser_vault: unsupported action `{action}`")),
     }
 
     // Refuse immediately while the person holds the browser or a payment hold is active (Claude Finding #6).
     if browser_is_held(config, &profile.agent_name) {
-        return Err("Le navigateur est actuellement tenu par la personne ou un paiement est en attente ; remplissage refusé.".into());
+        return Err("Le navigateur est actuellement tenu par la personne ou un paiement est en attente ; saisie refusée.".into());
     }
 
     let wanted = args
@@ -348,56 +351,20 @@ pub async fn exec_browser_vault(
         })
         .ok_or_else(|| format!("Vault item `{wanted}` not found."))?;
 
-    let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
-    if kind == "payment" {
-        return Err("Payment cards cannot be filled via browser_vault; use `pay_with_card`.".into());
-    }
-
-    // Prepare the ordered list of `(field_key, value_to_type)` in Rust — NEVER serialized into page JavaScript!
-    let secret = item.get("secret").cloned().unwrap_or(Value::Null);
-    let mut fields_to_type: Vec<(&'static str, String)> = Vec::new();
-    if action == "enter_code" {
-        let otp_seed = secret
-            .get("otp_secret")
-            .or_else(|| item.get("otp_secret"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or("No authenticator key saved for this vault item; ask the user to enter or approve the 2FA code.")?;
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        let code = compute_totp(otp_seed, now)?;
-        fields_to_type.push(("otp", code));
-    } else if kind == "login" {
-        // Top-level `item["identifier"]` first (Hermes `vault_store.py:628-637`), fallback to `secret.username/email`.
-        let ident = item
-            .get("identifier")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .or_else(|| secret.get("username").and_then(Value::as_str).filter(|s| !s.is_empty()))
-            .or_else(|| secret.get("email").and_then(Value::as_str).filter(|s| !s.is_empty()));
-        if let Some(u) = ident {
-            fields_to_type.push(("username", u.to_string()));
-        }
-        if let Some(pw) = secret.get("password").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            fields_to_type.push(("password", pw.to_string()));
-        }
-        let otp_seed = secret
-            .get("otp_secret")
-            .or_else(|| item.get("otp_secret"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty());
-        if let Some(seed) = otp_seed {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-            if let Ok(code) = compute_totp(seed, now) {
-                fields_to_type.push(("otp", code));
-            }
-        }
-    } else if let Some(obj) = secret.as_object() {
-        for key in ["full_name", "email", "phone", "address_line1", "city", "postal_code", "country"] {
-            if let Some(val) = obj.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                fields_to_type.push((key, val.to_string()));
-            }
-        }
-    }
+    // Computed in Rust — the key is NEVER serialized into page JavaScript.
+    let otp_seed = item
+        .get("secret")
+        .and_then(|s| s.get("otp_secret"))
+        .or_else(|| item.get("otp_secret"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("No authenticator key is saved for this login. If the site sent its code by SMS or e-mail, your person \
+                types it on the page themselves (« Prendre la main »).")?;
+    let site = item
+        .get("origin")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("This vault item names no site: its code is typed nowhere.")?;
 
     // Dynamic fresh CDP attach (patch 0005).
     let cdp_http = resolve_cdp_http_url(profile).ok_or("No visible browser CDP endpoint configured.")?;
@@ -420,128 +387,56 @@ pub async fn exec_browser_vault(
         .ok_or("Could not determine the current page origin: no active browser page.")?;
 
     let ws_url = page.get("webSocketDebuggerUrl").and_then(Value::as_str).ok_or("missing webSocketDebuggerUrl")?;
-    let expected_origin = item.get("origin").and_then(Value::as_str).filter(|s| !s.is_empty());
-
     let (mut ws, _) = tokio_tungstenite::connect_async(ws_url)
         .await
         .map_err(|e| format!("CDP websocket connect failed: {e}"))?;
 
-    let mut next_id = 1u64;
-    let mut filled = Vec::new();
-
-    for (field_key, value_to_type) in &fields_to_type {
-        // Re-check hold AND live `window.location.origin` right before typing EVERY field (closes TOCTOU!).
-        if browser_is_held(config, &profile.agent_name) {
-            let _ = ws.close(None).await;
-            return Err("Remplissage interrompu : la personne a pris la main sur le navigateur.".into());
-        }
-        if let Some(orig) = expected_origin {
-            let origin_res = cdp_call(
-                &mut ws,
-                next_id,
-                "Runtime.evaluate",
-                json!({"expression": "window.location.origin", "returnByValue": true}),
-            )
-            .await?;
-            next_id += 1;
-            let live_origin = origin_res
-                .get("result")
-                .and_then(|r| r.get("result"))
-                .and_then(|r| r.get("value"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if !origin_matches(live_origin, orig) {
-                let _ = ws.close(None).await;
-                return Err(format!("Origin mismatch: vault item is for `{orig}`, current page is `{live_origin}`."));
-            }
-        }
-
-        // Focus target field & clear existing text using pure non-secret DOM selector JS.
-        let focus_js = build_focus_field_js(field_key);
-        let focus_res = cdp_call(
-            &mut ws,
-            next_id,
-            "Runtime.evaluate",
-            json!({"expression": focus_js, "returnByValue": true}),
-        )
-        .await?;
-        next_id += 1;
-        let focused = focus_res
-            .get("result")
-            .and_then(|r| r.get("result"))
-            .and_then(|r| r.get("value"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if !focused {
-            continue;
-        }
-
-        // Trusted CDP `Input.insertText` — secret NEVER enters main-world JS!
-        let _ = cdp_call(&mut ws, next_id, "Input.insertText", json!({"text": value_to_type})).await?;
-        next_id += 1;
-        filled.push(*field_key);
-    }
-
+    let typed = type_code(&mut ws, config, &profile.agent_name, site, otp_seed).await;
     let _ = ws.close(None).await;
-    if filled.is_empty() {
-        if action == "enter_code" {
-            Ok(json!({"status": "no_code_field", "message": "No 2FA/OTP input field found on the current page."}).to_string())
-        } else {
-            Ok("No matching form fields found on page.".into())
-        }
-    } else {
-        Ok(format!("Filled fields: {}", filled.join(", ")))
-    }
+    typed
 }
 
-/// Non-secret JS helper: finds, focuses, and clears one matching input element (skipping card fields, patch 0017).
-fn build_focus_field_js(field_key: &str) -> String {
-    format!(
-        r#"(function() {{
-            const field = {field_key:?};
-            const inputs = Array.from(document.querySelectorAll('input, textarea')).filter(el => {{
-                if (el.disabled || el.readOnly || el.type === 'hidden') return false;
-                const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : {{width: 1, height: 1}};
-                if (rect.width === 0 && rect.height === 0) return false;
-                const s = ((el.name||'') + ' ' + (el.id||'') + ' ' + (el.autocomplete||'') + ' ' + (el.placeholder||'')).toLowerCase();
-                if (/card|cc-number|cvc|cvv|expir|pan\b/.test(s)) return false;
-                return true;
-            }});
-            const metaOf = (i) => (i.name||'') + ' ' + (i.id||'') + ' ' + (i.placeholder||'') + ' ' + (i.getAttribute('aria-label')||'');
-            let el = null;
-            if (field === 'username') {{
-                el = inputs.find(i => i.type === 'email' || /user|login|email|identifiant/i.test(metaOf(i) + ' ' + (i.autocomplete||'')));
-            }} else if (field === 'password') {{
-                el = inputs.find(i => i.type === 'password');
-            }} else if (field === 'otp') {{
-                el = inputs.find(i => (i.autocomplete||'').toLowerCase() === 'one-time-code' || /otp|totp|2fa|code.*v[eé]rif|auth.*code/i.test(metaOf(i)));
-            }} else {{
-                const rules = {{
-                    full_name: [/name|nom\s*complet|prenom/i, ['name']],
-                    email: [/e-?mail|courriel/i, ['email']],
-                    phone: [/t[eé]l[eé]phone|mobile|phone/i, ['tel']],
-                    address_line1: [/address|adresse|street|rue/i, ['street-address', 'address-line1']],
-                    city: [/city|ville/i, ['address-level2']],
-                    postal_code: [/postal|zip|code\s*postal/i, ['postal-code']],
-                    country: [/country|pays/i, ['country-name', 'country']],
-                }};
-                const r = rules[field];
-                if (r) {{
-                    const [rx, acs] = r;
-                    el = inputs.find(i => {{
-                        const ac = (i.autocomplete || '').toLowerCase();
-                        if (acs.includes(ac)) return true;
-                        if (field === 'email' && i.type === 'email') return true;
-                        if (field === 'phone' && i.type === 'tel') return true;
-                        return rx.test(metaOf(i));
-                    }});
-                }}
-            }}
-            if (!el) return false;
-            el.focus();
-            const proto = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
-            if (proto && proto.set) proto.set.call(el, ''); else el.value = '';
-            return true;
-        }})()"#
-    )
+/// The code of `otp_seed` typed into the page's code field, when the page is `site`'s.
+async fn type_code<S>(ws: &mut S, config: &Config, agent: &str, site: &str, otp_seed: &str) -> Result<String, String>
+where
+    S: futures::Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
+        + futures::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + Unpin,
+{
+    let read = |js: &str| json!({"expression": js, "returnByValue": true});
+    // the hold and the page's live origin, right before typing
+    if browser_is_held(config, agent) {
+        return Err("Saisie interrompue : la personne a pris la main sur le navigateur.".into());
+    }
+    let origin = cdp_call(ws, 1, "Runtime.evaluate", read("window.location.origin")).await?;
+    let live = origin.pointer("/result/result/value").and_then(Value::as_str).unwrap_or("");
+    if !origin_matches(live, site) {
+        return Err(format!("Origin mismatch: vault item is for `{site}`, current page is `{live}`."));
+    }
+    let focused = cdp_call(ws, 2, "Runtime.evaluate", read(FOCUS_CODE_FIELD)).await?;
+    if focused.pointer("/result/result/value") != Some(&Value::Bool(true)) {
+        return Ok(json!({"status": "no_code_field", "message": "No 2FA/OTP input field found on the current page."}).to_string());
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    // Trusted CDP `Input.insertText` — the code never enters main-world JS.
+    cdp_call(ws, 3, "Input.insertText", json!({"text": compute_totp(otp_seed, now)?})).await?;
+    Ok("Filled fields: otp".into())
 }
+
+/// Finds, focuses and clears the page's code field, never a card's.
+const FOCUS_CODE_FIELD: &str = r#"(() => {
+    const el = [...document.querySelectorAll('input, textarea')].find(i => {
+        if (i.disabled || i.readOnly || i.type === 'hidden') return false;
+        const rect = i.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) return false;
+        const said = [i.name, i.id, i.placeholder].join(' ');
+        if (/card|cc-number|cvc|cvv|expir|pan\b/i.test(said + ' ' + i.autocomplete)) return false;
+        return i.autocomplete.toLowerCase() === 'one-time-code' ||
+            /otp|totp|2fa|code.*v[eé]rif|auth.*code/i.test(said + ' ' + (i.getAttribute('aria-label') || ''));
+    });
+    if (!el) return false;
+    el.focus();
+    const proto = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+    if (proto && proto.set) proto.set.call(el, ''); else el.value = '';
+    return true;
+})()"#;

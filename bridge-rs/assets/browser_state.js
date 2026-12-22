@@ -1,5 +1,5 @@
 // Short action result. Never read field values, hidden markup or arbitrary attributes.
-(includeControls => {
+((includeControls, framesIn) => {
   const clean = s => (s || '').replace(/\s+/g,' ').trim();
   const shown = e => !e.closest('[inert],[aria-hidden=true]') && e.getClientRects().length &&
     e.checkVisibility({opacityProperty:true,visibilityProperty:true});
@@ -151,7 +151,7 @@
   }
   const prices = [...new Set((main.innerText || '').split('\n').filter(t => money.test(t)).map(clean))].slice(0,18);
   if (prices.length) head.push('Prices: '+prices.join(' | ').slice(0,340));
-  head.push(...alerts);
+  head.push(...alerts, ...framesIn(scope));
 
   rendered.sort((a,b) => a.sortScore - b.sortScore);
   const maxLines = 44, maxChars = 3400;

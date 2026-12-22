@@ -7,8 +7,9 @@
       pending = true;
       debugger;
       pending = false;
-      // The two pages compare times: only the wall clock is common to them. timeOrigin + now() drifts apart once the
-      // computer has slept between their loads, and every click in the frame was then refused.
+      // The two pages compare times: only the wall clock is common to them. Each of Chrome's processes ties timeOrigin
+      // + now() to it once, when it starts: a sleep or a clock change between the starts of the page's process and of
+      // the frame's leaves a gap, and every click in the frame was then refused.
       return Date.now() < approvedUntil;
     },
     approve(token, until) {

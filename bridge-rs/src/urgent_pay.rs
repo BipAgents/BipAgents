@@ -530,7 +530,7 @@ pub fn rehearsal_note(purchase: &Purchase, lang: &str) -> String {
     };
     format!(
         "<!--bip:purchase\nA rehearsal your person asked for: go once through {} as if buying « {} »{price}: log in \
-(browser_vault_fill), put it in the cart (or a similar item if it is not on sale yet), fill the delivery details from \
+(vault_login), put it in the cart (or a similar item if it is not on sale yet), fill the delivery details from \
 their « Coordonnées », and go up to the payment page where the card form shows. NEVER pay: pay_with_card is refused \
 during a rehearsal and you never press the final button. Then empty the cart. The first line of your reply is a code \
 word for the app, never translated, kept exactly as written (in English, in brackets), whatever the conversation's \
