@@ -665,9 +665,12 @@ def test_stale_bridge_socket_is_removed_but_files_and_links_survive(tmp_path, mo
         space._remove_bridge_sockets(config)
         assert item.is_symlink() and foreign.is_socket()
         item.unlink()
-        foreign.rename(item)
-        space._remove_bridge_sockets(config)
-        assert not item.exists()
+    # bound from its own folder: its whole path may be too long for a socket, and /tmp another disk
+    monkeypatch.chdir(item.parent)
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.bind(item.name)
+    space._remove_bridge_sockets(config)
+    assert not item.exists()
 
 
 def test_hosted_podman_volumes_must_be_idle_and_in_the_managed_store(tmp_path, monkeypatch):

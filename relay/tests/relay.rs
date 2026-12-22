@@ -184,9 +184,14 @@ async fn only_apple_collapses_outbox_messages() {
     let apple = h.register("apns", &"ab".repeat(32)).await;
     let android = h.register("fcm", "fcm-token_ABCDEFGHIJKLMNOPQRSTUVWXYZ:0123").await;
     for token in [apple, android] {
-        let (_, body) = h.post("/v1/relay/push", json!({
-            "token": token, "payload": payload, "apns_collapse_id": "boite:out-1"
-        })).await;
+        let (_, body) = h
+            .post(
+                "/v1/relay/push",
+                json!({
+                    "token": token, "payload": payload, "apns_collapse_id": "boite:out-1"
+                }),
+            )
+            .await;
         assert_eq!(body["status"], 200);
     }
     let seen = h.seen.lock().unwrap();
